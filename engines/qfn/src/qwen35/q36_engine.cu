@@ -2273,6 +2273,7 @@ struct Engine {
     int64_t lo = 0, hi = -1;
     std::vector<Engine*> parts;
     cudaEvent_t ev_x = nullptr;
+    cudaEvent_t ev_got = nullptr;   // a hand-off into this engine copied: the source may write its buffers again
     uint8_t* xbuf = nullptr;   // pinned (portable) staging of what this engine hands to the next GPU without P2P
     size_t xbuf_bytes = 0;
     bool in_range(size_t li) const { return (int64_t) li >= lo && (hi < 0 || (int64_t) li < hi); }
@@ -2328,6 +2329,7 @@ struct Engine {
             CK(cudaSetDevice(b.dev));
             CK(cudaStreamWaitEvent(b.st, a.ev_x, 0));
             for (const Xfer& x : xs) CK(cudaMemcpyPeerAsync(x.dst, b.dev, x.src, a.dev, x.n, b.st));
+            got(a, b);
             return;
         }
         size_t off = 0;
@@ -2348,6 +2350,15 @@ struct Engine {
             CK(cudaMemcpyAsync(x.dst, a.xbuf + off, x.n, cudaMemcpyHostToDevice, b.st));
             off += (x.n + 255) / 256 * 256;
         }
+        got(a, b);
+    }
+    /// a's later work waits until b has copied what a handed it (a's x / staging are written again by a's next window -
+    /// with windows in flight one after another, b may take them later than a moves on).  Leaves b's device current.
+    static void got(Engine& a, Engine& b) {
+        CK(cudaEventRecord(b.ev_got, b.st));
+        CK(cudaSetDevice(a.dev));
+        CK(cudaStreamWaitEvent(a.st, b.ev_got, 0));
+        CK(cudaSetDevice(b.dev));
     }
     /// b's stream waits for a's work so far (b's device current after).
     static void wait_for(Engine& a, Engine& b) {
@@ -2597,6 +2608,10 @@ struct Engine {
     bool main_hybrid = false;   // some main layer is hybrid (else only the MTP block is: the decode graph stays)
     bool mtp_graph = true;      // the MTP draft step may be a graph (not when its layer is hybrid)
     bool draft_graph = false;   // a split's last GPU: its chained draft step as a graph (its other work stays eager)
+    bool split_graph = false;   // a split's engines: each GPU's part of a decode / verify / batch window as a graph
+    bool pipe_graphs = false;   // ... a pipelined window's (the host launches several windows a round: graphs keep up)
+    int pipe_lanes = 0;         // pipelined windows (a split, 2+ conversations): lanes in flight at most (0: off)
+    std::map<int, cudaGraphExec_t> sgraphs;   // ... by rows, groups / session, heads, verify
     /// state index li's layer runs hybrid (its experts not all in VRAM)
     bool lhy(size_t li) const {
         if (!m->hybrid) return false;
@@ -2863,6 +2878,7 @@ struct Engine {
         }
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_x, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_got, cudaEventDisableTiming));
         CK(cudaGetDevice(&dev));
         vram().take("engine: stream / events");
         x = dalloc(T * N * (m->q4 ? (size_t) g.hc : 1)); h = dalloc(T * N); y = dalloc(T * N); hmain = dalloc(T * N);
@@ -4008,12 +4024,15 @@ struct Engine {
         stream_main(T);
         if (m->q4) {
             // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
-            pmk(kPrEmbed);
-            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
-            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
-            const int64_t n = (int64_t) T * g.hc * N;
-            k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
+            auto embed = [&] {
+                pmk(kPrEmbed);
+                K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
+                if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
+                const int64_t n = (int64_t) T * g.hc * N;
+                k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
+            };
             if (parts.empty()) {
+                embed();
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
                 if (xmain4 && T <= kVerify)   // the MTP block's seeds: the residual before the final mixer
                     CK(cudaMemcpyAsync(xmain4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
@@ -4023,27 +4042,52 @@ struct Engine {
                 return;
             }
             // --split-gpus: the residual streams (T x hc x N) and the position handed from GPU to GPU; the last runs the
-            // head, its picks come back to this one (the logits stay there: host_logits reads them from it)
-            q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, false, verify);
+            // head, its picks come back to this one (the logits stay there: host_logits reads them from it).  A decode step,
+            // a verify window or a batch window (T <= kVerify, no picture rows): each GPU's part one graph of its own (by
+            // rows, groups / session, heads, verify), the hand-offs between them outside the graphs
+            const bool sg = (split_graph || (pipe && pipe_graphs)) && T <= kVerify && !mtab_now && !map_on;
+            const int gkey = (rows_mode ? (1 << 16) + rows_G * 64 : cur * 64) + T + (verify ? 1 << 20 : 0) + ((heads & 15) << 22);
+            auto run = [&](Engine& e, const std::function<void()>& body) {
+                if (sg) e.graph_run(e.sgraphs[gkey], body, true);
+                else body();
+            };
+            run(*this, [&] {
+                embed();
+                q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, sg, verify);
+            });
             Engine* prev = this;
             for (Engine* P : parts) {
                 handoff(*prev, *P, {{prev->x, P->x, (size_t) T * g.hc_dim() * 4}, {prev->pos0, P->pos0, 4}});
                 P->part_begin(*this, T);
                 P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
-                P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, false,
-                             verify);
+                const bool last = P == parts.back();
+                run(*P, [&] {
+                    P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, sg,
+                                 verify);
+                    if (!last) return;
+                    P->pmk(kPrHead);
+                    if (P->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
+                        CK(cudaMemcpyAsync(P->xmain4, P->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, P->st));
+                    P->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, P->hmain);
+                    if (heads > 0) P->head_rows(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
+                });
                 prev = P;
             }
-            prev->pmk(kPrHead);
-            if (prev->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
-                CK(cudaMemcpyAsync(prev->xmain4, prev->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, prev->st));
-            prev->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, prev->hmain);
-            if (heads > 0) {
-                prev->head_rows(prev->hmain + (size_t) (T - heads) * N, heads, prev->logits, prev->pick);
-                handoff(*prev, *this, {{prev->pick, pick, (size_t) heads * 4}});
-            } else {
-                wait_for(*prev, *this);
+            if (pipe && heads > 0) {   // a pipelined window: its results read from the last GPU, nothing back on this stream
+                Engine& t = *prev;
+                const size_t V = (size_t) g.n_vocab;
+                CK(cudaMemcpyAsync(pipe->out, t.pick, (size_t) heads * 4, cudaMemcpyDeviceToHost, t.st));
+                if (pipe->lg) CK(cudaMemcpyAsync(pipe->lg, t.logits, (size_t) heads * V * 4, cudaMemcpyDeviceToHost, t.st));
+                if (t.xmain4)
+                    for (const auto& sr : pipe->seeds)   // (the MTP seeds: the rows' residuals into their sessions' hlast)
+                        CK(cudaMemcpyAsync(t.sess[(size_t) sr.first].hlast, t.xmain4 + (size_t) sr.second * t.SW,
+                                           (size_t) t.SW * 4, cudaMemcpyDeviceToDevice, t.st));
+                CK(cudaEventRecord(pipe->ev, t.st));
+                CK(cudaSetDevice(dev));
+                return;
             }
+            if (heads > 0) handoff(*prev, *this, {{prev->pick, pick, (size_t) heads * 4}});
+            else wait_for(*prev, *this);
             CK(cudaSetDevice(dev));
             return;
         }
@@ -4376,6 +4420,9 @@ struct Engine {
         for (auto& kv : row_graphs)
             if (kv.second) CK(cudaGraphExecDestroy(kv.second));
         row_graphs.clear();
+        for (auto& kv : sgraphs)
+            if (kv.second) CK(cudaGraphExecDestroy(kv.second));
+        sgraphs.clear();
     }
 
     template <class F> void graph_run(cudaGraphExec_t& gx, F body, bool force = false) {
@@ -4620,6 +4667,116 @@ struct Engine {
     /// One window over the groups' rows.  `verify`: a verify window - the GDN state is read, not written (commit_rows writes
     /// it for the kept rows) and the sessions' positions stay.  The greedy picks end up in rows_pick (one per row), every
     /// row's logits in `logits`.  Without verify the sessions' positions advance by their rows.
+    // ---- pipelined windows (a split, several conversations): each lane - one or two conversations - has its own window
+    // in flight; the cards' streams run them one after another, so while one lane's window is on GPU k the next is on
+    // GPU k - 1.  A lane's host-side staging (its rows, its PLE rows, its picks and logits read back from the last GPU)
+    // is its own; the device buffers are each card's, in its stream's order; the hand-offs hold a card until the next
+    // has copied (got).  Its results come back by an event on the last GPU (wait_lane).
+    struct PipeOut {
+        int32_t* out = nullptr;     // pinned: the rows' picks
+        float* lg = nullptr;        // pinned: the rows' logits [kVerify][V]
+        cudaEvent_t ev = nullptr;   // on the last GPU: the window's results are in
+        std::vector<std::pair<int, int>> seeds;   // (session, row): the MTP seed copies
+    };
+    struct Lane {
+        PipeOut o;
+        std::vector<int32_t*> hrow;   // pinned row staging, one per engine (this one, then the parts)
+        uint8_t* ple_pin = nullptr;   // pinned PLE row staging (this engine: the PLE layer is the first GPU's)
+        std::vector<int> slots;       // the conversations of its window in flight (empty: idle)
+    };
+    std::vector<Lane> lanes;
+    PipeOut* pipe = nullptr;          // forward(): this window is a lane's
+    void pipe_init(int n) {
+        const auto& g = m->g;
+        lanes.resize((size_t) n);
+        Engine& t = tail();
+        for (Lane& L : lanes) {
+            for (Engine* e : all_engines()) {
+                CK(cudaSetDevice(e->dev));
+                int32_t* h = nullptr;
+                CK(cudaHostAlloc((void**) &h, 128 * sizeof(int32_t), cudaHostAllocDefault));
+                L.hrow.push_back(h);
+            }
+            CK(cudaSetDevice(dev));
+            if (ple_pin) {
+                const auto& P = m->ple;
+                const size_t stage = std::max((size_t) tmax * (size_t) P.n_heads * P.trow,
+                                              (size_t) tmax * (size_t) P.n_heads * P.head_dim * 4);
+                CK(cudaHostAlloc((void**) &L.ple_pin, stage, cudaHostAllocDefault));
+            }
+            CK(cudaSetDevice(t.dev));
+            CK(cudaHostAlloc((void**) &L.o.out, kVerify * sizeof(int32_t), cudaHostAllocDefault));
+            CK(cudaHostAlloc((void**) &L.o.lg, (size_t) kVerify * g.n_vocab * 4, cudaHostAllocDefault));
+            CK(cudaEventCreateWithFlags(&L.o.ev, cudaEventDisableTiming));
+        }
+        CK(cudaSetDevice(dev));
+    }
+    /// Lane ln's window: one token of each of the rows' sessions, launched without waiting (its picks, logits in the
+    /// lane's PipeOut once wait_lane returns).  The sessions' positions move on now.
+    void launch_lane(int ln, const Row* rows, int nb, bool seeds) {
+        Lane& L = lanes[(size_t) ln];
+        int32_t* keep_h = hrow;
+        uint8_t* keep_p = ple_pin;
+        std::vector<int32_t*> keep_ph;
+        for (Engine* P : parts) keep_ph.push_back(P->hrow);
+        hrow = L.hrow[0];
+        for (size_t k = 0; k < parts.size(); ++k) parts[k]->hrow = L.hrow[k + 1];
+        if (L.ple_pin) ple_pin = L.ple_pin;
+        sess[(size_t) cur].pos = pos;
+        int64_t pmax = 0;
+        L.o.seeds.clear();
+        L.slots.clear();
+        for (int g = 0; g < nb; ++g) {
+            const Sess& ss = sess[(size_t) rows[g].slot];
+            hrow[40 + g] = rows[g].slot;
+            hrow[48 + g] = g;
+            hrow[56 + g] = 1;
+            hrow[g] = rows[g].tok;
+            hrow[8 + g] = (int32_t) ss.pos;
+            hrow[16 + g] = rows[g].slot;
+            hrow[24 + g] = ss.rdelta;
+            pmax = std::max<int64_t>(pmax, ss.pos);
+            need(rows[g].slot, ss.pos + 1);
+            if (seeds) L.o.seeds.push_back({rows[g].slot, g});
+            L.slots.push_back(rows[g].slot);
+        }
+        const int T = nb, G = nb;
+        CK(cudaMemcpyAsync(tok, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        if (m->ple.layer >= 0) {
+            std::vector<int> sl((size_t) T);
+            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[16 + r];
+            ple_stage(hrow, T, sl.data());
+        }
+        mtab_now = nullptr;
+        map_on = false;
+        rows_mode = true;
+        rows_G = G;
+        rows_deferred = true;
+        pipe = &L.o;
+        forward(T, pmax, T, false, false);
+        pipe = nullptr;
+        rows_deferred = false;
+        rows_mode = false;
+        for (int g = 0; g < nb; ++g) sess[(size_t) rows[g].slot].pos += 1;
+        pos = sess[(size_t) cur].pos;
+        hrow = keep_h;
+        ple_pin = keep_p;
+        for (size_t k = 0; k < parts.size(); ++k) parts[k]->hrow = keep_ph[k];
+    }
+    /// Lane ln's window done (its results in lanes[ln].o).
+    void wait_lane(int ln) {
+        Engine& t = tail();
+        CK(cudaSetDevice(t.dev));
+        CK(cudaEventSynchronize(lanes[(size_t) ln].o.ev));
+        CK(cudaSetDevice(dev));
+    }
+
     void run_rows(const Group* gr, int G, bool verify, bool count = true) {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
@@ -6591,6 +6748,12 @@ struct Serve {
     /// One decode window over every active slot: one token each (Qwen4 with drafting: its drafts too, window_spec4).
     void window() {
         poll_control();
+        if (E.pipe_lanes > 1 && !(E.spec_batch_max > 0 && E.mtp_d > 0) && !E.bmtp) {
+            window_pipe();
+            flush_saves();
+            return;
+        }
+        pipe_drain();
         if (E.spec_batch_max > 0 && E.mtp_d > 0) {
             window_spec4();
             flush_saves();
@@ -6620,6 +6783,79 @@ struct Serve {
             std::snprintf(label, sizeof label, "slot%d", b);
             save_turn(b, label);
         }
+    }
+
+    // ---- pipelined windows (Engine::launch_lane): the active conversations in lanes of ceil(active / lanes), each lane's
+    // window launched as soon as its last one is read; one call reads the oldest lane in flight
+    std::deque<int> lane_q;      // the lanes in flight, oldest first
+    std::vector<char> in_lane;   // per slot: its window is in flight
+    void window_pipe() {
+        const int L = E.pipe_lanes;
+        if (in_lane.size() != slots.size()) in_lane.assign(slots.size(), 0);
+        std::vector<int> fs, idle;
+        for (int b = 0; b < E.n_sess; ++b)
+            if (slots[(size_t) b].active && !in_lane[(size_t) b]) fs.push_back(b);
+        for (int ln = 0; ln < L; ++ln)
+            if (E.lanes[(size_t) ln].slots.empty()) idle.push_back(ln);
+        const int per = std::max(1, (n_active + L - 1) / L);
+        size_t at = 0;
+        for (int ln : idle) {
+            if (at >= fs.size()) break;
+            std::vector<Engine::Row> rows;
+            for (int k = 0; k < per && at < fs.size(); ++k, ++at) rows.push_back({fs[at], slots[(size_t) fs[at]].x});
+            for (const Engine::Row& r : rows) in_lane[(size_t) r.slot] = 1;
+            E.launch_lane(ln, rows.data(), (int) rows.size(), E.m->q4 && E.mtp_d > 0);
+            lane_q.push_back(ln);
+        }
+        if (!lane_q.empty()) finish_lane();
+    }
+    void pipe_drain() {
+        while (!lane_q.empty()) finish_lane();
+    }
+    void finish_lane() {
+        const int ln = lane_q.front();
+        lane_q.pop_front();
+        E.wait_lane(ln);
+        Engine::Lane& L = E.lanes[(size_t) ln];
+        const size_t V = (size_t) E.m->g.n_vocab;
+        for (size_t r = 0; r < L.slots.size(); ++r) {
+            const int b = L.slots[r];
+            in_lane[(size_t) b] = 0;
+            Slot& sl = slots[(size_t) b];
+            Engine::Sess& ss = E.sess[(size_t) b];
+            sl.draft_ready = false;
+            ss.live.push_back(sl.x);
+            const float* row = L.o.lg + r * V;
+            int y;
+            if (sl.smp.needs_logits()) {
+                lg.assign(row, row + V);
+                y = sample(lg, sl.smp, sl.hist, sl.rng);
+            } else {
+                y = L.o.out[r];
+            }
+            std::printf("BT %d %d\n", b, y);
+            ++sl.produced;
+            sl.hist.push_back(y);
+            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                              : !E.room(b, ss.pos + 1) ? "length" : nullptr;
+            if (fin) {
+                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                sl.active = false;
+                ss.active = false;
+                --n_active;
+                pending_saves.push_back(b);
+                if (std::strcmp(fin, "cancel") == 0) {   // (stash_logits from the lane's copy)
+                    SessX& x = sx[(size_t) b];
+                    x.lg.assign(row, row + V);
+                    x.lg_pick = y;
+                    x.lg_at = (int64_t) ss.live.size();
+                }
+            } else {
+                sl.x = y;
+            }
+        }
+        L.slots.clear();
+        std::fflush(stdout);
     }
 
     /// One token of every active slot, no proposals.
@@ -7086,6 +7322,7 @@ struct Serve {
     // SESSION <done> <total> while the file moves; SWAIT <phase> <seconds> before a step that blocks.  The file is the
     // same log --session-dir keeps (one base record, the conversation's restore points included).
     void session_cmd(const std::string& line) {
+        pipe_drain();
         const bool save = line.rfind("SAVE", 0) == 0;
         std::string path = line.substr(save ? 4 : 7);
         while (!path.empty() && (path.front() == ' ' || path.front() == '\t')) path.erase(path.begin());
@@ -7172,6 +7409,7 @@ struct Serve {
     }
 
     void request(const std::string& line) {
+        pipe_drain();
         const bool adm = line[0] == 'B';
         const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
         if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
@@ -7533,6 +7771,7 @@ struct Serve {
 
     /// The engine's end (QUIT, or the server's pipe closed): every queued save written (up to --session-dir-exit-s).
     int finish() {
+        pipe_drain();
         if (folder) folder->stop(o.exit_s);
         return 0;
     }
@@ -7993,6 +8232,28 @@ int strata::qwen35::run(int argc, char** argv) {
     if (E.mtp_d > 0 && draft_vocab > 0 && draft_vocab < m.g.n_vocab)
         std::fprintf(stderr, "saguaro q36: MTP drafts among the first %d token ids (--draft-vocab; 0: all %lld)\n", draft_vocab,
                      (long long) m.g.n_vocab);
+    if (moe_split && !m.hybrid && E.n_sess > 1) {
+        // pipelined windows: up to one lane a GPU (SAGUARO_Q36_PIPE=n lanes, 0: off), each GPU's part of a lane's window a
+        // graph (SAGUARO_Q36_PIPE_GRAPHS=0: eager)
+        const char* v = std::getenv("SAGUARO_Q36_PIPE");
+        E.pipe_lanes = std::max(0, std::min(v ? std::atoi(v) : m.n_split, E.n_sess));
+        if (E.pipe_lanes == 1) E.pipe_lanes = 0;
+        const char* pg = std::getenv("SAGUARO_Q36_PIPE_GRAPHS");
+        const bool on = graph && !(pg && std::atoi(pg) == 0);
+        for (Engine* e : E.all_engines()) e->pipe_graphs = on;
+        if (E.pipe_lanes > 0) {
+            E.pipe_init(E.pipe_lanes);
+            std::fprintf(stderr, "saguaro q36: split: pipelined windows - up to %d conversations' windows in flight across the "
+                         "GPUs%s\n", E.pipe_lanes, on ? ", each GPU's part a CUDA graph" : "");
+        }
+    }
+    if (moe_split && graph && !m.hybrid) {   // SAGUARO_Q36_SPLIT_GRAPHS=1: each GPU's part of every window a graph
+        // (off by default: one window at a time measured no gain - the host keeps ahead; the pipelined windows use them)
+        const char* v = std::getenv("SAGUARO_Q36_SPLIT_GRAPHS");
+        const bool on = v && std::atoi(v) != 0;
+        for (Engine* e : E.all_engines()) e->split_graph = on;
+        if (on) std::fprintf(stderr, "saguaro q36: split: each GPU's part of a decode / verify window as a CUDA graph\n");
+    }
     if (moe_split && E.mtp_d > 0) {   // SAGUARO_Q36_SPLIT_DRAFT_GRAPH=0: the last GPU's chained draft step eager
         const char* v = std::getenv("SAGUARO_Q36_SPLIT_DRAFT_GRAPH");
         E.tail().draft_graph = E.tail().mtp_graph && !(v && std::atoi(v) == 0);
