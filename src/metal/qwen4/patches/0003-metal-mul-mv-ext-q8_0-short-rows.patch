@@ -1,17 +1,33 @@
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-common.cpp b/ggml/src/ggml-metal/ggml-metal-common.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-common.cpp	2026-12-04 14:25:54
++++ b/ggml/src/ggml-metal/ggml-metal-common.cpp	2026-12-04 14:25:54
+@@ -149,6 +149,11 @@
+     // the batch shape goes into int16 function constants
+     const bool batch_ok = src1->ne[2] <= INT16_MAX && src1->ne[2]/src0->ne[2] <= INT16_MAX && src1->ne[3]/src0->ne[3] <= INT16_MAX;
+ 
++    // a short-row Q8_0 (K <= 512) of up to 8 rows takes the ext mat-vec kernel: each row adds up as at 1 row (MTP verify = decode)
++    if (src0->type == GGML_TYPE_Q8_0 && src0->ne[0] <= 512 && src0->ne[0] % 128 == 0 && src1->ne[1] <= 8) {
++        return false;
++    }
++
+     return ggml_metal_mul_mat_mma_type_ok(op) && batch_ok &&
+         src1->type == GGML_TYPE_F32 && src1->ne[1] >= ggml_metal_mul_mv_mma_rows_min(src0->type) && src1->ne[1] <= GGML_METAL_MMA_ROWS_MAX &&
+         !ggml_is_transposed(src0) && !ggml_is_transposed(src1) &&
 diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
---- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 10:17:14
-+++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 10:17:14
-@@ -2853,6 +2853,9 @@
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 14:25:54
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 14:25:54
+@@ -2853,6 +2853,10 @@
      const int16_t r2 = ne12/ne02;
      const int16_t r3 = ne13/ne03;
  
-+    // a Q8_0 mat-vec with a short row (K <= 512) is faster through the ext kernel: few rows per thread, more threadgroups
-+    const bool ext_q8_0_short = op->src[0]->type == GGML_TYPE_Q8_0 && ne11 == 1 && ne00 <= 512;
++    // a Q8_0 mat-vec with a short row (K <= 512) is faster through the ext kernel: few rows per thread, more threadgroups;
++    // 1 to 8 rows all take it with the same nxpsg, so a row adds up the same at any count (see ggml_metal_op_mul_mat_use_mma)
++    const bool ext_q8_0_short = op->src[0]->type == GGML_TYPE_Q8_0 && ne11 <= 8 && ne00 <= 512;
 +
      // first try to use small-batch mat-mv kernels
      // these should be efficient for BS [2, ~8]
      if (op->src[1]->type == GGML_TYPE_F32 && (ne00%128 == 0) &&
-@@ -2881,7 +2884,8 @@
+@@ -2881,7 +2885,8 @@
             op->src[0]->type == GGML_TYPE_Q2_K ||
             op->src[0]->type == GGML_TYPE_Q3_K ||
             false) && (ne11 >= 4 && ne11 <= 8)
@@ -21,7 +37,7 @@ diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-me
          )
         ) {
          // TODO: determine the optimal parameters based on grid utilization
-@@ -2896,7 +2900,9 @@
+@@ -2896,7 +2901,9 @@
  
          // num threads along row per simdgroup
          int16_t nxpsg = 0;
@@ -32,7 +48,7 @@ diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-me
              nxpsg = 16;
          } else if (ne00 % 128 == 0) {
              nxpsg = 8;
-@@ -2910,6 +2916,8 @@
+@@ -2910,6 +2917,8 @@
  
          // note: not sure how optimal are those across all different hardware. there might be something cleverer
          switch (ne11) {
@@ -42,8 +58,8 @@ diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-me
                  r1ptg = 2; break;
              case 3:
 diff -ruN a/ggml/src/ggml-metal/kernels/mul_mv.metal b/ggml/src/ggml-metal/kernels/mul_mv.metal
---- a/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-04 10:17:14
-+++ b/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-04 10:17:14
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-04 14:25:54
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal	2026-12-04 14:25:54
 @@ -884,6 +884,7 @@
  template [[host_name("kernel_mul_mv_ext_q5_1_f32_r1_4")]]   kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<4, block_q5_1,   32, dequantize_q5_1_t4>;
  template [[host_name("kernel_mul_mv_ext_q5_1_f32_r1_5")]]   kernel mul_mv_ext_q4_f32_t kernel_mul_mv_ext_q4_f32_disp<5, block_q5_1,   32, dequantize_q5_1_t4>;
