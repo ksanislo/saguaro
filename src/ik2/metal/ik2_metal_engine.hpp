@@ -171,6 +171,24 @@ struct Ops {
     virtual int argmax(const Buf& x, size_t n) = 0;
     virtual void argmax_to(const Buf& x, size_t n, const Buf& out) = 0;   // *out (int) = argmax, queued
     virtual void sync() {}   // Metal: every committed dispatch has landed (shared storage then reads true)
+    // ---- the drafter's (ik2_metal_draft.hpp; mref's drafter section)
+    virtual void add(const Buf& a, const Buf& b, const Buf& y, size_t n) = 0;   // y = a + b
+    virtual void rope_neox(const Buf& x, int rows, int heads, int pos0, float theta) = 0;
+    virtual void silu_mul(const Buf& g, const Buf& u, const Buf& y, size_t n) = 0;
+    // alpha: n_tap floats (host-visible); the taps tap_stride floats apart
+    virtual void mix_rms(const Buf& x, int n_tap, size_t tap_stride, int rows, int C, const Buf& alpha, const Buf& w,
+                         float eps, const Buf& y) = 0;
+    virtual void store_f16(const Buf& src, int n, int row, int cap, int pos0, const Buf& dst) = 0;
+    virtual void draft_attn(const Buf& q, const Buf& kc, const Buf& vc, int cap, int k_lo, int k_hi, const Buf& kb,
+                            const Buf& vb, int nq, int H, int Hkv, float scale, const Buf& out) = 0;
+    // prev: the int at toks + it
+    virtual void rnn_inputs(const Buf& state, const Buf& w1, const Buf& toks, int it, const Buf& hidden, const Buf& f,
+                            int R, int C, const Buf& out) = 0;
+    virtual void rnn_gates(const Buf& proj, const Buf& bias, int R, const Buf& state, const Buf& latent) = 0;
+    struct Noise { float inv_t = 0, cap = 30; uint64_t salt = 0; int pos = 0; };
+    // the int at toks + out_i = mref::fold_argmax(...)
+    virtual void fold_argmax(const Buf& Wq, int ld, const Buf& sc, const Buf& x, const Buf& base, const Buf& bias,
+                             int R, int n, const Buf& toks, int out_i, const Noise& nz) = 0;
 };
 
 // rows [0, n) over a few threads (each row computed exactly as alone: the results do not depend on the split)
@@ -309,6 +327,40 @@ struct CpuOps : Ops {
     }
     int argmax(const Buf& x, size_t n) override { return mref::argmax(x.as<float>(), (int) n); }
     void argmax_to(const Buf& x, size_t n, const Buf& out) override { *out.as<int>() = mref::argmax(x.as<float>(), (int) n); }
+    void add(const Buf& a, const Buf& b, const Buf& y, size_t n) override {
+        mref::add(a.as<float>(), b.as<float>(), n, y.as<float>());
+    }
+    void rope_neox(const Buf& x, int rows, int heads, int pos0, float theta) override {
+        mref::rope_neox(x.as<float>(), rows, heads, pos0, theta);
+    }
+    void silu_mul(const Buf& g, const Buf& u, const Buf& y, size_t n) override {
+        mref::silu_mul(g.as<float>(), u.as<float>(), n, y.as<float>());
+    }
+    void mix_rms(const Buf& x, int n_tap, size_t tap_stride, int rows, int C, const Buf& alpha, const Buf& w, float eps,
+                 const Buf& y) override {
+        mref::mix_rms(x.as<float>(), n_tap, tap_stride, rows, C, alpha.as<float>(), w.as<float>(), eps, y.as<float>());
+    }
+    void store_f16(const Buf& src, int n, int row, int cap, int pos0, const Buf& dst) override {
+        mref::store_f16(src.as<float>(), n, row, cap, pos0, dst.as<uint16_t>());
+    }
+    void draft_attn(const Buf& q, const Buf& kc, const Buf& vc, int cap, int k_lo, int k_hi, const Buf& kb,
+                    const Buf& vb, int nq, int H, int Hkv, float scale, const Buf& out) override {
+        mref::draft_attn(q.as<float>(), kc.as<uint16_t>(), vc.as<uint16_t>(), cap, k_lo, k_hi, kb.as<float>(),
+                         vb.as<float>(), nq, H, Hkv, scale, out.as<float>());
+    }
+    void rnn_inputs(const Buf& state, const Buf& w1, const Buf& toks, int it, const Buf& hidden, const Buf& f, int R,
+                    int C, const Buf& out) override {
+        mref::rnn_inputs(state.as<float>(), w1.as<uint16_t>(), toks.as<int>()[it], hidden.as<float>(), f.as<float>(), R,
+                         C, out.as<float>());
+    }
+    void rnn_gates(const Buf& proj, const Buf& bias, int R, const Buf& state, const Buf& latent) override {
+        mref::rnn_gates(proj.as<float>(), bias.as<float>(), R, state.as<float>(), latent.as<float>());
+    }
+    void fold_argmax(const Buf& Wq, int ld, const Buf& sc, const Buf& x, const Buf& base, const Buf& bias, int R, int n,
+                     const Buf& toks, int out_i, const Noise& nz) override {
+        toks.as<int>()[out_i] = mref::fold_argmax(Wq.as<int8_t>(), ld, sc.as<float>(), x.as<float>(), base.as<float>(),
+                                                  bias.as<float>(), R, n, nz.inv_t, nz.cap, nz.salt, nz.pos);
+    }
 };
 
 // ---------------------------------------------------------------- the model
@@ -365,6 +417,7 @@ public:
     // the token embedding of id, RMS-normed as the model's input (the drafter's anchor row), into y [C]
     void embed_row(int id, const Buf& y);
     Ops& ops() { return *ops_; }
+    void head_weights(const uint8_t*& w, int& ty) const { w = outw_, ty = tyoutw_; }
     // the logits of the last token forward() took: their argmax, or the softcapped rows themselves (host-visible)
     int head_argmax();
     const float* head_logits();

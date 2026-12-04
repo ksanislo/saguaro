@@ -45,6 +45,10 @@ public:
         lg_n_ = P("ik2_loop_gate_n"), lg_g8_ = P("ik2_loop_gate_g8"), lg_y8_ = P("ik2_loop_gate_y8");
         tiles_ = !std::getenv("SAGUARO_IK2_METAL_NO_TILES");
         combine_ = P("ik2_moe_combine_conv");
+        d_add_ = P("ik2d_add"), d_silu_ = P("ik2d_silu_mul"), d_rope_ = P("ik2d_rope"), d_mix_ = P("ik2d_mix_rms");
+        d_store_ = P("ik2d_store_f16"), d_attn_ = P("ik2d_attn"), d_comb_ = P("ik2d_attn_comb");
+        d_rnn_in_ = P("ik2d_rnn_inputs"), d_rnn_g_ = P("ik2d_rnn_gates"), d_fold_ = P("ik2d_fold_part"),
+        d_fold_fin_ = P("ik2d_fold_final");
         argmax_out_ = alloc(16);
         dummy_ = alloc(256);
     }
@@ -268,6 +272,59 @@ public:
         struct { uint32_t n; float cap; } a{(uint32_t) n, 0};
         go(argmax_, 0x4, {V(a), B(x), B(out)}, 1, 1024);
     }
+    // ---- the drafter's
+    void add(const Buf& a, const Buf& b, const Buf& y, size_t n) override {
+        const uint32_t nn = (uint32_t) n;
+        go(d_add_, 0x8, {V(nn), B(a), B(b), B(y)}, (nn + 255) / 256, 256);
+    }
+    void silu_mul(const Buf& g, const Buf& u, const Buf& y, size_t n) override {
+        const uint32_t nn = (uint32_t) n;
+        go(d_silu_, 0x8, {V(nn), B(g), B(u), B(y)}, (nn + 255) / 256, 256);
+    }
+    void rope_neox(const Buf& x, int rows, int heads, int pos0, float theta) override {
+        struct { int heads, pos0; float theta; } a{heads, pos0, theta};
+        go(d_rope_, 0x2, {V(a), B(x)}, (uint32_t) (rows * heads), 64);
+    }
+    void mix_rms(const Buf& x, int n_tap, size_t tap_stride, int rows, int C, const Buf& alpha, const Buf& w, float eps,
+                 const Buf& y) override {
+        struct { int n_tap, C; uint32_t tap_stride; float eps; } a{n_tap, C, (uint32_t) tap_stride, eps};
+        go(d_mix_, 0x10, {V(a), B(x), B(alpha), B(w), B(y)}, (uint32_t) rows, 256);
+    }
+    void store_f16(const Buf& src, int n, int row, int cap, int pos0, const Buf& dst) override {
+        struct { int row, cap, pos0; } a{row, cap, pos0};
+        go(d_store_, 0x4, {V(a), B(src), B(dst)}, (uint32_t) (row + 255) / 256, 256, (uint32_t) n);
+    }
+    void draft_attn(const Buf& q, const Buf& kc, const Buf& vc, int cap, int k_lo, int k_hi, const Buf& kb,
+                    const Buf& vb, int nq, int H, int Hkv, float scale, const Buf& out) override {
+        if (nq > 8) die("draft_attn: more than 8 queries");
+        const int nc = k_hi - k_lo, nk = nc + nq;
+        const int ns = std::max(1, std::min(32, (nk + 255) / 256)), chunk = (nk + ns - 1) / ns;
+        const size_t need = (size_t) ns * H * 8 * 130 * 4;
+        if (dpart_.nil() || dpart_.bytes < need) dpart_ = alloc(std::max(need, (size_t) 32 * H * 8 * 130 * 4));
+        struct { int cap, k_lo, nc, nq, H, Hkv, chunk, nsplit; float scale; } a{cap, k_lo, nc, nq, H, Hkv, chunk, ns, scale};
+        go(d_attn_, 0x40, {V(a), B(q), B(kc), B(vc), B(kb), B(vb), B(dpart_)}, (uint32_t) H, 128, (uint32_t) ns);
+        go(d_comb_, 0x4, {V(a), B(dpart_), B(out)}, (uint32_t) H, 128, (uint32_t) nq);
+    }
+    void rnn_inputs(const Buf& state, const Buf& w1, const Buf& toks, int it, const Buf& hidden, const Buf& f, int R,
+                    int C, const Buf& out) override {
+        struct { int R, C, it; } a{R, C, it};
+        go(d_rnn_in_, 0x40, {V(a), B(state), B(w1), B(toks), B(hidden), B(f), B(out)},
+           (uint32_t) (2 * R + 2 * C + 255) / 256, 256);
+    }
+    void rnn_gates(const Buf& proj, const Buf& bias, int R, const Buf& state, const Buf& latent) override {
+        struct { int R, C, it; } a{R, 0, 0};
+        go(d_rnn_g_, 0x18, {V(a), B(proj), B(bias), B(state), B(latent)}, (uint32_t) (R + 255) / 256, 256);
+    }
+    void fold_argmax(const Buf& Wq, int ld, const Buf& sc, const Buf& x, const Buf& base, const Buf& bias, int R, int n,
+                     const Buf& toks, int out_i, const Noise& nz) override {
+        if (R > 512 || ld % 4) die("fold_argmax: rank past 512 or a row stride not a multiple of 4");
+        constexpr uint32_t kParts = 512;
+        if (fpart_.nil()) fpart_ = alloc(kParts * 8);
+        struct { int ld, R, n, pos; float inv_t, cap; uint32_t s0, s1; int out_i; } a{
+            ld, R, n, nz.pos, nz.inv_t, nz.cap, (uint32_t) nz.salt, (uint32_t) (nz.salt >> 32), out_i};
+        go(d_fold_, 0x40, {V(a), B(Wq), B(sc), B(x), B(base), B(bias), B(fpart_)}, kParts, 256);
+        go(d_fold_fin_, 0x4, {V(a), B(fpart_), B(toks), V(kParts)}, 1, 256);
+    }
     void sync() override {
         if (q_.empty()) return;
         gpu_s_ += serial_ ? ctx_.run(q_, 1, false, false) : ctx_.run_graph(q_);
@@ -341,6 +398,8 @@ private:
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
     mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm64_, map_, gu64_, dn64_, gu64nv_, dn64nv_, attn_mma_;
     mtl::Pipeline conv4p_, conv4h_, moe_sum_, lg_n_, lg_g8_, lg_y8_;
+    mtl::Pipeline d_add_, d_silu_, d_rope_, d_mix_, d_store_, d_attn_, d_comb_, d_rnn_in_, d_rnn_g_, d_fold_, d_fold_fin_;
+    Buf dpart_, fpart_;
     Buf sum_, nr_;
     Buf map_tiles_, map_list_;
     bool tiles_ = true;
