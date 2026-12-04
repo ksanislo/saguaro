@@ -4,6 +4,7 @@
 //
 // --ids: the prompt's token ids (the server tokenizes); prints the greedy continuation's ids and the speed.
 // --cpu: the same engine over the CPU reference ops (ik2_metal_ref.hpp) - the parity runs' other side.
+#include "ik2_metal_convs.hpp"
 #include "ik2_metal_engine.hpp"
 #include "ik2_metal_spec.hpp"
 #include "mtl_ops.hpp"
@@ -51,7 +52,11 @@ void usage() {
         "  --max-context N     context (default 8192)\n"
         "  --chunk N           prompt tokens a pass (default 512, at most 1024)\n"
         "  --cpu               the CPU reference ops instead of Metal (slow; parity runs)\n"
-        "  --logits-out F      write the last position's logits (F32) after the prompt and each token\n");
+        "  --logits-out F      write the last position's logits (F32) after the prompt and each token\n"
+        "  --session-dir D     (--serve) every turn saved there; a later prompt goes on from the longest saved start\n"
+        "  --session-dir-gib G, --session-dir-files N   the folder's caps (64 GiB or half the free disk, 64 files)\n"
+        "  --conversation-cache-mib auto|N|0   a displaced conversation parked in RAM (auto: the free memory then)\n"
+        "  --conversation-cache-min-tokens N   shorter ones are neither parked nor saved (1024)\n");
 }
 
 }  // namespace
@@ -86,7 +91,7 @@ int sample(const float* lg, int n, float temp, float top_p, int top_k, std::mt19
     return idx[(size_t) keep - 1];
 }
 
-int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Speculator* sp) {
+int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Speculator* sp, metal::Convs& convs) {
     {   // (one token through every layer before READY: the GPU's first touch of the mapped file, ~9 s for
         //  Inkling-2-Mini UD-Q4_K_XL on an M2 Max, is the load's and not the first answer's; drafting: a window and
         //  a block of drafts too)
@@ -140,16 +145,12 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
     // restore points at the prompts' ends (SAGUARO_IK2_POINTS, default 2, 0 none): a next turn that leaves the history
     // past one, beyond trim_to's records (the client drops the thinking), reads on from the deepest instead of from 0;
     // a resume's point (a few tokens into the answer: a thinking budget's close) is replaced by the next, not kept
-    struct Point {
-        metal::Engine::Snap e;
-        std::vector<uint8_t> d;
-        bool resume = false;
-        size_t bytes() const { return e.b.size() + d.size(); }
-    };
+    using Point = metal::LivePoint;
     std::vector<Point> pts;
     const char* pe = std::getenv("SAGUARO_IK2_POINTS");
     const size_t max_pts = (size_t) std::max(0, pe ? std::atoi(pe) : 2);
     auto pts_bytes = [&]() { size_t n = 0; for (const Point& q : pts) n += q.bytes(); return n; };
+    struct Stop { metal::Convs& c; ~Stop() { c.stop(30); } } stop_saves{convs};   // (QUIT: the queued saves written)
     for (;;) {
         std::string line;
         {
@@ -199,27 +200,50 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         if (L == ids.size() && L > 0) --L;   // (at least one token to read: its logits)
         const size_t held = hist.size(), match = L;
         const char* how = hist.empty() ? "new" : L == hist.size() ? "extends" : nullptr;
-        if (L < hist.size()) {
-            static const bool trim = !std::getenv("SAGUARO_IK2_TRIM") || std::atoi(std::getenv("SAGUARO_IK2_TRIM"));
-            const Point* best = nullptr;
-            for (const Point& q : pts)
-                if (q.e.pos > 0 && (size_t) q.e.pos <= L && (!best || q.e.pos > best->e.pos)) best = &q;
-            if (L > 0 && trim && eng.trim_to((int) L)) {
+        static const bool trim = !std::getenv("SAGUARO_IK2_TRIM") || std::atoi(std::getenv("SAGUARO_IK2_TRIM"));
+        const bool by_trim = L < hist.size() && L > 0 && trim && eng.can_trim((int) L);
+        const Point* lbest = nullptr;   // (the deepest live point at or before L)
+        for (const Point& q : pts)
+            if (q.e.pos > 0 && (size_t) q.e.pos <= L && (!lbest || q.e.pos > lbest->e.pos)) lbest = &q;
+        const size_t live = L == hist.size() || by_trim ? L : lbest ? (size_t) lbest->e.pos : 0;
+        const size_t deep = pts.empty() ? 0 : (size_t) pts.back().e.pos;
+        bool resume = !pts.empty() && match > deep && ids.size() - match <= 16;
+        if (deep > live) {   // (leaving the conversation below its deepest point: kept for its return)
+            convs.park(hist, pts);
+            convs.new_live();
+        }
+        int where = -1;
+        std::string name;
+        const int64_t other = convs.best(ids, where, name);   // (a parked or saved conversation that goes further)
+        if ((size_t) other > live) {
+            const char* from = "";
+            resume = false;
+            if (convs.take(where, name, other, hist, pts, ctx, from)) {
+                L = (size_t) other;
+                how = where >= 0 ? "a parked conversation" : "a saved conversation";
+            } else {
+                L = 0;
+                how = "a kept conversation did not load: read from the start";
+            }
+            if (sp) sp->pend_n = 0;
+        } else if (L < hist.size()) {
+            if (by_trim) {
+                eng.trim_to((int) L);
                 how = "went back to it (records)";
-            } else if (best) {
-                eng.snap_load(best->e);
-                if (sp && sp->dr) sp->dr->snap_load(best->d, best->e.pos);
+            } else if (lbest) {
+                eng.snap_load(lbest->e);
+                if (sp && sp->dr) sp->dr->snap_load(lbest->d, lbest->e.pos);
                 if (sp) sp->pend_n = 0;   // (the pending taps are of positions past it)
-                L = (size_t) best->e.pos;
+                L = (size_t) lbest->e.pos;
                 how = "went back to a restore point";
             } else {
                 eng.reset();
                 L = 0;
                 how = "no restore point before it: read from the start";
+                convs.new_live();
             }
             hist.resize(L);
         }
-        const bool resume = !pts.empty() && match > (size_t) pts.back().e.pos && ids.size() - match <= 16;
         pts.erase(std::remove_if(pts.begin(), pts.end(), [&](const Point& q) { return (size_t) q.e.pos > L; }), pts.end());
         const int cached = (int) L;
         bool cancelled = false;
@@ -318,6 +342,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
                     (unsigned long long) (sp ? sp->ctl.offered() - off0 : 0), cached);
         std::fflush(stdout);
         g_busy = false;
+        convs.save_turn(hist, pts);   // (--session-dir: after the answer went out)
     }
 }
 
@@ -326,6 +351,7 @@ int main(int argc, char** argv) {
     float temp = 0;
     int n = 32, ctx = 8192, chunk = 512, bench_rows = 0, window_check = 0;
     bool cpu = false, serve_mode = false;
+    metal::Convs::Opts co_;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -348,6 +374,11 @@ int main(int argc, char** argv) {
         else if (a == "--drafting") drafting = next();
         else if (a == "--draft") draft_path = next();
         else if (a == "--temp") temp = (float) std::atof(next().c_str());
+        else if (a == "--session-dir") co_.dir = next();
+        else if (a == "--session-dir-gib") co_.dir_gib = std::max<int64_t>(1, std::atoll(next().c_str()));
+        else if (a == "--session-dir-files") co_.dir_files = (size_t) std::max(1, std::atoi(next().c_str()));
+        else if (a == "--conversation-cache-mib") { const std::string v = next(); co_.cache_mib = v == "auto" ? -1 : std::atoll(v.c_str()); }
+        else if (a == "--conversation-cache-min-tokens") co_.min_tokens = std::max<int64_t>(1, std::atoll(next().c_str()));
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
@@ -405,7 +436,29 @@ int main(int argc, char** argv) {
         sp = std::make_unique<metal::Speculator>();
         sp->init(eng, dr.get(), true);
     }
-    if (serve_mode) return serve(eng, c, ctx, sp.get());
+    if (serve_mode) {
+        // the conversations past the live one: parked in RAM, saved to --session-dir (an identity: model, drafter,
+        // the layout's bytes a token and a point)
+        metal::Convs convs;
+        convs.o = co_;
+        size_t rows = 0, drows = 0, dpt = 0;
+        eng.rows_walk(1, [&](uint8_t*, size_t b) { rows += b; });
+        if (dr) dr->rows_walk(1, [&](uint8_t*, size_t b) { drows += b; });
+        if (dr) dr->snap_walk(1 << 20, [&](uint8_t*, size_t b) { dpt += b; });
+        const std::string ident = q4s::model_identity(path) + " engine=ik2-metal layout=1 rows=" + std::to_string(rows) +
+                                  " point=" + std::to_string(eng.snap_bytes(1 << 20)) + " draft=" +
+                                  (dr ? q4s::model_identity(draft_path) + " draft_rows=" + std::to_string(drows) : "none");
+        if (!convs.open(eng, dr.get(), ident, ctx, err)) {
+            std::fprintf(stderr, "ik2-metal: session dir: %s: conversations are not saved\n", err.c_str());
+            err.clear();
+        }
+        std::fprintf(stderr, "ik2-metal: conversations: %.1f KB a token kept (%.1f of it the drafter's), restore points "
+                     "%.0f MB each; parking %s\n", (rows + drows) / 1e3, drows / 1e3,
+                     (eng.snap_bytes(1 << 20) + dpt) / 1e6,
+                     co_.cache_mib < 0 ? "auto (the free memory at park time)" : co_.cache_mib == 0 ? "off" :
+                     (std::to_string(co_.cache_mib) + " MiB").c_str());
+        return serve(eng, c, ctx, sp.get(), convs);
+    }
     if (window_check > 1) {   // (--window-check B: verify windows of B against one-token passes, logit for logit)
         const int B = std::min(window_check, metal::kWin);
         eng.enable_draft();
