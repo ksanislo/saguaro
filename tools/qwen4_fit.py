@@ -503,6 +503,8 @@ def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None,
 # the RAM a full conversation's last step may run over: none (M2 Max 32 GB, UD-Q4_K_XL: the 256K step, 0.1 GiB over by
 # this count, read a 200K prompt at 202 tok/s and wrote 20 tok/s, swapping hard; the 128K step read 110K at 475, wrote 32)
 METAL_GROW_TAIL_GIB = 0.0
+# offered, not hidden: what a context that outgrows the RAM does (M2 Max 32 GB, UD-Q4_K_XL at 256K, measured)
+METAL_SWAP_NOTE = "past ~110K it swaps and slows a lot (200K: ~20 tok/s writing)"
 
 
 def metal_grow_fit(key: str, quant: str, ws: float, ram_gb: float, ctx: int, w: float, out: dict, vision: bool,

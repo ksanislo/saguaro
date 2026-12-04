@@ -795,6 +795,27 @@ class Metal(unittest.TestCase):
         self.assertNotIn("outgrows the memory", out3)
         self.assertNotIn("moves some experts", out3)
 
+    def test_swapping_context_offered(self):
+        """UD-Q4_K_XL at 256K on a 32 GB Mac is offered, labelled with what it does past ~110K; picking it from the
+        menu asks once more ("n": back to the recommended 128K), --context 262144 takes it with the warning."""
+        q4 = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        seen = {}
+        def menu(title, intro, items, default, yes):
+            seen["items"] = items
+            return 0                                   # (METAL_CONTEXTS[0]: 256K)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            with mock.patch.object(maya, "choose", side_effect=menu), mock.patch.object(maya, "ask", return_value="n"):
+                no, _ = self.setup_cfg(t, t / q4, qwen4_quant="ud-q4_k_xl", context=None)
+            with mock.patch.object(maya, "choose", side_effect=menu), mock.patch.object(maya, "ask", return_value="y"):
+                yes, out = self.setup_cfg(t, t / q4, qwen4_quant="ud-q4_k_xl", context=None)
+        labels = {lab: note for lab, note, _ in seen["items"]}
+        self.assertEqual(labels[f"{maya.context_label(262144)} tokens"], maya.Q4F.METAL_SWAP_NOTE)
+        self.assertEqual(labels[f"{maya.context_label(131072)} tokens"], "recommended")
+        self.assertEqual(no["args"][no["args"].index("--max-context") + 1], "131072")
+        self.assertEqual(yes["args"][yes["args"].index("--max-context") + 1], "262144")
+        self.assertIn("swaps and slows a lot", out)
+
     def test_vision(self):
         """The mmproj here and vision-qfn built beside the engine: --vision with the reader's room in --beside-gib, a
         resident GPU "vision" entry; no mmproj (not downloaded), no reader, or --no-vision: text only, no --vision."""

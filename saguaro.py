@@ -10268,7 +10268,14 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     # pictures: the mmproj (downloaded once they are on) read by vision-qfn beside the engine, in the same memory
     pics = bool(e.get("pictures") and e.get("mmproj") and Q4F.published(m)) and not getattr(a, "no_vision", False)
     rec = Q4F.metal_context(m, q, ws[0], ram, vision=pics)
-    ctx = choose_context(a, prev_ctx, list(Q4F.METAL_CONTEXTS), rec)
+    # a context whose full conversation outgrows the RAM stays on the list, labelled; picking it asks once more
+    swaps = {c: Q4F.METAL_SWAP_NOTE for c in Q4F.METAL_CONTEXTS
+             if Q4F.fit(m, q, ws, ram, "metal", ctx=c, vision=pics).get("tail_gib", 0.0) > 0}
+    ctx = choose_context(a, prev_ctx, list(Q4F.METAL_CONTEXTS), rec, extra=swaps)
+    if ctx in swaps and not a.context:
+        warn(f"{context_label(ctx)} on this Mac: {swaps[ctx]}")
+        if ask(f"  Use {context_label(ctx)} anyway?", ["y", "n"], "n", a.yes) != "y":
+            ctx = rec
     f = Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=pics)
     if not f["runs"]:
         fail(f["why"], "a smaller quant or context, or another model")
@@ -10286,8 +10293,8 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
         say(f"  A conversation past {context_label(first)} moves some experts to the CPU as its K/V grows (the engine "
             "loads the model again from memory, a few seconds); shorter ones get them back")
     if f.get("tail_gib", 0.0) > 0:
-        warn(f"a conversation near the full {context_label(ctx)} outgrows the memory by about {f['tail_gib']:.1f} GB: macOS "
-             "pages a little and answers slow down there")
+        warn(f"a conversation near the full {context_label(ctx)} outgrows the memory by about {f['tail_gib']:.1f} GB: "
+             f"{Q4F.METAL_SWAP_NOTE}")
     # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
     # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
     # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
