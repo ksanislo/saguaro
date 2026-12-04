@@ -446,10 +446,11 @@ class Settings(unittest.TestCase):
         self.assertIsNone(M.flag(back["args"], "--resident-budget-gib"))
         s = M.settings_of(back)
         self.assertEqual((s["parallel"], s["kv_resident"], s["ram_gib"]), (1, None, None))
-        for bad in ({"ram_gb": 8}, {"tp": 2}, {"kv_streaming": True}, {"parallel": 9}, {"parallel": 0},
+        for bad in ({"ram_gb": 8}, {"tp": 2}, {"kv_streaming": True}, {"parallel": 257}, {"parallel": 0},
                     {"kv": "k8v5"}, {"kv_resident": 512}, {"ram_gib": 0}):
             with self.assertRaises(ValueError, msg=bad):
                 M.apply(cfg, bad)
+        self.assertEqual(M.apply(cfg, {"parallel": 256})["parallel"], 256)   # (B2: the engine's window holds up to 256)
         with self.assertRaisesRegex(ValueError, "not a setting of this model: ram_gb"):
             M.apply(cfg, {"ram_gb": 8})      # (the CYBER-FROST RAM knob: QFN reads nothing of it)
 

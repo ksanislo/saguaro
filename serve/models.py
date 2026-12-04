@@ -784,7 +784,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, "--mtp", qfn_mtp(cfg))
         if flag(args, "--mtp") is not None:
             args = drop_flag(args, "--mtp-max-t") if s["draft"] == "mtp" else set_flag(args, "--mtp-max-t", 1)
-        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        # B2 (12-04): the q36 engine's batch window holds --batch N up to 256 (sized at load for the N asked); the
+        # setup's own default stays what the config says - raising it is the user's choice, the server says the cost
+        par = _num(s, "parallel", 1, 256, "Answers at once", none_ok=False)
         if par > 1:
             out["parallel"] = par
         else:

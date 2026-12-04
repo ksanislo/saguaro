@@ -27,9 +27,15 @@ class Q36Config(unittest.TestCase):
 
     def test_more_than_the_window_is_said(self):
         with mock.patch("builtins.print") as pr:
+            a = engine_args(cfg(parallel=260))
+        self.assertEqual(a[a.index("--batch") + 1], "260")        # the engine caps it at 256 and says so
+        self.assertTrue(any("at most 256" in str(c) for c in pr.call_args_list))
+        # B2 (12-04): 12 decode together now (the window holds --batch up to 256) - no cap, the VRAM cost said
+        with mock.patch("builtins.print") as pr:
             a = engine_args(cfg(parallel=12))
-        self.assertEqual(a[a.index("--batch") + 1], "12")          # the engine caps it at 8 and says so
-        self.assertTrue(any("at most 8" in str(c) for c in pr.call_args_list))
+        self.assertEqual(a[a.index("--batch") + 1], "12")
+        self.assertFalse(any("at most" in str(c) for c in pr.call_args_list))
+        self.assertTrue(any("1.5 MB" in str(c) for c in pr.call_args_list))
 
     def test_a_vision_section_starts_the_engine_with_pictures(self):
         v = {"exe": "strata-vision", "mmproj": "/m/mmproj-F16.gguf", "model": "/m/Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf",

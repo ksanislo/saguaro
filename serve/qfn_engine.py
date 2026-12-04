@@ -3672,7 +3672,7 @@ def engine_args(cfg: dict) -> list[str]:
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
 
-PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
+PARALLEL_MAX = 256    # the engine's batch window holds --batch N up to 256 rows (B2, kBatchMax); --batch-mtp waves more through it
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
@@ -3691,6 +3691,11 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("SAGUARO_BATCH_MTP", "0") in ("", "0"):
         print(f'[saguaro] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
               f"{PARALLEL_MAX}", flush=True)
+    if 8 < n <= PARALLEL_MAX:
+        # above the old 8-row window it is the user's choice: say plainly what the extra conversations cost
+        print(f'[saguaro] "parallel": {n} - conversations above 8 decode together too: ~1.5 MB more VRAM each for the '
+              "engine's per-conversation buffers, plus each conversation's own K/V and state (the engine's load log "
+              "says both); on a hybrid-experts card a window holds up to --hybrid-rows", flush=True)
     return ["--batch", str(n)]
 
 _POOL_CORES_OK = re.compile(r"^[0-9]+(-[0-9]+(:[0-9]+)?)?(,[0-9]+(-[0-9]+(:[0-9]+)?)?)*$")

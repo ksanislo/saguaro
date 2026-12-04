@@ -208,10 +208,10 @@ class ParallelArgs(unittest.TestCase):
         self.assertEqual(parallel_args({"parallel": 2}, ["--batch", "3"]), [])       # the args' own value wins
         self.assertEqual(parallel_args({"parallel": "4"}, []), [])                   # said and ignored
         self.assertEqual(parallel_args({"parallel": True}, []), [])
-        self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])     # the engine warns and caps
+        self.assertEqual(parallel_args({"parallel": 12}, []), ["--batch", "12"])     # B2: 12 run as-is (the window holds 256)
     def test_parallel_above_the_window_says_so_unless_batch_mtp(self):
         import contextlib, io, os
-        def said(args, env):
+        def said(args, env, parallel=260):
             buf = io.StringIO()
             old = os.environ.get("SAGUARO_BATCH_MTP")
             if env is None:
@@ -220,18 +220,19 @@ class ParallelArgs(unittest.TestCase):
                 os.environ["SAGUARO_BATCH_MTP"] = env
             try:
                 with contextlib.redirect_stdout(buf):
-                    r = parallel_args({"parallel": 12}, args)
+                    r = parallel_args({"parallel": parallel}, args)
             finally:
                 if old is None:
                     os.environ.pop("SAGUARO_BATCH_MTP", None)
                 else:
                     os.environ["SAGUARO_BATCH_MTP"] = old
-            self.assertEqual(r, ["--batch", "12"])
+            self.assertEqual(r, ["--batch", "260"])
             return "at most" in buf.getvalue()
-        self.assertTrue(said([], None))                  # 0.1.39: the window holds 8 rows
+        self.assertTrue(said([], None))                  # B2: the window holds 256 rows, 260 says so
         self.assertTrue(said([], "0"))
         self.assertFalse(said(["--batch-mtp"], None))    # --batch-mtp waves more through the window
         self.assertFalse(said([], "1"))
+        self.assertFalse(said([], None, parallel=12))    # B2: 12 decode together (no cap said; the cost is said)
 
         args = engine_args({"args": ["--pack", "p"], "parallel": 2})
         self.assertEqual(args[-2:], ["--batch", "2"])
