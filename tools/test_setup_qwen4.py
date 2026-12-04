@@ -801,6 +801,37 @@ class Metal(unittest.TestCase):
         self.assertNotIn("outgrows the memory", out3)
         self.assertNotIn("moves some experts", out3)
 
+    def test_start_rebuilds_a_stale_engine(self):
+        """A start after an update (About > Updates, a git pull): refresh_engine compiles saguaro-qwen4-metal and
+        saguaro-ik2-metal again through their own build steps when their stamps no longer match the source, and
+        leaves them alone when they do - neither is in the shared engine stamp the other targets use."""
+        for exe, cur, step in ((maya.qwen4_metal_exe(), "qwen4_metal_current", "qwen4_metal_build_step"),
+                               (maya.ik2_metal_exe(), "ik2_metal_current", "ik2_metal_build_step")):
+            cfg = {"exe": str(exe), "backend": "metal"}
+            for current, built in ((False, 1), (True, 0)):
+                with mock.patch.object(maya, cur, return_value=current), \
+                        mock.patch.object(maya, step) as build, mock.patch.object(maya, "read_json") as rj, \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    maya.refresh_engine(cfg)
+                self.assertEqual(build.call_count, built, (exe.name, current))
+                rj.assert_not_called()                 # (the shared stamp is not what decides here)
+                if built:
+                    self.assertFalse(build.call_args.args[0].rebuild)
+
+    def test_current_reads_the_stamp(self):
+        """qwen4_metal_current: the exe, vision-qfn and a stamp equal to today's sources; another source hash: stale."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            exe, vexe = t / "saguaro-qwen4-metal", t / "vision-qfn"
+            exe.write_text(""), vexe.write_text("")
+            with mock.patch.object(maya, "qwen4_metal_exe", return_value=exe), \
+                    mock.patch.object(maya, "qwen4_metal_vision_exe", return_value=vexe), \
+                    mock.patch.object(maya, "qwen4_metal_dirs", return_value=(t, t, t)):
+                (t / "saguaro-qwen4-metal.json").write_text(json.dumps(maya.qwen4_metal_want()))
+                self.assertTrue(maya.qwen4_metal_current())
+                (t / "saguaro-qwen4-metal.json").write_text(json.dumps({**maya.qwen4_metal_want(), "src": "old"}))
+                self.assertFalse(maya.qwen4_metal_current())
+
     def test_swapping_context_offered(self):
         """UD-Q4_K_XL at 256K on a 32 GB Mac is offered, labelled with what it does past ~110K; picking it from the
         menu asks once more ("n": back to the recommended 128K), --context 262144 takes it with the warning."""
