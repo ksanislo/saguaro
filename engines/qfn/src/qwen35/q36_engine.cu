@@ -1519,6 +1519,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                     mtp += (t.type == 8 && t.shape.size() == 2) ? 2 * b : b;
                 }
         if (std::getenv("SAGUARO_Q36_MTP_EMBD_VRAM")) mtp += embd;   // (else its token rows stay in pinned host memory)
+        mtp += 64.0 * 1048576.0;   // (its buffers: seeds, logits, the batch drafting's rows)
     }
     const double ctx = m.split_ctx, ns = std::max(1, m.split_sess);
     // the K / V the engines keep VRAM for (Engine::init's kv_hold): a layer's record + its pooled key share a cell, for
@@ -1548,9 +1549,13 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     // the engine's buffers on every card (the chunk's activations, the prompt attention's FP16 K / V - Qwen4: the
     // selection's width - the scores) and the reserve, as the one-card chunk rule measures them
     const double k16c = std::min(ctx, (double) (g.idx_top_k + g.idx_block - 1));
-    // (SAGUARO_Q36_SPLIT_ENGINE_MIB: the buffers at a 512 chunk with the full scores buffer; _TOKEN_KIB: a chunk token's)
-    const double eng_base = (std::getenv("SAGUARO_Q36_SPLIT_ENGINE_MIB") ? std::atof(std::getenv("SAGUARO_Q36_SPLIT_ENGINE_MIB")) : 2816.0) * 1048576.0;
-    const double eng_tok = (std::getenv("SAGUARO_Q36_SPLIT_TOKEN_KIB") ? std::atof(std::getenv("SAGUARO_Q36_SPLIT_TOKEN_KIB")) : 512.0) * 1024.0;
+    // (SAGUARO_Q36_SPLIT_ENGINE_MIB: a card's buffers at a 512 chunk with the full scores buffer; _TOKEN_KIB: a chunk
+    // token's; _FIRST_MIB: the first card's more (the PLE layer, its scratch, the load's own) - the VRAM ledger on 2 / 4 T4s
+    // (SAGUARO_Q36_VRAM_LEDGER=1): ~1940 MiB of buffers at 2048, ~1240 of them by the chunk; the first card +404)
+    auto env_f = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
+    const double eng_base = env_f("SAGUARO_Q36_SPLIT_ENGINE_MIB", 1050.0) * 1048576.0;
+    const double eng_tok = env_f("SAGUARO_Q36_SPLIT_TOKEN_KIB", 620.0) * 1024.0;
+    const double first_more = env_f("SAGUARO_Q36_SPLIT_FIRST_MIB", 404.0) * 1048576.0;
     double engine = 0;
     const std::vector<double>* restp = &rest2;
     auto set_level = [&](int chunk, bool att_small) {
@@ -1582,7 +1587,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     if (const char* e = std::getenv("SAGUARO_Q36_SPLIT_CPU_GBS")) cpu_gbs = std::max(0.5, std::atof(e));
     const double share = (double) m.top_k / (double) std::max<int64_t>(1, g.n_expert);
     auto act = [&](int l) { return 0.75 * rest[(size_t) l] + share * ex[(size_t) l]; };   // bytes a decode token reads
-    auto fixed = [&](int d) { return (d == 0 ? embd : 0.0) + (d == n - 1 ? head + mtp : 0.0); };
+    auto fixed = [&](int d) { return (d == 0 ? embd + first_more : 0.0) + (d == n - 1 ? head + mtp : 0.0); };
     // (the placement keeps 768 MiB back on every card - 256 at a fit level - and a zeroed tail after each layer's experts)
     double place_reserve = 768.0 * 1048576.0;
     auto vram_frac = [&](int d, int a, int b) {   // the share of [a, b)'s experts card d holds
@@ -2412,7 +2417,8 @@ struct Engine {
     cublasHandle_t blas = nullptr;
     float* att_s = nullptr;            // the prompt attention's scores / probabilities, kAttScoreFloats floats
     static constexpr int kSplitK = 16;
-    float* sk_part = nullptr;          // the split-K partials of the F32 projections: [kSplitK][tmax][<= 257]
+    float* sk_part = nullptr;          // the split-K partials of the F32 projections: [splits][T][n_out]
+    size_t sk_cap = 0;                 // ... floats
     __half* att_p16 = nullptr;         // the probabilities in FP16 (kAttScoreFloats halves)
     __half *k16 = nullptr, *v16 = nullptr, *q16 = nullptr;   // the prompt attention's FP16 operands
     size_t kAttScoreFloats = (size_t) 64 << 20;   // 256 MB (16 M floats when the experts' fit is close)
@@ -2795,7 +2801,10 @@ struct Engine {
         }
         vram().take("buffers: q8_1 / fp16 activation images (chunk) + cuBLAS handle");
         att_s = dalloc(kAttScoreFloats);
-        sk_part = dalloc((size_t) kSplitK * T * std::max<int64_t>(g.n_expert + 1, m->f32_out_max));
+        // (a K split happens only while the output tiles number <= 64 - 128 blocks in all: splits x T x n_out <= 128 x 64 x 64
+        // floats whatever the width; sized by the widest f32 projection it took 1 GiB with Qwen4's 8192-wide ones)
+        sk_cap = std::min<size_t>((size_t) kSplitK * T * std::max<int64_t>(g.n_expert + 1, m->f32_out_max), (size_t) 128 * 64 * 64);
+        sk_part = dalloc(sk_cap);
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
         k16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
         v16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
@@ -3078,6 +3087,10 @@ struct Engine {
             const int want = std::max(1, std::min(kSplitK, 128 / std::max(1, gx * gy)));
             const int kz = (n_in / want + 15) / 16 * 16;
             const int splits = (n_in + kz - 1) / kz;
+            if (splits > 1 && (size_t) splits * T * n_out > sk_cap) {
+                std::fprintf(stderr, "saguaro q36: f32mm split-K partials past their buffer (%d x %d x %d)\n", splits, T, n_out);
+                std::exit(1);
+            }
             float* dst = splits > 1 ? sk_part : out;
             if (tm == 4) k_sgemm_nt<4><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
             else k_sgemm_nt<1><<<dim3(gx, gy, splits), 256, 0, st>>>(W, xin, dst, n_in, n_out, T, n_out, kz);
