@@ -186,6 +186,25 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.lock_names("cuda", [0, 2]), ["gpu0", "gpu2"])
         self.assertEqual(MB.lock_names("hip", [0]), ["radeon"])
 
+    @unittest.skipUnless(MB.os.name == "posix" and not Path("/proc/255188").exists(), "an unseen pid for the fallback")
+    def test_busy_gpus_name_a_process_a_container_cannot_see(self):
+        """issue #1 item 6: inside a container nvidia-smi prints every compute app's name as "[Not Found]" and
+        the verdict read 'GPU 1 is in use (pid 255188 [Not Found])' - the reporter could not tell their own
+        idle 148 MiB ComfyUI from a stranger's.  The reason now says where the process lives and keeps
+        nvidia-smi's memory figure; with no memory figure it says just the pid."""
+        self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1]),
+                         [(1, "a process outside this container, pid 255188, 148 MiB in use")])
+        self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found]", "", [1]),
+                         [(1, "a process outside this container, pid 255188")])
+        self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None), [], 0.1, []),
+                         ["GPU 1 is in use (a process outside this container, pid 255188, 148 MiB in use)"])
+
+    def test_busy_gpus_an_unseen_name_a_visible_pid_takes_its_comm(self):
+        """the same '[Not Found]' when the pid IS visible here (not a container): /proc/<pid>/comm names it."""
+        pid = MB.os.getpid()
+        comm = Path(f"/proc/{pid}/comm").read_text().strip()
+        self.assertEqual(MB.gpus_busy_nvidia(f"1, {pid}, [Not Found], 148", "", [1]), [(1, f"pid {pid} {comm}")])
+
     def test_busy_gpus_windows_desktop(self):
         # (a card that also draws the desktop: nvidia-smi lists the desktop's programs as compute apps, no memory)
         apps = "\n".join([r"0,1780,C:\Windows\System32\dwm.exe,[N/A]", r"0,8028,C:\Windows\explorer.exe,[N/A]",

@@ -322,11 +322,28 @@ def desktop_app(name: str) -> bool:
     return bool(parts) and (parts[-1] in DESKTOP_APPS or "windows" in parts[:-1])
 
 
+def proc_said(pid: str, mib: str) -> str:
+    """An nvidia-smi compute-app row whose process name says nothing - "[Not Found]" is what nvidia-smi prints
+    inside a container, where the pid belongs to the host's pid namespace (issue #1 item 6: 'GPU 1 is in use
+    (pid 255188 [Not Found])' left the reporter guessing at their own 148 MiB idle ComfyUI).  A pid that IS
+    visible here gets its own name from /proc/<pid>/comm; one that is not says where it lives, with nvidia-smi's
+    memory figure."""
+    try:
+        comm = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
+    except (OSError, ValueError):        # no /proc (Windows), a gone process, an odd pid string
+        comm = ""
+    if comm:
+        return f"pid {pid} {comm}"
+    num = re.match(r"(\d+)", mib.strip()) if mib else None
+    tail = f", {num.group(1)} MiB in use" if num else ""
+    return f"a process outside this container, pid {pid}{tail}"
+
+
 def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) -> list:
     """nvidia-smi's compute apps (gpu index,pid,name[,MiB]) and readings (index,utilization %[,MiB in use]) ->
     [(index, why)] of our GPUs (ours: index list, or None for all) another program uses.  Linux: any compute app
-    counts.  Windows: that list holds every program that draws a window, so only one with a memory figure that is not
-    the desktop's counts - and the GPU's own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
+    counts.  Windows: that list holds every program that draws a window, so only one with a memory figure that is
+    not the desktop's counts - and the GPU's own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
     out, drawing = [], {}
     for row in apps_csv.splitlines():
         f = [x.strip() for x in row.split(",")]
@@ -335,6 +352,9 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
             if windows and (desktop_app(f[2]) or not (len(f) > 3 and re.match(r"\d", f[3]))):
                 if not desktop_app(f[2]):
                     drawing.setdefault(int(f[0]), []).append(name)
+                continue
+            if name.lower() in ("[not found]", "[n/a]", "unknown", ""):     # (#1 item 6: name the process anyway)
+                out.append((int(f[0]), proc_said(f[1], f[3] if len(f) > 3 else "")))
                 continue
             out.append((int(f[0]), f"pid {f[1]} {name}"))
     seen = {g for g, _ in out}
