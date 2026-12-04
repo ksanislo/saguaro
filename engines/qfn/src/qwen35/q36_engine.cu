@@ -3890,8 +3890,9 @@ struct Engine {
             const int ne = (int) m->g.n_expert;
             v = MMQ::whole_tiles(L.L.gu_type, 2 * (int64_t) m->g.n_ff, ne) && MMQ::whole_tiles(L.L.d_type, (int64_t) m->g.n_embd, ne)
                     ? 1 : 0;
-            if (li == 0 || li == m->layers.size())
-                tr(1, "layer %zu: prompt MMQ %s", li, v ? "without a host sync (whole tiles)" : "sized by a host sync");
+            if (!v || li == m->layers.size())
+                std::fprintf(stderr, "saguaro q36: GPU %d, %s %zu: prompt MMQ %s\n", dev, li == m->layers.size() ? "MTP block" : "layer",
+                             li, v ? "without a host sync (every tile width the same outputs)" : "sized by a host sync a chunk");
         }
         return v == 1;
     }
@@ -4248,10 +4249,21 @@ struct Engine {
                 if (sg) e.graph_run(e.sgraphs[gkey], body, true);
                 else body();
             };
+            static const bool ptrace = std::getenv("SAGUARO_Q36_PIPE_TRACE") != nullptr;
+            auto tq = Clock::now();
+            std::string tline;
+            auto tmark = [&](const char* w) {
+                if (!ptrace || T <= kVerify) return;
+                char b[48];
+                std::snprintf(b, sizeof b, " %s %.1f", w, ms_since(tq));
+                tline += b;
+                tq = Clock::now();
+            };
             run(*this, [&] {
                 embed();
                 q4_layers((size_t) lo, (size_t) hi, T, p0, pos0, sg, verify);
             });
+            tmark("g0");
             Engine* prev = this;
             for (Engine* P : parts) {
                 if (prompt_chunk)   // (a prompt chunk: its tokens too - the MTP block's input on the last GPU)
@@ -4275,7 +4287,9 @@ struct Engine {
                 });
                 if (hsplit) P->head_rows_split(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
                 prev = P;
+                tmark(("g" + std::to_string(P->dev)).c_str());
             }
+            if (ptrace && T > kVerify) std::fprintf(stderr, "saguaro q36 PIPE_TRACE: chunk at %lld enqueue ms:%s\n", (long long) p0, tline.c_str());
             if (pipe && heads > 0) {   // a pipelined window: its results read from the last GPU, nothing back on this stream
                 Engine& t = *prev;
                 const size_t V = (size_t) g.n_vocab;
@@ -4853,6 +4867,9 @@ struct Engine {
         beat_q.clear();
         beat_done = 0;
         beat_last = Clock::now();
+        // the read's cells backed up front (as the server's room() does): growing the cache per chunk maps VRAM and pins host
+        // chunks (cudaHostAlloc) between chunks, which waits for the cards and would drain a pipelined read
+        need(cur, pos + n);
         if (m->q4)
             for (Engine* e : all_engines())
                 if (e->beat_ev.empty()) e->beat_ev.assign((size_t) kBeatRing * m->layers.size(), nullptr);
@@ -4868,7 +4885,10 @@ struct Engine {
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
             need(cur, pos + T);
+            static const bool ptrace = std::getenv("SAGUARO_Q36_PIPE_TRACE") != nullptr;
+            const auto tw0 = Clock::now();
             wait_beating(st);   // (the first GPU's: its pinned staging is free again)
+            if (ptrace) std::fprintf(stderr, "saguaro q36 PIPE_TRACE: chunk at %lld: start wait %.1f ms\n", (long long) pos, ms_since(tw0));
             if (prof.on)
                 for (Engine* P : all_engines()) P->prof_chunk = true;
             hpin[1] = (int32_t) pos;
@@ -4914,7 +4934,10 @@ struct Engine {
             if (!(mtp_pass && m->q4)) seed_from_row(T - 1);
             pos += T;
             tr(1, "");
+            const auto tw1 = Clock::now();
             wait_beating(st);
+            if (ptrace) std::fprintf(stderr, "saguaro q36 PIPE_TRACE: chunk end wait %.1f ms (t %.0f)\n", ms_since(tw1),
+                                     std::chrono::duration<double, std::milli>(Clock::now().time_since_epoch()).count());
             {
                 int k = 0;
                 beat_poll(k);
