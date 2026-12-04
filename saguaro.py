@@ -9791,6 +9791,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         reserve = gpu_reserve_mib(cards)
     if rt:                                             # (the q36 driver: its own flags only)
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        if Q4F.spills(ctx):   # (the older K/V in pinned RAM, as Qwen3.8-Flash-Next's --kv-resident)
+            args += ["--kv-resident", str(Q4F.RUNTIME_KV_RESIDENT)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
         if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus:
@@ -9885,9 +9887,10 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
-    # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the card serves; it grows as filled)
+    # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the card and the RAM serve - the
+    # newest 32768 cells in VRAM, the rest spilled to pinned RAM - grown as a conversation fills)
     ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], Q4F.max_cards(m))]
-    ctx = choose_context(a, prev_ctx, cat["contexts"], Q4F.default_context(m, ctx_cards, quant=q))
+    ctx = choose_context(a, prev_ctx, cat["contexts"], Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram))
     ok(f"context: {ctx} tokens")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
