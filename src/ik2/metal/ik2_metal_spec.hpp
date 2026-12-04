@@ -114,9 +114,9 @@ struct SpecCtl {
         if (use_model && have_model)
             for (int b = 2; b <= bmax; ++b)
                 if (expect_m(b) / cm[b] > best) best = expect_m(b) / cm[b], B = b, src = 1;
-        // (a look again at a source not picked: its cheapest window, each by its own wait)
-        if (src != 1 && use_model && have_model && since[1] >= probe[1]) return B = 2, probing = 1;
-        if (src != 2 && use_lookup && k > 0 && since[2] >= probe[2]) return B = 2, probing = 2;
+        // (a look again in place of a plain token: a source's cheapest window, each by its own wait)
+        if (src == 0 && use_model && have_model && since[1] >= probe[1]) return B = 2, probing = 1;
+        if (src == 0 && use_lookup && k > 0 && since[2] >= probe[2]) return B = 2, probing = 2;
         return src;
     }
     void took_plain(double t) { c_plain = 0.9 * c_plain + 0.1 * t, ++plain, ++since[1], ++since[2]; }
