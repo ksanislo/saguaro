@@ -29,12 +29,15 @@ def engine_kind(cfg: dict) -> str | None:
     (engines/qfn: saguaro-qfn, driven by serve/qfn_engine.py's batch protocol) - and "line" for every
     other engine config (today's maya engine, the one-token-at-a-time line protocol - saguaro-hy4, saguaro-ik2
     and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
-    request at a time); None with no config.  The signal is the engine binary: only the batch driver's name ends
-    in qfn; the configs' exe is what runs the model."""
+    request at a time); None with no config.  The signal is the engine binary (only the batch driver's name ends
+    in qfn), or the model: a Qwen4 config ("arch": "qwen4exp") speaks the batch protocol whatever its engine is called
+    (the Mac's saguaro-qwen4-metal)."""
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]
-    return "batch" if exe.endswith("qfn") else ("line" if exe else None)
+    if exe and (exe.endswith("qfn") or cfg.get("arch") == "qwen4exp"):
+        return "batch"
+    return "line" if exe else None
 
 
 # ---- a Qwen3.8-Flash-Next config (engine_kind: batch) runs its driver in THIS server (serve/qfn_engine.py: QFN's own
@@ -10916,7 +10919,14 @@ def _qfn_engine_class():
         A batch engine saying neither word (older, or SAGUARO_LAYER_PAUSE=0 without slot_admit) still drops a cut
         read, so its read runs on; a stopped ANSWER keeps its conversation live at the token it reached, as before."""
         can_pause = False
-        keeps_stopped_read = True      # R122: a stopped (cut) request keeps its conversation LIVE at the token it
+
+        @property
+        def keeps_stopped_read(self) -> bool:
+            """QFN's and q36's engines (*qfn) keep a cut read (below); another batch-protocol engine (the Mac's
+            saguaro-qwen4-metal) only when its READY says `keepread`."""
+            exe = Path(str(self.spawn[0])).name.lower().removesuffix(".exe")
+            return exe.endswith("qfn") or "keepread" in (getattr(self, "ready_words", None) or ())
+        # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
         #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
         #  conversation", printed as "cancelled request keeps its conversation: N tokens live") and, for a read cut
