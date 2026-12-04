@@ -4948,7 +4948,8 @@ struct Engine {
                 CK(cudaMemcpyPeerAsync(e.tok, e.dev, a.tok, a.dev, (size_t) T * 4, e.st));
             } else {
                 size_t off = 0;
-                for (auto [dst, nb] : {std::pair<void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+                const std::pair<void*, size_t> parts[] = {{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}};   // (an array: CUDA 12 nvcc cannot deduce a braced list)
+                for (auto [dst, nb] : parts) {
                     CK(cudaMemcpyAsync(dst, a.xbuf + off, nb, cudaMemcpyHostToDevice, e.st));
                     off += (nb + 255) / 256 * 256;
                 }
@@ -4981,7 +4982,8 @@ struct Engine {
         Engine& b = *es[k + 1];
         if (!m->peer_ok(e.dev, b.dev)) {
             size_t off = 0;
-            for (auto [src, nb] : {std::pair<const void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+            const std::pair<const void*, size_t> parts[] = {{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}};
+            for (auto [src, nb] : parts) {
                 if (off + nb > e.xbuf_bytes) {
                     std::fprintf(stderr, "saguaro q36: split hand-off of %zu bytes past the staging (%zu)\n", off + nb, e.xbuf_bytes);
                     std::exit(1);
