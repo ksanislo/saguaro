@@ -49,6 +49,7 @@ class Run:
         self.bt: dict = {}         # slot -> [times]
         self.out: dict = {}        # slot -> tokens
         self.done: set = set()
+        self.done_t: dict = {}     # slot -> when its BDONE came
 
     def log_mark(self) -> int:
         return self.log.stat().st_size
@@ -69,6 +70,7 @@ class Run:
             self.out.setdefault(s, []).append(int(f[2]))
         elif f and f[0] == "BDONE":
             self.done.add(int(f[1]))
+            self.done_t[int(f[1])] = time.time()
         elif f and f[0] == "ERR":
             raise SystemExit(f"engine: {ln}")
         return ln, f
@@ -184,19 +186,24 @@ def main() -> int:
         while eng.q.qsize():
             r.line()
         mark = r.log_mark()
+        live = [s for s in range(2, 6) if s not in r.done]   # (decoding when the restore was asked for)
         ra = r.admit(0, nxt(A, a_ans), a.n)
         t_end = ra["t_ctx"] or ra["t_badm"]
-        gaps = {s: max_gap(r.bt.get(s, []), ra["t0"], t_end) for s in range(2, 6) if s not in r.done}
+        # each slot's silence up to the restore's end, or its own end when it finished meanwhile (EOS)
+        gaps = {s: max_gap(r.bt.get(s, []), ra["t0"], min(t_end, r.done_t.get(s, t_end))) for s in live}
         toks = {s: sum(1 for t in r.bt.get(s, []) if ra["t0"] < t < t_end) for s in range(2, 6)}
         lg = r.log_since(mark)
         m = re.search(r"read a saved conversation back in ([\d.]+) s beside (\d+) decode windows", lg)
         m2 = re.search(r"read back a saved conversation of (\d+) tokens \(continued at (\d+)\) in ([\d.]+) s", lg)
         took = t_end - ra["t0"]
         worst = max(gaps.values()) if gaps else float("inf")
+        if not live:
+            print("NOTE beside: no short slot was decoding when the restore came (raise --short-n)")
         SC.ok("beside", ra["src"] == "disk" and worst < a.max_gap,
               f"ctx_source={ra['src']} reused={ra['reused']}; the restore took {took:.1f} s to its context line"
               f" ({m2.group(0) if m2 else 'no read-back line'}; {m.group(0) if m else 'read in line'}); the short slots"
-              f" wrote {toks} tokens meanwhile, longest silence {worst:.2f} s (max {a.max_gap})", results)
+              f" wrote {toks} tokens meanwhile, longest silence {worst:.2f} s (max {a.max_gap}; per slot"
+              f" { {k: round(v, 2) for k, v in gaps.items()} }, a slot that ended counted to its end)", results)
         r.until_done({0})
         answers["A_next_disk_beside"] = list(r.out[0])
         for s in range(2, 6):
@@ -224,7 +231,7 @@ def main() -> int:
         rb = r.admit(6 % a.parallel, nxt(A, a_ans), a.n)
         r.until_done({6 % a.parallel})
         lg = r.log_since(mark)
-        m = re.search(r"conversation cache: restored (\d+) tokens \(live\) in ([\d.]+) ms", lg)
+        m = re.search(r"conversation cache: restored (\d+) tokens \(live\) in ([\d.]+) ms[^\n]*", lg)
         ms = float(m.group(2)) if m else float("inf")
         SC.ok("ram", rb["src"] == "ram" and ms < a.ram_ms,
               f"ctx_source={rb['src']} reused={rb['reused']}; {m.group(0) if m else 'no restore line'} (max {a.ram_ms:.0f} ms);"
