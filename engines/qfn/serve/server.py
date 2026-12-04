@@ -168,6 +168,85 @@ def end_leftover_engines(exe: str) -> None:
         print(f"[strata] could not check for engines left by an earlier run: {type(e).__name__}", flush=True)
 
 
+_SERVER_STARTED = time.time()      # when this server process started: a file older than that cannot be one this
+#  run's engines are writing (issue #1 item 4's age rule; restart() keeps one process, so this never moves)
+
+
+def _open_paths_in(dir_path: Path) -> set:
+    """The realpaths of `dir_path`'s *.tmp files some process has open right now.  A /proc scan (Linux): a
+    session dir's tmp files are written by this install's own engines - same user, so their fd links are
+    readable here.  No /proc (Windows, macOS) or an unreadable /proc: the empty set, and the age rule alone
+    decides (this run's engines are younger than the server, one server per session dir is the layout)."""
+    try:
+        targets = {os.path.realpath(str(p)) for p in dir_path.glob("*.tmp") if p.is_file()}
+    except OSError:
+        return set()
+    held: set = set()
+    if not targets:
+        return held
+    proc = Path("/proc")
+    if not proc.is_dir():
+        return held
+    try:
+        pids = [q for q in proc.iterdir() if q.name.isdigit() and q.name != str(os.getpid())]
+    except OSError:
+        return held
+    me = str(os.getpid())
+    for q in pids:
+        if q.name == me:
+            continue
+        fds = q / "fd"
+        try:
+            entries = [str(fd) for fd in fds.iterdir()]
+        except OSError:
+            continue                                     # exited since the listing, or not ours to read
+        for fd in entries:
+            try:
+                r = os.path.realpath(fd)
+            except OSError:
+                continue
+            if r in targets:
+                held.add(r)
+    return held
+
+
+def clean_stale_session_tmp(session_dir, started: float | None = None) -> int:
+    """issue #1 item 4: servers killed while testing left hidden half-written .*.tmp files in the session dir -
+    the conversation writer writes ".<name>.<hex>.tmp" first (engines/qfn/src/core/conversation_file.cpp) and
+    the session log "<name>.<hex>.tmp" (session_log.cpp), renaming into place only on success, and the
+    session-dir scan reads .session / .session.log files only, so the tmp ones are never reclaimed: ~10 GB on
+    the reporter's box.  At every engine start: remove those older than this server process started (this run's
+    engine writes newer ones) that no process holds open, and print the one line saying what was freed.
+    Returns the bytes freed."""
+    d = Path(str(session_dir))
+    started = _SERVER_STARTED if started is None else started
+    try:
+        victims = [p for p in d.glob("*.tmp") if p.is_file()]
+    except OSError:
+        return 0
+    if not victims:
+        return 0
+    held = _open_paths_in(d)
+    freed, n = 0, 0
+    for p in victims:
+        try:
+            st = p.stat()
+        except OSError:                                  # vanished under us
+            continue
+        if st.st_mtime >= started or os.path.realpath(str(p)) in held:
+            continue                                     # written (or touched) since this server began / still open
+        try:
+            p.unlink()
+        except OSError:                                  # permission or vanished: leave it for the next start
+            continue
+        freed += st.st_size
+        n += 1
+    if n:
+        print(f"[strata] sessions: cleaned {n} old .tmp files a killed server left ({freed / 1e9:.1f} GB freed) "
+              f"in {d}", flush=True)
+    return freed
+
+
 def listen_problem(host: str, port: int, e: OSError) -> str:
     """#769: why the server cannot listen.  Only an address that is taken says "already in use"; anything else (a port
     Windows keeps reserved, an address this PC does not have, no permission) says what the OS said."""
@@ -1245,6 +1324,9 @@ class StrataEngine:
             print(f"[strata] engine priority: nice +{nice} (this PC has built-in Radeon graphics that usually draw the desktop; "
                   "SAGUARO_ENGINE_NICE=0 turns it off)", flush=True)
         end_leftover_engines(exe)                        # one an earlier run lost still holds the GPU and the memory
+        sdir = next((v for k, v in zip(args, args[1:]) if k == "--session-dir"), None)
+        if sdir:                                         # issue #1 item 4: a killed server's half-written .tmp files
+            clean_stale_session_tmp(sdir)                # (older than this server, not held open; frees GBs at start)
         spawned_at = time.monotonic()
         try:
             self.proc = popen("the Strata engine", [exe, "--serve", *args], cwd=cwd, stdin=subprocess.PIPE,
