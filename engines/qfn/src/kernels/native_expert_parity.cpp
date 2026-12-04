@@ -64,6 +64,13 @@ constexpr int64_t H = 2560, FF = 640;
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
                cudaStream_t s) {
+    if (cpu::cpu_avx2_ok() && !ggml_cpu_has_avx2()) {   // (a SAGUARO_ISA_FLOOR=avx build on an AVX2 CPU: the
+        std::printf("  %s: skipped - this CPU runs the engine's AVX2 kernels, but ggml-cpu is not built with "
+                    "AVX2 (SAGUARO_ISA_FLOOR=avx): the rows are bit-equal to ggml's AVX2 dots and the two round "
+                    "differently without it, so there is no reference built the same way to compare against\n",
+                    label.c_str());
+        return 0;
+    }
     int failures = 0;
     // (a) the float reference
     const auto* tg = ggml_get_type_traits((ggml_type) f.gu_type);

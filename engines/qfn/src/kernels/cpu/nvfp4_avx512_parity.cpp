@@ -323,6 +323,12 @@ int main(int argc, char** argv) {
         const std::string how = argc >= 5 ? argv[4] : "";
         return bandwidth(std::atoi(argv[2]), std::atoi(argv[3]), how == "ggml", how == "avx2" || !has512 ? k256 : k512);
     }
+    if ((has512 || has256) && !ggml_cpu_has_avx2()) {   // (a SAGUARO_ISA_FLOOR=avx build on an AVX2/AVX-512 CPU:
+        std::printf("nvfp4_avx512_parity: this CPU runs the engine's %s kernels, but ggml-cpu is not built with "
+                    "AVX2 (SAGUARO_ISA_FLOOR=avx): the AVX2 rows are bit-equal to ggml's AVX2 dot and the two "
+                    "round differently without it - skipping\n", has512 ? "AVX-512 and AVX2" : "AVX2");
+        return 0;
+    }
     std::vector<const Kern*> ks;
     if (has512) ks.push_back(&k512);
     if (has256) ks.push_back(&k256);
