@@ -227,6 +227,13 @@ void Glm5Model::rows_destroy() {
 }
 
 bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) {
+    // the one line that says the batched rows path ran at all: the steps themselves are quiet (the elastic line
+    // needs a grow, the hc line needs SAGUARO_GLM_ROWS_BATCH, the attention line the load-time buffers), and a
+    // card A/B that sees no rows line then reads this as engaged-vs-not instead of guessing (12-03, the 9070 XT)
+    static std::atomic<bool> engaged{false};
+    if (!engaged.exchange(true))
+        std::fprintf(stderr, "glm rows: CUDA%d the batched rows path engaged: %d conversations in the first "
+                             "batched step (said once)\n", dev_, n);
     const Glm5Geometry& g = g_;
     const int E = g.n_embd;
     for (int i = 0; i < n; ++i) {

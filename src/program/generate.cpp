@@ -2733,6 +2733,23 @@ static int glm_pack_generate(const Options& o) {
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
                              "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
                      maya::core::Glm5Model::rows_max());
+    // (X7B) the other way round too: as soon as two requests run, every step goes through the batched rows -
+    // multi_rows on one GPU, multi_issue_rows on a split with SAGUARO_GLM_SPLIT_ROWS (windows take them when
+    // mtp_rows) - so when the config cannot, say why once here: a card A/B that sees neither the rows_bind
+    // "engaged" line nor any rows traffic reads the reason off the start log instead of wondering
+    // (12-03, the 9070 XT config: no rows line at all, nothing said why)
+    if (o.serve && model.fast() && !mtp_rows) {
+        if (model.seq_count() <= 1)
+            std::fprintf(stderr, "glm rows: the batched decode is off - one sequence state: --parallel 2..8 "
+                                 "(SAGUARO_GLM_SEQS) is what lets the running requests step together\n");
+        else if (!model.rows_ok() && !(maya::core::Glm5Model::split_rows_setting() > 0 && model.split_rows_ok()))
+            std::fprintf(stderr, "glm rows: the batched decode is off - %s\n",
+                         model.split_next_ != nullptr
+                             ? "the layer split runs with SAGUARO_GLM_SPLIT_ROWS=0: the batched rows need "
+                               "SAGUARO_GLM_SPLIT_ROWS=k (the row arenas on every part), else the requests step "
+                               "one conversation at a time"
+                             : "the rows' activation arenas are not set up (a single GPU takes them at the load)");
+    }
     if (multi && model.dflash_ready())
         std::fprintf(stderr, "glm dflash: not used with SAGUARO_GLM_SEQS=%d - the several-conversation scheduler decodes "
                              "without it (and without the MTP block, which --dflash leaves unloaded)\n",
