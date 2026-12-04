@@ -2836,6 +2836,47 @@ static bool device_poisoned() {
     return cudaPeekAtLastError() != cudaSuccess;
 }
 
+// Issue #1 item 5: starting right after another CUDA process exited can find the driver not done freeing the
+// card yet: cudaMalloc answers out of memory with the room coming a moment later (the reporter's "layer
+// split, CUDA1 weights: the weight arena does not fit (721 MiB needed, 551 MiB of 22905 MiB free on that
+// card)" - the previous process had exited, its VRAM had not landed).  Wait that out with a bounded retry:
+// every 500 ms, up to ~20 s, and only while the free memory keeps rising - room that has stopped arriving
+// is held by a live program, and the caller then says so with its own line and the freshest figures.  Every
+// step is logged (the reporter's switch script waits outside the engine today).  Called only after a first
+// cudaMalloc failed with out-of-memory; returns cudaSuccess once the allocation made it, else the final
+// error (still cudaErrorMemoryAllocation when the wait ran out).
+static cudaError_t arena_malloc_wait(void*& ptr, uint64_t bytes, const char* who) {
+    size_t last_free = 0;
+    bool told = false;
+    const auto t0 = std::chrono::steady_clock::now();
+    while (true) {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) cudaGetLastError();
+        const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (waited > 20.0 || (told && free_b <= last_free)) break;   // 20 s spent, or the room stopped coming
+        if (!told)
+            std::fprintf(stderr, "saguaro generate: %s: out of memory at the start (%llu MiB needed, %llu "
+                                 "MiB free so far): waiting up to 20 s for the driver to finish freeing a "
+                                 "just-exited process's memory ...\n", who,
+                         (unsigned long long) (bytes >> 20), (unsigned long long) (free_b >> 20));
+        else if (free_b > last_free)
+            std::fprintf(stderr, "saguaro generate: %s: free VRAM rising: %llu -> %llu MiB, still waiting "
+                                 "(%.0f s so far)\n", who, (unsigned long long) (last_free >> 20),
+                         (unsigned long long) (free_b >> 20), waited);
+        last_free = free_b;
+        std::this_thread::sleep_for(std::chrono::milliseconds(500));
+        (void) cudaGetLastError();                                  // the failed malloc's status, then retry
+        const cudaError_t again = cudaMalloc(&ptr, (size_t) bytes);
+        if (again == cudaSuccess) {
+            std::fprintf(stderr, "saguaro generate: %s: the memory arrived after %.1f s - allocated\n",
+                         who, waited);
+            return cudaSuccess;
+        }
+        if (again != cudaErrorMemoryAllocation) return again;       // not OOM anymore: the caller names it
+    }
+    return cudaErrorMemoryAllocation;
+}
+
 // 1.2.4-pre: each batch slot's backed K/V bytes, written by the serve thread, read by VramLive's beat thread.
 static std::array<std::atomic<uint64_t>, 64> g_vl_slot_backed{};
 #if defined(__linux__)
@@ -4475,7 +4516,10 @@ int main(int argc, char** argv) {
         return 1;
     }
     void* arena = nullptr;
-    if (const cudaError_t ce = cudaMalloc(&arena, pool_bytes); ce != cudaSuccess) {
+    cudaError_t ce = cudaMalloc(&arena, pool_bytes);
+    if (ce == cudaErrorMemoryAllocation)              // #1 item 5: the card may still be handing its memory back
+        ce = arena_malloc_wait(arena, pool_bytes, "the weight arena");
+    if (ce != cudaSuccess) {
         // #486: the arena is the first large allocation and its size does not depend on the context, so what is
         // missing is held by something else: say how much was free
         cudaGetLastError();
@@ -4947,7 +4991,11 @@ int main(int argc, char** argv) {
             skip_s = skip;
         }
         void* arena_s = nullptr;
-        if (cudaMalloc(&arena_s, pool_s) != cudaSuccess ||
+        cudaError_t ce_s = cudaMalloc(&arena_s, pool_s);
+        if (ce_s == cudaErrorMemoryAllocation)   // #1 item 5: the card may still be handing back the memory of
+            ce_s = arena_malloc_wait(arena_s, pool_s,   // a just-exited process (the reporter's very line: this
+                                      ("CUDA" + std::to_string(st.dev) + " weights").c_str());   // split stage)
+        if (ce_s != cudaSuccess ||
             !st.wt.load(o.pack, arena_s, pool_s, err, skip_s.empty() ? nullptr : &skip_s)) {
             cudaGetLastError();
             size_t free_b = 0, total_b = 0;   // #486: what that card had free
