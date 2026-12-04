@@ -1,95 +1,85 @@
-# REVIEW-RESULT - X14 `SAGUARO_DS4_READ_GROUP` (diff c13dfb56..eb9ea672 vs PLAN/REPORT-x14-chunk-activations-ram)
+# REVIEW-RESULT - X14b: DS4 read grouping - prove when it runs
 
-**Verdict: MERGE-WITH-NITS**
+Reviewed `git diff 7a115676f76195874678b4617d622873d169137c..HEAD` against `PLAN-x14b-ds4-readgroup-info.md`
+and `REPORT-x14b-ds4-readgroup-info.md`. Read-only: no code edited, nothing committed (per brief).
 
-Reviewed: `git diff c13dfb56108862064c95b5e97d7993a464574da8..HEAD` (4 commits: seam+test 61b8faa2d, engine
-7656bd7a3, changelog c6b081a0e, report eb9ea672b). Plan, report, the design doc (`ref/`, uncommitted - see N2),
-the seam header, every engine hunk with its surrounding protocol (`flow_push`/`flow_next`/`run_dev_layers`/
-`lm_begin`/`lm_end`), and the design maths. CPU modules the report names were run, one at a time:
-`g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_read_group_test.cpp` + ran - **PASS**;
-`python tools/test_settings_doc.py` - **5/5 OK**. A scratch probe (`scratch/probe_callsites.cpp`) compiled the
-exact `.cu` call-site expressions/types under `-Wall -Wextra -Werror` - clean. No GPU was used; nothing outside
-this worktree was read or written beyond the brief's allowance; the working tree is otherwise untouched.
+## Verdict: MERGE-WITH-NITS
 
-## What was verified clean (no findings)
+The round is exactly what the plan asked: one plain first-read INFO line (on / off + first reason), a docs
+answer to "which path/card layout can engage / can the 4-card pipeline use it", and `FUTURE-IMPROVEMENTS.md`
+with the 12-03 numbers. It adds **no execution-logic change** - the diff to `ds4_model.cu` is two hunks
+(the stale `Chunk` layout comment ~`src/ds4/ds4_model.cu:909`, and `rg_note` + the first-reason notes inside
+`lm_begin` `src/ds4/ds4_model.cu:21861-22006`); the grouping engine itself (`run_dev_layers`, `read_group_next`,
+`it_lc`) is untouched, so the read/compute path is unchanged. No correctness bugs found. Findings are nits.
 
-- **Correctness (ON).** `read_group_next` (src/ds4/ds4_read_group.hpp:85) is a single finite chain visiting every
-  (chunk, layer) unit exactly once for every g - verified by the test for all g incl. g>=nk and fl_n==1
-  (tests/ds4_read_group_test.cpp:83-122). The engine's two orderings agree: the compute loop (ds4_model.cu:21061
-  gb -> :21067 li -> :21071 k) and the flow successor `flow_next1` -> `read_group_next` (ds4_model.cu:7308) are
-  both group-outer/layer/chunk, so streamed experts stay in step; the yoco filter in `flow_next` (:7293) and
-  `Run::runs` (:20846) are unit-local predicates, so both sides visit the same filtered sequence in the same
-  order in every schedule. `lm_state` slot `k % gsz` (:21045) is unique within a group and reused across groups
-  only on one stream in enqueue order - no race with the D2H/H2D hand copies (:21097, :21117); the li==0 embed
-  path re-enters chunks ascending (k, `emb_ev` at `k%2`, `k>=2` guard :21089) in every schedule. The layer cache
-  protocol is untouched: slot reset keys on the layer changing (:7180), keep entries wait on item `lc_first-1`
-  and hits on their writer's item index - index-based, order-agnostic; with fl_n==1 (no reset between groups) a
-  cross-group hit re-reads identical expert bytes - correct, and slots only grow to `lc_n` (:7191 cap). The Engram
-  prepass order (:21049-21052) matches the compute unit sequence, keeping the u-2 event pairing (:21056) sound.
-  The gate `(nk - passes) * file_b > moved` (:21898) matches the design rule (ref/DESIGN-ds4-read-group-20261203.md
-  §2; worked example's arithmetic checks: M=2*65536*32KB*61=262 GB, savings 357/306/255/204).
-- **Feature OFF is byte-identical.** `read_group_parse` maps unset/""/0/1/garbage/negative/`>=nk` to OFF
-  (ds4_read_group.hpp:35, tested :41-57). OFF at every decision point: `flow_next1` OFF branch reproduces the old
-  walk exactly (old text vs :7308-7314, and the test spells the old order out, tests/ds4_read_group_test.cpp:102-109);
-  keep predicate becomes `read_group_keep(k, 0, nk)` == `k + 1 < nk`, the old test (:7191 + ds4_read_group.hpp:64-68);
-  the gate with `passes = 1` is the old `(nk-1) * file_b` test (:21898); `state_b = nk * hb` and the `lc_bytes`
-  derivation are unchanged; `run_dev_layers` takes one group with `gsz = nk`, `state_at` = the old `k * hb`, the
-  Engram list is built in the old `layer, chunk` order, and `gb == last_gb` (0) keeps the per-layer `lm_layers`
-  store (:21042-21045, :21154); the stats line's else branch is byte-for-byte the old format (:23353-23355); the
-  new INFO/verbose outputs fire only when grouping is active (:21929-21931).
-- **Locks, threads, stdout.** No new mutexes, no nested acquisitions, no new threads (the seam is pure functions;
-  the two new `fprintf(stderr, ...)` - :21930 and the enlarged :23346-23356 stats line - are single call
-  newline-terminated lines, the house pattern; no interleaving risk beyond existing behavior). No getenv data
-  races beyond the existing static-init pattern; the new static (:21866) matches its neighbours.
-- **Generated file.** `serve/qfn_engine.py` and its source `serve/server.py` are not in the diff - no extraction
-  owed. `extract_qfn_engine.py` correctly not run.
-- **Tests exercise the change.** The CPU test checks the seam itself (parse, count/range, keep, permutation +
-  ON/OFF orders, unit invariance, passes/bytes/traffic invariance, `worth == saving > moved`), i.e. exactly the
-  functions the engine now calls; both build systems register it (CMakeLists.txt:371-374,
-  .github/workflows/tests.yml:64-67, next to the DS4 CPU row).
-- **Paths/secrets.** No out-of-repo paths in code or docs; no secrets; no stray files committed (scratch probe
-  stayed in ./scratch/).
+## Correctness bugs
+None. `lm_begin`'s decisions are preserved predicate-for-predicate and in order:
+- The original combined guard `devs.size()!=1 || run.T.size()<2 || (env && atoi==0)` is split into three
+  returns at `src/ds4/ds4_model.cu:21885`, `:21892`, `:21898` (same priority, all `return false`).
+- `!c.flow` still first after the device/chunk/env checks: `:21904-21905`.
+- `need == 0 || (nk - lm_passes)*file_b <= moved` split into `:21937` and `:21943` - identical predicate,
+  identical order, and the gate test still reads `(double)(nk - (int)lm_passes) * file_b <= moved`.
+- The two allocation-failure exits (`:21969`, `:21976-21984`) free `st_p` in the same order, then note then
+  return - no new/removed allocation, no leak introduced.
+- Format specifiers all match types (`%zu`↔`devs.size()` `:21888`; `%d`↔`nk/rg_g/(int)lm_passes/live_chunks`
+  - `live_chunks` is `int` `:21930`; `%.1f`↔doubles). `<atomic>`/`<cstdio>` included (`:69`,`:74`); `snprintf`
+  / `%zu` are established patterns in the file.
 
-## Nits (none blocking; manager's call)
+## Feature OFF = unchanged path (byte-identical)
+The data path is byte-identical: `lm_begin` returns the same value and sets the same `Chunk` fields under the
+same conditions; the grouped execution is not touched. The ONLY new observable when OFF is one stderr INFO
+line, which is the plan's requested feature ("on / off and the first reason"), not an unintended change. The
+verbose group line stays gated on `rg && o.verbose` (`src/ds4/ds4_model.cu:22004-22006`), unchanged.
 
-- **N1 - unrelated whitespace edit rides in the changelog commit.** `CHANGELOG.md:39-40`: the pre-existing
-  bullet's continuation line "recorded console and network logs..." changed from 2- to 3-space indent in
-  c6b081a0e. Harmless in Markdown, unrelated to X14 - revert or note it.
-- **N2 - the plan's design deliverable is not in the commits, and the committed changelog points at it.**
-  `CHANGELOG.md:50` cites `ref/DESIGN-ds4-read-group-20261203.md`, which lives only in this worktree: `ref/` is
-  `.git/info/exclude`-excluded, and no DESIGN-* note has ever been committed (`git log --all -- 'ref/DESIGN*'`
-  empty; the tracked `ref/` files are upstream seeds the manager added with `-f` per commit 2d4465d7d - "the
-  house way"). The report discloses this (REPORT:41-46, open question 5), but the plan says "Deliver: the
-  design" and the changelog ships a dangling reference. Fix by the manager: `git add -f ref/DESIGN-ds4-read-group-20261203.md`
-  (+ the PERF-LEDGER row) or repoint the changelog at `docs/`.
-- **N3 - stale layout comment.** `src/ds4/ds4_model.cu:910` still says the layer-major chunk state is laid
-  "chunk k at k chunk_hand_bytes()"; with grouping on it sits at `(k % read_group) * hb` (:21045).
-- **N4 - wrong function name in the docs.** REPORT:36 and DESIGN §1 call the keep block `flow_claim`; it is
-  `flow_push` (ds4_model.cu:7143, keep at :7191).
-- **N5 - gate maths duplicated instead of calling the seam.** `ds4_model.cu:21892-21899` inlines
-  `moved`/`saved` where `read_group_state_traffic`/`read_group_worth_it` (ds4_read_group.hpp:106-131) are the
-  CPU-tested source of truth. They agree today; the header's "this header is the whole policy" claim is slightly
-  overstated and the duplication can drift.
-- **N6 - `SAGUARO_DS4_READ_GROUP` is not in `docs/SETTINGS.md`** and not added to `ENGINE_CHECKED`
-  (tools/test_settings_doc.py:46; the list checks documented-then-real, so the suite stays green - 5/5). Most
-  shipped `SAGUARO_DS4_*` names (e.g. `SAGUARO_DS4_CPU_PREPARE_ROWS`, docs/SETTINGS.md:167) do carry a row;
-  the report defends the dev-switch exemption (REPORT:52-54). A row would help the manager's card trials;
-  manager's call.
-- **N7 - known ON-path behaviors, accepted by design** (documented, listed for visibility): read progress
-  coarseness - `lm_layers` stores only from the last group (:21154); its only consumer is the advisory progress
-  callback (:23204-23207), no watchdog (verified: the sole load site). A group size that does not pass the gate
-  falls back to chunk-major rather than to the all-chunks pass (:21898, design §4). At a group's last chunk the
-  bounded keep also forgoes same-chunk reuse of a repeated expert (:7191) - the same conservatism OFF already had
-  at the run's last chunk; bytes stay correct.
+## Locks / threads / stdout interleaving
+- `rg_note` (`src/ds4/ds4_model.cu:21868-21872`) acquires **no** lock - no nested acquire of any non-reentrant
+  lock, so no deadlock risk regardless of what lock the read (`:23080`) holds.
+- Once-per-process gate is `static std::atomic<bool>` with `exchange` - exactly one thread prints (the
+  exchange is atomic irrespective of memory order; no data is published, so `relaxed` is sufficient). It is a
+  function-local static → one line per **process**, not per `Impl`.
+- Writes go to **stderr** (`"saguaro ds4: %s\n"`), never stdout, so the token/answer stream on stdout is not
+  corrupted; the single-line form matches the 322-line house pattern in this file (e.g. `:3450`, `:4602`).
 
-## GPU / build items left to the manager (never run here - no CUDA/HIP toolchain, per the brief)
+## Generated file (`serve/qfn_engine.py`)
+Correctly untouched. It is generated only from `engines/qfn/serve/server.py` (`tools/saguaro/extract_qfn_engine.py:9,44`),
+not from any `.cu`; the diff is DS4-only, so no regeneration is owed and none was faked. Confirmed `serve/qfn_engine.py`
+is not in `git diff --name-only`.
 
-1. Build `saguaro-ds4` for sm_75, sm_61 and AMD (gfx1201 / RX 9070 XT) - the edited `ds4_model.cu` was never
-   compiled here (host-side control flow + RAM sizing only, nothing under `__CUDA_ARCH__`; call-site types
-   probe-compiled clean, above).
-2. DS4 single-GPU long read (>= 8 chunks, host RAM held back so the all-chunks pass would fail) with
-   `SAGUARO_DS4_READ_GROUP=2/4`, `DS4_FLOW_STATS=1`, `--dump-logits`: grouped logits **bit-identical** to the OFF
-   layer-major run (same prompt/weights/frozen profile); the verbose INFO line names the groups (:21930); stats
-   show `it_file` down and `it_lc` up vs chunk-major (:23346-23356).
-3. KL / quality vs the all-FP16 reference (qkl.py-style): expect exactly zero drift (identical logits).
-4. Host RAM held during the read (`lm_state` + `lc`) at `g` vs the all-chunks pass: expect ~`g / nk` (:21891).
+## Tests
+Ran the plan's CPU modules, one at a time, both fresh:
+- `g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror tests/ds4_read_group_test.cpp` + run → **PASS**. It covers
+  `read_group_parse/active/count/passes` (`tests/ds4_read_group_test.cpp:41-63,139-142`) - i.e. the exact pure
+  functions that produce every number in the new messages (group counts, layer passes, the on/off branch).
+- `/opt/llm/saguaro/.venv/bin/python tools/test_settings_doc.py` → **5 OK**.
+
+## Findings (all low / nits)
+1. **Low - no committed test exercises the new `.cu` reporting code.** `rg_note`, the once-gate, and the message
+   formatting live only in `ds4_model.cu` (needs a CUDA/HIP toolchain; none present - `nvcc`/`hipcc` absent), so
+   they are covered only by `scratch/probe_rg_note.cpp`, which is (correctly) scratch-only and not committed. The
+   seam test underpins the *values*, not the printing. Acceptable under the "no GPUs / CPU tests" constraint, but
+   the once-per-process gate and the wording are verified only by the probe + the manager's GPU re-trial.
+2. **Low - one line per process can hide the eligible case.** If a process's first read is multi-card or one-chunk,
+   every later single-card eligible read is silent (`once.exchange` at `src/ds4/ds4_model.cu:21870`). This matches
+   the plan's literal "at the first read," and the report already lists it as an open question, but a mixed-process
+   re-trial could still miss the case it is meant to prove. Manager's call (per-read or per-reason would fix it).
+3. **Low - `msg[280]` truncation on an absurd env value.** `sw` prints the raw `SAGUARO_DS4_READ_GROUP` string via
+   `%s` (`src/ds4/ds4_model.cu:21883-21884`); an unexpectedly long value consumes the buffer and drops the reason
+   text. `snprintf` bounds it (no overflow, null-terminated), so this is cosmetic; a numeric switch makes it
+   practically unreachable.
+4. **Info - dangling doc reference (pre-existing, not introduced here).** The CHANGELOG 1.2.9 bullet cites
+   `ref/DESIGN-ds4-read-group-20261203.md` (`CHANGELOG.md:50`), which does not exist in the tree; it was already
+   dangling at the base commit and this round only appended sentences after it. The report flags it as a manager's
+   call (force-add or repoint). `FUTURE-IMPROVEMENTS.md` is correctly present and its numbers match the plan/CHANGELOG.
+
+## Scope / hygiene checks
+- No secrets; no out-of-repo file paths in code. The only `/opt/...` string is the sanctioned venv interpreter in
+  `REPORT-...md:148` (a documented command), not a path the code reads.
+- No GPU touched: only the two named CPU modules were run; the `.cu` was not compiled (no CUDA/HIP toolchain).
+
+## Hand to the manager (GPU / build - never run here)
+- Build `saguaro-ds4` for sm_75 / sm_61 / gfx1201 (the edited `ds4_model.cu` was never compiled here).
+- Re-run the 12-03 32K trials with the new line in view: 4x T4 must print `off: this read runs the multi-card
+  pipeline (4 devices) ...`; the RX 9070 XT must print its actual case.
+- Single-GPU, hold host RAM back so the all-chunks pass fails; `SAGUARO_DS4_READ_GROUP=2/4` + `DS4_FLOW_STATS=1` +
+  `--dump-logits`: grouped logits bit-identical to the OFF layer-major run; `lm_state` held ~`g/nk`.
+- KL/quality vs the all-FP16 reference: expect zero drift (the ON order is a permutation).
