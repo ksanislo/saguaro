@@ -29,6 +29,9 @@ Qwen4 fixes from its first day as the default: its prompt-read speed is shown ag
   `/metrics` show the read tok/s again - before, Qwen4's reads counted nothing (seen on a P40).
 - **The Monitor's facts:** the engine says its context, K/V type, the K/V bytes a position and its drafting at start
   (the context panel's memory figures, the Drafting line).
+- **A short request no longer waits behind a long prompt read:** the engine gives way at the read's next chunk to a
+  request with a much shorter prompt (QFN's rule: under half as long, at most twice per request), keeps the part
+  read in a batch slot, and goes on from there afterwards - nothing is read twice.
 - **No Turbo where there is none:** the runtime path and the Mac engine skip no experts; the live Turbo was offered
   and its requests silently ran exact. It is now hidden for Qwen4 (`INFO turbo=0`).
 - **`--calibrate` / `--speed-calibration`** say there is nothing to tune for Qwen4 instead of running QFN's sweeps
