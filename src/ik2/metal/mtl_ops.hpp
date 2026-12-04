@@ -42,6 +42,13 @@ public:
         dummy_ = alloc(256);
     }
     ~MetalOps() override {
+        if (prof_) {
+            double tot = 0;
+            for (auto& kv : prof_t_) tot += kv.second.first;
+            for (auto& kv : prof_t_)
+                std::fprintf(stderr, "prof %-26s %8.1f ms %5.1f%% %8ld calls\n", kv.first.c_str(), kv.second.first * 1e3,
+                             100 * kv.second.first / tot, kv.second.second);
+        }
         for (auto& kv : reg_) ctx_.free(*kv.second.buf);
     }
 
@@ -219,6 +226,13 @@ private:
         d.grid[0] = gx, d.grid[1] = gy, d.grid[2] = gz;
         d.tg[0] = tx;
         mtl::require_fit(d, p.name.c_str());
+        if (prof_) {   // (SAGUARO_IK2_METAL_PROF=1: each dispatch alone, its GPU time by kernel)
+            sync();
+            auto& e = prof_t_[p.name];
+            e.first += ctx_.run({d}, 1, false, false);
+            e.second += 1;
+            return;
+        }
         q_.push_back(std::move(d));
     }
     mtl::Context& ctx_;
@@ -228,6 +242,8 @@ private:
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
     mtl::Pipeline gate_up_grp_, down_grp_;
     Buf argmax_out_, dummy_, part_;
+    const bool prof_ = std::getenv("SAGUARO_IK2_METAL_PROF") != nullptr;
+    std::map<std::string, std::pair<double, long>> prof_t_;
     double gpu_s_ = 0;
 };
 
