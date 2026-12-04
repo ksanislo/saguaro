@@ -863,6 +863,16 @@ struct SaveOpts {
     bool turn_point = true;
 };
 
+/// One GEN / BGEN line, parsed.
+struct Req {
+    bool adm = false, geni = false;
+    int slot = -1;
+    long long max_new = 0;
+    Sampling smp;
+    std::vector<int32_t> ids;
+    PicReq pr;
+};
+
 struct Serve {
     Engine& E;
     std::mutex mu;
@@ -890,6 +900,34 @@ struct Serve {
     uint64_t parked_bytes = 0, park_clock = 0, park_evictions = 0;
     std::unique_ptr<q4s::Folder> folder;
 
+    // ---- reads beside the slots (INFO slot_admit=1): a BGEN is queued (BQ <slot> 1) and read a chunk a step, the
+    // decoding slots' windows run between its chunks; BRP / BRA / BRE on the slot's own lines
+    struct Read {
+        Req q;
+        int s = -1;
+        enum St { OPEN, READING, DONE } st = OPEN;
+        size_t reuse = 0;
+        int64_t fresh = 0, got = 0;
+        const char* where = "none";
+        std::vector<float> kept;   // a cut answer continued at exactly its held tokens: the logits it left
+        std::vector<int64_t> stops;
+        bool retried = false;
+        Clock::time_point t_q, t0;
+        double read_ms = 0.0, wait_ms = 0.0;   // its own chunks' time; queued before it started
+        int64_t left() const { return (int64_t) q.ids.size() - (int64_t) reuse - got; }
+    };
+    std::vector<std::unique_ptr<Read>> reads;
+    bool slot_admit = false;
+    // the decoding slots' share of the time while a read runs (SAGUARO_Q4M_BESIDE_SHARE); credit: their window time owed
+    double share = 0.55, credit = 0.0;
+    int yield_want = -1;   // BYIELD <slot> during a solo read: the part read goes to that slot at the next chunk
+
+    bool reading(int b) const {
+        for (const auto& r : reads)
+            if (r->s == b && r->st != Read::DONE) return true;
+        return false;
+    }
+
     Serve(Engine& e, const SaveOpts& so, std::string id) : E(e), slots((size_t) e.n_sess), o(so), ident(std::move(id)) {
         if (o.cache_mib < 0) {
             const long long fr = host_free_mib();
@@ -909,7 +947,8 @@ struct Serve {
                 const int b = std::atoi(it->c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
                 it = lines.erase(it);
-            } else if (it->rfind("BYIELD", 0) == 0) {
+            } else if (it->rfind("BYIELD", 0) == 0) {   // (taken by a solo read at its next chunk)
+                yield_want = it->size() > 7 ? std::atoi(it->c_str() + 7) : -1;
                 it = lines.erase(it);
             } else {
                 ++it;
@@ -1114,12 +1153,16 @@ struct Serve {
     }
 
     /// Where the prompt's context comes from: a session's end or restore point (a request alone moves to the session
-    /// holding it), a parked conversation, a saved one.  Prepares session s and returns the tokens reused.
-    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want, const char*& where) {
+    /// holding it), a parked conversation (kind 2), a saved one (3); kind 0: none.
+    struct Place {
         int kind = 0, idx = -1;
         int64_t at = 0;
+        std::string fname;
+    };
+    Place plan_context(int s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+        Place pl;
         auto offer = [&](int k, int i, int64_t a) {
-            if (a > at) { kind = k; idx = i; at = a; }
+            if (a > pl.at) { pl.kind = k; pl.idx = i; pl.at = a; }
         };
         for (int pass = 0; pass < 2; ++pass)   // (the request's own session first: ties go to it)
             for (int i = 0; i < E.n_sess; ++i) {
@@ -1127,13 +1170,19 @@ struct Serve {
                 offer(1, i, place_of(E.sess[(size_t) i], ids, want));
             }
         for (size_t i = 0; i < parked.size(); ++i) offer(2, (int) i, place_of(parked[i], ids, want));
-        std::string fname;
         if (folder) {
             int64_t a = 0;
-            fname = folder->best(ids, want, a);
-            offer(3, 0, a);
+            const std::string f = folder->best(ids, want, a);
+            if (a > pl.at) { pl.kind = 3; pl.idx = 0; pl.at = a; pl.fname = f; }
         }
+        return pl;
+    }
+    /// Prepares session s from pl (kind 3: sn, the file read in read_ms) and returns the tokens reused.
+    size_t use_place(int& s, const Place& pl, const std::vector<int32_t>& ids, const std::vector<Pic>& want,
+                     const char*& where, q4s::Snap* sn = nullptr, double read_ms = 0.0) {
         where = "none";
+        const int kind = pl.kind, idx = pl.idx;
+        const int64_t at = pl.at;
         if (kind == 0) return 0;
         const auto t0 = Clock::now();
         if (kind == 1) {
@@ -1143,6 +1192,7 @@ struct Serve {
             return (size_t) at;
         }
         if (kind == 2) {
+            if (idx < 0 || idx >= (int) parked.size()) return 0;
             Parked p = std::move(parked[(size_t) idx]);
             parked.erase(parked.begin() + idx);
             parked_bytes -= p.bytes();
@@ -1170,32 +1220,39 @@ struct Serve {
             where = "ram";
             return (size_t) at;
         }
-        q4s::Snap sn;
-        std::string err;
-        if (!folder->fetch(fname, E.n_ctx, sn, err)) {
-            std::fprintf(stderr, "saguaro serve: session dir: %s: %s\n", fname.c_str(), err.c_str());
-            return 0;
+        q4s::Snap own;
+        if (!sn) {   // (read here, on this thread)
+            std::string err;
+            if (!folder->fetch(pl.fname, E.n_ctx, own, err)) {
+                std::fprintf(stderr, "saguaro serve: session dir: %s: %s\n", pl.fname.c_str(), err.c_str());
+                return 0;
+            }
+            read_ms = ms_since(t0);
+            sn = &own;
         }
-        const double read_ms = ms_since(t0);
-        q4s::sess_note("read", sn.tokens.size(), sn.bytes(), read_ms, "request");
-        const uint64_t total = sn.tokens.size(), sb = sn.bytes();
-        const size_t npics = sn.pics.size();
+        q4s::sess_note("read", sn->tokens.size(), sn->bytes(), read_ms, "request");
+        const uint64_t total = sn->tokens.size(), sb = sn->bytes();
+        const size_t npics = sn->pics.size();
         displace(s, ids, want);
-        if (!load_snap(s, std::move(sn), at)) {
-            std::fprintf(stderr, "saguaro serve: session dir: %s did not load; the prompt is read again\n", fname.c_str());
+        if (!load_snap(s, std::move(*sn), at)) {
+            std::fprintf(stderr, "saguaro serve: session dir: %s did not load; the prompt is read again\n", pl.fname.c_str());
             return 0;
         }
-        E.sess[(size_t) s].file = fname;
-        own_file(s, fname);
-        const double ms = ms_since(t0);
+        E.sess[(size_t) s].file = pl.fname;
+        own_file(s, pl.fname);
+        const double ms = ms_since(t0) + (sn == &own ? 0.0 : read_ms);
         std::fprintf(stderr, "saguaro serve: read back a saved conversation of %llu tokens, %zu picture(s) (continued at %lld) in "
-                     "%.1f s\n", (unsigned long long) total, npics, (long long) at, ms / 1000.0);
+                     "%.1f s (the file read in %.1f s)\n", (unsigned long long) total, npics, (long long) at, ms / 1000.0,
+                     read_ms / 1000.0);
         q4s::sess_note("restored", (uint64_t) at, sb, ms, "disk");
         char t[64];
         std::snprintf(t, sizeof t, " (%.1f s onto the GPU)", ms / 1000.0);
         note_line("switched to " + conv_words((uint64_t) at) + " from disk" + t);
         where = "disk";
         return (size_t) at;
+    }
+    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want, const char*& where) {
+        return use_place(s, plan_context(s, adm, ids, want), ids, want, where);
     }
 
     /// The session a request alone takes when nothing holds its context: an empty one, else the least recently used.
@@ -1297,16 +1354,19 @@ struct Serve {
         return a;
     }
 
-    void request(const std::string& line) {
+    /// A GEN / GENI / BGEN / BGENI line into q; false (ERR printed) when it is refused.
+    bool parse_req(const std::string& line, Req& q) {
         const bool adm = line[0] == 'B';
         const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
+        q.adm = adm;
+        q.geni = geni;
         if (geni && !E.vision) {
             err("this engine was started without --vision");
-            return;
+            return false;
         }
         if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
             err("expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>");
-            return;
+            return false;
         }
         char* p = const_cast<char*>(line.c_str()) + (adm ? 5 : 4) + (geni ? 1 : 0);
         int slot = -1;
@@ -1314,13 +1374,14 @@ struct Serve {
             char* e1 = nullptr;
             const long b = std::strtol(p, &e1, 10);
             slot = (int) b;
-            if (e1 == p || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || E.n_sess < 2) {
+            if (e1 == p || b < 0 || b >= (long) slots.size() || slots[(size_t) b].active || reading(slot) || E.n_sess < 2) {
                 std::printf("ERR BGEN: no such free slot (--batch %d) or a bad max_new\n", E.n_sess < 2 ? 0 : E.n_sess);
                 std::fflush(stdout);
-                return;
+                return false;
             }
             p = e1;
         }
+        q.slot = slot;
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
         std::vector<std::string> img_keys;   // the server's key of each picture (hex), in prompt order
@@ -1359,20 +1420,34 @@ struct Serve {
             emb.assign(p, (size_t) (e - p));
             p = const_cast<char*>(e);
         }
-        const std::vector<int32_t> ids = parse_ids(p);
-        if (max_new < 1 || ids.empty() || (geni && emb.empty())) { err("bad request: max_new or the ids"); return; }
+        q.ids = parse_ids(p);
+        const std::vector<int32_t>& ids = q.ids;
+        if (max_new < 1 || ids.empty() || (geni && emb.empty())) { err("bad request: max_new or the ids"); return false; }
         if ((int64_t) ids.size() + max_new > E.n_ctx) {
             std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, E.n_ctx);
             std::fflush(stdout);
-            return;
+            return false;
         }
         for (int32_t t : ids)
-            if (t < 0 || t >= E.n_vocab) { err("a token id is outside the vocabulary"); return; }
-        PicReq pr;
+            if (t < 0 || t >= E.n_vocab) { err("a token id is outside the vocabulary"); return false; }
         if (geni) {
-            const std::string ve = read_pictures(emb, ids, E.n_embd_inp, E.pad_id, img_keys, pr);
-            if (!ve.empty()) { err(ve.c_str()); return; }
+            const std::string ve = read_pictures(emb, ids, E.n_embd_inp, E.pad_id, img_keys, q.pr);
+            if (!ve.empty()) { err(ve.c_str()); return false; }
         }
+        q.max_new = max_new;
+        q.smp = smp;
+        return true;
+    }
+
+    void request(const std::string& line) {
+        Req q;
+        if (!parse_req(line, q)) return;
+        const bool adm = q.adm, geni = q.geni;
+        const int slot = q.slot;
+        const long long max_new = q.max_new;
+        const Sampling smp = q.smp;
+        const std::vector<int32_t>& ids = q.ids;
+        PicReq& pr = q.pr;
         stop.store(false);
         paused.store(false);
         ctl_req.store(true);   // (a PAUSE arms on the request holding the control lines, until it ends)
@@ -1415,15 +1490,14 @@ struct Serve {
         ss.active = true;   // (pick_session must not take it while its own read lets windows run)
         int64_t got = 0;
         double beside_ms = 0.0;   // the slots' windows between its chunks: not this read's time (read_ms=)
+        int yielded = -1;         // BYIELD: the slot the part read went to
+        yield_want = -1;
+        auto tchunk = Clock::now();
         for (bool retried = false;; retried = true) {
             // the read, stopping at the restore point (the turn boundary the next turn goes on from) to keep it
-            std::vector<int64_t> stops;
-            const int64_t tc = o.turn_point ? q4s::turn_cut(ids, (int64_t) reuse, o.turn_token) : -1;
-            if (tc > (int64_t) reuse && tc < (int64_t) ids.size()) stops.push_back(tc);
-            stops.push_back((int64_t) ids.size());
-            for (const int64_t end : stops) {
+            for (const int64_t end : stops_of(ids, (int64_t) reuse)) {
                 const int64_t at = (int64_t) reuse + got;
-                if (end <= at) break;
+                if (end <= at) continue;
                 const int64_t k = E.feed(s, ids.data() + at, end - at, [&](int64_t d) -> bool {
                     const int64_t done = got + d;
                     // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
@@ -1432,28 +1506,35 @@ struct Serve {
                                 std::max(0.0, ms_since(t0) - beside_ms));
                     std::fflush(stdout);
                     poll_control();
-                    if (n_active > 0 && done < fresh) {
+                    if (n_active > 0 && done < fresh) {   // the decoding slots' share of the time (as step())
                         const auto tw = Clock::now();
-                        window();
+                        credit = std::min(credit + std::max(ms_since(tchunk) * share / (1.0 - share), 1e-3), 4000.0);
+                        while (n_active > 0 && credit > 0.0) {
+                            const auto t1 = Clock::now();
+                            window();
+                            credit -= ms_since(t1);
+                        }
                         beside_ms += ms_since(tw);
                     }
+                    tchunk = Clock::now();
                     if (stop.load() && done < fresh) { cancelled = true; return false; }
+                    // BYIELD <ys>: a much shorter request waits; the part read goes to slot ys and this read ends
+                    const int ys = yield_want;
+                    yield_want = -1;
+                    if (!adm && !geni && ys >= 0 && ys < E.n_sess && done < fresh &&
+                        (ys == s || (!slots[(size_t) ys].active && !E.sess[(size_t) ys].active && !reading(ys)))) {
+                        yielded = ys;
+                        return false;
+                    }
+                    if (ys >= 0)
+                        std::fprintf(stderr, "saguaro serve: BYIELD %d not taken at %lld of %lld\n", ys, (long long) done,
+                                     (long long) fresh);
                     return true;
                 }, geni ? &pr : nullptr);
                 if (k < 0) { failed = true; break; }
                 got += k;
-                if (cancelled) break;
-                if (end < (int64_t) ids.size()) {
-                    q4s::Point pt;
-                    pt.pos = end;
-                    if (E.get_state(s, pt.rs, true)) q4s::add_point(ss.points, std::move(pt));
-                    if (E.dctx) {   // (the draft state at the point: what a turn continued from there drafts with)
-                        ss.hpts[end] = ss.hlast;
-                        for (auto it = ss.hpts.begin(); it != ss.hpts.end();)
-                            it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
-                                 ? std::next(it) : ss.hpts.erase(it);
-                    }
-                }
+                if (at + k == end && end < (int64_t) ids.size()) keep_point(s, end);
+                if (cancelled || yielded >= 0) break;
             }
             // a read the GPU ran out of room for: once more from the start, with one more layer's experts on the CPU
             if (!failed || cancelled || retried || !E.B->grow || E.B->fixed) break;
@@ -1478,6 +1559,18 @@ struct Serve {
             std::printf("RDONE rid=0 new=%lld ms=%.1f\n", (long long) got, std::max(0.0, prompt_ms - beside_ms));
         char label[24] = "main";
         if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
+        if (yielded >= 0) {   // (the server sends this prompt again as BGEN <ys>: it goes on from the part read)
+            const int64_t part = (int64_t) ss.live.size();
+            const bool moved = move_sess(s, yielded);
+            if (moved) std::printf("YIELDED %d %lld\n", yielded, (long long) part);
+            std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
+            std::fflush(stdout);
+            std::fprintf(stderr, "saguaro serve: session %d: prompt read gave way at %lld of %lld tokens%s\n", s, (long long) got,
+                         (long long) fresh, moved ? (" (the part read waits in slot " + std::to_string(yielded) + ")").c_str()
+                                                  : "; it could not move to the slot asked for");
+            if (!moved) save_turn(s, label);
+            return;
+        }
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
@@ -1623,6 +1716,234 @@ struct Serve {
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
     }
 
+    /// A restore point at `end` of session s (a read stopped there), with the drafter's state at it.
+    void keep_point(int s, int64_t end) {
+        Sess& ss = E.sess[(size_t) s];
+        q4s::Point pt;
+        pt.pos = end;
+        if (E.get_state(s, pt.rs, true)) q4s::add_point(ss.points, std::move(pt));
+        if (E.dctx) {   // (the draft state at the point: what a turn continued from there drafts with)
+            ss.hpts[end] = ss.hlast;
+            for (auto it = ss.hpts.begin(); it != ss.hpts.end();)
+                it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
+                     ? std::next(it) : ss.hpts.erase(it);
+        }
+    }
+    /// Where a read of ids from `from` stops before its end: the turn boundary (its restore point).
+    std::vector<int64_t> stops_of(const std::vector<int32_t>& ids, int64_t from) const {
+        std::vector<int64_t> v;
+        const int64_t tc = o.turn_point ? q4s::turn_cut(ids, from, o.turn_token) : -1;
+        if (tc > from && tc < (int64_t) ids.size()) v.push_back(tc);
+        v.push_back((int64_t) ids.size());
+        return v;
+    }
+    /// Session from's conversation into session to (BYIELD: the part read waits in the slot the server reserved); what
+    /// `to` held parks first.
+    bool move_sess(int from, int to) {
+        if (from == to) return true;
+        Sess& a = E.sess[(size_t) from];
+        Sess& b = E.sess[(size_t) to];
+        if (b.active || a.live.empty()) return false;
+        std::vector<uint8_t> st;
+        try {
+            if (!E.get_state(from, st, false)) return false;
+        } catch (const std::bad_alloc&) {
+            return false;
+        }
+        if (!b.live.empty()) park(to);
+        E.clear_seq(to);
+        if (!E.load_state(to, st)) return false;
+        b.live = a.live;
+        b.points = a.points;
+        b.pics = a.pics;
+        b.file = a.file;
+        b.used = a.used;
+        E.dft_reset(to);
+        a.file.clear();
+        E.clear_seq(from);
+        return true;
+    }
+
+    // ---- reads beside the slots (slot_admit)
+    /// BGEN: queued at once (BQ <slot> 1), its context taken now, then read a chunk a step (step()).
+    void admit(const std::string& line) {
+        auto r = std::make_unique<Read>();
+        if (!parse_req(line, r->q)) return;
+        r->s = r->q.slot;
+        r->t_q = Clock::now();
+        slots[(size_t) r->s].stop = false;
+        std::printf("BQ %d 1\n", r->s);
+        std::fflush(stdout);
+        E.sess[(size_t) r->s].active = true;   // (no solo request takes the session meanwhile)
+        reads.push_back(std::move(r));
+        open_read(*reads.back());
+    }
+    /// A read that ends before its slot decodes: refused (BRE) or cancelled (BRA 0; kept= what the slot holds of it).
+    void drop_read(Read& r, bool refused, const std::string& why, int64_t kept = 0) {
+        E.sess[(size_t) r.s].active = false;
+        r.st = Read::DONE;
+        if (refused) std::printf("BRE %d %s\n", r.s, why.c_str());
+        else if (kept > 0) std::printf("BRA %d 0 %s kept=%lld\n", r.s, why.c_str(), (long long) kept);
+        else std::printf("BRA %d 0 %s\n", r.s, why.c_str());
+        std::fflush(stdout);
+    }
+    void open_read(Read& r) {
+        int s = r.s;
+        r.reuse = use_place(s, plan_context(r.s, true, r.q.ids, r.q.pr.pics), r.q.ids, r.q.pr.pics, r.where);
+        ready_read(r);
+    }
+    /// Its context in place: the K/V step for it, then READING (or its first token at once: nothing to read).
+    void ready_read(Read& r) {
+        const std::vector<int32_t>& ids = r.q.ids;
+        Sess& ss = E.sess[(size_t) r.s];
+        ss.used = ++E.clock;
+        if (r.reuse == 0) {
+            displace(r.s, ids, r.q.pr.pics);
+            E.clear_seq(r.s);
+        }
+        if (r.reuse < ids.size() || !ss.lg.empty()) {
+            const int64_t want = (int64_t) ids.size() + std::min<long long>(r.q.max_new, 256);
+            if (!E.fit_request(std::min<int64_t>(want, E.n_ctx))) {
+                drop_read(r, true, "the context could not grow to " + std::to_string(want) +
+                                   " tokens on this machine (the engine's log says why)");
+                return;
+            }
+        }
+        std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\n", r.where, r.reuse, ids.size());
+        std::fflush(stdout);
+        if (r.reuse == ids.size()) r.kept = std::move(ss.lg);
+        ss.lg.clear();
+        ss.lg_at = -1;
+        r.fresh = (int64_t) (ids.size() - r.reuse);
+        r.t0 = Clock::now();
+        r.wait_ms = std::chrono::duration<double, std::milli>(r.t0 - r.t_q).count();
+        r.stops = stops_of(ids, (int64_t) r.reuse);
+        r.st = Read::READING;
+        if (r.fresh == 0) finish_read(r);
+    }
+    void cancel_read(Read& r) {
+        const int64_t kept = r.st == Read::READING ? (int64_t) E.sess[(size_t) r.s].live.size() : 0;
+        std::fprintf(stderr, "saguaro batch: slot %d: its read was cancelled at %lld of %zu tokens%s\n", r.s, (long long) kept,
+                     r.q.ids.size(), kept > 0 ? " (the slot keeps them)" : "");
+        drop_read(r, false, "cancel", kept);
+        if (kept > 0) save_turn(r.s, ("slot" + std::to_string(r.s)).c_str());
+    }
+    /// One chunk of r (up to its next stop); returns the chunk's time.
+    double step_read(Read& r) {
+        Sess& ss = E.sess[(size_t) r.s];
+        const std::vector<int32_t>& ids = r.q.ids;
+        const int64_t at = (int64_t) r.reuse + r.got;
+        int64_t end = (int64_t) ids.size();
+        for (int64_t x : r.stops)
+            if (x > at) { end = x; break; }
+        const auto t1 = Clock::now();
+        const int64_t k = E.feed(r.s, ids.data() + at, end - at, [](int64_t) { return false; }, r.q.geni ? &r.q.pr : nullptr);
+        const double ms = ms_since(t1);
+        r.read_ms += ms;
+        if (k < 0) {
+            if (!r.retried && E.B->grow && !E.B->fixed) {   // once more from the start, one more layer's experts on the CPU
+                r.retried = true;
+                E.clear_seq(r.s);
+                E.recover();
+                r.kept.clear();
+                r.reuse = 0;
+                r.got = 0;
+                r.fresh = (int64_t) ids.size();
+                r.stops = stops_of(ids, 0);
+                return ms;
+            }
+            E.clear_seq(r.s);
+            E.recover();
+            drop_read(r, true, "the prompt read failed (llama_decode); the context may be full");
+            return ms;
+        }
+        r.got += k;
+        if (at + k == end && end < (int64_t) ids.size()) keep_point(r.s, end);
+        if (r.got >= r.fresh) {
+            finish_read(r);
+        } else {
+            const double wall = ms_since(r.t0);
+            std::printf("BRP %d %lld %zu %.0f %.1f new_read=%lld read_ms=%.1f\n", r.s, (long long) ss.live.size(), ids.size(),
+                        wall, 1000.0 * (double) r.got / std::max(1e-9, r.read_ms), (long long) r.got, r.read_ms);
+            std::fflush(stdout);
+        }
+        return ms;
+    }
+    /// The read done (its last chunk just ran: its logits are the last decode's): the first token, then the slot decodes.
+    void finish_read(Read& r) {
+        const std::vector<int32_t>& ids = r.q.ids;
+        const int b = r.s;
+        Sess& ss = E.sess[(size_t) b];
+        Slot& sl = slots[(size_t) b];
+        std::mt19937_64 rng(r.q.smp.seed);
+        std::vector<int32_t> hist = ids;
+        const float* src = !r.kept.empty() ? r.kept.data() : E.row(E.last_row);
+        int nx;
+        if (r.q.smp.needs_logits()) {
+            lg.assign(src, src + E.n_vocab);
+            nx = sample(lg, r.q.smp, hist, rng);
+        } else {
+            nx = (int) (std::max_element(src, src + E.n_vocab) - src);
+        }
+        const double prompt_ms = ms_since(r.t0);
+        std::printf("BRA %d 1 prompt=%zu reused=%zu read_ms=%.1f wait_ms=%.1f\n", b, ids.size(), r.reuse, prompt_ms, r.wait_ms);
+        std::printf("BT %d %d\n", b, nx);
+        hist.push_back(nx);
+        const char* fin = E.is_eos(nx) ? "stop" : sl.stop ? "cancel" : r.q.max_new <= 1 ? "length"
+                          : (int64_t) ss.live.size() + 1 >= E.n_ctx ? "length" : nullptr;
+        r.st = Read::DONE;
+        if (fin) {
+            if (std::strcmp(fin, "cancel") == 0) E.stash(b, src, nx);
+            std::printf("BDONE %d 1 %s 0.0\n", b, fin);
+            std::fflush(stdout);
+            ss.active = false;
+            save_turn(b, ("slot" + std::to_string(b)).c_str());
+        } else {
+            sl = Slot{};
+            sl.active = true;
+            sl.x = nx;
+            sl.produced = 1;
+            sl.max_new = r.q.max_new;
+            sl.smp = r.q.smp;
+            sl.rng = rng;
+            sl.hist = std::move(hist);
+            sl.t0 = Clock::now();
+            ss.active = true;
+            ++n_active;
+            std::fflush(stdout);
+        }
+        std::fprintf(stderr, "saguaro batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s; "
+                     "its own chunks %.0f ms = %.1f tok/s, queued %.0f ms)%s\n", b, ids.size(), r.reuse, (long long) r.fresh,
+                     prompt_ms, prompt_ms > 0 ? 1000.0 * (double) r.fresh / prompt_ms : 0.0, r.read_ms,
+                     r.read_ms > 0 ? 1000.0 * (double) r.fresh / r.read_ms : 0.0, r.wait_ms, fin ? ", done at once" : "");
+    }
+    /// The read to step next: the one with the least left (a short read goes ahead of a long one).
+    Read* next_read() {
+        Read* best = nullptr;
+        for (auto& r : reads)
+            if (r->st == Read::READING && (!best || r->left() < best->left())) best = r.get();
+        return best;
+    }
+    /// One step of the serve loop: a chunk of the next read, or the decoding slots' windows while their share of the
+    /// time is owed (credit: a chunk's time x share / (1 - share)).
+    void step() {
+        for (auto& r : reads)
+            if (r->st != Read::DONE && slots[(size_t) r->s].stop) cancel_read(*r);
+        reads.erase(std::remove_if(reads.begin(), reads.end(), [](const std::unique_ptr<Read>& r) { return r->st == Read::DONE; }),
+                    reads.end());
+        Read* r = next_read();
+        if (r && (n_active == 0 || credit <= 0.0)) {
+            const double ms = step_read(*r);
+            credit = n_active > 0 ? std::min(credit + std::max(ms * share / (1.0 - share), 1e-3), 4000.0) : 0.0;
+            return;
+        }
+        if (n_active > 0) {
+            const auto tw = Clock::now();
+            window();
+            credit = r ? credit - ms_since(tw) : 0.0;
+        }
+    }
+
     /// The engine's end (QUIT, or the server's pipe closed): every queued save written (up to --session-dir-exit-s).
     int finish() {
         if (folder) folder->stop(o.exit_s);
@@ -1630,7 +1951,14 @@ struct Serve {
     }
 
     int run() {
-        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        // slot_admit: a BGEN is read beside the decoding slots, a chunk a step (SAGUARO_Q4M_SLOT_ADMIT=0: the old way,
+        // the read on the control lines to its end)
+        const char* sa = std::getenv("SAGUARO_Q4M_SLOT_ADMIT");
+        slot_admit = E.n_sess > 1 && !(sa && std::atoi(sa) == 0);
+        if (const char* v = std::getenv("SAGUARO_Q4M_BESIDE_SHARE")) share = std::atof(v);
+        share = std::max(0.0, std::min(share, 0.95));
+        if (E.n_sess > 1)
+            std::printf("INFO batch_slots=%d slot_cache=1%s\n", E.n_sess, slot_admit ? " slot_admit=1 slot_keepread=1" : "");
         std::printf("INFO context=%d mtp=0 turbo=0\n", E.n_ctx);   // (the Monitor: no drafting, no live Turbo here)
         if (!o.dir.empty()) {   // --session-dir: what the folder holds, before the first request can continue it
             folder = std::make_unique<q4s::Folder>();
@@ -1676,39 +2004,46 @@ struct Serve {
             bool have = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
+                const bool work = n_active > 0 || next_read() != nullptr;
+                if (!work) cv.wait(lk, [&] { return eof || !lines.empty(); });
                 if (!lines.empty()) {
                     line = lines.front();
                     lines.pop_front();
                     have = true;
-                } else if (n_active == 0) {
+                } else if (!work) {
                     return finish();
                 }
             }
-            if (!have) { window(); continue; }
-            if (line.empty()) continue;
-            if (line == "QUIT") return finish();
-            if (line.rfind("BSTOP ", 0) == 0) {
-                const int b = std::atoi(line.c_str() + 6);
-                if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
-            } else if (line.rfind("BYIELD", 0) == 0) {
-            } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
-                request(line);
-            } else if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
-                session_cmd(line);
-            } else if (line.rfind("PARK", 0) == 0 || line.rfind("UNPARK", 0) == 0) {
-                std::printf("ERR %s: conversations park themselves in RAM when displaced (--conversation-cache-mib)\n",
-                            line.substr(0, line.find(' ')).c_str());
-                std::fflush(stdout);
-            } else if (line.rfind("VRAM", 0) == 0) {
-                std::printf("ERR VRAM: this engine has no elastic expert cache\n");
-                std::fflush(stdout);
-            } else {
-                std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
-                std::fflush(stdout);
-            }
-            if (n_active > 0) window();
+            if (have && !dispatch(line)) return finish();
+            step();
         }
+    }
+    /// One line off the control lines; false: QUIT.
+    bool dispatch(const std::string& line) {
+        if (line.empty()) return true;
+        if (line == "QUIT") return false;
+        if (line.rfind("BSTOP ", 0) == 0) {
+            const int b = std::atoi(line.c_str() + 6);
+            if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
+        } else if (line.rfind("BYIELD", 0) == 0) {   // (no read on the control lines to give way)
+        } else if (slot_admit && line.rfind("BGEN", 0) == 0) {
+            admit(line);
+        } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
+            request(line);
+        } else if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+            session_cmd(line);
+        } else if (line.rfind("PARK", 0) == 0 || line.rfind("UNPARK", 0) == 0) {
+            std::printf("ERR %s: conversations park themselves in RAM when displaced (--conversation-cache-mib)\n",
+                        line.substr(0, line.find(' ')).c_str());
+            std::fflush(stdout);
+        } else if (line.rfind("VRAM", 0) == 0) {
+            std::printf("ERR VRAM: this engine has no elastic expert cache\n");
+            std::fflush(stdout);
+        } else {
+            std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
+            std::fflush(stdout);
+        }
+        return true;
     }
 };
 

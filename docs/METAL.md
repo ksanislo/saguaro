@@ -55,7 +55,7 @@ The 110K and 200K reads ran with one layer more on the GPU than the engine plans
 `--parallel N` gives N conversations at once, each with its own K/V (each step is N times the K/V). Conversations are kept as on the
 other engines: every turn saved to the model's `var/sessions`, a displaced one parked in RAM, a restore point at each
 turn boundary (a 29.5K-token conversation reads back from disk in about 0.6 s where reading it again takes about a
-minute). On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
+minute). A long prompt is read beside the conversations that decode: a chunk of it, then their windows for about as long (`SAGUARO_Q4M_BESIDE_SHARE`), and a shorter request's read goes first. On the M2 Max at `parallel` 2 the conversations kept about 87 % of their speed during a 63.6K read (the old way: 5 %), and the read took about twice as long. On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
 with two at once. No live Turbo on the Mac yet.
 
 **Pictures (Qwen4):** with the mmproj (`mmproj-F16.gguf`, 0.9 GB, downloaded by the setup unless `--no-vision`) the setup
