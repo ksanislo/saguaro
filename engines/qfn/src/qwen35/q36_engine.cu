@@ -4237,8 +4237,8 @@ struct Engine {
         CK(cudaEventCreateWithFlags(&ev_hs_ready, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_hs_taken, cudaEventDisableTiming));
     }
-    /// head_rows over a window's rows with the head split (this engine: the last GPU, current): the mmvq runs 8 rows per
-    /// launch, so every row's logits are its bits from a window of any size.
+    /// head_rows over a window's rows with the head split (this engine: the last GPU, current): the mmvq runs 8 columns
+    /// per launch, so every row's logits are its bits from a window of any size.
     void head_rows_split(const float* hn, int n, float* lg, int32_t* pk) {
         const auto& g = m->g;
         const int V = (int) g.n_vocab, v1 = m->head_v1, N = (int) g.n_embd;
