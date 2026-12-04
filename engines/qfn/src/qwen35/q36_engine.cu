@@ -2343,7 +2343,7 @@ struct Engine {
     float* moe_dst = nullptr;   // moe_end's residual (null: x); q4 sums the FFN output into fo4 instead
     // MTP seeds: a row of the main model's hidden (qwen35: the normed [N]; q4: the [hc][N] residual before the head mixer)
     int64_t SW = 0;
-    // (q4: xmain4 keeps the rows of a decode step / verify window (<= kVerify); hmtp4 the block's last row, the next chained
+    // (q4: xmain4 keeps the rows of a decode step / verify / batch window (<= batch_rows); hmtp4 the block's last row, the next chained
     // draft's seed; xlast4 a prompt chunk's last row while the block overwrites x; mcat4 the [e | h_s] rows, in eparts' room)
     float *xmain4 = nullptr, *hmtp4 = nullptr, *xlast4 = nullptr, *mcat4 = nullptr, *ple_hist_save = nullptr;
     // --split-gpus: this engine runs layers [lo, hi) on GPU `dev`; the first one's `parts` the rest, in order
@@ -2461,13 +2461,14 @@ struct Engine {
         mtab_now = nullptr;
         map_on = false;
         if (rows_mode) {
-            std::memcpy(hrow, E.hrow, 64 * sizeof(int32_t));
-            CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
+            const int s = hrow_stride;   // one batch window's row staging: 8 blocks of `s` words (B2)
+            std::memcpy(hrow, E.hrow, (size_t) 8 * s * sizeof(int32_t));
+            CK(cudaMemcpyAsync(d_rcell, hrow + s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_rslot, hrow + 2 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_rdelta, hrow + 3 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_gslot, hrow + 5 * s, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_grow0, hrow + 6 * s, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(d_gcnt, hrow + 7 * s, (size_t) rows_G * 4, cudaMemcpyHostToDevice, st));
         }
         stream_main(T);
     }
@@ -2499,6 +2500,13 @@ struct Engine {
     std::vector<int32_t> ple_row_ids;
     // verify windows (T <= kVerify): the GDN inputs of every row per layer, kept for the commit
     static constexpr int kVerify = 8;
+    // batch decode rows: a batch window (rows_mode) holds one row per active session, and --batch N is sized at
+    // load for that N (kBatchMax: the engine's cap, B2 12-04).  Verify / drafting windows stay at kVerify rows
+    // (the drafting tables, GSet::gv and the verify GDN buffers need that many at most); the per-row buffers
+    // (logits, picks, row tables, seeds, lane staging) are sized from batch_rows instead of kVerify.
+    static constexpr int kBatchMax = 256;
+    int batch_rows = kVerify;    // rows a batch window may hold: max(n_sess, kVerify), set by init()
+    int hrow_stride = kVerify;   // words a block of the row staging holds: batch_rows rounded up to 8
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
@@ -2649,7 +2657,7 @@ struct Engine {
     float **d_conv_tab = nullptr, **d_S_tab = nullptr;
     uint8_t** d_kv_tab = nullptr;
     float **d_kpool_tab = nullptr, **d_plehist_tab = nullptr;   // q4: the same per session
-    int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [kVerify] the rows' cell / session / rotary offset
+    int32_t *d_rcell = nullptr, *d_rslot = nullptr, *d_rdelta = nullptr;   // [batch_rows] the rows' cell / session / rotary offset
     // the GDN layers run a slot's rows in sequence: per group (a slot) its session, its first row and its row count
     int32_t *d_gslot = nullptr, *d_grow0 = nullptr, *d_gcnt = nullptr;
     int rows_G = 0;                                                        // groups of the rows being run
@@ -2925,9 +2933,15 @@ struct Engine {
         m = &model;
         ctx = ctx_;
         prof.on = std::getenv("SAGUARO_Q36_PROFILE") != nullptr && std::string(std::getenv("SAGUARO_Q36_PROFILE")) != "0";
-        n_sess = std::max(1, std::min(n_sessions, kVerify));
+        n_sess = std::max(1, std::min(n_sessions, kBatchMax));
+        if (n_sessions > kBatchMax)
+            std::fprintf(stderr, "saguaro q36: --batch %d: the engine holds at most %d conversations at once: running %d\n",
+                         n_sessions, kBatchMax, n_sess);
         vision = vision_;
-        tmax = std::max(tmax_, kVerify);
+        // a batch window holds up to one row per session, so the chunk-sized activation buffers cover it too
+        tmax = std::max({tmax_, (int) kVerify, n_sess});
+        batch_rows = std::max(n_sess, (int) kVerify);
+        hrow_stride = (batch_rows + 7) / 8 * 8;
         const auto& g = m->g;
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
         const size_t C = (size_t) g.ssm_conv_channels;
@@ -2968,7 +2982,7 @@ struct Engine {
         logits_r = dalloc(T * (g.n_expert + 1));
         eparts = dalloc((T * Kp + (size_t) mmq_pad_rows(8)) * N); moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
-        sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
+        sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) batch_rows * g.n_vocab);
         vram().take("buffers: activations x prompt chunk (residual, GDN, attention, MoE parts, logits)");
         const int max_in = (int) std::max<int64_t>({2 * g.n_embd, g.ssm_value_dim, g.n_head * g.head_dim, g.n_ff_shexp,
                                                      (int64_t) m->lin_in_max});
@@ -3051,9 +3065,9 @@ struct Engine {
         ent_tok = dalloc_t<int32_t>(T * Kp);
         tok = dalloc_t<int32_t>(T);
         pos0 = dalloc_t<int32_t>(1);
-        pick = dalloc_t<int32_t>(kVerify);
-        amv = dalloc((size_t) kArgBlocks * kVerify);
-        ami = dalloc_t<int32_t>((size_t) kArgBlocks * kVerify);
+        pick = dalloc_t<int32_t>(batch_rows);
+        amv = dalloc((size_t) kArgBlocks * batch_rows);
+        ami = dalloc_t<int32_t>((size_t) kArgBlocks * batch_rows);
         CK(cudaHostAlloc((void**) &hpin, 64 * sizeof(int32_t), cudaHostAllocDefault));
         n_chunk = (int) ((k16_cells + kChunkCells - 1) / kChunkCells);   // (q4: the selected cells' chunks)
         att_rows = (int) (g.n_head * std::min<int64_t>((int64_t) T, 64));   // 64 query tokens per attention batch
@@ -3101,7 +3115,7 @@ struct Engine {
         // (a split: the block's buffers on the last GPU; the PLE history's copy where the PLE layer is - the first)
         const bool ple_here = m->ple.layer >= 0 && in_range((size_t) m->ple.layer);
         if (mtp_here() && m->q4) {
-            xmain4 = dalloc((size_t) kVerify * SW); hmtp4 = dalloc((size_t) SW); xlast4 = dalloc((size_t) SW);
+            xmain4 = dalloc((size_t) batch_rows * SW); hmtp4 = dalloc((size_t) SW); xlast4 = dalloc((size_t) SW);
             mcat4 = Kp * N >= (size_t) g.hc * 2 * N ? eparts : dalloc(T * (size_t) g.hc * 2 * N);   // (free before the block's MoE)
         }
         if (m->has_mtp && m->q4 && ple_here) ple_hist_save = dalloc((size_t) m->ple.hist * g.hc_dim() + 1);
@@ -3194,13 +3208,14 @@ struct Engine {
             }
             CK(cudaMalloc((void**) &d_kv_tab, hk.size() * sizeof(uint8_t*)));
             CK(cudaMemcpy((void*) d_kv_tab, hk.data(), hk.size() * sizeof(uint8_t*), cudaMemcpyHostToDevice));
-            d_rcell = dalloc_t<int32_t>(kVerify);
-            d_rslot = dalloc_t<int32_t>(kVerify);
-            d_rdelta = dalloc_t<int32_t>(kVerify);
-            d_gslot = dalloc_t<int32_t>(kVerify);
-            d_grow0 = dalloc_t<int32_t>(kVerify);
-            d_gcnt = dalloc_t<int32_t>(kVerify);
-            CK(cudaHostAlloc((void**) &hrow, 128 * sizeof(int32_t), cudaHostAllocDefault));
+            d_rcell = dalloc_t<int32_t>(batch_rows);
+            d_rslot = dalloc_t<int32_t>(batch_rows);
+            d_rdelta = dalloc_t<int32_t>(batch_rows);
+            d_gslot = dalloc_t<int32_t>(batch_rows);
+            d_grow0 = dalloc_t<int32_t>(batch_rows);
+            d_gcnt = dalloc_t<int32_t>(batch_rows);
+            CK(cudaHostAlloc((void**) &hrow, (size_t) 8 * hrow_stride * sizeof(int32_t), cudaHostAllocDefault));
+            rows_pick.assign((size_t) batch_rows, 0);
             if (mtp_here() && m->q4) {   // Qwen4's batch drafting (mtp_rows4)
                 seed4 = dalloc((size_t) kVerify * SW);
                 chain4 = dalloc((size_t) n_sess * SW);
@@ -3254,9 +3269,10 @@ struct Engine {
         apply(w, q8, out, T);
     }
     /// y [T][n_out] = W [n_out][n_in] (f32) x [T][n_in]: a decode batch on the warp-per-row kernel, a prompt chunk on
-    /// cuBLAS's FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).
+    /// cuBLAS's FP32 GEMM (the router and the GDN alpha / beta stay in FP32, as llama.cpp keeps them).  A batch decode
+    /// window (rows_mode) stays on the warp-per-row kernel at any T: same per-row bits as a session's own step.
     void f32mm(const float* W, const float* xin, float* out, int n_in, int n_out, int T) {
-        if (T <= kGemmT) {
+        if (T <= kGemmT || rows_mode) {
             k_gemv_f32<<<dim3(rows8(n_out), T), kThreads, 0, st>>>(W, xin, out, n_in, n_out);
             return;
         }
@@ -3290,13 +3306,15 @@ struct Engine {
 
     /// A batch above kGemmT tokens (a prompt chunk) runs its projections as GEMMs (prefill::Gemm::native: the GGUF
     /// blocks dequantized to FP16, the activations FP16); a decode batch on the native MMVQ (q8_1 activations).
+    /// A batch decode window (rows_mode) too: the MMVQ runs 8 columns per launch and a row's column is the same
+    /// bits however many columns share the launch, so 12 rows decode exactly as each would alone.
     static constexpr int kGemmT = 8;
     void prep(const float* xin, int n, int T, void* q) {
-        if (T > kGemmT) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
+        if (T > kGemmT && !rows_mode) k_to_f16<<<grid1((int64_t) n * T), kThreads, 0, st>>>(xin, x16, (int64_t) n * T);
         else quant(xin, n, T, q);
     }
     void apply(const Mat& w, const void* q, float* out, int T) {
-        if (T > kGemmT) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
+        if (T > kGemmT && !rows_mode) gemm.native((const uint16_t*) x16, w.type, w.d, out, T, w.n_out, w.n_in);
         else mmq(w, q, out, T);
     }
     /// x [T][n] -> its q8_1 image (T contiguous columns: one vector of T * n), for every matrix that reads x.
@@ -3892,7 +3910,7 @@ struct Engine {
                     // the query heads of a KV head in one block (each selected record read once for them, the same
                     // bits); SAGUARO_Q36_SEL_PER_HEAD=1: a block per query head (the old kernel)
                     static const bool per_head = std::getenv("SAGUARO_Q36_SEL_PER_HEAD") != nullptr;
-                    if (!per_head && T > kGemmT && sel_tc() && HD == 256 && H == 8 * HKV)
+                    if (!per_head && T > kGemmT && !rows_mode && sel_tc() && HD == 256 && H == 8 * HKV)
                         k_attn_part_sel_tc<8><<<dim3(sel_chunks, nt * HKV), 128, 0, st>>>(
                             q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
                             1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
@@ -3906,7 +3924,7 @@ struct Engine {
                             1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
                     k_attn_merge_sel<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, nsel4, t0, H, n_chunk, att);
                 }
-            } else if (T > kGemmT) {
+            } else if (T > kGemmT && !rows_mode) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
@@ -3982,7 +4000,7 @@ struct Engine {
         }
         if (g.is_dense()) {   // Qwen4 dense: down(silu(gate h) * up h), llama.cpp's build_ffn SILU PAR
             prep_in(T);
-            if (T <= kGemmT) {
+            if (T <= kGemmT || rows_mode) {
                 if (!shared_gu(L, T)) {
                     apply(L.sh_gate, xq, sg, T);
                     apply(L.sh_up, xq, su, T);
@@ -4010,7 +4028,8 @@ struct Engine {
         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
         // (its prompt pass too: no staging buffers then)
         const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid || !lmmq(li));
-        const bool mmq_rows = !hy_rows && T > kGemmT && lmmq(li);
+        // a batch decode window never takes the MMQ expert path: its int8 activations are not a solo step's bits
+        const bool mmq_rows = !hy_rows && T > kGemmT && !rows_mode && lmmq(li);
         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         if (m->q4 && g.expert_weights_scale != 1.0)
@@ -4020,7 +4039,7 @@ struct Engine {
         if (hy_rows) {
             pmk(kPrMoeOther);
             moe_hybrid_gpu(L, li, T);
-        } else if (T > kGemmT && lmmq(li)) {
+        } else if (mmq_rows) {
             pmk(kPrMoeRoute);
             // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
             // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
@@ -4120,7 +4139,7 @@ struct Engine {
             if (parts.empty()) {
                 embed();
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
-                if (xmain4 && T <= kVerify)   // the MTP block's seeds: the residual before the final mixer
+                if (xmain4 && T <= batch_rows)   // the MTP block's seeds: the residual before the final mixer
                     CK(cudaMemcpyAsync(xmain4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
                 pmk(kPrHead);
                 hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
@@ -4147,13 +4166,13 @@ struct Engine {
                 P->part_begin(*this, T);
                 P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
                 const bool last = P == parts.back();
-                const bool hsplit = last && P->hs_help && heads > 0 && heads <= kVerify;   // (the head split: after the graph)
+                const bool hsplit = last && P->hs_help && heads > 0 && heads <= P->batch_rows;   // (the head split: after the graph)
                 run(*P, [&] {
                     P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, sg,
                                  verify);
                     if (!last) return;
                     P->pmk(kPrHead);
-                    if (P->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
+                    if (P->xmain4 && T <= batch_rows)   // (the MTP block's seeds, on its GPU: the last)
                         CK(cudaMemcpyAsync(P->xmain4, P->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, P->st));
                     P->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, P->hmain);
                     if (heads > 0 && !hsplit) P->head_rows(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
@@ -4202,20 +4221,22 @@ struct Engine {
     void head_split_init(Engine& H) {
         const auto& g = m->g;
         const int V = (int) g.n_vocab, v1 = m->head_v1, N = (int) g.n_embd;
+        const int rows = std::max(batch_rows, H.batch_rows);   // the window's rows its buffers must hold
         hs_help = &H;
         CK(cudaSetDevice(H.dev));
         CK(cudaStreamCreateWithFlags(&H.hs_st, cudaStreamNonBlocking));
-        H.hs_h = dalloc((size_t) kVerify * N);
-        H.hs_lo = dalloc((size_t) kVerify * v1);
-        CK(cudaMalloc(&H.hs_q8, K::native_q8_1_bytes(N, 1) * kVerify));
+        H.hs_h = dalloc((size_t) rows * N);
+        H.hs_lo = dalloc((size_t) rows * v1);
+        CK(cudaMalloc(&H.hs_q8, K::native_q8_1_bytes(N, 1) * (size_t) rows));
         CK(cudaEventCreateWithFlags(&H.ev_hs_done, cudaEventDisableTiming));
         CK(cudaSetDevice(dev));
-        hs_lo_t = dalloc((size_t) kVerify * v1);
-        hs_hi = dalloc((size_t) kVerify * (V - v1));
+        hs_lo_t = dalloc((size_t) rows * v1);
+        hs_hi = dalloc((size_t) rows * (V - v1));
         CK(cudaEventCreateWithFlags(&ev_hs_ready, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_hs_taken, cudaEventDisableTiming));
     }
-    /// head_rows over n <= kVerify rows with the head split (this engine: the last GPU, current).
+    /// head_rows over a window's rows with the head split (this engine: the last GPU, current): the mmvq runs 8 rows per
+    /// launch, so every row's logits are its bits from a window of any size.
     void head_rows_split(const float* hn, int n, float* lg, int32_t* pk) {
         const auto& g = m->g;
         const int V = (int) g.n_vocab, v1 = m->head_v1, N = (int) g.n_embd;
@@ -4799,7 +4820,7 @@ struct Engine {
     /// A slot's rows of one window: `n` consecutive cells from the session's position (1: the next token; 2: also an MTP
     /// proposal the window verifies).
     struct Group { int slot; int n; int32_t tok[kVerify]; };
-    int32_t rows_pick[kVerify] = {};
+    std::vector<int32_t> rows_pick;   // one per row of the last window (sized from batch_rows)
     int rows_G_last = 0;   // groups of the window run last (commit_rows takes their keep counts)
 
     void run_graph_key(int key, const std::function<void()>& body) {
@@ -4817,7 +4838,7 @@ struct Engine {
     // has copied (got).  Its results come back by an event on the last GPU (wait_lane).
     struct PipeOut {
         int32_t* out = nullptr;     // pinned: the rows' picks
-        float* lg = nullptr;        // pinned: the rows' logits [kVerify][V]
+        float* lg = nullptr;        // pinned: the rows' logits [a lane's rows][V]
         bool lg_on = false;         // ... read back for this window (a row samples, or its answer may be stopped)
         cudaEvent_t ev = nullptr;   // on the last GPU: the window's results are in
         std::vector<std::pair<int, int>> seeds;   // (session, row): the MTP seed copies
@@ -4832,13 +4853,14 @@ struct Engine {
     PipeOut* pipe = nullptr;          // forward(): this window is a lane's
     void pipe_init(int n) {
         const auto& g = m->g;
+        const int lane_rows = (n_sess + n - 1) / n;   // a lane's window: at most this many rows (step 3's `per`)
         lanes.resize((size_t) n);
         Engine& t = tail();
         for (Lane& L : lanes) {
             for (Engine* e : all_engines()) {
                 CK(cudaSetDevice(e->dev));
                 int32_t* h = nullptr;
-                CK(cudaHostAlloc((void**) &h, 128 * sizeof(int32_t), cudaHostAllocDefault));
+                CK(cudaHostAlloc((void**) &h, (size_t) 8 * hrow_stride * sizeof(int32_t), cudaHostAllocDefault));
                 L.hrow.push_back(h);
             }
             CK(cudaSetDevice(dev));
@@ -4849,8 +4871,8 @@ struct Engine {
                 CK(cudaHostAlloc((void**) &L.ple_pin, stage, cudaHostAllocDefault));
             }
             CK(cudaSetDevice(t.dev));
-            CK(cudaHostAlloc((void**) &L.o.out, kVerify * sizeof(int32_t), cudaHostAllocDefault));
-            CK(cudaHostAlloc((void**) &L.o.lg, (size_t) kVerify * g.n_vocab * 4, cudaHostAllocDefault));
+            CK(cudaHostAlloc((void**) &L.o.out, (size_t) lane_rows * sizeof(int32_t), cudaHostAllocDefault));
+            CK(cudaHostAlloc((void**) &L.o.lg, (size_t) lane_rows * g.n_vocab * 4, cudaHostAllocDefault));
             CK(cudaEventCreateWithFlags(&L.o.ev, cudaEventDisableTiming));
         }
         CK(cudaSetDevice(dev));
@@ -4874,15 +4896,16 @@ struct Engine {
         L.o.seeds.clear();
         L.o.lg_on = want_lg;
         L.slots.clear();
+        const int s = hrow_stride;   // the lane's row staging: 8 blocks of `s` words
         for (int g = 0; g < nb; ++g) {
             const Sess& ss = sess[(size_t) rows[g].slot];
-            hrow[40 + g] = rows[g].slot;
-            hrow[48 + g] = g;
-            hrow[56 + g] = 1;
+            hrow[5 * s + g] = rows[g].slot;
+            hrow[6 * s + g] = g;
+            hrow[7 * s + g] = 1;
             hrow[g] = rows[g].tok;
-            hrow[8 + g] = (int32_t) ss.pos;
-            hrow[16 + g] = rows[g].slot;
-            hrow[24 + g] = ss.rdelta;
+            hrow[s + g] = (int32_t) ss.pos;
+            hrow[2 * s + g] = rows[g].slot;
+            hrow[3 * s + g] = ss.rdelta;
             pmax = std::max<int64_t>(pmax, ss.pos);
             need(rows[g].slot, ss.pos + 1);
             if (seeds) L.o.seeds.push_back({rows[g].slot, g});
@@ -4890,15 +4913,15 @@ struct Engine {
         }
         const int T = nb, G = nb;
         CK(cudaMemcpyAsync(tok, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 2 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 3 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gslot, hrow + 5 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_grow0, hrow + 6 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 7 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         if (m->ple.layer >= 0) {
             std::vector<int> sl((size_t) T);
-            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[16 + r];
+            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[2 * s + r];
             ple_stage(hrow, T, sl.data());
         }
         mtab_now = nullptr;
@@ -4938,31 +4961,32 @@ struct Engine {
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
+        const int s = hrow_stride;   // the row staging: 8 blocks of `s` words (tokens, cells, slots, deltas, picks, groups)
         for (int g = 0; g < G; ++g) {
             const Sess& ss = sess[(size_t) gr[g].slot];
-            hrow[40 + g] = gr[g].slot;
-            hrow[48 + g] = T;
-            hrow[56 + g] = gr[g].n;
+            hrow[5 * s + g] = gr[g].slot;
+            hrow[6 * s + g] = T;
+            hrow[7 * s + g] = gr[g].n;
             for (int j = 0; j < gr[g].n; ++j) {
                 hrow[T] = gr[g].tok[j];
-                hrow[8 + T] = (int32_t) (ss.pos + j);
-                hrow[16 + T] = gr[g].slot;
-                hrow[24 + T] = ss.rdelta;
+                hrow[s + T] = (int32_t) (ss.pos + j);
+                hrow[2 * s + T] = gr[g].slot;
+                hrow[3 * s + T] = ss.rdelta;
                 ++T;
             }
             pmax = std::max<int64_t>(pmax, ss.pos + gr[g].n - 1);
             need(gr[g].slot, ss.pos + gr[g].n);
         }
         CK(cudaMemcpyAsync(tok, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gslot, hrow + 40, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_grow0, hrow + 48, (size_t) G * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 2 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 3 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gslot, hrow + 5 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_grow0, hrow + 6 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 7 * s, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         if (m->ple.layer >= 0) {   // q4 PLE: each row's n-gram rows from its own session's last tokens
             std::vector<int> sl((size_t) T);
-            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[16 + r];
+            for (int r = 0; r < T; ++r) sl[(size_t) r] = hrow[2 * s + r];
             ple_stage(hrow, T, sl.data());
         }
         mtab_now = nullptr;
@@ -4970,12 +4994,12 @@ struct Engine {
         rows_mode = true;
         rows_G = G;
         rows_deferred = true;
-        run_graph_key((verify ? 1000 : 0) + G * 10 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
+        run_graph_key((verify ? (1 << 20) : 0) + G * 16 + (T - G), [&] { forward(T, pmax, T, use_graph, verify); });
         rows_deferred = false;
         rows_mode = false;
-        CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hrow + 4 * s, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
+        for (int r = 0; r < T; ++r) rows_pick[r] = hrow[4 * s + r];
         if (!verify)
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
         pos = sess[(size_t) cur].pos;
@@ -4987,17 +5011,17 @@ struct Engine {
     }
     /// One window for the next token of each of the rows' sessions (no proposals): the greedy picks in rows_pick.
     void step_rows(const Row* rows, int nb) {
-        Group gr[kVerify];
-        for (int r = 0; r < nb; ++r) gr[r] = {rows[r].slot, 1, {rows[r].tok, 0}};
-        run_rows(gr, nb, false);
+        std::vector<Group> gr((size_t) nb);
+        for (int r = 0; r < nb; ++r) gr[(size_t) r] = {rows[r].slot, 1, {rows[r].tok, 0}};
+        run_rows(gr.data(), nb, false);
     }
     /// A split's later GPU after a verify window over groups (its row tables from part_begin): its GDN layers keep the
     /// groups' first keep[g] rows (commit_rows' kernels; the positions are the first engine's).
     void commit_rows_gdn(const int* keep, int G) {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
-        for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        for (int i = 0; i < G; ++i) hrow[7 * hrow_stride + i] = keep[i];
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 7 * hrow_stride, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const Layer& L = m->layers[l];
             if (L.attn || !in_range(l)) continue;
@@ -5014,12 +5038,12 @@ struct Engine {
         const auto& g = m->g;
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         sess[(size_t) cur].pos = pos;
-        for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
-        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        for (int i = 0; i < G; ++i) hrow[7 * hrow_stride + i] = keep[i];   // (hrow's slot / first-row words are the window's, unchanged)
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 7 * hrow_stride, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         rows_mode = true;
         rows_G = G;
         each_part([&](Engine& P) { P.commit_rows_gdn(keep, G); });   // (a split: each GPU its own layers)
-        run_graph_key(2000 + G, [&] {
+        run_graph_key((1 << 21) + G, [&] {
             for (size_t l = 0; l < m->layers.size(); ++l) {
                 const Layer& L = m->layers[l];
                 if (L.attn || !in_range(l)) continue;
@@ -5054,25 +5078,26 @@ struct Engine {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));
         int64_t pmax = 0;
+        const int s = hrow_stride;
         for (int r = 0; r < T; ++r) {
             hrow[r] = rows[r].tok;
-            hrow[8 + r] = (int32_t) rows[r].cell;
-            hrow[16 + r] = rows[r].slot;
-            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            hrow[s + r] = (int32_t) rows[r].cell;
+            hrow[2 * s + r] = rows[r].slot;
+            hrow[3 * s + r] = sess[(size_t) rows[r].slot].rdelta;
             pmax = std::max<int64_t>(pmax, rows[r].cell);
             need(rows[r].slot, rows[r].cell + 1);
             CK(cudaMemcpyAsync(mtp_seed() + (size_t) r * N, rows[r].seed, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
         }
         CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 2 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 3 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
         rows_G = T;
         rows_deferred = true;
-        run_graph_key(3000 + T, [&] {
+        run_graph_key((1 << 22) + T, [&] {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);                 // [e | ...]
             k_rms_ld<<<T, kThreads, 0, st>>>(mtp_seed(), N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);   // [... | h]
@@ -5085,9 +5110,9 @@ struct Engine {
         });
         rows_deferred = false;
         rows_mode = false;
-        CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(hrow + 4 * s, pick_mr, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
-        for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[32 + r];
+        for (int r = 0; r < T; ++r) mtp_pick[r] = hrow[4 * s + r];
     }
     // ---- Qwen4: drafting for several conversations together (--batch N with --mtp; Serve::window_spec4).  Each drafting
     // conversation's rows - its next token and its drafts - go into ONE verify window with the others' (run_rows: a
@@ -5119,19 +5144,20 @@ struct Engine {
         sess[(size_t) cur].pos = pos;
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
+        const int s = hrow_stride;
         for (int r = 0; r < T; ++r) {
             hrow[r] = rows[r].tok;
-            hrow[8 + r] = (int32_t) rows[r].cell;
-            hrow[16 + r] = rows[r].slot;
-            hrow[24 + r] = sess[(size_t) rows[r].slot].rdelta;
+            hrow[s + r] = (int32_t) rows[r].cell;
+            hrow[2 * s + r] = rows[r].slot;
+            hrow[3 * s + r] = sess[(size_t) rows[r].slot].rdelta;
             pmax = std::max<int64_t>(pmax, rows[r].cell);
             need(rows[r].slot, rows[r].cell + 1);   // (the MTP block's cell of the row: backed before it is written)
             CK(cudaMemcpyAsync(seed4 + (size_t) r * SW, rows[r].seed, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
         }
         CK(cudaMemcpyAsync(tok_m, hrow, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rcell, hrow + 8, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rslot, hrow + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-        CK(cudaMemcpyAsync(d_rdelta, hrow + 24, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rcell, hrow + s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rslot, hrow + 2 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+        CK(cudaMemcpyAsync(d_rdelta, hrow + 3 * s, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         mtab_now = nullptr;
         map_on = false;
         rows_mode = true;
@@ -5149,7 +5175,7 @@ struct Engine {
             layer(L, m->layers.size(), T, pmax, pos0_m, gm, false, nullptr, nullptr);
             hc_mix(m->mtp_hch_norm, m->mtp_hch_down, m->mtp_hch_up, nullptr, T, hmtp);
         };
-        if (gm) run_graph_key(4000 + T, body);
+        if (gm) run_graph_key((1 << 23) + T, body);
         else body();
         rows_mode = false;
         int nh = 0;
@@ -5163,11 +5189,11 @@ struct Engine {
         if (nh > 0) {
             tr(1, "batch drafts: the draft head over %d rows", nh);
             draft_rows(hsel4, nh, logits_mr, pick_mr);
-            CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) nh * 4, cudaMemcpyDeviceToHost, st));
+            CK(cudaMemcpyAsync(hrow + 4 * s, pick_mr, (size_t) nh * 4, cudaMemcpyDeviceToHost, st));
         }
         CK(cudaStreamSynchronize(st));
         tr(1, "");
-        for (int k = 0; k < nh; ++k) mtp_pick4[k] = hrow[32 + k];
+        for (int k = 0; k < nh; ++k) mtp_pick4[k] = hrow[4 * s + k];
     }
     /// The PLE conv histories of the G sessions, kept aside before a verify window over them (its rows move them).
     void ple_save_rows(const Group* gr, int G) {
@@ -8469,18 +8495,18 @@ int strata::qwen35::run(int argc, char** argv) {
         if (nb < 2) { std::fprintf(stderr, "saguaro q36: --bench-batch needs --batch 2 or more\n"); return 2; }
         std::vector<std::vector<int32_t>> pr((size_t) nb), out((size_t) nb);
         std::mt19937 rng(4321);
-        Engine::Row rows[Engine::kVerify];
+        std::vector<Engine::Row> rows((size_t) nb);
         for (int s_ = 0; s_ < nb; ++s_) {
             for (int i = 0; i < P; ++i) pr[(size_t) s_].push_back((int32_t) (1000 + rng() % 150000u));
             E.select(s_);
             E.reset();
             E.process(pr[(size_t) s_].data(), P, [](int64_t) {});
-            rows[s_] = {s_, E.greedy()};
-            out[(size_t) s_].push_back(rows[s_].tok);
+            rows[(size_t) s_] = {s_, E.greedy()};
+            out[(size_t) s_].push_back(rows[(size_t) s_].tok);
         }
         const auto t0 = Clock::now();
         for (int i = 1; i < G; ++i) {
-            E.step_rows(rows, nb);
+            E.step_rows(rows.data(), nb);
             for (int s_ = 0; s_ < nb; ++s_) {
                 rows[s_].tok = E.rows_pick[s_];
                 out[(size_t) s_].push_back(rows[s_].tok);
@@ -8501,10 +8527,10 @@ int strata::qwen35::run(int argc, char** argv) {
             std::deque<int> q;
             std::vector<int> made((size_t) L, 0);
             auto launch = [&](int ln) {
-                Engine::Row rr[Engine::kVerify];
+                std::vector<Engine::Row> rr((size_t) per);
                 int k = 0;
-                for (int s_ = ln * per; s_ < std::min(nb, (ln + 1) * per); ++s_) rr[k++] = {s_, po[(size_t) s_].back()};
-                E.launch_lane(ln, rr, k, false);
+                for (int s_ = ln * per; s_ < std::min(nb, (ln + 1) * per); ++s_) rr[(size_t) k++] = {s_, po[(size_t) s_].back()};
+                E.launch_lane(ln, rr.data(), k, false);
                 q.push_back(ln);
             };
             E.pipe_launch_ms = E.pipe_wait_ms = 0;
