@@ -2548,6 +2548,7 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_BESIDE_GRAPHS` | 1 | the decode twins' pipelined windows as CUDA graphs (as `SAGUARO_Q36_PIPE_GRAPHS`); `0`: eager launches (an A/B) |
 | `SAGUARO_Q36_READ_SHARE` | 0.25 | beside a prompt read, the decoding slots' windows run until they had this share of the time the last chunk took (0 to 4; 0: `SAGUARO_Q36_READ_WINDOWS` windows a chunk only) |
 | `SAGUARO_Q36_READ_GAP_MS` | 0 | the read runs at least this long between two bursts of those windows (a window waits behind a split's pipelined chunks in flight: a burst now and then drains the pipeline less often) |
+| `SAGUARO_Q36_PIPE_MIN_ROWS` | 512 | a pipelined split read is cut into at least 2 chunks a GPU, none smaller than this many tokens, so a read shorter than one chunk still keeps every card busy; `0` reads in whole chunks |
 | `SAGUARO_Q36_PIPE_TRACE` | off | `1`: per chunk of a pipelined split read, the host milliseconds spent enqueueing each GPU's part and GPU 0's waits (a diagnostic) |
 | `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
 | `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
@@ -2641,7 +2642,9 @@ The web page's Saved line counts what the same tokens would have cost on each mo
 nothing leaves the box for prices while it is off**: the figures then come from the table shipped with Saguaro
 (`data/api-prices.json`, refilled from OpenRouter's public list by `tools/refresh_prices.py` at each release;
 Settings > Savings says "built-in prices"). Turning it on - the switch in Settings > Savings (it saves
-`"live_prices": true` in the run config), or `SAGUARO_LIVE_PRICES=1` in the environment before a start - makes Saguaro
+`"live_prices": true` in the run config - or, under llama-swap, which owns the run configs, in the savings file
+`token-savings.json` this server already writes, read back at the start behind the environment and the config), or
+`SAGUARO_LIVE_PRICES=1` in the environment before a start - makes Saguaro
 fetch OpenRouter's public model list (GET `https://openrouter.ai/api/v1/models`, no key) at most once a day, and at a
 start whose cache has aged past a day, on a background thread that never delays a request or the start. The request
 asks for nothing but the public list: it carries nothing about the user, the chats, the model or the machine, and

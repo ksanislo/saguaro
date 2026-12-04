@@ -26,7 +26,11 @@ nothing leaves the box unless the user turns it on), the server fetches OpenRout
 day, and at a start whose cache is older (openrouter.ai/api/v1/models, no key, no user data; a background thread, a
 10 s timeout; the result cached with its fetch time beside the count file).  On any failure the cache or the shipped
 table counts, with one log line.  The precedence: the page's own prices > the fetched OpenRouter prices >
-data/api-prices.json > the built-ins (that same file as read at import); the Savings line says which of them counts."""
+data/api-prices.json > the built-ins (that same file as read at import); the Savings line says which of them counts.
+The switch's choice is kept where the next start finds it: the run config ("live_prices") when this server owns its
+configs, and - under a supervisor (llama-swap), which owns them - this ledger file's own top-level "live_prices",
+read back at the start.  The start's answer, then: SAGUARO_LIVE_PRICES > the run config's "live_prices" > the choice
+saved in the ledger file (live_enabled, saved_live)."""
 from __future__ import annotations
 
 import json
@@ -272,11 +276,31 @@ def env_live(env=None) -> bool | None:
     return None
 
 
-def live_enabled(cfg_value=None, env=None) -> bool:
-    """Whether the OpenRouter prices are wanted: SAGUARO_LIVE_PRICES (1/0) beats the run config's "live_prices";
-    both off by default - nothing leaves the box unless the user says so (docs/SETTINGS.md)."""
+def saved_live(path) -> bool | None:
+    """The live-prices choice a supervised start kept in the ledger file (its top-level "live_prices", beside the
+    counts): True/False, or None when the file is missing, unreadable, or says nothing (a value that is not a bool) -
+    the run config and the environment then answer as they always did.  serve/server.py reads it back at the start:
+    SAGUARO_LIVE_PRICES > the run config's "live_prices" > this (live_enabled's saved)."""
+    if path is None:
+        return None
+    try:
+        d = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    v = d.get("live_prices") if isinstance(d, dict) else None
+    return bool(v) if isinstance(v, bool) else None
+
+
+def live_enabled(cfg_value=None, env=None, saved=None) -> bool:
+    """Whether the OpenRouter prices are wanted: SAGUARO_LIVE_PRICES (1/0) beats the run config's "live_prices",
+    which beats the choice a supervised start saved in the ledger file (saved_live); all off by default - nothing
+    leaves the box unless the user says so (docs/SETTINGS.md)."""
     v = env_live(env)
-    return bool(cfg_value) if v is None else v
+    if v is not None:
+        return v
+    if cfg_value is not None:
+        return bool(cfg_value)
+    return bool(saved)
 
 
 def release_name() -> str:
@@ -477,11 +501,12 @@ class Ledger:
 
     def __init__(self, path: Path | None, key: str, model: str, quant: str | None = None,
                  names: tuple | None = None, prices: PriceBook | None = None,
-                 config: Path | None = None, live: bool = False):
+                 config: Path | None = None, live: bool = False, supervised: bool = False):
         self.path = Path(path) if path else None
         self.key, self.model, self.quant = key, model, quant
         self.names = names                    # (/health's two parts (pretty, quant): what the page names the model with)
         self.config = Path(config) if config is not None else None      # (the run config: where "live_prices" is saved)
+        self.supervised = bool(supervised)    # (a supervisor owns the configs: the switch's choice goes to the ledger file)
         self.book = prices if prices is not None else PriceBook(self.path.parent if self.path else None, live=live)
         self.lock = threading.Lock()
         self.save_failed = False                      # (one log line for a file that cannot be written, not one per request)
@@ -538,7 +563,9 @@ class Ledger:
 
     def set_live(self, on: bool):
         """Settings > Savings: update the prices from OpenRouter once a day, or not (the shipped table only).
-        Saved in the run config ("live_prices") so the next start keeps it; on starts the fetch right away.
+        Saved where the next start keeps it - the run config ("live_prices") when this server owns its configs, and
+        under a supervisor (llama-swap), which owns them, the ledger file's own top-level "live_prices" (saved_live
+        reads it back at the start, behind the environment and the config); on starts the fetch right away.
         SAGUARO_LIVE_PRICES beats this switch at runtime as it beats the config at the start: when it says 1/0
         and the switch asks for the other, the request is refused and nothing is written (docs/SETTINGS.md)."""
         on = bool(on)
@@ -547,7 +574,14 @@ class Ledger:
             raise ValueError(f"SAGUARO_LIVE_PRICES={1 if forced else 0} keeps the prices "
                              f"{'live' if forced else 'on the shipped table'} from the environment; "
                              "unset it to change that on the page")
-        if self.config is not None:
+        if self.supervised:
+            # (the supervisor owns the run configs: the choice lives in the count file this server already writes;
+            #  SAGUARO_SAVINGS_PATH "off" (no file) keeps it for this start only)
+            if self.path is not None:
+                with self.lock:
+                    self.doc["live_prices"] = on
+                    self._save()
+        elif self.config is not None:
             try:
                 p = Path(self.config)
                 cfg = json.loads(p.read_text(encoding="utf-8-sig"))
@@ -654,9 +688,11 @@ class Ledger:
                     "price_list": self.price_list()}
 
     def reset(self):
-        """Start over from $0: every model's count (this start's too)."""
+        """Start over from $0: every model's count (this start's too).  The page's prices and the supervised switch's
+        saved choice stay (they are settings, not counts)."""
+        keep = {"live_prices": self.doc["live_prices"]} if isinstance(self.doc.get("live_prices"), bool) else {}
         with self.lock:
-            self.doc = {"since": time.time(), "prices": self.doc.get("prices", {}),   # (the page's prices stay)
+            self.doc = {"since": time.time(), "prices": self.doc.get("prices", {}), **keep,   # (the page's prices stay)
                         "models": {self.key: {"since": time.time(), "bands": zero(),
                                               "model": self.model, "quant": self.quant,
                                               **({"name_pretty": self.names[0], "name_quant": self.names[1] or ""}

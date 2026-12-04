@@ -5022,7 +5022,8 @@ struct Engine {
                 CK(cudaMemcpyPeerAsync(e.tok, e.dev, a.tok, a.dev, (size_t) T * 4, e.st));
             } else {
                 size_t off = 0;
-                for (auto [dst, nb] : {std::pair<void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+                const std::pair<void*, size_t> parts[] = {{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}};   // (an array: CUDA 12 nvcc cannot deduce a braced list)
+                for (auto [dst, nb] : parts) {
                     CK(cudaMemcpyAsync(dst, a.xbuf + off, nb, cudaMemcpyHostToDevice, e.st));
                     off += (nb + 255) / 256 * 256;
                 }
@@ -5055,7 +5056,8 @@ struct Engine {
         Engine& b = *es[k + 1];
         if (!m->peer_ok(e.dev, b.dev)) {
             size_t off = 0;
-            for (auto [src, nb] : {std::pair<const void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+            const std::pair<const void*, size_t> parts[] = {{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}};
+            for (auto [src, nb] : parts) {
                 if (off + nb > e.xbuf_bytes) {
                     std::fprintf(stderr, "saguaro q36: split hand-off of %zu bytes past the staging (%zu)\n", off + nb, e.xbuf_bytes);
                     std::exit(1);
@@ -5169,8 +5171,17 @@ struct Engine {
             beat_q.clear();
             beat_done = through;
         };
-        for (int64_t i = 0; i < n; i += tmax) {
-            const int T = (int) std::min<int64_t>(tmax, n - i);
+        // a pipelined read is cut into at least 2 chunks a GPU (512 rows at least), so a read shorter than one chunk still keeps
+        // every card busy (one chunk walks the cards one after another) - SAGUARO_Q36_PIPE_MIN_ROWS sets the floor, 0 = off
+        static const int pipe_min = [] { const char* v = std::getenv("SAGUARO_Q36_PIPE_MIN_ROWS");
+                                         return v ? std::max(0, std::atoi(v)) : 512; }();
+        int step = tmax;
+        if (piped && pipe_min > 0) {
+            const int64_t want = (n + 2 * (int64_t) (parts.size() + 1) - 1) / (2 * (int64_t) (parts.size() + 1));
+            step = (int) std::min<int64_t>(tmax, std::max<int64_t>(std::max(pipe_min, kVerify + 1), (want + 255) / 256 * 256));
+        }
+        for (int64_t i = 0; i < n; i += step) {
+            const int T = (int) std::min<int64_t>(step, n - i);
             need(cur, pos + T);
             static const bool ptrace = std::getenv("SAGUARO_Q36_PIPE_TRACE") != nullptr;
             const auto tw0 = Clock::now();
