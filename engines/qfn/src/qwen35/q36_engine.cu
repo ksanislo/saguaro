@@ -6854,6 +6854,10 @@ struct Serve {
             sx[(size_t) yielded] = SessX{};
             sx[(size_t) yielded].checks = points_below(s, E.sess[(size_t) s].pos);
             E.sess[(size_t) yielded].used = ++E.use_clock;
+            E.reset();   // (no second copy here: the short request taking this session would park it in RAM)
+            ss.live.clear();
+            ss.imgs.clear();
+            sx[(size_t) s] = SessX{};
             std::fprintf(stderr, "saguaro serve: session %d's read copied to slot %d in %.1f ms\n", s, yielded, ms_since(ty));
         }
         if (yielded >= 0)
