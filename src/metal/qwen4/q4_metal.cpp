@@ -2198,7 +2198,7 @@ struct Serve {
         share = std::max(0.0, std::min(share, 0.95));
         if (E.n_sess > 1)
             std::printf("INFO batch_slots=%d slot_cache=1%s\n", E.n_sess, slot_admit ? " slot_admit=1 slot_keepread=1" : "");
-        std::printf("INFO context=%d mtp=0 turbo=0\n", E.n_ctx);   // (the Monitor: no drafting, no live Turbo here)
+        std::printf("INFO context=%d mtp=%d turbo=0\n", E.n_ctx, E.n_draft > 0 ? 1 : 0);   // (the Monitor; no live Turbo here)
         if (!o.dir.empty()) {   // --session-dir: what the folder holds, before the first request can continue it
             folder = std::make_unique<q4s::Folder>();
             folder->dir = o.dir;
