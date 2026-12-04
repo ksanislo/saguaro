@@ -89,6 +89,15 @@ counts (mixed cards are split by their timed speed and free VRAM). Lock the T4 c
 - **The head split** (1.2.13): the last card was the pipeline's slowest, so the output head splits over the last two
   cards when they have P2P (`SAGUARO_Q36_HEAD_SPLIT`; on by default then, f = 0.5; `0` off, a fraction in (0, 1) sets
   f). On 4x Tesla T4, **+4.5%** alone, **+19%** at four conversations (CHANGELOG 1.2.13).
+- **Reads beside decoding** (1.2.14 + 1.2.16). A long prompt read on a split pipelines its chunks through the cards
+  (1.2.14; `SAGUARO_Q36_READ_PIPE=0` reads as before), and since 1.2.16 each card also runs a small decode copy (a
+  decode twin, ~116-156 MiB a card) on high-priority streams beside the read, so the other conversations keep writing
+  while it fills the cards: 4x Tesla T4, a 64K-token read while 3 chats write - the read 49.7 s, the chats keep 51 %
+  of their speed (1.2.14's pipeline drained after every chunk whenever another chat was writing, so reads went one
+  card at a time under load). `SAGUARO_Q36_READ_BESIDE=0` is 1.2.14's behaviour; `SAGUARO_Q36_BESIDE_LANES` (the
+  twins' windows in flight, the split's lanes by default; `1` or `0` one at a time) and `SAGUARO_Q36_BESIDE_GRAPHS`
+  (the twins' windows as CUDA graphs) tune how much writing runs beside the read. A card with less than 1 GiB of VRAM
+  free beside the K/V room makes no twin.
 - **Diagnosis:** `SAGUARO_Q36_VRAM_LEDGER=1` (where each card's VRAM goes) and `SAGUARO_Q36_MTP_TRACE=3` (names each
   MMQ step of a prompt read) (1.2.12 / 1.2.13).
 
