@@ -566,6 +566,12 @@ int main(int argc, char** argv) {
                 variant_name(cpu::iq256_variants()).c_str(), variant_name(cpu::iq256_variant()).c_str());
 #endif
     if (do_bench) return bench(pairs, nts, mb, reps, dispatch_only);
+    if (!ggml_cpu_has_avx2()) {   // (a SAGUARO_ISA_FLOOR=avx build on an AVX2 CPU: the engine's kernels run AVX2,
+        std::printf("iq_avx2_parity: this CPU runs the engine's AVX2 kernels, but ggml-cpu is not built with AVX2 "
+                    "(SAGUARO_ISA_FLOOR=avx): its dots round differently, the compares against ggml have no "
+                    "reference built the same way - skipping\n");
+        return 0;
+    }
     int failures = 0;
     for (int type : {16, 17, 22, 18, 21, 23}) failures += check_gate_up(type);
     for (int type : {20, 42}) failures += check_down(type);

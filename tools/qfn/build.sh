@@ -10,6 +10,9 @@
 #                                         An arch below 75 needs a CUDA 12.x toolkit: CUDA 13 dropped Pascal (sm_6x)
 #                                         and Volta (sm_70), and the script refuses that pair with the reason and where
 #                                         to get 12.x, instead of letting nvcc fail mid-compile.
+#                                         A CUDA 12.x toolkit whose supported g++ is older than the PC's default g++
+#                                         builds with g++-<cap> (the setup's table, saguaro.cuda_gcc_max), or names
+#                                         the package to install when that g++ is missing.
 # Output: <dir>/saguaro-qfn (the strata target's OUTPUT_NAME; no renaming), libstrata_kq.so + libstrata_kq_tab.so
 # (one set, ABI 2, loaded from the binary's folder). The version string stays Strata's 0.1.49.2 (saved QFN
 # conversations are keyed on it).
@@ -36,7 +39,8 @@ case "$CUDA" in
   *) NVCC=$CUDA/bin/nvcc ;;
 esac
 [ -x "$NVCC" ] || { echo "no nvcc at $NVCC (--cuda takes a CUDA toolkit folder or its nvcc; the default is /usr/local/cuda-13.1)"; exit 1; }
-NV=$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\..*/\1/p' | head -1)
+read -r NV NVM <<<"$("$NVCC" --version 2>/dev/null | sed -n 's/.*release \([0-9][0-9]*\)\.\([0-9]*\).*/\1 \2/p' | head -1)"
+NV=${NV:-} NVM=${NVM:-}
 ARCHS=${ARCH//,/;}
 # (issue #1: the reporter's P40 box. CUDA 13 dropped Pascal and Volta - refuse sm_6x / sm_70 on CUDA 13 up front,
 #  with the reason and where the 12.x toolkit lives, which is what its hand-made cmake line needed: 12.8 + 61)
@@ -50,17 +54,42 @@ for _a in ${ARCHS//;/ }; do
     exit 1
   fi
 done
+# (host compiler, as the setup does: which g++ a CUDA 12.x toolkit takes is NVIDIA's matrix - saguaro.cuda_gcc_max,
+#  the setup's table, queried below and not retyped here.  The PC's default g++ newer than the toolkit takes: build
+#  with g++-<cap> like saguaro.host_order (the P40's CUDA 12.0 on Ubuntu 24.04's g++ 13), or say which package to
+#  install rather than let nvcc fail mid-compile with 'unsupported GNU version'.  No python: the default g++, as before.)
+PY=
+for c in "$R/.venv/bin/python" python3 python; do
+  if [ -x "$c" ] 2>/dev/null || command -v "$c" >/dev/null 2>&1; then PY=$c; break; fi
+done
+HC=
+if [ -n "$PY" ]; then
+  CAP=$("$PY" -c "import sys; sys.path.insert(0, '$R'); from saguaro import cuda_gcc_max; print(cuda_gcc_max(($NV, ${NVM:-0})) or '')" 2>/dev/null) || CAP=
+  GXX=$(g++ -dumpversion 2>/dev/null | cut -d. -f1)
+  if [ -n "$CAP" ] && [ -n "$GXX" ] && [ "$GXX" -gt "$CAP" ] 2>/dev/null; then
+    WANT=g++-$CAP
+    if command -v "$WANT" >/dev/null 2>&1 || [ -x "/usr/bin/$WANT" ] || [ -x "/usr/local/bin/$WANT" ]; then
+      HC=$WANT
+      echo "CUDA ${NV}.${NVM:-0} compiles with g++ $CAP or older; this PC's default g++ is $GXX: building with $HC (the setup's host_order picks the same)"
+    else
+      echo "CUDA ${NV} compiles with g++ $CAP or older and this PC's default g++ is $GXX: install $WANT"
+      echo "(Ubuntu/Debian: sudo apt-get install -y $WANT) and run again - nvcc would fail mid-compile otherwise"
+      exit 1
+    fi
+  fi
+fi
 [ -f $GGML/ggml/CMakeLists.txt ] || { echo "no llama.cpp checkout at $GGML: set QFN_GGML_DIR"; exit 1; }
 [ -e $B ] && { echo "$B exists - never rebuild into a dir something may load from; pick a new one"; exit 1; }
 cmake -S $S -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$NVCC \
   -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DSAGUARO_ENABLE_CUDA=ON -DSAGUARO_ISA_FLOOR=avx -DSAGUARO_BUILD_DSV41=ON \
   -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=$GGML \
-  -DSAGUARO_MMQ_TAB=ON -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k;q5_k;q5_1;q8_0" > $B.cmake.log 2>&1
+  -DSAGUARO_MMQ_TAB=ON -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k;q5_k;q5_1;q8_0" \
+  ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} > $B.cmake.log 2>&1
 nice -n 5 ninja -C $B ${QFN_TARGETS:-strata strata_kq strata_kq_tab} > $B.build.log 2>&1 || { tail -30 $B.build.log; exit 1; }
 [ -e $B/saguaro-qfn ] || { echo "ninja left no $B/saguaro-qfn"; exit 1; }
 if [ "${VISION:-0}" = 1 ]; then
   cmake -G Ninja -S $S/tools/vision -B $B-vision -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=$GGML -DSAGUARO_VISION_CUDA=ON -DSAGUARO_PORTABLE=OFF \
-    -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DCMAKE_CUDA_COMPILER=$NVCC > $B-vision.cmake.log 2>&1
+    -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DCMAKE_CUDA_COMPILER=$NVCC ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} > $B-vision.cmake.log 2>&1
   ninja -C $B-vision > $B-vision.build.log 2>&1 || { tail -30 $B-vision.build.log; exit 1; }
   [ -e $B-vision/bin/vision-qfn ] || { echo "ninja left no $B-vision/bin/vision-qfn"; exit 1; }
 fi

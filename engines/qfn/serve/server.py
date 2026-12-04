@@ -6927,11 +6927,15 @@ def request_timings(prompt_tokens: int, generated: int, last: dict) -> dict | No
     engine keeps no clock (MockEngine)."""
     if last.get("prompt_ms") is None:
         return None
-    cache_n = int(last.get("reused") or 0)
+    # what the cache held is a PART of this prompt: an engine can claim more reused tokens than the prompt had
+    # (the Mac's Inkling engine: 86 for a prompt of 25), and clients read a usage with cached_tokens >
+    # prompt_tokens as a bug - clamp the count here, so usage and timings carry the clamped figure
+    cache_n = min(max(0, int(last.get("reused") or 0)), prompt_tokens)
     if last.get("prompt_read") is not None and last.get("finish") != "cancel":
         # #1870: the engine says how many prompt tokens it read: the slot's own session may have held the rest
         # (not the conversation cache), so the rate is not made of tokens it never read
         cache_n = max(cache_n, max(0, prompt_tokens - int(last["prompt_read"])))
+    cache_n = min(cache_n, prompt_tokens)           # #1870's figure cannot overshoot the prompt either
     prompt_n, prompt_ms, decode_ms = max(0, prompt_tokens - cache_n), float(last["prompt_ms"]), float(last.get("decode_ms") or 0)
     decoded = int(last.get("generated") or generated)          # the engine's count gives its rate, as /metrics does
     return {"cache_n": cache_n, "prompt_n": prompt_n, "prompt_ms": round(prompt_ms, 1),

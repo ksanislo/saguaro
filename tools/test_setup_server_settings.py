@@ -60,7 +60,14 @@ class InheritServerSettings(unittest.TestCase):
         cfg = self.setup_writes("saguaro-q.json", {"port": 8080, "reasoning_effort": "high"})
         self.assertEqual((cfg["api_key"], cfg["idle_unload_s"], cfg["port"]), ("mine", 300, 8085))
         self.assertNotIn("host", cfg)                                # (its own config had none: not the others')
-        self.assertEqual(cfg["reasoning_effort"], "high")            # (a setup again writes the model's own)
+        self.assertEqual(cfg["reasoning_effort"], "max")             # (its own from before the setup, not the reset)
+
+    def test_a_setup_again_keeps_a_hand_set_effort_the_setup_reset(self):
+        """The 1.2.11 deploy bug: a setup again wrote the model default over a hand-set effort (mortar's "xhigh")."""
+        self.put("saguaro-glm.json", {"host": "0.0.0.0", "reasoning_effort": "high"}, 0)   # (most recent: ignored)
+        self.put("saguaro-mortar.json", {"api_key": "m", "reasoning_effort": "xhigh"}, 100)
+        cfg = self.setup_writes("saguaro-mortar.json", {"reasoning_effort": "high"})       # (the model default)
+        self.assertEqual(cfg["reasoning_effort"], "xhigh")
 
     def test_given_options_win(self):
         self.put("saguaro-glm.json", {"host": "0.0.0.0", "api_key": "k", "port": 8090})

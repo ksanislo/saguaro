@@ -221,5 +221,23 @@ class SlotLegAccounting(unittest.TestCase):
         self.assertEqual((both["prompt_n"], both["cache_n"]), (100, 900))
 
 
+class OverClaimedCache(unittest.TestCase):
+    """What the cache held is a PART of the prompt: the Mac's Inkling engine answered its first request with
+    reused=86 for a prompt of 25 - the count is clamped where it is made, so no usage can exceed prompt_tokens."""
+
+    def test_reused_clamps_to_the_prompt(self):
+        last = {"prompt_ms": 40.0, "decode_ms": 20.0, "generated": 5, "reused": 86}
+        t = request_timings(25, 5, last)
+        self.assertEqual((t["cache_n"], t["prompt_n"]), (25, 0))
+        self.assertEqual(request_timings(25, 5, dict(last, reused=-3))["cache_n"], 0)   # and never below it
+
+    def test_prompt_read_figure_clamps_too(self):
+        # #1870's figure cannot overshoot: a slot that read nothing of 25 claims all 25, and a negative read
+        # could claim more
+        held = {"prompt_ms": 40.0, "decode_ms": 20.0, "generated": 5, "reused": 0, "prompt_read": 0, "finish": "stop"}
+        self.assertEqual(request_timings(25, 5, held)["cache_n"], 25)
+        self.assertEqual(request_timings(25, 5, dict(held, prompt_read=-7))["cache_n"], 25)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2264,6 +2264,9 @@ class ClockedEngine(MockEngine):
     holding the first REUSED tokens of every prompt."""
     REUSED = 5
 
+    def claimed_reused(self, prompt_tokens):                     # the number its DONE line reports
+        return min(self.REUSED, prompt_tokens)
+
     def generate(self, ids, max_new, sampling, cancel, embeddings=None):
         n = 0
         try:
@@ -2272,7 +2275,15 @@ class ClockedEngine(MockEngine):
                 yield t
         finally:          # as StrataEngine reads its DONE line: also when the server closes the request at a stop token
             self.last = {"generated": n, "prompt_tokens": len(ids), "prompt_ms": 40.0, "decode_ms": 20.0 * n,
-                         "finish": "stop", "reused": min(self.REUSED, len(ids)), "hits": 9, "lookups": 10}
+                         "finish": "stop", "reused": self.claimed_reused(len(ids)), "hits": 9, "lookups": 10}
+
+
+class OverClaimingEngine(ClockedEngine):
+    """An engine whose DONE line claims more cached tokens than the prompt had, as the Mac's Inkling engine did on
+    its first answer (86 for a prompt of 25) - here always 61 more than the prompt."""
+
+    def claimed_reused(self, prompt_tokens):
+        return prompt_tokens + 61
 
 
 class UsageAndStatus(unittest.TestCase):
@@ -2372,6 +2383,45 @@ class UsageAndStatus(unittest.TestCase):
         finally:
             httpd.shutdown()
             httpd.server_close()
+
+
+class CachedTokensClamp(unittest.TestCase):
+    """What the conversation cache held is a PART of the prompt: an engine that claims more (the Mac's Inkling
+    engine: reused=86 for a prompt of 25) is clamped where the count is made, so no API shows cached_tokens
+    larger than prompt_tokens."""
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = OverClaimingEngine(tok, "</think>\n\nok", max_context=CTX)
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def request(self, path, body):
+        req = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                     headers={"Content-Type": "application/json", "anthropic-version": "2023-06-01"})
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return json.loads(r.read())
+
+    def test_openai_usage_is_clamped(self):
+        b = self.request("/v1/chat/completions", {"model": "x", "max_tokens": 5,
+                                                  "messages": [{"role": "user", "content": "hi"}]})
+        u, t = b["usage"], b["timings"]
+        self.assertGreater(self.engine.last["reused"], u["prompt_tokens"])   # the engine claimed more than the prompt
+        self.assertEqual(u["prompt_tokens_details"]["cached_tokens"], u["prompt_tokens"])
+        self.assertEqual(t["cache_n"], u["prompt_tokens"])
+        self.assertEqual(t["prompt_n"], 0)                          # nothing read: the whole prompt, clamped, "cached"
+        self.assertEqual(self.svc.v1_status()["last_timings"]["cache_n"], u["prompt_tokens"])
+
+    def test_anthropic_usage_is_clamped(self):
+        u = self.request("/v1/messages", {"model": "x", "max_tokens": 5,
+                                          "messages": [{"role": "user", "content": "hi"}]})["usage"]
+        self.assertEqual(u["input_tokens"], 0)                      # all of it "already held"
+        self.assertEqual(u["cache_read_input_tokens"], len(self.engine.last_prompt))
 
 
 class TimingsDrafts(unittest.TestCase):

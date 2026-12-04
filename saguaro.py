@@ -6613,8 +6613,10 @@ SERVER_KEYS = ("host", "api_key", "allow", "cors_origins", "mcp_servers", "idle_
 
 def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
     """A config the setup just wrote gets the install's server settings it lacks: its own from before the setup, else
-    (a new model) the most recently used other config's - SERVER_KEYS, the port unless --port is given, and for a new
-    config the reasoning effort.  `before`: {config path: its contents} ahead of the setup.  -> the keys taken."""
+    (a new model) the most recently used other config's - SERVER_KEYS, the port unless --port is given, and the
+    reasoning effort too (a setup again keeps the config's own from before - a hand-set effort is not reset to the
+    model's default; a new model takes the install's most recent one, as before).  `before`: {config path: its
+    contents} ahead of the setup.  -> the keys taken."""
     cfg = read_json(cfg_path)
     if not cfg:
         return []
@@ -6626,7 +6628,7 @@ def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
     took = [k for k in SERVER_KEYS if cfg.get(k) is None and src.get(k) is not None]
     if not getattr(a, "port", None) and isinstance(src.get("port"), int) and src["port"] != cfg.get("port"):
         took.append("port")
-    if own is None and src.get("reasoning_effort") and src["reasoning_effort"] != cfg.get("reasoning_effort"):
+    if src.get("reasoning_effort") and src["reasoning_effort"] != cfg.get("reasoning_effort"):
         took.append("reasoning_effort")
     if not took:
         return []
