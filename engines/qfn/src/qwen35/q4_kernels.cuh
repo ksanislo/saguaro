@@ -355,6 +355,142 @@ __global__ void k_attn_part_sel(const float* q, const uint8_t* kv, KvFmt f, cons
         pl[o] = l;
     }
 }
+/// kv_qk for the G query heads of KV head h at once (qs [G][256]): every head's sum in kv_qk's own order (the same
+/// bits), the record read once for the G heads.
+template <int G>
+__device__ __forceinline__ void kv_qk_g(const float (*qs)[256], const uint8_t* rec, const KvFmt& f, int h, int HD, float* a) {
+#pragma unroll
+    for (int g = 0; g < G; ++g) a[g] = 0.f;
+    if (!f.q8) {
+        const float* kp = (const float*) rec + (size_t) h * HD;
+        for (int i = 0; i < HD; ++i) {
+            const float k = kp[i];
+#pragma unroll
+            for (int g = 0; g < G; ++g) a[g] += qs[g][i] * k;
+        }
+        return;
+    }
+    if (f.kf16) {
+        const __half2* kp = (const __half2*) (rec + (size_t) h * HD * 2);
+        for (int i = 0; i < HD / 2; ++i) {
+            const float2 k2 = __half22float2(kp[i]);
+#pragma unroll
+            for (int g = 0; g < G; ++g) {
+                const float2 q2 = *(const float2*) &qs[g][2 * i];
+                a[g] += q2.x * k2.x + q2.y * k2.y;
+            }
+        }
+        return;
+    }
+    const int4* c = (const int4*) (rec + (size_t) h * HD);
+    const int GR = f.grp;
+    const float* sc = (const float*) (rec + f.ks) + h * (HD / GR);
+    for (int gr = 0; gr < HD / GR; ++gr) {
+        float s[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) s[g] = 0.f;
+        for (int w = 0; w < GR / 16; ++w) {
+            const int4 v = c[gr * (GR / 16) + w];
+            const int x[4] = {v.x, v.y, v.z, v.w};
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                const float x0 = (float) (int8_t) (x[k] & 0xff), x1 = (float) (int8_t) ((x[k] >> 8) & 0xff),
+                            x2 = (float) (int8_t) ((x[k] >> 16) & 0xff), x3 = (float) (int8_t) (x[k] >> 24);
+#pragma unroll
+                for (int g = 0; g < G; ++g) {
+                    const float4 qq = *(const float4*) &qs[g][gr * GR + w * 16 + 4 * k];
+                    s[g] += qq.x * x0 + qq.y * x1 + qq.z * x2 + qq.w * x3;
+                }
+            }
+        }
+        const float sg = sc[gr];
+#pragma unroll
+        for (int g = 0; g < G; ++g) a[g] += s[g] * sg;
+    }
+}
+/// k_attn_part_sel for the G query heads that share a KV head in one block: each selected cell's K and V read once
+/// for all G of them (not once per query head), the same bits as G blocks of k_attn_part_sel (kv_qk's order, the
+/// same 256-wide max / sum trees, the same value loop).  grid (n_chunk, n_rows * HKV), block 256, HD == 256.
+template <int G>
+__global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const uint8_t* kv, KvFmt f, const int32_t* sel,
+                                                         const int32_t* nsel, int cap, int t0, int H, int HKV, float scale,
+                                                         int n_chunk, float* pacc, float* pm, float* pl, RowSel rsel,
+                                                         const int32_t* pos0, const KvView* vw, int s0) {
+    constexpr int HD = 256;
+    __shared__ __align__(16) float qs[G][HD];
+    __shared__ float red[G][kChunkCells];
+    __shared__ float es[G][kChunkCells];
+    __shared__ int cid[kChunkCells];
+    const int c = blockIdx.x, tl = blockIdx.y / HKV, kvh = blockIdx.y % HKV;
+    const int t = t0 + tl;
+    const int n = nsel[t];
+    const int p0 = c * kChunkCells;
+    if (p0 >= n) return;
+    if (rsel.kv) kv = rsel.kv[rsel.slot[t]];
+    const int n_kv = (rsel.cell ? rsel.cell[t] : *pos0 + t) + 1;
+    const KvView* w = vw ? vw + (rsel.slot ? rsel.slot[t] : s0) : nullptr;
+    const int j = threadIdx.x;
+#pragma unroll
+    for (int g = 0; g < G; ++g) qs[g][j] = q[((size_t) t * H + kvh * G + g) * HD + j];
+    const bool live = p0 + j < n;
+    cid[j] = live ? sel[(size_t) t * cap + p0 + j] : 0;
+    __syncthreads();
+    float s[G];
+    if (live) {
+        kv_qk_g<G>(qs, kv_read(kv, w, f, cid[j], n_kv), f, kvh, HD, s);
+#pragma unroll
+        for (int g = 0; g < G; ++g) s[g] *= scale;
+    } else {
+#pragma unroll
+        for (int g = 0; g < G; ++g) s[g] = -INFINITY;
+    }
+    // block_max's tree for each head
+#pragma unroll
+    for (int g = 0; g < G; ++g) red[g][j] = s[g];
+    __syncthreads();
+    for (int st = kChunkCells / 2; st > 0; st >>= 1) {
+        if (j < st)
+#pragma unroll
+            for (int g = 0; g < G; ++g) red[g][j] = fmaxf(red[g][j], red[g][j + st]);
+        __syncthreads();
+    }
+    float mx[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) mx[g] = red[g][0];
+    __syncthreads();
+    // block_sum's tree
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const float e = live ? expf(s[g] - mx[g]) : 0.f;
+        es[g][j] = e;
+        red[g][j] = e;
+    }
+    __syncthreads();
+    for (int st = kChunkCells / 2; st > 0; st >>= 1) {
+        if (j < st)
+#pragma unroll
+            for (int g = 0; g < G; ++g) red[g][j] += red[g][j + st];
+        __syncthreads();
+    }
+    const int nn = min(kChunkCells, n - p0);
+    float acc[G];
+#pragma unroll
+    for (int g = 0; g < G; ++g) acc[g] = 0.f;
+    for (int k = 0; k < nn; ++k) {
+        const float v = kv_at(kv_read(kv, w, f, cid[k], n_kv), f, f.v, f.vs, kvh, HD, j);
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] += es[g][k] * v;
+    }
+#pragma unroll
+    for (int g = 0; g < G; ++g) {
+        const size_t o = (size_t) (tl * H + kvh * G + g) * n_chunk + c;
+        pacc[o * HD + j] = acc[g];
+        if (j == 0) {
+            pm[o] = mx[g];
+            pl[o] = red[g][0];
+        }
+    }
+}
 /// k_attn_merge for the selected cells: the chunks merged, times sigmoid(gate).  grid (n_rows), block HD.
 __global__ void k_attn_merge_sel(const float* pacc, const float* pm, const float* pl, const float* gate, const int32_t* nsel,
                                  int t0, int H, int n_chunk, float* out) {
