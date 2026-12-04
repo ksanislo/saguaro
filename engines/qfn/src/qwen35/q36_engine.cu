@@ -881,6 +881,12 @@ __global__ void __launch_bounds__(256) k_sgemm_nt(const float* __restrict__ W, c
 }
 
 /// out[i] = the sum of the split-K partials part[z][i] in order (deterministic), n values each.
+/// logits rows [n][V] = [lo rows [n][v1] | hi rows [n][V - v1]] (the head split over two GPUs, joined).
+__global__ void k_head_join(const float* lo, const float* hi, float* out, int v1, int V) {
+    const int r = blockIdx.y;
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < V; i += gridDim.x * blockDim.x)
+        out[(size_t) r * V + i] = i < v1 ? lo[(size_t) r * v1 + i] : hi[(size_t) r * (V - v1) + (i - v1)];
+}
 __global__ void k_sum_splits(const float* part, float* out, int64_t n, int splits) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
@@ -1232,6 +1238,8 @@ struct Model {
     std::vector<Layer> layers;
     const float* out_norm = nullptr;
     Mat head;
+    Mat head_lo;              // SAGUARO_Q36_HEAD_SPLIT: the head's first head_v1 rows on the GPU before the last (a copy)
+    int head_v1 = 0;
     const uint8_t* embd = nullptr;
     int embd_type = -1;
     size_t embd_row = 0;
@@ -2059,6 +2067,31 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         m.hch_down = lin("output_hc_down.weight", H, g.hc_lr);
         m.hch_up = lin("output_hc_up.weight", g.hc_lr, H);
         m.head = mat(gm.find("output.weight") ? "output.weight" : "token_embd.weight");
+        // SAGUARO_Q36_HEAD_SPLIT=f (a split, P2P between the last two GPUs): the GPU before the last computes the head's
+        // first f of the rows beside the last one's rest (a copy of them there; the last keeps the whole head for drafts)
+        if (const char* hv = std::getenv("SAGUARO_Q36_HEAD_SPLIT"); hv && m.n_split > 1 && m.peer_ok(m.n_split - 2, m.n_split - 1) &&
+                                                                     m.peer_ok(m.n_split - 1, m.n_split - 2)) {
+            const double f = std::atof(hv) > 0 && std::atof(hv) < 1 ? std::atof(hv) : 0.5;
+            const int V = (int) m.head.n_out;
+            const int v1 = (int) ((int64_t) (V * f) / 256 * 256);
+            const size_t rb = row_bytes(m.head.type, m.head.n_in);
+            if (v1 > 0 && v1 < V && rb > 0 && (rb * (size_t) v1) % 16 == 0) {
+                size_t s = 0;
+                const strata::TensorInfo* t = find(gm.find("output.weight") ? "output.weight" : "token_embd.weight", s);
+                CK(cudaSetDevice(m.n_split - 2));
+                uint8_t* d = nullptr;
+                CK(cudaMalloc(&d, rb * (size_t) v1));
+                CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), rb * (size_t) v1, cudaMemcpyHostToDevice));
+                m.head_lo = m.head;
+                m.head_lo.d = d;
+                m.head_lo.n_out = v1;
+                m.head_v1 = v1;
+                bytes += rb * (size_t) v1;
+                CK(cudaSetDevice(m.n_split - 1));
+                std::fprintf(stderr, "saguaro q36: the head split: rows 0 .. %d on GPU %d, the rest on GPU %d (SAGUARO_Q36_HEAD_SPLIT)\n",
+                             v1 - 1, m.n_split - 2, m.n_split - 1);
+            }
+        }
     } else {
         m.out_norm = f32("output_norm.weight");
         m.head = mat("output.weight");
@@ -4111,6 +4144,7 @@ struct Engine {
                 P->part_begin(*this, T);
                 P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
                 const bool last = P == parts.back();
+                const bool hsplit = last && P->hs_help && heads > 0 && heads <= kVerify;   // (the head split: after the graph)
                 run(*P, [&] {
                     P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, sg,
                                  verify);
@@ -4119,8 +4153,9 @@ struct Engine {
                     if (P->xmain4 && T <= kVerify)   // (the MTP block's seeds, on its GPU: the last)
                         CK(cudaMemcpyAsync(P->xmain4, P->x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, P->st));
                     P->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, P->hmain);
-                    if (heads > 0) P->head_rows(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
+                    if (heads > 0 && !hsplit) P->head_rows(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
                 });
+                if (hsplit) P->head_rows_split(P->hmain + (size_t) (T - heads) * N, heads, P->logits, P->pick);
                 prev = P;
             }
             if (pipe && heads > 0) {   // a pipelined window: its results read from the last GPU, nothing back on this stream
@@ -4152,6 +4187,61 @@ struct Engine {
         if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
     }
     /// logits [n][V] = W_out hn rows, and each row's greedy pick.
+    // ---- the head split (Model::head_lo): this engine (the last GPU) computes the head's rows v1 .. while hs_help (the GPU
+    // before it) computes rows 0 .. v1 - 1 on its own stream from a copy of the rows' hidden; the halves joined here and
+    // the argmax over the whole rows as before: the same logits and picks
+    Engine* hs_help = nullptr;
+    cudaStream_t hs_st = nullptr;                 // (the helper's) its own stream: beside its next window's layers
+    float *hs_h = nullptr, *hs_lo = nullptr;      // (the helper's) the rows' hidden, its half of the logits
+    void* hs_q8 = nullptr;
+    float *hs_lo_t = nullptr, *hs_hi = nullptr;   // (the last's) the helper's half copied here, its own half
+    cudaEvent_t ev_hs_ready = nullptr, ev_hs_taken = nullptr, ev_hs_done = nullptr;
+    void head_split_init(Engine& H) {
+        const auto& g = m->g;
+        const int V = (int) g.n_vocab, v1 = m->head_v1, N = (int) g.n_embd;
+        hs_help = &H;
+        CK(cudaSetDevice(H.dev));
+        CK(cudaStreamCreateWithFlags(&H.hs_st, cudaStreamNonBlocking));
+        H.hs_h = dalloc((size_t) kVerify * N);
+        H.hs_lo = dalloc((size_t) kVerify * v1);
+        CK(cudaMalloc(&H.hs_q8, K::native_q8_1_bytes(N, 1) * kVerify));
+        CK(cudaEventCreateWithFlags(&H.ev_hs_done, cudaEventDisableTiming));
+        CK(cudaSetDevice(dev));
+        hs_lo_t = dalloc((size_t) kVerify * v1);
+        hs_hi = dalloc((size_t) kVerify * (V - v1));
+        CK(cudaEventCreateWithFlags(&ev_hs_ready, cudaEventDisableTiming));
+        CK(cudaEventCreateWithFlags(&ev_hs_taken, cudaEventDisableTiming));
+    }
+    /// head_rows over n <= kVerify rows with the head split (this engine: the last GPU, current).
+    void head_rows_split(const float* hn, int n, float* lg, int32_t* pk) {
+        const auto& g = m->g;
+        const int V = (int) g.n_vocab, v1 = m->head_v1, N = (int) g.n_embd;
+        Engine& H = *hs_help;
+        const size_t qb = K::native_q8_1_bytes(N, 1);
+        CK(cudaEventRecord(ev_hs_ready, st));
+        CK(cudaSetDevice(H.dev));
+        CK(cudaStreamWaitEvent(H.hs_st, ev_hs_ready, 0));
+        CK(cudaStreamWaitEvent(H.hs_st, ev_hs_taken, 0));   // (its last half copied out before it is written again)
+        CK(cudaMemcpyPeerAsync(H.hs_h, H.dev, hn, dev, (size_t) n * N * 4, H.hs_st));
+        K::native_quantize_q8_1(H.hs_h, H.hs_q8, N * n, 1, H.hs_st);
+        for (int c0 = 0; c0 < n; c0 += 8)
+            K::native_mmvq(m->head_lo.type, m->head_lo.d, (const char*) H.hs_q8 + (size_t) c0 * qb, H.hs_lo + (size_t) c0 * v1, N,
+                           v1, std::min(8, n - c0), H.hs_st);
+        CK(cudaEventRecord(H.ev_hs_done, H.hs_st));
+        CK(cudaSetDevice(dev));
+        const Mat& hd = m->head;
+        const uint8_t* hi = hd.d + row_bytes(hd.type, hd.n_in) * (size_t) v1;
+        K::native_quantize_q8_1(hn, q8, N * n, 1, st);
+        for (int c0 = 0; c0 < n; c0 += 8)
+            K::native_mmvq(hd.type, hi, (const char*) q8 + (size_t) c0 * qb, hs_hi + (size_t) c0 * (V - v1), N, V - v1,
+                           std::min(8, n - c0), st);
+        CK(cudaStreamWaitEvent(st, H.ev_hs_done, 0));
+        CK(cudaMemcpyPeerAsync(hs_lo_t, dev, H.hs_lo, H.dev, (size_t) n * v1 * 4, st));
+        CK(cudaEventRecord(ev_hs_taken, st));
+        k_head_join<<<dim3(256, n), kThreads, 0, st>>>(hs_lo_t, hs_hi, lg, v1, V);
+        k_argmax<<<dim3(kArgBlocks, n), kThreads, 0, st>>>(lg, V, pk, amv, ami, false);
+        k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
+    }
     void head_rows(const float* hn, int n, float* lg, int32_t* pk) {
         const auto& g = m->g;
         mm(m->head, hn, lg, n);
@@ -8299,6 +8389,12 @@ int strata::qwen35::run(int argc, char** argv) {
     if (E.mtp_d > 0 && draft_vocab > 0 && draft_vocab < m.g.n_vocab)
         std::fprintf(stderr, "saguaro q36: MTP drafts among the first %d token ids (--draft-vocab; 0: all %lld)\n", draft_vocab,
                      (long long) m.g.n_vocab);
+    if (m.head_lo.d && E.parts.size() >= 1) {   // the head split: the GPU before the last helps the last one's head
+        Engine& T = E.tail();
+        Engine& H = E.parts.size() >= 2 ? *E.parts[E.parts.size() - 2] : E;
+        T.head_split_init(H);
+        CK(cudaSetDevice(E.dev));
+    }
     if (moe_split && !m.hybrid && E.n_sess > 1) {
         // pipelined windows: up to one lane a GPU (SAGUARO_Q36_PIPE=n lanes, 0: off), each GPU's part of a lane's window a
         // graph (SAGUARO_Q36_PIPE_GRAPHS=0: eager)
