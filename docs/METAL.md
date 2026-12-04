@@ -31,7 +31,14 @@ UD-IQ3_XXS at 256K (every expert on the GPU), with UD-Q4_K_XL offered at 128K (a
 other engines: every turn saved to the model's `var/sessions`, a displaced one parked in RAM, a restore point at each
 turn boundary (a 29.5K-token conversation reads back from disk in about 0.6 s where reading it again takes about a
 minute). On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
-with two at once. No pictures or live Turbo on the Mac yet.
+with two at once. No live Turbo on the Mac yet.
+
+**Pictures (Qwen4):** with the mmproj (`mmproj-F16.gguf`, 0.9 GB, downloaded by the setup unless `--no-vision`) the setup
+builds `vision-qfn` beside the engine against the same libllama / libmtmd and runs it resident on the GPU; the engine
+gets `--vision` and its plan leaves the reader's ~1.2 GB out (`--reserve-gib 4.2`). UD-IQ3_XXS at 256K still keeps every
+expert on the GPU. On an M2 Max 32 GB an 800 x 600 picture (475 picture tokens) is read in about 0.75 s, the prompt at
+about 500 tokens/s, and the answer comes at the same ~45-63 tokens/s as text. The engine's greedy tokens match llama.cpp's
+own mtmd path. A conversation with pictures is parked in RAM, but it is not saved to `var/sessions` yet.
 
 **Drafting (Qwen4):** with every expert on the GPU the setup adds `--mtp 1`: a conversation decoding alone drafts one
 token a step with the MTP block inside the model file (`blk.40`, llama.cpp's MTP draft context) and checks it in a

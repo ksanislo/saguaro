@@ -17,6 +17,9 @@ half runs on the CPU only and is cached in --xcheck-work (--xcheck-llama-only ru
 
     vision_smoke.py --gguf SHARD1.gguf --mmproj mmproj-F16.gguf [--gpu 0] [--port 8092] [--vision-exe vision-qfn]
                     [--vision-gpu N] [--xcheck] [--q36 build/strata-q36] [--dry-run]
+    vision_smoke.py --config saguaro-qwen4-35b-a3b-ud-iq3_xxs-metal.json [--port 8092]
+                    (a setup-written config as it is - the Mac's saguaro-qwen4-metal with its vision-qfn - on the
+                    spare port, its log and saved conversations in the work folder)
 
 Exit 0 when every item passes.
 """
@@ -211,8 +214,9 @@ def xcheck(a, work: pathlib.Path, vocab: int = 248320) -> bool:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=pathlib.Path, default=ROOT)
-    ap.add_argument("--gguf", type=pathlib.Path, required=True)
-    ap.add_argument("--mmproj", type=pathlib.Path, required=True)
+    ap.add_argument("--gguf", type=pathlib.Path, default=None)
+    ap.add_argument("--mmproj", type=pathlib.Path, default=None)
+    ap.add_argument("--config", type=pathlib.Path, default=None, help="a setup-written config (with its vision entry)")
     ap.add_argument("--exe", type=pathlib.Path, default=None, help="saguaro-qfn (default: ROOT/build-q4-sm75/saguaro-qfn)")
     ap.add_argument("--vision-exe", type=pathlib.Path, default=None,
                     help="vision-qfn (default: ROOT/build-vision-qfn/bin/vision-qfn)")
@@ -234,6 +238,8 @@ def main() -> int:
     ap.add_argument("--write-pngs", type=pathlib.Path, default=None, help="write the test pictures there and stop")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
+    if a.config is None and (a.gguf is None or a.mmproj is None):
+        ap.error("--gguf and --mmproj, or --config")
     root = a.root.resolve()
     if a.write_pngs:
         a.write_pngs.mkdir(parents=True, exist_ok=True)
@@ -262,6 +268,12 @@ def main() -> int:
            "env": {"SAGUARO_NO_LARGEPAGES": "1"}, "cwd": str(root / "engines" / "qfn"), "tokenizer": str(tok),
            "model_name": "Qwen4-35B-A3B-vision-smoke", "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")],
            "port": a.port, "log": str(work / "server.log"), "vision": vision}
+    if a.config is not None:   # (the setup's config: only the port, the log and the saved conversations moved)
+        cfg = json.loads(a.config.read_text(encoding="utf-8"))
+        cfg.update(port=a.port, log=str(work / "server.log"))
+        if "--session-dir" in cfg["args"][:-1]:
+            cfg["args"][cfg["args"].index("--session-dir") + 1] = str(work / "sessions")
+        a.tokenizer = pathlib.Path(cfg["tokenizer"])
     cfg_path = work / "qwen4-vision-smoke.json"
     server = [a.python, str(root / "serve" / "server.py"), "--config", str(cfg_path), "--port", str(a.port),
               "--host", "127.0.0.1"]
