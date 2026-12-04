@@ -221,6 +221,23 @@ void run() {
         rows = rows && lay.cell_row[c] == want;
     }
     check(rows, "layout: picture rows land on their <|image_pad|> cells in order, text cells take none");
+    // the engine's picture map: one table over the context, every GPU's the same (a split's MTP block on the last
+    // GPU reads the rows where the block runs); a chunk's forward takes its rows from the table at its first cell
+    {
+        const int64_t ctx = (int64_t) ids.size() + 16;
+        const std::vector<int32_t> map = R::picture_map(lay.cell_row, ctx);
+        bool tbl = map.size() == (size_t) ctx;
+        for (size_t c = 0; c < ids.size() && tbl; ++c) tbl = tbl && map[c] == lay.cell_row[c];
+        for (size_t c = ids.size(); c < (size_t) ctx; ++c) tbl = tbl && map[c] == -1;
+        check(tbl, "picture map: the prompt's cell -> row over the context, -1 after (every GPU's the same table)");
+        bool win = true;
+        for (size_t c0 = 0; c0 < ids.size(); c0 += 5)
+            for (size_t c = c0; c < std::min(c0 + (size_t) 5, ids.size()); ++c) win = win && map[c] == lay.cell_row[c];
+        check(win, "picture map: a chunk's window (the table at its first cell) == the rows its cells take");
+        const std::vector<int32_t> cut = R::picture_map(lay.cell_row, 4);
+        check(cut.size() == 4 && cut[0] == lay.cell_row[0] && cut[3] == lay.cell_row[3],
+              "picture map: a context shorter than the prompt keeps the prompt's first cells");
+    }
     R::PicLayout bad;
     check(!R::picture_layout(ids, kPad, {{6, 3, 2}}, bad).empty(), "layout: more pictures in the prompt than rows -> error");
     check(!R::picture_layout(ids, kPad, {{6, 3, 2}, {8, 2, 4}, {4, 2, 2}}, bad).empty(), "layout: rows left over -> error");

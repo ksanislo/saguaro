@@ -194,6 +194,15 @@ inline bool ple_picture_ids(int32_t* toks, int T, const std::vector<int32_t>& ce
     }
     return any;
 }
+/// The engine's picture map as one table over the whole context: out[c] = cell_row[c] for the prompt's cells, -1
+/// after (a text cell takes no row).  Every engine holds the same table - a chunk of cells c0 .. c0 + T - 1 takes
+/// its rows from table + c0 (k_put_rows) - so a split's last GPU, where the MTP block's embedding pass runs, reads
+/// exactly the rows the first GPU does.
+inline std::vector<int32_t> picture_map(const std::vector<int32_t>& cell_row, int64_t ctx) {
+    std::vector<int32_t> out((size_t) ctx, -1);
+    for (size_t c = 0; c < cell_row.size() && (int64_t) c < ctx; ++c) out[c] = cell_row[c];
+    return out;
+}
 /// ggml's IMROPE stream of rotary pair `sector` (ggml_mrope_cache_init, is_imrope): 0 t, 1 h, 2 w, 3 e.
 inline int imrope_stream(int sector, const int sections[4]) {
     if (sector % 3 == 1 && sector < 3 * sections[1]) return 1;

@@ -2664,8 +2664,8 @@ struct Engine {
     int32_t* d_delta = nullptr;         // device scalar: the current session's rotary offset (decode graphs read it)
     float* d_img = nullptr;             // the request's picture rows [n][N]
     size_t img_cap = 0;                 // floats
-    int32_t* d_map = nullptr;           // [tmax] a chunk's row -> picture row (or -1)
-    int32_t* h_map = nullptr;           // pinned
+    int32_t* d_map = nullptr;           // [ctx] the request's cell -> picture row (or -1: text); every engine's the
+                                        // same table (q4ref::picture_map), a chunk reads it at its first cell
     bool map_on = false;                // this forward's embeddings take picture rows
     std::vector<int32_t> img_map;       // the request's cell -> picture row (-1: text)
     int64_t img_prompt_cells = 0;       // the request's prompt length: cells below it use the table
@@ -3212,8 +3212,7 @@ struct Engine {
         }
         if (vision) {
             d_mtab = dalloc_t<int32_t>((size_t) ctx * 3);
-            d_map = dalloc_t<int32_t>(T);
-            CK(cudaHostAlloc((void**) &h_map, T * sizeof(int32_t), cudaHostAllocDefault));
+            d_map = dalloc_t<int32_t>((size_t) ctx);
         }
         d_delta = dalloc_t<int32_t>(1);
         vram().take("buffers: batch tables, batch drafting, pictures");
@@ -4113,7 +4112,7 @@ struct Engine {
             auto embed = [&] {
                 pmk(kPrEmbed);
                 K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
-                if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
+                if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map + p0, N);   // a picture's cells take its rows
                 const int64_t n = (int64_t) T * g.hc * N;
                 k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
             };
@@ -4180,7 +4179,7 @@ struct Engine {
             return;
         }
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, x, st);
-        if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map, N);   // a picture's cells take its rows
+        if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(x, d_img, d_map + p0, N);   // a picture's cells take its rows
         k_rms<<<T, kThreads, 0, st>>>(x, m->layers[0].attn_norm, h, N, m->eps);   // later layers: from k_moe_out
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const bool last = l + 1 == m->layers.size();
@@ -4311,7 +4310,7 @@ struct Engine {
             if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && lmmq(m->layers.size())) stream_begin({(int) m->layers.size()});
             tr(2, "MTP block (%d rows): embedding, [e | h] rows", T);
             K::iq_embed_rows(m->embd_type, m->embd_mtp, m->embd_row, tok_m, T, N, y, st);
-            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // (a picture prompt's chunk: its rows)
+            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map + p0, N);   // (a picture prompt's chunk: its rows)
             k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, h, N, m->eps);
             k_mtp_cat<<<dim3(HC, T), kThreads, 0, st>>>(h, seeds, nA < 0 ? T : nA, seedsB, m->mtp_hnorm, mcat4, N, m->eps);
             tr(2, "MTP block (%d rows): eh_proj", T);
@@ -4332,7 +4331,7 @@ struct Engine {
         const int N = (int) g.n_embd;
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && lmmq(m->layers.size())) stream_begin({(int) m->layers.size()});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
-        if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
+        if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map + p0, N);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
         k_rms_ld<<<T, kThreads, 0, st>>>(seeds, N, m->mtp_hnorm, mtp_cat + N, 2 * N, N, m->eps);      // [... | h]
         mm(m->eh_proj, mtp_cat, x, T);
@@ -4603,11 +4602,30 @@ struct Engine {
         img_prompt_cells = n_prompt;
         img_active = true;
         set_delta(delta);
+        // the cell -> row table over the whole context, every GPU's the same: a chunk's forward takes its rows from
+        // the table at its first cell (k_put_rows at d_map + p0), so the MTP block on a split's last GPU reads the
+        // prompt's picture rows exactly as the one card does
+        const std::vector<int32_t> map = strata::qwen35::q4ref::picture_map(cell_row, ctx);
+        CK(cudaMemcpy(d_map, map.data(), (size_t) ctx * 4, cudaMemcpyHostToDevice));
         for (Engine* P : parts) {   // --split-gpus: every GPU's layers rotate by the same table and offset
             CK(cudaSetDevice(P->dev));
             CK(cudaMemcpy(P->d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(P->d_map, map.data(), (size_t) ctx * 4, cudaMemcpyHostToDevice));
             P->img_prompt_cells = n_prompt;
             P->set_delta(delta);
+        }
+        if (!parts.empty() && m->has_mtp) {
+            // the MTP block's engine (a split's last GPU): its embedding pass over a picture's prompt chunk reads the
+            // rows too (forward_mtp's k_put_rows) - the rows where the block runs, not only on the first GPU
+            Engine& M = tail();
+            CK(cudaSetDevice(M.dev));
+            if (need > M.img_cap) {
+                CK(cudaDeviceSynchronize());
+                if (M.d_img) CK(cudaFree(M.d_img));
+                CK(cudaMalloc((void**) &M.d_img, need * 4));
+                M.img_cap = need;
+            }
+            CK(cudaMemcpy(M.d_img, rows.data(), need * 4, cudaMemcpyHostToDevice));
         }
         if (!parts.empty()) CK(cudaSetDevice(dev));
     }
@@ -4622,26 +4640,25 @@ struct Engine {
             CK(cudaSetDevice(P->dev));
             P->img_prompt_cells = 0;
             P->mtab_now = nullptr;
+            P->map_on = false;
             P->set_delta(0);
         }
         if (!parts.empty()) CK(cudaSetDevice(dev));
     }
     /// A forward over the cells [c0, c0 + T): the picture rows of its cells, and the table when it is a prompt's.
+    /// The rows themselves are the request's table (d_map, every engine's the same) read at the chunk's first cell;
+    /// this only says whether the chunk has picture cells (map_on) and whether its positions come from the table.
     void chunk_pictures(int64_t c0, int T) {
         mtab_now = nullptr;
         map_on = false;
         if (!img_active) return;
         if (c0 < img_prompt_cells) mtab_now = d_mtab;
-        bool any = false;
         for (int j = 0; j < T; ++j) {
             const int64_t c = c0 + j;
-            const int32_t v = c < (int64_t) img_map.size() ? img_map[(size_t) c] : -1;
-            h_map[j] = v;
-            any = any || v >= 0;
-        }
-        if (any) {
-            CK(cudaMemcpyAsync(d_map, h_map, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            map_on = true;
+            if (c < (int64_t) img_map.size() && img_map[(size_t) c] >= 0) {
+                map_on = true;
+                break;
+            }
         }
     }
 
@@ -4755,7 +4772,11 @@ struct Engine {
             if (mtp_pass && m->q4) {
                 Engine& M = mtp_eng();   // (a split: the last GPU, whose x holds the chunk's residual rows)
                 if (&M != this) CK(cudaSetDevice(M.dev));
+                // (a split: the block's embedding pass takes this chunk's picture rows too - the flag this engine's
+                // chunk_pictures made; the rows and the map are the block engine's own, set_images gave them to it)
+                if (&M != this) M.map_on = map_on;
                 M.mtp_prompt(toks + i, T, pos);
+                if (&M != this) M.map_on = false;
                 if (&M != this) CK(cudaSetDevice(dev));
             } else if (mtp_pass) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
