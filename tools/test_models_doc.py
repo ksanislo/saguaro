@@ -79,7 +79,7 @@ OFFERED = {
     "ik2": [("ik2", k) for k in Q.IK2_QUANTS if maya.ik2_published(k)],
     "ling": [("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"],
     "ernie": [("ernie", k) for k in maya.ERNIE_QUANTS],
-    "qwen4": [("qwen4", f"{m}-{q}") for m in maya.Q4F.released() for q in maya.Q4F.model(m)["quants"]],
+    "qwen4": [("qwen4", f"{m}-{q}") for m in maya.Q4F.released() for q in maya.Q4F.offered(m)],
 }
 DOC_NAMES.update({("qwen4", f"{m}-{q}"): e["quants"][q]["type"] for m, e in maya.Q4F.models().items()
                   for q in e["quants"]})

@@ -81,8 +81,14 @@ def request(case):
 
 
 class Template(unittest.TestCase):
-    def test_is_the_prs(self):
-        self.assertIn("Supported efforts are xhigh, high, low and off", TEMPLATE.read_text(encoding="utf-8"))
+    def test_is_qwens(self):
+        """Qwen/Qwen4-35B-A3B's tokenizer-compat/chat_template.jinja (revision c06f0c19, line endings LF)."""
+        src = TEMPLATE.read_text(encoding="utf-8")
+        self.assertIn("Supported efforts are xhigh, high, low and off", src)
+        self.assertIn("set think_completion = reasoning + '</think>'", src)
+        ref = ROOT / "ref-qwen4-35b" / "tokenizer-compat-chat_template.jinja"
+        if ref.is_file():
+            self.assertEqual(src, ref.read_text(encoding="utf-8").replace("\r\n", "\n"))
 
     def test_detected(self):
         t = template()

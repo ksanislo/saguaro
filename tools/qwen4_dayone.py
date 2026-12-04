@@ -224,6 +224,12 @@ def main(argv=None) -> int:
     repo = None if local.is_dir() else a.source
     key = model_key(local if local.is_dir() else None, repo, a.model)
     m = F.model(key)
+    if F.published(key) and not a.dry_run:
+        raise SystemExit(f"{m['name']} is published as GGUF ({m['gguf']['repo']}): nothing to convert - "
+                         f"./saguaro.sh --setup --model qwen4-{key} downloads it")
+    if F.published(key):
+        plan.say(f"{m['name']} is published as GGUF ({m['gguf']['repo']}): the setup downloads it; the steps below "
+                 "are what a conversion of your own would run")
     quants = [q.strip().lower() for q in a.quants.split(",")] if a.quants else list(m["quants"])
     for q in quants:
         if q not in m["quants"]:

@@ -64,15 +64,44 @@ def quant_type(key: str, quant: str) -> str:
     return model(key)["quants"][quant]["type"]
 
 
+def published(key: str) -> bool:
+    """The model's GGUFs are on Hugging Face (its catalog "gguf": the setup downloads them, nothing is converted)."""
+    return bool(model(key).get("gguf"))
+
+
+def files(key: str, quant: str) -> list:
+    """A published quant's files [(name, size, sha256)] in order: the model, then its n-gram (engram) table."""
+    return [(n, v[0], v[1]) for n, v in (model(key)["quants"][quant].get("files") or {}).items()]
+
+
+def offered(key: str) -> list:
+    """The quants the setup's question lists (a published quant marked "offer": false is taken by its id only)."""
+    return [q for q, e in model(key)["quants"].items() if e.get("offer", True)]
+
+
 def file_name(key: str, quant: str) -> str:
-    """The quant's GGUF as tools/qwen4_dayone.py writes it: <Name>-<TYPE>.gguf."""
-    return f"{model(key)['name']}-{quant_type(key, quant)}.gguf"
+    """The quant's model GGUF: a published one's first shard, else <Name>-<TYPE>.gguf (tools/qwen4_dayone.py's)."""
+    fs = files(key, quant)
+    return fs[0][0] if fs else f"{model(key)['name']}-{quant_type(key, quant)}.gguf"
+
+
+def engram_gib(key: str, quant: str) -> float:
+    """The quant's n-gram (engram) table: its shard 2, read on demand from RAM / the page cache, never VRAM."""
+    return sum(f[1] for f in files(key, quant)[1:]) / GIB
+
+
+def quant_bytes(key: str, quant: str) -> float:
+    """What a quant is ordered by: its model file's size, else its nominal bits."""
+    fs = files(key, quant)
+    return fs[0][1] if fs else model(key)["quants"][quant]["bpw"] * 1e9
 
 
 def weights_gib(key: str, quant: str, gguf: Path | None = None) -> float:
     """The quant's weights: its file's size when it exists, else parameters x nominal bits."""
     if gguf is not None and Path(gguf).is_file():
         return Path(gguf).stat().st_size / GIB
+    if files(key, quant):
+        return files(key, quant)[0][1] / GIB
     m = model(key)
     return m["params_b"] * 1e9 * m["quants"][quant]["bpw"] / 8 / GIB
 
@@ -184,16 +213,22 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
                 "why": f"{name}: {w:.1f} GB of weights over {n} card(s), about {need:.1f} GB each"}
     experts = w - dense
     room = sum(c - need for c in cards)
-    if room >= experts:
-        return {**out, "runs": True, "where": "vram", "why": f"{name}: every expert in VRAM ({w:.1f} GB in all)"}
+    eg = engram_gib(key, quant)
+    tier = max(0.0, ram_gb - RAM_SPARE_GB)
     if ram_gb and ram_gb < dense + RAM_SYSTEM_GIB:
         return {**out, "runs": False, "where": None,
                 "why": f"{name} needs at least {dense + RAM_SYSTEM_GIB:.0f} GB of RAM ({ram_gb:.0f} here)"}
-    tier = max(0.0, ram_gb - RAM_SPARE_GB)
+    left = tier - max(0.0, experts - room)             # (RAM left for the n-gram table after the experts)
+    table = "" if not eg else (f"; its {eg:.0f} GB n-gram table in RAM" if left >= eg else
+                               f"; its {eg:.0f} GB n-gram table read from the SSD on demand")
+    out["engram_gib"] = round(eg, 1)
+    if room >= experts:
+        return {**out, "runs": True, "where": "vram",
+                "why": f"{name}: every expert in VRAM ({w:.1f} GB in all){table}"}
     if room + tier >= experts:
         return {**out, "runs": True, "where": "ram",
                 "why": f"{name}: {room:.0f} GB of experts in VRAM, {experts - room:.0f} GB "
-                       + ("computed on the CPU from RAM" if runtime(key, path) else "in a RAM tier")}
+                       + ("computed on the CPU from RAM" if runtime(key, path) else "in a RAM tier") + table}
     return {**out, "runs": True, "where": "ssd",
             "why": f"{name}: {experts - room - tier:.0f} GB of experts read from the SSD as they route (slow)"}
 
@@ -220,8 +255,11 @@ def layer_split(key: str, cards: list) -> str | None:
 
 
 def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
-    """The largest offered quant that runs without the SSD, else the smallest that runs at all, else None."""
-    qs = sorted(model(key)["quants"], key=lambda q: model(key)["quants"][q]["bpw"], reverse=True)
+    """The quant the setup recommends: the largest offered one up to the model's default that runs without the
+    SSD (the default itself where it does - a larger one only by choice), else the smallest that runs, else None."""
+    top = quant_bytes(key, model(key)["default_quant"])
+    qs = sorted((q for q in offered(key) if quant_bytes(key, q) <= top), key=lambda q: quant_bytes(key, q),
+                reverse=True)
     fits = [(q, fit(key, q, cards, ram_gb, backend)) for q in qs]
     good = [q for q, f in fits if f["runs"] and f["where"] != "ssd"]
     if good:
@@ -231,19 +269,23 @@ def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> s
 
 
 def table() -> str:
-    """The docs' table: each model's default and largest quant on each machine of HARDWARE."""
+    """The docs' table: each model's offered quants on each machine of HARDWARE (a published quant's size: its
+    model file + its n-gram table, GB)."""
     mark = {"vram": "VRAM", "ram": "VRAM + RAM", "ssd": "slow (SSD)", None: "-"}
     cols = list(HARDWARE)
     rows = ["| | " + " | ".join(cols) + " |", "| :-- |" + " :-: |" * len(cols)]
     for key, m in models().items():
-        for q in m["quants"]:
+        for q in offered(key):
             cells = []
             for h in cols:
                 hw = HARDWARE[h]
                 cards = hw["cards"][:hw.get("peer", MAX_GROUP)] if m["kind"] != "moe" else hw["cards"]
                 f = fit(key, q, cards, hw["ram"], hw["backend"])
                 cells.append(mark[f["where"]] if f["runs"] else ("no engine" if hw["backend"] == "metal" else "-"))
-            rows.append(f"| {m['name']} {m['quants'][q]['type']} (~{weights_gib(key, q):.0f} GB) | "
+            eg = engram_gib(key, q) * GIB / 1e9
+            size = (f"{weights_gib(key, q) * GIB / 1e9:.1f} + {eg:.1f} GB" if eg else
+                    f"~{weights_gib(key, q):.0f} GB")
+            rows.append(f"| {m['name']} {m['quants'][q]['type']} ({size}) | "
                         + " | ".join(cells) + " |")
     return "\n".join(rows)
 

@@ -24,7 +24,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [Inkling 2 Mini](#inkling-2-mini)
 - [ERNIE-5.5-Flash](#ernie-55-flash)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
-- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (not released yet: the entries wait for the weights)
+- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (Qwen4-35B-A3B; the 27B and a Flash-sized one when released)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## All models at a glance
@@ -358,53 +358,76 @@ Its settings: [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); the inst
 
 ## Qwen4 (saguaro-qfn)
 
-**Qwen4** (Qwen; the qwen4exp graph that Qwen3.8-Flash-Next first showed, llama.cpp PR 33626) on the same engine,
-`saguaro-qfn`. Not released yet: the setup lists the family and offers a model once `tools/qwen4/models.json` names
-its repo (`"repo"`, `"released": true` - the one change release day needs per model). No GGUF is published, so the
-setup makes the files on your PC from Qwen's own repo with `tools/qwen4_dayone.py` - download (`HF_TOKEN` for a gated
-repo), convert with llama.cpp's `convert_hf_to_gguf` at PR 33626 (pinned there), quantize - or takes a GGUF of yours
-in place (`--gguf-dir`).
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; Apache 2.0; 35 B parameters, 3 B active - 8 of
+256 experts and a shared one a token - plus a 20 B n-gram ("engram") embedding at layer 2 and a 2 B MTP layer; a native
+1M context) on `saguaro-qfn`, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), pinned and
+sha256-checked: `./setup.sh --model qwen4-35b-a3b` (UD-Q4_K_XL, the default) or `--model qwen4-35b-a3b-ud-iq2_xxs`
+and so on. The dense Qwen4-27B and a Flash-sized Qwen4 are listed but not released yet; when they are, the setup
+offers them from `tools/qwen4/models.json` (`tools/qwen4_dayone.py` converts a repo that has no GGUFs).
 
-| Model | Kind | Engine path | Quants (default first) | --model id |
-| --- | --- | --- | --- | --- |
-| Qwen4-35B-A3B | MoE: 40 layers, 512 experts (10 a token), hidden 2048 | runtime, one GPU | Q4_K_M · Q8_0 | `qwen4-35b-a3b` / `-q8_0` |
-| Qwen4-27B | dense: FF 12288, every weight on the cards | runtime, split across a peer group | Q4_K_M · Q6_K · Q8_0 | `qwen4-27b` / `-q6_k` / `-q8_0` |
-| Qwen4-Flash (placeholder name) | MoE, Flash-Next sized: 48 layers, 512 experts, hidden 2560 | the file decides | Q4_K_M · Q8_0 | `qwen4-flash` |
+Each quant is a folder of two files: the model, and its n-gram table (`-00002-of-00002`, 11.5 GB for UD-IQ1_M to
+UD-Q4_K_XL, 15.4 GB for the Q5 ones, 21.8 GB for UD-Q6_K_XL and UD-Q8_K_XL). The table is looked up a few rows a token:
+it stays in RAM / the page cache and never takes VRAM - with too little RAM it is read from the SSD on demand. The
+repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...) to swap in by hand;
+no quant needs them.
 
-`saguaro-qfn` picks its path from the GGUF's dimensions, and the setup asks it (`saguaro-qfn --print-path <file>`:
-one JSON line - compiled, runtime or refused, with the reason): **compiled** - Flash-Next's exact shape on the QFN
-engine itself, with its pack, several answers at once and the layer split; **runtime** - every other size (a
-Flash-sized Qwen4 with a 256-wide indexer too) on the engine's general driver: no pack (the experts are repacked at
-load), several conversations at once (`"parallel"`, the engine's `--batch`), no pictures. A MoE runs on one GPU there,
-the experts that do not fit computed on the CPU; a dense model splits across the cards of one peer group
-(`--split-gpus N`; on a two-socket box the cards of one socket, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
-while split (a dense file with an n-gram table stays on one card). No drafter for any Qwen4 yet. `SAGUARO_QWEN4_PATH=runtime` (the config's env) puts a Flash-Next-sized file without the
-n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the linear-attention output gate to SiLU,
-should Qwen4's turn out not to be the sigmoid one.
+| Files (`--model qwen4-35b-a3b-<quant>`) | Model + n-gram table | |
+| --- | ---: | --- |
+| UD-IQ1_M | 10.8 + 11.5 GB | the smallest |
+| UD-IQ2_XXS | 11.9 + 11.5 GB | all of it on one 16 GB card (T4, RX 9070 XT) |
+| UD-IQ2_M | 15.1 + 11.5 GB | |
+| UD-IQ3_XXS | 17.2 + 11.5 GB | |
+| UD-Q3_K_XL | 19.4 + 11.5 GB | |
+| UD-IQ4_XS | 20.5 + 11.5 GB | all of it on a 24 GB card (P40) |
+| **UD-Q4_K_XL** | 24.7 + 11.5 GB | the default |
+| UD-Q5_K_XL | 27.8 + 15.4 GB | |
+| UD-Q6_K_XL | 30.5 + 21.8 GB | |
+| UD-Q8_K_XL | 40.5 + 21.8 GB | |
 
-Where each one fits (`python tools/qwen4_fit.py --table`; estimated from the parameter count until the files exist,
-then from their size - VRAM: all of it on the cards; VRAM + RAM: the experts that do not fit in a pinned RAM tier;
-slow (SSD): some experts read from the SSD as they route; -: does not fit):
+(The repo's other quants - UD-IQ1_S, UD-IQ2_XS, UD-IQ2_S, UD-IQ3_S, UD-IQ4_NL, UD-Q2_K_XL, UD-Q4_K_S, UD-Q4_K_M,
+UD-Q5_K_S, UD-Q5_K_M, UD-Q6_K - are taken by their id too, not listed in the question.)
+
+Where each one fits (`python tools/qwen4_fit.py --table`; the files' sizes - VRAM: every expert on the card; VRAM + RAM:
+the experts that do not fit computed on the CPU from RAM; slow (SSD): some experts read from the SSD; -: does not fit):
 
 | | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: |
-| Qwen4-35B-A3B Q4_K_M (~20 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B Q8_0 (~35 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-35B-A3B UD-IQ1_M (10.8 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-Q3_K_XL (19.4 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ4_XS (20.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B UD-Q5_K_XL (27.8 + 15.4 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B UD-Q6_K_XL (30.5 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B UD-Q8_K_XL (40.5 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
 | Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |
 | Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
 | Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | slow (SSD) | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
 
-- **What it needs:** a MoE model keeps its dense weights and a K/V window on the cards and its experts where they
-  fit (VRAM, then RAM, then the SSD), as Qwen3.8-Flash-Next does; the dense 27B has no experts to stream - all of it
-  must fit in VRAM: one 24 GB card for Q4_K_M / Q6_K, or two 16 GB cards of one socket. Its context menu: 32768 to 262144 tokens, 65536
-  by default. Linux only (NVIDIA up to four cards, or one AMD GPU); no Mac engine for it yet.
-- **Thinking and tools:** Qwen4's template writes `<think>` + reasoning + `</think>` with no separators; the levels
-  are xhigh / high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high,
-  `none` / `off` thinking off). Tool calls are Qwen's `<function=...>` form; tool results are a `tool` turn of their own.
-- **Text only:** Qwen4's vision tower (27 layers, 1152 wide, patch 16, axial RoPE) is not in llama.cpp yet, so the
-  setup converts the text model and says so; no drafter yet either.
+- **Engine paths:** `saguaro-qfn` picks its path from the GGUF and the setup asks it (`saguaro-qfn --print-path
+  <file>`: one JSON line - compiled, runtime or refused, with the reason). Qwen4-35B-A3B runs on the **runtime** path:
+  no pack (the experts are repacked at load), one GPU (the experts that do not fit computed on the CPU), several
+  conversations at once (`"parallel"`, the engine's `--batch`). A dense Qwen4 splits across the cards of one peer group
+  (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
+  while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
+  a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
+  linear-attention output gate to SiLU.
+- **What it needs:** its context menu: 32768 to 1048576 tokens, 65536 by default (its native 1M). Linux, NVIDIA (one
+  GPU for the 35B) or one AMD GPU; no Mac engine for it yet.
+- **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
+  `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
+  high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`
+  thinking off). Tool calls are Qwen's `<function=...>` form; tool results are a `tool` turn of their own. Its
+  tokenizer is tiktoken's (`ignore_merges`: the `qwen4` pre-tokenizer). Sampling: Qwen's thinking set (temperature
+  1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
+  those in the chat settings, the server does not switch sampling by thinking mode.
+- **Drafting and pictures:** the MTP drafter is a file of its own (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB) - the
+  setup downloads it and keeps drafting off until the engine drafts with it; the vision tower (`mmproj-F16.gguf`)
+  waits for a Qwen4 picture reader, so the model reads text only for now.
 
 ## ERNIE-5.5-Flash
 

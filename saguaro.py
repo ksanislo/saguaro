@@ -9460,12 +9460,11 @@ QWEN4_DAYONE = ROOT / "tools" / "qwen4_dayone.py"
 
 def qwen4_about() -> str:
     rel = [Q4F.model(k)["name"] for k in Q4F.released()]
-    return ("Qwen's Qwen4 family on saguaro-qfn (the qwen4exp graph Qwen3.8-Flash-Next showed): Qwen4-35B-A3B (MoE, 3B "
-            "active a token: one 16 GB card with the experts that do not fit in RAM) and Qwen4-27B (dense: all of it "
-            "in VRAM - one 24 GB card or two 16 GB ones), and the Flash-sized Qwen4 when it is out - made on this PC from "
-            "Qwen's own repo (download, convert, quantize: tools/qwen4_dayone.py); NVIDIA and AMD on Linux; thinking "
-            "levels and tool calls; text only (no Qwen4 picture reader in llama.cpp yet). Released: "
-            + (", ".join(rel) if rel else "none yet") + ".")
+    return ("Qwen's Qwen4-35B-A3B (MoE, 3B active a token, plus a 20B n-gram table kept in RAM) on saguaro-qfn, in "
+            "unsloth's GGUFs (UD-IQ1_M 22 GB to UD-Q8_K_XL 62 GB with the table; UD-Q4_K_XL, 36 GB, the default): one "
+            "GPU - the experts that do not fit computed on the CPU (UD-IQ2_XXS fits a 16 GB card whole); NVIDIA and "
+            "AMD on Linux; thinking levels and tool calls, up to a 1M context; text only for now. Qwen4-27B (dense) "
+            "and a Flash-sized Qwen4 when released. Released: " + (", ".join(rel) if rel else "none yet") + ".")
 
 
 def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
@@ -9493,19 +9492,74 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
                      f"{e['kind']}, {e['params_b']}B" + (f", {e['active_b']}B active" if e["kind"] == "moe" else "")))
     m = rel[choose("Which Qwen4?", [f"{QWEN4} on saguaro-qfn:"], rows, 0, a.yes)]
     e = Q4F.model(m)
-    qs = list(e["quants"])
+    qs = Q4F.offered(m)
     default = Q4F.best_quant(m, vram, ram, backend) or e["default_quant"]
     rows = []
     for q in qs:
         f = Q4F.fit(m, q, vram, ram, backend)
-        rows.append((f"{e['quants'][q]['type']} (~{f['weights_gib']:.0f} GB)",
-                     "recommended" if q == default else None, f["why"]))
+        eg = Q4F.engram_gib(m, q)
+        rows.append((f"{e['quants'][q]['type']} ({f['weights_gib'] * 1.073741824:.1f} GB" +
+                     (f" + {eg * 1.073741824:.1f} GB n-gram table)" if eg else ")"),
+                     "recommended" if q == default else "all of it in VRAM" if f.get("where") == "vram" else
+                     None if f["runs"] else "does not fit here", f["why"]))
     return m, qs[choose("Which quant?", [f"{e['name']}'s files:"], rows, qs.index(default), a.yes)]
 
 
+def qwen4_entry(m: str, part: str, q: str | None = None) -> dict:
+    """offer_download's form of a published Qwen4 download: a quant's two files (part "quant": the model and its
+    n-gram table), the MTP drafter ("mtp") or the picture tower ("mmproj"); pinned, sha256 per file."""
+    e = Q4F.model(m)
+    g = e["gguf"]
+    spec = e["quants"][q] if part == "quant" else e[part]
+    fs = spec["files"]
+    what = {"quant": f"{e['name']} {spec.get('type')}: the model and its n-gram table",
+            "mtp": f"{e['name']}'s MTP drafter", "mmproj": f"{e['name']}'s picture tower"}[part]
+    return {"about": f"{what} (unsloth's GGUF, {g.get('license') or e.get('license')})", "format": "qwen4-gguf",
+            "repo": g["repo"], "revision": g["revision"], "folder": spec.get("folder", ""),
+            "files": {k: v[0] for k, v in fs.items()}, "sha256": {k: v[1] for k, v in fs.items()},
+            "download_gb": sum(v[0] for v in fs.values()) / 1e9, "name": e["name"]}
+
+
+def qwen4_download(a, d: Path, ent: dict, what: str, need: bool = True) -> list | None:
+    """A published download's files in d (used where they are, else downloaded after a yes), sha256-checked."""
+    fs = [d / n for n in ent["files"]]
+    if any(file_incomplete(ent, f) for f in fs) and not offer_download(a, what, d, fs, ent):
+        if need:
+            return None
+        warn(f"{what}: not downloaded")
+        return None
+    for f in fs:
+        if not sha256_checked(f, ent["sha256"][f.name]):
+            fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                 f"let the download finish, or delete the file and run {ME} --download-model")
+    return fs
+
+
 def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
-    """The quant's GGUF: in --gguf-dir or the model folder; else made there by tools/qwen4_dayone.py (asked)."""
+    """The quant's files - a published one's two (the model, then its n-gram table), downloaded into
+    <model folder>/<quant folder> or used in place from --gguf-dir; else one GGUF in --gguf-dir or the model folder,
+    made there by tools/qwen4_dayone.py (asked)."""
     name = Q4F.file_name(m, q)
+    if Q4F.published(m):
+        ent = qwen4_entry(m, "quant", q)
+        src = Path(a.gguf_dir).expanduser().resolve() if getattr(a, "gguf_dir", None) else d / ent["folder"]
+        if src.is_file():
+            src = src.parent
+        if src != d / ent["folder"] and not (src / name).is_file() and (src / ent["folder"] / name).is_file():
+            src = src / ent["folder"]                  # (--gguf-dir naming the repo's top: its quant folder)
+        if src != d / ent["folder"]:
+            missing = [n for n in ent["files"] if file_incomplete(ent, src / n)]
+            if missing:
+                fail(f"{src} does not hold all of {Q.shown('qwen4', f'{m}-{q}')}'s files ({missing[0]}: "
+                     f"{file_incomplete(ent, src / missing[0])})",
+                     "--gguf-dir takes the folder with both of the quant's .gguf files, or leave it out to download")
+            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
+            return [src / n for n in ent["files"]]
+        got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
+        if got is not None:
+            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
+               "model, and its n-gram table: RAM / the page cache, never VRAM)")
+        return got
     for folder in ([Path(a.gguf_dir).expanduser().resolve()] if getattr(a, "gguf_dir", None) else []) + [d]:
         f = (folder if folder.is_file() else folder / name)
         if f.is_file():
@@ -9551,7 +9605,7 @@ def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool) -> Path:
     tpl = pack / "tokenizer" / "chat_template.jinja"
     if not tpl.is_file():                              # (the converter embeds the repo's; this is PR 33626's copy)
         shutil.copyfile(QWEN4_TEMPLATE, tpl)
-        ok(f"chat template: {QWEN4_TEMPLATE.name} (llama.cpp PR 33626's Qwen4 template; the GGUF carried none)")
+        ok(f"chat template: {QWEN4_TEMPLATE.name} (Qwen4-35B-A3B's own template; the GGUF carried none)")
     return pack
 
 
@@ -9573,7 +9627,7 @@ def qwen4_tokenizer_step(a, d: Path, files: list) -> Path:
         ok(f"tokenizer already written: {tok}")
     if not (tok / "chat_template.jinja").is_file():
         shutil.copyfile(QWEN4_TEMPLATE, tok / "chat_template.jinja")
-        ok(f"chat template: {QWEN4_TEMPLATE.name} (llama.cpp PR 33626's Qwen4 template; the GGUF carried none)")
+        ok(f"chat template: {QWEN4_TEMPLATE.name} (Qwen4-35B-A3B's own template; the GGUF carried none)")
     return out
 
 
@@ -9606,7 +9660,8 @@ def qwen4_engine_path(m: str, files: list) -> dict:
 
 
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
-                       d: Path, prev: dict, info: dict | None = None) -> Path:
+                       d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
+                       mmproj: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on one GPU (the experts that do not fit computed on the CPU), a dense model split across one
@@ -9641,6 +9696,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
+        if mtp is not None and e.get("drafting"):      # (the separate MTP GGUF, once the engine drafts with it)
+            args += ["--mtp", str(mtp)]
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
         if split_gpus and par > 1:
@@ -9677,6 +9734,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
+                        **({"mtp_file": str(mtp)} if mtp is not None else {}),
+                        **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -9728,13 +9787,24 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
+    mtp = mmproj = None
+    if Q4F.published(m) and e.get("mtp"):              # 7: the MTP drafter, a file of its own
+        step(7, "the MTP drafter (" + ("drafting on" if e.get("drafting") else
+                                       "kept for later: drafting stays off until the engine reads it") + ")")
+        got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
+                             need=False)
+        mtp = got[0] if got else None
+    if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
+        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+        mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
     info = qwen4_engine_path(m, files)                 # (the engine's word: pack or no pack)
     if info["path"] == "runtime":
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
             qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
-    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info)   # 9
+    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
+                              mmproj=mmproj)       # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen3.8-Flash-Next on a Mac

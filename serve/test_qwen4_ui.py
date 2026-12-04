@@ -20,18 +20,18 @@ from serve.test_new_engines_ui import NODE_STUBS
 import maya_quants
 
 ROOT = Path(__file__).resolve().parents[1]
-CFG = {"exe": "/s/build/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-Q4_K_M", "args": ["--pack", "/m/pack"],
-       "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b", "qwen4_quant": "q4_k_m",
-                     "quant": "Q4_K_M"}}
+CFG = {"exe": "/s/build/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL", "args": ["--pack", "/m/pack"],
+       "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl",
+                     "quant": "UD-Q4_K_XL"}}
 
 
 class Naming(unittest.TestCase):
     def test_config(self):
         self.assertEqual(server.engine_kind(CFG), "batch")
         self.assertEqual(maya_quants.family_of(CFG), "qfn")
-        self.assertEqual(maya_quants.display_names(CFG), ("Qwen4 35B A3B", "Q4_K_M"))
-        self.assertEqual(maya_quants.config_label(CFG), "Qwen4-35B-A3B · Q4_K_M")
-        self.assertEqual(M.quant_label(CFG, Path("saguaro-qwen4-35b-a3b-q4_k_m.json")), "Q4_K_M")
+        self.assertEqual(maya_quants.display_names(CFG), ("Qwen4 35B A3B", "UD-Q4_K_XL"))
+        self.assertEqual(maya_quants.config_label(CFG), "Qwen4-35B-A3B · UD-Q4_K_XL")
+        self.assertEqual(M.quant_label(CFG, Path("saguaro-qwen4-35b-a3b-ud-q4_k_xl.json")), "UD-Q4_K_XL")
         self.assertEqual(maya_quants.model_defaults(CFG)[1], "high")
         self.assertIn("qfn", server.LOAD_MILESTONES)                   # (its engine's load lines)
 
@@ -51,13 +51,13 @@ class Page(unittest.TestCase):
         got = self.node("""
 const st = await import(web + "/state.js"), lib = await import(web + "/lib.js");
 const out = {};
-for (const model of ["Qwen4-35B-A3B-Q4_K_M", "qwen4-27b", "qwen3.8-flash-next", "Qwen3.8-Flash-Next-UD-Q4_K_XL"]) {
+for (const model of ["Qwen4-35B-A3B-UD-Q4_K_XL", "qwen4-27b", "qwen3.8-flash-next", "Qwen3.8-Flash-Next-UD-Q4_K_XL"]) {
   st.setFamily(model);
   out[model] = {family: st.familyOf(model), levels: st.LEVELS.map((l) => l.id), dflt: st.DEFAULTS.thinking,
                 logo: (lib.modelLogo(model) || {}).src || null, name: lib.modelName(model)};
 }
 console.log(JSON.stringify(out));""")
-        q4 = got["Qwen4-35B-A3B-Q4_K_M"]
+        q4 = got["Qwen4-35B-A3B-UD-Q4_K_XL"]
         self.assertEqual((q4["family"], q4["levels"], q4["dflt"]), ("qwen4", ["none", "low", "high", "xhigh"], "high"))
         self.assertEqual(q4["logo"], "web/logo-qwen.svg")
         self.assertEqual(got["qwen4-27b"]["name"], "Qwen4 27B")

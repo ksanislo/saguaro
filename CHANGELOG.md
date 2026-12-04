@@ -23,10 +23,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
-- **Qwen4, ready for its release:** the family (Qwen4-35B-A3B MoE, Qwen4-27B dense, a Flash-sized placeholder) on
-  `saguaro-qfn` - offered once `tools/qwen4/models.json` names a model's repo; `tools/qwen4_dayone.py` downloads,
-  converts (llama.cpp PR 33626, pinned) and quantizes it; its `qwen4` tokenizer (ignore_merges, `tokenizer-compat/`),
-  its chat template (compact thinking, xhigh / high / low / off, tool turns) and tool calls in the server; text only.
+- **Qwen4-35B-A3B on saguaro-qfn:** unsloth's GGUFs (UD-IQ1_M to UD-Q8_K_XL, UD-Q4_K_XL the default), each the model
+  plus its n-gram table kept in RAM; one GPU on the engine's runtime path; Qwen's template (compact thinking, xhigh /
+  high / low / off, tool turns) and `qwen4` tokenizer in the server; the MTP drafter downloaded, drafting and pictures
+  off for now. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
