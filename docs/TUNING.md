@@ -64,7 +64,7 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   (`first`, `last`, `sibling`), `--pool-affinity auto` puts P-cores first on a hybrid CPU, and `--aux-cpus` says
   where the neither-pool-nor-host threads run. On 2+ sockets `SAGUARO_NUMA_POOL` splits the workers across the
   NUMA nodes (tried by default; `0` turns the split-try off) and `SAGUARO_NUMA_PLACE` places the experts' RAM
-  copies on the GPU's node. GitHub #1's 2-socket Ivy Bridge box ran `--pool-workers 15` of 24 threads with
+  copies on the GPU's node. GitHub #1's 2-socket Ivy Bridge box ran `--pool-workers 15` of its 24 cores with
   `SAGUARO_NUMA_POOL=0`: on a box like that, try the NUMA pool on and more workers, and `--bench` both ways.
 - **AVX1 / AVX2 / AVX-512 are chosen at build time**, when setup.py compiles the engine for this CPU - there is no
   switch to change them. A CPU without AVX2 (Ivy Bridge, the #1 box) runs the engine's AVX1 rows; Zen 4 and
