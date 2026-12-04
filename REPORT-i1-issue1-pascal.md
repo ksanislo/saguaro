@@ -61,6 +61,18 @@ CPU-only; the GPU tests the branch needs are listed for the manager at the end.
    says one prompt chunk's rows can exceed the 60 s watchdog; `--ple-io direct` can stall minutes, #605) —
    no single clear code cause to fix on a guess. The b1 branch's stall instrumentation names the waiting
    primitive next time it happens; whatever it prints is worth an issue line.
+   Two points the re-review asked to have on the record.  First, the guard does count the PLE row reads as
+   progress: `file_tier_activity` (generate.cpp:1773-1800) sums major page faults plus /proc/self/io's
+   read_bytes every second, and while the file tier advances the watchdog grants up to
+   `SAGUARO_WATCHDOG_IO_S` (default 10x the 60 s limit, #1407) - a cold-cache 8K read that keeps faulting
+   or reading is slow, not stuck, and cannot trip the guard; a true hang still does.  Second, the lead's
+   other half - the setup's --calibrate / first start measuring --ple-io direct vs mmap vs ram and picking
+   the fastest that fits RAM - is deliberately not built here, and this is where that is said: the engine's
+   own history is the reason (#1984/#1971/#2040 - the "on no platform is the switch made on its own"
+   comment at generate.cpp:4737: mapped reads stalled Windows prompts and measured 7x slower on a SATA
+   SSD), today's warn-and-keep-direct is exactly the plan's "today it only warns and keeps direct", and a
+   measure-and-pick on the actual machine at calibrate time is the safe design but needs its own
+   implementation - a follow-up, outside this issue.
 8. **Pascal is not "second class" anywhere users read it (887fce653).** saguaro.py's setup text (intro,
    card list, refusal, the pre-75 warning — which now quotes their own row: "the issue #1 box of two Tesla
    P40s answers Qwen3.8-Flash-Next at 30.8 tokens/s (Q4_K_M, 256K, layer split, the cards capped at 125 W)"),
