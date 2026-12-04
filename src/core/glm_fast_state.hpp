@@ -952,6 +952,9 @@ struct Glm5Model::FastState {
     } cpu_win;
     std::vector<float> cpu_x3;                               // EXL3: per expert gate / up inputs, h, down input, out
     std::atomic<uint64_t> cpu_experts{0}, cpu_routes{0}, cpu_us{0};
+    // S3 (d): win_cpu_merged's 2+-token experts and rows (the blob reads saved is rows - groups), and the
+    // draft layer's lane entries under SAGUARO_GLM_MTP_LANE (glm_win_merge.hpp)
+    std::atomic<uint64_t> wm_groups{0}, wm_rows{0}, mtp_lane{0};
     // SAGUARO_GLM_SPEC_CANCEL=1 (the pipelined two-half decode, a head half of one GPU): the head's speculative pass reads
     // the pinned, host-mapped word spec_live_h at every layer (skip_gate) into spec_skip_d - 1: its draft still stands,
     // 0: the draft was wrong, its heavy kernels do nothing from that layer on and the redo can start at once

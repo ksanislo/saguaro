@@ -2671,6 +2671,15 @@ static int glm_pack_generate(const Options& o) {
             if (st2.disk_skips > st1.disk_skips)
                 std::fprintf(stderr, "glm skip: %.2f disk-only experts/tok left out (SAGUARO_GLM_DISK_SKIP_W / _FROM)\n",
                              (double) (st2.disk_skips - st1.disk_skips) / n);
+            if (st2.win_groups > st1.win_groups || st2.mtp_lane > st1.mtp_lane) {   // S3 (d): merged lane rows
+                char mb[128] = "";
+                if (st2.mtp_lane > st1.mtp_lane)
+                    std::snprintf(mb, sizeof mb, ", the draft layer %.2f/tok on the lane (SAGUARO_GLM_MTP_LANE)",
+                                  (double) (st2.mtp_lane - st1.mtp_lane) / n);
+                std::fprintf(stderr, "glm win: %.2f merged lane experts/tok (%.2f rows/tok, %.2f blob reads/tok saved)%s\n",
+                             (double) (st2.win_groups - st1.win_groups) / n, (double) (st2.win_rows - st1.win_rows) / n,
+                             (double) (st2.win_rows - st1.win_rows - (st2.win_groups - st1.win_groups)) / n, mb);
+            }
             if (model.spec_steps_ > spec0)
                 std::fprintf(stderr, "glm spec: %llu of %llu drafts accepted (%.1f%%)\n",
                              (unsigned long long) (model.spec_hits_ - hits0),

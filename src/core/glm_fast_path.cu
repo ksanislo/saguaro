@@ -23,6 +23,7 @@
 #include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
 #include "maya/core/glm_lane_report.hpp"        // S3 (b): the realized CPU/PCIe split, SAGUARO_GLM_LANE_INFO
 #include "maya/core/glm_cold_quant_plan.hpp"    // S3 (c): the cold-quant residency plan, SAGUARO_GLM_COLD_QUANT
+#include "maya/core/glm_win_merge.hpp"          // S3 (d): the merged window rows, SAGUARO_GLM_MTP_LANE
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -3394,6 +3395,16 @@ void Glm5Model::win_cpu_merged(int il, int nb, const gf::MoeRequest* const* rq, 
                 if (u == nu) ublob[nu++] = b;
                 u_ent[u][u_n[u]++] = e;
             }
+    // S3 (d): how often this window's step merged a read - the 2+-token experts and their rows (the blob
+    // reads saved is rows - groups), and the draft layer's lane entries under SAGUARO_GLM_MTP_LANE
+    const auto wmc = maya::core::count_win_merge(u_n, nu);
+    F->wm_groups.fetch_add((uint64_t) wmc.groups, std::memory_order_relaxed);
+    F->wm_rows.fetch_add((uint64_t) wmc.rows, std::memory_order_relaxed);
+    if (il == mtp_il_) {
+        uint64_t ent = 0;
+        for (int u = 0; u < nu; ++u) ent += (uint64_t) u_n[u];
+        F->mtp_lane.fetch_add(ent, std::memory_order_relaxed);
+    }
     const size_t act_b = kc::kNativeActBytes, h_b = kc::kNativeHBytes;
     if (!Ly.exl3)
         for (int j = 0; j < nb; ++j) kc::native_quant_act(nf, rq[j]->x, C.act.data() + (size_t) j * act_b);
@@ -3591,6 +3602,7 @@ void Glm5Model::win_lanes_make(std::shared_ptr<glmfast::Workers> p0, std::shared
                 std::atomic_thread_fence(std::memory_order_release);
                 j.ans->seq = j.seq;
                 F->cpu_experts.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);
+                if (j.il == mtp_il_) F->mtp_lane.fetch_add((uint64_t) j.ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - c0).count(),
@@ -4034,10 +4046,15 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     if (threads <= 0 || g.n_embd > 4096 || g.n_exp_used > 8) return true;
     namespace kc = maya::kernels::cpu;
     F->cpu_fmt.assign(F->L.size(), kc::NativeFmt{});
+    // S3 (d) SAGUARO_GLM_MTP_LANE=1 (off by default): the draft (NextN) layer may take the CPU lane too.  It
+    // was kept off so a draft's latency never waits on a CPU call; on a compute-bound card whose lane the
+    // survey found PCIe-cheap (docs/S3-9070-CPU-LANE.md (b)), its RAM-tier misses streaming while the lane
+    // idles may be the loss - the lane's entries count into FastStats::mtp_lane either way.
+    static const bool mtp_lane = [] { const char* v = getenv("SAGUARO_GLM_MTP_LANE"); return v != nullptr && std::atoi(v) != 0; }();
     int il_cal = -1;
     for (int il = l0_; il < lt_; ++il) {
         const auto& Ly = F->L[(size_t) il];
-        if (!Ly.moe || Ly.mtp) continue;
+        if (!Ly.moe || (Ly.mtp && !mtp_lane)) continue;
         if (Ly.exl3) {
             // EXL3: the CPU kernel takes the mul1 codebook (the others stay on the PCIe lane); n_ff marks the layer
             if (Ly.xl.cb == 2) {
@@ -4468,6 +4485,9 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                     (pin_node >= 0 ? " (NUMA node " + std::to_string(pin_node) + ")" : std::string())).c_str(),
                  c_ms, p_ms, tab.c_str());
     if (cached && !redo) std::fprintf(stderr, "glm fast: CUDA%d CPU lane: those times from %s (not timed)\n", dev_, calf);
+    if (mtp_lane)
+        std::fprintf(stderr, "glm fast: CUDA%d MTP lane: the draft layer takes the CPU lane too (SAGUARO_GLM_MTP_LANE=1) - "
+                             "its lane entries count into the run's 'glm win' line\n", dev_);
     // SAGUARO_GLM_CPU_LANE_CHECK=1: the calibration expert on one normalised input three ways - the device's decode
     // kernels, the CPU lane, and a double-precision reference from ggml's dequantised rows - and their distances
     if (getenv("SAGUARO_GLM_CPU_LANE_CHECK") != nullptr && F->L[(size_t) il_cal].exl3) {
@@ -5492,6 +5512,9 @@ Glm5Model::FastStats Glm5Model::fast_stats() const {
         s.disk_skips += F->disk_skips.load();
         s.promotions += F->promotions.load();
         s.cpu_experts += F->cpu_experts.load();
+        s.win_groups += F->wm_groups.load();   // S3 (d)
+        s.win_rows += F->wm_rows.load();
+        s.mtp_lane += F->mtp_lane.load();
         s.cpu_ms += (double) F->cpu_us.load() / 1000.0;
         s.miss_ms += (double) F->miss_us.load() / 1000.0;
         s.disk_ms += (double) F->disk_us.load() / 1000.0;
@@ -6103,6 +6126,7 @@ void Glm5Model::fast_service() {
                     fast_cpu_experts(rq->layer, ne, blob, w, rq->x, cpu_part);
                     for (int j = 0; j < g.n_embd; ++j) ans->part[j] += cpu_part[j];
                     F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                    if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                     F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                     F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                            std::chrono::steady_clock::now() - cpu_t0).count(), std::memory_order_relaxed);
@@ -6129,6 +6153,7 @@ void Glm5Model::fast_service() {
                 std::atomic_thread_fence(std::memory_order_release);
                 ans->seq = next;
                 F->cpu_experts.fetch_add((uint64_t) ne, std::memory_order_relaxed);
+                if (rq->layer == mtp_il_) F->mtp_lane.fetch_add((uint64_t) ne, std::memory_order_relaxed);   // S3 (d)
                 F->cpu_routes.fetch_add(1, std::memory_order_relaxed);
                 F->cpu_us.fetch_add((uint64_t) std::chrono::duration_cast<std::chrono::microseconds>(
                                         std::chrono::steady_clock::now() - t0).count(),
