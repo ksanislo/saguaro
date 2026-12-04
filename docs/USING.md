@@ -8,8 +8,9 @@ Back to the [README](../README.md).
   set up on this machine, switching to another (Saguaro starts again with it) and each one's engine settings
   (context, GPUs, drafting, images, memory), saved into its `saguaro-<model>.json`.
 - **Saved:** the sidebar's Saved line adds up what the model's own API (Qwen's, Thinking Machines', DeepSeek's,
-  Z.ai's, MiniMax's or Tencent's) would have charged for the same tokens - the prompt Saguaro reuses from its cache
-  at the API's cached price, DeepSeek's peak hours at its peak price - kept per model in `token-savings.json`. The
+  Z.ai's, MiniMax's, Tencent's, Inclusion AI's or Baidu's) would have charged for the same tokens - the prompt
+  Saguaro reuses from its cache at the API's cached price, DeepSeek's peak hours at its peak price - kept per model
+  in `token-savings.json`. The
   prices ride with Saguaro (no network at default), and **Settings › Savings** can refresh them once a day from
   OpenRouter's public list - that sends nothing about you - or set any price of your own
   ([SETTINGS.md](SETTINGS.md#live-api-prices-live_prices-saguaro_live_prices---off-by-default)).

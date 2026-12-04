@@ -1,5 +1,5 @@
 {
- "as_of": "2026-11",
+ "as_of": "2026-12",
  "prices": {
   "deepseek-v4.1-flash": {
    "api": "DeepSeek",
@@ -22,17 +22,17 @@
    "api": "MiniMax",
    "openrouter": "minimax/minimax-m3.1-flash",
    "match": "minimax[-_.]?m3\\.1[-_.]?flash",
-   "input": 0.075,
-   "cached": 0.0075,
-   "output": 0.3
+   "input": 0.15,
+   "cached": 0.015,
+   "output": 0.6
   },
   "hy4-flash": {
    "api": "Tencent",
    "openrouter": "tencent/hy4-flash",
    "match": "(?:^|[/_.-])hy[-_.]?4[-_.]?flash",
-   "input": 0.035,
-   "cached": 0.0015,
-   "output": 0.1405
+   "input": 0.07,
+   "cached": 0.003,
+   "output": 0.281
   },
   "qwen3.8-flash": {
    "api": "Qwen",
@@ -46,9 +46,9 @@
    "api": "Thinking Machines",
    "openrouter": "thinkingmachines/inkling-2-mini",
    "match": "inkling[-_.]?2[-_.]?mini",
-   "input": 0.075,
-   "cached": 0.015,
-   "output": 0.3
+   "input": 0.06,
+   "cached": 0.012,
+   "output": 0.24
   },
   "qwen4-35b-a3b": {
    "api": "Qwen Cloud",
@@ -57,6 +57,22 @@
    "input": 0.06,
    "cached": 0.003,
    "output": 0.36
+  },
+  "ling-3.2-air": {
+   "api": "Inclusion AI",
+   "openrouter": "inclusionai/ling-3.2-air",
+   "match": "ling[-_.]?3\\.2[-_.]?air",
+   "input": 0.5,
+   "cached": 0.05,
+   "output": 1.0
+  },
+  "ernie-5.5-flash-preview": {
+   "api": "Baidu",
+   "openrouter": "baidu/ernie-5.5-flash-preview",
+   "match": "ernie[-_.]?5\\.5[-_.]?flash",
+   "input": 0.28,
+   "cached": 0.028,
+   "output": 1.13
   }
  }
 }

@@ -16,6 +16,7 @@ from __future__ import annotations
 import calendar
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -76,7 +77,7 @@ class Prices(unittest.TestCase):
         self.assertEqual({p["openrouter"] for p in SV.REFERENCES},
                          {"deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "minimax/minimax-m3.1-flash",
                           "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini",
-                          "qwen/qwen4-35b-a3b"})
+                          "qwen/qwen4-35b-a3b", "inclusionai/ling-3.2-air", "baidu/ernie-5.5-flash-preview"})
 
     def test_peak_hours(self):
         self.assertTrue(SV.deepseek_peak(TUE_PEAK))
@@ -97,6 +98,61 @@ class Prices(unittest.TestCase):
         b["peak"].update(input=1_000_000)
         self.assertAlmostEqual(SV.cost(b, ds), want + ds["peak"] * ds["input"])
         self.assertIsNone(SV.cost(b, None))
+
+
+class OfferedFamilies(unittest.TestCase):
+    """P1: every family the setup offers (saguaro.py's FAMILIES) serves model names that resolve - through
+    PriceBook.reference, the path the Saved line takes - to exactly one entry of data/api-prices.json, its
+    own and no other's, so the Saved line is right out of the box.  The names are read from the setup's own
+    constants and the qfn catalog (tools/qfn/download.json): a rename there fails here until the price file
+    follows.  Qwen4-35B-A3B is not in FAMILIES (an agent model the manager runs) but the plan prices it too;
+    CYBER-FROST-3.8-PS, the qfn family's third-party fine-tune quant, is pinned unpriced on purpose - no
+    source lists an API price for it and a price is never invented (REPORT-p1-pricing-defaults.md)."""
+
+    def served(self):
+        """(family -> the model names the setup's configs serve it under), from the setup's own constants."""
+        import saguaro as maya                          # (importing the setup script is clean: no side effects)
+        qfn = json.loads((ROOT / "tools" / "qfn" / "download.json").read_text(encoding="utf-8"))
+        names = {"glm": [maya.MODEL_NAME],
+                 "deepseek": [maya.DS4_MODEL_NAME, maya.DS4_ABL_MODEL_NAME],
+                 "minimax": [maya.MM3_MODEL_NAME],
+                 "qfn": [q["name"] for k, q in qfn["quants"].items() if k != "cyber-frost-q5_k_m"],
+                 "hy4": [maya.HY4_MODEL_NAME],
+                 "ling": [maya.LING_MODEL_NAME],
+                 "ik2": [maya.IK2_MODEL_NAME],
+                 "ernie": [maya.ERNIE_MODEL_NAME]}
+        return maya, qfn, names
+
+    def test_every_offered_family_resolves_to_exactly_its_own_entry(self):
+        doc = SV.load_price_file(ROOT / "data" / SV.PRICE_FILE)
+        self.assertIsNotNone(doc)
+        book = SV.PriceBook(None, ROOT / "data" / SV.PRICE_FILE)    # (no folder: no live cache; live off: no fetch)
+        maya, qfn, names = self.served()
+        self.assertEqual(set(names), set(maya.FAMILIES))            # (every offered family is in the table)
+        # (family -> the price file's entry its names resolve to: every offered family has one - P1 gave ling
+        #  and ernie theirs a source behind it, the REPORT's table has each figure's URL and date)
+        own = {"glm": "glm-5.3-flash", "deepseek": "deepseek-v4.1-flash", "minimax": "minimax-m3.1-flash",
+               "qfn": "qwen3.8-flash", "hy4": "hy4-flash", "ik2": "inkling-2-mini",
+               "ling": "ling-3.2-air", "ernie": "ernie-5.5-flash-preview"}
+        for fam, entry in own.items():
+            for name in names[fam]:
+                fits = [n for n, p in doc["prices"].items() if re.search(p["match"], name, re.I)]
+                self.assertEqual(fits, [entry], f"{fam}: {name}")   # (exactly one entry's match fits it)
+                ref = book.reference(name)
+                self.assertIsNotNone(ref, name)
+                self.assertEqual(ref["openrouter"], doc["prices"][entry]["openrouter"], name)
+        # (Qwen4-35B-A3B: the agent model, not in FAMILIES - the plan prices it too; the match fits the bare
+        #  name in either case)
+        for name in ("Qwen4-35B-A3B", "qwen4-35b-a3b"):
+            self.assertEqual([n for n, p in doc["prices"].items() if re.search(p["match"], name, re.I)],
+                             ["qwen4-35b-a3b"], name)
+            self.assertEqual((book.reference(name) or {}).get("openrouter"), "qwen/qwen4-35b-a3b", name)
+        # (CYBER-FROST-3.8-PS: Blackfrost-AI's fine-tune of Qwen3.8-Flash-Next, served under its own name -
+        #  no source lists an API price for it, so it counts tokens only; widening the qwen regex to fit it
+        #  must be a deliberate change here)
+        cyber = qfn["quants"]["cyber-frost-q5_k_m"]["name"]
+        self.assertEqual(cyber, "CYBER-FROST-3.8-PS")
+        self.assertIsNone(book.reference(cyber), cyber)
 
 
 class Counting(unittest.TestCase):
