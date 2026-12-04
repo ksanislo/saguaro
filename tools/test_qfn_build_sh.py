@@ -138,5 +138,69 @@ class SpacesInArchList(unittest.TestCase):
         self.assertFalse([a for a in args if a.endswith("61;")], args)   # (pre-fix: the malformed -D half)
 
 
+class HostCompilerChoice(unittest.TestCase):
+    """F3 item 2: for CUDA 12.x the script picks the newest host compiler the toolkit takes (the setup's table,
+    saguaro.cuda_gcc_max queried through python - not retyped), the way saguaro.host_order does: the PC's default
+    g++ newer than the cap -> build with g++-<cap> when it is installed, or name the package to install instead of
+    letting nvcc fail mid-compile.  Fake cmake/ninja/g++ on PATH drive it; nothing builds, no GPU."""
+
+    NVCC_120 = '#!/bin/sh\necho "Cuda compilation tools, release 12.0, V12.0.140"\n'
+    NVCC_126 = '#!/bin/sh\necho "Cuda compilation tools, release 12.6, V12.6.77"\n'
+
+    def drive(self, name, nvcc_body, gxx_major, gpp_installed, arch="61"):
+        d = SCRATCH / name
+        d.mkdir(exist_ok=True)
+        nvcc = d / "nvcc"
+        nvcc.write_text(nvcc_body, encoding="utf-8")
+        nvcc.chmod(0o755)
+        fake = d / "fakebin"
+        fake.mkdir(exist_ok=True)
+        (fake / "cmake").write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a" >> "$FAKE_CMAKE_LOG"; done\n',
+                                    encoding="utf-8")
+        (fake / "ninja").write_text('#!/bin/sh\nd=$2\nmkdir -p "$d"\ntouch "$d/saguaro-qfn"\n', encoding="utf-8")
+        (fake / "g++").write_text('#!/bin/sh\n[ "$1" = -dumpversion ] && echo %d.2.0\nexit 0\n' % gxx_major,
+                                  encoding="utf-8")
+        if gpp_installed:
+            (fake / "g++-12").write_text('#!/bin/sh\nexit 0\n', encoding="utf-8")
+        for p in fake.iterdir():
+            p.chmod(0o755)
+        ggml = d / "ggml" / "ggml"
+        ggml.mkdir(parents=True, exist_ok=True)
+        (ggml / "CMakeLists.txt").write_text("", encoding="utf-8")
+        log = d / "cmake-args.txt"
+        log.unlink(missing_ok=True)
+        env = dict(os.environ, PATH="%s:%s" % (fake, os.environ.get("PATH", "")),
+                   QFN_GGML_DIR=str(d / "ggml"), FAKE_CMAKE_LOG=str(log))
+        p = subprocess.run(["bash", str(BUILD_SH), str(d / "build"), "--cuda", str(nvcc), "--arch", arch],
+                           capture_output=True, text=True, timeout=60, env=env)
+        return p.returncode, p.stdout + p.stderr, (log.read_text(encoding="utf-8").splitlines() if log.exists() else [])
+
+    def test_cuda_120_with_a_newer_default_gxx_builds_with_gpp_12(self):
+        """The P40 build: CUDA 12.0 (cap g++ 12) on a PC whose default g++ is 13 -> -DCMAKE_CUDA_HOST_COMPILER=g++-12."""
+        rc, out, args = self.drive("hc-120", self.NVCC_120, 13, True)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("-DCMAKE_CUDA_HOST_COMPILER=g++-12", args)
+        self.assertIn("building with g++-12", out)
+
+    def test_cuda_120_without_gpp_12_names_the_package(self):
+        rc, out, args = self.drive("hc-missing", self.NVCC_120, 13, False)
+        self.assertNotEqual(rc, 0)
+        self.assertIn("install g++-12", out)
+        self.assertIn("apt-get install -y g++-12", out)
+        self.assertFalse(args)                                   # (refused before cmake)
+
+    def test_cuda_126_takes_gpp_14_so_a_default_13_is_left_alone(self):
+        """12.6's cap is g++ 14: default g++ 13 fits, no host compiler picked (and none asked for)."""
+        rc, out, args = self.drive("hc-126", self.NVCC_126, 13, False)
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([a for a in args if "HOST_COMPILER" in a], args)
+
+    def test_cuda_13_has_no_cap_pinned(self):
+        """CUDA 13: cuda_gcc_max pins no ceiling (the setup probes); the script leaves the default g++."""
+        rc, out, args = self.drive("hc-131", NVCC_13, 13, False, arch="75")
+        self.assertEqual(rc, 0, out)
+        self.assertFalse([a for a in args if "HOST_COMPILER" in a], args)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
