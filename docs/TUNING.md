@@ -80,3 +80,86 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   you actually gave it; DeepSeek's lane already uses only the CPUs the engine may run on. When the engine cannot
   see its cgroup limit, `--memory-limit-mib` tells it the RAM the container may use. Inside a container
   `nvidia-smi`'s process list shows the engine's pid as "Not Found" - PID namespaces, not a fault.
+
+### One fast card
+
+Our 12-03 single-card survey (one engine at a time, solo / two chats at once / a long read; RX 9070 XT 16 GB on a
+Ryzen 7 9800X3D with 91 GB RAM, and one Tesla P40 24 GB on a Ryzen 5 3600 with 31 GB) says where each engine's
+limit sits on a single card:
+
+- **CPU-lane bound** (QFN 42.5 tok/s solo on the 9070 XT, GLM 19.4, DeepSeek 12.9, Ling 42.3): the card waits on
+  the host, not the other way round. A second chat does **not** add throughput there (QFN duo 32.5 against 42.5
+  solo); what helps is keeping more experts off the CPU - more of them on the card (`--expert-cache auto`,
+  `--kv-resident` / KV streaming to free VRAM for experts), smaller quants for the cold ones.
+- **Where the card idles, batching helps**: Hy4 +46% and DeepSeek +34% with two chats on the 9070 XT, Ling +24% on
+  the P40 (GPU half idle: kernel-launch / host gaps).
+- **The P40 itself** (one card, Ryzen 5 3600): QFN 33.2 tok/s compute-bound (no tensor cores, per-row math),
+  Inkling 44.0 at the VRAM bandwidth, Ling 27.3 launch-gap bound. These are one-P40 numbers - not a multi-P40
+  split's.
+
+### Per architecture: what is automatic, what to leave alone
+
+- **Turing (T4 / RTX 20, sm_75) and Volta (V100, sm_70): the exact kernel series are ON by default** since K1 -
+  `SAGUARO_SM75_PERF`, `SAGUARO_SM75_STACK`, `SAGUARO_KQL`, `SAGUARO_SM75_Q8G`, `SAGUARO_GDN_KEYHEAD`,
+  `SAGUARO_ARGMAX_ROWS_SM70` on a 7.5 card, `SAGUARO_SM70_TABLE` on a 7.0 card. They give bitwise the same
+  tokens; leave them alone (`0` only for an A/B).
+- **Pascal (P40 / P100, sm_60/61): opt-in until a P40 measures it.** `SAGUARO_SM61_DEFAULTS`' table is empty; the
+  setup writes `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` (the packed Pascal kernels) for all-sm_6x PCs - that is
+  why a P40 config's `"env"` carries them. Our P40 figures are from **one** P40 (Ryzen 5 3600): 17.8 tok/s
+  GSQ-RCO IQ3_S ([BENCHMARKS.md](BENCHMARKS.md)); the 2x P40 30.8 / 18.1 tok/s row is a user's report (#1, 2x Xeon
+  E5-2697 v2).
+- **Power caps cost little on these cards**: #1's 2x P40 at a 125 W cap kept its decode speed (30.8 tok/s, the
+  user's measurement) - `--bench` your own cap rather than raising it.
+- **RDNA4 (9070 XT)**: GLM's fused int8 prompt path is automatic on gfx1100 / gfx1151
+  (`SAGUARO_GLM_PREFILL_FUSED`); the EXL3 prompt matrix kernels are opt-in (`EXL3_WMMA_GFX12=1`, and its
+  floating-point results can differ from the portable path - [SETUP.md](SETUP.md#rdna4-exl3-prefill)).
+- **Apple (Metal)**: unified memory - `SAGUARO_GLM_RAM_HEADROOM_GB` is the memory left free beside the expert
+  pool; the Qwen setup there runs the two SSD-streaming quants ([METAL.md](METAL.md)).
+
+## 3. Several conversations at once
+
+The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `--parallel N`; GLM:
+`SAGUARO_GLM_SEQS`). Batching pays where the cards idle and not where one card is already fed from RAM:
+
+- 4x Tesla T4 (2x Xeon E5-2660 v2), Qwen3.8-Flash-Next UD-Q4_K_XL: **37.3** tok/s for one chat, **61.1** for two,
+  **95.0** for four, counted together ([BENCHMARKS.md](BENCHMARKS.md)).
+- One card with the experts outside VRAM: a second chat usually costs, not gains (the 12-03 survey above).
+- The batch window is eight rows; above 8 the server says so and the engine adjusts, and `--batch-groups G`
+  pipelines the slots through a split's GPUs.
+- Priority: a request can ask `low` and waits for the model to be idle - the grace is
+  `SAGUARO_PRIORITY_IDLE_S` (5 s), so a person's follow-up a few seconds after an answer finds the model where
+  they left it.
+
+## 4. Per engine: the keys that matter first
+
+- **Qwen3.8-Flash-Next** ([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)): `--prefill-pipe` (calibrated),
+  `--pcie-frac`, `--pool-workers` / `--pool-cores` / `--host-core`, `SAGUARO_NUMA_POOL`, `--kv-resident`.
+- **GLM-5.3-Flash** ([SETTINGS.md](SETTINGS.md#tuning-and-settings)): `SAGUARO_GLM_SPLIT` (`auto` prices every
+  placement before loading), `SAGUARO_GLM_CPU_LANE` + `SAGUARO_GLM_PCIE_SHARE` (the calibration's two values),
+  `SAGUARO_GLM_NUMA` and `SAGUARO_GLM_ROW_HALVES` (two sockets), `SAGUARO_GLM_READ_CHUNKS` (SSD reads).
+- **DeepSeek-V4.1-Flash** ([SETTINGS.md](SETTINGS.md#deepseek-the-cpu-lanes-threads)): `--tp` (the GPU grouping,
+  `--calibrate` measures it), `--cpu-threads`, `--mmap-experts`, `SAGUARO_DS4_CPU_LANE`.
+- **MiniMax-M3.1-Flash** ([SETTINGS.md](SETTINGS.md#minimax-m31-flash)): `--chunk` and `--prefill-gemm` (the
+  prefill calibration's two), `--tp`, `--parallel`, `--kv-cache`.
+- **Hy4-Flash** ([HY4-FLASH.md](HY4-FLASH.md)): `--tp`, `--chunk`, `--reserve-gb`, `HY4_HOT` (the measured 4x T4
+  config is `--tp 4 --chunk 2048 --reserve-gb 0.5` with `HY4_HOT=1`).
+- **Ling-3.2-air** ([SETTINGS.md](SETTINGS.md#ling-32-air-saguaro-ling)): `SAGUARO_LING_ELASTIC_KV`,
+  `SAGUARO_LING_YARN_ELASTIC`.
+- **Inkling 2 Mini** ([INKLING2.md](INKLING2.md)): `SAGUARO_IK2_KV` (f16 / fp8), `SAGUARO_IK2_TIER_CACHE_MIN`
+  (Windows offload plans).
+
+## 5. What not to touch
+
+- **Debug overrides of a calibrated value**: `SAGUARO_GLM_CPU_LANE`, `SAGUARO_DS4_CPU_LANE` / `--cpu-threads`,
+  `SAGUARO_GLM_PCIE_SHARE`, `--pcie-frac`. They stop the engine's own measuring and keep your number; set them
+  only to A/B against `--calibrate`.
+- **Switches that change the answers** (their SETTINGS.md rows say so): `SAGUARO_MMQ_KQ`, `SAGUARO_BF16_TC`,
+  `SAGUARO_SELECT_SM75`, `SAGUARO_MMQ_SWIGLU_Q8`, Turbo, `SAGUARO_GLM_DISK_SKIP_W` / `SAGUARO_GLM_DISK_SKIP_FROM`
+  and `SAGUARO_DS4_DISK_SKIP_W` (they leave experts out of a token as an approximation).
+- **K/V quantisation below int8**: `--kv q4_0` / `k8v4` (Qwen), `--kv-cache fp4` (MiniMax), `SAGUARO_IK2_KV fp8`
+  round the attention differently and a few top tokens can differ. int8 or fp16 is the floor for a setup you have
+  not re-checked by reading its answers.
+- **The launcher's and server's own names**, never to set by hand: `SAGUARO_SWITCH`, `SAGUARO_RESERVE_RESTARTED`,
+  `SAGUARO_NO_PRESET`.
+- **Dead switches**: `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are read nowhere - a config
+  that carries them can drop them.
