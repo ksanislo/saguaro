@@ -227,6 +227,20 @@ kernel void ik2_mv1_blocks(constant MvArgs& a [[buffer(0)]], device const uchar*
     else mv1_body<kQ6_K>(a, W, x, y, r, lane);
 }
 
+// one token's y = W . x for an F16 matrix (K % 4 == 0): 4 rows a threadgroup of 128, a simdgroup a row, 4 values a load
+kernel void ik2_mv1_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
+                        device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = (int) tg * 4 + sg;
+    if (r >= a.N) return;
+    device const half4* w = (device const half4*) (W + (ulong) r * a.K);
+    device const float4* xv = (device const float4*) x;
+    float s = 0.0f;
+    for (int v = lane; v < a.K / 4; v += 32) s += dot(float4(w[v]), xv[v]);
+    s = simd_sum(s);
+    if (lane == 0) y[r] = s;
+}
 kernel void ik2_mv_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
                        device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
@@ -511,25 +525,31 @@ kernel void ik2_attn_res(constant ResArgs& a [[buffer(0)]], device const float* 
 struct GateArgs { int C, R; float eps; };
 kernel void ik2_loop_gate_g(constant GateArgs& a [[buffer(0)]], device const float* x [[buffer(1)]],
                             device const float* m [[buffer(2)]], device const float* D [[buffer(3)]],
-                            device float* g [[buffer(4)]], uint tok [[threadgroup_position_in_grid]],
-                            ushort t [[thread_position_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            device float* g [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                            ushort t [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]],
                             ushort lane [[thread_index_in_simdgroup]]) {
+    // grid (R / 4, T), 128 threads: each threadgroup the two norms (cheap, cached) and 4 rank rows, a simdgroup a row
     threadgroup float sh[32];
-    const int C = a.C;
+    const int C = a.C, tok = (int) tg.y, r = (int) tg.x * 4 + sg;
     x += (ulong) tok * C, m += (ulong) tok * C, g += (ulong) tok * a.R;
     float sx = 0.0f, sm = 0.0f;
-    for (int c = t; c < C; c += 256) sx += x[c] * x[c], sm += m[c] * m[c];
-    sx = tg_sum(sx, sh, sg, lane, 8);
-    sm = tg_sum(sm, sh, sg, lane, 8);
-    const float rx = 1.0f / sqrt(sx / (float) C + a.eps), rm = 1.0f / sqrt(sm / (float) C + a.eps);
-    for (int r = sg; r < a.R; r += 8) {
-        device const float* dr = D + (ulong) r * 2 * C;
-        float ax = 0.0f, am = 0.0f;
-        for (int c = lane; c < C; c += 32) ax += dr[c] * x[c], am += dr[C + c] * m[c];
-        ax = simd_sum(ax);
-        am = simd_sum(am);
-        if (lane == 0) g[r] = rx * ax + rm * am;
+    for (int c = t * 4; c < C; c += 128 * 4) {
+        const float4 xv = *(device const float4*) (x + c), mv = *(device const float4*) (m + c);
+        sx += dot(xv, xv), sm += dot(mv, mv);
     }
+    sx = tg_sum(sx, sh, sg, lane, 4);
+    sm = tg_sum(sm, sh, sg, lane, 4);
+    if (r >= a.R) return;
+    const float rx = 1.0f / sqrt(sx / (float) C + a.eps), rm = 1.0f / sqrt(sm / (float) C + a.eps);
+    device const float* dr = D + (ulong) r * 2 * C;
+    float ax = 0.0f, am = 0.0f;
+    for (int c = lane * 4; c < C; c += 32 * 4) {
+        ax += dot(*(device const float4*) (dr + c), *(device const float4*) (x + c));
+        am += dot(*(device const float4*) (dr + C + c), *(device const float4*) (m + c));
+    }
+    ax = simd_sum(ax);
+    am = simd_sum(am);
+    if (lane == 0) g[r] = rx * ax + rm * am;
 }
 // y = (1 - tanh(F g)) x + tanh(G g) m: grid (C / 256, T), a thread a channel (x and y may alias)
 kernel void ik2_loop_gate_y(constant GateArgs& a [[buffer(0)]], device const float* x [[buffer(1)]],

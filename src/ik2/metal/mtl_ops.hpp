@@ -31,7 +31,7 @@ public:
     explicit MetalOps(mtl::Context& ctx) : ctx_(ctx) {
         const int lib = ctx_.compile({kernel_path()}, "#define NO_GGML_COMMON 1\n");
         auto P = [&](const char* n) { return ctx_.pipeline(lib, n); };
-        mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
+        mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), mv1_f16_ = P("ik2_mv1_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
         softcap_ = P("ik2_softcap"), gate_mul_ = P("ik2_gate_mul"), copy_ = P("ik2_copy"), argmax_ = P("ik2_argmax");
         l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write");
         attn_split_ = P("ik2_attn_split"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
@@ -100,7 +100,8 @@ public:
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, 0, T};
-        go(mv_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
+        if (T == 1 && K % 4 == 0) go(mv1_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 3) / 4, 128);
+        else go(mv_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out,
                   int T) override {
@@ -111,7 +112,8 @@ public:
     void loop_gate(const Buf& x, const Buf& m, const Buf& D, const Buf& F, const Buf& G, int C, int R, float eps,
                    const Buf& g_scratch, const Buf& y, int T) override {
         struct { int C, R; float eps; } a{C, R, eps};
-        go(lg_g_, 0x10, {V(a), B(x), B(m), B(D), B(g_scratch)}, (uint32_t) T, 256);
+        if (C % 4) die("loop_gate: C not a multiple of 4");
+        go(lg_g_, 0x10, {V(a), B(x), B(m), B(D), B(g_scratch)}, (uint32_t) (R + 3) / 4, 128, (uint32_t) T);
         go(lg_y_, 0x40, {V(a), B(x), B(m), B(F), B(G), B(g_scratch), B(y)}, (C + 255) / 256, 256, (uint32_t) T);
     }
     void prep_qkv_r(const Buf& x, const Buf& q, const Buf& q_clip, const Buf& k_in, const Buf& kc, const Buf& v_in,
@@ -263,7 +265,7 @@ private:
     std::vector<mtl::Dispatch> q_;
     std::set<const mtl::Buffer*> wr_, rd_;   // (written / read since the last barrier)
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
-    mtl::Pipeline mv_blocks_, mv_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
+    mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
     mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm_, mm_gate_up_, mm_down_;
     bool tiles_ = true;

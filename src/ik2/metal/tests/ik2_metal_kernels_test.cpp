@@ -101,6 +101,10 @@ void kernels(metal::MetalOps& mo) {
         mo.mv_f16(W.m, E, C, x.m, y.m, T);
         mo.sync();
         cmp("mv_f16 T3", y.c.as<float>(), y.m.as<float>(), (size_t) T * E, tol);
+        co.mv_f16(W.c, E, C, x.c, y.c, 1);   // (one token: the row-a-simdgroup kernel)
+        mo.mv_f16(W.m, E, C, x.m, y.m, 1);
+        mo.sync();
+        cmp("mv_f16 T1", y.c.as<float>(), y.m.as<float>(), (size_t) E, tol);
     }
     {
         Pair W = blocks(co, mo, mref::kQ8_0, 40, C), y = make(co, mo, 3 * C * 4);
