@@ -2410,6 +2410,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"max_queue"` | unset: no cap | requests waiting before new ones are refused (0..4096) |
 | `"queue_timeout"` | unset | the seconds a request may wait its turn before it is answered with a timeout |
 | `"idle_unload_s"` | 0: never | unload the model after this many idle seconds; the next request starts the engine again |
+| `"pin_model"` | false | the model that runs is pinned: a request that would switch it - llama.cpp's `/models/load`, a chat's load-by-name, an Ollama `/api` request naming another installed model - is refused with a 409 naming the loaded model; the Models page's own Switch still works (the owner's choice). `--pin-model` on the server's command line sets it too; the setup never writes the key |
 | `"min_free_vram_mib"` | 0: off | the free VRAM that must exist before loading: a full card is waited on a moment, then requests get 503 until it frees |
 | `"parallel"` | 1: one at a time | up to N requests decode together (`--batch N`), more wait their turn; above 8 the server says the batch window's limit and the engine adjusts (with `--batch-mtp` more ride through the eight-row windows) |
 | `"drafting"` | `auto` | which drafter guesses ahead: `auto`, `mtp`, `dflash2` or `off`; a choice that cannot be applied starts the MTP and leaves the reason in `/metrics` (`drafting_note`) |
