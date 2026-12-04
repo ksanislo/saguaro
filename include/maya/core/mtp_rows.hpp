@@ -92,4 +92,16 @@ inline int64_t mtp_drafts_back_tokens(int64_t p0, int keep, int drafts) {
 /// behind a full window at p + 2W - 3.  The scheduler prices a round with this and never less than the rows' own.
 inline int64_t mtp_round_back_tokens(int64_t p, int W) { return W <= 1 ? p + 1 : p + 2 * (int64_t) W - 2; }
 
+/// The grow window of a rows grow (SAGUARO_GLM_ROWS_ELASTIC_GROW): a grow backs through `grow` positions past the
+/// first position the step's rows do not write yet (`tokens` = mtp_rows_back_tokens / mtp_drafts_back_tokens of the
+/// step), capped at the context - so a budget-tight card, where seq_grow's 256-position step does not fit and it
+/// backs exactly what is asked, maps one window's granules per grow instead of one position's per step (the 12-03
+/// T4 log: "backed 1 more positions" on EVERY batched step).  grow <= 0: exactly `tokens`, the X7.2 ask; the result
+/// never asks past the context and never less than what the step writes (clamped the same way at both ends).
+inline int64_t mtp_rows_grow_back(int64_t tokens, int64_t grow, int64_t max_ctx) {
+    const int64_t need = std::min(tokens, max_ctx);
+    if (grow <= 0 || tokens >= max_ctx) return need;
+    return std::min(max_ctx, tokens + grow);
+}
+
 }  // namespace maya::core

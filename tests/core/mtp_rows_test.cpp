@@ -135,6 +135,27 @@ int main() {
             }
         check(inside, "a round backs every window and answer it can carry");
     }
+    // ---- the grow window (SAGUARO_GLM_ROWS_ELASTIC_GROW): a rows grow backs a window past what it writes
+    check(mtp_rows_grow_back(11, 16, 100000) == 27, "a grow of 16 backs through 26");
+    check(mtp_rows_grow_back(995, 16, 1000) == 1000, "the grow stops at the context");
+    check(mtp_rows_grow_back(1000, 16, 1000) == 1000, "at the context's end: the ask does not move");
+    check(mtp_rows_grow_back(1005, 16, 1000) == 1000, "past the context clamps to it (the context check stays seq_grow's)");
+    check(mtp_rows_grow_back(11, 0, 100000) == 11, "no window: exactly what the step writes (the X7.2 ask)");
+    check(mtp_rows_grow_back(11, -5, 100000) == 11, "a negative window is none");
+    {
+        // the ask is always between what the step writes and the context, and grows with the window
+        bool ok = true;
+        for (const int64_t mc : {1024, 4096})
+            for (int64_t t = 0; t <= mc + 8; ++t) {
+                int64_t prev = 0;
+                for (int64_t g = 0; g <= 256; g += 16) {
+                    const int64_t a = mtp_rows_grow_back(t, g, mc);
+                    if (a < std::min(t, mc) || a > mc || a < prev) ok = false;
+                    prev = a;
+                }
+            }
+        check(ok, "the grow ask never under-prices the step, never passes the context, never shrinks with the window");
+    }
 
     // ---- the head's rule (rows_head and the windows' head alike): argmax only for greedy without penalties
     {

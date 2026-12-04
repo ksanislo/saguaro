@@ -1043,6 +1043,9 @@ public:
     /// (seq_grow_rows) and the scheduler pricing a round's writes (maya/core/mtp_rows.hpp); off, the rows paths
     /// leave the elastic backing exactly as they found it
     static bool rows_elastic_setting();
+    /// SAGUARO_GLM_ROWS_ELASTIC_GROW (16): the grow window - how many positions past what a step's rows write a
+    /// rows grow backs (seq_grow_rows' ask; mtp_rows_grow_back); 0 = exactly what the step writes
+    static int rows_elastic_grow();
     bool multi_rows(const int* seqs, const int32_t* tokens, const maya::kernels::SamplerParams* sps, int n,
                     int* tokens_out, std::string& err);
     /// LAYER SPLIT (glm_rows.cu): one token of each of n sequences through every part as one batched step per part,

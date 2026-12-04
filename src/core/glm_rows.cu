@@ -89,6 +89,16 @@ bool Glm5Model::rows_elastic_setting() {
     return v != nullptr && std::atoi(v) != 0;
 }
 
+// SAGUARO_GLM_ROWS_ELASTIC_GROW=<positions> (16): the grow window - a rows grow backs this many positions past what
+// its rows write (mtp_rows_grow_back).  seq_grow steps a full 256 positions ahead where the elastic budget has room
+// for the step; where it does not (a budget-tight card - the 12-03 T4 log said "backed 1 more positions" on EVERY
+// batched step) it backs exactly what is asked, so the ask is what decides whether one grow maps a window or one
+// position.  0 = ask exactly what the step writes (the X7.2 behavior).  Read only beside SAGUARO_GLM_ROWS_ELASTIC.
+int Glm5Model::rows_elastic_grow() {
+    const char* v = getenv("SAGUARO_GLM_ROWS_ELASTIC_GROW");
+    return v != nullptr ? std::clamp((int) std::atoi(v), 0, 4096) : 16;
+}
+
 bool Glm5Model::rows_alloc(std::string& err) {
     if (rows_ != nullptr) return true;
     const Glm5Geometry& g = g_;

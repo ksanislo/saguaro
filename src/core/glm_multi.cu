@@ -13,6 +13,8 @@
 // for the oldest sequence's token (multi_take), and issues that sequence's next one right away.
 #include "glm_fast_state.hpp"
 
+#include "maya/core/mtp_rows.hpp"
+
 #if !defined(MAYA_USE_HIP)
 #include <cuda.h>
 #endif
@@ -925,13 +927,28 @@ bool Glm5Model::seq_grow_all(int s, int64_t tokens, std::string& err) {
 // SAGUARO_GLM_ROWS_ELASTIC (X7, the batched decode on the split): the rows' paths bind no sequence and run no
 // fast_layers, so nothing grows the elastic reservation under the positions their rows write (glm_rows.cu's
 // rows_bind / rows_bind_win, glm_mtp_rows.cu's mtpw_draft_queue; the back-until rules are maya/core/mtp_rows.hpp).
-// seq_grow with the counters and the line that prove the rows backed the contexts as they went - one a sequence
-// first needs it, then every 64th grow: in a run with room to spare a grow only happens at the 256-position step
-// boundaries (el_step_positions), so the line is rare where the feature is merely standing by
+// seq_grow with the counters and the line that prove the rows backed the contexts as they went - the line is per
+// part (the counters are), once on a part's first grow and every 64th after it: in a run with room to spare a grow
+// only happens at the 256-position step boundaries (el_step_positions), so the line is rare where the feature is
+// merely standing by.  Where the budget has no room for that step seq_grow backs exactly what is asked, so the ask
+// carries the grow window: SAGUARO_GLM_ROWS_ELASTIC_GROW positions past what the step writes (12-03 T4 log: one
+// position per batched step, one VMM map a step through the whole conversation)
 bool Glm5Model::seq_grow_rows(int s, int64_t tokens, std::string& err) {
     if (el_.empty()) return true;   // (the static carve: nothing to back)
     const int64_t had = seq_backed(s);
-    if (!seq_grow(s, tokens, err)) return false;
+    // the grow window (mtp_rows_grow_back, SAGUARO_GLM_ROWS_ELASTIC_GROW), taken only where the budget pays for it
+    // NOW (seq_can_grow, the same byte math as seq_grow's fallback): the wide ask must never turn a step the exact
+    // ask could back into a refused one
+    int64_t ask = tokens;
+    if (const int grow = rows_elastic_grow(); grow > 0 && tokens < seq_max_ctx(s)) {
+        const int64_t wide = mtp_rows_grow_back(tokens, grow, seq_max_ctx(s));
+        if (wide > tokens && seq_can_grow(s, wide)) ask = wide;
+    }
+    if (!seq_grow(s, ask, err)) {
+        if (ask == tokens) return false;   // (the step's own positions do not fit either: the refusal it always was)
+        err.clear();   // (the window lost the budget race after the check - ask exactly, as before the window)
+        if (!seq_grow(s, tokens, err)) return false;
+    }
     const int64_t now = seq_backed(s);
     if (now <= had) return true;
     ++rows_el_grows_;
