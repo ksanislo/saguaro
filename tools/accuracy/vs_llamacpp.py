@@ -33,10 +33,13 @@ The method (tools/card_tests/ds4_w4a8_kl.py documents the bucket trick, tools/qf
                shows; prints the alignment it chose and the top-64 coverage;
   attribution  one `run` per suspect switch against one reference, then one `compare` over all arms.
 
-The suspect switches and their names in engines/qfn (docs/SETTINGS.md): see ARMS below; a suspect with no
-engine switch (QSA selection forced dense exists only in the offline qsa_parity --qsa-dense harness) is said
-so in the table instead of run.  QFN first; --arch glm / ds4 / mm3 are hooks whose ARMS tables carry the
-settings those engines do document, unverified here.
+The suspect switches and their names in engines/qfn: --kv / --pcie-frac / --pool-workers / SAGUARO_SELECT_SM75
+and the glm/ds4 hooks are in docs/SETTINGS.md's Qwen3.8-Flash-Next tables, but SAGUARO_SELECT_SIMT,
+SAGUARO_SELECT_OLD, SAGUARO_GDN_CHUNKED(_SM75) and SAGUARO_KV_ROT / SAGUARO_KV_INT8_ROT are engine env vars
+that live only in the sources - each arm's "why" cites the file:line, not SETTINGS.md (review Medium 5).
+A suspect with no engine switch (QSA selection forced dense exists only in the offline qsa_parity --qsa-dense
+harness) is said so in the table instead of run.  QFN first; --arch glm / ds4 / mm3 are hooks whose ARMS
+tables carry the settings those engines do document, unverified here.
 
 Alignment: the engine's logpos lines carry each row's target token id; the reference .bin carries rows in
 llama.cpp's token order without ids.  compare finds the constant offset between the two position axes (the
@@ -80,14 +83,17 @@ POS_BUCKETS = (512, 2048, 8192, 16384, 32768, 131072)
 
 # ------------------------------------------------------------------ the attribution arms (QFN first)
 # One Saguaro run per suspect of GitHub #1; args go through override_args (an arm's value replaces the
-# config's own flag), env through the config's "env" (the engine's environment).  Docs: docs/SETTINGS.md's
-# Qwen3.8-Flash-Next tables.  "no_switch" arms print their reason instead of a command; "repack" arms print a
-# tools/iq_pack.py step and run the engine with --pack replaced by the repacked folder.
+# config's own flag), env through the config's "env" (the engine's environment).  Docs: --kv / --pcie-frac /
+# --pool-workers / SAGUARO_SELECT_SM75 and the glm/ds4 hooks are in docs/SETTINGS.md's Qwen3.8-Flash-Next
+# tables; SAGUARO_SELECT_SIMT / _SELECT_OLD / _GDN_CHUNKED(_SM75) / _KV_ROT are engine-source-only and each
+# arm's "why" cites the file:line.  "no_switch" arms print their reason instead of a command; "repack" arms
+# print a tools/iq_pack.py step and run the engine with --pack replaced by the repacked folder.
 ARMS = {
     "qfn": [
         {"name": "kv-fp16", "args": {"--kv": "fp16"},
          "why": "suspect 1, the exact side: the K/V cache in FP16 instead of the setup's int8 "
-                "(docs/SETTINGS.md --kv; SAGUARO_KV_ROT / SAGUARO_KV_INT8_ROT only touch the rotation)"},
+                "(--kv is in docs/SETTINGS.md; SAGUARO_KV_ROT / SAGUARO_KV_INT8_ROT - generate.cpp:3775/4330, "
+                "not in SETTINGS.md - only touch the rotation, not the cache precision)"},
         {"name": "kv-q4_0", "args": {"--kv": "q4_0"},
          "why": "suspect 1, the low side: both K and V rotated 4-bit (a switch the setup's int8 config never shows)"},
         {"name": "cpu-off", "args": {"--pcie-frac": "1"},
@@ -99,15 +105,19 @@ ARMS = {
                 "splits (sm_75+; changes the selected cells) - base already runs it on the sm_75 stack"},
         {"name": "select-simt", "env": {"SAGUARO_SELECT_SIMT": "1"},
          "why": "suspect 4, the FP32 path: the same block scores in the FP32 tiled kernel (PR #2071 measured "
-                "mean KL ~0.01 across this switch), i.e. the FP32 path of the hi/lo attention scores exists"},
+                "mean KL ~0.01 across this switch), i.e. the FP32 path of the hi/lo attention scores exists.  "
+                "SAGUARO_SELECT_SIMT is an engine env var (qsa_select.cu:2075, =2 at :2121), not in SETTINGS.md"},
         {"name": "select-old", "env": {"SAGUARO_SELECT_OLD": "1"},
-         "why": "suspect 4, the pre-tensor-core warp selection kernel (cards without the TC path)"},
+         "why": "suspect 4, the pre-tensor-core warp selection kernel (cards without the TC path).  "
+                "SAGUARO_SELECT_OLD is an engine env var (prefill.cpp:4062), not in SETTINGS.md"},
         {"name": "gdn-chunked", "env": {"SAGUARO_GDN_CHUNKED": "1"},
          "why": "suspect 4, the GatedDeltaNet recurrence in WY chunks (different bits than the serial FP32 "
-                "recurrence the prompt path uses by default)"},
+                "recurrence the prompt path uses by default).  SAGUARO_GDN_CHUNKED is an engine env var "
+                "(prefill/kernels.cu:879/2770), not in SETTINGS.md"},
         {"name": "gdn-hilo", "env": {"SAGUARO_GDN_CHUNKED_SM75": "1"},
          "why": "suspect 4, hi/lo on the GDN recurrence: the chunks on FP16 tensor cores with hi/lo splits "
-                "on sm_75+ (SAGUARO_GDN_CHUNKED is implied)"},
+                "on sm_75+ (SAGUARO_GDN_CHUNKED is implied).  SAGUARO_GDN_CHUNKED_SM75 is an engine env var "
+                "(prefill/kernels.cu:2771), not in SETTINGS.md"},
         {"name": "compat-bf16", "repack": {"compat_bf16": True},
          "why": "suspect 5: the GGUF repacked with tools/iq_pack.py --compat-bf16 (the small router / GDN / "
                 "QSA / PLE projections the engine reads as BF16 rounded to BF16; experts, attention "

@@ -33,15 +33,20 @@ Saguaro run per suspect switch, each against the same reference. Subcommands:
 - `attribution`: one run per suspect arm, then one compare over all arms; `--dry-run` prints every command
   (engine lines, env, repack steps) without starting anything.
 
-## The suspects and the switches found in engines/qfn (docs/SETTINGS.md)
+## The suspects and the switches found in engines/qfn
+
+`--kv` / `--pcie-frac` / `--pool-workers` / `SAGUARO_SELECT_SM75` and the glm/ds4 hooks are in
+docs/SETTINGS.md's Qwen3.8-Flash-Next tables; `SAGUARO_SELECT_SIMT`, `SAGUARO_SELECT_OLD`,
+`SAGUARO_GDN_CHUNKED(_SM75)` and `SAGUARO_KV_ROT` / `SAGUARO_KV_INT8_ROT` are real engine env vars that
+are NOT in SETTINGS.md - they are cited by file:line in the table below and in each arm's `why`.
 
 | suspect | arm(s) | switch |
 |---|---|---|
 | K/V int8 vs FP16 | `kv-fp16`, `kv-q4_0` | engine arg `--kv fp16\|int8\|q4_0\|k8v4` (setup writes int8; FP16 is the highest precision the engine has) |
 | QSA selection forced dense | `qsa-dense` | **no engine switch** - said in the table instead of run: only the offline harness `engines/qfn/src/kernels/qsa_parity.cpp --qsa-dense` swaps the selection for every cell (it prints cell agreement, not a KL). Closest runtime switches, which change which cells are kept but never attend dense: `SAGUARO_SELECT_OLD/SM75/SIMT` |
 | CPU-lane experts off vs on | `cpu-off` | `--pcie-frac 1` (every RAM-tier expert on the GPU over PCIe); base = kl.py's pinned `--pcie-frac 0` (CPU lane on). The pool has no off switch: `--pool-workers 0` means "all physical cores", said in the arm's why |
-| hi/lo FP16 attention vs FP32 | `select-sm75` vs `select-simt` (+`select-old`) | the sparse-attention block scores: FP16 tensor cores with hi/lo splits (`SAGUARO_SELECT_SM75=1`, sm_75+) vs the FP32 tiled kernel (`SAGUARO_SELECT_SIMT=1` - the FP32 path exists; PR #2071 measured mean KL ~0.01 across it) vs the warp kernel (`SAGUARO_SELECT_OLD=1`) |
-| (same family) | `gdn-chunked`, `gdn-hilo` | the GatedDeltaNet recurrence: WY chunks (`SAGUARO_GDN_CHUNKED=1`) and their FP16 hi/lo tensor-core form on sm_75 (`SAGUARO_GDN_CHUNKED_SM75=1`) vs the serial recurrence |
+| hi/lo FP16 attention vs FP32 | `select-sm75` vs `select-simt` (+`select-old`) | the sparse-attention block scores: FP16 tensor cores with hi/lo splits (`SAGUARO_SELECT_SM75=1`, sm_75+; docs/SETTINGS.md) vs the FP32 tiled kernel (`SAGUARO_SELECT_SIMT=1` - the FP32 path exists; PR #2071 measured mean KL ~0.01 across it; qsa_select.cu:2075, not in SETTINGS.md) vs the warp kernel (`SAGUARO_SELECT_OLD=1`; prefill.cpp:4062, not in SETTINGS.md) |
+| (same family) | `gdn-chunked`, `gdn-hilo` | the GatedDeltaNet recurrence: WY chunks (`SAGUARO_GDN_CHUNKED=1`; prefill/kernels.cu:879/2770, not in SETTINGS.md) and their FP16 hi/lo tensor-core form on sm_75 (`SAGUARO_GDN_CHUNKED_SM75=1`; prefill/kernels.cu:2771, not in SETTINGS.md) vs the serial recurrence |
 | GGUF as-is vs --compat-bf16 repack | `compat-bf16`, `compat-asis` | a `tools/iq_pack.py --skip-experts [--compat-bf16]` step per arm and the engine run with `--pack` at the repacked folder; repack-vs-repack isolates the BF16 rounding of the small router/GDN/QSA/PLE projections (experts, attention projections, embeddings, PLE table unchanged) |
 
 Arm args are appended after kl.py's FIXED block: the engine's parser re-reads every flag it meets
