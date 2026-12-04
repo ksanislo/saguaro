@@ -944,8 +944,8 @@ struct SaveOpts {
     // Qwen4-35B-A3B loaded on 32 GB; 768 refused 2 parks in 3 there (every turn is on disk too: RAM is only quicker)
     int64_t cache_min_free_mib = 512, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
     std::string dir;
-    int64_t dir_gib = 64;
-    int dir_files = 64;
+    int64_t dir_gib = 0;     // 0: no cap but the disk's free room (statvfs before each write, q4s::Folder::cap_bytes)
+    int dir_files = 1024;
     double exit_s = 10.0;
     int32_t turn_token = 248045;   // <|im_start|>
     bool turn_point = true;
@@ -2205,11 +2205,14 @@ struct Serve {
             folder->ident = ident;
             folder->ctx = (uint32_t) E.n_ctx;
             folder->max_files = (size_t) std::max(1, o.dir_files);
-            folder->max_bytes = (uint64_t) std::max<int64_t>(1, o.dir_gib) << 30;
+            if (o.dir_gib > 0) folder->max_bytes = (uint64_t) o.dir_gib << 30;
             std::string e;
             if (!folder->open(e)) {
                 std::fprintf(stderr, "saguaro serve: session dir: %s: conversations are not saved\n", e.c_str());
                 folder.reset();
+            } else {
+                std::fprintf(stderr, "saguaro serve: session dir: up to %zu files and %.1f GiB now (the disk's free room, "
+                             "taken again before each write)\n", folder->max_files, (double) folder->cap_bytes(0) / GiB);
             }
         }
         if (o.cache_mib != 0)

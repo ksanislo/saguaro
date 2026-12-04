@@ -2613,7 +2613,7 @@ Its options, with their defaults: `--native FILE` (required), `--max-context N` 
 32K, 64K, ... - as conversations fill), `--batch N`, `--gpu-expert-layers N|auto` (how many layers' experts the
 Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture reader's GPU memory), `--no-kv-grow`
 (the whole context's K/V at load), `--threads N` (8), `--kv f16|q8_0` (f16), `--chunk N` (512), the
-`--session-dir` / `--conversation-cache-*` family above (`--conversation-cache-mib auto`: what the RAM can give at each park beside the parked ones, up to 8192 MiB; `--conversation-cache-min-free-mib` 512; the folder here is bounded by size and count;
+`--session-dir` / `--conversation-cache-*` family above (`--conversation-cache-mib auto`: what the RAM can give at each park beside the parked ones, up to 8192 MiB; `--conversation-cache-min-free-mib` 512; the folder here is bounded by the disk's free room at each write - 10 % of the disk and at least 8 GiB stay free - by `--session-dir-gib` when given, and by `--session-dir-files` (1024);
 `--session-dir-days` is accepted and ignored), `--turn-token ID`, `--no-turn-point`, `--mtp N|MTP.gguf`,
 `--spec N`, `--vision`, `--verbose`. Its environment:
 

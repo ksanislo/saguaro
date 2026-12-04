@@ -287,6 +287,24 @@ int main() {
             check(F.open(err) && F.size() == 0, "another model's files are left out of the index");
             F.stop(1);
         }
+        {   // the cap follows the disk's free room at each write: 64 MiB files, 160 MiB of room -> two stay
+            q4s::Folder F;
+            F.dir = dir + "/disk";
+            F.ident = id;
+            F.quiet = true;
+            check(F.open(err), "a folder for the disk check opens");
+            struct statvfs v {};
+            statvfs(F.dir.c_str(), &v);
+            const uint64_t avail = (uint64_t) v.f_bavail * v.f_frsize;
+            F.keep_free = avail - (160ull << 20);
+            for (int i = 0; i < 3; ++i) {
+                q4s::Snap big = snap_of(50, i + 1);
+                big.state.assign(64u << 20, (uint8_t) i);
+                F.push({q4s::Folder::new_name(), "main", big, 0});
+            }
+            F.stop(30);
+            check(F.size() == 2, "past the disk's free room the least recently used file goes");
+        }
     }
     std::string rm = "rm -rf '" + dir + "'";
     std::system(rm.c_str());

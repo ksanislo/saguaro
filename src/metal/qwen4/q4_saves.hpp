@@ -32,6 +32,7 @@
 
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 
 namespace q4s {
@@ -366,7 +367,8 @@ inline bool read_file(const std::string& path, const std::string& ident, int64_t
 // ------------------------------------------------------------------------------------------------ --session-dir
 /// The folder every finished turn is saved to: one file a conversation, rewritten whole by a writer thread (the serve
 /// loop only copies the state); its index (each file's tokens and point positions) lets a prompt find the longest saved
-/// start of it.  Files this engine cannot read are left alone; the least recently used go past max_files / max_bytes.
+/// start of it.  Files this engine cannot read are left alone; the least recently used go past max_files / max_bytes
+/// and past what the disk has free now (statvfs before each write: keep_free stays free, auto 10 % / at least 8 GiB).
 struct Folder {
     struct Entry {
         std::string name;
@@ -383,9 +385,19 @@ struct Folder {
     };
     std::string dir, ident;
     uint32_t ctx = 0;
-    size_t max_files = 64;
-    uint64_t max_bytes = 64ull << 30;
+    size_t max_files = 1024;
+    uint64_t max_bytes = UINT64_MAX;   // (--session-dir-gib; unset: the disk's free room alone)
+    uint64_t keep_free = 0;            // bytes of the disk kept free (0: auto, 10 % of it and at least 8 GiB)
     bool quiet = false;   // (tests: no INFO lines)
+
+    /// The folder's byte cap now, its files holding `total`: max_bytes, and no more than the disk can give beside them.
+    uint64_t cap_bytes(uint64_t total) const {
+        struct statvfs v {};
+        if (statvfs(dir.c_str(), &v) != 0) return max_bytes;
+        const uint64_t avail = (uint64_t) v.f_bavail * v.f_frsize, size = (uint64_t) v.f_blocks * v.f_frsize;
+        const uint64_t keep = keep_free ? keep_free : std::max<uint64_t>(8ull << 30, size / 10);
+        return std::min(max_bytes, avail + total > keep ? avail + total - keep : 0);
+    }
 
     std::mutex mu;
     std::condition_variable cv;
@@ -524,17 +536,19 @@ private:
                 return;
             }
     }
-    /// (under mu) the least recently used files go until the folder is within its bounds; `keep` stays.
-    void bound(const std::string& keep) {
+    /// (under mu) the least recently used files go until the folder is within its bounds with `need` more bytes (the
+    /// write about to happen; `keep`'s own file is replaced by it); `keep` stays.  False: it still does not fit.
+    bool bound(const std::string& keep, uint64_t need = 0) {
         for (;;) {
             uint64_t total = 0;
-            for (const Entry& e : idx) total += e.bytes;
-            if (idx.size() <= max_files && total <= max_bytes) return;
+            for (const Entry& e : idx)
+                if (need == 0 || e.name != keep) total += e.bytes;
+            if (idx.size() <= max_files && total + need <= cap_bytes(total)) return true;
             long old = -1;
             for (size_t i = 0; i < idx.size(); ++i)
                 if (idx[i].name != keep && (old < 0 || idx[i].used < idx[(size_t) old].used)) old = (long) i;
-            if (old < 0) return;
-            drop(idx[(size_t) old].name, "lru");
+            if (old < 0) return false;
+            drop(idx[(size_t) old].name, need ? "disk" : "lru");
         }
     }
     void writer() {
@@ -545,11 +559,13 @@ private:
             Job j = std::move(q.front());
             q.pop_front();
             busy = true;
+            // room for it on the disk now (the least recently used go first); none: not written
+            const bool room = bound(j.name, j.snap.bytes() + (1u << 20));
             lk.unlock();
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t bytes = 0;
-            std::string err;
-            const bool ok = write_file(path(j.name), ident, ctx, j.snap, bytes, err);
+            std::string err = "no room on the disk for it (statvfs)";
+            const bool ok = room && write_file(path(j.name), ident, ctx, j.snap, bytes, err);
             const double ms = ms_since(t0) + j.capture_ms;
             lk.lock();
             busy = false;
