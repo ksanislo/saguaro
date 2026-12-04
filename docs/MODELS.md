@@ -435,7 +435,9 @@ the 35B splits its layers across the cards when one card does not hold its exper
   not below 1024 tokens), and a prompt read stops at the turn boundary to keep a restore point - the next turn goes on
   from its conversation's end or that point, from a session, the RAM cache or the disk. A stopped or paused answer
   or read keeps what it reached (PAUSE / priority from the server). The files hold the state as segments of the K/V
-  layout and the split they were written with; another layout is refused and read again.
+  layout and the split they were written with; another layout is refused and read again. A prompt read reports its
+  own tokens and time (the read tok/s on the page and in `/metrics`); no live Turbo (the engine skips no experts) and
+  nothing for `--calibrate` to tune.
 - **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
   `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
   high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`

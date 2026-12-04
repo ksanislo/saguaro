@@ -19,6 +19,34 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.11 (unreleased)
+
+Qwen4 fixes from its first day as the default: its prompt-read speed is shown again, the Mac keeps conversations, a new model's config keeps your server's key, address and network settings, and Turbo is no longer offered where Qwen4 has none.
+
+**Qwen4-35B-A3B**
+- **Read speed shown:** the engine reports each prompt read's own tokens and time (`new_read=` / `read_ms=` on its
+  progress lines, `RDONE` at the end, as QFN's), so the web page, the Monitor's live Prefill, the turn's stats and
+  `/metrics` show the read tok/s again - before, Qwen4's reads counted nothing (seen on a P40).
+- **The Monitor's facts:** the engine says its context, K/V type, the K/V bytes a position and its drafting at start
+  (the context panel's memory figures, the Drafting line).
+- **No Turbo where there is none:** the runtime path and the Mac engine skip no experts; the live Turbo was offered
+  and its requests silently ran exact. It is now hidden for Qwen4 (`INFO turbo=0`).
+- **`--calibrate` / `--speed-calibration`** say there is nothing to tune for Qwen4 instead of running QFN's sweeps
+  (PCIe share, draft floor, Lamina drafter) on settings this engine does not read.
+- **`--report`** includes Qwen4's placement lines and each turn's read / write speed line.
+
+**Mac**
+- **Saved conversations on the Mac's Qwen4 engine** (community contribution): every turn saved to the model's
+  `var/sessions`, a displaced conversation parked in RAM, a restore point at each turn boundary; the setup writes the
+  flags. The server now drives `saguaro-qwen4-metal` with the Qwen4 driver (chosen by the config's `"arch":
+  "qwen4exp"`, not the engine's file name), so its slots, saves and cut reads work as on CUDA.
+
+**Setup**
+- **A new model keeps the install's server settings:** a config the setup writes takes `api_key`, `host`, `allow`,
+  `cors_origins`, `mcp_servers`, `idle_unload_s`, `priority_idle_s`, `live_prices` and the port from the install's
+  most recently used config (a setup again keeps the config's own), and a new model the reasoning effort too; the
+  setup says what it kept. On mortar a fresh `--model qwen4-35b-a3b` had listened on 127.0.0.1 without its key.
+
 ### Saguaro 1.2.10 (2026-12-04)
 
 Qwen4 grows up: 256K-1M context that costs only what a chat uses, split across several GPUs, saved conversations with pause and priority, twice the prompt-reading speed on NVIDIA, drafting beside other chats, and Qwen4 on the Mac.
