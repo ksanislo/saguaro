@@ -711,6 +711,38 @@ class PascalBuild(unittest.TestCase):
         self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", got[0])
 
 
+class PascalDetection(unittest.TestCase):
+    """issue #1 item 2: plan() gates the Pascal settings (SAGUARO_Q8_SM60 / SAGUARO_MTP_Q8_SM60) on the card
+    entries' compute capability, and the reporter had only ever handed plan() cards by hand - could not say
+    whether the setup's detection fills that in for P40s.  It does: nvidia-smi's compute_cap ("6.1") goes through
+    S.gpus() as the compact "61", and the plan over the cards the setup found then carries the Pascal env.
+    The same for any sm_6x (a P100's 6.0): the two join here, not in the planner alone."""
+
+    SMI = ("0, Tesla P40, 24576, 6.1, 580.95.05, 00000000:3B:00.0, [Not Supported]\n"
+           "1, Tesla P40, 24576, 6.1, 580.95.05, 00000000:AF:00.0, [Not Supported]\n")
+    SMI_P100 = "0, Tesla P100-PCIE-16GB, 16384, 6.0, 580.95.05, 00000000:AF:00.0, [Not Supported]\n"
+
+    def found(self, smi):
+        with patch.object(maya.S, "out", return_value=smi), \
+                patch.object(maya.S, "unified_memory_pci_ids", return_value=set()), \
+                patch.object(maya.S, "cuda_integrated_pci", return_value={}):
+            return maya.S.gpus()
+
+    def test_two_p40s_come_out_as_arch_61(self):
+        g = self.found(self.SMI)
+        self.assertEqual([x["arch"] for x in g], ["61", "61"])
+        self.assertEqual([round(x["vram_gb"]) for x in g], [24, 24])
+        self.assertEqual(g[0]["driver"], "580.95.05")
+
+    def test_the_plan_over_the_found_cards_carries_the_pascal_env(self):
+        """(the exact reporter complaint, end to end one layer up: setup detection -> plan -> the Pascal env)"""
+        p = maya.QF.plan(self.found(self.SMI), 256.0, "q8_0")
+        self.assertTrue(p["fits"])
+        self.assertEqual((p["env"].get("SAGUARO_Q8_SM60"), p["env"].get("SAGUARO_MTP_Q8_SM60")), ("1", "1"))
+        p100 = maya.QF.plan(self.found(self.SMI_P100), 256.0, "ud-q4_k_xl")   # (any sm_6x: 6.0 included)
+        self.assertEqual(p100["env"].get("SAGUARO_Q8_SM60"), "1")
+
+
 class Offered(unittest.TestCase):
     def test_amd_nvidia_and_metal_offer_it(self):
         self.assertIsNone(maya.family_unavailable("qfn", "hip"))

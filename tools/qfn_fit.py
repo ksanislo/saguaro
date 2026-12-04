@@ -241,9 +241,22 @@ def ram_min_gib(quant: str = "ud-q4_k_xl") -> float:
 
 
 def _cc(g: dict) -> int:
-    """A card's compute capability as an int (an AMD card's "gfx..." arch reads as 0)."""
+    """A card's compute capability as an int (an AMD card's "gfx..." arch reads as 0).  The setup hands over the
+    compact form nvidia-smi's compute_cap gives with the dot removed ("61", "120"); hand-written card entries -
+    issue #1: calling plan() by hand to see whether the Pascal settings apply - carry "6.1", a float 6.1, or
+    "sm_61" too, and a split "6.1" would have read as 6, silently dropping PASCAL_ENV.  Dotted: major*10+minor;
+    compact: as it is; sm_ stripped."""
+    raw = str(g.get("arch") or "").strip().lower()
+    if raw.startswith("sm_"):
+        raw = raw[3:]
+    if "." in raw:
+        major, _, minor = raw.partition(".")
+        try:
+            return int(major) * 10 + (int(minor[0]) if minor else 0)
+        except ValueError:
+            return 0
     try:
-        return int(str(g.get("arch") or "0").split(".")[0])
+        return int(raw)
     except ValueError:
         return 0
 

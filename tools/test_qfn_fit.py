@@ -465,6 +465,26 @@ class Facts(unittest.TestCase):
         for cards in ([gpu(0, 15.0, "75", "Tesla T4")], [p40, gpu(1, 15.0, "75", "Tesla T4")]):
             self.assertNotIn("SAGUARO_Q8_SM60", F.plan(cards, 220.0)["env"])                # (all cards sm_6x only)
 
+    def test_the_arch_field_reads_pascal_in_every_written_form(self):
+        """issue #1 item 2: the reporter called plan() by hand and the Pascal settings only appeared for the
+        compact "61" the setup writes - a hand-written "6.1" (nvidia-smi's compute_cap as it is) split into 6 and
+        silently planned nothing Pascal.  Every written form now reads as sm_61, the whole 6.x family is Pascal
+        (a P100's 60 among them), and an AMD or empty arch still reads 0."""
+        for arch in ("61", "6.1", 6.1, "sm_61"):
+            with self.subTest(arch=arch):
+                e = F.plan([gpu(0, 24.0, arch, "Tesla P40")], 220.0, "gsq-iq3_s")["env"]
+                self.assertEqual((e.get("SAGUARO_Q8_SM60"), e.get("SAGUARO_MTP_Q8_SM60"), e.get("SAGUARO_DENSE_F32")),
+                                 ("1", "1", "1"))
+        self.assertEqual(F.plan([gpu(0, 16.0, "60", "Tesla P100")], 220.0)["env"].get("SAGUARO_Q8_SM60"), "1")
+        self.assertEqual(F.plan([gpu(0, 24.0, "6.1", "Tesla P40"), gpu(1, 24.0, "61", "Tesla P40")],
+                            256.0)["env"].get("SAGUARO_Q8_SM60"), "1")        # (mixed forms, one family: still Pascal)
+        self.assertEqual(F._cc(gpu(0, 24.0, "6.1")), 61)
+        self.assertEqual(F._cc(gpu(0, 24.0, "12.0")), 120)                    # (dotted Blackwell reads 120, not 12)
+        self.assertEqual(F._cc(gpu(0, 24.0, "120")), 120)
+        self.assertEqual(F._cc(gpu(0, 16.0, "gfx900")), 0)
+        self.assertEqual(F._cc(gpu(0, 16.0, "")), 0)
+        self.assertFalse(F.pascal_only([gpu(0, 16.0, "gfx900")]))
+
 
 class PolicyMatrix(unittest.TestCase):
     """The 1.2.1-B plan's matrix, every row judged one of three ways: refused (R: the card or the RAM cannot
