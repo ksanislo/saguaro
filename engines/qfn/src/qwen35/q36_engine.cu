@@ -965,11 +965,14 @@ __global__ void __launch_bounds__(512) k_gdn_seq(float* state, const float* h, i
 /// The prompt's gated delta rule with more parallelism: a state column's update needs only that column (kv, delta and
 /// the output o all reduce over the rows), so a V head splits into kGdnColGroups blocks of 128 / kGdnColGroups columns,
 /// each with 16 row groups of 8 rows (512 threads, 8 state values per thread in registers).  Writes the raw outputs
-/// o (T, HV * 128); k_gdn_norm applies the SiLU-gated RMS norm.  grid (HV, kGdnColGroups), block (32, 16).
+/// o (T, HV * 128); k_gdn_norm applies the SiLU-gated RMS norm.  grid (HV, kGdnColGroups), block (32, RG).
+/// RG 8 (16 rows a thread): every block resident at once where 16 row groups would need two waves (Turing: 1024
+/// threads an SM, 40 SMs hold 80 of the 128 blocks of 512).
 constexpr int kGdnColGroups = 4;
-__global__ void __launch_bounds__(512) k_gdn_seq_cols(float* state, const float* h, int C, const float* gate,
-                                                      const float* beta, float* o_raw, int h_k, int h_v, int T) {
-    constexpr int S = 128, NC = S / kGdnColGroups, RG = 16, RPG = S / RG;
+template <int RG>
+__global__ void __launch_bounds__(32 * RG) k_gdn_seq_cols(float* state, const float* h, int C, const float* gate,
+                                                          const float* beta, float* o_raw, int h_k, int h_v, int T) {
+    constexpr int S = 128, NC = S / kGdnColGroups, RPG = S / RG;
     // two barriers per token (was three): sk / sq are double-buffered, and the output sum of token t is done after token t + 1's first
     // barrier, off the chain of the recurrence (red_o is read between that barrier and the next one, written after it)
     __shared__ float sk[2][S], sq[2][S];
@@ -2164,10 +2167,15 @@ struct Engine {
     void q4_layers(size_t a, size_t b, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify) {
         for (size_t l = a; l < b; ++l) {
             const Layer& L = m->layers[l];
-            if ((int) l == m->ple.layer) ple_apply(T);
+            if ((int) l == m->ple.layer) {
+                pmk(kPrPle);
+                ple_apply(T);
+            }
+            pmk(kPrHcMixA);
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
         }
+        pmk(kPrIdle);
     }
     // q4 PLE: the rows of the next forward (staged by the host before it), the layer's scratch, the current session's history
     float *pemb = nullptr, *pkey = nullptr, *pval = nullptr, *pgate = nullptr, *pnorm = nullptr, *ple_hist = nullptr;
@@ -2221,6 +2229,82 @@ struct Engine {
         std::vsnprintf(b, sizeof b, fmt, ap);
         va_end(ap);
         trace().mark(b);
+    }
+
+    // ---- SAGUARO_Q36_PROFILE=1: the prompt read's GPU time per stage (events on the stream, summed per chunk; the time
+    // between two marks goes to the first one's stage, so "idle / host" is the GPU waiting on the host).  Eager only.
+    enum Stage {
+        kPrEmbed, kPrPleStage, kPrPle, kPrHcMixA, kPrGdnIn, kPrGdnConv, kPrGdnRec, kPrGdnNorm, kPrGdnOut, kPrAttQkv,
+        kPrAttPrep, kPrIdxProj, kPrIdxScore, kPrIdxSelect, kPrAttSel, kPrAttDense, kPrAttSmall, kPrAttOut, kPrHcComb,
+        kPrHcMixF, kPrRouter, kPrMoeRoute, kPrMoeMmq, kPrMoeOther, kPrShared, kPrMoeEnd, kPrHead, kPrMtp, kPrIdle, kPrN
+    };
+    static const char* stage_name(int c) {
+        static const char* n[kPrN] = {"embed + hc init", "PLE gather (host, GPU idle)", "PLE apply", "hc mixer (block)",
+                                      "GDN in-proj + a/b", "GDN conv", "GDN recurrence", "GDN norm", "GDN out-proj",
+                                      "attn q/k/v proj", "attn prep (norm, rope, K/V store)", "indexer proj/store/pool/q",
+                                      "indexer scores", "indexer top-k select", "attn over selected cells",
+                                      "attn dense (FP16 GEMMs)", "attn split-K (small)", "attn out-proj", "hc combine",
+                                      "hc mixer (FFN)", "router + top-k", "MoE route sort + host sync",
+                                      "MoE experts (MMQ)", "MoE experts (other path)", "shared expert + gate",
+                                      "MoE combine", "final mixer + head", "MTP block (all of it)", "idle / host"};
+        return n[c];
+    }
+    struct Prof {
+        bool on = false;
+        std::vector<cudaEvent_t> ev;
+        std::vector<int> cat;
+        size_t n = 0;
+        double ms[kPrN] = {};
+        long long chunks = 0, rows = 0;
+    } prof;
+    bool prof_mtp = false;    // the marks inside the MTP block all count as kPrMtp
+    bool prof_chunk = false;  // a prompt chunk is running (marks are taken only then)
+    void pmk(int c) {
+        if (!prof.on || !prof_chunk || capturing) return;
+        if (prof_mtp) c = kPrMtp;
+        if (prof.n == prof.ev.size()) {
+            int was = 0;
+            CK(cudaGetDevice(&was));
+            CK(cudaSetDevice(dev));
+            for (int i = 0; i < 256; ++i) {
+                cudaEvent_t e;
+                CK(cudaEventCreate(&e));
+                prof.ev.push_back(e);
+                prof.cat.push_back(0);
+            }
+            CK(cudaSetDevice(was));
+        }
+        CK(cudaEventRecord(prof.ev[prof.n], st));
+        prof.cat[prof.n++] = c;
+    }
+    /// The marks so far summed into prof.ms (the stream synchronized first); a closing mark ends the last stage.
+    void prof_flush() {
+        if (!prof.on || prof.n == 0) return;
+        CK(cudaSetDevice(dev));
+        pmk(kPrIdle);
+        CK(cudaEventSynchronize(prof.ev[prof.n - 1]));
+        for (size_t i = 0; i + 1 < prof.n; ++i) {
+            float t = 0;
+            CK(cudaEventElapsedTime(&t, prof.ev[i], prof.ev[i + 1]));
+            prof.ms[prof.cat[i]] += t;
+        }
+        prof.n = 0;
+    }
+    void prof_report(const char* tag) {
+        if (!prof.on) return;
+        double tot = 0;
+        for (double v : prof.ms) tot += v;
+        std::fprintf(stderr, "saguaro q36 PROFILE %s (GPU %d, %lld chunks, %lld rows): %.1f ms\n", tag, dev, prof.chunks,
+                     prof.rows, tot);
+        std::vector<int> idx(kPrN);
+        for (int i = 0; i < kPrN; ++i) idx[(size_t) i] = i;
+        std::sort(idx.begin(), idx.end(), [&](int a, int b) { return prof.ms[a] > prof.ms[b]; });
+        for (int i : idx)
+            if (prof.ms[i] > 0)
+                std::fprintf(stderr, "  %-36s %9.1f ms %5.1f %%  %8.3f ms/1K rows\n", stage_name(i), prof.ms[i],
+                             tot > 0 ? 100.0 * prof.ms[i] / tot : 0.0, prof.rows ? prof.ms[i] * 1000.0 / prof.rows : 0.0);
+        for (double& v : prof.ms) v = 0;
+        prof.chunks = prof.rows = 0;
     }
 
     // ---- sessions: the conversation states.  One for a single-request engine; --batch N keeps N, each with its own
@@ -2516,6 +2600,7 @@ struct Engine {
     void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
         m = &model;
         ctx = ctx_;
+        prof.on = std::getenv("SAGUARO_Q36_PROFILE") != nullptr && std::string(std::getenv("SAGUARO_Q36_PROFILE")) != "0";
         n_sess = std::max(1, std::min(n_sessions, kVerify));
         vision = vision_;
         tmax = std::max(tmax_, kVerify);
@@ -3295,6 +3380,7 @@ struct Engine {
         }
         uint8_t* own_kv = rows_mode ? nullptr : kv[li];
         float* own_pool = rows_mode ? nullptr : kpool[li];
+        pmk(kPrIdxProj);
         lin(L.ik, h, kr4, T);
         lin(L.iq, h, qi4, T);
         k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_kv, kvl(li), D, dpos, rs, views(li), cur);
@@ -3309,8 +3395,10 @@ struct Engine {
         const int used_b = graph_mode ? maxb4 : (int) std::min<int64_t>(maxb4, (p0 + T) / R + 1);
         for (int t0 = 0; t0 < T; t0 += sc_rows) {
             const int nt = std::min(sc_rows, T - t0);
+            pmk(kPrIdxScore);
             k_idx_score<<<dim3((unsigned) ((used_b + 7) / 8), nt), kThreads, 0, st>>>(qi4, own_pool, kvf.pool, isc4, maxb4, Hi, D, R, TK,
                                                                                     dpos, t0, rs);
+            pmk(kPrIdxSelect);
             k_idx_select<<<nt, 1024, 0, st>>>(isc4, maxb4, R, TK, dpos, t0, sel4, nsel4, sel_cap, rs);
         }
         return true;
@@ -3326,6 +3414,20 @@ struct Engine {
         k_res_copy<<<(unsigned) M, 128, 0, st>>>(rctl, miss_src, miss_slot, kvf, M);
     }
 
+    /// The prompt's delta rule with 8 row groups (k_gdn_seq_cols<8>) when the card cannot hold every block of 16 at once
+    /// but can of 8 (T4: 40 SMs x 1024 threads); SAGUARO_Q36_GDN_RG=8 / 16 forces one.
+    int gdn_rg = 0;
+    bool gdn_rg8(int HV) {
+        if (gdn_rg == 0) {
+            const char* v = std::getenv("SAGUARO_Q36_GDN_RG");
+            int sms = 0, thr = 0;
+            CK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev));
+            CK(cudaDeviceGetAttribute(&thr, cudaDevAttrMaxThreadsPerMultiProcessor, dev));
+            const long long room = (long long) sms * thr, need16 = (long long) HV * kGdnColGroups * 32 * 16;
+            gdn_rg = v ? (std::atoi(v) == 8 ? 8 : 16) : (need16 > room && need16 / 2 <= room ? 8 : 16);
+        }
+        return gdn_rg == 8;
+    }
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -3343,6 +3445,7 @@ struct Engine {
             float* hc_b = verify ? v_hc[li] : hc;
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
+            pmk(kPrGdnIn);
             prep_in(T);
             if (L.qkvz.d) {   // merged [qkv | z]
                 apply(L.qkvz, xq, qkvz4, T);
@@ -3374,18 +3477,27 @@ struct Engine {
                 // flipped near-tie later; with them the KL is the same, 1.05x / 0.81x the floor, but MTP would not be exact.)
                 // a prompt chunk: tiles of kConvTile tokens side by side (tile mode); else one block per head walks the tokens
                 const int tiles = (fast_k && T > kGemmT && !verify) ? (T + kConvTile - 1) / kConvTile : 1;
+                pmk(kPrGdnConv);
                 k_conv_seq<<<dim3(C / 128, tiles), 128, 0, st>>>(conv[li], qkv_b, L.conv, hc_b, C, 2 * HK, m->eps, T, !verify);
+                pmk(kPrGdnRec);
                 if (T > kGemmT && !verify) {   // a prompt chunk: the column-split delta rule, then the norm
-                    k_gdn_seq_cols<<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(S[li], hc_b, C, al_b,
-                                                                                                      be_b, gdn_y, HK, HV, T);
+                    if (gdn_rg8(HV))
+                        k_gdn_seq_cols<8><<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 8), 0, st>>>(
+                            S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
+                    else
+                        k_gdn_seq_cols<16><<<dim3(HV, kGdnColGroups), dim3(128 / kGdnColGroups, 16), 0, st>>>(
+                            S[li], hc_b, C, al_b, be_b, gdn_y, HK, HV, T);
+                    pmk(kPrGdnNorm);
                     k_gdn_norm<<<dim3(HV, T), 128, 0, st>>>(gdn_y, z, L.ssm_norm, m->eps, gdn_y, HV, m->gdn_zsig);
                 } else {   // decode, verify windows and commits: one kernel, so a window's rows are a decode step's rows
                     k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
                                                            T, !verify, nullptr, nullptr, nullptr, nullptr, m->gdn_zsig);
                 }
             }
+            pmk(kPrGdnOut);
             mm(L.ssm_out, gdn_y, y, T);
         } else {
+            pmk(kPrAttQkv);
             prep_in(T);
             apply(L.wq, xq, qg, T);
             apply(L.wk, xq, kx, T);
@@ -3397,24 +3509,35 @@ struct Engine {
                 rs.delta = d_rdelta;
                 rs.kv = d_kv_tab + li * n_sess;
             }
+            pmk(kPrAttPrep);
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kv[li],
                                                               H, HKV, HD, m->n_rot, dpos, kvl(li),
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs, views(li), cur);
             if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode, rs)) {
                 // QSA: each row attends to its selected cells (the tail, then the budget's best blocks)
+                pmk(kPrAttSel);
                 const int rows_per = att_rows / H;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
                     if (kvf.win) kv_resolve(li, t0, nt, dpos, rs);
-                    k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(
-                        q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
-                        1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
+                    // the query heads of a KV head in one block (each selected record read once for them, the same
+                    // bits); SAGUARO_Q36_SEL_PER_HEAD=1: a block per query head (the old kernel)
+                    static const bool per_head = std::getenv("SAGUARO_Q36_SEL_PER_HEAD") != nullptr;
+                    if (!per_head && HD == 256 && H == 8 * HKV)
+                        k_attn_part_sel_g<8><<<dim3(sel_chunks, nt * HKV), kChunkCells, 0, st>>>(
+                            q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
+                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
+                    else
+                        k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(
+                            q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
+                            1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
                     k_attn_merge_sel<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, nsel4, t0, H, n_chunk, att);
                 }
             } else if (T > kGemmT) {
                 // a prompt chunk: scores = Q K^T and out = P V as FP16 GEMMs (FP32 accumulation, FP32 scores) per KV
                 // head (its query heads one strided batch over the shared K / V), the causal softmax in between writing
                 // FP16 probabilities; the queries in slices whose scores fit
+                pmk(kPrAttDense);
                 const int P = (int) p0 + T;
                 const int ldp = (P + 7) / 8 * 8;
                 const int tq = (int) std::max<int64_t>(1, std::min<int64_t>(T, (int64_t) (kAttScoreFloats / ((size_t) H * ldp))));
@@ -3460,6 +3583,7 @@ struct Engine {
             } else {
                 // split-K over 256-cell chunks; the chunk grid covers every cell a row can see (graph mode: the whole
                 // context, past-the-end chunks return at once)
+                pmk(kPrAttSmall);
                 const int rows_per = att_rows / H;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
@@ -3471,11 +3595,14 @@ struct Engine {
                     k_attn_merge<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, dpos, t0, H, n_chunk, att, rs);
                 }
             }
+            pmk(kPrAttOut);
             mm(L.wo, att, y, T);
         }
         if (m->q4) {
             // the block's output scattered into the streams, then the FFN's mixer makes its input h
+            pmk(kPrHcComb);
             hc_combine(y, T);
+            pmk(kPrHcMixF);
             hc_mix(L.hcf_norm, L.hcf_down, L.hcf_up, &L.hcf_inj, T, h, &L.hcf_dinj);
         } else {
             add_rms_post(L, T);
@@ -3503,6 +3630,7 @@ struct Engine {
         const bool one = T == 1;
         // a decode batch of up to 8 rows takes the router and the shared expert's gate in one product too (rows of 257) when the fused
         // router follows; the prompt chunks and the checks keep the separate products
+        pmk(kPrRouter);
         const bool ext = one || (fast_k && std::getenv("SAGUARO_Q36_NO_EXT") == nullptr && !verify_k && T <= kGemmT && g.n_expert == 256 && Kp == 8);
         if (ext) f32mm(L.router_ext, h, logits_r, N, (int) g.n_expert + 1, T);
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
@@ -3517,8 +3645,10 @@ struct Engine {
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         if (hy_rows) {
+            pmk(kPrMoeOther);
             moe_hybrid_gpu(L, li, T);
         } else if (T > kGemmT && lmmq(li)) {
+            pmk(kPrMoeRoute);
             // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
             // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
             // combine reads through entry -> sorted row
@@ -3533,6 +3663,7 @@ struct Engine {
             if (lhy(li))
                 for (int x = 0; x < ne; ++x) hy[li].score[(size_t) x] += h_cnt[li * g.n_expert + x];
             const int64_t maxr = hpin[10];
+            pmk(kPrMoeMmq);
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
             MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
             MMQ::Product gu;
@@ -3550,12 +3681,14 @@ struct Engine {
             if (lhy(li)) stream_done();
             prow = rinv;
         } else {
+            pmk(kPrMoeOther);
             group_entries(L, nullptr, T);
             if (!xq_post) quant(h, N, T, xq);   // the experts' and the shared expert's input
             K::native_expert_grouped(L.L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok,
                                      std::min<int64_t>(n_ent, g.n_expert), n_ent, xq, escr, eparts, st);
         }
         // the shared expert, scaled by sigmoid(w . h)
+        pmk(kPrShared);
         if (T > kGemmT) k_to_f16<<<grid1((int64_t) N * T), kThreads, 0, st>>>(h, x16, (int64_t) N * T);
         if (T <= kGemmT) {
             if (!shared_gu(L, T)) {
@@ -3571,13 +3704,18 @@ struct Engine {
             mm(L.sh_down, shh, sy, T);
         }
         if (!ext) f32mm(L.sh_gate_inp, h, sgate, N, 1, T);
-        if (hy_rows) moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        if (hy_rows) {
+            pmk(kPrMoeOther);
+            moe_hybrid_cpu(li, T);   // the CPU pool's experts (while the GPU runs the rest), merged
+        }
         // the combine, the shared expert's gate, the residual add and the next norm in one launch
         if (m->q4) {   // Qwen4: the FFN output alone (into fo4), then scattered into the streams
+            pmk(kPrMoeEnd);
             CK(cudaMemsetAsync(fo4, 0, (size_t) T * N * 4, st));
             moe_dst = fo4;
             moe_end(T, prow, sy, ext ? logits_r + g.n_expert : sgate, nullptr, nullptr, ext ? (int) g.n_expert + 1 : 1);
             moe_dst = nullptr;
+            pmk(kPrHcComb);
             hc_combine(fo4, T);
             return;
         }
@@ -3593,6 +3731,7 @@ struct Engine {
         stream_main(T);
         if (m->q4) {
             // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
+            pmk(kPrEmbed);
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
             if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
             const int64_t n = (int64_t) T * g.hc * N;
@@ -3601,6 +3740,7 @@ struct Engine {
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
                 if (xmain4 && T <= kVerify)   // the MTP block's seeds: the residual before the final mixer
                     CK(cudaMemcpyAsync(xmain4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
+                pmk(kPrHead);
                 hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
                 if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
                 return;
@@ -3617,6 +3757,7 @@ struct Engine {
                              verify);
                 prev = P;
             }
+            prev->pmk(kPrHead);
             prev->hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, prev->hmain);
             if (heads > 0) {
                 prev->head_rows(prev->hmain + (size_t) (T - heads) * N, heads, prev->logits, prev->pick);
@@ -4056,9 +4197,12 @@ struct Engine {
             const int T = (int) std::min<int64_t>(tmax, n - i);
             need(cur, pos + T);
             CK(cudaStreamSynchronize(st));
+            if (prof.on)
+                for (Engine* P : all_engines()) P->prof_chunk = true;
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            pmk(kPrPleStage);
             ple_stage(toks + i, T);
             chunk_pictures(pos, T);
             tr(1, "prompt chunk at cell %lld (%d rows): the main model", (long long) pos, T);
@@ -4067,6 +4211,11 @@ struct Engine {
             // MTP K/V, fewer are accepted; the text is the same)
             static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
             const bool mtp_pass = m->has_mtp && mtp_d > 0 && !(m->q4 && no_mtp_prompt);
+            if (mtp_pass) {
+                pmk(kPrMtp);
+                prof_mtp = true;
+                for (Engine* P : parts) P->prof_mtp = true;
+            }
             if (mtp_pass && m->q4) {
                 tr(1, "prompt chunk at cell %lld (%d rows): the MTP block", (long long) pos, T);
                 // q4 seeds: hlast, then the chunk's residual rows 0 .. T - 2 straight from x (read before the block writes
@@ -4112,6 +4261,17 @@ struct Engine {
             pos += T;
             tr(1, "");
             CK(cudaStreamSynchronize(st));
+            if (prof.on) {
+                prof_mtp = false;
+                for (Engine* P : all_engines()) {
+                    P->prof_mtp = false;
+                    P->prof_flush();
+                    P->prof_chunk = false;
+                    P->prof.chunks += 1;
+                    P->prof.rows += T;
+                }
+                CK(cudaSetDevice(dev));
+            }
             mtab_now = nullptr;
             map_on = false;
             if (!on_chunk(i + T)) {
@@ -7219,6 +7379,8 @@ int strata::qwen35::run(int argc, char** argv) {
             E.process(toks.data(), (int64_t) toks.size(), [](int64_t) {});
             CK(cudaStreamSynchronize(E.st));
             const double pp_ms = ms_since(t0);
+            for (Engine* P : E.all_engines()) P->prof_report(("pp rep " + std::to_string(rep)).c_str());
+            CK(cudaSetDevice(E.dev));
             const auto t1 = Clock::now();
             int nx = E.greedy();
             for (int i = 0; i < bench_tg; ++i) {
