@@ -173,7 +173,8 @@ def main() -> int:
               f"{'AGREE' if good else 'DIFFER'}")
         if a.mtp:   # drafting must not change the greedy text (the verify windows decide every token)
             spec_out = work / f"qfn-mtp-{n}.bin"
-            spec = qfn[:-1] + [str(spec_out), "--mtp", str(mtp_dir), "--mtp-hnorm", "stream"]
+            i = qfn.index("--dump-logits")
+            spec = qfn[:i + 1] + [str(spec_out)] + qfn[i + 2:] + ["--mtp", str(mtp_dir), "--mtp-hnorm", "stream"]
             print(f"  drafting: {short(spec)}")
             subprocess.run(spec, check=True, stdout=subprocess.DEVNULL)
             s_rows = load_qfn(spec_out)[-a.gen:]
