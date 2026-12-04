@@ -518,8 +518,8 @@ def metal_fit(ws_gib: float, ctx: int, file_gib: float = METAL_FILE_GIB) -> dict
 
 # Drafting on a Mac: the drafter's GGUF mapped (0.40 GB), its int8 fold through the head, the windowed layers' rings,
 # the engine's window records / taps / logits (METAL_DRAFT_BASE_GIB) and the full-context layer's FP16 K and V rows
-# (4 KiB a position).  METAL_DRAFTING: what the setup writes (M2 Max 32 GB, greedy: +6-24% on thinking, edits and long
-# reads, -2% on plain prose and chat).
+# (4 KiB a position).  METAL_DRAFTING: what the setup writes (M2 Max 32 GB, greedy: +8-23% on thinking, edits and long
+# reads, -0.3 to -1% on plain prose and chat).
 METAL_DRAFT_BASE_GIB = 0.55
 METAL_DRAFT_TOKEN_BYTES = 4096
 METAL_DRAFTING = "on"

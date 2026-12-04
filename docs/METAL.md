@@ -103,9 +103,12 @@ writing, 469 tokens/s reading a 2K prompt and 442 at 8K; the first start maps th
 sha256 checked) and writes `--drafting on --draft <it>`: the drafter and the prompt lookup propose, and one window of up
 to 8 tokens checks them through the one-token kernels' own bodies, so greedy answers are token for token the same as
 without drafting, and sampled ones keep the model's distribution (each position drawn by Gumbel-max, as on CUDA). A
-controller times each source and width and drafts only where that pays. On an M2 Max 32 GB at 64K, greedy, 384 tokens:
-thinking +6-16%, an edit of a pasted file +17%, a summary of an 8K-token read +24%, plain prose and chat -2%;
-`--bench` decode 33.2 -> 35.9 tokens/s, prompt reading unchanged. It takes 0.75 GB at 64K (1.0 GB at 128K) and about
+controller times each source and width and drafts only where that pays (where neither does, it decodes plainly and
+looks again now and then, the drafter's context caught up in one batch). On an M2 Max 32 GB at 64K, greedy, 384
+tokens: thinking +8-17%, an edit of a pasted file +18%, a summary of an 8K-token read +14-23%, code about even,
+plain prose and chat -0.3 to -1%; `--bench` decode 33.0 -> 35.2-35.9 tokens/s, prompt reading unchanged. A resent
+prompt that ends a few tokens inside what the engine holds (a thinking budget closed after a window ran on) goes
+back to it instead of reading the conversation again. It takes 0.75 GB at 64K (1.0 GB at 128K) and about
 9 s more at start. `--drafting off` turns it off; without the drafter file it drafts with the prompt lookup alone.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
