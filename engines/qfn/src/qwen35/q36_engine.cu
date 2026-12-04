@@ -1411,11 +1411,14 @@ struct Engine {
     /// SAGUARO_Q4_DUMP=<dir> (debug, eager forwards): the last row's tensors under llama.cpp's cb() names, so a run can
     /// be diffed against llama.cpp's eval-callback dump (tools/llm_logits_dump.cpp, LLM_CB_DIR) layer by layer.
     const char* dump_dir = std::getenv("SAGUARO_Q4_DUMP");
+    const bool dump_all = std::getenv("SAGUARO_Q4_DUMP_ALL") != nullptr;
     void dump_row(const std::string& name, const void* base, int64_t width, int T, int64_t stride = 0) {
         if (!dump_dir) return;
-        std::vector<float> v((size_t) width);
-        CK(cudaMemcpyAsync(v.data(), (const float*) base + (size_t) (T - 1) * (stride ? stride : width), (size_t) width * 4,
-                           cudaMemcpyDeviceToHost, st));
+        const int64_t ld = stride ? stride : width;
+        const int r0 = dump_all ? 0 : T - 1;   // SAGUARO_Q4_DUMP_ALL=1: every row of the forward
+        std::vector<float> v((size_t) width * (T - r0));
+        CK(cudaMemcpy2DAsync(v.data(), (size_t) width * 4, (const float*) base + (size_t) r0 * ld, (size_t) ld * 4,
+                             (size_t) width * 4, (size_t) (T - r0), cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         if (std::FILE* f = std::fopen((std::string(dump_dir) + "/" + name + ".f32").c_str(), "wb")) {
             std::fwrite(v.data(), 4, v.size(), f);
