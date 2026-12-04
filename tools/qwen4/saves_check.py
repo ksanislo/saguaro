@@ -17,7 +17,7 @@ Served items (--served: serve/server.py on --port, the setup's config shape, "pa
   fair      two normal answers at once with SAGUARO_FAIR_SLICE_S=2: both progress in turns, both identical to solo
   disk      a conversation over the API, the server restarted, the next turn: the request line says "from disk"
 
-    saves_check.py --model SHARD1.gguf [--exe build-t4/strata] [--gpu 0] [--ctx 16384] [--n 96] [--cut 24]
+    saves_check.py --model SHARD1.gguf [--exe build-t4/saguaro-qfn] [--gpu 0] [--ctx 16384] [--n 96] [--cut 24]
                    [--items points,restart,pause,park] [--served --port 8091 --tokenizer DIR] [--mtp 3] [--dry-run]
 
 SAGUARO_Q36_FIXED_SLOTS=1 is set for every engine here: a model that does not fit the card runs hybrid, and expert slots
@@ -387,7 +387,7 @@ def served_items(a, env, work: pathlib.Path, results: list):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=pathlib.Path, required=True, help="the Qwen4 GGUF (shard 1)")
-    ap.add_argument("--exe", type=pathlib.Path, default=ROOT / "build-t4" / "strata", help="saguaro-qfn / strata")
+    ap.add_argument("--exe", type=pathlib.Path, default=ROOT / "build-t4" / "saguaro-qfn", help="saguaro-qfn (or strata-q36)")
     ap.add_argument("--gpu", default="0")
     ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--n", type=int, default=96, help="tokens an answer")

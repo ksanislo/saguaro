@@ -4644,7 +4644,7 @@ struct Serve {
             if (!p.file.empty() && p.file_pos >= 0 && folder && folder->has(p.file, p.file_pos)) {
                 x.file = p.file;
                 x.file_pos = p.file_pos;
-                x.file_keep = b.at;
+                x.file_keep = std::min<int64_t>(b.at, p.file_pos);
                 own_file(s, p.file);
             }
             const double ms = ms_since(t0);
