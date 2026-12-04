@@ -225,8 +225,10 @@ def align(ref_top1: list[int], sag_rows: dict[int, tuple[int, float, list[tuple[
     rows both cover, ties toward the smallest |shift|.  Returns (shift, agree fraction, rows tried, best hits)."""
     if not ref_top1 or not sag_rows:
         return 0, 0.0, 0, 0
+    # a shift s aligns sag pos with ref row j = pos - s, valid for 0 <= j < len(ref_top1); the largest
+    # feasible s is therefore max(pos) (j = 0 for the last row), not max(pos) - 1 (nit 9 off-by-one).
     lo = min(sag_rows) - len(ref_top1) + 1
-    hi = max(sag_rows) - 1
+    hi = max(sag_rows)
     lo, hi = max(lo, -window), min(hi, window)
     best, hits_best, tried = 0, -1, 0
     for s in range(lo, hi + 1):

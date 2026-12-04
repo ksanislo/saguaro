@@ -142,6 +142,18 @@ class Align(unittest.TestCase):
         shift, agree, _t, _h = V.align(ref_top1, self.SAG)
         self.assertEqual(shift, 0)
 
+    def test_max_pos_shift_is_feasible(self):
+        # nit 9: s = max(sag pos) puts the last sag row on ref row j = 0 and is feasible, but the old
+        # upper bound max(sag_rows) - 1 excluded it.  A single row at pos 5 whose top-1 matches ref row 0
+        # is aligned only at s = 5; with max(sag_rows) = 5 inside the window the bound is not clamped
+        # away, so the old code (hi = 4) could not see the one shift that matches.
+        ref_top1 = [42] + [99] * 29
+        sag = {5: (42, -0.5, [(42, -0.5)])}
+        shift, agree, _tried, hits = V.align(ref_top1, sag, window=16)
+        self.assertEqual(shift, 5)
+        self.assertAlmostEqual(agree, 1.0)
+        self.assertEqual(hits, 1)
+
     def test_empty_inputs(self):
         self.assertEqual(V.align([], self.SAG), (0, 0.0, 0, 0))
         self.assertEqual(V.align([1, 2, 3], {}), (0, 0.0, 0, 0))
