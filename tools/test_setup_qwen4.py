@@ -173,10 +173,19 @@ class Fit(unittest.TestCase):
         self.assertEqual([g["index"] for g in F.peer_group(cards, lambda g: g["index"] // 2)], [0, 1])
         self.assertEqual(len(F.peer_group(cards, lambda g: None)), 4)
 
-    def test_no_mac(self):
-        f = F.fit("35b-a3b", "ud-q4_k_xl", [24.0], 32, "metal")
+    def test_mac(self):
+        # (saguaro-qwen4-metal: the working set is min(0.85, 0.78) of the RAM; the dense weights, q8_0 K/V and 3 GiB on
+        # the GPU, then the experts layer by layer, the rest on the CPU; the RAM holds it all but the n-gram table's cold rows)
+        ws = 0.85 * 32
+        self.assertAlmostEqual(F.metal_kv_gib("35b-a3b", 262144), 3.906, places=2)   # (measured: 2.72 + 0.68 GiB + rounding)
+        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [ws], 32, "metal", ctx=262144)["where"], "vram")
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=131072)["where"], "ram")
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=262144)["where"], "ssd")
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 64], 64, "metal", ctx=262144)["where"], "vram")
+        f = F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 8], 8, "metal", ctx=262144)
         self.assertFalse(f["runs"])
-        self.assertIn("Metal", f["why"])
+        self.assertIn("GPU's share", f["why"])
+        self.assertNotEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal")["why"], F.NO_METAL)
 
     def test_ssd_and_too_little_ram(self):
         self.assertEqual(F.fit("flash", "q8_0", [16.0], 96)["where"], "ssd")
@@ -241,7 +250,10 @@ class Ladder(unittest.TestCase):
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-iq3_xxs")        # (RAM short at 256K: smaller)
         self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (whole on the card: int8 K/V)
-        self.assertIsNone(F.best_quant("35b-a3b", [24.0], 32, "metal"))
+        self.assertEqual(F.best_quant("35b-a3b", [0.85 * 32], 32, "metal"), "ud-iq3_xxs")   # (a 32 GB M2 Max: all on the GPU)
+        self.assertEqual(F.best_quant("35b-a3b", [0.85 * 64], 64, "metal"), "ud-q4_k_xl")
+        self.assertEqual(F.metal_context("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 262144)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32), 131072)
         q = F.best_quant("35b-a3b", [15.0], 32)
         f = F.fit("35b-a3b", q, [15.0], 32, ctx=F.default_context("35b-a3b", [15.0], quant=q))
         self.assertGreaterEqual(32, f["spill_gib"] + F.engram_gib("35b-a3b", q) + F.RAM_HEADROOM_GIB)
@@ -380,7 +392,8 @@ class Setup(unittest.TestCase):
         self.assertEqual(maya.FAMILIES.index("qwen4"), maya.FAMILIES.index("qfn") + 1)
         self.assertEqual(maya.family_target("qwen4"), maya.QFN_TARGET)
         self.assertIn("qwen4", maya.PARALLEL_FAMILIES)
-        self.assertIsNotNone(maya.family_unavailable("qwen4", "metal"))
+        self.assertIsNone(maya.family_unavailable("qwen4", "metal"))   # (saguaro-qwen4-metal)
+        self.assertIsNotNone(maya.family_unavailable("hy4", "metal"))
         self.assertIsNone(maya.family_unavailable("qwen4", "cuda"))
         self.assertIn("pictures", maya.qwen4_about())
 
@@ -647,6 +660,34 @@ class Setup(unittest.TestCase):
                 maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True)
             self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
+
+
+class Metal(unittest.TestCase):
+    """set_up_qwen4_metal's config: saguaro-qwen4-metal, the q36 driver's arguments it takes, the installer record."""
+
+    def test_config(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            shard = t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+            pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
+            with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
+                    mock.patch.object(maya, "tools_step", return_value=t), \
+                    mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
+                    mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
+                    mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
+                    mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                    mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                p = maya.set_up_qwen4_metal(args(backend="metal", qwen4_quant="ud-q4_k_xl", models_dir=str(t),
+                                                 context=262144, parallel=2), {}, pc)
+            cfg = json.loads(Path(p).read_text())
+        self.assertTrue(p.name.endswith("-metal.json"))
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
+        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0"])
+        self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
+        self.assertEqual(cfg["installer"]["qwen4_path"], "metal")
+        self.assertEqual(cfg["installer"]["llama"], maya.QWEN4_METAL_LLAMA)
+        self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
 
 
 class DayOne(unittest.TestCase):
