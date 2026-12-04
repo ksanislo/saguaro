@@ -79,17 +79,23 @@ inline float nv(uint q) {
     const float m = (float) ((0xC8643210u >> ((q & 7u) * 4u)) & 0xFu);
     return (q & 8u) ? -m : m;
 }
+// the low nibbles of q's four bytes as values x 2^-15: an e2m1 code s|e|m set into FP16's bits as s at 15 and e m at
+// 10..9 reads 2^(e-15) (1 + m/2) (e > 0) or m 2^-15 (e = 0) - the doubled e2m1 value times 2^-15, exactly
+inline float4 nv4(uint q) {
+    const uint t = q & 0x0F0F0F0Fu;
+    const uint p01 = (t & 0xFu) | ((t & 0xF00u) << 8), p23 = ((t >> 16) & 0xFu) | ((t >> 8) & 0xF0000u);
+    const uint b01 = ((p01 & 0x70007u) << 9) | ((p01 & 0x80008u) << 12);
+    const uint b23 = ((p23 & 0x70007u) << 9) | ((p23 & 0x80008u) << 12);
+    return float4(float2(as_type<half2>(b01)), float2(as_type<half2>(b23)));
+}
 template <int TY> inline Unit unit_decode(device const uchar* row, int u) {
     Unit w;
     if (TY == kNVFP4) {
         device const uchar* b = row + (u >> 2) * 36;
         const int sb = u & 3;
         const uint2 q = *(device const uint2*) (b + 4 + sb * 8);   // (36-byte blocks: 4-aligned)
-        w.a = float4(nv(q.x), nv(q.x >> 8), nv(q.x >> 16), nv(q.x >> 24));
-        w.b = float4(nv(q.y), nv(q.y >> 8), nv(q.y >> 16), nv(q.y >> 24));
-        w.c = float4(nv(q.x >> 4), nv(q.x >> 12), nv(q.x >> 20), nv(q.x >> 28));
-        w.d = float4(nv(q.y >> 4), nv(q.y >> 12), nv(q.y >> 20), nv(q.y >> 28));
-        w.s = ue4m3(b[sb]);
+        w.a = nv4(q.x), w.b = nv4(q.y), w.c = nv4(q.x >> 4), w.d = nv4(q.y >> 4);
+        w.s = ue4m3(b[sb]) * 32768.0f;   // (nv4's values are the codes x 2^-15)
     } else {   // Q8_0
         device const uchar* b = row + (u >> 1) * 34;
         device const char* q = (device const char*) (b + 2 + (u & 1) * 16);
