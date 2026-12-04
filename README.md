@@ -41,7 +41,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | :-- | :-: | :-: | :-: | :-: |
 | Qwen3.8-Flash-Next | ✓ | ✓ | ✓ | ✓ |
 | Inkling 2 Mini | ✓ | ✓ | ✓ | |
-| GLM-5.3-Flash | ✓ | ✓ | | |
+| GLM-5.3-Flash | ✓ | ✓ | | ✓ |
 | DeepSeek-V4.1-Flash · MiniMax-M3.1-Flash | ✓ | ✓ | | |
 | Hy4-Flash | ✓ | ✓ | | |
 | Ling-3.2-air | ✓ | ✓ | ✓ | |

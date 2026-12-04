@@ -22,7 +22,8 @@ window's K/V is backed lazily as a conversation grows, so a longer context costs
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
 Qwen3.8-Flash-Next runs on an Apple M2 Max with 32 GB (GSQ-RCO IQ3_S: [Speeds](SPEEDS.md)); GLM-5.3-Flash on Metal
-has not been run with the real model here. If you try it on a Mac, please tell us how it went in a
+runs with the real model too (Maya-S on the M2 Max 32 GB: answers, code and a tool call; about 2.6 tokens/s writing with
+the experts streaming from the SSD). If you try it on a Mac, please tell us how it went in a
 [GitHub issue](https://github.com/ksanislo/saguaro/issues): the chip and its unified memory, the model, the speed
 `./saguaro.sh --bench` prints, and anything that went wrong (`./saguaro.sh --report` collects the details).
 
