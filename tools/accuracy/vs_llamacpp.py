@@ -809,7 +809,8 @@ def cmd_compare(a) -> int:
             ref_top1 = rows_ref.top1                       # one numpy argmax pass, not a Python loop per row
             if a.ref_offset is not None:
                 shift = a.ref_offset
-                agree = float("nan")
+                agree = None          # pinned, not measured: null in the json (nit 8: a bare NaN is invalid
+                                      # strict JSON downstream, and json.dumps(allow_nan=False) now proves it)
             else:
                 shift, agree, _tried, _hits = align(ref_top1, sag, window=a.align_window)
             scored = score_prompt(rows_ref, shift, sag, min_cov=0.0)
@@ -839,7 +840,7 @@ def cmd_compare(a) -> int:
                 print(print_line("ALL pos " + b, bs))
         out[rdir.name] = res
     if a.json:
-        pathlib.Path(a.json).write_text(json.dumps(out, indent=1), encoding="utf-8")
+        pathlib.Path(a.json).write_text(json.dumps(out, indent=1, allow_nan=False), encoding="utf-8")
     ref_meta = ref_dir / "meta.json"
     if ref_meta.exists():
         m = json.loads(ref_meta.read_text(encoding="utf-8"))
