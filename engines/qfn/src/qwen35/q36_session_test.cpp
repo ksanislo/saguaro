@@ -434,14 +434,14 @@ static void test_dir_cap() {
     const uint64_t G = 1000000000ull, GiB = 1ull << 30;
     // live 12-04: 1.9 TB disk, 185 GB free, 75 GB in the folder
     const S::DirCap a = S::dir_cap(0, true, 185 * G, 1900 * G, 75 * G);
-    EXPECT(a.keep == 1900 * G / 20 && a.bytes == 185 * G + 75 * G - 1900 * G / 20, "auto: folder + free - 5 % of the disk");
+    EXPECT(a.keep == 16 * G && a.bytes == 185 * G + 75 * G - 16 * G, "auto: folder + free - 16 GB kept free");
     EXPECT(a.bytes > 64 * GiB * 2, "auto on the live box: well over the old fixed 64 GiB");
     const S::DirCap f = S::dir_cap(64 * GiB, true, 185 * G, 1900 * G, 75 * G);
     EXPECT(f.bytes == 64 * GiB, "--session-dir-gib under what the disk allows: as set");
     const S::DirCap g = S::dir_cap(500 * GiB, true, 185 * G, 1900 * G, 75 * G);
-    EXPECT(g.keep == 19 * G && g.bytes == 185 * G + 75 * G - 19 * G, "--session-dir-gib over what the disk allows: the disk's, keeping only 1 % (at most 25 GB)");
-    const S::DirCap big = S::dir_cap(9000 * GiB, true, 500 * G, 10000 * G, 0);
-    EXPECT(big.keep == 25 * G, "a set size on a 10 TB disk keeps 25 GB free, not 1 %");
+    EXPECT(g.keep == 16 * G && g.bytes == a.bytes, "--session-dir-gib over what the disk allows: the disk's, the same 16 GB kept free");
+    const S::DirCap nr = S::dir_cap(9000 * GiB, true, 500 * G, 10000 * G, 0, 0);
+    EXPECT(nr.keep == 0 && nr.bytes == 500 * G, "--session-dir-no-reserve: the whole free disk");
     const S::DirCap full = S::dir_cap(0, true, 2 * G, 100 * G, 0);
     EXPECT(full.bytes == 1ull << 30, "a full disk: 1 GiB at least");
     const S::DirCap nd = S::dir_cap(0, false, 0, 0, 0);
@@ -463,13 +463,13 @@ static void test_dir_cap_reeval(const std::string& root) {
     f->segs = toy_segs();
     f->cap_from_disk = true;
     f->max_files = 64;
-    // a tiny "disk": the folder's own bytes count as room, so the room is free + folder; keep = 16 GiB
+    // a tiny "disk": the folder's own bytes count as room, so the room is free + folder; keep = 16 GB
     f->disk_space = [&](uint64_t& fr, uint64_t& tot) {
         fr = free_b.load();
         tot = 100ull << 30;
         return true;
     };
-    free_b = (16ull << 30) + (1ull << 30);   // room just over keep + the 1 GiB floor: cap = 1 GiB
+    free_b = 16000000000ull + (1ull << 30);  // room just over keep (16 GB) + the 1 GiB floor: cap = 1 GiB
     f->open();
     EXPECT(f->max_bytes == (1ull << 30), "the cap at open comes from the disk");
     free_b = 200ull << 30;                   // space freed while running

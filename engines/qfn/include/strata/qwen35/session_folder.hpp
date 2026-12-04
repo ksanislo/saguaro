@@ -65,6 +65,7 @@ struct Folder {
     Limits lim;
     uint64_t max_bytes = 64ull << 30;   // the cap now (cap_locked)
     uint64_t fixed_bytes = 0;            // --session-dir-gib (0: the disk decides)
+    uint64_t keep_bytes = kDirKeepFree;  // the disk kept free (--session-dir-no-reserve: 0)
     bool cap_from_disk = false;          // max_bytes from dir_cap (else as set)
     // the disk's free and total bytes (tests set their own); false: unknown
     std::function<bool(uint64_t&, uint64_t&)> disk_space;
@@ -103,7 +104,7 @@ struct Folder {
         uint64_t fb = 0, tb = 0, b = 0;
         for (const Entry& e : ents) b += e.ix.end;
         const bool have = disk_free(fb, tb);
-        const DirCap c = dir_cap(fixed_bytes, have, fb, tb, b);
+        const DirCap c = dir_cap(fixed_bytes, have, fb, tb, b, keep_bytes);
         const uint64_t was = max_bytes;
         max_bytes = c.bytes;
         if (!cap_said || (was > c.bytes ? was - c.bytes : c.bytes - was) > 1000000000ull) {

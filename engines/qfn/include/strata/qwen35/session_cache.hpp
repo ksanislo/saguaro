@@ -52,9 +52,9 @@ inline ParkBudget park_budget_auto(long long avail_mib, long long total_mib, int
 }
 
 /// The saved-conversation folder's cap.  `fixed_bytes` > 0: --session-dir-gib, never above what the disk allows; 0:
-/// auto.  What the disk allows: the folder's own bytes + the free space on its disk, less what is kept free - auto:
-/// the larger of 16 GiB and 5 % of the disk; a set --session-dir-gib: only the smaller of 1 % and 25 GB (the user chose
-/// the size; this only keeps the disk from filling).  Re-evaluated at each eviction, so space freed while running is used.
+/// auto.  What the disk allows: the folder's own bytes + the free space on its disk, less `keep` kept free (16 GB by
+/// default, the same for auto and a set size; --session-dir-no-reserve: 0).  Re-evaluated at each eviction, so space
+/// freed while running is used.
 struct DirCap {
     uint64_t bytes = 0, fixed = 0, free = 0, total = 0, folder = 0, keep = 0;
     bool disk = false;
@@ -66,14 +66,15 @@ struct DirCap {
                           fixed ? "--session-dir-gib" : "the default");
         else
             std::snprintf(b, sizeof b, "%.1f GB = %s%.1f GB free on disk + %.1f GB in the folder - %.1f GB kept free "
-                          "(%s of %.1f GB)%s", (double) bytes / G, fixed && bytes == fixed ? "--session-dir-gib; disk: " : "",
-                          (double) free / G, (double) folder / G, (double) keep / G,
-                          fixed ? "1%% at most 25 GB" : "5%%, at least 16 GiB", (double) total / G,
+                          "(the reserve; %.1f GB disk)%s", (double) bytes / G, fixed && bytes == fixed ? "--session-dir-gib; disk: " : "",
+                          (double) free / G, (double) folder / G, (double) keep / G, (double) total / G,
                           fixed && bytes < fixed ? " (under --session-dir-gib)" : "");
         return b;
     }
 };
-inline DirCap dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes, uint64_t folder_bytes) {
+constexpr uint64_t kDirKeepFree = 16000000000ull;   // what the disk keeps free by default (16 GB)
+inline DirCap dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes, uint64_t folder_bytes,
+                      uint64_t keep_bytes = kDirKeepFree) {
     DirCap c;
     c.fixed = fixed_bytes;
     c.disk = have_disk;
@@ -85,10 +86,9 @@ inline DirCap dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes,
         c.bytes = fixed_bytes ? fixed_bytes : 64ull << 30;
         return c;
     }
-    c.keep = fixed_bytes ? std::min<uint64_t>(25000000000ull, total_bytes / 100)   // (a set size: keep only the disk from filling)
-                         : std::max<uint64_t>(16ull << 30, total_bytes / 20);
+    c.keep = keep_bytes;
     const uint64_t room = free_bytes + folder_bytes;
-    const uint64_t disk = room > c.keep + floor ? room - c.keep : floor;
+    const uint64_t disk = room > c.keep + floor ? room - c.keep : floor;   // (keep 0: the whole disk may fill)
     c.bytes = fixed_bytes ? std::min(fixed_bytes, disk) : disk;
     return c;
 }

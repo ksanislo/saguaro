@@ -6363,6 +6363,7 @@ struct SaveOpts {
     int64_t cache_min_free_mib = 2560, cache_min_tokens = 0;
     std::string dir;
     int64_t dir_gib = -1;     // -1: from the disk's free space, re-evaluated at each eviction (session_cache.hpp dir_cap)
+    bool dir_no_reserve = false;   // --session-dir-no-reserve: keep nothing free (the default keeps 16 GB)
     int dir_files = 64, dir_days = 7;
     double exit_s = 10.0;
     int64_t turn_token = 248045, tail_role = -1;   // <|im_start|>
@@ -8040,6 +8041,7 @@ struct Serve {
                 folder->segs = segs;
                 folder->lim = limits();
                 folder->fixed_bytes = o.dir_gib > 0 ? (uint64_t) o.dir_gib << 30 : 0;   // (-1: the disk decides)
+                folder->keep_bytes = o.dir_no_reserve ? 0 : strata::qwen35::sess::kDirKeepFree;
                 folder->max_bytes = o.dir_gib > 0 ? folder->fixed_bytes : 64ull << 30;
                 folder->cap_from_disk = true;
                 folder->max_files = (size_t) std::max(1, o.dir_files);
@@ -8232,6 +8234,7 @@ int strata::qwen35::run(int argc, char** argv) {
             const std::string v = next();
             saves.dir_gib = v == "auto" ? -1 : std::max<int64_t>(1, std::atoll(v.c_str()));
         }
+        else if (a == "--session-dir-no-reserve") saves.dir_no_reserve = true;
         else if (a == "--session-dir-files") saves.dir_files = std::max(1, std::atoi(next().c_str()));
         else if (a == "--session-dir-days") saves.dir_days = std::max(1, std::atoi(next().c_str()));
         else if (a == "--session-dir-exit-s") saves.exit_s = std::max(0.0, std::atof(next().c_str()));
