@@ -2138,6 +2138,11 @@ class PascalForQfn(unittest.TestCase):
         self.assertIsNotNone(pc)
         self.assertEqual(pc["archs"], [61])
         self.assertIn("building for CUDA sm_61 (--cuda-arch; the cards report sm_75)", out)
+        out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="6l"))    # (a typo: one line says so, not an
+        self.assertIsNone(pc)                                                  #  uncaught ValueError traceback)
+        self.assertIn("not a list of CUDA architectures", out)
+        self.assertNotIn("Traceback", out)
 
     def test_a_mixed_pre_turing_and_newer_list_is_said_plainly(self):
         """Review finding 4: CMakeLists.txt's qfn rule (1787-1808) builds engines/qfn's pre-Turing path only when

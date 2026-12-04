@@ -2160,7 +2160,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     archs = sorted({int(g["arch"]) for g in chosen})
     if getattr(a, "cuda_arch", None):        # (#1 item 9: name the architectures instead of the cards' own -
         cards = archs                        #  cross-builds, or a card whose compute_cap nvidia-smi misreports)
-        archs = sorted({int(x) for x in re.split(r"[,;]", str(a.cuda_arch)) if x.strip()})
+        # (a typo says so in one line, build.sh's --arch being the model - a bare int() would end the setup in
+        #  a ValueError traceback)
+        given_archs = sorted({int(x) for x in re.split(r"[,;]", str(a.cuda_arch)) if x.strip()}) \
+            if re.fullmatch(r"\s*\d+(\s*[,;]\s*\d+)*\s*", str(a.cuda_arch)) else []
+        if not given_archs:
+            fail(f"--cuda-arch: '{a.cuda_arch}' is not a list of CUDA architectures (bare numbers: 61, or 75,50)")
+        archs = given_archs
         say("  building for CUDA " + ", ".join(f"sm_{x}" for x in archs) + " (--cuda-arch; the cards report " +
             ", ".join(f"sm_{x}" for x in cards) + ")")
     vram = sum(g["vram_gb"] for g in chosen)

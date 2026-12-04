@@ -1410,7 +1410,7 @@ int main() {
   # carries the MAYA_LING_SWIGLU clamp) and of src/hy4/ds4's CPU lane (ds4_iq_cpu.cpp / ds4_gguf_cpu.cpp: the
   # iq_cpu_q4x_* rows and iq_cpu_row_hint that src/hy4/hy4_lane.cpp calls live only in that copy), plus saguaro-hy4's
   # small kernels and maya_kernels' GLM KDA pieces; NVIDIA sm_61+ on Linux and
-  # Windows (Pascal second class, L3, guarded for real for 1.2.8 (L5): the tensor-core kernels are per-device gated at
+  # Windows (Pascal on its own kernels, L3, guarded for real for 1.2.8 (L5): the tensor-core kernels are per-device gated at
   # sm_70+ and a Pascal device pass compiles out of them - ds4_iq.cu's wg F32 kernels and the DP4A rows,
   # ling_kernels.cu's mla_dec falling back to glmd::mla_dec, glmd_batch's mla_prompt_f32, hy4_kernels.cu's attn_tc /
   # attn_flash trapping in a Pascal device pass (never launched there: attn_tc_on / attn_flash want major >= 7, the

@@ -198,6 +198,9 @@ class BenchStandard(unittest.TestCase):
                          [(1, "a process outside this container, pid 255188")])
         self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None), [], 0.1, []),
                          ["GPU 1 is in use (a process outside this container, pid 255188, 148 MiB in use)"])
+        self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1], windows=True),
+                         [(1, "pid 255188, 148 MiB in use")])       # (Windows: there is no container there - the
+                                                                    #  words stay out of the reason)
 
     def test_busy_gpus_an_unseen_name_a_visible_pid_takes_its_comm(self):
         """the same '[Not Found]' when the pid IS visible here (not a container): /proc/<pid>/comm names it."""
