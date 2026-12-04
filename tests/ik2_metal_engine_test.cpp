@@ -35,6 +35,32 @@ ik2::metal::Engine::Out run_once(const std::string& path) {
     return eng.generate({7, 13, 29}, 3, true);
 }
 
+// a restore point: a prompt, its point, 12 more tokens (the sliding visits' ring of 24 wraps), back to the point and
+// 5 other tokens - the logits bit for bit those of the same 25 tokens read from scratch
+bool snap_round_trip(const std::string& path) {
+    std::string err;
+    ik2::gguf::File f;
+    ik2::metal::Ik2Config c;
+    if (!f.open(path, err) || !ik2::metal::parse_config(f, c, err)) return false;
+    ik2::metal::CpuOps ops;
+    ik2::metal::Engine a, b;
+    if (!a.load(f, c, 40, ops, err) || !b.load(f, c, 40, ops, err)) return false;
+    std::vector<int> p(20), q = {3, 9, 27, 81 % 64, 5}, junk(12, 11);
+    for (int i = 0; i < 20; ++i) p[(size_t) i] = (i * 7 + 1) % 64;
+    a.prompt(p.data(), 20);
+    ik2::metal::Engine::Snap s;
+    a.snap_save(s);
+    a.prompt(junk.data(), 12);
+    a.snap_load(s);
+    a.prompt(q.data(), 5);
+    const std::vector<float> la(a.head_logits(), a.head_logits() + a.n_rows());
+    std::vector<int> pq = p;
+    pq.insert(pq.end(), q.begin(), q.end());
+    b.prompt(pq.data(), 25);
+    const std::vector<float> lb(b.head_logits(), b.head_logits() + b.n_rows());
+    return s.pos == 20 && a.pos() == 25 && la == lb && !s.b.empty();
+}
+
 }  // namespace
 
 int main() {
@@ -57,6 +83,7 @@ int main() {
     expect(cap_ok, "logits within the softcap");
     expect(a.tokens == b.tokens, "greedy decode is deterministic");
     expect(a.last_logits == b.last_logits, "the logits match run to run");
+    expect(snap_round_trip(path), "a restore point: back to it and on, the same logits as from scratch");
     std::printf("ik2_metal_engine_test: %d checks, %d failed%s\n", g_checks, g_fail, g_fail ? " - FAILED" : "");
     return g_fail ? 1 : 0;
 }

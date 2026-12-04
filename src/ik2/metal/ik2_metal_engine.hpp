@@ -436,6 +436,12 @@ public:
     int n_rows() const { return c_.n_rows; }
     // back to an empty conversation (the conv histories zeroed; the caches are overwritten as positions come)
     void reset();
+    // a restore point at pos(): the convs' histories and the sliding visits' last window of K / V (later positions
+    // never touch a full visit's rows before it); snap_load() goes back there, the records dropped
+    struct Snap { int pos = -1; std::vector<uint8_t> b; };
+    void snap_save(Snap& s);
+    void snap_load(const Snap& s);
+    size_t snap_bytes(int p) { size_t n = 0; snap_walk(p, [&](uint8_t*, size_t b) { n += b; }); return n; }
     // a prompt (in chunks) then n greedy tokens; the logits after the last one optionally read back
     struct Out { std::vector<int> tokens; std::vector<float> last_logits; };
     Out generate(const std::vector<int>& ids, int n, bool want_logits);
@@ -460,6 +466,7 @@ private:
     void head_rows();
     void final_rows(int T);   // fh_ [T][C]: the last forward's rows through the output residual and norm
     void restore(int s, int keep);   // the convs' histories from record s after `keep` of its inputs; pos_ there
+    template <class F> void snap_walk(int p, F&& f);   // f(address, bytes) over a restore point's pieces at p
 
     Ik2Config c_;
     Ops* ops_ = nullptr;
@@ -754,6 +761,35 @@ inline void Engine::reset() {
         for (Buf* b : {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp}) std::memset(b->p, 0, b->bytes);
     pos_ = 0;
     rs_n_ = 0;
+}
+
+template <class F> inline void Engine::snap_walk(int p, F&& f) {
+    const size_t row = (size_t) KD_ * 2;
+    for (VisitSt& Vi : V_) {
+        for (Buf* b : {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp}) f(b->p, b->bytes);
+        if (Vi.cap >= ctx_) continue;   // (rows by position: kept as they are)
+        for (Buf* b : {&Vi.kc, &Vi.vc})   // (a ring: the window before p, slot q % cap)
+            for (int q = std::max(0, p - c_.window); q < p;) {
+                const int s = q % Vi.cap, n = std::min(p - q, Vi.cap - s);
+                f(b->p + (size_t) s * row, (size_t) n * row);
+                q += n;
+            }
+    }
+}
+
+inline void Engine::snap_save(Snap& s) {
+    ops_->sync();
+    s.pos = pos_;
+    s.b.resize(snap_bytes(pos_));
+    size_t o = 0;
+    snap_walk(pos_, [&](uint8_t* a, size_t n) { std::memcpy(s.b.data() + o, a, n); o += n; });
+}
+
+inline void Engine::snap_load(const Snap& s) {
+    ops_->sync();
+    size_t o = 0;
+    snap_walk(s.pos, [&](uint8_t* a, size_t n) { std::memcpy(a, s.b.data() + o, n); o += n; });
+    pos_ = s.pos, rs_n_ = 0;
 }
 
 inline void Engine::enable_draft() {

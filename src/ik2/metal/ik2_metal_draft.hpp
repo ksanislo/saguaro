@@ -224,6 +224,32 @@ public:
     }
     size_t bytes() const { return bytes_; }
     int context_rows() const { return cap_; }
+    // a restore point's share at P: the local layers' last 1023 positions (later ones reuse their ring slots); the
+    // full-context layer keeps rows by position unless SAGUARO_IK2_DRAFT_CTX made it a ring (then drafts only degrade)
+    template <class F> void snap_walk(int P, F&& f) {
+        const size_t row = (size_t) KV_ * 128 * 2;
+        for (Layer& l : L_) {
+            if (!l.local || l.cap >= ctx_) continue;
+            for (Buf* b : {&l.kc, &l.vc})
+                for (int q = std::max(0, P - 1023); q < P;) {
+                    const int s = q % l.cap, n = std::min(P - q, l.cap - s);
+                    f(b->p + (size_t) s * row, (size_t) n * row);
+                    q += n;
+                }
+        }
+    }
+    void snap_save(std::vector<uint8_t>& out, int P) {
+        ops_->sync();
+        size_t n = 0, o = 0;
+        snap_walk(P, [&](uint8_t*, size_t b) { n += b; });
+        out.resize(n);
+        snap_walk(P, [&](uint8_t* a, size_t b) { std::memcpy(out.data() + o, a, b); o += b; });
+    }
+    void snap_load(const std::vector<uint8_t>& in, int P) {
+        ops_->sync();
+        size_t o = 0;
+        snap_walk(P, [&](uint8_t* a, size_t b) { std::memcpy(a, in.data() + o, b); o += b; });
+    }
 
 private:
     struct Layer {
