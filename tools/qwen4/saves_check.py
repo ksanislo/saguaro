@@ -18,7 +18,7 @@ Served items (--served: serve/server.py on --port, the setup's config shape, "pa
   disk      a conversation over the API, the server restarted, the next turn: the request line says "from disk"
 
     saves_check.py --model SHARD1.gguf [--exe build-t4/saguaro-qfn] [--gpu 0] [--ctx 16384] [--n 96] [--cut 24]
-                   [--items points,restart,pause,park] [--served --port 8091 --tokenizer DIR] [--mtp 3] [--dry-run]
+                   [--items points,restart,pause,park] [--engine-args '--kv-resident 4096 --split-gpus 2'] [--served --port 8091 --tokenizer DIR] [--mtp 3] [--dry-run]
 
 SAGUARO_Q36_FIXED_SLOTS=1 is set for every engine here: a model that does not fit the card runs hybrid, and expert slots
 that move with the traffic change the arithmetic (CPU vs GPU experts) - an unbroken and a restored run must place the
@@ -161,6 +161,7 @@ def engine_items(a, env, work: pathlib.Path, results: list):
     base = ["--native", str(a.model), "--max-context", str(a.ctx), "--conversation-cache-mib", "4096"]
     if a.mtp:
         base += ["--mtp", a.mtp]
+    base += a.engine_args.split()
     users_all = turn_prompts()
     users, head = list(users_all[:3]), users_all[3]
     log = work / "engine.log"
@@ -291,6 +292,7 @@ def served_items(a, env, work: pathlib.Path, results: list):
             "--conversation-cache-mib", "4096"]
     if a.mtp:
         args += ["--mtp", a.mtp]
+    args += a.engine_args.split()
     cfg = {"exe": str(a.exe), "args": args, "env": {k: env[k] for k in ("SAGUARO_NO_LARGEPAGES", "SAGUARO_Q36_FIXED_SLOTS")},
            "cwd": str(ROOT / "engines" / "qfn"), "tokenizer": str(tok), "model_name": "Qwen4-saves-check",
            "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")], "port": a.port, "log": str(work / "server.log")}
@@ -395,6 +397,8 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=96, help="tokens an answer")
     ap.add_argument("--cut", type=int, default=24, help="the pause / park cut after this many tokens")
     ap.add_argument("--mtp", default=None, help="drafting (3, or the MTP GGUF): the identity items stay greedy")
+    ap.add_argument("--engine-args", default="", help="more engine flags, e.g. '--kv-resident 4096' (the spill), "
+                    "'--split-gpus 2' (with --gpu 0,1), '--batch 2'")
     ap.add_argument("--items", default="points,restart,pause,park,priority,fair,disk")
     ap.add_argument("--served", action="store_true", help="also the served items (serve/server.py on --port)")
     ap.add_argument("--port", type=int, default=8091)
