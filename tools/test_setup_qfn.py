@@ -650,6 +650,65 @@ class PascalBuild(unittest.TestCase):
         qfn = (ROOT / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
         self.assertNotIn("EXPERIMENTAL_SM60", qfn)
         self.assertIn("SAGUARO_PRE75_BUILD", qfn)
+        # issue #1 item 1: the ISA floor the reporter passed by hand (-DSAGUARO_ISA_FLOOR=avx on Ivy Bridge)
+        # reaches engines/qfn through the top project's SAGUARO_QFN_ISA_FLOOR, which its all-below-sm_75 branch
+        # honors; the host's own floor stays the default when the CPU has AVX2 (no flag in the line above).
+        self.assertIn("set(SAGUARO_QFN_ISA_FLOOR", top)
+        self.assertIn("if(SAGUARO_QFN_ISA_FLOOR)", top)
+        self.assertIn("set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})", top)
+
+    def test_the_older_cpu_floor_is_named_for_qfn(self):
+        """issue #1 item 1: qfn_isa_floor says 'avx' on an AVX1-only CPU (the P40 box's E5-2697 v2), 'none' below
+        AVX, and nothing when the CPU has AVX2 - and only when EVERY card is below sm_75 (the top CMakeLists'
+        Pascal / Volta branch is the only one that could take it)."""
+        cpu = patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False))
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertEqual(maya.qfn_isa_floor([61]), "avx")
+            self.assertEqual(maya.qfn_isa_floor([61, 61]), "avx")
+            self.assertEqual(maya.qfn_isa_floor([70, 61]), "avx")
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: False):
+            self.assertEqual(maya.qfn_isa_floor([61]), "none")     # (below AVX1: SSE4.2 floor)
+        with patch.object(maya.S, "cpu_info", lambda: ("Xeon Gold", True, False)), \
+                patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertIsNone(maya.qfn_isa_floor([61]))            # (AVX2 host: native as before)
+        with cpu, patch.object(maya.S, "cpu_avx1", lambda: True):
+            self.assertIsNone(maya.qfn_isa_floor([75]))            # (the T4 branch names its floor already)
+            self.assertIsNone(maya.qfn_isa_floor([]))
+
+    def test_the_avx1_floor_reaches_the_cmake_line(self):
+        """The P40 box of the issue end to end (the probe parts mocked as in test_the_p40_qfn_cmake_line): archs
+        [61, 61] on an AVX1-only CPU add -DSAGUARO_QFN_ISA_FLOOR=avx to the configure line."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build, stamp = root / "build", root / "build" / "MAYA-BUILD.json"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", got[0])
 
 
 class Offered(unittest.TestCase):

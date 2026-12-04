@@ -440,6 +440,38 @@ def cpu_info():
     return name, avx2, avx512
 
 
+def cpu_avx1() -> bool:
+    """x86 only: True when the CPU runs AVX (Sandy Bridge and newer) and the OS saves the YMM registers (OSXSAVE +
+    XCR0) - the floor of the engine's older-CPU build (SAGUARO_ISA_FLOOR=avx), which a PC with no AVX2 still has:
+    the P40 box of issue #1 is an Ivy Bridge E5-2697 v2, AVX1-only. A CPU below AVX, or an ARM box: False (the
+    floor below that is "none", SSE4.2 - x86 as well)."""
+    if ARM:
+        return False
+    if WIN:
+        try:
+            regs = (ctypes.c_uint32 * 4)()                            # cpuid(leaf 1) through the same stub
+            _run_stub(bytes([0x53, 0x49, 0x89, 0xC8, 0x89, 0xD0, 0x31, 0xC9, 0x0F, 0xA2,      # push rbx; r8=rcx; eax=edx; ecx=0; cpuid
+                             0x41, 0x89, 0x00, 0x41, 0x89, 0x58, 0x04, 0x41, 0x89, 0x48, 0x08,  # [r8]=eax, [r8+4]=ebx, [r8+8]=ecx
+                             0x41, 0x89, 0x50, 0x0C, 0x5B, 0xC3]),                             # [r8+12]=edx; pop rbx
+                      ctypes.addressof(regs), 1)
+            ecx1 = regs[2]
+            if not (ecx1 >> 27) & 1 or not (ecx1 >> 28) & 1:          # OSXSAVE, AVX
+                return False
+            xcr0 = (ctypes.c_uint32 * 2)()
+            _run_stub(bytes([0x49, 0x89, 0xC8, 0x31, 0xC9, 0x0F, 0x01, 0xD0,                  # r8=rcx; ecx=0; xgetbv
+                             0x41, 0x89, 0x00, 0x41, 0x89, 0x50, 0x04, 0xC3]), ctypes.addressof(xcr0))
+            return xcr0[0] & 6 == 6                                   # the OS saves XMM and YMM
+        except Exception:  # noqa: BLE001 - cannot ask the CPU: no AVX claim
+            return False
+    if sys.platform == "darwin":
+        return "AVX1.0" in out(["sysctl", "-n", "machdep.cpu.features"])
+    try:
+        flags = set(re.search(r"^flags\s*:\s*(.*)$", open("/proc/cpuinfo").read(), re.M).group(1).split())
+        return "avx" in flags
+    except (OSError, AttributeError):  # no /proc/cpuinfo (or no flags line): no claim
+        return False
+
+
 def _cpuid_avx512_full() -> bool:
     """Windows has no feature bit for VNNI / VBMI: ask the CPU (CPUID leaf 7) through a tiny machine-code stub."""
     try:

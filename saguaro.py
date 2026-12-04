@@ -2701,6 +2701,20 @@ def arch_setting(archs) -> str:
     return ";".join(str(x) for x in archs)
 
 
+def qfn_isa_floor(archs) -> str | None:
+    """The CPU instruction floor to name for an all-pre-Turing engines/qfn build (issue #1 item 1): with every
+    card below sm_75 the top CMakeLists leaves engines/qfn its default floor - the build host's own - which is
+    right on a box that builds for itself but pins nothing. On a CPU without AVX2 the setup says 'avx' (the
+    reporter's Ivy Bridge hand-build used exactly -DSAGUARO_ISA_FLOOR=avx), and 'none' below AVX1; with AVX2 the
+    host's native set stays (None: no flag, as every build before this)."""
+    if not archs or not all(int(a) < QF.SM75 for a in archs) or S.ARM:
+        return None
+    _cpu, avx2, _avx512 = S.cpu_info()
+    if avx2:
+        return None
+    return "avx" if S.cpu_avx1() else "none"
+
+
 def toolkit_root_defs(nvcc) -> list:
     """CUDAToolkit_ROOT for the toolkit whose nvcc builds the engine.  Without it CMake can take cudart and cuBLAS from
     another toolkit: with --nvcc /opt/cuda-13.0/bin/nvcc on Ubuntu 24.04 that also has the distribution's CUDA 12.0
@@ -2766,6 +2780,9 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
+        floor = qfn_isa_floor(archs)
+        if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
+            conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)

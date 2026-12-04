@@ -2347,6 +2347,7 @@ endif()
 # from the binary's folder).
 option(SAGUARO_QFN "Build the QFN engine (engines/qfn) as saguaro-qfn" OFF)
 set(SAGUARO_QFN_GGML_DIR "${CMAKE_CURRENT_SOURCE_DIR}/third_party/llama.cpp" CACHE PATH "the llama.cpp checkout engines/qfn takes ggml from")
+set(SAGUARO_QFN_ISA_FLOOR "" CACHE STRING "CPU floor for an all-pre-Turing engines/qfn build: empty (this host), avx or none (issue #1: the setup names it on an AVX1-only PC)")
 if(SAGUARO_QFN)
   # the sub-build's ninja: this build's own when it is made with ninja too, else (a build made with make: one from before
   # 1.2.1, its generator kept in its build folder) ninja beside this cmake - the setup's, none on PATH - or the PATH's.
@@ -2389,6 +2390,12 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
     set(_qfn_gen "${CMAKE_GENERATOR}")
     set(_qfn_isa)   # (this CPU's ISA: engines/qfn's default floor)
+    # (issue #1 item 1: on an AVX1-only CPU - the P40 box's Ivy Bridge - the build host's own flags would build
+    #  fine on the box itself, but a floor named by the setup pins it: ggml and the engine stay correct even when
+    #  the build happens on a newer PC, and the line matches the hand-made P40 recipe's -DSAGUARO_ISA_FLOOR=avx)
+    if(SAGUARO_QFN_ISA_FLOOR)
+      set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})
+    endif()
     set(_qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
                    -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
     if(CMAKE_CUDA_HOST_COMPILER)
