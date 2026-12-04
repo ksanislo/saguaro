@@ -6470,7 +6470,49 @@ def setup_screen(a, asks: bool = True) -> bool:
     return True
 
 
+# the run config's keys that belong to the install's server, not to a model (serve/server.py reads them at start)
+SERVER_KEYS = ("host", "api_key", "allow", "cors_origins", "mcp_servers", "idle_unload_s", "priority_idle_s", "live_prices")
+
+
+def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
+    """A config the setup just wrote gets the install's server settings it lacks: its own from before the setup, else
+    (a new model) the most recently used other config's - SERVER_KEYS, the port unless --port is given, and for a new
+    config the reasoning effort.  `before`: {config path: its contents} ahead of the setup.  -> the keys taken."""
+    cfg = read_json(cfg_path)
+    if not cfg:
+        return []
+    me = cfg_path.resolve()
+    own = next((c for p, c in before.items() if Path(p).resolve() == me), None)
+    src = own if own else next((c for p, c in before.items() if Path(p).resolve() != me and c), None)
+    if not src:
+        return []
+    took = [k for k in SERVER_KEYS if cfg.get(k) is None and src.get(k) is not None]
+    if not getattr(a, "port", None) and isinstance(src.get("port"), int) and src["port"] != cfg.get("port"):
+        took.append("port")
+    if own is None and src.get("reasoning_effort") and src["reasoning_effort"] != cfg.get("reasoning_effort"):
+        took.append("reasoning_effort")
+    if not took:
+        return []
+    cfg.update({k: src[k] for k in took})
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if "port" in took:
+        write_run_script(cfg_path, cfg["port"])
+    where = "this config before the setup" if own else "the install's other configs"
+    ok("server settings kept from " + where + ": " + ", ".join("api_key (set)" if k == "api_key" else
+                                                                f"{k} {cfg[k]}" for k in took))
+    return took
+
+
 def set_up(a, prev: dict) -> Path | None:
+    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings)."""
+    before = {str(p): read_json(p) for p in configs()}
+    cfg_path = _set_up(a, prev)
+    if cfg_path is not None:
+        inherit_server_settings(a, cfg_path, before)
+    return cfg_path
+
+
+def _set_up(a, prev: dict) -> Path | None:
     """Steps 1-8, then the tuning: the config written, or None when the model was not downloaded.  `prev`: the
     config of the setup before (its answers are the defaults).  The model comes first: GLM-5.3-Flash or DeepSeek-V4.1-
     Flash-1017 (set_up_ds4), each then with the answers of its own setup before."""
