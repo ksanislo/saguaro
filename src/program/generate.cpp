@@ -276,6 +276,10 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --vision-mmproj: the picture tower file (the model's mmproj).  A saved conversation that holds pictures is
+    /// bound to its name + size (F4), so a tower swap makes those read again instead of continued on the old
+    /// tower's picture state; a text-only slot carries no tower and stays reusable across the swap.  Empty: none.
+    std::string vision_mmproj;
     int adapt_swaps = 96;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
@@ -1458,6 +1462,20 @@ static int glm_pack_generate(const Options& o) {
         for (const auto& s : shards) id << " " << s;
         return id.str();
     }();
+    // The picture tower a saved conversation that HOLDS pictures is bound to (F4): the mmproj file's name + size,
+    // appended to the slot's identity for a picture slot only.  A text-only slot (kNoImages) carries no tower field
+    // and stays reusable across a tower swap; after the user swaps the tower file, a picture slot's identity no
+    // longer matches and it is read again instead of continued on the old tower's picture state.  Empty: no tower
+    // (--vision-mmproj not given, or it cannot be sized) - picture slots then carry none, as before.
+    const std::string tower_field = [&] {
+        if (o.vision_mmproj.empty()) return std::string();
+        std::error_code ec2;
+        const uintmax_t sz = fs::file_size(o.vision_mmproj, ec2);
+        if (ec2) return std::string();
+        return " mmproj=" + fs::path(o.vision_mmproj).filename().string() + ":" + std::to_string((long long) sz);
+    }();
+    // the identity a picture slot of THIS tower carries (base + tower field); empty when there is no tower
+    const std::string pic_identity = tower_field.empty() ? std::string() : slot_identity + tower_field;
     constexpr uint64_t kMetaMagic = 0x3153534559414d47ull;   // "GMAYESS1"
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
     const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
@@ -1465,10 +1483,12 @@ static int glm_pack_generate(const Options& o) {
         const std::string tmp = path + ".tmp";
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            const uint64_t il = slot_identity.size(), nt = toks.size();
+            // a slot that holds pictures is bound to the tower it was computed with (F4); a text-only one is not
+            const std::string id = (img != kNoImages && !pic_identity.empty()) ? pic_identity : slot_identity;
+            const uint64_t il = id.size(), nt = toks.size();
             f.write((const char*) &kMetaMagic, 8);
             f.write((const char*) &il, 8);
-            f.write(slot_identity.data(), (std::streamsize) il);
+            f.write(id.data(), (std::streamsize) il);
             f.write((const char*) &bytes, 8);
             f.write((const char*) &nt, 8);
             f.write((const char*) toks.data(), (std::streamsize) (nt * sizeof(int32_t)));
@@ -1487,15 +1507,28 @@ static int glm_pack_generate(const Options& o) {
         ~SlotFlush() { maya::core::Glm5Model::slot_flush(); }
     } slot_flush_guard;
     // a .meta of this model -> its tokens, the slot's size and its pictures' hash (false: foreign, damaged or not
-    // this model's)
+    // this model's).  `wrong_tower` (when given): the slot is this model's picture conversation saved with another
+    // picture tower (F4) - the caller leaves it alone (it is read again, and swapping the tower back reads it again)
+    // and says why once, instead of removing it as a foreign slot.
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               uint64_t& img) -> bool {
+                               uint64_t& img, bool* wrong_tower = nullptr) -> bool {
         std::ifstream f(path, std::ios::binary);
         uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il != slot_identity.size())
+        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8))
+            return false;
+        // the identity is this model's base (a text-only slot, or a picture slot written before the tower joined the
+        // identity) or the base + this engine's tower (a picture slot of this tower); a picture slot saved with
+        // another tower carries the base + a different tower field, matches neither and is flagged wrong_tower (F4).
+        // `il` is bounded (the base + a name-and-size tower field), so a damaged .meta is refused before any large read.
+        if (il > slot_identity.size() + 512)
             return false;
         std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != slot_identity) return false;
+        if (!f.read(id.data(), (std::streamsize) il)) return false;
+        if (id != slot_identity && (pic_identity.empty() || id != pic_identity)) {
+            const std::string pref = slot_identity + " mmproj=";
+            if (wrong_tower) *wrong_tower = id.size() > pref.size() && id.compare(0, pref.size(), pref) == 0;
+            return false;
+        }
         if (!f.read((char*) &bytes, 8) || !f.read((char*) &nt, 8) || nt == 0 || nt > (uint64_t) o.max_context) return false;
         toks.resize(nt);
         return (bool) f.read((char*) toks.data(), (std::streamsize) (nt * sizeof(int32_t))) && f.read((char*) &img, 8) &&
@@ -1526,7 +1559,7 @@ static int glm_pack_generate(const Options& o) {
         std::filesystem::create_directories(slot_dir, ec);
         struct Found { std::string bin; std::vector<int32_t> toks; uint64_t bytes; fs::file_time_type t; uint64_t img; };
         std::vector<Found> found;
-        size_t refused = 0;
+        size_t refused = 0, tower_refused = 0;
         for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a previous run's slots
             const std::string fn = de.path().filename().string(), p = de.path().string();
             if (fn.rfind("slot-", 0) != 0) continue;
@@ -1540,8 +1573,15 @@ static int glm_pack_generate(const Options& o) {
             const std::string bin = p.substr(0, p.size() - 5) + ".bin";
             Found fd{bin, {}, 0, fs::last_write_time(de.path(), ec), kNoImages};
             const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-            if (meta_read(p, fd.toks, fd.bytes, fd.img) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days) {
+            bool wrong_tower = false;
+            if (meta_read(p, fd.toks, fd.bytes, fd.img, &wrong_tower) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days) {
                 found.push_back(std::move(fd));
+            } else if (wrong_tower) {
+                // F4: this model's picture conversation saved with another picture tower.  Left alone, not removed:
+                // the conversation is read again now, and swapping the tower back reads it again.  Said once.
+                ++tower_refused;
+                note("a saved picture conversation is kept but not reused: it was saved with another picture tower "
+                     "(its pictures are read again)");
             } else {
                 ++refused;
                 std::filesystem::remove(p, ec);
@@ -1570,6 +1610,7 @@ static int glm_pack_generate(const Options& o) {
             m << "folder " << slot_dir.string() << ": " << slots.size() << " conversation(s) kept from earlier runs ("
               << gb(total) << ")";
             if (refused) m << ", " << refused << " not this model's or incomplete - removed";
+            if (tower_refused) m << ", " << tower_refused << " saved with another picture tower - kept, not reused";
             note(m.str());
         }
         if (!std::filesystem::is_directory(slot_dir, ec)) {
@@ -5680,6 +5721,7 @@ int main(int argc, char** argv) {
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
+        else if (a == "--vision-mmproj") o.vision_mmproj = next("--vision-mmproj");   // F4: the tower a picture slot is bound to
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));

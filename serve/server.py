@@ -3294,6 +3294,14 @@ def engine_args(cfg: dict) -> list[str]:
     # (saguaro-ik2 deals its layers itself, --gpus, and so does saguaro-ling: both stop at a flag they do not know)
     if len(gpu_list(cfg)) > 1 and "--layer-split" not in args and maya_quants.family_of(cfg) not in ("ik2", "ling"):
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
+    # F4: GLM's picture tower - a saved conversation that holds pictures is bound to the mmproj file's name + size,
+    # so a tower swap makes those read again instead of continued on the old tower's picture state (a text-only slot
+    # carries no tower and stays reusable across the swap).  Only the GLM engine takes --vision-mmproj (it stops at a
+    # flag it does not know, as do the other line engines); a Metal GLM config has no vision section, so it is untouched.
+    if maya_quants.family_of(cfg) == "glm" and isinstance(cfg.get("vision"), dict):
+        mm = cfg["vision"].get("mmproj")
+        if isinstance(mm, str) and mm and mm != "none" and "--vision-mmproj" not in args:
+            args += ["--vision-mmproj", mm]
     return args
 
 
