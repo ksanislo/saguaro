@@ -1,0 +1,101 @@
+# Every push to main and saguaro/dev, and on demand: the QFN engine (engines/qfn) compiled on Windows - the way the
+# Windows setup builds it (saguaro.py's compile_engine configures engines/qfn standalone through the top project;
+# tools/qfn/build.sh carries the same options for the standalone build: SAGUARO_ENABLE_CUDA=ON, CMAKE_CUDA_ARCHITECTURES
+# 75 - the sm_75 floor the measured T4 build - and the AVX floor) - plus the Python tools suite. MSVC and CMake/Ninja
+# come from the runner image, CUDA 12.8 from Jimver's action (the version docs/WINDOWS.md names for Windows; it caches
+# the toolkit install itself). The runner has NO GPU and nothing may touch one: --help exits in the argument parser
+# before any device call (macos.yml's qfn-metal job relies on the same), and strata-q36 with no arguments prints its
+# usage (q36_engine.cu's run()) before any CUDA call. The GPU parity tests stay on the maintainers' cards
+# (CONTRIBUTING.md), as they are for every workflow here.
+name: windows
+
+on:
+  push:
+    branches: [main, saguaro/dev]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  qfn-windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # CUDA 12.8, the minimal component set: nvcc, cudart and cublas - the two libraries engines/qfn links
+      # (CUDA::cudart / CUDA::cublas, engines/qfn/CMakeLists.txt). The action caches the install under the runner's
+      # cache. use-gpu-arch is left off: no GPU is on the runner to detect.
+      - uses: Jimver/cuda-toolkit@v0.2.25
+        with:
+          cuda-version: "12.8"
+          method: network
+          sub-packages: '["nvcc", "cudart", "cublas"]'
+      # llama.cpp at the commit the installer pins (setup.py's LLAMA_CPP_COMMIT; engines/qfn's own FetchContent
+      # fallback, engines/qfn/CMakeLists.txt:1908, pins the same): its ggml for the engine build, gguf-py and
+      # tools/mtmd for the tools tests below (tools/_paths.py and test_inkling2v_patch.py look for them there, as
+      # tests.yml's python job checks them out). The tarball is cached - the fetch, not the toolkit, is the other
+      # slow part of a cold run.
+      - name: llama.cpp (cached tarball)
+        id: ggml
+        uses: actions/cache@v4
+        with:
+          path: third_party/llama-cpp-3cf03257f.tar.gz
+          key: llama-cpp-3cf03257f219afbe7334045ff7c6a06ac68c627d-windows
+      - name: Download llama.cpp
+        if: steps.ggml.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          mkdir -p third_party
+          curl -sSL --retry 3 -o third_party/llama-cpp-3cf03257f.tar.gz \
+            https://codeload.github.com/ggml-org/llama.cpp/tar.gz/3cf03257f219afbe7334045ff7c6a06ac68c627d
+      - name: Unpack llama.cpp
+        shell: bash
+        run: |
+          rm -rf third_party/llama.cpp
+          tar -xzf third_party/llama-cpp-3cf03257f.tar.gz -C third_party
+          mv third_party/llama.cpp-3cf03257f219afbe7334045ff7c6a06ac68c627d third_party/llama.cpp
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      # a venv with the same packages tests.yml's python job installs: the tools tests import saguaro.py, which
+      # imports these; the engine build itself needs nothing from Python
+      - name: Python packages
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/Scripts/python.exe" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
+      # the setup's own options, standalone (tools/qfn/build.sh minus its DSV41/tests/MMQ-tab extras: the point is
+      # compiling strata and strata-q36 for sm_75 with the AVX floor, which is all the Windows build does). MSVC
+      # needs no vcvars call: CMake finds the runner image's VS 2022 itself and passes cl to nvcc.
+      - name: Configure engines/qfn
+        shell: bash
+        run: >-
+          cmake -S engines/qfn -B build-qfn -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_ENABLE_CUDA=ON -DSAGUARO_ISA_FLOOR=avx
+          -DSAGUARO_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+      # -j 3, not ninja's default of cpu+2 (= 6 on the 4-core runner): nvcc and ptxas take 2-4 GB each on the big
+      # kernels (saguaro.py's compile_engine caps its jobs the same way, at RAM / 4 GB), and 6 would OOM the 16 GB.
+      - name: Build strata (saguaro-qfn) and strata-q36
+        shell: bash
+        run: cmake --build build-qfn --target strata strata-q36 -j 3
+      # linked and loadable: the engine's --help (usage text, exit in the option loop) and strata-q36's usage (no
+      # --model -> "saguaro q36: --model is required", exit 2) - both return before any device call, and loading the
+      # CUDA DLLs needs no driver. A missing DLL or link error is exactly what this catches.
+      - name: The engines load and answer (no GPU touched)
+        shell: bash
+        run: |
+          ./build-qfn/saguaro-qfn.exe --help > /dev/null
+          rc=0
+          ./build-qfn/strata-q36.exe > /dev/null 2>&1 || rc=$?
+          [ "$rc" = 2 ] || { echo "::error::strata-q36 exited $rc, expected 2 (its usage with no --model)"; exit 1; }
+      # the installer and tools suite, as tests.yml runs it - with no GPU visible. It has never run on Windows: it
+      # gates once a green run here proves it does. Until then its failure is a warning, not a red workflow (the
+      # compile check above is the point of this file).
+      - name: Installer and tools tests
+        continue-on-error: true
+        timeout-minutes: 15
+        env:
+          CUDA_VISIBLE_DEVICES: ""
+        shell: bash
+        run: '"$RUNNER_TEMP/venv/Scripts/python.exe" -m unittest discover -s tools -p "test_*.py"'
