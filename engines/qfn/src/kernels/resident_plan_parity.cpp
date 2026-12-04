@@ -1,7 +1,9 @@
 // src/kernels/resident_plan_parity.cpp - the verify window's device-built expert plan (#783 PR-e: the parallel
 // grouping and the prefix scan that replaced thread 0's serial pass) against a host replay of its contract:
 // distinct experts in routing order, each with its entries ascending, `ptr[g]` = the expert's slot, counts / start /
-// dst / tok / start2 in the host pool's layout.
+// dst / tok / start2 in the host pool's layout.  A pick repeated within its token is not planned (001448168: the
+// Turbo-dropped top-1 at weight 0) - the replay drops it the same way (an entry whose expert id already appeared
+// earlier in its own token), so counts[1] / start[groups] / start2 hold the entries left, not n.
 //
 // n = 1..80 entries (a window of up to kVerifyMaxT tokens x 10 experts), ids drawn from pools of 3..512 experts so
 // duplicates run from "every entry the same expert" to "all distinct", with and without a slot table (`slot_off`).
@@ -68,7 +70,15 @@ int main() {
             ck(cudaMemcpy(d_ids, ids.data(), n * 4, cudaMemcpyHostToDevice), "ids");
 
             // host replay
-            std::vector<int32_t> counts = {0, n, 0}, start, dst(n), tok(n);
+            std::vector<char> drp(n, 0);                       // a pick repeated within its token: not planned
+            int entries = 0;
+            for (int i = 0; i < n; ++i) {
+                drp[i] = 0;
+                for (int j = (i / K) * K; j < i; ++j)
+                    if (ids[j] == ids[i]) { drp[i] = 1; break; }
+                entries += !drp[i];
+            }
+            std::vector<int32_t> counts = {0, entries, 0}, start, dst(n), tok(n);
             std::vector<unsigned long long> ptr;
             std::vector<int> first_seen;     // group -> expert
             for (int i = 0; i < n; ++i) {
@@ -86,9 +96,9 @@ int main() {
                 ptr.push_back((unsigned long long) (uintptr_t) cache_base +
                               (use_off ? off[res[first_seen[g]]] : (unsigned long long) res[first_seen[g]] * (unsigned long long) blob));
                 for (int i = 0; i < n; ++i)
-                    if (ids[i] == first_seen[g]) { dst[pos] = i; tok[pos] = i / K; ++pos; }
+                    if (!drp[i] && ids[i] == first_seen[g]) { dst[pos] = i; tok[pos] = i / K; ++pos; }
             }
-            start[groups] = n;
+            start[groups] = entries;
 
             for (int mode = 0; mode < 2; ++mode) {   // 0: general kernel with a skip word, 1: all resident
                 ck(cudaMemset(d_plan, 0xAB, plan_words * 4), "fill");
@@ -105,10 +115,10 @@ int main() {
                 ok = ok && std::memcmp(plan.data(), counts.data(), 3 * 4) == 0;
                 ok = ok && std::memcmp(plan.data() + 4, start.data(), (size_t) (groups + 1) * 4) == 0;
                 const int32_t* pdst = plan.data() + 4 + capx + 1;
-                ok = ok && std::memcmp(pdst, dst.data(), (size_t) n * 4) == 0;
-                ok = ok && std::memcmp(pdst + capx, tok.data(), (size_t) n * 4) == 0;
+                ok = ok && std::memcmp(pdst, dst.data(), (size_t) entries * 4) == 0;
+                ok = ok && std::memcmp(pdst + capx, tok.data(), (size_t) entries * 4) == 0;
                 ok = ok && std::memcmp(plan.data() + ptr_off, ptr.data(), (size_t) groups * 8) == 0;
-                ok = ok && plan[(size_t) (ptr_off + 4 * capx)] == n;
+                ok = ok && plan[(size_t) (ptr_off + 4 * capx)] == entries;
                 ++cases;
                 if (!ok) {
                     std::printf("    *** n=%d pool=%d %s %s: the plan differs from the host replay ***\n", n, pool,
