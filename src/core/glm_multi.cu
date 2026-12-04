@@ -910,10 +910,17 @@ void Glm5Model::kv_ctl_ring(int s) {
     if (s == cur_seq_) K = kv_;
     if (K == nullptr) return;
     const int32_t v = (int32_t) slots;
+    // (X7B) the maps' clock is said only when it moved: kv_ctl_ring is what writes ctl[kKvCtlBacked] (the reset
+    // kernel leaves it alone), so ctl_ring - what these maps were last given - says whether the copy has anything
+    // to bring.  Without it every grow of the ring regions copied 4 bytes to every DSA layer's map over the null
+    // stream (a device-wide sync): once per grow, and a budget-tight card with the rows' grow window off grew on
+    // every batched step - exactly the stall the 12-03 streamed rows A/B paid per step
+    if (K->ctl_ring == v) return;
     cudaSetDevice(dev_);
     for (auto& m : K->map)
         if (m.ctl != nullptr && m.n_slots > 0)
             cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice);
+    K->ctl_ring = v;   // (stats-like bookkeeping of our own last write; the writers here all run on the host)
 #endif
 }
 
