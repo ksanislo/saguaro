@@ -62,8 +62,8 @@ inline int gumbel_pick(const std::vector<std::pair<int, double>>& d, uint64_t sa
 }
 
 // Each step: 0 a plain token, 1 the drafter's B - 1 drafts, 2 the lookup's - the most tokens a second expected from
-// each source's measured window times (by width) and its acceptance by draft position.  After `probe` plain tokens in
-// a row a source is looked at again; a look that keeps nothing doubles that source's wait (up to 64).  Each request
+// each source's measured window times (by width) and its acceptance by draft position.  A source not picked for
+// `probe` tokens is looked at again (the other's windows count: neither starves the other); a look that leaves it not worth picking doubles that source's wait (up to 64).  Each request
 // starts from the priors' acceptance (its own kind of text), the measured times kept.
 struct SpecCtl {
     static constexpr int kW = kWin;
@@ -74,7 +74,7 @@ struct SpecCtl {
     int nm[kW + 1] = {}, nl[kW + 1] = {};
     double pn[kW] = {3, 3, 3, 3, 3, 3, 3, 3}, pa[kW] = {1.8, 1.9, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0};
     double ln[kW] = {3, 3, 3, 3, 3, 3, 3, 3}, la[kW] = {1.5, 1.8, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0};
-    int plain_run = 0, probe0 = 8, probe[3] = {8, 8, 8}, probing = 0;
+    int since[3] = {}, probe0 = 8, probe[3] = {8, 8, 8}, probing = 0;   // (since: tokens since each source's last window)
     uint64_t plain = 0, m_steps = 0, m_drafted = 0, m_kept = 0, l_steps = 0, l_drafted = 0, l_kept = 0;
     double draft_s = 0, verify_s = 0;
     SpecCtl() {
@@ -91,7 +91,7 @@ struct SpecCtl {
     void new_request() {
         static const double pa0[kW] = {1.8, 1.9, 2, 2, 2, 2, 2, 2}, la0[kW] = {1.5, 1.8, 2, 2, 2, 2, 2, 2};
         for (int j = 0; j < kW; ++j) pn[j] = ln[j] = 3, pa[j] = pa0[j], la[j] = la0[j];
-        probe[1] = probe[2] = probe0, plain_run = 0;
+        probe[1] = probe[2] = probe0, since[1] = since[2] = 0;
     }
     double expect_m(int b) const { return expect(pa, pn, b); }
     double expect_l(int b) const { return expect(la, ln, b); }
@@ -114,13 +114,12 @@ struct SpecCtl {
         if (use_model && have_model)
             for (int b = 2; b <= bmax; ++b)
                 if (expect_m(b) / cm[b] > best) best = expect_m(b) / cm[b], B = b, src = 1;
-        if (src == 0) {   // (a look again: the cheapest window of a source on offer, each source by its own wait)
-            if (use_model && have_model && plain_run >= probe[1]) return B = 2, probing = 1;
-            if (use_lookup && k > 0 && plain_run >= probe[2]) return B = 2, probing = 2;
-        }
+        // (a look again at a source not picked: its cheapest window, each by its own wait)
+        if (src != 1 && use_model && have_model && since[1] >= probe[1]) return B = 2, probing = 1;
+        if (src != 2 && use_lookup && k > 0 && since[2] >= probe[2]) return B = 2, probing = 2;
         return src;
     }
-    void took_plain(double t) { c_plain = 0.9 * c_plain + 0.1 * t, ++plain, ++plain_run; }
+    void took_plain(double t) { c_plain = 0.9 * c_plain + 0.1 * t, ++plain, ++since[1], ++since[2]; }
     void took(int src, int B, int acc, double t) {
         double* c = src == 1 ? cm : cl;
         int* n = src == 1 ? nm : nl;
@@ -130,9 +129,12 @@ struct SpecCtl {
         for (int j = 0; j + 1 < B && j <= acc; ++j) sn[j] = 0.9 * sn[j] + 1, sa[j] = 0.9 * sa[j] + (j < acc ? 1 : 0);
         if (src == 1) ++m_steps, m_drafted += B - 1, m_kept += acc;
         else ++l_steps, l_drafted += B - 1, l_kept += acc;
-        if (probing == src && acc == 0) probe[src] = std::min(64, probe[src] * 2);
-        else if (acc > 0) probe[src] = probe0;
-        plain_run = 0;
+        if (probing == src) {   // (still below a plain token's rate after the look: wait longer before the next)
+            double r = 0;
+            for (int b = 2; b <= wmax; ++b) r = std::max(r, (src == 1 ? expect_m(b) : expect_l(b)) / c[b]);
+            probe[src] = r * c_plain > 1.0 ? probe0 : std::min(64, probe[src] * 2);
+        }
+        since[src] = 0, since[3 - src] += acc + 1;
     }
     uint64_t offered() const { return m_drafted + l_drafted; }
     uint64_t kept() const { return m_kept + l_kept; }
@@ -146,6 +148,11 @@ struct Speculator {
     maya::spec::SuffixDrafter lk;
     SpecCtl ctl;
     Buf anchor_h;
+    // the tap rows of decode steps not yet in the drafter's context: [4][kPend][C], positions pend_pos .. + pend_n - 1
+    // (written in one batch when the drafter next proposes or the rows fill: a plain stretch costs no context writes)
+    static constexpr int kPend = 64;
+    Buf pend;
+    int pend_pos = 0, pend_n = 0;
 
     void init(Engine& e, Drafter* d, bool use_lookup) {
         eng = &e, dr = d, lookup = use_lookup;
@@ -155,15 +162,37 @@ struct Speculator {
             const std::string v = s;
             if (v == "lookup") ctl.use_model = false;
             if (v == "drafter") ctl.use_lookup = false, lookup = false;
+            if (v == "none") ctl.use_model = ctl.use_lookup = false, lookup = false;
         }
         anchor_h = e.ops().alloc((size_t) e.config().C * 4);
+        if (d) pend = e.ops().alloc((size_t) 4 * kPend * e.config().C * 4);
     }
-    // the drafter's context for the rows forward() just ran (taps rows 0 .. n - 1 at positions pos0 ..)
+    // the drafter's context for the rows forward() just ran (taps rows 0 .. n - 1 at positions pos0 ..): a decode
+    // step's kept until the drafter proposes, a prompt's written now
     void context(int n, int pos0) {
         if (!dr) return;
-        const size_t ts = (size_t) eng->chunk() * eng->config().C;
-        dr->write_context(eng->taps(), ts, 0, n, pos0);
-        dr->set_f_rnn(eng->taps(), ts, n - 1);
+        if (pend_n && pos0 < pend_pos + pend_n) pend_n = std::max(0, pos0 - pend_pos);   // (rolled back past them)
+        if (pend_n && pos0 != pend_pos + pend_n) flush();
+        const size_t C = (size_t) eng->config().C, ts = (size_t) eng->chunk() * C;
+        if (n > kWin || pend_n + n > kPend) {
+            flush();
+            if (n > kWin) {
+                dr->write_context(eng->taps(), ts, 0, n, pos0);
+                dr->set_f_rnn(eng->taps(), ts, n - 1);
+                return;
+            }
+        }
+        if (pend_n == 0) pend_pos = pos0;
+        for (int k = 0; k < 4; ++k)
+            eng->ops().copy_f32(eng->taps(), (size_t) k * ts * 4, pend, ((size_t) k * kPend + pend_n) * C * 4, (size_t) n * C);
+        pend_n += n;
+    }
+    void flush() {
+        if (!dr || pend_n == 0) return;
+        const size_t ps = (size_t) kPend * eng->config().C;
+        dr->write_context(pend, ps, 0, pend_n, pend_pos);
+        dr->set_f_rnn(pend, ps, pend_n - 1);
+        pend_n = 0;
     }
     // One step from the anchor tok: next = the tokens chosen after it (the kept drafts, then the model's own: the last
     // is the next anchor, not run).  room: the most tokens next may hold.  temp > 0: the sampled way (salt: the
@@ -178,6 +207,7 @@ struct Speculator {
         int B = 1;
         const int src = ctl.pick(room, k, dr != nullptr, B);
         if (src == 0 || B < 2) return 0;
+        if (src == 1 && pend_n) flush(), eng->sync();   // (the context's catching up: not the window's cost)
         const double t0 = spec_now();
         const int P = eng->pos();
         int d[kWin];
