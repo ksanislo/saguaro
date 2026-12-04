@@ -688,6 +688,35 @@ class Setup(unittest.TestCase):
 class Metal(unittest.TestCase):
     """set_up_qwen4_metal's config: saguaro-qwen4-metal, the q36 driver's arguments it takes, the installer record."""
 
+    def setup_cfg(self, t: Path, shard: Path, **kw) -> tuple:
+        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
+                mock.patch.object(maya, "tools_step", return_value=t), \
+                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
+                mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
+                mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
+                mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), **kw), {}, pc)
+        return json.loads(Path(p).read_text()), out.getvalue()
+
+    def test_drafting(self):
+        """Every expert on the GPU (UD-IQ3_XXS at 256K on 32 GB): one MTP draft a step from the model file's block;
+        --drafting off leaves it out, and so does a fit with experts on the CPU (UD-Q4_K_XL at 128K)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            shard = t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
+            cfg, out = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144)
+            off, _ = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144, drafting="off")
+            ram, _ = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
+                                    context=131072)
+        self.assertEqual(cfg["args"][-2:], ["--mtp", "1"])
+        self.assertEqual(maya.QWEN4_METAL_DRAFTS, 1)
+        self.assertIn("drafting: one MTP draft a step", out)
+        self.assertNotIn("--mtp", off["args"])
+        self.assertNotIn("--mtp", ram["args"])
+
     def test_config(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
