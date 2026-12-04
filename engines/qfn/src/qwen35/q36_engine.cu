@@ -3057,11 +3057,13 @@ struct Engine {
         each_part([&](Engine& P) { P.set_delta(d); });
     }
 
-    /// A stream of this engine: a twin's at the device's highest priority, so its decode kernels go before a read's (CUDA;
-    /// HIP keeps the default priority, as QFN's windows beside a read do).
+    /// A stream of this engine.  A twin's shares the GPU with the read at the same priority by default: at the highest
+    /// priority, several chats decoding kept every GPU busy and the read's chunk never ran (reads stopped mid-stream for
+    /// 15-50 s under 8 agents).  SAGUARO_Q36_BESIDE_PRIO=1: the twin's at the highest priority (CUDA; HIP: default always).
     void make_stream(cudaStream_t* s) const {
 #if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-        if (is_twin) {
+        static const bool prio = [] { const char* v = std::getenv("SAGUARO_Q36_BESIDE_PRIO"); return v && v[0] == '1'; }();
+        if (is_twin && prio) {
             int lo = 0, top = 0;
             if (cudaDeviceGetStreamPriorityRange(&lo, &top) == cudaSuccess &&
                 cudaStreamCreateWithPriority(s, cudaStreamNonBlocking, top) == cudaSuccess)
@@ -9259,7 +9261,7 @@ int strata::qwen35::run(int argc, char** argv) {
                 vram().take("decode twins (windows beside a read)");
             }
 #if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__) && !defined(__HIP_PLATFORM_AMD__)
-            const char* how = "high-priority streams";
+            const char* how = std::getenv("SAGUARO_Q36_BESIDE_PRIO") && std::getenv("SAGUARO_Q36_BESIDE_PRIO")[0] == '1' ? "high-priority streams" : "streams at the read's priority";
 #else
             const char* how = "streams of their own";
 #endif
