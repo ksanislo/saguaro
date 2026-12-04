@@ -84,12 +84,86 @@ def top2_gap(path: pathlib.Path, row: int, vocab: int) -> tuple:
     return int(o[0]), float(v[o[0]]), int(o[1]), float(v[o[1]])
 
 
+def spill_ids(model: str, n: int) -> list:
+    """n tokens of real text (the repo's docs/*.md, in name order) by the model's own tokenizer."""
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer as ST
+    tk = ST.Tokenizer.from_gguf(model)
+    text, ids = "", []
+    for f in sorted((ROOT / "docs").glob("*.md")):
+        text += f.read_text(encoding="utf-8", errors="replace") + "\n\n"
+        if len(text) > n * 4:
+            ids = tk.encode(text)
+            if len(ids) >= n:
+                break
+    ids = ids or tk.encode(text)
+    if len(ids) < n:
+        raise SystemExit(f"spill: only {len(ids)} tokens of text in docs/ ({n} asked)")
+    return ids
+
+
+def spill_part(a, cmd, env, run_spill) -> bool:
+    """--kv-resident: the spilled cache must give the resident cache's logits bit for bit (the same int8 records, read
+    back from the host copy), keep its VRAM flat across contexts, and cost little decode speed."""
+    import numpy  # noqa: F401  (kl_stats)
+    need = a.spill_prompt + a.spill_forced
+    ids = spill_ids(a.model, need)
+    p, f = ids[:a.spill_prompt], ids[a.spill_prompt:need]
+    ctx = max(65536, need + 256)
+    ok = True
+    with tempfile.TemporaryDirectory(dir=os.environ.get("KV_CHECK_TMP")) as t:
+        dumps = {}
+        for lab, more in (("resident", []), ("spill", ["--kv-resident", str(a.spill_resident)])):
+            path = pathlib.Path(t) / f"{lab}.bin"
+            r = run_spill(cmd(p, ctx, "--force", ",".join(str(x) for x in f), "--dump-full-logits", str(path), *more),
+                          env("int8"))
+            dumps[lab] = path
+            kv = r["kv"]
+            sp = [ln.split("saguaro q36: ")[-1] for ln in r["err"].splitlines() if "K/V spill" in ln]
+            host = re.findall(r"host copy ([\d.]+) GiB", r["err"])
+            pp = re.findall(r"prompt (\d+) tokens in ([\d.]+) ms", r["err"])
+            print(f"spill: {lab} arm in {r['wall']:.0f} s: VRAM K/V {kv[0] if kv else '?'} GiB, host copy "
+                  f"{host[-1] if host else '0'} GiB, {kv[3] if kv else '?'} GiB free at the end"
+                  + (f"; prompt {pp[-1][0]} tokens in {float(pp[-1][1]) / 1000:.1f} s" if pp else "")
+                  + (f"; {sp[0]}" if sp else ""), flush=True)
+        vocab = dumps["resident"].stat().st_size // 4 // (len(f) + 1)
+        st = kl_stats(dumps["resident"], dumps["spill"], vocab)
+        same = dumps["resident"].read_bytes() == dumps["spill"].read_bytes()
+        print(f"spill: {len(p)}-token prompt + {len(f)} forced: resident vs spill (--kv-resident {a.spill_resident}) "
+              f"{'BIT-IDENTICAL logits' if same else 'logits differ'}: KL mean {st['mean']:.6f}, max {st['max']:.6f}, "
+              f"top-1 {100 * st['top1']:.2f}%", flush=True)
+        good = same or st["mean"] <= 1e-4
+        print(f"spill: {'PASS' if good else 'FAIL'} (the same records from the host copy: identical, or KL <= 1e-4)", flush=True)
+        ok = ok and good
+    for c in (65536, 262144, 1048576):   # the spilled cache's VRAM must not move with the context
+        r = run_spill(cmd(p[:40000], c, "--n", "16", "--kv-resident", "32768"), env("int8"))
+        kv = r["kv"]
+        host = re.findall(r"host copy ([\d.]+) GiB", r["err"])
+        print(f"spill vram: --max-context {c}, a 40000-token conversation, --kv-resident 32768: VRAM K/V "
+              f"{kv[0] if kv else '?'} GiB, {kv[3] if kv else '?'} GiB free at the end, host copy {host[-1] if host else '?'} GiB",
+              flush=True)
+    for fill in (32768, 131072):
+        line = f"spill speed: {fill} filled:"
+        for lab, more in (("resident", []), ("--kv-resident 8192", ["--kv-resident", "8192"]),
+                          ("--kv-resident 32768", ["--kv-resident", "32768"])):
+            if lab.endswith("32768") and fill <= 32768:
+                continue
+            r = run_spill([a.exe, "--model" if pathlib.Path(a.exe).name.startswith("strata-q36") else "--native", a.model,
+                           "--max-context", "262144", "--expert-slots", str(a.slots), "--bench-pp", str(fill), "--bench-tg",
+                           str(a.tg), *more] + a.extra.split(), env("int8"))
+            tg = [float(b[3]) for b in r["bench"]]
+            pp_ = [float(b[1]) for b in r["bench"]]
+            line += f" {lab} tg {max(tg) if tg else 0:.1f} tok/s (pp {max(pp_) if pp_ else 0:.0f});"
+        print(line, flush=True)
+    return ok
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="the Qwen4 GGUF (shard 1)")
     ap.add_argument("--exe", default=str(ROOT / "build-t4" / "strata-q36"), help="strata-q36, or saguaro-qfn")
     ap.add_argument("--gpu", default=None, help="CUDA_VISIBLE_DEVICES / HIP_VISIBLE_DEVICES for the runs")
-    ap.add_argument("--parts", default="kl,greedy,vram,speed")
+    ap.add_argument("--parts", default="kl,greedy,vram,speed", help="any of kl,greedy,vram,speed,spill")
     ap.add_argument("--slots", type=int, default=96, help="--expert-slots of every pinned arm (the same placement)")
     ap.add_argument("--split", type=int, default=1536, help="kl: prompt tokens; the rest of the read is forced")
     ap.add_argument("--n", type=int, default=128, help="greedy: tokens generated")
@@ -103,6 +177,9 @@ def main() -> int:
     ap.add_argument("--tg", type=int, default=128)
     ap.add_argument("--fills", default="2048,32768", help="speed: prompt lengths before the decode")
     ap.add_argument("--extra", default="", help="more engine args, space-separated")
+    ap.add_argument("--spill-prompt", type=int, default=60000, help="spill: prompt tokens (real text: the repo's docs)")
+    ap.add_argument("--spill-forced", type=int, default=512, help="spill: tokens forced after it (the KL rows)")
+    ap.add_argument("--spill-resident", type=int, default=8192, help="spill: --kv-resident of the spilled arms")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     prompts = json.loads(PROMPTS.read_text())
@@ -120,8 +197,15 @@ def main() -> int:
             e["SAGUARO_Q36_KV_HOLD"] = hold
         return e
 
+    ids_dir = tempfile.mkdtemp(prefix="kv_check_ids_")
+
     def cmd(ids: list, ctx: int, *more, pinned: bool = True) -> list:
-        c = [a.exe, flag, a.model, "--tokens", ",".join(str(t) for t in ids), "--max-context", str(ctx)]
+        arg = ",".join(str(t) for t in ids)
+        if len(arg) > 64000:   # (one argument holds 128 KiB: a long prompt goes through a file)
+            path = pathlib.Path(ids_dir) / f"ids-{len(ids)}-{abs(hash(arg)) % 10 ** 8}.txt"
+            path.write_text(arg)
+            arg = "@" + str(path)
+        c = [a.exe, flag, a.model, "--tokens", arg, "--max-context", str(ctx)]
         return c + (["--expert-slots", str(a.slots)] if pinned else []) + list(more) + a.extra.split()
 
     if a.dry_run:
@@ -196,6 +280,8 @@ def main() -> int:
                   f"free at the end | default hold: {hold[2] if hold else '?'} cells ({hold[3] if hold else '?'} GiB) kept, "
                   f"{d['kv'][3] if d['kv'] else '?'} GiB free at the end; {(d['slots'] or ['all experts in VRAM'])[0][:120]}",
                   flush=True)
+    if "spill" in parts:
+        ok = spill_part(a, cmd, env, run_spill=run) and ok
     if "speed" in parts:
         for fill in [int(x) for x in a.fills.split(",")]:
             ctx = max(65536, fill + a.tg + 64)

@@ -51,7 +51,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -255,7 +257,38 @@ struct KvFmt {
     int ix8 = 0;          // q4, int8: the indexer's raw key in int8 too (else fp32 in the record)
     int qdq = 0;          // (check) fp32 rows that went through the int8 rounding: the int8 error without its read path
     float* stats = nullptr;   // (check, SAGUARO_Q36_KV_CHECK) [state index][8] worst errors, see kv_check_report
+    // the VRAM part of the cells is a ring: cell p at p % ring (no spill: ring past the reserve, the identity).  Spill
+    // (--kv-resident): every cell also in pinned host memory; a reader takes block b = p / R from the ring while its last
+    // cell is within `win` of the row's newest, else from the slot it was read into (KvView::pt, the resolve below)
+    int ring = 0x7fffffff;
+    int win = 0;          // 0: no spill
+    int rec = 0;          // bytes of one layer's record
+    int R = 4;            // cells a block (the indexer's)
+    int hsh = 14;         // host chunks of 1 << hsh cells
+    uint8_t* spool = nullptr;   // the slots: R records of one layer each
 };
+/// One layer of one session, for the spill: its host copy (chunk table, the layer's offset in a cell) and its page table
+/// (block -> slot, -1 not read in, -2 being read in).  Null htab: not spilled.
+struct KvView {
+    uint8_t* const* htab = nullptr;
+    long long hoff = 0;
+    int32_t* pt = nullptr;
+};
+__device__ __forceinline__ uint8_t* kv_ring(uint8_t* base, const KvFmt& f, int p) { return base + (size_t) (p % f.ring) * f.cell; }
+__device__ __forceinline__ const uint8_t* kv_ring(const uint8_t* base, const KvFmt& f, int p) {
+    return base + (size_t) (p % f.ring) * f.cell;
+}
+__device__ __forceinline__ uint8_t* kv_host(const KvView& v, const KvFmt& f, int p) {
+    return v.htab[p >> f.hsh] + (size_t) (p & ((1 << f.hsh) - 1)) * f.cell + v.hoff;
+}
+/// Block b of a row that sees n_kv cells comes from the host copy (through a slot): it lies wholly before the window.
+__device__ __forceinline__ bool kv_old(const KvFmt& f, int b, int n_kv) { return f.win > 0 && b * f.R + f.R - 1 < n_kv - f.win; }
+/// The record of cell p for a reader that sees n_kv cells: the ring, or its block's slot.
+__device__ __forceinline__ const uint8_t* kv_read(const uint8_t* ring, const KvView* v, const KvFmt& f, int p, int n_kv) {
+    const int b = p / f.R;
+    if (!kv_old(f, b, n_kv)) return kv_ring(ring, f, p);
+    return f.spool + ((size_t) v->pt[b] * f.R + p % f.R) * f.rec;
+}
 constexpr int kQ8Group = 64;   // (the widest group; the scales' room is sized for kQ8Group / 4 groups of 16)
 __device__ __forceinline__ void atomic_max_pos(float* a, float v) {   // (v >= 0: the int order is the float order)
     atomicMax((int*) a, __float_as_int(v));
@@ -314,7 +347,7 @@ struct RowSel {
 __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, const float* qw, const float* kw,
                             float* q, float* gate, uint8_t* kv, int H, int HKV, int HD, int n_rot,
                             const int32_t* pos0, KvFmt f, float base, float eps, const int32_t* rdelta,
-                            const int32_t* mtab, RowSel rs) {
+                            const int32_t* mtab, RowSel rs, const KvView* vw, int s0) {
     __shared__ float sh[kThreads];
     __shared__ float buf[256];
     __shared__ float gmax[2][256 / 16];
@@ -349,11 +382,20 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     }
     const int kh = head - H;
     const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
-    uint8_t* rec = kv + (size_t) pos * f.cell;
+    uint8_t* rec = kv_ring(kv, f, pos);
+    uint8_t* hrec = nullptr;   // the spill's host copy of the cell (written always: the authoritative one)
+    if (vw) {
+        const KvView& w = vw[rs.slot ? rs.slot[t] : s0];
+        if (w.htab) hrec = kv_host(w, f, pos);
+    }
     if (!f.q8 && !f.qdq) {
         if (i < HD) {
-            ((float*) rec)[(size_t) kh * HD + i] = v;
-            ((float*) (rec + f.v))[(size_t) kh * HD + i] = vv;
+            uint8_t* const rr2[2] = {rec, hrec};
+            for (uint8_t* r_ : rr2) {
+                if (!r_) continue;
+                ((float*) r_)[(size_t) kh * HD + i] = v;
+                ((float*) (r_ + f.v))[(size_t) kh * HD + i] = vv;
+            }
         }
         return;
     }
@@ -374,15 +416,19 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     const int g = i / GR;
     const float sk = i < HD ? gmax[0][g] : 0.f, sv = i < HD ? gmax[1][g] : 0.f;
     if (i < HD) {
-        if (f.qdq) {   // (check) fp32 rows of the rounded values
-            ((float*) rec)[(size_t) kh * HD + i] = (float) q8_code(v, sk) * sk;
-            ((float*) (rec + f.v))[(size_t) kh * HD + i] = (float) q8_code(vv, sv) * sv;
-        } else {
-            ((int8_t*) rec)[kh * HD + i] = q8_code(v, sk);
-            ((int8_t*) (rec + f.v))[kh * HD + i] = q8_code(vv, sv);
-            if (i % GR == 0) {
-                ((float*) (rec + f.ks))[kh * G + g] = sk;
-                ((float*) (rec + f.vs))[kh * G + g] = sv;
+        uint8_t* const rr2[2] = {rec, hrec};
+            for (uint8_t* r_ : rr2) {
+            if (!r_) continue;
+            if (f.qdq) {   // (check) fp32 rows of the rounded values
+                ((float*) r_)[(size_t) kh * HD + i] = (float) q8_code(v, sk) * sk;
+                ((float*) (r_ + f.v))[(size_t) kh * HD + i] = (float) q8_code(vv, sv) * sv;
+            } else {
+                ((int8_t*) r_)[kh * HD + i] = q8_code(v, sk);
+                ((int8_t*) (r_ + f.v))[kh * HD + i] = q8_code(vv, sv);
+                if (i % GR == 0) {
+                    ((float*) (r_ + f.ks))[kh * G + g] = sk;
+                    ((float*) (r_ + f.vs))[kh * G + g] = sv;
+                }
             }
         }
     }
@@ -427,14 +473,14 @@ __global__ void k_attn_part(const float* q, const uint8_t* kv, KvFmt f, const in
     __syncthreads();
     const int p = p0 + j;
     float s = -INFINITY;
-    if (p < npos) s = kv_qk(qs, kv + (size_t) p * f.cell, f, kvh, HD) * scale;
+    if (p < npos) s = kv_qk(qs, kv_ring(kv, f, p), f, kvh, HD) * scale;
     const float m = block_max(s, sh);
     const float e = p < npos ? expf(s - m) : 0.f;
     sc[j] = e;
     const float l = block_sum(e, sh);
     const int n = min(kChunkCells, npos - p0);
     float acc = 0.f;
-    for (int k = 0; k < n; ++k) acc += sc[k] * kv_at(kv + (size_t) (p0 + k) * f.cell, f, f.v, f.vs, kvh, HD, j);
+    for (int k = 0; k < n; ++k) acc += sc[k] * kv_at(kv_ring(kv, f, p0 + k), f, f.v, f.vs, kvh, HD, j);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -535,7 +581,7 @@ __global__ void k_kv_f16(const uint8_t* kv, KvFmt f, __half* k16, __half* v16, i
     if (i >= (int64_t) HKV * P * HD) return;
     const int64_t per = (int64_t) P * HD;
     const int kvh = (int) (i / per), p = (int) ((i % per) / HD), d = (int) (i % HD);
-    const uint8_t* rec = kv + (size_t) p * f.cell;
+    const uint8_t* rec = kv_ring(kv, f, p);
     k16[i] = __float2half(kv_at(rec, f, 0, f.ks, kvh, HD, d));
     v16[i] = __float2half(kv_at(rec, f, f.v, f.vs, kvh, HD, d));
 }
@@ -1569,8 +1615,67 @@ struct GrowBuf {
     }
 };
 /// A session's attention cache: its cells' records and its pooled block rows (q4).
+/// The spill's host copy of a session's cells (every attention layer's record), pinned and device-mapped, in chunks of
+/// 1 << hsh cells allocated as the conversation grows; the device table holds the chunks' device addresses.
+struct HostKv {
+    std::vector<uint8_t*> chunks;
+    uint8_t** d_tab = nullptr;
+    size_t chunk_bytes = 0;
+    int hsh = 14;
+    HostKv() = default;
+    HostKv(const HostKv&) = delete;
+    HostKv& operator=(const HostKv&) = delete;
+    void init(uint64_t cell, int64_t cap_cells, int hsh_) {
+        hsh = hsh_;
+        chunk_bytes = (size_t) cell << hsh;
+        const size_t n = (size_t) ((cap_cells + (1ll << hsh) - 1) >> hsh);
+        CK(cudaMalloc((void**) &d_tab, std::max<size_t>(1, n) * sizeof(uint8_t*)));
+        CK(cudaMemset(d_tab, 0, std::max<size_t>(1, n) * sizeof(uint8_t*)));
+        chunks.assign(n, nullptr);
+    }
+    bool present() const { return d_tab != nullptr; }
+    int64_t cells() const {
+        int64_t k = 0;
+        while ((size_t) k < chunks.size() && chunks[(size_t) k]) ++k;
+        return k << hsh;
+    }
+    uint64_t bytes() const {
+        uint64_t b = 0;
+        for (uint8_t* c : chunks) b += c ? chunk_bytes : 0;
+        return b;
+    }
+    /// Cells [0, n) have host memory; false: none to pin.
+    bool grow(int64_t n) {
+        for (size_t k = 0; k < chunks.size() && ((int64_t) k << hsh) < n; ++k) {
+            if (chunks[k]) continue;
+            uint8_t* h = nullptr;
+            if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+                (void) cudaGetLastError();
+                return false;
+            }
+            uint8_t* d = nullptr;
+            CK(cudaHostGetDevicePointer((void**) &d, h, 0));
+            CK(cudaMemcpy(d_tab + k, &d, sizeof(d), cudaMemcpyHostToDevice));
+            chunks[k] = h;
+        }
+        return true;
+    }
+    /// Only cells [0, n) kept (the caller synchronized: nothing reads the rest).
+    void trim(int64_t n) {
+        for (size_t k = 0; k < chunks.size(); ++k) {
+            if (!chunks[k] || ((int64_t) k << hsh) < n) continue;
+            CK(cudaFreeHost(chunks[k]));
+            chunks[k] = nullptr;
+            uint8_t* z = nullptr;
+            CK(cudaMemcpy(d_tab + k, &z, sizeof(z), cudaMemcpyHostToDevice));
+        }
+    }
+};
 struct KvStore {
-    GrowBuf cells, pools;
+    GrowBuf cells, pools;   // cells: the VRAM ring (all of them without the spill)
+    HostKv host;            // the spill's host copy
+    int32_t* pt = nullptr;  // the spill's page tables: [attention layer][block] -> slot
+    size_t pt_ints = 0;
 };
 
 /// A picture in a prompt: its first cell, its rows, and the hash the conversation cache compares it by.
@@ -1605,6 +1710,15 @@ struct Engine {
     int64_t kv_hold_cells = 0;             // cells the expert placement leaves VRAM for (all sessions together)
     uint64_t kv_hold = 0;                  // ... in bytes
     int64_t k16_cells = 0;                 // cells the prompt attention's FP16 operands hold
+    int64_t kv_res = 0;                    // --kv-resident: cells of a conversation kept in VRAM (0: all; Qwen4 only)
+    // the spill's resolve state (kvf.win > 0): slots' owners and stamps, ctl, the misses of a call, the views
+    int32_t** slot_pt = nullptr;
+    int32_t *stamp = nullptr, *rctl = nullptr, *miss_slot = nullptr;
+    int32_t** miss_pt = nullptr;
+    const uint8_t** miss_src = nullptr;
+    int max_miss = 0, n_slots = 0;
+    KvView* d_views = nullptr;             // [state index][session]
+    const KvView* views(size_t li) const { return kvf.win ? d_views + li * n_sess : nullptr; }
     // Qwen4 (m->q4): per attention layer the raw indexer keys [ctx][D] and the pooled block keys [ctx / R][D] (the current
     // session's); the hyper-connection and selection scratch
     std::vector<float*> kpool;
@@ -1810,6 +1924,8 @@ struct Engine {
             ++n;
         }
         f.cell = n * rec;
+        f.rec = (int) rec;
+        f.R = mm.q4 ? (int) g.idx_block : 4;
         f.pool = n * D * 4;
         return f;
     }
@@ -1850,8 +1966,15 @@ struct Engine {
         const size_t C = (size_t) g.ssm_conv_channels;
         const bool vmm = std::getenv("SAGUARO_Q36_KV_VMM") == nullptr || std::string(std::getenv("SAGUARO_Q36_KV_VMM")) != "0";
         ss.store = std::make_unique<KvStore>();
-        ss.store->cells.init((uint64_t) kvf.cell, (int64_t) ctx + 2 * kVerify, vmm);
+        ss.store->cells.init((uint64_t) kvf.cell, kvf.win ? (int64_t) kvf.ring : (int64_t) ctx + 2 * kVerify, vmm);
         if (m->q4) ss.store->pools.init((uint64_t) kvf.pool, ((int64_t) ctx + 2 * kVerify) / g.idx_block + 2, vmm);
+        if (kvf.win) {   // the spill: the host copy and the page tables
+            ss.store->host.init((uint64_t) kvf.cell, (int64_t) ctx + 2 * kVerify, kvf.hsh);
+            const size_t n_att = (size_t) std::count_if(att_off.begin(), att_off.end(), [](long long o) { return o >= 0; });
+            ss.store->pt_ints = n_att * (size_t) pt_blocks();
+            CK(cudaMalloc((void**) &ss.store->pt, ss.store->pt_ints * 4));
+            CK(cudaMemset(ss.store->pt, 0xff, ss.store->pt_ints * 4));
+        }
         uint8_t* cells = ss.store->cells.base;
         uint8_t* pools = ss.store->pools.base;
         for (size_t li = 0; li < att_off.size(); ++li) {
@@ -1870,8 +1993,9 @@ struct Engine {
     bool grow_sess(int s, int64_t cells) {
         KvStore& k = *sess[(size_t) s].store;
         const int64_t had = k.cells.have;
-        bool ok = k.cells.grow(cells, st);
+        bool ok = k.cells.grow(std::min<int64_t>(cells, k.cells.cap), st);
         if (ok && m->q4) ok = k.pools.grow(cells / m->g.idx_block + 1, st);
+        if (ok && k.host.present()) ok = k.host.grow(cells);
         if (k.cells.vmm && k.cells.have / 65536 != had / 65536 && !warming)
             std::fprintf(stderr, "saguaro q36: session %d: K/V backed for %lld cells (%.2f GiB, %s)\n", s,
                          (long long) k.cells.have, (double) (k.cells.bytes() + k.pools.bytes()) / (1 << 30),
@@ -1904,8 +2028,24 @@ struct Engine {
     /// Session s's cache keeps only its cells [0, cells) backed (a new conversation in it gives the rest back).
     void trim_sess(int s, int64_t cells) {
         KvStore& k = *sess[(size_t) s].store;
-        k.cells.trim(cells);
+        k.cells.trim(std::min<int64_t>(cells, k.cells.cap));
         if (m->q4) k.pools.trim(cells / m->g.idx_block + 1);
+        if (k.host.present()) {
+            k.host.trim(std::max<int64_t>(cells, 1ll << k.host.hsh));   // (the first chunk stays: no pinning per conversation)
+            if (cells == 0) kv_forget(s);
+        }
+    }
+    /// The spill: session s's page tables forget every block (a new conversation, or a copied one): the slots that
+    /// held them are taken again as any other (their owner entries no longer name them).
+    void kv_forget(int s) {
+        KvStore& k = *sess[(size_t) s].store;
+        if (k.pt) CK(cudaMemsetAsync(k.pt, 0xff, k.pt_ints * 4, st));
+    }
+    int64_t pt_blocks() const { return ((int64_t) ctx + 2 * kVerify) / m->g.idx_block + 2; }
+    uint64_t kv_host_bytes() const {
+        uint64_t b = 0;
+        for (const Sess& ss : sess) b += ss.store ? ss.store->host.bytes() : 0;
+        return b;
     }
     /// (SAGUARO_Q36_KV_CHECK) per attention layer: the worst read-back error of what was written, in quantization steps
     /// (<= 0.5 when the readers see what the writers wrote), the K / V / indexer key magnitudes, kv_qk's relative error.
@@ -1973,6 +2113,20 @@ struct Engine {
             if (std::getenv("SAGUARO_Q36_KV_CHECK")) kvf.stats = dalloc(att_off.size() * 8);
             // Qwen4: the prompt's dense attention (and the unselected split-K) only runs while every cell is selected
             k16_cells = m->q4 ? std::min<int64_t>(ctx, g.idx_top_k + g.idx_block - 1) : ctx;
+            // the spill (--kv-resident N, Qwen4): the newest N cells in a VRAM ring, every cell in pinned host memory, the
+            // selected older blocks read into slots as a slice of rows needs them.  The ring holds a prompt chunk and a
+            // speculative step past the window, and the window the dense prompt attention's cells.
+            if (kv_res > 0 && m->q4) {
+                const int64_t lead = std::max<int64_t>(tmax, 2 * kVerify) + g.idx_block;
+                const int64_t ring = std::max<int64_t>(kv_res, k16_cells + lead + 64);
+                if (ring < (int64_t) ctx + 2 * kVerify) {
+                    kvf.ring = (int) ring;
+                    kvf.win = (int) (ring - lead);
+                }
+            } else if (kv_res > 0) {
+                std::fprintf(stderr, "saguaro q36: --kv-resident: Qwen4 only (its sparse attention reads selected blocks): "
+                             "every cell resident\n");
+            }
         }
         CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
         CK(cudaEventCreateWithFlags(&ev_x, cudaEventDisableTiming));
@@ -2122,8 +2276,11 @@ struct Engine {
             CK(cudaMemGetInfo(&fr0, &tot0));
             const uint64_t cb = std::max<uint64_t>(1, cell_bytes());
             const char* hv = std::getenv("SAGUARO_Q36_KV_HOLD");
-            kv_hold_cells = hv ? std::max<int64_t>(0, std::atoll(hv)) : kv_hold_default(*m, ctx, tot0, cb, n_sess);
+            kv_hold_cells = hv ? std::max<int64_t>(0, std::atoll(hv)) : kvf.win ? (int64_t) ctx : kv_hold_default(*m, ctx, tot0, cb, n_sess);
             kv_hold = (uint64_t) kv_hold_cells * cb;
+            if (kvf.win)   // (the spill: the ring's cells in VRAM, every cell's pooled key share)
+                kv_hold = (uint64_t) std::min<int64_t>(kv_hold_cells, kvf.ring) * (uint64_t) kvf.cell +
+                          (uint64_t) kv_hold_cells * (uint64_t) kvf.pool / (uint64_t) g.idx_block;
             const bool vmm = sess[0].store->cells.vmm;
             const std::string how = vmm ? std::string("backed as a conversation fills (virtual memory)")
                                         : "the whole context carved at load (no virtual memory here: " +
@@ -2134,6 +2291,38 @@ struct Engine {
                          how.c_str(),
                          (long long) kv_hold_cells, (double) kv_hold / (1 << 30), n_sess > 1 ? ", all sessions together" : "");
             if (!vmm) kv_hold = 0;   // (carved already)
+        }
+        if (kvf.win) {   // the spill's slots (shared by the sessions and the layers) and the views the kernels read
+            const int rows_per = att_rows / (int) g.n_head;
+            max_miss = rows_per * (sel_cap / kvf.R + 2);
+            const char* sv = std::getenv("SAGUARO_Q36_KV_SLOTS");
+            n_slots = std::max(2 * max_miss + 64, sv ? std::atoi(sv) : 2 * max_miss + 4096);
+            CK(cudaMalloc(&kvf.spool, (size_t) n_slots * kvf.R * kvf.rec));
+            slot_pt = dalloc_t<int32_t*>((size_t) n_slots);
+            stamp = dalloc_t<int32_t>((size_t) n_slots);
+            rctl = dalloc_t<int32_t>(4);
+            miss_pt = dalloc_t<int32_t*>((size_t) max_miss);
+            miss_src = dalloc_t<const uint8_t*>((size_t) max_miss);
+            miss_slot = dalloc_t<int32_t>((size_t) max_miss);
+            const size_t ns = att_off.size();
+            std::vector<KvView> hv((size_t) ns * n_sess);
+            for (int s_ = 0; s_ < n_sess; ++s_) {
+                KvStore& k = *sess[(size_t) s_].store;
+                int a = 0;
+                for (size_t li = 0; li < ns; ++li) {
+                    if (att_off[li] < 0) continue;
+                    KvView& w = hv[li * n_sess + s_];
+                    w.htab = k.host.d_tab;
+                    w.hoff = att_off[li];
+                    w.pt = k.pt + (size_t) a++ * pt_blocks();
+                }
+            }
+            d_views = dalloc_t<KvView>(hv.size());
+            CK(cudaMemcpy(d_views, hv.data(), hv.size() * sizeof(KvView), cudaMemcpyHostToDevice));
+            std::fprintf(stderr, "saguaro q36: K/V spill: the newest %d cells of a conversation in VRAM (%.2f GiB a session), the "
+                         "rest in pinned host memory (%.1f KB a cell), %d slots (%.0f MiB) for the older blocks a step selects\n",
+                         kvf.ring, (double) kvf.ring * kvf.cell / (1 << 30), (double) kvf.cell / 1024.0, n_slots,
+                         (double) n_slots * kvf.R * kvf.rec / (1 << 20));
         }
         if (n_sess > 1) {   // the batch rows' tables: per state index the session pointers, on the device
             const size_t ns = sess[0].conv.size();
@@ -2680,7 +2869,7 @@ struct Engine {
         float* own_pool = rows_mode ? nullptr : kpool[li];
         lin(L.ik, h, kr4, T);
         lin(L.iq, h, qi4, T);
-        k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_kv, kvl(li), D, dpos, rs);
+        k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_kv, kvl(li), D, dpos, rs, views(li), cur);
         Q4Pos mp;   // the rotary positions as the attention's (k_attn_prep): a picture prompt's table, else cell + offset
         mp.mtab = mtab_now;
         mp.delta = d_delta;
@@ -2697,6 +2886,16 @@ struct Engine {
             k_idx_select<<<nt, 1024, 0, st>>>(isc4, maxb4, R, TK, dpos, t0, sel4, nsel4, sel_cap, rs);
         }
         return true;
+    }
+
+    /// The spill: the old blocks rows t0 .. t0 + nt - 1 selected (sel4) read into slots before their attention.
+    void kv_resolve(size_t li, int t0, int nt, const int32_t* dpos, const RowSel& rs) {
+        const int M = std::min(max_miss, nt * (sel_cap / kvf.R + 2));
+        k_res_begin<<<1, 1, 0, st>>>(rctl);
+        k_res_mark<<<dim3((unsigned) ((sel_cap + 255) / 256), nt), 256, 0, st>>>(sel4, nsel4, sel_cap, t0, dpos, rs, views(li),
+                                                                                cur, kvf, rctl, stamp, miss_pt, miss_src, M);
+        k_res_assign<<<(unsigned) ((M + 255) / 256), 256, 0, st>>>(rctl, stamp, slot_pt, miss_pt, miss_slot, M, n_slots);
+        k_res_copy<<<(unsigned) M, 128, 0, st>>>(rctl, miss_src, miss_slot, kvf, M);
     }
 
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
@@ -2770,15 +2969,16 @@ struct Engine {
             }
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kv[li],
                                                               H, HKV, HD, m->n_rot, dpos, kvl(li),
-                                                              m->rope_base, m->eps, d_delta, mtab_now, rs);
+                                                              m->rope_base, m->eps, d_delta, mtab_now, rs, views(li), cur);
             if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode, rs)) {
                 // QSA: each row attends to its selected cells (the tail, then the budget's best blocks)
                 const int rows_per = att_rows / H;
                 for (int t0 = 0; t0 < T; t0 += rows_per) {
                     const int nt = std::min(rows_per, T - t0);
+                    if (kvf.win) kv_resolve(li, t0, nt, dpos, rs);
                     k_attn_part_sel<<<dim3(sel_chunks, nt * H), kChunkCells, 0, st>>>(
                         q, rows_mode ? nullptr : kv[li], kvf, sel4, nsel4, sel_cap, t0, H, HKV,
-                        1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs);
+                        1.0f / sqrtf((float) HD), n_chunk, pacc, pm, pl, rs, dpos, views(li), cur);
                     k_attn_merge_sel<<<nt * H, HD, 0, st>>>(pacc, pm, pl, gate, nsel4, t0, H, n_chunk, att);
                 }
             } else if (T > kGemmT) {
@@ -3646,7 +3846,16 @@ struct Engine {
         }
         if (a.pos > 0) {   // the cells (every attention layer's K / V, the indexer keys) and the pooled blocks
             need(dst, a.pos);
-            CK(cudaMemcpyAsync(b.store->cells.base, a.store->cells.base, (size_t) a.pos * kvf.cell, cudaMemcpyDeviceToDevice, st));
+            const int64_t rc = std::min<int64_t>(a.pos, a.store->cells.cap);   // (the ring's cells: a prefix of its rows)
+            CK(cudaMemcpyAsync(b.store->cells.base, a.store->cells.base, (size_t) rc * kvf.cell, cudaMemcpyDeviceToDevice, st));
+            if (a.store->host.present()) {   // the spill: the host copy, and the copy's page tables start empty
+                CK(cudaStreamSynchronize(st));
+                const HostKv &ha = a.store->host, &hb = b.store->host;
+                for (size_t k = 0; k < ha.chunks.size() && ((int64_t) k << ha.hsh) < a.pos; ++k)
+                    std::memcpy(hb.chunks[k], ha.chunks[k],
+                                (size_t) std::min<int64_t>(1ll << ha.hsh, a.pos - ((int64_t) k << ha.hsh)) * kvf.cell);
+                kv_forget(dst);
+            }
             if (m->q4 && a.pos / g.idx_block > 0)
                 CK(cudaMemcpyAsync(b.store->pools.base, a.store->pools.base, (size_t) (a.pos / g.idx_block) * kvf.pool,
                                    cudaMemcpyDeviceToDevice, st));
@@ -4781,6 +4990,7 @@ int strata::qwen35::run(int argc, char** argv) {
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, split_gpus = 1;
+    long long kv_resident = std::getenv("SAGUARO_Q36_KV_RESIDENT") ? std::atoll(std::getenv("SAGUARO_Q36_KV_RESIDENT")) : 0;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -4828,6 +5038,7 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--expert-vram") expert_vram = std::atof(next().c_str());   // GiB for the routed experts
         else if (a == "--cpu-threads") cpu_threads = std::atoi(next().c_str());
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
+        else if (a == "--kv-resident") kv_resident = std::atoll(next().c_str());   // Qwen4: cells in VRAM, older ones in RAM
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
         else if (a == "--split-gpus") split_gpus = std::atoi(next().c_str());   // dense Qwen4: layers over N GPUs
         else if (serve_mode && a.rfind("--", 0) == 0) {
@@ -4912,8 +5123,10 @@ int strata::qwen35::run(int argc, char** argv) {
         const KvFmt kf = Engine::kv_layout(m, Engine::kv_int8(m), 0, -1);
         const double kv_one = (double) kf.cell + (m.q4 ? (double) kf.pool / (double) m.g.idx_block : 0.0);
         const char* hv = std::getenv("SAGUARO_Q36_KV_HOLD");
-        const double hold = kv_one * (double) (hv ? (int64_t) std::max<long long>(0, std::atoll(hv))
-                                                  : Engine::kv_hold_default(m, ctx, tot, (uint64_t) kv_one, batch));
+        const bool spill = m.q4 && kv_resident > 0 && kv_resident < ctx;   // (the ring and every cell's pooled key)
+        const double hold = spill ? (double) kv_resident * (double) kf.cell + (double) ctx * kf.pool / (double) m.g.idx_block
+                                  : kv_one * (double) (hv ? (int64_t) std::max<long long>(0, std::atoll(hv))
+                                                          : Engine::kv_hold_default(m, ctx, tot, (uint64_t) kv_one, batch));
         // the engine's buffers at 512 (~1.1 GiB on gfx1201 at 8K, less the scores buffer's shrink) + the small reserve
         const double want = (double) experts + 1.1 * (1ull << 30) + hold;
         const bool fits = expert_slots <= 0 && (expert_vram < 0 ? want <= (double) fr
@@ -4971,6 +5184,7 @@ int strata::qwen35::run(int argc, char** argv) {
             P.lo = first(d);
             P.hi = d + 1 < m.n_split ? first(d + 1) : -1;
             P.use_graph = false;
+            P.kv_res = kv_resident;
             P.init(m, ctx, chunk, 1, vision);
             P.reset();
             E.parts.push_back(&P);
@@ -4980,6 +5194,7 @@ int strata::qwen35::run(int argc, char** argv) {
         CK(cudaSetDevice(0));
         std::fprintf(stderr, "saguaro q36: GPU 0: the embedding, layers 0 .. %lld\n", (long long) E.hi - 1);
     }
+    E.kv_res = kv_resident;
     E.init(m, ctx, chunk, batch, vision);
     if (!place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err)) {
         std::fprintf(stderr, "saguaro q36: %s\n", err.c_str());
@@ -5044,6 +5259,13 @@ int strata::qwen35::run(int argc, char** argv) {
         }
         return 0;
     }
+    auto ids_arg = [](const std::string& v) {   // (@FILE: the ids from a file - a long prompt outgrows one argument)
+        if (v.empty() || v[0] != '@') return v;
+        std::ifstream in(v.substr(1));
+        return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+    };
+    tokens = ids_arg(tokens);
+    force = ids_arg(force);
     const std::vector<int32_t> prompt = parse_ids(tokens.c_str()), forced = parse_ids(force.c_str());
     if (prompt.empty()) { std::fprintf(stderr, "saguaro q36: --tokens, --serve or --bench-pp is required\n"); return 2; }
     if (!forced.empty()) n_gen = (int) forced.size() + 1;
@@ -5064,8 +5286,9 @@ int strata::qwen35::run(int argc, char** argv) {
         E.kv_check_report();
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "saguaro q36: K/V backed %.3f GiB (%lld cells, %s), %.3f GiB of VRAM free at the end\n",
-                     (double) E.kv_bytes() / (1 << 30), (long long) E.pos, E.kvf.q8 ? "int8" : "fp32", (double) fr / (1 << 30));
+        std::fprintf(stderr, "saguaro q36: K/V backed %.3f GiB (%lld cells, %s), %.3f GiB of VRAM free at the end, host copy %.3f "
+                     "GiB\n", (double) E.kv_bytes() / (1 << 30), (long long) E.pos, E.kvf.q8 ? "int8" : "fp32",
+                     (double) fr / (1 << 30), (double) E.kv_host_bytes() / (1 << 30));
     };
     const auto t0 = Clock::now();
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
