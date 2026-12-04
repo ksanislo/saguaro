@@ -61,3 +61,21 @@ static_assert(kG == 8 && kZV == 4096 && kC == 8192 && kHCD == 8192 && kQG == 819
 #endif
 
 }  // namespace strata::geo
+
+// the kernel-side names path B's QSA / MoE kernels use (qsa_*_attn.cu, qsa_pattn.cu, native_flash_attn.cu, native_moe.cu);
+// plain literals because those files test them in #if.  Checked against kG / kTopK below.
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+#if !defined(SAGUARO_MOE_K)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_MOE_K 8
+#else
+#define SAGUARO_MOE_K 10
+#endif
+#endif
+static_assert(SAGUARO_QSA_G == strata::geo::kG && SAGUARO_MOE_K == strata::geo::kTopK, "compiled_geo: the kernel macros");
