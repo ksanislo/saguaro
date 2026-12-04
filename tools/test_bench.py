@@ -289,6 +289,25 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.drafting_choice(lam, {}, [], [], "qfn"), "MTP (Lamina)")
         self.assertEqual(MB.drafting_choice(lam, {}, [info], [], "qfn"), "MTP (Lamina)")
 
+    def test_drafting_choice_qwen4_is_not_the_lamina_layer(self):
+        # (Qwen4 on saguaro-qfn reads its GGUF in place (--native, no --pack) and drafts with the model file's own
+        #  MTP block (--mtp N, and --mtp 1 on the Mac) or the MTP GGUF beside it (its Q8_0: --mtp FILE.gguf) -
+        #  the report must never name Lamina, which is Qwen3.8-Flash-Next's trained draft layer)
+        rt = ["--native", "/m/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf", "--mtp", "3"]
+        mac = ["--native", "/m/Qwen4-35B-A3B/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS.gguf", "--mtp", "1"]
+        q8 = ["--native", "/m/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0.gguf",
+              "--mtp", "/m/Qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"]
+        info = "INFO context=32768 kv=q8_0 kv_resident=32768 kv_bytes_token=1024 mtp=1 turbo=0 engine=q36"
+        self.assertEqual(MB.drafting_choice(rt, {}, [], [], "qfn"), "MTP (the model's own block)")
+        self.assertEqual(MB.drafting_choice(rt, {}, [info], [], "qfn"), "MTP (the model's own block)")
+        self.assertEqual(MB.drafting_choice(mac, {}, [info], [], "qfn"), "MTP (the model's own block)")
+        self.assertEqual(MB.drafting_choice(q8, {}, [info], [], "qfn"), "MTP (the model's own MTP file)")
+        self.assertEqual(MB.drafting_choice(q8, {}, [], [], "qfn"), "MTP (the model's own MTP file)")
+        # (drafting off: no --mtp in the config, the engine's INFO says mtp=0)
+        undrafted = ["--native", "/m/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf"]
+        self.assertEqual(MB.drafting_choice(undrafted, {}, [info.replace("mtp=1", "mtp=0")], [], "qfn"),
+                         "no drafting")
+
     def test_drafting_choice_of_a_first_start(self):
         # (the plan line names every source the engine loaded; the measurement's line says what was kept)
         plan = "drafting: the drafter and the prompt lookup, 1.54 GiB of VRAM from the experts' tier with the window's"
