@@ -415,7 +415,11 @@ the 35B splits its layers across the cards when one card does not hold its exper
   on the fewest that hold its experts - the best card alone, then one socket pair, then all of them - split by layers
   (`--split-gpus N`; matching cards evenly, mixed cards by their timed speed and free VRAM, `--split-layers` forces the
   counts; each card keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the
-  CPU from RAM; several conversations at once across the split; no drafting while split). Tesla T4s: lock their clocks
+  CPU from RAM; several conversations at once across the split, pipelined through the cards since 1.2.13 -
+  `SAGUARO_Q36_PIPE`: 4 T4s 1.22x at 2 chats, 1.38x at 4, 1.70x at 8 (8 conversations 144 -> 253 tokens/s), and the
+  output head split over the last two cards when they have P2P (`SAGUARO_Q36_HEAD_SPLIT`: +4.5 % alone, +19 % at 4);
+  a split drafts for one conversation alone (below). What to set and what to expect:
+  [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock their clocks
   for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. A dense Qwen4 splits across the cards of one peer group
   (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
   while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
@@ -449,7 +453,10 @@ the 35B splits its layers across the cards when one card does not hold its exper
   ggml-org's Q8_0 has none, so for it the setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
   2 GB, `--mtp FILE`). Up to 4 conversations decoding together draft in one verify window (each keeps its own
   accepted drafts; drafts per window by the measured cost, `SAGUARO_Q36_MTP_BATCH_MAX`); the answer is the one
-  without drafts. Off on AMD for now (it still hangs on gfx1201) and while split. `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower
+  without drafts. Off on AMD for now (it still hangs on gfx1201); on a layer split it drafts for one conversation
+  alone (1.2.11: 4 T4s 1.28-1.31x, the same text; since 1.2.13 1.42x over no drafting - the draft head reads only the
+  first 65536 token ids, `--draft-vocab`, and the chain stays on the GPU), while several together broke even there, so
+  the setup writes `SAGUARO_Q36_MTP_BATCH_MAX=0` for a MoE split. `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower
   (`mmproj-F16.gguf`, 0.9 GB) and the picture reader (vision-qfn) reads it resident - on a spare NVIDIA card when there
   is one, else on the CPU (up to 576 picture tokens; a few seconds a picture), since the runtime driver lends no VRAM;
   `--no-vision` leaves them off.
