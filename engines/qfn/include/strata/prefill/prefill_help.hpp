@@ -7,6 +7,16 @@
 // multi-chunk prompt runs the stages as a PIPELINE (stage s reads chunk c while stage s+1 reads chunk c-1), so nobody
 // idles and the shipped feature declines (prefill.cpp: `helped = single_chunk && ...`).
 //
+// The live multi-GPU config does not read prompts that way at all: SAGUARO_BATCH_READS=1 with
+// SAGUARO_SLOT_ADMIT_MULTI admits every request beside the decoding slots and reads it through the prompt queue, whose
+// worker runs the chunk loop (Prefill::enqueue's thread -> Prefill::run_impl with a job).  A long prompt is sliced
+// across the queue's chunks there and its pieces still flow stage to stage, so the idle-card help has to work on that
+// path too - which the fill-chunk rule cannot decide on its own: on a queued read the neighbour stage may be reading
+// the CHUNK BEFORE this one (that is what the queue is for), so whether its card idles and its prompt buffers are free
+// is a per-chunk fact, not a property of the prompt.  The rule the engine applies there is neighbour_idle_to_lend:
+// lend only once the owner's hand-off of the chunk before this one has RETURNED (the neighbour synced its card and got
+// nothing else - the owner's hand-off is the only thing that ever feeds it work).
+//
 // DS4's read helper (src/ds4, DS4_READ_HELP, a long read -11.7 %) reads the same rig a different way: an earlier
 // stage (the owner) pushes a fixed share of its streamed experts onto a later stage's card (the helper) at
 // layer-chunk granularity, driven by the OWNER's thread, with the helper's own work running beside it; the waits
@@ -37,8 +47,11 @@ namespace strata::prefill::help {
 /// `mmq`: the stage is on the MMQ prompt path (the peer computes on MMQ only); `peer`: a --peer-device peer is set
 /// (the peer already owns the second card); `helper`: the stage has a helper (the next stage's prompt path);
 /// `fused_ring`: the fused-MoE ring layout is in use (the shipped one-chunk help declines it too); `single_chunk`:
-/// the prompt is one chunk (the shipped feature covers it; this switch is only about the pipelined multi-chunk read);
-/// `urgent`: the read goes through a queued/batched job (its chunks are a function of the queue, not of this prompt).
+/// the prompt is one chunk read by `run` (the shipped feature covers it - a ONE-chunk read through the queue is NOT
+/// covered, the shipped help needs a run without a job, so the queue path lends on its own window there too);
+/// `queued`: the read goes through a queued / batched job (the queue's worker runs its chunk loop, its chunk size is
+/// the queue's).  The gate does not refuse those: the chunks of one prompt still flow stage to stage there, so the
+/// help runs where the neighbour genuinely idles - which neighbour_idle_to_lend decides per chunk, next to the lend.
 struct MultiHelpSetup {
     bool asked = false;
     bool split_help = false;
@@ -53,17 +66,18 @@ struct MultiHelpSetup {
 };
 
 /// Why the multi-chunk help stays off with `s` (the first reason, for the log line), or nullptr when it runs.  Off by
-/// default: `asked` is SAGUARO_PREFILL_HELP_MULTI, unset everywhere until the manager's card test.
+/// default: `asked` is SAGUARO_PREFILL_HELP_MULTI, unset everywhere until the manager's card test.  A queued / batched
+/// read passes the gate: its chunks come from the queue's worker but still flow stage to stage, and the per-chunk
+/// window (neighbour_idle_to_lend) is what decides chunk by chunk whether the neighbour's card is free to lend to.
 inline const char* multi_help_off(const MultiHelpSetup& s) {
     if (!s.asked) return "not asked (SAGUARO_PREFILL_HELP_MULTI=1)";
     if (!s.split_help) return "SAGUARO_PREFILL_HELP is off (no idle-stage peer to reuse)";
     if (!s.multi_gpu || s.stages < 2) return "not a layer split of two stages or more";
-    if (s.single_chunk) return "one chunk: SAGUARO_PREFILL_HELP already lends the idle card";
+    if (s.single_chunk && !s.queued) return "one chunk: SAGUARO_PREFILL_HELP already lends the idle card";
     if (!s.helper) return "this stage has no helper (the next stage is on the same GPU)";
     if (!s.mmq) return "not on the MMQ prompt path";
     if (s.peer) return "a --peer-device peer owns the second card";
     if (s.fused_ring) return "the fused-MoE ring layout (the one-chunk help declines it too)";
-    if (s.queued) return "a queued / batched read (its chunks do not come from this prompt)";
     return nullptr;
 }
 
@@ -102,24 +116,39 @@ inline bool helper_within_one_ahead(int64_t last_global, int64_t k) {
     return k - last_global <= 1;
 }
 
+/// The lend window read from the OWNER's side - what the batched / queued read applies per chunk, where "the prompt's
+/// fill chunk" says nothing (a queued neighbour is usually mid-chunk of the read before this one).
+/// `prev_handoff_done`: this stage's hand-off of the chunk BEFORE this one has RETURNED - the neighbour ran its whole
+/// run_impl for it, which ends with its compute stream synced (its card idle) and its prompt buffers released, and it
+/// can have started nothing since: the owner's hand-off is the only thing that ever queues work on that card (a decode
+/// turn waits until no stage holds a chunk, SAGUARO_BATCH_READS_DECODE_WINDOWS, and this chunk holds one from its top
+/// until the peer settled below it).  `helper_last_put`: the neighbour's own chunk watermark (DS4's PUT, the chunk its
+/// thread put), `k`: this chunk's index in the same counting - a helper never runs more than one chunk ahead of what
+/// its owner handed it (f548a05 read from the other side), so finishing chunk k-1 means its put reached k-1.  A stage's
+/// first chunk (k = 0) never waits: nothing precedes it.
+inline bool neighbour_idle_to_lend(bool prev_handoff_done, int64_t helper_last_put, int64_t k) {
+    if (!prev_handoff_done) return false;   // still reading the chunk before this one (or its launch is queued)
+    return k <= 0 || helper_last_put >= k - 1;
+}
+
 // ---- which card is idle when ----------------------------------------------------------------------------------
 
-/// The strict pipeline of a layer split (stage s reads chunk c while s+1 reads c-1): the next stage is handed chunk
-/// c only after this stage finished and handed off chunk c, so while this stage reads chunk 0 the next stage has
-/// nothing of its own yet (idle: the fill).  From chunk 1 on it reads the chunk before this one: busy.  So on a
-/// strictly-pipelined read a later stage's card is genuinely idle only on the owner's FIRST chunk - the same window
-/// the shipped one-chunk help uses, one chunk per stage per read.  Steady-state help (the DS4 win) shares the busy
-/// card and needs a scratch of the helper's own (not its borrowed prompt buffers, which its own chunk is using): that
-/// path is future work; the guard above already makes it safe to turn on.
+/// The strict pipeline of a layer split (stage s reads chunk c while s+1 reads c-1), counted STATICALLY (what the
+/// prompt itself says, with no hand-off state): the next stage is handed chunk c only after this stage finished and
+/// handed off chunk c, so while this stage reads chunk 0 the next stage has nothing of its own yet (idle: the fill).
+/// From chunk 1 on it reads the chunk before this one: busy UNLESS it fell behind - and that is a fact about the
+/// running queue, not about the prompt, so on the live path the window is neighbour_idle_to_lend per chunk.  What this
+/// rule does say on its own: a helper sharing the neighbour's BUSY card (DS4's full read win) still needs a scratch of
+/// the helper's own (not its borrowed prompt buffers, which its own chunk is using) - future work, the guard above
+/// already makes it safe to turn on.
 inline bool chunk_is_idle_window(int64_t k) { return k <= 0; }
 
-/// The chunks of an `nk`-chunk read a later stage's card idles on, from the owner's point of view: the fill chunk 0,
-/// plus the tail where this stage has read everything and only the stages below it still drain (chunk index >= nk,
-/// never issued by this stage).  Returns the count of owner chunks that can lend their idle neighbour, at most 1 on
-/// the strict pipeline (the drain happens on a stage's own give-back, not its read loop).
+/// The chunks of an `nk`-chunk read a later stage's card idles on by the STATIC rule alone, from the owner's point of
+/// view: the fill chunk 0 (at most; the drain happens on a stage's own give-back, not its read loop).  The dynamic
+/// window adds every further chunk whose previous hand-off had already returned - counted on the card, not here.
 inline int64_t idle_owner_chunks(int64_t nk) { return nk > 0 ? 1 : 0; }
 
-/// The chunks of the read `s` (0 = first stage) helps on, for the fill window: the first stage's helper (stage 1)
+/// The chunks of the read `s` (0 = first stage) helps on, for the static fill window: the first stage's helper (stage 1)
 /// idles on chunk 0, and so on down the chain.  On the strict pipeline every stage helps on its own chunk 0 only.
 inline int64_t help_chunks_for_stage(int64_t nk) { return nk > 0 ? std::min<int64_t>(nk, idle_owner_chunks(nk)) : 0; }
 

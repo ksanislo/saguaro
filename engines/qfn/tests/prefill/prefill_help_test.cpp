@@ -33,9 +33,18 @@ int main() {
     off.peer = false; off.fused_ring = true;
     CHECK(std::string(multi_help_off(off)) == "the fused-MoE ring layout (the one-chunk help declines it too)");
     off.fused_ring = false; off.queued = true;
-    CHECK(std::string(multi_help_off(off)) == "a queued / batched read (its chunks do not come from this prompt)");
-    off.queued = false;
+    // a queued / batched read passes the GATE: its chunks come from the queue's worker but still flow stage to stage;
+    // whether the neighbour's card is free to lend to is decided per chunk by neighbour_idle_to_lend, not here
     CHECK(multi_help_off(off) == nullptr);
+    // and a ONE-chunk read through the queue too: the shipped one-chunk help needs a run WITHOUT a job, so on the
+    // queue path nothing else would lend the idle card
+    off.single_chunk = true;
+    CHECK(multi_help_off(off) == nullptr);
+    off.single_chunk = false; off.queued = false;
+    CHECK(multi_help_off(off) == nullptr);
+    // a one-chunk read run by run() itself stays the shipped feature's (the reason names it)
+    MultiHelpSetup solo = off; solo.single_chunk = true;
+    CHECK(std::string(multi_help_off(solo)) == "one chunk: SAGUARO_PREFILL_HELP already lends the idle card");
     // a later stage needs a real helper of its own: stages < 2 with multi_gpu stays off
     MultiHelpSetup one = off; one.stages = 1;
     CHECK(multi_help_off(one) != nullptr);
@@ -89,7 +98,22 @@ int main() {
     CHECK(helper_within_one_ahead(5, 6));
     CHECK(!helper_within_one_ahead(5, 7));
 
-    // ---- which card is idle when: the strict pipeline idles the neighbour only on the owner's fill chunk --------
+    // ---- the lend window on the batched / queued read (the guard read from the owner's side) ----------------------
+    // nothing handed off yet (the read's first chunk) -> the neighbour idles: lend
+    CHECK(neighbour_idle_to_lend(true, -1, 0));
+    CHECK(neighbour_idle_to_lend(true, 4, 0));
+    // the hand-off of the chunk before this one is still running -> the neighbour is reading it: never lend
+    CHECK(!neighbour_idle_to_lend(false, -1, 0));
+    CHECK(!neighbour_idle_to_lend(false, 7, 3));
+    // the hand-off returned and the neighbour put the chunk before this one -> its card idles and its buffers are free
+    CHECK(neighbour_idle_to_lend(true, 2, 3));
+    CHECK(neighbour_idle_to_lend(true, 9, 3));   // it ran past it (a smaller chunk on its side counts faster)
+    // the hand-off "returned" without the neighbour having put k-1 (a failed/aborted chunk: it did nothing) -> the
+    // buffers are free anyway, but the rule keeps the one-ahead invariant: refuse
+    CHECK(!neighbour_idle_to_lend(true, 1, 3));
+    CHECK(neighbour_idle_to_lend(true, 1, 2));   // k-1 == 1: the chunk it did put is exactly the one before
+
+    // ---- which card is idle when: the static rule still says the fill chunk; the queue decides per chunk ----------
     CHECK(chunk_is_idle_window(0));
     CHECK(!chunk_is_idle_window(1));
     CHECK(!chunk_is_idle_window(9));
