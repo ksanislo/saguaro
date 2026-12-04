@@ -27,8 +27,10 @@ buffers in Metal's share of the unified memory, then the routed experts of as ma
 layers' experts are computed on the CPU from the mapped file, and the 11 GB n-gram table is read on demand.
 `./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a 32 GB Mac
 UD-IQ3_XXS at 256K (every expert on the GPU), with UD-Q4_K_XL offered at 128K (a few layers' experts on the CPU; at
-256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. No pictures, drafting or saved
-conversations on the Mac yet. On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
+256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. Conversations are kept as on the
+other engines: every turn saved to the model's `var/sessions`, a displaced one parked in RAM, a restore point at each
+turn boundary (a 29.5K-token conversation reads back from disk in about 0.6 s where reading it again takes about a
+minute). No pictures or drafting on the Mac yet. On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
 with two at once.
 
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's

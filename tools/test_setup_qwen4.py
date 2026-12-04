@@ -683,7 +683,9 @@ class Metal(unittest.TestCase):
             cfg = json.loads(Path(p).read_text())
         self.assertTrue(p.name.endswith("-metal.json"))
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
-        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0"])
+        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0", "--session-dir",
+                                       str(t.resolve() / "Qwen4-35B-A3B" / "var" / "sessions"), "--conversation-cache-mib", "auto",
+                                       "--conversation-cache-min-tokens", "1024"])
         self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
         self.assertEqual(cfg["installer"]["qwen4_path"], "metal")
         self.assertEqual(cfg["installer"]["llama"], maya.QWEN4_METAL_LLAMA)
