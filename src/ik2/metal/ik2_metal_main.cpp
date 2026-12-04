@@ -217,7 +217,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
 
 int main(int argc, char** argv) {
     std::string path, ids_s, logits_out, force_s;
-    int n = 32, ctx = 8192, chunk = 512;
+    int n = 32, ctx = 8192, chunk = 512, bench_rows = 0, window_check = 0;
     bool cpu = false, serve_mode = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -236,6 +236,8 @@ int main(int argc, char** argv) {
         else if (a == "--cpu") cpu = true;
         else if (a == "--chunk") chunk = std::max(1, std::min(1024, std::atoi(next().c_str())));
         else if (a == "--logits-out") logits_out = next();
+        else if (a == "--bench-rows") bench_rows = std::atoi(next().c_str());
+        else if (a == "--window-check") window_check = std::atoi(next().c_str());
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
@@ -271,6 +273,70 @@ int main(int argc, char** argv) {
                  cpu ? "CPU ops" : mctx->device_name().c_str(),
                  cpu ? 0.0 : (double) (mctx->allocated() - f.mapped_bytes()) / 1e6, chunk);
     if (serve_mode) return serve(eng, c, ctx);
+    if (window_check > 1) {   // (--window-check B: verify windows of B against one-token passes, logit for logit)
+        const int B = std::min(window_check, metal::kWin);
+        eng.enable_draft();
+        eng.prompt(ids.data(), (int) ids.size());
+        const int P0 = eng.pos();
+        std::vector<int> ref;
+        std::vector<std::vector<float>> rl;
+        for (int i = 0; i < n + B; ++i) {
+            const float* lg = eng.head_logits();
+            rl.emplace_back(lg, lg + eng.n_rows());
+            ref.push_back(mref::argmax(lg, eng.n_rows()));
+            eng.forward(&ref.back(), 1);
+        }
+        eng.reset();
+        eng.prompt(ids.data(), (int) ids.size());
+        std::mt19937_64 rng(7);
+        int i = 0, rows = 0, same = 0, top1 = 0, windows = 0;
+        double maxd = 0;
+        while (i + B <= n) {   // the window at step i: anchor ref[i], drafts ref[i+1..], one draft wrong at random
+            std::vector<int> tk(ref.begin() + i, ref.begin() + i + B);
+            const int bad = 1 + (int) (rng() % (uint64_t) B);   // (B: none wrong)
+            if (bad < B) tk[(size_t) bad] = (tk[(size_t) bad] + 17) % eng.n_rows();
+            eng.forward(tk.data(), B, true);
+            eng.sync();
+            const float* lg = eng.window_logits().as<float>();
+            eng.sync();
+            for (int j = 0; j < bad && j < B; ++j) {   // (rows up to the wrong draft see the true tokens)
+                const float* a = lg + (size_t) j * eng.n_rows();
+                const float* b = rl[(size_t) (i + j + 1)].data();   // (row j: after tk[j], the reference's next)
+                same += !std::memcmp(a, b, (size_t) eng.n_rows() * 4);
+                top1 += mref::argmax(a, eng.n_rows()) == ref[(size_t) (i + j + 1)];
+                for (int v = 0; v < eng.n_rows(); ++v) maxd = std::max(maxd, (double) std::fabs(a[v] - b[v]));
+                ++rows;
+            }
+            const int keep = std::min(bad, B);
+            eng.rollback(keep);
+            i += keep, ++windows;
+        }
+        std::printf("window check: %d windows of %d at %d, %d rows: %d the one-token pass's to the bit, top-1 %d, "
+                    "max |dlogit| %.3g\n", windows, B, P0, rows, same, top1, maxd);
+        return same == rows ? 0 : 1;
+    }
+    if (bench_rows > 0) {   // (--bench-rows R: forward(T) for T = 1 .. R at the prompt's depth, ms each)
+        std::fprintf(stderr, "config: layers %d visits %d C %d H %d KV %d D %d E %d K %d F %d rows %d out type %d\n",
+                     c.n_layer, c.n_visit, c.C, c.H, c.KV, c.D, c.E, c.K, c.F, c.n_rows, 0);
+        eng.prompt(ids.data(), (int) ids.size());
+        eng.sync();
+        const int P = eng.pos();
+        std::vector<int> tk(16, 1000);
+        const char* only = std::getenv("IK2_BENCH_ONLY");   // (one width: a profile of its kernels)
+        for (int T = only ? std::atoi(only) : 1; T <= (only ? std::atoi(only) : bench_rows); ++T) {
+            double best = 1e9, sum = 0;
+            for (int r = 0; r < 6; ++r) {
+                eng.set_pos(P);
+                const double a = now_s();
+                eng.forward(tk.data(), T);
+                eng.sync();
+                const double ms = (now_s() - a) * 1e3;
+                if (r) best = std::min(best, ms), sum += ms;
+            }
+            std::printf("rows %d: %.2f ms best, %.2f mean (%.2f x one row)\n", T, best, sum / 5, 0.0);
+        }
+        return 0;
+    }
     FILE* lf = logits_out.empty() ? nullptr : std::fopen(logits_out.c_str(), "wb");
     const double t1 = now_s();
     eng.prompt(ids.data(), (int) ids.size());

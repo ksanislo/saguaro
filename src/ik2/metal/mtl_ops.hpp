@@ -31,7 +31,8 @@ public:
     explicit MetalOps(mtl::Context& ctx) : ctx_(ctx) {
         const int lib = ctx_.compile({kernel_path()}, "#define NO_GGML_COMMON 1\n");
         auto P = [&](const char* n) { return ctx_.pipeline(lib, n); };
-        mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), mv1_f16_ = P("ik2_mv1_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
+        mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), mv1_f16_ = P("ik2_mv1_f16"), mv_f16_rows_ = P("ik2_mv_f16_rows"),
+        mv1_blocks_t_ = P("ik2_mv1_blocks_t"), mv1_f16_t_ = P("ik2_mv1_f16_t"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
         softcap_ = P("ik2_softcap"), gate_mul_ = P("ik2_gate_mul"), copy_ = P("ik2_copy"), argmax_ = P("ik2_argmax");
         l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write");
         attn_split_ = P("ik2_attn_split"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
@@ -98,14 +99,25 @@ public:
         go(rms_, 0x8, {V(a), B(x), B(w.nil() ? dummy_ : w), B(y)}, rows, 256);
     }
     void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        if (dbg_rows1_ && T > 1 && T <= kFew) {   // (debug: a window's rows one at a time)
+            for (int t = 0; t < T; ++t) mv_blocks(ty, W, N, K, Buf::sub(x, (size_t) t * K * 4), Buf::sub(y, (size_t) t * N * 4), 1);
+            return;
+        }
         struct { int N, K, ty, T; } a{N, K, ty, T};
         if (T == 1) go(mv1_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 15) / 16, 256);
+        else if (T <= kFew && !few_rows_) go(mv1_blocks_t_, 0x8, {V(a), B(W), B(x), B(y)}, (uint32_t) T, 256, (N + 15) / 16);
         else if (tiled(ty, K, T)) go(mm64_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
         else go(mv_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        if (dbg_rows1_ && T > 1 && T <= kFew) {
+            for (int t = 0; t < T; ++t) mv_f16(W, N, K, Buf::sub(x, (size_t) t * K * 4), Buf::sub(y, (size_t) t * N * 4), 1);
+            return;
+        }
         struct { int N, K, ty, T; } a{N, K, 0, T};
         if (T == 1 && K % 4 == 0) go(mv1_f16_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 3) / 4, 128);
+        else if (T <= kFew && K % 4 == 0 && !few_rows_) go(mv1_f16_t_, 0x8, {V(a), B(W), B(x), B(y)}, (uint32_t) T, 128, (N + 3) / 4);
+        else if (T <= kFew && K % 4 == 0) go(mv_f16_rows_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 3) / 4, 128);
         else if (tiles_ && T >= 8 && K % 32 == 0) {   // (a chunk: the tiles, the F16 rows as type 1)
             struct { int N, K, ty, T; } b{N, K, 1, T};
             go(mm64_, 0x8, {V(b), B(W), B(x), B(y)}, (N + 63) / 64, 128, (T + 31) / 32);
@@ -160,16 +172,16 @@ public:
                (uint32_t) H);
             return;
         }
+        // (each query its own splits, as one token's pass at its position: ik2_attn_split; the grid the most of them)
         const int nk_max = std::min(pos0 + T, window);
-        int nsplit = std::max(1, std::min(kMaxSplit, 2048 / std::max(1, T * H)));
-        nsplit = std::max(1, std::min(nsplit, (nk_max + 63) / 64));
-        const int chunk = (nk_max + nsplit - 1) / nsplit;
+        const int nsplit = std::max(1, std::min(kMaxSplit, 2048 / std::max(1, H)));
+        const int nz = std::max(1, std::min(nsplit, (nk_max + 63) / 64)), chunk = 0;
         const size_t need = (size_t) T * H * nsplit * (D + 2) * 4;
         if (part_.nil() || part_.bytes < need) part_ = alloc(std::max(need, (size_t) H * kMaxSplit * (D + 2) * 4));
         struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
             H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit, qk_scale};
         go(attn_split_, 0x40, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(part_)}, (uint32_t) H, 128, (uint32_t) T,
-           (uint32_t) nsplit);
+           (uint32_t) nz);
         go(attn_comb_, 0x8, {V(a), B(part_), B(sink), B(out)}, (uint32_t) H, (uint32_t) D, (uint32_t) T);
     }
     void gate_mul(const Buf& o, const Buf& g, size_t n) override {
@@ -177,15 +189,18 @@ public:
         go(gate_mul_, 0x2, {V(a), B(o), B(g)}, (uint32_t) ((n + 255) / 256), 256);
     }
     void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C, const Buf& res,
-               const Buf& y) override {
-        struct { int C, T, heads, has_dyn, has_res; } a{C, T, heads, dyn.nil() ? 0 : 1, res.nil() ? 0 : 1};
+               const Buf& y, const Buf& rec = Buf{}) override {
+        struct { int C, T, heads, has_dyn, has_res, has_rec; } a{C, T, heads, dyn.nil() ? 0 : 1, res.nil() ? 0 : 1,
+                                                                 rec.nil() ? 0 : 1};
+        if (T >= 16 && !rec.nil()) die("conv4: a record of more than 15 tokens");
         if (T >= 16) {   // (a chunk: a thread a channel and token, then the history)
             go(conv4p_, 0x40, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn), B(res.nil() ? dummy_ : res), B(y)},
                (C + 255) / 256, 256, (uint32_t) T);
             go(conv4h_, 0x4, {V(a), B(x), B(hist)}, (C + 255) / 256, 256);
             return;
         }
-        go(conv4_, 0x44, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn), B(res.nil() ? dummy_ : res), B(y)},
+        go(conv4_, rec.nil() ? 0x44u : 0xc4u, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn),
+                                               B(res.nil() ? dummy_ : res), B(y), B(rec.nil() ? dummy_ : rec)},
            (C + 255) / 256, 256);
     }
     void moe(const MoeArgs& m) override {
@@ -199,10 +214,11 @@ public:
         struct { int C, F, ty, T, K; uint64_t per, rb; float gcap, ucap; } ad{m.C, m.F, m.tydn, m.T, m.K, m.dn_per,
                                                                              mref::row_bytes(m.tydn, m.F), 0, 0};
         const Buf gu{nullptr, (uint8_t*) m.gu, 0}, dn{nullptr, (uint8_t*) m.dn, 0};
-        if (m.T == 1) {   // (a token: its K experts, a threadgroup row-block a slot)
+        if (m.T <= kFew) {   // (a token or a verify window: each pick's rows as one token's, a threadgroup row-block a pick)
             go(gate_up_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
-               (uint32_t) m.K);
-            go(down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 15) / 16, 256, (uint32_t) m.K);
+               (uint32_t) (m.T * m.K));
+            go(down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 15) / 16, 256,
+               (uint32_t) (m.T * m.K));
         } else if (tiled(m.tygu, m.C, m.T) && tiled(m.tydn, m.F, m.T) && m.F % 32 == 0 && m.C % 64 == 0 &&
                    m.T * m.K <= 65536) {
             // (a chunk on 64 x 32 tiles: the picks sorted by expert once, then a threadgroup a tile of 32 picks)
@@ -223,15 +239,16 @@ public:
             go(down_grp_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 7) / 8, 256,
                (uint32_t) m.E);
         }
-        struct { int K, C, has_res, T; } ac{m.K, m.C, m.res.nil() ? 0 : 1, m.T};
+        struct { int K, C, has_res, T, has_rec; } ac{m.K, m.C, m.res.nil() ? 0 : 1, m.T, m.rec.nil() ? 0 : 1};
+        if (m.T >= 16 && !m.rec.nil()) die("moe: a record of more than 15 tokens");
         if (m.T >= 16) {   // (a chunk: the sums, then the conv a thread a channel and token)
             if (sum_.nil() || sum_.bytes < (size_t) m.T * m.C * 4) sum_ = alloc((size_t) m.T * m.C * 4);
             go(moe_sum_, 0x8, {V(ac), B(m.y32), B(m.wt), B(sum_)}, (m.C + 255) / 256, 256, (uint32_t) m.T);
-            conv4(sum_, m.hist, m.conv_w, Buf{}, 1, m.T, m.C, m.res, m.out);
+            conv4(sum_, m.hist, m.conv_w, Buf{}, 1, m.T, m.C, m.res, m.out, Buf{});
             return;
         }
-        go(combine_, 0x48, {V(ac), B(m.y32), B(m.wt), B(m.hist), B(m.conv_w), B(m.res.nil() ? dummy_ : m.res), B(m.out)},
-           (m.C + 255) / 256, 256);
+        go(combine_, m.rec.nil() ? 0x48u : 0xc8u, {V(ac), B(m.y32), B(m.wt), B(m.hist), B(m.conv_w), B(m.res.nil() ? dummy_ : m.res), B(m.out),
+                            B(m.rec.nil() ? dummy_ : m.rec)}, (m.C + 255) / 256, 256);
     }
     void softcap(const Buf& x, size_t n, float cap) override {
         struct { uint32_t n; float cap; } a{(uint32_t) n, cap};
@@ -247,6 +264,10 @@ public:
         sync();
         return argmax_out_.as<int>()[0];
     }
+    void argmax_to(const Buf& x, size_t n, const Buf& out) override {
+        struct { uint32_t n; float cap; } a{(uint32_t) n, 0};
+        go(argmax_, 0x4, {V(a), B(x), B(out)}, 1, 1024);
+    }
     void sync() override {
         if (q_.empty()) return;
         gpu_s_ += serial_ ? ctx_.run(q_, 1, false, false) : ctx_.run_graph(q_);
@@ -258,6 +279,8 @@ public:
 
 private:
     static constexpr int kMaxSplit = 32;
+    // (up to kFew tokens - a verify window - take the one-token kernels' sums: the window's rows are a one-token pass's bits)
+    static constexpr int kFew = 8;
     struct Entry { size_t bytes; std::unique_ptr<mtl::Buffer> buf; };
 
     void add(const void* p, size_t bytes, std::unique_ptr<mtl::Buffer> b) {
@@ -310,8 +333,11 @@ private:
     std::map<uintptr_t, Entry> reg_;
     std::vector<mtl::Dispatch> q_;
     std::set<const mtl::Buffer*> wr_, rd_;   // (written / read since the last barrier)
+    const bool dbg_rows1_ = std::getenv("SAGUARO_IK2_METAL_ROWS1") != nullptr;
+    // (SAGUARO_IK2_METAL_FEW_ROWS=1: a window's dense rows read once for its tokens - not the one-token sums' bits)
+    const bool few_rows_ = std::getenv("SAGUARO_IK2_METAL_FEW_ROWS") != nullptr;
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
-    mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
+    mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, mv_f16_rows_, mv1_blocks_t_, mv1_f16_t_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
     mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm64_, map_, gu64_, dn64_, gu64nv_, dn64nv_, attn_mma_;
     mtl::Pipeline conv4p_, conv4h_, moe_sum_, lg_n_, lg_g8_, lg_y8_;
@@ -319,7 +345,7 @@ private:
     Buf map_tiles_, map_list_;
     bool tiles_ = true;
     // the tiled kernels: chunks of 8+ tokens, K a multiple of 32, units the tile decodes whole (NVFP4 / Q8_0)
-    bool tiled(int ty, int K, int T) const { return tiles_ && T >= 8 && K % 32 == 0 && (ty == 40 || ty == 8); }
+    bool tiled(int ty, int K, int T) const { return tiles_ && T > kFew && K % 32 == 0 && (ty == 40 || ty == 8); }
     Buf argmax_out_, dummy_, part_;
     const bool prof_ = std::getenv("SAGUARO_IK2_METAL_PROF") != nullptr;
     std::map<std::string, std::pair<double, long>> prof_t_;

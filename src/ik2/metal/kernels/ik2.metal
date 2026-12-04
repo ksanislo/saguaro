@@ -188,11 +188,22 @@ inline void mv_body(constant MvArgs& a, device const uchar* W, device const floa
         if (lane == 0)
             for (int j = 0; j < 8; ++j) y[(ulong) (t0 + j) * a.N + r] = o[j];
     }
-    for (; t0 < a.T; ++t0) {
-        float o;
-        row_dots<TY, float, 1>(row, x + (ulong) t0 * a.K, a.K, lane, &o);
-        if (lane == 0) y[(ulong) t0 * a.N + r] = o;
+    // (the rest at once: the row read once for them, each token's sums those of a one-token product)
+    const int n = a.T - t0;
+    float o[7];
+    device const float* xt = x + (ulong) t0 * a.K;
+    switch (n) {
+        case 1: row_dots<TY, float, 1>(row, xt, a.K, lane, o); break;
+        case 2: row_dots<TY, float, 2>(row, xt, a.K, lane, o); break;
+        case 3: row_dots<TY, float, 3>(row, xt, a.K, lane, o); break;
+        case 4: row_dots<TY, float, 4>(row, xt, a.K, lane, o); break;
+        case 5: row_dots<TY, float, 5>(row, xt, a.K, lane, o); break;
+        case 6: row_dots<TY, float, 6>(row, xt, a.K, lane, o); break;
+        case 7: row_dots<TY, float, 7>(row, xt, a.K, lane, o); break;
+        default: return;
     }
+    if (lane == 0)
+        for (int j = 0; j < n; ++j) y[(ulong) (t0 + j) * a.N + r] = o[j];
 }
 kernel void ik2_mv_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* W [[buffer(1)]],
                           device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
@@ -231,19 +242,68 @@ kernel void ik2_mv1_blocks(constant MvArgs& a [[buffer(0)]], device const uchar*
     else mv1_body<kQ6_K>(a, W, x, y, r, lane);
 }
 
-// one token's y = W . x for an F16 matrix (K % 4 == 0): 4 rows a threadgroup of 128, a simdgroup a row, 4 values a load
-kernel void ik2_mv1_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
-                        device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
-                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
-                        ushort lane [[thread_index_in_simdgroup]]) {
-    const int r = (int) tg * 4 + sg;
+// a few tokens (a verify window) by the one-token kernel's own body: grid (T, N / 16), threadgroup (t, rows) - the rows'
+// sums are ik2_mv1_blocks' to the bit, neighbouring threadgroups reading the same rows
+kernel void ik2_mv1_blocks_t(constant MvArgs& a [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                             device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                             uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                             ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = ((int) tg.y * 8 + sg) * 2, t = (int) tg.x;
     if (r >= a.N) return;
+    device const float* xt = x + (ulong) t * a.K;
+    device float* yt = y + (ulong) t * a.N;
+    if (a.ty == kNVFP4) mv1_body<kNVFP4>(a, W, xt, yt, r, lane);
+    else if (a.ty == kQ8_0) mv1_body<kQ8_0>(a, W, xt, yt, r, lane);
+    else if (a.ty == kQ4_K) mv1_body<kQ4_K>(a, W, xt, yt, r, lane);
+    else if (a.ty == kQ5_K) mv1_body<kQ5_K>(a, W, xt, yt, r, lane);
+    else mv1_body<kQ6_K>(a, W, xt, yt, r, lane);
+}
+
+// one token's y = W . x for an F16 matrix (K % 4 == 0): 4 rows a threadgroup of 128, a simdgroup a row, 4 values a load
+inline void mv1_f16_body(constant MvArgs& a, device const half* W, device const float* x, device float* y, int r,
+                         ushort lane) {
     device const half4* w = (device const half4*) (W + (ulong) r * a.K);
     device const float4* xv = (device const float4*) x;
     float s = 0.0f;
     for (int v = lane; v < a.K / 4; v += 32) s += dot(float4(w[v]), xv[v]);
     s = simd_sum(s);
     if (lane == 0) y[r] = s;
+}
+kernel void ik2_mv1_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
+                        device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                        uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                        ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = (int) tg * 4 + sg;
+    if (r >= a.N) return;
+    mv1_f16_body(a, W, x, y, r, lane);
+}
+// ... a few tokens by the same body: grid (T, N / 4)
+kernel void ik2_mv1_f16_t(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
+                          device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                          uint2 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                          ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = (int) tg.y * 4 + sg;
+    if (r >= a.N) return;
+    mv1_f16_body(a, W, x + (ulong) tg.x * a.K, y + (ulong) tg.x * a.N, r, lane);
+}
+// a few tokens (2 .. 8) by ik2_mv1_f16's sums, the row read once for them: 4 rows a threadgroup of 128
+kernel void ik2_mv_f16_rows(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
+                            device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                            uint tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
+                            ushort lane [[thread_index_in_simdgroup]]) {
+    const int r = (int) tg * 4 + sg;
+    if (r >= a.N) return;
+    device const half4* w = (device const half4*) (W + (ulong) r * a.K);
+    float s[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    const int K4 = a.K / 4, T = min(a.T, 8);
+    for (int v = lane; v < K4; v += 32) {
+        const float4 wv = float4(w[v]);
+        for (int j = 0; j < T; ++j) s[j] += dot(wv, ((device const float4*) (x + (ulong) j * a.K))[v]);
+    }
+    for (int j = 0; j < T; ++j) {
+        const float o = simd_sum(s[j]);
+        if (lane == 0) y[(ulong) j * a.N + r] = o;
+    }
 }
 kernel void ik2_mv_f16(constant MvArgs& a [[buffer(0)]], device const half* W [[buffer(1)]],
                        device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
@@ -399,10 +459,13 @@ kernel void ik2_attn_split(constant AttnArgs& a [[buffer(0)]], device const floa
     threadgroup float4 sha[4][32];
     const int h = (int) tg.x, t = (int) tg.y, s = (int) tg.z, g = h / (a.H / a.Hkv);
     const int qpos = a.pos0 + t, lo = max(0, qpos - a.window + 1), nk = qpos - lo + 1;
+    // (each query its own splits, as a one-token pass at its position takes them: the same sums whatever T)
+    const int nsq = max(1, min(a.nsplit, (nk + 63) / 64)), chunk = (nk + nsq - 1) / nsq;
+    if (s >= nsq) return;
     const bool on = lane * 4 < a.D, ron = lane * 4 < a.d_rel;
     const float4 qv = on ? *(device const float4*) (q + ((ulong) t * a.H + h) * a.D + lane * 4) * a.qk_scale : float4(0.0f);
     const float4 rv = ron ? *(device const float4*) (r + ((ulong) t * a.H + h) * a.d_rel + lane * 4) : float4(0.0f);
-    const int j0 = s * a.chunk, j1 = min(nk, j0 + a.chunk);
+    const int j0 = s * chunk, j1 = min(nk, j0 + chunk);
     float m = -INFINITY, l = 0.0f;
     float4 acc = 0.0f;
     for (int j = j0 + sg; j < j1; j += 4) {
@@ -444,7 +507,7 @@ kernel void ik2_attn_combine(constant AttnArgs& a [[buffer(0)]], device const fl
                              uint2 tg [[threadgroup_position_in_grid]], ushort d [[thread_index_in_threadgroup]]) {
     const int h = (int) tg.x, t = (int) tg.y;
     const int qpos = a.pos0 + t, nk = qpos - max(0, qpos - a.window + 1) + 1;
-    const int ns = min(a.nsplit, (nk + a.chunk - 1) / a.chunk);
+    const int ns = max(1, min(a.nsplit, (nk + 63) / 64));
     device const float* p = part + ((ulong) t * a.H + h) * a.nsplit * (a.D + 2);
     const float sk = sink[t * a.H + h];
     float M = sk;
@@ -463,13 +526,19 @@ kernel void ik2_attn_combine(constant AttnArgs& a [[buffer(0)]], device const fl
 // ---------------------------------------------------------------- convs, residuals, loop gates
 
 // the folded short conv over T tokens (ref conv4): a thread a channel
-struct ConvArgs { int C, T, heads, has_dyn, has_res; };
+// rec (has_rec): the history before, then the T inputs - [3 + T][C], what a verify window's rollback reads
+struct ConvArgs { int C, T, heads, has_dyn, has_res, has_rec; };
 kernel void ik2_conv4(constant ConvArgs& a [[buffer(0)]], device const float* x [[buffer(1)]], device float* hist [[buffer(2)]],
                       device const float* w [[buffer(3)]], device const float* dyn [[buffer(4)]],
-                      device const float* res [[buffer(5)]], device float* y [[buffer(6)]], uint c [[thread_position_in_grid]]) {
+                      device const float* res [[buffer(5)]], device float* y [[buffer(6)]], device float* rec [[buffer(7)]],
+                      uint c [[thread_position_in_grid]]) {
     if ((int) c >= a.C) return;
     const int C = a.C;
     float h0 = hist[c], h1 = hist[C + c], h2 = hist[2 * C + c];
+    if (a.has_rec) {
+        rec[c] = h0, rec[C + c] = h1, rec[2 * C + c] = h2;
+        for (int t = 0; t < a.T; ++t) rec[(ulong) (3 + t) * C + c] = x[(ulong) t * C + c];
+    }
     const float4 wc = *(device const float4*) (w + c * 4);
     const int hd = (int) c / (C / a.heads);
     for (int t = 0; t < a.T; ++t) {
@@ -725,18 +794,18 @@ inline float swiglu_cap(float g, float u, float gcap, float ucap) {
     return gcap * tanh_(g / gcap) * (1.0f / (1.0f + exp(-g))) * ucap * tanh_(u / ucap);
 }
 
-// One token (decode): gate and up rows of its K picked experts and the softcapped SwiGLU: grid (F / 8, K), a
-// simdgroup a row i (gate row i and up row F + i of expert top[k]); h16[k][F]
+// A few tokens (decode, a verify window): gate and up rows of each token's K picked experts and the softcapped SwiGLU:
+// grid (F / 8, T K), a simdgroup a row i (gate row i and up row F + i of expert top[k]); h16[k][F]
 struct ExpArgs { int C, F, ty, T, K; ulong per, rb; float gcap, ucap; };
 template <int TY>
 inline void gate_up_body(constant ExpArgs& a, device const uchar* gu, device const int* top, device const float* sgu,
                          device const float* x, device half* h, uint2 tg, ushort sg, ushort lane) {
-    const int i = (int) tg.x * 8 + sg, k = (int) tg.y;
+    const int i = (int) tg.x * 8 + sg, k = (int) tg.y;   // (k: a pick t K + slot of the T tokens)
     if (i >= a.F) return;
     device const uchar* ex = gu + (ulong) top[k] * a.per;
     device const uchar* rows[2] = {ex + (ulong) i * a.rb, ex + (ulong) (a.F + i) * a.rb};   // (gate's, up's)
     float o[2];
-    rows_dot<TY, float, 2>(rows, x, a.C, lane, o);
+    rows_dot<TY, float, 2>(rows, x + (ulong) (k / a.K) * a.C, a.C, lane, o);
     if (lane == 0) h[k * a.F + i] = (half) swiglu_cap(o[0] * sgu[k], o[1] * sgu[k], a.gcap, a.ucap);
 }
 kernel void ik2_experts_gate_up(constant ExpArgs& a [[buffer(0)]], device const uchar* gu [[buffer(1)]],
@@ -851,19 +920,22 @@ kernel void ik2_experts_down_grp(constant ExpArgs& a [[buffer(0)]], device const
 
 // out[t][C] = conv(sum_k wt[t][k] y[t K + k]) + res[t], the tokens in order (the conv's history rolls); a thread a
 // channel
-struct CombArgs { int K, C, has_res, T; };
+struct CombArgs { int K, C, has_res, T, has_rec; };
 kernel void ik2_moe_combine_conv(constant CombArgs& a [[buffer(0)]], device const float* y [[buffer(1)]],
                                  device const float* wt [[buffer(2)]], device float* hist [[buffer(3)]],
                                  device const float* w [[buffer(4)]], device const float* res [[buffer(5)]],
-                                 device float* out [[buffer(6)]], uint c [[thread_position_in_grid]]) {
+                                 device float* out [[buffer(6)]], device float* rec [[buffer(7)]],
+                                 uint c [[thread_position_in_grid]]) {
     if ((int) c >= a.C) return;
     const int C = a.C;
     float h0 = hist[c], h1 = hist[C + c], h2 = hist[2 * C + c];
+    if (a.has_rec) rec[c] = h0, rec[C + c] = h1, rec[2 * C + c] = h2;
     const float4 wc = *(device const float4*) (w + c * 4);
     for (int t = 0; t < a.T; ++t) {
         float s = 0.0f;
         for (int k = 0; k < a.K; ++k) s += wt[t * a.K + k] * y[((ulong) t * a.K + k) * C + c];
         float b = wc.x * h0 + wc.y * h1 + wc.z * h2 + wc.w * s;
+        if (a.has_rec) rec[(ulong) (3 + t) * C + c] = s;
         if (a.has_res) b += res[(ulong) t * C + c];
         out[(ulong) t * C + c] = b;
         h0 = h1, h1 = h2, h2 = s;
