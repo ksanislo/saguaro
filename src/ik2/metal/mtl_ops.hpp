@@ -38,6 +38,8 @@ public:
         attn_res_ = P("ik2_attn_res"), lg_g_ = P("ik2_loop_gate_g"), lg_y_ = P("ik2_loop_gate_y");
         route_ = P("ik2_route"), gate_up_ = P("ik2_experts_gate_up"), down_ = P("ik2_experts_down");
         gate_up_grp_ = P("ik2_experts_gate_up_grp"), down_grp_ = P("ik2_experts_down_grp");
+        mm_ = P("ik2_mm_blocks"), mm_gate_up_ = P("ik2_mm_gate_up"), mm_down_ = P("ik2_mm_down");
+        tiles_ = !std::getenv("SAGUARO_IK2_METAL_NO_TILES");
         combine_ = P("ik2_moe_combine_conv");
         argmax_out_ = alloc(16);
         dummy_ = alloc(256);
@@ -93,6 +95,7 @@ public:
     void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
         struct { int N, K, ty, T; } a{N, K, ty, T};
         if (T == 1) go(mv1_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 15) / 16, 256);
+        else if (tiled(ty, K, T)) go(mm_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 31) / 32, 128, (T + 31) / 32);
         else go(mv_blocks_, 0x8, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
     void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
@@ -167,6 +170,11 @@ public:
             go(gate_up_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.K);
             go(down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 15) / 16, 256, (uint32_t) m.K);
+        } else if (tiled(m.tygu, m.C, m.T) && tiled(m.tydn, m.F, m.T) && m.F % 16 == 0 && m.C % 32 == 0) {
+            // (a chunk on the simdgroup matrices: by expert, 32 rows x 32 picks a tile)
+            go(mm_gate_up_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) m.F / 16, 128,
+               (uint32_t) m.E);
+            go(mm_down_, 0x10, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) m.C / 32, 128, (uint32_t) m.E);
         } else {          // (a chunk: by expert, each row read once for its tokens)
             go(gate_up_grp_, 0x20, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
                (uint32_t) m.E);
@@ -257,7 +265,10 @@ private:
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
     mtl::Pipeline mv_blocks_, mv_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
-    mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_;
+    mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm_, mm_gate_up_, mm_down_;
+    bool tiles_ = true;
+    // the tiled kernels: chunks of 8+ tokens, K a multiple of 32, units the tile decodes whole (NVFP4 / Q8_0)
+    bool tiled(int ty, int K, int T) const { return tiles_ && T >= 8 && K % 32 == 0 && (ty == 40 || ty == 8); }
     Buf argmax_out_, dummy_, part_;
     const bool prof_ = std::getenv("SAGUARO_IK2_METAL_PROF") != nullptr;
     std::map<std::string, std::pair<double, long>> prof_t_;

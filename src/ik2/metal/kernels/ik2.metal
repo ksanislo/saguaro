@@ -753,3 +753,205 @@ kernel void ik2_moe_combine_conv(constant CombArgs& a [[buffer(0)]], device cons
     }
     hist[c] = h0, hist[C + c] = h1, hist[2 * C + c] = h2;
 }
+
+// ---------------------------------------------------------------- prompt chunks: tiles on the simdgroup matrices
+
+// A 32-row x 32-token tile of y[t][r] = W[r] . x[t] (F32 matrices, the weights decoded exactly): 4 simdgroups, each a
+// 16 x 16 quarter; the K loop takes 32 values at a time into threadgroup memory - W's 64 units (a thread a unit, the
+// first 64 threads) and x's 32 x 32 (the other 64 threads, 16 floats each).
+template <int TY>
+inline void tile_w(device const uchar* W, ulong rb, int r0, int k0, int u_tid, threadgroup float* Ws, int nrows) {
+    const int row = u_tid / 2, uk = u_tid % 2;
+    threadgroup float* d = Ws + row * 32 + uk * 16;
+    if (row >= nrows) {
+        for (int i = 0; i < 16; ++i) d[i] = 0.0f;
+        return;
+    }
+    device const uchar* rp = W + (ulong) (r0 + row) * rb;
+    if (TY == kNVFP4 || TY == kQ8_0) {
+        const Unit w = unit_decode<TY>(rp, k0 / 16 + uk);
+        *(threadgroup float4*) (d + 0) = w.a * w.s, *(threadgroup float4*) (d + 4) = w.b * w.s;
+        *(threadgroup float4*) (d + 8) = w.c * w.s, *(threadgroup float4*) (d + 12) = w.d * w.s;
+    } else {
+        for (int i = 0; i < 16; ++i) d[i] = decode_value(TY, rp, (ulong) (k0 + uk * 16 + i));
+    }
+}
+template <typename X>
+inline void tile_x(device const X* x, int K, int k0, int x_tid, threadgroup float* Xs, thread const int* tok, int ntok) {
+    const int t = x_tid / 2, part = x_tid % 2;   // (token row t of the tile, values part*16 .. +16)
+    threadgroup float* d = Xs + t * 32 + part * 16;
+    if (t >= ntok) {
+        for (int i = 0; i < 16; i += 4) *(threadgroup float4*) (d + i) = float4(0.0f);
+        return;
+    }
+    device const X* xr = x + (ulong) tok[0] * K + k0 + part * 16;
+    for (int i = 0; i < 16; i += 4) *(threadgroup float4*) (d + i) = ld4(xr, i);
+}
+// the tile's MMA over one 32-wide K step: acc[i][j] += W rows (sr + 8i) . x tokens (st + 8j)
+inline void tile_mma(threadgroup const float* Ws, threadgroup const float* Xs, int sr, int st,
+                     thread simdgroup_float8x8 (&acc)[2][2]) {
+    for (int kk = 0; kk < 32; kk += 8) {
+        simdgroup_float8x8 A0, A1, B0, B1;
+        simdgroup_load(A0, Ws + (sr + 0) * 32 + kk, 32);
+        simdgroup_load(A1, Ws + (sr + 8) * 32 + kk, 32);
+        simdgroup_load(B0, Xs + (st + 0) * 32 + kk, 32, ulong2(0, 0), true);
+        simdgroup_load(B1, Xs + (st + 8) * 32 + kk, 32, ulong2(0, 0), true);
+        simdgroup_multiply_accumulate(acc[0][0], A0, B0, acc[0][0]);
+        simdgroup_multiply_accumulate(acc[0][1], A0, B1, acc[0][1]);
+        simdgroup_multiply_accumulate(acc[1][0], A1, B0, acc[1][0]);
+        simdgroup_multiply_accumulate(acc[1][1], A1, B1, acc[1][1]);
+    }
+}
+
+// dense: grid (N / 32, ceil(T / 32)), 128 threads
+template <int TY>
+inline void mm_body(constant MvArgs& a, device const uchar* W, device const float* x, device float* y, uint2 tg,
+                    ushort tid, ushort sg, threadgroup float* Ws, threadgroup float* Xs) {
+    const int r0 = (int) tg.x * 32, t0 = (int) tg.y * 32, nt = min(32, a.T - t0), nr = min(32, a.N - r0);
+    const int sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    const ulong rb = row_bytes(a.ty, a.K);
+    simdgroup_float8x8 acc[2][2];
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+    const int tok = t0 + (tid - 64) / 2;
+    for (int k0 = 0; k0 < a.K; k0 += 32) {
+        if (tid < 64) tile_w<TY>(W, rb, r0, k0, tid, Ws, nr);
+        else tile_x<float>(x, a.K, k0, tid - 64, Xs, &tok, nt);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        tile_mma(Ws, Xs, sr, st, acc);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    // the tile through threadgroup memory (Ws), [token][row], then the valid part out
+    for (int i = 0; i < 2; ++i)
+        for (int j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Ws + (st + 8 * j) * 32 + sr + 8 * i, 32, ulong2(0, 0), true);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int i = tid; i < 32 * 32; i += 128) {
+        const int t = i / 32, r = i % 32;
+        if (t < nt && r < nr) y[(ulong) (t0 + t) * a.N + r0 + r] = Ws[i];
+    }
+}
+kernel void ik2_mm_blocks(constant MvArgs& a [[buffer(0)]], device const uchar* W [[buffer(1)]],
+                          device const float* x [[buffer(2)]], device float* y [[buffer(3)]],
+                          uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                          ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Ws[32 * 32], Xs[32 * 32];
+    if (a.ty == kNVFP4) mm_body<kNVFP4>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    else if (a.ty == kQ8_0) mm_body<kQ8_0>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    else if (a.ty == kQ4_K) mm_body<kQ4_K>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    else if (a.ty == kQ5_K) mm_body<kQ5_K>(a, W, x, y, tg, tid, sg, Ws, Xs);
+    else mm_body<kQ6_K>(a, W, x, y, tg, tid, sg, Ws, Xs);
+}
+
+// the by-expert gather for 128 threads
+inline int gather_picks128(int TK, device const int* top, int e, threadgroup ushort* list, threadgroup atomic_int* cnt,
+                           ushort tid) {
+    if (tid == 0) atomic_store_explicit(cnt, 0, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int p = tid; p < TK; p += 128)
+        if (top[p] == e) list[atomic_fetch_add_explicit(cnt, 1, memory_order_relaxed)] = (ushort) p;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return atomic_load_explicit(cnt, memory_order_relaxed);
+}
+
+// gate / up of a chunk by expert: grid (F / 16, E), 128 threads; a tile = gate rows i0..i0+15 and up rows F+i0.. (the
+// 32 tile rows) x 32 of the expert's picks; the SwiGLU on the tile, h16[pair][F]
+template <int TY>
+inline void mm_gate_up_body(constant ExpArgs& a, device const uchar* gu, device const int* top, device const float* sgu,
+                            device const float* x, device half* h, uint2 tg, ushort tid, ushort sg,
+                            threadgroup float* Ws, threadgroup float* Xs, threadgroup ushort* list, int n) {
+    const int i0 = (int) tg.x * 16, e = (int) tg.y;
+    const int sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    device const uchar* ex = gu + (ulong) e * a.per;
+    for (int j0 = 0; j0 < n; j0 += 32) {
+        const int nt = min(32, n - j0);
+        simdgroup_float8x8 acc[2][2];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const int jt = (tid - 64) / 2;
+        const int tok = jt < nt ? list[j0 + jt] / a.K : 0;
+        for (int k0 = 0; k0 < a.C; k0 += 32) {
+            if (tid < 64) {   // (tile rows 0..15 gate's i0.., 16..31 up's F + i0..)
+                const int row = tid / 2;
+                const int fr = row < 16 ? i0 + row : a.F + i0 + row - 16;
+                tile_w<TY>(ex + (ulong) fr * a.rb - (ulong) row * a.rb, a.rb, 0, k0, tid, Ws, 32);
+            } else {
+                tile_x<float>(x, a.C, k0, tid - 64, Xs, &tok, nt);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tile_mma(Ws, Xs, sr, st, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Ws + (sr + 8 * i) * 32 + st + 8 * j, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int q = tid; q < 16 * 32; q += 128) {   // (Ws [row][token]: gate row q/32, up row 16 + q/32)
+            const int r = q / 32, t = q % 32;
+            if (t < nt) {
+                const int pr = list[j0 + t];
+                const float s = sgu[pr];
+                h[(ulong) pr * a.F + i0 + r] = (half) swiglu_cap(Ws[r * 32 + t] * s, Ws[(16 + r) * 32 + t] * s, a.gcap, a.ucap);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void ik2_mm_gate_up(constant ExpArgs& a [[buffer(0)]], device const uchar* gu [[buffer(1)]],
+                           device const int* top [[buffer(2)]], device const float* sgu [[buffer(3)]],
+                           device const float* x [[buffer(4)]], device half* h [[buffer(5)]],
+                           uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
+                           ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Ws[32 * 32], Xs[32 * 32];
+    threadgroup ushort list[1024];
+    threadgroup atomic_int cnt;
+    const int n = gather_picks128(a.T * a.K, top, (int) tg.y, list, &cnt, tid);
+    if (n == 0) return;
+    if (a.ty == kNVFP4) mm_gate_up_body<kNVFP4>(a, gu, top, sgu, x, h, tg, tid, sg, Ws, Xs, list, n);
+    else if (a.ty == kQ8_0) mm_gate_up_body<kQ8_0>(a, gu, top, sgu, x, h, tg, tid, sg, Ws, Xs, list, n);
+    else mm_gate_up_body<kQ4_K>(a, gu, top, sgu, x, h, tg, tid, sg, Ws, Xs, list, n);
+}
+
+// down of a chunk by expert: grid (C / 32, E), 128 threads; y[pair][C] = down_e . h16[pair]
+template <int TY>
+inline void mm_down_body(constant ExpArgs& a, device const uchar* dn, device const half* h, device float* y, uint2 tg,
+                         ushort tid, ushort sg, threadgroup float* Ws, threadgroup float* Xs, threadgroup ushort* list,
+                         int n) {
+    const int r0 = (int) tg.x * 32, e = (int) tg.y;
+    const int sr = (sg / 2) * 16, st = (sg % 2) * 16;
+    device const uchar* ex = dn + (ulong) e * a.per;
+    for (int j0 = 0; j0 < n; j0 += 32) {
+        const int nt = min(32, n - j0);
+        simdgroup_float8x8 acc[2][2];
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) acc[i][j] = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+        const int jt = (tid - 64) / 2;
+        const int pr = jt < nt ? list[j0 + jt] : 0;
+        for (int k0 = 0; k0 < a.F; k0 += 32) {
+            if (tid < 64) tile_w<TY>(ex, a.rb, r0, k0, tid, Ws, 32);
+            else tile_x<half>(h, a.F, k0, tid - 64, Xs, &pr, nt);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            tile_mma(Ws, Xs, sr, st, acc);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+        for (int i = 0; i < 2; ++i)
+            for (int j = 0; j < 2; ++j) simdgroup_store(acc[i][j], Ws + (sr + 8 * i) * 32 + st + 8 * j, 32);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        for (int q = tid; q < 32 * 32; q += 128) {
+            const int r = q / 32, t = q % 32;
+            if (t < nt) y[(ulong) list[j0 + t] * a.C + r0 + r] = Ws[r * 32 + t];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+kernel void ik2_mm_down(constant ExpArgs& a [[buffer(0)]], device const uchar* dn [[buffer(1)]],
+                        device const int* top [[buffer(2)]], device const half* h [[buffer(3)]],
+                        device float* y [[buffer(4)]], uint2 tg [[threadgroup_position_in_grid]],
+                        ushort tid [[thread_index_in_threadgroup]], ushort sg [[simdgroup_index_in_threadgroup]]) {
+    threadgroup float Ws[32 * 32], Xs[32 * 32];
+    threadgroup ushort list[1024];
+    threadgroup atomic_int cnt;
+    const int n = gather_picks128(a.T * a.K, top, (int) tg.y, list, &cnt, tid);
+    if (n == 0) return;
+    if (a.ty == kNVFP4) mm_down_body<kNVFP4>(a, dn, h, y, tg, tid, sg, Ws, Xs, list, n);
+    else if (a.ty == kQ8_0) mm_down_body<kQ8_0>(a, dn, h, y, tg, tid, sg, Ws, Xs, list, n);
+    else mm_down_body<kQ4_K>(a, dn, h, y, tg, tid, sg, Ws, Xs, list, n);
+}
