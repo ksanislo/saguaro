@@ -2492,6 +2492,14 @@ struct Engine {
         CK(cudaStreamSynchronize(M.st));
         if (&M != this) CK(cudaSetDevice(dev));
     }
+    /// Every GPU's stream of this engine (and its parts) done.
+    void sync_streams() {
+        for (Engine* e : all_engines()) {
+            CK(cudaSetDevice(e->dev));
+            CK(cudaStreamSynchronize(e->st));
+        }
+        CK(cudaSetDevice(dev));
+    }
     std::vector<Engine*> all_engines() {
         std::vector<Engine*> v{this};
         v.insert(v.end(), parts.begin(), parts.end());
@@ -2817,7 +2825,13 @@ struct Engine {
         bool active = false;                // a batch slot is decoding in it
         uint64_t used = 0;                  // when it was last used (the LRU pick)
     };
-    std::vector<Sess> sess;
+    std::vector<Sess> own_sess;
+    std::vector<Sess>& sess = own_sess;   // (a decode twin: its engine's sessions)
+    Engine() = default;
+    /// A decode twin (make_twins): the sessions of `of`, its own buffers and stream.
+    explicit Engine(Engine& of) : sess(of.sess) {}
+    Engine* twin = nullptr;               // this engine's decode twin (beside a pipelined read), or null
+    bool is_twin = false;
     int n_sess = 1, cur = 0;
     uint64_t use_clock = 0;
     // device tables for batch rows: per state index (layer, then the MTP block) the session pointers
@@ -3095,7 +3109,8 @@ struct Engine {
         each_part([&](Engine& P) { P.set_delta(d); });
     }
 
-    void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false) {
+    void init(const Model& model, int ctx_, int tmax_, int n_sessions = 1, bool vision_ = false, bool twin_ = false) {
+        is_twin = twin_;
         vram().take("(before this GPU's engine: load, other engines)");
         m = &model;
         ctx = ctx_;
@@ -3129,7 +3144,13 @@ struct Engine {
                              "every cell resident\n");
             }
         }
-        CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        if (is_twin) {   // (a decode twin's windows run beside the read's chunks: the GPUs schedule its kernels first)
+            int lo_p = 0, hi_p = 0;
+            CK(cudaDeviceGetStreamPriorityRange(&lo_p, &hi_p));
+            CK(cudaStreamCreateWithPriority(&st, cudaStreamNonBlocking, hi_p));
+        } else {
+            CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+        }
         CK(cudaEventCreateWithFlags(&ev_x, cudaEventDisableTiming));
         CK(cudaEventCreateWithFlags(&ev_got, cudaEventDisableTiming));
         CK(cudaGetDevice(&dev));
@@ -3155,17 +3176,18 @@ struct Engine {
             std::exit(1);
         }
         vram().take("buffers: q8_1 / fp16 activation images (chunk) + cuBLAS handle");
+        if (is_twin) kAttScoreFloats = 1024;   // (decode rows: no prompt attention)
         att_s = dalloc(kAttScoreFloats);
         // (a K split happens only while the output tiles number <= 64 - 128 blocks in all: splits x T x n_out <= 128 x 64 x 64
         // floats whatever the width; sized by the widest f32 projection it took 1 GiB with Qwen4's 8192-wide ones)
         sk_cap = std::min<size_t>((size_t) kSplitK * T * std::max<int64_t>(g.n_expert + 1, m->f32_out_max), (size_t) 128 * 64 * 64);
         sk_part = dalloc(sk_cap);
         att_p16 = dalloc_t<__half>(kAttScoreFloats);
-        k16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
-        v16 = dalloc_t<__half>((size_t) g.n_head_kv * k16_cells * g.head_dim);
+        k16 = dalloc_t<__half>((size_t) g.n_head_kv * (is_twin ? 1 : k16_cells) * g.head_dim);
+        v16 = dalloc_t<__half>((size_t) g.n_head_kv * (is_twin ? 1 : k16_cells) * g.head_dim);
         q16 = dalloc_t<__half>(T * g.n_head * g.head_dim);
         vram().take("buffers: prompt attention (scores 64M floats + fp16 probabilities, split-K partials, fp16 K/V/Q)");
-        use_mmq = MMQ::built() && std::getenv("SAGUARO_Q36_NO_MMQ") == nullptr;
+        use_mmq = !is_twin && MMQ::built() && std::getenv("SAGUARO_Q36_NO_MMQ") == nullptr;
         auto mmq_ok = [&](const Layer& L) {
             return MMQ::supported(L.L.gu_type) && MMQ::supported(L.L.d_type) && MMQ::fits(L.L.gu_type, 2 * g.n_ff) &&
                    MMQ::fits(L.L.d_type, g.n_embd);
@@ -3195,7 +3217,7 @@ struct Engine {
             mq_h = dalloc((size_t) (ne + mmq_pad_rows(2)) * FF);
         }
         vram().take("buffers: MMQ expert path (chunk x top-k rows)");
-        std::fprintf(stderr, "saguaro q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
+        if (!is_twin) std::fprintf(stderr, "saguaro q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
         {
             std::string gerr;
             int64_t big = 0;
@@ -3289,11 +3311,13 @@ struct Engine {
             pick_m = dalloc_t<int32_t>(1);
         }
         vram().take("buffers: MTP block (seeds, logits, PLE history copy)");
-        sess.resize((size_t) n_sess);
         gsets.resize((size_t) n_sess);
-        for (Sess& ss : sess) alloc_session(ss);
-        vram().take("sessions: recurrent state + K/V backed at start");
-        {   // the caches are backed as they fill; the expert placement leaves VRAM for kv_hold_cells of them (all sessions
+        if (!is_twin) {
+            sess.resize((size_t) n_sess);
+            for (Sess& ss : sess) alloc_session(ss);
+            vram().take("sessions: recurrent state + K/V backed at start");
+        }
+        if (!is_twin) {   // the caches are backed as they fill; the expert placement leaves VRAM for kv_hold_cells of them (all sessions
             // together): SAGUARO_Q36_KV_HOLD=cells, else kv_hold_default
             size_t fr0 = 0, tot0 = 0;
             CK(cudaMemGetInfo(&fr0, &tot0));
@@ -3342,7 +3366,7 @@ struct Engine {
             }
             d_views = dalloc_t<KvView>(hv.size());
             CK(cudaMemcpy(d_views, hv.data(), hv.size() * sizeof(KvView), cudaMemcpyHostToDevice));
-            std::fprintf(stderr, "saguaro q36: K/V spill: the newest %d cells of a conversation in VRAM (%.2f GiB a session), the "
+            if (!is_twin) std::fprintf(stderr, "saguaro q36: K/V spill: the newest %d cells of a conversation in VRAM (%.2f GiB a session), the "
                          "rest in pinned host memory (%.1f KB a cell), %d slots (%.0f MiB) for the older blocks a step selects\n",
                          kvf.ring, (double) kvf.ring * kvf.cell / (1 << 30), (double) kvf.cell / 1024.0, n_slots,
                          (double) n_slots * kvf.R * kvf.rec / (1 << 20));
@@ -3393,12 +3417,13 @@ struct Engine {
         d_delta = dalloc_t<int32_t>(1);
         vram().take("buffers: batch tables, batch drafting, pictures");
         cur = 0;
-        load_cur();
+        if (!is_twin) load_cur();
         CK(cudaDeviceSynchronize());   // every legacy-stream cudaMemset of the buffers above is done
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
-        std::fprintf(stderr, "saguaro q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
-                     mtp_here() ? ", MTP block loaded" : "", (double) fr / (1 << 30));
+        if (!is_twin)
+            std::fprintf(stderr, "saguaro q36: context %d cells, prompt chunk %d%s, %.2f GiB of VRAM free\n", ctx, tmax,
+                         mtp_here() ? ", MTP block loaded" : "", (double) fr / (1 << 30));
     }
 
     /// The recurrent state and the cache to a fresh sequence.
@@ -5438,7 +5463,7 @@ struct Engine {
     }
 
     void run_rows(const Group* gr, int G, bool verify, bool count = true) {
-        sess[(size_t) cur].pos = pos;
+        if (!is_twin) sess[(size_t) cur].pos = pos;   // (a twin: the read on its engine owns the current session)
         CK(cudaStreamSynchronize(st));   // the pinned staging is free again
         int64_t pmax = 0;
         int T = 0;
@@ -5482,7 +5507,7 @@ struct Engine {
         for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
         if (!verify)
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
-        pos = sess[(size_t) cur].pos;
+        if (!is_twin) pos = sess[(size_t) cur].pos;
         rows_G_last = G;
         if (m->hybrid) {
             if (count) count_rows(T);   // (Qwen4's batch drafting counts the kept rows only: count_kept)
@@ -6959,9 +6984,9 @@ struct Serve {
         int64_t lg_at = -1;
     };
     /// Keep the logits of row r of the last forward with session s (its answer was cut after writing `pk`).
-    void stash_logits(int s, int r, int32_t pk) {
+    void stash_logits(int s, int r, int32_t pk, Engine* W = nullptr) {
         SessX& x = sx[(size_t) s];
-        E.host_logits_row(r, x.lg);
+        (W ? *W : E).host_logits_row(r, x.lg);
         x.lg_pick = pk;
         x.lg_at = (int64_t) E.sess[(size_t) s].live.size();
     }
@@ -7531,44 +7556,46 @@ struct Serve {
     }
 
     /// One token of every active slot, no proposals.
-    void window_plain() {
+    void window_plain() { window_plain(E); }
+    /// (W: the engine running it - a decode twin beside a pipelined read)
+    void window_plain(Engine& W) {
         std::vector<Engine::Row> rows;
-        for (int b = 0; b < E.n_sess; ++b)
+        for (int b = 0; b < W.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
         const auto tw = Clock::now();
-        E.step_rows(rows.data(), (int) rows.size());
+        W.step_rows(rows.data(), (int) rows.size());
         note_window((int) rows.size(), ms_since(tw));
-        const size_t Nb = (size_t) E.SW * 4;
+        const size_t Nb = (size_t) W.SW * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
-            Engine::Sess& ss = E.sess[(size_t) b];
+            Engine::Sess& ss = W.sess[(size_t) b];
             if (E.m->q4 && E.mtp_d > 0)   // (the hidden state a later first draft / speculative step starts from)
-                E.keep_seed(b, (int) r);
+                W.keep_seed(b, (int) r);
             else if (E.bmtp || E.mtp_d > 0)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.SW, Nb, cudaMemcpyDeviceToDevice, E.st));
+                CK(cudaMemcpyAsync(ss.hlast, W.hmain + r * (size_t) W.SW, Nb, cudaMemcpyDeviceToDevice, W.st));
             sl.draft_ready = false;
             ss.live.push_back(sl.x);
             int y;
             if (sl.smp.needs_logits()) {
-                E.host_logits_row((int) r, lg);
+                W.host_logits_row((int) r, lg);
                 y = sample(lg, sl.smp, sl.hist, sl.rng);
             } else {
-                y = E.rows_pick[r];
+                y = W.rows_pick[r];
             }
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
             sl.hist.push_back(y);
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                              : !E.room(b, ss.pos + 1) ? "length" : nullptr;
+                              : !W.room(b, ss.pos + 1) ? "length" : nullptr;
             if (fin) {
                 std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
                 sl.active = false;
                 ss.active = false;
                 --n_active;
                 pending_saves.push_back(b);
-                if (std::strcmp(fin, "cancel") == 0) stash_logits(b, (int) r, y);
+                if (std::strcmp(fin, "cancel") == 0) stash_logits(b, (int) r, y, &W);
             } else {
                 sl.x = y;
             }
@@ -8231,6 +8258,33 @@ struct Serve {
         std::vector<int64_t> stops = read_points(ids, (int64_t) reuse);
         stops.push_back((int64_t) ids.size());
         int64_t got = 0;
+        // beside a pipelined read (a split with decode twins): the decoding slots' windows run on their own host thread and
+        // the twins' high-priority streams while the read's chunks fill the cards - not between its chunks, where each one
+        // waited for the chunks in flight and the slots got a token every few seconds.  SAGUARO_Q36_READ_BESIDE=0: off
+        struct Beside {
+            std::atomic<bool> stop{false};
+            std::thread th;
+            ~Beside() {
+                stop.store(true);
+                if (th.joinable()) th.join();
+            }
+        } beside;
+        static const bool beside_on = [] {
+            const char* v = std::getenv("SAGUARO_Q36_READ_BESIDE");
+            return !(v && v[0] == '0');
+        }();
+        if (beside_on && E.twin && n_active > 0 && fresh > E.tmax) {
+            E.sync_streams();   // (the slots' last windows on this engine done before the twins take them)
+            beside.th = std::thread([this, &beside] {
+                Engine& W = *E.twin;
+                CK(cudaSetDevice(W.dev));
+                while (!beside.stop.load()) {
+                    if (n_active > 0) window_plain(W);
+                    else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                }
+                W.sync_streams();
+            });
+        }
         for (const int64_t end : stops) {
             const int64_t at = (int64_t) reuse + got;
             if (end <= at) break;   // (the prompt is the held conversation: nothing to read, its kept logits go on)
@@ -8254,7 +8308,7 @@ struct Serve {
                 std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) shown, (long long) fresh,
                             ms_since(t0), (double) shown / std::max(1e-9, ms_since(t0) / 1000.0), (long long) shown, read_ms);
                 std::fflush(stdout);
-                if (n_active > 0 && done < fresh && ms_since(t_chunk) >= read_gap_ms) {
+                if (!beside.th.joinable() && n_active > 0 && done < fresh && ms_since(t_chunk) >= read_gap_ms) {
                     poll_control();
                     const auto tw = Clock::now();
                     // the slots decoding go on between a read's chunks (the last chunk's logits must stay for the first
@@ -8286,6 +8340,10 @@ struct Serve {
                 E.sess[(size_t) E.cur].pos = E.pos;
                 add_point(s, capture_point(s));
             }
+        }
+        if (beside.th.joinable()) {   // (the slots' windows back on this thread: the twins' streams done)
+            beside.stop.store(true);
+            beside.th.join();
         }
         ss.imgs.clear();
         bool cut = false;
@@ -8887,6 +8945,30 @@ int strata::qwen35::run(int argc, char** argv) {
             CK(cudaSetDevice(e->dev));
             e->split_alloc();
         }
+    // decode twins (a Qwen4 MoE split serving several conversations): per GPU an engine over the same layers and sessions
+    // with decode-sized buffers and a high-priority stream, which runs the decoding slots' windows beside a pipelined
+    // prompt read (Serve::request).  SAGUARO_Q36_READ_BESIDE=0: none
+    std::vector<std::unique_ptr<Engine>> twins;
+    {
+        const char* bv = std::getenv("SAGUARO_Q36_READ_BESIDE");
+        if (moe_split && m.q4 && batch > 1 && !(bv && bv[0] == '0')) {
+            for (Engine* e : E.all_engines()) {
+                CK(cudaSetDevice(e->dev));
+                twins.push_back(std::make_unique<Engine>(*e));
+                Engine& t = *twins.back();
+                t.lo = e->lo;
+                t.hi = e->hi;
+                t.kv_res = e->kv_res;
+                t.use_graph = false;
+                t.init(m, ctx, Engine::kVerify, batch, vision, true);
+                t.split_alloc();
+                e->twin = &t;
+            }
+            for (Engine* P : E.parts) E.twin->parts.push_back(P->twin);
+            CK(cudaSetDevice(0));
+            vram().take("decode twins (windows beside a read)");
+        }
+    }
     CK(cudaSetDevice(0));
     if (!(moe_split ? place_experts_split(m, E.all_engines(), expert_vram, cpu_threads, hybrid_rows, expert_slots, err)
                     : place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err))) {
