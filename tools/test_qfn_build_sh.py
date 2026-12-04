@@ -107,5 +107,36 @@ class UsesTheGivenToolkit(unittest.TestCase):
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DCMAKE_CUDA_COMPILER=$NVCC", text)   # (the vision line)
 
 
+class SpacesInArchList(unittest.TestCase):
+    def test_arch_list_with_spaces_reaches_cmake_whole(self):
+        """Review nit: --arch "61, 70" passed the numeric gate (the ${ARCHS//;/ } word-split hides the space) but
+        the unquoted $ARCHS in the cmake lines then split into a malformed -DCMAKE_CUDA_ARCHITECTURES=61; and a
+        stray 70 argument - while the setup's --cuda-arch accepts spaces.  The spaces are stripped after parsing
+        now; driven through with a fake cmake and ninja on PATH (and a fake GGML so the script reaches the
+        configure), the args arrive as one whole list."""
+        fake = SCRATCH / "fakebin"
+        fake.mkdir(exist_ok=True)
+        (fake / "cmake").write_text('#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a" >> "$FAKE_CMAKE_LOG"; done\n',
+                                    encoding="utf-8")
+        (fake / "ninja").write_text('#!/bin/sh\nd=$2\nmkdir -p "$d"\ntouch "$d/saguaro-qfn"\n', encoding="utf-8")
+        for p in (fake / "cmake", fake / "ninja"):
+            p.chmod(0o755)
+        ggml = SCRATCH / "fakeggml" / "ggml"
+        ggml.mkdir(parents=True, exist_ok=True)
+        (ggml / "CMakeLists.txt").write_text("", encoding="utf-8")
+        log = SCRATCH / "cmake-args.txt"
+        log.unlink(missing_ok=True)
+        env = dict(os.environ, PATH="%s:%s" % (fake, os.environ.get("PATH", "")),
+                   QFN_GGML_DIR=str(SCRATCH / "fakeggml"), FAKE_CMAKE_LOG=str(log))
+        p = subprocess.run(["bash", str(BUILD_SH), str(SCRATCH / "b-spaces"),
+                            "--cuda", SCRATCH / "nvcc128", "--arch", "61, 70"],
+                           capture_output=True, text=True, timeout=60, env=env)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        args = log.read_text(encoding="utf-8").splitlines()
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=61;70", args)
+        self.assertNotIn("70", args)                                   # (pre-fix: the list split, stray arg left)
+        self.assertFalse([a for a in args if a.endswith("61;")], args)   # (pre-fix: the malformed -D half)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

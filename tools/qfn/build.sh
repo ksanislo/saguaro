@@ -29,6 +29,7 @@ while [ $# -gt 0 ]; do
   esac
 done
 B=${B:?build dir}
+ARCH=${ARCH// /}   # (the setup's --cuda-arch accepts "61, 70"; a space here would split the unquoted $ARCHS in the cmake lines below into a malformed -D and a stray argument)
 GGML=${QFN_GGML_DIR:-$R/third_party/llama.cpp}   # (llama.cpp 3cf03257f, the pin of both trees; the setup fetches it there)
 case "$CUDA" in
   */nvcc*) NVCC=$CUDA ;;                          # (--cuda given the binary itself)
