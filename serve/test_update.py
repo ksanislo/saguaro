@@ -52,8 +52,8 @@ class Pieces(unittest.TestCase):
         self.assertFalse(u.newer())
 
     def test_github_unreachable_is_said_and_retried_later(self):
-        u = U.Updater("1.0.17")
-        with mock.patch.object(U.urllib.request, "urlopen", side_effect=OSError("offline")):
+        u = U.Updater("1.0.17", root=Path(tempfile.gettempdir()) / "saguaro-no-such-checkout")  # (no git: the
+        with mock.patch.object(U.urllib.request, "urlopen", side_effect=OSError("offline")):     #  GitHub path)
             info = u.check()
         self.assertIn("GitHub could not be reached", info["error"])
         self.assertFalse(info["newer"])
@@ -63,7 +63,7 @@ class Pieces(unittest.TestCase):
             again.assert_not_called()
 
     def test_404_means_no_releases_yet_not_an_error(self):
-        u = U.Updater("1.0.17")
+        u = U.Updater("1.0.17", root=Path(tempfile.gettempdir()) / "saguaro-no-such-checkout")
         gone = urllib.error.HTTPError("https://api.github.com/repos/ksanislo/saguaro/releases/latest",
                                       404, "Not Found", None, None)
         with mock.patch.object(U.urllib.request, "urlopen", side_effect=gone):
@@ -78,7 +78,7 @@ class Pieces(unittest.TestCase):
 
     def test_rate_limit_and_server_errors_keep_the_error_wording(self):
         for code, why in ((403, "rate limit exceeded"), (500, "Internal Server Error")):
-            u = U.Updater("1.0.17")
+            u = U.Updater("1.0.17", root=Path(tempfile.gettempdir()) / "saguaro-no-such-checkout")
             err = urllib.error.HTTPError("https://api.github.com/repos/ksanislo/saguaro/releases/latest",
                                          code, why, None, None)
             with mock.patch.object(U.urllib.request, "urlopen", side_effect=err):
@@ -191,8 +191,10 @@ class Updating(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "latest version"):
             u.start(self.svc())
         sh(self.clone, "commit", "-q", "--allow-empty", "-m", "past the release")
-        u = U.Updater("1.0.0", root=self.clone)
+        u = U.Updater("1.0.0", root=self.clone)                 # (started again; the version file left behind)
+        self.assertEqual(u.channel["channel"], "beta")          # (past the tag, on the branch: the beta channel)
         u.latest = dict(self.u.latest)
+        u.check(force=True)                                     # (origin's tip is behind HEAD: nothing to offer)
         self.assertFalse(u.info()["newer"])
 
     def test_local_changes_block_it(self):
@@ -220,6 +222,146 @@ class Updating(unittest.TestCase):
         self.assertEqual(self.u.state["state"], "failed")
         self.assertIn("git pull", self.u.state["error"])
         self.assertEqual((self.clone / "VERSION").read_text().strip(), "1.0.0")
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class Channels(unittest.TestCase):
+    """The channel the About shows (the owner's rule, 12-04): release at a tag, beta <branch> on a branch,
+    commit when detached at no tag's."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        sh(repo, "init")
+        (repo / "VERSION").write_text("1.0.0\n")
+        sh(repo, "add", "VERSION")
+        sh(repo, "commit", "-m", "one")
+        sh(repo, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        self.repo = repo
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_release_at_a_tag(self):
+        self.assertEqual(U.channel(self.repo), {"channel": "release", "ref": "v1.0.0", "version": "1.0.0"})
+
+    def test_beta_on_a_branch(self):
+        sh(self.repo, "commit", "-q", "--allow-empty", "-m", "two")
+        self.assertEqual(U.channel(self.repo), {"channel": "beta", "branch": "main", "ref": "main"})
+
+    def test_commit_detached(self):
+        sh(self.repo, "commit", "-q", "--allow-empty", "-m", "two")
+        sh(self.repo, "checkout", "-q", "--detach", "HEAD")
+        self.assertEqual(U.channel(self.repo)["channel"], "commit")
+
+    def test_no_git(self):
+        self.assertEqual(U.channel(self.tmp / "nowhere"), {"channel": None})
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class BetaChannel(unittest.TestCase):
+    """A folder on a branch (the beta / development channel): handled exactly like a release - the same check, the
+    same update - only the ref differs: origin's branch tip instead of GitHub's latest release."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        src = self.tmp / "src"
+        src.mkdir()
+        sh(src, "init")
+        (src / "VERSION").write_text("1.0.0-dev\n")
+        sh(src, "add", "VERSION")
+        sh(src, "commit", "-m", "1.0.0-dev")
+        sh(self.tmp, "clone", "-q", "-b", "main", str(src), "clone")
+        self.clone = self.tmp / "clone"
+        (src / "VERSION").write_text("1.0.1-dev\n")
+        sh(src, "commit", "-am", "1.0.1-dev")
+        self.env = mock.patch.dict(os.environ, {U.SUPERVISED: "1"})
+        self.env.start()
+
+    def tearDown(self):
+        self.env.stop()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def svc(self):
+        s = mock.Mock()
+        s.fifo = threading.Lock()
+        return s
+
+    def test_the_channel_is_said(self):
+        u = U.Updater("1.0.0-dev", root=self.clone)
+        self.assertEqual(u.channel, {"channel": "beta", "branch": "main", "ref": "main"})
+        self.assertEqual(u.info()["channel"], u.channel)
+
+    def test_the_branch_tip_is_offered_and_the_update_moves_to_it(self):
+        u = U.Updater("1.0.0-dev", root=self.clone)
+        info = u.check(force=True)
+        self.assertTrue(info["newer"])
+        self.assertEqual(info["latest"]["version"], "1.0.1-dev")   # the branch's own VERSION: a prerelease says so
+        svc = self.svc()
+        with mock.patch.object(U.os, "_exit") as ex:
+            u.start(svc)
+            u.thread.join(60)
+        self.assertEqual((self.clone / "VERSION").read_text().strip(), "1.0.1-dev")
+        svc.close_for_restart.assert_called_once()
+        ex.assert_called_once_with(U.UPDATE_EXIT)
+
+    def test_a_folder_at_the_tip_has_nothing_to_update(self):
+        u = U.Updater("1.0.0-dev", root=self.clone)
+        u.check(force=True)
+        with mock.patch.object(U.os, "_exit"):
+            u.start(self.svc())
+            u.thread.join(60)
+        u2 = U.Updater("1.0.1-dev", root=self.clone)
+        self.assertFalse(u2.check(force=True)["newer"])
+
+    def test_a_commit_of_its_own_is_not_an_update(self):
+        sh(self.clone, "commit", "-q", "--allow-empty", "-m", "mine")
+        u = U.Updater("1.0.0-dev", root=self.clone)
+        self.assertFalse(u.check(force=True)["newer"])
+
+
+class EngineStale(unittest.TestCase):
+    """U1 step 2: the engine's stamp vs the folder's source - the one line a supervised start prints and the
+    dashboard's About shows (serve/server.py asks engine_stale_note)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.build = self.tmp / "build"
+        self.build.mkdir()
+        self.cfg = {"exe": str(self.build / "saguaro-glm")}
+        import setup as S
+        self._root, self._sources = S.ROOT, S.ENGINE_SOURCES
+        S.ROOT, S.ENGINE_SOURCES = self.tmp, ("src",)
+        (self.tmp / "src").mkdir()
+        (self.tmp / "src" / "a.cpp").write_text("int main() { return 0; }\n")
+
+    def tearDown(self):
+        import setup as S
+        S.ROOT, S.ENGINE_SOURCES = self._root, self._sources
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def stamp(self, src):
+        (self.build / "MAYA-BUILD.json").write_text(json.dumps({"src": src}))
+
+    def test_matching_stamp_says_nothing(self):
+        import setup as S
+        self.stamp(S.source_hash(S.ENGINE_SOURCES))
+        self.assertIsNone(U.engine_stale_note(self.tmp, self.cfg))
+
+    def test_a_changed_source_names_the_command(self):
+        self.stamp("0123456789abcdef")
+        note = U.engine_stale_note(self.tmp, self.cfg)
+        self.assertIsNotNone(note)
+        self.assertIn("--update", note)
+        self.assertIn("0123456789abcdef", note)
+
+    def test_no_stamp_nothing_to_compare(self):
+        self.assertIsNone(U.engine_stale_note(self.tmp, self.cfg))
+
+    def test_no_config_no_note(self):
+        self.assertIsNone(U.engine_stale_note(self.tmp, {}))
+        self.assertIsNone(U.engine_stale_note(self.tmp, None))
 
 
 if __name__ == "__main__":

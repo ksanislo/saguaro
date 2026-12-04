@@ -199,7 +199,7 @@ from serve.responses import (ResponseStore, input_items, input_page, normalize_r
 from serve.response_config import ENV_KEYS as RESPONSE_ENV_KEYS, limits_from_env  # noqa: E402
 from serve.response_jobs import BackgroundJobs, JobError  # noqa: E402
 from serve.response_store import StoreBusy  # noqa: E402
-from serve.update import RESTART_EXIT, Updater  # noqa: E402
+from serve.update import RESTART_EXIT, Updater, engine_stale_note  # noqa: E402
 import config_names  # noqa: E402  (tools/) the config name family: saguaro-<model>.json, the old maya- one found too
 import maya_quants  # noqa: E402  (tools/) the quants' names users see (the model first: "GLM-5.3 · Maya-S")
 from saguaro_version import installed_version  # noqa: E402  the one place the VERSION line is read
@@ -3731,6 +3731,9 @@ class Service:
         self.model_quant = None                          #   ("Qwen3.8 Flash Next") and its files' name as named
         #                                                  ("Q8_0"); None: this server does not say (the page's old text)
         self.supervisor = None                           # (llama-swap: it owns starts, stops, switches and configs)
+        self.engine_stale = None                         # (a git pull since the build: the engine does not match
+                                                         #  this version's source - /health and About say so; a
+                                                         #  supervised start never compiles, it only warns)
         self.trained_context = None                      # what the model was trained for (its GGUF): the slider's top
         self.lookup = None                               # DeepSeek's prompt lookup (--suffix-draft above 0); the others' INFO says
         self.dspark = None                               # DeepSeek's: drafts with its DSpark blocks (its engine's INFO
@@ -9168,7 +9171,8 @@ def make_handler(svc: Service):
                                  **({"thinking_levels": levels} if levels else {}),
                                  # the web chat sends past answers' thinking back (a Qwen3.x template keeps it)
                                  "history_thinking": bool(getattr(svc.template, "keeps_thinking", False)),
-                                 "capabilities": svc.capabilities(), "supervisor": svc.supervisor})
+                                 "capabilities": svc.capabilities(), "supervisor": svc.supervisor,
+                                 "engine_stale": svc.engine_stale})
             elif path == "/api/context":
                 # the dashboard's Context size: the range, the measured cost of the current size, a reload's state
                 if self._authorized():
@@ -11670,6 +11674,12 @@ def main() -> int:
     if svc.supervisor:
         print(f"[saguaro] started by {svc.supervisor}: model switching, updates, port and config changes are its own",
               flush=True)
+    # a git pull since the engine was compiled (U1): said in one loud line when a supervisor started this server -
+    # a supervised start must not compile (it would time out the supervisor's health check) - and /health carries it
+    # to the dashboard's About, which shows the same line
+    svc.engine_stale = engine_stale_note(ROOT, cfg)
+    if svc.engine_stale and supervisor:
+        print(f"[saguaro] !!! ENGINE STALE: {svc.engine_stale}", flush=True)
     svc.engine_kind = "qfn" if kind == "batch" else (maya_quants.family_of(cfg) if cfg else "mock")
     svc.model_label = cfg.get("label") or (maya_quants.config_label(cfg)   # (configs of every release: their installer record)
                                           if (cfg.get("installer") or {}).get("written") else None)   # (else the id)

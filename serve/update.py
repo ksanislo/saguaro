@@ -3,9 +3,16 @@
 The check asks GitHub for the latest release of the repository this folder was cloned from (git's origin; else
 ksanislo/saguaro) - only when the dashboard asks, at most every six hours (SAGUARO_UPDATE_CHECK=0 turns it off).
 A repository without a single release answers 404: that is no error, just "no releases have been published yet".
-Updating fast-forwards the git checkout to that release's tag, then the server ends with UPDATE_EXIT: saguaro.sh /
+A folder on a branch (a beta / development channel - the owner's rule, 12-04: handled exactly like a release, only
+the ref differs) asks origin for that branch's tip instead, and updates within the branch; a folder at a release
+tag says "release", a detached one "commit" (channel()).  Updating fast-forwards the git checkout to the release's
+tag (or the branch's tip), then the server ends with UPDATE_EXIT: saguaro.sh /
 START-SAGUARO.bat (saguaro.py) start Saguaro again, which compiles what changed in the engine and loads the model.  A folder
-that can't do that (no git, local changes, a server started some other way) gets the reason and the steps by hand."""
+that can't do that (no git, local changes, a server started some other way) gets the reason and the steps by hand.
+
+engine_stale_note() is the U1 half: when a git pull moved the source past the engine's build stamp, the one line
+that says so and names the command (./saguaro.sh --update) - the server prints it under a supervisor, and the
+dashboard's About shows it."""
 import json
 import os
 import re
@@ -31,6 +38,62 @@ TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 def vtuple(v):
     m = TAG.match(str(v or "").strip())
     return tuple(int(x) for x in m.groups()) if m else None
+
+
+def channel(root: Path = ROOT) -> dict:
+    """Which channel this checkout is on (the owner's rule, 12-04: a beta / development / prerelease branch is
+    handled exactly like a release - same setup, same update, same configs; only the channel says where this folder
+    sits, and updates stay within it):
+      {"channel": "release", "ref": tag, "version": ...}  HEAD is exactly a release tag;
+      {"channel": "beta", "branch": ..., "ref": branch}    this folder tracks a branch;
+      {"channel": "commit", "ref": ...}                    detached at a commit that is no tag's;
+      {"channel": None}                                    a folder without git."""
+    root = Path(root)
+    if not (root / ".git").exists():
+        return {"channel": None}
+    try:
+        r = git(root, "describe", "--tags", "--exact-match", "HEAD", timeout=20)
+        if r.returncode == 0:
+            tag = r.stdout.strip()
+            if vtuple(tag):
+                return {"channel": "release", "ref": tag, "version": tag.lstrip("v")}
+        r = git(root, "symbolic-ref", "--short", "HEAD", timeout=20)
+        if r.returncode == 0 and r.stdout.strip():
+            b = r.stdout.strip()
+            return {"channel": "beta", "branch": b, "ref": b}
+        r = git(root, "rev-parse", "--short", "HEAD", timeout=20)
+        return {"channel": "commit", "ref": r.stdout.strip() if r.returncode == 0 else None}
+    except (OSError, subprocess.SubprocessError):
+        return {"channel": None}
+
+
+def engine_stale_note(root: Path = ROOT, cfg: dict | None = None) -> str | None:
+    """The config's engine compiled from a source this folder does not have any more (a git pull since the build:
+    the build's stamp differs from the folder's source hash), in one line naming the command that fixes it - or None
+    when the build matches the source, or there is nothing to compare (no config, no engine, no stamp: a start that
+    compiles its own engine says more than this can).  serve/server.py prints it when a supervisor started it (a
+    supervised start must not compile: it would time out the supervisor's health check) and the dashboard's About
+    shows it."""
+    exe = str((cfg or {}).get("exe") or "")
+    if not exe:
+        return None
+    root = Path(root)
+    backend = str((cfg or {}).get("backend") or "cuda")
+    build = root / {"hip": "build-hip", "metal": "build-metal", "intel": "build-sycl"}.get(backend, "build")
+    try:
+        stamp = json.loads((build / "MAYA-BUILD.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None                       # (nothing was ever built here: the start compiles, or fails on its own)
+    try:
+        import setup as S                 # (the one source-hash function - setup.py runs nothing on import)
+        src = S.source_hash(S.ENGINE_SOURCES)
+    except Exception:
+        return None
+    if not src or stamp.get("src") == src:
+        return None
+    me = "START-SAGUARO.bat" if os.name == "nt" else "./saguaro.sh"
+    return (f"the engine was compiled from a source this folder does not have any more (the build's stamp says "
+            f"{stamp.get('src')}, the folder is at {src}): run {me} --update, then restart this server")
 
 
 def git(root, *args, timeout=60):
@@ -76,6 +139,10 @@ class Updater:
         self.state = None                  # {"state": "updating" | "failed", "to", "started", "error"}
         self.thread = None
         self.held = {}                     # tag -> this checkout already holds that release (asked of git once)
+        try:
+            self.channel = channel(root)   # release / beta <branch> / commit: the About says it, and a beta
+        except Exception:                  #  updates stay within its branch (the owner's rule, 12-04)
+            self.channel = {"channel": None}
 
     # ---------------------------------------------------------------- is there a newer release
     def enabled(self) -> bool:
@@ -90,6 +157,9 @@ class Updater:
 
     def _fetch_latest(self):
         repo = origin_repo(self.root) if (self.root / ".git").exists() else REPO
+        if (self.channel or {}).get("channel") == "beta":
+            self._fetch_branch(repo)       # (a beta / development branch: the newest code is the branch's tip)
+            return
         req = urllib.request.Request(f"https://api.github.com/repos/{repo}/releases/latest",
                                      headers={"Accept": "application/vnd.github+json",
                                               "User-Agent": f"saguaro/{self.current or '?'}"})
@@ -120,6 +190,39 @@ class Updater:
             self.error = f"GitHub could not be reached ({getattr(e, 'reason', None) or e})"
             self.next_check = time.time() + RETRY_AFTER
 
+    def _fetch_branch(self, repo: str):
+        """A beta / development channel: the newest code is the branch's tip on origin - the same update the release
+        path does, only the ref differs (the owner's rule, 12-04).  The version shown is the branch's own VERSION
+        line (a prerelease says so, e.g. 1.2.17-rc1 / -dev), else the commit."""
+        b = self.channel.get("branch")
+        try:
+            r = git(self.root, "fetch", "origin", b, timeout=600)
+            if r.returncode:
+                raise RuntimeError(f"git fetch failed: {last_line(r.stderr)}")
+            tip = git(self.root, "rev-parse", "FETCH_HEAD", timeout=20).stdout.strip()
+            head = git(self.root, "rev-parse", "HEAD", timeout=20).stdout.strip()
+            # (only when this folder is strictly behind the branch's tip: a commit of its own, or a divergence,
+            #  is not an update - the by-hand line says so)
+            behind = bool(tip) and tip != head and \
+                git(self.root, "merge-base", "--is-ancestor", head, tip, timeout=20).returncode == 0
+            if not behind:
+                self.latest = None
+                self.error = None
+                self.checked = time.time()
+                self.next_check = self.checked + CHECK_EVERY
+                return
+            ver = git(self.root, "show", "FETCH_HEAD:VERSION", timeout=20).stdout.strip()
+            subj = git(self.root, "log", "-1", "--format=%s", "FETCH_HEAD", timeout=20).stdout.strip()
+            self.latest = {"version": ver or tip[:9], "tag": tip[:9], "summary": subj[:300], "published": None,
+                           "url": f"https://github.com/{repo}/commit/{tip}" if repo else None,
+                           "repo": repo, "branch": b}
+            self.error = None
+            self.checked = time.time()
+            self.next_check = self.checked + CHECK_EVERY
+        except (OSError, subprocess.SubprocessError, RuntimeError) as e:
+            self.error = f"origin could not be reached ({e})"
+            self.next_check = time.time() + RETRY_AFTER
+
     def holds(self, tag: str) -> bool:
         """This checkout is already at the release `tag` or past it (the tag's commit is in HEAD's history).  A release
         whose VERSION file was left at the one before (v1.1.86's) would else be offered again after every update, each
@@ -135,6 +238,8 @@ class Updater:
         return self.held[tag]
 
     def newer(self) -> bool:
+        if (self.channel or {}).get("channel") == "beta":
+            return bool(self.latest)       # (the branch's tip is ahead of HEAD: _fetch_branch said so)
         cur, new = vtuple(self.current), vtuple(self.latest and self.latest["version"])
         return bool(cur and new and new > cur) and not self.holds(self.latest.get("tag") or "")
 
@@ -160,7 +265,7 @@ class Updater:
         why = self.blocker() if newer else None
         state = dict(self.state) if self.state else None
         return {"current": self.current, "current_label": self.label, "enabled": self.enabled(),
-                "latest": self.latest, "newer": newer,
+                "latest": self.latest, "newer": newer, "channel": self.channel,
                 "checked": self.checked or None, "error": self.error, "no_releases": self.no_releases,
                 "can_update": newer and why is None,
                 "blocker": why, "state": state,
@@ -189,16 +294,30 @@ class Updater:
     def _update(self, svc, tag: str):
         with svc.fifo:                                  # the request in flight finishes first
             print(f"[saguaro] updating Saguaro to {tag} ...", flush=True)
+            beta = (self.channel or {}).get("channel") == "beta"
             before = None
             try:
                 before = git(self.root, "rev-parse", "HEAD", timeout=20).stdout.strip()
-                r = git(self.root, "fetch", "--tags", "origin", timeout=600)
-                if r.returncode:
-                    raise RuntimeError(f"git fetch failed: {last_line(r.stderr)}")
-                r = git(self.root, "merge", "--ff-only", f"refs/tags/{tag}", timeout=120)
-                if r.returncode:
-                    raise RuntimeError(f"this folder can't move straight to {tag} ({last_line(r.stderr)}); "
-                                       "update it by hand: git pull")
+                if beta:                                # (a beta / development branch: fast-forward to its tip)
+                    r = git(self.root, "fetch", "origin", self.channel["branch"], timeout=600)
+                    if r.returncode:
+                        raise RuntimeError(f"git fetch failed: {last_line(r.stderr)}")
+                    if git(self.root, "merge-base", "--is-ancestor", "HEAD", "FETCH_HEAD",
+                           timeout=20).returncode != 0:
+                        raise RuntimeError("this folder has commits the branch does not have (git pull, or set "
+                                           "them aside, then update again)")
+                    r = git(self.root, "merge", "--ff-only", "FETCH_HEAD", timeout=120)
+                    if r.returncode:
+                        raise RuntimeError(f"this folder can't move straight to the branch's tip "
+                                           f"({last_line(r.stderr)}); update it by hand: git pull")
+                else:
+                    r = git(self.root, "fetch", "--tags", "origin", timeout=600)
+                    if r.returncode:
+                        raise RuntimeError(f"git fetch failed: {last_line(r.stderr)}")
+                    r = git(self.root, "merge", "--ff-only", f"refs/tags/{tag}", timeout=120)
+                    if r.returncode:
+                        raise RuntimeError(f"this folder can't move straight to {tag} ({last_line(r.stderr)}); "
+                                           "update it by hand: git pull")
             except (OSError, subprocess.SubprocessError, RuntimeError) as e:
                 err = str(e)
                 print(f"[saguaro] the update did not happen: {err}", flush=True)
