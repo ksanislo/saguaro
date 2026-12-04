@@ -48,7 +48,7 @@ Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [set
 | ERNIE-5.5-Flash | | ✓ | | |
 
 <sub>Our test machines, run before every release; an empty cell means not verified yet, not that it won't run - how fast each one runs each model: **[Speeds](docs/SPEEDS.md)**. The engines also build for other NVIDIA and AMD cards and Windows -
-see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md).</sub>
+see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md). Have one of these machines and a new release: [here is what to test and send](docs/TESTING.md).</sub>
 
 <details>
 <summary><b>See it run</b> - <code>./saguaro.sh monitor</code> on the 4x T4</summary>

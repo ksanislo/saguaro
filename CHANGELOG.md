@@ -40,9 +40,15 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   Models link. `--key-file <the install's key file>` proves that install's key against `/v1/models` and
   never prints it. A server with no model loaded passes the same way a loaded one does - its idle state
   (the app, or the loading screen while the engine comes up) is no error; a PC with no browser prints SKIP
-  and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
-  recorded console and network logs and runs the check against the shipped static page where a browser
-  exists.
+   and exits 0. `docs/RELEASE-CHECKS.md` carries the line; `tools/card_tests/test_page_load.py` judges
+   recorded console and network logs and runs the check against the shipped static page where a browser
+   exists.
+- **A tester's checklist:** `docs/TESTING.md` is the half hour a new release needs from your machine and exactly
+  what to send back - `--report`, a `--bench` per model, a long conversation near the chosen context (Qwen4
+  sets its K/V aside up front, so a card can run short there), one picture, your usual client with a tool call
+  and thinking on - and what to paste when something fails (the setup's lines, the engine log's last ~20, the
+  oomd kill on a low-RAM box). Windows and mixed-card machines have their own parts; a **Test report** issue
+  template asks for the same fields. The README's Tested on and the setup guide link the page.
 
 ### Saguaro 1.2.8 (2026-12-02)
 
