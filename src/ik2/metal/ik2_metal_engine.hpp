@@ -462,6 +462,8 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
     {
         const gguf::Tensor* ti = f.info("output.weight");
         c_.n_rows = (int) (ti->elements() / C);
+        // (the head computes the real rows only: the padding rows past the unpadded vocab are never a token)
+        if (c_.n_vocab > 0 && c_.n_vocab < c_.n_rows) c_.n_rows = c_.n_vocab;
     }
     if (mref::row_bytes(tyembd_, (int) C) == 0 || mref::row_bytes(tyoutw_, (int) C) == 0) {
         err = "token_embd / output: not a decoded type";
