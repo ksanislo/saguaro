@@ -63,7 +63,9 @@ builds `vision-qfn` beside the engine against the same libllama / libmtmd and ru
 gets `--vision` and its plan leaves the reader's ~1.2 GB out (`--beside-gib 1.2`). UD-IQ3_XXS at 256K still keeps every
 expert on the GPU. On an M2 Max 32 GB an 800 x 600 picture (475 picture tokens) is read in about 0.75 s, the prompt at
 about 500 tokens/s, and the answer comes at the same ~45-63 tokens/s as text. The engine's greedy tokens match llama.cpp's
-own mtmd path. A conversation with pictures is parked in RAM, but it is not saved to `var/sessions` yet.
+own mtmd path. A conversation with pictures is parked in RAM and saved to `var/sessions` like any other.
+Each picture is saved with its place, its grid and its key, so a later turn reuses the saved conversation only when
+it has the same pictures in the same places. A different picture is read again from where it starts.
 
 **Drafting (Qwen4):** with every expert on the GPU the setup adds `--mtp 1`: a conversation decoding alone drafts one
 token a step with the MTP block inside the model file (`blk.40`, llama.cpp's MTP draft context) and checks it in a
