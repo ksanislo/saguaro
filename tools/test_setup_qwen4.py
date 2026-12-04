@@ -36,7 +36,8 @@ def released(*keys):
 def args(**kw):
     base = dict(model=maya.QWEN4, qwen4_key=None, model_dir=None, models_dir=None, gguf_dir=None, draft=None,
                 backend="cuda", yes=True, check=False, port=None, host=None, api_key=None, env=[], context=None,
-                gpus=None, gpu=None, nvcc=None, repack=False, parallel=None, drafting=None, vram_reserve_mib=None)
+                gpus=None, gpu=None, nvcc=None, repack=False, parallel=None, drafting=None, vram_reserve_mib=None,
+                qwen4_quant=None)
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -52,7 +53,7 @@ class Catalog(unittest.TestCase):
             for q, e in m["quants"].items():
                 self.assertEqual(q, e["type"].lower(), k)
                 if F.published(k):                                   # (the model, then its n-gram table)
-                    self.assertEqual(len(e["files"]), 2, q)
+                    self.assertEqual(len(e["files"]), 1 if e.get("engram_bytes") else 2, q)
                     self.assertTrue(all(len(v[1]) == 64 for v in e["files"].values()), q)
                 else:
                     self.assertGreater(e["bpw"], 1)
@@ -77,8 +78,11 @@ class Catalog(unittest.TestCase):
                          ("Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", 24719106144))
         self.assertEqual(F.files("35b-a3b", "ud-q4_k_xl")[1][1], 11520258240)
         self.assertEqual(F.files("35b-a3b", "ud-q6_k_xl")[1][1], 21760487616)   # (its Q8_0 table)
-        self.assertIn("ud-iq2_xxs", F.offered("35b-a3b"))
-        self.assertNotIn("ud-iq1_s", F.offered("35b-a3b"))
+        self.assertEqual(F.offered("35b-a3b"), ["ud-iq1_m", "ud-iq2_xxs", "ud-iq2_m", "ud-iq3_xxs", "ud-q4_k_xl",
+                                                "ud-q6_k", "q8_0"])
+        q8 = m["quants"]["q8_0"]                                         # (ggml-org's one file, its table inside)
+        self.assertEqual((q8["repo"], list(q8["files"])), ("ggml-org/Qwen4-35B-A3B-GGUF", ["Qwen4-35B-A3B-Q8_0.gguf"]))
+        self.assertEqual(q8["files"]["Qwen4-35B-A3B-Q8_0.gguf"][0], 59402710432)
         self.assertEqual((m["geometry"]["num_experts"], m["geometry"]["num_experts_per_tok"]), (256, 8))
         self.assertFalse(m["drafting"] or m["pictures"])
         self.assertIn("mtp-Qwen4-35B-A3B-Q8_0.gguf", m["mtp"]["files"])
@@ -179,6 +183,86 @@ class Fit(unittest.TestCase):
         self.assertIn("Qwen4-27B Q8_0", t)
 
 
+class Ladder(unittest.TestCase):
+    """The quant menu: one row per card size, each picked by the fit (model file + K/V at the default context +
+    buffers + reserve on one card; the n-gram table in RAM), and the default per card."""
+    CARDS = {8: 7.6, 12: 11.6, 16: 15.6, 20: 19.6, 24: 23.6, 32: 31.6}   # (what a card of that size reports, GB)
+
+    def test_each_tier_pick_fits_its_card(self):
+        for q in F.offered("35b-a3b"):
+            card = F.ladder_card("35b-a3b", q)
+            if card is None:
+                continue
+            f = F.fit("35b-a3b", q, [self.CARDS[card]], 96)
+            self.assertTrue(f["runs"] and f["where"] in ("vram", "ram"), (q, f))
+            if card >= 12:                                            # (8 GB: the smallest, part of it in RAM)
+                self.assertLessEqual(f["spill_gib"], F.SPILL_GIB, (q, f))
+            bigger = F.offered("35b-a3b")[F.offered("35b-a3b").index(q) + 1]
+            if F.ladder_card("35b-a3b", bigger):                       # (the next row is too big for this card)
+                self.assertTrue(F.fit("35b-a3b", bigger, [self.CARDS[card]], 96)["spill_gib"] > 0, (q, bigger))
+
+    def test_whole_on_the_card_where_the_ladder_says(self):
+        for q, card in (("ud-iq3_xxs", 20), ("ud-q6_k", 32)):
+            self.assertEqual(F.fit("35b-a3b", q, [self.CARDS[card]], 96)["where"], "vram", q)
+
+    def test_default_per_card(self):
+        want = {8: "ud-q4_k_xl", 12: "ud-iq2_xxs", 16: "ud-iq3_xxs", 20: "ud-iq3_xxs", 24: "ud-q4_k_xl",
+                32: "ud-q6_k"}
+        for card, q in want.items():
+            self.assertEqual(F.best_quant("35b-a3b", [self.CARDS[card]], 96), q, card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-iq2_m")          # (a Tesla T4)
+        self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
+        self.assertIsNone(F.best_quant("35b-a3b", [24.0], 32, "metal"))
+
+    def test_q8_0_one_file_table_inside(self):
+        f = F.fit("35b-a3b", "q8_0", [23.6], 96)
+        self.assertAlmostEqual(f["engram_gib"], 21760487616 / F.GIB, places=1)
+        self.assertAlmostEqual(f["weights_gib"], (59402710432 - 21760487616) / F.GIB, places=1)
+        self.assertEqual(f["where"], "ram")
+
+    def test_aliases(self):
+        for name, q in (("q4", "ud-q4_k_xl"), ("Q8", "q8_0"), ("UD-IQ2_M", "ud-iq2_m"), ("ud-q6_k", "ud-q6_k"),
+                        ("Q8_0", "q8_0"), ("q9", None)):
+            self.assertEqual(F.resolve_quant("35b-a3b", name), q, name)
+        self.assertEqual(Q.resolve("qwen4-35b-a3b-q8"), ("qwen4", "35b-a3b-q8_0"))
+
+    def test_menu_rows(self):
+        seen = {}
+
+        def choose(title, intro, rows, default, yes):
+            seen[title] = (rows, default)
+            return default
+        with mock.patch.object(maya, "choose", choose):
+            got = maya.qwen4_choice(args(qwen4_key=None), {}, [{"vram_gb": 15.6}], 96, "cuda")
+        rows, default = seen["Which quant?"]
+        self.assertEqual(len(rows), 7)
+        self.assertEqual(got, ("35b-a3b", "ud-iq3_xxs"))
+        self.assertEqual(rows[default][1], "recommended")
+        labels = [r[0] for r in rows]
+        self.assertEqual(labels[4], "UD-Q4_K_XL - 36.2 GB download, for 24 GB cards (~5.7 bits a weight)")
+        self.assertEqual(labels[6], "Q8_0 - 59.4 GB download, the most accurate, experts beside the card in RAM "
+                                    "(KLD 0.036 (94.0 % same top token, ggml-org's README))")
+        self.assertIn("for 8 GB cards", labels[0])
+        self.assertEqual(rows[1][1], "all of it on this card")                    # (UD-IQ2_XXS on 16 GB)
+
+    def test_flag(self):
+        self.assertEqual(maya.qwen4_choice(args(qwen4_quant="q8"), {}, [], 0, "cuda"), ("35b-a3b", "q8_0"))
+        self.assertEqual(maya.choose_family(args(model=None, qwen4_quant="q4"), {}), "qwen4")
+        with mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.qwen4_choice(args(qwen4_quant="q9"), {}, [], 0, "cuda")
+        self.assertIn("--qwen4-quant q9", f.call_args[0][0])
+
+    def test_q8_downloads_from_ggml_org(self):
+        ent = maya.qwen4_entry("35b-a3b", "quant", "q8_0")
+        self.assertEqual((ent["repo"], ent["folder"], ent["revision"]),
+                         ("ggml-org/Qwen4-35B-A3B-GGUF", "", "139730111990ae9f6dee8c4660d15a3b7a127c95"))
+        self.assertIn("ggml-org/Qwen4-35B-A3B-GGUF/resolve/139730111990ae9f6dee8c4660d15a3b7a127c95/"
+                      "Qwen4-35B-A3B-Q8_0.gguf", maya.file_url(ent, "Qwen4-35B-A3B-Q8_0.gguf"))
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-Q4_K_XL/",
+                      maya.file_url(maya.qwen4_entry("35b-a3b", "quant", "ud-q4_k_xl"),
+                                    "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
+
+
 class Names(unittest.TestCase):
     CFG = {"exe": "/b/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
            "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b",
@@ -244,12 +328,11 @@ class Setup(unittest.TestCase):
             return default
         with released("27b"), mock.patch.object(maya, "choose", choose):
             got = maya.qwen4_choice(args(), {}, [{"vram_gb": 15}], 64, "cuda")
-        self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))
+        self.assertEqual(got, ("35b-a3b", "ud-iq2_m"))                  # (a 15 GB card: its ladder row)
         self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-27B"])
         rows = seen[1][1]
         self.assertEqual(rows[seen[1][2]][1], "recommended")
-        self.assertEqual(rows[seen[1][2]][0], "UD-Q4_K_XL (24.7 GB + 11.5 GB n-gram table)")
-        self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ2_XXS"], "all of it in VRAM")
+        self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ2_XXS"], "all of it on this card")
 
     def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, **kw):
         with tempfile.TemporaryDirectory() as t:

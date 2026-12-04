@@ -371,21 +371,20 @@ it stays in RAM / the page cache and never takes VRAM - with too little RAM it i
 repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...) to swap in by hand;
 no quant needs them.
 
-| Files (`--model qwen4-35b-a3b-<quant>`) | Model + n-gram table | |
-| --- | ---: | --- |
-| UD-IQ1_M | 10.8 + 11.5 GB | the smallest |
-| UD-IQ2_XXS | 11.9 + 11.5 GB | all of it on one 16 GB card (T4, RX 9070 XT) |
-| UD-IQ2_M | 15.1 + 11.5 GB | |
-| UD-IQ3_XXS | 17.2 + 11.5 GB | |
-| UD-Q3_K_XL | 19.4 + 11.5 GB | |
-| UD-IQ4_XS | 20.5 + 11.5 GB | all of it on a 24 GB card (P40) |
-| **UD-Q4_K_XL** | 24.7 + 11.5 GB | the default |
-| UD-Q5_K_XL | 27.8 + 15.4 GB | |
-| UD-Q6_K_XL | 30.5 + 21.8 GB | |
-| UD-Q8_K_XL | 40.5 + 21.8 GB | |
+The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`; the default is
+the best row that fits this PC's card, else UD-Q4_K_XL with the experts that do not fit computed on the CPU):
 
-(The repo's other quants - UD-IQ1_S, UD-IQ2_XS, UD-IQ2_S, UD-IQ3_S, UD-IQ4_NL, UD-Q2_K_XL, UD-Q4_K_S, UD-Q4_K_M,
-UD-Q5_K_S, UD-Q5_K_M, UD-Q6_K - are taken by their id too, not listed in the question.)
+| Files | Download | Picked for | Quality |
+| --- | ---: | --- | --- |
+| UD-IQ1_M | 22.3 GB | 8 GB cards (part of it in RAM) | ~2.5 bits a weight |
+| UD-IQ2_XXS | 23.4 GB | 12 GB cards | ~2.7 bits |
+| UD-IQ2_M | 26.6 GB | 16 GB cards (T4, RX 9070 XT) | ~3.4 bits |
+| UD-IQ3_XXS | 28.7 GB | 20 GB cards, whole | ~3.9 bits |
+| **UD-Q4_K_XL** | 36.2 GB | 24 GB cards (P40), the default | ~5.7 bits |
+| UD-Q6_K | 50.9 GB | 32 GB cards, whole | ~6.7 bits |
+| Q8_0 ([ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), one file) | 59.4 GB | the most accurate; experts beside the card in RAM | KLD 0.036, 94.0 % same top token (ggml-org) |
+
+Every other quant of unsloth's repo is taken by its name too (`--qwen4-quant UD-Q5_K_XL`).
 
 Where each one fits (`python tools/qwen4_fit.py --table`; the files' sizes - VRAM: every expert on the card; VRAM + RAM:
 the experts that do not fit computed on the CPU from RAM; slow (SSD): some experts read from the SSD; -: does not fit):
@@ -396,12 +395,9 @@ the experts that do not fit computed on the CPU from RAM; slow (SSD): some exper
 | Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
 | Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
 | Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-Q3_K_XL (19.4 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ4_XS (20.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
 | Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B UD-Q5_K_XL (27.8 + 15.4 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B UD-Q6_K_XL (30.5 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B UD-Q8_K_XL (40.5 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B Q8_0 (37.6 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
 | Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |

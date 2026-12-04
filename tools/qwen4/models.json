@@ -1,5 +1,5 @@
 {
- "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each quant a folder of two files, the model and its n-gram (engram) table, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower (\"pictures\": false until a Qwen4 reader exists); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver.",
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files (ggml-org's Q8_0: one file, its table inside - \"engram_bytes\"), the model and its n-gram (engram) table, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower (\"pictures\": false until a Qwen4 reader exists); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant.",
  "llama_cpp": {
   "pr": 33626,
   "repo": "https://github.com/ggml-org/llama.cpp",
@@ -67,7 +67,6 @@
     "ud-iq1_s": {
      "type": "UD-IQ1_S",
      "folder": "UD-IQ1_S",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-IQ1_S-00001-of-00002.gguf": [
        9752076384,
@@ -82,7 +81,6 @@
     "ud-iq1_m": {
      "type": "UD-IQ1_M",
      "folder": "UD-IQ1_M",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf": [
        10825818208,
@@ -97,7 +95,6 @@
     "ud-iq2_xxs": {
      "type": "UD-IQ2_XXS",
      "folder": "UD-IQ2_XXS",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf": [
        11876524128,
@@ -112,7 +109,6 @@
     "ud-iq2_xs": {
      "type": "UD-IQ2_XS",
      "folder": "UD-IQ2_XS",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-IQ2_XS-00001-of-00002.gguf": [
        12954108000,
@@ -127,7 +123,6 @@
     "ud-iq2_s": {
      "type": "UD-IQ2_S",
      "folder": "UD-IQ2_S",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-IQ2_S-00001-of-00002.gguf": [
        14020075616,
@@ -142,7 +137,6 @@
     "ud-iq2_m": {
      "type": "UD-IQ2_M",
      "folder": "UD-IQ2_M",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-IQ2_M-00001-of-00002.gguf": [
        15092736096,
@@ -157,7 +151,6 @@
     "ud-q2_k_xl": {
      "type": "UD-Q2_K_XL",
      "folder": "UD-Q2_K_XL",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q2_K_XL-00001-of-00002.gguf": [
        16161538144,
@@ -172,7 +165,6 @@
     "ud-iq3_xxs": {
      "type": "UD-IQ3_XXS",
      "folder": "UD-IQ3_XXS",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf": [
        17214963808,
@@ -187,7 +179,6 @@
     "ud-iq3_s": {
      "type": "UD-IQ3_S",
      "folder": "UD-IQ3_S",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-IQ3_S-00001-of-00002.gguf": [
        18288935008,
@@ -202,7 +193,6 @@
     "ud-q3_k_xl": {
      "type": "UD-Q3_K_XL",
      "folder": "UD-Q3_K_XL",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-Q3_K_XL-00001-of-00002.gguf": [
        19360743520,
@@ -217,7 +207,6 @@
     "ud-iq4_xs": {
      "type": "UD-IQ4_XS",
      "folder": "UD-IQ4_XS",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-IQ4_XS-00001-of-00002.gguf": [
        20516282464,
@@ -232,7 +221,6 @@
     "ud-iq4_nl": {
      "type": "UD-IQ4_NL",
      "folder": "UD-IQ4_NL",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-IQ4_NL-00001-of-00002.gguf": [
        21581766752,
@@ -247,7 +235,6 @@
     "ud-q4_k_s": {
      "type": "UD-Q4_K_S",
      "folder": "UD-Q4_K_S",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q4_K_S-00001-of-00002.gguf": [
        22655508576,
@@ -262,7 +249,6 @@
     "ud-q4_k_m": {
      "type": "UD-Q4_K_M",
      "folder": "UD-Q4_K_M",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf": [
        23664328800,
@@ -277,7 +263,6 @@
     "ud-q4_k_xl": {
      "type": "UD-Q4_K_XL",
      "folder": "UD-Q4_K_XL",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf": [
        24719106144,
@@ -292,7 +277,6 @@
     "ud-q5_k_s": {
      "type": "UD-Q5_K_S",
      "folder": "UD-Q5_K_S",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q5_K_S-00001-of-00002.gguf": [
        25898205792,
@@ -307,7 +291,6 @@
     "ud-q5_k_m": {
      "type": "UD-Q5_K_M",
      "folder": "UD-Q5_K_M",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q5_K_M-00001-of-00002.gguf": [
        27017822816,
@@ -322,7 +305,6 @@
     "ud-q5_k_xl": {
      "type": "UD-Q5_K_XL",
      "folder": "UD-Q5_K_XL",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-Q5_K_XL-00001-of-00002.gguf": [
        27838636640,
@@ -337,7 +319,6 @@
     "ud-q6_k": {
      "type": "UD-Q6_K",
      "folder": "UD-Q6_K",
-     "offer": false,
      "files": {
       "Qwen4-35B-A3B-UD-Q6_K-00001-of-00002.gguf": [
        29186981984,
@@ -352,7 +333,6 @@
     "ud-q6_k_xl": {
      "type": "UD-Q6_K_XL",
      "folder": "UD-Q6_K_XL",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-Q6_K_XL-00001-of-00002.gguf": [
        30450999392,
@@ -367,7 +347,6 @@
     "ud-q8_k_xl": {
      "type": "UD-Q8_K_XL",
      "folder": "UD-Q8_K_XL",
-     "offer": true,
      "files": {
       "Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf": [
        40530169952,
@@ -378,9 +357,61 @@
        "537fac733dd303202d4d13e517fd27eb0726b4e6452a45ae6540fa5db067ba0e"
       ]
      }
+    },
+    "q8_0": {
+     "type": "Q8_0",
+     "folder": "",
+     "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
+     "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95",
+     "files": {
+      "Qwen4-35B-A3B-Q8_0.gguf": [
+       59402710432,
+       "346e63634df663c8356105ced2f1df51d477f6327b7e5591fb293fca817d23b0"
+      ]
+     },
+     "engram_bytes": 21760487616,
+     "kld": "0.036 (94.0 % same top token, ggml-org's README)"
     }
    },
    "default_quant": "ud-q4_k_xl",
+   "ladder": [
+    {
+     "quant": "ud-iq1_m",
+     "card_gb": 8
+    },
+    {
+     "quant": "ud-iq2_xxs",
+     "card_gb": 12
+    },
+    {
+     "quant": "ud-iq2_m",
+     "card_gb": 16
+    },
+    {
+     "quant": "ud-iq3_xxs",
+     "card_gb": 20
+    },
+    {
+     "quant": "ud-q4_k_xl",
+     "card_gb": 24
+    },
+    {
+     "quant": "ud-q6_k",
+     "card_gb": 32
+    },
+    {
+     "quant": "q8_0",
+     "card_gb": null
+    }
+   ],
+   "aliases": {
+    "q4": "ud-q4_k_xl",
+    "q6": "ud-q6_k",
+    "q8": "q8_0",
+    "q2": "ud-iq2_m",
+    "q3": "ud-iq3_xxs",
+    "q1": "ud-iq1_m"
+   },
    "mtp": {
     "folder": "MTP",
     "files": {

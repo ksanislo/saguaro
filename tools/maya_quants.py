@@ -296,6 +296,9 @@ def qwen4_resolve(low: str) -> tuple | None:
             for q, qe in e["quants"].items():
                 if low in (f"{head}-{q}", f"{head}-{qe['type'].lower()}"):
                     return "qwen4", f"{m}-{q}"
+            for al, q in (e.get("aliases") or {}).items():   # (qwen4-35b-a3b-q4, -q8)
+                if low == f"{head}-{al}":
+                    return "qwen4", f"{m}-{q}"
     return None
 
 

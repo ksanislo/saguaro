@@ -75,8 +75,25 @@ def files(key: str, quant: str) -> list:
 
 
 def offered(key: str) -> list:
-    """The quants the setup's question lists (a published quant marked "offer": false is taken by its id only)."""
-    return [q for q, e in model(key)["quants"].items() if e.get("offer", True)]
+    """The quants the setup's question lists: the model's "ladder" (one per card size), else every quant; the rest
+    are taken by their id."""
+    lad = model(key).get("ladder")
+    return [r["quant"] for r in lad] if lad else list(model(key)["quants"])
+
+
+def ladder_card(key: str, quant: str):
+    """The card size (GB) a ladder row is picked for, None for one picked for quality (Q8_0)."""
+    return next((r["card_gb"] for r in model(key).get("ladder") or [] if r["quant"] == quant), None)
+
+
+def resolve_quant(key: str, name: str) -> str | None:
+    """A quant by its key, its type ("UD-Q4_K_XL", "Q8_0") or an alias ("q4", "q8"), any case; None if unknown."""
+    m, low = model(key), str(name or "").strip().lower()
+    if low in m["quants"]:
+        return low
+    if low in (m.get("aliases") or {}):
+        return m["aliases"][low]
+    return next((q for q, e in m["quants"].items() if e["type"].lower() == low), None)
 
 
 def file_name(key: str, quant: str) -> str:
@@ -86,14 +103,17 @@ def file_name(key: str, quant: str) -> str:
 
 
 def engram_gib(key: str, quant: str) -> float:
-    """The quant's n-gram (engram) table: its shard 2, read on demand from RAM / the page cache, never VRAM."""
-    return sum(f[1] for f in files(key, quant)[1:]) / GIB
+    """The quant's n-gram (engram) table: its shard 2 (or "engram_bytes" of a one-file quant), read on demand from
+    RAM / the page cache, never VRAM."""
+    inside = model(key)["quants"][quant].get("engram_bytes")
+    return (inside if inside else sum(f[1] for f in files(key, quant)[1:])) / GIB
 
 
 def quant_bytes(key: str, quant: str) -> float:
     """What a quant is ordered by: its model file's size, else its nominal bits."""
     fs = files(key, quant)
-    return fs[0][1] if fs else model(key)["quants"][quant]["bpw"] * 1e9
+    return fs[0][1] - (model(key)["quants"][quant].get("engram_bytes") or 0) if fs else \
+        model(key)["quants"][quant]["bpw"] * 1e9
 
 
 def weights_gib(key: str, quant: str, gguf: Path | None = None) -> float:
@@ -101,7 +121,7 @@ def weights_gib(key: str, quant: str, gguf: Path | None = None) -> float:
     if gguf is not None and Path(gguf).is_file():
         return Path(gguf).stat().st_size / GIB
     if files(key, quant):
-        return files(key, quant)[0][1] / GIB
+        return quant_bytes(key, quant) / GIB
     m = model(key)
     return m["params_b"] * 1e9 * m["quants"][quant]["bpw"] / 8 / GIB
 
@@ -218,6 +238,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     if ram_gb and ram_gb < dense + RAM_SYSTEM_GIB:
         return {**out, "runs": False, "where": None,
                 "why": f"{name} needs at least {dense + RAM_SYSTEM_GIB:.0f} GB of RAM ({ram_gb:.0f} here)"}
+    out["spill_gib"] = round(max(0.0, experts - room), 2)   # (experts computed on the CPU from RAM)
     left = tier - max(0.0, experts - room)             # (RAM left for the n-gram table after the experts)
     table = "" if not eg else (f"; its {eg:.0f} GB n-gram table in RAM" if left >= eg else
                                f"; its {eg:.0f} GB n-gram table read from the SSD on demand")
@@ -254,9 +275,27 @@ def layer_split(key: str, cards: list) -> str | None:
     return ",".join(str(b) for b in out)
 
 
+SPILL_GIB = 3.0                                       # (a ladder row "fits" a card with at most this much on the CPU)
+
+
+def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str:
+    """The ladder's default for these cards: its best row that fits the card - whole, or with at most SPILL_GIB of
+    experts on the CPU - else the model's default (UD-Q4_K_XL, the experts that do not fit in RAM)."""
+    rows = sorted(offered(key), key=lambda q: quant_bytes(key, q), reverse=True)
+    for q in rows:
+        f = fit(key, q, cards, ram_gb, backend)
+        if f["runs"] and f["where"] != "ssd" and f.get("spill_gib", 0.0) <= SPILL_GIB:
+            return q
+    return model(key)["default_quant"]
+
+
 def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     """The quant the setup recommends: the largest offered one up to the model's default that runs without the
-    SSD (the default itself where it does - a larger one only by choice), else the smallest that runs, else None."""
+    SSD (the default itself where it does - a larger one only by choice), else the smallest that runs, else None.
+    A model with a quant ladder: ladder_default."""
+    if model(key).get("ladder"):
+        return ladder_default(key, cards, ram_gb, backend) if fit(key, model(key)["default_quant"], cards, ram_gb,
+                                                                  backend)["why"] != NO_METAL else None
     top = quant_bytes(key, model(key)["default_quant"])
     qs = sorted((q for q in offered(key) if quant_bytes(key, q) <= top), key=lambda q: quant_bytes(key, q),
                 reverse=True)

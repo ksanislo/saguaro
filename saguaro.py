@@ -2518,6 +2518,8 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
 def choose_family(a, prev: dict) -> str:
     """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
     is the default."""
+    if getattr(a, "qwen4_quant", None) and not a.model:   # (--qwen4-quant alone names the model too)
+        return "qwen4"
     if a.model:
         return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", LING: "ling", IK2: "ik2",
                 ERNIE: "ernie", QWEN4: "qwen4"}.get(a.model, "glm")
@@ -9472,6 +9474,16 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     quants (the largest that runs without the SSD the default)."""
     key = getattr(a, "qwen4_key", None) or Q.qwen4_key(prev or {})
     own = bool(getattr(a, "gguf_dir", None))           # (a GGUF of the user's own: released or not)
+    given = getattr(a, "qwen4_quant", None)            # (--qwen4-quant: a key, a type or an alias, q4 / q8)
+    if given:
+        m = Q.qwen4_split(key)[0] if key else None
+        m = m or (Q4F.released() or [None])[0]
+        q = Q4F.resolve_quant(m, given) if m else None
+        if q is None:
+            fail(f"--qwen4-quant {given}: not a quant of {Q4F.model(m)['name'] if m else QWEN4}",
+                 "one of " + ", ".join(Q4F.model(m)["quants"][x]["type"] for x in Q4F.offered(m)) if m else
+                 "a released Qwen4 model")
+        key = f"{m}-{q}"
     if key:
         m, q = Q.qwen4_split(key)
         if m is None:
@@ -9494,15 +9506,34 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     e = Q4F.model(m)
     qs = Q4F.offered(m)
     default = Q4F.best_quant(m, vram, ram, backend) or e["default_quant"]
-    rows = []
-    for q in qs:
-        f = Q4F.fit(m, q, vram, ram, backend)
-        eg = Q4F.engram_gib(m, q)
-        rows.append((f"{e['quants'][q]['type']} ({f['weights_gib'] * 1.073741824:.1f} GB" +
-                     (f" + {eg * 1.073741824:.1f} GB n-gram table)" if eg else ")"),
-                     "recommended" if q == default else "all of it in VRAM" if f.get("where") == "vram" else
-                     None if f["runs"] else "does not fit here", f["why"]))
-    return m, qs[choose("Which quant?", [f"{e['name']}'s files:"], rows, qs.index(default), a.yes)]
+    rows = [qwen4_quant_row(m, q, vram, ram, backend, q == default) for q in qs]
+    return m, qs[choose("Which quant?", [f"{e['name']}'s files (one per card size; the n-gram table stays in RAM):"],
+                        rows, qs.index(default), a.yes)]
+
+
+def qwen4_download_gb(m: str, q: str) -> float:
+    """What a quant downloads (GB): its files, and the MTP drafter while drafting is on."""
+    e = Q4F.model(m)
+    gb = sum(f[1] for f in Q4F.files(m, q)) / 1e9
+    if e.get("drafting") and e.get("mtp"):
+        gb += sum(v[0] for v in e["mtp"]["files"].values()) / 1e9
+    return gb
+
+
+def qwen4_quant_row(m: str, q: str, vram: list, ram: float, backend: str, default: bool) -> tuple:
+    """A "Which quant?" row: the files, the download, the card size it is picked for and a quality note (the
+    publisher's KL divergence where it gives one, else its bits per weight from the file's size)."""
+    e = Q4F.model(m)
+    spec = e["quants"][q]
+    f = Q4F.fit(m, q, vram, ram, backend)
+    card = Q4F.ladder_card(m, q)
+    bits = Q4F.quant_bytes(m, q) * 8 / (e["params_b"] * 1e9)
+    quality = f"KLD {spec['kld']}" if spec.get("kld") else f"~{bits:.1f} bits a weight"
+    label = f"{spec['type']} - {qwen4_download_gb(m, q):.1f} GB download, " + \
+        (f"for {card} GB cards" if card else "the most accurate, experts beside the card in RAM") + f" ({quality})"
+    note = "recommended" if default else "all of it on this card" if f.get("where") == "vram" else \
+        None if f["runs"] else "does not fit here"
+    return label, note, f["why"]
 
 
 def qwen4_entry(m: str, part: str, q: str | None = None) -> dict:
@@ -9512,9 +9543,10 @@ def qwen4_entry(m: str, part: str, q: str | None = None) -> dict:
     g = e["gguf"]
     spec = e["quants"][q] if part == "quant" else e[part]
     fs = spec["files"]
-    what = {"quant": f"{e['name']} {spec.get('type')}: the model and its n-gram table",
+    g = {**g, **{k: spec[k] for k in ("repo", "revision", "license") if spec.get(k)}}   # (Q8_0: ggml-org's repo)
+    what = {"quant": f"{e['name']} {spec.get('type')}: the model" + (" and its n-gram table" if len(fs) > 1 else ""),
             "mtp": f"{e['name']}'s MTP drafter", "mmproj": f"{e['name']}'s picture tower"}[part]
-    return {"about": f"{what} (unsloth's GGUF, {g.get('license') or e.get('license')})", "format": "qwen4-gguf",
+    return {"about": f"{what} ({g['repo']}, {g.get('license') or e.get('license')})", "format": "qwen4-gguf",
             "repo": g["repo"], "revision": g["revision"], "folder": spec.get("folder", ""),
             "files": {k: v[0] for k, v in fs.items()}, "sha256": {k: v[1] for k, v in fs.items()},
             "download_gb": sum(v[0] for v in fs.values()) / 1e9, "name": e["name"]}
@@ -9788,9 +9820,8 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if files is None:
         return None
     mtp = mmproj = None
-    if Q4F.published(m) and e.get("mtp"):              # 7: the MTP drafter, a file of its own
-        step(7, "the MTP drafter (" + ("drafting on" if e.get("drafting") else
-                                       "kept for later: drafting stays off until the engine reads it") + ")")
+    if Q4F.published(m) and e.get("mtp") and e.get("drafting"):   # 7: the MTP drafter, a file of its own
+        step(7, "the MTP drafter")
         got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                              need=False)
         mtp = got[0] if got else None
@@ -11791,6 +11822,8 @@ def main() -> int:
                     help=f"{IK2_SHOWN}'s files: ud-q4_k_xl (unsloth's GGUF), strata-sq-20 (the original weights, 24 GB "
                          "cards), strata-sq-15 (16 GB cards), strata-sq-10 (12 GB cards) - Strata's packs; the same as "
                          "--model inkling-2-mini-sq-15 ...; not given: the setup picks what fits your cards")
+    ap.add_argument("--qwen4-quant", help="Qwen4's files: a quant's name (UD-Q4_K_XL, Q8_0 ...) or q4 / q8; else asked "
+                    "(the default is the one that fits this PC's card)")
     ap.add_argument("--hy4-quant", choices=list(HY4_QUANTS),
                     help=f"{HY4}'s size: maya-s (experts 2-3 bits, 117 GB of files; measured on 4x Tesla T4), maya-xs "
                          "(2 bits), maya-m, maya-l - the same as --model hy4-flash-maya-s ...")
