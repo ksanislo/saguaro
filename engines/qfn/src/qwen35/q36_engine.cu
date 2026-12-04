@@ -5585,6 +5585,7 @@ struct Serve {
     std::atomic<bool> stop{false};
     // PAUSE (q36_serve_wire.hpp): the cut a STOP makes, armed only while a request holds the control lines; QUIT
     std::atomic<bool> paused{false}, ctl_req{false}, quit{false};
+    std::atomic<int> yield_want{-1};   // `BYIELD <slot>` during a read: give way at its next chunk (request)
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
@@ -5651,7 +5652,8 @@ struct Serve {
                 const int b = std::atoi(it->c_str() + 6);
                 if (b >= 0 && b < (int) slots.size()) slots[(size_t) b].stop = true;
                 it = lines.erase(it);
-            } else if (it->rfind("BYIELD", 0) == 0) {   // (a read here does not give way: the server then goes on)
+            } else if (it->rfind("BYIELD", 0) == 0) {   // a read on the control lines gives way at its next chunk
+                if (ctl_req.load()) yield_want.store(std::atoi(it->c_str() + 6));
                 it = lines.erase(it);
             } else {
                 ++it;
@@ -6775,6 +6777,26 @@ struct Serve {
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
         double beside_ms = 0.0;   // the slots' windows run between its chunks: not this read's time (read_ms=)
+        // BYIELD <ys> (the server: a much shorter request waits): at a chunk boundary the part read so far goes to session
+        // ys (this admission's own slot, or a free one the server reserved), YIELDED <ys> <tokens> + DONE cancel, and the
+        // server sends the prompt again later: it goes on from there (QFN's #656 give-way)
+        int yielded = -1;
+        yield_want.store(-1);
+        auto give_way = [&](int ys, int64_t done) -> bool {
+            const int64_t at = (int64_t) reuse + done;
+            const char* why = nullptr;
+            if (ys < 0 || ys >= E.n_sess) why = "no such slot";
+            else if (adm ? ys != slot : (ys != s && slots[(size_t) ys].active)) why = "the slot is decoding";
+            else if (!ir.imgs.empty()) why = "a prompt with pictures";
+            else if (fresh - done <= std::max<int64_t>(E.tmax, 1024)) why = "less than a chunk left";
+            else if (ys != s && !E.room(ys, at)) why = "no VRAM for the copy";
+            if (why) {
+                std::fprintf(stderr, "saguaro serve: BYIELD %d not taken at %lld of %zu (%s)\n", ys, (long long) at,
+                             ids.size(), why);
+                return false;
+            }
+            return true;
+        };
         // the read, stopping at its restore points (the turn boundary the next turn goes on from) to keep them
         std::vector<int64_t> stops = read_points(ids, (int64_t) reuse);
         stops.push_back((int64_t) ids.size());
@@ -6800,6 +6822,8 @@ struct Serve {
                     poll_control();
                 }
                 if (stop.load() && done < fresh) { cancelled = true; return false; }
+                const int ys = yield_want.exchange(-1);
+                if (ys >= 0 && done < fresh && give_way(ys, done)) { yielded = ys; cancelled = true; return false; }
                 return true;
             });
             E.read_goes_on = false;
@@ -6823,12 +6847,25 @@ struct Serve {
             sx[(size_t) s] = SessX{};
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        if (yielded >= 0 && yielded != s) {   // the part read moves to the slot the server reserved for it
+            const auto ty = Clock::now();
+            displace(yielded, ids, sl_imgs(ir.imgs));
+            E.copy_session(s, yielded);
+            sx[(size_t) yielded] = SessX{};
+            sx[(size_t) yielded].checks = points_below(s, E.sess[(size_t) s].pos);
+            E.sess[(size_t) yielded].used = ++E.use_clock;
+            std::fprintf(stderr, "saguaro serve: session %d's read copied to slot %d in %.1f ms\n", s, yielded, ms_since(ty));
+        }
+        if (yielded >= 0)
+            std::fprintf(stderr, "saguaro serve: the prompt read gives way at %lld of %zu tokens; slot %d holds it\n",
+                         (long long) (reuse + got), ids.size(), yielded);
         const double prompt_ms = ms_since(t0);
         if (fresh > 0)   // the read's exact figures (QFN's RDONE): what the server's read tok/s is booked on
             std::printf("RDONE rid=0 new=%lld ms=%.1f\n", (long long) got, std::max(0.0, prompt_ms - beside_ms));
         char label[24] = "main";
         if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
         if (cancelled) {
+            if (yielded >= 0) std::printf("YIELDED %d %lld\n", yielded, (long long) (reuse + got));
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
