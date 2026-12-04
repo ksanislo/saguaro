@@ -3,6 +3,7 @@
 // and the writer thread every save goes through.  Pure host code: src/qwen35/q36_session_test.cpp runs it on a CPU.
 #pragma once
 
+#include "strata/qwen35/session_cache.hpp"
 #include "strata/qwen35/session_log.hpp"
 
 #include <algorithm>
@@ -11,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <string>
@@ -20,6 +22,7 @@
 #if !defined(_WIN32)
 #include <dirent.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <sys/types.h>
 #endif
 
@@ -40,7 +43,8 @@ inline void sess_note(const char* what, uint64_t tokens, uint64_t bytes, double 
 /// tokens, pictures and restore points; no payload) and the writer thread every save goes through - the serve loop
 /// only captures the state (a turn: its new cells and the fixed blocks), the disk work is behind its back.  A file
 /// this engine cannot read is left alone (another engine's or another layout's), a damaged one is deleted; the
-/// least recently used go when the folder is over --session-dir-gib / -files, any unused for --session-dir-days.
+/// least recently used go when the folder is over its cap (session_cache.hpp dir_cap: --session-dir-gib, or the disk's
+/// free space, re-evaluated at each eviction) / --session-dir-files, any unused for --session-dir-days.
 struct Folder {
     struct Entry {
         std::string name;
@@ -59,7 +63,11 @@ struct Folder {
     Identity id;
     std::vector<Seg> segs;
     Limits lim;
-    uint64_t max_bytes = 64ull << 30;
+    uint64_t max_bytes = 64ull << 30;   // the cap now (cap_locked)
+    uint64_t fixed_bytes = 0;            // --session-dir-gib (0: the disk decides)
+    bool cap_from_disk = false;          // max_bytes from dir_cap (else as set)
+    // the disk's free and total bytes (tests set their own); false: unknown
+    std::function<bool(uint64_t&, uint64_t&)> disk_space;
     size_t max_files = 64;
     double max_age_s = 7 * 86400.0;
     std::mutex mu;
@@ -75,6 +83,35 @@ struct Folder {
         return std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count();
     }
     std::string path(const std::string& n) const { return dir + "/" + n; }
+    bool disk_free(uint64_t& free, uint64_t& total) const {
+        if (disk_space) return disk_space(free, total);
+#if !defined(_WIN32)
+        struct statvfs v {};
+        if (::statvfs(dir.c_str(), &v) != 0) return false;
+        free = (uint64_t) v.f_bavail * v.f_frsize;
+        total = (uint64_t) v.f_blocks * v.f_frsize;
+        return true;
+#else
+        (void) free;
+        (void) total;
+        return false;
+#endif
+    }
+    /// The cap from the disk as it is now (dir_cap); said in the log when it moves by more than 1 GB.
+    void cap_locked() {
+        if (!cap_from_disk) return;
+        uint64_t fb = 0, tb = 0, b = 0;
+        for (const Entry& e : ents) b += e.ix.end;
+        const bool have = disk_free(fb, tb);
+        const DirCap c = dir_cap(fixed_bytes, have, fb, tb, b);
+        const uint64_t was = max_bytes;
+        max_bytes = c.bytes;
+        if (!cap_said || (was > c.bytes ? was - c.bytes : c.bytes - was) > 1000000000ull) {
+            std::fprintf(stderr, "saguaro serve: session dir cap %s\n", c.why().c_str());
+            cap_said = true;
+        }
+    }
+    bool cap_said = false;
     static std::string new_name() {
         static std::mt19937_64 rng((uint64_t) std::random_device{}() ^ (uint64_t) std::chrono::steady_clock::now().time_since_epoch().count());
         char b[48];
@@ -146,6 +183,7 @@ struct Folder {
         sess_note("opened", 0, b, 0, "start");
         {
             std::lock_guard<std::mutex> lk(mu);
+            cap_locked();
             json_locked();
         }
         th = std::thread([this] { loop(); });
@@ -308,7 +346,9 @@ struct Folder {
                     sess_note("wrote", (uint64_t) tokens, end, ms + j.capture_ms, "background");
                 else
                     sess_note("turn_saved", (uint64_t) tokens, bytes, ms + j.capture_ms, j.why.c_str());
-                // the folder's bounds: the least recently used files first (never the one just written), any too old
+                // the folder's bounds: the least recently used files first (never the one just written), any too old;
+                // the cap from the disk as it is now (space freed meanwhile is used, space taken by others given back)
+                cap_locked();
                 const double t = now_s();
                 for (size_t i = 0; i < ents.size();) {
                     if (ents[i].name != j.name && t - ents[i].used > max_age_s) {

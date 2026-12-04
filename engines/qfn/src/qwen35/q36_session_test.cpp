@@ -3,12 +3,16 @@
 // would hold; a torn append is ignored; another model / layout is refused; the folder index; the identity rule a
 // prompt continues a held conversation by; a payload cut to a restore point.  No GPU, no model.  Writes under
 // scratch/q36_session_test/ (or $TMPDIR).
+#include "strata/qwen35/session_cache.hpp"
 #include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
+#include <thread>
 #include <random>
 #include <string>
 #include <vector>
@@ -398,12 +402,129 @@ static void test_folder(const std::string& root) {
     }
 }
 
+// --conversation-cache-mib auto: the 251 GB box after the model loaded (159 GB available, 8 slots of 128K-token growth at
+// ~16 KB a token), a small host, a host that does not say
+static void test_park_budget() {
+    const long long GiBm = 1024;
+    const S::ParkBudget b = S::park_budget_auto(151634, 257000, 2560, 16300);
+    EXPECT(b.floor_mib == 257000 / 16, "the floor is 1/16 of the RAM on a big host");
+    EXPECT(b.mib > 70 * GiBm && b.mib < 85 * GiBm, "the 251 GB box parks ~78 GiB (was 8 GiB: two long conversations)");
+    EXPECT(b.mib >= 18 * 4200, "eighteen 250K-token conversations (4.2 GB each) fit");
+    EXPECT(b.mib + b.floor_mib + b.live_mib <= 151634, "the budget leaves the floor and the live growth free");
+    const S::ParkBudget s = S::park_budget_auto(20000, 32000, 2560, 4000);
+    EXPECT(s.floor_mib == 4096 && s.mib == (20000 - 4096 - 4000) / 3 * 2, "a 32 GB host: 4 GiB floor, 2/3 of the rest");
+    const S::ParkBudget t = S::park_budget_auto(5000, 8000, 2560, 4000);
+    EXPECT(t.mib == 512, "a host with no room to spare still keeps the cache on (512 MiB): the floor decides at a park");
+    const S::ParkBudget o = S::park_budget_auto(80000, 100000, 20000, 0);
+    EXPECT(o.floor_mib == 20000, "the operator's floor wins when larger");
+    const S::ParkBudget u = S::park_budget_auto(-1, -1, 2560, 0);
+    EXPECT(u.mib == 4096 && u.floor_mib == 4096, "a host that does not say its RAM: 4 GiB");
+    EXPECT(!b.why().empty() && b.why().find("MiB available") != std::string::npos, "the log says what it came from");
+}
+
+// the folder's cap from the disk: auto, a fixed one under the disk, space freed while running
+static void test_dir_cap() {
+    const uint64_t G = 1000000000ull, GiB = 1ull << 30;
+    // live 12-04: 1.9 TB disk, 185 GB free, 75 GB in the folder
+    const S::DirCap a = S::dir_cap(0, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(a.keep == 1900 * G / 20 && a.bytes == 185 * G + 75 * G - 1900 * G / 20, "auto: folder + free - 5 % of the disk");
+    EXPECT(a.bytes > 64 * GiB * 2, "auto on the live box: well over the old fixed 64 GiB");
+    const S::DirCap f = S::dir_cap(64 * GiB, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(f.bytes == 64 * GiB, "--session-dir-gib under what the disk allows: as set");
+    const S::DirCap g = S::dir_cap(500 * GiB, true, 185 * G, 1900 * G, 75 * G);
+    EXPECT(g.bytes == a.bytes, "--session-dir-gib over what the disk allows: the disk's");
+    const S::DirCap full = S::dir_cap(0, true, 2 * G, 100 * G, 0);
+    EXPECT(full.bytes == 1ull << 30, "a full disk: 1 GiB at least");
+    const S::DirCap nd = S::dir_cap(0, false, 0, 0, 0);
+    EXPECT(nd.bytes == 64 * GiB && !nd.why().empty(), "no disk figures: the old default");
+    EXPECT(a.why().find("free on disk") != std::string::npos, "the log says what it came from");
+}
+
+// the folder re-evaluates its cap at each eviction: a disk that frees space mid-run keeps more conversations
+static void test_dir_cap_reeval(const std::string& root) {
+    const std::string dir = root + "/capfolder";
+#if !defined(_WIN32)
+    ::mkdir(dir.c_str(), 0755);
+    for (const char* n : {"/x1.q36log", "/x2.q36log", "/x3.q36log"}) std::remove((dir + n).c_str());
+#endif
+    std::atomic<uint64_t> free_b{0};
+    auto f = std::make_unique<S::Folder>();
+    f->dir = dir;
+    f->id = {0x99, 0xaa};
+    f->segs = toy_segs();
+    f->cap_from_disk = true;
+    f->max_files = 64;
+    // a tiny "disk": the folder's own bytes count as room, so the room is free + folder; keep = 16 GiB
+    f->disk_space = [&](uint64_t& fr, uint64_t& tot) {
+        fr = free_b.load();
+        tot = 100ull << 30;
+        return true;
+    };
+    free_b = (16ull << 30) + (1ull << 30);   // room just over keep + the 1 GiB floor: cap = 1 GiB
+    f->open();
+    EXPECT(f->max_bytes == (1ull << 30), "the cap at open comes from the disk");
+    free_b = 200ull << 30;                   // space freed while running
+    Toy t;
+    t.feed(seq(20, 1000), 1);
+    S::Folder::Job j;
+    j.kind = S::kBase;
+    j.name = "x1.q36log";
+    j.snap = t.snap({});
+    f->push(std::move(j));
+    f->flush(30.0);
+    EXPECT(f->max_bytes > (150ull << 30), "the cap is re-evaluated at the next save: the freed space is used");
+    f->stop(10.0);
+}
+
+// a restore read on a thread of its own: the windows go on while it reads; the bytes are the same as a read in line
+static void test_beside(const std::string& root) {
+    // a fake slow disk: 300 ms for the read
+    std::atomic<int> windows{0};
+    S::Beside<std::vector<int>> job([] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        return std::vector<int>{1, 2, 3};
+    });
+    const long long n = S::run_beside(job, [&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));   // a decode window
+        ++windows;
+        return true;
+    });
+    const std::vector<int> got = job.get();
+    EXPECT(got == std::vector<int>({1, 2, 3}), "the result comes back whole");
+    EXPECT(n == windows.load() && n >= 50, "the decode windows ran while the slow read went on (only its request waited)");
+    // nothing to run (no slot decoding): it waits, and returns at once when the job is quick
+    S::Beside<int> quick([] { return 7; });
+    const long long m = S::run_beside(quick, [] { return false; });
+    EXPECT(m == 0 && quick.get() == 7, "no windows to run: it just waits");
+    // a real file read on the thread = the same Snap as on this one
+    const std::string dir = root + "/beside";
+#if !defined(_WIN32)
+    ::mkdir(dir.c_str(), 0755);
+#endif
+    const S::Identity id{0x31, 0x32};
+    Toy t;
+    t.feed(seq(40, 500), 1);
+    const S::Snap sn = t.snap({});
+    uint64_t bytes = 0;
+    std::string err;
+    EXPECT(S::write_base(dir + "/b.q36log", id, t.segs, sn, bytes, err), "the file is written");
+    S::Snap a, b;
+    EXPECT(S::read(dir + "/b.q36log", id, t.segs, a, err), "read in line");
+    S::Beside<bool> rd([&] { return S::read(dir + "/b.q36log", id, t.segs, b, err); });
+    S::run_beside(rd, [] { return false; });
+    EXPECT(rd.get() && a.data == b.data && a.tokens == b.tokens && a.pos == b.pos, "read beside = read in line, byte for byte");
+}
+
 int main() {
     const std::string dir = scratch();
     test_layout();
     test_log_roundtrip(dir);
     test_match();
     test_folder(dir);
+    test_park_budget();
+    test_dir_cap();
+    test_dir_cap_reeval(dir);
+    test_beside(dir);
     if (g_fail) {
         std::printf("q36_session_test: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;
