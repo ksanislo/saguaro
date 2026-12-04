@@ -9885,7 +9885,9 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
-    ctx = choose_context(a, prev_ctx, cat["contexts"], cat["default_context"])
+    # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the card serves; it grows as filled)
+    ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], Q4F.max_cards(m))]
+    ctx = choose_context(a, prev_ctx, cat["contexts"], Q4F.default_context(m, ctx_cards, quant=q))
     ok(f"context: {ctx} tokens")
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())

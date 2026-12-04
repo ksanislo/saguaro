@@ -22,6 +22,13 @@ GIB = 1 << 30
 CATALOG = Path(os.path.dirname(os.path.abspath(__file__))) / "qwen4" / "models.json"
 KV_BYTES_LAYER = QF.KV_BYTES // 12                    # int8 K/V a token per full-attention (QSA) layer (Flash-Next's)
 KV_RESIDENT = QF.KV_RESIDENT
+# the runtime driver's K/V (engines/qfn/src/qwen35/q36_engine.cu Engine::kv_layout): int8 rows with a float scale per 64
+# values, a record per attention layer (and the MTP block) per cell - K and V of every KV head, the QSA indexer's raw
+# key - plus a pooled fp32 block key per idx_block cells.  Backed as a conversation fills (CUDA / HIP virtual memory):
+# the load keeps room for min(context, KV_SHARE of the card) cells, the rest of the card is the experts'.
+KV_SHARE = 0.35
+RUNTIME_KV_GEOMETRY = {"num_key_value_heads": 2, "head_dim": 256, "index_key_dim": 256, "index_block": 4}
+RUNTIME_CONTEXTS = (1048576, 524288, 262144)            # the default: the largest the card serves, 262144 when it fits
 ACTIVATIONS_GIB = QF.ACTIVATIONS_GIB
 RESERVE_GIB = QF.RESERVE_GIB
 RAM_SPARE_GB = QF.RAM_SPARE_GB
@@ -149,6 +156,51 @@ def kv_gib(key: str, tokens: int) -> float:
     return kv_layers(key) * KV_BYTES_LAYER * tokens / GIB
 
 
+def runtime_cell_bytes(key: str, mtp: bool = True) -> int:
+    """The runtime driver's K/V bytes a context cell: per attention layer (and the MTP block's) its int8 record -
+    K and V codes, their scales, the indexer key and its scales, 16-byte aligned - and a quarter of a pooled key."""
+    g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
+    hkv, hd, d, r = (int(g["num_key_value_heads"]), int(g["head_dim"]), int(g["index_key_dim"]),
+                     int(g["index_block"]))
+    rec = 2 * hkv * hd + 2 * hkv * (hd // 64) * 4 + d + (d // 64) * 4
+    rec = (rec + 15) // 16 * 16
+    return (kv_layers(key) + (1 if mtp else 0)) * (rec + d * 4 // r)
+
+
+def runtime_kv_cells(key: str, ctx: int, card_gb: float) -> int:
+    """The cells the engine keeps VRAM for at load (its SAGUARO_Q36_KV_HOLD default): the context, up to KV_SHARE
+    of the card."""
+    return min(int(ctx), int(KV_SHARE * card_gb * GIB / runtime_cell_bytes(key)))
+
+
+def runtime_kv_gib(key: str, ctx: int, card_gb: float) -> float:
+    return runtime_kv_cells(key, ctx, card_gb) * runtime_cell_bytes(key) / GIB
+
+
+def default_context(key: str, cards: list, path: str | None = None, quant: str | None = None) -> int:
+    """The setup's context for the runtime driver on these cards (VRAM in GB): the largest of RUNTIME_CONTEXTS whose
+    K/V fits in KV_SHARE of the smallest card - 262144 on a 16 GB card - else the catalog's largest context that
+    does (a dense model: beside all of its weights, split over the cards); the catalog's "default_context" off the
+    runtime path (the compiled path's resident window)."""
+    cat = catalog()
+    if not runtime(key, path) or not cards:
+        return cat["default_context"]
+    cards = [float(c) for c in cards][:max_cards(key, path)]
+    small, n = min(cards), len(cards)
+    m = model(key)
+
+    def serves(c: int) -> bool:
+        if runtime_kv_cells(key, c, small) < c:
+            return False
+        if m["kind"] == "moe":
+            return True
+        w = weights_gib(key, quant or m.get("default_quant") or next(iter(m["quants"])))
+        return (w + c * runtime_cell_bytes(key) / GIB) / n + ACTIVATIONS_GIB + RESERVE_GIB <= small
+    fits = [c for c in cat["contexts"] if serves(c)]
+    big = [c for c in RUNTIME_CONTEXTS if c in fits]
+    return big[0] if big else (max(fits) if fits else min(cat["contexts"]))
+
+
 def path_of(key: str, path: str | None = None) -> str:
     """The engine path: `path` (what saguaro-qfn --print-path said of the file), else the catalog's; its "auto"
     (decided by the file) counts as runtime until the file is there - the more limited of the two."""
@@ -216,7 +268,7 @@ def peer_group(cards: list, numa_of) -> list:
     return best_cards(best, len(best))
 
 
-def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int = 65536,
+def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
         gguf: Path | None = None, path: str | None = None) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
@@ -231,11 +283,16 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
     n = len(cards)
+    ctx = ctx or catalog()["default_context"]   # (the quant menu's basis; the setup's context is default_context's)
     dense = w * dense_fraction(key)
-    kv = kv_gib(key, min(ctx, KV_RESIDENT))
+    small = min(cards)
+    # the runtime driver's K/V grows as filled: a MoE keeps room for its hold (the experts get the rest), a dense
+    # model needs at least a KV_RESIDENT span beside its weights (default_context sizes its context)
+    kv = (runtime_kv_gib(key, ctx, small) * n if m["kind"] == "moe" else
+          min(ctx, KV_RESIDENT) * runtime_cell_bytes(key) / GIB) if runtime(key, path) else \
+        kv_gib(key, min(ctx, KV_RESIDENT))
     need = dense / n + kv / n + ACTIVATIONS_GIB + RESERVE_GIB
     out["per_card_gib"] = round(need, 1)
-    small = min(cards)
     name = f"{m['name']} {quant_type(key, quant)}"
     if small < need:
         why = (f"{name} needs about {need:.1f} GB on each of {n} card(s) - "
