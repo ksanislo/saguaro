@@ -951,6 +951,7 @@ struct Serve {
 
     int run() {
         if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
+        std::printf("INFO context=%d mtp=0 turbo=0\n", E.n_ctx);   // (the Monitor: no drafting, no live Turbo here)
         if (!o.dir.empty()) {   // --session-dir: what the folder holds, before the first request can continue it
             folder = std::make_unique<q4s::Folder>();
             folder->dir = o.dir;

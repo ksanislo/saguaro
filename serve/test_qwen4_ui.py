@@ -43,6 +43,22 @@ class Naming(unittest.TestCase):
         self.assertEqual(server.engine_kind({"exe": "C:/s/saguaro-qfn.exe"}), "batch")
         self.assertIsNone(server.engine_kind({"arch": "qwen4exp"}))
 
+    def test_no_live_turbo_when_the_engine_says_turbo_0(self):
+        tok = server.ByteTokenizer()
+        from serve.frontend import ChatTemplate
+        svc = server.Service(server.MockEngine(tok, "x", max_context=4096), tok,
+                             ChatTemplate(server.ROOT / "serve/chat_template.jinja"))
+        svc.engine_kind, svc.model_name_pretty, svc.turbo_path = "qfn", "Qwen4 35B A3B", None
+        self.assertIsNone(svc.no_live_turbo())                       # (QFN's engine: Turbo as before)
+        svc.engine.info = {"turbo": 0, "mtp": 3}                     # q36's INFO line
+        self.assertEqual(svc.no_live_turbo(), "Qwen4 35B A3B")
+        with self.assertRaises(ValueError) as e:
+            svc.set_turbo_default({"drop": 2})
+        self.assertIn("Qwen4 35B A3B's engine has none", str(e.exception))
+        self.assertEqual(server.speculation_modes(svc.engine.info), ["MTP"])
+        src = (server.ROOT / "engines/qfn/src/qwen35/q36_engine.cu").read_text(encoding="utf-8")
+        self.assertIn('"INFO context=%d kv=%s kv_resident=%lld kv_bytes_token=%llu mtp=%d turbo=0 engine=%s\\n"', src)
+
     def test_keeps_a_cut_read_only_when_the_engine_says_so(self):
         cls = server._qfn_engine_class()
         e = object.__new__(cls)

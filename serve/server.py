@@ -3837,7 +3837,7 @@ class Service:
         if req.get("_api") == "web" and not isinstance(req.get("turbo"), dict):
             default = self.turbo_default   # (read once: a concurrent POST /api/turbo/options stores None between two reads and dict(None) is a 500)
             req["turbo"] = dict(default) if default else None
-        if getattr(self, "engine_kind", None) in NO_LIVE_TURBO:   # (no Turbo in these engines: the request runs exact)
+        if self.no_live_turbo():   # (no Turbo in these engines: the request runs exact)
             req["turbo"] = None
         bias = logit_bias_of(req.get("logit_bias"), len(getattr(self.tok, "tokens", None) or ()) or None)
         if bias and (getattr(self.engine, "info", None) or {}).get("logit_bias") != 1:
@@ -3931,8 +3931,8 @@ class Service:
         only from its own fields).  It applies at once - no config rewrite, no reload - and is kept in a sidecar
         file for the next start; the engine's run config is not touched."""
         t = turbo_live.normalize_turbo(value)
-        if getattr(self, "engine_kind", None) in NO_LIVE_TURBO and turbo_live.turbo_on(t):
-            raise ValueError(f"Turbo: {NO_LIVE_TURBO[self.engine_kind]}'s engine has none - its requests run exact")
+        if self.no_live_turbo() and turbo_live.turbo_on(t):
+            raise ValueError(f"Turbo: {self.no_live_turbo()}'s engine has none - its requests run exact")
         self.turbo_default = turbo_live.turbo_on(t)     # (off, None: the model answers exact unless a request says otherwise)
         if self.turbo_path:
             try:
@@ -3943,6 +3943,14 @@ class Service:
             except OSError as e:
                 print(f"[saguaro] could not save the live Turbo setting: {e}", flush=True)
         return dict(self.turbo_default) if self.turbo_default else None
+
+    def no_live_turbo(self) -> str | None:
+        """The model's name when its engine has no live Turbo (NO_LIVE_TURBO by engine, or an engine whose INFO says
+        turbo=0: Qwen4's runtime path and its Mac engine), else None."""
+        name = NO_LIVE_TURBO.get(getattr(self, "engine_kind", None))
+        if name is None and (getattr(getattr(self, "engine", None), "info", None) or {}).get("turbo") == 0:
+            name = getattr(self, "model_name_pretty", None) or "this model"
+        return name
 
     def turbo_skip_supported(self) -> bool:
         """PLAN-p5: whether this engine applies the skip half of the live Turbo.  The engines do (GLM, DeepSeek,
@@ -9091,8 +9099,7 @@ def make_handler(svc: Service):
                     self._json(200, {"turbo": dict(svc.turbo_default) if svc.turbo_default else None,
                                      "turbo_skip": svc.turbo_skip_supported(),   # (PLAN-p5: false only where the
                                      # engine leaves skip off - the page hides the Skip control on that)
-                                     **({"supported": False} if getattr(svc, "engine_kind", None) in NO_LIVE_TURBO
-                                        else {})})
+                                     **({"supported": False} if svc.no_live_turbo() else {})})
             elif path == "/api/models":
                 # the Models page: the configs the setup wrote, the running one, each one's engine settings
                 if self._authorized():

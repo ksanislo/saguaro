@@ -7004,6 +7004,18 @@ struct Serve {
         if (o.cache_mib != 0)   // the conversation cache's facts (the Monitor's park lines)
             std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", o.cache_slots, (long long) o.cache_mib,
                         (long long) o.cache_min_free_mib);
+        {   // the engine's facts for the Monitor (QFN's INFO keys): version, K/V cost a position, drafting; turbo=0: no Turbo
+            uint64_t kbt = 0;
+            for (Engine* e : E.all_engines()) kbt += e->cell_bytes();
+#ifdef STRATA_VERSION
+            const char* ver = STRATA_VERSION;
+#else
+            const char* ver = "unknown";
+#endif
+            std::printf("INFO context=%d kv=%s kv_resident=%lld kv_bytes_token=%llu mtp=%d turbo=0 engine=%s\n", E.ctx,
+                        E.kvf.q8 ? "int8" : "f32", (long long) (E.kv_res > 0 && E.kv_res < E.ctx ? E.kv_res : 0),
+                        (unsigned long long) kbt, E.mtp_d, ver);
+        }
         if (E.m->hybrid && std::getenv("SAGUARO_Q36_FIXED_SLOTS"))   // (tests: saves_check asserts this line)
             std::fprintf(stderr, "saguaro serve: expert slots stay as placed (SAGUARO_Q36_FIXED_SLOTS)\n");
         // `stop`: a STOP ends the request on the control lines at its next boundary, the conversation keeping what it
