@@ -8963,7 +8963,10 @@ def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) 
     ok(f"pictures: ON - {vexe} with {got[0].name} ({m['download_gb']:.1f} GB on the SSD); it starts when the first "
        f"picture arrives, on {QFN_VISION['elastic_mib']} MiB the engine lends it, and stops "
        f"{QFN_VISION['elastic_idle_s']:.0f} s after the last one")
-    return {"exe": str(vexe), "mmproj": str(got[0]), "model": str(files[0]), "gpu": True, **QFN_VISION}
+    # "no_pad_resize": pictures stretched to the smart_resize size as the HF processor and upstream llama.cpp do (the pin
+    # pads a picture whose sides are not multiples of 32)
+    return {"exe": str(vexe), "mmproj": str(got[0]), "model": str(files[0]), "gpu": True, "no_pad_resize": True,
+            **QFN_VISION}
 
 
 def qfn_drafter_step(a, pack: Path, files: list, llama: Path) -> Path:

@@ -937,7 +937,7 @@ class Drafter(unittest.TestCase):
                     p.stop()
         self.assertEqual(v, {"exe": str(maya.qfn_vision_exe(True)),
                              "mmproj": str(d / "vision" / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"),
-                             "model": str(files[0]), "gpu": True, **maya.QFN_VISION})
+                             "model": str(files[0]), "gpu": True, "no_pad_resize": True, **maya.QFN_VISION})
 
 
 class Migration(unittest.TestCase):
@@ -1900,7 +1900,7 @@ class Vision(unittest.TestCase):
                 v = maya.qfn_vision_step(args(), pc_hip(), {"archs": ["gfx1201"]}, t / "llama", d, files)
             self.assertEqual(v, {"exe": str(maya.qfn_vision_exe(True)),
                                  "mmproj": str(d / "vision" / "mmproj-Qwen3.8-Flash-Next-BF16.gguf"),
-                                 "model": str(files[0]), "gpu": True, **maya.QFN_VISION})
+                                 "model": str(files[0]), "gpu": True, "no_pad_resize": True, **maya.QFN_VISION})
             self.assertEqual(v["exe"].endswith("vision-qfn-hip"), True)
             self.assertEqual((v["elastic"], v["elastic_mib"], v["elastic_idle_s"], v["elastic_keep_s"],
                               v["max_tokens"]), (True, 1536, 30, 600, 1024))
