@@ -1643,9 +1643,10 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     // several conversations (--batch: the pipelined windows run the GPUs side by side) - the busiest GPU sets the pace, so
     // the plan minimizes the slowest card's time a window, the last one's head (and the first one's PLE) counted:
     // the last card takes fewer layers.  One conversation: the GPUs take turns, the sum is what counts (any split).
-    // SAGUARO_Q36_SPLIT_BALANCE=0: the sum always
+    // SAGUARO_Q36_SPLIT_BALANCE=1 (off by default: 4 T4, 2 lanes, batch 4 - 10,10,10,10 1.36x, 11,11,11,7 1.37x,
+    // 11,12,12,5 1.38x; not worth a layout the even one does not have)
     const char* bv = std::getenv("SAGUARO_Q36_SPLIT_BALANCE");
-    const bool balance = m.split_sess > 1 && !(bv && std::atoi(bv) == 0);
+    const bool balance = m.split_sess > 1 && bv && std::atoi(bv) != 0;
     auto extra = [&](int d) {   // ms a window of the card's other work: the last one's head, the first one's PLE layer
         return (d == n - 1 ? head / (bw[(size_t) d] * 1e6) : 0.0) + (d == 0 ? env_f("SAGUARO_Q36_SPLIT_FIRST_MS", 0.3) : 0.0);
     };
