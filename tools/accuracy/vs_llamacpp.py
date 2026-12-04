@@ -645,6 +645,7 @@ def cmd_compare_shapes(a) -> int:
                "-f", str(pathlib.Path(a.set) / pr["text"]), "-c", str(a.ctx), "--chunks", str(a.chunks),
                "--temp", "0", "-ngl", str(a.ngl), "--kl-divergence",
                "--kl-divergence-base", str(pathlib.Path(a.ref_dir) / f"{pr['name']}.bin")]
+        cmd += a.llama_arg          # nit 6: --llama-arg was accepted here but silently dropped
         print(" ".join(cmd))
         if a.exec:
             p = subprocess.run(cmd, capture_output=True, text=True)
