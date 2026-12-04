@@ -245,16 +245,20 @@ def _cc(g: dict) -> int:
     compact form nvidia-smi's compute_cap gives with the dot removed ("61", "120"); hand-written card entries -
     issue #1: calling plan() by hand to see whether the Pascal settings apply - carry "6.1", a float 6.1, or
     "sm_61" too, and a split "6.1" would have read as 6, silently dropping PASCAL_ENV.  Dotted: major*10+minor;
-    compact: as it is; sm_ stripped."""
+    compact: as it is; sm_ stripped.  A dotted form whose major is above 12 ("61.0", the float form of compact
+    61 - no compute capability has a 61 major) reads its integer part, not 610."""
     raw = str(g.get("arch") or "").strip().lower()
     if raw.startswith("sm_"):
         raw = raw[3:]
     if "." in raw:
         major, _, minor = raw.partition(".")
         try:
-            return int(major) * 10 + (int(minor[0]) if minor else 0)
+            mj = int(major)
         except ValueError:
             return 0
+        if mj > 12:
+            return mj
+        return mj * 10 + (int(minor[0]) if minor else 0)
     try:
         return int(raw)
     except ValueError:

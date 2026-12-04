@@ -470,7 +470,7 @@ class Facts(unittest.TestCase):
         compact "61" the setup writes - a hand-written "6.1" (nvidia-smi's compute_cap as it is) split into 6 and
         silently planned nothing Pascal.  Every written form now reads as sm_61, the whole 6.x family is Pascal
         (a P100's 60 among them), and an AMD or empty arch still reads 0."""
-        for arch in ("61", "6.1", 6.1, "sm_61"):
+        for arch in ("61", "6.1", 6.1, "sm_61", "61.0", 61.0):
             with self.subTest(arch=arch):
                 e = F.plan([gpu(0, 24.0, arch, "Tesla P40")], 220.0, "gsq-iq3_s")["env"]
                 self.assertEqual((e.get("SAGUARO_Q8_SM60"), e.get("SAGUARO_MTP_Q8_SM60"), e.get("SAGUARO_DENSE_F32")),
@@ -481,6 +481,8 @@ class Facts(unittest.TestCase):
         self.assertEqual(F._cc(gpu(0, 24.0, "6.1")), 61)
         self.assertEqual(F._cc(gpu(0, 24.0, "12.0")), 120)                    # (dotted Blackwell reads 120, not 12)
         self.assertEqual(F._cc(gpu(0, 24.0, "120")), 120)
+        self.assertEqual(F._cc(gpu(0, 24.0, "61.0")), 61)                     # (review nit 3: a dotted major above 12 is no compute capability - "61.0" is the float form of compact 61, not major 61 read as 610)
+        self.assertEqual(F._cc(gpu(0, 24.0, 61.0)), 61)
         self.assertEqual(F._cc(gpu(0, 16.0, "gfx900")), 0)
         self.assertEqual(F._cc(gpu(0, 16.0, "")), 0)
         self.assertFalse(F.pascal_only([gpu(0, 16.0, "gfx900")]))
