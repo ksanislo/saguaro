@@ -226,15 +226,22 @@ def model_file_of(cfg: dict) -> Path | None:
     first shard of its set; -m is the engine's own short form of --model)."""
     args = cfg.get("args") or []
     p = flag(args, "--model") if family(cfg) == "ik2" else \
-        (flag(args, "--gguf") or flag(args, "-m")) if family(cfg) == "ling" else None
+        (flag(args, "--gguf") or flag(args, "-m")) if family(cfg) == "ling" else \
+        flag(args, "--native") if native_only(cfg) else None
     return Path(p) if p else None
+
+
+def native_only(cfg: dict) -> bool:
+    """A saguaro-qfn config with its GGUF and no pack: Qwen4 on the engine's runtime path (the q36 driver)."""
+    args = cfg.get("args") or []
+    return family(cfg) == "qfn" and pack_of(cfg) is None and bool(flag(args, "--native"))
 
 
 def home_of(cfg: dict) -> Path | None:
     """The folder Saguaro built beside a config's model files: its pack - or, for Inkling 2 and Ling-3.2-air, the
     setup's saguaro-ik2 / saguaro-ling folder (its tokenizer and the record of the GGUF it was made from)."""
     pack = pack_of(cfg)
-    if pack is not None or family(cfg) not in ("ik2", "ling") or not cfg.get("tokenizer"):
+    if pack is not None or not (family(cfg) in ("ik2", "ling") or native_only(cfg)) or not cfg.get("tokenizer"):
         return pack
     tok = Path(str(cfg["tokenizer"]))
     return tok.parent if tok.name == "tokenizer" and (tok.parent / "sources.json").is_file() else None
@@ -998,6 +1005,8 @@ def quant_label(cfg: dict, path: Path) -> str:
     ek = maya_quants.ernie_key(cfg)                    # (ERNIE on saguaro-ds4: its tier, the model in the name line)
     if ek:
         return str(maya_quants.ERNIE_QUANTS.get(ek, ek))
+    if maya_quants.qwen4_key(cfg):                     # (Qwen4 on saguaro-qfn: its quant's type, "Q4_K_M")
+        return str(maya_quants.qwen4_names(maya_quants.qwen4_key(cfg))[1] or maya_quants.qwen4_key(cfg))
     what = maya_quants.tier(fam, key) or maya_quants.OTHERS.get((fam, key)) or OTHER_QUANTS.get((fam, str(key).lower()))
     return str(what or key or config_names.bare(path.stem).removesuffix("-hip"))
 
@@ -1005,7 +1014,7 @@ def quant_label(cfg: dict, path: Path) -> str:
 def missing(cfg: dict) -> str | None:
     """What keeps a config from starting (saguaro.py stops at it - a switch to it would leave no model running): None when
     its engine and pack are named and the pack is on this PC."""
-    if family(cfg) in ("ik2", "ling"):                 # (its GGUF and the tokenizer folder beside it)
+    if family(cfg) in ("ik2", "ling") or native_only(cfg):   # (its GGUF and the tokenizer folder beside it)
         gguf, tok = model_file_of(cfg), cfg.get("tokenizer")
         if not cfg.get("exe") or gguf is None:
             return "its engine or model file is not set"

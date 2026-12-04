@@ -24,6 +24,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [Inkling 2 Mini](#inkling-2-mini)
 - [ERNIE-5.5-Flash](#ernie-55-flash)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
+- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (Qwen4-35B-A3B; the 27B and a Flash-sized one when released)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## All models at a glance
@@ -354,6 +355,75 @@ read at 524-1,079 tokens/s, a 45 s load. The same PC on Q8_0: answers at 14-15 t
 
 Its settings: [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); the install:
 [SETUP.md](SETUP.md#what-the-first-run-does).
+
+## Qwen4 (saguaro-qfn)
+
+**[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** (Qwen; Apache 2.0; 35 B parameters, 3 B active - 8 of
+256 experts and a shared one a token - plus a 20 B n-gram ("engram") embedding at layer 2 and a 2 B MTP layer; a native
+1M context) on `saguaro-qfn`, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), pinned and
+sha256-checked: `./setup.sh --model qwen4-35b-a3b` (UD-Q4_K_XL, the default) or `--model qwen4-35b-a3b-ud-iq2_xxs`
+and so on. The dense Qwen4-27B and a Flash-sized Qwen4 are listed but not released yet; when they are, the setup
+offers them from `tools/qwen4/models.json` (`tools/qwen4_dayone.py` converts a repo that has no GGUFs).
+
+Each quant is a folder of two files: the model, and its n-gram table (`-00002-of-00002`, 11.5 GB for UD-IQ1_M to
+UD-Q4_K_XL, 15.4 GB for the Q5 ones, 21.8 GB for UD-Q6_K_XL and UD-Q8_K_XL). The table is looked up a few rows a token:
+it stays in RAM / the page cache and never takes VRAM - with too little RAM it is read from the SSD on demand. The
+repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...) to swap in by hand;
+no quant needs them.
+
+The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`; the default is
+the best row that fits this PC's card, else UD-Q4_K_XL with the experts that do not fit computed on the CPU):
+
+| Files | Download | Picked for | Quality |
+| --- | ---: | --- | --- |
+| UD-IQ1_M | 22.3 GB | 8 GB cards (part of it in RAM) | ~2.5 bits a weight |
+| UD-IQ2_XXS | 23.4 GB | 12 GB cards | ~2.7 bits |
+| UD-IQ2_M | 26.6 GB | 16 GB cards (T4, RX 9070 XT) | ~3.4 bits |
+| UD-IQ3_XXS | 28.7 GB | 20 GB cards, whole | ~3.9 bits |
+| **UD-Q4_K_XL** | 36.2 GB | 24 GB cards (P40), the default | ~5.7 bits |
+| UD-Q6_K | 50.9 GB | 32 GB cards, whole | ~6.7 bits |
+| Q8_0 ([ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), one file) | 59.4 GB | the most accurate; experts beside the card in RAM | KLD 0.036, 94.0 % same top token (ggml-org) |
+
+Every other quant of unsloth's repo is taken by its name too (`--qwen4-quant UD-Q5_K_XL`).
+
+Where each one fits (`python tools/qwen4_fit.py --table`; the files' sizes - VRAM: every expert on the card; VRAM + RAM:
+the experts that do not fit computed on the CPU from RAM; slow (SSD): some experts read from the SSD; -: does not fit):
+
+| | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
+| :-- | :-: | :-: | :-: | :-: | :-: | :-: |
+| Qwen4-35B-A3B UD-IQ1_M (10.8 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B Q8_0 (37.6 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
+| Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
+| Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |
+| Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | slow (SSD) | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
+
+- **Engine paths:** `saguaro-qfn` picks its path from the GGUF and the setup asks it (`saguaro-qfn --print-path
+  <file>`: one JSON line - compiled, runtime or refused, with the reason). Qwen4-35B-A3B runs on the **runtime** path:
+  no pack (the experts are repacked at load), one GPU (the experts that do not fit computed on the CPU), several
+  conversations at once (`"parallel"`, the engine's `--batch`). A dense Qwen4 splits across the cards of one peer group
+  (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
+  while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
+  a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
+  linear-attention output gate to SiLU.
+- **What it needs:** its context menu: 32768 to 1048576 tokens, 65536 by default (its native 1M). Linux, NVIDIA (one
+  GPU for the 35B) or one AMD GPU; no Mac engine for it yet.
+- **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
+  `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
+  high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`
+  thinking off). Tool calls are Qwen's `<function=...>` form; tool results are a `tool` turn of their own. Its
+  tokenizer is tiktoken's (`ignore_merges`: the `qwen4` pre-tokenizer). Sampling: Qwen's thinking set (temperature
+  1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
+  those in the chat settings, the server does not switch sampling by thinking mode.
+- **Drafting and pictures:** the MTP drafter is a file of its own (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB) - the
+  setup downloads it and keeps drafting off until the engine drafts with it; the vision tower (`mmproj-F16.gguf`)
+  waits for a Qwen4 picture reader, so the model reads text only for now.
 
 ## ERNIE-5.5-Flash
 

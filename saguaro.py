@@ -107,6 +107,7 @@ import hy4_fit as HY4F  # noqa: E402  Hy4-Flash: the layout for the cards a PC h
 import ik2_fit as IK2F  # noqa: E402  Inkling 2 Mini: one card or two
 import ling_fit as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
 import qfn_fit as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
+import qwen4_fit as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
 
 WIN = S.WIN
 ME = "START-SAGUARO.bat" if WIN else "./saguaro.sh"      # how this is started, for the messages
@@ -834,9 +835,14 @@ LING_MODEL_NAME = "ling-3.2-air"
 LING_PROFILE = ROOT / "data" / "expert-profile-ling32.bin"   # (the expert placement's starting profile: --profile)
 LING_QUANTS = {k: Q.full_name("ling", k) for f, k, _, _ in Q.QUANTS if f == "ling"}   # "maya-s": "Ling-3.2-air-Maya-S" ...
 LING_LOCAL = LINGF.DEFAULT_QUANT                     # a GGUF of the user's own (--model-dir): no table entry
+# Qwen4 (tools/qwen4/models.json) on saguaro-qfn: a model choice of its own whose configs are QFN's family (one engine),
+# as ERNIE's are DeepSeek's; offered once the catalog names a released model (Q4F.released)
+QWEN4 = Q.QWEN4
+QWEN4_SHOWN = f"{QWEN4} ({Q.QFN_ENGINE})"
+QWEN4_TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it)
-FAMILIES = ("glm", "deepseek", "minimax", "qfn", "hy4", "ling", "ik2", "ernie")
-FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
+FAMILIES = ("glm", "deepseek", "minimax", "qfn", "qwen4", "hy4", "ling", "ik2", "ernie")
+FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN, "qwen4": QWEN4_SHOWN,
                 "hy4": HY4_SHOWN,
                 "ling": LING_SHOWN,
                 "ik2": IK2_SHOWN, "ernie": ERNIE}
@@ -870,7 +876,7 @@ def exe_for_target(target: str) -> Path:
 def family_target(family: str) -> str:
     """The build target of a model family's engine."""
     return {"deepseek": "maya-ds4", "minimax": "maya-mm3", "hy4": HY4_TARGET, "ik2": IK2_TARGET,
-            "ling": LING_TARGET, "qfn": QFN_TARGET}.get(family, "maya")
+            "ling": LING_TARGET, "qfn": QFN_TARGET, "qwen4": QFN_TARGET}.get(family, "maya")
 
 
 def qfn_exe() -> Path:
@@ -1951,7 +1957,7 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
             fail(f"--gpus takes GPU numbers as nvidia-smi numbers them, e.g. --gpus 0,1, not {a.gpus!r}")
         if family == "ik2" and len(want) > 2:
             fail(f"{IK2_SHOWN} runs on one GPU or two: --gpu 0, or --gpus 0,1")
-        if family == "qfn" and len(want) > QF.MAX_GROUP:
+        if family in ("qfn", "qwen4") and len(want) > QF.MAX_GROUP:
             fail(f"{QFN_SHOWN} splits its layers across up to {QF.MAX_GROUP} GPUs (the measured layout: 4x Tesla T4): "
                  "--gpus 0,1,2,3")
         if family == "ik2" and len(want) == 2:         # (the split: the larger card first - it holds the dense weights)
@@ -1966,7 +1972,7 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
         return [byid[i] for i in want]
     if family == "ik2":
         return choose_ik2_gpus(a, usable)
-    if family == "qfn" and usable:
+    if family in ("qfn", "qwen4") and usable:
         return choose_qfn_gpus(a, usable)        # (none usable: the usual refusal below)
     if not usable:
         fail("none of the GPUs can run this model",
@@ -2068,6 +2074,8 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "one card or up to four equal ones splitting the layers - the layout it was measured on has 16 GB "
              "cards and 96 GB of RAM, smaller ones run it too, slowly (most experts read from RAM / the SSD)",
              end=NOT_HERE)
+    if family == "qwen4" and family_unavailable("qwen4", a.backend):   # (said before anything is built)
+        fail(family_unavailable("qwen4", a.backend), "it runs on a Linux PC with NVIDIA or AMD GPUs", end=NOT_HERE)
     if family in ("hy4", "ik2"):   # (said before anything is built or downloaded)
         why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), []) if family == "ik2" else \
             family_unavailable(family, a.backend)
@@ -2117,7 +2125,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     min_cc = ((DS4_GGUF_MIN_CC if gguf else DS4_MIN_CC) if ds4 else (MM3_GGUF_MIN_CC if gguf else mm3_min_cc()) if mm3
               else HY4F.MIN_CC if family == "hy4"
               else IK2F.MIN_CC if family == "ik2" else LINGF.MIN_CC if family == "ling"
-              else QF.MIN_CC if family == "qfn" else MIN_CC)
+              else QF.MIN_CC if family in ("qfn", "qwen4") else MIN_CC)
     if S.is_wsl():
         warn("this is WSL2, which Saguaro does not support: WSL2's driver pins only about 1 GB of "
              "RAM for the GPU, and Saguaro's RAM tier pins tens of GB. Use a native Linux install.")
@@ -2177,7 +2185,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++
     #  is off-limits to this branch, so check_pc says it plainly; a refusal would strand a PC that runs fine on
     #  either class alone, so this is a warning with the way out)
-    if family == "qfn" and min(archs) < QF.SM75 <= max(archs):
+    if family in ("qfn", "qwen4") and min(archs) < QF.SM75 <= max(archs):
         warn("these GPUs mix pre-Turing cards (compute capability below 7.5) with newer ones: saguaro-qfn's "
              "pre-Turing build (its SM60 path) is made only when EVERY chosen card is older than 7.5 - this mixed "
              "list builds for the newer cards only, and the pre-Turing card would get a binary with no kernel "
@@ -2483,7 +2491,7 @@ def setup_family(cfg: dict) -> str:
     """The setup's model choice a config came from: config_family (CYBER-FROST's old-engine config reads "qfn" too:
     its model is QFN's quant now, migrate_cyber_frost rewrites the config); ERNIE's config reads "ernie" (its server
     family stays "deepseek" - one engine, its card and files are not DeepSeek's)."""
-    return "ernie" if Q.ernie_key(cfg) else config_family(cfg)
+    return "ernie" if Q.ernie_key(cfg) else "qwen4" if Q.qwen4_key(cfg) else config_family(cfg)
 
 
 # the models whose engine answers several requests at once (--parallel): GLM-5.3-Flash's, DeepSeek-V4.1-Flash's
@@ -2492,7 +2500,7 @@ def setup_family(cfg: dict) -> str:
 # span of the elastic context cache each, their steps interleaved - one GPU for now) and Qwen3.8-Flash-Next's
 # (saguaro-qfn: the config's top-level "parallel": N, which its server turns into the engine's --batch N: up to N
 # conversations decode together)
-PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "ling", "qfn")
+PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "ling", "qfn", "qwen4")
 
 
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
@@ -2510,9 +2518,11 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
 def choose_family(a, prev: dict) -> str:
     """"glm" or "deepseek": what the options say (--model, --gguf-dir, --draft), else asked - the model set up before
     is the default."""
+    if getattr(a, "qwen4_quant", None) and not a.model:   # (--qwen4-quant alone names the model too)
+        return "qwen4"
     if a.model:
         return {DS4: "deepseek", MM3: "minimax", QFN: "qfn", HY4: "hy4", LING: "ling", IK2: "ik2",
-                ERNIE: "ernie"}.get(a.model, "glm")
+                ERNIE: "ernie", QWEN4: "qwen4"}.get(a.model, "glm")
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir and prev and setup_family(prev) not in ("glm", None, ""):   # (a setup again of a QFN / other config:
         return setup_family(prev)                      #  --gguf-dir names that model's files, not GLM's)
@@ -2557,6 +2567,7 @@ def choose_family(a, prev: dict) -> str:
                                      if any(map(mm3_gguf_published, ("gguf-xs", "gguf-s"))) else "") + "."),
             (QFN_SHOWN, (f"recommended for this PC ({Q.QFN_QUANTS[qfn_q]})" if qfn_q else None)
              if fit == "qfn" else "new", qfn_about()),
+            (QWEN4_SHOWN, "new" if Q4F.released() else "not released yet", qwen4_about()),
             (HY4_SHOWN, "recommended for this PC" if fit == "hy4" else "new", hy4_about(here)),
             (LING_SHOWN, "new", ling_about()),
             (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),
@@ -5542,11 +5553,12 @@ def server_command(cfg_path: Path, a) -> tuple:
     metal = cfg.get("backend") == "metal"
     ik2 = config_family(cfg) == "ik2"                  # (saguaro-ik2 reads its GGUF in place: --model, no pack)
     ling = config_family(cfg) == "ling"                # (saguaro-ling too: --gguf, the file or its first shard)
+    native = config_family(cfg) == "qfn" and "--pack" not in args and "--native" in args[:-1]   # (Qwen4's runtime
     flag = ("--gguf" if metal else "--glm-pack") if config_family(cfg) == "glm" else \
-        "--model" if ik2 else "--gguf" if ling else "--pack"
+        "--model" if ik2 else "--gguf" if ling else "--native" if native else "--pack"   #  path: its GGUF, no pack)
     pack = Path(args[args.index(flag) + 1]) if flag in args[:-1] else None       # (Metal: the first GGUF file)
     for p, what in ((Path(cfg.get("exe", "")), "the engine"),
-                    (pack, "the model's GGUF file" if metal or ik2 or ling else "the pack"),
+                    (pack, "the model's GGUF file" if metal or ik2 or ling or native else "the pack"),
                     (Path(cfg.get("tokenizer", "")) / "vocab.json", "the tokenizer")):
         if p is None or not p.exists():
             fail(f"{cfg_path.name}: {what} is missing ({p})", f"run {ME} --setup to repair it")
@@ -6465,6 +6477,8 @@ def set_up(a, prev: dict) -> Path | None:
         return set_up_mm3(a, prev)
     if family == "qfn":
         return set_up_qfn(a, prev)
+    if family == "qwen4":
+        return set_up_qwen4(a, prev)
     if family == "hy4":
         return set_up_hy4(a, prev)
     if family == "ik2":
@@ -9438,6 +9452,392 @@ def set_up_qfn(a, prev: dict) -> Path | None:
     return cfg_path
 
 
+# ------------------------------------------------------------------------------------------------ Qwen4 on saguaro-qfn
+# The Qwen4 family (tools/qwen4/models.json, tools/qwen4_fit.py) on QFN's engine: the qwen4exp graph.  No GGUF is
+# published, so the files are made on this PC from Qwen's own repo (tools/qwen4_dayone.py: download, convert with
+# llama.cpp PR 33626, quantize); a GGUF of the user's own (--gguf-dir) is used in place.  Text only: llama.cpp has no
+# Qwen4 vision tower yet.  The config is QFN's family with the model in its installer record (qwen4_model / quant).
+QWEN4_DAYONE = ROOT / "tools" / "qwen4_dayone.py"
+
+
+def qwen4_about() -> str:
+    rel = [Q4F.model(k)["name"] for k in Q4F.released()]
+    return ("Qwen's Qwen4-35B-A3B (MoE, 3B active a token, plus a 20B n-gram table kept in RAM) on saguaro-qfn, in "
+            "unsloth's GGUFs (UD-IQ1_M 22 GB to UD-Q8_K_XL 62 GB with the table; UD-Q4_K_XL, 36 GB, the default): one "
+            "GPU - the experts that do not fit computed on the CPU (UD-IQ2_XXS fits a 16 GB card whole); NVIDIA and "
+            "AMD on Linux; thinking levels and tool calls, up to a 1M context; text only for now. Qwen4-27B (dense) "
+            "and a Flash-sized Qwen4 when released. Released: " + (", ".join(rel) if rel else "none yet") + ".")
+
+
+def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
+    """(model key, quant key): --model's, else the config before's, else asked among the released models and their
+    quants (the largest that runs without the SSD the default)."""
+    key = getattr(a, "qwen4_key", None) or Q.qwen4_key(prev or {})
+    own = bool(getattr(a, "gguf_dir", None))           # (a GGUF of the user's own: released or not)
+    given = getattr(a, "qwen4_quant", None)            # (--qwen4-quant: a key, a type or an alias, q4 / q8)
+    if given:
+        m = Q.qwen4_split(key)[0] if key else None
+        m = m or (Q4F.released() or [None])[0]
+        q = Q4F.resolve_quant(m, given) if m else None
+        if q is None:
+            fail(f"--qwen4-quant {given}: not a quant of {Q4F.model(m)['name'] if m else QWEN4}",
+                 "one of " + ", ".join(Q4F.model(m)["quants"][x]["type"] for x in Q4F.offered(m)) if m else
+                 "a released Qwen4 model")
+        key = f"{m}-{q}"
+    if key:
+        m, q = Q.qwen4_split(key)
+        if m is None:
+            fail(f"{key} is not a Qwen4 model and quant of tools/qwen4/models.json")
+        if m not in Q4F.released() and not own:
+            fail(f"{Q4F.model(m)['name']} is not released yet (tools/qwen4/models.json names no repo for it)",
+                 "set its \"repo\" and \"released\": true there on release day, or --gguf-dir with your own GGUF")
+        return m, q
+    rel = Q4F.released()
+    if not rel:
+        fail(f"no {QWEN4} model is released yet - tools/qwen4/models.json names none",
+             "on release day: its \"repo\" and \"released\": true, then the setup again", end=NOT_HERE)
+    vram = [float(g.get("vram_gb") or 0) for g in cards]
+    rows = []
+    for k in rel:
+        e, best = Q4F.model(k), Q4F.best_quant(k, vram, ram, backend)
+        rows.append((e["name"], f"runs here ({e['quants'][best]['type']})" if best else "does not fit here",
+                     f"{e['kind']}, {e['params_b']}B" + (f", {e['active_b']}B active" if e["kind"] == "moe" else "")))
+    m = rel[choose("Which Qwen4?", [f"{QWEN4} on saguaro-qfn:"], rows, 0, a.yes)]
+    e = Q4F.model(m)
+    qs = Q4F.offered(m)
+    default = Q4F.best_quant(m, vram, ram, backend) or e["default_quant"]
+    rows = [qwen4_quant_row(m, q, vram, ram, backend, q == default) for q in qs]
+    return m, qs[choose("Which quant?", [f"{e['name']}'s files (one per card size; the n-gram table stays in RAM):"],
+                        rows, qs.index(default), a.yes)]
+
+
+def qwen4_download_gb(m: str, q: str) -> float:
+    """What a quant downloads (GB): its files, and the MTP drafter while drafting is on."""
+    e = Q4F.model(m)
+    gb = sum(f[1] for f in Q4F.files(m, q)) / 1e9
+    if e.get("drafting") and e.get("mtp"):
+        gb += sum(v[0] for v in e["mtp"]["files"].values()) / 1e9
+    return gb
+
+
+def qwen4_quant_row(m: str, q: str, vram: list, ram: float, backend: str, default: bool) -> tuple:
+    """A "Which quant?" row: the files, the download, the card size it is picked for and a quality note (the
+    publisher's KL divergence where it gives one, else its bits per weight from the file's size)."""
+    e = Q4F.model(m)
+    spec = e["quants"][q]
+    f = Q4F.fit(m, q, vram, ram, backend)
+    card = Q4F.ladder_card(m, q)
+    bits = Q4F.quant_bytes(m, q) * 8 / (e["params_b"] * 1e9)
+    quality = f"KLD {spec['kld']}" if spec.get("kld") else f"~{bits:.1f} bits a weight"
+    label = f"{spec['type']} - {qwen4_download_gb(m, q):.1f} GB download, " + \
+        (f"for {card} GB cards" if card else "the most accurate, experts beside the card in RAM") + f" ({quality})"
+    note = "recommended" if default else "all of it on this card" if f.get("where") == "vram" else \
+        None if f["runs"] else "does not fit here"
+    return label, note, f["why"]
+
+
+def qwen4_entry(m: str, part: str, q: str | None = None) -> dict:
+    """offer_download's form of a published Qwen4 download: a quant's two files (part "quant": the model and its
+    n-gram table), the MTP drafter ("mtp") or the picture tower ("mmproj"); pinned, sha256 per file."""
+    e = Q4F.model(m)
+    g = e["gguf"]
+    spec = e["quants"][q] if part == "quant" else e[part]
+    fs = spec["files"]
+    g = {**g, **{k: spec[k] for k in ("repo", "revision", "license") if spec.get(k)}}   # (Q8_0: ggml-org's repo)
+    what = {"quant": f"{e['name']} {spec.get('type')}: the model" + (" and its n-gram table" if len(fs) > 1 else ""),
+            "mtp": f"{e['name']}'s MTP drafter", "mmproj": f"{e['name']}'s picture tower"}[part]
+    return {"about": f"{what} ({g['repo']}, {g.get('license') or e.get('license')})", "format": "qwen4-gguf",
+            "repo": g["repo"], "revision": g["revision"], "folder": spec.get("folder", ""),
+            "files": {k: v[0] for k, v in fs.items()}, "sha256": {k: v[1] for k, v in fs.items()},
+            "download_gb": sum(v[0] for v in fs.values()) / 1e9, "name": e["name"]}
+
+
+def qwen4_download(a, d: Path, ent: dict, what: str, need: bool = True) -> list | None:
+    """A published download's files in d (used where they are, else downloaded after a yes), sha256-checked."""
+    fs = [d / n for n in ent["files"]]
+    if any(file_incomplete(ent, f) for f in fs) and not offer_download(a, what, d, fs, ent):
+        if need:
+            return None
+        warn(f"{what}: not downloaded")
+        return None
+    for f in fs:
+        if not sha256_checked(f, ent["sha256"][f.name]):
+            fail(f"{f.name}: the sha256 does not match the published one - still being downloaded, or damaged",
+                 f"let the download finish, or delete the file and run {ME} --download-model")
+    return fs
+
+
+def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
+    """The quant's files - a published one's two (the model, then its n-gram table), downloaded into
+    <model folder>/<quant folder> or used in place from --gguf-dir; else one GGUF in --gguf-dir or the model folder,
+    made there by tools/qwen4_dayone.py (asked)."""
+    name = Q4F.file_name(m, q)
+    if Q4F.published(m):
+        ent = qwen4_entry(m, "quant", q)
+        src = Path(a.gguf_dir).expanduser().resolve() if getattr(a, "gguf_dir", None) else d / ent["folder"]
+        if src.is_file():
+            src = src.parent
+        if src != d / ent["folder"] and not (src / name).is_file() and (src / ent["folder"] / name).is_file():
+            src = src / ent["folder"]                  # (--gguf-dir naming the repo's top: its quant folder)
+        if src != d / ent["folder"]:
+            missing = [n for n in ent["files"] if file_incomplete(ent, src / n)]
+            if missing:
+                fail(f"{src} does not hold all of {Q.shown('qwen4', f'{m}-{q}')}'s files ({missing[0]}: "
+                     f"{file_incomplete(ent, src / missing[0])})",
+                     "--gguf-dir takes the folder with both of the quant's .gguf files, or leave it out to download")
+            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
+            return [src / n for n in ent["files"]]
+        got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
+        if got is not None:
+            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
+               "model, and its n-gram table: RAM / the page cache, never VRAM)")
+        return got
+    for folder in ([Path(a.gguf_dir).expanduser().resolve()] if getattr(a, "gguf_dir", None) else []) + [d]:
+        f = (folder if folder.is_file() else folder / name)
+        if f.is_file():
+            ok(f"{name}: {f.stat().st_size / 1e9:.1f} GB in {f.parent}")
+            return [f]
+    e = Q4F.model(m)
+    if m not in Q4F.released():
+        fail(f"{name} is not in {getattr(a, 'gguf_dir', None) or d}", "--gguf-dir with the folder that holds it")
+    say(f"  {name} is not on this PC: tools/qwen4_dayone.py downloads {e['repo']}, converts it with llama.cpp PR "
+        f"{Q4F.catalog()['llama_cpp']['pr']} and quantizes it ({e['params_b'] * 2:.0f} GB of BF16 on the way)")
+    if not a.yes and ask("Make it now? (y/n)", ["y", "n"], "y", False) == "n":
+        return None
+    run([sys.executable, str(QWEN4_DAYONE), e["repo"], "--model", m, "--quants", q, "--out", str(d),
+         "--prepare-llama"])
+    f = d / name
+    if not f.is_file():
+        fail(f"tools/qwen4_dayone.py did not write {f}", "the reason is in its messages above")
+    return [f]
+
+
+def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool) -> Path:
+    """QFN's pack (engines/qfn/tools/iq_pack.py) of the GGUF, its chat template the Qwen4 one when the GGUF has none."""
+    step(6, "the pack (the engine's index of the model file)")
+    pack = d / "pack"
+    tools = S.source_hash(QFN_PACK_TOOLS)
+    need = ("index.txt", "dense.bin", "tokenizer/vocab.json") + (() if dense else ("native_experts.txt",))
+    if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
+            all((pack / f).exists() for f in need) and pack_stale(pack, files) is None:
+        ok(f"pack already built: {pack}")
+    else:
+        d.mkdir(parents=True, exist_ok=True)
+        env = dict(os.environ, SAGUARO_GGUF_PY=str(llama / "gguf-py"))
+        run([sys.executable, str(ROOT / "engines" / "qfn" / "tools" / "iq_pack.py"), "--gguf", str(files[0]),
+             "--out", str(pack), "--compat-bf16"], env=env)
+        missing = [f for f in need if not (pack / f).exists()]
+        if missing:
+            fail(f"the pack builder did not write {pack / missing[0]}", "the reason is in the messages above")
+        stamp_pack(pack, files)
+        rec = read_json(pack / PACK_SOURCES)
+        rec["tools"] = tools
+        (pack / PACK_SOURCES).write_text(json.dumps(rec, indent=1), encoding="utf-8")
+        ok(f"pack: {pack}")
+    tpl = pack / "tokenizer" / "chat_template.jinja"
+    if not tpl.is_file():                              # (the converter embeds the repo's; this is PR 33626's copy)
+        shutil.copyfile(QWEN4_TEMPLATE, tpl)
+        ok(f"chat template: {QWEN4_TEMPLATE.name} (Qwen4-35B-A3B's own template; the GGUF carried none)")
+    return pack
+
+
+QWEN4_DIR = "saguaro-qwen4"                        # (a runtime-path model's folder beside its GGUF: tokenizer/)
+
+
+def qwen4_tokenizer_step(a, d: Path, files: list) -> Path:
+    """The runtime path reads no pack: the server's tokenizer folder (pre "qwen4") from the GGUF, the Qwen4 template
+    when the GGUF has none."""
+    step(6, "the tokenizer (the runtime path repacks the experts itself at load)")
+    out = d / QWEN4_DIR
+    tok = out / "tokenizer"
+    if a.repack or not (tok / "vocab.json").is_file():
+        import strata_tokenizer as STK
+        cfg = STK.extract(files[0], out)
+        stamp_pack(out, files)                         # (sources.json: the GGUF it was made from)
+        ok(f"tokenizer: {tok} (pre-tokenizer {cfg['pre']}, {cfg['vocab_size']} tokens)")
+    else:
+        ok(f"tokenizer already written: {tok}")
+    if not (tok / "chat_template.jinja").is_file():
+        shutil.copyfile(QWEN4_TEMPLATE, tok / "chat_template.jinja")
+        ok(f"chat template: {QWEN4_TEMPLATE.name} (Qwen4-35B-A3B's own template; the GGUF carried none)")
+    return out
+
+
+def pci_numa(g: dict) -> int | None:
+    """A GPU's NUMA node from sysfs (nvidia-smi's bus id "00000000:3B:00.0" -> /sys/bus/pci/devices/0000:3b:00.0);
+    None where it is not known (one socket, not Linux)."""
+    bus = str(g.get("pci") or "").lower()
+    if not bus:
+        return None
+    dom, _, rest = bus.partition(":")
+    try:
+        n = int((Path("/sys/bus/pci/devices") / f"{dom[-4:]}:{rest}" / "numa_node").read_text().strip())
+    except (OSError, ValueError):
+        return None
+    return n if n >= 0 else None
+
+
+def qwen4_engine_path(m: str, files: list) -> dict:
+    """saguaro-qfn --print-path of the GGUF: the engine's own word on its path (compiled / runtime); a file it refuses
+    stops the setup with its reason; an engine that cannot say falls back to the catalog's path."""
+    info = Q4F.print_path(qfn_exe(), files[0])
+    if info.get("path") == "refused":
+        fail(f"saguaro-qfn refuses {files[0].name}: {info.get('reason') or 'no reason given'}",
+             "another quant or model - or tell us the file's dims (saguaro-qfn --print-path prints them)")
+    if info.get("path") not in ("compiled", "runtime"):
+        info = {**info, "path": Q4F.path_of(m)}
+        warn(f"{info.get('reason') or 'the engine did not name its path'} - the catalog's: {info['path']}")
+    ok(f"engine path: {info['path']}" + (f" ({info['row']})" if info.get("row") else ""))
+    return info
+
+
+def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
+                       d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
+                       mmproj: Path | None = None) -> Path:
+    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
+    compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
+    GGUF alone: a MoE on one GPU (the experts that do not fit computed on the CPU), a dense model split across one
+    peer group with --split-gpus N (one conversation then), else "parallel" conversations.  No drafter, no pictures."""
+    step(9, "the configuration and the start script")
+    port = a.port or 8080
+    hip = pc.get("backend") == "hip"
+    e = Q4F.model(m)
+    dense = e["kind"] != "moe"
+    path = (info or {}).get("path") or Q4F.path_of(m)
+    rt = path == "runtime"
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
+    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
+    var = d / "var"
+    (var / "sessions").mkdir(parents=True, exist_ok=True)
+    cards = pc["gpus"][:Q4F.max_cards(m, path)]
+    if rt and dense and len(cards) > 1:
+        peers = Q4F.peer_group(cards, pci_numa)        # (one socket pair: the split's peer copies work there)
+        if Q4F.has_ple(info or {}):                    # (the engine refuses a dense file with PLE under a split)
+            peers = peers[:1]
+        cards = peers
+    if len(cards) < len(pc["gpus"]):
+        warn(f"{e['name']} runs on " + " + ".join(f"GPU {g['index']}" for g in cards) +
+             (" (the runtime path: a MoE on one GPU, its other experts on the CPU)" if rt and not dense else
+              " (one peer group: the split's copies go card to card)" if rt else ""))
+    split = None if rt else Q4F.layer_split(m, cards)
+    split_gpus = len(cards) if rt and dense and len(cards) > 1 else 0
+    reserve = getattr(a, "vram_reserve_mib", None)
+    if reserve is None:
+        reserve = gpu_reserve_mib(cards)
+    if rt:                                             # (the q36 driver: its own flags only)
+        args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        if split_gpus:
+            args += ["--split-gpus", str(split_gpus)]
+        if mtp is not None and e.get("drafting"):      # (the separate MTP GGUF, once the engine drafts with it)
+            args += ["--mtp", str(mtp)]
+        env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
+        par = getattr(a, "parallel", None) or old.get("parallel") or 1
+        if split_gpus and par > 1:
+            warn(f"answers at once: 1 - a split across {split_gpus} GPUs runs one conversation at a time")
+            par = 1
+    else:
+        args = ["--pack", str(pack), "--native", str(files[0])]
+        if not dense:
+            args += ["--expert-cache", "auto"]
+        args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
+                 "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
+                 "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+        env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
+               **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
+               **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
+        par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
+    inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
+    sampling, effort = Q.model_defaults({"installer": inst})
+    cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
+           "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
+           "arch": "qwen4exp",
+           **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
+           **({"layer_split": split} if split else {}), "sampling": sampling, "reasoning_effort": effort,
+           "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port}
+    if par > 1:
+        cfg["parallel"] = par
+        ok(f"answers at once: {par} (the engine's --batch {par})")
+    for k in ("host", "api_key", "cors_origins", "mcp_servers"):
+        if old.get(k) is not None:
+            cfg[k] = old[k]
+    if a.host:
+        cfg["host"] = a.host
+    if a.api_key:
+        cfg["api_key"] = a.api_key
+    cfg["log"] = str(cfg_path.with_suffix(".log"))
+    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
+                        **({"mtp_file": str(mtp)} if mtp is not None else {}),
+                        **({"mmproj": str(mmproj)} if mmproj is not None else {}),
+                        "models_dir": str(models), "model_dir": str(d),
+                        "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    ok(f"config: {cfg_path}")
+    ok(f"start script: {write_run_script(cfg_path, port)}")
+    return cfg_path
+
+
+def set_up_qwen4(a, prev: dict) -> Path | None:
+    """A Qwen4 model on saguaro-qfn, steps 1-9: the PC (NVIDIA up to four cards, or one AMD GPU; no Mac), the model,
+    quant and context, the engine, the files (made by tools/qwen4_dayone.py when missing), the pack, the config."""
+    if getattr(a, "backend", None) == "metal":
+        fail(f"{QWEN4} has no Mac (Metal) engine yet: engines/qfn/metal runs {QFN} only",
+             "an NVIDIA or AMD GPU (--backend cuda / --backend hip)", end=NOT_HERE)
+    inst = prev.get("installer") or {}
+    if not getattr(a, "gpu", None) and not getattr(a, "gpus", None) and len(prev.get("gpu") or []) > 1:
+        a.gpus = ",".join(str(i) for i in prev["gpu"])
+    pc = check_pc(a, "qwen4")                          # 1
+    hip = pc.get("backend") == "hip"
+    if hip and len(pc["gpus"]) != 1:
+        fail(f"{QWEN4} runs on one GPU on AMD in this setup ({len(pc['gpus'])} chosen)", "pick one with --gpu N")
+    step(2, "your choices")                            # 2
+    ram = mem_gb()[0]
+    m, q = qwen4_choice(a, prev, pc["gpus"], ram, pc.get("backend") or "cuda")
+    e = Q4F.model(m)
+    files_dir = Path(a.gguf_dir).expanduser().resolve() if getattr(a, "gguf_dir", None) else None
+    own = files_dir / Q4F.file_name(m, q) if files_dir else None
+    f = Q4F.fit(m, q, [g["vram_gb"] for g in pc["gpus"]], ram, pc.get("backend") or "cuda", gguf=own)
+    if not f["runs"]:
+        fail(f["why"], "more or larger GPUs, a smaller quant, or another model")
+    ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
+    if f["where"] == "ssd":
+        warn("most experts are read from the SSD as they route here: expect slow answers")
+    ok("text only: llama.cpp has no Qwen4 picture reader yet; no drafter yet")
+    prev_args = prev.get("args") or []
+    prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
+    cat = Q4F.catalog()
+    ctx = choose_context(a, prev_ctx, cat["contexts"], cat["default_context"])
+    ok(f"context: {ctx} tokens")
+    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
+              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    d = models / e["name"]
+    ok(f"model folder: {d}")
+    llama = tools_step(a)                              # 3
+    meta = build_step(a, pc, llama, QFN_TARGET)        # 4
+    if not qfn_exe().exists():
+        fail(f"the engine was not built ({qfn_exe()})", "the reason is in the build's messages above")
+    step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
+    files = qwen4_files_step(a, d, m, q)
+    if files is None:
+        return None
+    mtp = mmproj = None
+    if Q4F.published(m) and e.get("mtp") and e.get("drafting"):   # 7: the MTP drafter, a file of its own
+        step(7, "the MTP drafter")
+        got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
+                             need=False)
+        mtp = got[0] if got else None
+    if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
+        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+        mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
+    info = qwen4_engine_path(m, files)                 # (the engine's word: pack or no pack)
+    if info["path"] == "runtime":
+        ok("the engine's runtime path (the q36 driver): no pack to build" +
+           (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
+    pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
+    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
+                              mmproj=mmproj)       # 9
+
+
 # ------------------------------------------------------------------------------------------------ Qwen3.8-Flash-Next on a Mac
 # engines/qfn/metal (Strata's Metal engine over QFN's host code).  The rules are Strata's (docs/MAC.md,
 # terminal/strata_control/mac_fit.py), measured on an M5 Max 128 GB and an M4 Mac mini 32 GB: the GPU maps the model's
@@ -9682,6 +10082,8 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
+    if WIN and family == "qwen4":
+        return f"the setup offers {QWEN4} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on Windows here yet)"
     if WIN and family == "qfn":   # (engines/qfn is not built on Windows: a CUDA/HIP build only)
         return (f"the setup offers {QFN_SHOWN} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on "
                 "Windows here yet)")
@@ -11148,11 +11550,15 @@ def model_option(a) -> str | None:
     if hit is None:
         return (f"--model {a.model}: not a model Saguaro knows - one of " + ", ".join(named_quants()) +
                 f", {DS4}, {MM3}, {HY4}, {ERNIE} (on saguaro-ds4: Maya-XS / -S / -M), cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
-                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {LING_MODEL_NAME} = {LING_SHOWN}, or a "
+                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {LING_MODEL_NAME} = {LING_SHOWN}, qwen4-35b-a3b / qwen4-27b = "
+                f"{QWEN4} (once released), or a "
                 "GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
         a.model = key
+        return None
+    if family == "qwen4":                              # (a Qwen4 model and quant, or the family: asked)
+        a.model, a.qwen4_key = QWEN4, key
         return None
     if family == "qfn":                                # (Qwen3.8-Flash-Next on saguaro-qfn: a quant of it - the
                                                        #  cyber-frost ids resolve here too, Q.QWEN_IDS)
@@ -11416,6 +11822,8 @@ def main() -> int:
                     help=f"{IK2_SHOWN}'s files: ud-q4_k_xl (unsloth's GGUF), strata-sq-20 (the original weights, 24 GB "
                          "cards), strata-sq-15 (16 GB cards), strata-sq-10 (12 GB cards) - Strata's packs; the same as "
                          "--model inkling-2-mini-sq-15 ...; not given: the setup picks what fits your cards")
+    ap.add_argument("--qwen4-quant", help="Qwen4's files: a quant's name (UD-Q4_K_XL, Q8_0 ...) or q4 / q8; else asked "
+                    "(the default is the one that fits this PC's card)")
     ap.add_argument("--hy4-quant", choices=list(HY4_QUANTS),
                     help=f"{HY4}'s size: maya-s (experts 2-3 bits, 117 GB of files; measured on 4x Tesla T4), maya-xs "
                          "(2 bits), maya-m, maya-l - the same as --model hy4-flash-maya-s ...")

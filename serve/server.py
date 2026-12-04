@@ -6370,7 +6370,11 @@ class Service:
             return None
         tok = self.tok
         nl, open_ = tok.encode("\n"), tok.encode("<think>", parse_special=True)
-        if len(nl) != 1 or len(open_) != 1 or len(ids) < 2 or list(ids[-2:]) != [open_[0], nl[0]]:
+        compact = getattr(self.template, "qwen4", False)   # (Qwen4: <think> + reasoning.strip() + </think>, no newlines)
+        if compact:
+            if len(open_) != 1 or not ids or ids[-1] != open_[0]:
+                return None
+        elif len(nl) != 1 or len(open_) != 1 or len(ids) < 2 or list(ids[-2:]) != [open_[0], nl[0]]:
             return None
         if any(t in set(self.stop_ids) | {think_end, open_[0]} for t in produced):
             return None
@@ -6381,6 +6385,8 @@ class Service:
         body = text.strip()
         if not body:
             return None
+        if compact:
+            return tok.encode(body) + [think_end]
         canon = tok.encode("\n" + body + "\n")   # (the chunk between <think> and </think> in the next render)
         if not canon or canon[0] != nl[0]:
             return None
