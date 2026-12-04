@@ -18,7 +18,6 @@
 #include <cstdio>
 #include <cstring>
 #include <memory>
-#include <cstdio>
 #include <string>
 #include <vector>
 
@@ -130,6 +129,17 @@ struct PerSlot {   // the visit's route picks, mirrored to the host every visit 
     int inv[64];
 };
 
+// One visit's MoE: route over the logits, the K picked experts' rows, the combine with its conv and the residual.
+// Expert e's gate_up bytes start at gu + e * gu_per (gate's F rows, then up's), its down bytes at dn + e * dn_per.
+struct MoeArgs {
+    Buf logits, probs_b, gu_scale, dn_scale;     // [E] each; the scales are ones where the tensor has none
+    const uint8_t *gu = nullptr, *dn = nullptr;
+    size_t gu_per = 0, dn_per = 0, gu_rb = 0;
+    int tygu = 0, tydn = 0, E = 0, K = 0, C = 0, F = 0;
+    float route_scale = 0, gcap = 0, ucap = 0;
+    Buf x, top, wgt, wt, sgu, h16, y32, hist, conv_w, res, out;
+};
+
 // The op face: every method's arithmetic is ik2_metal_ref.hpp's (the parity tests measure the MSL against it).
 struct Ops {
     virtual ~Ops() = default;
@@ -162,6 +172,27 @@ struct Ops {
     virtual void copy_f32(const Buf& src, size_t src_off, const Buf& dst, size_t dst_off, size_t n) = 0;
     virtual int argmax(const Buf& x, size_t n) = 0;
     virtual void sync() {}   // Metal: every committed dispatch has landed (shared storage then reads true)
+    // the whole MoE of a visit; this default reads the picks back to the host (the CPU ops), Metal keeps them there
+    virtual void moe(const MoeArgs& a) {
+        route(a.logits, a.probs_b, a.E, a.K, a.route_scale, a.top, a.wgt);
+        sync();
+        PerSlot sel;
+        for (int k = 0; k < a.K; ++k) {
+            const int e = a.top.as<int>()[k];
+            sel.top[k] = e, sel.inv[k] = k;
+            sel.sg[k] = sel.su[k] = a.gu_scale.as<float>()[e];
+            sel.wt[k] = a.wgt.as<float>()[k] * a.dn_scale.as<float>()[e];
+        }
+        const size_t C = (size_t) a.C;
+        for (int k = 0; k < a.K; ++k) {
+            const Buf gu = Buf::sub(Buf{nullptr, (uint8_t*) a.gu, 0}, (size_t) sel.top[k] * a.gu_per);
+            const Buf dn = Buf::sub(Buf{nullptr, (uint8_t*) a.dn, 0}, (size_t) sel.top[k] * a.dn_per);
+            experts_gate_up_swiglu(gu, Buf::sub(gu, (size_t) a.F * a.gu_rb), a.tygu, a.tygu, a.x, a.C, a.F, sel.sg[k],
+                                   sel.su[k], a.gcap, a.ucap, Buf::sub(a.h16, (size_t) k * a.F * 2));
+            experts_down(dn, a.tydn, Buf::sub(a.h16, (size_t) k * a.F * 2), a.C, a.F, Buf::sub(a.y32, (size_t) k * C * 4));
+        }
+        moe_combine_conv(a.y32, sel, a.K, a.C, a.hist, a.conv_w, a.res, a.out);
+    }
 };
 
 // the CPU Ops: the ref, unchanged
@@ -256,7 +287,7 @@ struct LayerW {
     const uint8_t *gu = nullptr, *dn = nullptr;
     size_t gu_per = 0, dn_per = 0, gu_rb = 0;   // an expert's gate_up / down bytes; one gate_up row's bytes
     int tygu = 0, tydn = 0;
-    std::vector<float> gu_scale, dn_scale;      // [E], 0 when the type carries no .scale
+    Buf gu_scale, dn_scale;                     // [E], ones when the tensor carries no .scale
     // small F32 weights (buffers through Ops::alloc so Metal can see them): norm, clip, bias, conv, loop
     Buf attn_norm, q_in_norm, k_in_norm, v_in_norm, ffn_norm;
     Buf q_clip, r_clip, rel_proj, res_score, ffn_res_score;
@@ -283,6 +314,16 @@ public:
     // the resident path one token at a time: ids as the prompt, then n greedy tokens (logits optionally read back)
     struct Out { std::vector<int> tokens; std::vector<float> last_logits; };
     Out generate(const std::vector<int>& ids, int n, bool want_logits);
+    // the same with a call per greedy token: cb(step, token, logits (null unless want_logits), rows)
+    template <class Cb> void generate_cb(const std::vector<int>& ids, int n, Cb&& cb, bool want_logits) {
+        int pos = 0;
+        for (int id : ids) token(id, pos++);
+        for (int i = 0; i < n; ++i) {
+            const int next = head();
+            cb(i, next, want_logits ? logits_.as<float>() : nullptr, c_.n_rows);
+            if (i + 1 < n) token(next, pos++);
+        }
+    }
     const Ik2Config& config() const { return c_; }
 
     Engine() = default;
@@ -304,7 +345,7 @@ private:
     // work buffers
     Buf h_, tmp_, tmp2_, xq_, xk_, xv_, q_, kk_, kk2_, vv_, vv2_, rr_, gate_, dyn_, o_, r_, sink_, bias_;
     Buf lp_in_, lp_g_, lp_pre_, lp_bank_, lp_msg_all_, blocks_;
-    Buf y32_, h16_, logits_, top_, wgt_;
+    Buf y32_, h16_, logits_, top_, wgt_, wt_, sgu_;
     int HD_ = 0, KD_ = 0, HR_ = 0, n_bank_max_ = 0;
 };
 
@@ -454,9 +495,11 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
             Ly.gu_per = (size_t) f.info(b + "ffn_gate_up_exps.weight")->bytes / (size_t) c.E;
             Ly.gu_rb = mref::row_bytes(Ly.tygu, (int) C);
             if (Ly.gu_rb == 0) { err = b + "ffn_gate_up_exps: type not decoded"; return false; }
-            Ly.gu_scale = f32(b + "ffn_gate_up_exps.scale", (size_t) c.E, true);
+            std::vector<float> gs = f32(b + "ffn_gate_up_exps.scale", (size_t) c.E, true);
             if (!err.empty()) return false;
-            if (Ly.gu_scale.empty() && Ly.tygu == gguf::kNVFP4) { err = b + "ffn_gate_up_exps: NVFP4 without .scale"; return false; }
+            if (gs.empty() && Ly.tygu == gguf::kNVFP4) { err = b + "ffn_gate_up_exps: NVFP4 without .scale"; return false; }
+            if (gs.empty()) gs.assign((size_t) c.E, 1.0f);
+            Ly.gu_scale = put_f32(ops, gs);
             const gguf::Tensor* td = f.info(b + "ffn_down_exps.weight");
             if (!td) { err = "no " + b + "ffn_down_exps.weight"; return false; }
             if (td->elements() != (uint64_t) c.E * C * c.F) { err = b + "ffn_down_exps: shape"; return false; }
@@ -464,9 +507,11 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
             Ly.dn = f.data_of(*td);
             Ly.dn_per = (size_t) td->bytes / (size_t) c.E;
             if (mref::row_bytes(Ly.tydn, (int) c.F) == 0) { err = b + "ffn_down_exps: type not decoded"; return false; }
-            Ly.dn_scale = f32(b + "ffn_down_exps.scale", (size_t) c.E, true);
+            std::vector<float> ds = f32(b + "ffn_down_exps.scale", (size_t) c.E, true);
             if (!err.empty()) return false;
-            if (Ly.dn_scale.empty() && Ly.tydn == gguf::kNVFP4) { err = b + "ffn_down_exps: NVFP4 without .scale"; return false; }
+            if (ds.empty() && Ly.tydn == gguf::kNVFP4) { err = b + "ffn_down_exps: NVFP4 without .scale"; return false; }
+            if (ds.empty()) ds.assign((size_t) c.E, 1.0f);
+            Ly.dn_scale = put_f32(ops, ds);
         }
         if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the loop gates and queries (master's *_ctrl_ names)
             static const char* mod[4] = {"q", "k", "v", "ffn"};
@@ -536,10 +581,12 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
     logits_ = ops.alloc((size_t) c_.n_rows * 4);
     top_ = ops.alloc((size_t) c.K * 4);
     wgt_ = ops.alloc((size_t) c.K * 4);
+    wt_ = ops.alloc((size_t) c.K * 4);
+    sgu_ = ops.alloc((size_t) c.K * 4);
     return true;
 }
 
-void Engine::token(int id, int pos) {
+inline void Engine::token(int id, int pos) {
     Ops& ops = *ops_;
     const Ik2Config& c = c_;
     const size_t C = (size_t) c.C;
@@ -664,33 +711,20 @@ void Engine::token(int id, int pos) {
                 ops.rms(tmp2_, Ly.ffn_norm, 1, c.C, c.eps, xq_);
             }
         }
-        // the router and the picks (host mirror: the first target reads them back a visit at a time)
+        // the router, the picked experts, the combine (Metal: the picks never leave the GPU)
         ops.mv_f16(Ly.router16, c.E, c.C, xq_, tmp_);
-        ops.route(tmp_, Ly.probs_b, c.E, c.K, c.route_scale, top_, wgt_);
-        ops.sync();
-        PerSlot sel;
-        for (int k = 0; k < c.K; ++k) {
-            const int e = top_.as<int>()[k];
-            sel.top[k] = e, sel.inv[k] = k;
-            sel.sg[k] = Ly.gu_scale.empty() ? 1.0f : Ly.gu_scale[(size_t) e];
-            sel.su[k] = Ly.gu_scale.empty() ? 1.0f : Ly.gu_scale[(size_t) e];
-            const float wk = wgt_.as<float>()[k];
-            sel.wt[k] = wk * (Ly.dn_scale.empty() ? 1.0f : Ly.dn_scale[(size_t) e]);
-        }
-        for (int k = 0; k < c.K; ++k) {
-            const Buf gu = Buf::sub(Buf{nullptr, (uint8_t*) Ly.gu, 0}, (size_t) sel.top[k] * Ly.gu_per);
-            const Buf dn = Buf::sub(Buf{nullptr, (uint8_t*) Ly.dn, 0}, (size_t) sel.top[k] * Ly.dn_per);
-            ops.experts_gate_up_swiglu(gu, Buf::sub(gu, (size_t) c.F * Ly.gu_rb), Ly.tygu, Ly.tygu, xq_, c.C, c.F,
-                                       sel.sg[k], sel.su[k], c.gate_cap, c.up_cap,
-                                       Buf::sub(h16_, (size_t) k * c.F * 2));
-            ops.experts_down(dn, Ly.tydn, Buf::sub(h16_, (size_t) k * c.F * 2), c.C, c.F,
-                             Buf::sub(y32_, (size_t) k * C * 4));
-        }
-        ops.moe_combine_conv(y32_, sel, c.K, (int) C, Vi.h_mlp, Ly.sc_mlp, r_, h_);
+        MoeArgs ma;
+        ma.logits = tmp_, ma.probs_b = Ly.probs_b, ma.gu_scale = Ly.gu_scale, ma.dn_scale = Ly.dn_scale;
+        ma.gu = Ly.gu, ma.dn = Ly.dn, ma.gu_per = Ly.gu_per, ma.dn_per = Ly.dn_per, ma.gu_rb = Ly.gu_rb;
+        ma.tygu = Ly.tygu, ma.tydn = Ly.tydn, ma.E = c.E, ma.K = c.K, ma.C = c.C, ma.F = c.F;
+        ma.route_scale = c.route_scale, ma.gcap = c.gate_cap, ma.ucap = c.up_cap;
+        ma.x = xq_, ma.top = top_, ma.wgt = wgt_, ma.wt = wt_, ma.sgu = sgu_, ma.h16 = h16_, ma.y32 = y32_;
+        ma.hist = Vi.h_mlp, ma.conv_w = Ly.sc_mlp, ma.res = r_, ma.out = h_;
+        ops.moe(ma);
     }
 }
 
-int Engine::head() {
+inline int Engine::head() {
     Ops& ops = *ops_;
     const Ik2Config& c = c_;
     const size_t C = (size_t) c.C;
@@ -701,10 +735,10 @@ int Engine::head() {
     ops.mv_blocks(tyoutw_, Buf{nullptr, (uint8_t*) outw_, 0}, c_.n_rows, c.C, xq_, logits_);
     ops.softcap(logits_, (size_t) c_.n_rows, c.logit_cap);
     ops.sync();
-    return (float) ops.argmax(logits_, (size_t) c_.n_rows);
+    return ops.argmax(logits_, (size_t) c_.n_rows);
 }
 
-Engine::Out Engine::generate(const std::vector<int>& ids, int n, bool want_logits) {
+inline Engine::Out Engine::generate(const std::vector<int>& ids, int n, bool want_logits) {
     Out out;
     int pos = 0;
     for (int id : ids) token(id, pos++);
