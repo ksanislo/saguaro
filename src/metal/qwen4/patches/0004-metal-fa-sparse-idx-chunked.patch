@@ -1,0 +1,261 @@
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 10:17:14
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 10:17:14
+@@ -2110,6 +2110,17 @@
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx_chunk(ggml_metal_library_t lib, bool put) {
++    const char * name = put ? "kernel_flash_attn_ext_vec_idx_put" : "kernel_flash_attn_ext_vec_idx_cnt";
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op,
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+--- a/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 10:17:14
++++ b/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 10:17:14
+@@ -231,6 +231,7 @@
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op);
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx_chunk(ggml_metal_library_t lib, bool put);
+ 
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec(
+         ggml_metal_library_t lib,
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-impl.h b/ggml/src/ggml-metal/ggml-metal-impl.h
+--- a/ggml/src/ggml-metal/ggml-metal-impl.h	2026-12-04 10:17:14
++++ b/ggml/src/ggml-metal/ggml-metal-impl.h	2026-12-04 10:17:14
+@@ -145,6 +145,7 @@
+ 
+ #define OP_FLASH_ATTN_EXT_VEC_NQPSG 1
+ #define OP_FLASH_ATTN_EXT_VEC_NCPSG 32
++#define OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK 1024 // !! sync with FA_IDX_CHUNK in fa_aux.metal !!
+ 
+ #define OP_LIGHTNING_INDEXER_DK    128
+ #define OP_LIGHTNING_INDEXER_NHPTG   8
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 10:17:14
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 10:17:14
+@@ -3640,6 +3640,12 @@
+     return k_size + v_size;
+ }
+ 
++// the sparse index lists of a few mask rows (decode, a short verify window) are built by many threadgroups a row
++static bool ggml_metal_op_flash_attn_ext_idx_chunked(const ggml_tensor * op) {
++    const ggml_tensor * mask = op->src[3];
++    return mask && mask->ne[1]*mask->ne[2]*mask->ne[3] <= 8 && mask->ne[0] > OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK;
++}
++
+ // size of the sparse index lists: one list of KV indices per mask row,
+ // padded with -1 up to a multiple of OP_FLASH_ATTN_EXT_VEC_NCPSG
+ size_t ggml_metal_op_flash_attn_ext_extra_idx(const ggml_tensor * op) {
+@@ -3655,7 +3661,10 @@
+ 
+     const int n_kv_max_padded = GGML_PAD(n_kv_max, OP_FLASH_ATTN_EXT_VEC_NCPSG);
+ 
+-    return GGML_PAD(sizeof(int32_t)*(size_t) n_kv_max_padded*ne31*ne32*ne33, 16);
++    // a few mask rows: one count per chunk of OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK entries after the lists
++    const size_t n_cnt = ggml_metal_op_flash_attn_ext_idx_chunked(op) ? (size_t) ne31*ne32*ne33*((ne30 + OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK - 1)/OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK) : 0;
++
++    return GGML_PAD(sizeof(int32_t)*((size_t) n_kv_max_padded*ne31*ne32*ne33 + n_cnt), 16);
+ }
+ 
+ // size of the contiguous F16 buffers holding the K/V rows referenced by the kv_rows lists
+@@ -4259,17 +4268,42 @@
+                 /*.n_kv_max_padded   =*/ n_kv_max_padded,
+             };
+ 
+-            auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
++            if (ggml_metal_op_flash_attn_ext_idx_chunked(op)) {
++                const int nch = (ne30 + OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK - 1)/OP_FLASH_ATTN_EXT_VEC_IDX_CHUNK;
+ 
+-            ggml_metal_encoder_set_pipeline(enc, pipeline0);
+-            ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
+-            ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
+-            ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
++                ggml_metal_buffer_id bid_cnt = bid_idx;
++                bid_cnt.offs += sizeof(int32_t)*(size_t) n_kv_max_padded*ne31*ne32*ne33;
+ 
+-            int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
+-            nth = std::max(32, (nth/32)*32);
++                auto pipeline_cnt = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx_chunk(lib, false);
++                auto pipeline_put = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx_chunk(lib, true);
+ 
+-            ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
++                ggml_metal_encoder_set_pipeline(enc, pipeline_cnt);
++                ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
++                ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
++                ggml_metal_encoder_set_buffer  (enc, bid_cnt,  2);
++                ggml_metal_encoder_dispatch_threadgroups(enc, nch, ne31, ne32*ne33, 256, 1, 1);
++
++                ggml_metal_op_concurrency_reset(ctx);
++
++                ggml_metal_encoder_set_pipeline(enc, pipeline_put);
++                ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
++                ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
++                ggml_metal_encoder_set_buffer  (enc, bid_cnt,  2);
++                ggml_metal_encoder_set_buffer  (enc, bid_idx,  3);
++                ggml_metal_encoder_dispatch_threadgroups(enc, nch, ne31, ne32*ne33, 256, 1, 1);
++            } else {
++                auto pipeline0 = ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(lib, op);
++
++                ggml_metal_encoder_set_pipeline(enc, pipeline0);
++                ggml_metal_encoder_set_bytes   (enc, &args0, sizeof(args0), 0);
++                ggml_metal_encoder_set_buffer  (enc, bid_src3, 1);
++                ggml_metal_encoder_set_buffer  (enc, bid_idx,  2);
++
++                int nth = std::min(ggml_metal_pipeline_max_theads_per_threadgroup(pipeline0), 256);
++                nth = std::max(32, (nth/32)*32);
++
++                ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
++            }
+ 
+             need_sync = true;
+         }
+diff -ruN a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 10:17:14
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 10:17:14
+@@ -358,6 +358,135 @@
+     }
+ }
+ 
++// the same lists for a few mask rows, many threadgroups a row: chunks of FA_IDX_CHUNK entries, counted first
++// (kernel_flash_attn_ext_vec_idx_cnt), then each chunk writes its entries after the counts of the chunks before it
++#define FA_IDX_CHUNK 1024
++
++kernel void kernel_flash_attn_ext_vec_idx_cnt(
++        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
++        device const half * mask,
++        device       int  * cnt,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort3 ntg[[threads_per_threadgroup]]) {
++    constexpr short NW = N_SIMDWIDTH;
++
++    const int ic = tgpig[0];
++    const int i1 = tgpig[1];
++    const int i2 = tgpig[2] % args.ne32;
++    const int i3 = tgpig[2] / args.ne32;
++
++    const int nch = (args.ne30 + FA_IDX_CHUNK - 1)/FA_IDX_CHUNK;
++
++    device const half * pm = (device const half *) ((device const char *) mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
++
++    int c = 0;
++    for (int i = ic*FA_IDX_CHUNK + tiitg; i < min(args.ne30, (ic + 1)*FA_IDX_CHUNK); i += ntg.x) {
++        c += isfinite((float) pm[i]);
++    }
++
++    threadgroup int tcount[32];
++
++    const short sgitg = tiitg/NW;
++    const short tiisg = tiitg%NW;
++
++    const int sg_sum = simd_sum(c);
++    if (tiisg == 0) {
++        tcount[sgitg] = sg_sum;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    if (tiitg == 0) {
++        int total = 0;
++        for (short s = 0; s < ntg.x/NW; ++s) {
++            total += tcount[s];
++        }
++        cnt[(((int64_t) i3*args.ne32 + i2)*args.ne31 + i1)*nch + ic] = total;
++    }
++}
++
++kernel void kernel_flash_attn_ext_vec_idx_put(
++        constant ggml_metal_kargs_flash_attn_ext_vec_idx & args,
++        device const half * mask,
++        device const int  * cnt,
++        device       int  * idx,
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort3 ntg[[threads_per_threadgroup]]) {
++    constexpr short NW = N_SIMDWIDTH;
++
++    const int ic = tgpig[0];
++    const int i1 = tgpig[1];
++    const int i2 = tgpig[2] % args.ne32;
++    const int i3 = tgpig[2] / args.ne32;
++
++    const int nch = (args.ne30 + FA_IDX_CHUNK - 1)/FA_IDX_CHUNK;
++    const int64_t row = ((int64_t) i3*args.ne32 + i2)*args.ne31 + i1;
++
++    device const half * pm   = (device const half *) ((device const char *) mask + i1*args.nb31 + i2*args.nb32 + i3*args.nb33);
++    device const int  * pcnt = cnt + row*nch;
++    device       int  * pidx = idx + row*args.n_kv_max_padded;
++
++    const short sgitg = tiitg/NW;
++    const short tiisg = tiitg%NW;
++
++    threadgroup int tbase[32];
++    threadgroup int tcount[32];
++
++    // where this chunk starts: the entries of the chunks before it
++    int b = 0;
++    for (int j = tiitg; j < ic; j += ntg.x) {
++        b += pcnt[j];
++    }
++    b = simd_sum(b);
++    if (tiisg == 0) {
++        tbase[sgitg] = b;
++    }
++
++    // each thread takes ept consecutive entries of the chunk
++    const int ept = FA_IDX_CHUNK/ntg.x;
++    const int i0  = ic*FA_IDX_CHUNK + tiitg*ept;
++    const int i1e = min(args.ne30, i0 + ept);
++
++    int c = 0;
++    for (int i = i0; i < i1e; ++i) {
++        c += isfinite((float) pm[i]);
++    }
++
++    const int sg_sum = simd_sum(c);
++    if (tiisg == 0) {
++        tcount[sgitg] = sg_sum;
++    }
++
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    // the chunk's start, its entries, and this thread's place among them
++    int chunk_base = 0;
++    int total      = 0;
++    int o          = simd_prefix_exclusive_sum(c);
++    for (short s = 0; s < ntg.x/NW; ++s) {
++        chunk_base += tbase[s];
++        total      += tcount[s];
++        o          += s < sgitg ? tcount[s] : 0;
++    }
++    o += chunk_base;
++
++    for (int i = i0; i < i1e && o < args.n_kv_max; ++i) {
++        if (isfinite((float) pm[i])) {
++            pidx[o++] = i;
++        }
++    }
++
++    // the last chunk pads the tail of the list with -1
++    if (ic == nch - 1) {
++        const int count = min(chunk_base + total, args.n_kv_max);
++        for (int i = count + tiitg; i < args.n_kv_max_padded; i += ntg.x) {
++            pidx[i] = -1;
++        }
++    }
++}
++
+ constant int32_t FC_flash_attn_ext_vec_reduce_DV  [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 0)]];
+ constant int32_t FC_flash_attn_ext_vec_reduce_NWG [[function_constant(FC_FLASH_ATTN_EXT_VEC_REDUCE + 1)]];
+ 
