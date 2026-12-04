@@ -2506,6 +2506,7 @@ struct Engine {
     // (logits, picks, row tables, seeds, lane staging) are sized from batch_rows instead of kVerify.
     static constexpr int kBatchMax = 256;
     int batch_rows = kVerify;    // rows a batch window may hold: max(n_sess, kVerify), set by init()
+    int window_max = kVerify;    // K: rows one window runs at a time (batch_rows; the hybrid rows path caps it lower)
     int hrow_stride = kVerify;   // words a block of the row staging holds: batch_rows rounded up to 8
     std::vector<float*> v_qkv, v_hc, v_alpha, v_beta;
     // the MTP block (when loaded)
@@ -2941,6 +2942,7 @@ struct Engine {
         // a batch window holds up to one row per session, so the chunk-sized activation buffers cover it too
         tmax = std::max({tmax_, (int) kVerify, n_sess});
         batch_rows = std::max(n_sess, (int) kVerify);
+        window_max = batch_rows;
         hrow_stride = (batch_rows + 7) / 8 * 8;
         const auto& g = m->g;
         const size_t T = (size_t) tmax, N = (size_t) g.n_embd, Kp = (size_t) m->top_k, FF = (size_t) g.n_ff;
@@ -5869,6 +5871,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     E.mtp_graph = false;                      // the MTP block's layer is hybrid either way
     E.hybrid_t = std::max(1, std::min(hybrid_t, E.use_mmq ? E.tmax : E.tmax));
     if (!E.use_mmq) E.hybrid_t = E.tmax;   // no streamed prompt path: every batch on slots + the pool
+    // a batch window on the hybrid rows path holds what its staging holds: K = min(batch_rows, hybrid_t)
+    if (E.main_hybrid) E.window_max = std::min(E.window_max, E.hybrid_t);
     const size_t staging = E.use_mmq && E.main_hybrid ? 2 * (max_layer + kMmqTail) : 0;
     size_t slot_bytes = budget2 > staging ? budget2 - staging : 0;
     if (slot_bytes + staging + ((size_t) 256 << 20) > fr) slot_bytes = fr > staging + ((size_t) 512 << 20) ? fr - staging - ((size_t) 512 << 20) : 0;
@@ -6166,6 +6170,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         }
         E.mtp_graph = false;
         E.hybrid_t = E.use_mmq ? std::max(1, std::min(hybrid_t, E.tmax)) : E.tmax;
+        if (E.main_hybrid) E.window_max = std::min(E.window_max, E.hybrid_t);   // (K: the hybrid rows path's staging)
         const size_t T = (size_t) E.tmax, N = (size_t) g.n_embd, Kp = (size_t) m.top_k;
         CK(cudaHostAlloc((void**) &E.h_h, T * N * 4, cudaHostAllocDefault));
         CK(cudaHostAlloc((void**) &E.cpu_out, T * Kp * N * 4, cudaHostAllocDefault));
@@ -6242,6 +6247,7 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
 #endif
     }
     m.hybrid = any_hy;
+    for (Engine* P : eng) eng[0]->window_max = std::min(eng[0]->window_max, P->window_max);   // (K: the tightest card's)
     CK(cudaSetDevice(eng[0]->dev));
     size_t vram = 0, all = 0;
     for (const Card& c : cards) {
@@ -6979,7 +6985,9 @@ struct Serve {
             if (slots[(size_t) b].active && !in_lane[(size_t) b]) fs.push_back(b);
         for (int ln = 0; ln < L; ++ln)
             if (E.lanes[(size_t) ln].slots.empty()) idle.push_back(ln);
-        const int per = std::max(1, (n_active + L - 1) / L);
+        const int per = std::min(std::max(1, E.window_max), std::max(1, (n_active + L - 1) / L));
+        // a lane holds at most K = window_max rows in one window: more actives than the idle lanes take are picked up
+        // by the next window() call, as soon as a lane reads its last one back
         size_t at = 0;
         for (int ln : idle) {
             if (at >= fs.size()) break;
@@ -7044,50 +7052,55 @@ struct Serve {
         std::fflush(stdout);
     }
 
-    /// One token of every active slot, no proposals.
+    /// One token of every active slot, no proposals.  More actives than one window holds (E.window_max): they run in
+    /// back-to-back windows, the rest of the step's work between them as for any other window.
     void window_plain() {
         std::vector<Engine::Row> rows;
         for (int b = 0; b < E.n_sess; ++b)
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
-        const auto tw = Clock::now();
-        E.step_rows(rows.data(), (int) rows.size());
-        note_window((int) rows.size(), ms_since(tw));
-        const size_t Nb = (size_t) E.SW * 4;
-        for (size_t r = 0; r < rows.size(); ++r) {
-            const int b = rows[r].slot;
-            Slot& sl = slots[(size_t) b];
-            Engine::Sess& ss = E.sess[(size_t) b];
-            if (E.m->q4 && E.mtp_d > 0)   // (the hidden state a later first draft / speculative step starts from)
-                E.keep_seed(b, (int) r);
-            else if (E.bmtp || E.mtp_d > 0)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.SW, Nb, cudaMemcpyDeviceToDevice, E.st));
-            sl.draft_ready = false;
-            ss.live.push_back(sl.x);
-            int y;
-            if (sl.smp.needs_logits()) {
-                E.host_logits_row((int) r, lg);
-                y = sample(lg, sl.smp, sl.hist, sl.rng);
-            } else {
-                y = E.rows_pick[r];
+        const size_t K = (size_t) std::max(1, E.window_max);
+        for (size_t at = 0; at < rows.size(); at += K) {
+            const size_t take = std::min(K, rows.size() - at);
+            const auto tw = Clock::now();
+            E.step_rows(rows.data() + at, (int) take);
+            note_window((int) take, ms_since(tw));
+            const size_t Nb = (size_t) E.SW * 4;
+            for (size_t r = 0; r < take; ++r) {
+                const int b = rows[at + r].slot;
+                Slot& sl = slots[(size_t) b];
+                Engine::Sess& ss = E.sess[(size_t) b];
+                if (E.m->q4 && E.mtp_d > 0)   // (the hidden state a later first draft / speculative step starts from)
+                    E.keep_seed(b, (int) r);
+                else if (E.bmtp || E.mtp_d > 0)
+                    CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.SW, Nb, cudaMemcpyDeviceToDevice, E.st));
+                sl.draft_ready = false;
+                ss.live.push_back(sl.x);
+                int y;
+                if (sl.smp.needs_logits()) {
+                    E.host_logits_row((int) r, lg);
+                    y = sample(lg, sl.smp, sl.hist, sl.rng);
+                } else {
+                    y = E.rows_pick[r];
+                }
+                std::printf("BT %d %d\n", b, y);
+                ++sl.produced;
+                sl.hist.push_back(y);
+                const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
+                                  : !E.room(b, ss.pos + 1) ? "length" : nullptr;
+                if (fin) {
+                    std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
+                    sl.active = false;
+                    ss.active = false;
+                    --n_active;
+                    pending_saves.push_back(b);
+                    if (std::strcmp(fin, "cancel") == 0) stash_logits(b, (int) r, y);
+                } else {
+                    sl.x = y;
+                }
             }
-            std::printf("BT %d %d\n", b, y);
-            ++sl.produced;
-            sl.hist.push_back(y);
-            const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
-                              : !E.room(b, ss.pos + 1) ? "length" : nullptr;
-            if (fin) {
-                std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
-                sl.active = false;
-                ss.active = false;
-                --n_active;
-                pending_saves.push_back(b);
-                if (std::strcmp(fin, "cancel") == 0) stash_logits(b, (int) r, y);
-            } else {
-                sl.x = y;
-            }
+            std::fflush(stdout);
         }
-        std::fflush(stdout);
     }
 
     // ---- saved conversations (the state's segments: Engine::state_segs; the format: strata/qwen35/session_log.hpp)
@@ -8491,8 +8504,10 @@ int strata::qwen35::run(int argc, char** argv) {
     if (bench_batch > 1) {
         // --bench-batch N (--batch N): N sessions each read a prompt of bench_pp tokens (its own), then decode bench_tg
         // tokens together in one window per step (step_rows); then session 0 again alone, its greedy text compared
-        const int nb = std::min(bench_batch, E.n_sess), P = std::max(bench_pp, 16), G = std::max(bench_tg, 8);
+        const int nb = std::min({bench_batch, E.n_sess, E.window_max}), P = std::max(bench_pp, 16), G = std::max(bench_tg, 8);
         if (nb < 2) { std::fprintf(stderr, "saguaro q36: --bench-batch needs --batch 2 or more\n"); return 2; }
+        if (nb < bench_batch)
+            std::fprintf(stderr, "saguaro q36: bench batch capped at %d (the engine's window holds that many rows)\n", nb);
         std::vector<std::vector<int32_t>> pr((size_t) nb), out((size_t) nb);
         std::mt19937 rng(4321);
         std::vector<Engine::Row> rows((size_t) nb);
