@@ -57,6 +57,49 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   measured a multi-P40 split ourselves**: on such a box treat these as "try and `--bench`", and send a
   `--report` back - the guide will cite real multi-P40 numbers when they arrive.
 
+### Qwen4-35B-A3B on several GPUs
+
+The setup splits the 35B's layers across the cards (`--split-gpus N`): every card of a box of matching ones, on mixed
+cards the fewest that hold its experts (CHANGELOG 1.2.10). Each card keeps its own layers' hottest experts and its
+layers' K/V; what VRAM does not hold is computed on the CPU from RAM. `--split-layers a,b` forces the per-card layer
+counts (mixed cards are split by their timed speed and free VRAM). Lock the T4 clocks for any layer split - the
+"Pin the clocks" item above; the setup says so.
+
+- **What a split writes** (our 4x Tesla T4, clocks locked, UD-Q4_K_XL; CHANGELOG 1.2.10), tokens/s alone / two chats:
+  **33.3 / 54.6** on one card, **46.1 / 81.0** on two, **47.8 / 83.7** on four - more cards never lost. Since 1.2.11
+  every expert fits in VRAM on 2 T4s and each card holds ~1 GB more (the split planner counts the engine's real buffers
+  and tries smaller ones); `SAGUARO_Q36_VRAM_LEDGER=1` prints what each card's VRAM holds.
+- **An uneven split no longer faults reading a prompt** (1.2.12). On an uneven layout - mixed cards, or a hand-written
+  `--split-layers` - a prompt read could stop with "an illegal memory access": llama.cpp's MMQ expert kernel reads one
+  tile of the row table past an expert's rows before it checks the count, and the tables were sized exactly. They now
+  carry 4096 spare zero entries (32 KB a card; the answers are unchanged). `SAGUARO_Q36_MMQ_PAD=0` gives the old exact
+  sizes (the crash's repro).
+- **Drafting on a split** (1.2.11): a Qwen4 MoE split drafts with the model file's MTP block on its last card - the
+  setup turns it on for one conversation decoding alone (`--mtp 3`, a step's drafts chosen by measured cost). On 4x
+  Tesla T4 (clocks locked, UD-Q4_K_XL): **1.28-1.31x** alone, the same text as without drafting. Since 1.2.13 the draft
+  head reads only the first 65536 token ids (`--draft-vocab`) and the draft chain stays on the GPU: **1.42x** over no
+  drafting alone. Several conversations decoding together on a split do **not** draft - in a batch it broke even there,
+  so the setup writes `SAGUARO_Q36_MTP_BATCH_MAX=0` for a MoE split (the engine default is 4; on one card up to 4
+  conversations draft in one verify window).
+- **Pipelined conversations through the cards** (1.2.13). The config's `"parallel"` (the engine's `--batch N`) is how
+  many conversations decode together; on a split each GPU now works on another conversation's window instead of the
+  cards taking turns - lanes of conversations, a CUDA graph per card part (`SAGUARO_Q36_PIPE=n`, default 4 with the head
+  split, else 2; `0` off). On 4x Tesla T4 (UD-Q4_K_XL), counted together: **1.22x** at two conversations, **1.38x** at
+  four, **1.70x** at eight (eight conversations **144 -> 253** tok/s); the same text as before (CHANGELOG 1.2.13).
+- **The head split** (1.2.13): the last card was the pipeline's slowest, so the output head splits over the last two
+  cards when they have P2P (`SAGUARO_Q36_HEAD_SPLIT`; on by default then, f = 0.5; `0` off, a fraction in (0, 1) sets
+  f). On 4x Tesla T4, **+4.5%** alone, **+19%** at four conversations (CHANGELOG 1.2.13).
+- **Diagnosis:** `SAGUARO_Q36_VRAM_LEDGER=1` (where each card's VRAM goes) and `SAGUARO_Q36_MTP_TRACE=3` (names each
+  MMQ step of a prompt read) (1.2.12 / 1.2.13).
+
+**int8 K/V, the RAM spill and the 1M context.** The attention cache is int8 (a scale per 64 values, ~15 KB a position
+instead of ~46 KB; `SAGUARO_Q36_KV=f32` is the fp32 reference - it changes the answers) and is backed as a conversation
+fills: nothing is set aside at load. Past 32K the setup writes `--kv-resident 32768`: the newest 32768 positions stay on
+the card, every position is also kept in pinned RAM, and the older blocks the sparse attention selects are read into a
+slot pool on the card - the same bytes, the same answer (CHANGELOG 1.2.10). The context menu runs 32768 to 1048576 (the
+native 1M); the setup picks the largest of 1M / 512K / 256K the card and RAM serve - **1M on one T4 with 64 GB of RAM**
+(CHANGELOG 1.2.10; [MODELS.md](MODELS.md#qwen4-saguaro-qfn)).
+
 ### CPU / RAM
 
 - **The CPU expert pool.** The default is one worker per physical core but the host's (`--pool-workers`);
@@ -123,6 +166,9 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 
 - 4x Tesla T4 (2x Xeon E5-2660 v2), Qwen3.8-Flash-Next UD-Q4_K_XL: **37.3** tok/s for one chat, **61.1** for two,
   **95.0** for four, counted together ([BENCHMARKS.md](BENCHMARKS.md)).
+- Qwen4-35B-A3B on a layer split pipelines its conversations through the cards (1.2.13): on 4x Tesla T4, UD-Q4_K_XL,
+  **1.22x** at two chats, **1.38x** at four, **1.70x** at eight over the cards taking turns - the
+  [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above.
 - One card with the experts outside VRAM: a second chat usually costs, not gains (the 12-03 survey above).
 - The batch window is eight rows; above 8 the server says so and the engine adjusts, and `--batch-groups G`
   pipelines the slots through a split's GPUs.
@@ -132,6 +178,10 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 
 ## 4. Per engine: the keys that matter first
 
+- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-runtime-engine), the
+  [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above): `--split-gpus` / `--split-layers` (the layer split),
+  `SAGUARO_Q36_PIPE` + `SAGUARO_Q36_HEAD_SPLIT` (several chats on a split), `--mtp` / `--draft-vocab` +
+  `SAGUARO_Q36_MTP_BATCH_MAX` (drafting), `--kv-resident` (the RAM spill), `"parallel"` (conversations at once).
 - **Qwen3.8-Flash-Next** ([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)): `--prefill-pipe` (calibrated),
   `--pcie-frac`, `--pool-workers` / `--pool-cores` / `--host-core`, `SAGUARO_NUMA_POOL`, `--kv-resident`.
 - **GLM-5.3-Flash** ([SETTINGS.md](SETTINGS.md#tuning-and-settings)): `SAGUARO_GLM_SPLIT` (`auto` prices every
