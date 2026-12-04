@@ -21,7 +21,17 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.2.13 (unreleased)
 
-Qwen4 pipelines several conversations through the cards of a split, drafts faster alone, and on the Mac reads pictures and grows its context; fixes for a dual-P40 setup.
+Qwen4 on several GPUs serves several chats much faster (4 T4s: 1.38x at 4 chats, 1.70x at 8) and drafts faster alone (1.42x), and on the Mac reads pictures, keeps picture chats, grows its context; Inkling on the Mac reads 3.4x faster.
+
+**Qwen4-35B-A3B (several GPUs)**
+- **Several conversations pipelined through the cards:** on a layer split each GPU works on another conversation's window instead
+  of the cards taking turns (lanes of conversations, a CUDA graph per card part; `SAGUARO_Q36_PIPE=n`, 0 = off). 4 T4s, UD-Q4_K_XL:
+  8 conversations 144 -> 253 tokens/s (1.70x), 4: 1.38x, 2: 1.22x; the same text as before.
+- **The output head split over the last two cards** (when they have P2P; `SAGUARO_Q36_HEAD_SPLIT`, 0 = off): the last card was the
+  pipeline's slowest; +19 % at 4 conversations, +4.5 % alone.
+- **Faster drafting alone:** the draft head reads only the first 65536 token ids (`--draft-vocab`), and the draft chain stays on the
+  GPU: 4 T4s 1.29x -> 1.42x over no drafting.
+- `SAGUARO_Q36_VRAM_LEDGER=1` and `SAGUARO_Q36_MTP_TRACE=3` for diagnosis; `tools/qwen4/batch_bisect.py --extra`, `served_smoke.py --engine-args`.
 
 **Qwen4-35B-A3B (Mac)**
 - **Pictures on the Mac** (community contribution): vision-qfn built against the Metal libllama with mtmd; the setup downloads the tower.
