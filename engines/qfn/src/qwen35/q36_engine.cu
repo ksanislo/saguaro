@@ -7660,15 +7660,27 @@ struct Serve {
         CK(cudaSetDevice(W.dev));
         const auto t0 = Clock::now();
         long long windows = 0;
+        // the windows take at most this share of the time while the read runs (high-priority streams would otherwise keep every
+        // GPU busy with several chats and starve the read); SAGUARO_Q36_BESIDE_SHARE, 0.05 .. 1 (1: no limit)
+        static const double share = [] { const char* v = std::getenv("SAGUARO_Q36_BESIDE_SHARE");
+                                         return v ? std::max(0.05, std::min(1.0, std::atof(v))) : 0.5; }();
         while (!b.stop.load()) {
             poll_control();   // (BSTOP / BYIELD: this thread's while it runs)
             bool ran = false;
+            const auto tw = Clock::now();
             {
                 std::lock_guard<std::mutex> lk(beside_mu);
                 if (n_active > 0) ran = W.pipe_lanes > 1 ? window_pipe(W) : window_plain(W);
             }
-            if (ran) ++windows;
-            else std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (ran) {
+                ++windows;
+                if (share < 1.0) {   // (the read has the cards for the rest: sleep in steps so a stop is seen soon)
+                    const double rest = ms_since(tw) * (1.0 - share) / share;
+                    const auto until = Clock::now() + std::chrono::microseconds((long long) (rest * 1000.0));
+                    while (!b.stop.load() && Clock::now() < until)
+                        std::this_thread::sleep_for(std::chrono::microseconds(500));
+                }
+            } else std::this_thread::sleep_for(std::chrono::milliseconds(2));
         }
         {
             std::lock_guard<std::mutex> lk(beside_mu);
