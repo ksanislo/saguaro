@@ -8225,9 +8225,9 @@ int strata::qwen35::run(int argc, char** argv) {
     E.reset();
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("SAGUARO_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("SAGUARO_Q36_DRAFT_VOCAB"));
-    // Qwen4: the drafts pick among the first 32768 token ids by default (the head's first rows: a full-vocabulary Q6_K
+    // Qwen4: the drafts pick among the first 65536 token ids by default (the head's first rows: a full-vocabulary Q6_K
     // draft head was 1.5 ms a draft on a T4; exact either way - a draft only proposes); --draft-vocab 0: the whole head
-    if (draft_vocab < 0 && m.q4 && E.mtp_d > 0) draft_vocab = 32768;
+    if (draft_vocab < 0 && m.q4 && E.mtp_d > 0) draft_vocab = 65536;   // (4 T4: 1.41x at D=2 vs 1.39 at 32768, 1.34 whole)
     for (Engine* e : E.all_engines()) e->draft_n = std::max(0, draft_vocab);   // (a split: the last GPU drafts)
     if (E.mtp_d > 0 && draft_vocab > 0 && draft_vocab < m.g.n_vocab)
         std::fprintf(stderr, "saguaro q36: MTP drafts among the first %d token ids (--draft-vocab; 0: all %lld)\n", draft_vocab,
