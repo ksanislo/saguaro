@@ -1046,11 +1046,15 @@ class Metal(unittest.TestCase):
         self.assertEqual(Path(cfg["args"][7]).name, "dspark-Inkling-2-Mini-Q8_0.gguf")
         self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "on"))
         dl.assert_called_once()                       # (the drafter through the setup's own download path)
+        i = cfg["args"].index("--session-dir")       # (saved conversations and the RAM park, as Qwen4's on Metal)
+        self.assertEqual(Path(cfg["args"][i + 1]).resolve(), (Path(cfg["installer"]["model_dir"]) / "var" / "sessions").resolve())
+        self.assertEqual(cfg["args"][i + 2:i + 4], ["--conversation-cache-mib", "auto"])
 
     def test_drafting_off_where_it_does_not_pay(self):
         with tempfile.TemporaryDirectory() as t:
             cfg, gguf, dl = self.setup(Path(t), draft="off")
-        self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"][:4], ["--model", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"][4], "--session-dir")
         self.assertEqual(cfg["installer"]["drafting"], "off")
         dl.assert_not_called()                        # (no drafter fetched where drafting is off)
 
@@ -1074,7 +1078,7 @@ class Metal(unittest.TestCase):
     def test_lookup_alone_without_the_drafter(self):
         with tempfile.TemporaryDirectory() as t:      # (declined: drafting stays on with the prompt lookup)
             cfg, _, _ = self.setup(Path(t), have=False, take=False)
-        self.assertEqual(cfg["args"][-2:], ["--drafting", "on"])
+        self.assertEqual(cfg["args"][4:7], ["--drafting", "on", "--session-dir"])
         self.assertNotIn("--draft", cfg["args"])
         with tempfile.TemporaryDirectory() as t, patch.object(F, "metal_draft_fits", return_value=False):
             cfg, _, dl = self.setup(Path(t), have=False)
@@ -1097,7 +1101,8 @@ class Metal(unittest.TestCase):
 
     def test_flags_the_engine_reads(self):
         src = (ROOT / "src" / "ik2" / "metal" / "ik2_metal_main.cpp").read_text(encoding="utf-8")
-        for flag in ("--model", "--max-context", "--serve", "--drafting", "--draft"):
+        for flag in ("--model", "--max-context", "--serve", "--drafting", "--draft", "--session-dir",
+                     "--conversation-cache-mib", "--conversation-cache-min-tokens"):
             self.assertIn(f'"{flag}"', src, flag)
 
 

@@ -11621,7 +11621,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
 IK2_METAL_SRC = ROOT / "src" / "ik2" / "metal"
 IK2_METAL_SOURCES = ["src/ik2/metal", "engines/qfn/metal/src/mtl_rt.mm", "engines/qfn/metal/src/mtl_rt.h",
                      "engines/qfn/metal/src/resource_path.h", "src/spec/suffix_drafter.cpp",
-                     "include/maya/spec/suffix_drafter.hpp"]
+                     "include/maya/spec/suffix_drafter.hpp", "src/metal/qwen4/q4_saves.hpp"]
 
 
 def ik2_metal_exe() -> Path:
@@ -11736,7 +11736,10 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
         inst2["ik2_file"] = gguf.name
     sampling, effort = Q.model_defaults({"installer": inst2})
     dargs = (["--drafting", "on"] + (["--draft", str(drafter)] if drafter else [])) if drafting == "on" else []
-    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs, "cwd": str(ROOT),
+    # saved conversations as Qwen4's on Metal: every turn on disk (var/sessions), a displaced one parked in RAM
+    sargs = ["--session-dir", str(d / "var" / "sessions"), "--conversation-cache-mib", "auto",
+             "--conversation-cache-min-tokens", "1024"]
+    cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs + sargs, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
            "sampling": sampling, "reasoning_effort": effort, "port": port}
     env = {**(old.get("env") or {}), **parse_env(a.env)}
