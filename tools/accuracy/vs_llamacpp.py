@@ -427,43 +427,96 @@ def read_logpos(path) -> dict[int, tuple[int, float, list[tuple[int, float]]]]:
     return out
 
 
-def read_ref_logits(path) -> tuple[list[list[float]], dict]:
+class RefRows:
+    """A lazy view of one reference .bin (the review's High-3 OOM fix).  The rows stay a float32 memmap; a
+    row's log-softmax is computed on demand - compare only ever scores the ~1k positions of the scored tail,
+    so only those rows are touched - and the per-row argmax the alignment needs is one vectorised numpy pass
+    (.top1).  The whole reference is never held as float64 + Python lists: at ~16.9K rows x ~248K vocab that
+    was ~32 GB of float64 plus ~100 GB of PyFloats for a ~16 GB file, where ~1050 rows per prompt are used.
+    Indexing (rows[j]) and len(rows) behave as before, so score_prompt / row_stats / the tests are unchanged."""
+
+    def __init__(self, mm):
+        self._mm = mm                 # a 2-D float32 memmap view, shape (n_rows, n_vocab)
+        self._top1 = None
+
+    def __len__(self) -> int:
+        return self._mm.shape[0]
+
+    def __getitem__(self, j):
+        import numpy as np
+        x = np.asarray(self._mm[j], dtype=np.float64)      # one row only (~2 MB at 248K vocab)
+        x -= x.max()
+        np.exp(x, out=x)
+        x /= x.sum()
+        np.log(np.maximum(x, 1e-300), out=x)
+        return x.tolist()
+
+    @property
+    def top1(self) -> list[int]:
+        """The reference's full-vocab argmax per row (== the log-softmax argmax), one chunked numpy pass -
+        not the pure-Python max(range(len(r))) per row compare used to do for every row."""
+        if self._top1 is None:
+            import numpy as np
+            n_rows, n_vocab = self._mm.shape
+            out = np.empty(n_rows, dtype=np.int64)
+            step = max(1, 2_000_000 // max(n_vocab, 1))    # ~2M floats (8 MB) per chunk
+            for a in range(0, n_rows, step):
+                out[a:a + step] = np.asarray(self._mm[a:a + step]).argmax(axis=1)
+            self._top1 = out.tolist()
+        return self._top1
+
+
+def read_ref_logits(path) -> tuple[RefRows, dict]:
     """llama-perplexity's KL-divergence base file: the header llama.cpp's perplexity.cpp writes (row count and
-    n_vocab as u64 or u32, in both orders - sniffed, reported, overridable) and n_rows x n_vocab little-endian
-    float32 rows, one per scored token.  Returns (log-softmax rows, {"n_rows", "n_vocab", "shape", "rows_flat"}).
-    rows_flat counts rows that are flat uniform over the whole vocabulary (top probability under 1.5/n_vocab:
-    a padded position, nothing was really predicted there); the coverage floor in compare drops them from the
-    scoring wherever one lands, the count keeps the index honest."""
+    n_vocab as u64 or u32, in both orders - sniffed from the first 16 bytes, reported) and n_rows x n_vocab
+    little-endian float32 rows, one per scored token.  Returns (RefRows, {"n_rows", "n_vocab", "shape",
+    "rows_flat"}): RefRows log-softmaxes a row only when it is scored (see its docstring).  rows_flat counts
+    rows that are flat uniform over the whole vocabulary (top probability under 1.5/n_vocab: a padded
+    position, nothing was really predicted there); the coverage floor in compare drops them from the scoring
+    wherever one lands, the count keeps the index honest.  A file that is not a whole number of float32 words,
+    or whose header cannot be sniffed, is refused with a clean SystemExit (no numpy view traceback)."""
     import numpy as np
-    b = np.fromfile(str(path), dtype="<f4")
+    import struct
+    fsize = os.path.getsize(str(path))
+    if fsize % 4:
+        raise SystemExit(f"vs_llamacpp: {path}: {fsize} bytes is not a whole number of float32 words - a "
+                         f"llama-perplexity base file is a small header then n_rows x n_vocab float32")
+    n_floats = fsize // 4
+    with open(str(path), "rb") as fh:
+        head = fh.read(16)
     cands = []
-    h64, h32 = b.view("<u8"), b.view("<u4")
-    if h64.size >= 2:
-        cands += [(int(h64[0]), int(h64[1]), "u64"), (int(h64[1]), int(h64[0]), "u64 swap")]
-    if h32.size >= 2:
-        cands += [(int(h32[0]), int(h32[1]), "u32"), (int(h32[1]), int(h32[0]), "u32 swap")]
+    if len(head) >= 16:
+        q0, q1 = struct.unpack("<QQ", head[:16])
+        cands += [(q0, q1, "u64"), (q1, q0, "u64 swap")]
+    if len(head) >= 8:
+        i0, i1 = struct.unpack("<II", head[:8])
+        cands += [(i0, i1, "u32"), (i1, i0, "u32 swap")]
     n_rows = n_vocab = 0
     shape = ""
     for a, v, s in cands:      # a = rows, v = vocab (or the swap of it); the data must fill the rest of the file
-        if 1000 < v < 10_000_000 and 0 < a < 100_000_000 and a * v <= b.size and (b.size - a * v) < max(4 * v, 4096):
+        if 1000 < v < 10_000_000 and 0 < a < 100_000_000 and a * v <= n_floats and (n_floats - a * v) < max(4 * v, 4096):
             n_rows, n_vocab, shape = a, v, s
             break
     if not n_vocab:
-        raise SystemExit(f"vs_llamacpp: {path}: no logits header found in {b.size} floats - a llama-perplexity "
+        raise SystemExit(f"vs_llamacpp: {path}: no logits header found in {n_floats} floats - a llama-perplexity "
                          f"base file should start with (n_rows, n_vocab) or (n_vocab, n_rows) as two integers "
                          f"(u64 or u32); if this build writes another header, say so in the report and extend "
                          f"the sniff here")
     off = 4 if shape.startswith("u64") else 2     # the header's own size in float32 words
-    if b.size < off + n_rows * n_vocab:           # a short file: score the rows it really holds
-        n_rows = (b.size - off) // n_vocab
-    want = n_rows * n_vocab
-    x = b[off:off + want].reshape(n_rows, n_vocab).astype(np.float64)   # any trailing floats past the rows are ignored
-    x -= x.max(axis=1, keepdims=True)
-    np.exp(x, out=x)
-    x /= x.sum(axis=1, keepdims=True)
-    flat = int((x.max(axis=1) < 1.5 / n_vocab).sum())   # uniform rows: padded positions, nothing predicted
-    rows = [[math.log(max(float(v), 1e-300)) for v in r] for r in x]
-    return rows, {"n_rows": n_rows, "n_vocab": n_vocab, "shape": shape, "rows_flat": flat}
+    if n_floats < off + n_rows * n_vocab:         # a short file: score the rows it really holds
+        n_rows = (n_floats - off) // n_vocab
+    full = np.memmap(str(path), dtype="<f4", mode="r", shape=(n_floats,))   # lazy: pages fault in as touched
+    mm = full[off:off + n_rows * n_vocab].reshape(n_rows, n_vocab)          # trailing floats past the rows ignored
+    thr = 1.5 / n_vocab
+    flat = 0
+    step = max(1, 2_000_000 // max(n_vocab, 1))
+    for a in range(0, n_rows, step):              # chunked: uniform rows are padded positions, nothing predicted
+        c = np.asarray(mm[a:a + step], dtype=np.float64)
+        c -= c.max(axis=1, keepdims=True)
+        np.exp(c, out=c)
+        c /= c.sum(axis=1, keepdims=True)
+        flat += int((c.max(axis=1) < thr).sum())
+    return RefRows(mm), {"n_rows": n_rows, "n_vocab": n_vocab, "shape": shape, "rows_flat": flat}
 
 
 # ------------------------------------------------------------------ the llama.cpp reference (the manager runs it on a card)
@@ -725,7 +778,7 @@ def cmd_compare(a) -> int:
                 continue
             sag = runs[pr["name"]][0]
             rows_ref = ref_rows[pr["name"]]
-            ref_top1 = [max(range(len(r)), key=r.__getitem__) for r in rows_ref]
+            ref_top1 = rows_ref.top1                       # one numpy argmax pass, not a Python loop per row
             if a.ref_offset is not None:
                 shift = a.ref_offset
                 agree = float("nan")

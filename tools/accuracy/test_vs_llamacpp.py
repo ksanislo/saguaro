@@ -214,6 +214,21 @@ class RefLogits(unittest.TestCase):
         with self.assertRaises(SystemExit):
             V.read_ref_logits(bad)
 
+    def test_odd_size_clean_refusal(self):
+        # nit 11: read_ref_logits used to b.view("<u8") the WHOLE file, so an odd float32 count raised a
+        # raw ValueError (a traceback), not the clean refusal; a size that is not a whole number of float32
+        # words did the same.  The sniff now reads only the 16-byte header and checks the size first, so
+        # both are a clean SystemExit.  assertRaises(SystemExit) fails if a ValueError escapes instead.
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        odd = SCRATCH / "ref-odd-floats.bin"
+        odd.write_bytes(b"\x00" * 12)          # 3 float32 words - an odd count, the old view("<u8") case
+        with self.assertRaises(SystemExit):
+            V.read_ref_logits(odd)
+        notword = SCRATCH / "ref-not-a-word.bin"
+        notword.write_bytes(b"\x00" * 6)       # not a whole number of float32 words
+        with self.assertRaises(SystemExit):
+            V.read_ref_logits(notword)
+
 
 class Summarize(unittest.TestCase):
     def _rows(self):
