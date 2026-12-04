@@ -78,6 +78,23 @@ def qfn_args_problem(cmd: list[str], pack_is_native: bool) -> str:
     return ""
 
 
+def draft_same(plain: np.ndarray, spec: np.ndarray, floor: float = 0.05) -> tuple[bool, str]:
+    """Drafting's greedy picks against the plain run's. Verify windows of another size round differently, so a first
+    split where the plain run's top two are closer than that rounding (2x the rows' largest |dlogit| before it, at
+    least `floor`) is a near-tie, not a drafting error; after a split the texts differ, so only the first counts."""
+    pp, sp = np.argmax(plain, axis=1), np.argmax(spec, axis=1)
+    d = np.nonzero(pp != sp)[0]
+    if len(d) == 0:
+        return True, ""
+    i = int(d[0])
+    top2 = np.sort(plain[i])[-2:]
+    gap = float(top2[1] - top2[0])
+    noise = max(floor, 2.0 * float(np.abs(plain[:i] - spec[:i]).max()) if i else floor)
+    if gap < noise:
+        return True, f" up to row {i}, where the plain run's top two are {gap:.4f} apart (a near-tie under {noise:.4f})"
+    return False, f" at row {i} (top-two gap {gap:.4f} >= rounding {noise:.4f})"
+
+
 def load_q36(path: pathlib.Path, vocab: int) -> np.ndarray:
     return np.fromfile(path, dtype="<f4").reshape(-1, vocab)
 
@@ -178,9 +195,9 @@ def main() -> int:
             print(f"  drafting: {short(spec)}")
             subprocess.run(spec, check=True, stdout=subprocess.DEVNULL)
             s_rows = load_qfn(spec_out)[-a.gen:]
-            same = bool(np.array_equal(np.argmax(s_rows, axis=1), np.argmax(c, axis=1)))
+            same, note = draft_same(c, s_rows)
             ok = ok and same
-            print(f"  drafting's greedy picks {'equal' if same else 'DIFFER from'} the plain run's")
+            print(f"  drafting's greedy picks {'equal' if same else 'DIFFER from'} the plain run's{note}")
     if not a.dry_run:
         print("cross-check:", "PASS" if ok else "FAIL", f"(logits in {work})")
     return 0 if ok else 1
