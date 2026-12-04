@@ -319,7 +319,8 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 - **Channels.** The dashboard's About shows which channel the install is on - `release` (at a release tag),
   `beta <branch>` (on a branch) or `commit` - and updates within it: a beta folder's Update button fast-forwards to
   the branch's tip, a release folder's to the latest release tag. A prerelease says so in its `VERSION` line
-  (e.g. `1.2.17-rc1`, `1.3.0-dev`).
+  (e.g. `1.2.17-rc1`, `1.3.0-dev`). A beta install is set up like any other: `./saguaro.sh --setup --ref <branch>`
+  moves the checkout there first, or clone fresh at that ref and run the normal setup.
 - **A second install side by side** (a beta box next to production, e.g. `/opt/llm/saguaro-beta`): a fresh clone at
   that ref plus the normal setup, with its own configs, build dirs, `var/` sessions, ports and llama-swap / systemd
   entry - and the model FILES shared with the production install (`--models-dir` pointing at the same folder), never
@@ -359,7 +360,7 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 | `--cuda-arch N,M` | build the engine for these CUDA architectures instead of what the chosen GPUs report - build on a newer PC to run on a Tesla P40 (`--cuda-arch 61`), or a card whose compute_cap nvidia-smi misreports; an all-below-75 list still asks for a CUDA 12.x toolkit, and CUDA 13 is refused with the reason (issue #1) |
 | `--isa-floor auto\|avx\|none` | the CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build - the QFN engine is the only one with the knob, other targets accept and ignore the switch: auto (the default) names `avx` when the CPU has no AVX2 - Ivy Bridge and the like - and `none` below AVX; `avx` or `none` say it directly, for building on one PC to run on an older one (the hand-built P40 recipe's `-DSAGUARO_ISA_FLOOR=avx`) |
 | `--update` | update this install (the stock path for a supervised install): fetch and check out a ref (default: the latest release tag), then rebuild the engines of every installed config whose source changed - the `saguaro-*.json` files at the root plus `--config` (repeatable) and `--configs-dir` - in the install's own build dirs. Never starts a server; a failed build leaves the engine from before in place and exits non-zero ([below](#running-under-llama-swap--systemd)) |
-| `--ref REF` | with `--update`: the tag, branch or commit to move to (a beta / development branch updates exactly like a release - only the ref differs) |
+| `--ref REF` | with `--update` or `--setup`: the tag, branch or commit to move to (a beta / development branch updates and sets up exactly like a release - only the ref differs) |
 | `--configs-dir DIR` | with `--update`: also rebuild the engines of the configs in DIR (a supervisor's own folder) |
 | `--config FILE` | the installed JSON config to start, or for `--bench` / `--report` (default: the most recently used); repeatable - with `--update`, the configs a supervisor names are rebuilt along with the install's own |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |

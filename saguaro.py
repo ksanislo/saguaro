@@ -3519,28 +3519,26 @@ def refresh_vision(cfg: dict) -> None:
              f"{ME} --setup --rebuild tries again")
 
 
-def do_update(a) -> int:
-    """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
-    for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
-    release tag), then rebuild the engines of EVERY installed config whose source changed - in this install's own
-    build dirs, and never starting a server (the supervisor restarts it).  A build that fails leaves the engine
-    from before in place (its copy is kept beside it and restored) and the exit code says so."""
+def checkout_ref(ref: str | None) -> str:
+    """The git half of --update (and of --setup --ref: a beta / development branch sets up exactly like a release,
+    the owner's rule - only the ref differs): refuse a folder changed by hand, fetch, check out the ref (default:
+    the latest release tag) and say what moved.  Returns the ref checked out."""
     if not (ROOT / ".git").exists():
-        fail("this folder is not a git checkout, so it cannot update itself",
+        fail("this folder is not a git checkout, so it cannot move itself to a ref",
              "download the new release into a new folder and set it up there (docs/SETUP.md)")
     r = _git(ROOT, "status", "--porcelain", "--untracked-files=no")
     if r.returncode != 0:
         fail(f"git can't read this folder: {_git_last(r.stderr)}", f"run {ME} --update again")
     if r.stdout.strip():
-        fail("files in this folder were changed by hand (git status lists them): --update would lose them",
-             "commit them or set them aside, then run --update again")
+        fail("files in this folder were changed by hand (git status lists them): the update would lose them",
+             "commit them or set them aside, then run it again")
     before = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
     origin = _git(ROOT, "remote", "get-url", "origin").returncode == 0
     r = _git(ROOT, "fetch", "--tags", *(["origin"] if origin else []))
     if r.returncode:
         fail(f"git fetch failed: {_git_last(r.stderr)}",
              "check the network and the remote, then run --update again")
-    ref = a.ref or latest_release_tag(ROOT)
+    ref = ref or latest_release_tag(ROOT)
     if not ref:
         fail("this repository has no release tag to update to", f"pass one: {ME} --update --ref <tag|branch|commit>")
     r = _git(ROOT, "checkout", ref)
@@ -3549,6 +3547,17 @@ def do_update(a) -> int:
              f"{ME} --update --ref <ref> again")
     after = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
     ok(f"Saguaro {before} -> {after} ({ref}); VERSION {installed_version(ROOT) or '?'}")
+    return ref
+
+
+def do_update(a) -> int:
+    """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
+    for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
+    release tag), then rebuild the engines of EVERY installed config whose source changed - in this install's own
+    build dirs, and never starting a server (the supervisor restarts it).  A build that fails leaves the engine
+    from before in place (its copy is kept beside it and restored) and the exit code says so."""
+    ref = checkout_ref(a.ref)
+    now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
     paths = []
     for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
         if p not in paths:
@@ -3564,7 +3573,7 @@ def do_update(a) -> int:
             paths.append(p)
     if not paths:
         say("No installed configs: there is nothing to rebuild. The code is at "
-            f"{ref} ({after}); set a model up with {ME} --setup.")
+            f"{ref} ({now}); set a model up with {ME} --setup.")
         return 0
     failed = []
     for p in paths:
@@ -3601,7 +3610,7 @@ def do_update(a) -> int:
             (exe.is_file() and exe.read_bytes() != exe_before)
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
     say()
-    ok(f"Saguaro {after} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs' engines current"
+    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs' engines current"
        + ("; the server is not started - restart it in the supervisor" if not failed else ""))
     if failed:
         say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
@@ -13315,13 +13324,12 @@ def main() -> int:
                          "rebuild the engines of every installed config whose source changed. Never starts a "
                          "server - restart it in the supervisor (llama-swap, systemd) after")
     ap.add_argument("--ref", metavar="REF",
-                    help="with --update: the tag, branch or commit to move to (default: the latest release tag; "
-                         "a beta / development branch updates exactly like a release - only the ref differs)")
+                    help="with --update or --setup: the tag, branch or commit to move to (default: the latest "
+                         "release tag; a beta / development branch updates and sets up exactly like a release - "
+                         "only the ref differs)")
     ap.add_argument("--configs-dir", type=Path, metavar="DIR",
                     help="with --update: also rebuild the engines of the configs in DIR (a supervisor's own folder)")
     a = ap.parse_args()
-    if a.ref and not a.update:
-        ap.error("--ref goes with --update")
     if a.configs_dir is not None and not a.update:
         ap.error("--configs-dir goes with --update")
     if a.full_build_output:
@@ -13348,6 +13356,12 @@ def main() -> int:
     if a.update:
         return do_update(a)                               # (the stock update path: move to the ref, rebuild the
                                                           #  engines that changed, start no server)
+    if a.ref:
+        if not a.setup:
+            ap.error("--ref goes with --update or --setup")
+        checkout_ref(a.ref)                               # (a setup at a branch / tag: the checkout moves there
+                                                          #  first, then the normal setup - a beta branch sets up
+                                                          #  exactly like a release, the owner's rule)
     version = maya_version()
     say(f"Saguaro {saguaro_version(version)} - {', '.join(FAMILY_SHOWN[f] for f in FAMILIES[:-1])} or "
         f"{FAMILY_SHOWN[FAMILIES[-1]]} on your own GPU(s).")

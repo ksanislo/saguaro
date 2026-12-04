@@ -254,6 +254,36 @@ class TwoInstalls(unittest.TestCase):
         self.assertEqual(beta.exe["glm"].read_text(), "engine-maya-after")
 
 
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class CheckoutRef(unittest.TestCase):
+    """--ref goes with --setup too (the owner's rule, 12-04: a beta / development branch sets up exactly like a
+    release): the checkout moves to the ref first, then the normal setup runs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inst = FakeInstall(self.tmp / "prod")
+
+    def test_checkout_ref_moves_and_names_the_ref(self):
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("v1.0.1")
+        self.assertEqual(ref, "v1.0.1")
+        self.assertEqual(head(self.inst.root), "v1.0.1")
+        self.assertEqual((self.inst.root / "VERSION").read_text().strip(), "1.0.1")
+
+    def test_the_default_ref_is_the_latest_release_tag(self):
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), patch.object(SG, "ok"):
+            self.assertEqual(SG.checkout_ref(None), "v1.0.1")
+
+    def test_a_dirty_folder_is_refused(self):
+        (self.inst.root / "VERSION").write_text("mine\n")
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), \
+                patch.object(SG, "fail", side_effect=SystemExit) as f:
+            with self.assertRaises(SystemExit):
+                SG.checkout_ref(None)
+        self.assertIn("changed by hand", f.call_args.args[0])
+
+
 class ServerStaleWarning(unittest.TestCase):
     """U1 step 2: the warning a supervised start prints (and the dashboard's About shows) is engine_stale_note's -
     the config's engine's build stamp against the folder's source - and serve/server.py wires it into the start and
