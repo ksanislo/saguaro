@@ -7,10 +7,19 @@
 #include "ik2_metal_engine.hpp"
 #include "mtl_ops.hpp"
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <random>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -39,36 +48,195 @@ void usage() {
         "  --ids a,b,c         prompt token ids; --ids-file F: the same from a file\n"
         "  --n N               greedy tokens to generate (default 32)\n"
         "  --max-context N     context (default 8192)\n"
+        "  --chunk N           prompt tokens a pass (default 128, at most 512)\n"
         "  --cpu               the CPU reference ops instead of Metal (slow; parity runs)\n"
         "  --logits-out F      write the last position's logits (F32) after the prompt and each token\n");
 }
 
 }  // namespace
 
+// ---------------------------------------------------------------- --serve: the line protocol serve/server.py drives
+// saguaro-ik2 with (its solo loop, ik2_main.cu:15480-16140): "GEN <max_new> [key=value ...] <ids>" in, "PP" a prompt
+// pass, "T <id>" a token, "DONE <generated> <prompt> <prompt_ms> <decode_ms> <stop|length|cancel> 0 0 <reused> 0 0";
+// STOP ends a request at its next pass or token, QUIT the engine.
+
+std::atomic<bool> g_cancel{false}, g_busy{false};
+
+// a token from the softcapped logits: temperature 0 the argmax, else top-k / top-p over the 1024 largest
+int sample(const float* lg, int n, float temp, float top_p, int top_k, std::mt19937_64& rng) {
+    const int m = std::min(n, top_k > 0 ? std::min(top_k, 1024) : 1024);
+    std::vector<int> idx((size_t) n);
+    for (int i = 0; i < n; ++i) idx[(size_t) i] = i;
+    std::partial_sort(idx.begin(), idx.begin() + m, idx.end(), [&](int a, int b) { return lg[a] > lg[b] || (lg[a] == lg[b] && a < b); });
+    std::vector<double> p((size_t) m);
+    double sum = 0;
+    for (int i = 0; i < m; ++i) sum += (p[(size_t) i] = std::exp((double) (lg[idx[(size_t) i]] - lg[idx[0]]) / temp));
+    int keep = m;
+    if (top_p > 0 && top_p < 1) {
+        double c = 0;
+        for (int i = 0; i < m; ++i)
+            if ((c += p[(size_t) i] / sum) >= top_p) { keep = i + 1; break; }
+    }
+    double tot = 0;
+    for (int i = 0; i < keep; ++i) tot += p[(size_t) i];
+    double u = std::uniform_real_distribution<double>(0, tot)(rng);
+    for (int i = 0; i < keep; ++i)
+        if ((u -= p[(size_t) i]) <= 0) return idx[(size_t) i];
+    return idx[(size_t) keep - 1];
+}
+
+int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
+    // (the start lines the server's ik2 reader takes its Monitor facts from, ik2_log_facts)
+    std::printf("saguaro ik2: %d layers (%d visits), %d experts (Metal, every expert resident)\n", c.n_layer,
+                c.n_visit, c.E);
+    std::printf("INFO engine=ik2-metal engine_kind=ik2 model=Inkling-2 kv=f16 ctx=%d gpus=1 dspark=0 lookup=0 "
+                "drafting=off experts=%d parallel=1 watchdog_s=600 path=resident lane=0\n", ctx, c.n_layer * c.E);
+    std::printf("READY %d stop\n", ctx);
+    std::fflush(stdout);
+    static std::mutex in_m;
+    static std::condition_variable in_cv;
+    static std::deque<std::string> in_q;
+    static bool in_eof = false;
+    std::thread([]() {
+        std::string l;
+        while (std::getline(std::cin, l)) {
+            if (l == "STOP" || l.rfind("STOP ", 0) == 0 || l == "PAUSE" || l == "PAUSE keep") {
+                if (g_busy) g_cancel = true;
+                continue;
+            }
+            std::lock_guard<std::mutex> lk(in_m);
+            in_q.push_back(l);
+            in_cv.notify_one();
+        }
+        std::lock_guard<std::mutex> lk(in_m);
+        in_eof = true;
+        in_cv.notify_one();
+    }).detach();
+    const std::vector<int> stops = {200006, 199999};   // (the GGUF's eos and Inkling 2's <|endoftext|>)
+    std::vector<int> hist;                             // the tokens the engine's state holds, in order
+    for (;;) {
+        std::string line;
+        {
+            std::unique_lock<std::mutex> lk(in_m);
+            in_cv.wait(lk, [] { return !in_q.empty() || in_eof; });
+            if (in_q.empty()) return 0;
+            line = in_q.front();
+            in_q.pop_front();
+        }
+        std::istringstream in(line);
+        std::string cmd;
+        in >> cmd;
+        if (cmd == "QUIT") return 0;
+        if (cmd != "GEN" && cmd != "GENI") continue;
+        int max_new = 0, top_k = 0;
+        float temp = 0, top_p = 1;
+        long long seed = -1;
+        std::string ids_s, w;
+        in >> max_new;
+        while (in >> w) {
+            const size_t eq = w.find('=');
+            if (eq == std::string::npos) { ids_s = w; continue; }
+            const std::string k = w.substr(0, eq), v = w.substr(eq + 1);
+            if (k == "temperature") temp = (float) std::atof(v.c_str());
+            else if (k == "top_p") top_p = (float) std::atof(v.c_str());
+            else if (k == "top_k") top_k = std::atoi(v.c_str());
+            else if (k == "seed") seed = std::atoll(v.c_str());
+        }
+        const std::vector<int> ids = parse_ids(ids_s);
+        if (cmd == "GENI" || ids.empty() || (int) ids.size() + max_new > ctx) {
+            std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0 0 0\n",
+                        cmd == "GENI" ? "pictures are not read by the Metal engine yet" :
+                        ids.empty() ? "an empty prompt" :
+                        ("the prompt and max_tokens pass the context (" + std::to_string(ctx) + ")").c_str(),
+                        ids.size());
+            std::fflush(stdout);
+            continue;
+        }
+        g_cancel = false;
+        g_busy = true;
+        const double t0 = now_s();
+        // the state continues only where the new prompt extends what it holds by at least one token
+        size_t L = 0;
+        while (L < hist.size() && L < ids.size() && hist[L] == ids[L]) ++L;
+        if (L < hist.size() || L == ids.size()) {
+            eng.reset();
+            hist.clear();
+            L = 0;
+        }
+        const int cached = (int) L;
+        bool cancelled = false;
+        double read_ms = 0;
+        for (size_t p0 = L; p0 < ids.size();) {
+            if (g_cancel) { cancelled = true; break; }
+            const int n = (int) std::min<size_t>((size_t) eng.chunk(), ids.size() - p0);
+            const double f0 = now_s();
+            eng.forward(ids.data() + p0, n);
+            hist.insert(hist.end(), ids.begin() + (long) p0, ids.begin() + (long) p0 + n);
+            p0 += (size_t) n;
+            eng.sync();   // (the pass has run before its PP line: its time is real)
+            read_ms += (now_s() - f0) * 1e3;
+            const double ms = (now_s() - t0) * 1e3;
+            std::printf("PP %zu %zu %.0f %.1f %d new_read=%zu read_ms=%.1f\n", p0, ids.size(), ms,
+                        (p0 - L) / std::max(1e-3, ms / 1e3), cached, p0 - L, read_ms);
+            std::fflush(stdout);
+        }
+        if (cancelled) {
+            std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now_s() - t0) * 1e3, cached);
+            std::fflush(stdout);
+            g_busy = false;
+            continue;
+        }
+        std::mt19937_64 rng(seed >= 0 ? (uint64_t) seed : std::random_device{}());
+        const double t1 = now_s();
+        const char* reason = "length";
+        int n_out = 0;
+        for (int i = 0; i < max_new; ++i) {
+            if (g_cancel) { reason = "cancel"; break; }
+            const int tok = temp <= 0 ? eng.head_argmax() : sample(eng.head_logits(), eng.n_rows(), temp, top_p, top_k, rng);
+            ++n_out;
+            std::printf("T %d\n", tok);
+            std::fflush(stdout);
+            if (std::find(stops.begin(), stops.end(), tok) != stops.end()) { reason = "stop"; break; }
+            if (i + 1 == max_new) break;
+            eng.forward(&tok, 1);
+            hist.push_back(tok);
+        }
+        std::printf("DONE %d %zu %.1f %.1f %s 0 0 %d 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (now_s() - t1) * 1e3,
+                    reason, cached);
+        std::fflush(stdout);
+        g_busy = false;
+    }
+}
+
 int main(int argc, char** argv) {
-    std::string path, ids_s, logits_out;
-    int n = 32, ctx = 8192;
-    bool cpu = false;
+    std::string path, ids_s, logits_out, force_s;
+    int n = 32, ctx = 8192, chunk = 128;
+    bool cpu = false, serve_mode = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
             if (i + 1 >= argc) { std::fprintf(stderr, "%s needs a value\n", a.c_str()); std::exit(2); }
             return argv[++i];
         };
+        auto file = [&](const std::string& p) { std::ifstream f(p); std::stringstream ss; ss << f.rdbuf(); return ss.str(); };
         if (a == "--gguf" || a == "--model") path = next();
+        else if (a == "--serve") serve_mode = true;
         else if (a == "--ids") ids_s = next();
-        else if (a == "--ids-file") { std::ifstream f(next()); std::stringstream ss; ss << f.rdbuf(); ids_s = ss.str(); }
+        else if (a == "--ids-file") ids_s = file(next());
+        else if (a == "--force-file") force_s = file(next());
         else if (a == "--n") n = std::atoi(next().c_str());
         else if (a == "--max-context") ctx = std::atoi(next().c_str());
         else if (a == "--cpu") cpu = true;
+        else if (a == "--chunk") chunk = std::max(1, std::min(512, std::atoi(next().c_str())));
         else if (a == "--logits-out") logits_out = next();
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
     if (path.empty()) { usage(); return 2; }
-    for (char& ch : ids_s) if (ch == ' ' || ch == '\n') ch = ',';
-    const std::vector<int> ids = parse_ids(ids_s);
-    if (ids.empty()) { std::fprintf(stderr, "no prompt ids\n"); return 2; }
+    for (std::string* s : {&ids_s, &force_s})
+        for (char& ch : *s) if (ch == ' ' || ch == '\n') ch = ',';
+    const std::vector<int> ids = parse_ids(ids_s), force = parse_ids(force_s);
+    if (ids.empty() && !serve_mode) { std::fprintf(stderr, "no prompt ids\n"); return 2; }
 
     std::string err;
     gguf::File f;
@@ -87,25 +255,39 @@ int main(int argc, char** argv) {
     }
     metal::Engine eng;
     const double t0 = now_s();
-    if (!eng.load(f, c, ctx, cpu ? (metal::Ops&) co : (metal::Ops&) *mo, err)) {
+    if (!eng.load(f, c, ctx, cpu ? (metal::Ops&) co : (metal::Ops&) *mo, err, chunk)) {
         std::fprintf(stderr, "ik2-metal: %s\n", err.c_str());
         return 3;
     }
     std::fprintf(stderr, "ik2-metal: %d layers (%d visits), C %d, %d experts (%d a token), loaded in %.1f s (%s)\n",
                  c.n_layer, c.n_visit, c.C, c.E, c.K, now_s() - t0, cpu ? "CPU ops" : mctx->device_name().c_str());
+    if (serve_mode) return serve(eng, c, ctx);
     FILE* lf = logits_out.empty() ? nullptr : std::fopen(logits_out.c_str(), "wb");
     const double t1 = now_s();
+    eng.prompt(ids.data(), (int) ids.size());
+    const float* lg0 = eng.head_logits();
+    const double t_first = now_s();
+    (void) lg0;
+    // greedy (or forced) tokens; --logits-out: each step's logits, before its token is fed
     std::vector<int> out;
-    double t_first = 0;
-    eng.generate_cb(ids, n, [&](int step, int tok, const float* logits, int n_rows) {
-        if (step == 0) t_first = now_s();
-        if (lf) std::fwrite(logits, 4, (size_t) n_rows, lf);
-        if (tok >= 0) {
-            out.push_back(tok);
-            std::printf("%d%s", tok, (int) out.size() == n ? "\n" : ",");
-            std::fflush(stdout);
+    const int steps = force.empty() ? n : (int) force.size();
+    for (int i = 0; i < steps; ++i) {
+        int tok;
+        if (lf) {
+            const float* lg = eng.head_logits();
+            std::fwrite(lg, 4, (size_t) eng.n_rows(), lf);
+            tok = mref::argmax(lg, eng.n_rows());
+        } else {
+            tok = eng.head_argmax();
         }
-    }, lf != nullptr);
+        out.push_back(tok);
+        std::printf("%d%s", tok, i + 1 == steps ? "\n" : ",");
+        std::fflush(stdout);
+        if (i + 1 < steps) {
+            const int feed = force.empty() ? tok : force[(size_t) i];
+            eng.forward(&feed, 1);
+        }
+    }
     const double t2 = now_s();
     if (lf) std::fclose(lf);
     std::fprintf(stderr, "ik2-metal: prompt %zu tokens in %.2f s (%.1f tok/s), %d tokens in %.2f s (%.2f tok/s)\n",

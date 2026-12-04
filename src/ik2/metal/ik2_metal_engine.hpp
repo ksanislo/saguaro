@@ -319,6 +319,7 @@ public:
     int head_argmax();
     const float* head_logits();
     int pos() const { return pos_; }
+    void sync() { ops_->sync(); }
     int chunk() const { return chunk_; }
     int n_rows() const { return c_.n_rows; }
     // back to an empty conversation (the conv histories zeroed; the caches are overwritten as positions come)
