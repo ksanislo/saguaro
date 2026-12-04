@@ -170,7 +170,8 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
                            "fit": "", "recommended": False},
            ("ik2", None): {"needs": "Linux: one or two NVIDIA cards with 8 GB or more (V100 / Tesla T4 / RTX 20 and "
                                     "newer; Pascal - a Tesla P40 - second-class), or one AMD RDNA 3 / 4 GPU with 12 GB or more; the experts a card does not "
-                                    "hold stay in RAM (the offload path). Made for one or two 16 GB cards.", "fit": "",
+                                    "hold stay in RAM (the offload path). Made for one or two 16 GB cards. A Mac with Apple Silicon and 32 GB "
+                                    "or more runs UD-Q4_K_XL on its GPU (Metal).", "fit": "",
                            "recommended": False}}
     if not cards:
         return out

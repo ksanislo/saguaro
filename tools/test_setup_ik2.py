@@ -333,8 +333,7 @@ class Fit(unittest.TestCase):
                 self.assertIn(f'"{key}"', src, key)
 
     def test_refusals(self):
-        cases = [("metal", False, 0, [], "NVIDIA and AMD GPUs only"),
-                 ("cuda", True, 0, [t4()], "Linux only"),
+        cases = [("cuda", True, 0, [t4()], "Linux only"),
                  ("cuda", False, 3, [t4()], "one or two NVIDIA GPUs"),
                  ("cuda", False, 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
                  ("cuda", False, 0, [card(6)], "8 GB of VRAM or more"),
@@ -411,7 +410,6 @@ class Picker(unittest.TestCase):
     def test_check_pc_refuses_first(self):
         with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
                 patch.object(maya, "WIN", False):
-            self.assertIn("NVIDIA and AMD GPUs only", refusal(lambda: maya.check_pc(args(backend="metal"), "ik2")))
             self.assertIn("one or two NVIDIA GPUs", refusal(lambda: maya.check_pc(args(gpus="0,1,2"), "ik2")))
             self.assertIn("on AMD runs on one GPU", refusal(lambda: maya.check_pc(args(backend="hip", gpus="0,1"), "ik2")))
         with patch.object(maya, "WIN", True):

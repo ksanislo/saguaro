@@ -494,7 +494,7 @@ def amd_layout(card: dict, experts_gib: float = EXPERTS_GIB) -> dict:
 # saguaro-ik2-metal (src/ik2/metal): the whole GGUF mapped into Metal's share of the unified memory, every expert
 # resident; beside it the cache of the 8 visits without a window (F16, the whole context, made at load) and METAL_ROOM_GIB
 # (the windowed visits' rings, a prompt chunk's buffers, the logits).  Measured on an M2 Max 32 GB, UD-Q4_K_XL.
-METAL_READY = False                                 # (the Mac engine offered by the setup)
+METAL_READY = True                                  # (the Mac engine offered by the setup)
 METAL_FILE_GIB = 17629759456 / GIB                  # UD-Q4_K_XL's GGUF, mapped whole
 METAL_ROOM_GIB = 1.0
 METAL_SPARE_GIB = 1.5                               # macOS's and the server's share of Metal's working set

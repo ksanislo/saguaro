@@ -858,7 +858,7 @@ NO_ENGINE = {
     # (Qwen3.8-Flash-Next: engines/qfn/metal, Strata's Metal engine over QFN's host code - docs/METAL.md)
     # (Qwen4 MoE: saguaro-qwen4-metal, src/metal/qwen4 - libllama from its own llama.cpp build: set_up_qwen4_metal)
     # (Inkling 2 Mini: saguaro-ik2-metal, src/ik2/metal, once ik2_fit.METAL_READY: set_up_ik2_metal)
-    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next and Qwen4 only"
+    "metal": {f: "Saguaro's Mac (Metal) engines run GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only"
               for f in FAMILIES if f not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ())},
 }
 NOT_HERE = ("Setup stopped: this model is not supported on this PC's GPU yet - nothing was built or downloaded. "
@@ -2114,7 +2114,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         return check_hip_pc(a, text_only=False, family=family, gguf=gguf)   # (every model the setup takes on AMD reads pictures there)
     if a.backend == "metal":
         if family not in ("glm", "qfn", "qwen4") + (("ik2",) if IK2F.METAL_READY else ()):
-            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN} and {QWEN4} only (no Metal engine for "
+            fail(f"Saguaro's Metal engines run GLM-5.3-Flash, {QFN_SHOWN}, {QWEN4} and {IK2_SHOWN} only (no Metal engine for "
                  f"{ds4 and DS4 or mm3 and MM3 or family})",
                  "other models: an NVIDIA or AMD GPU (--backend cuda / --backend hip)")
         return check_metal_pc(a, family)
