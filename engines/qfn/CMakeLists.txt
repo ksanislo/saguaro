@@ -1641,6 +1641,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # restore points, the identity rule) and its serve loop's control lines (q36_serve_wire.hpp); host code, no GPU
   add_executable(q36_session_test src/qwen35/q36_session_test.cpp)
   target_include_directories(q36_session_test PRIVATE include)
+  target_link_libraries(q36_session_test PRIVATE Threads::Threads)
   add_test(NAME q36_session_test COMMAND q36_session_test)
   add_executable(q36_serve_wire_test src/qwen35/q36_serve_wire_test.cpp)
   add_test(NAME q36_serve_wire_test COMMAND q36_serve_wire_test)

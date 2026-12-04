@@ -28,8 +28,13 @@
 #include "strata/prefill/moe_mmq.hpp"
 #include "strata/qwen35/engine.hpp"
 #include "strata/qwen35/q4_ref.hpp"
+#include "strata/program/batch_read.hpp"
+#include "strata/program/message_boundary.hpp"
 #include "strata/qwen35/sampling.hpp"
+#include "strata/qwen35/session_folder.hpp"
+#include "strata/qwen35/session_log.hpp"
 #include "q36_kernels.cuh"
+#include "q36_serve_wire.hpp"
 #if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -45,6 +50,7 @@
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <csignal>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -62,10 +68,18 @@
 #include <type_traits>
 #include <vector>
 
+#if !defined(_WIN32)
+#include <dirent.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#endif
+
 namespace {
 
 namespace K = strata::kernels;
 namespace MMQ = strata::prefill::mmq;
+namespace SL = strata::qwen35::sess;
+namespace wire = strata::qwen35::wire;
 
 #define CK(x)                                                                                                          \
     do {                                                                                                               \
@@ -3143,11 +3157,11 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             if (!on_chunk(i + T)) {
-                if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+                if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
                 return i + T;
             }
         }
-        if (m->hybrid) rebalance(hybrid_swaps_after_prompt);
+        if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
         return n;
     }
 
@@ -3350,7 +3364,116 @@ struct Engine {
         b.imgs = a.imgs;
         if (dst == cur) load_cur();
     }
+    // ---- a conversation's state as segments (saved conversations, restore points, parking: strata/qwen35/session_log.hpp).
+    // Every buffer a session's tokens live in, named in a fixed order; the split's GPUs (`parts`) add theirs as parts
+    // 1.. (one session each).  A file, a parked copy and a restore point carry exactly these, so another layout (int8
+    // K / V, another split) is another table and its files are refused.
+    struct DevSeg {
+        SL::Seg d;
+        Engine* e;
+        uint8_t* p;
+        size_t pitch;   // bytes between a run's rows on the device (0: one row)
+    };
+    void segs_of(int s, uint32_t part, std::vector<DevSeg>& out) {
+        const auto& g = m->g;
+        const Sess& ss = sess[(size_t) s];
+        const uint64_t C = (uint64_t) g.ssm_conv_channels, HD = (uint64_t) g.head_dim;
+        for (size_t li = 0; li < ss.conv.size(); ++li) {
+            const uint32_t t = (uint32_t) li * 8;
+            if (ss.conv[li]) out.push_back({{0, part, t, 1, C * (uint64_t) (g.ssm_d_conv - 1) * 4, 1}, this, (uint8_t*) ss.conv[li], 0});
+            if (ss.S[li])
+                out.push_back({{0, part, t + 1, 1, (uint64_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, 1}, this,
+                               (uint8_t*) ss.S[li], 0});
+            if (ss.kc[li]) {   // [n_head_kv][ctx][head_dim]: a row per KV head
+                const size_t pitch = (size_t) ctx * HD * 4;
+                out.push_back({{1, part, t + 2, (uint32_t) g.n_head_kv, HD * 4, 1}, this, (uint8_t*) ss.kc[li], pitch});
+                out.push_back({{1, part, t + 3, (uint32_t) g.n_head_kv, HD * 4, 1}, this, (uint8_t*) ss.vc[li], pitch});
+            }
+            if (ss.kidx[li]) out.push_back({{1, part, t + 4, 1, (uint64_t) g.idx_key_dim * 4, 1}, this, (uint8_t*) ss.kidx[li], 0});
+            if (ss.kpool[li])   // the pooled keys of whole blocks only (a partial block's is made when it completes)
+                out.push_back({{1, part, t + 5, 1, (uint64_t) g.idx_key_dim * 4, (uint32_t) g.idx_block}, this,
+                               (uint8_t*) ss.kpool[li], 0});
+        }
+        const uint32_t t = 1u << 20;
+        out.push_back({{0, part, t, 1, (uint64_t) (m->q4 ? g.hc_dim() : g.n_embd) * 4, 1}, this, (uint8_t*) ss.hlast, 0});
+        if (ss.ple_hist)
+            out.push_back({{0, part, t + 1, 1, ((uint64_t) m->ple.hist * g.hc_dim() + 1) * 4, 1}, this, (uint8_t*) ss.ple_hist, 0});
+    }
+    void state_segs(int s, std::vector<DevSeg>& out) {
+        out.clear();
+        segs_of(s, 0, out);
+        for (size_t k = 0; k < parts.size(); ++k) parts[k]->segs_of(s, (uint32_t) k + 1, out);
+    }
+    std::vector<SL::Seg> seg_table() {
+        std::vector<DevSeg> v;
+        state_segs(0, v);
+        std::vector<SL::Seg> t;
+        for (const DevSeg& d : v) t.push_back(d.d);
+        return t;
+    }
+    /// Session s's state <-> a host payload laid out over cells [blo, bhi) (session_log's order): the runs' units of
+    /// cells [lo, hi) (`runs`) and the fixed blocks (`fixed`).
+    void xfer(int s, bool to_host, uint8_t* host, int64_t blo, int64_t bhi, int64_t lo, int64_t hi, bool fixed, bool runs) {
+        std::vector<DevSeg> v;
+        state_segs(s, v);
+        uint64_t off = 0;
+        for (const DevSeg& d : v) {
+            const SL::Seg& g = d.d;
+            const uint64_t here = SL::seg_bytes(g, blo, bhi);
+            const bool take = g.kind == 0 ? fixed : runs;
+            const uint64_t u0 = SL::seg_units(g, lo), u1 = SL::seg_units(g, hi), b0 = SL::seg_units(g, blo);
+            if (take && (g.kind == 0 || u1 > u0)) {
+                CK(cudaSetDevice(d.e->dev));
+                const size_t width = (size_t) ((g.kind == 0 ? 1 : u1 - u0) * g.unit);
+                const size_t hpitch = (size_t) ((g.kind == 0 ? 1 : SL::seg_units(g, bhi) - b0) * g.unit);
+                uint8_t* h = host + off + (g.kind == 0 ? 0 : (u0 - b0) * g.unit);
+                uint8_t* dv = d.p + (g.kind == 0 ? 0 : u0 * g.unit);
+                const size_t dpitch = d.pitch ? d.pitch : width;
+                if (to_host)
+                    CK(cudaMemcpy2DAsync(h, hpitch, dv, dpitch, width, g.rows, cudaMemcpyDeviceToHost, d.e->st));
+                else
+                    CK(cudaMemcpy2DAsync(dv, dpitch, h, hpitch, width, g.rows, cudaMemcpyHostToDevice, d.e->st));
+            }
+            off += here;
+        }
+        sync_all();
+    }
+    /// The runs' cells [0, p) of session src into session dst (the fixed blocks are a restore point's business).
+    void copy_runs(int src, int dst, int64_t p) {
+        std::vector<DevSeg> a, b;
+        state_segs(src, a);
+        state_segs(dst, b);
+        for (size_t i = 0; i < a.size() && i < b.size(); ++i) {
+            const SL::Seg& g = a[i].d;
+            const uint64_t u = SL::seg_units(g, p);
+            if (g.kind == 0 || u == 0) continue;
+            CK(cudaSetDevice(a[i].e->dev));
+            const size_t width = (size_t) (u * g.unit);
+            CK(cudaMemcpy2DAsync(b[i].p, b[i].pitch ? b[i].pitch : width, a[i].p, a[i].pitch ? a[i].pitch : width, width, g.rows,
+                                 cudaMemcpyDeviceToDevice, a[i].e->st));
+        }
+        sync_all();
+    }
+    void sync_all() {
+        for (Engine* P : parts) {
+            CK(cudaSetDevice(P->dev));
+            CK(cudaStreamSynchronize(P->st));
+        }
+        CK(cudaSetDevice(dev));
+        CK(cudaStreamSynchronize(st));
+    }
+    /// Session s stands at cell p now (its state was loaded or cut there): the position on every GPU of the split.
+    void set_pos(int s, int64_t p) {
+        sess[(size_t) s].pos = p;
+        if (s == cur) pos = p;
+        for (Engine* P : parts) {
+            P->sess[(size_t) s].pos = p;
+            if (s == P->cur) P->pos = p;
+        }
+    }
+
     int hybrid_swaps_after_prompt = 2048;
+    bool read_goes_on = false;   // process() reads a part of a prompt (a restore point next): the slots move at its end
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
@@ -3860,6 +3983,42 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
     return "";
 }
 
+// ------------------------------------------------------------------------------------------------ saved conversations
+/// What keeps conversations past their session (QFN's argument names where the meaning is the same): the RAM cache a
+/// displaced conversation parks in (--conversation-cache-*, SAGUARO_PARK_MIB / SAGUARO_PARK_FREE_MIB), the folder every
+/// turn is saved to (--session-dir, -gib / -files / -days / -exit-s), the restore points a prompt read stops for (the
+/// turn boundary: the prompt's last --turn-token; SAGUARO_CACHE_MESSAGE_BOUNDARY=1 also the message before it).
+struct SaveOpts {
+    int64_t cache_mib = -1;   // -1: from the free RAM once loaded (up to 8192), 0: off
+    int cache_slots = 4;
+    int64_t cache_min_free_mib = 2560, cache_min_tokens = 0;
+    std::string dir;
+    int64_t dir_gib = 64;
+    int dir_files = 64, dir_days = 7;
+    double exit_s = 10.0;
+    int64_t turn_token = 248045, tail_role = -1;   // <|im_start|>
+    bool turn_point = true, msg_point = false;
+};
+
+/// MemAvailable in MiB (-1 where the host does not say).
+long long host_free_mib() {
+#if defined(__linux__)
+    std::FILE* f = std::fopen("/proc/meminfo", "r");
+    if (!f) return -1;
+    char line[256];
+    long long kb = -1;
+    while (std::fgets(line, sizeof line, f))
+        if (std::strncmp(line, "MemAvailable:", 13) == 0) { kb = std::atoll(line + 13); break; }
+    std::fclose(f);
+    return kb < 0 ? -1 : kb >> 10;
+#else
+    return -1;
+#endif
+}
+
+using Folder = SL::Folder;
+using SL::sess_note;
+
 // ------------------------------------------------------------------------------------------------ serve
 /// A batch slot: a session decoding (its next token is `x`, not yet in the state).
 struct Slot {
@@ -3879,7 +4038,9 @@ struct Slot {
 /// steps with the MTP block), or with --batch N BGEN / BGENI <slot> (the request's prompt is read into that slot's
 /// session - the decode windows of the other slots go on between its chunks - then its tokens come as BT lines, one
 /// window for every slot decoding, until BDONE).  BSTOP <slot> ends a slot at its next window; STOP the request on the
-/// control lines.
+/// control lines (PAUSE cuts it the same way: a cut answer or read keeps its conversation at the token it reached, the
+/// next prompt of that conversation goes on there - parked in RAM or read back from --session-dir when its session
+/// went to another request meanwhile); QUIT ends the engine after the request in flight.
 struct Serve {
     Engine& E;
     std::mutex mu;
@@ -3887,6 +4048,8 @@ struct Serve {
     std::deque<std::string> lines;
     bool eof = false;
     std::atomic<bool> stop{false};
+    // PAUSE (q36_serve_wire.hpp): the cut a STOP makes, armed only while a request holds the control lines; QUIT
+    std::atomic<bool> paused{false}, ctl_req{false}, quit{false};
     std::vector<Slot> slots;
     int n_active = 0;
     std::vector<float> lg;
@@ -3894,8 +4057,36 @@ struct Serve {
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
-    explicit Serve(Engine& e) : E(e), slots((size_t) e.n_sess) {
+    // ---- saved conversations: per session its restore points (host RAM; the cells below them are the session's own)
+    // and the folder file its turns append to; the RAM cache of displaced conversations; the --session-dir folder
+    struct SessX {
+        std::vector<SL::Point> checks;   // ascending, below the session's position
+        std::string file;                // its --session-dir log ("": the next save writes a new one)
+        int64_t file_pos = -1;           // the log's last record ends here
+        int64_t file_keep = -1;          // ... and the session still holds that record's cells [0, file_keep)
+    };
+    std::vector<SessX> sx;
+    struct Parked {
+        SL::Snap snap;
+        std::string file;
+        int64_t file_pos = -1;
+        uint64_t used = 0;
+    };
+    SaveOpts o;
+    std::vector<Parked> parked;
+    uint64_t parked_bytes = 0, park_evictions = 0, park_clock = 0;
+    std::unique_ptr<Folder> folder;
+    std::vector<SL::Seg> segs;
+    SL::Identity ident;
+    std::vector<int> pending_saves;   // batch slots that finished in this window: saved after it
+
+    explicit Serve(Engine& e, const SaveOpts& so = {}) : E(e), slots((size_t) e.n_sess), sx((size_t) e.n_sess), o(so) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+        if (o.cache_mib < 0) {   // QFN's rule: from the RAM free now that the model is loaded, up to 8192
+            const long long fr = host_free_mib();
+            o.cache_mib = fr < 0 ? 4096 : std::min<int64_t>(8192, fr / 2);
+        }
+        segs = E.seg_table();
     }
 
     /// BSTOP / BYIELD lines among the queued ones: applied now (a window is a moment away at most).
@@ -4003,6 +4194,7 @@ struct Serve {
                     sl.active = false;
                     ss.active = false;
                     --n_active;
+                    pending_saves.push_back(b);
                     done = true;
                     break;
                 }
@@ -4059,9 +4251,26 @@ struct Serve {
             int act = 0, greedy = 0;
             for (const Slot& sl : slots)
                 if (sl.active) { ++act; greedy += !sl.smp.needs_logits(); }
-            if (greedy > 0 && Engine::kVerify - act > 0) { window_mtp(); return; }
+            if (greedy > 0 && Engine::kVerify - act > 0) {
+                window_mtp();
+                flush_saves();
+                return;
+            }
         }
         window_plain();
+        flush_saves();
+    }
+    /// The slots this window finished: their turns saved (--session-dir), between windows.
+    void flush_saves() {
+        if (pending_saves.empty()) return;
+        std::vector<int> v;
+        v.swap(pending_saves);
+        for (int b : v) {
+            if (E.sess[(size_t) b].active) continue;   // (taken again meanwhile: its own end saves it)
+            char label[24];
+            std::snprintf(label, sizeof label, "slot%d", b);
+            save_turn(b, label);
+        }
     }
 
     /// One token of every active slot, no proposals.
@@ -4098,10 +4307,446 @@ struct Serve {
                 sl.active = false;
                 ss.active = false;
                 --n_active;
+                pending_saves.push_back(b);
             } else {
                 sl.x = y;
             }
         }
+        std::fflush(stdout);
+    }
+
+    // ---- saved conversations (the state's segments: Engine::state_segs; the format: strata/qwen35/session_log.hpp)
+    static std::vector<SL::Img> sl_imgs(const std::vector<ImgKey>& v) {
+        std::vector<SL::Img> o;
+        for (const ImgKey& k : v) o.push_back({k.cell, k.n, k.hash});
+        return o;
+    }
+    static std::vector<ImgKey> eng_imgs(const std::vector<SL::Img>& v, int64_t below) {
+        std::vector<ImgKey> o;
+        for (const SL::Img& k : v)
+            if (k.cell + k.n <= below) o.push_back({k.cell, k.n, k.hash});
+        return o;
+    }
+    /// The files' identity: the model file(s) this engine read, sampled once, and the state layout + backend + build.
+    bool ensure_ident(std::string& err) {
+        if (ident.model) return true;
+        uint64_t mf = SL::file_fingerprint(o_model, err);
+        if (!mf) return false;
+        if (!o_mtp.empty()) {
+            const uint64_t t = SL::file_fingerprint(o_mtp, err);
+            if (!t) return false;
+            mf = SL::hash64(&t, 8, mf);
+        }
+        SL::Hasher h(0x51364346ull);
+        for (const SL::Seg& g : segs) {
+            const uint64_t f[6] = {g.kind, g.part, g.tag, g.rows, g.unit, g.per};
+            h.update(f, sizeof f);
+        }
+#if defined(__HIPCC__) || defined(__HIP_PLATFORM_AMD__)
+        const char* be = "hip";
+#else
+        const char* be = "cuda";
+#endif
+#ifdef STRATA_VERSION
+        const char* ver = STRATA_VERSION;
+#else
+        const char* ver = "unknown";
+#endif
+        h.update(be, std::strlen(be));
+        h.update(ver, std::strlen(ver));
+        ident.model = mf;
+        ident.config = h.digest() | 1;
+        return true;
+    }
+    std::string o_model, o_mtp;
+    SL::Limits limits() const {
+        SL::Limits l;
+        l.max_tokens = (uint64_t) E.ctx;
+        return l;
+    }
+
+    /// A restore point of session s where it stands now (its fixed blocks; the cells below are its own).
+    SL::Point capture_point(int s) {
+        const Engine::Sess& ss = E.sess[(size_t) s];
+        SL::Point p;
+        p.pos = ss.pos;
+        p.rdelta = ss.rdelta;
+        p.ple = ss.ple_prev;
+        p.small.resize((size_t) SL::fixed_bytes(segs));
+        E.xfer(s, true, p.small.data(), ss.pos, ss.pos, ss.pos, ss.pos, true, false);
+        return p;
+    }
+    /// Session s's points below `limit` (a restore point at its own end is the state itself).
+    std::vector<SL::Point> points_below(int s, int64_t limit) const {
+        std::vector<SL::Point> v;
+        for (const SL::Point& p : sx[(size_t) s].checks)
+            if (p.pos < limit) v.push_back(p);
+        return v;
+    }
+    void add_point(int s, SL::Point p) {
+        std::vector<SL::Point>& c = sx[(size_t) s].checks;
+        std::vector<SL::Point> one;
+        one.push_back(std::move(p));
+        SL::merge_points(c, INT64_MAX, std::move(one));
+    }
+    /// Session s whole on the host (a park, a new file, SAVE).
+    void capture_snap(int s, SL::Snap& out) {
+        const Engine::Sess& ss = E.sess[(size_t) s];
+        out = SL::Snap{};
+        out.tokens = ss.live;
+        out.imgs = sl_imgs(ss.imgs);
+        out.pos = ss.pos;
+        out.rdelta = ss.rdelta;
+        out.ple = ss.ple_prev;
+        out.data.resize((size_t) SL::payload_bytes(segs, 0, ss.pos));
+        E.xfer(s, true, out.data.data(), 0, ss.pos, 0, ss.pos, true, true);
+        out.points = points_below(s, ss.pos);
+    }
+    /// A conversation into session s, standing at `at` (its end, or one of its restore points).
+    int64_t load_snap(int s, const SL::Snap& sn, int64_t at) {
+        Engine::Sess& ss = E.sess[(size_t) s];
+        const SL::Point* pt = nullptr;
+        for (const SL::Point& p : sn.points)
+            if (p.pos == at) pt = &p;
+        if (at == sn.pos || !pt) {
+            at = sn.pos;
+            E.xfer(s, false, const_cast<uint8_t*>(sn.data.data()), 0, sn.pos, 0, sn.pos, true, true);
+            ss.rdelta = sn.rdelta;
+            ss.ple_prev = sn.ple;
+        } else {
+            E.xfer(s, false, const_cast<uint8_t*>(sn.data.data()), 0, sn.pos, 0, at, false, true);
+            E.xfer(s, false, const_cast<uint8_t*>(pt->small.data()), at, at, at, at, true, false);
+            ss.rdelta = pt->rdelta;
+            ss.ple_prev = pt->ple;
+        }
+        ss.live.assign(sn.tokens.begin(), sn.tokens.begin() + at);
+        ss.imgs = eng_imgs(sn.imgs, at);
+        E.set_pos(s, at);
+        SessX& x = sx[(size_t) s];
+        x.checks.clear();
+        for (const SL::Point& p : sn.points)
+            if (p.pos <= at) x.checks.push_back(p);
+        if (s == E.cur) E.load_cur();
+        return at;
+    }
+    /// Session s back to its own restore point `p` (the cells below it are still its own).
+    void load_own_point(int s, int64_t p) {
+        Engine::Sess& ss = E.sess[(size_t) s];
+        SessX& x = sx[(size_t) s];
+        for (const SL::Point& pt : x.checks)
+            if (pt.pos == p) {
+                E.xfer(s, false, const_cast<uint8_t*>(pt.small.data()), p, p, p, p, true, false);
+                ss.rdelta = pt.rdelta;
+                ss.ple_prev = pt.ple;
+                break;
+            }
+        ss.live.resize((size_t) p);
+        ss.imgs = eng_imgs(sl_imgs(ss.imgs), p);
+        E.set_pos(s, p);
+        x.checks.erase(std::remove_if(x.checks.begin(), x.checks.end(), [&](const SL::Point& q) { return q.pos > p; }),
+                       x.checks.end());
+        x.file_keep = std::min(x.file_keep, p);
+        if (s == E.cur) E.load_cur();
+    }
+    /// Session src's restore point `p` into session dst (its cells below p copied, the point's fixed blocks loaded).
+    void load_other_point(int src, int dst, int64_t p) {
+        E.copy_runs(src, dst, p);
+        const Engine::Sess& a = E.sess[(size_t) src];
+        Engine::Sess& b = E.sess[(size_t) dst];
+        SessX& x = sx[(size_t) dst];
+        x = SessX{};
+        for (const SL::Point& pt : sx[(size_t) src].checks) {
+            if (pt.pos > p) continue;
+            x.checks.push_back(pt);
+            if (pt.pos == p) {
+                E.xfer(dst, false, const_cast<uint8_t*>(pt.small.data()), p, p, p, p, true, false);
+                b.rdelta = pt.rdelta;
+                b.ple_prev = pt.ple;
+            }
+        }
+        b.live.assign(a.live.begin(), a.live.begin() + p);
+        b.imgs = eng_imgs(sl_imgs(a.imgs), p);
+        E.set_pos(dst, p);
+        if (dst == E.cur) E.load_cur();
+    }
+    /// A file another session also appends to is now this one's: the other writes a new file at its next save.
+    void own_file(int s, const std::string& f) {
+        for (size_t i = 0; i < sx.size(); ++i)
+            if ((int) i != s && sx[i].file == f) sx[i].file.clear();
+    }
+
+    /// The conversation session s holds goes to the RAM cache (QFN's park), when it is worth it and fits: the oldest
+    /// parked ones give way for it.  It is on disk too when --session-dir saves its turns.
+    void park(int s) {
+        Engine::Sess& ss = E.sess[(size_t) s];
+        if (o.cache_mib == 0 || ss.live.empty() || (int64_t) ss.live.size() != ss.pos) return;
+        if ((int64_t) ss.live.size() < o.cache_min_tokens) return;
+        const uint64_t pb = SL::payload_bytes(segs, 0, ss.pos) + points_below(s, ss.pos).size() * SL::fixed_bytes(segs);
+        const long long fr = host_free_mib();
+        if (fr >= 0 && fr - (long long) (pb >> 20) < o.cache_min_free_mib) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, %lld MiB kept free)\n",
+                         fr, (long long) o.cache_min_free_mib);
+            return;
+        }
+        if (o.cache_mib > 0 && pb > ((uint64_t) o.cache_mib << 20)) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%llu MiB is over the %lld MiB budget)\n",
+                         (unsigned long long) (pb >> 20), (long long) o.cache_mib);
+            return;
+        }
+        while (!parked.empty() && ((o.cache_slots > 0 && parked.size() >= (size_t) o.cache_slots) ||
+                                   (o.cache_mib > 0 && parked_bytes + pb > ((uint64_t) o.cache_mib << 20)))) {
+            size_t old = 0;
+            for (size_t i = 1; i < parked.size(); ++i)
+                if (parked[i].used < parked[old].used) old = i;
+            sess_note("dropped", parked[old].snap.tokens.size(), parked[old].snap.bytes(), 0, "budget");
+            parked_bytes -= parked[old].snap.bytes();
+            parked.erase(parked.begin() + (long) old);
+            ++park_evictions;
+        }
+        const auto t0 = Clock::now();
+        Parked p;
+        try {
+            capture_snap(s, p.snap);
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: no RAM for the copy; skip parking\n");
+            return;
+        }
+        p.file = sx[(size_t) s].file;
+        p.file_pos = sx[(size_t) s].file_keep == sx[(size_t) s].file_pos ? sx[(size_t) s].file_pos : -1;
+        p.used = ++park_clock;
+        parked_bytes += p.snap.bytes();
+        const double ms = ms_since(t0);
+        std::fprintf(stderr, "saguaro serve: conversation cache: parked %zu tokens in %.1f ms; parked=%zu bytes=%llu evictions=%llu "
+                     "slot=%d\n", ss.live.size(), ms, parked.size() + 1, (unsigned long long) parked_bytes,
+                     (unsigned long long) park_evictions, s);
+        sess_note("parked", ss.live.size(), p.snap.bytes(), ms, "ram");
+        parked.push_back(std::move(p));
+    }
+    /// Session s's conversation is about to be replaced: parked unless the prompt continues it (its end or a point).
+    void displace(int s, const std::vector<int32_t>& ids, const std::vector<SL::Img>& req) {
+        const Engine::Sess& ss = E.sess[(size_t) s];
+        if (ss.live.empty()) return;
+        std::vector<int64_t> pts;
+        for (const SL::Point& p : sx[(size_t) s].checks) pts.push_back(p.pos);
+        if (SL::best_place(ss.live, sl_imgs(ss.imgs), (int64_t) ss.live.size(), pts, ids, req) > 0) return;
+        park(s);
+    }
+
+    /// --session-dir: session s's conversation after a request (QFN's turn save): what is new since its file's last
+    /// record appended (the cells it read and wrote, the fixed blocks, new restore points), or a new file.  The state
+    /// is captured here; the disk work is the writer's.
+    void save_turn(int s, const char* why) {
+        if (!folder) return;
+        Engine::Sess& ss = E.sess[(size_t) s];
+        SessX& x = sx[(size_t) s];
+        if (ss.live.empty() || (int64_t) ss.live.size() != ss.pos) return;
+        const auto t0 = Clock::now();
+        Folder::Job j;
+        j.why = why;
+        const bool append = !x.file.empty() && x.file_keep >= 0 && x.file_keep <= x.file_pos && folder->has(x.file, x.file_pos);
+        if (append) {
+            const int64_t base = x.file_keep;
+            if (base == ss.pos && x.file_pos == ss.pos) return;   // nothing new
+            j.kind = SL::kTurn;
+            j.name = x.file;
+            SL::Record& r = j.rec;
+            r.kind = SL::kTurn;
+            r.pos = ss.pos;
+            r.base_pos = base;
+            r.rdelta = ss.rdelta;
+            r.ple = ss.ple_prev;
+            r.tokens.assign(ss.live.begin() + base, ss.live.end());
+            r.imgs = sl_imgs(ss.imgs);
+            for (const SL::Point& p : x.checks)
+                if (p.pos > base && p.pos < ss.pos) r.points.push_back(p);
+            j.data.resize((size_t) SL::payload_bytes(segs, base, ss.pos));
+            E.xfer(s, true, j.data.data(), base, ss.pos, base, ss.pos, true, true);
+            r.data = j.data.data();
+            r.data_bytes = j.data.size();
+        } else {
+            j.kind = SL::kBase;
+            j.name = Folder::new_name();
+            capture_snap(s, j.snap);
+            own_file(s, j.name);
+        }
+        j.capture_ms = ms_since(t0);
+        x.file = j.name;
+        x.file_pos = x.file_keep = ss.pos;
+        folder->push(std::move(j));
+    }
+
+    /// Where the prompt's context comes from: the session that holds its longest start (its end or a restore point),
+    /// a parked conversation, a saved one.  Prepares session `s` (the request's: a batch slot, or the session picked
+    /// for a request alone - which may move to the session holding the context) and returns the reused length.
+    struct Src {
+        int kind = 0;   // 0 none, 1 a session's end, 2 a session's restore point, 3 parked, 4 saved
+        int idx = -1;
+        int64_t at = 0;
+    };
+    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const std::vector<ImgKey>& imgs,
+                        const char*& where) {
+        const std::vector<SL::Img> req = sl_imgs(imgs);
+        Src b;
+        auto offer = [&](int kind, int idx, int64_t at) {
+            if (at > b.at) b = Src{kind, idx, at};
+        };
+        // the sessions: the request's own first (ties go to it), then the others not decoding
+        for (int pass = 0; pass < 2; ++pass)
+            for (int i = 0; i < E.n_sess; ++i) {
+                if ((pass == 0) != (i == s) || (i != s && E.sess[(size_t) i].active)) continue;
+                const Engine::Sess& ss = E.sess[(size_t) i];
+                if (ss.live.empty()) continue;
+                const std::vector<SL::Img> hi = sl_imgs(ss.imgs);
+                if (SL::prefix_ok(ss.live, hi, (int64_t) ss.live.size(), ids, req)) offer(1, i, (int64_t) ss.live.size());
+                for (const SL::Point& p : sx[(size_t) i].checks)
+                    if (p.pos < (int64_t) ss.live.size() && SL::prefix_ok(ss.live, hi, p.pos, ids, req)) offer(2, i, p.pos);
+            }
+        for (size_t i = 0; i < parked.size(); ++i) {
+            const SL::Snap& sn = parked[i].snap;
+            std::vector<int64_t> pts;
+            for (const SL::Point& p : sn.points) pts.push_back(p.pos);
+            offer(3, (int) i, SL::best_place(sn.tokens, sn.imgs, sn.pos, pts, ids, req));
+        }
+        std::string fname;
+        if (folder) {
+            int64_t at = 0;
+            fname = folder->best(ids, req, at);
+            offer(4, 0, at);
+        }
+        where = "none";
+        if (b.kind == 0) return 0;
+        const auto t0 = Clock::now();
+        if (b.kind == 1 || b.kind == 2) {
+            where = "gpu";
+            if (b.idx != s && !adm) s = b.idx;   // a request alone goes where its context is
+            if (b.idx == s) {
+                if (b.kind == 2) load_own_point(s, b.at);
+                return (size_t) b.at;
+            }
+            displace(s, ids, req);
+            if (b.kind == 1) {
+                E.copy_session(b.idx, s);
+                sx[(size_t) s] = SessX{};
+                sx[(size_t) s].checks = points_below(b.idx, E.sess[(size_t) b.idx].pos);
+            } else {
+                load_other_point(b.idx, s, b.at);
+            }
+            return (size_t) b.at;
+        }
+        if (b.kind == 3) {
+            Parked p = std::move(parked[(size_t) b.idx]);
+            parked.erase(parked.begin() + b.idx);
+            parked_bytes -= p.snap.bytes();
+            displace(s, ids, req);
+            b.at = load_snap(s, p.snap, b.at);
+            SessX& x = sx[(size_t) s];
+            x.file.clear();
+            if (!p.file.empty() && p.file_pos >= 0 && folder && folder->has(p.file, p.file_pos)) {
+                x.file = p.file;
+                x.file_pos = p.file_pos;
+                x.file_keep = b.at;
+                own_file(s, p.file);
+            }
+            const double ms = ms_since(t0);
+            std::fprintf(stderr, "saguaro serve: conversation cache: restored %lld tokens (live) in %.1f ms; parked=%zu bytes=%llu; "
+                         "slot=%d\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s);
+            sess_note("restored", (uint64_t) b.at, p.snap.bytes(), ms, "ram");
+            where = "ram";
+            return (size_t) b.at;
+        }
+        // saved: read back whole, then from its end or the point the index named (the file decides again)
+        const std::string name = fname;
+        SL::Snap sn;
+        if (name.empty() || !folder->fetch(name, sn)) return 0;
+        std::vector<int64_t> pts;
+        for (const SL::Point& p : sn.points) pts.push_back(p.pos);
+        const int64_t at = SL::best_place(sn.tokens, sn.imgs, sn.pos, pts, ids, req);
+        if (at <= 0) return 0;
+        displace(s, ids, req);
+        const int64_t got_at = load_snap(s, sn, at);
+        if (got_at != at) return 0;
+        SessX& x = sx[(size_t) s];
+        x.file = name;
+        x.file_pos = sn.pos;
+        x.file_keep = at;
+        own_file(s, name);
+        const double ms = ms_since(t0);
+        std::fprintf(stderr, "saguaro serve: read back a saved conversation of %lld tokens (continued at %lld) in %.1f s\n",
+                     (long long) sn.pos, (long long) at, ms / 1000.0);
+        sess_note("restored", (uint64_t) at, sn.bytes(), ms, "disk");
+        where = "disk";
+        return (size_t) at;
+    }
+
+    /// The restore points a prompt read over [from, n) stops for: the turn boundary (its last --turn-token, the start
+    /// of the reply the next turn renders again), and with SAGUARO_CACHE_MESSAGE_BOUNDARY the message before it.
+    std::vector<int64_t> read_points(const std::vector<int32_t>& ids, int64_t from) const {
+        std::vector<int64_t> v;
+        const int64_t n = (int64_t) ids.size();
+        if (!o.turn_point || o.turn_token < 0) return v;
+        const int64_t turn = strata::program::admit_turn_cut(ids, from, o.turn_token, o.tail_role);
+        if (turn > from && turn < n) v.push_back(turn);
+        if (o.msg_point && turn > from) {
+            std::vector<int64_t> w(ids.begin(), ids.end());
+            const int64_t msg = strata::program::message_checkpoint_boundary(w, from, turn, o.turn_token);
+            if (msg > from && msg < turn) v.insert(v.begin(), msg);
+        }
+        return v;
+    }
+
+    // ---- Disk sessions: `SAVE <path>` / `RESTORE <path>` between requests (serve/qfn_engine.py session_file): SAVED /
+    // RESTORED <tokens> <bytes> <ms>; SERR <kind> <published> <reason> (a refusal that leaves the engine in step);
+    // SESSION <done> <total> while the file moves; SWAIT <phase> <seconds> before a step that blocks.  The file is the
+    // same log --session-dir keeps (one base record, the conversation's restore points included).
+    void session_cmd(const std::string& line) {
+        const bool save = line.rfind("SAVE", 0) == 0;
+        std::string path = line.substr(save ? 4 : 7);
+        while (!path.empty() && (path.front() == ' ' || path.front() == '\t')) path.erase(path.begin());
+        const auto t0 = Clock::now();
+        auto refuse = [&](const char* kind, std::string why) {
+            for (char& c : why)
+                if (c == '\n' || c == '\r') c = ' ';
+            std::fprintf(stderr, "saguaro serve: session %s %s: %s\n", save ? "save" : "restore", path.c_str(), why.c_str());
+            std::printf("SERR %s 0 %s\n", kind, why.c_str());
+            std::fflush(stdout);
+        };
+        auto limit_s = [](uint64_t bytes) { return std::min<int64_t>(3600, 60 + (int64_t) (bytes >> 22)); };
+        if (path.empty()) return refuse("invalid", "missing path");
+        if (E.n_sess > 1) return refuse("invalid", "session files are not taken with --batch (parallel conversations)");
+        std::string err;
+        if (!ensure_ident(err)) return refuse("io", err);
+        const int s = E.cur;
+        Engine::Sess& ss = E.sess[(size_t) s];
+        if (save) {
+            if (ss.live.empty() || (int64_t) ss.live.size() != ss.pos) return refuse("invalid", "no complete session to save");
+            SL::Snap sn;
+            try {
+                capture_snap(s, sn);
+            } catch (const std::bad_alloc&) {
+                return refuse("memory", "out of memory copying the session");
+            }
+            uint64_t bytes = 0;
+            auto prog = [&](uint64_t d, uint64_t t) {
+                std::printf("SESSION %llu %llu\n", (unsigned long long) d, (unsigned long long) t);
+                std::fflush(stdout);
+            };
+            auto phase = [&](const char* ph) {
+                std::printf("SWAIT %s %lld\n", ph, (long long) limit_s(sn.bytes()));
+                std::fflush(stdout);
+            };
+            if (!SL::write_base(path, ident, segs, sn, bytes, err, prog, phase)) return refuse("io", err);
+            std::printf("SAVED %zu %llu %.1f\n", sn.tokens.size(), (unsigned long long) bytes, ms_since(t0));
+            std::fflush(stdout);
+            return;
+        }
+        SL::Snap sn;
+        if (!SL::read(path, ident, segs, sn, err, limits())) return refuse("invalid", err);
+        std::printf("SWAIT transfer %lld\n", (long long) limit_s(sn.bytes()));
+        std::fflush(stdout);
+        if (!ss.live.empty()) park(s);
+        load_snap(s, sn, sn.pos);
+        sx[(size_t) s].file.clear();
+        std::printf("RESTORED %zu %llu %.1f\n", sn.tokens.size(), (unsigned long long) sn.bytes(), ms_since(t0));
         std::fflush(stdout);
     }
 
@@ -4221,49 +4866,67 @@ struct Serve {
             if (!ve.empty()) { std::printf("ERR %s\n", ve.c_str()); std::fflush(stdout); return; }
         }
         stop.store(false);
-        // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back)
-        const int s = adm ? slot : pick_session(ids, ir.imgs);
+        paused.store(false);
+        // a PAUSE arms on the request holding the control lines, and only until it ends (batch slots are BSTOP's)
+        ctl_req.store(true);
+        struct CtlDone {
+            std::atomic<bool>& f;
+            ~CtlDone() { f.store(false); }
+        } ctl_hold{ctl_req};
+        // ---- the session: the held state continues when the request extends it (the recurrent state cannot step back):
+        // a session's end or one of its restore points, a parked conversation, a saved one (take_context)
+        int s = adm ? slot : pick_session(ids, ir.imgs);
+        const char* where = "none";
+        size_t reuse = take_context(s, adm, ids, ir.imgs, where);
         Engine::Sess& ss = E.sess[(size_t) s];
-        size_t reuse = match_len(ss, ids, ir.imgs);
-        if (adm) {   // another session holding more of this prompt (the conversation was read alone): copy its state
-            int src = -1;
-            size_t best = reuse;
-            for (int i = 0; i < E.n_sess; ++i) {
-                if (i == s || E.sess[(size_t) i].active) continue;
-                const size_t l = match_len(E.sess[(size_t) i], ids, ir.imgs);
-                if (l > best) { best = l; src = i; }
-            }
-            if (src >= 0) {
-                E.copy_session(src, s);
-                reuse = best;
-            }
-        }
         E.select(s);
         if (reuse == 0) {
+            displace(s, ids, sl_imgs(ir.imgs));
             E.reset();
             ss.live.clear();
             ss.imgs.clear();
+            sx[(size_t) s] = SessX{};
         }
         if (geni) E.set_images(ir.rows, ir.cell_row, ir.mrope, (int64_t) ids.size(), ir.delta);
         else E.clear_images();
+        // where the context came from (the server's request line) and the base this read goes on from (a cut read's
+        // continue line reports it)
+        std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\nRESUME %zu\n", where, reuse, ids.size(), reuse);
+        std::fflush(stdout);
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
-        const int64_t got = E.process(ids.data() + reuse, fresh, [&](int64_t done) -> bool {
-            std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                        (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
-            std::fflush(stdout);
-            if (n_active > 0 && done < fresh) {
-                poll_control();
-                // the slots decoding go on between a read's chunks (the last chunk's
-                for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
-            } else {
-                poll_control();
+        // the read, stopping at its restore points (the turn boundary the next turn goes on from) to keep them
+        std::vector<int64_t> stops = read_points(ids, (int64_t) reuse);
+        stops.push_back((int64_t) ids.size());
+        int64_t got = 0;
+        for (const int64_t end : stops) {
+            const int64_t at = (int64_t) reuse + got;
+            E.read_goes_on = end < (int64_t) ids.size();
+            const int64_t k = E.process(ids.data() + at, end - at, [&](int64_t d) -> bool {
+                const int64_t done = got + d;
+                std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
+                            (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                std::fflush(stdout);
+                if (n_active > 0 && done < fresh) {
+                    poll_control();
+                    // the slots decoding go on between a read's chunks (the last chunk's
+                    for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                } else {
+                    poll_control();
+                }
+                if (stop.load() && done < fresh) { cancelled = true; return false; }
+                return true;
+            });
+            E.read_goes_on = false;
+            ss.live.insert(ss.live.end(), ids.begin() + at, ids.begin() + at + k);
+            got += k;
+            if (cancelled) break;
+            if (end < (int64_t) ids.size()) {
+                E.sess[(size_t) E.cur].pos = E.pos;
+                add_point(s, capture_point(s));
             }
-            if (stop.load() && done < fresh) { cancelled = true; return false; }
-            return true;
-        });
-        ss.live.insert(ss.live.end(), ids.begin() + (long) reuse, ids.begin() + (long) reuse + (long) got);
+        }
         ss.imgs.clear();
         bool cut = false;
         for (const ImgKey& k : ir.imgs) {
@@ -4273,13 +4936,21 @@ struct Serve {
         if (cancelled && cut) {   // stopped inside a picture: the state cannot be continued, the next read starts over
             ss.live.clear();
             ss.imgs.clear();
+            sx[(size_t) s] = SessX{};
         }
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
+        char label[24] = "main";
+        if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0.0 cancel 0 0 %zu 0 0 0 0 0.0 %lld 0\n", ids.size(), prompt_ms, reuse, (long long) got);
             if (adm) std::printf("BADM %d 0\n", slot);
             std::fflush(stdout);
+            if (paused.load())
+                std::fprintf(stderr, "saguaro serve: session %d: prompt read paused at %lld of %lld tokens (%s)\n", s,
+                             (long long) got, (long long) fresh,
+                             cut ? "cut inside a picture: nothing is kept" : "the conversation keeps what it read");
+            save_turn(s, label);   // (what it read so far: a restart goes on from there too)
             return;
         }
         std::mt19937_64 rng(smp.seed);
@@ -4331,6 +5002,7 @@ struct Serve {
             }
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
+            if (!cont) save_turn(s, label);
             std::fprintf(stderr, "saguaro batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
                          "tok/s)%s\n", slot, ids.size(), reuse, (long long) fresh, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
@@ -4342,14 +5014,16 @@ struct Serve {
                 nx = sample(lg, smp, hist, rng);
             }
             nx_ready = false;
-            auto emit = [&](int t) {   // false: the answer ends here
+            // false: the answer ends here.  A STOP / PAUSE lands at the next token the state does not hold yet: the drafts a
+            // step kept all go out first, so the conversation stands at the last token written (its next prompt goes on)
+            auto emit = [&](int t, bool may_stop = true) {
                 std::printf("T %d\n", t);
                 std::fflush(stdout);
                 ++produced;
                 hist.push_back(t);
                 if (is_eos(t)) { finish = "stop"; return false; }
                 if (produced >= max_new) return false;
-                if (stop.load()) { finish = "cancel"; return false; }
+                if (may_stop && stop.load()) { finish = "cancel"; return false; }
                 return true;
             };
             if (!emit(nx)) break;
@@ -4371,7 +5045,7 @@ struct Serve {
                 fix.assign(drafts.begin(), drafts.begin() + a);
                 bool ended = false;
                 for (int i = 0; i < a && !ended; ++i)
-                    if (!emit(drafts[(size_t) i])) ended = true;
+                    if (!emit(drafts[(size_t) i], false)) ended = true;
                 if (ended) break;
                 nx = picks[a];
                 continue;
@@ -4388,21 +5062,71 @@ struct Serve {
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
+        if (paused.load() && std::strcmp(finish, "cancel") == 0)
+            std::fprintf(stderr, "saguaro serve: session %d: answer paused at %lld tokens, the conversation kept\n", s, produced);
+        save_turn(s, label);   // --session-dir: the turn on disk, after the answer went out
         std::fprintf(stderr, "saguaro serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
                      "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
                      (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
                      decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
     }
 
+    /// The engine's end (QUIT, or the server's pipe closed): every queued save written (up to --session-dir-exit-s).
+    int finish() {
+        if (folder) folder->stop(o.exit_s);
+        return 0;
+    }
+
     int run() {
-        if (E.n_sess > 1) std::printf("INFO batch_slots=%d slot_cache=1\n", E.n_sess);
-        std::printf("READY %d stop\n", E.ctx);
+        if (E.n_sess > 1) {
+            // layer_pause=1: a batch read the server cuts (its priority preemption, STOP on the control lines) keeps what it
+            // read in its slot's session and the same prompt's next BGEN goes on there - at the next chunk here, not a layer
+            std::printf("INFO batch_slots=%d slot_cache=1 layer_pause=1\n", E.n_sess);
+        }
+        if (!o.dir.empty()) {   // --session-dir: what the folder holds, before the first request can continue it
+            std::string err;
+            if (!ensure_ident(err)) {
+                std::fprintf(stderr, "saguaro serve: session dir: no model fingerprint (%s): conversations are not saved\n",
+                             err.c_str());
+            } else {
+                folder = std::make_unique<Folder>();
+                folder->dir = o.dir;
+                folder->id = ident;
+                folder->segs = segs;
+                folder->lim = limits();
+                folder->max_bytes = (uint64_t) std::max<int64_t>(1, o.dir_gib) << 30;
+                folder->max_files = (size_t) std::max(1, o.dir_files);
+                folder->max_age_s = 86400.0 * std::max(1, o.dir_days);
+                folder->open();
+                if (folder->dir.empty()) folder.reset();
+            }
+        }
+        if (o.cache_mib != 0)   // the conversation cache's facts (the Monitor's park lines)
+            std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", o.cache_slots, (long long) o.cache_mib,
+                        (long long) o.cache_min_free_mib);
+        // `stop`: a STOP ends the request on the control lines at its next boundary, the conversation keeping what it
+        // read or wrote; `pause`: PAUSE (and `PAUSE keep`) is that cut, said as a pause; `keepread`: a cut prompt read
+        // keeps what it read - the next prompt of the conversation goes on there (its RESUME says from where)
+        std::printf("READY %d stop pause keepread\n", E.ctx);
         std::fflush(stdout);
         std::thread reader([&] {
             std::string l;
             while (std::getline(std::cin, l)) {
                 if (!l.empty() && l.back() == '\r') l.pop_back();
-                if (l == "STOP") { stop.store(true); continue; }
+                // the control lines are armed out of band, never queued (q36_serve_wire.hpp): the request on the lines
+                // sees the cut mid-read and mid-decode, and no line it would read mid-request is ever answered
+                const wire::ControlHit hit = wire::classify_control_line(l);
+                if (hit.kind == wire::Control::Stop) { stop.store(true); continue; }
+                if (hit.kind == wire::Control::Pause) {
+                    if (ctl_req.load()) { paused.store(true); stop.store(true); }   // (nothing to cut: swallowed)
+                    continue;
+                }
+                if (hit.kind == wire::Control::Quit) {
+                    std::lock_guard<std::mutex> lk(mu);
+                    quit.store(true);
+                    cv.notify_one();
+                    continue;
+                }
                 std::lock_guard<std::mutex> lk(mu);
                 lines.push_back(l);
                 cv.notify_one();
@@ -4413,17 +5137,19 @@ struct Serve {
         });
         reader.detach();
         for (;;) {
+            if (quit.load()) return finish();   // (QUIT: once the line or window just handled is through)
             std::string line;
             bool have = false;
             {
                 std::unique_lock<std::mutex> lk(mu);
-                if (n_active == 0) cv.wait(lk, [&] { return eof || !lines.empty(); });
+                if (n_active == 0) cv.wait(lk, [&] { return eof || quit.load() || !lines.empty(); });
+                if (quit.load()) return finish();
                 if (!lines.empty()) {
                     line = lines.front();
                     lines.pop_front();
                     have = true;
                 } else if (n_active == 0) {
-                    return 0;
+                    return finish();
                 }
             }
             if (!have) { window(); continue; }
@@ -4435,6 +5161,16 @@ struct Serve {
                 // (a read that has ended)
             } else if (line.rfind("GEN", 0) == 0 || line.rfind("BGEN", 0) == 0) {
                 request(line);
+            } else if (line.rfind("SAVE ", 0) == 0 || line.rfind("RESTORE ", 0) == 0) {
+                session_cmd(line);
+            } else if (line.rfind("PAUSE", 0) == 0 || line.rfind("RESUME", 0) == 0) {
+                // (the reader arms PAUSE out of band; a malformed one or an engine-side RESUME word is swallowed - an
+                // ERR here would land in some request's stream)
+            } else if (line.rfind("PARK", 0) == 0 || line.rfind("UNPARK", 0) == 0) {
+                // conversations park themselves when another request takes their session (--conversation-cache-mib)
+                std::printf("ERR %s: conversations park themselves in RAM when displaced (--conversation-cache-mib)\n",
+                            line.substr(0, line.find(' ')).c_str());
+                std::fflush(stdout);
             } else {
                 std::printf("ERR expected: GEN <max_new> [key=value ...] <id,id,...>\n");
                 std::fflush(stdout);
@@ -4444,8 +5180,15 @@ struct Serve {
     }
 };
 
-int serve(Engine& E) {
-    Serve sv(E);
+int serve(Engine& E, const SaveOpts& so, const std::string& model, const std::string& mtp) {
+    // driven by its server over stdin (QUIT, or EOF when the server is gone): a SIGTERM / SIGINT sent to the whole process
+    // group (systemd stopping the service, Ctrl+C) must not end the engine before the server's QUIT - the saves queued
+    // for --session-dir are written then (QFN's rule; SIGKILL still ends it)
+    std::signal(SIGTERM, SIG_IGN);
+    std::signal(SIGINT, SIG_IGN);
+    Serve sv(E, so);
+    sv.o_model = model;
+    sv.o_mtp = mtp;
     return sv.run();
 }
 
@@ -4460,6 +5203,7 @@ int strata::qwen35::run(int argc, char** argv) {
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, split_gpus = 1;
     bool serve_mode = false, graph = true, vision = false, batch_mtp = false;
+    SaveOpts saves;   // saved conversations: QFN's argument names where the meaning is the same
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -4508,6 +5252,23 @@ int strata::qwen35::run(int argc, char** argv) {
         else if (a == "--expert-slots") expert_slots = std::atoi(next().c_str());
         else if (a == "--hybrid-rows") hybrid_rows = std::atoi(next().c_str());
         else if (a == "--split-gpus") split_gpus = std::atoi(next().c_str());   // dense Qwen4: layers over N GPUs
+        else if (a == "--session-dir") saves.dir = next();
+        else if (a == "--session-dir-gib") saves.dir_gib = std::max<int64_t>(1, std::atoll(next().c_str()));
+        else if (a == "--session-dir-files") saves.dir_files = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--session-dir-days") saves.dir_days = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--session-dir-exit-s") saves.exit_s = std::max(0.0, std::atof(next().c_str()));
+        else if (a == "--conversation-cache-mib") {
+            const std::string v = next();
+            saves.cache_mib = v == "auto" ? -1 : std::max<int64_t>(0, std::atoll(v.c_str()));
+        }
+        else if (a == "--conversation-cache-slots") {
+            const std::string v = next();
+            saves.cache_slots = v == "auto" ? 64 : std::max(0, std::atoi(v.c_str()));   // (auto: QFN's 64)
+        }
+        else if (a == "--conversation-cache-min-free-mib") saves.cache_min_free_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
+        else if (a == "--conversation-cache-min-tokens") saves.cache_min_tokens = std::max<int64_t>(0, std::atoll(next().c_str()));
+        else if (a == "--turn-token") saves.turn_token = std::atoll(next().c_str());
+        else if (a == "--tail-role-token") saves.tail_role = std::atoll(next().c_str());
         else if (serve_mode && a.rfind("--", 0) == 0) {
             // serve passes the config's args plus a few of its own: one this engine does not have is said and skipped
             // (with its value), not fatal
@@ -4686,7 +5447,15 @@ int strata::qwen35::run(int argc, char** argv) {
         std::fprintf(stderr, "saguaro q36: Qwen4: MTP drafting on, %d drafts a step, greedy requests%s\n", E.mtp_d,
                      E.n_sess > 1 ? " while one conversation decodes alone (beside others: one token a step, no drafts)" : "");
     if (warm) E.warmup();
-    if (serve_mode) return serve(E);
+    if (serve_mode) {
+        if (const char* v = std::getenv("SAGUARO_PARK_MIB"); v != nullptr && *v != 0)
+            saves.cache_mib = std::strcmp(v, "auto") == 0 ? -1 : std::max<int64_t>(0, std::atoll(v));
+        if (const char* v = std::getenv("SAGUARO_PARK_FREE_MIB"); v != nullptr && *v != 0)
+            saves.cache_min_free_mib = std::max<int64_t>(0, std::atoll(v));
+        if (const char* v = std::getenv("SAGUARO_CACHE_MESSAGE_BOUNDARY")) saves.msg_point = std::atoi(v) != 0;
+        if (const char* v = std::getenv("SAGUARO_Q36_TURN_POINT")) saves.turn_point = std::atoi(v) != 0;   // (0: no restore points)
+        return serve(E, saves, model, mtp_gguf);
+    }
     if (bench_pp > 0 || bench_tg > 0) {
         // llama-bench's shapes: a prompt of bench_pp tokens from a fresh state, then bench_tg tokens one at a time
         std::vector<int32_t> toks((size_t) std::max(bench_pp, 1));

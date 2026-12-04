@@ -10,7 +10,7 @@ one PASS / FAIL line each:
   parallel    two conversations at once (config "parallel": 2 -> the engine's --batch 2), both right
   drafting    with --mtp SPEC (3: the model file's MTP block; or the MTP GGUF's path): a longer answer, right, and the
               engine's "drafts accepted A of O" line with O > 0 (the acceptance rate printed); it runs alone, after "parallel"
-  saves       saved conversations: the runtime driver keeps none yet - reported, not a failure
+  saves       saved conversations: covered by tools/qwen4/saves_check.py (save, restart, restore; pause; priority)
 
     served_smoke.py --root CHECKOUT --gguf SHARD1.gguf [--gpu 0] [--port 8091] [--ctx 16384] [--dry-run]
 
@@ -213,8 +213,7 @@ def main() -> int:
                 ok, why = False, f"{type(e).__name__}: {e}"
             results.append(ok)
             print(f"{'PASS' if ok else 'FAIL'} {name}: {why}", flush=True)
-        print("NOTE saves: the runtime driver keeps no saved conversations yet (each conversation lives in its slot "
-              "while the engine runs)")
+        print("NOTE saves: saved conversations, restore points, pause and priority: tools/qwen4/saves_check.py")
     finally:
         try:
             os.killpg(p.pid, signal.SIGTERM)

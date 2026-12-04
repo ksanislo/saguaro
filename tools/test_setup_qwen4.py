@@ -42,6 +42,14 @@ def args(**kw):
     return SimpleNamespace(**base)
 
 
+
+def saves_args(cfg: dict) -> list:
+    """The runtime path's saved-conversation flags (var/sessions of the model folder, the RAM cache): after --max-context."""
+    a = cfg["args"]
+    i = a.index("--session-dir")
+    assert a[i + 1].endswith("var/sessions"), a[i + 1]
+    return ["--session-dir", a[i + 1], "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
+
 class Catalog(unittest.TestCase):
     def test_entries(self):
         cat = F.catalog()
@@ -454,7 +462,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["model_name"], "Qwen4-27B-Q4_K_M")
         self.assertEqual(cfg["arch"], "qwen4exp")
         self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--split-gpus", "2"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--split-gpus", "2"])
         self.assertEqual(cfg["gpu"], [0, 1])                            # (one socket pair: 0+1, not 0..3)
         self.assertNotIn("layer_split", cfg)
         self.assertNotIn("parallel", cfg)
@@ -468,7 +476,7 @@ class Setup(unittest.TestCase):
 
     def test_write_config_dense_one_card_or_ple(self):
         _, cfg, gguf = self.write("27b", "q6_k", 1, parallel=2)
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg)])
         self.assertEqual(cfg["parallel"], 2)                            # (one card: several conversations)
         _, cfg, _ = self.write("27b", "q4_k_m", 2, info={"path": "runtime", "dims": {"ple_layers": [3]}})
         self.assertEqual(cfg["gpu"], [0])                               # (a dense file with PLE: no split)
@@ -477,7 +485,7 @@ class Setup(unittest.TestCase):
     def test_write_config_runtime_moe_one_gpu(self):
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)
         self.assertEqual(cfg["gpu"], [0])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--mtp", "3"])   # (blk.40 in the file)
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--mtp", "3"])   # (blk.40 in the file)
         self.assertEqual(cfg["parallel"], 3)
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")

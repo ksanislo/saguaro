@@ -3,10 +3,12 @@
 // would hold; a torn append is ignored; another model / layout is refused; the folder index; the identity rule a
 // prompt continues a held conversation by; a payload cut to a restore point.  No GPU, no model.  Writes under
 // scratch/q36_session_test/ (or $TMPDIR).
+#include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <random>
 #include <string>
 #include <vector>
@@ -317,11 +319,91 @@ static void test_match() {
     EXPECT(none_p.size() == S::kMaxPoints && none_p.front().pos == 12, "the highest kMaxPoints points are kept");
 }
 
+static void test_folder(const std::string& root) {
+    const std::string dir = root + "/folder";
+#if !defined(_WIN32)
+    ::mkdir(dir.c_str(), 0755);
+    for (const char* n : {"/a.q36log", "/b.q36log", "/c.q36log"}) std::remove((dir + n).c_str());
+#endif
+    const S::Identity id{0x77, 0x88};
+    auto make = [&](size_t files) {
+        auto f = std::make_unique<S::Folder>();
+        f->dir = dir;
+        f->id = id;
+        f->segs = toy_segs();
+        f->max_files = files;
+        return f;
+    };
+    // a conversation saved whole, then two turns appended (the second from its restore point)
+    Toy t;
+    t.feed(seq(20, 1000), 1);
+    const S::Point p20 = t.point();
+    t.feed(seq(9, 2000), 2);
+    {
+        auto f = make(8);
+        f->open();
+        S::Folder::Job j;
+        j.kind = S::kBase;
+        j.name = "a.q36log";
+        j.snap = t.snap({p20});
+        f->push(std::move(j));
+        EXPECT(f->has("a.q36log", 29), "the index takes a queued save at once");
+        t.cut(20, p20.small);
+        t.feed(seq(12, 3000), 3);
+        S::Folder::Job k;
+        k.kind = S::kTurn;
+        k.name = "a.q36log";
+        k.rec = turn_of(t, 20, {}, k.data);
+        k.rec.data = k.data.data();
+        f->push(std::move(k));
+        EXPECT(f->has("a.q36log", 32) && !f->has("a.q36log", 29), "a turn moves the index to its end");
+        EXPECT(f->flush(30.0), "the writer lands every save");
+        std::vector<int32_t> next = t.tokens;
+        next.push_back(77);
+        int64_t at = 0;
+        EXPECT(f->best(next, {}, at) == "a.q36log" && at == 32, "a prompt that extends it finds its end");
+        std::vector<int32_t> other = t.tokens;
+        other[25] = 1;
+        EXPECT(f->best(other, {}, at) == "a.q36log" && at == 20, "one that diverges later finds its restore point");
+        f->stop(10.0);
+    }
+    // a restart: the folder's index from the files; the conversation read back whole
+    {
+        auto f = make(1);
+        f->open();
+        EXPECT(f->has("a.q36log", 32), "a restart indexes the saved conversation");
+        S::Snap back;
+        EXPECT(f->fetch("a.q36log", back) && back.data == t.payload(0, t.pos) && back.tokens == t.tokens,
+               "and reads it back as it was");
+        // over its bounds (one file): a new conversation pushes the least recently used one out
+        Toy u;
+        u.feed(seq(5, 9000), 9);
+        S::Folder::Job j;
+        j.kind = S::kBase;
+        j.name = "b.q36log";
+        j.snap = u.snap({});
+        f->push(std::move(j));
+        f->flush(30.0);
+        EXPECT(f->has("b.q36log", 5) && !f->has("a.q36log", 32), "the folder keeps its bounds (least recently used out)");
+        // a turn of a file the folder let go: nothing to append to, nothing indexed
+        S::Folder::Job k;
+        k.kind = S::kTurn;
+        k.name = "a.q36log";
+        k.rec = turn_of(t, 20, {}, k.data);
+        k.rec.data = k.data.data();
+        f->push(std::move(k));
+        f->flush(30.0);
+        EXPECT(!f->has("a.q36log", 32), "a turn of a dropped file is not indexed");
+        f->stop(10.0);
+    }
+}
+
 int main() {
     const std::string dir = scratch();
     test_layout();
     test_log_roundtrip(dir);
     test_match();
+    test_folder(dir);
     if (g_fail) {
         std::printf("q36_session_test: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;
