@@ -160,10 +160,17 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
         elif family == "qfn":                # (QFN's INFO line: mtp=1 when its --mtp folder loaded a drafter;
             #  mtp_max=1 when its drafts are off (--mtp-max-t 1: windows of one token, prompt-lookup drafts only);
             #  no INFO line seen: what the config's args say.  Which drafter --mtp names is the folder: CYBER-FROST's
-            #  sits beside its pack as <pack>/mtp (qfn_drafter_step), every other --mtp is the Lamina layer)
-            drafter = ("MTP (from the model's NextN block)"
-                       if flag("--mtp") and flag("--pack") and Path(flag("--mtp")).name == "mtp"
-                       and Path(flag("--mtp")).parent == Path(flag("--pack")) else "MTP (Lamina)")
+            #  sits beside its pack as <pack>/mtp (qfn_drafter_step), every other --mtp is the Lamina layer -
+            #  except Qwen4's, which reads its GGUF in place (--native, no --pack): its drafter is the model
+            #  file's own MTP block (--mtp N) or the MTP GGUF beside it (its Q8_0: --mtp FILE.gguf), never Lamina's)
+            mtp = flag("--mtp")
+            if "--native" in a and "--pack" not in a:      # (Qwen4 on saguaro-qfn: the GGUF read in place)
+                drafter = ("MTP (the model's own MTP file)" if mtp and mtp.lower().endswith(".gguf")
+                           else "MTP (the model's own block)")
+            else:
+                drafter = ("MTP (from the model's NextN block)"
+                           if mtp and flag("--pack") and Path(mtp).name == "mtp"
+                           and Path(mtp).parent == Path(flag("--pack")) else "MTP (Lamina)")
             if re.search(r"\bmtp=1\b", text):
                 said = "MTP drafts off (--mtp-max-t 1)" if re.search(r"\bmtp_max=1\b", text) else drafter
             elif flag("--mtp"):
