@@ -23,6 +23,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
 
+- **The P40 can take the experts' prompt products on int8 dp4a tiles:** `SAGUARO_MMQ_DP4A=1` on a compute-6.x
+   card replaces the FP16-dequant expert read (`engines/qfn/src/kernels/cuda/dp4a_mmq.cu`) - the activations
+   quantized to q8_1 per token tile, the weights kept in their GGUF blocks, the products accumulated in int32 with
+   `__dp4a` and FP32 per-group scales - because the P40's prompt read is compute-bound on the FP16 dequant path
+   (ref/SURVEY-single-card-20261203.md) and int8 `__dp4a` is the fast instruction Pascal has. Other rounding, it
+   changes the answers: off by default, other cards ignore it, `tools/qfn/kl.py` judges it on the card; the
+   arithmetic is pinned CPU-side by the engine's `dp4a_tile_parity` test.
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
