@@ -58,11 +58,11 @@ __global__ void k_scale(float* v, int64_t n, float s) {
 struct Q4Rows {
     const int32_t* cell = nullptr;
     const int32_t* slot = nullptr;
-    float* const* kidx = nullptr;   // [n_sessions]: this layer's raw indexer keys of each session
-    float* const* kpool = nullptr;  // ... its pooled block keys
+    uint8_t* const* kv = nullptr;   // [n_sessions]: this layer's K / V record in each session's cell 0 (the raw indexer key's too)
+    float* const* kpool = nullptr;  // ... its pooled block keys (rows KvFmt::pool bytes apart)
 };
 __device__ __forceinline__ int q4_pos(const int32_t* pos0, int t, const Q4Rows& rs) { return rs.cell ? rs.cell[t] : *pos0 + t; }
-__device__ __forceinline__ float* q4_kidx(float* own, int t, const Q4Rows& rs) { return rs.kidx ? rs.kidx[rs.slot[t]] : own; }
+__device__ __forceinline__ uint8_t* q4_kv(uint8_t* own, int t, const Q4Rows& rs) { return rs.kv ? rs.kv[rs.slot[t]] : own; }
 __device__ __forceinline__ float* q4_kpool(float* own, int t, const Q4Rows& rs) { return rs.kpool ? rs.kpool[rs.slot[t]] : own; }
 /// The rotary positions of a cell (pictures): with `mtab` (the request's prompt cells, [cell][3] = t, h, w) the cell's
 /// row of it; else the cell plus the text's offset (a batch row's own, or the session's) on all three streams.
@@ -112,30 +112,50 @@ __global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_
     q4_rope(buf, n_rot, tp, base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) r[i] = buf[i];
 }
-/// The raw indexer keys into the cache: kidx[cell][:] = kraw[t][:].  grid T, block 256.
-__global__ void k_idx_store(const float* kraw, float* kidx, int D, const int32_t* pos0, Q4Rows rs) {
+/// The raw indexer keys into the cache: the record's key of the cell = kraw[t][:] (fp32, or int8 in groups of kQ8Group
+/// with their scales).  grid T, block 256 (D <= 1024).
+__global__ void k_idx_store(const float* kraw, uint8_t* kv, KvFmt f, int D, const int32_t* pos0, Q4Rows rs) {
+    __shared__ float buf[1024];
+    __shared__ float gs[1024 / kQ8Group];
     const int t = blockIdx.x;
     const size_t c = (size_t) q4_pos(pos0, t, rs);
-    kidx = q4_kidx(kidx, t, rs);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) kidx[c * D + i] = kraw[(size_t) t * D + i];
+    uint8_t* rec = q4_kv(kv, t, rs) + c * f.cell;
+    if (!f.q8) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) ((float*) (rec + f.ix))[i] = kraw[(size_t) t * D + i];
+        return;
+    }
+    for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = kraw[(size_t) t * D + i];
+    __syncthreads();
+    for (int g = threadIdx.x; g < D / kQ8Group; g += blockDim.x) {
+        float mx = 0.f;
+        for (int k = 0; k < kQ8Group; ++k) mx = fmaxf(mx, fabsf(buf[g * kQ8Group + k]));
+        gs[g] = mx / 127.f;
+        ((float*) (rec + f.ixs))[g] = mx / 127.f;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < D; i += blockDim.x) ((int8_t*) (rec + f.ix))[i] = q8_code(buf[i], gs[i / kQ8Group]);
+}
+__device__ __forceinline__ float q4_key_at(const uint8_t* rec, const KvFmt& f, int i) {
+    if (!f.q8) return ((const float*) (rec + f.ix))[i];
+    return (float) ((const int8_t*) (rec + f.ix))[i] * ((const float*) (rec + f.ixs))[i / kQ8Group];
 }
 /// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at the rotary position of
 /// its first member b * R (the pooled key is normed and rotated after the mean; llama.cpp's build_qsa_sel and
 /// set_input_kpool: the M-RoPE planes t, y, x of the first member).  A first member outside this forward's table is text
 /// after the pictures (a prompt ends in text: the template closes the turn), at b * R + the offset.  grid T, block 256.
-__global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int R, int n_rot, const int32_t* pos0,
+__global__ void k_idx_pool(uint8_t* kv, float* pool, KvFmt f, const float* w, int D, int R, int n_rot, const int32_t* pos0,
                            float base, float eps, Q4Rows rs, Q4Pos mp) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
     const int cell = q4_pos(pos0, blockIdx.x, rs);
-    kidx = q4_kidx(kidx, blockIdx.x, rs);
+    kv = q4_kv(kv, blockIdx.x, rs);
     pool = q4_kpool(pool, blockIdx.x, rs);
     if ((cell + 1) % R != 0) return;
     const int b = cell / R;
     float s = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float a = 0.f;
-        for (int r = 0; r < R; ++r) a += kidx[((size_t) b * R + r) * D + i];
+        for (int r = 0; r < R; ++r) a += q4_key_at(kv + ((size_t) b * R + r) * f.cell, f, i);
         a *= 1.0f / (float) R;
         buf[i] = a;
         s += a * a;
@@ -146,22 +166,23 @@ __global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int 
     int tp[3];
     q4_rpos(b * R, blockIdx.x, mp, tp);
     q4_rope(buf, n_rot, tp, base);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) pool[(size_t) b * D + i] = buf[i];
+    float* row = (float*) ((uint8_t*) pool + (size_t) b * f.pool);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) row[i] = buf[i];
 }
 /// The width of row t's selection: min(n_kv, budget + R - 1) (whole blocks plus the incomplete tail).
 __device__ __forceinline__ int q4_width(int n_kv, int topk, int R) { return min(n_kv, topk + R - 1); }
 /// Block scores of rows t0 .. t0 + gridDim.y - 1: sc[row][b] = sum_h relu(q[t][h] . pool[b]) for the complete blocks
 /// b < n_kv / R; rows that see no more cells than their width (everything is selected) are skipped.  grid
 /// (ceil(maxb / 8), rows), block 256 (a warp per block).
-__global__ void k_idx_score(const float* q, float* pool, float* sc, int maxb, int Hi, int D, int R, int topk,
-                            const int32_t* pos0, int t0, Q4Rows rs) {
+__global__ void k_idx_score(const float* q, float* pool, long long pstride, float* sc, int maxb, int Hi, int D, int R,
+                            int topk, const int32_t* pos0, int t0, Q4Rows rs) {
     const int t = t0 + blockIdx.y;
     const int n_kv = q4_pos(pos0, t, rs) + 1;
     pool = q4_kpool(pool, t, rs);
     if (n_kv <= topk + R - 1) return;   // everything is selected
     const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n_kv / R || b >= maxb) return;
-    const float* k = pool + (size_t) b * D;
+    const float* k = (const float*) ((const uint8_t*) pool + (size_t) b * pstride);
     const float* qt = q + (size_t) t * Hi * D;
     float score = 0.f;
     for (int h = 0; h < Hi; ++h) {
@@ -268,8 +289,8 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, 
 }
 /// k_attn_part over row t's selected cells (sel[t][0 .. nsel[t]), chunks of 256 of them).  grid (n_chunk, n_rows),
 /// block 256, HD == 256.
-__global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc, const int32_t* sel, const int32_t* nsel,
-                                int cap, int t0, int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm,
+__global__ void k_attn_part_sel(const float* q, const uint8_t* kv, KvFmt f, const int32_t* sel, const int32_t* nsel,
+                                int cap, int t0, int H, int HKV, float scale, int n_chunk, float* pacc, float* pm,
                                 float* pl, RowSel rsel) {
     constexpr int HD = 256;
     __shared__ float qs[HD], scs[kChunkCells], sh[kThreads];
@@ -279,29 +300,21 @@ __global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc
     const int n = nsel[t];
     const int p0 = c * kChunkCells;
     if (p0 >= n) return;
-    if (rsel.kc) {
-        kc = rsel.kc[rsel.slot[t]];
-        vc = rsel.vc[rsel.slot[t]];
-    }
+    if (rsel.kv) kv = rsel.kv[rsel.slot[t]];
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     const bool live = p0 + j < n;
     cid[j] = live ? sel[(size_t) t * cap + p0 + j] : 0;
     __syncthreads();
     float s = -INFINITY;
-    if (live) {
-        const float* kp = kc + ((size_t) kvh * ctx + cid[j]) * HD;
-        float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
-        s = a * scale;
-    }
+    if (live) s = kv_qk(qs, kv + (size_t) cid[j] * f.cell, f, kvh, HD) * scale;
     const float mx = block_max(s, sh);
     const float e = live ? expf(s - mx) : 0.f;
     scs[j] = e;
     const float l = block_sum(e, sh);
     const int nn = min(kChunkCells, n - p0);
     float acc = 0.f;
-    for (int k = 0; k < nn; ++k) acc += scs[k] * vc[((size_t) kvh * ctx + cid[k]) * HD + j];
+    for (int k = 0; k < nn; ++k) acc += scs[k] * kv_at(kv + (size_t) cid[k] * f.cell, f, f.v, f.vs, kvh, HD, j);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
