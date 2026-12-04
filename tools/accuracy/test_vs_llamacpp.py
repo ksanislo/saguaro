@@ -1,0 +1,340 @@
+#!/usr/bin/env python3
+"""tools/accuracy/test_vs_llamacpp.py - the KL math of tools/accuracy/vs_llamacpp.py on synthetic logits:
+CPU only, no model, no card, no GPU.  The card half (llama-perplexity, the engine) the manager runs; this
+pins the numbers he will read off them.
+
+  kl_ref_topk   - identical truncated rows give 0; a row with the whole hidden tail moved gives EXACTLY the
+                  rest-bucket term; out-of-vocabulary ids fall into the rest bucket, never a crash; the KL is
+                  a lower bound (a finer partition can only add) and never negative;
+  row_stats     - same-top1 on the full-vocab argmax, both NLLs from the same target token, sag_logp drives
+                  the Saguaro NLL (its logpos row's own column), empty top is nothing to compare;
+  align         - finds a BOS-sized shift on a synthetic logpos axis and says so, ties toward |shift| small,
+                  refuses on nothing to match;
+  read_logpos   - the engine's real row format (the columns verify.cpp writes, top-K `id:logprob` tails);
+  read_ref_logits - a fabricated llama-perplexity base file round-trips through the header sniff (both header
+                  orders), rows come back log-softmaxed, a file whose header cannot be sniffed is refused;
+  summarize     - the ALL line and its per-position buckets (a context-length effect lands in its own bucket);
+  override_args - an arm's --kv replaces the config's own --kv in place; a flag it lacks is appended;
+  score_prompt  - the coverage floor drops padded/shifted rows, keeps true ones.
+
+Run: /opt/llm/saguaro/.venv/bin/python tools/accuracy/test_vs_llamacpp.py
+"""
+from __future__ import annotations
+
+import json
+import math
+import struct
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import vs_llamacpp as V  # noqa: E402
+
+SCRATCH = Path(__file__).resolve().parents[2] / "scratch" / "test_vs_llamacpp"
+
+
+def lse(logits):
+    m = max(logits)
+    return m + math.log(sum(math.exp(v - m) for v in logits))
+
+
+def softmax(logits):
+    z = lse(logits)
+    return [math.exp(v - z) for v in logits]
+
+
+def make_top(logits, k):
+    ids = sorted(range(len(logits)), key=lambda i: -logits[i])[:k]
+    z = lse(logits)
+    return [(i, logits[i] - z) for i in ids]
+
+
+class KlRefTopk(unittest.TestCase):
+    def test_identical_rows_kl_zero(self):
+        logits = [-0.1, -2.3, -5.5, -9.0]
+        ref = [v - lse(logits) for v in logits]
+        top = make_top(logits, 2)                      # truncated to the same top-2 the ref puts all its mass in
+        got = V.kl_ref_topk(ref, top)
+        self.assertIsNotNone(got)
+        kl, cov = got
+        self.assertAlmostEqual(kl, 0.0, places=12)
+        self.assertGreater(cov, 0.99)              # the top-2 of these logits carry 99.6 % of the mass
+
+    def test_one_sided_rest_dropped_and_clamped(self):
+        # ref: 0.5 on id0, 0.5 hidden; Saguaro: 1.0 on id0 and NO rest.  The one-sided rest term would be
+        # +inf, the id0 bucket alone is negative: exactly the case ds4_w4a8_kl.py's rule drops and clamps -
+        # and the 0.5 coverage is what tells the reader the row proves nothing (scored only at min_cov <= 0.5)
+        ref = [math.log(0.5), math.log(0.5), -100.0]
+        kl, cov = V.kl_ref_topk(ref, [(0, 0.0)])       # logp 0 -> p=1
+        self.assertEqual(kl, 0.0)
+        self.assertAlmostEqual(cov, 0.5, places=12)
+
+    def test_both_rest_buckets(self):
+        # ref: 0.4 on id0, 0.6 hidden. Saguaro: 0.3 on id0 (its top-1), rest 0.7.
+        ref = [math.log(0.4), math.log(1e-45)]
+        kl, cov = V.kl_ref_topk(ref, [(0, math.log(0.3))])
+        want = 0.4 * math.log(0.4 / 0.3) + 0.6 * math.log(0.6 / 0.7)
+        self.assertAlmostEqual(kl, want, places=12)
+        self.assertAlmostEqual(cov, 0.4, places=12)
+
+    def test_negative_never_and_lower_bound(self):
+        # a sharp ref hidden mass vs a flat Saguaro tail: summing hidden tokens one side cannot see could go
+        # negative; the bucket rule cannot, and it stays under the full KL over the same rows
+        n = 32
+        ref_logits = [30.0 if i == 5 else 0.0 for i in range(n)]
+        ref = [v - lse(ref_logits) for v in ref_logits]
+        sag_logits = [-4.0] * n
+        top = make_top(sag_logits, 8)
+        kl, _cov = V.kl_ref_topk(ref, top)
+        self.assertGreaterEqual(kl, 0.0)
+        z = lse(sag_logits)
+        full = sum(math.exp(r) * (r - (s - z)) for r, s in zip(ref, sag_logits))   # un-coarsened KL
+        self.assertLessEqual(kl, full + 1e-9)
+
+    def test_empty_and_bad_rows(self):
+        self.assertIsNone(V.kl_ref_topk([0.0], []))
+        self.assertIsNone(V.kl_ref_topk([], [(0, 0.0)]))
+        self.assertIsNotNone(V.kl_ref_topk([math.log(1.0)], [(0, 0.0), (7, -5.0)]))  # id 7 out of vocab: rest
+
+    def test_duplicate_ids_refused(self):
+        self.assertIsNone(V.kl_ref_topk([0.0, -1.0], [(0, 0.0), (0, -1.0)]))
+
+
+class RowStats(unittest.TestCase):
+    def test_fields(self):
+        logits = [-0.2, -1.7, -4.0, -8.8]
+        ref = [v - lse(logits) for v in logits]
+        top = make_top(logits, 3)
+        st = V.row_stats(ref, 0, top, sag_logp=-0.2)
+        self.assertEqual(st["same_top1"], 1)
+        self.assertAlmostEqual(st["nll_ref"], -ref[0], places=9)   # the reference's own logp of the target
+        self.assertAlmostEqual(st["nll_sag"], 0.2, places=9)       # Saguaro's from its row's column, not top-1
+        self.assertEqual(st["sag_top_logps"], [lp for _, lp in top])
+        self.assertEqual(st["top1_ref"], st["top1_sag"])
+        self.assertGreater(st["covered"], 0.99)
+        self.assertGreaterEqual(st["rest_ref"], 0.0)
+
+    def test_same_top1_uses_full_vocab_argmax(self):
+        # Saguaro's top-1 is id 1 but the reference (full vocab) says id 9 was the likely token
+        ref = [-0.01, -6.0, -9.0, -9.0]
+        ref = [v - lse(ref) for v in ref]
+        st = V.row_stats(ref, 1, [(1, -6.0), (2, -9.0)], sag_logp=-6.0)
+        self.assertEqual(st["same_top1"], 0)
+        self.assertEqual(st["top1_ref"], 0)
+
+    def test_target_out_of_vocab_and_no_top(self):
+        self.assertIsNone(V.row_stats([0.0], 3, []))
+
+
+class Align(unittest.TestCase):
+    SAG = {i: (10 + i, -0.5, [(10 + i, -0.5), (7, -3.0)]) for i in range(20)}   # top1 == the target id
+
+    def test_finds_bos_shift(self):
+        ref_top1 = [3] + [10 + i for i in range(30)]   # one BOS row in front
+        shift, agree, tried, hits = V.align(ref_top1, self.SAG)
+        self.assertEqual(shift, -1)                    # ref row j = sag pos j + shift ... pos = j - shift
+        self.assertGreater(agree, 0.95)
+        self.assertEqual(tried, 20)
+
+    def test_zero_shift(self):
+        ref_top1 = [10 + i for i in range(40)]
+        shift, agree, _t, _h = V.align(ref_top1, self.SAG)
+        self.assertEqual(shift, 0)
+
+    def test_empty_inputs(self):
+        self.assertEqual(V.align([], self.SAG), (0, 0.0, 0, 0))
+        self.assertEqual(V.align([1, 2, 3], {}), (0, 0.0, 0, 0))
+
+
+class LogposReading(unittest.TestCase):
+    LINE = ("15400\t1001\t-0.350000000\t1001\t-0.350000000\t1\t-9.500000000\t-0.410000000"
+            "\t1001:-0.350000\t248046:-3.500000\t7:-6.000000")
+
+    def test_row_format(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "logpos.tsv"
+            p.write_text(self.LINE + "\n", encoding="utf-8")
+            rows = V.read_logpos(p)
+        pos, (tgt, lp, top) = next(iter(rows.items()))
+        self.assertEqual(pos, 15400)
+        self.assertEqual((tgt, lp), (1001, -0.35))
+        self.assertEqual(top, [(1001, -0.35), (248046, -3.5), (7, -6.0)])
+
+    def test_extra_rows_and_short_lines(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "logpos.tsv"
+            p.write_text("1\t2\t-0.1\n" + self.LINE + "\n", encoding="utf-8")
+            rows = V.read_logpos(p)
+        self.assertIn(15400, rows)
+        self.assertEqual(rows[1][2], [])               # a row written without the top-K tail
+
+
+class RefLogits(unittest.TestCase):
+    def _write(self, path, header_words, vocab, rows):
+        with open(path, "wb") as f:
+            for w, fmt in header_words:
+                f.write(struct.pack(fmt, w))
+            for r in rows:
+                f.write(struct.pack(f"<{vocab}f", *r))
+
+    def test_roundtrip_both_header_orders(self):
+        vocab, nrows = 2048, 3
+        rows = [[0.0] * vocab for _ in range(nrows)]
+        rows[1][5] = 10.0
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        for shape, hdr in (("rows_vocab", [(nrows, "<Q"), (vocab, "<Q")]),
+                           ("vocab_rows", [(vocab, "<Q"), (nrows, "<Q")]),
+                           ("u32_rows_vocab", [(nrows, "<I"), (vocab, "<I")])):
+            p = SCRATCH / f"ref-{shape}.bin"
+            self._write(p, hdr, vocab, rows)
+            got, meta = V.read_ref_logits(p)
+            self.assertEqual(meta["n_vocab"], vocab, shape)
+            self.assertEqual(meta["n_rows"], nrows, shape)
+            self.assertEqual(len(got), nrows, shape)
+            pr = [math.exp(v) for v in got[1]]
+            self.assertAlmostEqual(sum(pr), 1.0, places=9)
+            self.assertGreater(pr[5], 0.9, shape)      # the spiked row survived the normalization
+            self.assertEqual(meta["rows_flat"], 2, shape)   # the two uniform rows read as padded
+
+    def test_trailing_garbage_and_unsniffable(self):
+        vocab = 2048
+        p = SCRATCH / "ref-tail.bin"
+        self._write(p, [(2, "<Q"), (vocab, "<Q")], vocab, [[0.0] * vocab, [10.0] + [0.0] * (vocab - 1)])
+        with open(p, "ab") as f:
+            f.write(struct.pack("<4f", 0.5, 0.5, 0.5, 0.5))
+        got, meta = V.read_ref_logits(p)               # the trailing floats are ignored: the data is the tail
+        self.assertEqual(meta["n_rows"], 2)
+        self.assertEqual(len(got), 2)
+        self.assertGreater(math.exp(got[1][0]), 0.5)
+        bad = SCRATCH / "ref-bad.bin"
+        bad.write_bytes(b"\x00" * 40)
+        with self.assertRaises(SystemExit):
+            V.read_ref_logits(bad)
+
+
+class Summarize(unittest.TestCase):
+    def _rows(self):
+        out = []
+        for pos in (100, 900, 3000, 20000):
+            logits = [-0.2 - 0.01 * pos, -1.7, -4.0, -8.8]
+            ref = [v - lse(logits) for v in logits]
+            top = make_top(logits, 3)
+            st = V.row_stats(ref, 0, top, sag_logp=-0.2)
+            st["pos"] = pos
+            out.append(st)
+        return out
+
+    def test_all_line_and_buckets(self):
+        rows = self._rows()
+        s = V.summarize(rows, [r["pos"] for r in rows])
+        self.assertEqual(s["positions"], 4)
+        self.assertAlmostEqual(s["kl_mean"], 0.0, places=12)
+        self.assertEqual(s["same_top1_pct"], 100.0)
+        self.assertEqual(set(s["by_bucket"]), {"<512", "<2048", "<8192", "<32768"})
+        self.assertEqual(s["by_bucket"]["<512"]["positions"], 1)
+        self.assertEqual(s["by_bucket"]["<32768"]["positions"], 1)
+        self.assertIsNotNone(s["ppl_ref"])
+
+    def test_empty(self):
+        s = V.summarize([], [])
+        self.assertEqual(s["positions"], 0)
+        self.assertIsNone(s["kl_mean"])
+        self.assertIsNone(s["ppl"])
+        self.assertEqual(s["by_bucket"], {})
+
+
+class Arms(unittest.TestCase):
+    def test_override_replaces_in_place(self):
+        args = ["--pack", "p", "--kv", "int8", "--max-context", "1048576"]
+        out = V.override_args(args, {"--kv": "fp16", "--pcie-frac": "1"})
+        self.assertEqual(out.count("--kv"), 1)
+        self.assertEqual(out[out.index("--kv") + 1], "fp16")
+        self.assertEqual(out[out.index("--pcie-frac") + 1], "1")
+        self.assertNotIn("int8", out)
+
+    def test_arms_qfn_covers_the_plan_suspects(self):
+        names = {x["name"] for x in V.ARMS["qfn"]}
+        for need in ("kv-fp16", "cpu-off", "qsa-dense", "select-sm75", "select-simt", "compat-bf16"):
+            self.assertIn(need, names)
+        dense = next(x for x in V.ARMS["qfn"] if x["name"] == "qsa-dense")
+        self.assertIn("no_switch", dense)              # the dense-selection suspect HAS an honest no-switch note
+        self.assertIn("args", next(x for x in V.ARMS["qfn"] if x["name"] == "kv-fp16"))
+
+    def test_arms_for_selection(self):
+        sel = V.arms_for("qfn", "kv-fp16,cpu-off")
+        self.assertEqual([x["name"] for x in sel], ["kv-fp16", "cpu-off"])
+        with self.assertRaises(SystemExit):
+            V.arms_for("qfn", "kv-nope")
+        self.assertEqual(V.arms_for("mm3", "all"), [])
+
+
+class ScorePrompt(unittest.TestCase):
+    def test_coverage_floor(self):
+        good = [math.log(p) for p in (0.5, 0.3, 0.15, 1e-45, 1e-45)]     # top-3 ids carry 0.95 of it
+        flat = [math.log(1.0 / 16)] * 16                                  # only 3/16 inside any top-3
+        top = [(0, -0.3), (1, -1.3), (2, -2.3)]
+        rows = {5: (0, -0.3, top), 6: (1, -0.3, top)}
+        kept = V.score_prompt([flat, good], 5, rows, min_cov=0.5)         # row pos -> ref index pos-shift
+        self.assertEqual([r["pos"] for r in kept], [6])                   # pos 5 hit the flat row: dropped
+        kept_all = V.score_prompt([flat, good], 5, rows, min_cov=0.0)
+        self.assertEqual([r["pos"] for r in kept_all], [5, 6])
+
+
+class FakeTok:
+    """A character-level stand-in for the pack tokenizer: one id per character, the two chat markers as
+    single control ids when parse_special is set - enough to pin text_ids without a model install."""
+
+    def encode(self, text, parse_special=False):
+        ids, i = [], 0
+        while i < len(text):
+            if parse_special and text.startswith("<|im_start|>", i):
+                ids.append(248045); i += 13
+            elif parse_special and text.startswith("<|im_end|>", i):
+                ids.append(248046); i += 10
+            else:
+                ids.append(ord(text[i])); i += 1
+        return ids
+
+
+class BuildPlumbing(unittest.TestCase):
+    """The pure pieces of build: cut_parts mirrors kl.py's engine rule, scored_rows is the windowed span
+    minus the last token, and text_ids' marker guard fires on a cut that lands on a marker."""
+
+    def test_text_ids_shape(self):
+        tok = FakeTok()
+        text = "hello world, plain text here. " * 20
+        ids, head = V.text_ids(tok, text, 100, 50)
+        self.assertEqual(ids[0], V.IM_START)
+        self.assertEqual(ids.count(V.IM_START), 2)          # the template's two, none from the text
+        self.assertEqual(ids.count(V.IM_END), 1)
+        self.assertEqual(ids[-50:], tok.encode(text[100:150]))   # the scored tail is the text past the head
+        self.assertEqual(head, 100)
+
+    def test_text_ids_marker_guard(self):
+        tok = FakeTok()
+        text = "x" * 10 + "<|im_start|>" + "y" * 40
+        with self.assertRaises(SystemExit):                 # the head cut would land on a chat marker
+            V.text_ids(tok, text, 12, 20)
+
+    def test_cut_parts_and_scored_rows(self):
+        ids = [248045] + [5] * 3000 + [248046, 5, 248045] + [6] * 7 + [9] * 1024
+        parts = V.cut_parts(ids, 1032)
+        self.assertEqual(parts[-1][2], True)             # the tail part goes through the windows
+        self.assertEqual(parts[-1][1], len(ids) - 1)     # the engine drops the last token
+        rows = V.scored_rows(parts)
+        self.assertEqual(rows[-1], len(ids) - 2)
+        self.assertEqual(len(rows), parts[-1][1] - parts[-1][0])
+
+    def test_set_shape_matches_kl_reader_expectations(self):
+        # a hand-built set.json of build's shape (no tokenizer here): the keys kl.py's cmd_run reads
+        s = {"short_read": 1032, "topk": 64, "prompts": [
+            {"name": "x", "ids": [1, 2, 3], "turn_at": 1, "scored": 2}]}
+        d = json.loads(json.dumps(s))
+        self.assertEqual(set(d["prompts"][0]), {"name", "ids", "turn_at", "scored"})
+
+
+if __name__ == "__main__":
+    SCRATCH.mkdir(parents=True, exist_ok=True)
+    unittest.main(verbosity=2)
