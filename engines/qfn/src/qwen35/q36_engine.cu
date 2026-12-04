@@ -1624,11 +1624,20 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     }
     std::string why;
     const std::vector<int> forced = cnt;
+    // several conversations (--batch: the pipelined windows run the GPUs side by side) - the busiest GPU sets the pace, so
+    // the plan minimizes the slowest card's time a window, the last one's head (and the first one's PLE) counted:
+    // the last card takes fewer layers.  One conversation: the GPUs take turns, the sum is what counts (any split).
+    // SAGUARO_Q36_SPLIT_BALANCE=0: the sum always
+    const char* bv = std::getenv("SAGUARO_Q36_SPLIT_BALANCE");
+    const bool balance = m.split_sess > 1 && !(bv && std::atoi(bv) == 0);
+    auto extra = [&](int d) {   // ms a window of the card's other work: the last one's head, the first one's PLE layer
+        return (d == n - 1 ? head / (bw[(size_t) d] * 1e6) : 0.0) + (d == 0 ? env_f("SAGUARO_Q36_SPLIT_FIRST_MS", 0.3) : 0.0);
+    };
     auto plan = [&]() {
     cnt = forced;
     if (!cnt.empty()) {
         why = "as --split-layers says";
-    } else if (same && mtp == 0) {
+    } else if (same && mtp == 0 && !balance) {
         cnt = even;
         why = "matching cards: an even split";
     } else {   // (matching cards with the MTP block on the last: even unless its VRAM there would cost experts)
@@ -1637,13 +1646,27 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
         std::vector<std::vector<double>> best((size_t) n + 1, std::vector<double>((size_t) L + 1, inf));
         std::vector<std::vector<int>> from((size_t) n + 1, std::vector<int>((size_t) L + 1, -1));
         best[0][0] = 0;
+        std::vector<std::vector<double>> bsum((size_t) n + 1, std::vector<double>((size_t) L + 1, 0.0));
         for (int k = 1; k <= n; ++k)
             for (int j = k; j <= L; ++j)
                 for (int i = k - 1; i < j; ++i) {
                     if (best[(size_t) k - 1][(size_t) i] >= inf || (k == 1 && j < first_min)) continue;
                     const double dev = (double) (j - i) - (double) L / n;
-                    const double c = best[(size_t) k - 1][(size_t) i] + cost(k - 1, i, j) + 1e-9 * dev * dev;
-                    if (c < best[(size_t) k][(size_t) j]) { best[(size_t) k][(size_t) j] = c; from[(size_t) k][(size_t) j] = i; }
+                    const double ck = cost(k - 1, i, j);
+                    if (!balance) {
+                        const double c = best[(size_t) k - 1][(size_t) i] + ck + 1e-9 * dev * dev;
+                        if (c < best[(size_t) k][(size_t) j]) { best[(size_t) k][(size_t) j] = c; from[(size_t) k][(size_t) j] = i; }
+                        continue;
+                    }
+                    // the slowest card first, then the sum (the spill's CPU time is in both)
+                    const double c = std::max(best[(size_t) k - 1][(size_t) i], ck + extra(k - 1));
+                    const double sm = bsum[(size_t) k - 1][(size_t) i] + ck;
+                    if (c < best[(size_t) k][(size_t) j] - 1e-9 ||
+                        (c < best[(size_t) k][(size_t) j] + 1e-9 && sm < bsum[(size_t) k][(size_t) j])) {
+                        best[(size_t) k][(size_t) j] = c;
+                        bsum[(size_t) k][(size_t) j] = sm;
+                        from[(size_t) k][(size_t) j] = i;
+                    }
                 }
         cnt.assign((size_t) n, 0);
         for (int k = n, j = L; k > 0; --k) {
@@ -1651,9 +1674,11 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
             cnt[(size_t) k - 1] = j - i;
             j = i;
         }
-        char b[200];
-        std::snprintf(b, sizeof b, "by card speed and free VRAM%s: about %.1f ms of a decode token (an even split: %.1f)",
+        char b[320];
+        std::snprintf(b, sizeof b, "by card speed and free VRAM%s%s: about %.1f ms of a decode token (an even split: %.1f)",
                       mtp > 0 ? (" (the MTP block's " + std::to_string((int) (mtp / 1048576)) + " MiB on the last)").c_str() : "",
+                      balance ? ", the slowest card's time a window balanced (several conversations run side by side; the "
+                                "last card's head counted)" : "",
                       plan_cost(cnt), plan_cost(even));
         why = b;
     }
@@ -4077,7 +4102,7 @@ struct Engine {
                 Engine& t = *prev;
                 const size_t V = (size_t) g.n_vocab;
                 CK(cudaMemcpyAsync(pipe->out, t.pick, (size_t) heads * 4, cudaMemcpyDeviceToHost, t.st));
-                if (pipe->lg) CK(cudaMemcpyAsync(pipe->lg, t.logits, (size_t) heads * V * 4, cudaMemcpyDeviceToHost, t.st));
+                if (pipe->lg_on) CK(cudaMemcpyAsync(pipe->lg, t.logits, (size_t) heads * V * 4, cudaMemcpyDeviceToHost, t.st));
                 if (t.xmain4)
                     for (const auto& sr : pipe->seeds)   // (the MTP seeds: the rows' residuals into their sessions' hlast)
                         CK(cudaMemcpyAsync(t.sess[(size_t) sr.first].hlast, t.xmain4 + (size_t) sr.second * t.SW,
@@ -4675,6 +4700,7 @@ struct Engine {
     struct PipeOut {
         int32_t* out = nullptr;     // pinned: the rows' picks
         float* lg = nullptr;        // pinned: the rows' logits [kVerify][V]
+        bool lg_on = false;         // ... read back for this window (a row samples, or its answer may be stopped)
         cudaEvent_t ev = nullptr;   // on the last GPU: the window's results are in
         std::vector<std::pair<int, int>> seeds;   // (session, row): the MTP seed copies
     };
@@ -4715,7 +4741,7 @@ struct Engine {
     /// lane's PipeOut once wait_lane returns).  The sessions' positions move on now.
     double pipe_launch_ms = 0, pipe_wait_ms = 0;   // host time enqueueing lanes' windows / waiting for their results
     long long pipe_n = 0;
-    void launch_lane(int ln, const Row* rows, int nb, bool seeds) {
+    void launch_lane(int ln, const Row* rows, int nb, bool seeds, bool want_lg = false) {
         const auto t_l = Clock::now();
         Lane& L = lanes[(size_t) ln];
         int32_t* keep_h = hrow;
@@ -4728,6 +4754,7 @@ struct Engine {
         sess[(size_t) cur].pos = pos;
         int64_t pmax = 0;
         L.o.seeds.clear();
+        L.o.lg_on = want_lg;
         L.slots.clear();
         for (int g = 0; g < nb; ++g) {
             const Sess& ss = sess[(size_t) rows[g].slot];
@@ -6814,8 +6841,12 @@ struct Serve {
             if (at >= fs.size()) break;
             std::vector<Engine::Row> rows;
             for (int k = 0; k < per && at < fs.size(); ++k, ++at) rows.push_back({fs[at], slots[(size_t) fs[at]].x});
-            for (const Engine::Row& r : rows) in_lane[(size_t) r.slot] = 1;
-            E.launch_lane(ln, rows.data(), (int) rows.size(), E.m->q4 && E.mtp_d > 0);
+            bool want_lg = false;   // (the logits read back only for a sampling row or one that may be stopped)
+            for (const Engine::Row& r : rows) {
+                in_lane[(size_t) r.slot] = 1;
+                want_lg = want_lg || slots[(size_t) r.slot].smp.needs_logits() || slots[(size_t) r.slot].stop;
+            }
+            E.launch_lane(ln, rows.data(), (int) rows.size(), E.m->q4 && E.mtp_d > 0, want_lg);
             lane_q.push_back(ln);
         }
         if (!lane_q.empty()) finish_lane();
@@ -6855,7 +6886,7 @@ struct Serve {
                 ss.active = false;
                 --n_active;
                 pending_saves.push_back(b);
-                if (std::strcmp(fin, "cancel") == 0) {   // (stash_logits from the lane's copy)
+                if (std::strcmp(fin, "cancel") == 0 && L.o.lg_on) {   // (stash_logits from the lane's copy; else none)
                     SessX& x = sx[(size_t) b];
                     x.lg.assign(row, row + V);
                     x.lg_pick = y;
@@ -8247,7 +8278,7 @@ int strata::qwen35::run(int argc, char** argv) {
         // pipelined windows: up to one lane a GPU (SAGUARO_Q36_PIPE=n lanes, 0: off), each GPU's part of a lane's window a
         // graph (SAGUARO_Q36_PIPE_GRAPHS=0: eager)
         const char* v = std::getenv("SAGUARO_Q36_PIPE");
-        E.pipe_lanes = std::max(0, std::min(v ? std::atoi(v) : m.n_split, E.n_sess));
+        E.pipe_lanes = std::max(0, std::min(v ? std::atoi(v) : std::min(2, m.n_split), E.n_sess));   // (2 lanes: 1.35x vs 1.20 with 4 at batch 4)
         if (E.pipe_lanes == 1) E.pipe_lanes = 0;
         const char* pg = std::getenv("SAGUARO_Q36_PIPE_GRAPHS");
         const bool on = graph && !(pg && std::atoi(pg) == 0);
