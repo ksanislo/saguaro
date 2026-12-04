@@ -8346,6 +8346,23 @@ def make_handler(svc: Service):
             self.end_headers()
             self.wfile.write(body)
 
+        def _who(self) -> str:
+            """F6: the client behind this request, for the switch and unload log lines - its address, and its
+            User-Agent when it sends one."""
+            ip = self.client_address[0] if self.client_address else "?"
+            ua = self.headers.get("User-Agent") or ""
+            return f"from {ip}" + (f', User-Agent "{ua}"' if ua else "")
+
+        def _switch_log(self, path, requested, resolved):
+            """F6: every switch says who asked it - the path it came by (Models page / OpenAI load-by-name / Ollama
+            /api), the client's address and User-Agent, the name the request gave and the config it resolved to (the
+            12-04 switches left no trace of the caller)."""
+            print(f"[saguaro] model switch: {path}: {requested} -> {resolved} ({self._who()})", flush=True)
+
+        def _unload_log(self, path, model):
+            """F6: an unload by request says who asked it, like a switch."""
+            print(f"[saguaro] model unload: {path}: {model} ({self._who()})", flush=True)
+
         def _cid_paused(self, req):
             """R122: is this request the one currently paused for a higher priority? Its answer carries the
             conversation id, and the live state says whose turn paused."""
@@ -8466,6 +8483,8 @@ def make_handler(svc: Service):
                 elif state == "unsupported":
                     self._json(400, {"error": {"message": "this engine cannot unload"}})
                 else:
+                    if state == "unloaded":
+                        self._unload_log("Models page", name)
                     self._json(200, {"model": name, "status": {"value": "unloaded"}})
                 return
             if hasattr(svc.engine, "alive") and svc.engine.alive():
@@ -8637,6 +8656,7 @@ def make_handler(svc: Service):
                     return False
                 try:
                     svc.switch_model(p.name)
+                    self._switch_log("Models page" if load else "Ollama /api", name, p.name)
                 except ValueError as e:
                     self._json(409, {"error": str(e)})
                     return False
@@ -8695,7 +8715,7 @@ def make_handler(svc: Service):
                 except ValueError as e:
                     self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
                     return False
-                print(f"[saguaro] load by name: {run['file']} -> {hit['file']} (requested by a chat)", flush=True)
+                self._switch_log("OpenAI load-by-name", name, hit["file"])
             body = json.dumps({"error": {"type": "overloaded_error", "message":
                                          f"loading model {model_api.public_name(Path(hit['file']))}: Saguaro starts "
                                          "again with it (a big model takes minutes); retry this request, GET "
@@ -8721,9 +8741,12 @@ def make_handler(svc: Service):
             empty = not (req.get("messages") if kind == "chat" else (req.get("prompt") or req.get("images")))
             if empty:                                          # the preload (load) and its unload (keep_alive 0)
                 if ka == 0:
-                    if svc.unload() == "busy":
+                    state = svc.unload()
+                    if state == "busy":
                         self._json(409, {"error": "a request is running or waiting; unload when idle"})
                         return
+                    if state == "unloaded":
+                        self._unload_log("Ollama /api", name)
                     reason = "unload"
                 else:
                     svc.keep_alive_s = ka
@@ -9543,6 +9566,7 @@ def make_handler(svc: Service):
                     raise ValueError("the request body must be a JSON object")
                 if what == "switch":
                     out = svc.switch_model(req.get("file"))
+                    self._switch_log("Models page", req.get("file"), out["to"])
                 elif what == "delete":
                     out = svc.delete_model(req.get("file"), bool(req.get("files")), bool(req.get("dry_run")),
                                            req.get("then"))
