@@ -850,11 +850,11 @@ std::string conv_words(uint64_t n) {
 /// What keeps conversations past their session (q36's argument names): the RAM cache a displaced conversation parks in,
 /// the folder every turn is saved to, the restore point a prompt read stops for (its last turn token).
 struct SaveOpts {
-    int64_t cache_mib = -1;   // -1: from the free RAM once loaded (up to 4096), 0: off
+    int64_t cache_mib = -1;   // -1 (auto): from the free RAM at each park (up to 8192), 0: off
     int cache_slots = 4;
-    // the RAM floor: macOS counts the mapped model's pages as used, so its free + inactive figure runs ~1.5 GB with
-    // Qwen4-35B-A3B UD-Q4_K_XL loaded on 32 GB - q36's 2560 would never park there
-    int64_t cache_min_free_mib = 768, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
+    // the RAM floor: macOS counts the mapped model's pages as used, so its free + inactive figure runs 1-2.5 GB with
+    // Qwen4-35B-A3B loaded on 32 GB; 768 refused 2 parks in 3 there (every turn is on disk too: RAM is only quicker)
+    int64_t cache_min_free_mib = 512, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
     std::string dir;
     int64_t dir_gib = 64;
     int dir_files = 64;
@@ -976,10 +976,14 @@ struct Serve {
     }
 
     Serve(Engine& e, const SaveOpts& so, std::string id) : E(e), slots((size_t) e.n_sess), o(so), ident(std::move(id)) {
-        if (o.cache_mib < 0) {
-            const long long fr = host_free_mib();
-            o.cache_mib = fr < 0 ? 2048 : std::min<long long>(4096, fr / 2);
-        }
+    }
+
+    /// MiB the RAM cache may hold now: --conversation-cache-mib N as given; auto (-1): what the host can give at this
+    /// moment beside what is parked already, less the floor, up to 8192 (taken at each park, not once at load).
+    int64_t park_budget_mib(long long fr) const {
+        if (o.cache_mib >= 0) return o.cache_mib;
+        if (fr < 0) return 2048;
+        return std::max<int64_t>(0, std::min<int64_t>(8192, fr + (int64_t) (parked_bytes >> 20) - o.cache_min_free_mib));
     }
 
     void note_line(const std::string& s) {   // (the line driver prints NOTE lines in its log)
@@ -1108,26 +1112,30 @@ struct Serve {
         if (o.cache_mib == 0 || ss.live.empty() || (int64_t) ss.live.size() < o.cache_min_tokens) return;
         uint64_t pb = llama_state_seq_get_size(E.ctx, s) + ss.live.size() * 4 + ss.lg.size() * 4;
         for (const q4s::Point& p : ss.points) pb += p.rs.size();
-        const long long fr = host_free_mib();
-        if (fr >= 0 && fr - (long long) (pb >> 20) < o.cache_min_free_mib) {
-            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, %lld MiB kept free)\n",
-                         fr, (long long) o.cache_min_free_mib);
+        // the free RAM now (the parked ones the oldest-first eviction below would free count as free)
+        long long fr = host_free_mib();
+        const uint64_t budget = (uint64_t) park_budget_mib(fr) << 20;
+        if (pb > budget) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%llu MiB is over the %llu MiB budget; %lld MiB "
+                         "free now)\n", (unsigned long long) (pb >> 20), (unsigned long long) (budget >> 20), fr);
             return;
         }
-        if (pb > ((uint64_t) o.cache_mib << 20)) {
-            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%llu MiB is over the %lld MiB budget)\n",
-                         (unsigned long long) (pb >> 20), (long long) o.cache_mib);
-            return;
-        }
-        while (!parked.empty() && (parked.size() >= (size_t) std::max(1, o.cache_slots) ||
-                                   parked_bytes + pb > ((uint64_t) o.cache_mib << 20))) {
+        auto floor_ok = [&] { return fr < 0 || fr - (long long) (pb >> 20) >= o.cache_min_free_mib; };
+        while (!parked.empty() && (parked.size() >= (size_t) std::max(1, o.cache_slots) || parked_bytes + pb > budget ||
+                                   !floor_ok())) {
             size_t old = 0;
             for (size_t i = 1; i < parked.size(); ++i)
                 if (parked[i].used < parked[old].used) old = i;
             q4s::sess_note("dropped", parked[old].snap.tokens.size(), parked[old].bytes(), 0, "budget");
+            if (fr >= 0) fr += (long long) (parked[old].bytes() >> 20);
             parked_bytes -= parked[old].bytes();
             parked.erase(parked.begin() + (long) old);
             ++park_evictions;
+        }
+        if (!floor_ok()) {
+            std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor: %lld MiB free, %lld MiB kept free)\n",
+                         fr, (long long) o.cache_min_free_mib);
+            return;
         }
         const auto t0 = Clock::now();
         Parked p;
@@ -2063,8 +2071,8 @@ struct Serve {
             }
         }
         if (o.cache_mib != 0)
-            std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", o.cache_slots, (long long) o.cache_mib,
-                        (long long) o.cache_min_free_mib);
+            std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", o.cache_slots,
+                        (long long) park_budget_mib(host_free_mib()), (long long) o.cache_min_free_mib);
         // `stop`: STOP ends the request on the control lines at its next token or chunk, the conversation keeping what
         // it read or wrote; `pause`: PAUSE is that cut; `keepread`: a cut prompt read keeps what it read
         std::printf("READY %d stop pause keepread\n", E.n_ctx);

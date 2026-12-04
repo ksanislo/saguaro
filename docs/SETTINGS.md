@@ -2367,7 +2367,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--host-core WHERE` | `first` | the host thread's core: `first`, `last`, or `sibling` (the first core's other hardware thread, so Windows' GPU interrupts on the first logical processor do not hit the spinning host) |
 | `--aux-cpus SET` | `off` | where the neither-pool-nor-host threads run: `auto` (the host core's SMT siblings, then spare cores) or a CPU list |
 | `--prompt-cache N` | 6 | keep N conversation checkpoints between requests (~118 MB of RAM each; 0: read every prompt from the start); `--prompt-cache-every N` also checkpoints every N fresh prompt tokens (16384); with `SAGUARO_CKPT_SPREAD` (32768 by default) the chain keeps the spread set instead of the newest N |
-| `--conversation-cache-mib N\|auto` | sized from the free RAM, up to 8192 | the RAM budget for parked conversations; `auto`: they share the live K/V's pool of positions and leave when RAM runs short (`SAGUARO_PARK_MIB=auto` wins) |
+| `--conversation-cache-mib N\|auto` | sized from the free RAM, up to 8192 (the Mac's Qwen4 engine: taken at each park) | the RAM budget for parked conversations; `auto`: they share the live K/V's pool of positions and leave when RAM runs short (`SAGUARO_PARK_MIB=auto` wins) |
 | `--conversation-cache-slots N` | 4 (64 with `auto`) | at most N parked conversations |
 | `--conversation-cache-min-tokens N` | 0: park any | park only conversations of at least N tokens, so short side requests do not take the slots a long one needs |
 | `--conversation-cache-min-free-mib N` | 2560 | the RAM floor kept under MemAvailable and the cgroup limit when parking, saving or restoring |
@@ -2613,7 +2613,7 @@ Its options, with their defaults: `--native FILE` (required), `--max-context N` 
 32K, 64K, ... - as conversations fill), `--batch N`, `--gpu-expert-layers N|auto` (how many layers' experts the
 Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture reader's GPU memory), `--no-kv-grow`
 (the whole context's K/V at load), `--threads N` (8), `--kv f16|q8_0` (f16), `--chunk N` (512), the
-`--session-dir` / `--conversation-cache-*` family above (the folder here is bounded by size and count;
+`--session-dir` / `--conversation-cache-*` family above (`--conversation-cache-mib auto`: what the RAM can give at each park beside the parked ones, up to 8192 MiB; `--conversation-cache-min-free-mib` 512; the folder here is bounded by size and count;
 `--session-dir-days` is accepted and ignored), `--turn-token ID`, `--no-turn-point`, `--mtp N|MTP.gguf`,
 `--spec N`, `--vision`, `--verbose`. Its environment:
 
