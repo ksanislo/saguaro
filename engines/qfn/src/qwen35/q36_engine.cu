@@ -6774,6 +6774,7 @@ struct Serve {
         const auto t0 = Clock::now();
         const int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false;
+        double beside_ms = 0.0;   // the slots' windows run between its chunks: not this read's time (read_ms=)
         // the read, stopping at its restore points (the turn boundary the next turn goes on from) to keep them
         std::vector<int64_t> stops = read_points(ids, (int64_t) reuse);
         stops.push_back((int64_t) ids.size());
@@ -6784,13 +6785,17 @@ struct Serve {
             E.read_goes_on = end < (int64_t) ids.size();
             const int64_t k = E.process(ids.data() + at, end - at, [&](int64_t d) -> bool {
                 const int64_t done = got + d;
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                            (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                const double read_ms = std::max(0.0, ms_since(t0) - beside_ms);
+                // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
+                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) done, (long long) fresh,
+                            ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0), (long long) done, read_ms);
                 std::fflush(stdout);
                 if (n_active > 0 && done < fresh) {
                     poll_control();
+                    const auto tw = Clock::now();
                     // the slots decoding go on between a read's chunks (the last chunk's
                     for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                    beside_ms += ms_since(tw);
                 } else {
                     poll_control();
                 }
@@ -6819,6 +6824,8 @@ struct Serve {
         }
         E.sess[(size_t) E.cur].pos = E.pos;
         const double prompt_ms = ms_since(t0);
+        if (fresh > 0)   // the read's exact figures (QFN's RDONE): what the server's read tok/s is booked on
+            std::printf("RDONE rid=0 new=%lld ms=%.1f\n", (long long) got, std::max(0.0, prompt_ms - beside_ms));
         char label[24] = "main";
         if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
         if (cancelled) {

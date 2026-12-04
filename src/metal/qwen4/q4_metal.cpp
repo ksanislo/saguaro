@@ -7,7 +7,7 @@
 //                                                    DONE, BADM <slot> 0|1, then BT <slot> <id> per window until BDONE
 //        STOP | PAUSE (the same cut) | BSTOP <slot> | BYIELD ... | QUIT
 //        SAVE <path> | RESTORE <path>                 a conversation to / from a file (q4_saves.hpp), between requests
-//   out: INFO batch_slots=N slot_cache=1, READY <ctx> stop pause keepread, PP, T, DONE, BT, BDONE, BADM, ERR, RESUME,
+//   out: INFO batch_slots=N slot_cache=1, READY <ctx> stop pause keepread, PP, RDONE, T, DONE, BT, BDONE, BADM, ERR, RESUME,
 //        SAVED / RESTORED <tokens> <bytes> <ms>, SERR <kind> 0 <why>, INFO ctx_source= / sess_event= (q36's), NOTE
 // Conversations outlive their session: a displaced one parks in RAM (--conversation-cache-mib), every turn is saved to
 // --session-dir, and a prompt read stops at its last <|im_start|> to keep a restore point (the next turn goes on there).
@@ -806,16 +806,23 @@ struct Serve {
         if (tc > (int64_t) reuse && tc < (int64_t) ids.size()) stops.push_back(tc);
         stops.push_back((int64_t) ids.size());
         int64_t got = 0;
+        double beside_ms = 0.0;   // the slots' windows between its chunks: not this read's time (read_ms=)
         for (const int64_t end : stops) {
             const int64_t at = (int64_t) reuse + got;
             if (end <= at) break;
             const int64_t k = E.feed(s, ids.data() + at, end - at, [&](int64_t d) -> bool {
                 const int64_t done = got + d;
-                std::printf("PP %lld %lld %.0f %.1f\n", (long long) done, (long long) fresh, ms_since(t0),
-                            (double) done / std::max(1e-9, ms_since(t0) / 1000.0));
+                // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
+                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) done, (long long) fresh,
+                            ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0), (long long) done,
+                            std::max(0.0, ms_since(t0) - beside_ms));
                 std::fflush(stdout);
                 poll_control();
-                if (n_active > 0 && done < fresh) window();
+                if (n_active > 0 && done < fresh) {
+                    const auto tw = Clock::now();
+                    window();
+                    beside_ms += ms_since(tw);
+                }
                 if (stop.load() && done < fresh) { cancelled = true; return false; }
                 return true;
             });
@@ -836,6 +843,8 @@ struct Serve {
             if (adm) { std::printf("BADM %d 0\n", slot); std::fflush(stdout); }
             return;
         }
+        if (fresh > 0)   // the read's exact figures (QFN's RDONE): what the server's read tok/s is booked on
+            std::printf("RDONE rid=0 new=%lld ms=%.1f\n", (long long) got, std::max(0.0, prompt_ms - beside_ms));
         char label[24] = "main";
         if (adm) std::snprintf(label, sizeof label, "slot%d", slot);
         if (cancelled) {
