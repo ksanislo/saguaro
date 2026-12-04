@@ -3456,6 +3456,159 @@ def refresh_metal_inputs(cfg: dict) -> None:
         fail(f"the drafter's model file is missing ({mtp})", f"run {ME} --setup to repair it")
 
 
+# ----------------------------------------------------------------------------- --update: the stock update path
+RELEASE_TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")        # a release tag's shape (the dashboard's compare, too)
+
+
+def _git(root: Path, *args, timeout=600) -> subprocess.CompletedProcess:
+    """git in this checkout (the update's own commands: fetch, checkout, status - nothing else runs)."""
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def _git_last(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else "no output"
+
+
+def latest_release_tag(root: Path) -> str | None:
+    """The highest release tag this checkout knows (v1.2.16 over v1.9.3 - numbers, not text; tags that are not
+    versions are ignored).  None: no release tag here (then --update needs a --ref)."""
+    r = _git(root, "tag", "--list")
+    if r.returncode:
+        return None
+    best = None
+    for t in r.stdout.split():
+        m = RELEASE_TAG.match(t)
+        if m:
+            key = tuple(int(x) for x in m.groups())
+            if best is None or key > best[0]:
+                best = (key, t)
+    return best[1] if best else None
+
+
+def refresh_vision(cfg: dict) -> None:
+    """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
+    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
+    was never built here, is left alone - the setup builds those."""
+    vis = cfg.get("vision")
+    if not isinstance(vis, dict) or not vis.get("exe"):
+        return
+    vexe = Path(str(vis["exe"]))
+    if not vexe.exists():
+        return
+    meta = read_json(STAMP)
+    if not meta:
+        return
+    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
+             "fetches it and compiles again")
+        return
+    pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
+          "archs": meta.get("archs")}
+    qfn = vexe.name.startswith("vision-qfn")
+    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
+    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
+    if vmeta.get("src") == src:
+        return
+    say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
+    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    if not built:
+        warn("the picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+
+
+def do_update(a) -> int:
+    """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
+    for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
+    release tag), then rebuild the engines of EVERY installed config whose source changed - in this install's own
+    build dirs, and never starting a server (the supervisor restarts it).  A build that fails leaves the engine
+    from before in place (its copy is kept beside it and restored) and the exit code says so."""
+    if not (ROOT / ".git").exists():
+        fail("this folder is not a git checkout, so it cannot update itself",
+             "download the new release into a new folder and set it up there (docs/SETUP.md)")
+    r = _git(ROOT, "status", "--porcelain", "--untracked-files=no")
+    if r.returncode != 0:
+        fail(f"git can't read this folder: {_git_last(r.stderr)}", f"run {ME} --update again")
+    if r.stdout.strip():
+        fail("files in this folder were changed by hand (git status lists them): --update would lose them",
+             "commit them or set them aside, then run --update again")
+    before = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    origin = _git(ROOT, "remote", "get-url", "origin").returncode == 0
+    r = _git(ROOT, "fetch", "--tags", *(["origin"] if origin else []))
+    if r.returncode:
+        fail(f"git fetch failed: {_git_last(r.stderr)}",
+             "check the network and the remote, then run --update again")
+    ref = a.ref or latest_release_tag(ROOT)
+    if not ref:
+        fail("this repository has no release tag to update to", f"pass one: {ME} --update --ref <tag|branch|commit>")
+    r = _git(ROOT, "checkout", ref)
+    if r.returncode:
+        fail(f"could not check out {ref}: {_git_last(r.stderr)}", f"check the ref (a tag, branch or commit) and run "
+             f"{ME} --update --ref <ref> again")
+    after = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    ok(f"Saguaro {before} -> {after} ({ref}); VERSION {installed_version(ROOT) or '?'}")
+    paths = []
+    for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
+        if p not in paths:
+            paths.append(p)
+    if a.configs_dir is not None:
+        if not a.configs_dir.is_dir():
+            fail(f"--configs-dir: {a.configs_dir} is not a folder")
+        for p in CN.list_configs(a.configs_dir):
+            if p not in paths:
+                paths.append(p)
+    for p in configs():                                       # ... and every config this install wrote at its root
+        if p not in paths:
+            paths.append(p)
+    if not paths:
+        say("No installed configs: there is nothing to rebuild. The code is at "
+            f"{ref} ({after}); set a model up with {ME} --setup.")
+        return 0
+    failed = []
+    for p in paths:
+        cfg = read_json(p)
+        if not cfg:
+            warn(f"{p}: cannot be read - skipped")
+            failed.append(p)
+            continue
+        exe = Path(str(cfg.get("exe") or ""))
+        stamp_before = STAMP.read_bytes() if STAMP.exists() else None
+        exe_before = exe.read_bytes() if exe.is_file() else None
+        backup = None
+        if exe_before is not None:                            # the engine from before, kept beside it: a failed
+            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule)
+            shutil.copy2(exe, backup)
+        say(f"{p.name}: checking the engine ...")
+        try:
+            refresh_engine(cfg)
+            refresh_vision(cfg)
+        except (SystemExit, Exception):                       # (refresh_engine's fail(): the build stopped with its
+            if backup is not None:                                #  reason above; the engine from before goes back
+                if exe_before is not None:
+                    os.replace(backup, exe)
+                    warn(f"{p.name}: the engine from before is back in place ({exe})")
+                else:
+                    backup.unlink(missing_ok=True)
+                backup = None
+            failed.append(p)
+            continue
+        finally:
+            if backup is not None:
+                backup.unlink(missing_ok=True)
+        rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
+            (exe.is_file() and exe.read_bytes() != exe_before)
+        ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+    say()
+    ok(f"Saguaro {after} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs' engines current"
+       + ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    if failed:
+        say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
+        return 1
+    return 0
+
+
 # ------------------------------------------------------------------------------------------------ 5. the model
 def shard_set(first: Path) -> list:
     """All files of a split GGUF from its first one (<name>-00001-of-0000N.gguf), or just the file."""
@@ -13153,9 +13306,24 @@ def main() -> int:
                          "otherwise), on = draft with it, off = without it - both skip the measuring")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
-    ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
-                                              "for --bench or --report (default: most recently used)")
+    ap.add_argument("--config", type=Path, action="append", default=None, metavar="CONFIG",
+                    help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
+                         "for --bench or --report (default: most recently used); repeated, and with --update: "
+                         "the configs a supervisor names, rebuilt along with the install's own")
+    ap.add_argument("--update", action="store_true",
+                    help="update this install: fetch and check out a ref (default: the latest release tag), then "
+                         "rebuild the engines of every installed config whose source changed. Never starts a "
+                         "server - restart it in the supervisor (llama-swap, systemd) after")
+    ap.add_argument("--ref", metavar="REF",
+                    help="with --update: the tag, branch or commit to move to (default: the latest release tag; "
+                         "a beta / development branch updates exactly like a release - only the ref differs)")
+    ap.add_argument("--configs-dir", type=Path, metavar="DIR",
+                    help="with --update: also rebuild the engines of the configs in DIR (a supervisor's own folder)")
     a = ap.parse_args()
+    if a.ref and not a.update:
+        ap.error("--ref goes with --update")
+    if a.configs_dir is not None and not a.update:
+        ap.error("--configs-dir goes with --update")
     if a.full_build_output:
         os.environ["SAGUARO_BUILD_OUTPUT"] = "full"
     why = model_option(a)
@@ -13163,18 +13331,23 @@ def main() -> int:
         ap.error(why)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
-    if a.config is not None:
-        a.config = CN.resolve(a.config)     # (--config given as the old name after the 1.2.2 rename: it moved)
-        if not a.config.is_file():
-            ap.error(f"config not found: {a.config}")
-        if a.backend and read_json(a.config).get("backend", "cuda") != a.backend:
-            ap.error(f"{a.config}: config backend does not match --backend {a.backend}")
+    a.config_paths = [CN.resolve(p) for p in (a.config or [])]   # (--config repeated; the old name after the
+    for p in a.config_paths:                                        #  1.2.2 rename resolves to the moved file)
+        if not p.is_file():
+            ap.error(f"config not found: {p}")
+        if a.backend and read_json(p).get("backend", "cuda") != a.backend:
+            ap.error(f"{p}: config backend does not match --backend {a.backend}")
+    a.config = a.config_paths[0] if a.config_paths else None       # (the single-config users: --bench, --report,
+                                                                    #  a start - the first one named)
     if not WIN and sys.prefix == sys.base_prefix and not os.environ.get("SAGUARO_SH"):
         # started as `python3 saguaro.py`: a system Python takes no pip installs (PEP 668, "externally-managed-
         # environment") - saguaro.sh makes the private .venv and runs this file with its Python
         say("Starting through ./saguaro.sh, which runs Saguaro with its own Python environment (.venv) ...")
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "saguaro.sh"), *sys.argv[1:]], dict(os.environ, SAGUARO_SH="1"))
+    if a.update:
+        return do_update(a)                               # (the stock update path: move to the ref, rebuild the
+                                                          #  engines that changed, start no server)
     version = maya_version()
     say(f"Saguaro {saguaro_version(version)} - {', '.join(FAMILY_SHOWN[f] for f in FAMILIES[:-1])} or "
         f"{FAMILY_SHOWN[FAMILIES[-1]]} on your own GPU(s).")
@@ -13205,8 +13378,8 @@ def main() -> int:
             say("  1.2.2's config names: " + ", ".join(renamed) +
                 (" have" if len(renamed) > 1 else " has") + " become the saguaro-<model>.json name, with the files "
                 "beside them; the path the config was started by keeps working.")
-        if a.config is not None:
-            a.config = CN.resolve(a.config)              # (a --config path this very move renamed)
+        a.config_paths = [CN.resolve(p) for p in a.config_paths]   # (a --config path this very move renamed)
+        a.config = a.config_paths[0] if a.config_paths else None
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]
