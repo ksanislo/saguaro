@@ -3437,6 +3437,13 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's)
+    if (strata::geo::kQwen4 && (!o.mtp.empty() || o.draft == "dflash2")) {
+        std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
+                             "yet: decoding without drafting\n");
+        o.mtp.clear();
+        o.draft.clear();
+    }
 #if defined(SAGUARO_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
