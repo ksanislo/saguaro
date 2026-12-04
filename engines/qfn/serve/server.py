@@ -1766,8 +1766,12 @@ class StrataEngine:
         """Start the engine again (the same command) after it died; the new process has its own line queue.
         close() ends and waits for the old process first (EngineStuck when it cannot be ended).  A start that still
         exits before READY - a dead engine's VRAM can take a while to come back, notably on ROCm - is retried
-        (PR #637)."""
+        (PR #637).  A restart whose every try fails restores the context the last good start reported (F2): __init__
+        zeroes max_context before READY, so without this every later request saw "the model is starting" for good
+        and no start was ever tried again (the stuck server on a P40, 12-04: the card was held by another program).
+        The line driver has kept its context across a failed restart since #351; this is the same shape here."""
         info = dict(self.info)
+        ctx = getattr(self, "known_ctx", 0) or self.max_context   # the last context the engine reported
         self.starting = True                     # prepare() answers 503 "starting" meanwhile (#344)
         try:
             self.close()
@@ -1785,7 +1789,9 @@ class StrataEngine:
                     except (subprocess.TimeoutExpired, OSError):
                         pass
                     if i == tries - 1:
-                        raise
+                        if ctx > 0:
+                            self.max_context = ctx   # (F2: the last known context stands - a request sizes itself
+                        raise                         #  against it and run() starts the engine again, as #351 does)
                     print(f"[strata] the engine did not start (try {i + 1} of {tries}); again in "
                           f"{self.RESTART_RETRY_S:g} s", flush=True)
                     time.sleep(self.RESTART_RETRY_S)
