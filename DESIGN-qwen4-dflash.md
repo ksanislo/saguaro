@@ -89,7 +89,10 @@ rows did not overwrite, a gap / another conversation (reset, copy, load) starts 
 
 ### Solo (`df_step`, the request alone; the CLI `--tokens` loop)
 
-One drafter block (eager launches, ~70) -> window of D+1 <= 8 rows (`kVerify`) -> commit -> push. `--dflash-drafts N`
+One drafter block (eager launches, ~70) -> window of D+1 <= 8 rows (`kVerify`) -> commit -> push.  D per step by the
+measured cost (expected tokens: 1 + sum of the products of the per-position acceptance rates, over the verify window's
+EMA time at D+1 rows + the drafter's block; a neighbour re-measured every 16 steps; `SAGUARO_Q36_DFLASH_SOLO_D=d` fixes
+it) - a MoE verify row costs its experts, so the widest window is not always the fastest. `--dflash-drafts N`
 caps D; `SAGUARO_Q36_DFLASH_CONF=P` cuts the window where the product of the selector's probabilities falls
 below P (fewer rows when the drafter is unsure: a MoE verify row costs experts).
 

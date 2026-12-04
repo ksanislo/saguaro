@@ -152,14 +152,56 @@
         return D;
     }
 
+    // A request alone: the drafts a step by the measured cost - expected tokens (1 + sum over j <= D of the product of the
+    // per-position acceptance rates) per ms (a verify window's EMA time at its rows + the drafter's block); a neighbour
+    // re-measured every 16 steps.  SAGUARO_Q36_DFLASH_SOLO_D=d fixes d.
+    double df_hit[8] = {}, df_try[8] = {}, df_vms[kVerify + 1] = {}, df_bms = 0;
+    long long df_probe = 0;
+    int df_pick_d(int Dmax) {
+        static const int fixed = std::getenv("SAGUARO_Q36_DFLASH_SOLO_D") ? std::atoi(std::getenv("SAGUARO_Q36_DFLASH_SOLO_D")) : -1;
+        if (fixed >= 0 || Dmax <= 0) return std::max(0, std::min(fixed >= 0 ? fixed : Dmax, Dmax));
+        auto wcost = [&](int T) {
+            int near = -1;
+            for (int r = 1; r <= kVerify; ++r)
+                if (df_vms[r] > 0 && (near < 0 || std::abs(r - T) < std::abs(near - T))) near = r;
+            const auto model = [](int r) { return 1.0 + 0.08 * (r - 1); };
+            return near < 0 ? model(T) : df_vms[near] * model(T) / model(near);
+        };
+        int best = 0;
+        double best_rate = 0, e = 1.0, pr = 1.0;
+        for (int d = 0; d <= Dmax; ++d) {
+            if (d > 0) e += (pr *= df_try[d] > 0.5 ? df_hit[d] / df_try[d] : 0.8);
+            const double ms = wcost(d + 1) + (d > 0 ? (df_bms > 0 ? df_bms : 0.1 * wcost(1)) : 0.0);
+            if (e / ms > best_rate * 1.02) { best_rate = e / ms; best = d; }
+        }
+        if (++df_probe % 16 == 0) best = std::max(0, std::min(Dmax, best + ((df_probe / 16) % 2 ? 1 : -1)));
+        return best;
+    }
+    void df_reset_stats() {   // (after warmup: its first, slow step is not a measurement)
+        for (int j = 0; j < 8; ++j) df_hit[j] = df_try[j] = 0;
+        for (double& v : df_vms) v = 0;
+        df_bms = 0;
+        df_probe = 0;
+        df_steps = df_offered = df_accepted = 0;
+        if (dfl) { dfl->rounds = 0; dfl->ms_round = 0; }
+    }
+    void df_learn(int D, int a, double blk_ms, double win_ms) {
+        for (int j = 1; j <= 7; ++j) { df_hit[j] *= 0.98; df_try[j] *= 0.98; }
+        for (int j = 1; j <= std::min(a + 1, D); ++j) { df_try[j] += 1; df_hit[j] += j <= a; }
+        auto ema = [](double& v, double x) { v = v > 0 ? 0.8 * v + 0.2 * x : x; };
+        if (D > 0 && blk_ms > 0) ema(df_bms, blk_ms);
+        ema(df_vms[D + 1], win_ms);
+    }
+
     /// One speculative step with the DFlash2 block (spec_step's contract, the drafts from the drafter): x is the next
     /// token (decided, not processed); returns the accepted count a, picks[0 .. a]; df_last_offered the drafts verified.
     int df_step(int x_tok, int D, std::vector<int32_t>& drafts, int32_t* picks, const std::atomic<bool>* cancel = nullptr,
                 const std::function<int(int)>* choose = nullptr) {
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
-        D = std::max(0, std::min(D, kVerify - 1));
+        D = df_pick_d(std::max(0, std::min(D, kVerify - 1)));
         need(cur, pos + D + 1);
         CK(cudaStreamSynchronize(st));
+        const auto t_blk = Clock::now();
         strata::qwen35::dflash::Drafter::Req rq;
         rq.sess = cur;
         rq.anchor = x_tok;
@@ -167,8 +209,11 @@
         std::string err;
         tr(1, "dflash step at cell %lld: the drafter's block", (long long) pos);
         if (D > 0 && !df_draft(&rq, 1, err)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); std::exit(1); }
+        const double blk_ms = D > 0 ? ms_since(t_blk) : 0.0;
+        const int D_plan = D;
         D = D > 0 ? df_window(rq, D) : 0;
         drafts.assign(rq.drafts, rq.drafts + D);
+        const auto t_win = Clock::now();
         df_last_offered = D;
         const int T = D + 1;
         hpin[16] = x_tok;
@@ -214,6 +259,8 @@
         }
         if (xmain4) CK(cudaMemcpyAsync(hlast, xmain4 + (size_t) a * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
         df_push_rows(cur, 0, pos, a + 1);
+        CK(cudaStreamSynchronize(st));
+        if (D == D_plan) df_learn(D, a, blk_ms, ms_since(t_win));   // (a window the confidence cut shortened says less about its D)
         pos += a + 1;
         after_rows(a + 1);
         ++df_steps;

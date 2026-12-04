@@ -4961,7 +4961,7 @@ struct Engine {
             std::vector<int32_t> drafts;
             int32_t picks[16];
             df_step(filler, df_d, drafts, picks);
-            df_steps = df_offered = df_accepted = 0;
+            df_reset_stats();
         }
         CK(cudaStreamSynchronize(st));
         warming = false;

@@ -896,6 +896,7 @@ Design: `DESIGN-qwen4-dflash.md`.
 | --- | --- |
 | `--dflash DIR` | the drafter; the MTP block is then not loaded |
 | `--dflash-drafts N` | drafts a step, 0-7 (default 7); `--spec N` / `--mtp-max-t T` cap it the same way (0 / 1: loaded, no drafts) |
+| `SAGUARO_Q36_DFLASH_SOLO_D=d` | a request alone verifies d drafts a step (default: by the measured cost, up to `--dflash-drafts`) |
 | `SAGUARO_Q36_DFLASH_CONF=P` | a step's window ends where the product of the selector's probabilities falls below P (default 0: all N) |
 | `SAGUARO_Q36_DFLASH_BATCH_MAX=K` | conversations decoding together that still draft (default 4; 0: drafting alone only; unset: `SAGUARO_Q36_MTP_BATCH_MAX`) |
 | `SAGUARO_Q36_DFLASH_BATCH_DRAFTS=d` | a batch window's drafts per conversation fixed at d (default: by the measured cost; unset: `SAGUARO_Q36_MTP_BATCH_DRAFTS`) |
