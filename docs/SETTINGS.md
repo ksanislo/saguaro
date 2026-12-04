@@ -2624,6 +2624,7 @@ Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture
 | `SAGUARO_Q4M_MTP_TIMES` | off | the answer's drafting-step and verify timings on stderr |
 | `SAGUARO_Q4M_SLOT_ADMIT` | on with `--batch` | a batch request's prompt is read beside the decoding slots (`INFO slot_admit=1`): the engine answers its BGEN at once (`BQ <slot> 1`) and reads it a chunk at a time between the slots' windows, so the other conversations keep decoding, another request's BGEN is taken during the read, and of several reads the one with the least left goes first (a short read never waits behind a long one). A solo read on the control lines gives way to a much shorter request (`BYIELD`). `0`: the old way, a batch read holds the control lines to its end with one window a chunk |
 | `SAGUARO_Q4M_BESIDE_SHARE` | 0.55 | while a prompt is read, the decoding slots' share of the time: after each read chunk they decode for the chunk's time x share / (1 - share); `0`: one window a chunk. M2 Max 32 GB, `parallel` 2, a 63.6K read beside two conversations: they kept 85-89 % of their speed before it (20.3-20.6 tok/s against 22.8-24.3; the old way 1 tok/s), the read ran at about 215 tok/s against 520 alone |
+| `SAGUARO_Q4M_ASYNC_RESTORE` | on | a saved conversation (`--session-dir`) is read from disk on a worker thread: the request waits while the other slots decode, and only the state's copy into the K/V runs on the serve thread. `0`: the file read on the serve thread, as before |
 
 ## Ling-3.2-air (saguaro-ling)
 

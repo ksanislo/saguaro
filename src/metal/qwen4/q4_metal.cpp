@@ -902,10 +902,56 @@ struct Serve {
 
     // ---- reads beside the slots (INFO slot_admit=1): a BGEN is queued (BQ <slot> 1) and read a chunk a step, the
     // decoding slots' windows run between its chunks; BRP / BRA / BRE on the slot's own lines
+    /// Where a prompt's context comes from (plan_context): kind 1 a session, 2 a parked conversation, 3 a saved one.
+    struct Place {
+        int kind = 0, idx = -1;
+        int64_t at = 0;
+        std::string fname;
+    };
+    /// A --session-dir file read on a worker thread (the serve loop goes on; only the state load is its own).
+    struct Fetch {
+        std::string name;
+        q4s::Snap snap;
+        std::string err;
+        bool ok = false;
+        double ms = 0.0;
+        std::atomic<bool> done{false};
+        std::thread th;
+    };
+    std::vector<std::shared_ptr<Fetch>> fetches;   // (joined once done)
+    std::shared_ptr<Fetch> start_fetch(const std::string& name) {
+        auto f = std::make_shared<Fetch>();
+        f->name = name;
+        Fetch* fp = f.get();
+        q4s::Folder* fo = folder.get();
+        const int64_t mx = E.n_ctx;
+        f->th = std::thread([this, fp, fo, mx] {
+            const auto t0 = Clock::now();
+            fp->ok = fo->fetch(fp->name, mx, fp->snap, fp->err);
+            fp->ms = ms_since(t0);
+            std::lock_guard<std::mutex> lk(mu);
+            fp->done.store(true);
+            cv.notify_all();
+        });
+        fetches.push_back(f);
+        return f;
+    }
+    void reap_fetches() {
+        for (auto it = fetches.begin(); it != fetches.end();) {
+            if ((*it)->done.load()) {
+                if ((*it)->th.joinable()) (*it)->th.join();
+                it = fetches.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
     struct Read {
         Req q;
         int s = -1;
-        enum St { OPEN, READING, DONE } st = OPEN;
+        enum St { OPEN, FETCHING, READING, DONE } st = OPEN;
+        std::shared_ptr<Fetch> fetch;   // FETCHING: its saved conversation read off the serve thread
+        Place pl;
         size_t reuse = 0;
         int64_t fresh = 0, got = 0;
         const char* where = "none";
@@ -920,6 +966,7 @@ struct Serve {
     bool slot_admit = false;
     // the decoding slots' share of the time while a read runs (SAGUARO_Q4M_BESIDE_SHARE); credit: their window time owed
     double share = 0.55, credit = 0.0;
+    bool async_fetch = true;   // a saved conversation read on a worker thread (SAGUARO_Q4M_ASYNC_RESTORE=0: on this one)
     int yield_want = -1;   // BYIELD <slot> during a solo read: the part read goes to that slot at the next chunk
 
     bool reading(int b) const {
@@ -1154,11 +1201,6 @@ struct Serve {
 
     /// Where the prompt's context comes from: a session's end or restore point (a request alone moves to the session
     /// holding it), a parked conversation (kind 2), a saved one (3); kind 0: none.
-    struct Place {
-        int kind = 0, idx = -1;
-        int64_t at = 0;
-        std::string fname;
-    };
     Place plan_context(int s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
         Place pl;
         auto offer = [&](int k, int i, int64_t a) {
@@ -1250,9 +1292,6 @@ struct Serve {
         note_line("switched to " + conv_words((uint64_t) at) + " from disk" + t);
         where = "disk";
         return (size_t) at;
-    }
-    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want, const char*& where) {
-        return use_place(s, plan_context(s, adm, ids, want), ids, want, where);
     }
 
     /// The session a request alone takes when nothing holds its context: an empty one, else the least recently used.
@@ -1459,7 +1498,30 @@ struct Serve {
         // session's end or restore point, a parked conversation, a saved one
         int s = adm ? slot : pick_session();
         const char* where = "none";
-        size_t reuse = take_context(s, adm, ids, pr.pics, where);
+        size_t reuse = 0;
+        {
+            Place pl = plan_context(s, adm, ids, pr.pics);
+            std::shared_ptr<Fetch> f;
+            if (pl.kind == 3 && async_fetch) {   // the file read on a worker; the decoding slots go on meanwhile
+                f = start_fetch(pl.fname);
+                while (!f->done.load()) {
+                    poll_control();
+                    if (n_active > 0) {
+                        window();
+                    } else {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv.wait_for(lk, std::chrono::milliseconds(50), [&] { return f->done.load(); });
+                    }
+                }
+                if (f->th.joinable()) f->th.join();
+                if (!f->ok) {
+                    std::fprintf(stderr, "saguaro serve: session dir: %s: %s\n", f->name.c_str(), f->err.c_str());
+                    pl.kind = 0;
+                }
+            }
+            reuse = use_place(s, pl, ids, pr.pics, where, f && f->ok ? &f->snap : nullptr, f ? f->ms : 0.0);
+            reap_fetches();
+        }
         Sess& ss = E.sess[(size_t) s];
         ss.used = ++E.clock;
         if (reuse == 0) {
@@ -1788,8 +1850,28 @@ struct Serve {
         std::fflush(stdout);
     }
     void open_read(Read& r) {
+        r.pl = plan_context(r.s, true, r.q.ids, r.q.pr.pics);
+        if (r.pl.kind == 3 && async_fetch) {   // the file read on a worker; the slots decode meanwhile (land_read)
+            r.fetch = start_fetch(r.pl.fname);
+            r.st = Read::FETCHING;
+            return;
+        }
         int s = r.s;
-        r.reuse = use_place(s, plan_context(r.s, true, r.q.ids, r.q.pr.pics), r.q.ids, r.q.pr.pics, r.where);
+        r.reuse = use_place(s, r.pl, r.q.ids, r.q.pr.pics, r.where);
+        ready_read(r);
+    }
+    /// Its file read: the state into the slot (the only part on this thread), then on as open_read.
+    void land_read(Read& r) {
+        Fetch& f = *r.fetch;
+        if (f.th.joinable()) f.th.join();
+        int s = r.s;
+        if (f.ok) {
+            r.reuse = use_place(s, r.pl, r.q.ids, r.q.pr.pics, r.where, &f.snap, f.ms);
+        } else {
+            std::fprintf(stderr, "saguaro serve: session dir: %s: %s\n", f.name.c_str(), f.err.c_str());
+            r.reuse = 0;
+        }
+        r.fetch.reset();
         ready_read(r);
     }
     /// Its context in place: the K/V step for it, then READING (or its first token at once: nothing to read).
@@ -1825,6 +1907,7 @@ struct Serve {
         const int64_t kept = r.st == Read::READING ? (int64_t) E.sess[(size_t) r.s].live.size() : 0;
         std::fprintf(stderr, "saguaro batch: slot %d: its read was cancelled at %lld of %zu tokens%s\n", r.s, (long long) kept,
                      r.q.ids.size(), kept > 0 ? " (the slot keeps them)" : "");
+        r.fetch.reset();   // (a file still being read is reaped once its thread ends)
         drop_read(r, false, "cancel", kept);
         if (kept > 0) save_turn(r.s, ("slot" + std::to_string(r.s)).c_str());
     }
@@ -1929,6 +2012,9 @@ struct Serve {
     void step() {
         for (auto& r : reads)
             if (r->st != Read::DONE && slots[(size_t) r->s].stop) cancel_read(*r);
+        for (auto& r : reads)
+            if (r->st == Read::FETCHING && r->fetch->done.load()) land_read(*r);
+        reap_fetches();
         reads.erase(std::remove_if(reads.begin(), reads.end(), [](const std::unique_ptr<Read>& r) { return r->st == Read::DONE; }),
                     reads.end());
         Read* r = next_read();
@@ -1946,6 +2032,8 @@ struct Serve {
 
     /// The engine's end (QUIT, or the server's pipe closed): every queued save written (up to --session-dir-exit-s).
     int finish() {
+        for (auto& f : fetches)
+            if (f->th.joinable()) f->th.join();
         if (folder) folder->stop(o.exit_s);
         return 0;
     }
@@ -1956,6 +2044,7 @@ struct Serve {
         const char* sa = std::getenv("SAGUARO_Q4M_SLOT_ADMIT");
         slot_admit = E.n_sess > 1 && !(sa && std::atoi(sa) == 0);
         if (const char* v = std::getenv("SAGUARO_Q4M_BESIDE_SHARE")) share = std::atof(v);
+        if (const char* v = std::getenv("SAGUARO_Q4M_ASYNC_RESTORE")) async_fetch = std::atoi(v) != 0;
         share = std::max(0.0, std::min(share, 0.95));
         if (E.n_sess > 1)
             std::printf("INFO batch_slots=%d slot_cache=1%s\n", E.n_sess, slot_admit ? " slot_admit=1 slot_keepread=1" : "");
@@ -2005,13 +2094,19 @@ struct Serve {
             {
                 std::unique_lock<std::mutex> lk(mu);
                 const bool work = n_active > 0 || next_read() != nullptr;
-                if (!work) cv.wait(lk, [&] { return eof || !lines.empty(); });
+                auto landed = [&] {
+                    for (const auto& r : reads)
+                        if (r->st == Read::FETCHING && r->fetch->done.load()) return true;
+                    return false;
+                };
+                if (!work) cv.wait(lk, [&] { return eof || !lines.empty() || landed(); });
                 if (!lines.empty()) {
                     line = lines.front();
                     lines.pop_front();
                     have = true;
-                } else if (!work) {
-                    return finish();
+                } else if (!work && !landed()) {
+                    if (eof) return finish();
+                    continue;
                 }
             }
             if (have && !dispatch(line)) return finish();
