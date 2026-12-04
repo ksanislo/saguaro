@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.13 (unreleased)
+### Saguaro 1.2.13 (2026-12-04)
 
 Qwen4 on several GPUs serves several chats much faster (4 T4s: 1.38x at 4 chats, 1.70x at 8) and drafts faster alone (1.42x), and on the Mac reads pictures, keeps picture chats, grows its context; Inkling on the Mac reads 3.4x faster.
 
@@ -53,6 +53,8 @@ Qwen4 on several GPUs serves several chats much faster (4 T4s: 1.38x at 4 chats,
 
 **Docs and CI**
 - docs/TESTING.md (what a tester runs and sends) with a test-report issue form; docs/TUNING.md (what to try on which machine); GitHub CI compiles the QFN engine on Windows.
+
+Based on Project Maya v1.1.90 (as 1.2.12).
 
 ### Saguaro 1.2.12 (2026-12-04)
 
