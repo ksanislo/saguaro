@@ -1645,6 +1645,8 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_test(NAME q36_session_test COMMAND q36_session_test)
   add_executable(q36_serve_wire_test src/qwen35/q36_serve_wire_test.cpp)
   add_test(NAME q36_serve_wire_test COMMAND q36_serve_wire_test)
+  add_executable(q36_split_test src/qwen35/q36_split_test.cpp)
+  add_test(NAME q36_split_test COMMAND q36_split_test)
 
   # The GPU test runs ON THE TARGET PC. `--selftest` allocates
   # and writes real VRAM, so a machine without a device fails this test rather than skipping it silently -

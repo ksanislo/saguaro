@@ -40,6 +40,7 @@
 #include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
 #include "q36_kernels.cuh"
+#include "q36_split.hpp"
 #include "q36_serve_wire.hpp"
 #if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
@@ -1513,6 +1514,12 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     }
     // per layer: the routed experts' bytes and the rest (a Q8_0 matrix twice: its packed decode copy)
     std::vector<double> ex((size_t) L, 0.0), rest2((size_t) L, 0.0), rest1((size_t) L, 0.0);   // (rest1: no packed copies)
+    std::vector<double> pr_ex((size_t) L, 0.0), pr_rest((size_t) L, 0.0);   // (the same in parameters: the prompt cost model)
+    auto n_el = [](const strata::TensorInfo& t) {
+        double e = 1;
+        for (auto d : t.shape) e *= (double) d;
+        return e;
+    };
     double embd = 0, head = 0;
     for (size_t s = 0; s < gm.size(); ++s)
         for (const strata::TensorInfo& t : gm.shard(s).tensors()) {
@@ -1520,6 +1527,8 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
             if (t.name.rfind("blk.", 0) == 0) {
                 const int l = std::atoi(t.name.c_str() + 4);
                 if (l < 0 || l >= L) continue;
+                if (t.name.find("_exps.") != std::string::npos) pr_ex[(size_t) l] += n_el(t);
+                else if (t.shape.size() >= 2) pr_rest[(size_t) l] += n_el(t);
                 if (t.name.find("_exps.") != std::string::npos) ex[(size_t) l] += b;
                 else {
                     rest2[(size_t) l] += (t.type == 8 && t.shape.size() >= 2) ? 2 * b : b;
@@ -1534,7 +1543,8 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     if (head == 0) head = embd;   // (tied: the head reads the embedding matrix, a copy on the last card)
     // --mtp: the MTP block (blk.<n_layers>, the model file's or its own GGUF's), its expert rows and an embedding copy
     // on the last card, beside the head
-    double mtp = 0;
+    double mtp = 0, mtp_pr = 0;   // (mtp_pr: its prompt MACs a token)
+    const double share_k = (double) m.top_k / (double) std::max<int64_t>(1, g.n_expert);
     if (m.has_mtp) {
         const strata::GgufModel& src = m.mtp_file ? *m.mtp_file : gm;
         const std::string pre = "blk." + std::to_string(L) + ".";
@@ -1543,6 +1553,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                 if (t.name.rfind(pre, 0) == 0) {
                     const double b = (double) strata::tensor_payload_bytes(t);
                     mtp += (t.type == 8 && t.shape.size() == 2) ? 2 * b : b;
+                    if (t.shape.size() >= 2) mtp_pr += t.name.find("_exps.") != std::string::npos ? share_k * n_el(t) : n_el(t);
                 }
         if (std::getenv("SAGUARO_Q36_MTP_EMBD_VRAM")) mtp += embd;   // (else its token rows stay in pinned host memory)
         mtp += 64.0 * 1048576.0;   // (its buffers: seeds, logits, the batch drafting's rows)
@@ -1660,6 +1671,57 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     auto extra = [&](int d) {   // ms a window of the card's other work: the last one's head, the first one's PLE layer
         return (d == n - 1 ? head / (bw[(size_t) d] * 1e6) : 0.0) + (d == 0 ? env_f("SAGUARO_Q36_SPLIT_FIRST_MS", 0.3) : 0.0);
     };
+    // the prompt cost model (q36_split.hpp): Qwen4 MoE splits; SAGUARO_Q36_SPLIT_COST=0 keeps the decode plan alone
+    struct PromptModel {
+        bool on = false;
+        q36split::Shape s;
+        std::vector<double> lc, speed;
+        double att_w = 12.0, depth = 0;
+    } pr;
+    {
+        const char* cv = std::getenv("SAGUARO_Q36_SPLIT_COST");
+        pr.on = m.q4 && !g.is_dense() && n > 1 && !(cv && std::atoi(cv) == 0);
+        pr.s.L = L;
+        pr.s.attn.assign((size_t) L, 0);
+        for (int l = 0; l < L; ++l) pr.s.attn[(size_t) l] = strata::core::is_qsa_layer(g, l) ? 1 : 0;
+        pr.s.w_rest = pr_rest;
+        pr.s.w_ex = pr_ex;
+        pr.s.share = share_k;
+        pr.s.n_head = g.n_head;
+        pr.s.head_dim = g.head_dim;
+        pr.s.idx_heads = g.has_indexer() ? g.idx_q_heads : 0;
+        pr.s.idx_dim = g.idx_key_dim;
+        pr.s.idx_block = g.idx_block;
+        pr.s.idx_top_k = g.idx_top_k;
+        pr.s.mtp = m.has_mtp ? mtp_pr : 0.0;
+        // (a selected-cell attention MAC against an expert MAC: 4 T4 at 64K, 10,10,10,10 -> 11,11,10,8 read 2050 -> 2235
+        // tok/s; SAGUARO_Q36_SPLIT_ATT_W)
+        pr.att_w = env_f("SAGUARO_Q36_SPLIT_ATT_W", 12.0);
+        pr.depth = std::min(ctx, 65536.0) / 2.0;
+        pr.lc = q36split::layer_costs(pr.s, pr.depth, pr.att_w);
+        // a card's speed: SMs x clock, int8 tensor cores (sm_75+: the prompt's MMQ) twice; SAGUARO_Q36_SPLIT_SPEED=a,b,..
+        pr.speed.assign((size_t) n, 1.0);
+        for (int d = 0; d < n; ++d) {
+            cudaDeviceProp p{};
+            CK(cudaGetDeviceProperties(&p, d));
+            int clk = 0;
+            (void) cudaDeviceGetAttribute(&clk, cudaDevAttrClockRate, d);
+            const bool tc = p.major * 10 + p.minor >= 75;
+            pr.speed[(size_t) d] = (double) p.multiProcessorCount * (double) std::max(1, clk) * (tc ? 2.0 : 1.0);
+        }
+        if (const char* sv = std::getenv("SAGUARO_Q36_SPLIT_SPEED")) {
+            const char* q = sv;
+            for (int d = 0; d < n && *q; ++d) {
+                char* e = nullptr;
+                const double v = std::strtod(q, &e);
+                if (e == q) break;
+                if (v > 0) pr.speed[(size_t) d] = v;
+                q = *e == ',' ? e + 1 : e;
+            }
+        }
+        const double top = *std::max_element(pr.speed.begin(), pr.speed.end());
+        for (double& v : pr.speed) v /= top;
+    }
     auto plan = [&]() {
     cnt = forced;
     if (!cnt.empty()) {
@@ -1708,6 +1770,26 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                                 "last card's head counted)" : "",
                       plan_cost(cnt), plan_cost(even));
         why = b;
+    }
+    // a Qwen4 MoE split reads prompts as a pipeline (every card at once, process()): the slowest card's part of a chunk sets
+    // the pace - the split that minimizes it (layers by their cost: attention at a mid-context depth, experts, the last
+    // card's MTP block), every card's experts in VRAM, ties by the fewest layers moved; decode's sum kept (within 3 %)
+    if (forced.empty() && pr.on) {
+        const q36split::Plan p = q36split::balance(
+            n, L, first_min, even,
+            [&](int d, int a, int b) { return q36split::stage_cost(pr.s, pr.lc, pr.speed, n, d, a, b, pr.att_w, pr.depth); },
+            [&](int d, int a, int b) { return vram_frac(d, a, b) >= 1.0; });
+        if (p.ok && plan_cost(p.cnt) <= 1.03 * plan_cost(cnt) + 1e-9) {
+            double cur = 0;
+            for (int d = 0, a = 0; d < n; a += cnt[(size_t) d], ++d)
+                cur = std::max(cur, q36split::stage_cost(pr.s, pr.lc, pr.speed, n, d, a, a + cnt[(size_t) d], pr.att_w, pr.depth));
+            cnt = p.cnt;
+            char b[200];
+            std::snprintf(b, sizeof b, "by a prompt read's cost (the pipelined read: the slowest card sets its pace; %.0f%% of "
+                          "the %s plan's slowest card), decode %.1f ms a token", 100.0 * p.worst / std::max(1e-9, cur),
+                          same ? "even" : "decode", plan_cost(cnt));
+            why = b;
+        }
     }
     };
     // the fit: the first level at which every card holds all its layers' experts (and the MTP block's) - each level gives
@@ -1764,6 +1846,21 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
                      "a decode token, about %.0f%% of their experts in VRAM\n", d, names[(size_t) d].c_str(),
                      fr[(size_t) d] / (1 << 30), same ? "" : (", " + std::to_string((int) bw[(size_t) d]) + " GB/s timed").c_str(),
                      a, a + cnt[(size_t) d] - 1, cnt[(size_t) d], cost(d, a, a + cnt[(size_t) d]) / cnt[(size_t) d], 100.0 * vram_frac(d, a, a + cnt[(size_t) d]));
+    }
+    if (pr.on) {
+        std::vector<double> sc((size_t) n);
+        double tot = 0;
+        for (int d = 0, a = 0; d < n; a += cnt[(size_t) d], ++d)
+            tot += sc[(size_t) d] = q36split::stage_cost(pr.s, pr.lc, pr.speed, n, d, a, a + cnt[(size_t) d], pr.att_w, pr.depth);
+        std::string sh;
+        for (int d = 0, a = 0; d < n; a += cnt[(size_t) d], ++d) {
+            char b[200];
+            std::snprintf(b, sizeof b, "%sGPU %d %.0f%% (%s)", d ? "; " : "", d, 100.0 * sc[(size_t) d] / std::max(1e-9, tot),
+                          q36split::describe(pr.s, n, d, a, a + cnt[(size_t) d]).c_str());
+            sh += b;
+        }
+        std::fprintf(stderr, "saguaro q36: split prompt cost a chunk (at %.0fK cells deep, speeds as SMs x clock%s): %s\n",
+                     pr.depth / 1024.0, std::getenv("SAGUARO_Q36_SPLIT_SPEED") ? ", SAGUARO_Q36_SPLIT_SPEED" : "", sh.c_str());
     }
     std::fprintf(stderr, "saguaro q36: split over %d GPUs: %s\n", n, why.c_str());
     CK(cudaSetDevice(0));
