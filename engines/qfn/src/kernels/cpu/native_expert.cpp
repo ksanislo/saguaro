@@ -449,4 +449,12 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
     }
 }
 
+bool native_row_to_f32(int type, const void* row, float* out, int64_t n) {
+    if (type < 0 || type >= (int) GGML_TYPE_COUNT) return false;
+    const ggml_type_traits* t = ggml_get_type_traits((ggml_type) type);
+    if (t == nullptr || t->to_float == nullptr || t->blck_size <= 0 || n % t->blck_size) return false;
+    t->to_float(row, out, n);
+    return true;
+}
+
 }  // namespace strata::kernels::cpu

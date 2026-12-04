@@ -374,3 +374,15 @@ __global__ void k_ple_conv(const float* pn, const float* value, const float* gat
     }
     for (int j = 0; j < hl; ++j) hist[(size_t) j * H + ch] = in(T - hl + j);
 }
+
+/// A merged projection's rows split: src [T][na + nb] -> a [T][na], b [T][nb] (llama.cpp's [down | inject] and
+/// [qkv | z] forms).  grid1(T * (na + nb)).
+__global__ void k_split_cols(const float* src, float* a, int na, float* b, int nb, int64_t total) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= total) return;
+    const int ld = na + nb;
+    const int64_t t = i / ld;
+    const int c = (int) (i % ld);
+    if (c < na) a[t * na + c] = src[i];
+    else b[t * nb + c - na] = src[i];
+}

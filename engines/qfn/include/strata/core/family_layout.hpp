@@ -344,6 +344,24 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
         if (!t) {
+            // llama.cpp's merged forms (Unsloth's Qwen4 files): [a | b] rows in one tensor of the same input width
+            static const char* const merged[][3] = {
+                {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight"},
+                {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_down_inject.weight"},
+                {"attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight"},
+                {"ssm_beta.weight", "ssm_alpha.weight", "ssm_beta_alpha.weight"}};
+            for (const auto& mg : merged)
+                for (int k = 0; k < 2; ++k) {
+                    const std::string part = mg[k];
+                    if (name.size() <= part.size() || name.compare(name.size() - part.size(), part.size(), part) != 0) continue;
+                    const std::string mname = name.substr(0, name.size() - part.size()) + mg[2];
+                    const strata::TensorInfo* mt = m.find(mname, &s);
+                    if (mt && !mt->shape.empty() && !shape.empty() && mt->shape[0] == (uint64_t) shape[0]) {
+                        named.insert(mname);
+                        ++n;
+                        return true;
+                    }
+                }
             err = "missing " + name;
             return false;
         }

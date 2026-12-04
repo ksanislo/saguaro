@@ -852,6 +852,9 @@ struct Layer {
     // Qwen4 (q4): the hyper-connection mixers before the token mixer (a) and the FFN (f), the indexer, the dense FFN
     const float *hca_norm = nullptr, *hcf_norm = nullptr, *iq_norm = nullptr, *ik_norm = nullptr;
     Lin hca_down, hca_up, hca_inj, hcf_down, hcf_up, hcf_inj, iq, ik;
+    // llama.cpp's merged forms (Unsloth's Qwen4 GGUFs): [hc down | inject] rows, and the GDN's [qkv | z] projection
+    Lin hca_dinj, hcf_dinj;
+    Mat qkvz;
     const float *attn_norm = nullptr, *post_norm = nullptr;
     // GDN
     Mat qkv, zg, ssm_out;
@@ -891,6 +894,7 @@ struct Model {
         int ttype = -1;
         size_t trow = 0;                  // bytes per row
         bool gpu_dequant = false;         // the i-quant / BF16 rows dequantized on the device; else on the host
+        bool host_ggml = false;           // the host dequantizes with ggml's to_float (any other GGUF type)
         Lin key, value;
         const float *nkey = nullptr, *nquery = nullptr, *nconv = nullptr, *conv = nullptr;   // conv [hc_dim][kern]
     } ple;
@@ -1044,7 +1048,12 @@ bool load_ple(Model& m, const strata::GgufModel& gm, std::string& err, F32N& f32
     P.table = gm.shard(s).tensor_data(*t);
     const int64_t E = (int64_t) P.n_heads * P.head_dim;
     P.gpu_dequant = K::embed_type_supported(P.ttype) && P.trow > 0;
-    const bool host_ok = P.ttype == 0 || P.ttype == 1 || P.ttype == 8 || P.ttype == 30;
+    bool host_ok = P.ttype == 0 || P.ttype == 1 || P.ttype == 8 || P.ttype == 30;
+#if defined(SAGUARO_Q36_CPU_POOL)
+    std::vector<float> probe((size_t) P.head_dim);   // any type ggml dequantizes (Unsloth's table: a K-quant)
+    P.host_ggml = !host_ok && P.trow > 0 && strata::kernels::cpu::native_row_to_f32(P.ttype, P.table, probe.data(), P.head_dim);
+    host_ok = host_ok || P.host_ggml;
+#endif
     if (P.trow == 0 || (!P.gpu_dequant && !host_ok) || (P.gpu_dequant && E % 256)) {
         err = std::string("per_layer_token_embd.weight is ") + t->type_name() + " x " + std::to_string(P.head_dim) +
               ", which this driver does not read (an i-quant / BF16 with rows of whole blocks, or F32 / F16 / Q8_0)";
@@ -1207,23 +1216,40 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         if (m.q4) {
             const int64_t H = g.hc_dim();
             y.hca_norm = f32n(L(l, "hc_attn_norm.weight"), H);
-            y.hca_down = lin(L(l, "hc_attn_down.weight"), H, g.hc_lr);
+            if (gm.find(L(l, "hc_attn_down_inject.weight")))   // merged: the down rows, then the inject rows
+                y.hca_dinj = lin(L(l, "hc_attn_down_inject.weight"), H, g.hc_lr + g.hc);
+            else {
+                y.hca_down = lin(L(l, "hc_attn_down.weight"), H, g.hc_lr);
+                y.hca_inj = lin(L(l, "hc_attn_inject.weight"), H, g.hc);
+            }
             y.hca_up = lin(L(l, "hc_attn_up.weight"), g.hc_lr, H);
-            y.hca_inj = lin(L(l, "hc_attn_inject.weight"), H, g.hc);
             y.hcf_norm = f32n(L(l, "hc_ffn_norm.weight"), H);
-            y.hcf_down = lin(L(l, "hc_ffn_down.weight"), H, g.hc_lr);
+            if (gm.find(L(l, "hc_ffn_down_inject.weight")))
+                y.hcf_dinj = lin(L(l, "hc_ffn_down_inject.weight"), H, g.hc_lr + g.hc);
+            else {
+                y.hcf_down = lin(L(l, "hc_ffn_down.weight"), H, g.hc_lr);
+                y.hcf_inj = lin(L(l, "hc_ffn_inject.weight"), H, g.hc);
+            }
             y.hcf_up = lin(L(l, "hc_ffn_up.weight"), g.hc_lr, H);
-            y.hcf_inj = lin(L(l, "hc_ffn_inject.weight"), H, g.hc);
         } else {
             y.attn_norm = f32(L(l, "attn_norm.weight"));
             y.post_norm = f32(L(l, "post_attention_norm.weight"));
         }
         if (!y.attn) {
-            y.qkv = mat(L(l, "attn_qkv.weight"));
-            y.zg = mat(L(l, "attn_gate.weight"));
+            if (m.q4 && gm.find(L(l, "attn_qkv_gate.weight"))) y.qkvz = mat(L(l, "attn_qkv_gate.weight"));   // [qkv | z]
+            else {
+                y.qkv = mat(L(l, "attn_qkv.weight"));
+                y.zg = mat(L(l, "attn_gate.weight"));
+            }
             y.ssm_out = mat(L(l, "ssm_out.weight"));
-            y.alpha = f32(L(l, "ssm_alpha.weight"));
-            y.beta = f32(L(l, "ssm_beta.weight"));
+            if (m.q4 && gm.find(L(l, "ssm_beta_alpha.weight"))) {   // merged: the beta rows, then the alpha rows
+                const float* ba = f32n(L(l, "ssm_beta_alpha.weight"), 2 * g.ssm_v_heads * g.n_embd);
+                y.beta = ba;
+                y.alpha = ba + (size_t) g.ssm_v_heads * g.n_embd;
+            } else {
+                y.alpha = f32(L(l, "ssm_alpha.weight"));
+                y.beta = f32(L(l, "ssm_beta.weight"));
+            }
             y.dt = f32(L(l, "ssm_dt.bias"));
             y.ssm_a = f32(L(l, "ssm_a"));
             y.conv = f32(L(l, "ssm_conv1d.weight"));
@@ -1370,6 +1396,7 @@ struct Engine {
     // Qwen4 (m->q4): per attention layer the raw indexer keys [ctx][D] and the pooled block keys [ctx / R][D] (the current
     // session's); the hyper-connection and selection scratch
     std::vector<float*> kidx, kpool;
+    float *hli4 = nullptr, *qkvz4 = nullptr;   // merged products before their split
     float *xn4 = nullptr, *hlo4 = nullptr, *hg4 = nullptr, *hinj4 = nullptr, *fo4 = nullptr, *qi4 = nullptr, *kr4 = nullptr,
           *isc4 = nullptr;
     int32_t *sel4 = nullptr, *nsel4 = nullptr;
@@ -1386,7 +1413,7 @@ struct Engine {
         for (size_t l = a; l < b; ++l) {
             const Layer& L = m->layers[l];
             if ((int) l == m->ple.layer) ple_apply(T);
-            hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h);
+            hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
         }
     }
@@ -1652,7 +1679,7 @@ struct Engine {
             auto take = [&](const Layer& L) {
                 for (const Mat* w : {&L.qkv, &L.zg, &L.ssm_out, &L.wq, &L.wk, &L.wv, &L.wo, &L.sh_gate, &L.sh_up, &L.sh_down,
                                      &L.hca_down.m, &L.hca_up.m, &L.hca_inj.m, &L.hcf_down.m, &L.hcf_up.m, &L.hcf_inj.m,
-                                     &L.iq.m, &L.ik.m})
+                                     &L.iq.m, &L.ik.m, &L.hca_dinj.m, &L.hcf_dinj.m, &L.qkvz})
                     big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
             };
             for (const Mat* w : {&m->hch_down.m, &m->hch_up.m}) big = std::max<int64_t>(big, (int64_t) w->n_in * w->n_out);
@@ -1688,6 +1715,8 @@ struct Engine {
             const size_t H4 = (size_t) g.hc_dim(), D = (size_t) g.idx_key_dim;
             xn4 = dalloc(T * H4); hg4 = dalloc(T * H4); hlo4 = dalloc(T * (size_t) g.hc_lr);
             hinj4 = dalloc(T * (size_t) g.hc); fo4 = dalloc(T * N);
+            hli4 = dalloc(T * (size_t) (g.hc_lr + g.hc));
+            qkvz4 = dalloc(T * (size_t) (g.ssm_conv_channels + g.ssm_value_dim));
             qi4 = dalloc(T * (size_t) g.idx_q_heads * D); kr4 = dalloc(T * D);
             sel_cap = (int) std::min<int64_t>(ctx, g.idx_top_k + g.idx_block - 1);
             sel_chunks = (sel_cap + kChunkCells - 1) / kChunkCells;
@@ -2173,15 +2202,23 @@ struct Engine {
     }
     /// The hyper-connection mixer (llama.cpp's build_hc_mix): `out` = the mean over the streams of the normed residual
     /// gated by sigmoid(up(silu(down(xn) / hc))); with `inj` its scatter weights into hinj4.
-    void hc_mix(const float* norm, const Lin& down, const Lin& up, const Lin* inj, int T, float* out) {
+    void hc_mix(const float* norm, const Lin& down, const Lin& up, const Lin* inj, int T, float* out,
+                const Lin* dinj = nullptr) {
         const auto& g = m->g;
         const int N = (int) g.n_embd, HC = (int) g.hc;
         k_hc_norm<<<dim3(HC, T), kThreads, 0, st>>>(x, norm, xn4, N, m->eps);
-        lin(down, xn4, hlo4, T);
+        const bool merged = dinj != nullptr && dinj->n_out > 0;
+        if (merged) {   // one product, then the down rows and the inject rows
+            lin(*dinj, xn4, hli4, T);
+            k_split_cols<<<grid1((int64_t) T * dinj->n_out), kThreads, 0, st>>>(hli4, hlo4, (int) g.hc_lr, hinj4, HC,
+                                                                              (int64_t) T * dinj->n_out);
+        } else {
+            lin(down, xn4, hlo4, T);
+        }
         k_silu_scale<<<grid1((int64_t) T * g.hc_lr), kThreads, 0, st>>>(hlo4, (int64_t) T * g.hc_lr, 1.0f / (float) HC);
         lin(up, hlo4, hg4, T);
         k_hc_mix<<<grid1((int64_t) T * N), kThreads, 0, st>>>(xn4, hg4, out, N, HC, (int64_t) T * N);
-        if (inj) lin(*inj, xn4, hinj4, T);
+        if (inj && !merged) lin(*inj, xn4, hinj4, T);
         xq_ready = xq_post = false;   // `out` is new: its q8_1 image is made where it is read
     }
     /// q4 PLE, host side, before a forward of T tokens: each token's n-gram rows (llama.cpp's llm_graph_input_ple: an EOS
@@ -2216,6 +2253,12 @@ struct Engine {
             for (size_t r = 0; r < nr; ++r) {
                 const uint8_t* row = P.table + (size_t) ple_row_ids[r] * P.trow;
                 float* o = f + r * P.head_dim;
+#if defined(SAGUARO_Q36_CPU_POOL)
+                if (P.host_ggml) {
+                    strata::kernels::cpu::native_row_to_f32(P.ttype, row, o, P.head_dim);
+                    continue;
+                }
+#endif
                 for (int e = 0; e < P.head_dim; ++e) {
                     if (P.ttype == 0) std::memcpy(o + e, row + 4 * e, 4);
                     else if (P.ttype == 1) o[e] = f16_to_f32((uint16_t) (row[2 * e] | (row[2 * e + 1] << 8)));
@@ -2303,8 +2346,14 @@ struct Engine {
             float* al_b = verify ? v_alpha[li] : alpha;
             float* be_b = verify ? v_beta[li] : beta;
             prep_in(T);
-            apply(L.qkv, xq, qkv_b, T);
-            apply(L.zg, xq, z, T);
+            if (L.qkvz.d) {   // merged [qkv | z]
+                apply(L.qkvz, xq, qkvz4, T);
+                k_split_cols<<<grid1((int64_t) T * L.qkvz.n_out), kThreads, 0, st>>>(qkvz4, qkv_b, C, z, L.qkvz.n_out - C,
+                                                                                   (int64_t) T * L.qkvz.n_out);
+            } else {
+                apply(L.qkv, xq, qkv_b, T);
+                apply(L.zg, xq, z, T);
+            }
             if (T <= kGemmT) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                       HV);
@@ -2424,7 +2473,7 @@ struct Engine {
         if (m->q4) {
             // the block's output scattered into the streams, then the FFN's mixer makes its input h
             hc_combine(y, T);
-            hc_mix(L.hcf_norm, L.hcf_down, L.hcf_up, &L.hcf_inj, T, h);
+            hc_mix(L.hcf_norm, L.hcf_down, L.hcf_up, &L.hcf_inj, T, h, &L.hcf_dinj);
         } else {
             add_rms_post(L, T);
         }
