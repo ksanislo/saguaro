@@ -3941,19 +3941,25 @@ struct Engine {
             const int64_t maxr = hpin[10];
             pmk(kPrMoeMmq);
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
+            tr(3, "layer %zu (%d rows): MMQ quantize (%lld entries, at most %lld rows an expert)", li, T, (long long) n_ent,
+               (long long) maxr);
             MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
             MMQ::Product gu;
             gu.w = wbase; gu.type = L.L.gu_type; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = L.stride;
             gu.n = ne; gu.xq = mq_x; gu.bounds = rbounds; gu.ids = ident; gu.total_rows = n_ent; gu.max_rows = maxr;
             gu.dst = mq_gu; gu.ld_dst = 2 * FF;
+            tr(3, "layer %zu (%d rows): MMQ gate+up (type %d)", li, T, L.L.gu_type);
             mctx->run(gu, st);
+            tr(3, "layer %zu (%d rows): SwiGLU + quantize", li, T);
             MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
             MMQ::quantize(mq_h, nullptr, mq_hq, L.L.d_type, FF, FF, n_ent, st);
             MMQ::Product dn;
             dn.w = wbase + L.L.down_off; dn.type = L.L.d_type; dn.w_rows = N; dn.w_cols = FF;
             dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.bounds = rbounds; dn.ids = ident;
             dn.total_rows = n_ent; dn.max_rows = maxr; dn.dst = eparts; dn.ld_dst = N;
+            tr(3, "layer %zu (%d rows): MMQ down (type %d)", li, T, L.L.d_type);
             mctx->run(dn, st);
+            tr(3, "layer %zu (%d rows): the shared expert, the combine", li, T);
             if (lhy(li)) stream_done();
             prow = rinv;
         } else {
