@@ -21,7 +21,16 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; 8 for Qwen4-35B-A3B (16 / 2)
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (24 / 2; Qwen4 16 / 2)
+static_assert(G % 4 == 0 && G <= 16, "the cell-major folds read G / 4 float4; reduce12 holds up to 16 heads");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
@@ -425,10 +434,19 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
+#if SAGUARO_QSA_G == 12
         const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
         const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
         const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
         const float pr[G] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+#else
+        float pr[G];
+#pragma unroll
+        for (int i = 0; i < G / 4; ++i) {   // G / 4 broadcast float4
+            const float4 pq = *reinterpret_cast<const float4*>(&spt[c][4 * i]);
+            pr[4 * i] = pq.x; pr[4 * i + 1] = pq.y; pr[4 * i + 2] = pq.z; pr[4 * i + 3] = pq.w;
+        }
+#endif
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
     }
@@ -673,6 +691,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
+#if SAGUARO_QSA_G == 12
     const auto fold = [&](int c, float v) {
         const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
         const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
@@ -683,6 +702,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
         acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
     };
+#else
+    const auto fold = [&](int c, float v) {   // G / 4 float4 (Qwen4: 2)
+        const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
+#pragma unroll
+        for (int i = 0; i < G / 4; ++i) {
+            const float4 w = w4[i];
+            acc[4 * i] = fmaf(w.x, v, acc[4 * i]);         acc[4 * i + 1] = fmaf(w.y, v, acc[4 * i + 1]);
+            acc[4 * i + 2] = fmaf(w.z, v, acc[4 * i + 2]); acc[4 * i + 3] = fmaf(w.w, v, acc[4 * i + 3]);
+        }
+    };
+#endif
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.
