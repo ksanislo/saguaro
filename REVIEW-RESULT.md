@@ -1,100 +1,96 @@
-# REVIEW-RESULT — S4/P40 read path (`3191ad33..f0fd862b`) vs PLAN-s4-p40-read-path.md / REPORT-s4-p40-read-path.md
+# REVIEW-RESULT — S4/P40 read path (`3191ad33..8dd7fee5`) vs PLAN-s4-p40-read-path.md / REPORT-s4-p40-read-path.md
 
-**FIX-FIRST.** Two wrong-results bugs sit in the opt-in device path (Q5_K stride, Q8_0 dispatch), both invisible
-to the CPU test as written, and the whole point of merging is to run this path on a card. Everything else is
-sound: the OFF path is byte-identical, the header math (Q4_K/Q5_K/Q6_K/Q5_1 byte orders, the q8_1 rule, the fmaf
-combine) verifies against `dequant.hpp` and `ggml-common.h`, the generator contract is untouched, and all five
-plan-named CPU checks reproduce the report's results.
+**MERGE-WITH-NITS.** Re-review after the fix round (`38c747951..8dd7fee5`): both FIX-FIRST wrong-results bugs are
+fixed as prescribed and independently re-verified here (host twin of the new compile-time asserts holds:
+q4_K 144 / q5_K 176 / q6_K 210 / q5_1 24 / q8_0 34); the exactness contract now agrees comment/code/reference on
+the engine's own rule; the test's two blind spots are closed by construction. Nothing left blocks merging — the
+switch is OFF by default, the OFF path is byte-identical, and every remaining item is either a card-box job on the
+manager's list or an accepted nit. All CPU checks re-run here, one at a time; the `.cu`'s nvcc compile stays the
+manager's (this box has no CUDA toolkit; the host twin of its asserts holds).
 
-## High — fix before the card run
+## Previous findings — status at HEAD (each re-checked file:line)
 
-1. **Q5_K block size is 208; `block_q5_K` is 176 bytes.** `dp4a_mmq.cu:43` (`blk_bytes` Q5_K → 208) and
-   `dp4a_mmq.cu:120-121` (`KB` Q5_K → 208) drive both the per-row weight stride (`:171`) and the per-iteration
-   block step (`:168`). ggml-common.h:344-356 (static_assert 2·half + 12 + 32 + 128 = **176**),
-   `dequant.hpp:207-217` ("176-byte super-block") and the engine's own `dequant_bf16.cu:333`
-   (`case 13: block_bytes = 176`) all agree on 176. With the switch on, every Q5_K expert product reads blocks at
-   a 1.18× stride (garbage values) and over-reads ~18% past the end of the weight tensor (possible IMA on the last
-   rows). The comment `dp4a_mmq.hpp:219` repeats the wrong figure ("Q5_K {...,qh[32],qs} 208 B" — its own field
-   list sums to 176).
-2. **Q8_0 is dispatched to `block_qk`, which has no Q8_0 branch.** The tile kernel calls `block_qk` for every kind
-   (`dp4a_mmq.cu:172`); `block_qk` (`dp4a_mmq.hpp:221-249`) branches on Q5_1 and Q6_K only, so Q8_0 falls into the
-   Q4_K walk: `dmin` from the int8 codes (`:239`), scales from the `qs` bytes, and a "qs" region read up to
-   `blk+143` of a 34-byte block (`:240`, `sub_qk45` `:159-161`) — past the block, past the row, past the tensor on
-   the last block. The activation side is worse: with NB=1 a staged row is 36 B, but the Q4_K path reads
-   `aqs + 7*36 + 31` (`:247`) — up to 247 B past the end of the `stage` array (`dp4a_mmq.cu:122,125`) when
-   buf=1. `block_q8` (`dp4a_mmq.hpp:252-254`) is never called from the kernel. Reachable: upstream `supported()`
-   already takes Q8_0 (`moe_mmq.cu:416`, "the draft layer's dense matrices (E-9)"), the new short-circuit
-   (`moe_mmq.cu:406-407,435-437`) and `Context::run` (`moe_mmq.cu:571`) route it straight in — the report's own
-   open question says the drafter's Q8_0 matrices go through this path.
+1. **High-1, Q5_K 208→176. FIXED (`513dc21b0`), verified.** The table lives once: `block_bytes`
+   (`dp4a_mmq.hpp:64-67`); the kernel's `row_bytes`/`KB` derive from it (`dp4a_mmq.cu:58,129`); the CUDA branch
+   pins all five entries against ggml's structs (`dp4a_mmq.cu:36-49`, the `GGML_COMMON_DECL/IMPL_CUDA` pattern of
+   `iq_kernels.cu:19-20`); the test derives its sizes from the same table (`dp4a_tile_parity.cpp:44-48`) and
+   `random_block` fills exactly the block's bytes (`:251-265`), so no padding region hides in. I reproduced the
+   assert independently: host twin through `ggml-common.h`'s CPP decl/impl path (`GGML_COMMON_DECL_CUDA` needs
+   `cuda_fp16.h`; same struct sizes — `ggml_half` uint16 vs half) compiles and holds; the walks' field offsets
+   (`block_qk` `dp4a_mmq.hpp:256-265`: Q5_K qh 16, qs 48 — all reads inside 176; Q6_K `d` at 208/210; Q5_1 h 4,
+   qs 8/24) sit inside the asserted sizes.
+2. **High-2, Q8_0 dispatch. FIXED (`b6d0a9c7e`), verified.** One dispatch, in the header the kernel compiles:
+   `block_walk` (`dp4a_mmq.hpp:277-280`) — Q8_0 to `block_q8` (`:269-271`, reads blk[2..33] of 34, aqs[0..35] of
+   the staged 36 — no overrun at NB=1), rest to `block_qk`; the tile kernel calls it (`dp4a_mmq.cu:180`) and the
+   test's `walk_block` calls THAT (`dp4a_tile_parity.cpp:206-208`) — kernel and test cannot disagree about the
+   dispatch again, which was the blind spot.
+3. **Medium-3, test blind spots. FIXED (inside the two commits), verified.** Shared size table + `.cu`
+   static_asserts + shared `block_walk`, exactly the hardening asked for. Residual, stated honestly in
+   FIX-REPORT: the CPU test pins the header's arithmetic and dispatch, the asserts pin the sizes — the kernel's
+   own device pointer walks (staging rows, row strides on real tensors) are watched only by the card run; the
+   manager list below names the pack types and compute-sanitizer for that.
+4. **Medium-4, q81 contract drift. FIXED (`fc81ea18a`), verified.** Comment (`dp4a_mmq.hpp:17-20`), code
+   (`:100-112`: divide the FP32 `d32f = amax/127.0f` in double, round-half-even, clamp [-128,127] —
+   quantize_act_dev.cuh's rule) and the independent reference (`ref_q81` `dp4a_tile_parity.cpp:220-249`, own amax
+   scan and floor/frac `rne`) now state one rule; the clamps are unreachable against FP32 rounding of d32 (|x| ≤
+   amax bounds the quotient at 127·(1+2^-24)) but the engine's rule carries them. The `.5`-tie and subnormal-scale
+   adversarial cases (`:294-309`) pin the tie-breaking. Card consequence noted correctly: run `kl.py` against
+   THIS build (near-tie codes can differ from the pre-fix switch build — irrelevant for merge, the switch never
+   shipped on).
+5. **Nit, bench activation stride + sizes. FIXED (`3f9c87463`), verified.** `nab_w = blk_values/QK_G1`
+   (`dp4a_tile_bench.cpp:82-83`): 8 q8_1 blocks per K-quant weight block, 1 for Q5_1/Q8_0; sizes from
+   `block_bytes` (`:48`); dispatch through `block_walk` (`:91-93`). Re-ran: warning-clean; also clean under
+   ASan+UBSan at the default shape.
+6. **Nit, "ONE nibble per byte" wording. FIXED (same commit), verified** (`dp4a_mmq.hpp:124-126`: one nibble
+   from EACH of the two groups per byte — matches `decode` in the test and the walk).
+7. **Nit, q8_1 `s` written never read. NOT CHANGED, ACCEPTED.** The coder's argument stands (FIX-REPORT §Nit 7):
+   the 36-byte row is ggml's `block_q8_1` and the stage copies whole blocks word-wise; 2 bytes bought by dropping
+   `s` would break that fidelity for no arithmetic gain. Recorded, closed.
 
-## Medium — why the CPU test missed both, and the exactness-contract drift
+## Remaining nits (new in this round — none blocking)
 
-3. **`dp4a_tile_parity` cannot see either bug.** It exercises the header's block walks only: `walk_block` routes
-   Q8_0 to `block_q8` (`dp4a_tile_parity.cpp:201-204`) while the kernel routes it to `block_qk`; and the test's
-   own `kBlkBytes` carries the same wrong Q5_K size (`dp4a_tile_parity.cpp:43` — 208), with random bytes past
-   176 that nothing reads. Fixing the kernel to 176 still passes the test unchanged. Suggested hardening: put the
-   per-kind block bytes/size in `dp4a_mmq.hpp` (the header the test includes), derive the test's and the kernel's
-   constants from it, and assert them against `ggml_type_size`/`sizeof(block_q*_K)`; a `static_assert` on the
-   ggml structs in the `.cu` would have caught #1 at compile time.
-4. **`q81_block` divides by a double `amax/127.0` while its own contract line says FP32 `d32`.** Header comment
-   `dp4a_mmq.hpp:17-19` ("d32 = amax / 127 in FP32 … codes by DIVIDING in double", citing quantize_act.cu rule 2)
-   and the rule it models (`quantize_act_dev.cuh:47-54`: FP32 `d32 = amax/127.0f`, divide in double by that FP32
-   value, clamp to ±127/-128) vs the code (`dp4a_mmq.hpp:93-94`: `d32 = (double)amax / 127.0`, no clamp).
-   Quotients differ by ≤2^-24, so codes can differ exactly at .5 ties; the parity reference
-   (`dp4a_tile_parity.cpp:226`) copies the implementation, so the test pins the deviation instead of the stated
-   rule. Self-consistent and KL-judged either way — pick one and make comment, code and reference agree.
+8. `block_bytes` (`dp4a_mmq.hpp:64-67`) ends in a catch-all `: 34` — today `kind_of` admits only the five kinds
+   and the `.cu` asserts all five, so an unmapped kind cannot reach it; but a sixth `Kind` added later would
+   silently inherit Q8_0's 34 at the test/bench. A `kind == KIND_Q8_0 ? 34 : 0` (0 fails the asserts/builds
+   loudly) would self-guard. Cosmetic.
+9. The parity test's stack block (`dp4a_tile_parity.cpp:315`) is `blk[210]` with bytes past `kBlkBytes[kind]`
+   uninitialized — verified no walk reads past the true block size (ASan run clean over 4,000×5 blocks), so this
+   is hygiene only; zeroing or sizing per kind would make that self-evident. Cosmetic.
 
-## Nits
+## Checked clean (brief's points, re-verified at HEAD)
 
-5. Bench feeds K-quant walks the wrong activation stride: `dp4a_tile_bench.cpp:92` advances `ax` by one 36-byte
-   block per 256-value weight block (should be 8), and uses the 208 B Q5_K size (`:48`) for its GB/s line. It
-   stays inside its buffer and its purpose is a structural floor, so cosmetic — but its per-type locality/GB/s
-   numbers don't mirror the kernel.
-6. `dp4a_mmq.hpp:108-113` "ONE nibble per byte": each byte of a Q4_K/Q5_K chunk holds two nibbles (one per
-   group); the walk itself is right, the sentence is easy to misread.
-7. The `s` half of the q8_1 block is written (`dp4a_mmq.hpp:101-103`) and never read by any walk — fine for
-   block-format fidelity, just dead weight.
+- **Feature OFF ⇒ unchanged**: `moe_mmq.cu` byte-identical since `f0fd862b5` (fix round touched it not at all);
+  every insertion still gated on `dp4a::active()`; with the env unset `active()` reads `getenv` and never touches
+  the CUDA runtime (`dp4a_mmq.cu:256-272`); CMake unchanged since the first review (`dp4a_mmq.cu` in the CUDA
+  and HIP-stub lists, `CMakeLists.txt:2081,2324`; parity under ctest `:1157-1160`, bench `EXCLUDE_FROM_ALL`
+  `:1161`).
+- **Locks / threads / stdout**: the fix round adds no lock, no thread, no stdout write (a header constexpr, a
+  dispatch function, compile-time asserts, test/bench code); `active()`'s magic-static stderr line unchanged.
+- **Generated file**: `serve/` and `engines/qfn/serve/` untouched across the whole `3191ad33..HEAD` diff (0
+  files) — no re-extraction owed, no hand edit.
+- **Paths / secrets**: no `/opt`, `/tmp`, `/data` or credential-shaped strings added anywhere in the diff (the
+  only new env read is `SAGUARO_MMQ_DP4A`).
+- **Docs**: `SAGUARO_MMQ_DP4A` row in `docs/SETTINGS.md`, DIVERGENCE entry-14 tail, CHANGELOG bullet — unchanged
+  since `6363acd4f`, and `tools/test_settings_doc.py` green.
 
-## Checked clean (each point of the brief)
+## Ran here (CPU-only, one at a time)
 
-- **Feature OFF ⇒ unchanged**: every insertion in `moe_mmq.cu` (`:406-407,435-437,536-539,548-551,571-594`) is
-  gated on `dp4a::active()`; with the env unset `active()` only reads `getenv` and never touches the CUDA runtime
-  (`dp4a_mmq.cu:248-264`); `dp4a.hpp:48-55` only hides a `__device__` helper from plain host compilers;
-  CMake adds one never-launched TU to `strata_mmq` (CUDA list and HIP stub list, `CMakeLists.txt:2080,2322-2323`).
-- **Locks / threads / stdout**: no new locks (so no nested acquire); `active()` is a magic-static initializer —
-  thread-safe, evaluates once; its single log line goes to stderr once, the `pf_wmma` house pattern; no stdout
-  writes anywhere in the diff.
-- **Generated file**: `serve/qfn_engine.py` and `engines/qfn/serve/server.py` are untouched by the diff — no
-  regeneration owed, no hand edit.
-- **Audit (step 1)**: `tools/audit_sm61_half.py` reuses `check_pre75.py`'s world correctly
-  (`check_pre75.py:52,184,247,250,280` all exist), exits 1 on unknown/stale sites, and both KNOWN arguments
-  check out by hand (`iq_kernels.cu:6278-6284` major<7 gate; `qsa_prompt_attn.cu:2367` cc<70 → false).
-- **Kernel mechanics**: double-buffered staging is race-free (`__syncthreads` at loop top, uniform early returns
-  before it, `dp4a_mmq.cu:163-174`); 32-bit word staging keeps 4-byte alignment (`pad512` ⇒ 576 B row stride);
-  token-tile clamp `r = min(tok0+tok, col_high-1)` never reads out of the expert range; grid/tile cover and the
-  `live` guard match upstream's bounds/ids contract; per-lane `acc` needs no reduction.
-- **Q6_K mapping** (the fiddliest walk) verified group-by-group against `dequant.hpp:149-172` — scale index
-  `sc[g]`, nibble class `(g%8)/2`, `ql` base `32*(c&1)+16*(g&1)` per half, `qh` base `16*(g&1)`, `d` at 208 — and
-  independently confirmed by the parity test's structure check against `dequant.hpp`.
-- **Paths / secrets**: no absolute paths outside the repo, no secrets; the diff's only new env read is
-  `SAGUARO_MMQ_DP4A`.
-
-## Ran here (CPU-only, one at a time, all reproducible from the report)
-
-- `dp4a_tile_parity` (g++ -std=c++17 -O2 -Wall -Wextra -ffp-contract=off): OK.
-- `dp4a_tile_bench`: compiles warning-clean; 115-230 M MAC/s (scalar floor).
-- `tools/check_pre75.py`: clean, 168 sources. — `tools/audit_sm61_half.py`: clean, 77 sources, 5 recorded sites.
+- Host twin of the five `.cu` asserts (g++, CPP decl/impl path): compiles, holds — 144/176/210/24/34.
+- `dp4a_tile_parity` (g++ -std=c++17 -O2 -Wall -Wextra -ffp-contract=off): OK — again under
+  `-fsanitize=address,undefined`: OK, no findings.
+- `dp4a_tile_bench`: warning-clean, 67-194 M MAC/s at 1536×2048 (scalar floor, machine jitter vs the report's
+  115-220); also OK under ASan+UBSan. Args are `--rows/--cols/--toks` (positional args are ignored — fine).
+- `tools/check_pre75.py`: clean, 168 sources. — `tools/audit_sm61_half.py`: clean, 77 sources, 5 sites.
 - `tools/test_settings_doc.py`: 5 OK.
-- NOT run here: the `.cu` `-c` compiles (no CUDA toolkit on this box; the coder's sm_75 check stands) and anything
-  needing a card.
+- NOT run here: the nvcc `-c` compiles (no CUDA toolkit on this box) and anything needing a card.
 
 ## Left for the manager (GPU — deliberately not run here)
 
-1. The sm_61 build (CUDA ≤ 12.x) and `dp4a_tile_parity` under ctest — **after** fixing High-1/High-2 (Q5_K
-   garbage and Q8_0 garbage/IMA would otherwise burn the card session).
-2. Engine run on the P40 with `SAGUARO_MMQ_DP4A=1`: the once-INFO line, solo/parallel prompt reads, speed A/B
-   vs the FP16 path (beat 631 tok/s, ref/SURVEY-single-card-20261203.md) — on a Q4_K **and a Q5_K** pack, and
-   with a Q8_0 drafter present once High-2 is fixed.
-3. The `tools/qfn/kl.py` verdict for the switch; only then `p40_sweep.sh` / `nv_defaults.cpp` and the
-   SETTINGS/DIVERGENCE flip from opt-in to live.
-4. The HIP branch: the stub TU must link (qfn-hip-compile job).
+1. sm_61 build (CUDA ≤ 12.x): the new `ggml-common.h` include and five static_asserts must pass the real nvcc
+   compile (host twin says they hold); `dp4a_tile_parity` under ctest.
+2. P40 engine run with `SAGUARO_MMQ_DP4A=1`: once-INFO line, solo/parallel prompt reads, speed A/B vs the FP16
+   path (beat 631 tok/s, ref/SURVEY-single-card-20261203.md) — on a Q4_K **and a Q5_K** pack (High-1's class)
+   with a Q8_0 drafter present (High-2's class), plus compute-sanitizer over the last rows (residual of Medium-3).
+3. `tools/qfn/kl.py` verdict against this build (Medium-4 changed near-tie codes); only then `p40_sweep.sh` /
+   `nv_defaults.cpp` and the SETTINGS/DIVERGENCE flip from opt-in to live.
+4. HIP branch: the stub TU must link (qfn-hip-compile job).
