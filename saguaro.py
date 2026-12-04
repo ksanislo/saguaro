@@ -11828,7 +11828,7 @@ def main() -> int:
                          "cards), strata-sq-15 (16 GB cards), strata-sq-10 (12 GB cards) - Strata's packs; the same as "
                          "--model inkling-2-mini-sq-15 ...; not given: the setup picks what fits your cards")
     ap.add_argument("--qwen4-quant", help="Qwen4's files: a quant's name (UD-Q4_K_XL, Q8_0 ...) or q4 / q8; else asked "
-                    "(the default is the one that fits this PC's card)")
+                    "(the default: UD-Q4_K_XL where RAM holds what the card does not)")
     ap.add_argument("--hy4-quant", choices=list(HY4_QUANTS),
                     help=f"{HY4}'s size: maya-s (experts 2-3 bits, 117 GB of files; measured on 4x Tesla T4), maya-xs "
                          "(2 bits), maya-m, maya-l - the same as --model hy4-flash-maya-s ...")

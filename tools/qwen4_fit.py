@@ -275,18 +275,31 @@ def layer_split(key: str, cards: list) -> str | None:
     return ",".join(str(b) for b in out)
 
 
-SPILL_GIB = 3.0                                       # (a ladder row "fits" a card with at most this much on the CPU)
+RAM_HEADROOM_GIB = 8.0                                # (RAM left beside the CPU-side experts and the n-gram table)
+
+
+def ram_holds(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda") -> bool:
+    """The quant runs here with its CPU-side experts and its n-gram table in RAM and RAM_HEADROOM_GIB to spare."""
+    f = fit(key, quant, cards, ram_gb, backend)
+    return f["runs"] and ram_gb >= f.get("spill_gib", 0.0) + engram_gib(key, quant) + RAM_HEADROOM_GIB
 
 
 def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str:
-    """The ladder's default for these cards: its best row that fits the card - whole, or with at most SPILL_GIB of
-    experts on the CPU - else the model's default (UD-Q4_K_XL, the experts that do not fit in RAM)."""
+    """The default of a model with a quant ladder: its default (UD-Q4_K_XL) wherever RAM holds what the card does not
+    - one T4 with 70 % of the experts in pinned RAM writes 43.6 tok/s, the CPU pool keeps this 3B-active MoE fast -
+    else the largest row RAM + VRAM hold, else the largest whole on the card, else the smallest that runs at all."""
+    d = model(key)["default_quant"]
+    if ram_holds(key, d, cards, ram_gb, backend):
+        return d
     rows = sorted(offered(key), key=lambda q: quant_bytes(key, q), reverse=True)
     for q in rows:
-        f = fit(key, q, cards, ram_gb, backend)
-        if f["runs"] and f["where"] != "ssd" and f.get("spill_gib", 0.0) <= SPILL_GIB:
+        if ram_holds(key, q, cards, ram_gb, backend):
             return q
-    return model(key)["default_quant"]
+    whole = [q for q in rows if fit(key, q, cards, ram_gb, backend)["where"] == "vram"]   # (all of it on the card)
+    if whole:
+        return whole[0]
+    runs = [q for q in rows if fit(key, q, cards, ram_gb, backend)["runs"]]
+    return runs[-1] if runs else d
 
 
 def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str | None:

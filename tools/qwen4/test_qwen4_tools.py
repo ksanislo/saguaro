@@ -13,12 +13,20 @@ from unittest import mock
 
 import numpy as np
 
+import importlib.util
+
 HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-sys.path.insert(0, str(HERE.parents[1] / "engines" / "qfn" / "tools"))
 import crosscheck  # noqa: E402
 import make_synthetic as ms  # noqa: E402
-from gguf_reader import GGUFFile  # noqa: E402
+
+# engines/qfn's reader under a name of its own: on sys.path as "gguf_reader" it shadowed tools/gguf_reader.py for
+# the rest of the suite (saguaro.incomplete's header_end)
+_spec = importlib.util.spec_from_file_location("qfn_gguf_reader",
+                                               HERE.parents[1] / "engines" / "qfn" / "tools" / "gguf_reader.py")
+_qfn_reader = sys.modules["qfn_gguf_reader"] = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(_qfn_reader)
+GGUFFile = _qfn_reader.GGUFFile
 
 
 class Synthetic(unittest.TestCase):

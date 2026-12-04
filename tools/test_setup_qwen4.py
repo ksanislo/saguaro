@@ -89,11 +89,11 @@ class Catalog(unittest.TestCase):
         self.assertIn("mmproj-F16.gguf", m["mmproj"]["files"])
 
     def test_architectures_match_the_converter(self):
-        """Every architecture the catalog names is one PR 33626 registers for the qwen4exp converter."""
-        diff = (ROOT / "ref" / "llama-cpp-pr33626.diff").read_text(encoding="utf-8")
+        """Every architecture the catalog names is one llama.cpp PR 33626 registers for the qwen4exp converter."""
+        pr = {"Qwen4ExpForCausalLM", "Qwen4ExpForConditionalGeneration", "Qwen4MoeForCausalLM",
+              "Qwen4MoeForConditionalGeneration", "Qwen4ForCausalLM", "Qwen4ForConditionalGeneration"}
         for m in F.models().values():
-            for a in m["architectures"]:
-                self.assertIn(f'"{a}": "qwen4exp"', diff, a)
+            self.assertLessEqual(set(m["architectures"]), pr, m["name"])
 
 
 class Fit(unittest.TestCase):
@@ -196,7 +196,7 @@ class Ladder(unittest.TestCase):
             f = F.fit("35b-a3b", q, [self.CARDS[card]], 96)
             self.assertTrue(f["runs"] and f["where"] in ("vram", "ram"), (q, f))
             if card >= 12:                                            # (8 GB: the smallest, part of it in RAM)
-                self.assertLessEqual(f["spill_gib"], F.SPILL_GIB, (q, f))
+                self.assertLessEqual(f["spill_gib"], 3.0, (q, f))
             bigger = F.offered("35b-a3b")[F.offered("35b-a3b").index(q) + 1]
             if F.ladder_card("35b-a3b", bigger):                       # (the next row is too big for this card)
                 self.assertTrue(F.fit("35b-a3b", bigger, [self.CARDS[card]], 96)["spill_gib"] > 0, (q, bigger))
@@ -205,14 +205,21 @@ class Ladder(unittest.TestCase):
         for q, card in (("ud-iq3_xxs", 20), ("ud-q6_k", 32)):
             self.assertEqual(F.fit("35b-a3b", q, [self.CARDS[card]], 96)["where"], "vram", q)
 
-    def test_default_per_card(self):
-        want = {8: "ud-q4_k_xl", 12: "ud-iq2_xxs", 16: "ud-iq3_xxs", 20: "ud-iq3_xxs", 24: "ud-q4_k_xl",
-                32: "ud-q6_k"}
-        for card, q in want.items():
-            self.assertEqual(F.best_quant("35b-a3b", [self.CARDS[card]], 96), q, card)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-iq2_m")          # (a Tesla T4)
+    def test_default_is_q4_where_ram_holds_the_rest(self):
+        """UD-Q4_K_XL wherever RAM holds its CPU-side experts + its n-gram table + 8 GB (measured: one T4 with 70 % of
+        the experts in pinned RAM writes 43.6 tok/s); smaller only when RAM is short - then the largest RAM + VRAM
+        hold."""
+        for card in self.CARDS.values():
+            self.assertEqual(F.best_quant("35b-a3b", [card], 96), "ud-q4_k_xl", card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-q4_k_xl")        # (a Tesla T4)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-q4_k_xl")        # (9.9 + 10.7 + 8 GiB fit)
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 24), "ud-iq3_xxs")        # (RAM short: smaller)
+        self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (nothing holds: whole on the card)
         self.assertIsNone(F.best_quant("35b-a3b", [24.0], 32, "metal"))
+        f = F.fit("35b-a3b", "ud-iq3_xxs", [15.0], 24)
+        self.assertGreaterEqual(24, f["spill_gib"] + F.engram_gib("35b-a3b", "ud-iq3_xxs") + F.RAM_HEADROOM_GIB)
 
     def test_q8_0_one_file_table_inside(self):
         f = F.fit("35b-a3b", "q8_0", [23.6], 96)
@@ -236,7 +243,7 @@ class Ladder(unittest.TestCase):
             got = maya.qwen4_choice(args(qwen4_key=None), {}, [{"vram_gb": 15.6}], 96, "cuda")
         rows, default = seen["Which quant?"]
         self.assertEqual(len(rows), 7)
-        self.assertEqual(got, ("35b-a3b", "ud-iq3_xxs"))
+        self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))
         self.assertEqual(rows[default][1], "recommended")
         labels = [r[0] for r in rows]
         self.assertEqual(labels[4], "UD-Q4_K_XL - 36.2 GB download, for 24 GB cards (~5.7 bits a weight)")
@@ -349,7 +356,7 @@ class Setup(unittest.TestCase):
             return default
         with released("27b"), mock.patch.object(maya, "choose", choose):
             got = maya.qwen4_choice(args(), {}, [{"vram_gb": 15}], 64, "cuda")
-        self.assertEqual(got, ("35b-a3b", "ud-iq2_m"))                  # (a 15 GB card: its ladder row)
+        self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))                # (RAM holds the rest: the default)
         self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-27B"])
         rows = seen[1][1]
         self.assertEqual(rows[seen[1][2]][1], "recommended")

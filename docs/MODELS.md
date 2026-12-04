@@ -371,8 +371,10 @@ it stays in RAM / the page cache and never takes VRAM - with too little RAM it i
 repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...) to swap in by hand;
 no quant needs them.
 
-The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`; the default is
-the best row that fits this PC's card, else UD-Q4_K_XL with the experts that do not fit computed on the CPU):
+The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`). The default is
+UD-Q4_K_XL wherever RAM holds the experts the card does not, its n-gram table and 8 GB to spare - the CPU keeps this
+3B-active model fast with most of its experts in RAM (one Tesla T4 with 70 % of them in pinned RAM writes 43.6
+tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold:
 
 | Files | Download | Picked for | Quality |
 | --- | ---: | --- | --- |

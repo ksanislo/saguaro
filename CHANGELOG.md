@@ -42,7 +42,8 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   `saguaro-qfn`'s runtime path, one GPU: `--model qwen4-35b-a3b`, or pick it in the setup's model list. Its quant menu
   has one row per card size - UD-IQ1_M (8 GB), UD-IQ2_XXS (12 GB), UD-IQ2_M (16 GB: Tesla T4, RX 9070 XT),
   UD-IQ3_XXS (20 GB), UD-Q4_K_XL (24 GB: Tesla P40), UD-Q6_K (32 GB) from unsloth's GGUFs, and Q8_0 from ggml-org's -
-  the default is the best one that fits the card (`--qwen4-quant`, `q4` / `q8`, for no question). Each unsloth quant's
+  the default is UD-Q4_K_XL wherever RAM holds what the card does not - one T4 writes 43.6 tokens/s with 70 % of the
+  experts in RAM - a smaller row only when RAM is short (`--qwen4-quant`, `q4` / `q8`, for no question). Each unsloth quant's
   n-gram table (its second file) stays in RAM, never VRAM; the experts that do not fit the card are computed on the
   CPU. Qwen's own chat template: thinking levels xhigh / high (default) / low / off, tool calls, `qwen4` tokenizer.
   Not in yet: MTP drafting, pictures, the BF16 files. Qwen4-27B and a Flash-sized Qwen4 are listed for their release.
