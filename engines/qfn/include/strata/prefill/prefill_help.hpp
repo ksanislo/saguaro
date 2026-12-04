@@ -122,13 +122,14 @@ inline bool helper_within_one_ahead(int64_t last_global, int64_t k) {
 /// run_impl for it, which ends with its compute stream synced (its card idle) and its prompt buffers released, and it
 /// can have started nothing since: the owner's hand-off is the only thing that ever queues work on that card (a decode
 /// turn waits until no stage holds a chunk, SAGUARO_BATCH_READS_DECODE_WINDOWS, and this chunk holds one from its top
-/// until the peer settled below it).  `helper_last_put`: the neighbour's own chunk watermark (DS4's PUT, the chunk its
-/// thread put), `k`: this chunk's index in the same counting - a helper never runs more than one chunk ahead of what
-/// its owner handed it (f548a05 read from the other side), so finishing chunk k-1 means its put reached k-1.  A stage's
-/// first chunk (k = 0) never waits: nothing precedes it.
+/// until the peer settled below it).  `helper_last_put`: the neighbour's own chunk watermark (DS4's PUT, the last chunk
+/// its thread put), `k`: this chunk's index in the same counting - the numeric half of the window IS
+/// helper_within_one_ahead, one source of truth: a helper never runs more than one chunk ahead of what its owner handed
+/// it (f548a05), so having finished chunk k-1 means its put reached k-1.  A stage's first chunk (k = 0) never waits:
+/// nothing precedes it.
 inline bool neighbour_idle_to_lend(bool prev_handoff_done, int64_t helper_last_put, int64_t k) {
     if (!prev_handoff_done) return false;   // still reading the chunk before this one (or its launch is queued)
-    return k <= 0 || helper_last_put >= k - 1;
+    return helper_within_one_ahead(helper_last_put, k);
 }
 
 // ---- which card is idle when ----------------------------------------------------------------------------------
