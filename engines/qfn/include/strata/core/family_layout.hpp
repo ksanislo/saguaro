@@ -27,11 +27,14 @@
 namespace strata::core {
 
 /// Fills `g` (and `top_k`, the experts per token) from the metadata shard `meta`.  False with `err` when the
-/// architecture guard refuses the file or a key has an impossible value.
-inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err) {
-    err = strata::check_architecture(meta);
-    if (!err.empty()) return false;
+/// architecture guard refuses the file or a key has an impossible value.  `compiled_guard` false (the runtime
+/// driver, core/geometry_table.hpp): a qwen4exp file of any shape is read, only the family name is checked.
+inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, int64_t& top_k, std::string& err,
+                               bool compiled_guard = true) {
     const strata::ModelFamily family = strata::model_family(meta);
+    if (compiled_guard || family == strata::ModelFamily::Qwen35Moe) err = strata::check_architecture(meta);
+    else if (family != strata::ModelFamily::Qwen4Exp) err = strata::check_architecture(meta);   // names the arch
+    if (!err.empty()) return false;
     const std::string p = std::string(strata::model_family_arch(family)) + ".";
     g = ModelGeometry{};
     g.family = family;
@@ -74,6 +77,59 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         int64_t nextn = 0;
         num("nextn_predict_layers", nextn);
         if (nextn > 0 && nextn < block_count) block_count -= nextn;
+        // Qwen4 (PR 33626): no experts means a dense SwiGLU FFN of feed_forward_length (a per-layer list must agree)
+        const strata::MetaValue* ec = meta.get(p + "expert_count");
+        const strata::MetaValue* ff = meta.get(p + "feed_forward_length");
+        if ((ec == nullptr || (ec->is_num() && ec->u == 0)) && ff != nullptr) {
+            int64_t w = 0;
+            if (ff->is_num()) w = (int64_t) ff->u;
+            else if (ff->type == strata::MetaType::ARRAY && !ff->items.empty()) {
+                w = (int64_t) ff->items[0].u;
+                for (const strata::MetaValue& it : ff->items)
+                    if ((int64_t) it.u != w) w = -1;
+            }
+            if (w <= 0) {
+                err = meta.path() + ": " + p + "feed_forward_length differs between layers (one FFN width is supported)";
+                return false;
+            }
+            g.n_expert = 0;
+            g.n_expert_used = top_k = 0;
+            g.n_ff = g.n_ff_shexp = w;
+        }
+        num("rope.dimension_count", g.n_rot);
+        num("attention.indexer.top_k", g.idx_top_k);
+        if (const strata::MetaValue* v = meta.get(p + "attention.layer_norm_rms_epsilon"); v && v->is_num())
+            g.rms_eps = v->num();
+        if (const strata::MetaValue* v = meta.get(p + "expert_weights_scale"); v && v->is_num() && v->num() > 0)
+            g.expert_weights_scale = v->num();
+        const strata::MetaValue* pl = meta.get(p + "ple.layers");
+        g.n_ple_layers = pl == nullptr ? 0 : pl->type == strata::MetaType::ARRAY ? (int64_t) pl->count : 1;
+        if (pl && pl->type == strata::MetaType::ARRAY && !pl->items.empty()) g.ple_layer = (int64_t) pl->items[0].u;
+        num("ple.ngram_size", g.ple_ngram);
+        num("ple.heads_per_ngram", g.ple_heads_per_ngram);
+        num("ple.conv_kernel", g.ple_conv);
+        num("embedding_length_per_layer_input", g.ple_dim);
+        num("ple.eos_token_id", g.ple_eos);
+        // the pooling block: the non-zero compress_ratios entries (the trunk's; all equal), each on an attention layer
+        if (const strata::MetaValue* v = meta.get(p + "attention.compress_ratios");
+            v && v->type == strata::MetaType::ARRAY && v->items.size() >= (size_t) (block_count - g.n_mtp_layers)) {
+            const int64_t trunk = block_count - g.n_mtp_layers;
+            int64_t r = 0, iv = g.qsa_interval;
+            num("full_attention_interval", iv);
+            for (int64_t l = 0; l < trunk; ++l) {
+                const int64_t x = (int64_t) v->items[(size_t) l].u;
+                if (x == 0) continue;
+                if ((r != 0 && x != r) || iv < 2 || l % iv != iv - 1) r = -1;
+                if (r >= 0) r = x;
+                if (r < 0) break;
+            }
+            if (r < 0) {
+                err = meta.path() + ": " + p + "attention.compress_ratios is not one pooling block on every "
+                      "full_attention_interval-th layer (an irregular layer_types list is not supported)";
+                return false;
+            }
+            if (r > 0) g.idx_block = r;
+        }
     }
     g.n_layers = block_count - g.n_mtp_layers;
     g.ssm_conv_channels = 2 * g.ssm_state_size * g.ssm_k_heads + g.ssm_value_dim;
@@ -86,9 +142,10 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
         err = buf;
         return false;
     };
-    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || g.n_expert <= 0 ||
-        top_k <= 0 || top_k > g.n_expert || g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 ||
-        g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 || g.qsa_interval < 2)
+    const bool moe_ok = g.is_dense() ? top_k == 0 : (g.n_expert > 0 && top_k > 0 && top_k <= g.n_expert);
+    if (g.n_layers <= 0 || g.n_embd <= 0 || g.n_head <= 0 || g.n_head_kv <= 0 || g.head_dim <= 0 || !moe_ok ||
+        g.n_ff <= 0 || g.ssm_state_size <= 0 || g.ssm_k_heads <= 0 || g.ssm_v_heads <= 0 || g.ssm_d_conv <= 0 ||
+        g.qsa_interval < 2)
         return bad("a geometry key is zero or out of range");
     if (value_length >= 0 && value_length != key_length) return bad("attention.key_length != attention.value_length");
     if (g.ssm_value_dim != g.ssm_state_size * g.ssm_v_heads) return bad("ssm.inner_size != ssm.state_size * ssm.time_step_rank");
@@ -102,7 +159,20 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    const ModelGeometry c;
+    ModelGeometry c;
+    // the second compiled indexer (Qwen4: 256 wide; the wide scorer takes 4 / 8 / 16 heads): the first pair as the default
+    if (compiled_indexer_ok(g.idx_key_dim, g.idx_q_heads)) {
+        c.idx_key_dim = g.idx_key_dim;
+        c.idx_q_heads = g.idx_q_heads;
+    }
+    if (g.is_dense()) return "the model is dense (no experts), this engine's kernels are built for a MoE";
+    // the prompt and verify paths fix top-10 over at most 512 experts (prefill.cpp K / NE, verify.cpp ss.k == 10)
+    if (g.family == c.family && (g.n_expert_used != 10 || g.n_expert > 512)) {
+        char buf[200];
+        std::snprintf(buf, sizeof buf, "expert_used_count is %lld of %lld experts, this engine's prompt and verify paths take "
+                      "10 of at most 512", (long long) g.n_expert_used, (long long) g.n_expert);
+        return buf;
+    }
     if (g.family != c.family)
         return std::string("the model is ") + strata::model_family_title(g.family) + ", this engine's kernels are built "
                "for " + strata::model_family_title(c.family);
@@ -130,7 +200,23 @@ inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
         {"expert_feed_forward_length", g.n_ff, c.n_ff},
         {"expert_shared_feed_forward_length", g.n_ff_shexp, c.n_ff_shexp},
         {"the in-file MTP layers", g.n_mtp_layers, c.n_mtp_layers},
+        {"rope.dimension_count", g.n_rot, c.n_rot},
+        {"the pooling block (attention.compress_ratios)", g.idx_block, c.idx_block},
+        {"attention.indexer.top_k", g.idx_top_k, c.idx_top_k},
     };
+    if (g.n_ple_layers > 0) {   // the PLE structure kernels/ngram.hpp fixes (the hash constants are read from the file)
+        const F pf[] = {{"ple.layers[0]", g.ple_layer, c.ple_layer}, {"ple.ngram_size", g.ple_ngram, c.ple_ngram},
+                        {"ple.heads_per_ngram", g.ple_heads_per_ngram, c.ple_heads_per_ngram},
+                        {"ple.conv_kernel", g.ple_conv, c.ple_conv}, {"embedding_length_per_layer_input", g.ple_dim, c.ple_dim},
+                        {"ple.eos_token_id", g.ple_eos, c.ple_eos}, {"the PLE layer count", g.n_ple_layers, 1}};
+        for (const F& f : pf)
+            if (f.got != f.want) {
+                char buf[256];
+                std::snprintf(buf, sizeof buf, "%s is %lld, this engine's PLE kernels are built for %lld", f.what,
+                              (long long) f.got, (long long) f.want);
+                return buf;
+            }
+    }
     for (const F& f : fields)
         if (f.got != f.want) {
             char buf[256];
@@ -161,15 +247,22 @@ inline std::vector<TensorWant> layer_tensors(const ModelGeometry& g, int64_t lay
     const int64_t N = g.n_embd, NE = g.n_expert, FF = g.n_ff, FS = g.n_ff_shexp;
     std::vector<TensorWant> t;
     auto add = [&](const char* s, std::vector<int64_t> shape) { t.push_back({s, std::move(shape)}); };
-    // MoE, every layer (the MTP block's too)
-    add("ffn_gate_inp.weight", {N, NE});
-    add("ffn_gate_inp_shexp.weight", {N});
-    add("ffn_gate_shexp.weight", {N, FS});
-    add("ffn_up_shexp.weight", {N, FS});
-    add("ffn_down_shexp.weight", {FS, N});
-    add("ffn_gate_exps.weight", {N, FF, NE});
-    add("ffn_up_exps.weight", {N, FF, NE});
-    add("ffn_down_exps.weight", {FF, N, NE});
+    if (g.is_dense()) {
+        // Qwen4 dense: a plain SwiGLU FFN (llama.cpp's build_ffn SILU PAR), no router
+        add("ffn_gate.weight", {N, FF});
+        add("ffn_up.weight", {N, FF});
+        add("ffn_down.weight", {FF, N});
+    } else {
+        // MoE, every layer (the MTP block's too)
+        add("ffn_gate_inp.weight", {N, NE});
+        add("ffn_gate_inp_shexp.weight", {N});
+        add("ffn_gate_shexp.weight", {N, FS});
+        add("ffn_up_shexp.weight", {N, FS});
+        add("ffn_down_shexp.weight", {FS, N});
+        add("ffn_gate_exps.weight", {N, FF, NE});
+        add("ffn_up_exps.weight", {N, FF, NE});
+        add("ffn_down_exps.weight", {FF, N, NE});
+    }
     if (g.has_hyper_connections()) {
         // gated residual (Flash-Next): `gr_read` transposes, so the file's orientation is [hc_dim, hc_lr] / [hc_lr, hc_dim]
         const int64_t H = g.hc_dim();
@@ -251,6 +344,24 @@ inline bool check_gguf_layout(const strata::GgufModel& m, const ModelGeometry& g
         size_t s = 0;
         const strata::TensorInfo* t = m.find(name, &s);
         if (!t) {
+            // llama.cpp's merged forms (Unsloth's Qwen4 files): [a | b] rows in one tensor of the same input width
+            static const char* const merged[][3] = {
+                {"hc_attn_down.weight", "hc_attn_inject.weight", "hc_attn_down_inject.weight"},
+                {"hc_ffn_down.weight", "hc_ffn_inject.weight", "hc_ffn_down_inject.weight"},
+                {"attn_qkv.weight", "attn_gate.weight", "attn_qkv_gate.weight"},
+                {"ssm_beta.weight", "ssm_alpha.weight", "ssm_beta_alpha.weight"}};
+            for (const auto& mg : merged)
+                for (int k = 0; k < 2; ++k) {
+                    const std::string part = mg[k];
+                    if (name.size() <= part.size() || name.compare(name.size() - part.size(), part.size(), part) != 0) continue;
+                    const std::string mname = name.substr(0, name.size() - part.size()) + mg[2];
+                    const strata::TensorInfo* mt = m.find(mname, &s);
+                    if (mt && !mt->shape.empty() && !shape.empty() && mt->shape[0] == (uint64_t) shape[0]) {
+                        named.insert(mname);
+                        ++n;
+                        return true;
+                    }
+                }
             err = "missing " + name;
             return false;
         }

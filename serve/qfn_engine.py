@@ -3514,8 +3514,9 @@ def apply_ready_timeout(cfg: dict) -> None:
 
 def layer_split_of(cfg: dict) -> bool:
     """Several GPUs in the config are a layer split, unless the args put the later card(s) to another use: with
-    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665)."""
-    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"]
+    --peer-device the second card is an expert-cache tier, and the engine refuses that beside --layer-split (#665);
+    with --split-gpus the runtime driver (a dense Qwen4) splits the layers itself and takes no --layer-split."""
+    return len(gpu_list(cfg)) > 1 and "--peer-device" not in cfg["args"] and "--split-gpus" not in cfg["args"]
 
 _CARD_CLASS: list = []
 def drafting_card_class() -> str:

@@ -64,6 +64,45 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     }
 }
 
+// Qwen4's indexer (a second compiled width): block_scores_kernel for D-wide keys and HEADS query heads, each lane D / 32
+// values as float4s, the heads' ReLU'd dots summed in head order.  Flash-Next's 128 x 4 keeps the kernels above.
+template <int D, int HEADS>
+__global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_wide_kernel(const float* __restrict__ pooled,
+                                                                             const float* __restrict__ dead,
+                                                                             const float* __restrict__ q_idx,
+                                                                             const int32_t* __restrict__ steps,
+                                                                             int64_t max_blocks, float* __restrict__ out) {
+    constexpr int V4 = D / 128;   // float4s a lane
+    const int64_t qi = blockIdx.y;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    const int64_t b = (int64_t) blockIdx.x * SCORE_WARPS + (threadIdx.x >> 5);
+    if (b > n_bid || b >= max_blocks) return;
+    const int lane = threadIdx.x & 31;
+    const float* key = (b == n_bid) ? dead : pooled + b * D;
+    float4 k4[V4];
+#pragma unroll
+    for (int v = 0; v < V4; ++v) k4[v] = *reinterpret_cast<const float4*>(key + (v * 32 + lane) * 4);
+    const float* q = q_idx + qi * HEADS * D;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < HEADS; ++h) {
+        float d = 0.0f;
+#pragma unroll
+        for (int v = 0; v < V4; ++v) {
+            const float4 q4 = *reinterpret_cast<const float4*>(q + h * D + (v * 32 + lane) * 4);
+            d += k4[v].x * q4.x + k4[v].y * q4.y + k4[v].z * q4.z + k4[v].w * q4.w;
+        }
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0) {
+        if (b == n_bid && n_kv % R != 0) score += 1e9f;
+        out[qi * max_blocks + b] = score;
+    }
+}
+
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
                                                             int64_t cap, int32_t* __restrict__ ids) {
@@ -1733,10 +1772,39 @@ bool scores_early_exit() {
 }
 }  // namespace
 
+/// The second compiled width: true when `s` is not Flash-Next's 128 x 4 indexer (then the wide scorer runs).
+static bool wide_indexer(const QsaShapes& s) { return s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS; }
+/// block_scores_wide_kernel for (256 | 128) x (4 | 8 | 16); false for any other indexer shape.
+static bool scores_wide(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                        int64_t max_blocks, const QsaShapes& s, float* scores, cudaStream_t st, int64_t reach) {
+    const dim3 grid((unsigned) ((reach + SCORE_WARPS - 1) / SCORE_WARPS), (unsigned) nq);
+#define QSA_WIDE(DD, HH)                                                                                              \
+    if (s.idx_dim == DD && s.idx_n_head == HH) {                                                                      \
+        block_scores_wide_kernel<DD, HH><<<grid, SCORE_WARPS * 32, 0, st>>>(pooled, dead, q_idx, steps, max_blocks, scores); \
+        return true;                                                                                                  \
+    }
+    QSA_WIDE(256, 4) QSA_WIDE(256, 8) QSA_WIDE(256, 16) QSA_WIDE(128, 8) QSA_WIDE(128, 16)
+#undef QSA_WIDE
+    return false;
+}
+static void scores_wide_or_die(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                               int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t reach,
+                               const char* who) {
+    if (s.idx_block != R || nq > 65535 ||
+        !scores_wide(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, (cudaStream_t) stream, reach)) {
+        std::fprintf(stderr, "%s: unsupported indexer geometry (%lld x %lld, block %lld)\n", who, (long long) s.idx_dim,
+                     (long long) s.idx_n_head, (long long) s.idx_block);
+        std::exit(1);
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "%s (wide): %s\n", who, cudaGetErrorString(e)); std::exit(1); }
+}
+
 bool qsa_block_scores_slots(const float* const* pooled, const float* const* dead, const float* q_idx,
                             const int32_t* steps, int64_t nq, int64_t max_blocks, const QsaShapes& s, float* scores,
                             void* stream) {
     if (nq <= 0) return true;
+    if (wide_indexer(s)) return false;   // (the caller loops the single-query call)
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R) {
         std::fprintf(stderr, "qsa_block_scores_slots: unsupported indexer geometry\n");
         std::exit(1);
@@ -1887,6 +1955,11 @@ bool scores_halve_on() {
 void qsa_block_scores(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                       int64_t max_blocks, const QsaShapes& s, float* scores, void* stream, int64_t active_blocks) {
     if (nq <= 0) return;
+    if (wide_indexer(s)) {
+        scores_wide_or_die(pooled, dead, q_idx, steps, nq, max_blocks, s, scores, stream,
+                           active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks, "qsa_block_scores");
+        return;
+    }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > 65535) {
         std::fprintf(stderr, "qsa_block_scores: unsupported indexer geometry\n");
         std::exit(1);
@@ -1988,6 +2061,12 @@ bool qsa_block_scores_rows(const float* pooled, const float* dead, const float* 
 void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const int32_t* steps, int64_t nq,
                            int64_t max_blocks, const QsaShapes& s, float* scores, void* stream) {
     if (nq <= 0) return;
+    if (wide_indexer(s) && rows.n == nq) {   // one launch per query, its own keys
+        for (int64_t i = 0; i < nq; ++i)
+            scores_wide_or_die(rows.pooled[i], rows.dead[i], q_idx + i * s.idx_n_head * s.idx_dim, steps + i * kStepCount, 1,
+                               max_blocks, s, scores + i * max_blocks, stream, max_blocks, "qsa_block_scores_rows");
+        return;
+    }
     if (s.idx_dim != IDX_DIM || s.idx_n_head != IDX_HEADS || s.idx_block != R || nq > MQ || rows.n != nq) {
         std::fprintf(stderr, "qsa_block_scores_rows: unsupported geometry\n");
         std::exit(1);

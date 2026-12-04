@@ -8,7 +8,7 @@ from __future__ import annotations
 import unittest
 from unittest import mock
 
-from serve.server import engine_args, parallel_args
+from serve.server import engine_args, layer_split_of, parallel_args
 
 
 def cfg(**kw):
@@ -42,6 +42,19 @@ class Q36Config(unittest.TestCase):
     def test_an_explicit_batch_in_the_args_wins(self):
         c = cfg(parallel=4, args=cfg()["args"] + ["--batch", "2"])
         self.assertEqual(parallel_args(c, c["args"]), [])
+
+
+class Qwen4SplitConfig(unittest.TestCase):
+    """A dense Qwen4 over several cards: the runtime driver's own --split-gpus, never the compiled engine's --layer-split."""
+    def test_split_gpus_is_not_a_layer_split(self):
+        c = cfg(arch="qwen4exp", gpu=[0, 1], args=["--native", "/m/Qwen4-27B-Q4_K_M.gguf", "--split-gpus", "2"])
+        self.assertFalse(layer_split_of(c))
+        self.assertNotIn("--layer-split", engine_args(c))
+
+    def test_two_cards_without_it_stay_a_layer_split(self):
+        c = cfg(arch="qwen4exp", gpu=[0, 1], args=["--native", "/m/Qwen4-Flash.gguf"])
+        self.assertTrue(layer_split_of(c))
+        self.assertIn("--layer-split", engine_args(c))
 
 
 if __name__ == "__main__":

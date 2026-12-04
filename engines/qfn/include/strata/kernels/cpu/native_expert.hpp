@@ -66,4 +66,8 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
 void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const* hq, int nt, float* const* out,
                       int r0, int r1);
 
+/// n values of one row of a GGUF tensor of `type` to f32 (ggml's own to_float); false for a type ggml has no
+/// dequantizer for or n not a whole number of its blocks.
+bool native_row_to_f32(int type, const void* row, float* out, int64_t n);
+
 }  // namespace strata::kernels::cpu

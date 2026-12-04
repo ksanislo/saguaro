@@ -139,6 +139,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #endif
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
+#include "strata/core/geometry_table.hpp"
 #if defined(SAGUARO_HAVE_QWEN35)
 #include "strata/qwen35/engine.hpp"
 #endif
@@ -566,6 +567,7 @@ struct Options {
     /// are wrong; if it disagrees, the head is wrong.  Nothing else in the engine can be split that cheaply.
     std::string ple_gguf;              // the ORIGINAL second GGUF shard: the PLE table is not in the pack
     bool no_ple = false;              // explicit diagnostic ablation; never a normal inference default
+    bool ple_absent = false;          // the --native file has no PLE (Qwen4): no_ple set for it, not an ablation
     bool stream_token = false;        // R2.6 experiment: ordered work on the session stream
     bool check_logits = false;        // optional full-vocabulary finite scan
     bool gr_fp32_activations = false;  // pinned CUDA single-token BF16 activation contract
@@ -2959,6 +2961,15 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+    // `--print-path GGUF`: which engine path runs the file (compiled / runtime / refused + why), headers only
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--print-path") == 0) {
+#if defined(SAGUARO_HAVE_QWEN35)
+            return strata::core::print_geometry_path(argv[i + 1], true, stdout);
+#else
+            return strata::core::print_geometry_path(argv[i + 1], false, stdout);
+#endif
+        }
 #if defined(SAGUARO_HAVE_QWEN35)
     // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
     // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
@@ -2969,6 +2980,16 @@ int main(int argc, char** argv) {
         try {
             const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
             qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
+            if (strata::model_family(meta) == strata::ModelFamily::Qwen4Exp) {
+                // Qwen4 at a size the compiled kernels are not built for runs on the runtime driver (geometry_table.hpp)
+                strata::core::ModelGeometry g4;
+                int64_t k4 = 0;
+                const strata::core::GeometryChoice c = strata::core::choose_geometry_for(meta, g4, k4);
+                qwen35 = c.path == strata::core::GeometryPath::Runtime;
+                if (c.path != strata::core::GeometryPath::Compiled || !c.why.empty())
+                    std::fprintf(stderr, "saguaro: %s -> %s%s%s\n", strata::core::describe_geometry(g4, k4).c_str(),
+                                 strata::core::geometry_path_name(c.path), c.why.empty() ? "" : ": ", c.why.c_str());
+            }
         } catch (const std::exception&) {
             // not readable here: the normal path below reports it
         }
@@ -3830,12 +3851,18 @@ int main(int argc, char** argv) {
                 const strata::GgufModel model(o.native_shards);
                 size_t at = 0;
                 if (model.find("per_layer_token_embd.weight", &at) != nullptr) o.ple_gguf = o.native_shards[at];
+                // Qwen4 (PR 33626): PLE is optional; a file without the key and the table runs with the PLE layer off
+                else if (model.meta().get("qwen4exp.ple.layers") == nullptr) {
+                    o.no_ple = o.ple_absent = true;
+                    std::fprintf(stderr, "saguaro generate: --native %s carries no PLE n-gram embeddings (Qwen4): the "
+                                         "PLE layer is off\n", o.native_preset.c_str());
+                }
             }
         } catch (const std::exception& e) {
             std::fprintf(stderr, "saguaro generate: --native %s: %s\n", o.native_preset.c_str(), e.what());
             return 2;
         }
-        if (o.no_ple || o.ple_gguf.empty()) {
+        if ((o.no_ple && !o.ple_absent) || o.ple_gguf.empty() != o.ple_absent) {
             std::fprintf(stderr, "saguaro generate: --native requires --ple-gguf (the PLE key is native too), and no "
                                  "shard of the model holds per_layer_token_embd.weight\n");
             return 2;
@@ -3845,6 +3872,7 @@ int main(int argc, char** argv) {
         o.native_bf16 = o.native_bf16_extra = true;
         o.native_ple_key = o.native_moe_combine = o.native_gdn = o.native_router = true;
         o.native_qsa = o.native_qsa_indexer = o.native_rope = o.native_ple_postops = true;
+        if (o.no_ple) o.native_ple_key = o.native_ple_postops = false;   // a PLE-less Qwen4 file
         if (o.native_head_gguf.empty()) o.native_head_gguf = o.native_preset;
         if (o.native_dense_gguf.empty()) {
             // every shard of the model (<name>-0000N-of-0000M.gguf beside --native), then the PLE shard: a split
@@ -4787,6 +4815,25 @@ int main(int argc, char** argv) {
         }
         ss.ple.w.conv1d_f16 = (const uint16_t*) wc->data;
         ss.ple.consts = strata::kernels::ple_artifact_consts();
+        // a Qwen4 file carries its own hash constants (the same structure, checked by compiled_geometry_mismatch): use them
+        try {
+            const strata::GgufFile pm(o.native_shards.front());
+            auto take = [&](const char* key, uint64_t* dst, int n) {
+                const strata::MetaValue* v = pm.get(std::string("qwen4exp.") + key);
+                if (!v || v->type != strata::MetaType::ARRAY || (int) v->items.size() < n) return false;
+                for (int i = 0; i < n; ++i) dst[i] = v->items[(size_t) i].u;
+                return true;
+            };
+            strata::kernels::PleConsts fc = ss.ple.consts;
+            if (take("ple.layer_multipliers", fc.mult, strata::kernels::NGRAM_SIZE) &&
+                take("ple.head_vocab_sizes", fc.vocab, strata::kernels::PLE_N_HEADS) &&
+                take("ple.head_offsets", fc.offset, strata::kernels::PLE_N_HEADS)) {
+                if (std::memcmp(&fc, &ss.ple.consts, sizeof fc) != 0)
+                    std::fprintf(stderr, "saguaro generate: the model's PLE hash constants differ from Flash-Next's: using the "
+                                         "file's\n");
+                ss.ple.consts = fc;
+            }
+        } catch (const std::exception&) {}
         if (o.ple_delay_us > 0) ple_table.set_injected_delay_us(o.ple_delay_us);
         ss.ple.table = &ple_table;
         ss.ple.token = &ss.ple_token;
@@ -6257,7 +6304,9 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static const strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry{};
+    draft_geometry.idx_key_dim = g.idx_key_dim;   // the trunk's indexer (Qwen4: 256 wide); the rest canonical
+    draft_geometry.idx_q_heads = g.idx_q_heads;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
     if (!o.mtp.empty()) {
         if (o.spec < 2) {
@@ -26550,6 +26599,24 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool adapt_ok = true;
             if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_iv(rounds)) == 0)
                 adapt_thr = std::thread([&] { strata::platform::name_this_thread("saguaro-adapt"); strata::aux_cpus::pin_current_thread(); adapt_ok = adapt(); });
+            if (dump != nullptr) {
+                // --dump-logits on a native pack: the window's rows of the tokens this round emits (row i is the
+                // greedy decode's logits at that position), max_new rows in all
+                std::vector<float> row((size_t) ver.vocab());
+                for (int i = 0; i <= a && (int64_t) produced.size() + i < max_new; ++i) {
+                    if (!hdr_written) {
+                        hdr[0] = (int32_t) ver.vocab();
+                        hdr[1] = (int32_t) max_new;
+                        hdr_written = std::fwrite(hdr, sizeof hdr, 1, dump) == 1;
+                    }
+                    if (!ver.copy_logits(i, row.data()) || std::fwrite(row.data(), sizeof(float), row.size(), dump) != row.size()) {
+                        std::fprintf(stderr, "saguaro generate: cannot write the logits dump\n");
+                        return 1;
+                    }
+                    if (o.stop_eos && std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outv[(size_t) i]) != o.eos_ids.end())
+                        break;
+                }
+            }
             strata::core::progress_at("spec loop: commit", (int64_t) T);
             if (!ver.commit(a + 1, err)) {
                 if (adapt_thr.joinable()) adapt_thr.join();
