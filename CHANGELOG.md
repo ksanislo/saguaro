@@ -28,6 +28,10 @@ Qwen4 pipelines several conversations through the cards of a split, drafts faste
 - **Context that grows in steps on the Mac:** 32K, 64K, 128K, ... each with its own expert placement - short chats keep every expert on the GPU
   (UD-Q4_K_XL on an M2 Max 32 GB: 48.0 tokens/s at a short chat, was 38.7); UD-Q4_K_XL at 256K is offered with a swap warning.
 
+**Inkling 2 Mini (Mac)**
+- **Prompt reading about 3.4x faster** (community contribution): 64x32 matrix-unit tiles for the dense and expert products, attention on the
+  matrix units, a 512-token chunk by default; M2 Max UD-Q4_K_XL 8K prompts 127 -> 442 tokens/s, writing 33.4.
+
 **Pascal (issue #1)**
 - The setup builds for a Tesla P40 by itself (CUDA 12.x, sm_61, the CPU ISA floor on CPUs without AVX2, g++-12); `--report` names a hand-built
   engine; old `.tmp` files a killed server left in the sessions folder are cleaned at start; the weight arena waits for a just-exited process's memory.
