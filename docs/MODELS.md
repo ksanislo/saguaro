@@ -414,7 +414,7 @@ the experts that do not fit computed on the CPU from RAM; slow (SSD): some exper
   while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
   a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
   linear-attention output gate to SiLU.
-- **What it needs:** its context menu: 32768 to 1048576 tokens, 65536 by default (its native 1M). Linux, NVIDIA (one
+- **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M); by default the largest up to 262144 whose K/V fits the card beside the model - the runtime path sets the whole context's K/V aside on the card at load (about 46 KB a position: 12 GB at 256K, so a 16 GB card gets 256K and keeps fewer experts in VRAM). Linux, NVIDIA (one
   GPU for the 35B) or one AMD GPU; no Mac engine for it yet.
 - **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
   `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /

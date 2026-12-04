@@ -9747,6 +9747,14 @@ def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None,
     return qfn_vision_reader(a, pc, meta, llama)
 
 
+def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
+    """The setup's context line: the size and, on the runtime path, why - its K/V is set aside on the card at load."""
+    line = f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "")
+    if runtime:
+        line += f" (the K/V is set aside up front: {Q4F.kv_set_aside_gib(ctx) * 1.073741824:.0f} GB of this card)"
+    return line
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
                        mmproj: Path | None = None, vexe: Path | None = None) -> Path:
@@ -9885,8 +9893,11 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
-    ctx = choose_context(a, prev_ctx, cat["contexts"], cat["default_context"])
-    ok(f"context: {ctx} tokens")
+    best = max([float(g.get("vram_gb") or 0) for g in pc["gpus"]] or [0.0])
+    aside = bool(e.get("kv_set_aside"))
+    rec = Q4F.default_context(m, q, [best]) if aside else 65536
+    ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
+    ok(qwen4_context_line(ctx, rec, aside))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = models / e["name"]

@@ -104,7 +104,7 @@ class Fit(unittest.TestCase):
         self.assertIn("computed on the CPU", f["why"])
         self.assertIn("n-gram table in RAM", f["why"])
         self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "ram")   # (the second card idle)
-        self.assertEqual(F.fit("35b-a3b", "ud-iq2_xxs", [15.0], 64)["where"], "vram")       # (a 16 GB card's own)
+        self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
     def test_engram_table_is_ram_not_vram(self):
         """The n-gram table never costs VRAM; short of RAM it is read from the SSD on demand (still runs)."""
@@ -166,7 +166,7 @@ class Fit(unittest.TestCase):
 
     def test_best_quant(self):
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 96), "ud-q4_k_xl")   # (the default: larger only by choice)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")   # (16 GB of RAM: all on the card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq1_m")     # (16 GB of RAM: all on the card)
         self.assertEqual(F.best_quant("27b", [15.0] * 2, 64), "q4_k_m")
         self.assertEqual(F.best_quant("27b", [24.0], 32), "q4_k_m")   # (its default; Q6_K by choice)
         self.assertIsNone(F.best_quant("27b", [8.0], 32))
@@ -195,15 +195,16 @@ class Ladder(unittest.TestCase):
                 continue
             f = F.fit("35b-a3b", q, [self.CARDS[card]], 96)
             self.assertTrue(f["runs"] and f["where"] in ("vram", "ram"), (q, f))
-            if card >= 12:                                            # (8 GB: the smallest, part of it in RAM)
-                self.assertLessEqual(f["spill_gib"], 3.0, (q, f))
+            if card >= 16:                                            # (smaller cards: part of it in RAM)
+                self.assertLessEqual(f["spill_gib"], 0.25 * f["weights_gib"], (q, f))   # (most of it on the card)
             bigger = F.offered("35b-a3b")[F.offered("35b-a3b").index(q) + 1]
             if F.ladder_card("35b-a3b", bigger):                       # (the next row is too big for this card)
                 self.assertTrue(F.fit("35b-a3b", bigger, [self.CARDS[card]], 96)["spill_gib"] > 0, (q, bigger))
 
-    def test_whole_on_the_card_where_the_ladder_says(self):
+    def test_nearly_whole_on_the_card_where_the_ladder_says(self):
+        """At 64K the fp32 K/V (2.8 GiB) beside it: at most about a GB of experts on the CPU."""
         for q, card in (("ud-iq3_xxs", 20), ("ud-q6_k", 32)):
-            self.assertEqual(F.fit("35b-a3b", q, [self.CARDS[card]], 96)["where"], "vram", q)
+            self.assertLessEqual(F.fit("35b-a3b", q, [self.CARDS[card]], 96)["spill_gib"], 1.5, q)
 
     def test_default_is_q4_where_ram_holds_the_rest(self):
         """UD-Q4_K_XL wherever RAM holds its CPU-side experts + its n-gram table + 8 GB (measured: one T4 with 70 % of
@@ -212,14 +213,15 @@ class Ladder(unittest.TestCase):
         for card in self.CARDS.values():
             self.assertEqual(F.best_quant("35b-a3b", [card], 96), "ud-q4_k_xl", card)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-q4_k_xl")        # (a Tesla T4)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-q4_k_xl")        # (9.9 + 10.7 + 8 GiB fit)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 48), "ud-q4_k_xl")        # (at 256K: 21 + 10.7 + 8 GiB)
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 24), "ud-iq3_xxs")        # (RAM short: smaller)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-iq2_m")          # (RAM short at 256K: smaller)
         self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (nothing holds: whole on the card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq1_m")          # (nothing holds: whole on the card)
         self.assertIsNone(F.best_quant("35b-a3b", [24.0], 32, "metal"))
-        f = F.fit("35b-a3b", "ud-iq3_xxs", [15.0], 24)
-        self.assertGreaterEqual(24, f["spill_gib"] + F.engram_gib("35b-a3b", "ud-iq3_xxs") + F.RAM_HEADROOM_GIB)
+        q = F.best_quant("35b-a3b", [15.0], 32)
+        f = F.fit("35b-a3b", q, [15.0], 32, ctx=F.default_context("35b-a3b", q, [15.0]))
+        self.assertGreaterEqual(32, f["spill_gib"] + F.engram_gib("35b-a3b", q) + F.RAM_HEADROOM_GIB)
 
     def test_q8_0_one_file_table_inside(self):
         f = F.fit("35b-a3b", "q8_0", [23.6], 96)
@@ -250,7 +252,7 @@ class Ladder(unittest.TestCase):
         self.assertEqual(labels[6], "Q8_0 - 61.4 GB download, the most accurate, experts beside the card in RAM "
                                     "(KLD 0.036 (94.0 % same top token, ggml-org's README))")
         self.assertIn("for 8 GB cards", labels[0])
-        self.assertEqual(rows[1][1], "all of it on this card")                    # (UD-IQ2_XXS on 16 GB)
+        self.assertEqual(rows[0][1], "all of it on this card")                    # (UD-IQ1_M on 16 GB)
 
     def test_flag(self):
         self.assertEqual(maya.qwen4_choice(args(qwen4_quant="q8"), {}, [], 0, "cuda"), ("35b-a3b", "q8_0"))
@@ -289,6 +291,28 @@ class Bench(unittest.TestCase):
         self.assertEqual(cmd[:3], ["/s/build/qfn/saguaro-qfn", "--serve", "--native"])
         self.assertNotIn("--pack", cmd)
         self.assertEqual(maya.bench_model_name(self.CFG), "Qwen4-35B-A3B-UD-Q4_K_XL UD-Q4_K_XL")
+
+
+class Context(unittest.TestCase):
+    """The runtime path sets the K/V of the whole --max-context aside on the card at load (fp32 + the indexer keys,
+    the catalog's one figure): the default context is the largest of the menu up to 256K that fits beside the
+    model's resident part."""
+
+    def test_one_figure(self):
+        self.assertEqual(F.catalog()["kv_bytes_position"], 46080)
+        self.assertAlmostEqual(F.kv_set_aside_gib(262144), 11.25)
+        with mock.patch.object(F, "catalog", lambda: {**json.loads(F.CATALOG.read_text()), "kv_bytes_position": 11520}):
+            self.assertAlmostEqual(F.kv_set_aside_gib(262144), 2.8125)    # (an int8 K/V: only this figure changes)
+
+    def test_default_per_card(self):
+        for vram, want in ((7.6, 65536), (11.6, 131072), (15.0, 262144), (23.6, 262144), (47.6, 262144)):
+            self.assertEqual(F.default_context("35b-a3b", "ud-q4_k_xl", [vram]), want, vram)
+        self.assertEqual(F.default_context("35b-a3b", "ud-q4_k_xl", [4.0]), 32768)   # (none fits: the smallest)
+
+    def test_setup_line(self):
+        self.assertEqual(maya.qwen4_context_line(262144, 262144, True),
+                         "context: 256K (recommended) (the K/V is set aside up front: 12 GB of this card)")
+        self.assertEqual(maya.qwen4_context_line(65536, 262144, False), "context: 64K")
 
 
 class Names(unittest.TestCase):
@@ -360,7 +384,7 @@ class Setup(unittest.TestCase):
         self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-27B"])
         rows = seen[1][1]
         self.assertEqual(rows[seen[1][2]][1], "recommended")
-        self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ2_XXS"], "all of it on this card")
+        self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
 
     def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
               pictures=False, backend="cuda", **kw):

@@ -145,6 +145,26 @@ def kv_layers(key: str) -> int:
     return max(1, int(g.get("num_hidden_layers", 48)) // int(g.get("full_attention_interval", 4)))
 
 
+def kv_set_aside_gib(ctx: int) -> float:
+    """The K/V the runtime path sets aside on the card for a --max-context of ctx (the catalog's kv_bytes_position)."""
+    return catalog()["kv_bytes_position"] * ctx / GIB
+
+
+def resident_gib(key: str, quant: str, gguf: Path | None = None) -> float:
+    """What the card holds beside the K/V and the experts: the dense part, the activations and the reserve."""
+    return weights_gib(key, quant, gguf) * dense_fraction(key) + ACTIVATIONS_GIB + RESERVE_GIB
+
+
+def default_context(key: str, quant: str, cards: list) -> int:
+    """The largest of the context menu up to "context_aim" (256K) whose K/V fits the best card beside the model's
+    resident part; the menu's smallest where none does."""
+    cat = catalog()
+    vram = max([float(c) for c in cards] or [0.0])
+    room = vram - resident_gib(key, quant)
+    fits = [c for c in cat["contexts"] if c <= cat["context_aim"] and kv_set_aside_gib(c) <= room]
+    return max(fits) if fits else min(cat["contexts"])
+
+
 def kv_gib(key: str, tokens: int) -> float:
     return kv_layers(key) * KV_BYTES_LAYER * tokens / GIB
 
@@ -216,7 +236,7 @@ def peer_group(cards: list, numa_of) -> list:
     return best_cards(best, len(best))
 
 
-def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int = 65536,
+def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
         gguf: Path | None = None, path: str | None = None) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
@@ -232,7 +252,12 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
         return {**out, "runs": False, "where": None, "why": "no GPU"}
     n = len(cards)
     dense = w * dense_fraction(key)
-    kv = kv_gib(key, min(ctx, KV_RESIDENT))
+    ctx = ctx or 65536                                 # (the cards' quant rows are judged at 64K)
+    if runtime(key, path) and m.get("kv_set_aside"):   # (the runtime path: all of ctx's K/V on the card)
+        kv = kv_set_aside_gib(ctx)
+    else:
+        kv = kv_gib(key, min(ctx, KV_RESIDENT))
+    out["ctx"] = ctx
     need = dense / n + kv / n + ACTIVATIONS_GIB + RESERVE_GIB
     out["per_card_gib"] = round(need, 1)
     small = min(cards)
@@ -293,8 +318,10 @@ RAM_HEADROOM_GIB = 8.0                                # (RAM left beside the CPU
 
 
 def ram_holds(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda") -> bool:
-    """The quant runs here with its CPU-side experts and its n-gram table in RAM and RAM_HEADROOM_GIB to spare."""
-    f = fit(key, quant, cards, ram_gb, backend)
+    """The quant runs here with its CPU-side experts and its n-gram table in RAM and RAM_HEADROOM_GIB to spare - at the
+    context it would default to (its K/V takes card room the experts then leave to RAM)."""
+    f = fit(key, quant, cards, ram_gb, backend,
+            ctx=default_context(key, quant, cards) if model(key).get("kv_set_aside") else None)
     return f["runs"] and ram_gb >= f.get("spill_gib", 0.0) + engram_gib(key, quant) + RAM_HEADROOM_GIB
 
 
