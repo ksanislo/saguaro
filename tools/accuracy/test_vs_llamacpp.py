@@ -10,7 +10,6 @@ pins the numbers he will read off them.
                   the Saguaro NLL (its logpos row's own column), empty top is nothing to compare;
   align         - finds a BOS-sized shift on a synthetic logpos axis and says so, ties toward |shift| small,
                   refuses on nothing to match;
-  read_logpos   - the engine's real row format (the columns verify.cpp writes, top-K `id:logprob` tails);
   read_ref_logits - a fabricated llama-perplexity base file round-trips through the header sniff (both header
                   orders), rows come back log-softmaxed, a file whose header cannot be sniffed is refused;
   summarize     - the ALL line and its per-position buckets (a context-length effect lands in its own bucket);
@@ -25,7 +24,6 @@ import json
 import math
 import struct
 import sys
-import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -147,29 +145,6 @@ class Align(unittest.TestCase):
     def test_empty_inputs(self):
         self.assertEqual(V.align([], self.SAG), (0, 0.0, 0, 0))
         self.assertEqual(V.align([1, 2, 3], {}), (0, 0.0, 0, 0))
-
-
-class LogposReading(unittest.TestCase):
-    LINE = ("15400\t1001\t-0.350000000\t1001\t-0.350000000\t1\t-9.500000000\t-0.410000000"
-            "\t1001:-0.350000\t248046:-3.500000\t7:-6.000000")
-
-    def test_row_format(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "logpos.tsv"
-            p.write_text(self.LINE + "\n", encoding="utf-8")
-            rows = V.read_logpos(p)
-        pos, (tgt, lp, top) = next(iter(rows.items()))
-        self.assertEqual(pos, 15400)
-        self.assertEqual((tgt, lp), (1001, -0.35))
-        self.assertEqual(top, [(1001, -0.35), (248046, -3.5), (7, -6.0)])
-
-    def test_extra_rows_and_short_lines(self):
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / "logpos.tsv"
-            p.write_text("1\t2\t-0.1\n" + self.LINE + "\n", encoding="utf-8")
-            rows = V.read_logpos(p)
-        self.assertIn(15400, rows)
-        self.assertEqual(rows[1][2], [])               # a row written without the top-K tail
 
 
 class RefLogits(unittest.TestCase):

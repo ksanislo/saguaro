@@ -49,7 +49,7 @@ reference argmax agrees most with Saguaro's top-1 - and it then PROVES the match
 misalignment.  --ref-offset pins the shift when the auto pick says NO.
 
 Run: /opt/llm/saguaro/.venv/bin/python tools/accuracy/vs_llamacpp.py --help    (or a subcommand's --help)
-The pure functions (kl_ref_topk, row_stats, align, read_logpos, read_ref_logits, summarize, ARMS) are
+The pure functions (kl_ref_topk, row_stats, align, read_ref_logits, summarize, ARMS) are
 unit-tested by tools/accuracy/test_vs_llamacpp.py on synthetic logits - CPU, no model, no card.
 """
 from __future__ import annotations
@@ -423,20 +423,6 @@ def cmd_build(a) -> int:
 
 
 # ------------------------------------------------------------------ reading the two sides' rows
-def read_logpos(path) -> dict[int, tuple[int, float, list[tuple[int, float]]]]:
-    """One logpos.tsv into {pos: (target, logprob, [(id, logp), ...topK])} - the engine's own row format
-    (verify.cpp window_logprobs): tab-separated pos target logprob top top_logprob hit extra without, then
-    SAGUARO_LOGPOS_TOPK `id:logprob` columns in descending order."""
-    out = {}
-    for line in pathlib.Path(path).read_text(encoding="utf-8", errors="replace").splitlines():
-        f = line.split("\t")
-        if len(f) < 3:
-            continue
-        out[int(f[0])] = (int(f[1]), float(f[2]),
-                          [(int(x), float(y)) for x, y in (z.split(":") for z in f[8:8 + TOPK])])
-    return out
-
-
 class RefRows:
     """A lazy view of one reference .bin (the review's High-3 OOM fix).  The rows stay a float32 memmap; a
     row's log-softmax is computed on demand - compare only ever scores the ~1k positions of the scored tail,
