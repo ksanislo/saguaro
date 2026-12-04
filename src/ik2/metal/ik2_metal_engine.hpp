@@ -123,79 +123,53 @@ struct Buf {
     static Buf sub(const Buf& b, size_t off) { Buf r = b; r.p = b.p + off; r.bytes = b.bytes - off; return r; }
 };
 
-struct PerSlot {   // the visit's route picks, mirrored to the host every visit (the first target's simplicity)
-    int top[64];
-    float sg[64], su[64], wt[64];
-    int inv[64];
-};
-
-// One visit's MoE: route over the logits, the K picked experts' rows, the combine with its conv and the residual.
-// Expert e's gate_up bytes start at gu + e * gu_per (gate's F rows, then up's), its down bytes at dn + e * dn_per.
+// One visit's MoE over T tokens: route over the logits, the K picked experts' rows, the combine with its conv and the
+// residual.  Expert e's gate_up bytes start at gu + e * gu_per (gate's F rows, then up's), its down bytes at
+// dn + e * dn_per.  Rows: logits [T][E], x / res / out [T][C], top / wgt / wt / sgu [T][K], h16 [T*K][F], y32 [T*K][C].
 struct MoeArgs {
     Buf logits, probs_b, gu_scale, dn_scale;     // [E] each; the scales are ones where the tensor has none
     const uint8_t *gu = nullptr, *dn = nullptr;
     size_t gu_per = 0, dn_per = 0, gu_rb = 0;
-    int tygu = 0, tydn = 0, E = 0, K = 0, C = 0, F = 0;
+    int tygu = 0, tydn = 0, E = 0, K = 0, C = 0, F = 0, T = 1;
     float route_scale = 0, gcap = 0, ucap = 0;
     Buf x, top, wgt, wt, sgu, h16, y32, hist, conv_w, res, out;
 };
 
-// The op face: every method's arithmetic is ik2_metal_ref.hpp's (the parity tests measure the MSL against it).
+// The op face over T tokens (a prompt chunk; a decoded token is T = 1).  Rows are token-major: a [T][N] buffer holds
+// token t's N values at t * N.  Every method's arithmetic is ik2_metal_ref.hpp's, token by token.
 struct Ops {
     virtual ~Ops() = default;
     virtual Buf alloc(size_t bytes) = 0;                 // zeroed
-    virtual void emb_row(int ty, const Buf& embd, uint64_t row, int K, const Buf& y) = 0;
+    virtual void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) = 0;
     virtual void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) = 0;
-    virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y) = 0;
-    virtual void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y) = 0;
-    virtual void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out) = 0;
+    virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
+    virtual void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
+    // state i of token t at st + i * st_stride + t * C floats (bytes: st_stride); out [nq][T][C]
+    virtual void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps,
+                          const Buf& out, int T) = 0;
     virtual void loop_gate(const Buf& x, const Buf& m, const Buf& D, const Buf& F, const Buf& G, int C, int R,
-                           float eps, const Buf& g_scratch, const Buf& y) = 0;
-    virtual void rel_bias(const Buf& r, const Buf& proj, int H, int d_rel, int extent, const Buf& bias) = 0;
+                           float eps, const Buf& g_scratch, const Buf& y, int T) = 0;   // g_scratch [T][R]
+    // token t at position pos0 + t: q / r clipped in place, K / V into the cache, the sink logits sink_y [T][H]
     virtual void prep_qkv_r(const Buf& x, const Buf& q, const Buf& q_clip, const Buf& k_in, const Buf& kc,
-                            const Buf& v_in, const Buf& vc, const Buf& r, const Buf& r_clip, int pos, int H, int KV,
-                            int D, int d_rel, float qk_clip, float rel_clip, float eps, bool log_scale, float alpha,
-                            float n_floor, int kv_cap, const Buf& sink_w, int sink_k, const Buf& sink_y) = 0;
-    virtual void attn_decode(const Buf& q, const Buf& bias, const Buf& sink, const Buf& kc, const Buf& vc, int kv_cap,
-                             int H, int Hkv, int D, int k0, int nk, int qpos, float qk_scale, int extent, int window,
-                             const Buf& out) = 0;
+                            const Buf& v_in, const Buf& vc, const Buf& r, const Buf& r_clip, int pos0, int T, int H,
+                            int KV, int D, int d_rel, float qk_clip, float rel_clip, float eps, bool log_scale,
+                            float alpha, float n_floor, int kv_cap, const Buf& sink_w, int sink_k,
+                            const Buf& sink_y) = 0;
+    // query t at pos0 + t over the keys from max(0, pos - window + 1) to pos, the relative bias r[t][h] . proj[dist]
+    virtual void attention(const Buf& q, const Buf& r, const Buf& proj, const Buf& sink, const Buf& kc, const Buf& vc,
+                           int kv_cap, int H, int Hkv, int D, int d_rel, int pos0, int T, float qk_scale, int extent,
+                           int window, const Buf& out) = 0;
     virtual void gate_mul(const Buf& o, const Buf& g, size_t n) = 0;
     virtual void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C,
-                       const Buf& res, const Buf& y) = 0;   // w [C][4]; dyn null or [heads][4]; res null
-    virtual void route(const Buf& logits, const Buf& bias, int E, int K, float scale, const Buf& top, const Buf& w) = 0;
-    virtual void experts_gate_up_swiglu(const Buf& gate, const Buf& up, int tyg, int tyu, const Buf& x, int C, int F,
-                                        float sg, float su, float gcap, float ucap, const Buf& h16) = 0;
-    virtual void experts_down(const Buf& down, int ty, const Buf& h16, int C, int F, const Buf& y) = 0;
-    virtual void moe_combine_conv(const Buf& y, const PerSlot& sel, int K, int C, const Buf& hist, const Buf& w,
-                                  const Buf& res, const Buf& out) = 0;
+                       const Buf& res, const Buf& y) = 0;   // w [C][4]; dyn null or [T][heads][4]; res null
+    virtual void moe(const MoeArgs& a) = 0;
     virtual void softcap(const Buf& x, size_t n, float cap) = 0;
     virtual void copy_f32(const Buf& src, size_t src_off, const Buf& dst, size_t dst_off, size_t n) = 0;
     virtual int argmax(const Buf& x, size_t n) = 0;
     virtual void sync() {}   // Metal: every committed dispatch has landed (shared storage then reads true)
-    // the whole MoE of a visit; this default reads the picks back to the host (the CPU ops), Metal keeps them there
-    virtual void moe(const MoeArgs& a) {
-        route(a.logits, a.probs_b, a.E, a.K, a.route_scale, a.top, a.wgt);
-        sync();
-        PerSlot sel;
-        for (int k = 0; k < a.K; ++k) {
-            const int e = a.top.as<int>()[k];
-            sel.top[k] = e, sel.inv[k] = k;
-            sel.sg[k] = sel.su[k] = a.gu_scale.as<float>()[e];
-            sel.wt[k] = a.wgt.as<float>()[k] * a.dn_scale.as<float>()[e];
-        }
-        const size_t C = (size_t) a.C;
-        for (int k = 0; k < a.K; ++k) {
-            const Buf gu = Buf::sub(Buf{nullptr, (uint8_t*) a.gu, 0}, (size_t) sel.top[k] * a.gu_per);
-            const Buf dn = Buf::sub(Buf{nullptr, (uint8_t*) a.dn, 0}, (size_t) sel.top[k] * a.dn_per);
-            experts_gate_up_swiglu(gu, Buf::sub(gu, (size_t) a.F * a.gu_rb), a.tygu, a.tygu, a.x, a.C, a.F, sel.sg[k],
-                                   sel.su[k], a.gcap, a.ucap, Buf::sub(a.h16, (size_t) k * a.F * 2));
-            experts_down(dn, a.tydn, Buf::sub(a.h16, (size_t) k * a.F * 2), a.C, a.F, Buf::sub(a.y32, (size_t) k * C * 4));
-        }
-        moe_combine_conv(a.y32, sel, a.K, a.C, a.hist, a.conv_w, a.res, a.out);
-    }
 };
 
-// the CPU Ops: the ref, unchanged
+// the CPU Ops: the ref, a token at a time
 struct CpuOps : Ops {
     std::vector<std::vector<uint8_t>> keep;
     Buf alloc(size_t bytes) override {
@@ -205,70 +179,98 @@ struct CpuOps : Ops {
         b.bytes = bytes;
         return b;
     }
-    void emb_row(int ty, const Buf& embd, uint64_t row, int K, const Buf& y) override {
+    static const float* fp(const Buf& b) { return b.nil() ? nullptr : b.as<float>(); }
+    void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) override {
         const size_t rb = mref::row_bytes(ty, K);
-        const uint8_t* w = embd.as<uint8_t>() + row * rb;
-        for (int i = 0; i < K; ++i) y.as<float>()[i] = mref::decode_value(ty, w, (size_t) i);
+        for (int t = 0; t < T; ++t) {
+            const uint8_t* w = embd.as<uint8_t>() + (size_t) ids[t] * rb;
+            for (int i = 0; i < K; ++i) y.as<float>()[(size_t) t * K + i] = mref::decode_value(ty, w, (size_t) i);
+        }
     }
     void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) override {
-        mref::rms(x.as<float>(), w.nil() ? nullptr : w.as<float>(), rows, D, eps, y.as<float>());
+        mref::rms(x.as<float>(), fp(w), rows, D, eps, y.as<float>());
     }
-    void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y) override {
-        mref::mv_blocks(ty, W.as<uint8_t>(), N, K, x.as<float>(), y.as<float>());
+    void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        for (int t = 0; t < T; ++t)
+            mref::mv_blocks(ty, W.as<uint8_t>(), N, K, x.as<float>() + (size_t) t * K, y.as<float>() + (size_t) t * N);
     }
-    void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y) override {
-        mref::mv_f16(W.as<uint16_t>(), N, K, x.as<float>(), y.as<float>());
+    void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        for (int t = 0; t < T; ++t)
+            mref::mv_f16(W.as<uint16_t>(), N, K, x.as<float>() + (size_t) t * K, y.as<float>() + (size_t) t * N);
     }
-    void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out) override {
+    void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out,
+                  int T) override {
         std::vector<const float*> ptr((size_t) n);
-        for (int i = 0; i < n; ++i) ptr[(size_t) i] = st.as<float>() + (size_t) i * st_stride / 4;
-        mref::attn_res(ptr.data(), n, q.as<float>(), nq, C, eps, out.as<float>());
+        std::vector<float> o((size_t) nq * C);
+        for (int t = 0; t < T; ++t) {
+            for (int i = 0; i < n; ++i)
+                ptr[(size_t) i] = st.as<float>() + (size_t) i * st_stride / 4 + (size_t) t * C;
+            mref::attn_res(ptr.data(), n, q.as<float>(), nq, C, eps, o.data());
+            for (int qi = 0; qi < nq; ++qi)
+                std::memcpy(out.as<float>() + ((size_t) qi * T + t) * C, o.data() + (size_t) qi * C, (size_t) C * 4);
+        }
     }
     void loop_gate(const Buf& x, const Buf& m, const Buf& D, const Buf& F, const Buf& G, int C, int R, float eps,
-                   const Buf& g_scratch, const Buf& y) override {
-        mref::loop_gate(x.as<float>(), m.as<float>(), D.as<float>(), F.as<float>(), G.as<float>(), C, R, eps,
-                        g_scratch.as<float>(), y.as<float>());
-    }
-    void rel_bias(const Buf& r, const Buf& proj, int H, int d_rel, int extent, const Buf& bias) override {
-        mref::rel_bias(r.as<float>(), proj.as<float>(), H, d_rel, extent, bias.as<float>());
+                   const Buf& g_scratch, const Buf& y, int T) override {
+        for (int t = 0; t < T; ++t)
+            mref::loop_gate(x.as<float>() + (size_t) t * C, m.as<float>() + (size_t) t * C, D.as<float>(),
+                            F.as<float>(), G.as<float>(), C, R, eps, g_scratch.as<float>() + (size_t) t * R,
+                            y.as<float>() + (size_t) t * C);
     }
     void prep_qkv_r(const Buf& x, const Buf& q, const Buf& q_clip, const Buf& k_in, const Buf& kc, const Buf& v_in,
-                    const Buf& vc, const Buf& r, const Buf& r_clip, int pos, int H, int KV, int D, int d_rel,
+                    const Buf& vc, const Buf& r, const Buf& r_clip, int pos0, int T, int H, int KV, int D, int d_rel,
                     float qk_clip, float rel_clip, float eps, bool log_scale, float alpha, float n_floor, int kv_cap,
                     const Buf& sink_w, int sink_k, const Buf& sink_y) override {
-        mref::prep_qkv_r(x.as<float>(), q.as<float>(), q_clip.nil() ? nullptr : q_clip.as<float>(), k_in.as<float>(),
-                         kc.as<uint16_t>(), v_in.as<float>(), vc.as<uint16_t>(), r.as<float>(),
-                         r_clip.nil() ? nullptr : r_clip.as<float>(), pos, H, KV, D, d_rel, qk_clip, rel_clip, eps,
-                         log_scale, alpha, n_floor, kv_cap, sink_w.nil() ? nullptr : sink_w.as<uint16_t>(), sink_k,
-                         sink_y.as<float>());
+        for (int t = 0; t < T; ++t)
+            mref::prep_qkv_r(x.as<float>() + (size_t) t * sink_k, q.as<float>() + (size_t) t * H * D, fp(q_clip),
+                             k_in.as<float>() + (size_t) t * KV * D, kc.as<uint16_t>(),
+                             v_in.as<float>() + (size_t) t * KV * D, vc.as<uint16_t>(),
+                             r.as<float>() + (size_t) t * H * d_rel, fp(r_clip), pos0 + t, H, KV, D, d_rel, qk_clip,
+                             rel_clip, eps, log_scale, alpha, n_floor, kv_cap,
+                             sink_w.nil() ? nullptr : sink_w.as<uint16_t>(), sink_k, sink_y.as<float>() + (size_t) t * H);
     }
-    void attn_decode(const Buf& q, const Buf& bias, const Buf& sink, const Buf& kc, const Buf& vc, int kv_cap, int H,
-                     int Hkv, int D, int k0, int nk, int qpos, float qk_scale, int extent, int window,
-                     const Buf& out) override {
-        mref::attn_decode(q.as<float>(), bias.as<float>(), sink.as<float>(), kc.as<uint16_t>(), vc.as<uint16_t>(),
-                          kv_cap, H, Hkv, D, k0, nk, qpos, qk_scale, extent, window, out.as<float>());
+    void attention(const Buf& q, const Buf& r, const Buf& proj, const Buf& sink, const Buf& kc, const Buf& vc,
+                   int kv_cap, int H, int Hkv, int D, int d_rel, int pos0, int T, float qk_scale, int extent,
+                   int window, const Buf& out) override {
+        std::vector<float> bias((size_t) H * extent);
+        for (int t = 0; t < T; ++t) {
+            const int qpos = pos0 + t, lo = std::max(0, qpos - window + 1);
+            mref::rel_bias(r.as<float>() + (size_t) t * H * d_rel, proj.as<float>(), H, d_rel, extent, bias.data());
+            mref::attn_decode(q.as<float>() + (size_t) t * H * D, bias.data(), sink.as<float>() + (size_t) t * H,
+                              kc.as<uint16_t>(), vc.as<uint16_t>(), kv_cap, H, Hkv, D, lo, qpos - lo + 1, qpos,
+                              qk_scale, extent, window, out.as<float>() + (size_t) t * H * D);
+        }
     }
     void gate_mul(const Buf& o, const Buf& g, size_t n) override { mref::gate_mul(o.as<float>(), g.as<float>(), n); }
     void conv4(const Buf& x, const Buf& hist, const Buf& w, const Buf& dyn, int heads, int T, int C, const Buf& res,
                const Buf& y) override {
-        mref::conv4(x.as<float>(), hist.as<float>(), w.as<float>(), dyn.nil() ? nullptr : dyn.as<float>(), heads, T, C,
-                    res.nil() ? nullptr : res.as<float>(), y.as<float>());
+        mref::conv4(x.as<float>(), hist.as<float>(), w.as<float>(), fp(dyn), heads, T, C, fp(res), y.as<float>());
     }
-    void route(const Buf& logits, const Buf& bias, int E, int K, float scale, const Buf& top, const Buf& w) override {
-        mref::route(logits.as<float>(), bias.as<float>(), E, K, scale, top.as<int>(), w.as<float>());
-    }
-    void experts_gate_up_swiglu(const Buf& gate, const Buf& up, int tyg, int tyu, const Buf& x, int C, int F, float sg,
-                                float su, float gcap, float ucap, const Buf& h16) override {
-        mref::experts_gate_up_swiglu(gate.as<uint8_t>(), up.as<uint8_t>(), tyg, tyu, x.as<float>(), C, F, sg, su, gcap,
-                                     ucap, h16.as<uint16_t>());
-    }
-    void experts_down(const Buf& down, int ty, const Buf& h16, int C, int F, const Buf& y) override {
-        mref::experts_down(down.as<uint8_t>(), ty, h16.as<uint16_t>(), C, F, y.as<float>());
-    }
-    void moe_combine_conv(const Buf& y, const PerSlot& sel, int K, int C, const Buf& hist, const Buf& w,
-                          const Buf& res, const Buf& out) override {
-        mref::moe_combine_conv(y.as<float>(), sel.inv, sel.wt, K, C, hist.as<float>(), w.as<float>(),
-                               res.nil() ? nullptr : res.as<float>(), out.as<float>());
+    void moe(const MoeArgs& a) override {
+        const size_t C = (size_t) a.C, F = (size_t) a.F, K = (size_t) a.K;
+        std::vector<int> inv(K);
+        for (size_t k = 0; k < K; ++k) inv[k] = (int) k;
+        for (int t = 0; t < a.T; ++t) {
+            int* top = a.top.as<int>() + t * K;
+            float* w = a.wgt.as<float>() + t * K;
+            float* wt = a.wt.as<float>() + t * K;
+            mref::route(a.logits.as<float>() + (size_t) t * a.E, a.probs_b.as<float>(), a.E, a.K, a.route_scale, top, w);
+            for (size_t k = 0; k < K; ++k) {
+                const int e = top[k];
+                const float sg = a.gu_scale.as<float>()[e];
+                a.sgu.as<float>()[t * K + k] = sg;
+                wt[k] = w[k] * a.dn_scale.as<float>()[e];
+                const uint8_t* gu = a.gu + (size_t) e * a.gu_per;
+                uint16_t* h = a.h16.as<uint16_t>() + (t * K + k) * F;
+                mref::experts_gate_up_swiglu(gu, gu + F * a.gu_rb, a.tygu, a.tygu, a.x.as<float>() + t * C, a.C, a.F,
+                                             sg, sg, a.gcap, a.ucap, h);
+                mref::experts_down(a.dn + (size_t) e * a.dn_per, a.tydn, h, a.C, a.F,
+                                   a.y32.as<float>() + (t * K + k) * C);
+            }
+            mref::moe_combine_conv(a.y32.as<float>() + t * K * C, inv.data(), wt, a.K, a.C, a.hist.as<float>(),
+                                   a.conv_w.as<float>(), a.res.nil() ? nullptr : a.res.as<float>() + t * C,
+                                   a.out.as<float>() + t * C);
+        }
     }
     void softcap(const Buf& x, size_t n, float cap) override { mref::softcap(x.as<float>(), n, cap); }
     void copy_f32(const Buf& src, size_t so, const Buf& dst, size_t dof, size_t n) override {
@@ -309,41 +311,51 @@ struct VisitSt {
 
 class Engine {
 public:
-    // ctx: the --max-context (full layers' cache rows; sliding: window + margin)
-    bool load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, std::string& err);
-    // the resident path one token at a time: ids as the prompt, then n greedy tokens (logits optionally read back)
+    // ctx: the --max-context (full layers' cache rows); chunk: the most tokens one forward() takes (a prompt pass)
+    bool load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, std::string& err, int chunk = 1);
+    // T tokens at positions pos() .. pos() + T - 1 through every visit (T <= chunk); the state moves on by T
+    void forward(const int* ids, int T);
+    // the logits of the last token forward() took: their argmax, or the softcapped rows themselves (host-visible)
+    int head_argmax();
+    const float* head_logits();
+    int pos() const { return pos_; }
+    int chunk() const { return chunk_; }
+    int n_rows() const { return c_.n_rows; }
+    // back to an empty conversation (the conv histories zeroed; the caches are overwritten as positions come)
+    void reset();
+    // a prompt (in chunks) then n greedy tokens; the logits after the last one optionally read back
     struct Out { std::vector<int> tokens; std::vector<float> last_logits; };
     Out generate(const std::vector<int>& ids, int n, bool want_logits);
     // the same with a call per greedy token: cb(step, token, logits (null unless want_logits), rows)
     template <class Cb> void generate_cb(const std::vector<int>& ids, int n, Cb&& cb, bool want_logits) {
-        int pos = 0;
-        for (int id : ids) token(id, pos++);
+        prompt(ids.data(), (int) ids.size());
         for (int i = 0; i < n; ++i) {
-            const int next = head();
-            cb(i, next, want_logits ? logits_.as<float>() : nullptr, c_.n_rows);
-            if (i + 1 < n) token(next, pos++);
+            const float* lg = want_logits ? head_logits() : nullptr;
+            const int next = want_logits ? mref::argmax(lg, c_.n_rows) : head_argmax();
+            cb(i, next, lg, c_.n_rows);
+            if (i + 1 < n) forward(&next, 1);
         }
+    }
+    void prompt(const int* ids, int n) {
+        for (int p = 0; p < n; p += chunk_) forward(ids + p, std::min(chunk_, n - p));
     }
     const Ik2Config& config() const { return c_; }
 
     Engine() = default;
 
 private:
-    void token(int id, int pos);
-    int head();
+    void head_rows();
 
     Ik2Config c_;
     Ops* ops_ = nullptr;
-    int ctx_ = 0;
-    // mapped GGUF (the File stays open while the Engine lives)
-    std::shared_ptr<gguf::File> file_;
+    int ctx_ = 0, chunk_ = 1, pos_ = 0, last_T_ = 1;
     const uint8_t *embd_ = nullptr, *outw_ = nullptr;
     int tyembd_ = 0, tyoutw_ = 0;
     std::vector<LayerW> L_;
     std::vector<VisitSt> V_;
     Buf embd_norm_, out_norm_, out_res_score_, lp_query_all_;
-    // work buffers
-    Buf h_, tmp_, tmp2_, xq_, xk_, xv_, q_, kk_, kk2_, vv_, vv2_, rr_, gate_, dyn_, o_, r_, sink_, bias_;
+    // work buffers, [chunk] rows each
+    Buf h_, tmp_, tmp2_, xq_, xk_, xv_, q_, kk_, kk2_, vv_, vv2_, rr_, gate_, dyn_, o_, r_, sink_;
     Buf lp_in_, lp_g_, lp_pre_, lp_bank_, lp_msg_all_, blocks_;
     Buf y32_, h16_, logits_, top_, wgt_, wt_, sgu_;
     int HD_ = 0, KD_ = 0, HR_ = 0, n_bank_max_ = 0;
@@ -382,12 +394,19 @@ inline std::vector<float> host_f32(const gguf::File& f, const std::string& name,
         err = "no tensor " + name;
         return {};
     }
-    if (ti->type != gguf::kF32 || ti->elements() != n) {
-        err = "tensor " + name + ": not " + std::to_string(n) + " F32";
+    if ((ti->type != gguf::kF32 && ti->type != gguf::kF16 && ti->type != gguf::kBF16) || ti->elements() != n) {
+        err = "tensor " + name + ": not " + std::to_string(n) + " F32 / F16 / BF16";
         return {};
     }
     std::vector<float> v(n);
-    std::memcpy(v.data(), f.data_of(*ti), n * 4);
+    const uint8_t* d = f.data_of(*ti);
+    if (ti->type == gguf::kF32) std::memcpy(v.data(), d, n * 4);
+    else
+        for (size_t i = 0; i < n; ++i) {   // (the sinks and the dynamic conv taps are BF16 in unsloth's files)
+            uint16_t h;
+            std::memcpy(&h, d + 2 * i, 2);
+            v[i] = ti->type == gguf::kF16 ? mref::h2f(h) : mref::bits_to_float((uint32_t) h << 16);
+        }
     return v;
 }
 
@@ -404,8 +423,8 @@ inline const uint8_t* map_tensor(const gguf::File& f, const std::string& name, i
     return f.data_of(*ti);
 }
 
-inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, std::string& err) {
-    c_ = c, ops_ = &ops, ctx_ = ctx;
+inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, std::string& err, int chunk) {
+    c_ = c, ops_ = &ops, ctx_ = ctx, chunk_ = std::max(1, chunk), pos_ = 0;
     const size_t C = (size_t) c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D, HR = (size_t) c.H * c.d_rel;
     HD_ = (int) HD;
     KD_ = (int) KD;
@@ -435,7 +454,14 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
     out_res_score_ = put_f32(ops, f32("output_res_query.weight", C));
     if (!err.empty()) return false;
     const int n_core = c.core1 - c.core0;
-    std::vector<float> lp_all;
+    const gguf::Value* arch = f.get("general.architecture");
+    const bool ml = arch && arch->str == "inkling2_loop";
+    std::vector<float> lp_all, lp_q, lp_kv;   // (PR #32187's layout: the core's message queries, [2 n_core][C] each)
+    if (c.n_pass > 1 && !ml) {
+        lp_q = f32("loop_res_query.weight", (size_t) 2 * n_core * C);
+        lp_kv = f32("loop_kv_res_query.weight", (size_t) 2 * n_core * C);
+        if (!err.empty()) return false;
+    }
     L_.resize((size_t) c.n_layer);
     for (int l = 0; l < c.n_layer; ++l) {
         LayerW& Ly = L_[(size_t) l];
@@ -513,10 +539,11 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
             if (ds.empty()) ds.assign((size_t) c.E, 1.0f);
             Ly.dn_scale = put_f32(ops, ds);
         }
-        if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the loop gates and queries (master's *_ctrl_ names)
-            static const char* mod[4] = {"q", "k", "v", "ffn"};
+        if (c.n_pass > 1 && l >= c.core0 && l < c.core1) {   // the loop gates and queries (ik2_main.cu:12362)
+            static const char* mod[4] = {"attn", "k", "v", "mlp"};
+            static const char* mod_ml[4] = {"q", "k", "v", "ffn"};   // (master's *_ctrl_ names)
             for (int m = 0; m < 4; ++m) {
-                const std::string p = b + "loop_" + mod[m] + "_ctrl_";
+                const std::string p = ml ? b + "loop_" + mod_ml[m] + "_ctrl_" : b + "loop_" + mod[m] + "_";
                 Ly.lp_down[m] = put_f32(ops, f32(p + "down.weight", (size_t) c.rank * 2 * C));
                 for (int fg = 0; fg < 2; ++fg) {   // the file's [C][rank] by rank -> [rank][C] (ik2_main.cu:12368)
                     auto w = f32(p + (fg ? "gain.weight" : "forget.weight"), C * (size_t) c.rank);
@@ -527,7 +554,16 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
                 }
             }
             if (!err.empty()) return false;
-            std::vector<float> q = f32(b + "loop_msg_query.weight", 4 * C);
+            std::vector<float> q(4 * C);
+            if (ml) {   // (master keeps a core layer's four rows together: q, k, v, MoE)
+                q = f32(b + "loop_msg_query.weight", 4 * C);
+            } else {    // (loop_res_query: rows 2i (q) and 2i + 1 (MoE) of core layer i; loop_kv_res_query: k and v)
+                const size_t i = (size_t) (l - c.core0);
+                std::memcpy(q.data(), lp_q.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + C, lp_kv.data() + 2 * i * C, C * 4);
+                std::memcpy(q.data() + 2 * C, lp_kv.data() + (2 * i + 1) * C, C * 4);
+                std::memcpy(q.data() + 3 * C, lp_q.data() + (2 * i + 1) * C, C * 4);
+            }
             if (!err.empty()) return false;
             Ly.lp_query = put_f32(ops, q);
             lp_all.insert(lp_all.end(), q.begin(), q.end());
@@ -543,7 +579,7 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
         else if (v < c.core0 + c.n_pass * n_core) Vi.l = c.core0 + (v - c.core0) % n_core, Vi.pass = (v - c.core0) / n_core;
         else Vi.l = v - (c.n_pass - 1) * n_core;
         const bool sl = c.sliding[(size_t) Vi.l] != 0;
-        Vi.cap = sl ? std::min(ctx, c.window + 16) : ctx;
+        Vi.cap = sl ? std::min(ctx, c.window + chunk_) : ctx;   // (a chunk writes its keys before its queries read)
         Vi.kc = ops.alloc((size_t) Vi.cap * KD * 2);
         Vi.vc = ops.alloc((size_t) Vi.cap * KD * 2);
         Vi.h_k = ops.alloc(3 * KD * 4);
@@ -552,76 +588,79 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
         Vi.h_mlp = ops.alloc(3 * C * 4);
     }
     // the work buffers
-    h_ = ops.alloc(C * 4);
-    tmp_ = ops.alloc(C * 4);
-    tmp2_ = ops.alloc(C * 4);
-    xq_ = ops.alloc(C * 4);
-    xk_ = ops.alloc(C * 4);
-    xv_ = ops.alloc(C * 4);
-    q_ = ops.alloc(HD * 4);
-    kk_ = ops.alloc(KD * 4);
-    kk2_ = ops.alloc(KD * 4);
-    vv_ = ops.alloc(KD * 4);
-    vv2_ = ops.alloc(KD * 4);
-    rr_ = ops.alloc(HR * 4);
-    gate_ = ops.alloc(HD * 4);
-    dyn_ = ops.alloc(2 * (size_t) c.KV * 4 * 4);
-    o_ = ops.alloc(HD * 4);
-    r_ = ops.alloc(C * 4);
-    sink_ = ops.alloc((size_t) c.H * 4);
-    bias_ = ops.alloc((size_t) c.H * std::max(c.extent, c.extent_swa) * 4);
-    lp_in_ = ops.alloc(3 * C * 4);
-    lp_g_ = ops.alloc((size_t) std::max(c.rank, 1) * 4);
-    lp_pre_ = ops.alloc(C * 4);
-    lp_bank_ = ops.alloc((size_t) n_bank_max_ * C * 4);
-    lp_msg_all_ = ops.alloc((size_t) std::max(n_core, 0) * 4 * C * 4);
-    blocks_ = ops.alloc((size_t) std::max(n_bank_max_, 1) * C * 4);
-    y32_ = ops.alloc((size_t) c.K * C * 4);
-    h16_ = ops.alloc((size_t) c.K * c.F * 2);
+    const size_t T = (size_t) chunk_;
+    h_ = ops.alloc(T * C * 4);
+    tmp_ = ops.alloc(T * std::max(C, (size_t) c.E) * 4);
+    tmp2_ = ops.alloc(T * C * 4);
+    xq_ = ops.alloc(T * C * 4);
+    xk_ = ops.alloc(T * C * 4);
+    xv_ = ops.alloc(T * C * 4);
+    q_ = ops.alloc(T * HD * 4);
+    kk_ = ops.alloc(T * KD * 4);
+    kk2_ = ops.alloc(T * KD * 4);
+    vv_ = ops.alloc(T * KD * 4);
+    vv2_ = ops.alloc(T * KD * 4);
+    rr_ = ops.alloc(T * HR * 4);
+    gate_ = ops.alloc(T * HD * 4);
+    dyn_ = ops.alloc(2 * T * (size_t) c.KV * 4 * 4);
+    o_ = ops.alloc(T * HD * 4);
+    r_ = ops.alloc(T * C * 4);
+    sink_ = ops.alloc(T * (size_t) c.H * 4);
+    lp_in_ = ops.alloc(3 * T * C * 4);
+    lp_g_ = ops.alloc(T * (size_t) std::max(c.rank, 1) * 4);
+    lp_pre_ = ops.alloc(T * C * 4);
+    lp_bank_ = ops.alloc((size_t) n_bank_max_ * T * C * 4);
+    lp_msg_all_ = ops.alloc((size_t) std::max(n_core, 1) * 4 * T * C * 4);
+    blocks_ = ops.alloc((size_t) std::max(n_bank_max_, 1) * T * C * 4);
+    y32_ = ops.alloc(T * (size_t) c.K * C * 4);
+    h16_ = ops.alloc(T * (size_t) c.K * c.F * 2);
     logits_ = ops.alloc((size_t) c_.n_rows * 4);
-    top_ = ops.alloc((size_t) c.K * 4);
-    wgt_ = ops.alloc((size_t) c.K * 4);
-    wt_ = ops.alloc((size_t) c.K * 4);
-    sgu_ = ops.alloc((size_t) c.K * 4);
+    top_ = ops.alloc(T * (size_t) c.K * 4);
+    wgt_ = ops.alloc(T * (size_t) c.K * 4);
+    wt_ = ops.alloc(T * (size_t) c.K * 4);
+    sgu_ = ops.alloc(T * (size_t) c.K * 4);
     return true;
 }
 
-inline void Engine::token(int id, int pos) {
+inline void Engine::reset() {
+    ops_->sync();
+    for (VisitSt& Vi : V_)
+        for (Buf* b : {&Vi.h_k, &Vi.h_v, &Vi.h_attn, &Vi.h_mlp}) std::memset(b->p, 0, b->bytes);
+    pos_ = 0;
+}
+
+inline void Engine::forward(const int* ids, int T) {
     Ops& ops = *ops_;
     const Ik2Config& c = c_;
-    const size_t C = (size_t) c.C;
+    const size_t C = (size_t) c.C, TC = (size_t) T * C;
     const size_t HD = (size_t) HD_, KD = (size_t) KD_, HR = (size_t) HR_;
-    const int n_core = c.core1 - c.core0;
+    const size_t SS = (size_t) chunk_ * C * 4;   // (bytes between two block states' rows)
+    const int n_core = c.core1 - c.core0, pos0 = pos_;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
-    // the embedding row, RMS-normed
-    ops.emb_row(tyembd_, Buf{nullptr, (uint8_t*) embd_, 0}, (uint64_t) id, c.C, tmp_);
-    ops.rms(tmp_, embd_norm_, 1, c.C, c.eps, h_);
+    // the embedding rows, RMS-normed
+    ops.emb_rows(tyembd_, Buf{nullptr, (uint8_t*) embd_, 0}, ids, T, c.C, tmp_);
+    ops.rms(tmp_, embd_norm_, T, c.C, c.eps, h_);
     int nb = 0, nb_pre = 0;
     for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = V_[(size_t) vis].l, pass = V_[(size_t) vis].pass;
-#ifdef IK2_MENGINE_DEBUG
-        fprintf(stderr, "[vis] vis=%d l=%d pass=%d nb=%d n_pass=%d core0=%d core1=%d block=%d n_layer=%d n_visit=%d\n",
-                vis, l, pass, nb, c.n_pass, c.core0, c.core1, c.block, c.n_layer, c.n_visit);
-#endif
         LayerW& Ly = L_[(size_t) l];
         VisitSt& Vi = V_[(size_t) vis];
         Buf msg = {};
         if (c.n_pass > 1 && l == c.core0) {
             if (pass == 0) {
                 nb_pre = nb;
-                ops.copy_f32(h_, 0, lp_pre_, 0, C);
-            } else {
+                ops.copy_f32(h_, 0, lp_pre_, 0, TC);
+            } else {   // a pass's messages: residuals over the pass before's block states and its final stream
                 int n_bank = 0;
-                for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
-                    ops.copy_f32(blocks_, (size_t) i * C * 4, lp_bank_, (size_t) n_bank * C * 4, C);
-                ops.copy_f32(h_, 0, lp_bank_, (size_t) n_bank * C * 4, C);
+                for (int i = nb_pre + 1; i < nb; ++i, ++n_bank) ops.copy_f32(blocks_, i * SS, lp_bank_, n_bank * SS, TC);
+                ops.copy_f32(h_, 0, lp_bank_, n_bank * SS, TC);
                 ++n_bank;
-                ops.copy_f32(lp_pre_, 0, h_, 0, C);
+                ops.copy_f32(lp_pre_, 0, h_, 0, TC);
                 nb = nb_pre;
-                ops.attn_res(lp_bank_, C * 4, n_bank, lp_query_all_, 4 * n_core, c.C, 1e-6f, lp_msg_all_);
+                ops.attn_res(lp_bank_, SS, n_bank, lp_query_all_, 4 * n_core, c.C, 1e-6f, lp_msg_all_, T);
             }
         }
-        if (pass > 0) msg = Buf::sub(lp_msg_all_, (size_t) (l - c.core0) * 4 * C * 4);
+        if (pass > 0) msg = Buf::sub(lp_msg_all_, (size_t) (l - c.core0) * 4 * TC * 4);
         // the attention's inputs, normed
         const bool sep = !Ly.sliding;
         Buf x3[3] = {xq_, xk_, xv_};
@@ -629,129 +668,115 @@ inline void Engine::token(int id, int pos) {
         if (Ly.sliding) nw[0] = nw[1] = nw[2] = Ly.attn_norm;
         else nw[0] = Ly.q_in_norm, nw[1] = Ly.k_in_norm, nw[2] = Ly.v_in_norm;
         {
-            // st = the block states + h: one gather stride - copy h into blocks_[nb] as the last row
-            ops.copy_f32(h_, 0, blocks_, (size_t) nb * C * 4, C);
-            const Buf st = blocks_;
+            ops.copy_f32(h_, 0, blocks_, nb * SS, TC);   // (the states: the block states, then the stream)
             const int nst = nb + 1;
             if (!msg.nil()) {
-                ops.attn_res(st, C * 4, nst, Ly.res_score, Ly.n_res_q, c.C, 1e-6f, lp_in_);
+                ops.attn_res(blocks_, SS, nst, Ly.res_score, Ly.n_res_q, c.C, 1e-6f, lp_in_, T);
                 for (int j = 0; j < 3; ++j) {
                     const int xi = Ly.n_res_q == 3 ? j : 0;
-                    ops.loop_gate(Buf::sub(lp_in_, (size_t) xi * C * 4), Buf::sub(msg, (size_t) j * C * 4),
-                                  Ly.lp_down[j], Ly.lp_forget[j], Ly.lp_gain[j], c.C, c.rank, 1e-6f, lp_g_, x3[j]);
-                    ops.rms(x3[j], nw[j], 1, c.C, c.eps, x3[j]);
+                    ops.loop_gate(Buf::sub(lp_in_, xi * TC * 4), Buf::sub(msg, j * TC * 4), Ly.lp_down[j],
+                                  Ly.lp_forget[j], Ly.lp_gain[j], c.C, c.rank, 1e-6f, lp_g_, x3[j], T);
+                    ops.rms(x3[j], nw[j], T, c.C, c.eps, x3[j]);
                 }
             } else if (l > 0) {
-                for (int j = 0; j < (Ly.n_res_q == 1 ? 1 : Ly.n_res_q); ++j) {
-                    Buf one = Buf::sub(lp_in_, (size_t) j * C * 4);
-                    ops.attn_res(st, C * 4, nst, Buf::sub(Ly.res_score, (size_t) j * C * 4), 1, c.C, 1e-6f, one);
-                    ops.rms(one, nw[j], 1, c.C, c.eps, x3[j]);
+                for (int j = 0; j < Ly.n_res_q; ++j) {
+                    Buf one = Buf::sub(lp_in_, j * TC * 4);
+                    ops.attn_res(blocks_, SS, nst, Buf::sub(Ly.res_score, j * C * 4), 1, c.C, 1e-6f, one, T);
+                    ops.rms(one, nw[j], T, c.C, c.eps, x3[j]);
                 }
             } else {
-                ops.rms(h_, nw[0], 1, c.C, c.eps, xq_);
-                if (sep) ops.rms(h_, nw[1], 1, c.C, c.eps, xk_), ops.rms(h_, nw[2], 1, c.C, c.eps, xv_);
+                ops.rms(h_, nw[0], T, c.C, c.eps, xq_);
+                if (sep) ops.rms(h_, nw[1], T, c.C, c.eps, xk_), ops.rms(h_, nw[2], T, c.C, c.eps, xv_);
             }
         }
         // the projections (and the short convs on k / v: full layers with their per-token dynamic taps)
-        ops.mv_blocks(Ly.tyq, Buf{nullptr, (uint8_t*) Ly.wq, 0}, (int) HD, c.C, xq_, q_);
+        ops.mv_blocks(Ly.tyq, Buf{nullptr, (uint8_t*) Ly.wq, 0}, (int) HD, c.C, xq_, q_, T);
         {
-            const Buf ik = sep ? xk_ : xq_;
-            ops.mv_blocks(Ly.tyk, Buf{nullptr, (uint8_t*) Ly.wk, 0}, (int) KD, c.C, ik, kk_);
-            if (Ly.sliding) {
-                ops.conv4(kk_, Vi.h_k, Ly.sc_k, Buf{}, c.KV, 1, (int) KD, Buf{}, kk2_);
-            } else {
-                ops.mv_f16(Ly.sc_k_dyn, c.KV * 4, c.C, xk_, Buf::sub(dyn_, 0));
-                ops.conv4(kk_, Vi.h_k, Ly.sc_k, Buf::sub(dyn_, 0), c.KV, 1, (int) KD, Buf{}, kk2_);
-            }
-            const Buf iv = sep ? xv_ : xq_;
-            ops.mv_blocks(Ly.tyv, Buf{nullptr, (uint8_t*) Ly.wv, 0}, (int) KD, c.C, iv, vv_);
-            if (Ly.sliding) {
-                ops.conv4(vv_, Vi.h_v, Ly.sc_v, Buf{}, c.KV, 1, (int) KD, Buf{}, vv2_);
-            } else {
-                ops.mv_f16(Ly.sc_v_dyn, c.KV * 4, c.C, xv_, Buf::sub(dyn_, (size_t) c.KV * 4 * 4));
-                ops.conv4(vv_, Vi.h_v, Ly.sc_v, Buf::sub(dyn_, (size_t) c.KV * 4 * 4), c.KV, 1, (int) KD, Buf{}, vv2_);
-            }
+            const Buf ik = sep ? xk_ : xq_, iv = sep ? xv_ : xq_;
+            const Buf dk = Buf::sub(dyn_, 0), dv = Buf::sub(dyn_, (size_t) T * c.KV * 4 * 4);
+            ops.mv_blocks(Ly.tyk, Buf{nullptr, (uint8_t*) Ly.wk, 0}, (int) KD, c.C, ik, kk_, T);
+            if (!Ly.sliding) ops.mv_f16(Ly.sc_k_dyn, c.KV * 4, c.C, xk_, dk, T);
+            ops.conv4(kk_, Vi.h_k, Ly.sc_k, Ly.sliding ? Buf{} : dk, c.KV, T, (int) KD, Buf{}, kk2_);
+            ops.mv_blocks(Ly.tyv, Buf{nullptr, (uint8_t*) Ly.wv, 0}, (int) KD, c.C, iv, vv_, T);
+            if (!Ly.sliding) ops.mv_f16(Ly.sc_v_dyn, c.KV * 4, c.C, xv_, dv, T);
+            ops.conv4(vv_, Vi.h_v, Ly.sc_v, Ly.sliding ? Buf{} : dv, c.KV, T, (int) KD, Buf{}, vv2_);
         }
-        ops.mv_blocks(Ly.tyr, Buf{nullptr, (uint8_t*) Ly.wr, 0}, (int) HR, c.C, xq_, rr_);
-        ops.mv_blocks(Ly.tygate, Buf{nullptr, (uint8_t*) Ly.wgate, 0}, (int) HD, c.C, xq_, gate_);
-        // the clips, the token's K / V into the cache, the sink, the attention
+        ops.mv_blocks(Ly.tyr, Buf{nullptr, (uint8_t*) Ly.wr, 0}, (int) HR, c.C, xq_, rr_, T);
+        ops.mv_blocks(Ly.tygate, Buf{nullptr, (uint8_t*) Ly.wgate, 0}, (int) HD, c.C, xq_, gate_, T);
+        // the clips, the tokens' K / V into the cache, the sinks, the attention
         const int extent = Ly.sliding ? c.extent_swa : c.extent;
         const int window = Ly.sliding ? c.window : (1 << 30);
         const int ring = Ly.sliding ? Vi.cap : 0;
-        ops.prep_qkv_r(xq_, q_, Ly.q_clip, kk2_, Vi.kc, vv2_, Vi.vc, rr_, Ly.r_clip, pos, c.H, c.KV, c.D, c.d_rel,
+        ops.prep_qkv_r(xq_, q_, Ly.q_clip, kk2_, Vi.kc, vv2_, Vi.vc, rr_, Ly.r_clip, pos0, T, c.H, c.KV, c.D, c.d_rel,
                        c.qk_clip, c.rel_clip, c.eps, !Ly.sliding, c.alpha, c.n_floor, ring, Ly.sink16, c.C, sink_);
-        ops.rel_bias(rr_, Ly.rel_proj, c.H, c.d_rel, extent, bias_);
-        int k0 = 0, nk = pos + 1;
-        if (Ly.sliding && nk > Vi.cap) k0 = nk - Vi.cap, nk = Vi.cap;
-        ops.attn_decode(q_, bias_, sink_, Vi.kc, Vi.vc, ring, c.H, c.KV, c.D, k0, nk, pos, qk_scale, extent, window, o_);
-        ops.gate_mul(o_, gate_, HD);
+        ops.attention(q_, rr_, Ly.rel_proj, sink_, Vi.kc, Vi.vc, ring, c.H, c.KV, c.D, c.d_rel, pos0, T, qk_scale,
+                      extent, window, o_);
+        ops.gate_mul(o_, gate_, (size_t) T * HD);
         // the output projection with its conv and the stream; a block's first layer starts a block state
         const bool first = l % c.block == 0;
-        ops.mv_blocks(Ly.tywo, Buf{nullptr, (uint8_t*) Ly.wo, 0}, (int) C, (int) HD, o_, tmp_);
-        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, 1, (int) C, first ? Buf{} : h_, r_);
+        ops.mv_blocks(Ly.tywo, Buf{nullptr, (uint8_t*) Ly.wo, 0}, (int) C, (int) HD, o_, tmp_, T);
+        ops.conv4(tmp_, Vi.h_attn, Ly.sc_attn, Buf{}, 1, T, (int) C, first ? Buf{} : h_, r_);
         if (first) {
-            ops.copy_f32(h_, 0, blocks_, (size_t) nb * C * 4, C);
+            ops.copy_f32(h_, 0, blocks_, nb * SS, TC);
             ++nb;
         }
         // the MoE's input
-#ifdef IK2_MENGINE_DEBUG
-        fprintf(stderr, "[moe] vis=%d l=%d first=%d nb=%d blocks=%p off=%zu\n",
-                vis, l, (int) first, nb, (void*) blocks_.as<uint8_t>(), (size_t) nb * C * 4);
-#endif
-        ops.copy_f32(r_, 0, blocks_, (size_t) nb * C * 4, C);
+        ops.copy_f32(r_, 0, blocks_, nb * SS, TC);
         {
             const int nst = nb + 1;
             if (!msg.nil()) {
-                ops.attn_res(blocks_, C * 4, nst, Ly.ffn_res_score, 1, c.C, 1e-6f, xq_);
-                ops.loop_gate(xq_, Buf::sub(msg, (size_t) 3 * C * 4), Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3],
-                              c.C, c.rank, 1e-6f, lp_g_, xq_);
-                ops.rms(xq_, Ly.ffn_norm, 1, c.C, c.eps, xq_);
+                ops.attn_res(blocks_, SS, nst, Ly.ffn_res_score, 1, c.C, 1e-6f, xq_, T);
+                ops.loop_gate(xq_, Buf::sub(msg, 3 * TC * 4), Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], c.C,
+                              c.rank, 1e-6f, lp_g_, xq_, T);
+                ops.rms(xq_, Ly.ffn_norm, T, c.C, c.eps, xq_);
             } else {
-                ops.attn_res(blocks_, C * 4, nst, Ly.ffn_res_score, 1, c.C, 1e-6f, tmp2_);
-                ops.rms(tmp2_, Ly.ffn_norm, 1, c.C, c.eps, xq_);
+                ops.attn_res(blocks_, SS, nst, Ly.ffn_res_score, 1, c.C, 1e-6f, tmp2_, T);
+                ops.rms(tmp2_, Ly.ffn_norm, T, c.C, c.eps, xq_);
             }
         }
         // the router, the picked experts, the combine (Metal: the picks never leave the GPU)
-        ops.mv_f16(Ly.router16, c.E, c.C, xq_, tmp_);
+        ops.mv_f16(Ly.router16, c.E, c.C, xq_, tmp_, T);
         MoeArgs ma;
         ma.logits = tmp_, ma.probs_b = Ly.probs_b, ma.gu_scale = Ly.gu_scale, ma.dn_scale = Ly.dn_scale;
         ma.gu = Ly.gu, ma.dn = Ly.dn, ma.gu_per = Ly.gu_per, ma.dn_per = Ly.dn_per, ma.gu_rb = Ly.gu_rb;
-        ma.tygu = Ly.tygu, ma.tydn = Ly.tydn, ma.E = c.E, ma.K = c.K, ma.C = c.C, ma.F = c.F;
+        ma.tygu = Ly.tygu, ma.tydn = Ly.tydn, ma.E = c.E, ma.K = c.K, ma.C = c.C, ma.F = c.F, ma.T = T;
         ma.route_scale = c.route_scale, ma.gcap = c.gate_cap, ma.ucap = c.up_cap;
         ma.x = xq_, ma.top = top_, ma.wgt = wgt_, ma.wt = wt_, ma.sgu = sgu_, ma.h16 = h16_, ma.y32 = y32_;
         ma.hist = Vi.h_mlp, ma.conv_w = Ly.sc_mlp, ma.res = r_, ma.out = h_;
         ops.moe(ma);
     }
+    pos_ += T;
+    last_T_ = T;
 }
 
-inline int Engine::head() {
+// the head over the last token forward() took: the output residual over the block states, norm, rows, softcap
+inline void Engine::head_rows() {
     Ops& ops = *ops_;
     const Ik2Config& c = c_;
-    const size_t C = (size_t) c.C;
-    int nb = c.n_layer / c.block;
-    ops.copy_f32(h_, 0, blocks_, (size_t) nb * C * 4, C);
-    ops.attn_res(blocks_, C * 4, nb + 1, out_res_score_, 1, c.C, 1e-6f, tmp_);
+    const size_t C = (size_t) c.C, SS = (size_t) chunk_ * C * 4, row = (size_t) (last_T_ - 1) * C * 4;
+    const int nb = c.n_layer / c.block;
+    ops.copy_f32(h_, row, blocks_, nb * SS + row, C);
+    ops.attn_res(Buf::sub(blocks_, row), SS, nb + 1, out_res_score_, 1, c.C, 1e-6f, tmp_, 1);
     ops.rms(tmp_, out_norm_, 1, c.C, c.eps, xq_);
-    ops.mv_blocks(tyoutw_, Buf{nullptr, (uint8_t*) outw_, 0}, c_.n_rows, c.C, xq_, logits_);
+    ops.mv_blocks(tyoutw_, Buf{nullptr, (uint8_t*) outw_, 0}, c_.n_rows, c.C, xq_, logits_, 1);
     ops.softcap(logits_, (size_t) c_.n_rows, c.logit_cap);
-    ops.sync();
-    return ops.argmax(logits_, (size_t) c_.n_rows);
+}
+inline int Engine::head_argmax() {
+    head_rows();
+    return ops_->argmax(logits_, (size_t) c_.n_rows);
+}
+inline const float* Engine::head_logits() {
+    head_rows();
+    ops_->sync();
+    return logits_.as<float>();
 }
 
 inline Engine::Out Engine::generate(const std::vector<int>& ids, int n, bool want_logits) {
     Out out;
-    int pos = 0;
-    for (int id : ids) token(id, pos++);
-    for (int i = 0; i < n; ++i) {
-        const int next = head();
-        out.tokens.push_back(next);
-        token(next, pos++);
-    }
-    if (want_logits) {
-        head();
-        ops_->sync();
-        out.last_logits.assign(logits_.as<float>(), logits_.as<float>() + c_.n_rows);
-    }
+    generate_cb(ids, n + (want_logits ? 1 : 0), [&](int i, int tok, const float* lg, int rows) {
+        if (i < n) out.tokens.push_back(tok);
+        else out.last_logits.assign(lg, lg + rows);
+    }, want_logits);
     return out;
 }
 

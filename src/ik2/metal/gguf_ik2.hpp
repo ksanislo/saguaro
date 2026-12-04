@@ -28,13 +28,14 @@ namespace gguf {
 constexpr uint32_t kMagic = 0x46554747u;   // "GGUF"
 
 // ggml type ids (ggml.h) for the types this engine reads
-constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kNVFP4 = 40;
+constexpr int kF32 = 0, kF16 = 1, kQ8_0 = 8, kQ4_K = 12, kQ5_K = 13, kQ6_K = 14, kBF16 = 30, kNVFP4 = 40;
 
 // values per block / block bytes for the types the engine decodes; false = not readable here
 inline bool block_geom(int type, int& nval, int& nbytes) {
     switch (type) {
         case kF32: nval = 1; nbytes = 4; return true;
         case kF16: nval = 1; nbytes = 2; return true;
+        case kBF16: nval = 1; nbytes = 2; return true;
         case kQ8_0: nval = 32; nbytes = 34; return true;
         case kQ4_K: nval = 256; nbytes = 144; return true;
         case kQ5_K: nval = 256; nbytes = 176; return true;

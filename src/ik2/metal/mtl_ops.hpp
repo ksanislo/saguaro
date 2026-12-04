@@ -30,12 +30,13 @@ public:
     explicit MetalOps(mtl::Context& ctx) : ctx_(ctx) {
         const int lib = ctx_.compile({kernel_path()}, "#define NO_GGML_COMMON 1\n");
         auto P = [&](const char* n) { return ctx_.pipeline(lib, n); };
-        mv_blocks_ = P("ik2_mv_blocks"), mv_f16_ = P("ik2_mv_f16"), emb_ = P("ik2_emb_row"), rms_ = P("ik2_rms");
+        mv_blocks_ = P("ik2_mv_blocks"), mv_f16_ = P("ik2_mv_f16"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
         softcap_ = P("ik2_softcap"), gate_mul_ = P("ik2_gate_mul"), copy_ = P("ik2_copy"), argmax_ = P("ik2_argmax");
-        l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write"), rel_bias_ = P("ik2_rel_bias");
+        l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write");
         attn_split_ = P("ik2_attn_split"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
         attn_res_ = P("ik2_attn_res"), lg_g_ = P("ik2_loop_gate_g"), lg_y_ = P("ik2_loop_gate_y");
         route_ = P("ik2_route"), gate_up_ = P("ik2_experts_gate_up"), down_ = P("ik2_experts_down");
+        gate_up_grp_ = P("ik2_experts_gate_up_grp"), down_grp_ = P("ik2_experts_down_grp");
         combine_ = P("ik2_moe_combine_conv");
         argmax_out_ = alloc(16);
         dummy_ = alloc(256);
@@ -70,64 +71,67 @@ public:
         return r;
     }
 
-    void emb_row(int ty, const Buf& embd, uint64_t row, int K, const Buf& y) override {
-        struct { int K, ty; uint64_t row; } a{K, ty, row};
-        go(emb_, {V(a), B(embd), B(y)}, (K + 255) / 256, 256);
+    void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) override {
+        if (T > 1000) die("emb_rows: more than 1000 tokens in a chunk");
+        struct { int K, ty; } a{K, ty};
+        mtl::Arg ia;
+        ia.bytes.assign((const uint8_t*) ids, (const uint8_t*) (ids + T));
+        go(emb_, {V(a), B(embd), ia, B(y)}, (K + 255) / 256, 256, (uint32_t) T);
     }
     void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) override {
         struct { int D; float eps; int has_w; } a{D, eps, w.nil() ? 0 : 1};
         go(rms_, {V(a), B(x), B(w.nil() ? dummy_ : w), B(y)}, rows, 256);
     }
-    void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y) override {
-        struct { int N, K, ty; } a{N, K, ty};
+    void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        struct { int N, K, ty, T; } a{N, K, ty, T};
         go(mv_blocks_, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
-    void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y) override {
-        struct { int N, K, ty; } a{N, K, 0};
+    void mv_f16(const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) override {
+        struct { int N, K, ty, T; } a{N, K, 0, T};
         go(mv_f16_, {V(a), B(W), B(x), B(y)}, (N + 7) / 8, 256);
     }
-    void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out) override {
+    void attn_res(const Buf& st, size_t st_stride, int n, const Buf& q, int nq, int C, float eps, const Buf& out,
+                  int T) override {
         if (n > 16) die("attn_res: more than 16 states");
-        struct { int n, C, st_stride; float eps; } a{n, C, (int) (st_stride / 4), eps};
-        go(attn_res_, {V(a), B(st), B(q), B(out)}, nq, 256);
+        struct { int n, C, st_stride, T; float eps; } a{n, C, (int) (st_stride / 4), T, eps};
+        go(attn_res_, {V(a), B(st), B(q), B(out)}, (uint32_t) nq, 256, (uint32_t) T);
     }
     void loop_gate(const Buf& x, const Buf& m, const Buf& D, const Buf& F, const Buf& G, int C, int R, float eps,
-                   const Buf& g_scratch, const Buf& y) override {
+                   const Buf& g_scratch, const Buf& y, int T) override {
         struct { int C, R; float eps; } a{C, R, eps};
-        go(lg_g_, {V(a), B(x), B(m), B(D), B(g_scratch)}, 1, 256);
-        go(lg_y_, {V(a), B(x), B(m), B(F), B(G), B(g_scratch), B(y)}, (C + 255) / 256, 256);
-    }
-    void rel_bias(const Buf& r, const Buf& proj, int H, int d_rel, int extent, const Buf& bias) override {
-        struct { int H, d_rel, extent; } a{H, d_rel, extent};
-        go(rel_bias_, {V(a), B(r), B(proj), B(bias)}, (H * extent + 255) / 256, 256);
+        go(lg_g_, {V(a), B(x), B(m), B(D), B(g_scratch)}, (uint32_t) T, 256);
+        go(lg_y_, {V(a), B(x), B(m), B(F), B(G), B(g_scratch), B(y)}, (C + 255) / 256, 256, (uint32_t) T);
     }
     void prep_qkv_r(const Buf& x, const Buf& q, const Buf& q_clip, const Buf& k_in, const Buf& kc, const Buf& v_in,
-                    const Buf& vc, const Buf& r, const Buf& r_clip, int pos, int H, int KV, int D, int d_rel,
+                    const Buf& vc, const Buf& r, const Buf& r_clip, int pos0, int T, int H, int KV, int D, int d_rel,
                     float qk_clip, float rel_clip, float eps, bool log_scale, float alpha, float n_floor, int kv_cap,
                     const Buf& sink_w, int sink_k, const Buf& sink_y) override {
-        const float tau =
-            log_scale ? 1.0f + alpha * std::log(std::fmax(1.0f, ((float) pos + 1.0f) / n_floor)) : 1.0f;
-        struct ClipA { int G, D; float th, tau; int has_sc; };
-        const ClipA aq{H, D, qk_clip, tau, q_clip.nil() ? 0 : 1};
-        go(l2clip_, {V(aq), B(q), B(q_clip.nil() ? dummy_ : q_clip)}, (H + 7) / 8, 256);
-        if (!sink_w.nil()) mv_f16(sink_w, H, sink_k, x, sink_y);
-        const ClipA ar{H, d_rel, rel_clip, tau, r_clip.nil() ? 0 : 1};
-        go(l2clip_, {V(ar), B(r), B(r_clip.nil() ? dummy_ : r_clip)}, (H + 7) / 8, 256);
-        struct { int KV, D, slot; float th, eps; } ak{KV, D, kv_cap > 0 ? pos % kv_cap : pos, qk_clip, eps};
+        struct ClipA { int n, G, D; float th, alpha, n_floor; int pos0, log_scale, has_sc; };
+        const ClipA aq{T * H, H, D, qk_clip, alpha, n_floor, pos0, log_scale ? 1 : 0, q_clip.nil() ? 0 : 1};
+        go(l2clip_, {V(aq), B(q), B(q_clip.nil() ? dummy_ : q_clip)}, (uint32_t) (T * H + 7) / 8, 256);
+        if (!sink_w.nil()) mv_f16(sink_w, H, sink_k, x, sink_y, T);
+        const ClipA ar{T * H, H, d_rel, rel_clip, alpha, n_floor, pos0, log_scale ? 1 : 0, r_clip.nil() ? 0 : 1};
+        go(l2clip_, {V(ar), B(r), B(r_clip.nil() ? dummy_ : r_clip)}, (uint32_t) (T * H + 7) / 8, 256);
         if (KV > 32) die("kv_write: more than 32 K/V heads");
-        go(kv_write_, {V(ak), B(k_in), B(v_in), B(kc), B(vc)}, 1, (uint32_t) KV * 32);
+        struct { int KV, D, pos0, ring; float th, eps; } ak{KV, D, pos0, kv_cap, qk_clip, eps};
+        go(kv_write_, {V(ak), B(k_in), B(v_in), B(kc), B(vc)}, (uint32_t) T, (uint32_t) KV * 32);
     }
-    void attn_decode(const Buf& q, const Buf& bias, const Buf& sink, const Buf& kc, const Buf& vc, int kv_cap, int H,
-                     int Hkv, int D, int k0, int nk, int qpos, float qk_scale, int extent, int window,
-                     const Buf& out) override {
-        if (D > 128 || D % 4) die("attn_decode: the head width must be a multiple of 4, at most 128");
-        const int chunk = std::max(64, (nk + kMaxSplit - 1) / kMaxSplit), nsplit = (nk + chunk - 1) / chunk;
-        if (part_.nil() || part_.bytes < (size_t) H * kMaxSplit * (D + 2) * 4)
-            part_ = alloc((size_t) H * kMaxSplit * (D + 2) * 4);
-        struct { int H, Hkv, D, k0, nk, qpos, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
-            H, Hkv, D, k0, nk, qpos, kv_cap, extent, window, chunk, nsplit, qk_scale};
-        go(attn_split_, {V(a), B(q), B(bias), B(kc), B(vc), B(part_)}, (uint32_t) H, 128, (uint32_t) nsplit);
-        go(attn_comb_, {V(a), B(part_), B(sink), B(out)}, (uint32_t) H, (uint32_t) D);
+    void attention(const Buf& q, const Buf& r, const Buf& proj, const Buf& sink, const Buf& kc, const Buf& vc,
+                   int kv_cap, int H, int Hkv, int D, int d_rel, int pos0, int T, float qk_scale, int extent,
+                   int window, const Buf& out) override {
+        if (D > 128 || D % 4 || d_rel > 128 || d_rel % 4)
+            die("attention: the head and relative widths must be multiples of 4, at most 128");
+        const int nk_max = std::min(pos0 + T, window);
+        int nsplit = std::max(1, std::min(kMaxSplit, 2048 / std::max(1, T * H)));
+        nsplit = std::max(1, std::min(nsplit, (nk_max + 63) / 64));
+        const int chunk = (nk_max + nsplit - 1) / nsplit;
+        const size_t need = (size_t) T * H * nsplit * (D + 2) * 4;
+        if (part_.nil() || part_.bytes < need) part_ = alloc(std::max(need, (size_t) H * kMaxSplit * (D + 2) * 4));
+        struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
+            H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit, qk_scale};
+        go(attn_split_, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(part_)}, (uint32_t) H, 128, (uint32_t) T,
+           (uint32_t) nsplit);
+        go(attn_comb_, {V(a), B(part_), B(sink), B(out)}, (uint32_t) H, (uint32_t) D, (uint32_t) T);
     }
     void gate_mul(const Buf& o, const Buf& g, size_t n) override {
         struct { uint32_t n; float cap; } a{(uint32_t) n, 0};
@@ -139,38 +143,30 @@ public:
         go(conv4_, {V(a), B(x), B(hist), B(w), B(dyn.nil() ? dummy_ : dyn), B(res.nil() ? dummy_ : res), B(y)},
            (C + 255) / 256, 256);
     }
-    void route(const Buf& logits, const Buf& bias, int E, int K, float scale, const Buf& top, const Buf& w) override {
-        // (the standalone route: the scales are ones; the MoE path folds the tensors' in)
-        if (ones_.nil() || ones_.bytes < (size_t) E * 4) {
-            ones_ = alloc((size_t) E * 4);
-            for (int e = 0; e < E; ++e) ones_.as<float>()[e] = 1.0f;
-            scratch_k_ = alloc(64 * 4 * 2);
+    void moe(const MoeArgs& m) override {
+        if (m.E > 256 || m.K > 64) die("route: more than 256 experts or 64 picks");
+        if (m.T > 1024) die("moe: more than 1024 tokens in a chunk");
+        struct { int E, K, T; float scale; } ar{m.E, m.K, m.T, m.route_scale};
+        go(route_, {V(ar), B(m.logits), B(m.probs_b), B(m.gu_scale), B(m.dn_scale), B(m.top), B(m.wgt), B(m.wt),
+                    B(m.sgu)}, (uint32_t) (m.T + 31) / 32, 32);
+        struct { int C, F, ty, T, K; uint64_t per, rb; float gcap, ucap; } ag{m.C, m.F, m.tygu, m.T, m.K, m.gu_per,
+                                                                             m.gu_rb, m.gcap, m.ucap};
+        struct { int C, F, ty, T, K; uint64_t per, rb; float gcap, ucap; } ad{m.C, m.F, m.tydn, m.T, m.K, m.dn_per,
+                                                                             mref::row_bytes(m.tydn, m.F), 0, 0};
+        const Buf gu{nullptr, (uint8_t*) m.gu, 0}, dn{nullptr, (uint8_t*) m.dn, 0};
+        if (m.T == 1) {   // (a token: its K experts, a threadgroup row-block a slot)
+            go(gate_up_, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
+               (uint32_t) m.K);
+            go(down_, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 7) / 8, 256, (uint32_t) m.K);
+        } else {          // (a chunk: by expert, each row read once for its tokens)
+            go(gate_up_grp_, {V(ag), B(gu), B(m.top), B(m.sgu), B(m.x), B(m.h16)}, (uint32_t) (m.F + 7) / 8, 256,
+               (uint32_t) m.E);
+            go(down_grp_, {V(ad), B(dn), B(m.top), B(m.h16), B(m.y32)}, (uint32_t) (m.C + 7) / 8, 256,
+               (uint32_t) m.E);
         }
-        route_impl(logits, bias, ones_, ones_, E, K, scale, top, w, scratch_k_, Buf::sub(scratch_k_, 256));
-    }
-    void experts_gate_up_swiglu(const Buf& gate, const Buf& up, int tyg, int tyu, const Buf& x, int C, int F, float sg,
-                                float su, float gcap, float ucap, const Buf& h16) override {
-        // (one expert at the given rows: the parity tests' entry; the engine's path is moe())
-        (void) up, (void) tyu, (void) su;
-        Buf top = small_i(0), s = small_f(sg);
-        struct { int C, F, ty; uint64_t per, rb; float gcap, ucap; } a{C, F, tyg, 0, mref::row_bytes(tyg, C), gcap, ucap};
-        go(gate_up_, {V(a), B(gate), B(top), B(s), B(x), B(h16)}, (uint32_t) (F + 7) / 8, 256, 1);
-    }
-    void experts_down(const Buf& down, int ty, const Buf& h16, int C, int F, const Buf& y) override {
-        Buf top = small_i(0);
-        struct { int C, F, ty; uint64_t per, rb; float gcap, ucap; } a{C, F, ty, 0, mref::row_bytes(ty, F), 0, 0};
-        go(down_, {V(a), B(down), B(top), B(h16), B(y)}, (uint32_t) (C + 7) / 8, 256, 1);
-    }
-    void moe_combine_conv(const Buf& y, const PerSlot& sel, int K, int C, const Buf& hist, const Buf& w, const Buf& res,
-                          const Buf& out) override {
-        Buf wt = alloc_tmp((size_t) K * 4);
-        Buf yy = alloc_tmp((size_t) K * C * 4);
-        // (the slots in sel.inv order, as the ref reads them)
-        for (int k = 0; k < K; ++k) {
-            wt.as<float>()[k] = sel.wt[k];
-            copy_f32(y, (size_t) sel.inv[k] * C * 4, yy, (size_t) k * C * 4, (size_t) C);
-        }
-        combine(yy, wt, K, C, hist, w, res, out);
+        struct { int K, C, has_res, T; } ac{m.K, m.C, m.res.nil() ? 0 : 1, m.T};
+        go(combine_, {V(ac), B(m.y32), B(m.wt), B(m.hist), B(m.conv_w), B(m.res.nil() ? dummy_ : m.res), B(m.out)},
+           (m.C + 255) / 256, 256);
     }
     void softcap(const Buf& x, size_t n, float cap) override {
         struct { uint32_t n; float cap; } a{(uint32_t) n, cap};
@@ -190,20 +186,6 @@ public:
         if (q_.empty()) return;
         gpu_s_ += ctx_.run(q_, 1, false, false);
         q_.clear();
-        tmp_used_ = 0;
-    }
-    void moe(const MoeArgs& m) override {
-        static const bool host = std::getenv("SAGUARO_IK2_METAL_HOST_MOE") != nullptr;   // (debug: the picks via the host)
-        if (host) return Ops::moe(m);
-        route_impl(m.logits, m.probs_b, m.gu_scale, m.dn_scale, m.E, m.K, m.route_scale, m.top, m.wgt, m.wt, m.sgu);
-        struct { int C, F, ty; uint64_t per, rb; float gcap, ucap; } ag{m.C, m.F, m.tygu, m.gu_per, m.gu_rb, m.gcap, m.ucap};
-        go(gate_up_, {V(ag), B(Buf{nullptr, (uint8_t*) m.gu, 0}), B(m.top), B(m.sgu), B(m.x), B(m.h16)},
-           (uint32_t) (m.F + 7) / 8, 256, (uint32_t) m.K);
-        struct { int C, F, ty; uint64_t per, rb; float gcap, ucap; } ad{m.C, m.F, m.tydn, m.dn_per,
-                                                                       mref::row_bytes(m.tydn, m.F), 0, 0};
-        go(down_, {V(ad), B(Buf{nullptr, (uint8_t*) m.dn, 0}), B(m.top), B(m.h16), B(m.y32)},
-           (uint32_t) (m.C + 7) / 8, 256, (uint32_t) m.K);
-        combine(m.y32, m.wt, m.K, m.C, m.hist, m.conv_w, m.res, m.out);
     }
 
     double gpu_seconds() const { return gpu_s_; }
@@ -229,45 +211,23 @@ private:
         return mtl::Arg::B(*it->second.buf, off);
     }
     template <class T> static mtl::Arg V(const T& v) { return mtl::Arg::V(v); }
-    void go(const mtl::Pipeline& p, std::vector<mtl::Arg> args, uint32_t gx, uint32_t tx, uint32_t gy = 1) {
+    void go(const mtl::Pipeline& p, std::vector<mtl::Arg> args, uint32_t gx, uint32_t tx, uint32_t gy = 1,
+            uint32_t gz = 1) {
         mtl::Dispatch d;
         d.p = &p;
         d.args = std::move(args);
-        d.grid[0] = gx, d.grid[1] = gy;
+        d.grid[0] = gx, d.grid[1] = gy, d.grid[2] = gz;
         d.tg[0] = tx;
         mtl::require_fit(d, p.name.c_str());
         q_.push_back(std::move(d));
     }
-    void route_impl(const Buf& logits, const Buf& bias, const Buf& gs, const Buf& ds, int E, int K, float scale,
-                    const Buf& top, const Buf& w, const Buf& wt, const Buf& sgu) {
-        if (E > 256 || K > 64) die("route: more than 256 experts or 64 picks");
-        struct { int E, K; float scale; } a{E, K, scale};
-        go(route_, {V(a), B(logits), B(bias), B(gs), B(ds), B(top), B(w), B(wt), B(sgu)}, 1, 32);
-    }
-    void combine(const Buf& y, const Buf& wt, int K, int C, const Buf& hist, const Buf& w, const Buf& res, const Buf& out) {
-        struct { int K, C, has_res; } a{K, C, res.nil() ? 0 : 1};
-        go(combine_, {V(a), B(y), B(wt), B(hist), B(w), B(res.nil() ? dummy_ : res), B(out)}, (C + 255) / 256, 256);
-    }
-    // small host-written buffers for the single-expert test entries (live until the next sync)
-    Buf alloc_tmp(size_t bytes) {
-        if (tmp_.nil()) tmp_ = alloc(1 << 22);
-        bytes = (bytes + 255) / 256 * 256;
-        if (tmp_used_ + bytes > tmp_.bytes) die("tmp arena full");
-        Buf r = Buf::sub(tmp_, tmp_used_);
-        r.bytes = bytes;
-        tmp_used_ += bytes;
-        return r;
-    }
-    Buf small_i(int v) { Buf b = alloc_tmp(4); b.as<int>()[0] = v; return b; }
-    Buf small_f(float v) { Buf b = alloc_tmp(4); b.as<float>()[0] = v; return b; }
-
     mtl::Context& ctx_;
     std::map<uintptr_t, Entry> reg_;
     std::vector<mtl::Dispatch> q_;
-    mtl::Pipeline mv_blocks_, mv_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_, rel_bias_;
+    mtl::Pipeline mv_blocks_, mv_f16_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
-    Buf argmax_out_, dummy_, part_, ones_, scratch_k_, tmp_;
-    size_t tmp_used_ = 0;
+    mtl::Pipeline gate_up_grp_, down_grp_;
+    Buf argmax_out_, dummy_, part_;
     double gpu_s_ = 0;
 };
 
