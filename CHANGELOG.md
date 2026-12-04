@@ -19,6 +19,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.16 (unreleased)
+
+**Server**
+- **The live API prices switch works under llama-swap** (and other supervisors): it applies at once and says where its choice is kept.
+
 ### Saguaro 1.2.15 (2026-12-04)
 
 Hotfix: 1.2.14 did not build with a CUDA 12 toolkit (every Pascal card, e.g. the P40, and anyone on CUDA 12).
