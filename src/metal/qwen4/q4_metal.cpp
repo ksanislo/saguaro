@@ -832,7 +832,7 @@ struct Engine {
     /// After a failed decode (a Metal command buffer out of memory leaves the backend unusable): the contexts made
     /// again at this step, growing on with the experts of one more layer on the CPU from here up (fixed: the same).
     void recover() {
-        if (B->grow && !B->fixed && B->layers_for(cap) > 0) {
+        if (B->grow && !B->fixed && B->layers_for(cap) > 0 && !std::exchange(no_shed, false)) {
             ++B->shed[cap];
             std::fprintf(stderr, "saguaro-qwen4-metal: a decode failed at %lld tokens a conversation (the GPU's working set "
                          "full?): one more layer's experts go to the CPU from this step up\n", (long long) cap);
@@ -891,10 +891,13 @@ struct Engine {
         return true;
     }
 
-    // SAGUARO_Q4M_TEST_FAIL=R:N (tests): the N-th decode after the R-th request line fails once (the recovery paths)
+    // SAGUARO_Q4M_TEST_FAIL=R:N[:keep] (tests): the N-th decode after the R-th request line fails once (the recovery
+    // paths); keep: no layer shed for it, so the answer can be compared token for token
     long long fail_req = -1, fail_n = -1, n_req = 0, n_dec = 0;
+    bool fail_keep = false, no_shed = false;
     int decode(llama_batch& b) {
         if (n_req == fail_req && ++n_dec == fail_n) {
+            no_shed = fail_keep;
             std::fprintf(stderr, "saguaro-qwen4-metal: SAGUARO_Q4M_TEST_FAIL: request %lld's decode %lld fails\n", n_req, n_dec);
             return -1;
         }
@@ -2451,7 +2454,10 @@ int main(int argc, char** argv) {
     Engine E;
     E.B = &B;
     if (shrink_s) E.shrink_idle_s = std::max(0.0, std::atof(shrink_s));
-    if (const char* v = std::getenv("SAGUARO_Q4M_TEST_FAIL")) std::sscanf(v, "%lld:%lld", &E.fail_req, &E.fail_n);
+    if (const char* v = std::getenv("SAGUARO_Q4M_TEST_FAIL")) {
+        std::sscanf(v, "%lld:%lld", &E.fail_req, &E.fail_n);
+        E.fail_keep = std::strstr(v, ":keep") != nullptr;
+    }
     E.model = model;
     E.vision = vision;
     if (!E.open_contexts(cap0)) {
