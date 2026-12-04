@@ -2508,7 +2508,7 @@ struct Engine {
     static constexpr int kBeatRing = 16;
     int beat_slot = -1;                    // q4_layers: the ring slot of the chunk being enqueued (-1: no beats)
     std::vector<cudaEvent_t> beat_ev;      // [kBeatRing][layers] (each engine records its own layers' events)
-    struct BeatChunk { int64_t tok0; int T; int slot; };
+    struct BeatChunk { int64_t tok0; int T; int slot; int64_t c = -1; };   // (c: its pipelined chunk id, -1 none)
     std::deque<BeatChunk> beat_q;          // (the first engine) the chunks in flight, oldest first
     int64_t beat_done = 0;                 // tokens of the process() call every GPU has finished
     int beat_next = 0;
@@ -2519,8 +2519,14 @@ struct Engine {
     int beat_layers(const BeatChunk& c) {
         const size_t L = m->layers.size();
         int k = 0;
+        const std::vector<Engine*> es = all_engines();
         for (size_t l = 0; l < L; ++l) {
             Engine& e = engine_of(l);
+            if (c.c >= 0) {   // (a later GPU's thread may not have enqueued this chunk's part yet: its events are older)
+                size_t ei = 0;
+                while (es[ei] != &e) ++ei;
+                if (!rp_enqueued(ei, c.c)) break;
+            }
             const cudaError_t q = cudaEventQuery(e.beat_ev[(size_t) c.slot * L + l]);
             if (q == cudaErrorNotReady) break;
             if (q != cudaSuccess) CK(q);
@@ -4822,6 +4828,192 @@ struct Engine {
     /// token's logits stay in `logits` (its greedy pick in `pick`), hlast its normed hidden.  With the MTP block the
     /// prompt also runs through it (its K / V for every position: row q reads h_{q-1} and token q).  on_chunk(done) runs
     /// after every chunk; false ends the read there (a cancelled request): the tokens processed are returned.
+    // ---- the pipelined read's host side (a split): one host thread per later GPU enqueues that GPU's part of each chunk, so a
+    // GPU whose launch queue is full (a 4096-token chunk is thousands of launches) holds back only its own thread - with one
+    // thread enqueueing every GPU in turn, each GPU's enqueue waited for that GPU's work and the cards ran one at a time.
+    // The hand-offs are the ones forward() makes (the same copies, waits and kernels in every stream's order), their events
+    // in a ring per chunk: out[k][c] after GPU k's part (its staging copy included), got[k][c] after GPU k copied it in;
+    // a GPU's next chunk waits for the next GPU's got of its last one (x / the staging are written again).
+    struct ReadPipe {
+        static constexpr int R = 8;
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<std::array<cudaEvent_t, R>> ev_out, ev_got;
+        std::vector<std::array<int64_t, R>> out_c, got_c;
+        std::vector<int64_t> enq_c;                    // per GPU: the last chunk whose part (its beat events) is enqueued
+        std::vector<std::deque<std::function<void()>>> q;
+        std::vector<int> busy;
+        int64_t next_c = 0, last_c = -1;               // the next chunk's id; the last one pipelined (-1: quiesced)
+    };
+    ReadPipe* rp = nullptr;   // (never freed: its threads wait on it for the process's life)
+    void rp_init() {
+        if (rp) return;
+        rp = new ReadPipe();
+        const std::vector<Engine*> es = all_engines();
+        const size_t n = es.size();
+        rp->ev_out.resize(n);
+        rp->ev_got.resize(n);
+        rp->out_c.assign(n, {});
+        rp->got_c.assign(n, {});
+        rp->enq_c.assign(n, -1);
+        rp->q.resize(n);
+        rp->busy.assign(n, 0);
+        for (size_t k = 0; k < n; ++k) {
+            CK(cudaSetDevice(es[k]->dev));
+            for (int r = 0; r < ReadPipe::R; ++r) {
+                CK(cudaEventCreateWithFlags(&rp->ev_out[k][(size_t) r], cudaEventDisableTiming));
+                CK(cudaEventCreateWithFlags(&rp->ev_got[k][(size_t) r], cudaEventDisableTiming));
+                rp->out_c[k][(size_t) r] = rp->got_c[k][(size_t) r] = -1;
+            }
+        }
+        CK(cudaSetDevice(dev));
+        for (size_t k = 1; k < n; ++k)
+            std::thread([this, k] {
+                ReadPipe& P = *rp;
+                for (;;) {
+                    std::function<void()> f;
+                    {
+                        std::unique_lock<std::mutex> lk(P.mu);
+                        P.cv.wait(lk, [&] { return !P.q[k].empty(); });
+                        f = std::move(P.q[k].front());
+                        P.q[k].pop_front();
+                        P.busy[k] = 1;
+                    }
+                    f();
+                    {
+                        std::lock_guard<std::mutex> lk(P.mu);
+                        P.busy[k] = 0;
+                    }
+                    P.cv.notify_all();
+                }
+            }).detach();
+    }
+    void rp_wait(std::vector<std::array<int64_t, ReadPipe::R>>& a, size_t k, int64_t c) {
+        std::unique_lock<std::mutex> lk(rp->mu);
+        rp->cv.wait(lk, [&] { return a[k][(size_t) (c % ReadPipe::R)] == c; });
+    }
+    void rp_set(std::vector<std::array<int64_t, ReadPipe::R>>& a, size_t k, int64_t c) {
+        {
+            std::lock_guard<std::mutex> lk(rp->mu);
+            a[k][(size_t) (c % ReadPipe::R)] = c;
+        }
+        rp->cv.notify_all();
+    }
+    /// GPU k's part of pipelined chunk c (T rows at p0) - this engine's (k == 0) on the calling thread, a later GPU's on its own.
+    void rp_part(size_t k, int64_t c, int T, int64_t p0, int bslot, bool mtp_pass, int heads) {
+        const std::vector<Engine*> es = all_engines();
+        const size_t n = es.size();
+        Engine& e = *es[k];
+        const auto& g = m->g;
+        const size_t r = (size_t) (c % ReadPipe::R);
+        CK(cudaSetDevice(e.dev));
+        if (k + 1 < n && c > 0) {   // (the next GPU took this one's last chunk: x and the staging may be written again)
+            const int64_t pc = c - 1;
+            rp_wait(rp->got_c, k + 1, pc);
+            CK(cudaStreamWaitEvent(e.st, rp->ev_got[k + 1][(size_t) (pc % ReadPipe::R)], 0));
+        }
+        const size_t xb = (size_t) T * g.hc_dim() * 4;
+        if (k == 0) {
+            pmk(kPrEmbed);
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, (int) g.n_embd, y, st);
+            const int64_t nn = (int64_t) T * g.hc * g.n_embd;
+            k_hc_init<<<grid1(nn), kThreads, 0, st>>>(y, x, (int) g.n_embd, (int) g.hc, nn);
+        } else {
+            Engine& a = *es[k - 1];
+            rp_wait(rp->out_c, k - 1, c);
+            CK(cudaStreamWaitEvent(e.st, rp->ev_out[k - 1][r], 0));
+            if (m->peer_ok(a.dev, e.dev)) {
+                CK(cudaMemcpyPeerAsync(e.x, e.dev, a.x, a.dev, xb, e.st));
+                CK(cudaMemcpyPeerAsync(e.pos0, e.dev, a.pos0, a.dev, 4, e.st));
+                CK(cudaMemcpyPeerAsync(e.tok, e.dev, a.tok, a.dev, (size_t) T * 4, e.st));
+            } else {
+                size_t off = 0;
+                for (auto [dst, nb] : {std::pair<void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+                    CK(cudaMemcpyAsync(dst, a.xbuf + off, nb, cudaMemcpyHostToDevice, e.st));
+                    off += (nb + 255) / 256 * 256;
+                }
+            }
+            CK(cudaEventRecord(rp->ev_got[k][r], e.st));
+            rp_set(rp->got_c, k, c);
+            e.part_begin(*this, T);
+            e.mtab_now = nullptr;
+        }
+        e.beat_slot = bslot;
+        e.q4_layers((size_t) e.lo, (size_t) (e.hi < 0 ? (int64_t) m->layers.size() : e.hi), T, p0, e.pos0, false, false);
+        e.beat_slot = -1;
+        {
+            std::lock_guard<std::mutex> lk(rp->mu);
+            rp->enq_c[k] = c;
+        }
+        if (k + 1 == n) {   // the last GPU: the head's mixer as forward() runs it, then the MTP block's prompt pass (or the seed)
+            e.pmk(kPrHead);
+            e.hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, e.hmain);
+            if (heads > 0) {   // (the read's last chunk: its last row's logits and pick, as forward() makes them)
+                const int N = (int) g.n_embd;
+                if (e.hs_help && heads <= kVerify) e.head_rows_split(e.hmain + (size_t) (T - heads) * N, heads, e.logits, e.pick);
+                else e.head_rows(e.hmain + (size_t) (T - heads) * N, heads, e.logits, e.pick);
+                CK(cudaSetDevice(e.dev));
+            }
+            if (mtp_pass) e.mtp_prompt(T, p0);
+            else CK(cudaMemcpyAsync(e.hlast, e.x + (size_t) (T - 1) * e.SW, (size_t) e.SW * 4, cudaMemcpyDeviceToDevice, e.st));
+            return;
+        }
+        Engine& b = *es[k + 1];
+        if (!m->peer_ok(e.dev, b.dev)) {
+            size_t off = 0;
+            for (auto [src, nb] : {std::pair<const void*, size_t>{e.x, xb}, {e.pos0, 4}, {e.tok, (size_t) T * 4}}) {
+                if (off + nb > e.xbuf_bytes) {
+                    std::fprintf(stderr, "saguaro q36: split hand-off of %zu bytes past the staging (%zu)\n", off + nb, e.xbuf_bytes);
+                    std::exit(1);
+                }
+                CK(cudaMemcpyAsync(e.xbuf + off, src, nb, cudaMemcpyDeviceToHost, e.st));
+                off += (nb + 255) / 256 * 256;
+            }
+        }
+        CK(cudaEventRecord(rp->ev_out[k][r], e.st));
+        rp_set(rp->out_c, k, c);
+    }
+    /// Chunk T rows at p0 pipelined: GPU 0's part here, the later GPUs' parts queued to their threads.
+    void rp_chunk(int T, int64_t p0, int bslot, bool mtp_pass, int heads) {
+        rp_init();
+        const int64_t c = rp->next_c++;
+        rp_part(0, c, T, p0, bslot, mtp_pass, heads);
+        CK(cudaSetDevice(dev));
+        {
+            std::lock_guard<std::mutex> lk(rp->mu);
+            for (size_t k = 1; k < rp->q.size(); ++k)
+                rp->q[k].push_back([this, k, c, T, p0, bslot, mtp_pass, heads] { rp_part(k, c, T, p0, bslot, mtp_pass, heads); });
+            rp->last_c = c;
+        }
+        rp->cv.notify_all();
+    }
+    /// Every GPU's part of the pipelined chunks enqueued, and each GPU's stream after the next one's copy of the last: a
+    /// forward() of its own (a decode window, the read's last chunk) may follow on this thread.
+    void read_quiesce() {
+        if (!rp || rp->last_c < 0) return;
+        {
+            std::unique_lock<std::mutex> lk(rp->mu);
+            rp->cv.wait(lk, [&] {
+                for (size_t k = 1; k < rp->q.size(); ++k)
+                    if (!rp->q[k].empty() || rp->busy[k]) return false;
+                return true;
+            });
+        }
+        const std::vector<Engine*> es = all_engines();
+        const int64_t c = rp->last_c;
+        for (size_t k = 0; k + 1 < es.size(); ++k) {
+            CK(cudaSetDevice(es[k]->dev));
+            CK(cudaStreamWaitEvent(es[k]->st, rp->ev_got[k + 1][(size_t) (c % ReadPipe::R)], 0));
+        }
+        CK(cudaSetDevice(dev));
+        rp->last_c = -1;
+    }
+    /// (beats) chunk c's part on GPU k is enqueued: its layer events are this chunk's
+    bool rp_enqueued(size_t k, int64_t c) {
+        if (!rp || c < 0) return true;
+        std::lock_guard<std::mutex> lk(rp->mu);
+        return rp->enq_c[k] >= c;
+    }
     template <class F> int64_t process(const int32_t* toks, int64_t n, F on_chunk_) {
         const int N = (int) m->g.n_embd;
         auto on_chunk = [&](int64_t done) -> bool {   // a callback returning void never cancels
@@ -4874,6 +5066,7 @@ struct Engine {
             for (Engine* e : all_engines())
                 if (e->beat_ev.empty()) e->beat_ev.assign((size_t) kBeatRing * m->layers.size(), nullptr);
         auto settle = [&](int64_t through) {   // (every GPU done with the read: what callers read or copy next is in place)
+            read_quiesce();
             if (piped) {
                 wait_for(tail(), *this);
                 CK(cudaSetDevice(dev));
@@ -4891,6 +5084,10 @@ struct Engine {
             if (ptrace) std::fprintf(stderr, "saguaro q36 PIPE_TRACE: chunk at %lld: start wait %.1f ms\n", (long long) pos, ms_since(tw0));
             if (prof.on)
                 for (Engine* P : all_engines()) P->prof_chunk = true;
+            if (rp && rp->last_c >= 0 && parts.size() > 0) {   // (GPU 1 copied the last pipelined chunk's tok / pos0 first)
+                rp_wait(rp->got_c, 1, rp->last_c);
+                CK(cudaStreamWaitEvent(st, rp->ev_got[1][(size_t) (rp->last_c % ReadPipe::R)], 0));
+            }
             hpin[1] = (int32_t) pos;
             CK(cudaMemcpyAsync(tok, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
@@ -4901,6 +5098,43 @@ struct Engine {
             prompt_chunk = true;
             read_pipe = piped && i + T < n;
             const int bslot = (m->q4 && T > kVerify) ? beat_next++ % kBeatRing : -1;
+            // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
+            // MTP K/V, fewer are accepted; the text is the same)
+            static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
+            const bool mtp_pass = m->has_mtp && mtp_d > 0 && !(m->q4 && no_mtp_prompt);
+            // a pipelined chunk (not the read's last, no picture rows, no profile): the later GPUs' parts on their threads
+            const bool threaded = piped && !mtab_now && !map_on && !prof.on && T > kVerify && bslot >= 0;
+            if (threaded) {
+                const bool last_chunk = i + T == n;
+                rp_chunk(T, pos, bslot, mtp_pass, last_chunk ? 1 : 0);
+                beat_q.push_back({i, T, bslot, rp->last_c});
+                if (last_chunk) {   // (its pick back on this GPU, as forward() hands it: greedy() reads it here)
+                    read_quiesce();
+                    Engine& t = tail();
+                    handoff(t, *this, {{t.pick, pick, (size_t) 4}});
+                    CK(cudaSetDevice(dev));
+                }
+                read_pipe = false;
+                prompt_chunk = false;
+                pos += T;
+                const auto tw1 = Clock::now();
+                wait_beating(st);
+                if (ptrace) std::fprintf(stderr, "saguaro q36 PIPE_TRACE: chunk end wait %.1f ms (threaded)\n", ms_since(tw1));
+                {
+                    int k = 0;
+                    beat_poll(k);
+                    if (beat_q.empty()) beat_done = i + T;
+                }
+                mtab_now = nullptr;
+                map_on = false;
+                if (!on_chunk(i + T)) {
+                    settle(i + T);
+                    if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
+                    return i + T;
+                }
+                continue;
+            }
+            read_quiesce();   // (a chunk on this thread alone after pipelined ones: their hand-offs in every stream first)
             for (Engine* e : all_engines()) e->beat_slot = bslot;
             forward(T, pos, i + T == n ? 1 : 0, false, false);
             for (Engine* e : all_engines()) e->beat_slot = -1;
@@ -4908,10 +5142,6 @@ struct Engine {
             if (bslot >= 0) beat_q.push_back({i, T, bslot});
             read_pipe = false;
             prompt_chunk = false;
-            // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
-            // MTP K/V, fewer are accepted; the text is the same)
-            static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
-            const bool mtp_pass = m->has_mtp && mtp_d > 0 && !(m->q4 && no_mtp_prompt);
             if (mtp_pass) {
                 pmk(kPrMtp);
                 prof_mtp = true;
@@ -7934,6 +8164,7 @@ struct Serve {
                     // token): read_windows windows at least, and more until they had read_share of the time the chunk took
                     // (one window a chunk left them a token every few seconds beside a long read)
                     const double chunk_ms = std::max(0.0, ms_since(t_chunk));
+                    E.read_quiesce();   // (the windows run on this thread after the read's pipelined chunks)
                     int w = 0;
                     while (n_active > 0 && (w < read_windows || ms_since(tw) < read_share * chunk_ms) && w < 256) {
                         window();
