@@ -193,7 +193,7 @@ class Fit(unittest.TestCase):
     def test_mac_grow(self):
         # (the engine's default: the K/V made by steps of 32K, 64K, ... as a conversation grows, each step placing the
         # experts anew; judged where a conversation starts - UD-Q4_K_XL keeps every expert on the GPU at the first step
-        # on a 32 GB M2 Max (the engine, from the GGUF's exact sizes: up to 64K), and a full 256K conversation moves some
+        # on a 32 GB M2 Max (the engine, from the GGUF's exact sizes: up to 32K), and a full 256K conversation moves some
         # to the CPU; the fit counts the file's MTP block too, so it says 32K)
         ws = 0.85 * 32
         self.assertEqual(F.metal_steps(262144), [32768, 65536, 131072, 262144])

@@ -318,9 +318,9 @@ struct Sess {
 /// conversation) and the experts' placement follows each step: a step whose K/V needs their room loads the model again
 /// (from the page cache) with the last layers' experts on the CPU.  --no-kv-grow: the whole context at load, as before.
 struct Builder {
-    // the working set kept free beside the compute buffer when growing: M2 Max, UD-Q4_K_XL, 512-token prompt chunks read
-    // with up to 23.8 GiB of buffers (and the offload copy), failed at 23.86 (kIOGPUCommandBufferCallbackErrorOutOfMemory)
-    static constexpr double GROW_MARGIN_GIB = 1.2;
+    // the working set kept free beside the compute buffer when growing: M2 Max, UD-Q4_K_XL, prompt reads ran with 23.47 GiB
+    // of buffers and compute, failed at 23.8 (kIOGPUCommandBufferCallbackErrorOutOfMemory); 24.96 - 1.4 leaves 23.56
+    static constexpr double GROW_MARGIN_GIB = 1.4;
     std::string model_path, mtp_gguf, kv = "f16";
     FilePlan fp;
     bool mtp_on = false, grow = true, fixed = false;   // fixed: --gpu-expert-layers N (every step keeps it)
@@ -1435,49 +1435,60 @@ struct Serve {
         ss.lg.clear();
         ss.lg_at = -1;
         const auto t0 = Clock::now();
-        const int64_t fresh = (int64_t) (ids.size() - reuse);
+        int64_t fresh = (int64_t) (ids.size() - reuse);
         bool cancelled = false, failed = false;
         ss.active = true;   // (pick_session must not take it while its own read lets windows run)
-        // the read, stopping at the restore point (the turn boundary the next turn goes on from) to keep it
-        std::vector<int64_t> stops;
-        const int64_t tc = o.turn_point ? q4s::turn_cut(ids, (int64_t) reuse, o.turn_token) : -1;
-        if (tc > (int64_t) reuse && tc < (int64_t) ids.size()) stops.push_back(tc);
-        stops.push_back((int64_t) ids.size());
         int64_t got = 0;
         double beside_ms = 0.0;   // the slots' windows between its chunks: not this read's time (read_ms=)
-        for (const int64_t end : stops) {
-            const int64_t at = (int64_t) reuse + got;
-            if (end <= at) break;
-            const int64_t k = E.feed(s, ids.data() + at, end - at, [&](int64_t d) -> bool {
-                const int64_t done = got + d;
-                // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
-                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) done, (long long) fresh,
-                            ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0), (long long) done,
-                            std::max(0.0, ms_since(t0) - beside_ms));
-                std::fflush(stdout);
-                poll_control();
-                if (n_active > 0 && done < fresh) {
-                    const auto tw = Clock::now();
-                    window();
-                    beside_ms += ms_since(tw);
-                }
-                if (stop.load() && done < fresh) { cancelled = true; return false; }
-                return true;
-            }, geni ? &pr : nullptr);
-            if (k < 0) { failed = true; break; }
-            got += k;
-            if (cancelled) break;
-            if (end < (int64_t) ids.size()) {
-                q4s::Point pt;
-                pt.pos = end;
-                if (E.get_state(s, pt.rs, true)) q4s::add_point(ss.points, std::move(pt));
-                if (E.dctx) {   // (the draft state at the point: what a turn continued from there drafts with)
-                    ss.hpts[end] = ss.hlast;
-                    for (auto it = ss.hpts.begin(); it != ss.hpts.end();)
-                        it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
-                             ? std::next(it) : ss.hpts.erase(it);
+        for (bool retried = false;; retried = true) {
+            // the read, stopping at the restore point (the turn boundary the next turn goes on from) to keep it
+            std::vector<int64_t> stops;
+            const int64_t tc = o.turn_point ? q4s::turn_cut(ids, (int64_t) reuse, o.turn_token) : -1;
+            if (tc > (int64_t) reuse && tc < (int64_t) ids.size()) stops.push_back(tc);
+            stops.push_back((int64_t) ids.size());
+            for (const int64_t end : stops) {
+                const int64_t at = (int64_t) reuse + got;
+                if (end <= at) break;
+                const int64_t k = E.feed(s, ids.data() + at, end - at, [&](int64_t d) -> bool {
+                    const int64_t done = got + d;
+                    // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
+                    std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) done, (long long) fresh,
+                                ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0), (long long) done,
+                                std::max(0.0, ms_since(t0) - beside_ms));
+                    std::fflush(stdout);
+                    poll_control();
+                    if (n_active > 0 && done < fresh) {
+                        const auto tw = Clock::now();
+                        window();
+                        beside_ms += ms_since(tw);
+                    }
+                    if (stop.load() && done < fresh) { cancelled = true; return false; }
+                    return true;
+                }, geni ? &pr : nullptr);
+                if (k < 0) { failed = true; break; }
+                got += k;
+                if (cancelled) break;
+                if (end < (int64_t) ids.size()) {
+                    q4s::Point pt;
+                    pt.pos = end;
+                    if (E.get_state(s, pt.rs, true)) q4s::add_point(ss.points, std::move(pt));
+                    if (E.dctx) {   // (the draft state at the point: what a turn continued from there drafts with)
+                        ss.hpts[end] = ss.hlast;
+                        for (auto it = ss.hpts.begin(); it != ss.hpts.end();)
+                            it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
+                                 ? std::next(it) : ss.hpts.erase(it);
+                    }
                 }
             }
+            // a read the GPU ran out of room for: once more from the start, with one more layer's experts on the CPU
+            if (!failed || cancelled || retried || !E.B->grow || E.B->fixed) break;
+            E.clear_seq(s);
+            E.recover();
+            kept.clear();
+            reuse = 0;
+            fresh = (int64_t) ids.size();
+            got = 0;
+            failed = false;
         }
         ss.active = false;
         const double prompt_ms = ms_since(t0);

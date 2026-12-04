@@ -70,7 +70,7 @@ METAL_VISION_GIB = 1.2
 # Metal buffer counts whole in the working set once resident, untouched pages too, so a step is the unit, not a page.
 # The reserve beside the weights and the K/V is then the compute buffer at that step (metal_compute_gib) and a margin.
 METAL_GROW_STEP = 32768
-METAL_GROW_MARGIN_GIB = 1.2                           # (M2 Max: prompts read up to 23.8 GiB of buffers, 23.86 ran out)
+METAL_GROW_MARGIN_GIB = 1.4                           # (M2 Max: prompts read with 23.47 GiB of buffers, 23.8 ran out)
 
 
 def catalog() -> dict:
