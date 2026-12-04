@@ -4925,6 +4925,19 @@ struct Engine {
         return hpin[2];
     }
     void host_logits(std::vector<float>& out) { host_logits_row(0, out); }
+    /// The next token's logits and greedy pick put back (a cut answer's, kept with its conversation): what the head wrote
+    /// after the conversation's last token, so a prompt that is exactly the held tokens goes on with nothing to read.
+    void put_logits(const std::vector<float>& lg, int32_t pk) {
+        Engine& t = tail();
+        if (&t != this) CK(cudaSetDevice(t.dev));
+        CK(cudaMemcpyAsync(t.logits, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice, t.st));
+        CK(cudaStreamSynchronize(t.st));
+        if (&t != this) CK(cudaSetDevice(dev));
+        CK(cudaStreamSynchronize(st));
+        hpin[2] = pk;
+        CK(cudaMemcpyAsync(pick, hpin + 2, 4, cudaMemcpyHostToDevice, st));
+        CK(cudaStreamSynchronize(st));
+    }
 };
 
 // ------------------------------------------------------------------------------------------------ expert placement
@@ -5562,6 +5575,11 @@ struct Serve {
         std::string file;                // its --session-dir log ("": the next save writes a new one)
         int64_t file_pos = -1;           // the log's last record ends here
         int64_t file_keep = -1;          // ... and the session still holds that record's cells [0, file_keep)
+        // a cut answer's next-token logits and pick (the token it wrote last, not in the state): the server continues it
+        // with prompt + what it kept of the answer, which can be exactly the held tokens - nothing left to read
+        std::vector<float> lg;
+        int32_t lg_pick = -1;
+        int64_t lg_at = -1;              // valid while the session holds exactly lg_at tokens
     };
     std::vector<SessX> sx;
     struct Parked {
@@ -5569,7 +5587,21 @@ struct Serve {
         std::string file;
         int64_t file_pos = -1;
         uint64_t used = 0;
+        std::vector<float> lg;           // (SessX's, carried while parked)
+        int32_t lg_pick = -1;
+        int64_t lg_at = -1;
     };
+    /// Keep the logits of row r of the last forward with session s (its answer was cut after writing `pk`).
+    void stash_logits(int s, int r, int32_t pk) {
+        SessX& x = sx[(size_t) s];
+        E.host_logits_row(r, x.lg);
+        x.lg_pick = pk;
+        x.lg_at = (int64_t) E.sess[(size_t) s].live.size();
+    }
+    static bool exact(const std::vector<int32_t>& held, const std::vector<SL::Img>& hi, const std::vector<int32_t>& ids,
+                      const std::vector<SL::Img>& req) {
+        return held.size() == ids.size() && !held.empty() && std::equal(held.begin(), held.end(), ids.begin()) && hi == req;
+    }
     SaveOpts o;
     std::vector<Parked> parked;
     uint64_t parked_bytes = 0, park_evictions = 0, park_clock = 0;
@@ -6083,6 +6115,7 @@ struct Serve {
                 ss.active = false;
                 --n_active;
                 pending_saves.push_back(b);
+                if (std::strcmp(fin, "cancel") == 0) stash_logits(b, (int) r, y);
             } else {
                 sl.x = y;
             }
@@ -6297,6 +6330,11 @@ struct Serve {
         p.file = sx[(size_t) s].file;
         p.file_pos = sx[(size_t) s].file_keep == sx[(size_t) s].file_pos ? sx[(size_t) s].file_pos : -1;
         p.used = ++park_clock;
+        if (sx[(size_t) s].lg_at == (int64_t) ss.live.size()) {
+            p.lg = sx[(size_t) s].lg;
+            p.lg_pick = sx[(size_t) s].lg_pick;
+            p.lg_at = sx[(size_t) s].lg_at;
+        }
         parked_bytes += p.snap.bytes();
         const double ms = ms_since(t0);
         std::fprintf(stderr, "saguaro serve: conversation cache: parked %zu tokens in %.1f ms; parked=%zu bytes=%llu evictions=%llu "
@@ -6381,7 +6419,9 @@ struct Serve {
                 const Engine::Sess& ss = E.sess[(size_t) i];
                 if (ss.live.empty()) continue;
                 const std::vector<SL::Img> hi = sl_imgs(ss.imgs);
-                if (SL::prefix_ok(ss.live, hi, (int64_t) ss.live.size(), ids, req)) offer(1, i, (int64_t) ss.live.size());
+                if (SL::prefix_ok(ss.live, hi, (int64_t) ss.live.size(), ids, req) ||
+                    (sx[(size_t) i].lg_at == (int64_t) ss.live.size() && exact(ss.live, hi, ids, req)))
+                    offer(1, i, (int64_t) ss.live.size());
                 for (const SL::Point& p : sx[(size_t) i].checks)
                     if (p.pos < (int64_t) ss.live.size() && SL::prefix_ok(ss.live, hi, p.pos, ids, req)) offer(2, i, p.pos);
             }
@@ -6389,7 +6429,8 @@ struct Serve {
             const SL::Snap& sn = parked[i].snap;
             std::vector<int64_t> pts;
             for (const SL::Point& p : sn.points) pts.push_back(p.pos);
-            offer(3, (int) i, SL::best_place(sn.tokens, sn.imgs, sn.pos, pts, ids, req));
+            offer(3, (int) i, parked[i].lg_at == sn.pos && exact(sn.tokens, sn.imgs, ids, req)
+                                  ? sn.pos : SL::best_place(sn.tokens, sn.imgs, sn.pos, pts, ids, req));
         }
         std::string fname;
         if (folder) {
@@ -6411,6 +6452,11 @@ struct Serve {
             if (b.kind == 1) {
                 E.copy_session(b.idx, s);
                 sx[(size_t) s] = SessX{};
+                if (sx[(size_t) b.idx].lg_at == b.at) {
+                    sx[(size_t) s].lg = sx[(size_t) b.idx].lg;
+                    sx[(size_t) s].lg_pick = sx[(size_t) b.idx].lg_pick;
+                    sx[(size_t) s].lg_at = b.at;
+                }
                 sx[(size_t) s].checks = points_below(b.idx, E.sess[(size_t) b.idx].pos);
             } else if (!load_other_point(b.idx, s, b.at)) {
                 where = "none";
@@ -6424,6 +6470,11 @@ struct Serve {
             parked_bytes -= p.snap.bytes();
             displace(s, ids, req);
             b.at = load_snap(s, p.snap, b.at);
+            if (p.lg_at == b.at) {
+                sx[(size_t) s].lg = std::move(p.lg);
+                sx[(size_t) s].lg_pick = p.lg_pick;
+                sx[(size_t) s].lg_at = p.lg_at;
+            }
             if (b.at < 0) {   // (kept in the cache: another time there may be room)
                 parked_bytes += p.snap.bytes();
                 parked.push_back(std::move(p));
@@ -6705,6 +6756,7 @@ struct Serve {
         int64_t got = 0;
         for (const int64_t end : stops) {
             const int64_t at = (int64_t) reuse + got;
+            if (end <= at) break;   // (the prompt is the held conversation: nothing to read, its kept logits go on)
             E.read_goes_on = end < (int64_t) ids.size();
             const int64_t k = E.process(ids.data() + at, end - at, [&](int64_t d) -> bool {
                 const int64_t done = got + d;
@@ -6769,12 +6821,19 @@ struct Serve {
         int32_t picks[16];
         bool nx_ready = false;   // nx was drawn by the last speculative step (a sampled request)
         std::vector<int32_t> hist_d;
+        int last_row = 0;   // the logits row of the last forward that decided nx (a speculative step's: its kept count)
         const std::function<int(int)> choose = [&](int i) {   // row i of a window: one draw, the drafts before it in the history
             if (i == 0) hist_d = hist;
             else hist_d.push_back(drafts[(size_t) i - 1]);
             E.host_logits_row(i, lg);
             return sample(lg, smp, hist_d, rng);
         };
+        if (reuse == ids.size()) {   // a cut answer continued at its last token: the head's output it left, put back
+            SessX& x = sx[(size_t) s];
+            E.put_logits(x.lg, x.lg_pick);
+        }
+        sx[(size_t) s].lg_at = -1;
+        sx[(size_t) s].lg.clear();
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
             if (smp.needs_logits()) {
@@ -6805,6 +6864,7 @@ struct Serve {
             }
             std::printf("BADM %d %d\n", slot, cont ? 1 : 0);
             std::fflush(stdout);
+            if (fin != nullptr && std::strcmp(fin, "cancel") == 0) stash_logits(s, 0, nx);
             if (!cont) save_turn(s, label);
             std::fprintf(stderr, "saguaro batch: slot %d takes a prompt of %zu tokens = %zu reused + %lld read in %.0f ms (%.1f "
                          "tok/s)%s\n", slot, ids.size(), reuse, (long long) fresh, prompt_ms,
@@ -6836,6 +6896,7 @@ struct Serve {
             }
             if (spec && n_active == 0 && E.room(E.cur, E.pos + E.mtp_d + 1)) {
                 const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
+                last_row = a;
                 nx_ready = true;
                 offered += E.mtp_d;
                 accepted += a;
@@ -6856,11 +6917,16 @@ struct Serve {
             if (!E.room(E.cur, E.pos + 1)) break;
             const int32_t one = nx;
             E.process(&one, 1, [](int64_t) {});
+            last_row = 0;
             ss.live.push_back(nx);
             fix.clear();
             if (!smp.needs_logits()) nx = E.greedy();
         }
         E.sess[(size_t) E.cur].pos = E.pos;
+        // a cut answer (a fair slice, a priority preemption, a client's stop): the server goes on with prompt + what it
+        // kept, often exactly the held tokens - the logits of the token written last stay with the conversation
+        if (std::strcmp(finish, "cancel") == 0 && produced > 0 && (int64_t) ss.live.size() == ss.pos)
+            stash_logits(s, last_row, hist.back());
         const double decode_ms = ms_since(d0);
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
@@ -6907,6 +6973,8 @@ struct Serve {
         if (o.cache_mib != 0)   // the conversation cache's facts (the Monitor's park lines)
             std::printf("INFO park_slots=%d park_mib=%lld park_free_mib=%lld\n", o.cache_slots, (long long) o.cache_mib,
                         (long long) o.cache_min_free_mib);
+        if (E.m->hybrid && std::getenv("SAGUARO_Q36_FIXED_SLOTS"))   // (tests: saves_check asserts this line)
+            std::fprintf(stderr, "saguaro serve: expert slots stay as placed (SAGUARO_Q36_FIXED_SLOTS)\n");
         // `stop`: a STOP ends the request on the control lines at its next boundary, the conversation keeping what it
         // read or wrote; `pause`: PAUSE (and `PAUSE keep`) is that cut, said as a pause; `keepread`: a cut prompt read
         // keeps what it read - the next prompt of the conversation goes on there (its RESUME says from where)

@@ -9,9 +9,12 @@ Engine items (the engine protocol straight, one engine at a time on --gpu):
             conversation read back from disk, turn 3's answer token-identical to an unbroken engine C's (turns 1-3, no
             folder); prefix reuse: B's restore + read time vs a cold read of turn 3 whole
   pause     on engine C: an answer PAUSEd after --cut tokens and continued (prompt + what it wrote) = the unbroken answer
-  park      on engine C: an answer cut, another conversation in between (its session parks the first in RAM), the
-            first continued - identical, and the engine says it came back from RAM
-Served items (--served: serve/server.py on --port, the setup's config shape, "parallel" 1):
+  pause-dropped  the server's continuation: the token written after the cut dropped, the prompt = the held conversation
+            exactly - nothing read (the kept logits go on), identical
+  park      on engine C: an answer cut, another conversation in between (its session parks the first in RAM, its kept
+            logits with it), the first continued the server's way - identical, from RAM, nothing read
+Served items (--served: serve/server.py on --port, the setup's config shape, "parallel" --parallel (default 1); the
+solo references go through the same server and batch width; the expert slots fixed - said on an INFO line):
   priority  a low-priority long answer, a high-priority question sent while it runs: the question finishes first, the long
             answer then finishes token-identical to its solo run (the cut, the park and the restore all on the way)
   fair      two normal answers at once with SAGUARO_FAIR_SLICE_S=2: both progress in turns, both identical to solo
@@ -197,17 +200,32 @@ def engine_items(a, env, work: pathlib.Path, results: list):
         ok("pause", good, f"paused at {len(cut['tokens'])} tokens ({cut['finish']}), continued with "
            f"{rest['reuse']} reused of {len(prompt) + len(cut['tokens'])}; joined answer "
            f"{'identical' if d < 0 else f'differs at token {d}'} ({len(joined)} tokens)", results)
+    if "pause" in items:
+        # the server's way: what the engine wrote after the cut is dropped, the continuation is prompt + the kept
+        # tokens - exactly the conversation the engine holds (nothing to read: the kept logits go on)
+        prompt = history(users, [], head)
+        whole = C.gen(prompt, a.n)["tokens"]
+        cut = C.gen(prompt, a.n, pause_after=a.cut, word="STOP")
+        kept = cut["tokens"][:-1]
+        rest = C.gen(prompt + kept, a.n - len(kept)) if cut["finish"] == "cancel" else {"tokens": [], "reuse": 0, "prompt_ms": 0}
+        joined = kept + rest["tokens"]
+        d = first_diff(joined, whole)
+        good = cut["finish"] == "cancel" and d < 0 and rest["reuse"] == len(prompt) + len(kept)
+        ok("pause-dropped", good, f"cut at {len(cut['tokens'])}, continued with the last token dropped: reused "
+           f"{rest['reuse']} of {len(prompt) + len(kept)} (read {rest['prompt_ms']:.0f} ms); joined answer "
+           f"{'identical' if d < 0 else f'differs at token {d}'}", results)
     if "park" in items:
         prompt = history(users, [], head)
         whole = C.gen(prompt, a.n)["tokens"]
         cut = C.gen(prompt, a.n, pause_after=a.cut, word="STOP")
         other = C.gen(users[2] + head, 16)       # another conversation takes the session: the first one parks
-        rest = C.gen(prompt + cut["tokens"], a.n - len(cut["tokens"]))
-        joined = cut["tokens"] + rest["tokens"]
+        kept = cut["tokens"][:-1]                # (as the server continues a cut answer: its last token dropped)
+        rest = C.gen(prompt + kept, a.n - len(kept))
+        joined = kept + rest["tokens"]
         d = first_diff(joined, whole)
         parked = any("sess_event=parked" in x for x in other["info"])
         back = [x for x in rest["info"] if "sess_event=restored" in x and "sess_why=ram" in x]
-        good = d < 0 and parked and bool(back) and rest["reuse"] == len(prompt) + len(cut["tokens"]) - 1
+        good = d < 0 and parked and bool(back) and rest["reuse"] == len(prompt) + len(kept)
         ok("park", good, f"cut at {len(cut['tokens'])}, parked={parked}, restored from RAM={bool(back)} "
            f"({back[0].split('sess_ms=')[1].split()[0] + ' ms' if back else '-'}), reused {rest['reuse']}; joined answer "
            f"{'identical' if d < 0 else f'differs at token {d}'}", results)
@@ -296,7 +314,21 @@ def served_items(a, env, work: pathlib.Path, results: list):
     cfg = {"exe": str(a.exe), "args": args, "env": {k: env[k] for k in ("SAGUARO_NO_LARGEPAGES", "SAGUARO_Q36_FIXED_SLOTS")},
            "cwd": str(ROOT / "engines" / "qfn"), "tokenizer": str(tok), "model_name": "Qwen4-saves-check",
            "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")], "port": a.port, "log": str(work / "server.log")}
+    if a.parallel > 1:   # (the solo references go through the same batch width as the arms)
+        cfg["parallel"] = a.parallel
     cfg_path = work / "qwen4-saves.json"
+    log = work / "server.log"
+
+    def log_mark() -> int:
+        return log.stat().st_size if log.exists() else 0
+
+    def continuations(mark: int) -> str:
+        """What the engine read for each request since `mark` (a cut answer's continuation must read nothing: its
+        prompt is the conversation it left, the kept logits go on); and whether the expert slots were fixed."""
+        text = log.read_text(errors="replace")[mark:] if log.exists() else ""
+        reads = re.findall(r"prompt (\d+) tokens = (\d+) reused \+ (\d+) read", text)
+        reads += [(m[0], m[1], m[2]) for m in re.findall(r"takes a prompt of (\d+) tokens = (\d+) reused \+ (\d+) read", text)]
+        return " ".join(f"{n}={u}+{r}" for n, u, r in reads)
     cfg_path.write_text(json.dumps(cfg, indent=1))
 
     def up(extra_env=None):
@@ -332,7 +364,10 @@ def served_items(a, env, work: pathlib.Path, results: list):
         solo_long = stream(a.port, LONG_Q, 300, None, [], "solo")
         solo_long2 = stream(a.port, LONG_Q2, 300, None, [], "solo")
         solo_short = stream(a.port, SHORT_Q, 32, None, [], "solo")
+        fixed = "slots stay as placed" in log.read_text(errors="replace") if log.exists() else False
+        print(f"INFO served: expert slots fixed: {fixed}; parallel {a.parallel}", flush=True)
         if "priority" in items:
+            m0 = log_mark()
             marks: list = []
             res = {}
             th = threading.Thread(target=lambda: res.__setitem__("long", stream(a.port, LONG_Q, 300, "low", marks, "long")))
@@ -346,10 +381,11 @@ def served_items(a, env, work: pathlib.Path, results: list):
             long_end = next(m[0] for m in marks if m[1] == "long:end")
             good = short_end < long_end and res["long"] == solo_long and res["short"] == solo_short
             ok("priority", good, f"the high question ended {long_end - short_end:.1f} s before the low answer; low answer "
-               f"{'identical' if res['long'] == solo_long else 'DIFFERENT'} to its solo run, high answer "
-               f"{'identical' if res['short'] == solo_short else 'DIFFERENT'} (server log: grep 'priority' "
-               f"{work / 'server.out'})", results)
+               f"{'identical' if res['long'] == solo_long else 'DIFFERENT at char ' + str(first_diff(res['long'], solo_long))}"
+               f" to its solo run, high answer {'identical' if res['short'] == solo_short else 'DIFFERENT'}; engine reads "
+               f"(prompt=reused+read): {continuations(m0)}", results)
         if "fair" in items:
+            m0 = log_mark()
             marks = []
             res = {}
             qs = {"a": LONG_Q, "b": LONG_Q2}
@@ -366,7 +402,8 @@ def served_items(a, env, work: pathlib.Path, results: list):
             both = all(any(m[1] == k and m[0] < first_end for m in marks) for k in ("a", "b"))
             good = both and res["a"] == solo_long and res["b"] == solo_long2
             ok("fair", good, f"both answers moved before the first ended: {both}; identical to solo: "
-               f"{res['a'] == solo_long}, {res['b'] == solo_long2}", results)
+               f"{res['a'] == solo_long} ({first_diff(res['a'], solo_long)}), {res['b'] == solo_long2} "
+               f"({first_diff(res['b'], solo_long2)}); engine reads (prompt=reused+read): {continuations(m0)}", results)
         if "disk" in items:
             msgs = [{"role": "user", "content": "Name three rivers in Europe, one line."}]
             with post(a.port, {"model": "qwen4", "messages": msgs, "temperature": 0, "max_tokens": 64, **THINK_OFF}) as r:
@@ -402,6 +439,7 @@ def main() -> int:
     ap.add_argument("--items", default="points,restart,pause,park,priority,fair,disk")
     ap.add_argument("--served", action="store_true", help="also the served items (serve/server.py on --port)")
     ap.add_argument("--port", type=int, default=8091)
+    ap.add_argument("--parallel", type=int, default=1, help="served: the config's \"parallel\" (the engine's --batch)")
     ap.add_argument("--tokenizer", type=pathlib.Path, default=None)
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=900.0)
