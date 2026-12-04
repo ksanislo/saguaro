@@ -251,8 +251,15 @@ struct KvFmt {
     int ks = 0, vs = 0;   // int8: the K / V scales (float [HKV][HD / kQ8Group])
     int ix = 0, ixs = 0;  // q4: the indexer's raw key and (int8) its scales
     int q8 = 0;
+    int grp = 64;         // int8: values a scale (16, 32 or 64)
+    int ix8 = 0;          // q4, int8: the indexer's raw key in int8 too (else fp32 in the record)
+    int qdq = 0;          // (check) fp32 rows that went through the int8 rounding: the int8 error without its read path
+    float* stats = nullptr;   // (check, SAGUARO_Q36_KV_CHECK) [state index][8] worst errors, see kv_check_report
 };
-constexpr int kQ8Group = 64;
+constexpr int kQ8Group = 64;   // (the widest group; the scales' room is sized for kQ8Group / 4 groups of 16)
+__device__ __forceinline__ void atomic_max_pos(float* a, float v) {   // (v >= 0: the int order is the float order)
+    atomicMax((int*) a, __float_as_int(v));
+}
 __device__ __forceinline__ int8_t q8_code(float x, float s) {
     return s > 0.f ? (int8_t) fmaxf(-127.f, fminf(127.f, rintf(x / s))) : (int8_t) 0;
 }
@@ -265,13 +272,14 @@ __device__ __forceinline__ float kv_qk(const float* qs, const uint8_t* rec, cons
         return a;
     }
     const int4* c = (const int4*) (rec + (size_t) h * HD);
-    const float* sc = (const float*) (rec + f.ks) + h * (HD / kQ8Group);
+    const int GR = f.grp;
+    const float* sc = (const float*) (rec + f.ks) + h * (HD / GR);
     float a = 0.f;
-    for (int g = 0; g < HD / kQ8Group; ++g) {
+    for (int g = 0; g < HD / GR; ++g) {
         float s = 0.f;
-        for (int w = 0; w < kQ8Group / 16; ++w) {
-            const int4 v = c[g * (kQ8Group / 16) + w];
-            const float* qq = qs + g * kQ8Group + w * 16;
+        for (int w = 0; w < GR / 16; ++w) {
+            const int4 v = c[g * (GR / 16) + w];
+            const float* qq = qs + g * GR + w * 16;
             const int x[4] = {v.x, v.y, v.z, v.w};
             for (int k = 0; k < 4; ++k)
                 s += qq[4 * k] * (float) (int8_t) (x[k] & 0xff) + qq[4 * k + 1] * (float) (int8_t) ((x[k] >> 8) & 0xff) +
@@ -284,7 +292,7 @@ __device__ __forceinline__ float kv_qk(const float* qs, const uint8_t* rec, cons
 /// Value j of head h's K (off 0, scales f.ks) or V (off f.v, scales f.vs) row of a record.
 __device__ __forceinline__ float kv_at(const uint8_t* rec, const KvFmt& f, int off, int soff, int h, int HD, int j) {
     if (!f.q8) return ((const float*) (rec + off))[(size_t) h * HD + j];
-    return (float) ((const int8_t*) (rec + off))[h * HD + j] * ((const float*) (rec + soff))[h * (HD / kQ8Group) + j / kQ8Group];
+    return (float) ((const int8_t*) (rec + off))[h * HD + j] * ((const float*) (rec + soff))[h * (HD / f.grp) + j / f.grp];
 }
 
 /// Batch rows (several sessions decoded in one window, one token each): row t reads and writes the cache of session
@@ -309,7 +317,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
                             const int32_t* mtab, RowSel rs) {
     __shared__ float sh[kThreads];
     __shared__ float buf[256];
-    __shared__ float gmax[2][256 / kQ8Group];
+    __shared__ float gmax[2][256 / 16];
     const int head = blockIdx.x, t = blockIdx.y;
     const int pos = rs.cell ? rs.cell[t] : *pos0 + t;
     const int dl = rs.delta ? rs.delta[t] : (rdelta ? *rdelta : 0);
@@ -342,7 +350,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     const int kh = head - H;
     const float vv = i < HD ? vx[((size_t) t * HKV + kh) * HD + i] : 0.f;
     uint8_t* rec = kv + (size_t) pos * f.cell;
-    if (!f.q8) {
+    if (!f.q8 && !f.qdq) {
         if (i < HD) {
             ((float*) rec)[(size_t) kh * HD + i] = v;
             ((float*) (rec + f.v))[(size_t) kh * HD + i] = vv;
@@ -354,23 +362,50 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     buf[i] = i < HD ? fabsf(v) : 0.f;
     sh[i] = fabsf(vv);
     __syncthreads();
-    const int G = HD / kQ8Group;
+    const int GR = f.grp, G = HD / GR;
     if (i < 2 * G) {
         const float* a = i < G ? buf : sh;
         const int g = i % G;
         float mx = 0.f;
-        for (int k = 0; k < kQ8Group; ++k) mx = fmaxf(mx, a[g * kQ8Group + k]);
+        for (int k = 0; k < GR; ++k) mx = fmaxf(mx, a[g * GR + k]);
         gmax[i / G][g] = mx / 127.f;
     }
     __syncthreads();
+    const int g = i / GR;
+    const float sk = i < HD ? gmax[0][g] : 0.f, sv = i < HD ? gmax[1][g] : 0.f;
     if (i < HD) {
-        const int g = i / kQ8Group;
-        ((int8_t*) rec)[kh * HD + i] = q8_code(v, gmax[0][g]);
-        ((int8_t*) (rec + f.v))[kh * HD + i] = q8_code(vv, gmax[1][g]);
-        if (i % kQ8Group == 0) {
-            ((float*) (rec + f.ks))[kh * G + g] = gmax[0][g];
-            ((float*) (rec + f.vs))[kh * G + g] = gmax[1][g];
+        if (f.qdq) {   // (check) fp32 rows of the rounded values
+            ((float*) rec)[(size_t) kh * HD + i] = (float) q8_code(v, sk) * sk;
+            ((float*) (rec + f.v))[(size_t) kh * HD + i] = (float) q8_code(vv, sv) * sv;
+        } else {
+            ((int8_t*) rec)[kh * HD + i] = q8_code(v, sk);
+            ((int8_t*) (rec + f.v))[kh * HD + i] = q8_code(vv, sv);
+            if (i % GR == 0) {
+                ((float*) (rec + f.ks))[kh * G + g] = sk;
+                ((float*) (rec + f.vs))[kh * G + g] = sv;
+            }
         }
+    }
+    if (!f.stats) return;
+    // (check) read the row back through the readers' own path: every value within half a step of what was written,
+    // and q . k by kv_qk against the plain sum over the values read back (a fixed q)
+    __syncthreads();
+    float* st = f.stats;   // (the launch points it at this layer's row)
+    if (i < HD) {
+        const float rk = kv_at(rec, f, 0, f.ks, kh, HD, i), rv = kv_at(rec, f, f.v, f.vs, kh, HD, i);
+        atomic_max_pos(st + 0, sk > 0.f ? fabsf(rk - v) / sk : fabsf(rk - v) * 1e6f);   // K: worst error in steps
+        atomic_max_pos(st + 1, sv > 0.f ? fabsf(rv - vv) / sv : fabsf(rv - vv) * 1e6f);   // V
+        atomic_max_pos(st + 2, fabsf(v));
+        atomic_max_pos(st + 3, fabsf(vv));
+        buf[i] = __sinf(0.37f * (float) i + 0.1f * (float) kh);   // a fixed q
+        sh[i] = buf[i] * rk;
+    }
+    __syncthreads();
+    if (i == 0) {
+        float ref = 0.f;
+        for (int k = 0; k < HD; ++k) ref += sh[k];
+        const float got = kv_qk(buf, rec, f, kh, HD);
+        atomic_max_pos(st + 4, fabsf(got - ref) / fmaxf(1e-6f, fabsf(ref) + 1.f));   // kv_qk vs the read-back sum
     }
 }
 
@@ -1741,17 +1776,22 @@ struct Engine {
     static KvFmt kv_layout(const Model& mm, bool q8, int64_t lo, int64_t hi, std::vector<long long>* att_off = nullptr,
                            std::vector<long long>* pool_off = nullptr) {
         const auto& g = mm.g;
-        const long long HKV = g.n_head_kv, HD = g.head_dim, D = mm.q4 ? g.idx_key_dim : 0, G = HD / kQ8Group;
         KvFmt f;
+        f.grp = kv_group(mm);
+        const long long HKV = g.n_head_kv, HD = g.head_dim, D = mm.q4 ? g.idx_key_dim : 0, G = HD / f.grp;
         f.q8 = q8 ? 1 : 0;
+        const char* kvs = std::getenv("SAGUARO_Q36_KV");
+        f.qdq = !q8 && kvs && std::string(kvs) == "f32q" && kv_fits(mm, f.grp);
+        const char* ixs = std::getenv("SAGUARO_Q36_KV_IDX");
+        f.ix8 = q8 && D > 0 && !(ixs && std::string(ixs) == "f32");
         long long end = 0;
         if (q8) {
             f.v = (int) (HKV * HD);
             f.ks = (int) (2 * HKV * HD);
             f.vs = (int) (f.ks + HKV * G * 4);
             f.ix = (int) (f.vs + HKV * G * 4);
-            f.ixs = (int) (f.ix + D);
-            end = f.ixs + (D / kQ8Group) * 4;
+            f.ixs = (int) (f.ix + (f.ix8 ? D : D * 4));
+            end = f.ixs + (f.ix8 ? (D / f.grp) * 4 : 0);
         } else {
             f.v = (int) (HKV * HD * 4);
             f.ix = (int) (2 * HKV * HD * 4);
@@ -1778,8 +1818,23 @@ struct Engine {
     static bool kv_int8(const Model& mm) {
         const char* kvs = std::getenv("SAGUARO_Q36_KV");
         const bool want = kvs ? std::string(kvs) == "int8" : mm.q4;
+        return want && kv_fits(mm, kv_group(mm));
+    }
+    /// Values a scale (SAGUARO_Q36_KV_GROUP=16 / 32 / 64).
+    static int kv_group(const Model&) {
+        const char* v = std::getenv("SAGUARO_Q36_KV_GROUP");
+        const int g = v ? std::atoi(v) : 64;
+        return g == 16 || g == 32 ? g : 64;
+    }
+    static bool kv_fits(const Model& mm, int grp) {
         const auto& g = mm.g;
-        return want && g.head_dim % kQ8Group == 0 && g.head_dim <= 256 && (!mm.q4 || g.idx_key_dim % kQ8Group == 0);
+        return g.head_dim % grp == 0 && g.head_dim <= 256 && (!mm.q4 || (g.idx_key_dim % grp == 0 && g.idx_key_dim <= 1024));
+    }
+    /// The layout a launch for state index li sees: the engine's, its check row (SAGUARO_Q36_KV_CHECK) at li.
+    KvFmt kvl(size_t li) const {
+        KvFmt f = kvf;
+        if (f.stats) f.stats += li * 8;
+        return f;
     }
     /// The cells the expert placement keeps VRAM for by default: Qwen4 the context up to 35 % of the card (tools/qwen4_fit.py
     /// KV_SHARE: the setup's context default fits in it), Qwen3.6 every session's whole context (its carve before).
@@ -1852,6 +1907,24 @@ struct Engine {
         k.cells.trim(cells);
         if (m->q4) k.pools.trim(cells / m->g.idx_block + 1);
     }
+    /// (SAGUARO_Q36_KV_CHECK) per attention layer: the worst read-back error of what was written, in quantization steps
+    /// (<= 0.5 when the readers see what the writers wrote), the K / V / indexer key magnitudes, kv_qk's relative error.
+    void kv_check_report() {
+        if (!kvf.stats) return;
+        std::vector<float> h(att_off.size() * 8);
+        CK(cudaStreamSynchronize(st));
+        CK(cudaMemcpy(h.data(), kvf.stats, h.size() * 4, cudaMemcpyDeviceToHost));
+        for (size_t li = 0; li < att_off.size(); ++li) {
+            if (att_off[li] < 0) continue;
+            const float* r = h.data() + li * 8;
+            std::fprintf(stderr, "saguaro q36: KV CHECK state %zu: read-back worst K %.3f / V %.3f / key %.3f steps (max |K| %.3g, "
+                         "|V| %.3g, |key| %.3g), kv_qk vs read-back sum %.2e%s\n", li, r[0], r[1], r[5], r[2], r[3], r[6], r[4],
+                         (r[0] > 0.51f || r[1] > 0.51f || r[5] > 0.51f || r[4] > 1e-3f) ? "  <-- BAD" : "");
+        }
+        std::fprintf(stderr, "saguaro q36: KV CHECK layout: %s, group %d, indexer key %s, record %lld B a cell\n",
+                     kvf.q8 ? "int8" : kvf.qdq ? "fp32 rounded through int8" : "fp32", kvf.grp, kvf.ix8 ? "int8" : "fp32",
+                     kvf.cell);
+    }
     uint64_t kv_bytes() const {
         uint64_t b = 0;
         for (const Sess& ss : sess) b += ss.store ? ss.store->cells.bytes() + ss.store->pools.bytes() : 0;
@@ -1897,6 +1970,7 @@ struct Engine {
             if (!q8 && m->q4 && !std::getenv("SAGUARO_Q36_KV"))
                 std::fprintf(stderr, "saguaro q36: int8 K/V needs head widths in groups of %d: fp32 K/V\n", kQ8Group);
             kvf = kv_layout(*m, q8, lo, hi, &att_off, &pool_off);
+            if (std::getenv("SAGUARO_Q36_KV_CHECK")) kvf.stats = dalloc(att_off.size() * 8);
             // Qwen4: the prompt's dense attention (and the unselected split-K) only runs while every cell is selected
             k16_cells = m->q4 ? std::min<int64_t>(ctx, g.idx_top_k + g.idx_block - 1) : ctx;
         }
@@ -2606,7 +2680,7 @@ struct Engine {
         float* own_pool = rows_mode ? nullptr : kpool[li];
         lin(L.ik, h, kr4, T);
         lin(L.iq, h, qi4, T);
-        k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_kv, kvf, D, dpos, rs);
+        k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_kv, kvl(li), D, dpos, rs);
         Q4Pos mp;   // the rotary positions as the attention's (k_attn_prep): a picture prompt's table, else cell + offset
         mp.mtab = mtab_now;
         mp.delta = d_delta;
@@ -2695,7 +2769,7 @@ struct Engine {
                 rs.kv = d_kv_tab + li * n_sess;
             }
             k_attn_prep<<<dim3(H + HKV, T), kThreads, 0, st>>>(qg, kx, vx, L.q_norm, L.k_norm, q, gate, rows_mode ? nullptr : kv[li],
-                                                              H, HKV, HD, m->n_rot, dpos, kvf,
+                                                              H, HKV, HD, m->n_rot, dpos, kvl(li),
                                                               m->rope_base, m->eps, d_delta, mtab_now, rs);
             if (m->q4 && qsa_select(L, li, T, p0, dpos, graph_mode, rs)) {
                 // QSA: each row attends to its selected cells (the tail, then the budget's best blocks)
@@ -4987,6 +5061,7 @@ int strata::qwen35::run(int argc, char** argv) {
     }
     // (tools/qwen4/kv_check.py reads it: what the conversation's K/V took and what the card has left)
     auto kv_report = [&E] {
+        E.kv_check_report();
         size_t fr = 0, tot = 0;
         CK(cudaMemGetInfo(&fr, &tot));
         std::fprintf(stderr, "saguaro q36: K/V backed %.3f GiB (%lld cells, %s), %.3f GiB of VRAM free at the end\n",

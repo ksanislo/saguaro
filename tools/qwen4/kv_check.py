@@ -52,7 +52,7 @@ def run(cmd: list, env: dict) -> dict:
             "wall": time.time() - t0, "err": p.stderr, "slots": slots[:1]}
 
 
-def kl_stats(ref_path: pathlib.Path, q_path: pathlib.Path, vocab_hint: int = 0) -> dict:
+def kl_stats(ref_path: pathlib.Path, q_path: pathlib.Path, vocab_hint: int = 0, cut: int = 0) -> dict:
     import numpy as np
     a = np.memmap(ref_path, dtype=np.float32, mode="r")
     b = np.memmap(q_path, dtype=np.float32, mode="r")
@@ -69,8 +69,11 @@ def kl_stats(ref_path: pathlib.Path, q_path: pathlib.Path, vocab_hint: int = 0) 
         lq -= np.log(np.exp(lq).sum())
         kls.append(float((np.exp(lp) * (lp - lq)).sum()))
         agree += int(x.argmax() == y.argmax())
+    head, tail = kls[:cut], kls[cut:]
+    first = kls[0] if kls else 0.0
     kls.sort()
-    return {"rows": rows, "mean": sum(kls) / max(1, rows), "p99": kls[min(rows - 1, int(0.99 * rows))] if rows else 0.0,
+    return {"rows": rows, "mean": sum(kls) / max(1, rows), "first": first,
+            "dense": sum(head) / max(1, len(head)), "sel": sum(tail) / max(1, len(tail)), "p99": kls[min(rows - 1, int(0.99 * rows))] if rows else 0.0,
             "max": kls[-1] if rows else 0.0, "top1": agree / max(1, rows)}
 
 
@@ -94,6 +97,9 @@ def main() -> int:
     ap.add_argument("--tie", type=float, default=0.05)
     ap.add_argument("--kl-max", type=float, default=0.002)
     ap.add_argument("--floor", action="store_true", help="kl: a second fp32 run, the run-to-run floor")
+    ap.add_argument("--kl-arms", default="int8",
+                    help="kl: the arms against fp32, comma-separated: int8, int8:g32, int8:g16, int8:idxf32 (indexer keys "
+                         "fp32), f32q (fp32 rows rounded through int8: the rounding without the int8 read path)")
     ap.add_argument("--tg", type=int, default=128)
     ap.add_argument("--fills", default="2048,32768", help="speed: prompt lengths before the decode")
     ap.add_argument("--extra", default="", help="more engine args, space-separated")
@@ -132,22 +138,36 @@ def main() -> int:
         p, f = long_[:a.split], long_[a.split:]
         with tempfile.TemporaryDirectory(dir=os.environ.get("KV_CHECK_TMP")) as t:
             dumps = {}
-            arms = [("f32", "fp32"), ("int8", "int8")] + ([("f32", "fp32 again")] if a.floor else [])
+            arms = [("f32", "fp32")] + ([("f32", "fp32 again")] if a.floor else []) + \
+                [(x, x) for x in a.kl_arms.split(",") if x]
+            cut = max(0, 2051 - len(p))   # (forced rows from here see more cells than the selection budget)
             for kv, lab in arms:
-                path = pathlib.Path(t) / f"{lab.replace(' ', '_')}.bin"
-                r = run(cmd(p, a.ctx, "--force", ",".join(str(x) for x in f), "--dump-full-logits", str(path)), env(kv))
+                path = pathlib.Path(t) / f"{lab.replace(' ', '_').replace(':', '_')}.bin"
+                e = env(kv.split(":")[0])
+                for opt in kv.split(":")[1:]:
+                    if opt.startswith("g"):
+                        e["SAGUARO_Q36_KV_GROUP"] = opt[1:]
+                    elif opt == "idxf32":
+                        e["SAGUARO_Q36_KV_IDX"] = "f32"
+                if kv != "f32":
+                    e["SAGUARO_Q36_KV_CHECK"] = "1"
+                r = run(cmd(p, a.ctx, "--force", ",".join(str(x) for x in f), "--dump-full-logits", str(path)), e)
                 vocab = vocab or path.stat().st_size // 4 // (len(f) + 1)
                 dumps[lab] = path
                 print(f"kl: {lab} arm done in {r['wall']:.0f} s ({r['kv'][0] if r['kv'] else '?'} GiB K/V)", flush=True)
-            st = kl_stats(dumps["fp32"], dumps["int8"], vocab)
-            print(f"kl: {len(p)}-token prompt + {len(f)} forced, {st['rows']} positions: KL(fp32 || int8) mean "
-                  f"{st['mean']:.5f}, p99 {st['p99']:.5f}, max {st['max']:.5f}; top-1 agreement {100 * st['top1']:.2f}%")
-            if a.floor:
-                fl = kl_stats(dumps["fp32"], dumps["fp32 again"], vocab)
-                print(f"kl: floor (fp32 vs fp32): mean {fl['mean']:.6f}, max {fl['max']:.6f}, top-1 {100 * fl['top1']:.2f}%")
-            good = st["mean"] <= a.kl_max
-            print(f"kl: {'PASS' if good else 'FAIL'} (target mean <= {a.kl_max})", flush=True)
-            ok = ok and good
+                for line in r["err"].splitlines():
+                    if "KV CHECK" in line:
+                        print("   " + line.split("saguaro q36: ")[-1], flush=True)
+                if lab == "fp32":
+                    continue
+                st = kl_stats(dumps["fp32"], path, vocab, cut)
+                print(f"kl: fp32 vs {lab}: {len(p)}-token prompt + {len(f)} forced, {st['rows']} positions: mean "
+                      f"{st['mean']:.5f} (after the prompt {st['first']:.5f}, dense rows {st['dense']:.5f}, selected rows "
+                      f"{st['sel']:.5f}), p99 {st['p99']:.5f}, max {st['max']:.5f}; top-1 {100 * st['top1']:.2f}%", flush=True)
+                if lab.startswith("int8") and lab == a.kl_arms.split(",")[0]:
+                    good = st["mean"] <= a.kl_max
+                    print(f"kl: {lab}: {'PASS' if good else 'FAIL'} (target mean <= {a.kl_max})", flush=True)
+                    ok = ok and good
     if "greedy" in parts:
         for name in ("prose", "code"):
             ids = prompts[name]

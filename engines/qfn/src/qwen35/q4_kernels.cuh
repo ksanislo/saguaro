@@ -112,33 +112,48 @@ __global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_
     q4_rope(buf, n_rot, tp, base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) r[i] = buf[i];
 }
+__device__ __forceinline__ float q4_key_at(const uint8_t* rec, const KvFmt& f, int i) {
+    if (!f.ix8) return ((const float*) (rec + f.ix))[i];
+    return (float) ((const int8_t*) (rec + f.ix))[i] * ((const float*) (rec + f.ixs))[i / f.grp];
+}
 /// The raw indexer keys into the cache: the record's key of the cell = kraw[t][:] (fp32, or int8 in groups of kQ8Group
 /// with their scales).  grid T, block 256 (D <= 1024).
 __global__ void k_idx_store(const float* kraw, uint8_t* kv, KvFmt f, int D, const int32_t* pos0, Q4Rows rs) {
     __shared__ float buf[1024];
-    __shared__ float gs[1024 / kQ8Group];
+    __shared__ float gs[1024 / 16];
     const int t = blockIdx.x;
     const size_t c = (size_t) q4_pos(pos0, t, rs);
     uint8_t* rec = q4_kv(kv, t, rs) + c * f.cell;
-    if (!f.q8) {
+    const bool q = f.ix8 || f.qdq;
+    if (!q) {
         for (int i = threadIdx.x; i < D; i += blockDim.x) ((float*) (rec + f.ix))[i] = kraw[(size_t) t * D + i];
         return;
     }
+    const int GR = f.grp;
     for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = kraw[(size_t) t * D + i];
     __syncthreads();
-    for (int g = threadIdx.x; g < D / kQ8Group; g += blockDim.x) {
+    for (int g = threadIdx.x; g < D / GR; g += blockDim.x) {
         float mx = 0.f;
-        for (int k = 0; k < kQ8Group; ++k) mx = fmaxf(mx, fabsf(buf[g * kQ8Group + k]));
+        for (int k = 0; k < GR; ++k) mx = fmaxf(mx, fabsf(buf[g * GR + k]));
         gs[g] = mx / 127.f;
-        ((float*) (rec + f.ixs))[g] = mx / 127.f;
+        if (f.ix8) ((float*) (rec + f.ixs))[g] = mx / 127.f;
     }
     __syncthreads();
-    for (int i = threadIdx.x; i < D; i += blockDim.x) ((int8_t*) (rec + f.ix))[i] = q8_code(buf[i], gs[i / kQ8Group]);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const int8_t c8 = q8_code(buf[i], gs[i / GR]);
+        if (f.ix8) ((int8_t*) (rec + f.ix))[i] = c8;
+        else ((float*) (rec + f.ix))[i] = (float) c8 * gs[i / GR];
+    }
+    if (!f.stats) return;
+    __syncthreads();
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {   // (check) the read-back within half a step
+        const float s_ = gs[i / GR];
+        const float e = fabsf(q4_key_at(rec, f, i) - buf[i]);
+        atomic_max_pos(f.stats + 5, s_ > 0.f ? e / s_ : e * 1e6f);
+        atomic_max_pos(f.stats + 6, fabsf(buf[i]));
+    }
 }
-__device__ __forceinline__ float q4_key_at(const uint8_t* rec, const KvFmt& f, int i) {
-    if (!f.q8) return ((const float*) (rec + f.ix))[i];
-    return (float) ((const int8_t*) (rec + f.ix))[i] * ((const float*) (rec + f.ixs))[i / kQ8Group];
-}
+
 /// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at the rotary position of
 /// its first member b * R (the pooled key is normed and rotated after the mean; llama.cpp's build_qsa_sel and
 /// set_input_kpool: the M-RoPE planes t, y, x of the first member).  A first member outside this forward's table is text
