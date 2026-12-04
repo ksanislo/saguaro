@@ -7632,6 +7632,7 @@ struct Serve {
 
     // ---- decode beside a read (Engine::twin, a split): the decoding slots' windows on the twins, on a thread of their own
     std::mutex beside_mu;   // the slots, while that thread runs (the read's thread takes it to read them)
+    std::atomic<int> beside_want{0};   // the read's thread waiting for beside_mu: the beside thread steps aside (a mutex is not fair)
     static constexpr int64_t kBesideAhead = 4096;   // cells each decoding slot gets backed before the read
     struct Beside {
         std::atomic<bool> stop{false};
@@ -7660,13 +7661,13 @@ struct Serve {
         CK(cudaSetDevice(W.dev));
         const auto t0 = Clock::now();
         long long windows = 0;
-        // the windows take at most this share of the time while the read runs (high-priority streams would otherwise keep every
-        // GPU busy with several chats and starve the read); SAGUARO_Q36_BESIDE_SHARE, 0.05 .. 1 (1: no limit)
+        // the windows take at most this share of the time while the read runs; SAGUARO_Q36_BESIDE_SHARE, 0.05 .. 1 (default 1: no limit)
         static const double share = [] { const char* v = std::getenv("SAGUARO_Q36_BESIDE_SHARE");
-                                         return v ? std::max(0.05, std::min(1.0, std::atof(v))) : 0.5; }();
+                                         return v ? std::max(0.05, std::min(1.0, std::atof(v))) : 1.0; }();
         while (!b.stop.load()) {
             poll_control();   // (BSTOP / BYIELD: this thread's while it runs)
             bool ran = false;
+            while (beside_want.load() > 0 && !b.stop.load()) std::this_thread::sleep_for(std::chrono::microseconds(200));
             const auto tw = Clock::now();
             {
                 std::lock_guard<std::mutex> lk(beside_mu);
@@ -8473,7 +8474,11 @@ struct Serve {
                 const int ys = yield_want.exchange(-1);
                 if (ys >= 0 && done < fresh) {
                     std::unique_lock<std::mutex> lk(beside_mu, std::defer_lock);   // (give_way reads the slots)
-                    if (beside.on()) lk.lock();
+                    if (beside.on()) {
+                        beside_want.fetch_add(1);
+                        lk.lock();
+                        beside_want.fetch_sub(1);
+                    }
                     if (give_way(ys, done)) { yielded = ys; cancelled = true; return false; }
                 }
                 return true;
