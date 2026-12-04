@@ -146,11 +146,17 @@ public:
     /// The tensor names `load_hc_q8` converts, for the loader's skip set.
     static void hc_q8_names(int64_t n_layers, std::set<std::string>& out);
     const std::map<std::string, WeightRef>& all() const { return table_; }
+    /// Qwen4's merged tensors as row views under QFN's separate names (attn_qkv_gate -> attn_qkv + attn_gate,
+    /// ssm_beta_alpha -> beta then alpha, hc_*_down_inject -> down + inject).  `load` adds them; view -> (parent, row).
+    struct MergedView { std::string parent; int64_t first_row = 0; };
+    const std::map<std::string, MergedView>& merged_views() const { return merged_; }
     const LoadReport& report() const { return report_; }
 
 private:
     friend class NativeDense;
     std::map<std::string, WeightRef> table_;
+    std::map<std::string, MergedView> merged_;
+    bool add_merged_views(std::string& err);
     LoadReport report_;
     std::string pack_dir_;
 };

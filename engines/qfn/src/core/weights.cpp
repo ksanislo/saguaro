@@ -267,6 +267,7 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     std::FILE* cur = nullptr;
     int cur_file = -1;
     table_.clear();
+    merged_.clear();
     report_ = LoadReport{};
     pack_dir_ = pack_dir;
 
@@ -508,6 +509,70 @@ bool WeightTable::load(const std::string& pack_dir, void* arena_base, uint64_t a
     report_.read_ms = now_ms() - t_read0 - upload_ms;
     report_.upload_ms = upload_ms;
     if (strata::core::device_sync() != cudaSuccess) { err = "cudaDeviceSynchronize after the load failed"; return false; }
+    return add_merged_views(err);
+}
+
+// Qwen4 merges what QFN keeps apart (llama.cpp qwen4exp.cpp; q36_engine.cu's merged loads).  Each half is a run of
+// whole rows (ne0 contiguous), so a view is the parent at a row offset.  The 1/hc of both hc halves is the kernels'.
+bool WeightTable::add_merged_views(std::string& err) {
+    struct Rule { const char* merged; const char* first; const char* second; };
+    static const Rule rules[] = {{".attn_qkv_gate.weight", "attn_qkv.weight", "attn_gate.weight"},
+                                 {".ssm_beta_alpha.weight", "ssm_beta.weight", "ssm_alpha.weight"},   // beta FIRST
+                                 {".hc_attn_down_inject.weight", "hc_attn_down.weight", "hc_attn_inject.weight"},
+                                 {".hc_ffn_down_inject.weight", "hc_ffn_down.weight", "hc_ffn_inject.weight"}};
+    std::vector<std::pair<std::string, const Rule*>> found;
+    for (const auto& [name, w] : table_)
+        if (name.rfind("blk.", 0) == 0)
+            for (const Rule& r : rules)
+                if (name.ends_with(r.merged)) found.emplace_back(name, &r);
+    for (const auto& [name, rule] : found) {
+        const WeightRef p = table_.at(name);
+        const std::string pre = name.substr(0, name.size() - std::strlen(rule->merged) + 1);   // "blk.N."
+        // the first half's rows: the conv channels (qkv), half (beta), hc_lr = the up projection's ne0 (down)
+        int64_t rows0 = 0;
+        if (std::strcmp(rule->first, "attn_qkv.weight") == 0) {
+            const auto c = table_.find(pre + "ssm_conv1d.weight");
+            rows0 = c == table_.end() ? 0 : c->second.ne1;
+        } else if (std::strcmp(rule->first, "ssm_beta.weight") == 0) {
+            rows0 = p.ne1 % 2 == 0 ? p.ne1 / 2 : 0;
+        } else {
+            const bool attn = std::strstr(rule->merged, "hc_attn_") != nullptr;
+            const auto u = table_.find(pre + (attn ? "hc_attn_up.weight" : "hc_ffn_up.weight"));
+            rows0 = u == table_.end() ? 0 : u->second.ne0;
+        }
+        if (rows0 <= 0 || rows0 >= p.ne1 || p.elements != p.ne0 * p.ne1) {
+            err = name + ": cannot split the merged tensor [" + std::to_string(p.ne0) + ", " + std::to_string(p.ne1) + "]";
+            return false;
+        }
+        if (p.quantized() && p.data != nullptr) {   // canonical planes (codes, then scales) are not row-contiguous
+            err = name + ": a merged quantized tensor is read in its GGUF form only (run with --native SHARD1)";
+            return false;
+        }
+        if ((p.data != nullptr && p.bytes % (uint64_t) p.ne1 != 0) || p.src_bytes % (uint64_t) p.ne1 != 0) {
+            err = name + ": its bytes are not whole rows";
+            return false;
+        }
+        const uint64_t row = p.data != nullptr ? p.bytes / (uint64_t) p.ne1 : 0, src_row = p.src_bytes / (uint64_t) p.ne1;
+        for (int half = 0; half < 2; ++half) {
+            const int64_t r0 = half ? rows0 : 0, n = half ? p.ne1 - rows0 : rows0;
+            const std::string vn = pre + (half ? rule->second : rule->first);
+            if (table_.count(vn)) { err = vn + " and " + name + " are both in the pack"; return false; }
+            WeightRef v = p;
+            v.ne1 = n;
+            v.elements = p.ne0 * n;
+            if (p.data != nullptr) v.data = (const uint8_t*) p.data + (uint64_t) r0 * row;
+            v.bytes = p.data != nullptr ? (uint64_t) n * row : p.bytes / (uint64_t) p.ne1 * (uint64_t) n;
+            v.src_off = p.src_off + (uint64_t) r0 * src_row;
+            v.src_bytes = (uint64_t) n * src_row;
+            v.native_data = nullptr;   // NativeDense::load sets the GGUF rows
+            v.native_q8_1 = nullptr;
+            v.native_type = -1;
+            v.hc_q8 = nullptr;
+            v.q8_scale = nullptr;
+            table_[vn] = v;
+            merged_[vn] = MergedView{name, r0};
+        }
+    }
     return true;
 }
 
