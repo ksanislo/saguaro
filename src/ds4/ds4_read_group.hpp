@@ -22,6 +22,25 @@
 // Default OFF: unset, empty, "0" or "1" mean no grouping (today's all-or-nothing layer-major). A value >= the run's
 // chunk count also names a single group (the whole run is one layer-major pass, as today), so the caller treats that as
 // OFF too - grouping only bites for 2 <= g < chunks.
+//
+// Where it can engage (X14b): only in the single-GPU layer-major read. lm_begin (ds4_model.cu) turns layer-major - and
+// with it the grouping - on only for a run on ONE device (devs.size() == 1) of >= 2 chunks, on the flow, not
+// DS4_LAYER_MAJOR=0, that passes the worth-it gate and whose host RAM can hold at least one layer's experts in the
+// layer cache. The first read of a process prints one plain INFO line (rg_note) saying on with its groups, or off with
+// the first reason why - so a card trial always knows whether the switch ran. The multi-card layout - the DS4 pipeline
+// (layers split across 2-4+ cards, chunks flowing card to card in lockstep with hand-offs, each card running its layer
+// slice chunk-major: layer after layer for chunk k, then chunk k + 1, experts streamed once a chunk; the read helper
+// DS4_READ_HELP / DS4_FLOW_HELPER reading those experts ahead into a pool) - fails lm_begin's very first check, so the
+// grouping cannot engage there today; the INFO line says exactly that on a 4-card box.
+//
+// Could the pipeline use the same grouping? The policy here is layout-agnostic - a pure (chunk, layer) unit order and
+// byte maths - and the idea transfers: each card runs its own layer slice layer-major over one group of consecutive
+// chunks (a pipeline micro-batch: one upload of the card's layer serving the group's chunks, while the other cards
+// work their slices of the same or other groups). But the engine as it stands cannot: the layer cache (Chunk::lc,
+// it_lc) exists only in the layer-major path, and the multi-card flow items and hand-offs (flow_spec/flow_next1's
+// chunk-major walk, the read-ahead Streamer, chunk_put/chunk_rec) are laid out chunk by chunk per device - grouping
+// would reorder each card's units inside a group. That is a new engine path, not a switch on this one; the numbers
+// and what a re-trial should prove are in FUTURE-IMPROVEMENTS.md.
 
 #include <cstddef>
 #include <cstdint>
