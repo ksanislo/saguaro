@@ -62,6 +62,9 @@ METAL_CONTEXTS = (262144, 131072, 65536, 32768)
 METAL_RAM_SYSTEM_GIB = 4.0                            # (macOS and the apps beside it)
 METAL_ENGRAM_HOT = 0.1                                # (the n-gram table's rows a conversation touches stay cached)
 METAL_COMPUTE_GIB = 1.2                               # (llama.cpp's Metal compute buffer at a 512-token chunk)
+# pictures: vision-qfn resident beside the engine with Qwen4-35B-A3B's mmproj-F16 (0.84 GiB) - 1.15 GB footprint on an
+# M2 Max after its 1024-token warm-up; counted in the working set and the RAM (the engine's --reserve-gib grows by it)
+METAL_VISION_GIB = 1.2
 
 
 def catalog() -> dict:
@@ -353,7 +356,7 @@ def split_line(key: str, quant: str, cards: list, ctx: int = 65536, gguf: Path |
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
-        gguf: Path | None = None, path: str | None = None) -> dict:
+        gguf: Path | None = None, path: str | None = None, vision: bool = False) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
     "vram": everything on the cards; "ram": the experts that do not fit in a pinned RAM tier; "ssd": some read from
@@ -362,7 +365,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     w = weights_gib(key, quant, gguf)
     out = {"weights_gib": round(w, 1), "per_card_gib": None}
     if backend == "metal":
-        return metal_fit(key, quant, cards, ram_gb, ctx, w, out)
+        return metal_fit(key, quant, cards, ram_gb, ctx, w, out, vision)
     cards = [float(c) for c in cards][:max_cards(key, path)]
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
@@ -414,10 +417,12 @@ def metal_kv_gib(key: str, ctx: int) -> float:
     return int(ctx) * per / GIB
 
 
-def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None, w: float, out: dict) -> dict:
+def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None, w: float, out: dict,
+              vision: bool = False) -> dict:
     """fit() on a Mac (see METAL_RESERVE_GIB): "vram" - every expert in the Metal working set; "ram" - some computed
     on the CPU; "ssd" - the weights and the n-gram table outgrow the RAM (macOS pages them: slow); None - the dense
-    weights and the K/V alone outgrow the working set, or a dense model does not fit whole."""
+    weights and the K/V alone outgrow the working set, or a dense model does not fit whole.  vision: the picture
+    reader's METAL_VISION_GIB beside it (the working set and the RAM)."""
     m = model(key)
     ws = float(cards[0]) if cards else 0.0
     if ram_gb:   # (metal_gpus' 0.85 of the RAM overstates it: a 32 GB M2 Max's recommendedMaxWorkingSetSize is 25.0 GiB)
@@ -426,7 +431,8 @@ def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None,
     name = f"{m['name']} {quant_type(key, quant)}"
     dense = w * dense_fraction(key)
     kv = metal_kv_gib(key, ctx)
-    need = dense + kv + METAL_RESERVE_GIB
+    pics = METAL_VISION_GIB if vision else 0.0
+    need = dense + kv + METAL_RESERVE_GIB + pics
     out["per_card_gib"] = round(need, 1)
     if m["kind"] != "moe":
         if ws < w + kv + METAL_RESERVE_GIB:
@@ -443,7 +449,7 @@ def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None,
     eg = engram_gib(key, quant)
     out["engram_gib"] = round(eg, 1)
     out["spill_gib"] = round(max(0.0, experts - room), 2)
-    total = dense + kv + METAL_COMPUTE_GIB + experts + eg * METAL_ENGRAM_HOT
+    total = dense + kv + METAL_COMPUTE_GIB + experts + eg * METAL_ENGRAM_HOT + pics
     if ram_gb and total > ram_gb - METAL_RAM_SYSTEM_GIB:
         return {**out, "runs": True, "where": "ssd",
                 "why": f"{name}: about {total:.0f} GB of weights and {ctx // 1024}K of K/V for {ram_gb:.0f} GB of memory - "
@@ -456,13 +462,13 @@ def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None,
                    f"{eg:.0f} GB n-gram table read on demand"}
 
 
-def metal_context(key: str, quant: str, ws_gb: float, ram_gb: float) -> int:
+def metal_context(key: str, quant: str, ws_gb: float, ram_gb: float, vision: bool = False) -> int:
     """The Mac's default context: the largest of METAL_CONTEXTS at which the quant still runs off the SSD and keeps
     at least half of its experts on the GPU (a longer context's K/V takes their room), else the smallest."""
     w = weights_gib(key, quant)
     experts = w * (1 - dense_fraction(key))
     for c in METAL_CONTEXTS:
-        f = fit(key, quant, [ws_gb], ram_gb, "metal", ctx=c)
+        f = fit(key, quant, [ws_gb], ram_gb, "metal", ctx=c, vision=vision)
         if f["runs"] and f["where"] != "ssd" and f.get("spill_gib", 0.0) <= experts / 2:
             return c
     return METAL_CONTEXTS[-1]

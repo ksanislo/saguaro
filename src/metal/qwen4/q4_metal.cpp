@@ -6,6 +6,8 @@
 //        BGEN <slot> <max_new> [keys] <ids>          with --batch N: the prompt read into that slot, its first token as T,
 //                                                    DONE, BADM <slot> 0|1, then BT <slot> <id> per window until BDONE
 //        STOP | PAUSE (the same cut) | BSTOP <slot> | BYIELD ... | QUIT
+//        GENI / BGENI ... <file> <ids>               --vision: as GEN / BGEN, the prompt's <|image_pad|> runs read from
+//                                                    vision-qfn's rows in <file> (img_keys=: the server's picture keys)
 //        SAVE <path> | RESTORE <path>                 a conversation to / from a file (q4_saves.hpp), between requests
 //   out: INFO batch_slots=N slot_cache=1, READY <ctx> stop pause keepread, PP, RDONE, T, DONE, BT, BDONE, BADM, ERR, RESUME,
 //        SAVED / RESTORED <tokens> <bytes> <ms>, SERR <kind> 0 <why>, INFO ctx_source= / sess_event= (q36's), NOTE
@@ -28,6 +30,7 @@
 #include <cmath>
 #include <csignal>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -186,6 +189,81 @@ FilePlan plan_of(const std::string& first) {
     return fp;
 }
 
+// ------------------------------------------------------------------------------------------------ pictures
+/// One picture of a conversation (--vision): its cells, vision-qfn's grid (row i at x = i % nx, y = i / nx) and the key a
+/// held conversation is matched by.  Positions as llama.cpp's mtmd for Qwen4-35B-A3B (IMROPE): cell i at the picture's
+/// first position p takes (t, y, x) = (p, p + i / nx, p + i % nx); the text after it continues at p + max(nx, ny).
+struct Pic {
+    int64_t start = 0, n = 0;
+    int32_t nx = 0, ny = 0;
+    uint64_t key = 0;
+    int64_t npos() const { return std::max(nx, ny); }
+    bool operator==(const Pic& o) const { return start == o.start && n == o.n && nx == o.nx && ny == o.ny && key == o.key; }
+};
+
+/// A GENI request's pictures in prompt order and their rows (n_embd floats each).
+struct PicReq {
+    std::vector<Pic> pics;
+    std::vector<float> rows;
+    std::vector<size_t> off;   // each picture's first float in rows
+};
+
+uint64_t fnv1a(const void* p, size_t n, uint64_t h = 1469598103934665603ull) {
+    const uint8_t* b = (const uint8_t*) p;
+    for (size_t i = 0; i < n; ++i) h = (h ^ b[i]) * 1099511628211ull;
+    return h;
+}
+
+/// Reads a vision-qfn file (records of int32 'SVE1', n, nx, ny, n_embd, then n x n_embd floats, in prompt order) and lays
+/// the pictures over the prompt's runs of `pad` (<|image_pad|>), as q36's picture_layout.  "" or the error.  keys: the
+/// server's img_keys (hex), else each picture is keyed by its rows.
+std::string read_pictures(const std::string& path, const std::vector<int32_t>& ids, int n_embd, int32_t pad,
+                          const std::vector<std::string>& keys, PicReq& r) {
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return "cannot open " + path;
+    std::string ve;
+    while (ve.empty()) {
+        int32_t h[5];
+        const size_t got = std::fread(h, sizeof(int32_t), 5, f);
+        if (got == 0) break;
+        if (got != 5 || h[0] != 0x31455653 || h[1] < 1 || h[2] < 1 || h[3] < 1 || (int64_t) h[2] * h[3] != h[1] || h[4] != n_embd) {
+            ve = "bad embeddings file (expected vision-qfn records of width " + std::to_string(n_embd) + ")";
+            break;
+        }
+        const size_t off = r.rows.size(), cnt = (size_t) h[1] * (size_t) n_embd;
+        r.rows.resize(off + cnt);
+        if (std::fread(r.rows.data() + off, sizeof(float), cnt, f) != cnt) { ve = "short embeddings file"; break; }
+        Pic p;
+        p.n = h[1];
+        p.nx = h[2];
+        p.ny = h[3];
+        r.pics.push_back(p);
+        r.off.push_back(off);
+    }
+    std::fclose(f);
+    if (!ve.empty()) return ve;
+    size_t k = 0;
+    for (int64_t i = 0; i < (int64_t) ids.size();) {
+        if (ids[(size_t) i] != pad) { ++i; continue; }
+        if (k >= r.pics.size()) return "the prompt has more images than the embeddings file";
+        Pic& p = r.pics[k];
+        for (int64_t j = 0; j < p.n; ++j)
+            if (i + j >= (int64_t) ids.size() || ids[(size_t) (i + j)] != pad)
+                return "image " + std::to_string(k + 1) + " has " + std::to_string((long long) p.n) +
+                       " rows but fewer <|image_pad|> tokens";
+        p.start = i;
+        const int64_t grid[3] = {p.n, p.nx, p.ny};
+        p.key = fnv1a(grid, sizeof grid);
+        p.key = keys.size() == r.pics.size() ? fnv1a(keys[k].data(), keys[k].size(), p.key)
+                                             : fnv1a(r.rows.data() + r.off[k], (size_t) p.n * (size_t) n_embd * 4, p.key);
+        i += p.n;
+        ++k;
+    }
+    if (k != r.pics.size()) return "the embeddings file has more images than the prompt";
+    if (!ids.empty() && ids.back() == pad) return "the prompt cannot end in an image";
+    return "";
+}
+
 // ------------------------------------------------------------------------------------------------ the engine
 struct Slot {
     bool active = false, stop = false;
@@ -213,6 +291,23 @@ struct Sess {
     int64_t dft_n = 0;
     std::vector<float> pend_h, hlast;
     std::map<int64_t, std::vector<float>> hpts;   // hlast at each restore point
+    std::vector<Pic> pics;   // the pictures in live, ascending (--vision)
+    /// The position of cell c (its K/V position, t): the cell itself until a picture, then shifted by the pictures before.
+    llama_pos pos_of(int64_t c) const {
+        int64_t shift = 0;
+        for (const Pic& p : pics) {
+            if (c >= p.start + p.n) shift += p.npos() - p.n;
+            else if (c >= p.start) return (llama_pos) (p.start + shift);
+            else break;
+        }
+        return (llama_pos) (c + shift);
+    }
+    /// Cell c inside a picture (not its first cell): no cut can land there.
+    bool in_pic(int64_t c) const {
+        for (const Pic& p : pics)
+            if (c > p.start && c < p.start + p.n) return true;
+        return false;
+    }
 };
 
 struct Engine {
@@ -231,6 +326,12 @@ struct Engine {
     int n_draft = 0, n_embd_h = 0;
     std::vector<float> zeros_h;
 
+    // --vision: pictures read as vision-qfn's rows (an embedding batch a chunk), <|image_pad|> their cells' token
+    bool vision = false;
+    llama_batch_ext* ibatch = nullptr;
+    int n_embd_inp = 0;
+    int32_t pad_id = 248056;
+
     llama_memory_t mem() const { return llama_get_memory(ctx); }
     void clear_seq(int s) {
         llama_memory_seq_rm(mem(), s, -1, -1);
@@ -240,6 +341,7 @@ struct Engine {
         ss.file.clear();
         ss.lg.clear();
         ss.lg_at = -1;
+        ss.pics.clear();
         dft_reset(s);
     }
 
@@ -294,8 +396,9 @@ struct Engine {
     }
     /// Pending row i of s into the draft batch.
     void dft_add(const Sess& ss, int s, size_t i, bool out) {
-        const llama_pos p = (llama_pos) (ss.dft_n + (int64_t) i);
-        const int idx = llama_batch_ext_add_token(dbatch, s, ss.live[(size_t) p]);
+        const int64_t c = ss.dft_n + (int64_t) i;
+        const llama_pos p = ss.pos_of(c);
+        const int idx = llama_batch_ext_add_token(dbatch, s, ss.live[(size_t) c]);
         llama_batch_ext_set_pos(dbatch, idx, &p);
         llama_batch_ext_set_embd_state(dbatch, idx, {ss.pend_h.data() + i * (size_t) n_embd_h, 1, (size_t) n_embd_h});
         llama_batch_ext_set_output_logits(dbatch, idx, out);
@@ -307,7 +410,8 @@ struct Engine {
         Sess& ss = sess[(size_t) s];
         if (ss.dft_n + (int64_t) pend_rows(ss) != (int64_t) ss.live.size()) dft_reset(s);
         if (pend_rows(ss) + 1 > (size_t) n_batch && !dft_flush(s)) return 0;
-        const llama_pos P = (llama_pos) ss.live.size();
+        const int64_t Pc = (int64_t) ss.live.size();
+        const llama_pos P = ss.pos_of(Pc);
         // the first call: the pending rows, then (x, hlast) at P
         llama_batch_ext_clear(dbatch);
         const size_t np = pend_rows(ss);
@@ -322,7 +426,7 @@ struct Engine {
             return 0;
         }
         ss.pend_h.clear();
-        ss.dft_n = (int64_t) P + 1;
+        ss.dft_n = Pc + 1;
         std::vector<float> h;
         for (int d = 0; d < D; ++d) {
             const float* lg = llama_get_logits_ith(dctx, last);
@@ -384,17 +488,20 @@ struct Engine {
             if (x.pos == p) pt = &x;
         if (!pt || p > (int64_t) ss.live.size()) return false;
         if (p == (int64_t) ss.live.size()) return true;
+        if (ss.in_pic(p)) { clear_seq(s); return false; }   // (points sit at turn tokens: never inside a picture)
+        const llama_pos pp = ss.pos_of(p);
         if (llama_state_seq_set_data_ext(ctx, pt->rs.data(), pt->rs.size(), s, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) == 0 ||
-            !llama_memory_seq_rm(mem(), s, (llama_pos) p, -1)) {
+            !llama_memory_seq_rm(mem(), s, pp, -1)) {
             clear_seq(s);
             return false;
         }
+        dft_roll(s, p);   // (before live and pics change: its K/V cut at p's position)
         ss.live.resize((size_t) p);
+        ss.pics.erase(std::remove_if(ss.pics.begin(), ss.pics.end(), [&](const Pic& x) { return x.start >= p; }), ss.pics.end());
         ss.points.erase(std::remove_if(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos > p; }),
                         ss.points.end());
         ss.lg.clear();
         ss.lg_at = -1;
-        dft_roll(s, p);
         return true;
     }
     /// The draft view of s back to p (a restore point of live): its K/V cut there, the next state the point's.
@@ -404,7 +511,7 @@ struct Engine {
         if (ss.dft_n > p) {
             ss.pend_h.clear();
             ss.dft_n = p;
-            if (!llama_memory_seq_rm(llama_get_memory(dctx), s, (llama_pos) p, -1)) { dft_reset(s); return; }
+            if (!llama_memory_seq_rm(llama_get_memory(dctx), s, ss.pos_of(p), -1)) { dft_reset(s); return; }
         } else {
             ss.pend_h.resize((size_t) (p - ss.dft_n) * (size_t) n_embd_h);
         }
@@ -421,28 +528,65 @@ struct Engine {
         ss.lg_at = (int64_t) ss.live.size();
     }
 
-    /// Feed `n` tokens to sequence s from position live.size(), the logits of the last one kept (row 0 of the next read
-    /// of logits_last()).  each(done) after every chunk: false stops.  Returns the tokens fed, -1 on a decode failure.
-    int64_t feed(int s, const int32_t* t, int64_t n, const std::function<bool(int64_t)>& each) {
+    /// Feed `n` tokens to sequence s from cell live.size(), the logits of the last one kept (row 0 of the next read
+    /// of logits_last()).  each(done) after every chunk: false stops (never inside a picture).  pr: the request's
+    /// pictures, whose cells are read from their rows.  Returns the tokens fed, -1 on a decode failure.
+    int64_t feed(int s, const int32_t* t, int64_t n, const std::function<bool(int64_t)>& each, const PicReq* pr = nullptr) {
         int64_t done = 0;
+        Sess& ss = sess[(size_t) s];
         while (done < n) {
-            const int take = (int) std::min<int64_t>(n_batch, n - done);
+            const int64_t c0 = (int64_t) ss.live.size();
+            int64_t next = INT64_MAX;   // the next picture's first cell
+            if (pr) {
+                for (size_t k = 0; k < pr->pics.size(); ++k) {
+                    const Pic& q = pr->pics[k];
+                    if (q.start + q.n <= c0) continue;
+                    if (q.start > c0) { next = q.start; break; }
+                    if (q.start != c0 || done + q.n > n) return -1;   // (a read never starts or stops inside a picture)
+                    const llama_pos p0 = ss.pos_of(c0);
+                    const float* rows = pr->rows.data() + pr->off[k];
+                    bool go = true;
+                    for (int64_t j = 0; j < q.n;) {
+                        const int take = (int) std::min<int64_t>(n_batch, q.n - j);
+                        llama_batch_ext_clear(ibatch);
+                        for (int i = 0; i < take; ++i) {
+                            const int64_t r = j + i;
+                            const int idx = llama_batch_ext_add_embd(ibatch, s, {rows + r * n_embd_inp, 1, (size_t) n_embd_inp});
+                            const llama_pos ps[4] = {p0, p0 + (llama_pos) (r / q.nx), p0 + (llama_pos) (r % q.nx), 0};
+                            if (idx < 0 || !llama_batch_ext_set_pos(ibatch, idx, ps)) return -1;
+                        }
+                        if (llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, ibatch) != 0) return -1;
+                        ss.live.insert(ss.live.end(), t + done, t + done + take);
+                        done += take;
+                        j += take;
+                        if (j == q.n) {
+                            ss.pics.push_back(q);
+                            dft_reset(s);   // (the drafter's view starts after the picture: its cells are not text)
+                        }
+                        go = each(done) && go;
+                    }
+                    if (!go) return done;
+                    break;
+                }
+                if ((int64_t) ss.live.size() != c0) continue;
+            }
+            const int take = (int) std::min<int64_t>({(int64_t) n_batch, n - done, next - c0});
             batch.n_tokens = take;
-            const int64_t p0 = (int64_t) sess[(size_t) s].live.size();
+            const llama_pos p0 = ss.pos_of(c0);
             for (int i = 0; i < take; ++i) {
                 batch.token[i] = t[done + i];
-                batch.pos[i] = (llama_pos) (p0 + i);
+                batch.pos[i] = p0 + i;
                 batch.n_seq_id[i] = 1;
                 batch.seq_id[i][0] = s;
                 batch.logits[i] = (int8_t) (done + i == n - 1);
             }
             if (llama_decode(ctx, batch) != 0) return -1;
-            sess[(size_t) s].live.insert(sess[(size_t) s].live.end(), t + done, t + done + take);
+            ss.live.insert(ss.live.end(), t + done, t + done + take);
             done += take;
             last_row = take - 1;
             if (dctx) {   // (a prompt's chunk goes into the draft K/V now; single tokens wait for the next draft call)
                 dft_track(s, take);
-                if (take > 1 || pend_rows(sess[(size_t) s]) >= 64) dft_flush(s);
+                if (take > 1 || pend_rows(ss) >= 64) dft_flush(s);
             }
             if (!each(done)) break;
         }
@@ -515,6 +659,7 @@ struct Serve {
         std::vector<float> lg;
         int32_t lg_pick = -1;
         int64_t lg_at = -1;
+        std::vector<Pic> pics;
         uint64_t bytes() const { return snap.bytes() + lg.size() * 4; }
     };
     std::vector<Parked> parked;
@@ -559,7 +704,7 @@ struct Serve {
         for (size_t r = 0; r < act.size(); ++r) {
             const int b = act[r];
             E.batch.token[r] = slots[(size_t) b].x;
-            E.batch.pos[r] = (llama_pos) E.sess[(size_t) b].live.size();
+            E.batch.pos[r] = E.sess[(size_t) b].pos_of((int64_t) E.sess[(size_t) b].live.size());
             E.batch.n_seq_id[r] = 1;
             E.batch.seq_id[r][0] = b;
             E.batch.logits[r] = 1;
@@ -613,16 +758,30 @@ struct Serve {
     }
 
     // ---- saved conversations
-    /// The place session ss's conversation continues ids from: its end, a restore point, or (a cut answer) exactly ids.
-    static int64_t place_of(const Sess& ss, const std::vector<int32_t>& ids) {
-        if (ss.live.empty()) return 0;
-        if (ss.lg_at == (int64_t) ss.live.size() && q4s::same_tokens(ss.live, ids)) return ss.lg_at;
-        return q4s::best_place(ss.live, (int64_t) ss.live.size(), q4s::point_pos(ss.points), ids);
+    /// The place a held conversation (tokens t, points, pictures, a cut answer's lg_at) continues ids from: its end, a
+    /// restore point, or (a cut answer) exactly ids.  Its pictures must be the request's (want) up to there: past the first
+    /// one that is not, only the points at or before it count.
+    static int64_t place_in(const std::vector<int32_t>& t, const std::vector<q4s::Point>& pts, const std::vector<Pic>& pics,
+                            int64_t lg_at, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+        if (t.empty()) return 0;
+        const int64_t end = (int64_t) t.size();
+        int64_t lim = end;
+        for (const Pic& h : pics)
+            if (h.start < lim && std::find(want.begin(), want.end(), h) == want.end()) lim = h.start;
+        if (lim == end) {
+            if (lg_at == end && q4s::same_tokens(t, ids)) return lg_at;
+            return q4s::best_place(t, end, q4s::point_pos(pts), ids);
+        }
+        int64_t best = 0;
+        for (const q4s::Point& p : pts)
+            if (p.pos > best && p.pos <= lim && p.pos < end && q4s::prefix_ok(t, p.pos, ids)) best = p.pos;
+        return best;
     }
-    static int64_t place_of(const Parked& p, const std::vector<int32_t>& ids) {
-        const auto& t = p.snap.tokens;
-        if (p.lg_at == (int64_t) t.size() && q4s::same_tokens(t, ids)) return p.lg_at;
-        return q4s::best_place(t, (int64_t) t.size(), q4s::point_pos(p.snap.points), ids);
+    static int64_t place_of(const Sess& ss, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+        return place_in(ss.live, ss.points, ss.pics, ss.lg_at, ids, want);
+    }
+    static int64_t place_of(const Parked& p, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+        return place_in(p.snap.tokens, p.snap.points, p.pics, p.lg_at, ids, want);
     }
     /// A --session-dir file now belongs to session s alone (the others make new files at their next save).
     void own_file(int s, const std::string& f) {
@@ -669,6 +828,7 @@ struct Serve {
         }
         p.snap.tokens = ss.live;
         p.snap.points = ss.points;
+        p.pics = ss.pics;
         p.file = ss.file;
         p.used = ++park_clock;
         if (ss.lg_at == (int64_t) ss.live.size()) {
@@ -685,18 +845,19 @@ struct Serve {
         parked.push_back(std::move(p));
     }
     /// Session s's conversation is about to be replaced: parked unless the prompt continues it.
-    void displace(int s, const std::vector<int32_t>& ids) {
-        if (E.sess[(size_t) s].live.empty() || place_of(E.sess[(size_t) s], ids) > 0) return;
+    void displace(int s, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
+        if (E.sess[(size_t) s].live.empty() || place_of(E.sess[(size_t) s], ids, want) > 0) return;
         park(s);
     }
 
     /// A conversation into session s, standing at `at` (its end or one of its points).
-    bool load_snap(int s, q4s::Snap&& sn, int64_t at) {
+    bool load_snap(int s, q4s::Snap&& sn, int64_t at, std::vector<Pic> pics = {}) {
         Sess& ss = E.sess[(size_t) s];
         E.clear_seq(s);
         if (!E.load_state(s, sn.state)) return false;
         ss.live = std::move(sn.tokens);
         ss.points = std::move(sn.points);
+        ss.pics = std::move(pics);
         E.dft_reset(s);
         if (at < (int64_t) ss.live.size() && !E.roll_to(s, at)) return false;
         return true;
@@ -707,6 +868,10 @@ struct Serve {
         if (!folder) return;
         Sess& ss = E.sess[(size_t) s];
         if (ss.live.empty() || ((int64_t) ss.live.size() < o.cache_min_tokens && ss.file.empty())) return;
+        if (!ss.pics.empty()) {   // (the file keeps no picture layout yet: a conversation with pictures stays in RAM only)
+            std::fprintf(stderr, "saguaro serve: session dir: a conversation with pictures is not saved to disk (RAM only)\n");
+            return;
+        }
         const auto t0 = Clock::now();
         q4s::Folder::Job j;
         try {
@@ -727,7 +892,7 @@ struct Serve {
 
     /// Where the prompt's context comes from: a session's end or restore point (a request alone moves to the session
     /// holding it), a parked conversation, a saved one.  Prepares session s and returns the tokens reused.
-    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const char*& where) {
+    size_t take_context(int& s, bool adm, const std::vector<int32_t>& ids, const std::vector<Pic>& want, const char*& where) {
         int kind = 0, idx = -1;
         int64_t at = 0;
         auto offer = [&](int k, int i, int64_t a) {
@@ -736,9 +901,9 @@ struct Serve {
         for (int pass = 0; pass < 2; ++pass)   // (the request's own session first: ties go to it)
             for (int i = 0; i < E.n_sess; ++i) {
                 if ((pass == 0) != (i == s) || (i != s && (adm || E.sess[(size_t) i].active))) continue;
-                offer(1, i, place_of(E.sess[(size_t) i], ids));
+                offer(1, i, place_of(E.sess[(size_t) i], ids, want));
             }
-        for (size_t i = 0; i < parked.size(); ++i) offer(2, (int) i, place_of(parked[i], ids));
+        for (size_t i = 0; i < parked.size(); ++i) offer(2, (int) i, place_of(parked[i], ids, want));
         std::string fname;
         if (folder) {
             int64_t a = 0;
@@ -758,9 +923,9 @@ struct Serve {
             Parked p = std::move(parked[(size_t) idx]);
             parked.erase(parked.begin() + idx);
             parked_bytes -= p.bytes();
-            displace(s, ids);
+            displace(s, ids, want);
             const uint64_t pb = p.snap.bytes();
-            if (!load_snap(s, std::move(p.snap), at)) {
+            if (!load_snap(s, std::move(p.snap), at, std::move(p.pics))) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: a parked conversation did not load; read again\n");
                 return 0;
             }
@@ -791,7 +956,7 @@ struct Serve {
         const double read_ms = ms_since(t0);
         q4s::sess_note("read", sn.tokens.size(), sn.bytes(), read_ms, "request");
         const uint64_t total = sn.tokens.size(), sb = sn.bytes();
-        displace(s, ids);
+        displace(s, ids, want);
         if (!load_snap(s, std::move(sn), at)) {
             std::fprintf(stderr, "saguaro serve: session dir: %s did not load; the prompt is read again\n", fname.c_str());
             return 0;
@@ -841,6 +1006,7 @@ struct Serve {
         Sess& ss = E.sess[0];
         if (save) {
             if (ss.live.empty()) return refuse("invalid", "no complete session to save");
+            if (!ss.pics.empty()) return refuse("invalid", "a conversation with pictures is not saved to a file yet");
             q4s::Snap sn;
             try {
                 if (!E.get_state(s, sn.state, false)) return refuse("memory", "the sequence state could not be copied");
@@ -882,10 +1048,11 @@ struct Serve {
         Sess& ss = E.sess[(size_t) s];
         const int D = (int) dr.size();
         const int64_t P = (int64_t) ss.live.size();
+        const llama_pos Pp = ss.pos_of(P);
         E.batch.n_tokens = D + 1;
         for (int i = 0; i <= D; ++i) {
             E.batch.token[i] = i == 0 ? x : dr[(size_t) i - 1];
-            E.batch.pos[i] = (llama_pos) (P + i);
+            E.batch.pos[i] = Pp + i;
             E.batch.n_seq_id[i] = 1;
             E.batch.seq_id[i][0] = s;
             E.batch.logits[i] = 1;
@@ -900,7 +1067,7 @@ struct Serve {
             if (cut || a >= D || picks[(size_t) a] != dr[(size_t) a]) break;
         }
         // the target's state back to x and the kept drafts (the recurrent part from its snapshots: --mtp's n_rs_seq)
-        if (a < D && !llama_memory_seq_rm(E.mem(), s, (llama_pos) (P + a + 1), -1)) return -1;
+        if (a < D && !llama_memory_seq_rm(E.mem(), s, Pp + a + 1, -1)) return -1;
         ss.live.resize((size_t) (P + a + 1));
         E.dft_accepted(s, a);
         return a;
@@ -908,15 +1075,16 @@ struct Serve {
 
     void request(const std::string& line) {
         const bool adm = line[0] == 'B';
-        if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
+        const bool geni = line.rfind(adm ? "BGENI " : "GENI ", 0) == 0;
+        if (geni && !E.vision) {
             err("this engine was started without --vision");
             return;
         }
-        if (!adm && line.rfind("GEN ", 0) != 0) {
-            err("expected: GEN <max_new> [key=value ...] <id,id,...>");
+        if (!adm && !geni && line.rfind("GEN ", 0) != 0) {
+            err("expected: GEN <max_new> [key=value ...] <id,id,...> or GENI <max_new> [keys] <file> <id,id,...>");
             return;
         }
-        char* p = const_cast<char*>(line.c_str()) + (adm ? 5 : 4);
+        char* p = const_cast<char*>(line.c_str()) + (adm ? 5 : 4) + (geni ? 1 : 0);
         int slot = -1;
         if (adm) {
             char* e1 = nullptr;
@@ -931,6 +1099,7 @@ struct Serve {
         }
         const long long max_new = std::strtoll(p, &p, 10);
         Sampling smp;
+        std::vector<std::string> img_keys;   // the server's key of each picture (hex), in prompt order
         for (;;) {
             while (*p == ' ') ++p;
             const char* st0 = p;
@@ -949,9 +1118,25 @@ struct Serve {
             else if (key == "penalty_freq") smp.freq = std::strtof(v, nullptr);
             else if (key == "penalty_present") smp.present = std::strtof(v, nullptr);
             else if (key == "seed") smp.seed = std::strtoull(v, nullptr, 10);
+            else if (key == "img_keys") {
+                img_keys.clear();
+                for (const char* q = v; *q;) {
+                    const char* e = std::strchr(q, ',');
+                    img_keys.emplace_back(q, e ? (size_t) (e - q) : std::strlen(q));
+                    q = e ? e + 1 : q + std::strlen(q);
+                }
+            }
+        }
+        std::string emb;   // GENI: the request's embeddings file (vision-qfn's records, no space in the path)
+        if (geni) {
+            while (*p == ' ') ++p;
+            const char* e = p;
+            while (*e && *e != ' ') ++e;
+            emb.assign(p, (size_t) (e - p));
+            p = const_cast<char*>(e);
         }
         const std::vector<int32_t> ids = parse_ids(p);
-        if (max_new < 1 || ids.empty()) { err("bad request: max_new or the ids"); return; }
+        if (max_new < 1 || ids.empty() || (geni && emb.empty())) { err("bad request: max_new or the ids"); return; }
         if ((int64_t) ids.size() + max_new > E.n_ctx) {
             std::printf("ERR prompt (%zu tokens) + max_new (%lld) exceeds the context (%d)\n", ids.size(), max_new, E.n_ctx);
             std::fflush(stdout);
@@ -959,6 +1144,11 @@ struct Serve {
         }
         for (int32_t t : ids)
             if (t < 0 || t >= E.n_vocab) { err("a token id is outside the vocabulary"); return; }
+        PicReq pr;
+        if (geni) {
+            const std::string ve = read_pictures(emb, ids, E.n_embd_inp, E.pad_id, img_keys, pr);
+            if (!ve.empty()) { err(ve.c_str()); return; }
+        }
         stop.store(false);
         paused.store(false);
         ctl_req.store(true);   // (a PAUSE arms on the request holding the control lines, until it ends)
@@ -970,11 +1160,11 @@ struct Serve {
         // session's end or restore point, a parked conversation, a saved one
         int s = adm ? slot : pick_session();
         const char* where = "none";
-        size_t reuse = take_context(s, adm, ids, where);
+        size_t reuse = take_context(s, adm, ids, pr.pics, where);
         Sess& ss = E.sess[(size_t) s];
         ss.used = ++E.clock;
         if (reuse == 0) {
-            displace(s, ids);
+            displace(s, ids, pr.pics);
             E.clear_seq(s);
         }
         std::printf("INFO ctx_source=%s ctx_reused=%zu ctx_prompt=%zu\nRESUME %zu\n", where, reuse, ids.size(), reuse);
@@ -1013,7 +1203,7 @@ struct Serve {
                 }
                 if (stop.load() && done < fresh) { cancelled = true; return false; }
                 return true;
-            });
+            }, geni ? &pr : nullptr);
             if (k < 0) { failed = true; break; }
             got += k;
             if (cancelled) break;
@@ -1283,7 +1473,7 @@ int usage() {
                  "         [--conversation-cache-min-tokens N]\n"
                  "         [--turn-token ID] [--no-turn-point]\n"
                  "         [--mtp N|MTP.gguf [--spec N]]   (drafting: N drafts from the model file's MTP block, or the MTP GGUF's)\n"
-                 "       --vision is not in this first cut (accepted; GENI is refused)\n");
+                 "         [--vision]   (pictures: GENI requests with vision-qfn's embeddings file)\n");
     return 2;
 }
 
@@ -1293,7 +1483,7 @@ int main(int argc, char** argv) {
     std::string model_path, kv = "f16";
     int ctx = 32768, batch_n = 0, gpu_exp_layers = -1, threads = 8, chunk = 512;
     double reserve_gib = 3.0;
-    bool serve_mode = false;
+    bool serve_mode = false, vision = false;
     SaveOpts so;
     int n_draft = 0, spec_n = -1;
     std::string mtp_gguf;
@@ -1329,7 +1519,7 @@ int main(int argc, char** argv) {
             else { mtp_gguf = v; if (n_draft == 0) n_draft = 3; }
         }
         else if (a == "--spec") spec_n = std::atoi(next().c_str());   // drafts a step (0: the block loaded, no drafts)
-        else if (a == "--vision") { std::fprintf(stderr, "saguaro-qwen4-metal: --vision: no pictures in this first cut (ignored; GENI is refused)\n"); }
+        else if (a == "--vision") vision = true;   // pictures (GENI): vision-qfn's rows with the mmproj (Qwen4-35B-A3B's mmproj-F16)
         else if (a == "--verbose") g_log_level = GGML_LOG_LEVEL_DEBUG;
         else if (a == "-h" || a == "--help") return usage();
         else { std::fprintf(stderr, "saguaro-qwen4-metal: unknown argument: %s\n", a.c_str()); return usage(); }
@@ -1452,6 +1642,15 @@ int main(int argc, char** argv) {
     E.n_batch = (int) cp.n_batch;
     E.sess.resize((size_t) n_slots);
     E.batch = llama_batch_init((int) cp.n_batch, 0, 1);
+    if (vision) {
+        E.vision = true;
+        E.ibatch = llama_batch_ext_init(lctx);
+        E.n_embd_inp = llama_model_n_embd_inp(model);
+        llama_token pad[4];
+        const char* mark = "<|image_pad|>";
+        if (llama_tokenize(E.vocab, mark, (int32_t) std::strlen(mark), pad, 4, false, true) == 1) E.pad_id = pad[0];
+        std::fprintf(stderr, "saguaro-qwen4-metal: pictures on (GENI): rows of %d, <|image_pad|> %d\n", E.n_embd_inp, E.pad_id);
+    }
     if (dctx) {
         E.dctx = dctx;
         E.dbatch = llama_batch_ext_init(dctx);
@@ -1477,6 +1676,7 @@ int main(int argc, char** argv) {
     const int rc = sv.run();
     llama_batch_free(E.batch);
     if (E.dbatch) llama_batch_ext_free(E.dbatch);
+    if (E.ibatch) llama_batch_ext_free(E.ibatch);
     if (dctx) llama_free(dctx);
     if (dmodel) llama_model_free(dmodel);
     llama_free(lctx);
