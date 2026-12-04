@@ -174,18 +174,55 @@ class Fit(unittest.TestCase):
         self.assertEqual(len(F.peer_group(cards, lambda g: None)), 4)
 
     def test_mac(self):
-        # (saguaro-qwen4-metal: the working set is min(0.85, 0.78) of the RAM; the dense weights, q8_0 K/V and 3 GiB on
-        # the GPU, then the experts layer by layer, the rest on the CPU; the RAM holds it all but the n-gram table's cold rows)
+        # (saguaro-qwen4-metal with --no-kv-grow: the working set is min(0.85, 0.78) of the RAM; the dense weights, the
+        # whole context's q8_0 K/V and 3 GiB on the GPU, then the experts layer by layer, the rest on the CPU; the RAM
+        # holds it all but the n-gram table's cold rows)
         ws = 0.85 * 32
-        self.assertAlmostEqual(F.metal_kv_gib("35b-a3b", 262144), 3.906, places=2)   # (measured: 2.72 + 0.68 GiB + rounding)
-        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [ws], 32, "metal", ctx=262144)["where"], "vram")
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=131072)["where"], "ram")
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=262144)["where"], "ssd")
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 64], 64, "metal", ctx=262144)["where"], "vram")
-        f = F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 8], 8, "metal", ctx=262144)
-        self.assertFalse(f["runs"])
-        self.assertIn("GPU's share", f["why"])
+        self.assertAlmostEqual(F.metal_kv_gib("35b-a3b", 262144), 3.32, places=2)   # (measured: 2720 + 680 MiB)
+        fixed = lambda q, c, w=ws, r=32: F.fit("35b-a3b", q, [w], r, "metal", ctx=c, grow=False)
+        self.assertEqual(fixed("ud-iq3_xxs", 262144)["where"], "vram")
+        self.assertEqual(fixed("ud-q4_k_xl", 131072)["where"], "ram")
+        self.assertEqual(fixed("ud-q4_k_xl", 262144)["where"], "ssd")
+        self.assertEqual(fixed("ud-q4_k_xl", 262144, 0.85 * 64, 64)["where"], "vram")
+        for g in (False, True):
+            f = F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 8], 8, "metal", ctx=262144, grow=g)
+            self.assertFalse(f["runs"])
+            self.assertIn("GPU's share", f["why"])
         self.assertNotEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal")["why"], F.NO_METAL)
+
+    def test_mac_grow(self):
+        # (the engine's default: the K/V made by steps of 32K, 64K, ... as a conversation grows, each step placing the
+        # experts anew; judged where a conversation starts - UD-Q4_K_XL keeps every expert on the GPU at the first step
+        # on a 32 GB M2 Max (the engine, from the GGUF's exact sizes: up to 32K), and a full 256K conversation moves some
+        # to the CPU; the fit counts the file's MTP block too, so it says 32K)
+        ws = 0.85 * 32
+        self.assertEqual(F.metal_steps(262144), [32768, 65536, 131072, 262144])
+        self.assertEqual(F.metal_steps(100000), [32768, 65536, 100000])
+        self.assertEqual(F.metal_steps(32768), [32768])
+        self.assertAlmostEqual(F.metal_compute_gib(262144), 1.16, places=2)
+        self.assertEqual(F.metal_compute_gib(32768), 0.52)
+        q4 = F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=262144)
+        self.assertEqual((q4["where"], q4["first_ctx"], q4["spill_gib"]), ("vram", 32768, 0.0))
+        self.assertGreater(q4["full_spill_gib"], 2.0)
+        self.assertIn("up to 32K tokens of a conversation", q4["why"])
+        iq3 = F.fit("35b-a3b", "ud-iq3_xxs", [ws], 32, "metal", ctx=262144)   # (no step moves an expert: 256K at once)
+        self.assertEqual((iq3["where"], iq3["first_ctx"], iq3["full_spill_gib"], iq3["tail_gib"]), ("vram", 262144, 0.0, 0.0))
+        self.assertNotIn("grows", iq3["why"])
+        pics = F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=262144, vision=True)
+        self.assertEqual(pics["where"], "ram")
+        self.assertGreater(pics["tail_gib"], 1.0)
+        self.assertIn("macOS pages", pics["why"])
+        small = F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=32768)
+        self.assertEqual((small["first_ctx"], small["full_spill_gib"]), (32768, 0.0))
+        # (the default context: a full conversation's last step must fit the RAM - UD-Q4_K_XL's 256K step swapped hard
+        # on the M2 Max 32 GB, 202 tok/s read and 20 tok/s written at 200K; its 128K step read 110K at 475 and wrote 32)
+        self.assertGreater(q4["tail_gib"], 0.0)
+        self.assertEqual(q4["pages_past"], 131072)
+        self.assertIn("past 128K macOS pages", q4["why"])
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32), 131072)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, grow=False), 131072)
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal", ctx=131072)["tail_gib"], 0.0)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-iq3_xxs", ws, 32), 262144)
 
     def test_mac_vision(self):
         # (pictures: vision-qfn's METAL_VISION_GIB beside the engine; UD-IQ3_XXS at 256K q8_0 keeps every expert in the
@@ -196,10 +233,12 @@ class Fit(unittest.TestCase):
             f, g = (F.fit("35b-a3b", "ud-iq3_xxs", [w], 32, "metal", ctx=262144, vision=v) for v in (False, True))
             self.assertEqual((f["where"], g["where"]), ("vram", "vram"))
             self.assertAlmostEqual(g["per_card_gib"] - f["per_card_gib"], 1.2, places=1)
-        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [24.0], 32, "metal", ctx=262144, vision=True)["where"], "ram")
+        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [24.0], 32, "metal", ctx=262144, vision=True, grow=False)["where"], "ram")
+        self.assertEqual(F.fit("35b-a3b", "ud-iq3_xxs", [24.0], 32, "metal", ctx=262144, vision=True)["where"], "vram")
         self.assertEqual(F.metal_context("35b-a3b", "ud-iq3_xxs", ws, 32, vision=True), 262144)
-        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, vision=True), 65536)
-        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32), 131072)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, vision=True, grow=False), 65536)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, grow=False), 131072)
+        self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, vision=True), 131072)
 
     def test_ssd_and_too_little_ram(self):
         self.assertEqual(F.fit("flash", "q8_0", [16.0], 96)["where"], "ssd")
@@ -733,8 +772,31 @@ class Metal(unittest.TestCase):
         self.assertNotIn("--mtp", off["args"])
         self.assertNotIn("--mtp", ram["args"])
 
+    def test_growing_kv(self):
+        """Growing K/V (the engine's default): the context line says what a conversation starts with and what the full
+        context takes; UD-Q4_K_XL at 256K warns that past 128K macOS pages, and does not draft (experts leave the GPU as
+        it grows); UD-IQ3_XXS at 256K keeps every expert on the GPU at every step: drafting, no warning."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            q4, out = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
+                                     context=262144)
+            q4m, out_m = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
+                                        context=131072)
+            iq3, out3 = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", qwen4_quant="ud-iq3_xxs",
+                                       context=262144)
+        self.assertIn("q8_0 K/V made as a conversation grows: 0.4 GB up to 32K", out)
+        self.assertIn("moves some experts to the CPU", out)
+        self.assertIn("outgrows the memory", out)
+        self.assertNotIn("--mtp", q4["args"])
+        self.assertNotIn("--no-kv-grow", q4["args"])
+        self.assertIn("(recommended)", out_m)
+        self.assertNotIn("outgrows the memory", out_m)
+        self.assertEqual(iq3["args"][-2:], ["--mtp", "1"])
+        self.assertNotIn("outgrows the memory", out3)
+        self.assertNotIn("moves some experts", out3)
+
     def test_vision(self):
-        """The mmproj here and vision-qfn built beside the engine: --vision with the reader's room in --reserve-gib, a
+        """The mmproj here and vision-qfn built beside the engine: --vision with the reader's room in --beside-gib, a
         resident GPU "vision" entry; no mmproj (not downloaded), no reader, or --no-vision: text only, no --vision."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
@@ -751,7 +813,7 @@ class Metal(unittest.TestCase):
         self.assertEqual(set(ent["files"]), {"mmproj-F16.gguf"})
         self.assertEqual(ent["sha256"]["mmproj-F16.gguf"], "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
         i = cfg["args"].index("--vision")
-        self.assertEqual(cfg["args"][i:i + 3], ["--vision", "--reserve-gib", "4.2"])
+        self.assertEqual(cfg["args"][i:i + 3], ["--vision", "--beside-gib", "1.2"])
         self.assertEqual(cfg["args"][-5:-3], ["--mtp", "1"])   # (IQ3_XXS at 256K still drafts: every expert on the GPU)
         self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(shard), "gpu": True,
                                          "max_tokens": 1024, "no_pad_resize": True})

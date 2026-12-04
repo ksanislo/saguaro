@@ -57,7 +57,7 @@ NO_METAL = "no Metal engine for Qwen4 yet (engines/qfn/metal runs Qwen3.8-Flash-
 METAL_SHARE = 0.78                                    # (recommendedMaxWorkingSetSize / RAM, measured on the M2 Max)
 METAL_RESERVE_GIB = 3.0                               # (the engine's --reserve-gib default: compute buffers, the OS)
 METAL_KV_ELT = 34 / 32                                # (q8_0: 32 values in 34 bytes)
-METAL_INDEX_KEY = 256                                 # (llama.cpp keeps the indexer's key at head_dim, f16)
+METAL_INDEX_KEY = 256                                 # (llama.cpp keeps the indexer's key at head_dim, in the K/V type)
 METAL_CONTEXTS = (262144, 131072, 65536, 32768)
 METAL_RAM_SYSTEM_GIB = 4.0                            # (macOS and the apps beside it)
 METAL_ENGRAM_HOT = 0.1                                # (the n-gram table's rows a conversation touches stay cached)
@@ -65,6 +65,12 @@ METAL_COMPUTE_GIB = 1.2                               # (llama.cpp's Metal compu
 # pictures: vision-qfn resident beside the engine with Qwen4-35B-A3B's mmproj-F16 (0.84 GiB) - 1.15 GB footprint on an
 # M2 Max after its 1024-token warm-up; counted in the working set and the RAM (the engine's --reserve-gib grows by it)
 METAL_VISION_GIB = 1.2
+# growing K/V (the engine's default): the K/V is made by steps - METAL_GROW_STEP, twice that, ... up to the context - and
+# each step places the experts anew (a step whose K/V needs their room moves the last layers' experts to the CPU).  A
+# Metal buffer counts whole in the working set once resident, untouched pages too, so a step is the unit, not a page.
+# The reserve beside the weights and the K/V is then the compute buffer at that step (metal_compute_gib) and a margin.
+METAL_GROW_STEP = 32768
+METAL_GROW_MARGIN_GIB = 1.4                           # (M2 Max: prompts read with 23.47 GiB of buffers, 23.8 ran out)
 
 
 def catalog() -> dict:
@@ -356,7 +362,7 @@ def split_line(key: str, quant: str, cards: list, ctx: int = 65536, gguf: Path |
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
-        gguf: Path | None = None, path: str | None = None, vision: bool = False) -> dict:
+        gguf: Path | None = None, path: str | None = None, vision: bool = False, grow: bool = True) -> dict:
     """Where `key`'s `quant` runs on these cards (VRAM in GB each, up to MAX_GROUP of them, layers split) and RAM:
     {"runs": bool, "where": "vram" | "ram" | "ssd" | None, "why": one plain line, "weights_gib", "per_card_gib"}.
     "vram": everything on the cards; "ram": the experts that do not fit in a pinned RAM tier; "ssd": some read from
@@ -365,7 +371,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     w = weights_gib(key, quant, gguf)
     out = {"weights_gib": round(w, 1), "per_card_gib": None}
     if backend == "metal":
-        return metal_fit(key, quant, cards, ram_gb, ctx, w, out, vision)
+        return metal_fit(key, quant, cards, ram_gb, ctx, w, out, vision, grow)
     cards = [float(c) for c in cards][:max_cards(key, path)]
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
@@ -411,26 +417,58 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
 
 
 def metal_kv_gib(key: str, ctx: int) -> float:
-    """saguaro-qwen4-metal's K/V for one conversation of `ctx` tokens at q8_0 (the whole context, made at load)."""
+    """saguaro-qwen4-metal's K/V for one conversation of `ctx` tokens at q8_0 (K, V and the indexer's key)."""
     g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
-    per = kv_layers(key) * (int(g["num_key_value_heads"]) * 2 * int(g["head_dim"]) * METAL_KV_ELT + METAL_INDEX_KEY * 2)
+    per = kv_layers(key) * (int(g["num_key_value_heads"]) * 2 * int(g["head_dim"]) + METAL_INDEX_KEY) * METAL_KV_ELT
     return int(ctx) * per / GIB
 
 
+def metal_compute_gib(ctx: int) -> float:
+    """llama.cpp's Metal compute buffer at a step of `ctx` tokens (M2 Max: 517 MiB at 32K, 640 at 128K, 1188 at 256K)."""
+    return max(0.52, 0.09 + 0.535 * ctx / 131072)
+
+
+def metal_steps(ctx: int) -> list:
+    """The K/V steps of a context: METAL_GROW_STEP, doubled, ... below `ctx`, then `ctx`."""
+    out, c = [], METAL_GROW_STEP
+    while c < ctx:
+        out.append(c)
+        c *= 2
+    return out + [int(ctx)]
+
+
+def metal_spill(w: float, ws: float, ctx: int, key: str, pics: float) -> float:
+    """GiB of experts the working set cannot hold at a step of `ctx` tokens (computed on the CPU); with any on the CPU
+    one layer's more, the room llama.cpp's op offload takes to run a CPU layer on the GPU for a prompt chunk."""
+    over = w + metal_kv_gib(key, ctx) + metal_compute_gib(ctx) + METAL_GROW_MARGIN_GIB + pics - ws
+    return 0.0 if over <= 0 else over + w * (1 - dense_fraction(key)) / layers(key)
+
+
+def metal_first_step(w: float, ws: float, ctx: int, key: str, pics: float) -> int:
+    """The step the engine starts at: the largest whose placement is the smallest step's."""
+    steps = metal_steps(ctx)
+    s0 = metal_spill(w, ws, steps[0], key, pics)
+    return max(s for s in steps if abs(metal_spill(w, ws, s, key, pics) - s0) < 0.25)
+
+
 def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None, w: float, out: dict,
-              vision: bool = False) -> dict:
+              vision: bool = False, grow: bool = True) -> dict:
     """fit() on a Mac (see METAL_RESERVE_GIB): "vram" - every expert in the Metal working set; "ram" - some computed
     on the CPU; "ssd" - the weights and the n-gram table outgrow the RAM (macOS pages them: slow); None - the dense
     weights and the K/V alone outgrow the working set, or a dense model does not fit whole.  vision: the picture
-    reader's METAL_VISION_GIB beside it (the working set and the RAM)."""
+    reader's METAL_VISION_GIB beside it (the working set and the RAM).  grow (the engine's default): judged at the
+    first K/V step, what a conversation starts with (metal_grow_fit); False: the whole context's K/V at load."""
     m = model(key)
     ws = float(cards[0]) if cards else 0.0
     if ram_gb:   # (metal_gpus' 0.85 of the RAM overstates it: a 32 GB M2 Max's recommendedMaxWorkingSetSize is 25.0 GiB)
         ws = min(ws, METAL_SHARE * ram_gb)
     ctx = ctx or QUANT_CONTEXT
     name = f"{m['name']} {quant_type(key, quant)}"
+    if grow and m["kind"] == "moe":
+        return metal_grow_fit(key, quant, ws, ram_gb, ctx, w, out, vision, name)
     dense = w * dense_fraction(key)
-    kv = metal_kv_gib(key, ctx)
+    # (the engine's plan with --no-kv-grow counts the indexer's key at f16: 3.9 GiB at 256K for 3.3 made)
+    kv = metal_kv_gib(key, ctx) + kv_layers(key) * METAL_INDEX_KEY * (2 - METAL_KV_ELT) * ctx / GIB
     pics = METAL_VISION_GIB if vision else 0.0
     need = dense + kv + METAL_RESERVE_GIB + pics
     out["per_card_gib"] = round(need, 1)
@@ -462,14 +500,68 @@ def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None,
                    f"{eg:.0f} GB n-gram table read on demand"}
 
 
-def metal_context(key: str, quant: str, ws_gb: float, ram_gb: float, vision: bool = False) -> int:
+# the RAM a full conversation's last step may run over: none (M2 Max 32 GB, UD-Q4_K_XL: the 256K step, 0.1 GiB over by
+# this count, read a 200K prompt at 202 tok/s and wrote 20 tok/s, swapping hard; the 128K step read 110K at 475, wrote 32)
+METAL_GROW_TAIL_GIB = 0.0
+
+
+def metal_grow_fit(key: str, quant: str, ws: float, ram_gb: float, ctx: int, w: float, out: dict, vision: bool,
+                   name: str) -> dict:
+    """metal_fit with growing K/V: "where" at the first step (every conversation starts there); "full_spill_gib" the
+    experts on the CPU at the last step, "tail_gib" the RAM that step runs over (0: none), "first_ctx" the first step."""
+    pics = METAL_VISION_GIB if vision else 0.0
+    # the file's MTP block (blk.40, about a layer's experts) loads only to draft, which needs every step all on the GPU
+    if model(key).get("drafting"):
+        w -= w * (1 - dense_fraction(key)) / layers(key)
+    dense = w * dense_fraction(key)
+    experts = w - dense
+    first = metal_first_step(w, ws, ctx, key, pics)
+    last = dense + metal_kv_gib(key, ctx) + metal_compute_gib(ctx) + METAL_GROW_MARGIN_GIB + pics
+    out["per_card_gib"] = round(dense + metal_kv_gib(key, first) + metal_compute_gib(first) + METAL_GROW_MARGIN_GIB + pics, 1)
+    if ws < last:
+        return {**out, "runs": False, "where": None,
+                "why": f"{name} needs about {last:.0f} GB of the GPU's share of the memory for its dense weights, "
+                       f"{ctx // 1024}K of K/V and buffers; this Mac's is {ws:.0f} GB (a smaller quant or context)"}
+    eg = engram_gib(key, quant)
+    spill, full = (min(experts, metal_spill(w, ws, c, key, pics)) for c in (first, ctx))
+    ram_at = lambda c: w + metal_kv_gib(key, c) + METAL_COMPUTE_GIB + eg * METAL_ENGRAM_HOT + pics
+    room = (ram_gb - METAL_RAM_SYSTEM_GIB) if ram_gb else float("inf")
+    tail = max(0.0, ram_at(ctx) - room)
+    out.update({"engram_gib": round(eg, 1), "spill_gib": round(spill, 2), "full_spill_gib": round(full, 2),
+                "first_ctx": first, "tail_gib": round(tail, 2)})
+    if ram_at(first) > room:
+        return {**out, "runs": True, "where": "ssd",
+                "why": f"{name}: about {ram_at(first):.0f} GB of weights and K/V for {ram_gb:.0f} GB of memory - "
+                       "macOS reads the rest from the SSD as it routes (slow)"}
+    start = (f"every expert on the GPU ({w:.1f} GB)" if spill == 0 else
+             f"{experts - spill:.0f} of {experts:.0f} GB of experts on the GPU, the rest computed on the CPU")
+    later = ""
+    if ctx > first:
+        later = f" up to {first // 1024}K tokens of a conversation; the K/V grows with it"
+        if full > spill:
+            later += f", moving up to {full - spill:.0f} GB of experts to the CPU by {ctx // 1024}K"
+        if tail > 0:   # (a step's K/V is made whole: past the last step the RAM holds, macOS pages)
+            past = max([s for s in metal_steps(ctx) if ram_at(s) <= room] or [first])
+            out["pages_past"] = past
+            later += f" (past {past // 1024}K macOS pages and swaps: much slower)"
+    return {**out, "runs": True, "where": "vram" if spill == 0 else "ram",
+            "why": f"{name}: {start}{later}; its {eg:.0f} GB n-gram table read on demand"}
+
+
+def metal_context(key: str, quant: str, ws_gb: float, ram_gb: float, vision: bool = False, grow: bool = True) -> int:
     """The Mac's default context: the largest of METAL_CONTEXTS at which the quant still runs off the SSD and keeps
-    at least half of its experts on the GPU (a longer context's K/V takes their room), else the smallest."""
+    at least half of its experts on the GPU (a longer context's K/V takes their room), else the smallest.  Growing K/V:
+    judged at the last step (a full conversation), its RAM over by at most METAL_GROW_TAIL_GIB."""
     w = weights_gib(key, quant)
     experts = w * (1 - dense_fraction(key))
     for c in METAL_CONTEXTS:
-        f = fit(key, quant, [ws_gb], ram_gb, "metal", ctx=c, vision=vision)
-        if f["runs"] and f["where"] != "ssd" and f.get("spill_gib", 0.0) <= experts / 2:
+        f = fit(key, quant, [ws_gb], ram_gb, "metal", ctx=c, vision=vision, grow=grow)
+        if not (f["runs"] and f["where"] != "ssd"):
+            continue
+        if grow and "full_spill_gib" in f:
+            if f["full_spill_gib"] <= experts / 2 and f["tail_gib"] <= METAL_GROW_TAIL_GIB:
+                return c
+        elif f.get("spill_gib", 0.0) <= experts / 2:
             return c
     return METAL_CONTEXTS[-1]
 
@@ -517,7 +609,8 @@ def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") 
     if backend == "metal":   # (the largest up to the default that runs off the SSD, else the smallest that runs)
         rows = sorted((q for q in offered(key) if quant_bytes(key, q) <= quant_bytes(key, d)),
                       key=lambda q: quant_bytes(key, q), reverse=True)
-        fits = [(q, fit(key, q, cards, ram_gb, backend)) for q in rows]
+        # (judged with the whole context's K/V: the quant must serve a full conversation, growing K/V or not)
+        fits = [(q, fit(key, q, cards, ram_gb, backend, grow=False)) for q in rows]
         good = [q for q, f in fits if f["runs"] and f["where"] != "ssd"]
         runs = [q for q, f in fits if f["runs"]]
         return good[0] if good else runs[-1] if runs else d

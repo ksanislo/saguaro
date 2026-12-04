@@ -10276,13 +10276,24 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     if f["where"] == "ssd":
         warn("this quant and context outgrow the memory here: macOS reads part of the model from the SSD as it "
              "routes - expect slow answers (a smaller quant or context avoids it)")
+    # the K/V grows with a conversation by steps (the engine's default): what a conversation starts with, what a full one takes
+    first = f.get("first_ctx", ctx)
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "") +
-       f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB made at load)")
+       (f" (q8_0 K/V made as a conversation grows: {Q4F.metal_kv_gib(m, first):.1f} GB up to {context_label(first)}, "
+        f"{Q4F.metal_kv_gib(m, ctx):.1f} GB at the full context)" if first < ctx else
+        f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB)"))
+    if f.get("full_spill_gib", 0.0) > f.get("spill_gib", 0.0) + 0.25:
+        say(f"  A conversation past {context_label(first)} moves some experts to the CPU as its K/V grows (the engine "
+            "loads the model again from memory, a few seconds); shorter ones get them back")
+    if f.get("tail_gib", 0.0) > 0:
+        warn(f"a conversation near the full {context_label(ctx)} outgrows the memory by about {f['tail_gib']:.1f} GB: macOS "
+             "pages a little and answers slow down there")
     # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
     # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
     # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
+    # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0)
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
-        not qwen4_mtp_separate(m, q)
+        f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
        ("on (the picture tower, mmproj-F16, read on the GPU)" if pics else
         "off (--no-vision)" if getattr(a, "no_vision", False) else "not for this model yet"))
@@ -10318,7 +10329,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     if draft:
         args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
     if mmproj is not None:   # (GENI let through; the engine's plan leaves the reader's memory out of the working set)
-        args += ["--vision", "--reserve-gib", f"{Q4F.METAL_RESERVE_GIB + Q4F.METAL_VISION_GIB:g}"]
+        args += ["--vision", "--beside-gib", f"{Q4F.METAL_VISION_GIB:g}"]
     env = {**(old.get("env") or {}), **parse_env(a.env)}
     par = getattr(a, "parallel", None) or old.get("parallel") or 1
     inst2 = {"family": "qfn", "engine": "saguaro-qwen4-metal", "qwen4_model": m, "qwen4_quant": q}

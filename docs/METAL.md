@@ -22,12 +22,37 @@ window's K/V is backed lazily as a conversation grows, so a longer context costs
 <a id="qwen4"></a>Qwen4-35B-A3B runs on the Mac on its own engine, `saguaro-qwen4-metal` (`src/metal/qwen4`): Qwen4's graph
 (`qwen4exp`) through libllama, built from llama.cpp at a newer commit than the other engines' pin (the setup downloads
 and builds it into `third_party/llama.cpp-59b716523`), behind the same engine protocol as `saguaro-qfn`'s runtime path.
-The memory plan comes from the GGUF: the dense weights, the K/V (q8_0, the whole context, made at load) and 3 GB of
-buffers in Metal's share of the unified memory, then the routed experts of as many layers as the rest holds; the other
-layers' experts are computed on the CPU from the mapped file, and the 11 GB n-gram table is read on demand.
-`./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a 32 GB Mac
-UD-IQ3_XXS at 256K (every expert on the GPU), with UD-Q4_K_XL offered at 128K (a few layers' experts on the CPU; at
-256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. Conversations are kept as on the
+The memory plan comes from the GGUF: the dense weights, the K/V (q8_0) and the compute buffer in Metal's share of the
+unified memory, then the routed experts of as many layers as the rest holds; the other layers' experts are computed on
+the CPU from the mapped file, and the 11 GB n-gram table is read on demand. **The K/V grows with a conversation**, by
+steps: 32K, 64K, 128K, ... up to the context. A Metal buffer counts whole in the GPU's working set once it is resident
+(a residency set wires its untouched pages too; without one a command buffer still charges the whole buffer: measured,
+a lazily backed 256K K/V ran out of memory just as a filled one), so the step is the unit, not the page. The engine
+starts at the largest step whose expert placement is the smallest step's; a conversation that needs more makes the
+K/V again at the next step, every held conversation carried over (its state through the host, token-identical to an
+engine that had the room from the start), and when that step's K/V needs the experts' room the model loads again from
+the page cache with the last layers' experts on the CPU (2-6 s). A request that comes after a long conversation gave way
+shrinks back. A decode that still runs out of GPU memory makes the contexts again with one more layer's experts on the
+CPU from that step up (a prompt read is then read again once; a failed decode ends that request with an error). `--no-kv-grow` makes the whole context at load,
+as before. `./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a
+32 GB Mac UD-IQ3_XXS at 256K (every expert on the GPU at every step), with UD-Q4_K_XL offered at 128K - every expert on
+the GPU up to 32K, 38 of 40 layers at 64K, 36 at 128K. 256K is on the menu for it, but its 256K step (32 layers on the
+GPU, 3.3 GB of K/V) outgrows 32 GB: a 200K-token read came out right but swapped hard. On an M2 Max 32 GB, UD-Q4_K_XL:
+
+| UD-Q4_K_XL, M2 Max 32 GB | experts on the GPU | writing tok/s | reading tok/s | swapping |
+|---|---|---|---|---|
+| short chat, growing K/V (32K step) | 40 of 40 | 48.0 | - | none |
+| short chat, the old 128K at load | 35 of 40 | 38.7 | - | some |
+| short chat, the old 256K at load | 31 of 40 | 31.1 | - | yes |
+| 30K read (32K step) | 40 of 40 | 42.5 | 639 | none |
+| 60K read (64K step) | 38 of 40 | 36.3 | 536 | none |
+| 110K read (128K step) | 37 of 40 | 32.0 | 475 | 0.9 GB |
+| 200K read (256K step) | 33 of 40 | 20.0 | 202 | hard |
+
+The 110K and 200K reads ran with one layer more on the GPU than the engine plans now (its margin went from 1.2 to
+1.4 GiB after a 32K step with f16 K/V and 40 layers ran out of memory).
+
+`--parallel N` gives N conversations at once, each with its own K/V (each step is N times the K/V). Conversations are kept as on the
 other engines: every turn saved to the model's `var/sessions`, a displaced one parked in RAM, a restore point at each
 turn boundary (a 29.5K-token conversation reads back from disk in about 0.6 s where reading it again takes about a
 minute). On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
@@ -35,7 +60,7 @@ with two at once. No live Turbo on the Mac yet.
 
 **Pictures (Qwen4):** with the mmproj (`mmproj-F16.gguf`, 0.9 GB, downloaded by the setup unless `--no-vision`) the setup
 builds `vision-qfn` beside the engine against the same libllama / libmtmd and runs it resident on the GPU; the engine
-gets `--vision` and its plan leaves the reader's ~1.2 GB out (`--reserve-gib 4.2`). UD-IQ3_XXS at 256K still keeps every
+gets `--vision` and its plan leaves the reader's ~1.2 GB out (`--beside-gib 1.2`). UD-IQ3_XXS at 256K still keeps every
 expert on the GPU. On an M2 Max 32 GB an 800 x 600 picture (475 picture tokens) is read in about 0.75 s, the prompt at
 about 500 tokens/s, and the answer comes at the same ~45-63 tokens/s as text. The engine's greedy tokens match llama.cpp's
 own mtmd path. A conversation with pictures is parked in RAM, but it is not saved to `var/sessions` yet.
