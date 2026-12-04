@@ -1,0 +1,330 @@
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.cpp b/ggml/src/ggml-metal/ggml-metal-device.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 01:11:26
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp	2026-12-04 01:11:27
+@@ -2059,6 +2059,24 @@
+     return res;
+ }
+ 
++ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_gqa(
++        ggml_metal_library_t lib,
++        const ggml_tensor * op,
++        int g) {
++    assert(op->op == GGML_OP_FLASH_ATTN_EXT);
++
++    char name[256];
++
++    snprintf(name, 256, "kernel_flash_attn_ext_sparse_gqa_%s_g%d", ggml_type_name(op->src[1]->type), g);
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    if (!res.pipeline) {
++        res = ggml_metal_library_compile_pipeline(lib, name, name, nullptr);
++    }
++
++    return res;
++}
++
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
+         ggml_metal_library_t lib,
+         const ggml_tensor * op) {
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-device.h b/ggml/src/ggml-metal/ggml-metal-device.h
+--- a/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 01:11:26
++++ b/ggml/src/ggml-metal/ggml-metal-device.h	2026-12-04 01:11:27
+@@ -226,6 +226,7 @@
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op);
+ 
++struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_sparse_gqa(ggml_metal_library_t lib, const struct ggml_tensor * op, int g);
+ struct ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_flash_attn_ext_vec_idx(
+         ggml_metal_library_t lib,
+         const struct ggml_tensor * op);
+diff -ruN a/ggml/src/ggml-metal/ggml-metal-ops.cpp b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 01:11:26
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp	2026-12-04 01:11:27
+@@ -14,6 +14,7 @@
+ #include <algorithm>
+ #include <limits>
+ #include <cmath>
++#include <cstdlib>
+ 
+ // threadgroups needed to fill the GPU
+ // TODO: dedup
+@@ -4263,6 +4264,46 @@
+             ggml_metal_encoder_dispatch_threadgroups(enc, ne31, ne32, ne33, nth, 1, 1);
+ 
+             need_sync = true;
++        }
++
++        // a prefill batch over the index lists: one threadgroup per (query, KV head) reads each listed row once for
++        // the query heads of its group (kernel_flash_attn_ext_sparse_gqa); the vec kernel reads it once per head
++        const int gqa = ne12 > 0 && ne02 % ne12 == 0 ? ne02/ne12 : 0;
++        static const bool sparse_gqa_off = getenv("GGML_METAL_FA_SPARSE_GQA_DISABLE") != nullptr;
++        if (use_sparse && !sparse_gqa_off && ne01 > 32 && ne00 == 256 && ne20 == 256 && gqa == 8 &&
++            !has_sinks && !has_bias && !has_scap && ne32 == 1 && ne03 % ne13 == 0 &&
++            (op->src[1]->type == GGML_TYPE_F16 || op->src[1]->type == GGML_TYPE_Q8_0) &&
++            nb10 == ggml_type_size(op->src[1]->type) && nb20 == ggml_type_size(op->src[2]->type)) {
++            ggml_metal_op_concurrency_reset(ctx);
++
++            ggml_metal_kargs_flash_attn_ext_vec args = {};
++            args.ne01 = ne01; args.ne02 = ne02; args.ne03 = ne03;
++            args.nb01 = nb01; args.nb02 = nb02; args.nb03 = nb03;
++            args.ne11 = n_kv_max_padded; args.ne_12_2 = ne12; args.ne_12_3 = ne13;
++            args.nb11 = nb11; args.nb12 = nb12; args.nb13 = nb13;
++            args.nb21 = nb21; args.nb22 = nb22; args.nb23 = nb23;
++            args.ne31 = ne31; args.ne32 = ne32; args.ne33 = ne33;
++            args.nb31 = nb31; args.nb32 = nb32; args.nb33 = nb33;
++            args.ne1 = ne1; args.ne2 = ne2; args.ne3 = ne3;
++            args.scale = scale;
++            args.n_kv_max_padded = n_kv_max_padded;
++
++            auto pipeline = ggml_metal_library_get_pipeline_flash_attn_ext_sparse_gqa(lib, op, gqa);
++
++            const int nsg = 4;
++            ggml_metal_encoder_set_pipeline(enc, pipeline);
++            ggml_metal_encoder_set_bytes   (enc, &args, sizeof(args), 0);
++            ggml_metal_encoder_set_buffer  (enc, bid_src0, 1);
++            ggml_metal_encoder_set_buffer  (enc, bid_src1, 2);
++            ggml_metal_encoder_set_buffer  (enc, bid_src2, 3);
++            ggml_metal_encoder_set_buffer  (enc, bid_src3, 4);
++            ggml_metal_encoder_set_buffer  (enc, bid_idx,  5);
++            ggml_metal_encoder_set_buffer  (enc, bid_dst,  6);
++            // the queries and one 8-row K/V tile per simdgroup (halves), scores + diag per simdgroup and the merge's (M, S)
++            ggml_metal_encoder_set_threadgroup_memory_size(enc, GGML_PAD((gqa*256 + nsg*8*256)*sizeof(ggml_fp16_t) + (nsg*128 + 2*nsg*gqa)*sizeof(float), 16), 0);
++            ggml_metal_encoder_dispatch_threadgroups(enc, ne01, ne12, ne03, 32, nsg, 1);
++
++            return 1;
+         }
+ 
+         if (has_kvpad) {
+diff -ruN a/ggml/src/ggml-metal/kernels/fa_aux.metal b/ggml/src/ggml-metal/kernels/fa_aux.metal
+--- a/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 01:11:26
++++ b/ggml/src/ggml-metal/kernels/fa_aux.metal	2026-12-04 01:11:27
+@@ -557,3 +557,229 @@
+ template [[host_name("kernel_lightning_indexer_q5_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_0, 2, dequantize_q5_0>;
+ template [[host_name("kernel_lightning_indexer_q5_1")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q5_1, 2, dequantize_q5_1>;
+ template [[host_name("kernel_lightning_indexer_q8_0")]] kernel kernel_lightning_indexer_t kernel_lightning_indexer<block_q8_0, 2, dequantize_q8_0>;
++
++// sparse prefill attention for GQA (finite-mask index lists from kernel_flash_attn_ext_vec_idx): one threadgroup per
++// (query row, KV head) reads each listed K/V row once for the 8 query heads sharing it, as 8x8 simdgroup matrices
++// (rows = heads); its simdgroups take turns over the list in tiles of 8 rows, then merge
++inline void fa_sparse_deq64(device const block_q8_0 * row, short part, threadgroup half * dst) {
++    for (short b = 0; b < 2; ++b) {
++        device const block_q8_0 * x = row + 2*part + b;
++        const half d = x->d;
++        for (short i = 0; i < 32; ++i) {
++            dst[32*b + i] = (half) x->qs[i]*d;
++        }
++    }
++}
++
++inline void fa_sparse_deq64(device const half * row, short part, threadgroup half * dst) {
++    device const half4 * p = (device const half4 *) (row + 64*part);
++    threadgroup half4 * d4 = (threadgroup half4 *) dst;
++    for (short i = 0; i < 16; ++i) {
++        d4[i] = p[i];
++    }
++}
++
++template <typename row_t>
++kernel void kernel_flash_attn_ext_sparse_gqa(
++        constant ggml_metal_kargs_flash_attn_ext_vec & args,
++        device const char * q,
++        device const char * k,
++        device const char * v,
++        device const char * mask,
++        device const int  * idx,
++        device       char * dst,
++        threadgroup  half * shmem [[threadgroup(0)]],
++        uint3   tgpig[[threadgroup_position_in_grid]],
++        ushort  tiitg[[thread_index_in_threadgroup]],
++        ushort  tiisg[[thread_index_in_simdgroup]],
++        ushort  sgitg[[simdgroup_index_in_threadgroup]],
++        ushort3 ntg[[threads_per_threadgroup]]) {
++    constexpr short D = 256;
++    constexpr short G = 8;
++    const short nsg = ntg.y;
++
++    const int iq1  = tgpig.x;
++    const int ikv2 = tgpig.y;
++    const int iq3  = tgpig.z;
++    const int ikv3 = iq3/(args.ne03/args.ne_12_3);
++
++    threadgroup half  * sq  = shmem;                              // [G][D] the scaled queries
++    threadgroup half  * skv = shmem + G*D + sgitg*8*D;            // [8][D] this simdgroup's K or V tile
++    threadgroup float * ss  = (threadgroup float *) (shmem + G*D + nsg*8*D) + sgitg*128; // [8][8] scores, [8][8] diag
++
++    for (short i = tiitg; i < G*D; i += 32*nsg) {
++        const short h = i/D;
++        const short d = i%D;
++        sq[i] = (half) (((device const float *) (q + iq1*args.nb01 + (ikv2*G + h)*args.nb02 + iq3*args.nb03))[d]*args.scale);
++    }
++    for (short i = tiisg; i < 64; i += 32) {
++        ss[64 + i] = 0.0f;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    device const char * kb = k + ikv2*args.nb12 + ikv3*args.nb13;
++    device const char * vb = v + ikv2*args.nb22 + ikv3*args.nb23;
++    device const half * pm = (device const half *) (mask + (iq1%args.ne31)*args.nb31 + (iq3%args.ne33)*args.nb33);
++    device const int  * pidx = idx + ((int64_t) (iq3%args.ne33)*args.ne31 + (iq1%args.ne31))*args.n_kv_max_padded;
++
++    simdgroup_float8x8 O[D/8];
++    for (short i = 0; i < D/8; ++i) {
++        O[i] = make_filled_simdgroup_matrix<float, 8>(0.0f);
++    }
++    // lane l keeps the softmax state of head l%8
++    float M = -FLT_MAX/2;
++    float S = 0.0f;
++
++    const short u    = tiisg/4; // the tile row this lane loads
++    const short part = tiisg%4; // its quarter of the row
++
++    for (int c0 = sgitg*8; c0 < args.n_kv_max_padded; c0 += nsg*8) {
++        const int   my  = pidx[c0 + (tiisg%8)];
++        const float mym = my >= 0 ? (float) pm[my] : -INFINITY;
++        // the list is ascending with -1 padding at the end
++        if (simd_shuffle(my, 0) < 0) {
++            break;
++        }
++        const int cu = simd_shuffle(my, u);
++
++        if (cu >= 0) {
++            fa_sparse_deq64((device const row_t *) (kb + (int64_t) cu*args.nb11), part, skv + u*D + 64*part);
++        } else {
++            for (short i = 0; i < 64; ++i) {
++                skv[u*D + 64*part + i] = 0.0h;
++            }
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        simdgroup_float8x8 sm = make_filled_simdgroup_matrix<float, 8>(0.0f);
++        for (short i = 0; i < D/8; ++i) {
++            simdgroup_half8x8 qm;
++            simdgroup_half8x8 km;
++            simdgroup_load(qm, sq  + 8*i, D);
++            simdgroup_load(km, skv + 8*i, D, 0, true);
++            simdgroup_multiply_accumulate(sm, qm, km, sm);
++        }
++        simdgroup_store(sm, ss, 8);
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        // V tile into the same buffer while the scores go through the softmax
++        if (cu >= 0) {
++            fa_sparse_deq64((device const row_t *) (vb + (int64_t) cu*args.nb21), part, skv + u*D + 64*part);
++        } else {
++            for (short i = 0; i < 64; ++i) {
++                skv[u*D + 64*part + i] = 0.0h;
++            }
++        }
++
++        {
++            const short h = tiisg%8;
++            float sv[8];
++            float mx = M;
++            for (short j = 0; j < 8; ++j) {
++                sv[j] = ss[h*8 + j] + simd_shuffle(mym, j);
++                mx = max(mx, sv[j]);
++            }
++            const float sc = exp(M - mx);
++            float sum = 0.0f;
++            for (short j = 0; j < 8; ++j) {
++                sv[j] = exp(sv[j] - mx);
++                sum += sv[j];
++            }
++            S = S*sc + sum;
++            M = mx;
++            if (tiisg < 8) {
++                for (short j = 0; j < 8; ++j) {
++                    ss[h*8 + j] = sv[j];
++                }
++                ss[64 + h*9] = sc;
++            }
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++
++        simdgroup_float8x8 pmat;
++        simdgroup_float8x8 dmat;
++        simdgroup_load(pmat, ss, 8);
++        simdgroup_load(dmat, ss + 64, 8);
++        for (short i = 0; i < D/8; ++i) {
++            simdgroup_half8x8 vm;
++            simdgroup_load(vm, skv + 8*i, D);
++            simdgroup_float8x8 t;
++            simdgroup_multiply(t, dmat, O[i]);
++            simdgroup_multiply_accumulate(O[i], pmat, vm, t);
++        }
++        simdgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    // merge the simdgroups: (M, S) per head, then the rescaled O summed into [G][D] floats over the K/V tiles
++    threadgroup float * sms = (threadgroup float *) (shmem + G*D + nsg*8*D) + nsg*128;
++    threadgroup float * so  = (threadgroup float *) (shmem + G*D);
++    if (tiisg < 8) {
++        sms[2*(sgitg*G + tiisg) + 0] = M;
++        sms[2*(sgitg*G + tiisg) + 1] = S;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    float St = 0.0f;
++    {
++        const short h = tiisg%8;
++        float Mg = -FLT_MAX/2;
++        for (short g = 0; g < nsg; ++g) {
++            Mg = max(Mg, sms[2*(g*G + h)]);
++        }
++        for (short g = 0; g < nsg; ++g) {
++            St += sms[2*(g*G + h) + 1]*exp(sms[2*(g*G + h)] - Mg);
++        }
++        if (tiisg < 8) {
++            ss[64 + h*9] = exp(M - Mg);
++        }
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    {
++        simdgroup_float8x8 dmat;
++        simdgroup_load(dmat, ss + 64, 8);
++        for (short i = 0; i < D/8; ++i) {
++            simdgroup_multiply(O[i], dmat, O[i]);
++        }
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    if (tiisg < 8) {
++        ss[64 + tiisg*9] = 1.0f;
++    }
++    simdgroup_barrier(mem_flags::mem_threadgroup);
++    simdgroup_float8x8 eye;
++    simdgroup_load(eye, ss + 64, 8);
++    threadgroup_barrier(mem_flags::mem_threadgroup); // (so overlaps the K/V tiles)
++
++    for (short g = 0; g < nsg; ++g) {
++        if (sgitg == g) {
++            for (short i = 0; i < D/8; ++i) {
++                if (g == 0) {
++                    simdgroup_store(O[i], so + 8*i, D);
++                } else {
++                    simdgroup_float8x8 t;
++                    simdgroup_load(t, so + 8*i, D);
++                    simdgroup_multiply_accumulate(t, eye, O[i], t);
++                    simdgroup_store(t, so + 8*i, D);
++                }
++            }
++        }
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++    }
++
++    if (sgitg == 0) {
++        for (short h = 0; h < G; ++h) {
++            const float St_h = simd_shuffle(St, h);
++            const float inv = St_h == 0.0f ? 0.0f : 1.0f/St_h;
++            const int64_t rid = (int64_t) iq3*args.ne2*args.ne1 + (ikv2*G + h) + (int64_t) iq1*args.ne1;
++            device float * dr = (device float *) dst + rid*D;
++            for (short i = tiisg; i < D; i += 32) {
++                dr[i] = so[h*D + i]*inv;
++            }
++        }
++    }
++}
++
++typedef decltype(kernel_flash_attn_ext_sparse_gqa<half>) kernel_flash_attn_ext_sparse_gqa_t;
++
++template [[host_name("kernel_flash_attn_ext_sparse_gqa_f16_g8")]]  kernel kernel_flash_attn_ext_sparse_gqa_t kernel_flash_attn_ext_sparse_gqa<half>;
++template [[host_name("kernel_flash_attn_ext_sparse_gqa_q8_0_g8")]] kernel kernel_flash_attn_ext_sparse_gqa_t kernel_flash_attn_ext_sparse_gqa<block_q8_0>;
