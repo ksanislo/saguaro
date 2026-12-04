@@ -2535,7 +2535,7 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_KV` | int8 on Qwen4 | the K/V format: `f32` (the fp32 reference), `int8` (the default: a float scale per `SAGUARO_Q36_KV_GROUP` values), `f32q` or `k16`. `f32` rounds differently than int8: it changes the answers |
 | `SAGUARO_Q36_KV_RESIDENT` | 0 | the environment form of `--kv-resident N` |
 | `SAGUARO_Q36_KV_HOLD` | the cells that fit in 35 % of a card | the K/V cells kept in VRAM at load (the rest of the context grows into what is kept back as conversations fill) |
-| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 4096; the environment form of `--chunk`) |
+| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 8192; the environment form of `--chunk`) |
 | `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
 | `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
 | `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
@@ -2543,6 +2543,10 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_COPY_THREADS` | 8 | threads a park's / restore's host K/V copy runs on (past 64 MiB); `1`: one memcpy |
 | `SAGUARO_Q36_RESTORE_BESIDE` | 1 | a saved conversation read back from `--session-dir` is read on a thread of its own while the other slots' decode windows go on (only its request waits); `0`: read on the engine's thread (everything waits). The same bytes either way |
 | `SAGUARO_Q36_READ_WINDOWS` | 1 | decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
+| `SAGUARO_Q36_READ_SHARE` | 0.25 | beside a prompt read, the decoding slots' windows run until they had this share of the time the last chunk took (0 to 4; 0: `SAGUARO_Q36_READ_WINDOWS` windows a chunk only) |
+| `SAGUARO_Q36_READ_GAP_MS` | 0 | the read runs at least this long between two bursts of those windows (a window waits behind a split's pipelined chunks in flight: a burst now and then drains the pipeline less often) |
+| `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
+| `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
 | `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead) |
 | `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |

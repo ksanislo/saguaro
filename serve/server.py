@@ -6307,11 +6307,20 @@ class Service:
             if now - last_print < every:
                 return last_print
             r = stat.view(now)
+            rate = None
+            if stat.first_token is None:                # (the read's own live rate, the Monitor row's figure)
+                try:
+                    rate = self._own_read_rate(stat, now, self._read_counted(stat))
+                except Exception:                       # (a log line never fails the request it describes)
+                    rate = None
+                if not rate and stat.prefill_tok_s:
+                    rate = stat.prefill_tok_s
         el = r["elapsed_s"] or 0
         if stat.first_token is None:
             pr = stat.progress or getattr(self.engine, "progress", None)   # (position reached, prompt tokens): a reused
             done = f"{pr[0]:,} of {pr[1]:,}" if pr and pr[1] else f"{r['prompt_tokens']:,}"   # prefix counts as read (#29)
-            print(f"[saguaro] reading the prompt: {done} tokens, {el:.0f} s so far", flush=True)
+            speed = f", {rate:,.0f} tok/s" if rate and rate > 0 else ""
+            print(f"[saguaro] reading the prompt: {done} tokens{speed}, {el:.0f} s so far", flush=True)
         else:
             rate = r["generated"] / max(1e-6, now - stat.first_token)
             print(f"[saguaro] {r['phase']}: {r['generated']} of max {r['max_tokens']} tokens, {rate:.1f} tok/s, "
@@ -11173,6 +11182,17 @@ def _qfn_engine_class():
                             hcb = getattr(self._tls, "on_hb", None)
                             if hcb is not None:
                                 hcb(hb)
+                            pg = self.progress               # (QFN's PP counts positions, q36's this read's tokens:
+                            rel = (pg[1] == hb.get("new")) if pg else not hb.get("reused")   # follow the PP's own)
+                            if rel and hb.get("stage") == "read" and hb.get("new"):   # (the log line's position between PP
+                                d, p = int(hb.get("done") or 0), hb.get("pass")   #  lines: the beat's done plus
+                                if p and p[1] > 0 and hb.get("chunk") and hb.get("pos0") is not None \
+                                        and hb["pos0"] - int(hb.get("reused") or 0) == d:   # the unit in flight's
+                                    d += hb["chunk"] * p[0] // p[1]                       # passed share)
+                                prev = getattr(self._tls, "own_pp", None)
+                                pos = min(int(hb["new"]), d)
+                                if not prev or not prev[0] or pos > prev[0][0]:
+                                    self._tls.own_pp = ((pos, int(hb["new"])), hb.get("rate") or (prev[1] if prev else None))
                         if (self._reader == me or solo) and self.progress:
                             new = getattr(self, "progress_new", None)
                             rms = getattr(self, "progress_read_ms", None)
