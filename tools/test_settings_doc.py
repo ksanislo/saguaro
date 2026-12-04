@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""tools/test_settings_doc.py - every SAGUARO_* setting serve/ and saguaro.py read is on docs/SETTINGS.md.
+"""tools/test_settings_doc.py - every SAGUARO_* setting serve/, saguaro.py and the Qwen4 engines read is on docs/SETTINGS.md.
 
 docs/SETTINGS.md is the user's settings list (the R3 audit, 1.2.5: every setting documented, every documented
-setting real). Two checks:
+setting real). Three checks:
 
   * the server and the installer: a SAGUARO_* / MAYA_* / STRATA_* name serve/ or saguaro.py reads from the
     environment (os.environ / getenv) or from a config's engine "env" block must appear in docs/SETTINGS.md.
@@ -11,6 +11,9 @@ setting real). Two checks:
     guarded by ENGINE_CHECKED, a checked list: each is a setting the engine really reads and SETTINGS.md really
     carries; drop a row from the docs (or a read from the code's table of settings, which the R3 audit verified
     name by name) and this fails.
+  * the Qwen4 engines (C++, plan D2): their own names are read straight from the sources - every SAGUARO_Q36_*
+    literal in engines/qfn/src/qwen35/q36_engine.cu and every SAGUARO_Q4M_* literal in src/metal/qwen4/q4_metal.cpp
+    must appear in docs/SETTINGS.md under its exact name (word boundaries: a longer name covers no shorter one).
 
 CPU only, no engine, no GPU: it reads files and matches them. Run: python tools/test_settings_doc.py
 """
@@ -102,6 +105,28 @@ ENGINE_CHECKED = [
 ]
 
 
+# the Qwen4 runtime engine (q36) and the Mac's (q4m): their own names are read from the source, not from a list -
+# every SAGUARO_Q36_* / SAGUARO_Q4M_* name literal the engine sources carry (the getenv sites, directly or through
+# the split fit's env_f helper) must appear in docs/SETTINGS.md under its exact name. Word boundaries: a
+# SAGUARO_Q36_KV_GROUP row does not cover SAGUARO_Q36_KV.
+QWEN4_ENGINE_SOURCES = {
+    "engines/qfn/src/qwen35/q36_engine.cu": "SAGUARO_Q36_",
+    "src/metal/qwen4/q4_metal.cpp": "SAGUARO_Q4M_",
+}
+QWEN4_READ = re.compile(r"\"(SAGUARO_(?:Q36|Q4M)_[A-Z0-9_]+)\"")
+
+
+def qwen4_engine_reads():
+    """the SAGUARO_Q36_* / SAGUARO_Q4M_* names the Qwen4 engine sources read (their string literals: the getenv
+    call sites and the env_f() arguments alike)."""
+    names = set()
+    for rel, prefix in QWEN4_ENGINE_SOURCES.items():
+        for name in QWEN4_READ.findall((ROOT / rel).read_text(errors="replace")):
+            if name.startswith(prefix):
+                names.add(name)
+    return names
+
+
 def read_names(path):
     """the SAGUARO_*/MAYA_*/STRATA_* names a Python file reads (its # comments and docstrings excluded:
     only call sites count)."""
@@ -162,6 +187,20 @@ class SettingsDocTests(unittest.TestCase):
             len(ENGINE_CHECKED), len(set(ENGINE_CHECKED)),
             f"checked list carries a name twice: "
             + ", ".join(sorted({n for n in ENGINE_CHECKED if ENGINE_CHECKED.count(n) > 1})),
+        )
+
+    def test_qwen4_engine_reads_are_documented(self):
+        # the Qwen4 runtime engine's (q36) and the Mac's (q4m) own names, read from the engine sources: every
+        # SAGUARO_Q36_* / SAGUARO_Q4M_* name literal they carry must be in docs/SETTINGS.md under its exact
+        # name - a longer name does not cover a shorter one (a SAGUARO_Q36_KV_GROUP row leaves
+        # SAGUARO_Q36_KV uncovered), so the match is on word boundaries
+        reads = qwen4_engine_reads()
+        self.assertIn("SAGUARO_Q36_KV", reads, "the Qwen4 engine scan found no names: the sources moved?")
+        self.assertGreater(len(reads), 40, f"the Qwen4 engine scan found only {len(reads)} names")
+        missing = [n for n in sorted(reads) if not re.search(rf"\b{re.escape(n)}\b", self.doc)]
+        self.assertFalse(
+            missing,
+            "Qwen4 engine settings with no row of their own in docs/SETTINGS.md: " + ", ".join(missing),
         )
 
     def test_the_two_dead_switches_stay_undocumented_and_said(self):
