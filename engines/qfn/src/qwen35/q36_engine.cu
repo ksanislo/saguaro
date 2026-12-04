@@ -4713,7 +4713,10 @@ struct Engine {
     }
     /// Lane ln's window: one token of each of the rows' sessions, launched without waiting (its picks, logits in the
     /// lane's PipeOut once wait_lane returns).  The sessions' positions move on now.
+    double pipe_launch_ms = 0, pipe_wait_ms = 0;   // host time enqueueing lanes' windows / waiting for their results
+    long long pipe_n = 0;
     void launch_lane(int ln, const Row* rows, int nb, bool seeds) {
+        const auto t_l = Clock::now();
         Lane& L = lanes[(size_t) ln];
         int32_t* keep_h = hrow;
         uint8_t* keep_p = ple_pin;
@@ -4768,13 +4771,21 @@ struct Engine {
         hrow = keep_h;
         ple_pin = keep_p;
         for (size_t k = 0; k < parts.size(); ++k) parts[k]->hrow = keep_ph[k];
+        pipe_launch_ms += ms_since(t_l);
+        ++pipe_n;
     }
     /// Lane ln's window done (its results in lanes[ln].o).
     void wait_lane(int ln) {
+        const auto t_w = Clock::now();
         Engine& t = tail();
         CK(cudaSetDevice(t.dev));
         CK(cudaEventSynchronize(lanes[(size_t) ln].o.ev));
         CK(cudaSetDevice(dev));
+        pipe_wait_ms += ms_since(t_w);
+        static const bool log = std::getenv("SAGUARO_Q36_PIPE_LOG") != nullptr;
+        if (log && pipe_n % 256 == 0 && pipe_n > 0)
+            std::fprintf(stderr, "saguaro q36 PIPE: %lld windows, host ms a window: %.2f launching, %.2f waiting\n", pipe_n,
+                         pipe_launch_ms / (double) pipe_n, pipe_wait_ms / (double) pipe_n);
     }
 
     void run_rows(const Group* gr, int G, bool verify, bool count = true) {
@@ -8320,6 +8331,45 @@ int strata::qwen35::run(int argc, char** argv) {
         const double ms = ms_since(t0);
         std::printf("bench batch %d: tg%d %.1f tok/s in all (%.1f a chat)\n", nb, G - 1, nb * (G - 1) / (ms / 1000.0),
                     (G - 1) / (ms / 1000.0));
+        if (E.pipe_lanes > 1) {   // the same decode in pipelined lanes (each session read again): speed, host time, the text
+            std::vector<std::vector<int32_t>> po((size_t) nb);
+            for (int s_ = 0; s_ < nb; ++s_) {
+                E.select(s_);
+                E.reset();
+                E.process(pr[(size_t) s_].data(), P, [](int64_t) {});
+                po[(size_t) s_].push_back(E.greedy());
+            }
+            const int L = std::min(E.pipe_lanes, nb), per = (nb + L - 1) / L;
+            std::deque<int> q;
+            std::vector<int> made((size_t) L, 0);
+            auto launch = [&](int ln) {
+                Engine::Row rr[Engine::kVerify];
+                int k = 0;
+                for (int s_ = ln * per; s_ < std::min(nb, (ln + 1) * per); ++s_) rr[k++] = {s_, po[(size_t) s_].back()};
+                E.launch_lane(ln, rr, k, false);
+                q.push_back(ln);
+            };
+            E.pipe_launch_ms = E.pipe_wait_ms = 0;
+            E.pipe_n = 0;
+            const auto tp = Clock::now();
+            for (int ln = 0; ln < L; ++ln) launch(ln);
+            while (!q.empty()) {
+                const int ln = q.front();
+                q.pop_front();
+                E.wait_lane(ln);
+                int k = 0;
+                for (int s_ = ln * per; s_ < std::min(nb, (ln + 1) * per); ++s_) po[(size_t) s_].push_back(E.lanes[(size_t) ln].o.out[k++]);
+                E.lanes[(size_t) ln].slots.clear();
+                if (++made[(size_t) ln] < G - 1) launch(ln);
+            }
+            const double pms = ms_since(tp);
+            bool same = true;
+            for (int s_ = 0; s_ < nb; ++s_) same = same && po[(size_t) s_] == out[(size_t) s_];
+            std::printf("bench batch %d pipelined (%d lanes of %d): tg%d %.1f tok/s in all (%.2fx); host ms a window %.2f "
+                        "launching, %.2f waiting; text %s\n", nb, L, per, G - 1, nb * (G - 1) / (pms / 1000.0), ms / pms,
+                        E.pipe_launch_ms / std::max<long long>(1, E.pipe_n), E.pipe_wait_ms / std::max<long long>(1, E.pipe_n),
+                        same ? "identical" : "DIFFERS");
+        }
         E.select(0);
         E.reset();
         E.process(pr[0].data(), P, [](int64_t) {});
