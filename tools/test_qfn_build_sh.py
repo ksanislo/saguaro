@@ -88,6 +88,15 @@ class CudaArch(unittest.TestCase):
         self.assertIn("--arch", out)
 
 
+    def test_the_note_sends_users_to_the_setup(self):
+        """issue #1 item 9: the reporter found this internal script by searching the repo and hand-built with it;
+        its header now says plainly that users build with ./saguaro.sh --setup (and what the setup does for them)."""
+        head = "\n".join(BUILD_SH.read_text(encoding="utf-8").splitlines()[:14])
+        self.assertIn("USERS build with the setup", head)
+        self.assertIn("./saguaro.sh --setup", head)
+        self.assertIn("all sm_6x ask for CUDA", head)
+
+
 class UsesTheGivenToolkit(unittest.TestCase):
     def test_cmake_lines_use_cuda_and_arch_placeholders(self):
         """The engine and the vision configure take $NVCC and $ARCHS (the old script hardcoded 13.1 and 75 in both

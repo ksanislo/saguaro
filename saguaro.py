@@ -2158,6 +2158,11 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         if why:
             fail(why)
     archs = sorted({int(g["arch"]) for g in chosen})
+    if getattr(a, "cuda_arch", None):        # (#1 item 9: name the architectures instead of the cards' own -
+        cards = archs                        #  cross-builds, or a card whose compute_cap nvidia-smi misreports)
+        archs = sorted({int(x) for x in re.split(r"[,;]", str(a.cuda_arch)) if x.strip()})
+        say("  building for CUDA " + ", ".join(f"sm_{x}" for x in archs) + " (--cuda-arch; the cards report " +
+            ", ".join(f"sm_{x}" for x in cards) + ")")
     vram = sum(g["vram_gb"] for g in chosen)
     ok("using " + " + ".join(gpu_label(g) for g in chosen) +
        (f": the model's layers are split across the {len(chosen)}"
@@ -2707,12 +2712,15 @@ def arch_setting(archs) -> str:
     return ";".join(str(x) for x in archs)
 
 
-def qfn_isa_floor(archs) -> str | None:
+def qfn_isa_floor(archs, given: str | None = None) -> str | None:
     """The CPU instruction floor to name for an all-pre-Turing engines/qfn build (issue #1 item 1): with every
     card below sm_75 the top CMakeLists leaves engines/qfn its default floor - the build host's own - which is
     right on a box that builds for itself but pins nothing. On a CPU without AVX2 the setup says 'avx' (the
     reporter's Ivy Bridge hand-build used exactly -DSAGUARO_ISA_FLOOR=avx), and 'none' below AVX1; with AVX2 the
-    host's native set stays (None: no flag, as every build before this)."""
+    host's native set stays (None: no flag, as every build before this).  `given` (--isa-floor) says it
+    directly: for building on one PC to run on an older one."""
+    if given:
+        return given
     if not archs or not all(int(a) < QF.SM75 for a in archs) or S.ARM:
         return None
     _cpu, avx2, _avx512 = S.cpu_info()
@@ -2748,7 +2756,7 @@ def host_compiler_defs(host_compiler) -> list:
 
 
 def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, soft=False,
-                   target: str = "maya") -> dict | None:
+                   target: str = "maya", isa_floor: str | None = None) -> dict | None:
     """cmake configure + build of the `maya` target (DeepSeek: `maya-ds4`) in build/; the exact commands are
     printed as they run.  soft: an update's rebuild (refresh_engine) - a failure stops with the reason and says that
     the engine from before is not started (#805)."""
@@ -2786,7 +2794,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
     if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
-        floor = qfn_isa_floor(archs)
+        floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
             conf.append(f"-DSAGUARO_QFN_ISA_FLOOR={floor}")   #  it to engines/qfn only on an all-pre-Turing arch list)
     if S.ARM and S.arm_cpu_arch():
@@ -3238,7 +3246,8 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
         return meta
     nvcc, hc = toolchain_for(pc["archs"], a.nvcc, a.host_compiler)
     pc["nvcc"] = nvcc or pc["nvcc"]
-    return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target)
+    return compile_engine(pc["archs"], [g["index"] for g in pc["gpus"]], pc["nvcc"], hc, llama, src, target=target,
+                          isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
 def refresh_engine(cfg: dict) -> None:
@@ -11564,6 +11573,14 @@ def main() -> int:
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
+    ap.add_argument("--cuda-arch", metavar="N,M",
+                    help="build the engine for these CUDA architectures instead of what the chosen GPUs report "
+                         "(issue #1: e.g. 61 to build on a newer PC for a Tesla P40, or when nvidia-smi's "
+                         "compute_cap is wrong; all of them below 75 still asks for a CUDA 12.x toolkit)")
+    ap.add_argument("--isa-floor", choices=("auto", "avx", "none"), default="auto",
+                    help="CPU instruction floor of an all-pre-Turing (Pascal / Volta) engine build (issue #1): auto "
+                         "(default) names 'avx' for a CPU without AVX2 - Ivy Bridge and the like - and 'none' below "
+                         "AVX; avx or none say it directly, for building on one PC to run on an older one")
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (when the default g++ is newer "
                                             "than your CUDA accepts)")
     ap.add_argument("--llama-dir", help="a llama.cpp checkout at the pinned commit, instead of downloading its source")

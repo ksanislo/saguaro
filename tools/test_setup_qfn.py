@@ -36,7 +36,7 @@ def args(**kw):
                 model_dir=None, models_dir=None, gguf_dir=None, draft=None, backend="hip", yes=True, check=False,
                 port=None, host=None, api_key=None, env=[], no_vision=False, context=None, gpus=None, gpu=None,
                 repack=False, parallel=None, drafting=None, calibrate=False, download_model=False, vision_dir=None,
-                rebuild=False, nvcc=None, host_compiler=None)
+                rebuild=False, nvcc=None, host_compiler=None, cuda_arch=None, isa_floor="auto")
     base.update(kw)
     return SimpleNamespace(**base)
 
@@ -709,6 +709,44 @@ class PascalBuild(unittest.TestCase):
                 for q_ in quiet:
                     q_.stop()
         self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", got[0])
+
+    def test_the_isa_floor_switch_overrides_the_probe(self):
+        """--isa-floor (issue #1 item 9): 'none' / 'avx' say the floor directly even when the PC's own CPU would
+        not ask for one - the use is building on a newer PC to run on an older one."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build = root / "build"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", root / "b.json"), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Xeon Gold 6330", True, True)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET)           # AVX2 host: none named
+                    maya.compile_engine([61, 61], [0, 1], "/usr/local/cuda-12.8/bin/nvcc", None,
+                                        root / "llama", "src-sha", target=maya.QFN_TARGET, isa_floor="none")
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        self.assertNotIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[0])          # (the probe alone: AVX2, no floor)
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[1])             # (--isa-floor none: said anyway)
 
 
 class PascalDetection(unittest.TestCase):
@@ -2041,6 +2079,21 @@ class PascalForQfn(unittest.TestCase):
         self.assertIn("Pascal (compute capability 6.x) runs on builds and kernels made for it", out)
         self.assertIn("the issue #1 box of two Tesla P40s answers Qwen3.8-Flash-Next at 30.8", out)
         self.assertIn("not measured on a Pascal card yet", out)
+
+    def test_cuda_arch_overrides_what_the_cards_report(self):
+        """--cuda-arch (issue #1 item 9): name the build architectures - and the toolkit rules follow the named
+        list, not the cards: a T4 box told to build sm_61 asks CUDA 12.x too and refuses CUDA 13, and the
+        check's pc carries the named archs to the build."""
+        t4 = {"index": 0, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75", "driver": "580.95.05"}
+        out, pc = self.run_check_pc(("/usr/local/cuda-13.2/bin/nvcc", (13, 2)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="61"))
+        self.assertIsNone(pc)                                             # (CUDA 13 refused: the list says 61)
+        self.assertIn("cannot build for these GPUs", out)
+        out, pc = self.run_check_pc(("/usr/local/cuda-12.8/bin/nvcc", (12, 8)), cards=[t4],
+                                    a=args(backend="cuda", cuda_arch="61"))
+        self.assertIsNotNone(pc)
+        self.assertEqual(pc["archs"], [61])
+        self.assertIn("building for CUDA sm_61 (--cuda-arch; the cards report sm_75)", out)
 
     def test_a_mixed_pre_turing_and_newer_list_is_said_plainly(self):
         """Review finding 4: CMakeLists.txt's qfn rule (1787-1808) builds engines/qfn's pre-Turing path only when

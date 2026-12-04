@@ -1,17 +1,20 @@
 #!/bin/bash
-# tools/qfn/build.sh <build dir> [options] - the QFN engine (engines/qfn, Strata's tree with its own CMake project) with the
-# options of the measured T4 build (sm_75, AVX floor).
-# Output: <dir>/saguaro-qfn (the strata target's OUTPUT_NAME; no renaming), libstrata_kq.so + libstrata_kq_tab.so
-# (one set, ABI 2, loaded from the binary's folder). The version string stays Strata's 0.1.49.2 (saved QFN
-# conversations are keyed on it).
-# VISION=1 also builds <dir>-vision/bin/vision-qfn (the strata-vision target's OUTPUT_NAME) from engines/qfn/tools/vision,
-# NATIVE (-DSAGUARO_PORTABLE=OFF: its default ON forces AVX2/FMA/F16C/BMI2, which this Ivy Bridge host lacks - review 11-18).
+# tools/qfn/build.sh <build dir> [options] - OUR internal build script for the QFN engine (engines/qfn, Strata's
+# tree with its own CMake project), the options of the measured T4 build (sm_75, AVX floor).
+# USERS build with the setup: ./saguaro.sh --setup finds the CUDA toolkit from the card (all sm_6x ask for CUDA
+# 12.x and a CUDA 13 toolkit is refused with the reason), passes the cards' sm_NN itself, names the older CPU's
+# ISA floor, and builds the picture reader too - switches and docs in docs/SETUP.md ("by hand").
 # Options (issue #1 item 1):
 #   --cuda <toolkit folder or its nvcc>   the CUDA toolkit to build with (default /usr/local/cuda-13.1)
 #   --arch <list>                         CMAKE_CUDA_ARCHITECTURES (default 75; e.g. 61 for a Tesla P40, 70 for a V100).
 #                                         An arch below 75 needs a CUDA 12.x toolkit: CUDA 13 dropped Pascal (sm_6x)
 #                                         and Volta (sm_70), and the script refuses that pair with the reason and where
 #                                         to get 12.x, instead of letting nvcc fail mid-compile.
+# Output: <dir>/saguaro-qfn (the strata target's OUTPUT_NAME; no renaming), libstrata_kq.so + libstrata_kq_tab.so
+# (one set, ABI 2, loaded from the binary's folder). The version string stays Strata's 0.1.49.2 (saved QFN
+# conversations are keyed on it).
+# VISION=1 also builds <dir>-vision/bin/vision-qfn (the strata-vision target's OUTPUT_NAME) from engines/qfn/tools/vision,
+# NATIVE (-DSAGUARO_PORTABLE=OFF: its default ON forces AVX2/FMA/F16C/BMI2, which this Ivy Bridge host lacks - review 11-18).
 set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd); S=$R/engines/qfn
 B=; CUDA=/usr/local/cuda-13.1; ARCH=75
