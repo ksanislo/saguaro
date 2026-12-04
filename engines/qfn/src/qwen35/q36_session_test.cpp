@@ -439,7 +439,9 @@ static void test_dir_cap() {
     const S::DirCap f = S::dir_cap(64 * GiB, true, 185 * G, 1900 * G, 75 * G);
     EXPECT(f.bytes == 64 * GiB, "--session-dir-gib under what the disk allows: as set");
     const S::DirCap g = S::dir_cap(500 * GiB, true, 185 * G, 1900 * G, 75 * G);
-    EXPECT(g.bytes == a.bytes, "--session-dir-gib over what the disk allows: the disk's");
+    EXPECT(g.keep == 19 * G && g.bytes == 185 * G + 75 * G - 19 * G, "--session-dir-gib over what the disk allows: the disk's, keeping only 1 % (at most 25 GB)");
+    const S::DirCap big = S::dir_cap(9000 * GiB, true, 500 * G, 10000 * G, 0);
+    EXPECT(big.keep == 25 * G, "a set size on a 10 TB disk keeps 25 GB free, not 1 %");
     const S::DirCap full = S::dir_cap(0, true, 2 * G, 100 * G, 0);
     EXPECT(full.bytes == 1ull << 30, "a full disk: 1 GiB at least");
     const S::DirCap nd = S::dir_cap(0, false, 0, 0, 0);

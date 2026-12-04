@@ -2510,7 +2510,7 @@ has reason to touch. Rows that change the model's tokens say so; the rest are ex
 | `--cpu-threads N` (`--pool-workers N`) | 0 (the pool's own) | the CPU expert pool's threads |
 | `--hybrid-rows N` | 128 | the hybrid mode's row batch the expert placement works with |
 | `--session-dir DIR` | unset | the folder every finished turn is appended to (the setup writes the model's `var/sessions`) |
-| `--session-dir-gib N\|auto` | auto | the folder's size cap; `auto`: the folder's bytes + the free space on its disk, less max(16 GiB, 5 % of the disk) kept free, re-evaluated at each save (space freed while running is used; the log's `session dir cap` line says what it came from); `N` is never more than that either |
+| `--session-dir-gib N\|auto` | auto | the folder's size cap; `auto`: the folder's bytes + the free space on its disk, less max(16 GiB, 5 % of the disk) kept free, re-evaluated at each save (space freed while running is used; the log's `session dir cap` line says what it came from); `N` (GiB) is the limit you set - held to it, so you control how much disk the saves fill; it only stops short of `N` if the disk itself would otherwise fill, keeping the smaller of 1 % of the disk and 25 GB free |
 | `--session-dir-files N` | 64 | the folder's file count cap |
 | `--session-dir-days N` | 7 | the folder's age cap |
 | `--session-dir-exit-s S` | 10.0 | the seconds a stop waits for the last saves |
