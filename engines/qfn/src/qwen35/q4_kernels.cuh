@@ -388,3 +388,33 @@ __global__ void k_split_cols(const float* src, float* a, int na, float* b, int n
     if (c < na) a[t * na + c] = src[i];
     else b[t * nb + c - na] = src[i];
 }
+
+// ---- the MTP block (llama.cpp master graph_mtp)
+/// cat[t][s] = [en[t] | rms(h[t][s]) * hn[s]] for the hc streams of the seed rows [T][hc][N]: eh_proj's input per stream.
+/// Seed rows 0 .. nA - 1 are hA's, the rest hB's (from its row 0).  grid (hc, T), block 256.
+__global__ void k_mtp_cat(const float* en, const float* hA, int nA, const float* hB, const float* hn, float* cat, int N,
+                          float eps) {
+    __shared__ float sh[kThreads];
+    const int s = blockIdx.x, hc = gridDim.x, t = blockIdx.y;
+    const float* hr = (t < nA ? hA + (size_t) t * hc * N : hB + (size_t) (t - nA) * hc * N) + (size_t) s * N;
+    float* out = cat + ((size_t) t * hc + s) * 2 * N;
+    float q = 0.f;
+    for (int i = threadIdx.x; i < N; i += blockDim.x) q += hr[i] * hr[i];
+    q = block_sum(q, sh);
+    const float r = rsqrtf(q / (float) N + eps);
+    for (int i = threadIdx.x; i < N; i += blockDim.x) {
+        out[i] = en[(size_t) t * N + i];
+        out[N + i] = hr[i] * r * hn[(size_t) s * N + i];
+    }
+}
+/// The PLE conv history after n kept rows of a verify window: the last hl of (old history ++ pn[0 .. n)).  grid1(H).
+__global__ void k_ple_hist_keep(float* hist, const float* pn, int n, int H, int hl) {
+    const int ch = blockIdx.x * blockDim.x + threadIdx.x;
+    if (ch >= H) return;
+    float old[64];
+    for (int j = 0; j < hl; ++j) old[j] = hist[(size_t) j * H + ch];
+    for (int j = 0; j < hl; ++j) {
+        const int k = n - hl + j;   // index into (old ++ pn) counted from pn's start
+        hist[(size_t) j * H + ch] = k < 0 ? old[hl + k] : pn[(size_t) k * H + ch];
+    }
+}

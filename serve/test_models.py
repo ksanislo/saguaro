@@ -410,6 +410,22 @@ class Settings(unittest.TestCase):
         par = M.read(qfn_cfg(self.d, "maya-qfn-par.json", parallel=8))      # (the config's own key, like the 4 x T4 box's)
         self.assertEqual(M.settings_of(par)["parallel"], 8)
 
+    def test_qwen4_drafting_switch(self):
+        """A Qwen4 config drafts with its MTP block (--mtp 3, the model file's own; or the drafter's GGUF): the page
+        offers mtp / none, and none keeps the block loaded with --mtp-max-t 1 (the runtime driver: no drafts)."""
+        p = self.d / "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+        p.write_text(json.dumps({"exe": "/b/saguaro-qfn", "args": ["--native", "/m/q.gguf", "--max-context", "65536",
+                                 "--mtp", "3"], "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL", "gpu": [0], "port": 8080,
+                                 "log": str(self.d / "q4.log"), "arch": "qwen4exp",
+                                 "installer": {"family": "qfn", "engine": "saguaro-qfn"}}))
+        cfg = M.read(p)
+        self.assertEqual(M.choices(cfg)["draft"], ["mtp", "none"])
+        self.assertEqual(M.settings_of(cfg)["draft"], "mtp")
+        off = M.apply(cfg, {"draft": "none"})
+        self.assertEqual((M.flag(off["args"], "--mtp"), M.flag(off["args"], "--mtp-max-t")), ("3", "1"))
+        on = M.apply(off, {"draft": "mtp"})
+        self.assertEqual((M.flag(on["args"], "--mtp"), M.flag(on["args"], "--mtp-max-t")), ("3", None))
+
     def test_qfn_written_back(self):
         cfg = M.read(qfn_cfg(self.d))
         new = M.apply(cfg, {"kv_resident": 16384, "ram_gib": 48, "parallel": 4, "expert_cache": 6000,

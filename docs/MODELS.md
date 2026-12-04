@@ -423,9 +423,11 @@ the experts that do not fit computed on the CPU from RAM; slow (SSD): some exper
   tokenizer is tiktoken's (`ignore_merges`: the `qwen4` pre-tokenizer). Sampling: Qwen's thinking set (temperature
   1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
   those in the chat settings, the server does not switch sampling by thinking mode.
-- **Drafting and pictures:** the MTP drafter is a file of its own (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB) - the
-  setup downloads it and keeps drafting off until the engine drafts with it; the vision tower (`mmproj-F16.gguf`)
-  waits for a Qwen4 picture reader, so the model reads text only for now.
+- **Drafting and pictures:** the engine drafts with the MTP block inside every unsloth quant (blk.40, `--mtp 3`);
+  ggml-org's Q8_0 has none, so for it the setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
+  2 GB, `--mtp FILE`). A conversation drafts while it decodes alone (beside others: one token a step); the answer is
+  the one without drafts. `--drafting off` leaves it out. The vision tower (`mmproj-F16.gguf`) waits for a Qwen4
+  picture reader, so the model reads text only for now.
 
 ## ERNIE-5.5-Flash
 

@@ -9516,11 +9516,18 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
                         rows, qs.index(default), a.yes)]
 
 
+def qwen4_mtp_separate(m: str, q: str) -> bool:
+    """Whether quant q drafts from the MTP drafter's own file: its model file has no MTP block ("mtp_in_file": false,
+    ggml-org's Q8_0; every unsloth quant carries the block as blk.40) and drafting is on for the model."""
+    e = Q4F.model(m)
+    return bool(e.get("drafting") and e.get("mtp")) and e["quants"].get(q, {}).get("mtp_in_file", True) is False
+
+
 def qwen4_download_gb(m: str, q: str) -> float:
-    """What a quant downloads (GB): its files, and the MTP drafter while drafting is on."""
+    """What a quant downloads (GB): its files, and the MTP drafter when its model file lacks the block."""
     e = Q4F.model(m)
     gb = sum(f[1] for f in Q4F.files(m, q)) / 1e9
-    if e.get("drafting") and e.get("mtp"):
+    if qwen4_mtp_separate(m, q):
         gb += sum(v[0] for v in e["mtp"]["files"].values()) / 1e9
     return gb
 
@@ -9741,8 +9748,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
-        if mtp is not None and e.get("drafting"):      # (the separate MTP GGUF, once the engine drafts with it)
-            args += ["--mtp", str(mtp)]
+        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not split_gpus:
+            # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
+            if mtp is not None:
+                args += ["--mtp", str(mtp)]
+            elif not qwen4_mtp_separate(m, q):
+                args += ["--mtp", "3"]
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
         if split_gpus and par > 1:
@@ -9814,7 +9825,8 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
     if f["where"] == "ssd":
         warn("most experts are read from the SSD as they route here: expect slow answers")
-    ok("text only: llama.cpp has no Qwen4 picture reader yet; no drafter yet")
+    ok("text only: llama.cpp has no Qwen4 picture reader yet" +
+       ("; drafting with the MTP block" if e.get("drafting") and getattr(a, "drafting", None) != "off" else ""))
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
@@ -9833,7 +9845,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if files is None:
         return None
     mtp = mmproj = None
-    if Q4F.published(m) and e.get("mtp") and e.get("drafting"):   # 7: the MTP drafter, a file of its own
+    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off":   # 7: the drafter
         step(7, "the MTP drafter")
         got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                              need=False)
@@ -9846,7 +9858,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
-            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (8: no pictures yet)
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
                               mmproj=mmproj)       # 9
 

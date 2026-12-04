@@ -910,6 +910,10 @@ struct Model {
     // the GGUF-native MTP block (blk.<n_layers>, loaded with --mtp): eh_proj over [enorm(e) | hnorm(h)], then an
     // attention + MoE layer, shared_head_norm, the main head
     bool has_mtp = false;
+    bool mtp_in_file = false;                       // q4: the model file carries blk.<n_layers> (nextn)
+    std::shared_ptr<strata::GgufModel> mtp_file;    // q4: the MTP block's own GGUF (kept mapped: its experts)
+    const float* mtp_hch_norm = nullptr;            // q4: the MTP block's head mixer
+    Lin mtp_hch_down, mtp_hch_up;
     Layer mtp;
     Mat eh_proj;
     const float *mtp_enorm = nullptr, *mtp_hnorm = nullptr, *mtp_shnorm = nullptr;
@@ -1075,7 +1079,7 @@ bool load_ple(Model& m, const strata::GgufModel& gm, std::string& err, F32N& f32
     return true;
 }
 
-bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
+bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, const std::string& mtp_path = {}) {
     const auto t0 = Clock::now();
     m.file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(path));
     const strata::GgufModel& gm = *m.file;
@@ -1098,8 +1102,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         if (std::string lerr; !strata::core::check_gguf_layout(gm, m.g, lerr, &checked))
             std::fprintf(stderr, "saguaro q36: note: %s (the loader checks sizes instead)\n", lerr.c_str());
         if (const strata::MetaValue* v = gm.meta().get("qwen4exp.nextn_predict_layers"); v && v->is_num() && v->u > 0)
-            std::fprintf(stderr, "saguaro q36: the file's %llu MTP block(s) are not run (no Qwen4 drafting on this driver yet)\n",
-                         (unsigned long long) v->u);
+            m.mtp_in_file = true;   // (blk.<n_layers>: loaded only when drafting is asked for)
     } else {
         if (!strata::core::geometry_from_gguf(gm.meta(), m.g, m.top_k, err)) return false;
         if (m.g.family != strata::ModelFamily::Qwen35Moe) {
@@ -1118,8 +1121,9 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     uint64_t bytes = 0;
+    const strata::GgufModel* src = &gm;   // the file a tensor is read from (the main one, or the MTP GGUF)
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
-        const strata::TensorInfo* t = gm.find(name, &s);
+        const strata::TensorInfo* t = src->find(name, &s);
         if (!t) {
             std::fprintf(stderr, "saguaro q36: missing %s\n", name.c_str());
             std::exit(1);
@@ -1130,7 +1134,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         size_t s = 0;
         const strata::TensorInfo* t = find(name, s);
         bytes += t->elements() * 4;
-        return upload_f32(*t, gm.shard(s).tensor_data(*t));
+        return upload_f32(*t, src->shard(s).tensor_data(*t));
     };
     auto mat = [&](const std::string& name) -> Mat {
         size_t s = 0;
@@ -1146,14 +1150,14 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         const uint64_t nb = strata::tensor_payload_bytes(*t);
         uint8_t* d = nullptr;
         CK(cudaMalloc(&d, nb));
-        CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(d, src->shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
         bytes += nb;
         w.d = d;
         // SAGUARO_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
         if (w.type == 8 && K::native_q8_0_packed_enabled() && K::native_q8_0_packed_eligible(w.n_in, w.n_out)) {
             std::vector<uint8_t> packed(nb);
-            K::native_q8_0_pack_host(gm.shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
+            K::native_q8_0_pack_host(src->shard(s).tensor_data(*t), packed.data(), w.n_in, w.n_out);
             uint8_t* pd = nullptr;
             CK(cudaMalloc(&pd, nb));
             CK(cudaMemcpy(pd, packed.data(), nb, cudaMemcpyHostToDevice));
@@ -1173,7 +1177,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             std::exit(1);
         }
         bytes += t->elements() * 4;
-        return upload_f32(*t, gm.shard(s).tensor_data(*t));
+        return upload_f32(*t, src->shard(s).tensor_data(*t));
     };
     auto lin = [&](const std::string& name, int64_t n_in, int64_t n_out) -> Lin {
         size_t s = 0;
@@ -1198,8 +1202,31 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     m.layers.resize((size_t) g.n_layers);
     // the MTP block whenever the file has one, with or without drafts (--mtp): the VRAM it takes is then the same
     // either way, so the hybrid mode's slot tables - and with them the greedy text - do not depend on --mtp
-    (void) want_mtp;
     m.has_mtp = g.n_mtp_layers > 0;
+    if (m.q4 && want_mtp && m.n_split > 1)
+        std::fprintf(stderr, "saguaro q36: --mtp: no drafting with --split-gpus: the MTP block is not loaded\n");
+    if (m.q4 && want_mtp && m.n_split == 1) {
+        // Qwen4: the MTP block from its own GGUF (Unsloth's mtp-*.gguf) or the model file's blk.<n_layers>, only when drafting
+        if (!mtp_path.empty()) {
+            m.mtp_file = std::make_shared<strata::GgufModel>(strata::GgufModel::open(mtp_path));
+            const strata::GgufFile& mm = m.mtp_file->meta();
+            auto same = [&](const char* k, int64_t want) {
+                const strata::MetaValue* v = mm.get(std::string("qwen4exp.") + k);
+                return v && v->is_num() && (int64_t) v->u == want;
+            };
+            if (!same("embedding_length", g.n_embd) || !same("expert_count", g.n_expert) ||
+                !m.mtp_file->find("blk." + std::to_string(g.n_layers) + ".nextn.eh_proj.weight")) {
+                err = mtp_path + ": not this model's MTP block (blk." + std::to_string(g.n_layers) + ".nextn.*, hidden " +
+                      std::to_string(g.n_embd) + ", " + std::to_string(g.n_expert) + " experts)";
+                return false;
+            }
+            m.has_mtp = true;
+        } else if (m.mtp_in_file) {
+            m.has_mtp = true;
+        } else {
+            std::fprintf(stderr, "saguaro q36: --mtp: this file has no MTP block - give its MTP GGUF with --mtp-gguf\n");
+        }
+    }
     if (m.n_split > 1) {
         if (!m.q4 || !g.is_dense() || g.n_ple_layers > 0) {
             err = "--split-gpus takes a dense Qwen4 without PLE (a MoE keeps its experts beside one GPU: --expert-vram)";
@@ -1210,13 +1237,14 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
     }
     for (int64_t l = 0; l < g.n_layers + (m.has_mtp ? 1 : 0); ++l) {
         const bool is_mtp = l == g.n_layers;
+        if (is_mtp && m.mtp_file) src = m.mtp_file.get();
         if (m.n_split > 1) CK(cudaSetDevice(m.layer_dev[(size_t) l]));
         Layer& y = is_mtp ? m.mtp : m.layers[(size_t) l];
         y.attn = is_mtp || strata::core::is_qsa_layer(g, l);
         if (m.q4) {
             const int64_t H = g.hc_dim();
             y.hca_norm = f32n(L(l, "hc_attn_norm.weight"), H);
-            if (gm.find(L(l, "hc_attn_down_inject.weight")))   // merged: the down rows, then the inject rows
+            if (src->find(L(l, "hc_attn_down_inject.weight")))   // merged: the down rows, then the inject rows
                 y.hca_dinj = lin(L(l, "hc_attn_down_inject.weight"), H, g.hc_lr + g.hc);
             else {
                 y.hca_down = lin(L(l, "hc_attn_down.weight"), H, g.hc_lr);
@@ -1224,7 +1252,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             }
             y.hca_up = lin(L(l, "hc_attn_up.weight"), g.hc_lr, H);
             y.hcf_norm = f32n(L(l, "hc_ffn_norm.weight"), H);
-            if (gm.find(L(l, "hc_ffn_down_inject.weight")))
+            if (src->find(L(l, "hc_ffn_down_inject.weight")))
                 y.hcf_dinj = lin(L(l, "hc_ffn_down_inject.weight"), H, g.hc_lr + g.hc);
             else {
                 y.hcf_down = lin(L(l, "hc_ffn_down.weight"), H, g.hc_lr);
@@ -1236,13 +1264,13 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
             y.post_norm = f32(L(l, "post_attention_norm.weight"));
         }
         if (!y.attn) {
-            if (m.q4 && gm.find(L(l, "attn_qkv_gate.weight"))) y.qkvz = mat(L(l, "attn_qkv_gate.weight"));   // [qkv | z]
+            if (m.q4 && src->find(L(l, "attn_qkv_gate.weight"))) y.qkvz = mat(L(l, "attn_qkv_gate.weight"));   // [qkv | z]
             else {
                 y.qkv = mat(L(l, "attn_qkv.weight"));
                 y.zg = mat(L(l, "attn_gate.weight"));
             }
             y.ssm_out = mat(L(l, "ssm_out.weight"));
-            if (m.q4 && gm.find(L(l, "ssm_beta_alpha.weight"))) {   // merged: the beta rows, then the alpha rows
+            if (m.q4 && src->find(L(l, "ssm_beta_alpha.weight"))) {   // merged: the beta rows, then the alpha rows
                 const float* ba = f32n(L(l, "ssm_beta_alpha.weight"), 2 * g.ssm_v_heads * g.n_embd);
                 y.beta = ba;
                 y.alpha = ba + (size_t) g.ssm_v_heads * g.n_embd;
@@ -1303,13 +1331,24 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp) {
         // a stride in whole blocks of both parts' types (MMQ steps over the experts by blocks), 16-byte aligned
         const size_t al = lcm_sz(lcm_sz(block_bytes(y.L.gu_type), block_bytes(y.L.d_type)), 16);
         y.stride = (y.L.bytes + al - 1) / al * al;
-        y.src_g = gm.shard(sg).tensor_data(*tg);
-        y.src_u = gm.shard(su).tensor_data(*tu);
-        y.src_d = gm.shard(sd).tensor_data(*td);
+        y.src_g = src->shard(sg).tensor_data(*tg);
+        y.src_u = src->shard(su).tensor_data(*tu);
+        y.src_d = src->shard(sd).tensor_data(*td);
         y.src_gsz = gsz;
         y.src_dsz = dsz;
     }
-    if (m.has_mtp) {
+    if (m.has_mtp && m.q4) {   // (src: still the file the MTP block came from)
+        // llama.cpp master graph_mtp: eh_proj over [enorm(e) ; hnorm_s(h)] per stream, the block, its own head mixer
+        const int64_t l = g.n_layers, H = g.hc_dim();
+        m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
+        m.mtp_enorm = f32n(L(l, "nextn.enorm.weight"), g.n_embd);
+        m.mtp_hnorm = f32n(L(l, "nextn.hnorm.weight"), H);
+        m.mtp_hch_norm = f32n(L(l, "nextn.hc_head_norm.weight"), H);
+        m.mtp_hch_down = lin(L(l, "nextn.hc_head_down.weight"), H, g.hc_lr);
+        m.mtp_hch_up = lin(L(l, "nextn.hc_head_up.weight"), g.hc_lr, H);
+        std::fprintf(stderr, "saguaro q36: Qwen4 MTP block loaded from %s\n", m.mtp_file ? mtp_path.c_str() : "the model file");
+        src = &gm;
+    } else if (m.has_mtp) {
         const int64_t l = g.n_layers;
         m.eh_proj = mat(L(l, "nextn.eh_proj.weight"));
         m.mtp_enorm = f32(L(l, "nextn.enorm.weight"));
@@ -1402,6 +1441,11 @@ struct Engine {
     int32_t *sel4 = nullptr, *nsel4 = nullptr;
     int sel_cap = 0, maxb4 = 0, sc_rows = 0, sel_chunks = 0;
     float* moe_dst = nullptr;   // moe_end's residual (null: x); q4 sums the FFN output into fo4 instead
+    // MTP seeds: a row of the main model's hidden (qwen35: the normed [N]; q4: the [hc][N] residual before the head mixer)
+    int64_t SW = 0;
+    // (q4: xmain4 keeps the rows of a decode step / verify window (<= kVerify); hmtp4 the block's last row, the next chained
+    // draft's seed; xlast4 a prompt chunk's last row while the block overwrites x; mcat4 the [e | h_s] rows, in eparts' room)
+    float *xmain4 = nullptr, *hmtp4 = nullptr, *xlast4 = nullptr, *mcat4 = nullptr, *ple_hist_save = nullptr;
     // --split-gpus: this engine runs layers [lo, hi) on GPU `dev`; the first one's `parts` the rest, in order
     int dev = 0;
     int64_t lo = 0, hi = -1;
@@ -1574,15 +1618,15 @@ struct Engine {
                 ss.vc.push_back(nullptr);
             }
         }
-        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers)
-            ss.kidx.push_back(nullptr);
-            ss.kpool.push_back(nullptr);
+        if (m->has_mtp) {   // the MTP block's own K / V (an attention layer at index n_layers); q4: its indexer caches too
+            ss.kidx.push_back(m->q4 ? dalloc((size_t) ctx * g.idx_key_dim) : nullptr);
+            ss.kpool.push_back(m->q4 ? dalloc((size_t) (ctx / g.idx_block + 1) * g.idx_key_dim) : nullptr);
             ss.conv.push_back(nullptr);
             ss.S.push_back(nullptr);
             ss.kc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
             ss.vc.push_back(dalloc((size_t) g.n_head_kv * ctx * g.head_dim));
         }
-        ss.hlast = dalloc((size_t) g.n_embd);
+        ss.hlast = dalloc((size_t) (m->q4 ? g.hc_dim() : g.n_embd));
         if (m->ple.layer >= 0) ss.ple_hist = dalloc((size_t) m->ple.hist * g.hc_dim() + 1);
     }
 
@@ -1745,6 +1789,12 @@ struct Engine {
                 v_beta.push_back(dalloc((size_t) kVerify * g.ssm_v_heads));
             }
         }
+        SW = m->q4 ? g.hc_dim() : g.n_embd;
+        if (m->has_mtp && m->q4) {
+            xmain4 = dalloc((size_t) kVerify * SW); hmtp4 = dalloc((size_t) SW); xlast4 = dalloc((size_t) SW);
+            mcat4 = Kp * N >= (size_t) g.hc * 2 * N ? eparts : dalloc(T * (size_t) g.hc * 2 * N);   // (free before the block's MoE)
+            if (m->ple.layer >= 0) ple_hist_save = dalloc((size_t) m->ple.hist * g.hc_dim() + 1);
+        }
         if (m->has_mtp) {
             mtp_cat = dalloc(T * 2 * N);
             hmtp = dalloc(T * N);
@@ -1828,7 +1878,7 @@ struct Engine {
             if (conv[l]) CK(cudaMemsetAsync(conv[l], 0, (size_t) g.ssm_conv_channels * (g.ssm_d_conv - 1) * 4, st));
             if (S[l]) CK(cudaMemsetAsync(S[l], 0, (size_t) g.ssm_v_heads * g.ssm_state_size * g.ssm_state_size * 4, st));
         }
-        CK(cudaMemsetAsync(hlast, 0, (size_t) g.n_embd * 4, st));
+        CK(cudaMemsetAsync(hlast, 0, (size_t) SW * 4, st));
         if (ple_hist) CK(cudaMemsetAsync(ple_hist, 0, ((size_t) m->ple.hist * g.hc_dim() + 1) * 4, st));
         sess[(size_t) cur].ple_prev.clear();
         CK(cudaStreamSynchronize(st));
@@ -2599,6 +2649,8 @@ struct Engine {
             k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
             if (parts.empty()) {
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
+                if (xmain4 && T <= kVerify)   // the MTP block's seeds: the residual before the final mixer
+                    CK(cudaMemcpyAsync(xmain4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
                 hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
                 if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
                 return;
@@ -2679,8 +2731,32 @@ struct Engine {
     /// The MTP block over T rows: row t reads token tok_m[t] at position p0 + t (also at *pos0_m) and the seed hidden
     /// seeds[t] (the main model's normed hidden of the position before, or the block's own for a chained draft);
     /// hmtp gets each row's normed output.  `draft`: logits of the last row and its pick (`pick_m`).
-    void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode) {
+    /// q4: the seeds are [hc][N] residual rows, rows 0 .. nA - 1 from `seeds` and the rest from `seedsB` (nA < 0: all from
+    /// `seeds`); the last row's residual ends up in hmtp4.
+    void forward_mtp(int T, int64_t p0, const float* seeds, bool draft, bool graph_mode, int nA = -1,
+                     const float* seedsB = nullptr) {
         const auto& g = m->g;
+        if (m->q4) {
+            // llama.cpp master graph_mtp: per stream eh_proj([enorm(e) ; hnorm_s(h_s)]), the block with its mixers, the
+            // residual kept as the next draft's seed, the block's own head mixer, the head
+            const int N = (int) g.n_embd, HC = (int) g.hc;
+            if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+            K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
+            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // (a picture prompt's chunk: its rows)
+            k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, h, N, m->eps);
+            k_mtp_cat<<<dim3(HC, T), kThreads, 0, st>>>(h, seeds, nA < 0 ? T : nA, seedsB, m->mtp_hnorm, mcat4, N, m->eps);
+            for (int r0 = 0; r0 < T * HC; r0 += tmax)   // [T][hc][N]: one row a stream, at most a chunk of rows a product
+                mm(m->eh_proj, mcat4 + (size_t) r0 * 2 * N, x + (size_t) r0 * N, std::min(tmax, T * HC - r0));
+            const Layer& L = m->mtp;
+            hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
+            layer(L, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);
+            CK(cudaMemcpyAsync(hmtp4, x + (size_t) (T - 1) * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
+            if (draft) {
+                hc_mix(m->mtp_hch_norm, m->mtp_hch_down, m->mtp_hch_up, nullptr, T, hmtp);
+                head_draft(hmtp + (size_t) (T - 1) * N);
+            }
+            return;
+        }
         const int N = (int) g.n_embd;
         if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
@@ -3001,7 +3077,7 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
-            CK(cudaMemcpyAsync(hlast, hmain, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(hlast, m->q4 ? x : hmain, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
             pos += 1;
             after_rows(1);
             on_chunk(1);
@@ -3016,7 +3092,15 @@ struct Engine {
             ple_stage(toks + i, T);
             chunk_pictures(pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
-            if (m->has_mtp && mtp_d > 0) {
+            if (m->has_mtp && mtp_d > 0 && m->q4) {
+                // q4 seeds: hlast, then the chunk's residual rows 0 .. T - 2 straight from x (read before the block writes
+                // x; its last row is kept aside first: the next hlast)
+                CK(cudaMemcpyAsync(xlast4, x + (size_t) (T - 1) * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
+                CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+                forward_mtp(T, pos, hlast, false, false, 1, x);
+                CK(cudaMemcpyAsync(hlast, xlast4, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
+            } else if (m->has_mtp && mtp_d > 0) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
                 CK(cudaMemcpyAsync(mtp_seed(), hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
                 if (T > 1)
@@ -3025,7 +3109,9 @@ struct Engine {
                 CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
                 forward_mtp(T, pos, mtp_seed(), false, false);
             }
-            CK(cudaMemcpyAsync(hlast, hmain + (size_t) (T - 1) * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            if (!(m->has_mtp && mtp_d > 0 && m->q4))
+                CK(cudaMemcpyAsync(hlast, m->q4 ? x + (size_t) (T - 1) * SW : hmain + (size_t) (T - 1) * N, (size_t) SW * 4,
+                                   cudaMemcpyDeviceToDevice, st));
             pos += T;
             CK(cudaStreamSynchronize(st));
             mtab_now = nullptr;
@@ -3227,7 +3313,7 @@ struct Engine {
                                      cudaMemcpyDeviceToDevice, st));
             }
         }
-        CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) g.n_embd * 4, cudaMemcpyDeviceToDevice, st));
+        CK(cudaMemcpyAsync(b.hlast, a.hlast, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
         if (a.ple_hist)
             CK(cudaMemcpyAsync(b.ple_hist, a.ple_hist, ((size_t) m->ple.hist * g.hc_dim() + 1) * 4, cudaMemcpyDeviceToDevice, st));
         b.ple_prev = a.ple_prev;
@@ -3249,8 +3335,10 @@ struct Engine {
     /// `cancel`: a stop asked for before the state moves keeps only x (the caller then emits no draft), so that a request
     /// stopped mid-answer leaves the state at the tokens it has shown: a conversation that continues from them (the server's
     /// hand-over of a stopped request to a batch slot) reuses it instead of reading them again.
+    /// `choose` (a sampled request): row i's token from its logits (logits row i), in place of the greedy pick; a draft is
+    /// kept while the chosen token equals it, so each emitted token is one draw from its own row, as without drafts.
     int spec_step(int x_tok, const std::vector<int32_t>& fix, int D, std::vector<int32_t>& drafts, int32_t* picks,
-                  const std::atomic<bool>* cancel = nullptr) {
+                  const std::atomic<bool>* cancel = nullptr, const std::function<int(int)>* choose = nullptr) {
         const int N = (int) m->g.n_embd;
         if (main_hybrid) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
@@ -3263,10 +3351,13 @@ struct Engine {
         CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
         // seeds: hmain rows 0 .. fix - 1 are the h of the positions before the fixed rows; hlast is that before x
         float* seeds = mtp_seed();
-        if (!fix.empty())
-            CK(cudaMemcpyAsync(seeds, hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
-        CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
-        forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
+        if (m->q4) {   // the window's kept residual rows (xmain4), then hlast: read in place
+            forward_mtp(T0, pos - (int64_t) fix.size(), xmain4, D > 0, false, (int) fix.size(), hlast);
+        } else {
+            if (!fix.empty()) CK(cudaMemcpyAsync(seeds, hmain, fix.size() * (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaMemcpyAsync(seeds + fix.size() * (size_t) N, hlast, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
+        }
         drafts.assign((size_t) D, 0);
         if (D > 0) {
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
@@ -3279,10 +3370,12 @@ struct Engine {
             hpin[1] = (int32_t) (pos + d);
             CK(cudaMemcpyAsync(tok_m, hpin, 4, cudaMemcpyHostToDevice, st));
             CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+            // (q4: the block's last residual row is in hmtp4 already, read in place)
+            const float* sd = m->q4 ? hmtp4 : seeds;
+            if (!m->q4) CK(cudaMemcpyAsync(seeds, hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
             last_row = 0;
-            if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, seeds, true, use_graph); });
-            else forward_mtp(1, pos + d, seeds, true, false);
+            if (mtp_graph) graph_run(gs().gm1, [&] { forward_mtp(1, pos + d, sd, true, use_graph); });
+            else forward_mtp(1, pos + d, sd, true, false);
             CK(cudaMemcpyAsync(hpin + 2, pick_m, 4, cudaMemcpyDeviceToHost, st));
             CK(cudaStreamSynchronize(st));
             drafts[(size_t) d] = hpin[2];
@@ -3294,17 +3387,42 @@ struct Engine {
         hpin[1] = (int32_t) pos;
         CK(cudaMemcpyAsync(tok, hpin + 16, (size_t) T * 4, cudaMemcpyHostToDevice, st));
         CK(cudaMemcpyAsync(pos0, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+        // q4 PLE: the window's rows staged; its conv history and n-gram window are put back after the commit
+        std::vector<int32_t> ple_prev_save;
+        if (m->ple.layer >= 0) {
+            ple_prev_save = sess[(size_t) cur].ple_prev;
+            CK(cudaMemcpyAsync(ple_hist_save, ple_hist, (size_t) m->ple.hist * m->g.hc_dim() * 4, cudaMemcpyDeviceToDevice, st));
+            CK(cudaStreamSynchronize(st));
+            ple_stage(hpin + 16, T);
+        }
         rows_deferred = true;
         graph_run(gs().gv[T], [&] { forward(T, pos, T, use_graph, true); });
         rows_deferred = false;
         CK(cudaMemcpyAsync(hpin + 2, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         int a = 0;
-        while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
-        if (cancel != nullptr && cancel->load()) a = 0;
-        for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
+        if (choose) {
+            const bool cut = cancel != nullptr && cancel->load();
+            for (;; ++a) {
+                picks[a] = (*choose)(a);
+                if (cut || a >= D || picks[a] != drafts[(size_t) a]) break;
+            }
+        } else {
+            while (a < D && hpin[2 + a] == drafts[(size_t) a]) ++a;
+            if (cancel != nullptr && cancel->load()) a = 0;
+            for (int i = 0; i <= a; ++i) picks[i] = hpin[2 + i];
+        }
         commit(a + 1);
-        CK(cudaMemcpyAsync(hlast, hmain + (size_t) a * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, st));
+        if (m->ple.layer >= 0) {   // the history of the kept rows only
+            const int H = (int) m->g.hc_dim();
+            CK(cudaMemcpyAsync(ple_hist, ple_hist_save, (size_t) m->ple.hist * H * 4, cudaMemcpyDeviceToDevice, st));
+            k_ple_hist_keep<<<grid1(H), kThreads, 0, st>>>(ple_hist, pnorm, a + 1, H, m->ple.hist);
+            std::vector<int32_t>& pv = sess[(size_t) cur].ple_prev;
+            pv = ple_prev_save;
+            for (int i = 0; i <= a; ++i) pv.push_back(i == 0 ? x_tok : drafts[(size_t) i - 1]);
+            if ((int) pv.size() > m->ple.ngram - 1) pv.erase(pv.begin(), pv.end() - (m->ple.ngram - 1));
+        }
+        CK(cudaMemcpyAsync(hlast, (m->q4 ? xmain4 : hmain) + (size_t) a * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
         pos += a + 1;
         after_rows(a + 1);
         return a;
@@ -3947,13 +4065,14 @@ struct Serve {
             if (slots[(size_t) b].active) rows.push_back({b, slots[(size_t) b].x});
         if (rows.empty()) return;
         E.step_rows(rows.data(), (int) rows.size());
-        const size_t Nb = (size_t) E.m->g.n_embd * 4;
+        const size_t Nb = (size_t) E.SW * 4;
         for (size_t r = 0; r < rows.size(); ++r) {
             const int b = rows[r].slot;
             Slot& sl = slots[(size_t) b];
             Engine::Sess& ss = E.sess[(size_t) b];
-            if (E.bmtp)   // (the hidden state a later first proposal starts from)
-                CK(cudaMemcpyAsync(ss.hlast, E.hmain + r * (size_t) E.m->g.n_embd, Nb, cudaMemcpyDeviceToDevice, E.st));
+            if (E.bmtp || E.mtp_d > 0)   // (the hidden state a later first proposal / speculative step starts from)
+                CK(cudaMemcpyAsync(ss.hlast, (E.m->q4 ? E.xmain4 : E.hmain) + r * (size_t) E.SW, Nb, cudaMemcpyDeviceToDevice,
+                                   E.st));
             sl.draft_ready = false;
             ss.live.push_back(sl.x);
             int y;
@@ -4162,11 +4281,20 @@ struct Serve {
         const auto d0 = Clock::now();
         long long produced = 0, offered = 0, accepted = 0;
         const char* finish = "length";
-        // greedy requests alone with the MTP block: speculative steps of mtp_d drafts (verified, so the text is the greedy
-        // text); sampled ones, and requests beside others, one token at a time
-        const bool spec = E.mtp_d > 0 && !smp.needs_logits() && !adm;
+        // requests alone with the MTP block: speculative steps of mtp_d drafts (verified: a greedy request's text is the
+        // greedy text; a sampled one draws each token from its own row, the same draws in the same order as without
+        // drafts); requests beside others one token at a time
+        const bool spec = E.mtp_d > 0 && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
+        bool nx_ready = false;   // nx was drawn by the last speculative step (a sampled request)
+        std::vector<int32_t> hist_d;
+        const std::function<int(int)> choose = [&](int i) {   // row i of a window: one draw, the drafts before it in the history
+            if (i == 0) hist_d = hist;
+            else hist_d.push_back(drafts[(size_t) i - 1]);
+            E.host_logits_row(i, lg);
+            return sample(lg, smp, hist_d, rng);
+        };
         int nx = smp.needs_logits() ? -1 : E.greedy();
         if (adm) {
             if (smp.needs_logits()) {
@@ -4203,10 +4331,11 @@ struct Serve {
             return;
         }
         for (;;) {
-            if (smp.needs_logits()) {
+            if (smp.needs_logits() && !nx_ready) {
                 E.host_logits(lg);
                 nx = sample(lg, smp, hist, rng);
             }
+            nx_ready = false;
             auto emit = [&](int t) {   // false: the answer ends here
                 std::printf("T %d\n", t);
                 std::fflush(stdout);
@@ -4218,9 +4347,13 @@ struct Serve {
                 return true;
             };
             if (!emit(nx)) break;
-            if (n_active > 0) window();
+            if (n_active > 0) {
+                window();
+                fix.clear();   // (the window's rows replaced the hidden rows the redo rows would be seeded from)
+            }
             if (spec && n_active == 0 && E.pos + E.mtp_d + 1 <= E.ctx) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop);
+                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
+                nx_ready = true;
                 offered += E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
@@ -4313,8 +4446,10 @@ int serve(Engine& E) {
 }  // namespace
 
 int strata::qwen35::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, emb_file;
+    std::string model, tokens, force, dump_full, emb_file, mtp_gguf;
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
+    int spec_n = -1;   // --spec N: drafts per step (overrides --mtp's count; 0 = the block loaded, no drafts)
+    int mtp_max_t = 0;  // --mtp-max-t T: at most T - 1 drafts a step (0: no cap)
     double expert_vram = -1.0;
     bool warm = true;
     int expert_slots = 0, batch = 0, draft_vocab = -1, split_gpus = 1;
@@ -4348,9 +4483,16 @@ int strata::qwen35::run(int argc, char** argv) {
             // a number of drafts; Flash-Next's "--mtp <draft layer dir>" means nothing for this family
             const std::string v = next();
             if (!v.empty() && std::isdigit((unsigned char) v[0])) mtp_d = std::atoi(v.c_str());
-            else std::fprintf(stderr, "saguaro q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
-                                      "drafts)\n", v.c_str());
+            else if (v.size() > 5 && v.compare(v.size() - 5, 5, ".gguf") == 0) {   // Qwen4: the MTP block's own file
+                mtp_gguf = v;
+                if (mtp_d == 0) mtp_d = 3;
+            } else std::fprintf(stderr, "saguaro q36: ignoring --mtp %s (this family's MTP is the GGUF's own block: --mtp N "
+                                        "drafts, or Qwen4's MTP GGUF)\n", v.c_str());
         }
+        else if (a == "--mtp-gguf") mtp_gguf = next();   // Qwen4: the MTP block's own GGUF (--mtp N drafts, default 3)
+        else if (a == "--spec") spec_n = std::atoi(next().c_str());
+        // the Models page's drafting switch (Flash-Next's window cap): 1 = the block stays loaded, no drafts
+        else if (a == "--mtp-max-t") mtp_max_t = std::atoi(next().c_str());
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
         else if (a == "--vision") vision = true;                                  // pictures (GENI): the encoder is strata-vision's
         else if (a == "--batch" || a == "--slots") batch = std::atoi(next().c_str());   // sessions decoding together
@@ -4370,6 +4512,7 @@ int strata::qwen35::run(int argc, char** argv) {
         } else {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
+                         "       [--mtp N | --mtp MTP.gguf] [--spec N] (MTP drafting: the file's block or Qwen4's MTP GGUF)\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -4385,7 +4528,7 @@ int strata::qwen35::run(int argc, char** argv) {
     if (std::getenv("SAGUARO_Q8_PACKED") == nullptr) _putenv_s("SAGUARO_Q8_PACKED", "1");   // as on Linux (it was missing here)
     if (std::getenv("CUDA_MODULE_LOADING") == nullptr) _putenv_s("CUDA_MODULE_LOADING", "EAGER");
 #endif
-    if (mtp_d < 0 || mtp_d > 7) { std::fprintf(stderr, "saguaro q36: --mtp takes 0 .. 7 drafts\n"); return 2; }
+    if (mtp_d < 0 || mtp_d > 7 || spec_n > 7) { std::fprintf(stderr, "saguaro q36: --mtp / --spec take 0 .. 7 drafts\n"); return 2; }
     if (chunk < 0 || chunk > 4096 || ctx < 256) { std::fprintf(stderr, "saguaro q36: bad --chunk / --max-context\n"); return 2; }
     Model m;
     std::string err;
@@ -4409,7 +4552,11 @@ int strata::qwen35::run(int argc, char** argv) {
         m.n_split = split_gpus;
     }
     try {
-        if (!load(model, m, err, mtp_d > 0)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); return 1; }
+        if (!mtp_gguf.empty() && mtp_d == 0) mtp_d = 3;
+        const bool want_mtp = mtp_d > 0;   // (--spec 0 keeps the block loaded: the same VRAM, chunk and slots as drafting)
+        if (spec_n >= 0 && mtp_d > 0) mtp_d = spec_n;
+        if (mtp_max_t > 0) mtp_d = std::min(mtp_d, mtp_max_t - 1);
+        if (!load(model, m, err, want_mtp, mtp_gguf)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); return 1; }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "saguaro q36: %s\n", e.what());
         return 1;
@@ -4520,10 +4667,21 @@ int strata::qwen35::run(int argc, char** argv) {
     } report{E};
     E.reset();
     E.mtp_d = m.has_mtp ? mtp_d : 0;
+    if (m.q4 && m.n_split > 1 && E.mtp_d > 0) {
+        std::fprintf(stderr, "saguaro q36: Qwen4: no MTP drafting with --split-gpus: drafting off\n");
+        E.mtp_d = 0;
+    }
     if (draft_vocab < 0 && std::getenv("SAGUARO_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("SAGUARO_Q36_DRAFT_VOCAB"));
     E.draft_n = std::max(0, draft_vocab);
     E.bmtp = (batch_mtp || (std::getenv("SAGUARO_BATCH_MTP") != nullptr && std::string(std::getenv("SAGUARO_BATCH_MTP")) != "0")) && E.n_sess > 1 && E.mtp_d > 0;
     if (batch_mtp && !E.bmtp) std::fprintf(stderr, "saguaro q36: --batch-mtp needs --batch N (2 or more) and --mtp N: ignored\n");
+    if (m.q4 && E.bmtp) {   // (the batch windows' MTP rows and PLE history put-back are Qwen3.6's only)
+        std::fprintf(stderr, "saguaro q36: Qwen4: --batch-mtp is not on this driver yet: off\n");
+        E.bmtp = false;
+    }
+    if (m.q4 && E.mtp_d > 0)
+        std::fprintf(stderr, "saguaro q36: Qwen4: MTP drafting on, %d drafts a step, greedy requests%s\n", E.mtp_d,
+                     E.n_sess > 1 ? " while one conversation decodes alone (beside others: one token a step, no drafts)" : "");
     if (warm) E.warmup();
     if (serve_mode) return serve(E);
     if (bench_pp > 0 || bench_tg > 0) {
