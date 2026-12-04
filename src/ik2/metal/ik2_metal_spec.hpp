@@ -62,8 +62,9 @@ inline int gumbel_pick(const std::vector<std::pair<int, double>>& d, uint64_t sa
 }
 
 // Each step: 0 a plain token, 1 the drafter's B - 1 drafts, 2 the lookup's - the most tokens a second expected from
-// each source's measured window times (by width) and its acceptance (the drafter's by draft position: its drafts are
-// kept in runs; the lookup's one rate).  After `probe` plain tokens in a row a source is looked at again.
+// each source's measured window times (by width) and its acceptance by draft position.  After `probe` plain tokens in
+// a row a source is looked at again; a look that keeps nothing doubles that source's wait (up to 64).  Each request
+// starts from the priors' acceptance (its own kind of text), the measured times kept.
 struct SpecCtl {
     static constexpr int kW = kWin;
     bool use_model = true, use_lookup = true;
@@ -72,25 +73,28 @@ struct SpecCtl {
     double c_plain = 0.030, cm[kW + 1] = {}, cl[kW + 1] = {};
     int nm[kW + 1] = {}, nl[kW + 1] = {};
     double pn[kW] = {3, 3, 3, 3, 3, 3, 3, 3}, pa[kW] = {1.8, 1.9, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0};
-    double SL = 2, FL = 1;
-    int plain_run = 0, probe = 8;
+    double ln[kW] = {3, 3, 3, 3, 3, 3, 3, 3}, la[kW] = {1.5, 1.8, 2.0, 2.0, 2.0, 2.0, 2.0, 2.0};
+    int plain_run = 0, probe0 = 8, probe[3] = {8, 8, 8}, probing = 0;
     uint64_t plain = 0, m_steps = 0, m_drafted = 0, m_kept = 0, l_steps = 0, l_drafted = 0, l_kept = 0;
     double draft_s = 0, verify_s = 0;
     SpecCtl() {
         // (priors, M2 Max at Inkling-2-Mini: a window of b ~ 30 + 12.4 (b - 1) ms, the drafter ~5 ms a block)
         for (int b = 1; b <= kW; ++b) cl[b] = 0.030 + 0.0124 * (b - 1), cm[b] = cl[b] + 0.005;
         if (const char* e = std::getenv("SAGUARO_IK2_DRAFT_WIDTH")) fixed = std::clamp(std::atoi(e), 0, kW);
-        if (const char* e = std::getenv("SAGUARO_IK2_DRAFT_PROBE")) probe = std::max(1, std::atoi(e));
+        if (const char* e = std::getenv("SAGUARO_IK2_DRAFT_PROBE")) probe[1] = probe[2] = probe0 = std::max(1, std::atoi(e));
     }
-    double expect_m(int b) const {
+    static double expect(const double* a, const double* n, int b) {
         double e = 1, reach = 1;
-        for (int j = 0; j + 1 < b; ++j) reach *= std::min(0.98, pa[j] / pn[j]), e += reach;
+        for (int j = 0; j + 1 < b; ++j) reach *= std::min(0.98, a[j] / n[j]), e += reach;
         return e;
     }
-    double expect_l(int b) const {
-        const double a = std::min(0.98, (SL + 0.5) / (SL + FL + 1.0));
-        return (1.0 - std::pow(a, b)) / (1.0 - a);
+    void new_request() {
+        static const double pa0[kW] = {1.8, 1.9, 2, 2, 2, 2, 2, 2}, la0[kW] = {1.5, 1.8, 2, 2, 2, 2, 2, 2};
+        for (int j = 0; j < kW; ++j) pn[j] = ln[j] = 3, pa[j] = pa0[j], la[j] = la0[j];
+        probe[1] = probe[2] = probe0, plain_run = 0;
     }
+    double expect_m(int b) const { return expect(pa, pn, b); }
+    double expect_l(int b) const { return expect(la, ln, b); }
     // room: the widest window allowed (1: plain); k: the lookup's drafts on offer
     int pick(int room, int k, bool have_model, int& B) {
         B = 1;
@@ -101,6 +105,7 @@ struct SpecCtl {
             if (use_model && have_model) return B = std::min(fixed, bmax), 1;
             return 0;
         }
+        probing = 0;
         int src = 0;
         double best = 1.0 / c_plain;
         if (use_lookup && k > 0)
@@ -109,9 +114,9 @@ struct SpecCtl {
         if (use_model && have_model)
             for (int b = 2; b <= bmax; ++b)
                 if (expect_m(b) / cm[b] > best) best = expect_m(b) / cm[b], B = b, src = 1;
-        if (src == 0 && plain_run >= probe) {   // (a look again: the cheapest window of a source on offer)
-            if (use_lookup && k > 0) return B = 2, 2;
-            if (use_model && have_model) return B = 2, 1;
+        if (src == 0) {   // (a look again: the cheapest window of a source on offer, each source by its own wait)
+            if (use_model && have_model && plain_run >= probe[1]) return B = 2, probing = 1;
+            if (use_lookup && k > 0 && plain_run >= probe[2]) return B = 2, probing = 2;
         }
         return src;
     }
@@ -120,13 +125,13 @@ struct SpecCtl {
         double* c = src == 1 ? cm : cl;
         int* n = src == 1 ? nm : nl;
         c[B] = n[B]++ == 0 ? 0.5 * (c[B] + t) : 0.8 * c[B] + 0.2 * t;
-        if (src == 1) {
-            for (int j = 0; j + 1 < B && j <= acc; ++j) pn[j] = 0.9 * pn[j] + 1, pa[j] = 0.9 * pa[j] + (j < acc ? 1 : 0);
-            ++m_steps, m_drafted += B - 1, m_kept += acc;
-        } else {
-            SL = 0.85 * SL + acc, FL = 0.85 * FL + (acc < B - 1 ? 1 : 0);
-            ++l_steps, l_drafted += B - 1, l_kept += acc;
-        }
+        double* sa = src == 1 ? pa : la;
+        double* sn = src == 1 ? pn : ln;
+        for (int j = 0; j + 1 < B && j <= acc; ++j) sn[j] = 0.9 * sn[j] + 1, sa[j] = 0.9 * sa[j] + (j < acc ? 1 : 0);
+        if (src == 1) ++m_steps, m_drafted += B - 1, m_kept += acc;
+        else ++l_steps, l_drafted += B - 1, l_kept += acc;
+        if (probing == src && acc == 0) probe[src] = std::min(64, probe[src] * 2);
+        else if (acc > 0) probe[src] = probe0;
         plain_run = 0;
     }
     uint64_t offered() const { return m_drafted + l_drafted; }

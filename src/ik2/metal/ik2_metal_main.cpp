@@ -218,6 +218,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         const uint64_t salt = req_spec ? rng() : 0;
         const uint64_t kept0 = sp ? sp->ctl.kept() : 0, off0 = sp ? sp->ctl.offered() : 0;
         if (req_spec) {
+            sp->ctl.new_request();
             sp->lk.reset();
             sp->lk.append(ids.data(), ids.size());
         }
