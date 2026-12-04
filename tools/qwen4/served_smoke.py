@@ -8,6 +8,8 @@ one PASS / FAIL line each:
   thinking    thinking on: reasoning comes back apart from the answer, the answer is right
   tool        a tool call: get_weather with the city
   parallel    two conversations at once (config "parallel": 2 -> the engine's --batch 2), both right
+  drafting    with --mtp SPEC (3: the model file's MTP block; or the MTP GGUF's path): a longer answer, right, and the
+              engine's "drafts accepted A of O" line with O > 0 (the acceptance rate printed); one conversation then
   saves       saved conversations: the runtime driver keeps none yet - reported, not a failure
 
     served_smoke.py --root CHECKOUT --gguf SHARD1.gguf [--gpu 0] [--port 8091] [--ctx 16384] [--dry-run]
@@ -121,6 +123,22 @@ def check_parallel(port: int):
     return ok, f"{out[0]!r} | {out[1]!r} in {time.time() - t0:.1f} s"
 
 
+def check_drafting(port: int, logs: list):
+    r = chat(port, ask("List the first ten prime numbers, separated by commas, and nothing else."), max_tokens=256,
+             **THINK_OFF)
+    text = r["choices"][0]["message"].get("content") or ""
+    import re
+    acc = []
+    for f in logs:
+        try:
+            acc += re.findall(r"drafts accepted (\d+) of (\d+)", pathlib.Path(f).read_text(errors="replace"))
+        except OSError:
+            pass
+    a, o = (int(acc[-1][0]), int(acc[-1][1])) if acc else (0, 0)
+    ok = "2, 3, 5, 7, 11, 13, 17, 19, 23, 29" in text.replace("\n", " ") and o > 0
+    return ok, f"{text[:80]!r}; drafts accepted {a} of {o} ({100.0 * a / o if o else 0:.0f}%)"
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2])
@@ -132,6 +150,7 @@ def main() -> int:
     ap.add_argument("--port", type=int, default=8091)
     ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--parallel", type=int, default=2)
+    ap.add_argument("--mtp", default=None, help="drafting: 3 (the model file's MTP block) or the MTP GGUF's path")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
@@ -146,6 +165,9 @@ def main() -> int:
            "env": {"SAGUARO_NO_LARGEPAGES": "1"}, "cwd": str(root / "engines" / "qfn"), "tokenizer": str(tok),
            "model_name": "Qwen4-35B-A3B-smoke", "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")],
            "port": a.port, "log": str(work / "server.log")}
+    if a.mtp:
+        cfg["args"] += ["--mtp", a.mtp]
+        a.parallel = 1   # (the runtime driver drafts in one conversation)
     if a.parallel > 1:
         cfg["parallel"] = a.parallel
     cfg_path = work / "qwen4-smoke.json"
@@ -183,6 +205,8 @@ def main() -> int:
         checks = [("answer", check_answer), ("stream", check_stream), ("thinking", check_thinking), ("tool", check_tool)]
         if a.parallel > 1:
             checks.append(("parallel", check_parallel))
+        if a.mtp:
+            checks.append(("drafting", lambda port: check_drafting(port, [work / "server.out", work / "server.log"])))
         for name, fn in checks:
             try:
                 ok, why = fn(a.port)
