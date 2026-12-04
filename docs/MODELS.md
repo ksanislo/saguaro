@@ -422,8 +422,10 @@ the experts that do not fit computed on the CPU from RAM; slow (SSD): some exper
   1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
   those in the chat settings, the server does not switch sampling by thinking mode.
 - **Drafting and pictures:** the MTP drafter is a file of its own (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB) - the
-  setup downloads it and keeps drafting off until the engine drafts with it; the vision tower (`mmproj-F16.gguf`)
-  waits for a Qwen4 picture reader, so the model reads text only for now.
+  setup downloads it and keeps drafting off until the engine drafts with it. Pictures are on: the setup downloads the
+  vision tower (`mmproj-F16.gguf`, 0.9 GB) and the picture reader (vision-qfn) reads it resident - on a spare NVIDIA
+  card when there is one, else on the CPU (up to 576 picture tokens; a few seconds a picture), since the runtime driver
+  lends no VRAM; `--no-vision` leaves them off.
 
 ## ERNIE-5.5-Flash
 

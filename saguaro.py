@@ -8906,6 +8906,21 @@ def qfn_vision_reuse(m: dict, d: Path) -> list | None:
     return out
 
 
+def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
+    """vision-qfn (vision-qfn-hip on AMD), compiled when missing or out of date; None (said why) when it does not compile.
+    QFN and Qwen4 share it: both towers are llama.cpp mtmd's (Qwen4's mmproj is a qwen3vl_merger)."""
+    vexe = qfn_vision_exe(pc.get("backend") == "hip")
+    src = S.source_hash(QFN_VISION_SRC)
+    vmeta = read_json(QFN_VSTAMP)
+    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
+            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
+        if not compile_vision_qfn(pc, meta, llama, src):
+            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
+                 f"{ME} --setup --rebuild tries again")
+            return None
+    return vexe
+
+
 def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) -> dict | None:
     """Step 7: the config's "vision" entry - the picture reader with the model's mmproj and its first GGUF shard
     (opened for the vocabulary only) - or None (text only, said why).  The entry is the live machine's elastic one:
@@ -8942,16 +8957,9 @@ def qfn_vision_step(a, pc: dict, meta: dict, llama: Path, d: Path, files: list) 
         if not sha256_checked(f, m["sha256"][f.name]):
             f.unlink(missing_ok=True)                  # else the next run finds it complete and fails here again
             fail(f"{f}: the sha256 does not match the published one (the file was removed)", "run the setup again")
-    hip = pc.get("backend") == "hip"
-    vexe = qfn_vision_exe(hip)
-    src = S.source_hash(QFN_VISION_SRC)
-    vmeta = read_json(QFN_VSTAMP)
-    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
-        if not compile_vision_qfn(pc, meta, llama, src):
-            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
-                 f"{ME} --setup --rebuild tries again")
-            return None
+    vexe = qfn_vision_reader(a, pc, meta, llama)
+    if vexe is None:
+        return None
     ok(f"pictures: ON - {vexe} with {got[0].name} ({m['download_gb']:.1f} GB on the SSD); it starts when the first "
        f"picture arrives, on {QFN_VISION['elastic_mib']} MiB the engine lends it, and stops "
        f"{QFN_VISION['elastic_idle_s']:.0f} s after the last one")
@@ -9455,8 +9463,8 @@ def set_up_qfn(a, prev: dict) -> Path | None:
 # ------------------------------------------------------------------------------------------------ Qwen4 on saguaro-qfn
 # The Qwen4 family (tools/qwen4/models.json, tools/qwen4_fit.py) on QFN's engine: the qwen4exp graph.  No GGUF is
 # published, so the files are made on this PC from Qwen's own repo (tools/qwen4_dayone.py: download, convert with
-# llama.cpp PR 33626, quantize); a GGUF of the user's own (--gguf-dir) is used in place.  Text only: llama.cpp has no
-# Qwen4 vision tower yet.  The config is QFN's family with the model in its installer record (qwen4_model / quant).
+# llama.cpp PR 33626, quantize); a GGUF of the user's own (--gguf-dir) is used in place.  Pictures on the runtime path: unsloth's
+# mmproj-F16 (a qwen3vl_merger tower) read by vision-qfn, its rows into the driver (GENI).  The config is QFN's family with the model in its installer record (qwen4_model / quant).
 QWEN4_DAYONE = ROOT / "tools" / "qwen4_dayone.py"
 
 
@@ -9465,7 +9473,7 @@ def qwen4_about() -> str:
     return ("Qwen's Qwen4-35B-A3B (MoE, 3B active a token, plus a 20B n-gram table kept in RAM) on saguaro-qfn, in "
             "unsloth's GGUFs (UD-IQ1_M 22 GB to UD-Q8_K_XL 62 GB with the table; UD-Q4_K_XL, 36 GB, the default): one "
             "GPU - the experts that do not fit computed on the CPU (UD-IQ2_XXS fits a 16 GB card whole); NVIDIA and "
-            "AMD on Linux; thinking levels and tool calls, up to a 1M context; text only for now. Qwen4-27B (dense) "
+            "AMD on Linux; thinking levels, tool calls and pictures, up to a 1M context. Qwen4-27B (dense) "
             "and a Flash-sized Qwen4 when released. Released: " + (", ".join(rel) if rel else "none yet") + ".")
 
 
@@ -9691,13 +9699,49 @@ def qwen4_engine_path(m: str, files: list) -> dict:
     return info
 
 
+QWEN4_VISION_CPU_TOKENS = 576                     # (a picture on the CPU reader: at most 24 x 24 cells, mmproj's 768 px)
+QWEN4_VISION_GPU_TOKENS = 1024
+
+
+def qwen4_vision_block(vexe: Path, mmproj: Path, files: list, pc: dict, cards: list) -> dict:
+    """The config's "vision" entry for a runtime-path Qwen4: the picture reader (vision-qfn) with the model's mmproj and
+    its first shard (vocabulary only).  The runtime driver lends no VRAM (no VLEND / --vram-elastic), so the reader is
+    resident: on a spare NVIDIA card the engine does not use ("cuda_device", the GPU reader), else on the CPU - the
+    engine's card keeps every byte for experts."""
+    used = {g["index"] for g in cards}
+    spare = [g for g in pc.get("gpus") or [] if g["index"] not in used]
+    if pc.get("backend") != "hip" and spare:
+        return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
+                "cuda_device": spare[0]["index"], "max_tokens": QWEN4_VISION_GPU_TOKENS}
+    return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": False,
+            "max_tokens": QWEN4_VISION_CPU_TOKENS}
+
+
+def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None, path: str) -> Path | None:
+    """Step 8: the picture reader for a Qwen4 whose mmproj is here (the setup downloads it only while pictures are on):
+    vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, the compiled path
+    (no picture rows there yet), or a reader that did not compile."""
+    step(8, "images (the picture reader)")
+    if getattr(a, "no_vision", False):
+        ok("skipped (--no-vision): the model reads text only")
+        return None
+    if mmproj is None:
+        warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
+        return None
+    if path != "runtime":
+        warn("pictures run on the engine's runtime path only: the model reads text only")
+        return None
+    return qfn_vision_reader(a, pc, meta, llama)
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
-                       mmproj: Path | None = None) -> Path:
+                       mmproj: Path | None = None, vexe: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on one GPU (the experts that do not fit computed on the CPU), a dense model split across one
-    peer group with --split-gpus N (one conversation then), else "parallel" conversations.  No drafter, no pictures."""
+    peer group with --split-gpus N (one conversation then), else "parallel" conversations.  Pictures (runtime path, vexe:
+    the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).  No drafter."""
     step(9, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
@@ -9730,6 +9774,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
             args += ["--split-gpus", str(split_gpus)]
         if mtp is not None and e.get("drafting"):      # (the separate MTP GGUF, once the engine drafts with it)
             args += ["--mtp", str(mtp)]
+        if vexe is not None and mmproj is not None:    # (pictures: GENI requests let through)
+            args.append("--vision")
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
         if split_gpus and par > 1:
@@ -9764,6 +9810,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
+    if rt and vexe is not None and mmproj is not None:
+        cfg["vision"] = qwen4_vision_block(vexe, mmproj, files, pc, cards)
+        v = cfg["vision"]
+        ok(f"pictures: ON - {Path(v['exe']).name} with {mmproj.name}, resident " +
+           (f"on GPU {v['cuda_device']} (the engine's card keeps its VRAM)" if v.get("gpu") else
+            f"on the CPU (up to {v['max_tokens']} picture tokens; the engine's card keeps its VRAM)"))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
                         **({"mtp_file": str(mtp)} if mtp is not None else {}),
@@ -9801,7 +9853,9 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
     if f["where"] == "ssd":
         warn("most experts are read from the SSD as they route here: expect slow answers")
-    ok("text only: llama.cpp has no Qwen4 picture reader yet; no drafter yet")
+    ok("pictures: " + ("off (--no-vision)" if getattr(a, "no_vision", False) else
+                       "on (the picture tower, mmproj-F16, is downloaded with the model)" if e.get("pictures") else
+                       "not for this model yet") + "; no drafter yet")
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
@@ -9833,9 +9887,10 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
-            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6 (7, 8: no pictures, no drafter yet)
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
+    vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
-                              mmproj=mmproj)       # 9
+                              mmproj=mmproj, vexe=vexe)       # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen3.8-Flash-Next on a Mac

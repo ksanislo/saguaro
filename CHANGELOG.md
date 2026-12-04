@@ -33,11 +33,20 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   file takes. The compiled engine also takes Qwen4's 256-wide QSA indexer (4 / 8 / 16 heads) and a Qwen4 file's own PLE
   hash constants, so a Flash-Next-sized Qwen4 with PLE runs at Flash-Next's speed; its in-file MTP block builds the
   drafter (tools/mtp_from_gguf.py, `--mtp-hnorm stream`). tools/qwen4/ writes a synthetic Flash-sized Qwen4 and
-  cross-checks the two engine paths on it. Not on the runtime driver yet: Qwen4 MTP drafting, pictures.
+  cross-checks the two engine paths on it. Not on the runtime driver yet: Qwen4 MTP drafting.
 - **Qwen4-35B-A3B on saguaro-qfn:** unsloth's GGUFs (UD-IQ1_M to UD-Q8_K_XL, UD-Q4_K_XL the default), each the model
   plus its n-gram table kept in RAM; one GPU on the engine's runtime path; Qwen's template (compact thinking, xhigh /
-  high / low / off, tool turns) and `qwen4` tokenizer in the server; the MTP drafter downloaded, drafting and pictures
-  off for now. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
+  high / low / off, tool turns) and `qwen4` tokenizer in the server; the MTP drafter downloaded, drafting off for now.
+- **Qwen4-35B-A3B reads pictures:** the setup downloads its vision tower (unsloth's `mmproj-F16.gguf`) and writes a
+  `"vision"` entry: vision-qfn reads the picture (resident, on a spare NVIDIA card when the PC has one, else on the CPU,
+  so the engine's card keeps its VRAM) and the runtime driver puts its rows over the `<|image_pad|>` cells before the
+  hyper-connection streams start, with llama.cpp's rules for the rest - the PLE n-gram hash sees `ple.image_token_id`,
+  the attention and the QSA indexer's queries and pooled keys rotate at mtmd's interleaved M-RoPE positions
+  (sections 11 / 11 / 10), the text after a picture continues at `max(nx, ny)` past it. vision-qfn now stretches a Qwen
+  VL picture to its smart_resize size instead of padding it (the HF processor's and upstream llama.cpp's rule; the
+  pin padded pictures whose sides are not multiples of 32 - Qwen3.8-Flash-Next's pictures take it too) and opens a
+  GGUF whose pre-tokenizer the pin does not know. `tools/qwen4/vision_smoke.py` checks it through the server and
+  cross-checks the logits of a picture prompt against llama.cpp master. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.
