@@ -2718,8 +2718,10 @@ def qfn_isa_floor(archs, given: str | None = None) -> str | None:
     right on a box that builds for itself but pins nothing. On a CPU without AVX2 the setup says 'avx' (the
     reporter's Ivy Bridge hand-build used exactly -DSAGUARO_ISA_FLOOR=avx), and 'none' below AVX1; with AVX2 the
     host's native set stays (None: no flag, as every build before this).  `given` (--isa-floor) says it
-    directly: for building on one PC to run on an older one."""
-    if given:
+    directly: for building on one PC to run on an older one.  Its argparse default "auto" is NOT a floor
+    name: it means the probe below - passing it through would put -DSAGUARO_ISA_FLOOR=auto in the line,
+    and engines/qfn's CMakeLists FATAL_ERRORs anything but empty / avx / none."""
+    if given and given != "auto":
         return given
     if not archs or not all(int(a) < QF.SM75 for a in archs) or S.ARM:
         return None

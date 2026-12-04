@@ -748,6 +748,50 @@ class PascalBuild(unittest.TestCase):
         self.assertNotIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[0])          # (the probe alone: AVX2, no floor)
         self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=none", got[1])             # (--isa-floor none: said anyway)
 
+    def test_build_step_names_the_probe_not_auto(self):
+        """(the review's blocker) build_step passes the --isa-floor argparse DEFAULT through - "auto" is no floor
+        name: it must take the probe, never reach the line.  engines/qfn's CMakeLists FATAL_ERRORs anything but
+        empty / avx / none, so a -DSAGUARO_QFN_ISA_FLOOR=auto would kill the P40 box's --setup build at the engine
+        configure - and the probe itself is what the P40 box needs (its CPU has no AVX2)."""
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            build, stamp = root / "build", root / "build" / "MAYA-BUILD.json"
+            build.mkdir()
+            got = []
+
+            def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+                got.append(conf)
+                return None
+
+            quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok", "step")]
+            for q_ in quiet:
+                q_.start()
+            try:
+                with patch.object(maya, "BUILD", build), patch.object(maya, "STAMP", stamp), \
+                        patch.object(maya, "qfn_exe", return_value=build / "qfn" / "saguaro-qfn"), \
+                        patch.object(maya.S, "source_hash", lambda *x: "src-sha"), \
+                        patch.object(maya, "toolchain_for", return_value=("/usr/local/cuda-12.8/bin/nvcc", None)), \
+                        patch.object(maya, "pick_cmake", return_value="cmake"), \
+                        patch.object(maya, "cached_generator", return_value=None), \
+                        patch.object(maya, "venv_tool", return_value=None), \
+                        patch.object(maya, "toolkit_root_defs", return_value=[]), \
+                        patch.object(maya, "cuda_lib_dirs", return_value=[]), \
+                        patch.object(maya, "mem_gb", return_value=(256.0, 200.0)), \
+                        patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                        patch.object(maya.S, "cpu_avx1", lambda: True), \
+                        patch.object(maya.shutil, "which", return_value=None), \
+                        patch.object(maya, "cmake_steps", side_effect=fake_steps):
+                    maya.build_step(args(rebuild=True),                 # (args(): isa_floor="auto", the argparse default)
+                                    {"archs": [61, 61], "gpus": [{"index": 0, "vram_gb": 24.0},
+                                                                 {"index": 1, "vram_gb": 24.0}], "nvcc": None},
+                                    root / "llama", target=maya.QFN_TARGET)
+            finally:
+                for q_ in quiet:
+                    q_.stop()
+        conf = got[0]
+        self.assertIn("-DSAGUARO_QFN_ISA_FLOOR=avx", conf)               # (the probe: the Ivy Bridge floor, named)
+        self.assertFalse(any("SAGUARO_QFN_ISA_FLOOR=auto" in x for x in conf))   # ("auto" is never a floor name)
+
 
 class PascalDetection(unittest.TestCase):
     """issue #1 item 2: plan() gates the Pascal settings (SAGUARO_Q8_SM60 / SAGUARO_MTP_Q8_SM60) on the card
