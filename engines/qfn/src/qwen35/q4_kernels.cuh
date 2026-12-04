@@ -419,8 +419,8 @@ __global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const u
     constexpr int HD = 256;
     __shared__ __align__(16) float qs[G][HD];
     __shared__ float red[G][kChunkCells];
-    __shared__ float es[G][kChunkCells];
-    __shared__ int cid[kChunkCells];
+    __shared__ __align__(16) float es[kChunkCells][G];   // [cell][head]: a cell's G weights in G / 4 vector loads
+    __shared__ const uint8_t* recs[kChunkCells];         // each cell's record (kv_read once a cell, not once a value)
     const int c = blockIdx.x, tl = blockIdx.y / HKV, kvh = blockIdx.y % HKV;
     const int t = t0 + tl;
     const int n = nsel[t];
@@ -433,11 +433,11 @@ __global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const u
 #pragma unroll
     for (int g = 0; g < G; ++g) qs[g][j] = q[((size_t) t * H + kvh * G + g) * HD + j];
     const bool live = p0 + j < n;
-    cid[j] = live ? sel[(size_t) t * cap + p0 + j] : 0;
+    recs[j] = kv_read(kv, w, f, live ? sel[(size_t) t * cap + p0 + j] : 0, n_kv);
     __syncthreads();
     float s[G];
     if (live) {
-        kv_qk_g<G>(qs, kv_read(kv, w, f, cid[j], n_kv), f, kvh, HD, s);
+        kv_qk_g<G>(qs, recs[j], f, kvh, HD, s);
 #pragma unroll
         for (int g = 0; g < G; ++g) s[g] *= scale;
     } else {
@@ -462,7 +462,7 @@ __global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const u
 #pragma unroll
     for (int g = 0; g < G; ++g) {
         const float e = live ? expf(s[g] - mx[g]) : 0.f;
-        es[g][j] = e;
+        es[j][g] = e;
         red[g][j] = e;
     }
     __syncthreads();
@@ -476,10 +476,14 @@ __global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const u
     float acc[G];
 #pragma unroll
     for (int g = 0; g < G; ++g) acc[g] = 0.f;
+#pragma unroll 4
     for (int k = 0; k < nn; ++k) {
-        const float v = kv_at(kv_read(kv, w, f, cid[k], n_kv), f, f.v, f.vs, kvh, HD, j);
+        const float v = kv_at(recs[k], f, f.v, f.vs, kvh, HD, j);
+        float ek[G];
 #pragma unroll
-        for (int g = 0; g < G; ++g) acc[g] += es[g][k] * v;
+        for (int g = 0; g < G; g += 4) *(float4*) &ek[g] = *(const float4*) &es[k][g];
+#pragma unroll
+        for (int g = 0; g < G; ++g) acc[g] += ek[g] * v;
     }
 #pragma unroll
     for (int g = 0; g < G; ++g) {
