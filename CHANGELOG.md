@@ -27,6 +27,11 @@ Qwen4 pipelines several conversations through the cards of a split, drafts faste
 - **Pictures on the Mac** (community contribution): vision-qfn built against the Metal libllama with mtmd; the setup downloads the tower.
 - **Context that grows in steps on the Mac:** 32K, 64K, 128K, ... each with its own expert placement - short chats keep every expert on the GPU
   (UD-Q4_K_XL on an M2 Max 32 GB: 48.0 tokens/s at a short chat, was 38.7); UD-Q4_K_XL at 256K is offered with a swap warning.
+- **Picture conversations saved on the Mac:** a conversation with pictures is saved to `var/sessions` after its turn and
+  by SAVE, and comes back after a restart. Its next turn reuses it only when the request has the same pictures in the
+  same places; otherwise reading starts at the first picture that differs. Files without pictures do not change. A file
+  with pictures uses a new version, which older builds refuse. (M2 Max, UD-IQ3_XXS: a 1,813-token conversation with a
+  picture read back from disk in 0.1 s, then 25 new tokens read, against 3.0 s to read it all again.)
 
 **Inkling 2 Mini (Mac)**
 - **Prompt reading about 3.4x faster** (community contribution): 64x32 matrix-unit tiles for the dense and expert products, attention on the

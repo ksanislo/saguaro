@@ -192,16 +192,10 @@ FilePlan plan_of(const std::string& first) {
 }
 
 // ------------------------------------------------------------------------------------------------ pictures
-/// One picture of a conversation (--vision): its cells, vision-qfn's grid (row i at x = i % nx, y = i / nx) and the key a
-/// held conversation is matched by.  Positions as llama.cpp's mtmd for Qwen4-35B-A3B (IMROPE): cell i at the picture's
-/// first position p takes (t, y, x) = (p, p + i / nx, p + i % nx); the text after it continues at p + max(nx, ny).
-struct Pic {
-    int64_t start = 0, n = 0;
-    int32_t nx = 0, ny = 0;
-    uint64_t key = 0;
-    int64_t npos() const { return std::max(nx, ny); }
-    bool operator==(const Pic& o) const { return start == o.start && n == o.n && nx == o.nx && ny == o.ny && key == o.key; }
-};
+/// One picture of a conversation (q4s::Pic, saved with it).  Positions as llama.cpp's mtmd for Qwen4-35B-A3B (IMROPE):
+/// cell i at the picture's first position p takes (t, y, x) = (p, p + i / nx, p + i % nx); the text after it continues
+/// at p + max(nx, ny).
+using q4s::Pic;
 
 /// A GENI request's pictures in prompt order and their rows (n_embd floats each).
 struct PicReq {
@@ -890,7 +884,6 @@ struct Serve {
         std::vector<float> lg;
         int32_t lg_pick = -1;
         int64_t lg_at = -1;
-        std::vector<Pic> pics;
         uint64_t bytes() const { return snap.bytes() + lg.size() * 4; }
     };
     std::vector<Parked> parked;
@@ -1009,27 +1002,11 @@ struct Serve {
     /// The place a held conversation (tokens t, points, pictures, a cut answer's lg_at) continues ids from: its end, a
     /// restore point, or (a cut answer) exactly ids.  Its pictures must be the request's (want) up to there: past the first
     /// one that is not, only the points at or before it count.
-    static int64_t place_in(const std::vector<int32_t>& t, const std::vector<q4s::Point>& pts, const std::vector<Pic>& pics,
-                            int64_t lg_at, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
-        if (t.empty()) return 0;
-        const int64_t end = (int64_t) t.size();
-        int64_t lim = end;
-        for (const Pic& h : pics)
-            if (h.start < lim && std::find(want.begin(), want.end(), h) == want.end()) lim = h.start;
-        if (lim == end) {
-            if (lg_at == end && q4s::same_tokens(t, ids)) return lg_at;
-            return q4s::best_place(t, end, q4s::point_pos(pts), ids);
-        }
-        int64_t best = 0;
-        for (const q4s::Point& p : pts)
-            if (p.pos > best && p.pos <= lim && p.pos < end && q4s::prefix_ok(t, p.pos, ids)) best = p.pos;
-        return best;
-    }
     static int64_t place_of(const Sess& ss, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
-        return place_in(ss.live, ss.points, ss.pics, ss.lg_at, ids, want);
+        return q4s::place_in(ss.live, q4s::point_pos(ss.points), ss.pics, ss.lg_at, ids, want);
     }
     static int64_t place_of(const Parked& p, const std::vector<int32_t>& ids, const std::vector<Pic>& want) {
-        return place_in(p.snap.tokens, p.snap.points, p.pics, p.lg_at, ids, want);
+        return q4s::place_in(p.snap.tokens, q4s::point_pos(p.snap.points), p.snap.pics, p.lg_at, ids, want);
     }
     /// A --session-dir file now belongs to session s alone (the others make new files at their next save).
     void own_file(int s, const std::string& f) {
@@ -1076,7 +1053,7 @@ struct Serve {
         }
         p.snap.tokens = ss.live;
         p.snap.points = ss.points;
-        p.pics = ss.pics;
+        p.snap.pics = ss.pics;
         p.file = ss.file;
         p.used = ++park_clock;
         if (ss.lg_at == (int64_t) ss.live.size()) {
@@ -1099,14 +1076,14 @@ struct Serve {
     }
 
     /// A conversation into session s, standing at `at` (its end or one of its points).
-    bool load_snap(int s, q4s::Snap&& sn, int64_t at, std::vector<Pic> pics = {}) {
+    bool load_snap(int s, q4s::Snap&& sn, int64_t at) {
         Sess& ss = E.sess[(size_t) s];
         if (!E.room((int64_t) sn.tokens.size() + 1)) return false;   // (a K/V step up first, when it is longer)
         E.clear_seq(s);
         if (!E.load_state(s, sn.state)) return false;
         ss.live = std::move(sn.tokens);
         ss.points = std::move(sn.points);
-        ss.pics = std::move(pics);
+        ss.pics = std::move(sn.pics);
         E.dft_reset(s);
         if (at < (int64_t) ss.live.size() && !E.roll_to(s, at)) return false;
         return true;
@@ -1117,10 +1094,6 @@ struct Serve {
         if (!folder) return;
         Sess& ss = E.sess[(size_t) s];
         if (ss.live.empty() || ((int64_t) ss.live.size() < o.cache_min_tokens && ss.file.empty())) return;
-        if (!ss.pics.empty()) {   // (the file keeps no picture layout yet: a conversation with pictures stays in RAM only)
-            std::fprintf(stderr, "saguaro serve: session dir: a conversation with pictures is not saved to disk (RAM only)\n");
-            return;
-        }
         const auto t0 = Clock::now();
         q4s::Folder::Job j;
         try {
@@ -1131,6 +1104,7 @@ struct Serve {
         }
         j.snap.tokens = ss.live;
         j.snap.points = ss.points;
+        j.snap.pics = ss.pics;
         if (ss.file.empty()) ss.file = q4s::Folder::new_name();
         own_file(s, ss.file);
         j.name = ss.file;
@@ -1156,7 +1130,7 @@ struct Serve {
         std::string fname;
         if (folder) {
             int64_t a = 0;
-            fname = folder->best(ids, a);
+            fname = folder->best(ids, want, a);
             offer(3, 0, a);
         }
         where = "none";
@@ -1174,7 +1148,7 @@ struct Serve {
             parked_bytes -= p.bytes();
             displace(s, ids, want);
             const uint64_t pb = p.snap.bytes();
-            if (!load_snap(s, std::move(p.snap), at, std::move(p.pics))) {
+            if (!load_snap(s, std::move(p.snap), at)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: a parked conversation did not load; read again\n");
                 return 0;
             }
@@ -1205,6 +1179,7 @@ struct Serve {
         const double read_ms = ms_since(t0);
         q4s::sess_note("read", sn.tokens.size(), sn.bytes(), read_ms, "request");
         const uint64_t total = sn.tokens.size(), sb = sn.bytes();
+        const size_t npics = sn.pics.size();
         displace(s, ids, want);
         if (!load_snap(s, std::move(sn), at)) {
             std::fprintf(stderr, "saguaro serve: session dir: %s did not load; the prompt is read again\n", fname.c_str());
@@ -1213,8 +1188,8 @@ struct Serve {
         E.sess[(size_t) s].file = fname;
         own_file(s, fname);
         const double ms = ms_since(t0);
-        std::fprintf(stderr, "saguaro serve: read back a saved conversation of %llu tokens (continued at %lld) in %.1f s\n",
-                     (unsigned long long) total, (long long) at, ms / 1000.0);
+        std::fprintf(stderr, "saguaro serve: read back a saved conversation of %llu tokens, %zu picture(s) (continued at %lld) in "
+                     "%.1f s\n", (unsigned long long) total, npics, (long long) at, ms / 1000.0);
         q4s::sess_note("restored", (uint64_t) at, sb, ms, "disk");
         char t[64];
         std::snprintf(t, sizeof t, " (%.1f s onto the GPU)", ms / 1000.0);
@@ -1255,7 +1230,6 @@ struct Serve {
         Sess& ss = E.sess[0];
         if (save) {
             if (ss.live.empty()) return refuse("invalid", "no complete session to save");
-            if (!ss.pics.empty()) return refuse("invalid", "a conversation with pictures is not saved to a file yet");
             q4s::Snap sn;
             try {
                 if (!E.get_state(s, sn.state, false)) return refuse("memory", "the sequence state could not be copied");
@@ -1264,6 +1238,7 @@ struct Serve {
             }
             sn.tokens = ss.live;
             sn.points = ss.points;
+            sn.pics = ss.pics;
             uint64_t bytes = 0;
             std::string err;
             if (!q4s::write_file(path, ident, (uint32_t) E.n_ctx, sn, bytes, err)) return refuse("io", err);
