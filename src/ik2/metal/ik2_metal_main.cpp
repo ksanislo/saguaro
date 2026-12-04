@@ -137,7 +137,19 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
     }).detach();
     const std::vector<int> stops = {200006, 199999};   // (the GGUF's eos and Inkling 2's <|endoftext|>)
     std::vector<int> hist;                             // the tokens the engine's state holds, in order
-    size_t prompt_end = SIZE_MAX;                      // where the last request's prompt ended in hist (its answer after)
+    // restore points at the prompts' ends (SAGUARO_IK2_POINTS, default 2, 0 none): a next turn that leaves the history
+    // past one, beyond trim_to's records (the client drops the thinking), reads on from the deepest instead of from 0;
+    // a resume's point (a few tokens into the answer: a thinking budget's close) is replaced by the next, not kept
+    struct Point {
+        metal::Engine::Snap e;
+        std::vector<uint8_t> d;
+        bool resume = false;
+        size_t bytes() const { return e.b.size() + d.size(); }
+    };
+    std::vector<Point> pts;
+    const char* pe = std::getenv("SAGUARO_IK2_POINTS");
+    const size_t max_pts = (size_t) std::max(0, pe ? std::atoi(pe) : 2);
+    auto pts_bytes = [&]() { size_t n = 0; for (const Point& q : pts) n += q.bytes(); return n; };
     for (;;) {
         std::string line;
         {
@@ -180,25 +192,35 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         g_cancel = false;
         g_busy = true;
         const double t0 = now_s();
-        // the state continues where the new prompt extends what it holds by at least one token; a prompt that ends
-        // inside the history (a thinking budget's close after a window ran on) goes back to it where the records reach
+        // the state continues where the new prompt extends what it holds by at least one token; a prompt that leaves
+        // the history goes back to it where trim_to's records reach, else to the deepest restore point before it
         size_t L = 0;
         while (L < hist.size() && L < ids.size() && hist[L] == ids[L]) ++L;
         if (L == ids.size() && L > 0) --L;   // (at least one token to read: its logits)
-        const char* went = nullptr;   // (a prompt inside the history: how it was met, logged after the read)
-        const size_t past = L < hist.size() ? hist.size() - L : 0;
+        const size_t held = hist.size(), match = L;
+        const char* how = hist.empty() ? "new" : L == hist.size() ? "extends" : nullptr;
         if (L < hist.size()) {
             static const bool trim = !std::getenv("SAGUARO_IK2_TRIM") || std::atoi(std::getenv("SAGUARO_IK2_TRIM"));
+            const Point* best = nullptr;
+            for (const Point& q : pts)
+                if (q.e.pos > 0 && (size_t) q.e.pos <= L && (!best || q.e.pos > best->e.pos)) best = &q;
             if (L > 0 && trim && eng.trim_to((int) L)) {
-                hist.resize(L);
-                went = "went back to it";
+                how = "went back to it (records)";
+            } else if (best) {
+                eng.snap_load(best->e);
+                if (sp && sp->dr) sp->dr->snap_load(best->d, best->e.pos);
+                if (sp) sp->pend_n = 0;   // (the pending taps are of positions past it)
+                L = (size_t) best->e.pos;
+                how = "went back to a restore point";
             } else {
-                if (L >= prompt_end) went = "past the records: read again from the start";   // (a resume, not a new one)
                 eng.reset();
-                hist.clear();
                 L = 0;
+                how = "no restore point before it: read from the start";
             }
+            hist.resize(L);
         }
+        const bool resume = !pts.empty() && match > (size_t) pts.back().e.pos && ids.size() - match <= 16;
+        pts.erase(std::remove_if(pts.begin(), pts.end(), [&](const Point& q) { return (size_t) q.e.pos > L; }), pts.end());
         const int cached = (int) L;
         bool cancelled = false;
         double read_ms = 0;
@@ -217,9 +239,19 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
                         (p0 - L) / std::max(1e-3, ms / 1e3), cached, p0 - L, read_ms);
             std::fflush(stdout);
         }
-        if (went)
-            std::fprintf(stderr, "ik2-metal: the prompt ends %zu tokens inside the history, %s (%zu tokens read in "
-                         "%.0f ms)\n", past, went, ids.size() - L, read_ms);
+        if (!cancelled && max_pts > 0 && (pts.empty() || (size_t) pts.back().e.pos < ids.size())) {
+            if (sp) sp->flush();   // (the drafter's rings hold every prompt position before the point)
+            if (!pts.empty() && pts.back().resume) pts.pop_back();
+            if (pts.size() >= max_pts) pts.erase(pts.begin());   // (the shallowest goes)
+            pts.emplace_back();
+            pts.back().resume = resume;
+            eng.snap_save(pts.back().e);
+            if (sp && sp->dr) sp->dr->snap_save(pts.back().d, pts.back().e.pos);
+        }
+        // (one line a turn: what was reused and how, what was read)
+        std::fprintf(stderr, "ik2-metal: prompt %zu tokens, history %zu, same for %zu: %s; reused %zu, read %zu in %.0f "
+                     "ms; restore points %zu, %.1f MB\n", ids.size(), held, match, how, L, ids.size() - L, read_ms,
+                     pts.size(), pts_bytes() / 1e6);
         if (cancelled) {
             std::printf("DONE 0 %zu %.1f 0 cancel 0 0 %d 0 0\n", ids.size(), (now_s() - t0) * 1e3, cached);
             std::fflush(stdout);
@@ -228,7 +260,6 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
         }
         std::mt19937_64 rng(seed >= 0 ? (uint64_t) seed : std::random_device{}());
         // (drafting for this request: spec=1 asks for none; the lookup's history the prompt; its noise a draw of rng)
-        prompt_end = ids.size();
         const bool req_spec = spec_on && spec_key != 1;
         const int req_wmax = spec_key >= 2 ? std::min(spec_key, metal::kWin) : metal::kWin;
         const uint64_t salt = req_spec ? rng() : 0;
