@@ -801,6 +801,7 @@ def cmd_compare(a) -> int:
         _meta, runs = QK.read_run(rdir)
         all_rows, all_pos = [], []
         res = {}
+        skipped = [pr["name"] for pr in setp["prompts"] if pr["name"] not in runs]
         print(f"\nrun {rdir.name}")
         print(HDR)
         for pr in setp["prompts"]:
@@ -835,6 +836,8 @@ def cmd_compare(a) -> int:
                       f"handling, or pin --ref-offset (now {shift})")
             all_rows += kept
             all_pos += pos
+        if skipped:   # nit 10: a --only run (or one that answered fewer prompts) compares less than the
+            print(f"    not in this run, skipped: {', '.join(skipped)}")   # set - say so, not a clean shorter table
         res["ALL"] = summarize(all_rows, all_pos) if all_rows else None
         print(print_line("ALL", res["ALL"]) if all_rows else "ALL: nothing scored")
         if a.buckets and all_rows:
