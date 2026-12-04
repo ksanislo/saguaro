@@ -75,6 +75,8 @@ def main() -> int:
     ap.add_argument("--no-plain", action="store_true", help="skip the arm without the MTP block (speed only)")
     ap.add_argument("--extra", default="", help="more engine args, space-separated")
     ap.add_argument("--batch", type=int, default=0, help="N >= 2: the check with N conversations decoding together")
+    ap.add_argument("--pipe-ab", action="store_true", help="--batch on a split: the reference also with the pipelined "
+                    "windows off (SAGUARO_Q36_PIPE=0), texts and speed compared")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     prompts = json.loads(PROMPTS.read_text())
@@ -187,6 +189,16 @@ def batch_check(a, prompts: dict, env: dict, flag: str, drafts: list) -> int:
     print(f"[batch {a.batch}] reference (no drafts in the batch): {rt:.1f} tok/s together; "
           + ", ".join(f"slot {s}: {len(r['tokens'])} tokens ({r['finish']})" for s, r in enumerate(ref["slots"])), flush=True)
     ok = True
+    if a.pipe_ab:   # the same without the pipelined windows: the texts must be the same, the speed is the point
+        eng = Engine(cmd, {**env, "SAGUARO_Q36_MTP_BATCH_MAX": "0", "SAGUARO_Q36_PIPE": "0"})
+        npp = eng.batch(conv, a.n)
+        eng.close()
+        nt, _ = together_rate(npp["slots"])
+        same = all(x["tokens"] == y["tokens"] for x, y in zip(ref["slots"], npp["slots"]))
+        firsts = [first_diff(y["tokens"], x["tokens"]) for x, y in zip(ref["slots"], npp["slots"])]
+        print(f"  pipelined windows: {rt:.1f} tok/s together vs {nt:.1f} without ({rt / nt if nt else 0:.2f}x); texts "
+              + ("identical" if same else "DIFFER (first differences " + ", ".join(str(f) for f in firsts) + ")"), flush=True)
+        ok = ok and same
     for d in drafts:
         eng = Engine(cmd, {**env, "SAGUARO_Q36_MTP_BATCH_DRAFTS": str(d)})
         got = eng.batch(conv, a.n)

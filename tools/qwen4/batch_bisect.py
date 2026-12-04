@@ -93,6 +93,7 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=16384)
     ap.add_argument("--n", type=int, default=64)
     ap.add_argument("--prompt", type=int, default=600, help="prompt tokens (random ids)")
+    ap.add_argument("--extra", default="", help="more engine args for every arm, e.g. \"--split-gpus 4\"")
     ap.add_argument("--arms", default="base,noturn,kvf32,novmm,nopark,nomtpb,rw0,fixed,nograph,all")
     ap.add_argument("--timeout", type=float, default=120.0)
     a = ap.parse_args()
@@ -106,7 +107,7 @@ def main() -> int:
         env = dict(os.environ, SAGUARO_NO_LARGEPAGES="1", **envx)
         if a.gpu is not None:
             env["CUDA_VISIBLE_DEVICES"] = env["HIP_VISIBLE_DEVICES"] = a.gpu
-        cmd = [a.exe, "--serve", "--native", a.model, "--max-context", str(a.ctx), "--batch", "2"] + extra
+        cmd = [a.exe, "--serve", "--native", a.model, "--max-context", str(a.ctx), "--batch", "2"] + extra + a.extra.split()
         print(f"== {arm}: {' '.join(f'{k}={v}' for k, v in envx.items())} {' '.join(cmd)}", flush=True)
         eng = QS.Engine(cmd, env)
         res = []
