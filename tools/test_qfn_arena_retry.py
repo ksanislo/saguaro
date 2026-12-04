@@ -32,6 +32,24 @@ class ArenaWait(unittest.TestCase):
         self.assertIn("just-exited process", body)                   # (the wait says so out loud, the #1 story)
         self.assertIn("free VRAM rising", body)                      # (the rising trend is logged too)
 
+    def test_the_told_flag_is_set_after_the_first_line(self):
+        """(the review's second blocker) the loop's `told` flag must actually be SET after the first line: it is
+        what makes that line print once instead of every 500 ms, makes the rising line reachable, and - the part
+        a GPU test sees - arms the `free room stopped rising` break, so a live holder (an idle ComfyUI) ends the
+        wait in a second instead of after the full 20 s.  And the arrival line's seconds are timed at the print,
+        after the sleep and the successful malloc, not from the stale top-of-loop reading."""
+        m = re.search(r"static cudaError_t arena_malloc_wait\(void\*& ptr, uint64_t bytes, const char\* who\)"
+                      r"\s*\{(.*?)\n\}", SRC, re.S)
+        body = m.group(1)
+        self.assertRegex(body, r"if \(!told\) \{")                       # (the first print is a block...)
+        self.assertIn("told = true;", body)                              # (...and it raises the flag)
+        self.assertLess(body.index("out of memory at the start"),       # (the flag goes up right after the
+                        body.index("told = true;"))                      #  first line, in that print's block)
+        self.assertRegex(body, r"if \(waited > 20\.0 \|\| \(told && free_b <= last_free\)\) break")
+        arrival = body[body.index("the memory arrived"):]
+        self.assertIn("steady_clock::now() - t0", arrival[:400])         # (timed at the line, not the stale `waited`)
+        self.assertNotIn(", waited)", arrival[:400])
+
     def test_the_weight_arena_site_waits(self):
         """the one-card layout's arena: a first cudaMalloc, and only an out-of-memory answer goes through the
         wait before the failure line and its HIP /dev/kfd special case."""

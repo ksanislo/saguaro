@@ -2854,12 +2854,14 @@ static cudaError_t arena_malloc_wait(void*& ptr, uint64_t bytes, const char* who
         if (cudaMemGetInfo(&free_b, &total_b) != cudaSuccess) cudaGetLastError();
         const double waited = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (waited > 20.0 || (told && free_b <= last_free)) break;   // 20 s spent, or the room stopped coming
-        if (!told)
+        if (!told) {
             std::fprintf(stderr, "saguaro generate: %s: out of memory at the start (%llu MiB needed, %llu "
                                  "MiB free so far): waiting up to 20 s for the driver to finish freeing a "
                                  "just-exited process's memory ...\n", who,
                          (unsigned long long) (bytes >> 20), (unsigned long long) (free_b >> 20));
-        else if (free_b > last_free)
+            told = true;                                       // (said once; from here the break above can fire
+                                                               //  and the rising line below is the one that talks)
+        } else if (free_b > last_free)
             std::fprintf(stderr, "saguaro generate: %s: free VRAM rising: %llu -> %llu MiB, still waiting "
                                  "(%.0f s so far)\n", who, (unsigned long long) (last_free >> 20),
                          (unsigned long long) (free_b >> 20), waited);
@@ -2868,8 +2870,8 @@ static cudaError_t arena_malloc_wait(void*& ptr, uint64_t bytes, const char* who
         (void) cudaGetLastError();                                  // the failed malloc's status, then retry
         const cudaError_t again = cudaMalloc(&ptr, (size_t) bytes);
         if (again == cudaSuccess) {
-            std::fprintf(stderr, "saguaro generate: %s: the memory arrived after %.1f s - allocated\n",
-                         who, waited);
+            std::fprintf(stderr, "saguaro generate: %s: the memory arrived after %.1f s - allocated\n", who,
+                         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
             return cudaSuccess;
         }
         if (again != cudaErrorMemoryAllocation) return again;       // not OOM anymore: the caller names it
