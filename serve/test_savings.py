@@ -120,7 +120,8 @@ class OfferedFamilies(unittest.TestCase):
                  "hy4": [maya.HY4_MODEL_NAME],
                  "ling": [maya.LING_MODEL_NAME],
                  "ik2": [maya.IK2_MODEL_NAME],
-                 "ernie": [maya.ERNIE_MODEL_NAME]}
+                 "ernie": [maya.ERNIE_MODEL_NAME],
+                 "qwen4": [maya.Q4F.model(k)["name"] for k in maya.Q4F.released()]}   # (a setup family since 1.2.9)
         return maya, qfn, names
 
     def test_every_offered_family_resolves_to_exactly_its_own_entry(self):
@@ -133,7 +134,7 @@ class OfferedFamilies(unittest.TestCase):
         #  and ernie theirs a source behind it, the REPORT's table has each figure's URL and date)
         own = {"glm": "glm-5.3-flash", "deepseek": "deepseek-v4.1-flash", "minimax": "minimax-m3.1-flash",
                "qfn": "qwen3.8-flash", "hy4": "hy4-flash", "ik2": "inkling-2-mini",
-               "ling": "ling-3.2-air", "ernie": "ernie-5.5-flash-preview"}
+               "ling": "ling-3.2-air", "ernie": "ernie-5.5-flash-preview", "qwen4": "qwen4-35b-a3b"}
         for fam, entry in own.items():
             for name in names[fam]:
                 fits = [n for n, p in doc["prices"].items() if re.search(p["match"], name, re.I)]
