@@ -2538,6 +2538,10 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
 | `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
 | `SAGUARO_Q36_READ_WINDOWS` | 1 | decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
+| `SAGUARO_Q36_READ_SHARE` | 0.25 | beside a prompt read, the decoding slots' windows run until they had this share of the time the last chunk took (0 to 4; 0: `SAGUARO_Q36_READ_WINDOWS` windows a chunk only) |
+| `SAGUARO_Q36_READ_GAP_MS` | 0 | the read runs at least this long between two bursts of those windows (a window waits behind a split's pipelined chunks in flight: a burst now and then drains the pipeline less often) |
+| `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
+| `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
 | `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead) |
 | `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |
