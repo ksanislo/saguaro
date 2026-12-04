@@ -2,8 +2,9 @@
 
 The reporter runs Qwen3.8-Flash-Next (Q8_0, 256K, 24/24 layer split) on two P40s (capped at 125 W) in a
 container, on a pair of Xeon E5-2697 v2 (AVX1 only), building the engine by hand. Everything they hit is
-addressed below; each numbered item is its own commit. **Nothing in this branch ran on a GPU** — every test
-module run here is CPU-only; the GPU tests the branch needs are listed for the manager at the end.
+addressed below; each numbered item is its own commit, and the code review's two blockers got their own fix
+commits (see "Review fix pass"). **Nothing in this branch ran on a GPU** — every test module run here is
+CPU-only; the GPU tests the branch needs are listed for the manager at the end.
 
 ## The items, one commit each
 
@@ -72,28 +73,60 @@ module run here is CPU-only; the GPU tests the branch needs are listed for the m
    switches (name the architectures for a cross-build — toolkit rules follow the named list; say the ISA
    floor directly) — plus a "Building without the setup" note in the common-stops list.
 
+## Review fix pass (REVIEW-RESULT.md: verdict FIX-FIRST → both blockers fixed)
+
+The review of f670c18..bb324e9 found two real bugs on top of the nine items; both are fixed, each committed
+with a test that provably fails on the old code. CPU-only again — no GPU in this pass either.
+
+- **Blocker 1 (44d891f6e): `--isa-floor`'s default `auto` reached the engine configure.** `qfn_isa_floor`
+  returned its `given` argument verbatim and the argparse default is `"auto"` — on the all-sm_61 path (the
+  reporter's box) that became `-DSAGUARO_QFN_ISA_FLOOR=auto`, and engines/qfn's guard
+  (engines/qfn/CMakeLists.txt:45-46) FATAL_ERRORs anything but empty / `avx` / `none`: the hand-off
+  command below (#4) would have died at the engine configure, and the `cpu_avx1` probe — item 1's whole
+  fix — never ran on the setup path. `"auto"` now means the probe. The new test drives `build_step` with
+  the argparse default over a mocked P40 pair (the gap the 168 green had: none called `build_step`): the
+  configure line carries `-DSAGUARO_QFN_ISA_FLOOR=avx`, never `=auto`; reverting the fix makes the test
+  print the exact bad flag.
+- **Blocker 2 (de27c5da1): the arena wait never armed its own early stop.** `arena_malloc_wait` declared
+  its `told` flag and never set it — the "room stopped rising" break could never fire (the full 20 s even
+  against a live holder, the reporter's idle ComfyUI), the first OOM line printed every 500 ms, and the
+  "free VRAM rising" line was unreachable; the old test's regexes passed regardless. The first print's
+  block now raises the flag; the same pass times the "the memory arrived after N s" line at the print
+  (it printed a reading up to one sleep stale). The grown test catches the whole shape.
+- **Nits (c6abb2305):** a `--cuda-arch` typo refuses in one line (build.sh's wording is the model; no
+  ValueError traceback); the bench's container phrasing stays off Windows boxes (`proc_said` gained
+  `container=False`); the last "Pascal second class" comment outside the kept history files (the Windows
+  saguaro-ling one at CMakeLists.txt:1413) is reworded. Left as the review left them: the two-token
+  `--session-dir` engine-arg convention and the extractor's comment-join artifact.
+
 ## CPU tests run on this branch (one module at a time; no GPU)
 
 - `tools/test_qfn_build_sh.py` (new) — 9 OK: fake nvcc 13.1 / 12.8 drive the `--cuda` / `--arch` pairs
   (refusal text and the 12.x pointer, the 12.8 pair passing the gate, mixed lists, folder-or-binary
   `--cuda`, bad arch, `--help`, the header note).
-- `tools/test_setup_qfn.py` — 168 OK (grew PascalBuild's floor checks, PascalDetection for the detection
-  question, ReportHandMadeEngine for item 3, the `--cuda-arch` / `--isa-floor` wiring, and the item 8
-  wording assertions).
+- `tools/test_setup_qfn.py` — 169 OK (grew PascalBuild's floor checks, PascalDetection for the detection
+  question, ReportHandMadeEngine for item 3, the `--cuda-arch` / `--isa-floor` wiring, the item 8
+  wording assertions, and the review pass: the build_step default-floor case and the `--cuda-arch`
+  typo refusal).
 - `tools/test_qfn_fit.py` 48, `tools/test_unified_memory.py` 7, `tools/test_maya_pascal.py` 4,
   `tools/test_qfn_cmake.py` 1, `tools/test_setup_buildlog.py` 6, `tools/test_setup_ds4.py`,
   `tools/test_ling_fit.py`, `tools/test_check_pre75.py`, `tools/test_ik2_kv_start.py`, `tools/test_maya_hip.py`
   64 — OK.
-- `tools/test_qfn_arena_retry.py` (new) — 3 OK: source checks that the wait exists with its 20 s bound /
-  500 ms period / rising-free condition and that both arena sites go through it only on an OOM answer.
+- `tools/test_qfn_arena_retry.py` (new) — 4 OK: source checks that the wait exists with its 20 s bound /
+  500 ms period / rising-free condition, that both arena sites go through it only on an OOM answer, and
+  (review pass) that the `told` flag is actually raised — the early stop, the once-said first line and the
+  arrival line's fresh timing all hang on it; it fails on the pre-fix source.
 - `tools/run_qfn_serve_tests.py test_session_tmp_clean` (new) — 8 OK: both tmp families, newer stays,
   `.session` stays, the freed-bytes line, a live shell holding a file (real /proc scan) not swept, the
   start path calling the sweep only with `--session-dir`, lazy deferred; `test_fatal_recovery` 13 OK.
 - `tools/test_bench.py` — 63 OK (the container naming pair, the exact quiet line, a visible pid taking its
-  comm).
-- Compiles / configures done as checks: `nvcc 13.1 -std=c++20 -c` of `generate.cpp` (0 errors),
-  `cmake -S . -B scratch/… -DSAGUARO_QFN=ON` configure with the floor var set (arch 75; the sm_61 + CUDA-13
-  configure is refused earlier, by check_pc, as it must be), `bash -n` on build.sh, `saguaro.py --help`.
+  comm, and the Windows pair from the review pass: the same unnamed row there says bare pid + MiB, no
+  container words).
+- Compiles / configures done as checks: `nvcc 13.1 -std=c++20 -c` of `generate.cpp` (0 errors, re-run after
+  the blocker 2 edit), `cmake -S . -B scratch/… -DSAGUARO_QFN=ON` configure with the floor var set (arch
+  75; the sm_61 + CUDA-13 configure is refused earlier, by check_pc, as it must be), and (review pass) a
+  `cmake -S engines/qfn` configure with `SAGUARO_ISA_FLOOR=avx` — done, where the reviewer's `=auto` died
+  at line 46; `bash -n` on build.sh, `saguaro.py --help`.
 
 ## GPU tests this branch needs (for the manager — deliberately not run here)
 
