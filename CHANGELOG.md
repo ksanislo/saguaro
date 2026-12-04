@@ -50,6 +50,21 @@ Based on 1.2.8. Draft of what is on dev since the 1.2.8 cut.
   n-gram table (its second file) stays in RAM, never VRAM; the experts that do not fit the card are computed on the
   CPU. Qwen's own chat template: thinking levels xhigh / high (default) / low / off, tool calls, `qwen4` tokenizer.
   MTP drafting while a conversation decodes alone. Not in yet: pictures, the BF16 files. Qwen4-27B and a Flash-sized Qwen4 are listed for their release.
+  cross-checks the two engine paths on it. Not on the runtime driver yet: Qwen4 MTP drafting.
+- **Qwen4-35B-A3B on saguaro-qfn:** unsloth's GGUFs (UD-IQ1_M to UD-Q8_K_XL, UD-Q4_K_XL the default), each the model
+  plus its n-gram table kept in RAM; one GPU on the engine's runtime path; Qwen's template (compact thinking, xhigh /
+  high / low / off, tool turns) and `qwen4` tokenizer in the server; the MTP drafter downloaded, drafting off for now.
+- **Qwen4-35B-A3B reads pictures:** the setup downloads its vision tower (unsloth's `mmproj-F16.gguf`) and writes a
+  `"vision"` entry: vision-qfn reads the picture (resident, on a spare NVIDIA card when the PC has one, else on the CPU,
+  so the engine's card keeps its VRAM) and the runtime driver puts its rows over the `<|image_pad|>` cells before the
+  hyper-connection streams start, with llama.cpp's rules for the rest - the PLE n-gram hash sees `ple.image_token_id`,
+  the attention and the QSA indexer's queries and pooled keys rotate at mtmd's interleaved M-RoPE positions
+  (sections 11 / 11 / 10), the text after a picture continues at `max(nx, ny)` past it. vision-qfn now stretches a Qwen
+  VL picture to its smart_resize size instead of padding it when the config says `"no_pad_resize": true` - Qwen4's
+  only (the HF processor's and upstream llama.cpp's rule; the pin pads pictures whose sides are not multiples of 32;
+  Qwen3.8-Flash-Next's pictures are read as before) - and opens a
+  GGUF whose pre-tokenizer the pin does not know. `tools/qwen4/vision_smoke.py` checks it through the server and
+  cross-checks the logits of a picture prompt against llama.cpp master. The dense 27B and a Flash-sized Qwen4 are listed for their release (`tools/qwen4_dayone.py` converts).
 - **The release check's one tools command now runs the card tests too:** `python -m unittest discover -s tools`
    skipped `tools/card_tests/` (a folder without an `__init__.py` is not discovered since 3.11), so its 154 tests -
    the four card checks, the page smoke, the DS4 W4A8 switch, the parking tools - passed only module by module.

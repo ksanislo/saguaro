@@ -3542,6 +3542,8 @@ class Vision:
         limit = Vision.token_limit(cfg)
         if limit:
             args += ["--max-tokens", str(limit)]
+        if cfg.get("no_pad_resize"):                    # Qwen4: pictures stretched to the smart_resize size, not padded
+            args.append("--no-pad-resize")
         if cfg.get("min_tokens"):                       # #767: mtmd's image_min_tokens (a hand-edited key)
             args += ["--min-tokens", str(cfg["min_tokens"])]
         if cfg.get("elastic") is True:                  # a cold picture waits on this start: warm up after the first one

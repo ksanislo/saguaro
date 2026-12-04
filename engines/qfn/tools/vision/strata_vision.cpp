@@ -87,6 +87,7 @@ int main(int argc, char** argv) {
 #endif
     std::string mmproj, model;
     bool gpu = false;
+    bool no_pad = false;        // --no-pad-resize: Qwen4's rule, pictures stretched to the smart_resize size (CMakeLists.txt)
     bool warmup_lazy = false;   // --warmup-lazy: the full warm-up runs after the first picture (the elastic encoder)
     int threads = 0, max_tokens = 0, min_tokens = 0;
     llama_flash_attn_type fa = LLAMA_FLASH_ATTN_TYPE_AUTO;
@@ -115,7 +116,8 @@ int main(int argc, char** argv) {
         else if (a == "--threads") threads = std::atoi(next().c_str());
         else if (a == "--max-tokens") max_tokens = std::atoi(next().c_str());
         else if (a == "--min-tokens") min_tokens = std::atoi(next().c_str());   // mtmd image_min_tokens (#767)
-        else if (a == "--warmup-lazy") warmup_lazy = true;   // warm the full size after the first picture, not before READY
+        else if (a == "--warmup-lazy") warmup_lazy = true;
+        else if (a == "--no-pad-resize") no_pad = true;   // Qwen4: stretch, not pad (its config's "no_pad_resize")   // warm the full size after the first picture, not before READY
         else if (a == "--flash-attn") {   // FA keeps K and V in FP16; off = the attention in FP32
             const std::string v = next();
             fa = v == "on" ? LLAMA_FLASH_ATTN_TYPE_ENABLED : v == "off" ? LLAMA_FLASH_ATTN_TYPE_DISABLED
@@ -126,7 +128,7 @@ int main(int argc, char** argv) {
     }
     if (mmproj.empty() || model.empty()) {
         std::fprintf(stderr, "usage: vision-qfn --mmproj <mmproj.gguf> --model <model.gguf> [--gpu] [--threads N] "
-                             "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto] [--warmup-lazy]\n");
+                             "[--max-tokens N] [--min-tokens N] [--flash-attn on|off|auto] [--warmup-lazy] [--no-pad-resize]\n");
         return 2;
     }
     // On the CPU the GPU stays unseen: a CUDA build otherwise opens a context there (measured: 0.4-0.7 GB of VRAM,
@@ -213,6 +215,13 @@ int main(int argc, char** argv) {
     llama_model* text = strata_open_text_model(model, &how);
     if (!text) { std::printf("ERR cannot open the text model %s (%s)\n", model.c_str(), how.c_str()); std::fflush(stdout); return 1; }
 
+    // --no-pad-resize (Qwen4's config): pictures stretched to the smart_resize size, not padded (the HF processor's rule;
+    // the build's clip.cpp copy reads the switch, see CMakeLists.txt).  Without it every picture is read as the pin reads it.
+#if defined(_WIN32)
+    _putenv_s("SAGUARO_VISION_QWENVL_NO_PAD", no_pad ? "1" : "0");
+#else
+    setenv("SAGUARO_VISION_QWENVL_NO_PAD", no_pad ? "1" : "0", 1);
+#endif
     mtmd_context_params cp = mtmd_context_params_default();
     cp.use_gpu = gpu;
     cp.print_timings = false;

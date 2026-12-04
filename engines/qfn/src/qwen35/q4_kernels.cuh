@@ -64,12 +64,30 @@ struct Q4Rows {
 __device__ __forceinline__ int q4_pos(const int32_t* pos0, int t, const Q4Rows& rs) { return rs.cell ? rs.cell[t] : *pos0 + t; }
 __device__ __forceinline__ float* q4_kidx(float* own, int t, const Q4Rows& rs) { return rs.kidx ? rs.kidx[rs.slot[t]] : own; }
 __device__ __forceinline__ float* q4_kpool(float* own, int t, const Q4Rows& rs) { return rs.kpool ? rs.kpool[rs.slot[t]] : own; }
-/// NEOX rope of buf[0 .. n_rot) at position p, in place (thread i < n_rot / 2 owns the pair (i, i + n_rot / 2)).
-__device__ void q4_rope(float* buf, int n_rot, int p, float base) {
+/// The rotary positions of a cell (pictures): with `mtab` (the request's prompt cells, [cell][3] = t, h, w) the cell's
+/// row of it; else the cell plus the text's offset (a batch row's own, or the session's) on all three streams.
+struct Q4Pos {
+    const int32_t* mtab = nullptr;   // device [cell][3], set only for a forward over prompt cells of a picture request
+    const int32_t* delta = nullptr;  // device scalar: the session's rotary offset (null: 0)
+    const int32_t* rdelta = nullptr; // device [T]: batch rows' offsets (instead of delta)
+};
+__device__ __forceinline__ void q4_rpos(int cell, int t, const Q4Pos& mp, int* tp) {
+    if (mp.mtab) {
+        tp[0] = __ldg(mp.mtab + (size_t) cell * 3);
+        tp[1] = __ldg(mp.mtab + (size_t) cell * 3 + 1);
+        tp[2] = __ldg(mp.mtab + (size_t) cell * 3 + 2);
+        return;
+    }
+    const int p = cell + (mp.rdelta ? mp.rdelta[t] : (mp.delta ? *mp.delta : 0));
+    tp[0] = tp[1] = tp[2] = p;
+}
+/// NEOX rope of buf[0 .. n_rot) in place, pair i at position tp[i % 3] (llama.cpp's IMROPE, sections 11 / 11 / 10 over
+/// 32 pairs: stream i % 3 for every pair; plain NEOX when the three are equal).  Thread i < n_rot / 2 owns (i, i + n_rot / 2).
+__device__ void q4_rope(float* buf, int n_rot, const int* tp, float base) {
     const int half = n_rot / 2;
     __syncthreads();
     for (int i = threadIdx.x; i < half; i += blockDim.x) {
-        const float theta = (float) p * powf(base, -2.0f * (float) i / (float) n_rot);
+        const float theta = (float) tp[i % 3] * powf(base, -2.0f * (float) i / (float) n_rot);
         float sn, cs;
         sincosf(theta, &sn, &cs);
         const float a = buf[i], b = buf[i + half];
@@ -79,7 +97,8 @@ __device__ void q4_rope(float* buf, int n_rot, int p, float base) {
     __syncthreads();
 }
 /// The indexer queries in place: q[t][h][:] = rope(rms(q) * w) at the row's position.  grid (Hi, T), block 256.
-__global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_t* pos0, float base, float eps, Q4Rows rs) {
+__global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_t* pos0, float base, float eps, Q4Rows rs,
+                        Q4Pos mp) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
     float* r = q + ((size_t) blockIdx.y * gridDim.x + blockIdx.x) * D;
@@ -88,7 +107,9 @@ __global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_
     s = block_sum(s, sh);
     const float sc = rsqrtf(s / (float) D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = r[i] * sc * w[i];
-    q4_rope(buf, n_rot, q4_pos(pos0, blockIdx.y, rs), base);
+    int tp[3];
+    q4_rpos(q4_pos(pos0, blockIdx.y, rs), blockIdx.y, mp, tp);
+    q4_rope(buf, n_rot, tp, base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) r[i] = buf[i];
 }
 /// The raw indexer keys into the cache: kidx[cell][:] = kraw[t][:].  grid T, block 256.
@@ -98,10 +119,12 @@ __global__ void k_idx_store(const float* kraw, float* kidx, int D, const int32_t
     kidx = q4_kidx(kidx, t, rs);
     for (int i = threadIdx.x; i < D; i += blockDim.x) kidx[c * D + i] = kraw[(size_t) t * D + i];
 }
-/// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at position b * R (the
-/// pooled key is normed and rotated after the mean; llama.cpp's build_qsa_top_k).  grid T, block 256.
+/// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at the rotary position of
+/// its first member b * R (the pooled key is normed and rotated after the mean; llama.cpp's build_qsa_sel and
+/// set_input_kpool: the M-RoPE planes t, y, x of the first member).  A first member outside this forward's table is text
+/// after the pictures (a prompt ends in text: the template closes the turn), at b * R + the offset.  grid T, block 256.
 __global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int R, int n_rot, const int32_t* pos0,
-                           float base, float eps, Q4Rows rs) {
+                           float base, float eps, Q4Rows rs, Q4Pos mp) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
     const int cell = q4_pos(pos0, blockIdx.x, rs);
@@ -120,7 +143,9 @@ __global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int 
     s = block_sum(s, sh);
     const float sc = rsqrtf(s / (float) D + eps);
     for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = buf[i] * sc * w[i];
-    q4_rope(buf, n_rot, b * R, base);
+    int tp[3];
+    q4_rpos(b * R, blockIdx.x, mp, tp);
+    q4_rope(buf, n_rot, tp, base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) pool[(size_t) b * D + i] = buf[i];
 }
 /// The width of row t's selection: min(n_kv, budget + R - 1) (whole blocks plus the incomplete tail).

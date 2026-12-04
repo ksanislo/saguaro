@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace strata::qwen35::q4ref {
@@ -126,6 +128,96 @@ inline void ple_rows(const int32_t* toks, int T, const std::vector<int32_t>& pre
             }
         }
     }
+}
+
+
+// ---- pictures (the runtime driver's image rows; llama.cpp's mtmd + qwen4exp rules)
+/// A picture of n = nx * ny rows (the encoder's grid, row i at x = i % nx, y = i / nx).
+struct PicGrid { int64_t n = 0, nx = 0, ny = 0; };
+/// A prompt's picture layout: per cell its row in the pictures' rows (or -1: text), its M-RoPE (t, h, w), each picture's
+/// first cell, and the rotary offset of the text after the prompt (position = cell + delta).
+struct PicLayout {
+    std::vector<int32_t> cell_row;
+    std::vector<int32_t> mrope;    // [cell][3]
+    std::vector<int64_t> start;    // the first cell of each picture
+    int32_t delta = 0;
+};
+/// Lays the pictures over the prompt's runs of `pad` (<|image_pad|>), in order.  llama.cpp's mtmd positions
+/// (mtmd_image_tokens_get_decoder_pos, MTMD_POS_TYPE_MROPE): text counts up by one on all three streams; picture cell i
+/// at p takes (t, h, w) = (p, p + i / nx, p + i % nx) and the text after it continues at p + max(nx, ny)
+/// (mtmd_image_tokens_get_n_pos).  "" or the error.
+inline std::string picture_layout(const std::vector<int32_t>& ids, int32_t pad, const std::vector<PicGrid>& pics,
+                                  PicLayout& r) {
+    const int64_t n = (int64_t) ids.size();
+    r.cell_row.assign((size_t) n, -1);
+    r.mrope.assign((size_t) n * 3, 0);
+    r.start.clear();
+    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
+        r.mrope[(size_t) c * 3] = (int32_t) t;
+        r.mrope[(size_t) c * 3 + 1] = (int32_t) h;
+        r.mrope[(size_t) c * 3 + 2] = (int32_t) w;
+    };
+    int64_t p = 0, i = 0, row0 = 0;
+    size_t k = 0;
+    while (i < n) {
+        if (ids[(size_t) i] != pad) { put(i, p, p, p); ++p; ++i; continue; }
+        if (k >= pics.size()) return "the prompt has more images than the embeddings file";
+        const PicGrid& im = pics[k++];
+        for (int64_t j = 0; j < im.n; ++j)
+            if (i + j >= n || ids[(size_t) (i + j)] != pad)
+                return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
+                       " rows but fewer <|image_pad|> tokens";
+        r.start.push_back(i);
+        for (int64_t j = 0; j < im.n; ++j) {
+            put(i + j, p, p + j / im.nx, p + j % im.nx);
+            r.cell_row[(size_t) (i + j)] = (int32_t) (row0 + j);
+        }
+        row0 += im.n;
+        i += im.n;
+        p += std::max(im.nx, im.ny);
+    }
+    if (k != pics.size()) return "the embeddings file has more images than the prompt";
+    if (n > 0 && ids[(size_t) (n - 1)] == pad) return "the prompt cannot end in an image";
+    r.delta = (int32_t) (p - n);
+    return "";
+}
+/// PLE ids of a chunk at cells c0 .. c0 + T - 1: a picture cell (cell_row >= 0) hashes as `img` (llama.cpp's
+/// llm_graph_input_qwen4exp_ple: an embedding row stands in ple.image_token_id).  True when an id changed.
+inline bool ple_picture_ids(int32_t* toks, int T, const std::vector<int32_t>& cell_row, int64_t c0, int32_t img) {
+    bool any = false;
+    for (int j = 0; j < T; ++j) {
+        const int64_t c = c0 + j;
+        if (c >= 0 && c < (int64_t) cell_row.size() && cell_row[(size_t) c] >= 0 && toks[j] != img) {
+            toks[j] = img;
+            any = true;
+        }
+    }
+    return any;
+}
+/// ggml's IMROPE stream of rotary pair `sector` (ggml_mrope_cache_init, is_imrope): 0 t, 1 h, 2 w, 3 e.
+inline int imrope_stream(int sector, const int sections[4]) {
+    if (sector % 3 == 1 && sector < 3 * sections[1]) return 1;
+    if (sector % 3 == 2 && sector < 3 * sections[2]) return 2;
+    if (sector % 3 == 0 && sector < 3 * sections[0]) return 0;
+    return 3;
+}
+/// The (t, h, w) the driver rotates cell `cell` at (q4_rpos): its table row while the forward has one, else cell + delta.
+inline void rope_pos(int64_t cell, const std::vector<int32_t>* mtab, int32_t delta, int tp[3]) {
+    if (mtab) {
+        for (int s = 0; s < 3; ++s) tp[s] = (*mtab)[(size_t) cell * 3 + s];
+        return;
+    }
+    tp[0] = tp[1] = tp[2] = (int) (cell + delta);
+}
+/// llama.cpp's k-pool order of a sequence's cells (kpool_layout: sorted by (position t, cell)); a pooled key is
+/// rotated at its first member's (t, y, x).  Returns the cells in that order.
+inline std::vector<int64_t> llama_pool_order(const std::vector<int32_t>& t_of_cell) {
+    std::vector<std::pair<int32_t, int64_t>> v;
+    for (size_t c = 0; c < t_of_cell.size(); ++c) v.emplace_back(t_of_cell[c], (int64_t) c);
+    std::sort(v.begin(), v.end());
+    std::vector<int64_t> out;
+    for (const auto& e : v) out.push_back(e.second);
+    return out;
 }
 
 }  // namespace strata::qwen35::q4ref

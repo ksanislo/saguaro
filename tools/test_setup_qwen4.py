@@ -84,7 +84,7 @@ class Catalog(unittest.TestCase):
         self.assertEqual((q8["repo"], list(q8["files"])), ("ggml-org/Qwen4-35B-A3B-GGUF", ["Qwen4-35B-A3B-Q8_0.gguf"]))
         self.assertEqual(q8["files"]["Qwen4-35B-A3B-Q8_0.gguf"][0], 59402710432)
         self.assertEqual((m["geometry"]["num_experts"], m["geometry"]["num_experts_per_tok"]), (256, 8))
-        self.assertTrue(m["drafting"] and not m["pictures"])          # (the runtime driver drafts; no pictures yet)
+        self.assertTrue(m["drafting"] and m["pictures"])           # (the runtime driver drafts and reads pictures)
         self.assertIn("mtp-Qwen4-35B-A3B-Q8_0.gguf", m["mtp"]["files"])
         self.assertIn("mmproj-F16.gguf", m["mmproj"]["files"])
 
@@ -333,7 +333,7 @@ class Setup(unittest.TestCase):
         self.assertIn("qwen4", maya.PARALLEL_FAMILIES)
         self.assertIsNotNone(maya.family_unavailable("qwen4", "metal"))
         self.assertIsNone(maya.family_unavailable("qwen4", "cuda"))
-        self.assertIn("text only", maya.qwen4_about())
+        self.assertIn("pictures", maya.qwen4_about())
 
     def test_not_released_is_refused(self):
         with mock.patch.object(maya.Q4F, "released", return_value=[]), \
@@ -363,7 +363,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ2_XXS"], "all of it on this card")
 
     def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
-              **kw):
+              pictures=False, backend="cuda", **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
@@ -372,15 +372,17 @@ class Setup(unittest.TestCase):
             pack = d / ("saguaro-qwen4" if F.runtime(model, path) else "pack")
             (pack / "tokenizer").mkdir(parents=True)
             gguf.write_bytes(b"")
-            pc = {"backend": "cuda", "gpus": gpus or [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
-                                                      for i in range(n_cards)]}
+            pc = {"backend": backend, "gpus": gpus or [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
+                                                       for i in range(n_cards)]}
             info = info or ({"path": path} if path else None)
             with mock.patch.object(maya, "ROOT", t), mock.patch.object(maya, "write_run_script", lambda p, port: p), \
                     mock.patch.object(maya, "pci_numa", numa or (lambda g: g["index"] // 2)), \
                     contextlib.redirect_stdout(out if out is not None else io.StringIO()):
                 mtp = d / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf" if mtp_path else None
+                mmproj = d / "mmproj-F16.gguf" if pictures else None
+                vexe = t / "build-vision-qfn" / "bin" / "vision-qfn" if pictures else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
-                                              d, {}, info, mtp=mtp)
+                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
 
     RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
@@ -466,6 +468,46 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, drafting="off")
         self.assertNotIn("--mtp", cfg["args"])
+
+    def test_pictures_cpu_reader_on_one_card(self):
+        """Pictures on the runtime path: --vision and a resident CPU reader (the driver lends no VRAM, the engine's card
+        keeps its experts), the model's mmproj and first shard."""
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True)
+        self.assertEqual(cfg["args"][:4], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"][-1], "--vision")
+        v = cfg["vision"]
+        self.assertFalse(v["gpu"])
+        self.assertNotIn("elastic", v)
+        self.assertNotIn("cuda_device", v)
+        self.assertEqual(v["max_tokens"], maya.QWEN4_VISION_CPU_TOKENS)
+        self.assertTrue(v["mmproj"].endswith("mmproj-F16.gguf"))
+        self.assertEqual(v["model"], str(gguf))
+        self.assertTrue(v["exe"].endswith("vision-qfn"))
+        self.assertTrue(v["no_pad_resize"])                              # (Qwen4 only: --no-pad-resize)
+
+    def test_pictures_spare_card_reader(self):
+        """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, pictures=True)
+        self.assertEqual(cfg["gpu"], [0])
+        self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 1))
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")
+        self.assertFalse(cfg["vision"]["gpu"])                          # (AMD: one GPU, the CPU reader)
+
+    def test_pictures_off(self):
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
+        self.assertNotIn("vision", cfg)
+        self.assertNotIn("--vision", cfg["args"])
+        _, cfg, _ = self.write("flash", "q4_k_m", 4, path="compiled", pictures=True)
+        self.assertNotIn("vision", cfg)                                 # (the compiled path: no picture rows yet)
+
+    def test_vision_step(self):
+        with mock.patch.object(maya, "qfn_vision_reader", lambda *x: Path("/r/vision-qfn")), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "runtime"),
+                             Path("/r/vision-qfn"))
+            self.assertIsNone(maya.qwen4_vision_step(args(no_vision=True), {}, {}, Path("."), Path("m.gguf"), "runtime"))
+            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None, "runtime"))
+            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"))
 
     def test_mtp_file_drafts(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, mtp_path=True)
