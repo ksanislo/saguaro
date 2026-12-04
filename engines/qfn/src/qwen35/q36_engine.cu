@@ -1526,6 +1526,13 @@ struct Engine {
     size_t kAttScoreFloats = (size_t) 64 << 20;   // 256 MB (16 M floats when the experts' fit is close)
     // the prompt's MMQ experts
     bool use_mmq = false;
+    // the MTP block's experts on MMQ too (its types can differ from the main layers': the model file's blk.40 is all
+    // Q5_K, the MTP GGUF Q8_0).  Without it only the block's prompt pass leaves MMQ (in pieces of mtp_piece rows, see
+    // process) - the main layers keep it.  (1.2.9 turned MMQ off for EVERY layer then: the hybrid mode's prompt chunks
+    // ran 2048 rows through the slots + CPU pool path, which hangs on HIP gfx1201 - the "drafting hang".)
+    bool mtp_mmq = false;
+    bool lmmq(size_t li) const { return use_mmq && (li < m->layers.size() || mtp_mmq); }
+    float* xseed4 = nullptr;   // [tmax][SW] a prompt chunk's residual rows (the MTP pass in pieces: its seeds)
     std::unique_ptr<MMQ::Context> mctx;
     int32_t *rcnt = nullptr, *rcur = nullptr, *rbounds = nullptr, *rmax = nullptr, *ident = nullptr, *rinv = nullptr;
     void *mq_x = nullptr, *mq_hq = nullptr;
@@ -1749,7 +1756,10 @@ struct Engine {
         };
         if (g.is_dense()) use_mmq = false;   // (no routed experts)
         for (const Layer& L : m->layers) use_mmq = use_mmq && mmq_ok(L);
-        if (m->has_mtp) use_mmq = use_mmq && mmq_ok(m->mtp);
+        mtp_mmq = use_mmq && m->has_mtp && mmq_ok(m->mtp) && std::getenv("SAGUARO_Q36_MTP_NO_MMQ") == nullptr;
+        if (m->has_mtp && use_mmq && !mtp_mmq)
+            std::fprintf(stderr, "saguaro q36: the MTP block's experts (types %d / %d) are not on MMQ: its prompt pass in "
+                         "pieces of rows on the decode kernels, the main layers on MMQ\n", m->mtp.L.gu_type, m->mtp.L.d_type);
         if (use_mmq) {
             const int64_t ne = (int64_t) T * Kp;
             mctx = std::make_unique<MMQ::Context>();
@@ -2625,8 +2635,8 @@ struct Engine {
         else f32mm(L.router, h, logits_r, N, (int) g.n_expert, T);
         // the hybrid rows path: a batch of up to hybrid_t rows; when only the MTP block is hybrid, its every batch
         // (its prompt pass too: no staging buffers then)
-        const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid);
-        const bool mmq_rows = !hy_rows && T > kGemmT && use_mmq;
+        const bool hy_rows = lhy(li) && (T <= hybrid_t || !main_hybrid || !lmmq(li));
+        const bool mmq_rows = !hy_rows && T > kGemmT && lmmq(li);
         if (!(!mmq_rows && route_group(L, hy_rows ? hy[li].slot_of_d : nullptr, T, ext ? (int) g.n_expert + 1 : (int) g.n_expert)))
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         if (m->q4 && g.expert_weights_scale != 1.0)
@@ -2635,7 +2645,7 @@ struct Engine {
         const int32_t* prow = nullptr;
         if (hy_rows) {
             moe_hybrid_gpu(L, li, T);
-        } else if (T > kGemmT && use_mmq) {
+        } else if (T > kGemmT && lmmq(li)) {
             // a prompt chunk: the experts on llama.cpp's MMQ (int8, the weights read once per expert): the entries
             // sorted by expert on the device, gate+up as one [2 FF] product per expert, SwiGLU, down into rows the
             // combine reads through entry -> sorted row
@@ -2813,7 +2823,7 @@ struct Engine {
             // llama.cpp master graph_mtp: per stream eh_proj([enorm(e) ; hnorm_s(h_s)]), the block with its mixers, the
             // residual kept as the next draft's seed, the block's own head mixer, the head
             const int N = (int) g.n_embd, HC = (int) g.hc;
-            if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+            if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && lmmq(m->layers.size())) stream_begin({(int) m->layers.size()});
             tr(2, "MTP block (%d rows): embedding, [e | h] rows", T);
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // (a picture prompt's chunk: its rows)
@@ -2835,7 +2845,7 @@ struct Engine {
             return;
         }
         const int N = (int) g.n_embd;
-        if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && use_mmq) stream_begin({(int) m->layers.size()});
+        if (main_hybrid && lhy(m->layers.size()) && T > hybrid_t && lmmq(m->layers.size())) stream_begin({(int) m->layers.size()});
         K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
         if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);
         k_rms_ld<<<T, kThreads, 0, st>>>(y, N, m->mtp_enorm, mtp_cat, 2 * N, N, m->eps);              // [e | ...]
@@ -3196,9 +3206,30 @@ struct Engine {
                 // q4 seeds: hlast, then the chunk's residual rows 0 .. T - 2 straight from x (read before the block writes
                 // x; its last row is kept aside first: the next hlast)
                 CK(cudaMemcpyAsync(xlast4, x + (size_t) (T - 1) * SW, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
-                CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
-                forward_mtp(T, pos, hlast, false, false, 1, x);
+                // the block's experts off MMQ: pieces of at most mtp_piece rows (the decode path's size: hybrid_t), the
+                // seeds kept aside in xseed4 (the block overwrites x)
+                const int piece = (use_mmq && !mtp_mmq && T > kGemmT) ? mtp_piece() : T;
+                if (piece >= T) {
+                    CK(cudaMemcpyAsync(tok_m, toks + i, (size_t) T * 4, cudaMemcpyHostToDevice, st));
+                    CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+                    forward_mtp(T, pos, hlast, false, false, 1, x);
+                } else {
+                    if (!xseed4) {
+                        CK(cudaStreamSynchronize(st));
+                        CK(cudaMalloc((void**) &xseed4, (size_t) tmax * SW * 4));
+                    }
+                    CK(cudaMemcpyAsync(xseed4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
+                    for (int c0 = 0; c0 < T; c0 += piece) {
+                        const int n = std::min(piece, T - c0);
+                        CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
+                        hpin[12] = (int32_t) (pos + c0);
+                        CK(cudaMemcpyAsync(tok_m, toks + i + c0, (size_t) n * 4, cudaMemcpyHostToDevice, st));
+                        CK(cudaMemcpyAsync(pos0_m, hpin + 12, 4, cudaMemcpyHostToDevice, st));
+                        // row q's seed: the residual of row q - 1 (hlast for the chunk's first row)
+                        if (c0 == 0) forward_mtp(n, pos, hlast, false, false, 1, xseed4);
+                        else forward_mtp(n, pos + c0, xseed4 + (size_t) (c0 - 1) * SW, false, false);
+                    }
+                }
                 CK(cudaMemcpyAsync(hlast, xlast4, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
             } else if (mtp_pass) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
@@ -3532,6 +3563,12 @@ struct Engine {
         if (dst == cur) load_cur();
     }
     int hybrid_swaps_after_prompt = 2048;
+    /// rows of a piece of the MTP block's prompt pass when its experts are not on MMQ (SAGUARO_Q36_MTP_PIECE, default the
+    /// hybrid mode's row batch, else 128)
+    int mtp_piece() const {
+        static const int env = std::getenv("SAGUARO_Q36_MTP_PIECE") ? std::atoi(std::getenv("SAGUARO_Q36_MTP_PIECE")) : 0;
+        return std::max(kGemmT + 1, env > 0 ? env : m->hybrid ? std::min(hybrid_t, tmax) : std::min(128, tmax));
+    }
     /// the MTP seed rows of a prompt chunk: a buffer the block's own forward does not use (`moe_out`, [tmax][N])
     float* mtp_seed() { return moe_out; }
 
