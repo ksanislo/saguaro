@@ -9501,7 +9501,7 @@ def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
     if not rel:
         fail(f"no {QWEN4} model is released yet - tools/qwen4/models.json names none",
              "on release day: its \"repo\" and \"released\": true, then the setup again", end=NOT_HERE)
-    vram = [float(g.get("vram_gb") or 0) for g in cards]
+    vram = [float(g.get("vram_gb") or 0) for g in Q4F.best_cards(cards, len(cards))]   # (best card first: one-GPU fits)
     rows = []
     for k in rel:
         e, best = Q4F.model(k), Q4F.best_quant(k, vram, ram, backend)
@@ -9714,16 +9714,24 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     var = d / "var"
     (var / "sessions").mkdir(parents=True, exist_ok=True)
-    cards = pc["gpus"][:Q4F.max_cards(m, path)]
+    named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
+    one = Q4F.max_cards(m, path) == 1
+    cards = pc["gpus"][:1] if one and named else Q4F.best_cards(pc["gpus"], 1) if one else \
+        pc["gpus"][:Q4F.max_cards(m, path)]
     if rt and dense and len(cards) > 1:
         peers = Q4F.peer_group(cards, pci_numa)        # (one socket pair: the split's peer copies work there)
         if Q4F.has_ple(info or {}):                    # (the engine refuses a dense file with PLE under a split)
             peers = peers[:1]
         cards = peers
     if len(cards) < len(pc["gpus"]):
-        warn(f"{e['name']} runs on " + " + ".join(f"GPU {g['index']}" for g in cards) +
-             (" (the runtime path: a MoE on one GPU, its other experts on the CPU)" if rt and not dense else
-              " (one peer group: the split's copies go card to card)" if rt else ""))
+        if len(cards) == 1:
+            g = cards[0]
+            ok(f"{e['name']} runs on one GPU: the {g.get('name') or 'GPU'} ({g.get('vram_gb', 0):.0f} GB, GPU "
+               f"{g['index']})" + (" - as --gpu named" if named else " - the best of them") +
+               f"; the other card{'s stay' if len(pc['gpus']) > 2 else ' stays'} free")
+        else:
+            ok(f"{e['name']} splits across " + " + ".join(f"GPU {g['index']}" for g in cards) +
+               " (one peer group: the split's copies go card to card)")
     split = None if rt else Q4F.layer_split(m, cards)
     split_gpus = len(cards) if rt and dense and len(cards) > 1 else 0
     reserve = getattr(a, "vram_reserve_mib", None)
@@ -9800,7 +9808,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     e = Q4F.model(m)
     files_dir = Path(a.gguf_dir).expanduser().resolve() if getattr(a, "gguf_dir", None) else None
     own = files_dir / Q4F.file_name(m, q) if files_dir else None
-    f = Q4F.fit(m, q, [g["vram_gb"] for g in pc["gpus"]], ram, pc.get("backend") or "cuda", gguf=own)
+    f = Q4F.fit(m, q, [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], len(pc["gpus"]))], ram, pc.get("backend") or "cuda", gguf=own)
     if not f["runs"]:
         fail(f["why"], "more or larger GPUs, a smaller quant, or another model")
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")

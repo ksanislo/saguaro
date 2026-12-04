@@ -191,15 +191,29 @@ def has_ple(info: dict) -> bool:
     return any("ple" in str(k).lower() and v not in (None, 0, False, [], "") for k, v in dims.items())
 
 
+def card_rank(g: dict) -> tuple:
+    """How good a card is for one-GPU work: more VRAM, then the higher compute capability, then more memory bandwidth
+    ("bandwidth_gbs" where the PC check read it)."""
+    cc = str(g.get("arch") or "")
+    return (float(g.get("vram_gb") or 0), int(cc) if cc.isdigit() else 0, float(g.get("bandwidth_gbs") or 0))
+
+
+def best_cards(cards: list, n: int = 1) -> list:
+    """The n best cards by card_rank (a tie keeps the PC's order)."""
+    return sorted(cards, key=card_rank, reverse=True)[:n]
+
+
 def peer_group(cards: list, numa_of) -> list:
     """The cards a dense split takes: the largest group on one NUMA node (one socket pair: peer copies work there),
-    the first such group on a tie; every card when no node is known."""
+    of equal groups the one whose best card ranks highest, its cards best first; every card when no node is known."""
     groups: dict = {}
     for g in cards:
         groups.setdefault(numa_of(g), []).append(g)
     if None in groups and len(groups) == 1:
-        return list(cards)
-    return max((v for k, v in groups.items() if k is not None), key=len)
+        return best_cards(cards, len(cards))
+    best = max((v for k, v in groups.items() if k is not None),
+               key=lambda v: (len(v), card_rank(best_cards(v)[0])))
+    return best_cards(best, len(best))
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int = 65536,

@@ -362,7 +362,8 @@ class Setup(unittest.TestCase):
         self.assertEqual(rows[seen[1][2]][1], "recommended")
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ2_XXS"], "all of it on this card")
 
-    def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, **kw):
+    def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
+              **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
@@ -371,16 +372,53 @@ class Setup(unittest.TestCase):
             pack = d / ("saguaro-qwen4" if F.runtime(model, path) else "pack")
             (pack / "tokenizer").mkdir(parents=True)
             gguf.write_bytes(b"")
-            pc = {"backend": "cuda", "gpus": [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
-                                              for i in range(n_cards)]}
+            pc = {"backend": "cuda", "gpus": gpus or [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
+                                                      for i in range(n_cards)]}
             info = info or ({"path": path} if path else None)
             with mock.patch.object(maya, "ROOT", t), mock.patch.object(maya, "write_run_script", lambda p, port: p), \
                     mock.patch.object(maya, "pci_numa", numa or (lambda g: g["index"] // 2)), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    contextlib.redirect_stdout(out if out is not None else io.StringIO()):
                 mtp = d / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf" if mtp_path else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
                                               d, {}, info, mtp=mtp)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
+
+    RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
+           {"index": 1, "vram_gb": 12.0, "arch": "86", "name": "NVIDIA GeForce RTX 3080 Ti"}]
+    T4_P40 = [{"index": 0, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"},
+              {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]
+
+    def test_one_gpu_takes_the_best_card(self):
+        """A one-GPU model (the runtime MoE) runs on the best card - most VRAM, then compute capability, then
+        bandwidth - not the first; and the setup says which."""
+        said = io.StringIO()
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said)
+        self.assertEqual(cfg["gpu"], [1])
+        self.assertIn("runs on one GPU: the NVIDIA GeForce RTX 3080 Ti (12 GB, GPU 1) - the best of them; the other "
+                      "card stays free", said.getvalue())
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.T4_P40)
+        self.assertEqual(cfg["gpu"], [1])                               # (the P40's 24 GB)
+
+    def test_named_gpu_wins(self):
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=self.RTX[:1], gpu=0)
+        self.assertEqual(cfg["gpu"], [0])
+
+    def test_card_rank_ties(self):
+        a = {"index": 0, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 900}
+        b = {"index": 1, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 912}
+        c = {"index": 2, "vram_gb": 12.0, "arch": "89"}
+        self.assertEqual(F.best_cards([a, b])[0]["index"], 1)           # (bandwidth breaks the tie)
+        self.assertEqual(F.best_cards([a, b, c])[0]["index"], 2)        # (compute capability before bandwidth)
+
+    def test_split_pair_of_one_socket_best_first(self):
+        """The dense split: the largest group of one socket; of two equal groups the one with the better card."""
+        cards = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 15.0, "arch": "75"},
+                 {"index": 2, "vram_gb": 24.0, "arch": "61"}, {"index": 3, "vram_gb": 12.0, "arch": "86"}]
+        got = F.peer_group(cards, lambda g: g["index"] // 2)
+        self.assertEqual([g["index"] for g in got], [2, 3])
+        _, cfg, _ = self.write("27b", "q4_k_m", 4, gpus=cards)
+        self.assertEqual(cfg["gpu"], [2, 3])
+        self.assertIn("--split-gpus", cfg["args"])
 
     def test_write_config_runtime_dense_split(self):
         """Qwen4-27B: the runtime path - its GGUF, no pack, split across one socket pair (--split-gpus), one
