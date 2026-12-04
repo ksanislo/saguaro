@@ -5322,14 +5322,16 @@ struct Engine {
     }
     /// Host bytes <-> a spilled session's records of cells [lo, hi) (the chunks, 1 << hsh cells each).
     static void host_cells(HostKv& hk, uint64_t unit, uint8_t* buf, int64_t lo, int64_t hi, bool to_buf) {
+        std::vector<SL::CopyJob> jobs;   // (a long conversation's GBs: copied on several threads, the same bytes)
         for (int64_t c = lo; c < hi;) {
             const int64_t k = c >> hk.hsh, end = std::min<int64_t>(hi, (k + 1) << hk.hsh);
             uint8_t* src = hk.chunks[(size_t) k] + (size_t) (c - (k << hk.hsh)) * unit;
             uint8_t* b = buf + (size_t) (c - lo) * unit;
-            if (to_buf) std::memcpy(b, src, (size_t) (end - c) * unit);
-            else std::memcpy(src, b, (size_t) (end - c) * unit);
+            if (to_buf) jobs.push_back({b, src, (size_t) (end - c) * unit});
+            else jobs.push_back({src, b, (size_t) (end - c) * unit});
             c = end;
         }
+        SL::par_copy(jobs);
     }
     /// The spill: engine d's VRAM ring of session s holds cells [max(0, hi - ring), hi) again (from the host copy), and
     /// its page tables forget every block (the slots are read again as a step selects).

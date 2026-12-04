@@ -23,7 +23,10 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <new>
 #include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #if defined(_WIN32)
@@ -35,6 +38,7 @@
 #define Q36L_TELL(f) _ftelli64(f)
 #else
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <unistd.h>
 #define Q36L_FSYNC fsync
 #define Q36L_FILENO fileno
@@ -50,6 +54,80 @@
 namespace strata::qwen35::sess {
 
 constexpr size_t kMaxPoints = 4;   // restore points a conversation keeps (the highest ones)
+
+/// The allocator of a conversation's host payload (Snap::data: GBs for a long conversation): a resize does not zero it
+/// (every byte is written next - the state copied in, a file replayed), and a large one is its own mapping with
+/// transparent huge pages asked for (Linux), so a park's fresh copy is not one 4 KiB page fault after another.
+template <class T>
+struct PayloadAlloc {
+    using value_type = T;
+    static constexpr size_t kBig = (size_t) 32 << 20;
+    PayloadAlloc() = default;
+    template <class U>
+    PayloadAlloc(const PayloadAlloc<U>&) noexcept {}
+    T* allocate(size_t n) {
+        const size_t b = n * sizeof(T);
+#if defined(__linux__)
+        if (b >= kBig) {
+            void* p = ::mmap(nullptr, b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p == MAP_FAILED) throw std::bad_alloc();
+#if defined(MADV_HUGEPAGE)
+            (void) ::madvise(p, b, MADV_HUGEPAGE);
+#endif
+            return static_cast<T*>(p);
+        }
+#endif
+        return static_cast<T*>(::operator new(b));
+    }
+    void deallocate(T* p, size_t n) noexcept {
+#if defined(__linux__)
+        if (n * sizeof(T) >= kBig) {
+            ::munmap(p, n * sizeof(T));
+            return;
+        }
+#endif
+        ::operator delete(p);
+    }
+    template <class U>
+    void construct(U* p) noexcept(noexcept(::new ((void*) p) U)) { ::new ((void*) p) U; }   // (default-init: no zeroing)
+    template <class U, class... A>
+    void construct(U* p, A&&... a) { ::new ((void*) p) U(std::forward<A>(a)...); }
+    template <class U>
+    bool operator==(const PayloadAlloc<U>&) const noexcept { return true; }
+    template <class U>
+    bool operator!=(const PayloadAlloc<U>&) const noexcept { return false; }
+};
+using Payload = std::vector<uint8_t, PayloadAlloc<uint8_t>>;
+
+/// Several memcpys on several threads (a park's or a restore's GBs; one thread copies ~3 GB/s here): pieces of 8 MiB
+/// over up to `threads` threads; under 64 MiB in all, on this one.  The same bytes.
+struct CopyJob {
+    void* dst;
+    const void* src;
+    size_t n;
+};
+inline void par_copy(const std::vector<CopyJob>& jobs, unsigned threads = 8) {
+    const size_t piece = (size_t) 8 << 20;
+    std::vector<CopyJob> p;
+    size_t total = 0;
+    for (const CopyJob& j : jobs) {
+        total += j.n;
+        for (size_t o = 0; o < j.n; o += piece)
+            p.push_back({static_cast<uint8_t*>(j.dst) + o, static_cast<const uint8_t*>(j.src) + o, std::min(piece, j.n - o)});
+    }
+    const unsigned T = (unsigned) std::min<size_t>(threads, p.size());
+    if (total < ((size_t) 64 << 20) || T < 2) {
+        for (const CopyJob& j : p) std::memcpy(j.dst, j.src, j.n);
+        return;
+    }
+    auto run = [&](unsigned t) {
+        for (size_t k = t; k < p.size(); k += T) std::memcpy(p[k].dst, p[k].src, p[k].n);
+    };
+    std::vector<std::thread> th;
+    for (unsigned t = 1; t < T; ++t) th.emplace_back(run, t);
+    run(0);
+    for (std::thread& x : th) x.join();
+}
 
 /// One piece of a conversation's state.  kind 0: fixed (rows x unit bytes); kind 1: a run, rows x (cells / per) x unit.
 struct Seg {
@@ -102,7 +180,7 @@ struct Snap {
     int64_t pos = 0;
     int32_t rdelta = 0;
     std::vector<int32_t> ple;
-    std::vector<uint8_t> data;    // payload_bytes(segs, 0, pos)
+    Payload data;                 // payload_bytes(segs, 0, pos)
     std::vector<Point> points;    // below pos, ascending
     uint64_t bytes() const {
         uint64_t b = data.size() + tokens.size() * 4;
@@ -662,7 +740,8 @@ inline uint64_t seg_offset(const std::vector<Seg>& segs, size_t i, int64_t lo, i
 }
 
 /// A payload over [0, pos) cut to [0, p) (p <= pos): each run's first units, the fixed blocks as they are.
-inline std::vector<uint8_t> cut_payload(const std::vector<Seg>& segs, const std::vector<uint8_t>& data, int64_t pos,
+template <class Bytes>
+inline std::vector<uint8_t> cut_payload(const std::vector<Seg>& segs, const Bytes& data, int64_t pos,
                                         int64_t p) {
     std::vector<uint8_t> out;
     out.reserve((size_t) payload_bytes(segs, 0, p));

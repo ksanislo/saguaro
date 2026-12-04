@@ -7,10 +7,12 @@
 #include "strata/qwen35/session_folder.hpp"
 #include "strata/qwen35/session_log.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <thread>
 #include <random>
@@ -129,11 +131,16 @@ struct Toy {
         s.pos = pos;
         s.rdelta = 5;
         s.ple = {1, 2};
-        s.data = payload(0, pos);
+        { const auto pl = payload(0, pos); s.data.assign(pl.begin(), pl.end()); }
         s.points = pts;
         return s;
     }
 };
+
+template <class A, class B>
+static bool same(const A& a, const B& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
 
 static std::vector<int32_t> seq(int n, int start) {
     std::vector<int32_t> v;
@@ -225,7 +232,7 @@ static void test_log_roundtrip(const std::string& dir) {
     EXPECT(S::read(path, id, segs, back, err, {}, &e2, &nrec), "the log reads back");
     EXPECT(nrec == 3 && e2 == end, "three records, the end where the writer left it");
     EXPECT(back.pos == t.pos && back.tokens == t.tokens, "replayed tokens and position");
-    EXPECT(back.data == t.payload(0, t.pos), "replayed state = the state the engine held");
+    EXPECT(same(back.data, t.payload(0, t.pos)), "replayed state = the state the engine held");
     EXPECT(back.points.size() == 2 && back.points[0].pos == 20 && back.points[1].pos == 30, "points: kept 20, new 30");
     EXPECT(back.points[0].small == p20.small && back.points[1].small == p30.small, "the points' fixed blocks");
     // a torn append: half a record past the end is ignored, the state is the last whole one
@@ -248,13 +255,13 @@ static void test_log_roundtrip(const std::string& dir) {
         S::Snap tb;
         int nr = 0;
         EXPECT(S::read(torn, id, segs, tb, err, {}, nullptr, &nr), "a torn log still reads");
-        EXPECT(nr == 1 && tb.pos == t.pos && tb.data == t.payload(0, t.pos), "the torn record ignored");
+        EXPECT(nr == 1 && tb.pos == t.pos && same(tb.data, t.payload(0, t.pos)), "the torn record ignored");
         S::Index ti;
         EXPECT(S::scan(torn, id, segs, ti, err) && ti.end == b0, "the index ends at the last whole record");
         uint64_t e4 = ti.end;
         EXPECT(S::append_turn(torn, id, segs, turn_of(t2, t.pos, {}, k2), e4, err), "an append after a tear cuts it first");
         S::Snap tc;
-        EXPECT(S::read(torn, id, segs, tc, err) && tc.pos == t2.pos && tc.data == t2.payload(0, t2.pos),
+        EXPECT(S::read(torn, id, segs, tc, err) && tc.pos == t2.pos && same(tc.data, t2.payload(0, t2.pos)),
                "and reads back whole");
     }
     // refusals
@@ -377,7 +384,7 @@ static void test_folder(const std::string& root) {
         f->open();
         EXPECT(f->has("a.q36log", 32), "a restart indexes the saved conversation");
         S::Snap back;
-        EXPECT(f->fetch("a.q36log", back) && back.data == t.payload(0, t.pos) && back.tokens == t.tokens,
+        EXPECT(f->fetch("a.q36log", back) && same(back.data, t.payload(0, t.pos)) && back.tokens == t.tokens,
                "and reads it back as it was");
         // over its bounds (one file): a new conversation pushes the least recently used one out
         Toy u;
@@ -515,6 +522,29 @@ static void test_beside(const std::string& root) {
     EXPECT(rd.get() && a.data == b.data && a.tokens == b.tokens && a.pos == b.pos, "read beside = read in line, byte for byte");
 }
 
+// the payload buffer (no zeroing, its own huge-page mapping when large) and the copy on several threads: the same bytes
+static void test_payload_copy() {
+    const size_t n = ((size_t) 96 << 20) + 12345;   // over par_copy's 64 MiB and PayloadAlloc's 32 MiB
+    std::vector<uint8_t> src(n);
+    std::mt19937_64 r(7);
+    for (size_t i = 0; i < n; i += 8) {
+        const uint64_t v = r();
+        std::memcpy(src.data() + i, &v, std::min<size_t>(8, n - i));
+    }
+    S::Payload dst;
+    dst.resize(n);
+    // two jobs of uneven size, the second one starting mid-way (the chunks of a spilled K/V copy)
+    const size_t cut = ((size_t) 40 << 20) + 3;
+    S::par_copy({{dst.data(), src.data(), cut}, {dst.data() + cut, src.data() + cut, n - cut}});
+    EXPECT(same(dst, src), "par_copy: the same bytes as one memcpy");
+    S::Payload small;
+    small.resize(1000);
+    S::par_copy({{small.data(), src.data(), 1000}});
+    EXPECT(std::equal(small.begin(), small.end(), src.begin()), "par_copy under its threshold: one thread, the same bytes");
+    S::Payload moved = std::move(dst);
+    EXPECT(moved.size() == n && moved[n - 1] == src[n - 1], "a payload moves (a parked conversation) without a copy");
+}
+
 int main() {
     const std::string dir = scratch();
     test_layout();
@@ -525,6 +555,7 @@ int main() {
     test_dir_cap();
     test_dir_cap_reeval(dir);
     test_beside(dir);
+    test_payload_copy();
     if (g_fail) {
         std::printf("q36_session_test: %d of %d checks FAILED\n", g_fail, g_checks);
         return 1;
