@@ -10,6 +10,14 @@ plain decode speed users get today.
 
     mtp_check.py --model SHARD1.gguf [--mtp 3 | --mtp MTP.gguf] [--drafts 1,2,3,4] [--n 256] [--prompts prose,code,long]
                  [--exe build-t4/strata-q36] [--gpu 0] [--ctx 8192] [--no-plain] [--dry-run]
+    mtp_check.py --model SHARD1.gguf --batch 4 [--drafts 1,2,3] ...
+
+--batch N: drafting while N conversations decode together (the engine's --serve batch slots, BGEN): the prompts (prose,
+code, long, then variants of them) each in its own slot, sent at once, the greedy text of every slot with drafting
+(SAGUARO_Q36_MTP_BATCH_DRAFTS=d: d drafts every window, no cost rule) against the same engine without batch drafting
+(SAGUARO_Q36_MTP_BATCH_MAX=0), both with the hybrid mode's slots fixed (SAGUARO_Q36_FIXED_SLOTS=1, so an expert runs on
+the same device in both).  A difference is looked up in a reference dump (the CLI fed the reference's tokens) and is a
+near-tie below --tie, as alone.
 
 Exit 0 when every drafting run's text is identical (or a near-tie) and reported its acceptance.
 """
@@ -66,6 +74,7 @@ def main() -> int:
     ap.add_argument("--tie", type=float, default=0.05, help="a difference is a near-tie below this top-2 logit gap")
     ap.add_argument("--no-plain", action="store_true", help="skip the arm without the MTP block (speed only)")
     ap.add_argument("--extra", default="", help="more engine args, space-separated")
+    ap.add_argument("--batch", type=int, default=0, help="N >= 2: the check with N conversations decoding together")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     prompts = json.loads(PROMPTS.read_text())
@@ -74,6 +83,8 @@ def main() -> int:
         env["CUDA_VISIBLE_DEVICES"] = env["HIP_VISIBLE_DEVICES"] = a.gpu
     flag = "--model" if pathlib.Path(a.exe).name.startswith("strata-q36") else "--native"
     drafts = [int(x) for x in a.drafts.split(",") if x.strip()]
+    if a.batch >= 2:
+        return batch_check(a, prompts, env, flag, drafts)
     ok = True
     rows = []
     for name in a.prompts.split(","):
@@ -138,6 +149,82 @@ def main() -> int:
             xs = [t / r for (_, lab, _, t, r) in rows if lab == f"D={d}" and r]
             print(f"  D={d}: {sum(xs) / len(xs):.2f}x" if xs else f"  D={d}: -")
     print("MTP check:", "PASS" if ok else "FAIL")
+    return 0 if ok else 1
+
+
+def first_diff(gen: list, ref: list):
+    first = next((i for i, (x, y) in enumerate(zip(gen, ref)) if x != y), None)
+    if first is None and len(gen) != len(ref):
+        # (an end of answer: the slot stops there; a shorter text equal so far is a difference only if the other went on)
+        first = min(len(gen), len(ref))
+    return first
+
+
+def batch_check(a, prompts: dict, env: dict, flag: str, drafts: list) -> int:
+    """--batch N: every slot's greedy text with drafting in the batch equals the batch without (near-tie aware)."""
+    sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+    from q36_serve import Engine, together_rate
+    names = [n for n in a.prompts.split(",") if n]
+    conv = []
+    for i in range(a.batch):   # prose, code, long, then each again with i // len newlines before the assistant turn
+        ids = list(prompts[names[i % len(names)]])
+        if i >= len(names) and 248045 in ids:
+            k = len(ids) - 1 - ids[::-1].index(248045)
+            ids = ids[:k] + [198] * (i // len(names)) + ids[k:]
+        conv.append(ids)
+    env = {**env, "SAGUARO_Q36_FIXED_SLOTS": "1"}
+    cmd = [a.exe, flag, a.model, "--serve", "--batch", str(a.batch), "--max-context", str(a.ctx), "--mtp", a.mtp,
+           "--spec", str(max(drafts))] + a.extra.split()
+    if a.dry_run:
+        print("reference: SAGUARO_Q36_MTP_BATCH_MAX=0 " + " ".join(cmd))
+        for d in drafts:
+            print(f"D={d}: SAGUARO_Q36_MTP_BATCH_DRAFTS={d} " + " ".join(cmd))
+        return 0
+    eng = Engine(cmd, {**env, "SAGUARO_Q36_MTP_BATCH_MAX": "0"})
+    ref = eng.batch(conv, a.n)
+    eng.close()
+    rt, _ = together_rate(ref["slots"])
+    print(f"[batch {a.batch}] reference (no drafts in the batch): {rt:.1f} tok/s together; "
+          + ", ".join(f"slot {s}: {len(r['tokens'])} tokens ({r['finish']})" for s, r in enumerate(ref["slots"])), flush=True)
+    ok = True
+    for d in drafts:
+        eng = Engine(cmd, {**env, "SAGUARO_Q36_MTP_BATCH_DRAFTS": str(d)})
+        got = eng.batch(conv, a.n)
+        log = [l for l in eng.err if "drafting windows" in l or "drafts accepted" in l]
+        eng.close()
+        tt, _ = together_rate(got["slots"])
+        acc = sum(v[0] for v in got["acc"].values()), sum(v[1] for v in got["acc"].values())
+        if acc[1] == 0:
+            ok = False
+        print(f"  D={d}: {tt:.1f} tok/s together ({tt / rt:.2f}x), drafts accepted {acc[0]} of {acc[1]}"
+              f" ({100.0 * acc[0] / max(1, acc[1]):.0f}%)", flush=True)
+        for s, (r, g) in enumerate(zip(ref["slots"], got["slots"])):
+            first = first_diff(g["tokens"], r["tokens"])
+            if first is None:
+                print(f"    slot {s}: identical ({len(g['tokens'])} tokens)")
+                continue
+            verdict = f"FIRST DIFFERENCE at token {first}"
+            if first < len(r["tokens"]) and first < len(g["tokens"]):
+                with tempfile.TemporaryDirectory() as t:
+                    dump = pathlib.Path(t) / "logits.bin"
+                    # rows 0 .. first: row i predicts token i, fed the reference's token i (--force: first + 1 rows)
+                    feed = ["--force", ",".join(map(str, r["tokens"][:first]))] if first > 0 else ["--n", "1"]
+                    run([a.exe, flag, a.model, "--tokens", ",".join(map(str, conv[s])), "--max-context", str(a.ctx),
+                         "--mtp", a.mtp, "--spec", "0", "--dump-full-logits", str(dump)] + feed + a.extra.split(), env)
+                    vocab = dump.stat().st_size // 4 // (first + 1)
+                    i1, l1, i2, l2 = top2(dump, first, vocab)
+                gap = l1 - l2
+                tie = gap < a.tie and g["tokens"][first] in (i1, i2)
+                verdict += f": reference dump {i1} ({l1:.4f}) vs {i2} ({l2:.4f}), gap {gap:.4f} -> " + \
+                           ("near-tie" if tie else "NOT a near-tie")
+                ok = ok and tie
+            else:
+                verdict += " (one text ended there)"
+                ok = False
+            print(f"    slot {s}: {verdict}")
+        for l in log[-3:]:
+            print("    " + l)
+    print("MTP batch check:", "PASS" if ok else "FAIL")
     return 0 if ok else 1
 
 
