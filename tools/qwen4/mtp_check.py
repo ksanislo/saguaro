@@ -45,7 +45,7 @@ def run(cmd: list, env: dict) -> dict:
     if p.returncode != 0:
         raise SystemExit(f"{' '.join(cmd[:3])} ... failed ({p.returncode}):\n{p.stderr[-3000:]}")
     gen = [int(x) for line in p.stdout.splitlines() if line.startswith("gen:") for x in re.findall(r"-?\d+", line)]
-    acc = re.findall(r"MTP \d+ drafts: (\d+) of (\d+) accepted", p.stderr)
+    acc = re.findall(r"(?:MTP|DFlash2) \d+ drafts: (\d+) of (\d+) accepted", p.stderr)
     tps = re.findall(r"generated in ([\d.]+) ms \(([\d.]+) tok/s\)", p.stderr)
     return {"gen": gen, "acc": (int(acc[-1][0]), int(acc[-1][1])) if acc else None,
             "tps": float(tps[-1][1]) if tps else 0.0, "wall": time.time() - t0, "err": p.stderr}

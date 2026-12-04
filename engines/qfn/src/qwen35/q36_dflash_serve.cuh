@@ -9,7 +9,9 @@
         const int S = (int) act.size();
         D.assign((size_t) S, 0);
         if (S > E.df_batch_max) return;
-        static const int fixed_d = std::getenv("SAGUARO_Q36_DFLASH_BATCH_DRAFTS") ? std::atoi(std::getenv("SAGUARO_Q36_DFLASH_BATCH_DRAFTS")) : -1;
+        static const char* fx = std::getenv("SAGUARO_Q36_DFLASH_BATCH_DRAFTS") ? std::getenv("SAGUARO_Q36_DFLASH_BATCH_DRAFTS")
+                                                                                 : std::getenv("SAGUARO_Q36_MTP_BATCH_DRAFTS");
+        static const int fixed_d = fx ? std::atoi(fx) : -1;
         std::vector<int> cap((size_t) S, 0);
         std::vector<double> p((size_t) S, 0.0);
         int n_cap = 0;
@@ -160,7 +162,7 @@
                 if (fin) {
                     std::printf("BDONE %d %lld %s %.1f\n", b, (long long) sl.produced, fin, ms_since(sl.t0));
                     if (sl.offered > 0)
-                        std::fprintf(stderr, "saguaro batch: slot %d: %lld of %lld DFlash2 drafts accepted\n", b, sl.accepted, sl.offered);
+                        std::fprintf(stderr, "saguaro batch: slot %d: %lld of %lld drafts accepted (DFlash2)\n", b, sl.accepted, sl.offered);
                     sl.active = false;
                     ss.active = false;
                     --n_active;
@@ -178,8 +180,9 @@
         for (int i = 0; i < S; ++i) E.df_push_rows(act[(size_t) i], row0[(size_t) i], p_at[(size_t) i], keep[(size_t) i]);
         CK(cudaStreamSynchronize(E.st));
         note_window(R, ms_since(tw));
-        if (std::getenv("SAGUARO_Q36_DFLASH_LOG") && dfw_windows % 64 == 0)
-            std::fprintf(stderr, "saguaro batch: %lld DFlash2 windows (%lld plain), %lld of %lld drafts accepted, a block %.2f ms; "
+        static const bool log = std::getenv("SAGUARO_Q36_DFLASH_LOG") || std::getenv("SAGUARO_Q36_MTP_BATCH_LOG");
+        if (log && dfw_windows % 64 == 0)
+            std::fprintf(stderr, "saguaro batch: %lld drafting windows (%lld plain, DFlash2), %lld of %lld drafts accepted, a block %.2f ms; "
                          "window ms by rows: %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f\n", dfw_windows, dfw_plain, dfw_accepted, dfw_offered,
                          df_blk_ms, win_ms[1], win_ms[2], win_ms[3], win_ms[4], win_ms[5], win_ms[6], win_ms[7], win_ms[8]);
     }

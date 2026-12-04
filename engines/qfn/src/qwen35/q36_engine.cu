@@ -7284,17 +7284,13 @@ int strata::qwen35::run(int argc, char** argv) {
         if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) m.split_chunk = std::max(256, std::min(4096, std::atoi(cv)));
     }
     if (!dflash_dir.empty()) {
-        if (dflash_d < 1 || dflash_d > 7) { std::fprintf(stderr, "saguaro q36: --dflash-drafts takes 1 .. 7\n"); return 2; }
+        if (dflash_d < 0 || dflash_d > 7) { std::fprintf(stderr, "saguaro q36: --dflash-drafts takes 0 .. 7\n"); return 2; }
         if (spec_n >= 0) dflash_d = std::min(dflash_d, spec_n);
         if (mtp_max_t > 0) dflash_d = std::min(dflash_d, mtp_max_t - 1);
         if (mtp_d > 0 || !mtp_gguf.empty())
             std::fprintf(stderr, "saguaro q36: --dflash: the DFlash2 drafter drafts, the MTP block is not loaded\n");
         mtp_d = 0;
         mtp_gguf.clear();
-        if (dflash_d == 0) {   // (--spec 0 / --mtp-max-t 1: the Models page's drafting off)
-            std::fprintf(stderr, "saguaro q36: --dflash: drafting off (no drafts a step): the drafter is not loaded\n");
-            dflash_dir.clear();
-        }
     }
     try {
         if (!mtp_gguf.empty() && mtp_d == 0) mtp_d = 3;
@@ -7479,11 +7475,13 @@ int strata::qwen35::run(int argc, char** argv) {
     if (E.dfl) {
         E.df_d = dflash_d;
         if (const char* v = std::getenv("SAGUARO_Q36_DFLASH_CONF")) E.df_conf = (float) std::atof(v);
-        if (E.n_sess > 1) {
+        if (E.n_sess > 1) {   // (the MTP names stand in: tools/qwen4/mtp_check.py, mtp_speed.py)
             const char* v = std::getenv("SAGUARO_Q36_DFLASH_BATCH_MAX");
+            if (!v) v = std::getenv("SAGUARO_Q36_MTP_BATCH_MAX");
             E.df_batch_max = std::max(0, std::min(Engine::kVerify / 2, v ? std::atoi(v) : 4));
         }
-        std::fprintf(stderr, "saguaro q36: Qwen4: DFlash2 drafting on (%s), up to %d drafts a step%s%s\n", dflash_dir.c_str(), E.df_d,
+        if (E.df_d == 0) std::fprintf(stderr, "saguaro q36: Qwen4: DFlash2 loaded, no drafts (--spec 0 / --mtp-max-t 1 / --dflash-drafts 0)\n");
+        else std::fprintf(stderr, "saguaro q36: Qwen4: DFlash2 drafting on (%s), up to %d drafts a step%s%s\n", dflash_dir.c_str(), E.df_d,
                      E.df_conf > 0 ? ", cut where the selector's confidence falls below SAGUARO_Q36_DFLASH_CONF" : "",
                      E.df_batch_max > 0 ? "; in a batch too (drafts per window by the measured cost, 8 rows a window at most)" : "");
     }
@@ -7629,10 +7627,10 @@ int strata::qwen35::run(int argc, char** argv) {
         for (int t : gen) std::printf(" %d", t);
         std::printf("\n");
         const double ms = ms_since(t1);
-        std::fprintf(stderr, "saguaro q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), DFlash2: %lld steps, %lld of "
-                     "%lld drafts accepted (%.0f%%), %.2f tokens a step, drafter %.2f ms a block\n", prompt.size(), pp_ms, gen.size(), ms,
-                     gen.size() / (ms / 1000.0), E.df_steps, E.df_accepted, E.df_offered,
-                     E.df_offered ? 100.0 * E.df_accepted / E.df_offered : 0.0,
+        std::fprintf(stderr, "saguaro q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), DFlash2 %d drafts: %lld of "
+                     "%lld accepted (%.0f%%), %lld steps, %.2f tokens a step, drafter %.2f ms a block\n", prompt.size(), pp_ms, gen.size(), ms,
+                     gen.size() / (ms / 1000.0), E.df_d, E.df_accepted, E.df_offered,
+                     E.df_offered ? 100.0 * E.df_accepted / E.df_offered : 0.0, E.df_steps,
                      E.df_steps ? (double) (E.df_accepted + E.df_steps) / (double) E.df_steps : 0.0,
                      E.dfl->rounds ? E.dfl->ms_round / (double) E.dfl->rounds : 0.0);
         kv_report();

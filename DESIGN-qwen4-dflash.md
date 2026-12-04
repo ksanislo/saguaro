@@ -122,5 +122,8 @@ T4 FP16 tensor-core GEMMs (WMMA) are a later speed step if the drafter's ~1.2 ms
 Start: `saguaro q36: Qwen4: DFlash2 drafting on (...)`, `saguaro dflash: <dir>: ... MiB of VRAM`; served:
 `INFO drafter=dflash2 dflash_drafts=N` (the server's `/health` capabilities `drafter`); per request the DONE
 line's accepted / offered and `drafts accepted A of O` on stderr; a batch slot's `DFlash2 drafts accepted` at its
-end, `SAGUARO_Q36_DFLASH_LOG=1` every 64 windows; the CLI line `DFlash2: S steps, A of O drafts accepted, T tokens
-a step, drafter X ms a block`.
+end, `SAGUARO_Q36_DFLASH_LOG=1` every 64 windows; the CLI line `DFlash2 D drafts: A of O accepted (P%), S steps, T
+tokens a step, drafter X ms a block`.  The MTP card tools take it as they are (`tools/qwen4/mtp_check.py`,
+`mtp_speed.py` with `--extra "--dflash DIR"`: the engine then loads the drafter instead of the block, `--spec d` caps
+its drafts, `--spec 0` keeps it loaded without drafts, and the `SAGUARO_Q36_MTP_BATCH_*` names stand in for
+`SAGUARO_Q36_DFLASH_BATCH_*`).
