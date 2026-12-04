@@ -761,6 +761,8 @@ MM3_GGUF_MIN_CC = 70                               # (maya-mm3's own gate: Volta
 QFN = Q.QFN_SHOWN                                  # "Qwen3.8-Flash-Next" (its id for --model; the model folder's prefix)
 QFN_SHOWN = f"{Q.QFN_SHOWN} ({Q.QFN_ENGINE})"
 QFN_TARGET = "saguaro-qfn"
+# path B (1.3.0, opt-in): the same engine compiled for Qwen4-35B-A3B's sizes (-DSAGUARO_GEO_QWEN4=ON), <build>/qfn-qwen4
+QFN_QWEN4_TARGET = "saguaro-qfn-qwen4"
 QFN_MANIFEST = ROOT / "tools" / "qfn" / "download.json"
 QFN_PACK_TOOLS = ("engines/qfn/tools/iq_pack.py", "engines/qfn/tools/strata_tokenizer.py",
                   "engines/qfn/tools/gguf_reader.py")
@@ -876,7 +878,7 @@ def exe_for_target(target: str) -> Path:
     backend (cuda/hip) is known: HIP's engines live in build-hip, so this is what makes the build's "engine compiled"
     line and a config's "exe" name the file the compiler really wrote."""
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, HY4_TARGET: HY4_EXE, IK2_TARGET: IK2_EXE,
-            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe()}[target]
+            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe(), QFN_QWEN4_TARGET: qfn_qwen4_exe()}[target]
 
 
 def family_target(family: str) -> str:
@@ -889,6 +891,11 @@ def qfn_exe() -> Path:
     """saguaro-qfn in this backend's build folder (the top project builds engines/qfn as <build>/qfn; on a Mac
     engines/qfn/metal's own project builds it there under the same name)."""
     return BUILD / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn")
+
+
+def qfn_qwen4_exe() -> Path:
+    """saguaro-qfn-qwen4: QFN's engine compiled for Qwen4-35B-A3B (path B), in its own folder beside <build>/qfn."""
+    return BUILD / "qfn-qwen4" / ("saguaro-qfn-qwen4.exe" if WIN else "saguaro-qfn-qwen4")
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 # the expert profile setup passes to every GLM config (tools/make_profile.py --glm):
 # its ranking of every (layer, expert) pair decides each layer's VRAM slots and which experts start there
@@ -2817,7 +2824,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
-    if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
+    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project: <build>/qfn[-qwen4])
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
@@ -3292,7 +3299,7 @@ def refresh_engine(cfg: dict) -> None:
     meta = read_json(STAMP)
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
-           EXE.resolve(): "maya"}
+           qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
     target = own.get(exe, "maya")
     if not meta or exe not in own:
         return
@@ -9901,10 +9908,15 @@ def pci_numa(g: dict) -> int | None:
     return n if n >= 0 else None
 
 
-def qwen4_engine_path(m: str, files: list) -> dict:
+def qwen4_engine_path(m: str, files: list, compiled: bool = False) -> dict:
     """saguaro-qfn --print-path of the GGUF: the engine's own word on its path (compiled / runtime); a file it refuses
-    stops the setup with its reason; an engine that cannot say falls back to the catalog's path."""
-    info = Q4F.print_path(qfn_exe(), files[0])
+    stops the setup with its reason; an engine that cannot say falls back to the catalog's path.  compiled
+    (SAGUARO_QWEN4_PATH=compiled): saguaro-qfn-qwen4's word, which must be "compiled"."""
+    info = Q4F.print_path(qfn_qwen4_exe() if compiled else qfn_exe(), files[0])
+    if compiled and info.get("path") != "compiled":
+        fail(f"saguaro-qfn-qwen4 does not run {files[0].name} on its compiled path: "
+             f"{info.get('reason') or info.get('path') or 'no reason given'}",
+             "unset SAGUARO_QWEN4_PATH for the usual Qwen4 engine - or tell us the file's dims (--print-path prints them)")
     if info.get("path") == "refused":
         fail(f"saguaro-qfn refuses {files[0].name}: {info.get('reason') or 'no reason given'}",
              "another quant or model - or tell us the file's dims (saguaro-qfn --print-path prints them)")
@@ -9964,14 +9976,16 @@ def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
 
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
-                       mmproj: Path | None = None, vexe: Path | None = None) -> Path:
+                       mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
     best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
-    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
+    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).
+    exe: the engine (default saguaro-qfn; SAGUARO_QWEN4_PATH=compiled: saguaro-qfn-qwen4 on the compiled branch)."""
     step(9, "the configuration and the start script")
+    exe = exe or qfn_exe()
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
@@ -10060,7 +10074,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
-    cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
+    cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
            "arch": "qwen4exp",
            **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
@@ -10084,6 +10098,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
             f"on the CPU (up to {v['max_tokens']} picture tokens; the engine's card keeps its VRAM)"))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
+                        **({"qwen4_engine": QFN_QWEN4_TARGET} if exe == qfn_qwen4_exe() else {}),
                         **({"mtp_file": str(mtp)} if mtp is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
@@ -10092,6 +10107,24 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, port)}")
     return cfg_path
+
+
+QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-qfn-qwen4 is compiled for)
+
+
+def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
+    """SAGUARO_QWEN4_PATH=compiled (opt-in, 1.3.0 path B): Qwen4-35B-A3B on QFN's own engine compiled for its sizes
+    (saguaro-qfn-qwen4), NVIDIA Turing or newer.  AMD, Pascal, the Mac and the other models keep their engine (said so)."""
+    if os.environ.get("SAGUARO_QWEN4_PATH", "").strip().lower() != "compiled":
+        return False
+    why = ("it is built for NVIDIA cards only for now" if (pc.get("backend") or "cuda") != "cuda" else
+           f"{Q4F.model(m)['name']} has no compiled build" if m not in QWEN4_COMPILED_MODELS else
+           "it needs Turing (sm_75) or newer on every card" if any(QF._cc(g) < 75 for g in pc["gpus"]) else None)
+    if why:
+        warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
+        return False
+    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; no drafting, no pictures yet)")
+    return True
 
 
 def set_up_qwen4(a, prev: dict) -> Path | None:
@@ -10129,9 +10162,10 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the best card and the RAM serve - the
     # newest 32768 cells in VRAM, the rest spilled to pinned RAM - grown as a conversation fills; judged on the best card
     # alone, before the MoE's cards are picked for that context)
-    rt_path = Q4F.runtime(m)
+    compiled = qwen4_compiled_wanted(pc, m)            # (SAGUARO_QWEN4_PATH=compiled: the compiled path's context)
+    rt_path = Q4F.runtime(m, "compiled" if compiled else None)
     ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], 1 if rt_path and e.get("kind") == "moe" else Q4F.max_cards(m))]
-    rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
+    rec = Q4F.default_context(m, ctx_cards, path="compiled" if compiled else None, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(qwen4_context_line(ctx, rec, rt_path))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
@@ -10139,15 +10173,17 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     d = models / e["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama, QFN_TARGET)        # 4
-    if not qfn_exe().exists():
-        fail(f"the engine was not built ({qfn_exe()})", "the reason is in the build's messages above")
+    target = QFN_QWEN4_TARGET if compiled else QFN_TARGET
+    meta = build_step(a, pc, llama, target)            # 4
+    if not exe_for_target(target).exists():
+        fail(f"the engine was not built ({exe_for_target(target)})", "the reason is in the build's messages above" +
+             ("; without SAGUARO_QWEN4_PATH=compiled the setup builds the usual engine" if compiled else ""))
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
     mtp = mmproj = None
-    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off":   # 7: the drafter
+    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off" and not compiled:   # 7
         step(7, "the MTP drafter")
         got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                              need=False)
@@ -10155,7 +10191,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
         got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
-    info = qwen4_engine_path(m, files)                 # (the engine's word: pack or no pack)
+    info = qwen4_engine_path(m, files, compiled)       # (the engine's word: pack or no pack)
     if info["path"] == "runtime":
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
@@ -10163,7 +10199,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
             qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
-                              mmproj=mmproj, vexe=vexe)       # 9
+                              mmproj=mmproj, vexe=vexe, exe=exe_for_target(target))       # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on a Mac

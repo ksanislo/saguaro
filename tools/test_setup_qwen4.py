@@ -260,6 +260,8 @@ class Fit(unittest.TestCase):
         self.assertIsNone(F.layer_split("35b-a3b", [{"vram_gb": 15}]))
         self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 4), "10,20,30")
         self.assertEqual(F.layer_split("27b", [{"vram_gb": 15}] * 2), "32")
+        # (the first later card starts at layer 2 or later: layers 0-1, the PLE layer, stay on the first card)
+        self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 1}, {"vram_gb": 100}]), "2")
 
     def test_table(self):
         t = F.table()
@@ -501,7 +503,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
 
     def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
-              pictures=False, backend="cuda", **kw):
+              pictures=False, backend="cuda", exe=None, **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
@@ -520,7 +522,8 @@ class Setup(unittest.TestCase):
                 mmproj = d / "mmproj-F16.gguf" if pictures else None
                 vexe = t / "build-vision-qfn" / "bin" / "vision-qfn" if pictures else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
-                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe)
+                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe,
+                                              exe=exe() if callable(exe) else exe)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
 
     RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
@@ -693,6 +696,64 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertNotIn("--vision", cfg["args"])
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+
+    def test_compiled_wanted_is_opt_in(self):
+        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on NVIDIA sm_75+ only; unset, AMD, Pascal, 27B: no."""
+        t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SAGUARO_QWEN4_PATH", None)
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}):
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled"}):
+                self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
+                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
+                                                            "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
+
+    def test_compiled_engine_and_target(self):
+        exe = maya.exe_for_target(maya.QFN_QWEN4_TARGET)
+        self.assertEqual((exe.parent.name, exe.name.split(".")[0]), ("qfn-qwen4", "saguaro-qfn-qwen4"))
+        self.assertNotEqual(exe, maya.qfn_exe())
+
+    def test_write_config_compiled_qwen4(self):
+        """Path B: Qwen4-35B-A3B on saguaro-qfn-qwen4 - QFN's compiled flags (pack + --native, expert cache, prompt
+        path, int8 K/V), the Qwen4 sampling and arch, no drafter even with its file, no pictures."""
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe,
+                                  mtp_path=True)
+        a = cfg["args"]
+        self.assertTrue(cfg["exe"].endswith("saguaro-qfn-qwen4"))
+        self.assertEqual(a[a.index("--native") + 1], str(gguf))
+        self.assertTrue(a[a.index("--pack") + 1].endswith("pack"))
+        for flag in ("--expert-cache", "--prefill", "--kv-resident", "--session-dir", "--conversation-cache-mib"):
+            self.assertIn(flag, a)
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertNotIn("--mtp", a)
+        self.assertNotIn("--vision", a)
+        self.assertEqual(cfg["arch"], "qwen4exp")
+        self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+        self.assertEqual(cfg["installer"]["qwen4_engine"], maya.QFN_QWEN4_TARGET)
+        self.assertEqual(cfg["installer"]["qwen4_model"], "35b-a3b")
+        self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]),
+                         Q.model_defaults({"installer": {"family": "qfn", "qwen4_model": "35b-a3b",
+                                                         "qwen4_quant": "ud-q4_k_xl"}}))
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        self.assertEqual(cfg["layer_split"], "10,20,30")
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="runtime")
+        self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))           # (the default: unchanged)
+        self.assertNotIn("qwen4_engine", cfg["installer"])
+
+    def test_compiled_engine_path(self):
+        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
+                mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)
+        self.assertEqual(pp.call_args[0][0], maya.qfn_qwen4_exe())
+        self.assertIn("saguaro-qfn-qwen4 does not run x.gguf", f.call_args[0][0])
+        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "qwen4-35b-a3b"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)["path"], "compiled")
 
     def test_published_files_in_place_and_entry(self):
         ent = maya.qwen4_entry("35b-a3b", "quant", "ud-iq2_xxs")

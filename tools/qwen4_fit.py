@@ -585,7 +585,8 @@ def layer_split(key: str, cards: list) -> str | None:
     for i, v in enumerate(vram[:-1]):
         cum += v
         b = round(total * cum / sum(vram))
-        out.append(min(max(b, (out[-1] if out else 0) + 1), total - (n - 1 - i)))
+        # (the first later card starts at layer 2 or later: the engine keeps layers 0-1, the PLE layer, on the first)
+        out.append(min(max(b, (out[-1] if out else 1) + 1), total - (n - 1 - i)))
     return ",".join(str(b) for b in out)
 
 
