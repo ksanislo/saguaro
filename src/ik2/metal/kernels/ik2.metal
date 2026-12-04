@@ -12,6 +12,9 @@ inline float ue4m3(uchar x) {
     const int e = (x >> 3) & 0xF, m = x & 7;
     return e == 0 ? ldexp((float) m, -10) : ldexp(1.0f + (float) m / 8.0f, e - 8);
 }
+// the precise tanh: fast math's is off everywhere (Inkling-2-Mini's KL to the CPU ops 2.6e-4 -> 5.7e-6) and zeroed
+// a saturated SwiGLU (g / gcap = 43.7) on an M2 Max
+inline float tanh_(float x) { return precise::tanh(x); }
 inline float h16(device const uchar* b) { return (float) as_type<half>(ushort(b[0] | (b[1] << 8))); }
 
 // one value of a block row (ref decode_value)
@@ -303,7 +306,7 @@ kernel void ik2_rms(constant RmsArgs& a [[buffer(0)]], device const float* x [[b
 
 struct NArgs { uint n; float cap; };
 kernel void ik2_softcap(constant NArgs& a [[buffer(0)]], device float* x [[buffer(1)]], uint i [[thread_position_in_grid]]) {
-    if (i < a.n) x[i] = a.cap * tanh(x[i] / a.cap);
+    if (i < a.n) x[i] = a.cap * tanh_(x[i] / a.cap);
 }
 kernel void ik2_gate_mul(constant NArgs& a [[buffer(0)]], device float* o [[buffer(1)]], device const float* g [[buffer(2)]],
                          uint i [[thread_position_in_grid]]) {
@@ -563,7 +566,7 @@ kernel void ik2_loop_gate_y(constant GateArgs& a [[buffer(0)]], device const flo
     float f = 0.0f, gn = 0.0f;
     for (int r = 0; r < a.R; ++r) f += F[(ulong) r * a.C + c] * gt[r], gn += G[(ulong) r * a.C + c] * gt[r];
     const ulong i = (ulong) tok * a.C + c;
-    y[i] = (1.0f - tanh(f)) * x[i] + tanh(gn) * m[i];
+    y[i] = (1.0f - tanh_(f)) * x[i] + tanh_(gn) * m[i];
 }
 
 // ---------------------------------------------------------------- the MoE
@@ -626,7 +629,7 @@ kernel void ik2_route(constant RouteArgs& a [[buffer(0)]], device const float* l
 }
 
 inline float swiglu_cap(float g, float u, float gcap, float ucap) {
-    return gcap * tanh(g / gcap) * (1.0f / (1.0f + exp(-g))) * ucap * tanh(u / ucap);
+    return gcap * tanh_(g / gcap) * (1.0f / (1.0f + exp(-g))) * ucap * tanh_(u / ucap);
 }
 
 // One token (decode): gate and up rows of its K picked experts and the softcapped SwiGLU: grid (F / 8, K), a
