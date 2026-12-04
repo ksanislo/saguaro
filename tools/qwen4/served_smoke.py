@@ -153,6 +153,7 @@ def main() -> int:
     ap.add_argument("--parallel", type=int, default=2)
     ap.add_argument("--mtp", default=None, help="drafting: 3 (the model file's MTP block) or the MTP GGUF's path")
     ap.add_argument("--split-gpus", type=int, default=0, help="N: the layers split over the first N --gpu cards (as the setup)")
+    ap.add_argument("--engine-args", default="", help="more engine args in the config (e.g. --split-layers 18,22)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
@@ -169,6 +170,8 @@ def main() -> int:
            "port": a.port, "log": str(work / "server.log")}
     if a.split_gpus > 1:   # (a MoE split: the MTP block on its last card)
         cfg["args"] += ["--split-gpus", str(a.split_gpus)]
+    if a.engine_args:
+        cfg["args"] += a.engine_args.split()
     if a.mtp:   # (as the setup writes it; with "parallel" > 1 a conversation drafts while it decodes alone)
         cfg["args"] += ["--mtp", a.mtp]
     if a.parallel > 1:
