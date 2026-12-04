@@ -26775,6 +26775,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::printf("%-24s %.2f distinct experts per layer read over PCIe (share %d/256 of the misses)\n",
                         "pcie experts", (double) (drive.d.pcie_experts - pcie0) / (double) (rounds * g.n_layers),
                         drive.d.pcie_num);
+        if (rounds > 0 && drive.d.multi_groups > 0)   // S3 (d): the 2+-row steps' blob reads saved
+            std::printf("%-24s %lld CPU experts served 2+ token rows (%lld rows, %lld blob reads saved)\n",
+                        "multi-token rows", (long long) drive.d.multi_groups, (long long) drive.d.multi_rows,
+                        (long long) (drive.d.multi_rows - drive.d.multi_groups));
         if (rounds > 0 && ver.pcie_balance_on()) {
             const strata::core::PcieModel& pm = drive.d.pcie_model;
             std::printf("%-24s CPU %.0f us + %.0f an expert + %.0f a PCIe one, GPU %.0f us + %.0f a PCIe expert (the "

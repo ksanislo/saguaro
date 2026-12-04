@@ -793,6 +793,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_test(NAME cold_quant_plan_test COMMAND cold_quant_plan_test)
     set_tests_properties(cold_quant_plan_test PROPERTIES TIMEOUT 30)
   endif()
+  # S3 (d): counting the multi-token CPU-lane jobs (the 2+-row steps' blob reads saved) - the counter the
+  # pool dispatch rides. Same pattern.
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/multi_rows_test.cpp")
+    enable_testing()
+    add_executable(multi_rows_test tests/core/multi_rows_test.cpp)
+    target_include_directories(multi_rows_test PRIVATE include)
+    add_test(NAME multi_rows_test COMMAND multi_rows_test)
+    set_tests_properties(multi_rows_test PROPERTIES TIMEOUT 30)
+  endif()
   if(SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS)
     # native_experts.txt v2-v4 (the real packs' copies and the per-role shard column) and the arena filled from
     # synthetic GGUF shards at the real expert dimensions

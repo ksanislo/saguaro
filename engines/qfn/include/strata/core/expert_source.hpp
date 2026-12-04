@@ -573,6 +573,11 @@ struct ExpertDispatch {
     int64_t stale_x = 0;
     int64_t multi_misses = 0;      ///< distinct (layer, expert) pairs the CPU computed in verify windows
     int64_t multi_entries = 0;     ///< routed (token, expert) entries the CPU served in verify windows
+    /// S3 (d): of those, how many CPU jobs read ONE blob for 2+ token rows (the multi-token kernels' whole
+    /// point, docs/S3-9070-CPU-LANE.md (d)) and how many rows they covered: `multi_rows - multi_groups` is
+    /// the blob reads the 2+-row steps saved.  Counted by count_multi_jobs (strata/core/multi_rows.hpp).
+    int64_t multi_groups = 0;
+    int64_t multi_rows = 0;
     /// Multi-GPU: the second GPU's tier.  Its experts are computed there instead of on the CPU (kind 2).
     PeerExperts* peer = nullptr;
     int64_t peer_entries = 0;      ///< routed entries the peer served in verify windows
