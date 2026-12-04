@@ -1,112 +1,102 @@
 # Code review - S1 P40 Q8_0 batched int8 mat-vec rows (`3191ad330..HEAD`)
 
-Verdict: **FIX-FIRST** - the design and the off-card exactness hold up (re-verified below), but the new
-header cannot compile in any CUDA device pass and in the HIP pass too: the manager's first sm_61 build
-stops before any card test runs. Both fixes are one line in `include/strata/kernels/q8il.hpp`.
+Verdict: **MERGE-WITH-NITS** - the four findings of the prior in-range review (`eb50c1e75`, FIX-FIRST) are all
+fixed and independently re-verified here; the two build blockers are gone. The feature's own device-build and
+P40 card validation still cannot run in this sandbox (no nvcc/hipcc, no GPU) and correctly stays with the
+manager - that is an expected hand-off, not a defect. One comment nit (non-blocking).
 
-Reviewed `git diff 3191ad330..HEAD` (9 files, the ones the REPORT names) against
-`PLAN-s1-p40-qfn-rows.md` / `REPORT-s1-p40-qfn-rows.md`. CPU runs here, one at a time: `q8il_rows_test`
-rebuilt and run, g++ `-std=c++17` and `-std=c++20 -O2 -ffp-contract=off -Wall -Wextra` - OK, no warnings,
-70 walk cases bitwise + 1e6 dot pairs; `python tools/check_pre75.py` - clean, 167 Pascal-tier sources.
-No GPU touched; the diff was read against the kernels it calls (nothing here trusts the test alone).
+Reviewed `git diff 3191ad330..HEAD` (11 files: the change, the CPU pin, the bench, the docs, and the prior
+round's `REVIEW-RESULT.md`/`FIX-REPORT.md`) against `PLAN-s1-p40-qfn-rows.md` / `REPORT-s1-p40-qfn-rows.md`.
+CPU-only runs, one at a time, all re-run at HEAD:
+- `q8il_rows_test` rebuilt with `g++ -std=c++17` **and** `-std=c++20`, `-O2 -ffp-contract=off -Wall -Wextra` ->
+  **OK**, warning-free, 70 IL-vs-per-row walk cases bitwise + 1e6 dot-vs-scalar pairs; the two runs are
+  byte-identical (`cmp`). This TU also proves the header's no-`__CUDA_ARCH__` (ref) branch compiles standalone
+  with **no `__dp4a` in scope** - the exact condition fix 2 relies on.
+- Branch selection checked toolchain-free with `g++ -E`: with `__CUDA_ARCH__` undefined -> `STRATA_Q8IL_DP4A`
+  expands to `strata_q8il_dp4a_ref` (no `__dp4a`); `__CUDA_ARCH__=610` -> `__dp4a`; `=600` -> the vmad
+  `strata_dp4a`. Confirms fix 2 (HIP/host never names `__dp4a` from this header) and the sm_61 native path.
+- `python tools/check_pre75.py` (plan-named): **clean**, 167 Pascal-tier sources.
+- `python tools/check_hip_compat.py`: **clean** (static, no ROCm; the tool's own pre-existing `SyntaxWarning`
+  is unrelated). Its premise matches `dp4a.hpp:17` ("a HIP build never takes either fallback: `__CUDA_ARCH__`
+  is undefined there").
 
 ## Findings
 
-### 1. Blocker - `q8il_dot` has no execution-space qualifier: every CUDA build of native_mmvq.cu fails
-- `engines/qfn/include/strata/kernels/q8il.hpp:48` - `inline float q8il_dot(...)`, plain `inline`: nvcc
-  gives an unqualified function `__host__` even in the device pass (the rule the whole house follows:
-  `dp4a.hpp:28` and `q8_1_finite.hpp:18` mark their bodies `__device__`; `f16_bits.hpp:29` defines the
-  `STRATA_HD` `__host__ __device__` macro exactly because a header shared by kernel and CPU test needs it).
-- It is called from `__device__` code: `engines/qfn/src/kernels/cuda/native_mmvq.cu:1699`, inside
-  `IlQ8_0::apply` (`__device__`, :1692), instantiated by `native_mmvq_il_kernel<IlQ8_0, N, R>` (:1705).
-  The device compilation fails with nvcc's standing error "calling a host function from a
-  __device__-qualified function is not allowed" - on the sm_61 build (the whole feature) and on the
-  sm_75/sm_86/sm_120 regression builds alike. The header's own line 1 ("host and device") says what was
-  intended; the qualifier is what is missing.
-- Not visible here (no nvcc in this sandbox, and `q8il_rows_test` is host-only), which is exactly why it
-  survived four commits: the plan's CPU gate pins the arithmetic, not the compilation. The fix is the
-  `f16_bits.hpp` pattern (`STRATA_HD inline float q8il_dot...`) or `__device__` + a host twin; the body's
-  arithmetic and order are correct as written (verified against `small_q8_dot`, native_mmvq.cu:756-768).
+### Nit - `q8il.hpp` include comment names the wrong reason for the include
+- `engines/qfn/include/strata/kernels/q8il.hpp:27` - `#include "strata/kernels/f16_bits.hpp" // f32_from_f16
+  (host and device)`. The header body never calls `f32_from_f16`; it includes f16_bits for the `STRATA_HD`
+  macro (`f16_bits.hpp:29`), which `q8il_dot` and `strata_q8il_dp4a_ref` do use. `f32_from_f16` is used by the
+  consumer (`q8il_rows_test`) and reached transitively. The include is correct and necessary; the comment
+  reason is just imprecise. No code change wanted - reword to "STRATA_HD (and f32_from_f16 for consumers)" if
+  touched.
 
-### 2. High - the HIP device pass takes the same branch and hits `__dp4a` before hip_compat declares it
-- `q8il.hpp:27` branches on `defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)`, so hipcc's device
-  pass takes it; :31 maps the dot to dp4a.hpp's `STRATA_DP4A`, which in a HIP pass is `__dp4a(...)`
-  (`dp4a.hpp:41-43`, and dp4a.hpp's own comment says HIP's `__dp4a` "hip_compat/intrinsics.hpp provides").
-  But hipcc has no `__dp4a` name until the hip_compat shim lands: `strata_hip.h:247` `#define __dp4a
-  strata_dp4a`, reached only through the shimmed `<cuda_fp16.h>`/`<cuda_runtime.h>` that
-  `native_mmvq.cu` includes at :39-40 - *after* q8il.hpp at :28. `q8il_dot` (:49-50) is non-template, so
-  the lookup is at definition: the HIP build of native_mmvq.cu fails ("__dp4a" not declared in this scope).
-- The REPORT's guard claim (REPORT-s1-p40-qfn-rows.md:68-69, "the new header guards its device branch like
-  f16_bits'") does not carry: f16_bits never names a device-only intrinsic, so its guard pattern does not
-  cover this.
-- IL is CUDA-only by design (`native_mmvq.cu:3648` `#else // HIP: no interleaved path`): qualify the
-  branch `defined(__CUDA_ARCH__)` alone, or make the header self-sufficient under HIP. This is separate
-  from finding 1 - fixing the qualifier does not fix the HIP name visibility.
+### Non-blocking, expected hand-off (not defects)
+- Device builds and the P40 card runs are unverifiable here: `q8il_dot`'s device-callability (fix 1) is a
+  property nvcc confirms, and `strata_spin_pause` in `dp4a.hpp:47` is bare `__device__` (a real CUDA keyword),
+  so the `__CUDA_ARCH__` branch cannot be compiled by plain g++ in this sandbox. Everything checkable off-card
+  has been checked; the rest is the manager's list at the bottom.
 
-### 3. Low - the header's no-contraction comment overstates what the CPU test can prove
-- `q8il.hpp:16-17` - "the only float operations are the two multiplications, which --use_fast_math cannot
-  fuse": true of the dot itself (a mul-mul chain cannot re-associate), but the two *consumers* differ:
-  the per-row kernel does `tmp[j][i] += F::apply(...)` (`native_mmvq.cu:1226`) - a mul+add pair nvcc's
-  default `-fmad=true` can fuse - while the IL kernel adds `acc[v][i][c] += o[c]` (:1737) through a
-  materialized `float o[NC]` array. Whether both fuse identically is the compiler's choice; the CPU pin
-  (`q8il_rows_test.cpp`, built `-ffp-contract=off`, and its two walks are shape-identical so any host
-  fusion hits both alike) cannot see the card question. The real gates for it are on the manager's list
-  already (`mmvq_il_parity` Q8_0 cases bitwise; the engine's identity gate) - the claim is defensible
-  only through them, so the comment should not read as a standalone proof.
+## Re-verified fixed (the prior round's findings)
+- **1 blocker** - `q8il_dot` is now `STRATA_HD` (`q8il.hpp:64`), so `IlQ8_0::apply`'s `__device__` call site
+  (`native_mmvq.cu:1699`) is legal in a CUDA device pass. `strata_q8il_dp4a_ref` is `STRATA_HD` too
+  (`q8il.hpp:47`), which a HIP device pass needs to compile it.
+- **2 high** - the device branch is now `#if defined(__CUDA_ARCH__)` alone (`q8il.hpp:41`), so hipcc's device
+  pass (which `dp4a.hpp:17` documents as leaving `__CUDA_ARCH__` undefined) takes the `__dp4a`-free ref form.
+  Verified by `-E` and by the clean host build (no `__dp4a` declared). The IL kernel and `IlQ8_0` live inside
+  `#if !defined(__HIPCC__)` (`native_mmvq.cu:1543`..`1830`), so HIP never compiles the device call site - it
+  only compiles the now-`STRATA_HD` dot, which is fine.
+- **3 low** - the contraction comment is now split into the dot's real guarantee (int32 sum, mul-mul, no f32
+  add) vs the two consumers (`native_mmvq.cu:1226` fuse-able mul+add; `:1737` materialized `acc += o[c]`),
+  pointing the bitwise claim at the card gates. Comments only.
+- **4 nit** - `q8il_note()` (`native_mmvq.cu:3600`) names the card from `il_cc()`: byte-identical
+  `saguaro q8 rows sm61:` on cc 6.1 (so `docs/SETTINGS.md:2330` and the CHANGELOG bullet stay exact, correctly
+  not edited), `cc<N>` + "a test's ... not this card's table" elsewhere. Counter/period/one-stderr-fprintf
+  unchanged.
 
-### 4. Nit - the INFO line names sm_61 even when the kernel was forced on another card
-- `native_mmvq.cu:3638` calls `q8il_note()` for any type-8 IL launch, including a test naming type-8
-  rows elsewhere via `SAGUARO_MMVQ_IL_ROWS` (:3472-3502) or `native_mmvq_il_tune` (:3563); the line at
-  :3603-3606 then says "saguaro q8 rows sm61:" on a non-61 card. Cosmetic.
+## Checked clean (no finding)
+- **Feature OFF byte-identical**: `SAGUARO_SM61_Q8IL` default-on but table-gated - type 8 rows come only from
+  cc 61's tables (`kIlRows_61` Q8_0 row `native_mmvq.cu:3375`; `kIlRows58_61` `:3425`, registered only for cc
+  61 at `:3431`); `kIlArch` has no type 8 in `kIlRows_60`/shared, so P100/sm_7x/8x/12x never take it. With the
+  switch off, `native_mmvq_il_rows_for` returns 0 for type 8 (`:3513`, `:3531`) -> `native_mmvq_il_supported`
+  false (`:3619`) -> the engine's unchanged `else` (`verify.cpp:1492`) calls `native_mmvq`, exactly pre-diff.
+  `kIl1Rows_61` untouched. The only ways type 8 runs with `=0` are the documented test levers (`il_env_rows()`
+  `:3520`, parsed before the gate; `native_mmvq_il_tune`).
+- **Exactness (re-read against the kernels, not only the test)**: `q8il_dot` (`q8il.hpp:65-67`) is
+  `small_q8_dot(Q80Block*)`'s chain (`native_mmvq.cu:763`, `d0*d1*float(sumi)` at `:767`) ==
+  `SmallTraits<Q80Block,8>::apply` (`:1117-1126`); `IlQ8_0::apply` feeds `r.v[0]/r.v[1]/r.d0` and
+  `x.u(kby,iqs/iqs+1)`/`x.scales(kby)` in that order, same `F::load`, `KBY=1`. The IL walk (`SUB=8`
+  `:1708/:1728`, per-v accumulators summed v0..v3 `:1746-1749`, `warp_sum` `:1750`) is the exact per-row walk's
+  per-lane kbx (`8w + l/4 + 32m`, `:1190/:1216`, `BPI=32`) + warp-order cross-warp partials (`:1263`) + xor
+  tree, with `w=v`. The test's `bm/dl` indexing (`((b*8+p)*cp+c)`, `d[b*cp+c]`) matches the real reader
+  `Q81Il<NC,false>::u/scales` (`q8_1_il.cuh:24/:45`) and `cp_of` == `native_q8_1_il_cp`. So the CPU pin is a
+  faithful model of both kernels' reduction; the whole-call bitwise gate is `mmvq_il_parity` on the card.
+- **Reachability without engine edits**: `g_mmvq_il()` default-on (`verify.cpp:172`); `il_arch_ok()` opens
+  sm_61 via `sm61_table_on()` default-on (`native_mmvq.cu:3579/:3590`); the `mm`/head paths gate purely on
+  `native_mmvq_il_supported(native_type, n, n_out)` (`verify.cpp:1486/:2430`), so Q8_0 windows and the head
+  ride IL on a P40; `xil_` sized `native_q8_1_il_bytes(max_in, max(4,T))` (`:950`) covers up to 8 columns;
+  `validate_shape` switches to Q8_0's 32-value block for type 8 (`:3633`); single-column calls never take
+  type-8 IL. The engine's row-cap lever (REPORT open Q1) is untouched - reachable, not forced.
+- **Locks/threads/stdout**: no locks added (nothing nested); `g_q8il` is a `std::atomic` relaxed `fetch_add`
+  with a single `fprintf(stderr)`+`fflush` per message (`native_mmvq.cu:3602-3613`, the house idiom); the
+  switch statics are thread-safe C++11 function-local statics. No stdout use in the new code.
+- **Generated file**: `git log --name-only 3191ad330..HEAD -- serve engines/qfn/serve` is empty ->
+  `serve/qfn_engine.py` and `engines/qfn/serve/server.py` both untouched, so no re-extraction is owed;
+  `tools/saguaro/extract_qfn_engine.py` not needed.
+- **Tests/bench wiring**: `q8il_rows_test` is the `bf16_bits_test` host pattern (`CMakeLists.txt:1767-1770`);
+  `mmvq_il_parity.cpp` Q8_0 cases carry the right geometry (type 8, 32 elems / 34 bytes, scale at byte 0) and
+  the `r=0` arm exercises the shipped sm_61 table; `check_tables` (`:308`) pins Q8_0 cells to cc 61 alone and
+  the small-matrix zeros; `emit_table`'s `ntypes` change keeps the five old rows' output identical.
+- **Docs/paths/secrets**: the SETTINGS Pascal row and CHANGELOG bullet match the code (default on sm_61, `=0`
+  opt-out, `SAGUARO_SM61_TABLE=0`/`SAGUARO_MMVQ_IL_WIDE=0` interlocks, INFO line, retune path); the diff adds
+  only repo-relative content - no absolute paths outside the worktree, no secrets.
 
-## Checked and clean (no finding)
-- **Feature OFF byte-identical**: `SAGUARO_SM61_Q8IL=0` answers rows 0 for type 8 in both branches
-  (`native_mmvq.cu:3513` 5..8, `:3531` 2..4), so `native_mmvq_il_supported` (:3611-3615) is false and the
-  call falls back to `native_mmvq` (:3620-3622) exactly as pre-diff. Non-61 cards take nothing: the
-  Q8_0 rows exist only in cc 61's tables (`:3375` `kIlRows_61`, `:3424` `kIlRows58_61` registered at
-  :3431), and the new `kIl58Arch` entry adds only type 8 - K-quant/IQ4_XS 5..8 lookups are unchanged
-  (`kIlRows58_61` has no other type; cc 61 not being in the list before answered 0 anyway). The only
-  ways type 8 runs with `=0` are the documented test-only `SAGUARO_MMVQ_IL_ROWS` (parsed before the
-  gate, :3520) and `native_mmvq_il_tune` - named in the hpp contract (native_mmvq.hpp:170-176).
-  `kIl1Rows_61` (:3439-3443) untouched: one-column decode keeps its kernels.
-- **Exactness of the shipped wiring (re-read against the kernels, not just the test)**: `q8il_dot`
-  (q8il.hpp:49-51) is `small_q8_dot(Q80Block..)`'s own chain and order (dp4a(w0,u0,0), dp4a(w1,u1,·),
-  `d0 * d1 * float(sumi)`, native_mmvq.cu:756-768) and matches `SmallTraits<Q80Block,8>::apply`
-  (:1117-1126) with the same words and `r.d0`/`__low2float` scales; `IlQ8_0::apply` passes them in that
-  order (:1694-1699) from `x.u(kby, iqs/iqs+1)`/`x.scales(kby)` on the same block (`KBY = 1`, :1107).
-  The IL walk (`SUB = WARP/T = 8`, :1708; `kbx = SUB*(m0+v) + lane/T`, :1728; per-v accumulators summed
-  v0..v3, :1746-1749; `warp_sum`, :1750) is the exact multi kernel's per-row walk (kbx = 8w + l/4 + 32m,
-  :1190/1216 with `NW = WARPS` in the exact layout, :1506-1524; cross-warp partials added in warp order,
-  :1263) with w = v; the test emulates both over the interleave writer's very indexing (:1798-1800 =
-  `Q81Il<NC,false>::u/scales`, q8_1_il.cuh:23-46; cp = 2/4/8 = `native_q8_1_il_cp`, native_mmvq.hpp:166).
-- **Engine reachability without engine edits**: core/verify.cpp:1486/1527/1761/2430 gate IL purely on
-  `native_mmvq_il_supported(w->native_type, n, n_out)`, so Q8_0 windows and the head ride the path on a
-  P40; `xil_` is sized for up to 8 columns (verify.cpp:950); `validate_shape` switches to Q8_0's 32-value
-  block for type 8 (native_mmvq.cu:3625); single-column calls never take type-8 IL from the tables.
-  The engine's own row-cap lever (REPORT open question 1) is indeed untouched - reachable, not forced.
-- **Locks / threads / stdout**: no locks added (nothing to nest); the counter is a relaxed atomic
-  fetch_add with a single `fprintf(stderr)` per message (:3599-3608, the house idiom, cf. :1288), and the
-  new switch/magic-statics (:3460) are thread-safe C++11 statics. No stdout use in the new code.
-- **Generated file**: `git log --name-only 3191ad330..HEAD -- serve engines/qfn/serve` is empty -
-  `engines/qfn/serve/server.py` and the generated `serve/qfn_engine.py` are both untouched, so the
-  REPORT's "no re-extraction owed" holds (extractor `tools/saguaro/extract_qfn_engine.py` not needed).
-- **Tests/bench wiring**: `q8il_rows_test` follows the `bf16_bits_test` host pattern
-  (engines/qfn/CMakeLists.txt:1768-1770); it compiles the header's host branch and its 1e6 dot pairs pin
-  the host dp4a emulation. `mmvq_il_parity.cpp` Q8_0 cases carry the right geometry (type 8, 32 elems /
-  34 bytes / scale at byte 0, :74-81); the r = 0 arm exercises the shipped table only where the card has
-  one, r 1/2/4 ride `native_mmvq_il_tune` (:142-148), which is how non-61 cards still exercise IlQ8_0;
-  `check_tables` (:306-313) pins the Q8_0 cells to cc 61 alone and the small-matrix zeros, matching the
-  class boundaries at :3508; `emit_table`'s `ntypes` change (:211, 235, 249, 263) keeps the five old
-  rows' output identical. Note (for the manager): the parity FAIL line will fire on every Q8_0 case if
-  finding 1's compile fix is skipped - the build fails first, so the suite cannot be the discovery point.
-- **Paths/secrets**: the diff adds only repo-relative content; no absolute paths, no secrets; the
-  SETTINGS.md row and CHANGELOG bullet match the code (default on sm_61, `=0` opt-out, counters,
-  retune path, `SAGUARO_SM61_TABLE=0`/`SAGUARO_MMVQ_IL_WIDE=0` interlocks).
-
-## The manager's GPU list (unchanged from the REPORT, plus the build gate)
-Blocking the rest: engines/qfn CUDA builds sm_61 (and sm_75/sm_86/sm_120 regression) and the HIP build
-all fail today on findings 1-2; fix q8il.hpp first. Then as the REPORT lists: ctest (`q8il_rows_test`
-host, `mmvq_il_parity` Q8_0 cases bitwise, r=0 arm on sm_61), the P40 solo / 2 chats / MTP A/B with the
-token-identity gate (`SAGUARO_SM61_Q8IL=0` vs unset, `SAGUARO_Q8_SM60` kept on, `taken() > 0` proof),
-`mmvq_il_parity --bench --emit-table` retune into `kIlRows_61`/`kIlRows58_61`, `tools/test_settings_doc`,
-`tools/check_hip_compat.py` on a ROCm box.
+## The manager's GPU list (could not run here - no nvcc/hipcc, no GPU; nothing here was committed by them)
+1. Builds: engines/qfn CUDA **sm_61** (the feature), **sm_75** / **sm_86** / **sm_120** regression, and the
+   **HIP** build (the two new IL stubs + the now-`STRATA_HD` dot). These are what fix 1/2 actually gate on.
+2. ctest per card: `q8il_rows_test` (host) and `mmvq_il_parity` Q8_0 cases **bitwise** (r=0 = shipped sm_61
+   table; r 1/2/4 via the tune arm), plus the folder's suite.
+3. P40 card work: `mmvq_il_parity --bench --emit-table` at the Q8_0 shapes -> retune `kIlRows_61` /
+   `kIlRows58_61` (the shipped cells are design defaults); engine A/B with the token-identity gate
+   (`SAGUARO_SM61_Q8IL=0` byte-identical vs `=1`/unset, `SAGUARO_Q8_SM60` kept on, solo / 2 chats / MTP) with
+   `native_mmvq_sm61_q8il_taken() > 0` and the `saguaro q8 rows sm61:` line as proof;
+   `tools/test_settings_doc`; `tools/check_hip_compat.py` on a ROCm box.
