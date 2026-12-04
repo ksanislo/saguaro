@@ -2494,8 +2494,76 @@ struct Engine {
             pmk(kPrHcMixA);
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
+            if (beat_slot >= 0) {   // (a prompt chunk's read beats: this layer done, in this GPU's stream order)
+                cudaEvent_t& e = beat_ev[(size_t) beat_slot * m->layers.size() + l];
+                if (!e) CK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
+                CK(cudaEventRecord(e, st));
+            }
         }
         pmk(kPrIdle);
+    }
+    // ---- read beats (q4 prompt chunks over kVerify rows): an event after each layer of each chunk in flight, in a ring of
+    // kBeatRing chunks (a split's GPUs hold at most one chunk each); the host, waiting, counts the layers done to report the
+    // read's progress inside a chunk (RHB lines) and the tokens every GPU has finished
+    static constexpr int kBeatRing = 16;
+    int beat_slot = -1;                    // q4_layers: the ring slot of the chunk being enqueued (-1: no beats)
+    std::vector<cudaEvent_t> beat_ev;      // [kBeatRing][layers] (each engine records its own layers' events)
+    struct BeatChunk { int64_t tok0; int T; int slot; };
+    std::deque<BeatChunk> beat_q;          // (the first engine) the chunks in flight, oldest first
+    int64_t beat_done = 0;                 // tokens of the process() call every GPU has finished
+    int beat_next = 0;
+    /// (on_beat) the read's tokens finished, the chunk in flight's first token and rows, its layers done of all
+    std::function<void(int64_t, int64_t, int, int, int)> on_beat;
+    double beat_every_ms = 250.0;
+    /// The layers chunk c has finished (they finish in order, GPU after GPU).
+    int beat_layers(const BeatChunk& c) {
+        const size_t L = m->layers.size();
+        int k = 0;
+        for (size_t l = 0; l < L; ++l) {
+            Engine& e = engine_of(l);
+            const cudaError_t q = cudaEventQuery(e.beat_ev[(size_t) c.slot * L + l]);
+            if (q == cudaErrorNotReady) break;
+            if (q != cudaSuccess) CK(q);
+            ++k;
+        }
+        return k;
+    }
+    Engine& engine_of(size_t l) {
+        for (Engine* P : parts)
+            if (P->in_range(l)) return *P;
+        return *this;
+    }
+    /// Retire the chunks every layer has finished; the oldest one left (if any) with its layers done.
+    void beat_poll(int& layers_done) {
+        layers_done = 0;
+        while (!beat_q.empty()) {
+            const int k = beat_layers(beat_q.front());
+            if (k < (int) m->layers.size()) { layers_done = k; return; }
+            beat_done = beat_q.front().tok0 + beat_q.front().T;
+            beat_q.pop_front();
+        }
+    }
+    std::chrono::steady_clock::time_point beat_last{};
+    void beat_report() {
+        int k = 0;
+        beat_poll(k);
+        if (!on_beat) return;
+        if (beat_q.empty()) on_beat(beat_done, -1, 0, 0, (int) m->layers.size());
+        else on_beat(beat_done, beat_q.front().tok0, beat_q.front().T, k, (int) m->layers.size());
+    }
+    /// Stream st done; meanwhile (a read with beats) a beat every beat_every_ms.  The polling sleeps: no core spun.
+    void wait_beating(cudaStream_t s) {
+        if (beat_q.empty()) { CK(cudaStreamSynchronize(s)); return; }
+        for (;;) {
+            const cudaError_t q = cudaStreamQuery(s);
+            if (q == cudaSuccess) break;
+            if (q != cudaErrorNotReady) CK(q);
+            if (ms_since(beat_last) >= beat_every_ms) {
+                beat_last = Clock::now();
+                beat_report();
+            }
+            std::this_thread::sleep_for(std::chrono::microseconds(500));
+        }
     }
     // q4 PLE: the rows of the next forward (staged by the host before it), the layer's scratch, the current session's history
     float *pemb = nullptr, *pkey = nullptr, *pval = nullptr, *pgate = nullptr, *pnorm = nullptr, *ple_hist = nullptr;
@@ -4782,16 +4850,25 @@ struct Engine {
             return !(v && v[0] == '0');
         }();
         const bool piped = pipe_env && !parts.empty() && m->q4;
-        auto settle = [&] {   // (every GPU done with the read: what callers read or copy next is in place)
-            if (!piped) return;
-            wait_for(tail(), *this);
-            CK(cudaSetDevice(dev));
-            CK(cudaStreamSynchronize(st));
+        beat_q.clear();
+        beat_done = 0;
+        beat_last = Clock::now();
+        if (m->q4)
+            for (Engine* e : all_engines())
+                if (e->beat_ev.empty()) e->beat_ev.assign((size_t) kBeatRing * m->layers.size(), nullptr);
+        auto settle = [&](int64_t through) {   // (every GPU done with the read: what callers read or copy next is in place)
+            if (piped) {
+                wait_for(tail(), *this);
+                CK(cudaSetDevice(dev));
+            }
+            wait_beating(st);
+            beat_q.clear();
+            beat_done = through;
         };
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
             need(cur, pos + T);
-            CK(cudaStreamSynchronize(st));   // (the first GPU's: its pinned staging is free again)
+            wait_beating(st);   // (the first GPU's: its pinned staging is free again)
             if (prof.on)
                 for (Engine* P : all_engines()) P->prof_chunk = true;
             hpin[1] = (int32_t) pos;
@@ -4803,7 +4880,12 @@ struct Engine {
             tr(1, "prompt chunk at cell %lld (%d rows): the main model", (long long) pos, T);
             prompt_chunk = true;
             read_pipe = piped && i + T < n;
+            const int bslot = (m->q4 && T > kVerify) ? beat_next++ % kBeatRing : -1;
+            for (Engine* e : all_engines()) e->beat_slot = bslot;
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            for (Engine* e : all_engines()) e->beat_slot = -1;
+            CK(cudaSetDevice(dev));
+            if (bslot >= 0) beat_q.push_back({i, T, bslot});
             read_pipe = false;
             prompt_chunk = false;
             // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
@@ -4832,7 +4914,12 @@ struct Engine {
             if (!(mtp_pass && m->q4)) seed_from_row(T - 1);
             pos += T;
             tr(1, "");
-            CK(cudaStreamSynchronize(st));
+            wait_beating(st);
+            {
+                int k = 0;
+                beat_poll(k);
+                if (beat_q.empty()) beat_done = i + T;   // (no chunk left in flight: all of it, beats or not)
+            }
             if (prof.on) {
                 prof_mtp = false;
                 for (Engine* P : all_engines()) {
@@ -4847,12 +4934,12 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             if (!on_chunk(i + T)) {
-                settle();
+                settle(i + T);
                 if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
                 return i + T;
             }
         }
-        settle();
+        settle(n);
         if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
         return n;
     }
@@ -6494,6 +6581,9 @@ struct Serve {
     // beside a read, the decoding slots' windows take at least this share of a chunk's time (SAGUARO_Q36_READ_SHARE, 0 .. 4:
     // 0 = read_windows windows a chunk only, the old rule)
     double read_share = 0.25;
+    // ... and only once the read ran this long since the last ones (SAGUARO_Q36_READ_GAP_MS, default 0: every chunk): a window
+    // waits behind the chunks a split's pipelined read has in flight, so a burst of windows now and then drains it less often
+    double read_gap_ms = 0.0;
 
     // ---- saved conversations: per session its restore points (host RAM; the cells below them are the session's own)
     // and the folder file its turns append to; the RAM cache of displaced conversations; the --session-dir folder
@@ -6540,6 +6630,7 @@ struct Serve {
     explicit Serve(Engine& e, const SaveOpts& so = {}) : E(e), slots((size_t) e.n_sess), sx((size_t) e.n_sess), o(so) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
         if (const char* v = std::getenv("SAGUARO_Q36_READ_SHARE")) read_share = std::max(0.0, std::min(4.0, std::atof(v)));
+        if (const char* v = std::getenv("SAGUARO_Q36_READ_GAP_MS")) read_gap_ms = std::max(0.0, std::min(600000.0, std::atof(v)));
         if (o.cache_mib < 0) {   // QFN's rule: from the RAM free now that the model is loaded, up to 8192
             const long long fr = host_free_mib();
             o.cache_mib = fr < 0 ? 4096 : std::min<int64_t>(8192, fr / 2);
@@ -7794,14 +7885,26 @@ struct Serve {
             const int64_t at = (int64_t) reuse + got;
             if (end <= at) break;   // (the prompt is the held conversation: nothing to read, its kept logits go on)
             E.read_goes_on = end < (int64_t) ids.size();
+            // RHB (the server's read heartbeat, QFN's format): while a chunk is in flight, about four times a second, the
+            // tokens every GPU has finished and the share of the oldest chunk in flight its layers have passed - the
+            // live read rate between the PP lines (a 4096-token chunk takes seconds)
+            E.on_beat = [&](int64_t bd, int64_t tok0, int T, int li, int ln) {
+                const double rms = std::max(0.0, ms_since(t0) - beside_ms);
+                std::printf("RHB rid=0 stage=read done=%lld new=%lld reused=%zu pass=%d/%d ms=%.0f stage_ms=0 pos0=%lld chunk=%d\n",
+                            (long long) (got + bd), (long long) fresh, reuse, li, ln, rms,
+                            tok0 < 0 ? -1ll : (long long) (reuse + got + tok0), T);
+                std::fflush(stdout);
+            };
             const int64_t k = E.process(ids.data() + at, end - at, [&](int64_t d) -> bool {
-                const int64_t done = got + d;
+                const int64_t done = got + d;   // (handed in: a cut keeps this much - process() waits for it)
+                // the PP line counts what every GPU has finished (a split's pipelined read: it trails the chunks handed in)
+                const int64_t shown = got + std::min(d, E.beat_done);
                 const double read_ms = std::max(0.0, ms_since(t0) - beside_ms);
                 // new_read= / read_ms=: this request's own tokens over its own read time (the server's read tok/s)
-                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) done, (long long) fresh,
-                            ms_since(t0), (double) done / std::max(1e-9, ms_since(t0) / 1000.0), (long long) done, read_ms);
+                std::printf("PP %lld %lld %.0f %.1f new_read=%lld read_ms=%.1f rid=0\n", (long long) shown, (long long) fresh,
+                            ms_since(t0), (double) shown / std::max(1e-9, ms_since(t0) / 1000.0), (long long) shown, read_ms);
                 std::fflush(stdout);
-                if (n_active > 0 && done < fresh) {
+                if (n_active > 0 && done < fresh && ms_since(t_chunk) >= read_gap_ms) {
                     poll_control();
                     const auto tw = Clock::now();
                     // the slots decoding go on between a read's chunks (the last chunk's logits must stay for the first
@@ -7824,6 +7927,7 @@ struct Serve {
                 return true;
             });
             E.read_goes_on = false;
+            E.on_beat = nullptr;
             ss.live.insert(ss.live.end(), ids.begin() + at, ids.begin() + at + k);
             got += k;
             if (cancelled) break;
