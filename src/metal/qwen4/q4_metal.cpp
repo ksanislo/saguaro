@@ -326,7 +326,7 @@ std::string conv_words(uint64_t n) {
 struct SaveOpts {
     int64_t cache_mib = -1;   // -1: from the free RAM once loaded (up to 4096), 0: off
     int cache_slots = 4;
-    int64_t cache_min_free_mib = 2560;
+    int64_t cache_min_free_mib = 2560, cache_min_tokens = 0;   // (shorter conversations are neither parked nor saved)
     std::string dir;
     int64_t dir_gib = 64;
     int dir_files = 64;
@@ -476,7 +476,7 @@ struct Serve {
     /// Session s's conversation to the RAM cache (when it fits the budget and the RAM floor); the oldest give way.
     void park(int s) {
         Sess& ss = E.sess[(size_t) s];
-        if (o.cache_mib == 0 || ss.live.empty()) return;
+        if (o.cache_mib == 0 || ss.live.empty() || (int64_t) ss.live.size() < o.cache_min_tokens) return;
         uint64_t pb = llama_state_seq_get_size(E.ctx, s) + ss.live.size() * 4 + ss.lg.size() * 4;
         for (const q4s::Point& p : ss.points) pb += p.rs.size();
         const long long fr = host_free_mib();
@@ -546,7 +546,7 @@ struct Serve {
     void save_turn(int s, const char* why) {
         if (!folder) return;
         Sess& ss = E.sess[(size_t) s];
-        if (ss.live.empty()) return;
+        if (ss.live.empty() || ((int64_t) ss.live.size() < o.cache_min_tokens && ss.file.empty())) return;
         const auto t0 = Clock::now();
         q4s::Folder::Job j;
         try {
@@ -1029,7 +1029,8 @@ int usage() {
                  "usage: saguaro-qwen4-metal --serve --native <model.gguf> [--max-context N] [--batch N]\n"
                  "         [--gpu-expert-layers N|auto] [--reserve-gib G] [--threads N] [--kv f16|q8_0] [--chunk N]\n"
                  "         [--session-dir DIR [--session-dir-gib G] [--session-dir-files N] [--session-dir-exit-s S]]\n"
-                 "         [--conversation-cache-mib M] [--conversation-cache-slots N] [--conversation-cache-min-free-mib M]\n"
+                 "         [--conversation-cache-mib M|auto] [--conversation-cache-slots N] [--conversation-cache-min-free-mib M]\n"
+                 "         [--conversation-cache-min-tokens N]\n"
                  "         [--turn-token ID] [--no-turn-point]\n"
                  "       --mtp / --vision are not in this first cut (accepted and ignored / refused)\n");
     return 2;
@@ -1063,8 +1064,9 @@ int main(int argc, char** argv) {
         else if (a == "--session-dir-files") so.dir_files = std::max(1, std::atoi(next().c_str()));
         else if (a == "--session-dir-days") next();   // (q36's; the folder here is bounded by size and count)
         else if (a == "--session-dir-exit-s") so.exit_s = std::max(0.0, std::atof(next().c_str()));
-        else if (a == "--conversation-cache-mib") so.cache_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
-        else if (a == "--conversation-cache-slots") so.cache_slots = std::max(1, std::atoi(next().c_str()));
+        else if (a == "--conversation-cache-mib") { const std::string v = next(); so.cache_mib = v == "auto" ? -1 : std::max<int64_t>(0, std::atoll(v.c_str())); }
+        else if (a == "--conversation-cache-slots") { const std::string v = next(); so.cache_slots = v == "auto" ? 4 : std::max(1, std::atoi(v.c_str())); }
+        else if (a == "--conversation-cache-min-tokens") so.cache_min_tokens = std::max<int64_t>(0, std::atoll(next().c_str()));
         else if (a == "--conversation-cache-min-free-mib") so.cache_min_free_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
         else if (a == "--turn-token") so.turn_token = std::atoi(next().c_str());
         else if (a == "--no-turn-point") so.turn_point = false;
