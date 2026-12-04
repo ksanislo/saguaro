@@ -2414,6 +2414,7 @@ struct Engine {
     // the MTP block (when loaded)
     float *mtp_cat = nullptr, *hmtp = nullptr, *logits_m = nullptr;
     int32_t *tok_m = nullptr, *pos0_m = nullptr, *pick_m = nullptr;
+    int32_t* dpick = nullptr;   // [kVerify] a speculative step's drafts, gathered on the device
     // graphs: [0] the decode step, [T] a verify window of T rows, mtp1 the MTP draft step
     // (the graphs hold the current session's state pointers as kernel arguments: one set per session)
     struct GSet {
@@ -4068,12 +4069,30 @@ struct Engine {
     /// the most frequent ones).  A draft only proposes: the verify window decides, so a token outside the subset is a
     /// rejected draft and nothing else - the answer is the plain greedy answer whatever draft_n is.  0 = the whole vocabulary.
     int draft_n = 0;
+    bool draft_sub() const { return draft_n > 0 && draft_n < m->g.n_vocab && draft_n % 8 == 0; }
+    /// The draft head over n rows: logits [n][draft_n] of the head's first draft_n rows (any type: they are its first
+    /// rows), each row's pick; the whole head without a subset.
+    void draft_rows(const float* hn, int n, float* lg, int32_t* pk) {
+        if (!draft_sub() || m->head.type == 8) {   // (a Q8_0 head's packed copy is laid out for all its rows: whole)
+            head_rows(hn, n, lg, pk);
+            return;
+        }
+        Mat sub = m->head;
+        sub.n_out = draft_n;
+        mm(sub, hn, lg, n);
+        k_argmax<<<dim3(kArgBlocks, n), kThreads, 0, st>>>(lg, draft_n, pk, amv, ami, false);
+        k_argmax<<<dim3(1, n), kThreads, 0, st>>>(lg, kArgBlocks, pk, amv, ami, true);
+    }
     void head_draft(const float* hn) {
         const auto& g = m->g;
         const int N = (int) g.n_embd;
         const Mat& hd = m->head;
-        if (!fast_k || draft_n <= 0 || draft_n >= g.n_vocab || draft_n % 8 != 0 || hd.type != 8 || hd.n_in != N || N / 32 != 64) {
+        if (!draft_sub()) {
             head_rows(hn, 1, logits_m, pick_m);
+            return;
+        }
+        if (!fast_k || hd.type != 8 || hd.n_in != N || N / 32 != 64) {   // (any other head type: its first draft_n rows)
+            draft_rows(hn, 1, logits_m, pick_m);
             return;
         }
         quant(hn, N, 1, q8);
@@ -4830,7 +4849,7 @@ struct Engine {
         }
         if (nh > 0) {
             tr(1, "batch drafts: the draft head over %d rows", nh);
-            head_rows(hsel4, nh, logits_mr, pick_mr);
+            draft_rows(hsel4, nh, logits_mr, pick_mr);
             CK(cudaMemcpyAsync(hrow + 32, pick_mr, (size_t) nh * 4, cudaMemcpyDeviceToHost, st));
         }
         CK(cudaStreamSynchronize(st));
@@ -5211,7 +5230,8 @@ struct Engine {
         if (hyb) D = std::min<int>(D, (int) (kRebalanceEvery - pos % kRebalanceEvery) - 1);
         const int T0 = (int) fix.size() + 1;   // the redo rows and the row of x
         need(cur, pos + D + 1);   // (the drafts' MTP cells and the verify window)
-        CK(cudaStreamSynchronize(st));
+        // (no stream sync here: this engine's pinned words were last read by the previous step's copies, which its picks'
+        // read-back already waited for)
         // the drafts run where the MTP block is (a split: the last GPU, beside the head - its x / xmain4 / hlast are the
         // trunk's last residual rows); only the drafted tokens come back, through the host as they are read anyway
         Engine& M = mtp_eng();
@@ -5238,18 +5258,16 @@ struct Engine {
             M.forward_mtp(T0, pos - (int64_t) fix.size(), seeds, D > 0, false);
         }
         drafts.assign((size_t) D, 0);
-        if (D > 0) {
-            CK(cudaMemcpyAsync(M.hpin + 2, M.pick_m, 4, cudaMemcpyDeviceToHost, M.st));
-            CK(cudaStreamSynchronize(M.st));
-            drafts[0] = M.hpin[2];
-        }
+        // the chained drafts without the host: each draft's pick is the next call's token (a device copy), the positions
+        // staged at once (pinned words 40 ..), the picks gathered on the device (dpick) and read back once at the end
+        if (!M.dpick) M.dpick = dalloc_t<int32_t>(kVerify);
+        if (D > 0) CK(cudaMemcpyAsync(M.dpick, M.pick_m, 4, cudaMemcpyDeviceToDevice, M.st));
+        for (int d = 1; d < D; ++d) M.hpin[40 + d] = (int32_t) (pos + d);
         const auto sp1 = Clock::now();
         int last_row = T0 - 1;   // the row of the previous MTP call whose output seeds the next draft
         for (int d = 1; d < D; ++d) {   // chained: (the block's own output, the last draft) at the next position
-            M.hpin[0] = drafts[(size_t) d - 1];
-            M.hpin[1] = (int32_t) (pos + d);
-            CK(cudaMemcpyAsync(M.tok_m, M.hpin, 4, cudaMemcpyHostToDevice, M.st));
-            CK(cudaMemcpyAsync(M.pos0_m, M.hpin + 1, 4, cudaMemcpyHostToDevice, M.st));
+            CK(cudaMemcpyAsync(M.tok_m, M.pick_m, 4, cudaMemcpyDeviceToDevice, M.st));
+            CK(cudaMemcpyAsync(M.pos0_m, M.hpin + 40 + d, 4, cudaMemcpyHostToDevice, M.st));
             // (q4: the block's last residual row is in hmtp4 already, read in place)
             const float* sd = m->q4 ? M.hmtp4 : seeds;
             if (!m->q4) CK(cudaMemcpyAsync(seeds, M.hmtp + (size_t) last_row * N, (size_t) N * 4, cudaMemcpyDeviceToDevice, M.st));
@@ -5259,9 +5277,12 @@ struct Engine {
             tr(1, "spec step: draft %d (the MTP block, chained%s)", d + 1, gdraft ? ", graph" : "");
             if (gdraft) M.graph_run(M.gs().gm1, [&] { M.forward_mtp(1, pos + d, sd, true, true); }, true);
             else M.forward_mtp(1, pos + d, sd, true, false);
-            CK(cudaMemcpyAsync(M.hpin + 2, M.pick_m, 4, cudaMemcpyDeviceToHost, M.st));
+            CK(cudaMemcpyAsync(M.dpick + d, M.pick_m, 4, cudaMemcpyDeviceToDevice, M.st));
+        }
+        if (D > 0) {
+            CK(cudaMemcpyAsync(M.hpin + 48, M.dpick, (size_t) D * 4, cudaMemcpyDeviceToHost, M.st));
             CK(cudaStreamSynchronize(M.st));
-            drafts[(size_t) d] = M.hpin[2];
+            for (int d = 0; d < D; ++d) drafts[(size_t) d] = M.hpin[48 + d];
         }
         if (far) CK(cudaSetDevice(dev));
         const auto sp2 = Clock::now();
@@ -5277,8 +5298,7 @@ struct Engine {
         if (m->ple.layer >= 0) {
             ple_prev_save = sess[(size_t) cur].ple_prev;
             CK(cudaMemcpyAsync(ple_hist_save, ple_hist, (size_t) m->ple.hist * m->g.hc_dim() * 4, cudaMemcpyDeviceToDevice, st));
-            CK(cudaStreamSynchronize(st));
-            ple_stage(hpin + 16, T);
+            ple_stage(hpin + 16, T);   // (its pinned rows were last read by the previous window's copy, long done)
         }
         rows_deferred = true;
         tr(1, "spec step: the verify window (%d rows%s)", T, use_graph ? ", graph" : "");
@@ -7966,7 +7986,13 @@ int strata::qwen35::run(int argc, char** argv) {
     E.reset();
     E.mtp_d = m.has_mtp ? mtp_d : 0;
     if (draft_vocab < 0 && std::getenv("SAGUARO_Q36_DRAFT_VOCAB") != nullptr) draft_vocab = std::atoi(std::getenv("SAGUARO_Q36_DRAFT_VOCAB"));
+    // Qwen4: the drafts pick among the first 32768 token ids by default (the head's first rows: a full-vocabulary Q6_K
+    // draft head was 1.5 ms a draft on a T4; exact either way - a draft only proposes); --draft-vocab 0: the whole head
+    if (draft_vocab < 0 && m.q4 && E.mtp_d > 0) draft_vocab = 32768;
     for (Engine* e : E.all_engines()) e->draft_n = std::max(0, draft_vocab);   // (a split: the last GPU drafts)
+    if (E.mtp_d > 0 && draft_vocab > 0 && draft_vocab < m.g.n_vocab)
+        std::fprintf(stderr, "saguaro q36: MTP drafts among the first %d token ids (--draft-vocab; 0: all %lld)\n", draft_vocab,
+                     (long long) m.g.n_vocab);
     if (moe_split && E.mtp_d > 0) {   // SAGUARO_Q36_SPLIT_DRAFT_GRAPH=0: the last GPU's chained draft step eager
         const char* v = std::getenv("SAGUARO_Q36_SPLIT_DRAFT_GRAPH");
         E.tail().draft_graph = E.tail().mtp_graph && !(v && std::atoi(v) == 0);
