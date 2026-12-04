@@ -261,6 +261,7 @@ struct KvFmt {
     int grp = 64;         // int8: values a scale (16, 32 or 64)
     int ix8 = 0;          // q4, int8: the indexer's raw key in int8 too (else fp32 in the record)
     int qdq = 0;          // (check) fp32 rows that went through the int8 rounding: the int8 error without its read path
+    int kf16 = 0;         // int8 V with K in fp16 (SAGUARO_Q36_KV=k16: K's outlier channels kept)
     float* stats = nullptr;   // (check, SAGUARO_Q36_KV_CHECK) [state index][8] worst errors, see kv_check_report
     // the VRAM part of the cells is a ring: cell p at p % ring (no spill: ring past the reserve, the identity).  Spill
     // (--kv-resident): every cell also in pinned host memory; a reader takes block b = p / R from the ring while its last
@@ -309,6 +310,15 @@ __device__ __forceinline__ float kv_qk(const float* qs, const uint8_t* rec, cons
         for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
         return a;
     }
+    if (f.kf16) {
+        const __half2* kp = (const __half2*) (rec + (size_t) h * HD * 2);
+        float a = 0.f;
+        for (int i = 0; i < HD / 2; ++i) {
+            const float2 k2 = __half22float2(kp[i]);
+            a += qs[2 * i] * k2.x + qs[2 * i + 1] * k2.y;
+        }
+        return a;
+    }
     const int4* c = (const int4*) (rec + (size_t) h * HD);
     const int GR = f.grp;
     const float* sc = (const float*) (rec + f.ks) + h * (HD / GR);
@@ -330,6 +340,7 @@ __device__ __forceinline__ float kv_qk(const float* qs, const uint8_t* rec, cons
 /// Value j of head h's K (off 0, scales f.ks) or V (off f.v, scales f.vs) row of a record.
 __device__ __forceinline__ float kv_at(const uint8_t* rec, const KvFmt& f, int off, int soff, int h, int HD, int j) {
     if (!f.q8) return ((const float*) (rec + off))[(size_t) h * HD + j];
+    if (f.kf16 && off == 0) return __half2float(((const __half*) rec)[h * HD + j]);
     return (float) ((const int8_t*) (rec + off))[h * HD + j] * ((const float*) (rec + soff))[h * (HD / f.grp) + j / f.grp];
 }
 
@@ -411,7 +422,7 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
     __syncthreads();
     const int GR = f.grp, G = HD / GR;
     if (i < 2 * G) {
-        const float* a = i < G ? buf : sh;
+        const float* a = i < G ? buf : sh;   // (K's scales unused under kf16)
         const int g = i % G;
         float mx = 0.f;
         for (int k = 0; k < GR; ++k) mx = fmaxf(mx, a[g * GR + k]);
@@ -428,7 +439,8 @@ __global__ void k_attn_prep(const float* qg, const float* kx, const float* vx, c
                 ((float*) r_)[(size_t) kh * HD + i] = (float) q8_code(v, sk) * sk;
                 ((float*) (r_ + f.v))[(size_t) kh * HD + i] = (float) q8_code(vv, sv) * sv;
             } else {
-                ((int8_t*) r_)[kh * HD + i] = q8_code(v, sk);
+                if (f.kf16) ((__half*) r_)[kh * HD + i] = __float2half(v);
+                else ((int8_t*) r_)[kh * HD + i] = q8_code(v, sk);
                 ((int8_t*) (r_ + f.v))[kh * HD + i] = q8_code(vv, sv);
                 if (i % GR == 0) {
                     ((float*) (r_ + f.ks))[kh * G + g] = sk;
@@ -1904,9 +1916,10 @@ struct Engine {
         const char* ixs = std::getenv("SAGUARO_Q36_KV_IDX");
         f.ix8 = q8 && D > 0 && !(ixs && std::string(ixs) == "f32");
         long long end = 0;
+        f.kf16 = q8 && kvs && std::string(kvs) == "k16";
         if (q8) {
-            f.v = (int) (HKV * HD);
-            f.ks = (int) (2 * HKV * HD);
+            f.v = (int) (HKV * HD * (f.kf16 ? 2 : 1));
+            f.ks = (int) (f.v + HKV * HD);
             f.vs = (int) (f.ks + HKV * G * 4);
             f.ix = (int) (f.vs + HKV * G * 4);
             f.ixs = (int) (f.ix + (f.ix8 ? D : D * 4));
@@ -1938,7 +1951,7 @@ struct Engine {
     /// too), where the head widths come in whole groups.
     static bool kv_int8(const Model& mm) {
         const char* kvs = std::getenv("SAGUARO_Q36_KV");
-        const bool want = kvs ? std::string(kvs) == "int8" : mm.q4;
+        const bool want = kvs ? (std::string(kvs) == "int8" || std::string(kvs) == "k16") : mm.q4;
         return want && kv_fits(mm, kv_group(mm));
     }
     /// Values a scale (SAGUARO_Q36_KV_GROUP=16 / 32 / 64).
@@ -2067,7 +2080,8 @@ struct Engine {
                          (r[0] > 0.51f || r[1] > 0.51f || r[5] > 0.51f || r[4] > 1e-3f) ? "  <-- BAD" : "");
         }
         std::fprintf(stderr, "saguaro q36: KV CHECK layout: %s, group %d, indexer key %s, record %lld B a cell\n",
-                     kvf.q8 ? "int8" : kvf.qdq ? "fp32 rounded through int8" : "fp32", kvf.grp, kvf.ix8 ? "int8" : "fp32",
+                     kvf.kf16 ? "K fp16, V int8" : kvf.q8 ? "int8" : kvf.qdq ? "fp32 rounded through int8" : "fp32", kvf.grp,
+                     kvf.ix8 ? "int8" : "fp32",
                      kvf.cell);
     }
     uint64_t kv_bytes() const {

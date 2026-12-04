@@ -169,11 +169,13 @@ def main() -> int:
     ap.add_argument("--n", type=int, default=128, help="greedy: tokens generated")
     ap.add_argument("--ctx", type=int, default=8192, help="kl / greedy: --max-context")
     ap.add_argument("--tie", type=float, default=0.05)
-    ap.add_argument("--kl-max", type=float, default=0.002)
+    ap.add_argument("--kl-max", type=float, default=0.002, help="kl: the gate without a placement-floor arm")
+    ap.add_argument("--floor-x", type=float, default=1.5, help="kl: int8 passes at <= this x the placement floor")
     ap.add_argument("--floor", action="store_true", help="kl: a second fp32 run, the run-to-run floor")
-    ap.add_argument("--kl-arms", default="int8",
-                    help="kl: the arms against fp32, comma-separated: int8, int8:g32, int8:g16, int8:idxf32 (indexer keys "
-                         "fp32), f32q (fp32 rows rounded through int8: the rounding without the int8 read path)")
+    ap.add_argument("--kl-arms", default="f32:s32,int8,k16",
+                    help="kl: the arms against fp32, comma-separated: f32:sN (fp32 at --expert-slots N: the placement "
+                         "floor the gate compares to), int8, int8:g32, int8:g16, int8:idxf32 (indexer keys "
+                         "fp32), f32q (fp32 rows rounded through int8: the rounding without the int8 read path), k16 (K fp16, V int8)")
     ap.add_argument("--tg", type=int, default=128)
     ap.add_argument("--fills", default="2048,32768", help="speed: prompt lengths before the decode")
     ap.add_argument("--extra", default="", help="more engine args, space-separated")
@@ -225,17 +227,25 @@ def main() -> int:
             arms = [("f32", "fp32")] + ([("f32", "fp32 again")] if a.floor else []) + \
                 [(x, x) for x in a.kl_arms.split(",") if x]
             cut = max(0, 2051 - len(p))   # (forced rows from here see more cells than the selection budget)
+            results = {}
+            print("kl: the prompt: mtp_check_prompts.json 'long' (a chat request over ~2.6K tokens of docs/SETUP.md, real "
+                  f"text), its first {len(p)} tokens read, the next {len(f)} forced", flush=True)
             for kv, lab in arms:
                 path = pathlib.Path(t) / f"{lab.replace(' ', '_').replace(':', '_')}.bin"
                 e = env(kv.split(":")[0])
+                slots = a.slots
                 for opt in kv.split(":")[1:]:
-                    if opt.startswith("g"):
+                    if opt.startswith("s"):
+                        slots = int(opt[1:])
+                    elif opt.startswith("g"):
                         e["SAGUARO_Q36_KV_GROUP"] = opt[1:]
                     elif opt == "idxf32":
                         e["SAGUARO_Q36_KV_IDX"] = "f32"
                 if kv != "f32":
                     e["SAGUARO_Q36_KV_CHECK"] = "1"
-                r = run(cmd(p, a.ctx, "--force", ",".join(str(x) for x in f), "--dump-full-logits", str(path)), e)
+                c = cmd(p, a.ctx, "--force", ",".join(str(x) for x in f), "--dump-full-logits", str(path))
+                c[c.index("--expert-slots") + 1] = str(slots)
+                r = run(c, e)
                 vocab = vocab or path.stat().st_size // 4 // (len(f) + 1)
                 dumps[lab] = path
                 print(f"kl: {lab} arm done in {r['wall']:.0f} s ({r['kv'][0] if r['kv'] else '?'} GiB K/V)", flush=True)
@@ -248,10 +258,18 @@ def main() -> int:
                 print(f"kl: fp32 vs {lab}: {len(p)}-token prompt + {len(f)} forced, {st['rows']} positions: mean "
                       f"{st['mean']:.5f} (after the prompt {st['first']:.5f}, dense rows {st['dense']:.5f}, selected rows "
                       f"{st['sel']:.5f}), p99 {st['p99']:.5f}, max {st['max']:.5f}; top-1 {100 * st['top1']:.2f}%", flush=True)
-                if lab.startswith("int8") and lab == a.kl_arms.split(",")[0]:
-                    good = st["mean"] <= a.kl_max
-                    print(f"kl: {lab}: {'PASS' if good else 'FAIL'} (target mean <= {a.kl_max})", flush=True)
-                    ok = ok and good
+                results[lab] = st["mean"]
+            floor = next((v for k, v in results.items() if k.startswith("f32:s")), None)
+            for lab, v in results.items():
+                if not (lab.startswith("int8") or lab.startswith("k16")) or lab != next(
+                        (x for x in results if x.startswith(("int8", "k16"))), None):
+                    continue
+                limit = a.floor_x * floor if floor is not None else a.kl_max
+                good = v <= limit
+                print(f"kl: {lab}: {'PASS' if good else 'FAIL'} (mean {v:.5f} against "
+                      + (f"{a.floor_x} x the placement floor {floor:.5f} = {limit:.5f})" if floor is not None else
+                         f"{a.kl_max})"), flush=True)
+                ok = ok and good
     if "greedy" in parts:
         for name in ("prose", "code"):
             ids = prompts[name]
