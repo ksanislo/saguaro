@@ -5,6 +5,7 @@
 // --ids: the prompt's token ids (the server tokenizes); prints the greedy continuation's ids and the speed.
 // --cpu: the same engine over the CPU reference ops (ik2_metal_ref.hpp) - the parity runs' other side.
 #include "ik2_metal_engine.hpp"
+#include "ik2_metal_spec.hpp"
 #include "mtl_ops.hpp"
 
 #include <algorithm>
@@ -85,19 +86,34 @@ int sample(const float* lg, int n, float temp, float top_p, int top_k, std::mt19
     return idx[(size_t) keep - 1];
 }
 
-int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
+int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Speculator* sp) {
     {   // (one token through every layer before READY: the GPU's first touch of the mapped file, ~9 s for
-        //  Inkling-2-Mini UD-Q4_K_XL on an M2 Max, is the load's and not the first answer's)
+        //  Inkling-2-Mini UD-Q4_K_XL on an M2 Max, is the load's and not the first answer's; drafting: a window and
+        //  a block of drafts too)
         const int t0 = 0;
         eng.forward(&t0, 1);
         (void) eng.head_argmax();
+        if (sp) {
+            sp->context(1, 0);
+            const int w[metal::kWin] = {0, 1, 2, 3, 4, 5, 6, 7};
+            eng.forward(w, metal::kWin, true);
+            int g[metal::kWin];
+            eng.window_argmax(g);
+            eng.rollback(1);
+            if (sp->dr) {
+                eng.embed_row(5, sp->anchor_h);
+                sp->dr->propose(5, sp->anchor_h, 1, 7, g);
+            }
+        }
         eng.reset();
     }
+    const bool spec_on = sp != nullptr;
     // (the start lines the server's ik2 reader takes its Monitor facts from, ik2_log_facts)
     std::printf("saguaro ik2: %d layers (%d visits), %d experts (Metal, every expert resident)\n", c.n_layer,
                 c.n_visit, c.E);
-    std::printf("INFO engine=ik2-metal engine_kind=ik2 model=Inkling-2 kv=f16 ctx=%d gpus=1 dspark=0 lookup=0 "
-                "drafting=off experts=%d parallel=1 watchdog_s=600 path=resident lane=0\n", ctx, c.n_layer * c.E);
+    std::printf("INFO engine=ik2-metal engine_kind=ik2 model=Inkling-2 kv=f16 ctx=%d gpus=1 dspark=%d lookup=%d "
+                "drafting=%s experts=%d parallel=1 watchdog_s=600 path=resident lane=0\n", ctx,
+                sp && sp->dr ? 1 : 0, sp && sp->lookup ? 1 : 0, sp ? "on" : "off", c.n_layer * c.E);
     std::printf("READY %d stop\n", ctx);
     std::fflush(stdout);
     static std::mutex in_m;
@@ -135,7 +151,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
         in >> cmd;
         if (cmd == "QUIT") return 0;
         if (cmd != "GEN" && cmd != "GENI") continue;
-        int max_new = 0, top_k = 0;
+        int max_new = 0, top_k = 0, spec_key = 0;
         float temp = 0, top_p = 1;
         long long seed = -1;
         std::string ids_s, w;
@@ -148,6 +164,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
             else if (k == "top_p") top_p = (float) std::atof(v.c_str());
             else if (k == "top_k") top_k = std::atoi(v.c_str());
             else if (k == "seed") seed = std::atoll(v.c_str());
+            else if (k == "spec") spec_key = std::atoi(v.c_str());   // (1: no drafting; 2 .. 8: the widest window)
         }
         const std::vector<int> ids = parse_ids(ids_s);
         if (cmd == "GENI" || ids.empty() || (int) ids.size() + max_new > ctx) {
@@ -178,6 +195,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
             const int n = (int) std::min<size_t>((size_t) eng.chunk(), ids.size() - p0);
             const double f0 = now_s();
             eng.forward(ids.data() + p0, n);
+            if (sp) sp->context(n, (int) p0);   // (the drafter's context: every position, whoever drafts)
             hist.insert(hist.end(), ids.begin() + (long) p0, ids.begin() + (long) p0 + n);
             p0 += (size_t) n;
             eng.sync();   // (the pass has run before its PP line: its time is real)
@@ -194,29 +212,70 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
             continue;
         }
         std::mt19937_64 rng(seed >= 0 ? (uint64_t) seed : std::random_device{}());
+        // (drafting for this request: spec=1 asks for none; the lookup's history the prompt; its noise a draw of rng)
+        const bool req_spec = spec_on && spec_key != 1;
+        const int req_wmax = spec_key >= 2 ? std::min(spec_key, metal::kWin) : metal::kWin;
+        const uint64_t salt = req_spec ? rng() : 0;
+        const uint64_t kept0 = sp ? sp->ctl.kept() : 0, off0 = sp ? sp->ctl.offered() : 0;
+        if (req_spec) {
+            sp->lk.reset();
+            sp->lk.append(ids.data(), ids.size());
+        }
         const double t1 = now_s();
         const char* reason = "length";
         int n_out = 0;
+        int tok = temp <= 0 ? eng.head_argmax() : sample(eng.head_logits(), eng.n_rows(), temp, top_p, top_k, rng);
+        std::vector<int> next;
         for (int i = 0; i < max_new; ++i) {
             if (g_cancel) { reason = "cancel"; break; }
-            const int tok = temp <= 0 ? eng.head_argmax() : sample(eng.head_logits(), eng.n_rows(), temp, top_p, top_k, rng);
             ++n_out;
             std::printf("T %d\n", tok);
             std::fflush(stdout);
             if (std::find(stops.begin(), stops.end(), tok) != stops.end()) { reason = "stop"; break; }
             if (i + 1 == max_new) break;
+            if (req_spec) {   // (a window of drafts where one pays: the lookup's or the drafter's)
+                sp->lk.append(tok);
+                const int room = std::min(max_new - i - 1, ctx - eng.pos());
+                if (sp->step(tok, room, temp, top_p, top_k, salt, stops, next, req_wmax)) {
+                    hist.push_back(tok);
+                    for (size_t j = 0; j + 1 < next.size(); ++j) {
+                        std::printf("T %d\n", next[j]);
+                        hist.push_back(next[j]);
+                    }
+                    std::fflush(stdout);
+                    n_out += (int) next.size() - 1;
+                    i += (int) next.size() - 1;
+                    tok = next.back();
+                    continue;
+                }
+            }
+            const double tp = now_s();
+            const int at = eng.pos();
             eng.forward(&tok, 1);
+            if (sp) sp->context(1, at);
             hist.push_back(tok);
+            tok = temp <= 0 ? eng.head_argmax() : sample(eng.head_logits(), eng.n_rows(), temp, top_p, top_k, rng);
+            if (req_spec) sp->ctl.took_plain(now_s() - tp);
         }
-        std::printf("DONE %d %zu %.1f %.1f %s 0 0 %d 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3, (now_s() - t1) * 1e3,
-                    reason, cached);
+        if (sp && std::getenv("SAGUARO_IK2_STATS"))
+            std::fprintf(stderr, "speculative: drafter %llu windows %llu of %llu kept, lookup %llu windows %llu of %llu "
+                         "kept, %llu plain; draft %.0f ms, windows %.0f ms\n", (unsigned long long) sp->ctl.m_steps,
+                         (unsigned long long) sp->ctl.m_kept, (unsigned long long) sp->ctl.m_drafted,
+                         (unsigned long long) sp->ctl.l_steps, (unsigned long long) sp->ctl.l_kept,
+                         (unsigned long long) sp->ctl.l_drafted, (unsigned long long) sp->ctl.plain,
+                         sp->ctl.draft_s * 1e3, sp->ctl.verify_s * 1e3);
+        // (DONE's 6th and 7th fields: this answer's drafts kept and offered)
+        std::printf("DONE %d %zu %.1f %.1f %s %llu %llu %d 0 0\n", n_out, ids.size(), (t1 - t0) * 1e3,
+                    (now_s() - t1) * 1e3, reason, (unsigned long long) (sp ? sp->ctl.kept() - kept0 : 0),
+                    (unsigned long long) (sp ? sp->ctl.offered() - off0 : 0), cached);
         std::fflush(stdout);
         g_busy = false;
     }
 }
 
 int main(int argc, char** argv) {
-    std::string path, ids_s, logits_out, force_s;
+    std::string path, ids_s, logits_out, force_s, drafting = "off", draft_path;
+    float temp = 0;
     int n = 32, ctx = 8192, chunk = 512, bench_rows = 0, window_check = 0;
     bool cpu = false, serve_mode = false;
     for (int i = 1; i < argc; ++i) {
@@ -238,6 +297,9 @@ int main(int argc, char** argv) {
         else if (a == "--logits-out") logits_out = next();
         else if (a == "--bench-rows") bench_rows = std::atoi(next().c_str());
         else if (a == "--window-check") window_check = std::atoi(next().c_str());
+        else if (a == "--drafting") drafting = next();
+        else if (a == "--draft") draft_path = next();
+        else if (a == "--temp") temp = (float) std::atof(next().c_str());
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
     }
@@ -272,7 +334,30 @@ int main(int argc, char** argv) {
                  "%.0f MB beside the file, chunk %d)\n", c.n_layer, c.n_visit, c.C, c.E, c.K, now_s() - t0,
                  cpu ? "CPU ops" : mctx->device_name().c_str(),
                  cpu ? 0.0 : (double) (mctx->allocated() - f.mapped_bytes()) / 1e6, chunk);
-    if (serve_mode) return serve(eng, c, ctx);
+    // drafting: --drafting on (auto: the same - measured by the setup), with the drafter of --draft where it loads,
+    // the prompt lookup always
+    std::unique_ptr<metal::Drafter> dr;
+    std::unique_ptr<metal::Speculator> sp;
+    if (drafting == "on" || drafting == "auto") {
+        if (chunk < metal::kWin) { std::fprintf(stderr, "ik2-metal: drafting wants --chunk %d or more\n", metal::kWin); return 2; }
+        eng.enable_draft();
+        if (!draft_path.empty()) {
+            dr = std::make_unique<metal::Drafter>();
+            const double td = now_s();
+            if (!dr->load(draft_path, cpu ? (metal::Ops&) co : (metal::Ops&) *mo, eng, ctx, err,
+                          [&](const void* p, size_t b, size_t sp_) { if (mo) mo->wrap_mapping(p, b, sp_); })) {
+                std::printf("NOTE the drafter did not load (%s): drafting with the prompt lookup alone\n", err.c_str());
+                dr.reset();
+                err.clear();
+            } else {
+                std::fprintf(stderr, "ik2-metal: drafter %s, %.0f MB, its full-context layer %d positions, in %.1f s\n",
+                             draft_path.c_str(), dr->bytes() / 1e6, dr->context_rows(), now_s() - td);
+            }
+        }
+        sp = std::make_unique<metal::Speculator>();
+        sp->init(eng, dr.get(), true);
+    }
+    if (serve_mode) return serve(eng, c, ctx, sp.get());
     if (window_check > 1) {   // (--window-check B: verify windows of B against one-token passes, logit for logit)
         const int B = std::min(window_check, metal::kWin);
         eng.enable_draft();

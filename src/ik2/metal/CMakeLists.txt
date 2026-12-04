@@ -32,7 +32,8 @@ target_include_directories(ik2_metal_ops INTERFACE ${CMAKE_CURRENT_SOURCE_DIR} $
 target_compile_definitions(ik2_metal_ops INTERFACE IK2_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels")
 target_link_libraries(ik2_metal_ops INTERFACE ik2_mtl_rt)
 
-add_executable(saguaro-ik2-metal ik2_metal_main.cpp)
+add_executable(saguaro-ik2-metal ik2_metal_main.cpp ${SAGUARO_ROOT}/src/spec/suffix_drafter.cpp)
+target_include_directories(saguaro-ik2-metal PRIVATE ${SAGUARO_ROOT}/include)
 target_link_libraries(saguaro-ik2-metal PRIVATE ik2_metal_ops)
 
 enable_testing()

@@ -11594,7 +11594,8 @@ def set_up_ik2(a, prev: dict) -> Path | None:
 # --serve lines (no drafting, pictures or --parallel).
 IK2_METAL_SRC = ROOT / "src" / "ik2" / "metal"
 IK2_METAL_SOURCES = ["src/ik2/metal", "engines/qfn/metal/src/mtl_rt.mm", "engines/qfn/metal/src/mtl_rt.h",
-                     "engines/qfn/metal/src/resource_path.h"]
+                     "engines/qfn/metal/src/resource_path.h", "src/spec/suffix_drafter.cpp",
+                     "include/maya/spec/suffix_drafter.hpp"]
 
 
 def ik2_metal_exe() -> Path:
