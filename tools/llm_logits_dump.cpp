@@ -13,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -20,6 +21,7 @@
 // per-layer diff against ref/glm.py's dumps can bisect to the first divergent seam.  Non-contiguous
 // tensors are gathered element-wise by their strides (a raw memcpy of t->data would be wrong).
 static std::string g_cb_dir;
+static std::set<std::string> g_seen;   // names written in this decode: a repeat gets ".2", ".3", ...
 static void gather_strided(const struct ggml_tensor* t, float* dst) {
     const int64_t ne[4] = {t->ne[0], t->ne[1], t->ne[2], t->ne[3]};
     const size_t  nb[4] = {t->nb[0], t->nb[1], t->nb[2], t->nb[3]};
@@ -40,6 +42,8 @@ static bool eval_cb(struct ggml_tensor* t, bool ask, void*) {
     if (t->type != GGML_TYPE_F32 && t->type != GGML_TYPE_I32) return true;
     char path[512];
     std::string name = t->name;
+    for (auto& c : name) if (c == '/') c = '_';
+    for (int k = 2; !g_seen.insert(name).second; ++k) name = std::string(t->name) + "." + std::to_string(k);
     for (auto& c : name) if (c == '/') c = '_';
     std::snprintf(path, sizeof(path), "%s/%s.%s", g_cb_dir.c_str(), name.c_str(),
                   t->type == GGML_TYPE_I32 ? "i32" : "f32");
@@ -105,6 +109,7 @@ int main(int argc, char** argv) {
     }
     for (size_t t = 0; t < n_tok; ++t) {
         llama_token one = toks[t];
+        g_seen.clear();
         llama_batch batch = llama_batch_get_one(&one, 1);
         if (llama_decode(ctx, batch) != 0) {
             std::fprintf(stderr, "llm_logits_dump: decode failed at position %zu\n", t);

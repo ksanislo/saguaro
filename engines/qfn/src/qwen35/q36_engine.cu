@@ -1411,10 +1411,11 @@ struct Engine {
     /// SAGUARO_Q4_DUMP=<dir> (debug, eager forwards): the last row's tensors under llama.cpp's cb() names, so a run can
     /// be diffed against llama.cpp's eval-callback dump (tools/llm_logits_dump.cpp, LLM_CB_DIR) layer by layer.
     const char* dump_dir = std::getenv("SAGUARO_Q4_DUMP");
-    void dump_row(const std::string& name, const float* base, int64_t width, int T) {
+    void dump_row(const std::string& name, const void* base, int64_t width, int T, int64_t stride = 0) {
         if (!dump_dir) return;
         std::vector<float> v((size_t) width);
-        CK(cudaMemcpyAsync(v.data(), base + (size_t) (T - 1) * width, (size_t) width * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaMemcpyAsync(v.data(), (const float*) base + (size_t) (T - 1) * (stride ? stride : width), (size_t) width * 4,
+                           cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         if (std::FILE* f = std::fopen((std::string(dump_dir) + "/" + name + ".f32").c_str(), "wb")) {
             std::fwrite(v.data(), 4, v.size(), f);
@@ -2387,6 +2388,12 @@ struct Engine {
                 apply(L.qkv, xq, qkv_b, T);
                 apply(L.zg, xq, z, T);
             }
+            const bool dmp = dump_dir && !graph_mode && !rows_mode;
+            const std::string sl = "-" + std::to_string(li);
+            if (dmp) {
+                dump_row("linear_attn_qkv_mixed" + sl, qkv_b, C, T);
+                dump_row("z" + sl, z, (int64_t) HV * D, T);
+            }
             if (T <= kGemmT) {
                 k_gdn_ab<<<dim3(rows8(2 * HV), T), kThreads, 0, st>>>(L.alpha, L.beta, h, L.dt, L.ssm_a, al_b, be_b, N,
                                                                       HV);
@@ -2418,6 +2425,12 @@ struct Engine {
                     k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[li], hc_b, C, al_b, be_b, z, L.ssm_norm, m->eps, gdn_y, HK, HV,
                                                            T, !verify, nullptr, nullptr, nullptr, nullptr, m->gdn_zsig);
                 }
+            }
+            if (dmp) {
+                dump_row("q_alpha" + sl, al_b, HV, T);
+                dump_row("q_beta" + sl, be_b, HV, T);
+                dump_row("q_conv_l2" + sl, hc_b, C, T);
+                dump_row("final_output" + sl, gdn_y, (int64_t) HV * D, T);
             }
             mm(L.ssm_out, gdn_y, y, T);
         } else {
@@ -2543,6 +2556,13 @@ struct Engine {
             K::native_router_topk(logits_r, ids, ewts, (int) g.n_expert, Kp, T, st);
         if (m->q4 && g.expert_weights_scale != 1.0)
             k_scale<<<grid1((int64_t) T * Kp), kThreads, 0, st>>>(ewts, (int64_t) T * Kp, (float) g.expert_weights_scale);
+        if (dump_dir && !graph_mode && !rows_mode) {
+            const std::string sl = "-" + std::to_string(li);
+            dump_row("ffn_moe_logits" + sl, logits_r, g.n_expert, T, ext ? g.n_expert + 1 : g.n_expert);
+            dump_row("q_topk" + sl, ids, Kp, T);
+            dump_row("q_wts" + sl, ewts, Kp, T);
+            dump_row("q_moe_in" + sl, h, N, T);
+        }
         const int64_t n_ent = (int64_t) T * Kp;
         const int32_t* prow = nullptr;
         if (hy_rows) {
