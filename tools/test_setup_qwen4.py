@@ -328,6 +328,20 @@ class Bench(unittest.TestCase):
         self.assertEqual(maya.bench_model_name(self.CFG), "Qwen4-35B-A3B-UD-Q4_K_XL UD-Q4_K_XL")
 
 
+    def test_calibrate_has_nothing_to_tune(self):
+        # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "saguaro-qwen4.json"
+            p.write_text(json.dumps(self.CFG), encoding="utf-8")
+            with mock.patch.object(maya, "qfn_calibrate_config", side_effect=AssertionError("QFN's tuning")), \
+                 mock.patch.object(maya, "qfn_draft_calibration", side_effect=AssertionError("Lamina")), \
+                 mock.patch.object(maya, "ok") as said, mock.patch.object(maya, "warn") as warned:
+                self.assertFalse(maya.calibrate_config(p))
+                self.assertFalse(maya.speed_calibration(p))
+        self.assertIn("nothing to tune", said.call_args[0][0])
+        self.assertIn("no speed calibration", warned.call_args[0][0])
+
+
 class Context(unittest.TestCase):
     """The runtime path's int8 K/V is backed as a conversation fills; the load keeps VRAM for the context up to 35 % of
     the card, past RUNTIME_KV_RESIDENT cells only the newest in VRAM (the rest in pinned RAM): the default context is

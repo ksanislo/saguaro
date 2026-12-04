@@ -4985,6 +4985,10 @@ def calibrate_config(cfg_path: Path) -> bool:
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
         #  what it reads prompts with is measured - the prefill calibration)
         return prefill_calibration(cfg_path, "asked for")
+    if Q.qwen4_key(cfg):                       # (Qwen4's runtime path has none of QFN's tuned settings: nothing to measure)
+        ok(f"{cfg.get('model_name') or 'Qwen4'}: nothing to tune here - its engine places the experts and sizes its "
+           "drafts and prompt chunks on this PC by itself")
+        return False
     if config_family(cfg) == "qfn":            # (QFN: its engine's own hardware tuning on this PC (the PCIe share, the
         #  draft floor, the CPU workers - tools/calibrate.py, what the old Strata --calibrate measured), then its
         #  Lamina drafter measured with its drafts on and off)
@@ -5170,6 +5174,10 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
     if cfg.get("backend") == "metal":
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
+        return False
+    if Q.qwen4_key(cfg):                               # (Qwen4: its MTP block drafts by the engine's measured cost)
+        warn(f"no speed calibration for {cfg.get('model_name') or 'Qwen4'}: its engine sizes the MTP drafts itself "
+             f"({ME} --setup --drafting off leaves them out)")
         return False
     if config_family(cfg) == "qfn":                  # (QFN: the Lamina drafter of its --mtp folder, on or off)
         return bool(qfn_draft_calibration(cfg_path) is not None)
