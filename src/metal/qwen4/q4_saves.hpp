@@ -24,6 +24,7 @@
 #include <cstring>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <mutex>
 #include <random>
 #include <string>
@@ -218,9 +219,10 @@ template<class T> bool put_v(std::FILE* f, T v) { return put(f, &v, sizeof v); }
 template<class T> bool get_v(std::FILE* f, T& v) { return get(f, &v, sizeof v); }
 }  // namespace detail
 
-/// Write snap to path (via path.tmp, renamed); bytes: the file's size.
+/// Write snap to path (via path.tmp, renamed); bytes: the file's size.  put_state (or empty): writes the state_n bytes
+/// of the sequence state itself, in place of sn.state (saguaro-ik2-metal streams them from the live buffers).
 inline bool write_file(const std::string& path, const std::string& ident, uint32_t ctx, const Snap& sn, uint64_t& bytes,
-                       std::string& err) {
+                       std::string& err, const std::function<bool(std::FILE*)>& put_state = {}, uint64_t state_n = 0) {
     using namespace detail;
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
@@ -237,7 +239,8 @@ inline bool write_file(const std::string& path, const std::string& ident, uint32
     ok = ok && put_v(f, (uint32_t) sn.points.size());
     for (const Point& p : sn.points)
         ok = ok && put_v(f, (int64_t) p.pos) && put_v(f, (uint64_t) p.rs.size()) && put(f, p.rs.data(), p.rs.size());
-    ok = ok && put_v(f, (uint64_t) sn.state.size()) && put(f, sn.state.data(), sn.state.size()) && put(f, kTrail, 8);
+    if (put_state) ok = ok && put_v(f, state_n) && put_state(f) && put(f, kTrail, 8);
+    else ok = ok && put_v(f, (uint64_t) sn.state.size()) && put(f, sn.state.data(), sn.state.size()) && put(f, kTrail, 8);
     ok = ok && std::fflush(f) == 0;
     bytes = ok ? (uint64_t) ftello(f) : 0;
     ok = (std::fclose(f) == 0) && ok;
@@ -321,8 +324,12 @@ inline bool read_index(const std::string& path, Head& h, std::string& err) {
     return ok;
 }
 
+/// get_state(f, n, tokens): reads the n state bytes itself (into the engine's buffers), sn.state left empty.
+using StateReader = std::function<bool(std::FILE*, uint64_t, size_t)>;
+
 /// The whole file, refused when its identity is not `ident` or it holds more than `max_tokens` tokens.
-inline bool read_file(const std::string& path, const std::string& ident, int64_t max_tokens, Snap& sn, std::string& err) {
+inline bool read_file(const std::string& path, const std::string& ident, int64_t max_tokens, Snap& sn, std::string& err,
+                      const StateReader& get_state = {}) {
     using namespace detail;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path + ": " + std::strerror(errno); return false; }
@@ -350,7 +357,9 @@ inline bool read_file(const std::string& path, const std::string& ident, int64_t
     uint64_t ns = 0;
     if (ok) {
         ok = get_v(f, ns);
-        if (ok) {
+        if (ok && get_state) {
+            ok = get_state(f, ns, h.tokens.size());
+        } else if (ok) {
             sn.state.resize((size_t) ns);
             ok = get(f, sn.state.data(), (size_t) ns);
         }
@@ -380,6 +389,8 @@ struct Folder {
         std::string name, why;
         Snap snap;
         double capture_ms = 0;
+        std::function<bool(std::FILE*)> put_state;   // (or empty) the state streamed by the writer: write_file's
+        uint64_t state_n = 0;
     };
     std::string dir, ident;
     uint32_t ctx = 0;
@@ -458,16 +469,18 @@ struct Folder {
     }
 
     /// A saved conversation whole: from the writer's queue when its save has not been written yet.
-    bool fetch(const std::string& name, int64_t max_tokens, Snap& sn, std::string& err) {
+    bool fetch(const std::string& name, int64_t max_tokens, Snap& sn, std::string& err, const StateReader& get_state = {}) {
         {
             std::lock_guard<std::mutex> lk(mu);
             for (auto it = q.rbegin(); it != q.rend(); ++it)
-                if (it->name == name) { sn = it->snap; touch(name); return true; }
+                if (it->name == name && !it->put_state) { sn = it->snap; touch(name); return true; }
         }
-        // (a write in progress finishes first: the file is renamed into place whole)
+        // (a write in progress finishes first: the file is renamed into place whole; a streamed one is written first)
         std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !busy; });
-        const bool ok = read_file(path(name), ident, max_tokens, sn, err);
+        cv.wait(lk, [&] {
+            return !busy && std::none_of(q.begin(), q.end(), [&](const Job& j) { return j.name == name; });
+        });
+        const bool ok = read_file(path(name), ident, max_tokens, sn, err, get_state);
         if (ok) touch(name);
         else drop(name, "unreadable");
         return ok;
@@ -486,6 +499,12 @@ struct Folder {
             if (o.name == j.name) { o = std::move(j); cv.notify_all(); return; }
         q.push_back(std::move(j));
         cv.notify_all();
+    }
+
+    /// Wait until what is queued is written (a streamed state's buffers may change after).
+    void settle() {
+        std::unique_lock<std::mutex> lk(mu);
+        cv.wait(lk, [&] { return q.empty() && !busy; });
     }
 
     /// Write what is queued (up to timeout_s), then stop the writer.
@@ -549,7 +568,7 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t bytes = 0;
             std::string err;
-            const bool ok = write_file(path(j.name), ident, ctx, j.snap, bytes, err);
+            const bool ok = write_file(path(j.name), ident, ctx, j.snap, bytes, err, j.put_state, j.state_n);
             const double ms = ms_since(t0) + j.capture_ms;
             lk.lock();
             busy = false;
