@@ -19,6 +19,22 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.13 (unreleased)
+
+Qwen4 pipelines several conversations through the cards of a split, drafts faster alone, and on the Mac reads pictures and grows its context; fixes for a dual-P40 setup.
+
+**Qwen4-35B-A3B (Mac)**
+- **Pictures on the Mac** (community contribution): vision-qfn built against the Metal libllama with mtmd; the setup downloads the tower.
+- **Context that grows in steps on the Mac:** 32K, 64K, 128K, ... each with its own expert placement - short chats keep every expert on the GPU
+  (UD-Q4_K_XL on an M2 Max 32 GB: 48.0 tokens/s at a short chat, was 38.7); UD-Q4_K_XL at 256K is offered with a swap warning.
+
+**Pascal (issue #1)**
+- The setup builds for a Tesla P40 by itself (CUDA 12.x, sm_61, the CPU ISA floor on CPUs without AVX2, g++-12); `--report` names a hand-built
+  engine; old `.tmp` files a killed server left in the sessions folder are cleaned at start; the weight arena waits for a just-exited process's memory.
+
+**Docs and CI**
+- docs/TESTING.md (what a tester runs and sends) with a test-report issue form; docs/TUNING.md (what to try on which machine); GitHub CI compiles the QFN engine on Windows.
+
 ### Saguaro 1.2.12 (2026-12-04)
 
 Fixes a crash in the Qwen4 engine: a prompt read could stop with "an illegal memory access" on some card layouts (seen with uneven layer splits such as on mixed cards, and possible on one card).
