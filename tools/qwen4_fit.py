@@ -49,6 +49,19 @@ HARDWARE = {
     "M2 Max 32 GB": {"cards": [24.0], "ram": 32, "backend": "metal", "arch": "apple"},
 }
 NO_METAL = "no Metal engine for Qwen4 yet (engines/qfn/metal runs Qwen3.8-Flash-Next only)"
+# the Mac (Metal): saguaro-qwen4-metal (src/metal/qwen4, libllama from its own llama.cpp build).  "cards" is the Metal
+# working set (metal_gpus: 0.85 of the RAM; MTLDevice.recommendedMaxWorkingSetSize, 25.0 GiB on a 32 GB M2 Max).  On the
+# GPU: the dense weights, the K/V (q8_0, the whole context, every attention layer's K and V and the indexer's f16 key)
+# and METAL_RESERVE_GIB of buffers; the routed experts of as many layers as the rest holds; the other layers' experts
+# computed on the CPU from the mmap, the n-gram table read on demand (the page cache) - both in the same unified RAM.
+METAL_SHARE = 0.78                                    # (recommendedMaxWorkingSetSize / RAM, measured on the M2 Max)
+METAL_RESERVE_GIB = 3.0                               # (the engine's --reserve-gib default: compute buffers, the OS)
+METAL_KV_ELT = 34 / 32                                # (q8_0: 32 values in 34 bytes)
+METAL_INDEX_KEY = 256                                 # (llama.cpp keeps the indexer's key at head_dim, f16)
+METAL_CONTEXTS = (262144, 131072, 65536, 32768)
+METAL_RAM_SYSTEM_GIB = 4.0                            # (macOS and the apps beside it)
+METAL_ENGRAM_HOT = 0.1                                # (the n-gram table's rows a conversation touches stay cached)
+METAL_COMPUTE_GIB = 1.2                               # (llama.cpp's Metal compute buffer at a 512-token chunk)
 
 
 def catalog() -> dict:
@@ -349,7 +362,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     w = weights_gib(key, quant, gguf)
     out = {"weights_gib": round(w, 1), "per_card_gib": None}
     if backend == "metal":
-        return {**out, "runs": False, "where": None, "why": NO_METAL}
+        return metal_fit(key, quant, cards, ram_gb, ctx, w, out)
     cards = [float(c) for c in cards][:max_cards(key, path)]
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
@@ -394,6 +407,67 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
             "why": f"{name}: {experts - room - tier:.0f} GB of experts read from the SSD as they route (slow)"}
 
 
+def metal_kv_gib(key: str, ctx: int) -> float:
+    """saguaro-qwen4-metal's K/V for one conversation of `ctx` tokens at q8_0 (the whole context, made at load)."""
+    g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
+    per = kv_layers(key) * (int(g["num_key_value_heads"]) * 2 * int(g["head_dim"]) * METAL_KV_ELT + METAL_INDEX_KEY * 2)
+    return int(ctx) * per / GIB
+
+
+def metal_fit(key: str, quant: str, cards: list, ram_gb: float, ctx: int | None, w: float, out: dict) -> dict:
+    """fit() on a Mac (see METAL_RESERVE_GIB): "vram" - every expert in the Metal working set; "ram" - some computed
+    on the CPU; "ssd" - the weights and the n-gram table outgrow the RAM (macOS pages them: slow); None - the dense
+    weights and the K/V alone outgrow the working set, or a dense model does not fit whole."""
+    m = model(key)
+    ws = float(cards[0]) if cards else 0.0
+    if ram_gb:   # (metal_gpus' 0.85 of the RAM overstates it: a 32 GB M2 Max's recommendedMaxWorkingSetSize is 25.0 GiB)
+        ws = min(ws, METAL_SHARE * ram_gb)
+    ctx = ctx or QUANT_CONTEXT
+    name = f"{m['name']} {quant_type(key, quant)}"
+    dense = w * dense_fraction(key)
+    kv = metal_kv_gib(key, ctx)
+    need = dense + kv + METAL_RESERVE_GIB
+    out["per_card_gib"] = round(need, 1)
+    if m["kind"] != "moe":
+        if ws < w + kv + METAL_RESERVE_GIB:
+            return {**out, "runs": False, "where": None,
+                    "why": f"{name} needs about {w + kv + METAL_RESERVE_GIB:.0f} GB of the GPU's share of the memory "
+                           f"(a dense model, every weight on the GPU); this Mac's is {ws:.0f} GB"}
+        return {**out, "runs": True, "where": "vram", "why": f"{name}: {w:.1f} GB of weights on the GPU"}
+    if ws < need:
+        return {**out, "runs": False, "where": None,
+                "why": f"{name} needs about {need:.0f} GB of the GPU's share of the memory for its dense weights, "
+                       f"{ctx // 1024}K of K/V and buffers; this Mac's is {ws:.0f} GB (a smaller quant or context)"}
+    experts = w - dense
+    room = ws - need
+    eg = engram_gib(key, quant)
+    out["engram_gib"] = round(eg, 1)
+    out["spill_gib"] = round(max(0.0, experts - room), 2)
+    total = dense + kv + METAL_COMPUTE_GIB + experts + eg * METAL_ENGRAM_HOT
+    if ram_gb and total > ram_gb - METAL_RAM_SYSTEM_GIB:
+        return {**out, "runs": True, "where": "ssd",
+                "why": f"{name}: about {total:.0f} GB of weights and {ctx // 1024}K of K/V for {ram_gb:.0f} GB of memory - "
+                       "macOS reads the rest from the SSD as it routes (slow)"}
+    if room >= experts:
+        return {**out, "runs": True, "where": "vram",
+                "why": f"{name}: every expert on the GPU ({w:.1f} GB); its {eg:.0f} GB n-gram table read on demand"}
+    return {**out, "runs": True, "where": "ram",
+            "why": f"{name}: {room:.0f} of {experts:.0f} GB of experts on the GPU, the rest computed on the CPU; its "
+                   f"{eg:.0f} GB n-gram table read on demand"}
+
+
+def metal_context(key: str, quant: str, ws_gb: float, ram_gb: float) -> int:
+    """The Mac's default context: the largest of METAL_CONTEXTS at which the quant still runs off the SSD and keeps
+    at least half of its experts on the GPU (a longer context's K/V takes their room), else the smallest."""
+    w = weights_gib(key, quant)
+    experts = w * (1 - dense_fraction(key))
+    for c in METAL_CONTEXTS:
+        f = fit(key, quant, [ws_gb], ram_gb, "metal", ctx=c)
+        if f["runs"] and f["where"] != "ssd" and f.get("spill_gib", 0.0) <= experts / 2:
+            return c
+    return METAL_CONTEXTS[-1]
+
+
 def layers(key: str) -> int:
     return int((model(key).get("geometry") or {}).get("num_hidden_layers", QF.LAYERS))
 
@@ -434,6 +508,13 @@ def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") 
     - one T4 with 70 % of the experts in pinned RAM writes 43.6 tok/s, the CPU pool keeps this 3B-active MoE fast -
     else the largest row RAM + VRAM hold, else the largest whole on the card, else the smallest that runs at all."""
     d = model(key)["default_quant"]
+    if backend == "metal":   # (the largest up to the default that runs off the SSD, else the smallest that runs)
+        rows = sorted((q for q in offered(key) if quant_bytes(key, q) <= quant_bytes(key, d)),
+                      key=lambda q: quant_bytes(key, q), reverse=True)
+        fits = [(q, fit(key, q, cards, ram_gb, backend)) for q in rows]
+        good = [q for q, f in fits if f["runs"] and f["where"] != "ssd"]
+        runs = [q for q, f in fits if f["runs"]]
+        return good[0] if good else runs[-1] if runs else d
     if ram_holds(key, d, cards, ram_gb, backend):
         return d
     rows = sorted(offered(key), key=lambda q: quant_bytes(key, q), reverse=True)

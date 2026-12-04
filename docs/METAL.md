@@ -19,6 +19,18 @@ YaRN table above it), but the Metal decode window rotates with its own plain RoP
 YaRN switch is NVIDIA / AMD only, so the Mac menu stops at the trained context until the Metal engine has them. The
 window's K/V is backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
 
+<a id="qwen4"></a>Qwen4-35B-A3B runs on the Mac on its own engine, `saguaro-qwen4-metal` (`src/metal/qwen4`): Qwen4's graph
+(`qwen4exp`) through libllama, built from llama.cpp at a newer commit than the other engines' pin (the setup downloads
+and builds it into `third_party/llama.cpp-59b716523`), behind the same engine protocol as `saguaro-qfn`'s runtime path.
+The memory plan comes from the GGUF: the dense weights, the K/V (q8_0, the whole context, made at load) and 3 GB of
+buffers in Metal's share of the unified memory, then the routed experts of as many layers as the rest holds; the other
+layers' experts are computed on the CPU from the mapped file, and the 11 GB n-gram table is read on demand.
+`./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context from that fit: on a 32 GB Mac
+UD-IQ3_XXS at 256K (every expert on the GPU), with UD-Q4_K_XL offered at 128K (a few layers' experts on the CPU; at
+256K it swaps). `--parallel N` gives N conversations at once, each with its own K/V. No pictures, drafting or saved
+conversations on the Mac yet. On an M2 Max 32 GB, UD-Q4_K_XL at 16K writes about 44 tokens/s alone and about 33 each
+with two at once.
+
 **Status:** Mac support is a community contribution. Every change is built and unit-tested on GitHub's
 Apple Silicon runners (the `macos` workflow: the engine, its sampler and the small synthetic-model tests), and
 Qwen3.8-Flash-Next runs on an Apple M2 Max with 32 GB (GSQ-RCO IQ3_S: [Speeds](SPEEDS.md)); GLM-5.3-Flash on Metal

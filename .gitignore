@@ -96,3 +96,4 @@ build-vision.bat
 /third_party/metal-cpp/
 /third_party/metal-cpp_*.zip
 /.python/
+/third_party/llama.cpp-*/
