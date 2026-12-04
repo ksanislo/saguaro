@@ -48,7 +48,7 @@ void usage() {
         "  --ids a,b,c         prompt token ids; --ids-file F: the same from a file\n"
         "  --n N               greedy tokens to generate (default 32)\n"
         "  --max-context N     context (default 8192)\n"
-        "  --chunk N           prompt tokens a pass (default 128, at most 512)\n"
+        "  --chunk N           prompt tokens a pass (default 512, at most 1024)\n"
         "  --cpu               the CPU reference ops instead of Metal (slow; parity runs)\n"
         "  --logits-out F      write the last position's logits (F32) after the prompt and each token\n");
 }
@@ -217,7 +217,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx) {
 
 int main(int argc, char** argv) {
     std::string path, ids_s, logits_out, force_s;
-    int n = 32, ctx = 8192, chunk = 128;
+    int n = 32, ctx = 8192, chunk = 512;
     bool cpu = false, serve_mode = false;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
@@ -234,7 +234,7 @@ int main(int argc, char** argv) {
         else if (a == "--n") n = std::atoi(next().c_str());
         else if (a == "--max-context") ctx = std::atoi(next().c_str());
         else if (a == "--cpu") cpu = true;
-        else if (a == "--chunk") chunk = std::max(1, std::min(512, std::atoi(next().c_str())));
+        else if (a == "--chunk") chunk = std::max(1, std::min(1024, std::atoi(next().c_str())));
         else if (a == "--logits-out") logits_out = next();
         else if (a == "--help" || a == "-h") { usage(); return 0; }
         else { std::fprintf(stderr, "unknown argument %s\n", a.c_str()); usage(); return 2; }
@@ -266,8 +266,10 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "ik2-metal: %s\n", err.c_str());
         return 3;
     }
-    std::fprintf(stderr, "ik2-metal: %d layers (%d visits), C %d, %d experts (%d a token), loaded in %.1f s (%s)\n",
-                 c.n_layer, c.n_visit, c.C, c.E, c.K, now_s() - t0, cpu ? "CPU ops" : mctx->device_name().c_str());
+    std::fprintf(stderr, "ik2-metal: %d layers (%d visits), C %d, %d experts (%d a token), loaded in %.1f s (%s, "
+                 "%.0f MB beside the file, chunk %d)\n", c.n_layer, c.n_visit, c.C, c.E, c.K, now_s() - t0,
+                 cpu ? "CPU ops" : mctx->device_name().c_str(),
+                 cpu ? 0.0 : (double) (mctx->allocated() - f.mapped_bytes()) / 1e6, chunk);
     if (serve_mode) return serve(eng, c, ctx);
     FILE* lf = logits_out.empty() ? nullptr : std::fopen(logits_out.c_str(), "wb");
     const double t1 = now_s();
