@@ -239,7 +239,7 @@ class Ladder(unittest.TestCase):
         self.assertEqual(got, ("35b-a3b", "ud-iq3_xxs"))
         self.assertEqual(rows[default][1], "recommended")
         labels = [r[0] for r in rows]
-        self.assertEqual(labels[4], "UD-Q4_K_XL - 38.2 GB download, for 24 GB cards (~5.7 bits a weight)")   # (+ the MTP drafter)
+        self.assertEqual(labels[4], "UD-Q4_K_XL - 36.2 GB download, for 24 GB cards (~5.7 bits a weight)")   # (its own MTP block)
         self.assertEqual(labels[6], "Q8_0 - 61.4 GB download, the most accurate, experts beside the card in RAM "
                                     "(KLD 0.036 (94.0 % same top token, ggml-org's README))")
         self.assertIn("for 8 GB cards", labels[0])
@@ -410,6 +410,17 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["parallel"], 3)
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
+
+    def test_mtp_q8_0_needs_the_file(self):
+        """ggml-org's Q8_0 has no MTP block: the drafter's own GGUF, downloaded; without it no --mtp."""
+        self.assertTrue(maya.qwen4_mtp_separate("35b-a3b", "q8_0"))
+        self.assertFalse(maya.qwen4_mtp_separate("35b-a3b", "ud-q4_k_xl"))
+        _, cfg, _ = self.write("35b-a3b", "q8_0", 1, mtp_path=True)
+        self.assertTrue(cfg["args"][cfg["args"].index("--mtp") + 1].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+        _, cfg, _ = self.write("35b-a3b", "q8_0", 1)
+        self.assertNotIn("--mtp", cfg["args"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, drafting="off")
+        self.assertNotIn("--mtp", cfg["args"])
 
     def test_mtp_file_drafts(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, mtp_path=True)

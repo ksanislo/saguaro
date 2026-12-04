@@ -413,6 +413,13 @@ def qfn_mtp(cfg: dict) -> Path | None:
     return d if d is not None and d.is_dir() else None
 
 
+def qwen4_mtp(cfg: dict) -> bool:
+    """A Qwen4 config drafts with its MTP block: --mtp N (the model file's own block) or --mtp FILE.gguf (the drafter's
+    own file, on this PC) - the runtime driver's forms."""
+    p = flag(cfg.get("args") or [], "--mtp")
+    return cfg.get("arch") == "qwen4exp" and p is not None and (str(p).isdigit() or Path(p).is_file())
+
+
 def mm3_pack_has(cfg: dict, key: str) -> bool:
     """MiniMax's pack indexes `key` (mm3.txt: "dspark.num_hidden_layers" its drafter, "vision.hidden_size" its vision
     tower - saguaro.py's checks)."""
@@ -456,7 +463,7 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qfn":                           # (images: the engine's --vision, the setup's vision entry)
-        return {"draft": ["mtp", "none"] if qfn_mtp(cfg) is not None else ["none"],
+        return {"draft": ["mtp", "none"] if qfn_mtp(cfg) is not None or qwen4_mtp(cfg) else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")
                                or "--vision" in [str(a) for a in (cfg.get("args") or [])])}
     f = dflash_file(cfg)
