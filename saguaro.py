@@ -5854,7 +5854,10 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           # summary, the per-card VRAM bookkeeping (read by engines/qfn/serve/server.py), its STAT
                           # line (the only place its sustained tok/s appears) and the serve/batch prompt lines
                           r"^PP \d+ \d+ .*\bnew_read=|^RDONE rid=|^VRAM dev=|"
-                          r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: ",
+                          r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: |"
+                          # Qwen4's (q36 and the Mac engine): where the model went, and each turn's read / write speeds
+                          r"^saguaro q36: (?!KV CHECK)|^saguaro-qwen4-metal: Metal working set|"
+                          r"^saguaro serve: session \d+: (?:prompt \d+ tokens = |answer paused|prompt read paused)",
                           re.I)
 STAT_DECODE = re.compile(r"glm stat: decode ([\d.]+) ms/tok")
 

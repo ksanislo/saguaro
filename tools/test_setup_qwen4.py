@@ -328,6 +328,15 @@ class Bench(unittest.TestCase):
         self.assertEqual(maya.bench_model_name(self.CFG), "Qwen4-35B-A3B-UD-Q4_K_XL UD-Q4_K_XL")
 
 
+    def test_report_takes_its_speed_lines(self):
+        lines = ["saguaro q36: split GPU 0 (Tesla T4, 14.2 GiB free): layers 0 .. 20 (20), about 0.2 ms a layer",
+                 "saguaro q36: KV CHECK state 3",
+                 "saguaro serve: session 0: prompt 9000 tokens = 2000 reused + 7000 read in 3500 ms (2000.0 tok/s), "
+                 "120 generated in 2400 ms (50.0 tok/s) (stop)",
+                 "saguaro serve: session dir: 3 files",
+                 "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
+        self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2], lines[4]])
+
     def test_calibrate_has_nothing_to_tune(self):
         # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
         with tempfile.TemporaryDirectory() as t:
