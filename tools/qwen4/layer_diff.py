@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""tools/qwen4/bisect.py - strata-q36's SAGUARO_Q4_DUMP against llama.cpp's eval-callback dump (llm_logits_dump with
+"""tools/qwen4/layer_diff.py - strata-q36's SAGUARO_Q4_DUMP against llama.cpp's eval-callback dump (llm_logits_dump with
 LLM_CB_DIR), the last token of the same prompt: per tensor, in graph order, the relative L2 error and the cosine; the
 first tensor past --bar is where the two implementations part.
 
-    bisect.py Q36_DIR LLAMA_DIR [--bar 0.02] [--hc 4]
+    layer_diff.py Q36_DIR LLAMA_DIR [--bar 0.02] [--hc 4]
 """
 from __future__ import annotations
 
