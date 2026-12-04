@@ -331,6 +331,11 @@ void bench(metal::MetalOps& mo) {
         timeit(ty == mref::kQ8_0 ? "mv Q8_0 3072x2304" : "mv NVFP4 3072x2304", (double) mref::row_bytes(ty, C) * 3072,
                [&] { mo.mv_blocks(ty, W.m, 3072, C, x.m, y.m, 1); });
     }
+    for (int T : {128, 512}) {   // (a prompt chunk's product on the tiles)
+        Pair W = blocks(co, mo, mref::kQ8_0, 3072, C), x = f32s(co, mo, (size_t) T * C), y = make(co, mo, (size_t) T * 3072 * 4);
+        const std::string n = "mm Q8_0 3072x2304 T" + std::to_string(T);
+        timeit(n.c_str(), (double) mref::row_bytes(mref::kQ8_0, C) * 3072, [&] { mo.mv_blocks(mref::kQ8_0, W.m, 3072, C, x.m, y.m, T); });
+    }
     {
         Pair W = blocks(co, mo, mref::kQ8_0, 200064, C), x = f32s(co, mo, C), y = make(co, mo, 200064 * 4);
         timeit("mv Q8_0 head 200064x2304", (double) mref::row_bytes(mref::kQ8_0, C) * 200064,
@@ -339,7 +344,7 @@ void bench(metal::MetalOps& mo) {
     for (int ty : {mref::kNVFP4, mref::kQ8_0}) {
         const size_t gu_rb = mref::row_bytes(ty, C), gu_per = 2 * F * gu_rb, dn_per = C * mref::row_bytes(ty, F);
         Pair gu = blocks(co, mo, ty, 2 * F * E, C), dn = blocks(co, mo, ty, C * E, F);
-        for (int T : {1, 128}) {
+        for (int T : {1, 128, 512}) {
             Pair lg = f32s(co, mo, (size_t) T * E, 4), pb = f32s(co, mo, E, 0.1f), gs = f32s(co, mo, E, 1), ds = f32s(co, mo, E, 1);
             Pair x = f32s(co, mo, (size_t) T * C, 0.5f), hist = f32s(co, mo, 3 * C), cw = f32s(co, mo, 4 * C), res = f32s(co, mo, T * C);
             Pair top = make(co, mo, T * K * 4), wg = make(co, mo, T * K * 4), wt = make(co, mo, T * K * 4), sgu = make(co, mo, T * K * 4);
