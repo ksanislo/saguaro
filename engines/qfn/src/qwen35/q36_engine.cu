@@ -2227,6 +2227,7 @@ struct Engine {
     void ple_stage(const int32_t* toks, int T, const int* slots = nullptr) {
         const auto& P = m->ple;
         if (P.layer < 0) return;
+        std::vector<int32_t> pic;   // (the chunk's ids with its picture cells as ple.image_token_id)
         if (slots) {   // batch rows: one token of each row's session
             std::vector<int32_t> ids, one;
             for (int r = 0; r < T; ++r) {
@@ -2238,6 +2239,11 @@ struct Engine {
             }
             ple_row_ids = ids;
         } else {
+            // a picture's cells hash as ple.image_token_id (llama.cpp: an embedding row has no token id of its own)
+            if (img_active && pos < (int64_t) img_map.size()) {
+                pic.assign(toks, toks + T);
+                if (strata::qwen35::q4ref::ple_picture_ids(pic.data(), T, img_map, pos, (int32_t) P.img)) toks = pic.data();
+            }
             strata::qwen35::q4ref::ple_rows(toks, T, sess[(size_t) cur].ple_prev, P.ngram, P.per_gram, P.eos, P.mult, P.offs,
                                             P.vocab, ple_row_ids);
         }
@@ -2316,8 +2322,12 @@ struct Engine {
         lin(L.ik, h, kr4, T);
         lin(L.iq, h, qi4, T);
         k_idx_store<<<T, kThreads, 0, st>>>(kr4, own_idx, D, dpos, rs);
-        k_idx_pool<<<T, kThreads, 0, st>>>(own_idx, own_pool, L.ik_norm, D, R, m->n_rot, dpos, m->rope_base, m->eps, rs);
-        k_idx_q<<<dim3(Hi, T), kThreads, 0, st>>>(qi4, L.iq_norm, D, m->n_rot, dpos, m->rope_base, m->eps, rs);
+        Q4Pos mp;   // the rotary positions as the attention's (k_attn_prep): a picture prompt's table, else cell + offset
+        mp.mtab = mtab_now;
+        mp.delta = d_delta;
+        mp.rdelta = rows_mode ? rsel.delta : nullptr;
+        k_idx_pool<<<T, kThreads, 0, st>>>(own_idx, own_pool, L.ik_norm, D, R, m->n_rot, dpos, m->rope_base, m->eps, rs, mp);
+        k_idx_q<<<dim3(Hi, T), kThreads, 0, st>>>(qi4, L.iq_norm, D, m->n_rot, dpos, m->rope_base, m->eps, rs, mp);
         // eager: the host knows the widest row; a graph is captured for any position
         if (!graph_mode && p0 + T <= (int64_t) TK + R - 1) return false;
         const int used_b = graph_mode ? maxb4 : (int) std::min<int64_t>(maxb4, (p0 + T) / R + 1);
@@ -2595,6 +2605,7 @@ struct Engine {
         if (m->q4) {
             // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
+            if (map_on) k_put_rows<<<T, kThreads, 0, st>>>(y, d_img, d_map, N);   // a picture's cells take its rows
             const int64_t n = (int64_t) T * g.hc * N;
             k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
             if (parts.empty()) {
@@ -2613,6 +2624,7 @@ struct Engine {
                 CK(cudaStreamWaitEvent(P->st, prev->ev_x, 0));
                 CK(cudaMemcpyPeerAsync(P->x, P->dev, prev->x, prev->dev, (size_t) T * g.hc_dim() * 4, P->st));
                 CK(cudaMemcpyPeerAsync(P->pos0, P->dev, pos0, dev, 4, P->st));
+                P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
                 P->q4_layers((size_t) P->lo, (size_t) (P->hi < 0 ? (int64_t) m->layers.size() : P->hi), T, p0, P->pos0, false,
                              verify);
                 prev = P;
@@ -2944,6 +2956,13 @@ struct Engine {
         img_prompt_cells = n_prompt;
         img_active = true;
         set_delta(delta);
+        for (Engine* P : parts) {   // --split-gpus: every GPU's layers rotate by the same table and offset
+            CK(cudaSetDevice(P->dev));
+            CK(cudaMemcpy(P->d_mtab, mrope.data(), mrope.size() * 4, cudaMemcpyHostToDevice));
+            P->img_prompt_cells = n_prompt;
+            P->set_delta(delta);
+        }
+        if (!parts.empty()) CK(cudaSetDevice(dev));
     }
     void clear_images() {
         img_map.clear();
@@ -2952,6 +2971,13 @@ struct Engine {
         mtab_now = nullptr;
         map_on = false;
         set_delta(0);
+        for (Engine* P : parts) {
+            CK(cudaSetDevice(P->dev));
+            P->img_prompt_cells = 0;
+            P->mtab_now = nullptr;
+            P->set_delta(0);
+        }
+        if (!parts.empty()) CK(cudaSetDevice(dev));
     }
     /// A forward over the cells [c0, c0 + T): the picture rows of its cells, and the table when it is a prompt's.
     void chunk_pictures(int64_t c0, int T) {
@@ -3696,43 +3722,23 @@ std::string build_images(const std::string& path, const std::vector<int32_t>& id
     }
     std::fclose(f);
     if (!ve.empty()) return ve;
-    const int64_t n = (int64_t) ids.size();
-    r.cell_row.assign((size_t) n, -1);
-    r.mrope.assign((size_t) n * 3, 0);
-    auto put = [&](int64_t c, int64_t t, int64_t h, int64_t w) {
-        r.mrope[(size_t) c * 3] = (int32_t) t;
-        r.mrope[(size_t) c * 3 + 1] = (int32_t) h;
-        r.mrope[(size_t) c * 3 + 2] = (int32_t) w;
-    };
-    int64_t p = 0, i = 0;
-    size_t k = 0;
-    while (i < n) {
-        if (ids[(size_t) i] != kImagePad) { put(i, p, p, p); ++p; ++i; continue; }
-        if (k >= imgs.size()) return "the prompt has more images than the embeddings file";
-        const Img& im = imgs[k++];
-        uint64_t h;
-        {   // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
-            const int64_t grid[3] = {im.n, im.nx, im.ny};
-            h = fnv1a(grid, sizeof grid);
-            if (keys.size() == imgs.size()) h = fnv1a(&keys[k - 1], sizeof(uint64_t), h);
-            else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
-        }
-        r.imgs.push_back({i, im.n, h});
-        for (int64_t j = 0; j < im.n; ++j)
-            if (i + j >= n || ids[(size_t) (i + j)] != kImagePad)
-                return "image " + std::to_string(k) + " has " + std::to_string((long long) im.n) +
-                       " rows but fewer <|image_pad|> tokens";
-        for (int64_t j = 0; j < im.n; ++j) {
-            const int64_t y = j / im.nx, x = j % im.nx;
-            put(i + j, p, p + y, p + x);
-            r.cell_row[(size_t) (i + j)] = (int32_t) ((im.off / (size_t) n_embd) + (size_t) j);
-        }
-        i += im.n;
-        p += std::max(im.nx, im.ny);
+    std::vector<strata::qwen35::q4ref::PicGrid> grids;
+    for (const Img& im : imgs) grids.push_back({im.n, im.nx, im.ny});
+    strata::qwen35::q4ref::PicLayout lay;
+    ve = strata::qwen35::q4ref::picture_layout(ids, kImagePad, grids, lay);
+    if (!ve.empty()) return ve;
+    for (size_t k = 0; k < imgs.size(); ++k) {
+        const Img& im = imgs[k];
+        // what the conversation cache compares: a picture is its grid and its key (or its embeddings)
+        const int64_t grid[3] = {im.n, im.nx, im.ny};
+        uint64_t h = fnv1a(grid, sizeof grid);
+        if (keys.size() == imgs.size()) h = fnv1a(&keys[k], sizeof(uint64_t), h);
+        else h = fnv1a(r.rows.data() + im.off, (size_t) im.n * (size_t) n_embd * sizeof(float), h);
+        r.imgs.push_back({lay.start[k], im.n, h});
     }
-    if (k != imgs.size()) return "the embeddings file has more images than the prompt";
-    if (n > 0 && ids[(size_t) (n - 1)] == kImagePad) return "the prompt cannot end in an image";
-    r.delta = (int32_t) (p - n);
+    r.cell_row = std::move(lay.cell_row);
+    r.mrope = std::move(lay.mrope);
+    r.delta = lay.delta;
     return "";
 }
 
@@ -4415,11 +4421,8 @@ int strata::qwen35::run(int argc, char** argv) {
         return 1;
     }
     if (m.q4) {
-        // not on this driver for Qwen4 yet: pictures
-        if (vision) {
-            std::fprintf(stderr, "saguaro q36: Qwen4: --vision is not on this driver yet: text only\n");
-            vision = false;
-        }
+        if (vision)   // pictures: llama.cpp's qwen4exp rules (rows over the embedding, PLE image id, M-RoPE, pooled keys)
+            std::fprintf(stderr, "saguaro q36: Qwen4: pictures on (ple.image_token_id %lld)\n", (long long) m.ple.img);
         for (const char* k : {"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id"})
             if (const strata::MetaValue* v = m.file->meta().get(k); v && v->is_num()) g_extra_eos.push_back((int) v->u);
     }
@@ -4490,7 +4493,7 @@ int strata::qwen35::run(int argc, char** argv) {
             P.lo = first(d);
             P.hi = d + 1 < m.n_split ? first(d + 1) : -1;
             P.use_graph = false;
-            P.init(m, ctx, chunk, 1, false);
+            P.init(m, ctx, chunk, 1, vision);
             P.reset();
             E.parts.push_back(&P);
             std::fprintf(stderr, "saguaro q36: GPU %d: layers %lld .. %lld%s\n", d, (long long) P.lo,

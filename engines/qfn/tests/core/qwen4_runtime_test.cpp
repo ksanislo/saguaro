@@ -6,7 +6,10 @@
 //   * the layout tables on tiny Qwen4 files (MoE and dense): complete passes, a missing dense FFN tensor is named;
 //   * the QSA selection as the select kernel computes it == llama.cpp's cell rule (random and tied scores, every
 //     position class: dense, exact budget, partial last block);
-//   * the hyper-connection mixer's identities (a zero injection is a plain residual add).
+//   * the hyper-connection mixer's identities (a zero injection is a plain residual add);
+//   * pictures: the driver's layout / PLE ids / rotary positions / pooled-key positions against llama.cpp's rules written
+//     out from their sources (mtmd_image_tokens_get_decoder_pos + get_n_pos, llm_graph_input_qwen4exp_ple::set_input,
+//     ggml_mrope_cache_init's IMROPE, llama_memory_hybrid_idx_context::set_input_kpool's pool order and npos).
 #include "gguf_fixture.hpp"
 
 #include "strata/core/geometry_table.hpp"
@@ -165,6 +168,158 @@ int real_model(const std::string& any) {
         return 1;
     }
 }
+
+
+namespace pic {
+namespace R = strata::qwen35::q4ref;
+constexpr int32_t kPad = 248056;
+// llama.cpp, literally: a picture of nx x ny cells at n_past -> each cell's (t, y, x); n_past advances by max(nx, ny);
+// a text token at n_past -> [p, p, p] (llama_batch_allocr expands it).  Returns [cell][3] = t, y, x and the end position.
+std::vector<int32_t> llama_positions(const std::vector<int32_t>& ids, const std::vector<R::PicGrid>& g, int64_t& end) {
+    std::vector<int32_t> out;
+    int64_t n_past = 0;
+    size_t k = 0;
+    for (size_t i = 0; i < ids.size();) {
+        if (ids[i] != kPad) {
+            out.insert(out.end(), {(int32_t) n_past, (int32_t) n_past, (int32_t) n_past});
+            ++n_past;
+            ++i;
+            continue;
+        }
+        const R::PicGrid& p = g[k++];
+        for (int64_t j = 0; j < p.n; ++j) {   // MTMD_POS_TYPE_MROPE: t = pos_0, x = pos_0 + i % nx, y = pos_0 + i / nx
+            out.push_back((int32_t) n_past);
+            out.push_back((int32_t) (n_past + j / p.nx));
+            out.push_back((int32_t) (n_past + j % p.nx));
+        }
+        n_past += std::max(p.nx, p.ny);
+        i += (size_t) p.n;
+    }
+    end = n_past;
+    return out;
+}
+void run() {
+    std::printf(" pictures\n");
+    // two pictures (3 x 2 and 2 x 4) between text runs
+    std::vector<int32_t> ids = {1, 2, 248053};
+    for (int j = 0; j < 6; ++j) ids.push_back(kPad);
+    ids.insert(ids.end(), {248054, 7, 248053});
+    for (int j = 0; j < 8; ++j) ids.push_back(kPad);
+    ids.insert(ids.end(), {248054, 9, 10, 11, 12, 13});
+    const std::vector<R::PicGrid> g = {{6, 3, 2}, {8, 2, 4}};
+    R::PicLayout lay;
+    const std::string err = R::picture_layout(ids, kPad, g, lay);
+    check(err.empty(), "layout: two pictures between text" + (err.empty() ? "" : ": " + err));
+    int64_t end = 0;
+    const std::vector<int32_t> ref = llama_positions(ids, g, end);
+    check(lay.mrope == ref, "layout: every cell's (t, h, w) == mtmd's decoder positions (t, y, x)");
+    check(lay.delta == (int32_t) (end - (int64_t) ids.size()),
+          "layout: the text after the prompt continues at mtmd's n_past (cell + delta, delta " + std::to_string(lay.delta) + ")");
+    bool rows = lay.start.size() == 2 && lay.start[0] == 3 && lay.start[1] == 12;
+    for (size_t c = 0; c < ids.size(); ++c) {
+        const int32_t want = c >= 3 && c < 9 ? (int32_t) (c - 3) : c >= 12 && c < 20 ? (int32_t) (6 + c - 12) : -1;
+        rows = rows && lay.cell_row[c] == want;
+    }
+    check(rows, "layout: picture rows land on their <|image_pad|> cells in order, text cells take none");
+    R::PicLayout bad;
+    check(!R::picture_layout(ids, kPad, {{6, 3, 2}}, bad).empty(), "layout: more pictures in the prompt than rows -> error");
+    check(!R::picture_layout(ids, kPad, {{6, 3, 2}, {8, 2, 4}, {4, 2, 2}}, bad).empty(), "layout: rows left over -> error");
+    check(!R::picture_layout(ids, kPad, {{4, 2, 2}, {8, 2, 4}}, bad).empty(), "layout: a short picture run -> error");
+    std::vector<int32_t> tail(ids.begin(), ids.begin() + 9);
+    check(!R::picture_layout(tail, kPad, {{6, 3, 2}}, bad).empty(), "layout: a prompt ending in a picture -> error");
+
+    // PLE: llama.cpp's tok_of (an embedding row -> ple.image_token_id) over a prompt whose picture cells carry another id
+    const int32_t img = 248056, other = 5;
+    std::vector<int32_t> sent = ids;
+    for (size_t c = 0; c < sent.size(); ++c)
+        if (lay.cell_row[c] >= 0) sent[c] = other;
+    std::vector<int32_t> llama_ids = ids;   // what set_input hashes: the token, or img for an embedding row
+    for (size_t c = 0; c < ids.size(); ++c)
+        if (lay.cell_row[c] >= 0) llama_ids[c] = img;
+    const int ngram = 3, per_gram = 2;
+    const std::vector<uint64_t> mult = {1000003, 999983, 998743}, offs = {0, 100, 200, 300}, vocab = {97, 89, 83, 79};
+    std::vector<int32_t> want_rows, got_rows, chunk_rows;
+    R::ple_rows(llama_ids.data(), (int) llama_ids.size(), {}, ngram, per_gram, 248044, mult, offs, vocab, want_rows);
+    // the driver: chunks of 5 cells, each chunk's ids fixed at its cells, the session's last tokens carried
+    std::vector<int32_t> prev;
+    for (size_t c0 = 0; c0 < sent.size(); c0 += 5) {
+        const int T = (int) std::min<size_t>(5, sent.size() - c0);
+        std::vector<int32_t> ch(sent.begin() + (long) c0, sent.begin() + (long) c0 + T);
+        R::ple_picture_ids(ch.data(), T, lay.cell_row, (int64_t) c0, img);
+        R::ple_rows(ch.data(), T, prev, ngram, per_gram, 248044, mult, offs, vocab, chunk_rows);
+        got_rows.insert(got_rows.end(), chunk_rows.begin(), chunk_rows.end());
+        prev.insert(prev.end(), ch.begin(), ch.end());
+        prev.erase(prev.begin(), prev.end() - std::min<size_t>(prev.size(), ngram - 1));
+    }
+    check(got_rows == want_rows, "PLE: picture cells hash as ple.image_token_id, chunk by chunk == llama.cpp's rows");
+    std::vector<int32_t> plain = {1, 2, 3};
+    check(!R::ple_picture_ids(plain.data(), 3, lay.cell_row, 0, img) && plain[2] == 3, "PLE: text cells keep their ids");
+
+    // IMROPE: sections 11 / 11 / 10 over the 32 rotary pairs (n_rot 64) -> stream pair % 3, the driver's rule
+    const int sections[4] = {11, 11, 10, 0};
+    bool imrope = true;
+    for (int p = 0; p < 32; ++p) imrope = imrope && R::imrope_stream(p, sections) == p % 3;
+    check(imrope, "IMROPE [11, 11, 10]: every pair of the 64 rotary dims takes stream pair % 3 (no e stream)");
+    // the rotation itself: ggml's (theta per stream) == the driver's (tp[i % 3]) on a picture cell
+    {
+        std::mt19937 rng(7);
+        std::uniform_real_distribution<float> U(-1.f, 1.f);
+        const int n_rot = 64, half = 32;
+        const float base = 1e7f;
+        std::vector<float> v(n_rot);
+        for (auto& x : v) x = U(rng);
+        const int c = 15;   // a cell of the second picture
+        int tp[3];
+        R::rope_pos(c, &lay.mrope, lay.delta, tp);
+        const int pl[4] = {ref[(size_t) c * 3], ref[(size_t) c * 3 + 1], ref[(size_t) c * 3 + 2], 0};
+        float md = 0.f;
+        for (int i = 0; i < half; ++i) {
+            const float f = std::pow(base, -2.0f * (float) i / (float) n_rot);
+            const float tg = (float) pl[R::imrope_stream(i, sections)] * f, td = (float) tp[i % 3] * f;
+            const float a = v[(size_t) i], b = v[(size_t) i + half];
+            md = std::max(md, std::fabs((a * std::cos(tg) - b * std::sin(tg)) - (a * std::cos(td) - b * std::sin(td))));
+        }
+        check(md == 0.f, "rotation of a picture cell: ggml's IMROPE == the driver's");
+    }
+    // text after the prompt (decode, no table): cell + delta == mtmd's position on all three streams
+    bool after = true;
+    for (int64_t c = (int64_t) ids.size(); c < (int64_t) ids.size() + 8; ++c) {
+        int tp[3];
+        R::rope_pos(c, nullptr, lay.delta, tp);
+        after = after && tp[0] == end + (c - (int64_t) ids.size()) && tp[1] == tp[0] && tp[2] == tp[0];
+    }
+    check(after, "decode after a picture prompt: cell + delta == llama.cpp's n_past + k (t = h = w)");
+    // the prompt's own text cells after the last picture: table == cell + delta (a pooled key may be rotated by either)
+    bool same = true;
+    for (int64_t c = 21; c < (int64_t) ids.size(); ++c) {
+        int a[3], b[3];
+        R::rope_pos(c, &lay.mrope, lay.delta, a);
+        R::rope_pos(c, nullptr, lay.delta, b);
+        same = same && a[0] == b[0] && a[1] == b[1] && a[2] == b[2];
+    }
+    check(same, "text cells after the last picture: the table's row == cell + delta");
+
+    // QSA pools: llama.cpp orders a sequence's cells by (t, cell) and pools kpool of them in that order; the driver
+    // pools cells b * R .. b * R + R - 1.  Equal here (t never decreases), and each pooled key's position = its first
+    // member's (t, y, x) both ways.
+    std::vector<int32_t> tcol;
+    for (size_t c = 0; c < ids.size(); ++c) tcol.push_back(ref[c * 3]);
+    const std::vector<int64_t> ord = R::llama_pool_order(tcol);
+    bool order = true;
+    for (size_t i = 0; i < ord.size(); ++i) order = order && ord[i] == (int64_t) i;
+    check(order, "QSA pools: llama.cpp's (position, cell) order == cell order over pictures (ties keep the cell order)");
+    const int Rb = 4;
+    bool pool = true;
+    for (size_t b = 0; (b + 1) * Rb <= ids.size(); ++b) {
+        const int64_t first = ord[b * Rb];
+        int tp[3];
+        R::rope_pos((int64_t) (b * Rb), &lay.mrope, lay.delta, tp);
+        pool = pool && tp[0] == ref[(size_t) first * 3] && tp[1] == ref[(size_t) first * 3 + 1] &&
+               tp[2] == ref[(size_t) first * 3 + 2];
+    }
+    check(pool, "QSA pools: every pooled key rotated at its first member's (t, y, x), as set_input_kpool's npos");
+}
+}  // namespace pic
 
 int main(int argc, char** argv) {
     if (argc == 3 && std::string(argv[1]) == "--real") return real_model(argv[2]);
@@ -434,6 +589,7 @@ int main(int argc, char** argv) {
         strata::qwen35::q4ref::hc_combine(Y, hc, N, {1, 1, 1, 1}, w);
         check(Y[0] == 2 && Y[4] == 0, "combine: a zero injection is a plain residual add on every stream");
     }
+    pic::run();
     std::printf(g_fail ? "FAILED (%d)\n" : "ALL PASSED\n", g_fail);
     return g_fail ? 1 : 0;
 }
