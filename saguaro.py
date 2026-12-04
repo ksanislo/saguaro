@@ -10029,7 +10029,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
         if split_gpus and "--mtp" in args and "SAGUARO_Q36_MTP_BATCH_MAX" not in parse_env(a.env):
             env["SAGUARO_Q36_MTP_BATCH_MAX"] = "0"   # (split: drafting alone only - in a batch it breaks even on 4 T4, 1.2.11)
-        par = getattr(a, "parallel", None) or old.get("parallel") or 1
+        par = getattr(a, "parallel", None) or old.get("parallel")
+        if not par:   # (not told: by where the experts sit and the RAM - Q4F.default_parallel)
+            ram_total = mem_gb()[0]
+            where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], ram_total, backend=pc.get("backend") or "cuda",
+                            ctx=ctx, path="runtime").get("where")
+            par = Q4F.default_parallel(where, ram_total, dense)
         if split_gpus and dense and par > 1:
             warn(f"answers at once: 1 - a dense split across {split_gpus} GPUs runs one conversation at a time")
             par = 1

@@ -538,6 +538,12 @@ class Setup(unittest.TestCase):
         self.assertIn("runs on one GPU: the Tesla P40 (24 GB, GPU 1) - the best of them; the other card stays free",
                       said.getvalue())
 
+    def test_parallel_default_from_ram(self):
+        """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
+        with mock.patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
+            _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2)
+        self.assertEqual(cfg["parallel"], 8)
+
     def test_moe_split_best_card_first(self):
         """A runtime MoE no one card holds: split (--split-gpus), the best card first, conversations kept."""
         said = io.StringIO()
@@ -998,3 +1004,15 @@ class ImportCatalogQwen4(unittest.TestCase):
         self.assertEqual(rels, ["Qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"] +
                          [f"Qwen4-35B-A3B/UD-Q4_K_XL/{n}" for n in sorted(q)])
         self.assertFalse(any("//" in e["rel"] for e in cat))
+
+
+class DefaultParallel(unittest.TestCase):
+    """Conversations at once when the setup is not told: by where the experts sit and the RAM (issue #2: a 2x T4
+    split was written with one answer at a time)."""
+
+    def test_rule(self):
+        self.assertEqual(F.default_parallel("vram", 252, False), 8)
+        self.assertEqual(F.default_parallel("vram", 128, False), 4)
+        self.assertEqual(F.default_parallel("vram", 32, False), 2)
+        self.assertEqual(F.default_parallel("ram", 252, False), 2)      # (experts partly outside VRAM)
+        self.assertEqual(F.default_parallel("vram", 252, True), 1)      # (a dense split)
