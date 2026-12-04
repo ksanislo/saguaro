@@ -26,6 +26,7 @@ import math
 import struct
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 
@@ -355,6 +356,45 @@ class BuildPlumbing(unittest.TestCase):
             {"name": "x", "ids": [1, 2, 3], "turn_at": 1, "scored": 2}]}
         d = json.loads(json.dumps(s))
         self.assertEqual(set(d["prompts"][0]), {"name", "ids", "turn_at", "scored"})
+
+
+class BuildWired(unittest.TestCase):
+    """cmd_build end to end with a fake tokenizer in place of the pack one (TOK_DIR and the
+    strata_tokenizer import patched, both restored after): build used to refuse its own source set
+    (blocker 1) and text_ids used to raise on the chat markers build renders by design (blocker 2),
+    so no set.json ever came out - only a wired run proves the pipeline reaches the write."""
+
+    def test_build_writes_a_set(self):
+        SCRATCH.mkdir(parents=True, exist_ok=True)
+        tokdir = SCRATCH / "fake-tok"
+        tokdir.mkdir(parents=True, exist_ok=True)
+        (tokdir / "vocab.json").write_text(json.dumps({"a": 0, "b": 1}), encoding="utf-8")
+        (tokdir / "merges.txt").write_text("a b", encoding="utf-8")
+        (tokdir / "token_type.json").write_text("[0, 0]", encoding="utf-8")
+        fake = types.ModuleType("strata_tokenizer")
+        fake.Tokenizer = lambda *args, **kw: FakeTok()
+        real_st = sys.modules.get("strata_tokenizer")
+        real_dir = V.TOK_DIR
+        ns = types.SimpleNamespace(out=str(SCRATCH / "build-wired"), tail=V.TAIL, ctx_small=2304,
+                                   ctx_big=16896, chat_turns=1)
+        try:
+            sys.modules["strata_tokenizer"] = fake
+            V.TOK_DIR = str(tokdir)
+            rc = V.cmd_build(ns)
+        finally:
+            V.TOK_DIR = real_dir
+            if real_st is not None:
+                sys.modules["strata_tokenizer"] = real_st
+            else:
+                sys.modules.pop("strata_tokenizer", None)
+        self.assertEqual(rc, 0)                       # both blockers used to stop build here
+        setp = json.loads((SCRATCH / "build-wired" / "set.json").read_text(encoding="utf-8"))
+        self.assertEqual([p["name"] for p in setp["prompts"]], ["chat-code-2k", "chat-code-16k"])
+        self.assertTrue((SCRATCH / "build-wired" / "texts" / "chat-code-2k.txt").exists())
+        for p in setp["prompts"]:
+            self.assertGreater(p["scored"], 0)
+            self.assertEqual(p["ids"][p["turn_at"]], V.IM_START)        # the turn boundary is the template's
+            self.assertEqual(p["ids"][p["turn_at"] + 1:].count(V.IM_START), 0)   # none in the scored tail
 
 
 if __name__ == "__main__":

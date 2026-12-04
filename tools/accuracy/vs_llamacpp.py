@@ -370,8 +370,11 @@ def cmd_build(a) -> int:
             return 1
     out = pathlib.Path(a.out)
     (out / "texts").mkdir(parents=True, exist_ok=True)
-    short_read = a.tail + 8
-    prompts = []
+    # the windowed part is the assistant header PLUS the text tail (text_ids puts [im_start] hdr tail after
+    # the turn boundary), so a fixed short_read = tail + 8 is too small for any tokenizer whose header is
+    # more than a few tokens and the split check refuses every prompt.  Derive it from the largest actual
+    # windowed span instead - kl.py's build does exactly this (its short_read = max span + 8).
+    encoded = []
     for name, text, want in (("chat-code-2k", chat + "\n" + code, a.ctx_small),
                              ("chat-code-16k", chat + "\n" + docs + "\n" + code, a.ctx_big)):
         n_tok = len(tok_encode(tok, text, specials=True))
@@ -379,6 +382,11 @@ def cmd_build(a) -> int:
         if n_tok < head + a.tail + 64:      # the repo slice is shorter than the wanted context: take it as-is
             head = max(n_tok - a.tail, 1)
         ids, head_used = text_ids(tok, text, head, a.tail)
+        encoded.append((name, text, ids, head_used))
+    short_read = max(len(ids) - 1 - max(i for i in range(1, len(ids)) if ids[i] == IM_START)
+                     for _, _, ids, _ in encoded) + 8
+    prompts = []
+    for name, text, ids, head_used in encoded:
         parts = cut_parts(ids, short_read)
         if any(w for _, _, w in parts[:-1]) or parts[-1][2] is not True:
             print(f"vs_llamacpp: {name}: the engine's split {parts} would not read the tail through the "
