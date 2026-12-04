@@ -454,7 +454,7 @@ class Setup(unittest.TestCase):
         said = io.StringIO()
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said, parallel=2)
         self.assertEqual(cfg["gpu"], [1, 0])
-        self.assertEqual(cfg["args"][-2:], ["--split-gpus", "2"])
+        self.assertEqual(cfg["args"][-4:], ["--split-gpus", "2", "--mtp", "3"])   # (the drafter on the last card)
         self.assertEqual(cfg["parallel"], 2)
         self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
@@ -515,9 +515,8 @@ class Setup(unittest.TestCase):
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)   # (2 T4s: both, layers split)
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg),
-                                       "--kv-resident", "32768", "--split-gpus", "2"])
+                                       "--kv-resident", "32768", "--split-gpus", "2", "--mtp", "3"])   # (drafts on the last card)
         self.assertEqual(cfg["parallel"], 3)
-        self.assertNotIn("--mtp", cfg["args"])
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
         _, cfg, _ = self.write("35b-a3b", "q8_0", 4)                        # (Q8_0: all four)
