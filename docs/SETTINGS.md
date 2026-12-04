@@ -2538,6 +2538,8 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
 | `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
 | `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
+| `SAGUARO_Q36_PIN_POOL_MIB` | 2048 | MiB a card of pinned K/V chunks (`--kv-resident`'s host copy) a new conversation's trim keeps for the next restore instead of freeing them: a conversation restored from RAM or disk takes them instead of pinning new ones; `0`: off (freed as before) |
+| `SAGUARO_Q36_COPY_THREADS` | 8 | threads a park's / restore's host K/V copy runs on (past 64 MiB); `1`: one memcpy |
 | `SAGUARO_Q36_RESTORE_BESIDE` | 1 | a saved conversation read back from `--session-dir` is read on a thread of its own while the other slots' decode windows go on (only its request waits); `0`: read on the engine's thread (everything waits). The same bytes either way |
 | `SAGUARO_Q36_READ_WINDOWS` | 1 | decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |

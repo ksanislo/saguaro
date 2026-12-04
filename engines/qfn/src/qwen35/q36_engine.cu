@@ -2236,6 +2236,11 @@ struct HostKv {
     uint8_t** d_tab = nullptr;
     size_t chunk_bytes = 0;
     int hsh = 14;
+    // the engine's pinned chunks a trim gave back (up to pool_max): a restored conversation takes them instead of
+    // pinning new ones (cudaHostAlloc, the bulk of a restore's time).  Their old bytes are never read: the cells past a
+    // session's position are written before they are read, as in the first chunk every conversation keeps.
+    std::vector<uint8_t*>* pool = nullptr;
+    size_t pool_max = 0;
     HostKv() = default;
     HostKv(const HostKv&) = delete;
     HostKv& operator=(const HostKv&) = delete;
@@ -2263,7 +2268,10 @@ struct HostKv {
         for (size_t k = 0; k < chunks.size() && ((int64_t) k << hsh) < n; ++k) {
             if (chunks[k]) continue;
             uint8_t* h = nullptr;
-            if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
+            if (pool && !pool->empty()) {
+                h = pool->back();
+                pool->pop_back();
+            } else if (cudaHostAlloc((void**) &h, chunk_bytes, cudaHostAllocMapped | cudaHostAllocPortable) != cudaSuccess) {
                 (void) cudaGetLastError();
                 return false;
             }
@@ -2278,7 +2286,8 @@ struct HostKv {
     void trim(int64_t n) {
         for (size_t k = 0; k < chunks.size(); ++k) {
             if (!chunks[k] || ((int64_t) k << hsh) < n) continue;
-            CK(cudaFreeHost(chunks[k]));
+            if (pool && pool->size() < pool_max) pool->push_back(chunks[k]);
+            else CK(cudaFreeHost(chunks[k]));
             chunks[k] = nullptr;
             uint8_t* z = nullptr;
             CK(cudaMemcpy(d_tab + k, &z, sizeof(z), cudaMemcpyHostToDevice));
@@ -2792,6 +2801,14 @@ struct Engine {
         if (m->q4) ss.store->pools.init((uint64_t) kvf.pool, ((int64_t) ctx + 2 * kVerify) / g.idx_block + 2, vmm);
         if (kvf.win) {   // the spill: the host copy and the page tables
             ss.store->host.init((uint64_t) kvf.cell, (int64_t) ctx + 2 * kVerify, kvf.hsh);
+            {   // SAGUARO_Q36_PIN_POOL_MIB (2048 a card; 0: off): the pinned chunks kept for the next restore
+                static const long long pool_mib = [] {
+                    const char* v = std::getenv("SAGUARO_Q36_PIN_POOL_MIB");
+                    return v && *v ? std::max(0LL, std::atoll(v)) : 2048LL;
+                }();
+                ss.store->host.pool = &pin_pool;
+                ss.store->host.pool_max = (size_t) (((uint64_t) pool_mib << 20) / std::max<size_t>(1, ss.store->host.chunk_bytes));
+            }
             const size_t n_att = (size_t) std::count_if(att_off.begin(), att_off.end(), [](long long o) { return o >= 0; });
             ss.store->pt_ints = n_att * (size_t) pt_blocks();
             CK(cudaMalloc((void**) &ss.store->pt, ss.store->pt_ints * 4));
@@ -2857,6 +2874,8 @@ struct Engine {
             if (cells == 0) kv_forget(s);
         }
     }
+    mutable std::vector<uint8_t*> pin_pool;   // (HostKv::pool: this card's pinned chunks given back, all sessions')
+    double xfer_grow_ms = 0, xfer_copy_ms = 0;   // the last xfer's parts (the restore line says them)
     /// The spill: session s's page tables forget every block (a new conversation, or a copied one): the slots that
     /// held them are taken again as any other (their owner entries no longer name them).
     void kv_forget(int s) {
@@ -5331,7 +5350,11 @@ struct Engine {
             else jobs.push_back({src, b, (size_t) (end - c) * unit});
             c = end;
         }
-        SL::par_copy(jobs);
+        static const unsigned threads = [] {   // SAGUARO_Q36_COPY_THREADS (8; 1: one memcpy as before)
+            const char* v = std::getenv("SAGUARO_Q36_COPY_THREADS");
+            return (unsigned) (v && *v ? std::max(1, std::min(64, std::atoi(v))) : 8);
+        }();
+        SL::par_copy(jobs, threads);
     }
     /// The spill: engine d's VRAM ring of session s holds cells [max(0, hi - ring), hi) again (from the host copy), and
     /// its page tables forget every block (the slots are read again as a step selects).
@@ -5353,7 +5376,10 @@ struct Engine {
     /// cells [lo, hi) (`runs`) and the fixed blocks (`fixed`).  Into the device: the K / V backed to hi first (false: no
     /// VRAM or pinned RAM for it - nothing was copied).
     bool xfer(int s, bool to_host, uint8_t* host, int64_t blo, int64_t bhi, int64_t lo, int64_t hi, bool fixed, bool runs) {
+        xfer_grow_ms = xfer_copy_ms = 0;
+        const auto tg = std::chrono::steady_clock::now();
         if (!to_host && runs && hi > 0 && !grow_sess(s, hi + 1)) return false;
+        xfer_grow_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tg).count();
         std::vector<DevSeg> v;
         state_segs(s, v);
         if (to_host) sync_all();   // (the host copy is written by the kernels)
@@ -5369,7 +5395,9 @@ struct Engine {
                 const size_t hpitch = (size_t) ((g.kind == 0 ? 1 : SL::seg_units(g, bhi) - b0) * g.unit);
                 uint8_t* h = host + off + (g.kind == 0 ? 0 : (u0 - b0) * g.unit);
                 if (d.hk) {   // (rows == 1, per == 1: units are cells)
+                    const auto tc = std::chrono::steady_clock::now();
                     host_cells(*d.hk, g.unit, h, (int64_t) u0, (int64_t) u1, to_host);
+                    xfer_copy_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tc).count();
                     if (!to_host) d.e->ring_from_host(s, hi);
                 } else {
                     uint8_t* dv = d.p + (g.kind == 0 ? 0 : u0 * g.unit);
@@ -7454,7 +7482,10 @@ struct Serve {
             parked.erase(parked.begin() + b.idx);
             parked_bytes -= p.snap.bytes();
             displace(s, ids, req);
+            const double disp_ms = ms_since(t0);
+            const auto tl = Clock::now();
             b.at = load_snap(s, p.snap, b.at);
+            const double load_ms = ms_since(tl);
             if (p.lg_at == b.at) {
                 sx[(size_t) s].lg = std::move(p.lg);
                 sx[(size_t) s].lg_pick = p.lg_pick;
@@ -7476,7 +7507,9 @@ struct Serve {
             }
             const double ms = ms_since(t0);
             std::fprintf(stderr, "saguaro serve: conversation cache: restored %lld tokens (live) in %.1f ms; parked=%zu bytes=%llu; "
-                         "slot=%d\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s);
+                         "slot=%d (park of the slot's own %.0f ms, load %.0f ms: host K/V backed %.0f ms, copied %.0f ms; "
+                         "pinned chunks pooled %zu)\n", (long long) b.at, ms, parked.size(), (unsigned long long) parked_bytes, s,
+                         disp_ms, load_ms, E.xfer_grow_ms, E.xfer_copy_ms, E.pin_pool.size());
             sess_note("restored", (uint64_t) b.at, p.snap.bytes(), ms, "ram");
             where = "ram";
             return (size_t) b.at;
