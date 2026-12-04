@@ -762,3 +762,26 @@ class DayOne(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ImportCatalogQwen4(unittest.TestCase):
+    def test_import_finds_qwen4_files_and_places_the_shared_ngram_shard_with_its_quant(self):
+        import importlib.util
+        import maya_import as MI
+        spec = importlib.util.spec_from_file_location("sg_import", str(ROOT / "saguaro.py"))
+        sg = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(sg)
+        cat = sg.import_catalog(Path("/models"))
+        by = {}
+        for e in cat:
+            by.setdefault(e["sha"][0], []).append(e)
+        q = F.model("35b-a3b")["quants"]["ud-q4_k_xl"]["files"]
+        found = [(Path(f"/in/{n}"), Path(f"/in/{n}"), v[0], by[v[1]]) for n, v in q.items()]
+        mtp = F.model("35b-a3b")["mtp"]["files"]
+        found += [(Path(f"/in/{n}"), Path(f"/in/{n}"), v[0], by[v[1]]) for n, v in mtp.items()]
+        placed, shared = MI.choose(found)
+        self.assertEqual(shared, [])
+        rels = sorted(e["rel"] for _, _, _, hits in placed for e in hits)
+        self.assertEqual(rels, ["Qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"] +
+                         [f"Qwen4-35B-A3B/UD-Q4_K_XL/{n}" for n in sorted(q)])
+        self.assertFalse(any("//" in e["rel"] for e in cat))

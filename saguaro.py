@@ -3528,6 +3528,19 @@ def import_catalog(models: Path) -> list:
     for m in (tolerant(ik2_entry), tolerant(ik2_vision_model)):
         if m:
             entry(IK2, IK2, m)
+    for key in Q4F.released():                         # (Qwen4: each quant's shards in its folder, the MTP block in MTP/,
+        mq = Q4F.model(key)                            #   the picture tower beside them)
+        for q in mq.get("quants", {}).values():
+            if q.get("files"):
+                base = f"{mq['name']}/{q['folder']}".rstrip("/")
+                entry(base, base,
+                      {"files": {n: v[0] for n, v in q["files"].items()}, "sha256": {n: v[1] for n, v in q["files"].items()}})
+        for part in ("mtp", "mmproj"):
+            f = mq.get(part) or {}
+            if f.get("files"):
+                base = f"{mq['name']}/{f['folder']}".rstrip("/")
+                entry(base, base, {"files": {n: v[0] for n, v in f["files"].items()},
+                                   "sha256": {n: v[1] for n, v in f["files"].items()}})
     return cat
 
 
