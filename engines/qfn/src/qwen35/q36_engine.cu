@@ -2739,7 +2739,8 @@ struct Engine {
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok_m, T, N, y, st);
             k_rms<<<T, kThreads, 0, st>>>(y, m->mtp_enorm, h, N, m->eps);
             k_mtp_cat<<<dim3(HC, T), kThreads, 0, st>>>(h, seeds, m->mtp_hnorm, mcat4, N, m->eps);
-            mm(m->eh_proj, mcat4, x, T * HC);   // [T][hc][N]: one row a stream
+            for (int r0 = 0; r0 < T * HC; r0 += tmax)   // [T][hc][N]: one row a stream, at most a chunk of rows a product
+                mm(m->eh_proj, mcat4 + (size_t) r0 * 2 * N, x + (size_t) r0 * N, std::min(tmax, T * HC - r0));
             const Layer& L = m->mtp;
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, m->layers.size(), T, p0, pos0_m, graph_mode, false, nullptr, nullptr);
