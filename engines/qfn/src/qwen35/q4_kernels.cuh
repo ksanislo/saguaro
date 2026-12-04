@@ -58,11 +58,11 @@ __global__ void k_scale(float* v, int64_t n, float s) {
 struct Q4Rows {
     const int32_t* cell = nullptr;
     const int32_t* slot = nullptr;
-    float* const* kidx = nullptr;   // [n_sessions]: this layer's raw indexer keys of each session
-    float* const* kpool = nullptr;  // ... its pooled block keys
+    uint8_t* const* kv = nullptr;   // [n_sessions]: this layer's K / V record in each session's cell 0 (the raw indexer key's too)
+    float* const* kpool = nullptr;  // ... its pooled block keys (rows KvFmt::pool bytes apart)
 };
 __device__ __forceinline__ int q4_pos(const int32_t* pos0, int t, const Q4Rows& rs) { return rs.cell ? rs.cell[t] : *pos0 + t; }
-__device__ __forceinline__ float* q4_kidx(float* own, int t, const Q4Rows& rs) { return rs.kidx ? rs.kidx[rs.slot[t]] : own; }
+__device__ __forceinline__ uint8_t* q4_kv(uint8_t* own, int t, const Q4Rows& rs) { return rs.kv ? rs.kv[rs.slot[t]] : own; }
 __device__ __forceinline__ float* q4_kpool(float* own, int t, const Q4Rows& rs) { return rs.kpool ? rs.kpool[rs.slot[t]] : own; }
 /// The rotary positions of a cell (pictures): with `mtab` (the request's prompt cells, [cell][3] = t, h, w) the cell's
 /// row of it; else the cell plus the text's offset (a batch row's own, or the session's) on all three streams.
@@ -112,30 +112,81 @@ __global__ void k_idx_q(float* q, const float* w, int D, int n_rot, const int32_
     q4_rope(buf, n_rot, tp, base);
     for (int i = threadIdx.x; i < D; i += blockDim.x) r[i] = buf[i];
 }
-/// The raw indexer keys into the cache: kidx[cell][:] = kraw[t][:].  grid T, block 256.
-__global__ void k_idx_store(const float* kraw, float* kidx, int D, const int32_t* pos0, Q4Rows rs) {
+__device__ __forceinline__ float q4_key_at(const uint8_t* rec, const KvFmt& f, int i) {
+    if (!f.ix8) return ((const float*) (rec + f.ix))[i];
+    return (float) ((const int8_t*) (rec + f.ix))[i] * ((const float*) (rec + f.ixs))[i / f.grp];
+}
+/// The raw indexer keys into the cache: the record's key of the cell = kraw[t][:] (fp32, or int8 in groups of kQ8Group
+/// with their scales).  grid T, block 256 (D <= 1024).
+__global__ void k_idx_store(const float* kraw, uint8_t* kv, KvFmt f, int D, const int32_t* pos0, Q4Rows rs,
+                            const KvView* vw, int s0) {
+    __shared__ float buf[1024];
+    __shared__ float gs[1024 / 16];
     const int t = blockIdx.x;
     const size_t c = (size_t) q4_pos(pos0, t, rs);
-    kidx = q4_kidx(kidx, t, rs);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) kidx[c * D + i] = kraw[(size_t) t * D + i];
+    uint8_t* rec = kv_ring(q4_kv(kv, t, rs), f, (int) c);
+    uint8_t* hrec = nullptr;   // (spill: the host copy too)
+    if (vw) {
+        const KvView& w = vw[rs.slot ? rs.slot[t] : s0];
+        if (w.htab) hrec = kv_host(w, f, (int) c);
+    }
+    const bool q = f.ix8 || f.qdq;
+    if (!q) {
+        for (int i = threadIdx.x; i < D; i += blockDim.x) {
+            ((float*) (rec + f.ix))[i] = kraw[(size_t) t * D + i];
+            if (hrec) ((float*) (hrec + f.ix))[i] = kraw[(size_t) t * D + i];
+        }
+        return;
+    }
+    const int GR = f.grp;
+    for (int i = threadIdx.x; i < D; i += blockDim.x) buf[i] = kraw[(size_t) t * D + i];
+    __syncthreads();
+    for (int g = threadIdx.x; g < D / GR; g += blockDim.x) {
+        float mx = 0.f;
+        for (int k = 0; k < GR; ++k) mx = fmaxf(mx, fabsf(buf[g * GR + k]));
+        gs[g] = mx / 127.f;
+        if (f.ix8) {
+            ((float*) (rec + f.ixs))[g] = mx / 127.f;
+            if (hrec) ((float*) (hrec + f.ixs))[g] = mx / 127.f;
+        }
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {
+        const int8_t c8 = q8_code(buf[i], gs[i / GR]);
+        uint8_t* const rr2[2] = {rec, hrec};
+            for (uint8_t* r_ : rr2) {
+            if (!r_) continue;
+            if (f.ix8) ((int8_t*) (r_ + f.ix))[i] = c8;
+            else ((float*) (r_ + f.ix))[i] = (float) c8 * gs[i / GR];
+        }
+    }
+    if (!f.stats) return;
+    __syncthreads();
+    for (int i = threadIdx.x; i < D; i += blockDim.x) {   // (check) the read-back within half a step
+        const float s_ = gs[i / GR];
+        const float e = fabsf(q4_key_at(rec, f, i) - buf[i]);
+        atomic_max_pos(f.stats + 5, s_ > 0.f ? e / s_ : e * 1e6f);
+        atomic_max_pos(f.stats + 6, fabsf(buf[i]));
+    }
 }
+
 /// Row t's cell completes block b = cell / R: pool[b] = rope(rms(mean of its R raw keys) * w) at the rotary position of
 /// its first member b * R (the pooled key is normed and rotated after the mean; llama.cpp's build_qsa_sel and
 /// set_input_kpool: the M-RoPE planes t, y, x of the first member).  A first member outside this forward's table is text
 /// after the pictures (a prompt ends in text: the template closes the turn), at b * R + the offset.  grid T, block 256.
-__global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int R, int n_rot, const int32_t* pos0,
+__global__ void k_idx_pool(uint8_t* kv, float* pool, KvFmt f, const float* w, int D, int R, int n_rot, const int32_t* pos0,
                            float base, float eps, Q4Rows rs, Q4Pos mp) {
     __shared__ float sh[kThreads];
     __shared__ float buf[1024];
     const int cell = q4_pos(pos0, blockIdx.x, rs);
-    kidx = q4_kidx(kidx, blockIdx.x, rs);
+    kv = q4_kv(kv, blockIdx.x, rs);
     pool = q4_kpool(pool, blockIdx.x, rs);
     if ((cell + 1) % R != 0) return;
     const int b = cell / R;
     float s = 0.f;
     for (int i = threadIdx.x; i < D; i += blockDim.x) {
         float a = 0.f;
-        for (int r = 0; r < R; ++r) a += kidx[((size_t) b * R + r) * D + i];
+        for (int r = 0; r < R; ++r) a += q4_key_at(kv_ring(kv, f, b * R + r), f, i);
         a *= 1.0f / (float) R;
         buf[i] = a;
         s += a * a;
@@ -146,22 +197,23 @@ __global__ void k_idx_pool(float* kidx, float* pool, const float* w, int D, int 
     int tp[3];
     q4_rpos(b * R, blockIdx.x, mp, tp);
     q4_rope(buf, n_rot, tp, base);
-    for (int i = threadIdx.x; i < D; i += blockDim.x) pool[(size_t) b * D + i] = buf[i];
+    float* row = (float*) ((uint8_t*) pool + (size_t) b * f.pool);
+    for (int i = threadIdx.x; i < D; i += blockDim.x) row[i] = buf[i];
 }
 /// The width of row t's selection: min(n_kv, budget + R - 1) (whole blocks plus the incomplete tail).
 __device__ __forceinline__ int q4_width(int n_kv, int topk, int R) { return min(n_kv, topk + R - 1); }
 /// Block scores of rows t0 .. t0 + gridDim.y - 1: sc[row][b] = sum_h relu(q[t][h] . pool[b]) for the complete blocks
 /// b < n_kv / R; rows that see no more cells than their width (everything is selected) are skipped.  grid
 /// (ceil(maxb / 8), rows), block 256 (a warp per block).
-__global__ void k_idx_score(const float* q, float* pool, float* sc, int maxb, int Hi, int D, int R, int topk,
-                            const int32_t* pos0, int t0, Q4Rows rs) {
+__global__ void k_idx_score(const float* q, float* pool, long long pstride, float* sc, int maxb, int Hi, int D, int R,
+                            int topk, const int32_t* pos0, int t0, Q4Rows rs) {
     const int t = t0 + blockIdx.y;
     const int n_kv = q4_pos(pos0, t, rs) + 1;
     pool = q4_kpool(pool, t, rs);
     if (n_kv <= topk + R - 1) return;   // everything is selected
     const int b = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
     if (b >= n_kv / R || b >= maxb) return;
-    const float* k = pool + (size_t) b * D;
+    const float* k = (const float*) ((const uint8_t*) pool + (size_t) b * pstride);
     const float* qt = q + (size_t) t * Hi * D;
     float score = 0.f;
     for (int h = 0; h < Hi; ++h) {
@@ -268,9 +320,9 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, 
 }
 /// k_attn_part over row t's selected cells (sel[t][0 .. nsel[t]), chunks of 256 of them).  grid (n_chunk, n_rows),
 /// block 256, HD == 256.
-__global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc, const int32_t* sel, const int32_t* nsel,
-                                int cap, int t0, int H, int HKV, int ctx, float scale, int n_chunk, float* pacc, float* pm,
-                                float* pl, RowSel rsel) {
+__global__ void k_attn_part_sel(const float* q, const uint8_t* kv, KvFmt f, const int32_t* sel, const int32_t* nsel,
+                                int cap, int t0, int H, int HKV, float scale, int n_chunk, float* pacc, float* pm,
+                                float* pl, RowSel rsel, const int32_t* pos0, const KvView* vw, int s0) {
     constexpr int HD = 256;
     __shared__ float qs[HD], scs[kChunkCells], sh[kThreads];
     __shared__ int cid[kChunkCells];
@@ -279,29 +331,23 @@ __global__ void k_attn_part_sel(const float* q, const float* kc, const float* vc
     const int n = nsel[t];
     const int p0 = c * kChunkCells;
     if (p0 >= n) return;
-    if (rsel.kc) {
-        kc = rsel.kc[rsel.slot[t]];
-        vc = rsel.vc[rsel.slot[t]];
-    }
+    if (rsel.kv) kv = rsel.kv[rsel.slot[t]];
+    const int n_kv = (rsel.cell ? rsel.cell[t] : *pos0 + t) + 1;
+    const KvView* w = vw ? vw + (rsel.slot ? rsel.slot[t] : s0) : nullptr;
     const int j = threadIdx.x;
     qs[j] = q[((size_t) t * H + h) * HD + j];
     const bool live = p0 + j < n;
     cid[j] = live ? sel[(size_t) t * cap + p0 + j] : 0;
     __syncthreads();
     float s = -INFINITY;
-    if (live) {
-        const float* kp = kc + ((size_t) kvh * ctx + cid[j]) * HD;
-        float a = 0.f;
-        for (int i = 0; i < HD; ++i) a += qs[i] * kp[i];
-        s = a * scale;
-    }
+    if (live) s = kv_qk(qs, kv_read(kv, w, f, cid[j], n_kv), f, kvh, HD) * scale;
     const float mx = block_max(s, sh);
     const float e = live ? expf(s - mx) : 0.f;
     scs[j] = e;
     const float l = block_sum(e, sh);
     const int nn = min(kChunkCells, n - p0);
     float acc = 0.f;
-    for (int k = 0; k < nn; ++k) acc += scs[k] * vc[((size_t) kvh * ctx + cid[k]) * HD + j];
+    for (int k = 0; k < nn; ++k) acc += scs[k] * kv_at(kv_read(kv, w, f, cid[k], n_kv), f, f.v, f.vs, kvh, HD, j);
     const size_t o = (size_t) row * n_chunk + c;
     pacc[o * HD + j] = acc;
     if (j == 0) {
@@ -331,6 +377,71 @@ __global__ void k_attn_merge_sel(const float* pacc, const float* pm, const float
 // ---- PLE (llama.cpp qwen4exp build_ple): one linear-attention layer adds a gated n-gram embedding to the streams
 /// gate[t][c] = sigmoid(sgn(s) sqrt(max(|s|, 1e-6))), s = (rms(key[t][c]) wk[c]) . (rms(X[t][c]) wq[c]) / sqrt(N).
 /// grid (hc, T), block 256.
+// ---- the K / V spill's resolve (--kv-resident): before a slice's selected-cell attention, every old block its rows
+// selected is made resident in a slot (QFN's kv_stream_resolve, simplified): mark the misses (claim -1 -> -2 in the page
+// table, stamp the hits), give each miss a slot round-robin past the slots this call uses (the old owner's entry back to
+// -1), copy the block's records of this layer from the host copy (zero-copy).  ctl: [0] epoch [1] misses [2] hand.
+__global__ void k_res_begin(int32_t* ctl) {
+    ctl[0] += 1;
+    ctl[1] = 0;
+}
+/// grid (ceil(cap / 256), rows), block 256.
+__global__ void k_res_mark(const int32_t* sel, const int32_t* nsel, int cap, int t0, const int32_t* pos0, RowSel rs,
+                           const KvView* vw, int s0, KvFmt f, int32_t* ctl, int32_t* stamp, int32_t** miss_pt,
+                           const uint8_t** miss_src, int max_miss) {
+    const int t = t0 + blockIdx.y;
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= nsel[t]) return;
+    const int p = sel[(size_t) t * cap + k];
+    if (p % f.R) return;   // (an old block is selected whole: its first cell speaks for it)
+    const int n_kv = (rs.cell ? rs.cell[t] : *pos0 + t) + 1;
+    const int b = p / f.R;
+    if (!kv_old(f, b, n_kv)) return;
+    const KvView& w = vw[rs.slot ? rs.slot[t] : s0];
+    int32_t* e = w.pt + b;
+    const int v = atomicAdd(e, 0);
+    if (v >= 0) {
+        stamp[v] = ctl[0];
+        return;
+    }
+    if (v == -1 && atomicCAS(e, -1, -2) == -1) {
+        const int i = atomicAdd(&ctl[1], 1);
+        if (i < max_miss) {
+            miss_pt[i] = e;
+            miss_src[i] = kv_host(w, f, p);
+        }
+    }
+}
+/// One thread a miss: its slot.  grid ceil(max_miss / 256), block 256.
+__global__ void k_res_assign(int32_t* ctl, int32_t* stamp, int32_t** slot_pt, int32_t** miss_pt, int32_t* miss_slot,
+                             int max_miss, int n_slots) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= min(ctl[1], max_miss)) return;
+    const int ep = ctl[0];
+    for (;;) {
+        const int s = (int) (atomicAdd((unsigned int*) &ctl[2], 1u) % (unsigned int) n_slots);
+        if (stamp[s] == ep) continue;   // (a slot this call reads)
+        stamp[s] = ep;
+        int32_t* old = slot_pt[s];
+        if (old) atomicCAS(old, s, -1);
+        slot_pt[s] = miss_pt[i];
+        miss_slot[i] = s;
+        atomicExch(miss_pt[i], s);
+        return;
+    }
+}
+/// A miss's R records of this layer from the host copy into its slot.  grid max_miss, block 128.
+__global__ void k_res_copy(const int32_t* ctl, const uint8_t* const* miss_src, const int32_t* miss_slot, KvFmt f, int max_miss) {
+    const int i = blockIdx.x;
+    if (i >= min(ctl[1], max_miss)) return;
+    uint8_t* dst = f.spool + (size_t) miss_slot[i] * f.R * f.rec;
+    const int n16 = f.rec / 16;
+    for (int x = threadIdx.x; x < f.R * n16; x += blockDim.x) {
+        const int r = x / n16, c = x % n16;
+        ((int4*) (dst + (size_t) r * f.rec))[c] = ((const int4*) (miss_src[i] + (size_t) r * f.cell))[c];
+    }
+}
+
 __global__ void k_ple_gate(const float* key, const float* X, const float* wk, const float* wq, float* gate, int N, float eps) {
     __shared__ float sh[kThreads];
     const int c = blockIdx.x, hc = gridDim.x;

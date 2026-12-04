@@ -9748,10 +9748,13 @@ def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None,
 
 
 def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
-    """The setup's context line: the size and, on the runtime path, why - its K/V is set aside on the card at load."""
+    """The setup's context line: the size and, on the runtime path, how its K/V is kept - int8, grown as a
+    conversation fills, past RUNTIME_KV_RESIDENT cells the older ones in pinned RAM."""
     line = f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "")
     if runtime:
-        line += f" (the K/V is set aside up front: {Q4F.kv_set_aside_gib(ctx) * 1.073741824:.0f} GB of this card)"
+        line += (" (int8 K/V, grown as a conversation fills" +
+                 (f"; the newest {context_label(Q4F.RUNTIME_KV_RESIDENT)} in VRAM, the older in RAM)" if Q4F.spills(ctx)
+                  else ")"))
     return line
 
 
@@ -9810,6 +9813,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         reserve = gpu_reserve_mib(cards)
     if rt:                                             # (the q36 driver: its own flags only)
         args = ["--native", str(files[0]), "--max-context", str(ctx)]
+        if Q4F.spills(ctx):   # (the older K/V in pinned RAM, as Qwen3.8-Flash-Next's --kv-resident)
+            args += ["--kv-resident", str(Q4F.RUNTIME_KV_RESIDENT)]
         if split_gpus:
             args += ["--split-gpus", str(split_gpus)]
         amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
@@ -9906,11 +9911,14 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
-    best = max([float(g.get("vram_gb") or 0) for g in pc["gpus"]] or [0.0])
-    aside = bool(e.get("kv_set_aside"))
-    rec = Q4F.default_context(m, q, [best]) if aside else 65536
+    # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the best card and the RAM serve - the
+    # newest 32768 cells in VRAM, the rest spilled to pinned RAM - grown as a conversation fills; judged on the best card
+    # alone, before the MoE's cards are picked for that context)
+    rt_path = Q4F.runtime(m)
+    ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], 1 if rt_path and e.get("kind") == "moe" else Q4F.max_cards(m))]
+    rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
-    ok(qwen4_context_line(ctx, rec, aside))
+    ok(qwen4_context_line(ctx, rec, rt_path))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
               Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
     d = models / e["name"]

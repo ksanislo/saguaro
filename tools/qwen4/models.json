@@ -1,5 +1,5 @@
 {
- "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files (ggml-org's Q8_0: one file, its table inside - \"engram_bytes\"), the model and its n-gram (engram) table, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn on the runtime path); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"kv_bytes_position\": the K/V the runtime path sets aside on the card for every position of --max-context at load (fp32 K/V 40 KB + the indexer keys) - the one figure an int8 / elastic K/V changes; the default context is the largest of \"contexts\" up to \"context_aim\" whose K/V fits the card beside the model's resident part. \"kv_set_aside\": the model's runtime path sets that K/V aside (measured on Qwen4-35B-A3B; the 27B's figure comes with its release).",
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files (ggml-org's Q8_0: one file, its table inside - \"engram_bytes\"), the model and its n-gram (engram) table, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn on the runtime path); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the compiled path's (and the quant menu's basis); the runtime driver's context default is tools/qwen4_fit.py default_context() - the largest of 262144 / 524288 / 1048576 whose int8 K/V fits - in VRAM the newest 32768 cells (--kv-resident), every cell's pooled key and a slot pool, within 35% of the card; the older records in pinned RAM beside the CPU's experts - grown as a conversation fills.",
  "llama_cpp": {
   "pr": 33626,
   "repo": "https://github.com/ggml-org/llama.cpp",
@@ -28,8 +28,7 @@
   524288,
   1048576
  ],
- "kv_bytes_position": 46080,
- "context_aim": 262144,
+ "default_context": 65536,
  "models": {
   "35b-a3b": {
    "name": "Qwen4-35B-A3B",
@@ -39,7 +38,6 @@
    "license": "apache-2.0",
    "kind": "moe",
    "path": "runtime",
-   "kv_set_aside": true,
    "architectures": [
     "Qwen4MoeForConditionalGeneration",
     "Qwen4MoeForCausalLM"

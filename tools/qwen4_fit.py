@@ -22,6 +22,17 @@ GIB = 1 << 30
 CATALOG = Path(os.path.dirname(os.path.abspath(__file__))) / "qwen4" / "models.json"
 KV_BYTES_LAYER = QF.KV_BYTES // 12                    # int8 K/V a token per full-attention (QSA) layer (Flash-Next's)
 KV_RESIDENT = QF.KV_RESIDENT
+# the runtime driver's K/V (engines/qfn/src/qwen35/q36_engine.cu Engine::kv_layout): int8 rows with a float scale per 64
+# values, a record per attention layer (and the MTP block) per cell - K and V of every KV head, the QSA indexer's raw
+# key - plus a pooled fp32 block key per idx_block cells.  Backed as a conversation fills (CUDA / HIP virtual memory):
+# the load keeps room for min(context, KV_SHARE of the card) cells, the rest of the card is the experts'.
+KV_SHARE = 0.35
+RUNTIME_KV_GEOMETRY = {"num_key_value_heads": 2, "head_dim": 256, "index_key_dim": 128, "index_block": 4}
+RUNTIME_CONTEXTS = (1048576, 524288, 262144)            # the default: the largest VRAM + RAM serve, 262144 when it fits
+# the spill (--kv-resident, as Qwen3.8-Flash-Next's live configs): the newest RUNTIME_KV_RESIDENT cells in VRAM, every
+# cell's record in pinned RAM, the pooled block keys in VRAM, a slot pool for the older blocks a step selects
+RUNTIME_KV_RESIDENT = 32768
+SPILL_SLOTS_GIB = 0.35
 ACTIVATIONS_GIB = QF.ACTIVATIONS_GIB
 RESERVE_GIB = QF.RESERVE_GIB
 RAM_SPARE_GB = QF.RAM_SPARE_GB
@@ -145,28 +156,73 @@ def kv_layers(key: str) -> int:
     return max(1, int(g.get("num_hidden_layers", 48)) // int(g.get("full_attention_interval", 4)))
 
 
-def kv_set_aside_gib(ctx: int) -> float:
-    """The K/V the runtime path sets aside on the card for a --max-context of ctx (the catalog's kv_bytes_position)."""
-    return catalog()["kv_bytes_position"] * ctx / GIB
-
-
-def resident_gib(key: str, quant: str, gguf: Path | None = None) -> float:
-    """What the card holds beside the K/V and the experts: the dense part, the activations and the reserve."""
-    return weights_gib(key, quant, gguf) * dense_fraction(key) + ACTIVATIONS_GIB + RESERVE_GIB
-
-
-def default_context(key: str, quant: str, cards: list) -> int:
-    """The largest of the context menu up to "context_aim" (256K) whose K/V fits the best card beside the model's
-    resident part; the menu's smallest where none does."""
-    cat = catalog()
-    vram = max([float(c) for c in cards] or [0.0])
-    room = vram - resident_gib(key, quant)
-    fits = [c for c in cat["contexts"] if c <= cat["context_aim"] and kv_set_aside_gib(c) <= room]
-    return max(fits) if fits else min(cat["contexts"])
-
-
 def kv_gib(key: str, tokens: int) -> float:
     return kv_layers(key) * KV_BYTES_LAYER * tokens / GIB
+
+
+def runtime_kv_bytes(key: str, mtp: bool = True) -> tuple:
+    """The runtime driver's K/V bytes a context cell: (the records - per attention layer and the MTP block's: K and V
+    int8 codes, their scales, the indexer key and its scales, 16-byte aligned -, the pooled keys' share)."""
+    g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
+    hkv, hd, d, r = (int(g["num_key_value_heads"]), int(g["head_dim"]), int(g["index_key_dim"]),
+                     int(g["index_block"]))
+    rec = 2 * hkv * hd + 2 * hkv * (hd // 64) * 4 + d + (d // 64) * 4
+    rec = (rec + 15) // 16 * 16
+    n = kv_layers(key) + (1 if mtp else 0)
+    return n * rec, n * d * 4 // r
+
+
+def runtime_cell_bytes(key: str, mtp: bool = True) -> int:
+    return sum(runtime_kv_bytes(key, mtp))
+
+
+def spills(ctx: int) -> bool:
+    return int(ctx) > RUNTIME_KV_RESIDENT
+
+
+def runtime_kv_gib(key: str, ctx: int, card_gb: float | None = None) -> float:
+    """The VRAM the engine keeps for the K/V at load: the whole context's cells, or with the spill the resident
+    window's records, every cell's pooled key and the slot pool."""
+    rec, pool = runtime_kv_bytes(key)
+    if not spills(ctx):
+        return int(ctx) * (rec + pool) / GIB
+    return (RUNTIME_KV_RESIDENT * rec + int(ctx) * pool) / GIB + SPILL_SLOTS_GIB
+
+
+def runtime_kv_ram_gib(key: str, ctx: int) -> float:
+    """The pinned RAM a full conversation's spilled K/V takes (grown as it fills)."""
+    return int(ctx) * runtime_kv_bytes(key)[0] / GIB if spills(ctx) else 0.0
+
+
+def default_context(key: str, cards: list, path: str | None = None, quant: str | None = None,
+                    ram_gb: float | None = None) -> int:
+    """The setup's context for the runtime driver on these cards (VRAM in GB) and RAM: the largest of
+    RUNTIME_CONTEXTS whose VRAM K/V fits in KV_SHARE of the smallest card and whose spilled K/V fits in the RAM the
+    experts on the CPU and RAM_HEADROOM_GIB leave - 1M on one T4 with 64 GB - else the catalog's
+    largest context that does (a dense model: beside all of its weights); the catalog's "default_context" off the
+    runtime path (the compiled path's resident window)."""
+    cat = catalog()
+    if not runtime(key, path) or not cards:
+        return cat["default_context"]
+    cards = [float(c) for c in cards][:max_cards(key, path)]
+    small, n = min(cards), len(cards)
+    m = model(key)
+    q = quant or m.get("default_quant") or next(iter(m["quants"]))
+
+    def serves(c: int) -> bool:
+        if runtime_kv_gib(key, c) > KV_SHARE * small * n:
+            return False
+        if ram_gb:
+            f = fit(key, q, cards, ram_gb)
+            left = ram_gb - RAM_SYSTEM_GIB - f.get("spill_gib", 0.0) - RAM_HEADROOM_GIB   # (the n-gram table: RAM or SSD)
+            if runtime_kv_ram_gib(key, c) > left:
+                return False
+        if m["kind"] == "moe":
+            return True
+        return (weights_gib(key, q) + runtime_kv_gib(key, c)) / n + ACTIVATIONS_GIB + RESERVE_GIB <= small
+    fits = [c for c in cat["contexts"] if serves(c)]
+    big = [c for c in RUNTIME_CONTEXTS if c in fits]
+    return big[0] if big else (max(fits) if fits else min(cat["contexts"]))
 
 
 def path_of(key: str, path: str | None = None) -> str:
@@ -289,16 +345,14 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     if not cards:
         return {**out, "runs": False, "where": None, "why": "no GPU"}
     n = len(cards)
+    ctx = ctx or catalog()["default_context"]   # (the quant menu's basis; the setup's context is default_context's)
     dense = w * dense_fraction(key)
-    ctx = ctx or 65536                                 # (the cards' quant rows are judged at 64K)
-    if runtime(key, path) and m.get("kv_set_aside"):   # (the runtime path: all of ctx's K/V on the card)
-        kv = kv_set_aside_gib(ctx)
-    else:
-        kv = kv_gib(key, min(ctx, KV_RESIDENT))
-    out["ctx"] = ctx
+    small = min(cards)
+    # the runtime driver's K/V grows as filled: a MoE keeps room for its hold (the experts get the rest), a dense
+    # model needs at least a KV_RESIDENT span beside its weights (default_context sizes its context)
+    kv = runtime_kv_gib(key, ctx) if runtime(key, path) else kv_gib(key, min(ctx, KV_RESIDENT))
     need = dense / n + kv / n + ACTIVATIONS_GIB + RESERVE_GIB
     out["per_card_gib"] = round(need, 1)
-    small = min(cards)
     name = f"{m['name']} {quant_type(key, quant)}"
     if small < need:
         why = (f"{name} needs about {need:.1f} GB on each of {n} card(s) - "
@@ -352,15 +406,18 @@ def layer_split(key: str, cards: list) -> str | None:
     return ",".join(str(b) for b in out)
 
 
+QUANT_CONTEXT = 262144                                # (the context a quant default is judged at)
 RAM_HEADROOM_GIB = 8.0                                # (RAM left beside the CPU-side experts and the n-gram table)
 
 
 def ram_holds(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda") -> bool:
     """The quant runs here with its CPU-side experts and its n-gram table in RAM and RAM_HEADROOM_GIB to spare - at the
-    context it would default to (its K/V takes card room the experts then leave to RAM)."""
-    f = fit(key, quant, cards, ram_gb, backend,
-            ctx=default_context(key, quant, cards) if model(key).get("kv_set_aside") else None)
-    return f["runs"] and ram_gb >= f.get("spill_gib", 0.0) + engram_gib(key, quant) + RAM_HEADROOM_GIB
+    context it would default to (the room its K/V keeps on the card leaves those experts to RAM)."""
+    # (judged at the default context up to 256K: past it the context menu takes what RAM is left, the quant comes first)
+    ctx = min(QUANT_CONTEXT, default_context(key, cards, quant=quant, ram_gb=ram_gb)) if runtime(key) else None
+    f = fit(key, quant, cards, ram_gb, backend, ctx=ctx)
+    kv_ram = runtime_kv_ram_gib(key, ctx) if ctx else 0.0   # (the spilled K/V of a full conversation, pinned)
+    return f["runs"] and ram_gb >= f.get("spill_gib", 0.0) + engram_gib(key, quant) + RAM_HEADROOM_GIB + kv_ram
 
 
 def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str:

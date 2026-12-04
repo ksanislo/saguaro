@@ -103,8 +103,7 @@ class Fit(unittest.TestCase):
         self.assertEqual(f["where"], "ram")
         self.assertIn("computed on the CPU", f["why"])
         self.assertIn("n-gram table in RAM", f["why"])
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "ram")   # (fp32 K/V: 0.2 GB short)
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 4, 128)["where"], "vram")  # (--split-gpus 4)
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "vram")  # (--split-gpus 2)
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
     def test_moe_cards(self):
@@ -112,13 +111,13 @@ class Fit(unittest.TestCase):
         about 24 of its 33 GB); the best card alone where it holds them; else the most VRAM."""
         t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
         numa = lambda g: g["index"] // 2   # noqa: E731
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa, ctx=32768)], [0, 1])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1])
         self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
         p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq1_m", p40)], [1])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", p40)], [1])
         self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", p40)], [1, 0])   # (mixed cards)
         self.assertIn("on 2 GPUs", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2], ctx=32768))
+        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
         self.assertIn("computed on the CPU", F.split_line("35b-a3b", "q8_0", t4[:2]))
 
     def test_engram_table_is_ram_not_vram(self):
@@ -181,7 +180,7 @@ class Fit(unittest.TestCase):
 
     def test_best_quant(self):
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 96), "ud-q4_k_xl")   # (the default: larger only by choice)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq1_m")     # (16 GB of RAM: all on the card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")   # (16 GB of RAM: all on the card)
         self.assertEqual(F.best_quant("27b", [15.0] * 2, 64), "q4_k_m")
         self.assertEqual(F.best_quant("27b", [24.0], 32), "q4_k_m")   # (its default; Q6_K by choice)
         self.assertIsNone(F.best_quant("27b", [8.0], 32))
@@ -230,12 +229,12 @@ class Ladder(unittest.TestCase):
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-q4_k_xl")        # (a Tesla T4)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 48), "ud-q4_k_xl")        # (at 256K: 21 + 10.7 + 8 GiB)
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-iq2_m")          # (RAM short at 256K: smaller)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-iq3_xxs")        # (RAM short at 256K: smaller)
         self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq1_m")          # (nothing holds: whole on the card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (whole on the card: int8 K/V)
         self.assertIsNone(F.best_quant("35b-a3b", [24.0], 32, "metal"))
         q = F.best_quant("35b-a3b", [15.0], 32)
-        f = F.fit("35b-a3b", q, [15.0], 32, ctx=F.default_context("35b-a3b", q, [15.0]))
+        f = F.fit("35b-a3b", q, [15.0], 32, ctx=F.default_context("35b-a3b", [15.0], quant=q))
         self.assertGreaterEqual(32, f["spill_gib"] + F.engram_gib("35b-a3b", q) + F.RAM_HEADROOM_GIB)
 
     def test_q8_0_one_file_table_inside(self):
@@ -309,26 +308,28 @@ class Bench(unittest.TestCase):
 
 
 class Context(unittest.TestCase):
-    """The runtime path sets the K/V of the whole --max-context aside on the card at load (fp32 + the indexer keys,
-    the catalog's one figure): the default context is the largest of the menu up to 256K that fits beside the
-    model's resident part."""
+    """The runtime path's int8 K/V is backed as a conversation fills; the load keeps VRAM for the context up to 35 % of
+    the card, past RUNTIME_KV_RESIDENT cells only the newest in VRAM (the rest in pinned RAM): the default context is
+    the largest of 1M / 512K / 256K the best card and the RAM serve."""
 
-    def test_one_figure(self):
-        self.assertEqual(F.catalog()["kv_bytes_position"], 46080)
-        self.assertAlmostEqual(F.kv_set_aside_gib(262144), 11.25)
-        with mock.patch.object(F, "catalog", lambda: {**json.loads(F.CATALOG.read_text()), "kv_bytes_position": 11520}):
-            self.assertAlmostEqual(F.kv_set_aside_gib(262144), 2.8125)    # (an int8 K/V: only this figure changes)
+    def test_cell_bytes(self):
+        self.assertEqual(F.runtime_cell_bytes("35b-a3b"), 14960)        # (10 attention layers + the MTP block)
+        self.assertLess(F.runtime_kv_gib("35b-a3b", 1048576), 2.5)       # (the spill: the window + every pooled key)
+        self.assertTrue(F.spills(65536))
+        self.assertFalse(F.spills(32768))
 
     def test_default_per_card(self):
-        for vram, want in ((7.6, 65536), (11.6, 131072), (15.0, 262144), (23.6, 262144), (47.6, 262144)):
-            self.assertEqual(F.default_context("35b-a3b", "ud-q4_k_xl", [vram]), want, vram)
-        self.assertEqual(F.default_context("35b-a3b", "ud-q4_k_xl", [4.0]), 32768)   # (none fits: the smallest)
+        for vram in (7.6, 11.6, 15.0, 23.6, 47.6):
+            self.assertEqual(F.default_context("35b-a3b", [vram], quant="ud-q4_k_xl", ram_gb=128), 1048576, vram)
+        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=32), 262144)   # (RAM short)
+        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=16), 32768)    # (no spill room)
 
     def test_setup_line(self):
         self.assertEqual(maya.qwen4_context_line(262144, 262144, True),
-                         "context: 256K (recommended) (the K/V is set aside up front: 12 GB of this card)")
+                         "context: 256K (recommended) (int8 K/V, grown as a conversation fills; the newest 32K in VRAM, "
+                         "the older in RAM)")
+        self.assertEqual(maya.qwen4_context_line(32768, 262144, True), "context: 32K (int8 K/V, grown as a conversation fills)")
         self.assertEqual(maya.qwen4_context_line(65536, 262144, False), "context: 64K")
-
 
 class Names(unittest.TestCase):
     CFG = {"exe": "/b/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
@@ -477,7 +478,8 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["model_name"], "Qwen4-27B-Q4_K_M")
         self.assertEqual(cfg["arch"], "qwen4exp")
         self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--split-gpus", "2"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--kv-resident", "32768",
+                                       "--split-gpus", "2"])
         self.assertEqual(cfg["gpu"], [0, 1])                            # (one socket pair: 0+1, not 0..3)
         self.assertNotIn("layer_split", cfg)
         self.assertNotIn("parallel", cfg)
@@ -491,7 +493,7 @@ class Setup(unittest.TestCase):
 
     def test_write_config_dense_one_card_or_ple(self):
         _, cfg, gguf = self.write("27b", "q6_k", 1, parallel=2)
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--kv-resident", "32768"])
         self.assertEqual(cfg["parallel"], 2)                            # (one card: several conversations)
         _, cfg, _ = self.write("27b", "q4_k_m", 2, info={"path": "runtime", "dims": {"ple_layers": [3]}})
         self.assertEqual(cfg["gpu"], [0])                               # (a dense file with PLE: no split)
@@ -500,14 +502,15 @@ class Setup(unittest.TestCase):
     def test_write_config_runtime_moe_one_gpu(self):
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, parallel=3)
         self.assertEqual(cfg["gpu"], [0])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--mtp", "3"])   # (blk.40 in the file)
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--kv-resident", "32768",
+                                       "--mtp", "3"])   # (blk.40 in the file; the K/V past 32768 cells in RAM)
         self.assertEqual(cfg["parallel"], 3)
-        _, cfg, gguf = self.write("35b-a3b", "ud-iq2_xxs", 4, parallel=3)   # (4 T4s, 2+2: one socket pair holds it)
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 4, parallel=3)   # (4 T4s, 2+2: one socket pair holds it)
         self.assertEqual(cfg["gpu"], [0, 1])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--split-gpus", "2"])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--kv-resident", "32768",
+                                       "--split-gpus", "2"])
         self.assertEqual(cfg["parallel"], 3)
         self.assertNotIn("--mtp", cfg["args"])
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
         _, cfg, _ = self.write("35b-a3b", "q8_0", 4)                        # (Q8_0: all four)
@@ -543,7 +546,7 @@ class Setup(unittest.TestCase):
 
     def test_pictures_spare_card_reader(self):
         """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
-        _, cfg, _ = self.write("35b-a3b", "ud-iq1_m", 2, pictures=True)     # (one T4 holds it: the other is spare)
+        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, pictures=True)   # (one T4 holds it: the other is spare)
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 1))
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")
