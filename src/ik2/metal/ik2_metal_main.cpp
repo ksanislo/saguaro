@@ -227,6 +227,7 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
             }
             if (sp) sp->pend_n = 0;
         } else if (L < hist.size()) {
+            convs.settle_below(by_trim ? (int64_t) L : lbest ? lbest->e.pos : 0);   // (a save streaming those rows)
             if (by_trim) {
                 eng.trim_to((int) L);
                 how = "went back to it (records)";
