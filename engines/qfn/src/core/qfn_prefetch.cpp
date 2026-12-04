@@ -92,4 +92,9 @@ uint64_t QfnPrefetch::issued_count() const {
     return issued;
 }
 
+uint64_t QfnPrefetch::gated_count() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return gated;
+}
+
 }  // namespace strata::core

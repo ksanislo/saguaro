@@ -16454,6 +16454,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     ++bt_windows;
                     ++wins_done;
                     G.inflight = false;
+                    // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
+                    if (drive.d.pf != nullptr)
+                        drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                     report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                     batch_stat_line(G.active);
                     continue;
@@ -16509,6 +16512,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ++bt_windows;
                 ++wins_done;
                 G.inflight = false;
+                // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
+                if (drive.d.pf != nullptr)
+                    drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                 batch_stat_line(G.active);
             }
@@ -16720,9 +16726,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
                     end_slots_vram(pick, k, err);
                     G.inflight = false;
+                    // X2b (the prefetch's solo gate): a window that died after its stage 0 ran - its conversations
+                    // stop counting with it (stage 0 failing added nothing yet)
+                    if (k > 0 && drive.d.pf != nullptr)
+                        drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                     continue;
                 }
                 stage_group[(size_t) k] = pick;
+                // X2b (the prefetch's solo gate): the group's conversations decode from this first stage's launch
+                if (k == 0 && drive.d.pf != nullptr)
+                    drive.d.pf->decoding.fetch_add(G.active, std::memory_order_relaxed);
                 if (stage_serving) stsv[(size_t) k]->wake();
                 if (conc_serving) {   // the doorbell thread may be waiting between windows: the launch above is seen
                     std::atomic_thread_fence(std::memory_order_seq_cst);

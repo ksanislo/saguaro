@@ -25,6 +25,14 @@
 // rule below are testable on a CPU (tests/core/qfn_prefetch_test.cpp).  Multi-GPU layer splits dispatch from one
 // thread per stage, so the state lives under one mutex.
 //
+// X2b (the card test, 12-03) **the solo gate**: `decoding` counts the conversations the serve loops have decoding
+// right now (the batch loop adds and removes its group's active slots around every group window; the solo paths,
+// which by themselves run one conversation at a time, leave it 0 = open).  Above 1 the `ask` hands nothing: with
+// two chats decoding, the ring's copies compete with the second chat's own expert traffic over the same link (the
+// T4's 2-chat row lost its warm-cache jump exactly there), and a guess helps nobody while it does.  Gated layer
+// steps count (`gated_count`) so the log can say the gate was what stopped the guesses.  `record` goes on
+// regardless: the recents cost nothing and carry the conversation over a quiet spell.
+//
 // Switches (read by the serve start-up in generate.cpp): SAGUARO_QFN_PREFETCH=1 (the master switch; it also
 // allocates the ring - SAGUARO_FS_SLOTS stays the way to size a ring by itself), SAGUARO_QFN_PF_RING (ring slots per
 // layer and card when SAGUARO_FS_SLOTS is unset, default 2), SAGUARO_QFN_PF_AHEAD (layers past the current one,
@@ -32,6 +40,7 @@
 // SAGUARO_QFN_PF_RANK (candidates a layer contributes, default 6, like DS4's DS4_PREFETCH_RANK), SAGUARO_QFN_PF_RECENT
 // (windows a pick stays recent, default 8), SAGUARO_QFN_PF_LOG (stderr counter line every N windows, default 256,
 // 0 = off).  The copy budget stays SAGUARO_FS_BUDGET (per card and finished window).
+#include <atomic>
 #include <cstdint>
 #include <mutex>
 #include <string>
@@ -88,8 +97,15 @@ struct QfnPrefetch {
     /// `skip(layer, expert)` = true when the expert needs no copy (a cache holds it, or the ring has it on its way).
     /// Handed candidates count as guesses whether or not they were issued.  Returns how many were handed.
     /// The call is cheap when the layers have no recents and no heat: nothing to hand, nothing counted.
+    /// X2b: with more than one conversation decoding (`decoding` > 1) the ask hands nothing and counts a gated
+    /// step - the copies would compete with the other conversation's own expert traffic for no gain.
     template <class Issue, class Skip>
     int ask(int64_t layer, uint64_t win, Issue&& issue, Skip&& skip) {
+        if (decoding.load(std::memory_order_relaxed) > 1) {
+            std::lock_guard<std::mutex> lk(mu_);
+            ++gated;
+            return 0;
+        }
         std::lock_guard<std::mutex> lk(mu_);
         ++layer_steps;
         int handed = 0;
@@ -120,6 +136,14 @@ struct QfnPrefetch {
     uint64_t steps() const;          ///< layer dispatches seen (n_layers per decode window)
     uint64_t guess_count() const;    ///< candidates handed to the ring
     uint64_t issued_count() const;   ///< of those, the ones a copy was queued for
+    uint64_t gated_count() const;    ///< X2b: layer steps the solo gate turned down (decoding > 1)
+
+    /// X2b (the solo gate): conversations the serve loops have decoding right now.  The batch loop adds a group
+    /// window's active slots when its first stage launches and removes them when its last stage completes (or the
+    /// window dies); the solo paths run one conversation at a time and leave the count where it is (0 = open).
+    /// Any thread writes it, the dispatch thread reads it: a plain relaxed atomic, a gate and never a correctness
+    /// question - above 1 the ask hands nothing, nothing else changes.
+    std::atomic<int> decoding{0};
 
 private:
     void list_locked(int64_t layer, uint64_t win, std::vector<int32_t>& out);   // recents first, then heat
@@ -130,7 +154,7 @@ private:
     std::vector<std::vector<int32_t>> heat;           ///< per layer: the profile's hottest, first `rank` at most
     std::vector<int32_t> cand_;                       ///< (ask's scratch: this layer's candidates, in order)
     std::vector<std::pair<uint64_t, int32_t>> rec_;   ///< (pick_at, expert) scratch for the sort
-    uint64_t layer_steps = 0, guesses = 0, issued = 0, logged_win = 0;
+    uint64_t layer_steps = 0, guesses = 0, issued = 0, logged_win = 0, gated = 0;
 };
 
 }  // namespace strata::core
