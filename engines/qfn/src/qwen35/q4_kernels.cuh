@@ -495,6 +495,159 @@ __global__ void __launch_bounds__(256) k_attn_part_sel_g(const float* q, const u
         }
     }
 }
+#if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__)
+#include <mma.h>
+#endif
+/// The prompt's selected-cell attention on tensor cores (sm_70+, int8 K / V with a scale per 64 values): a block per
+/// (row, KV head, 256 selected cells), its 8 query heads one m8n32k16 tile.  The int8 codes are exact in FP16; q and
+/// the probabilities (times V's scales) go in as FP16 hi + lo pairs, so the products are fp32-accurate and only the
+/// summation order moves.  Two passes over the chunk (scores then values: no rescaling); the partials as
+/// k_attn_part_sel's (pacc, chunk max pm, sum pl).  grid (n_chunk, n_rows * HKV), block 128 (warp g: 64-value group g).
+template <int G>
+__global__ void __launch_bounds__(128) k_attn_part_sel_tc(const float* q, const uint8_t* kv, KvFmt f, const int32_t* sel,
+                                                          const int32_t* nsel, int cap, int t0, int H, int HKV,
+                                                          float scale, int n_chunk, float* pacc, float* pm, float* pl,
+                                                          RowSel rsel, const int32_t* pos0, const KvView* vw, int s0) {
+#if !defined(SAGUARO_USE_HIP) && !defined(__HIPCC__) && (!defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700)
+    using namespace nvcuda;
+    constexpr int HD = 256, SUB = 32, LDK = HD + 8, LDS = SUB + 4, LDP = SUB + 8, NG = HD / 64;
+    static_assert(G == 8, "m8n32k16: the 8 query heads of a KV head are the tile's rows");
+    __shared__ __align__(32) half qh[2][G][LDK];
+    __shared__ __align__(32) half kvt[SUB][LDK];
+    __shared__ __align__(32) float sg[NG][G][LDS];
+    __shared__ __align__(32) float sall[G][kChunkCells];
+    __shared__ __align__(32) half pg[NG][2][G][LDP];
+    __shared__ const uint8_t* recs[kChunkCells];
+    __shared__ float s_m[G], s_l[G];
+    const int c = blockIdx.x, tl = blockIdx.y / HKV, kvh = blockIdx.y % HKV;
+    const int t = t0 + tl;
+    const int n = nsel[t];
+    const int p0 = c * kChunkCells;
+    if (p0 >= n) return;
+    if (rsel.kv) kv = rsel.kv[rsel.slot[t]];
+    const int n_kv = (rsel.cell ? rsel.cell[t] : *pos0 + t) + 1;
+    const KvView* w = vw ? vw + (rsel.slot ? rsel.slot[t] : s0) : nullptr;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int nn = min(kChunkCells, n - p0);
+    for (int i = tid; i < G * HD; i += blockDim.x) {
+        const int g = i / HD, d = i % HD;
+        const float v = q[((size_t) t * H + kvh * G + g) * HD + d];
+        const half hi = __float2half_rn(v);
+        qh[0][g][d] = hi;
+        qh[1][g][d] = __float2half_rn(v - __half2float(hi));
+    }
+    for (int i = tid; i < kChunkCells; i += blockDim.x)
+        recs[i] = i < nn ? kv_read(kv, w, f, sel[(size_t) t * cap + p0 + i], n_kv) : nullptr;
+    __syncthreads();
+    // 32 cells' int8 codes (K at off 0, V at f.v) of this KV head as FP16 (exact)
+    auto load_codes = [&](int sub0, int off) {
+        for (int i = tid; i < SUB * (HD / 16); i += blockDim.x) {
+            const int cell = i / (HD / 16), q4 = i % (HD / 16);
+            int4 v = make_int4(0, 0, 0, 0);
+            if (sub0 + cell < nn) v = ((const int4*) (recs[sub0 + cell] + off + (size_t) kvh * HD))[q4];
+            const int x[4] = {v.x, v.y, v.z, v.w};
+            half2* dst = (half2*) &kvt[cell][q4 * 16];
+#pragma unroll
+            for (int k = 0; k < 4; ++k) {
+                dst[2 * k] = __halves2half2(__int2half_rn((int8_t) (x[k] & 0xff)), __int2half_rn((int8_t) ((x[k] >> 8) & 0xff)));
+                dst[2 * k + 1] = __halves2half2(__int2half_rn((int8_t) ((x[k] >> 16) & 0xff)), __int2half_rn((int8_t) (x[k] >> 24)));
+            }
+        }
+    };
+    // pass 1: the scores, per 64-value group (warp g) then scaled by each cell's K scales
+    for (int sub0 = 0; sub0 < nn; sub0 += SUB) {
+        load_codes(sub0, 0);
+        __syncthreads();
+        {
+            wmma::fragment<wmma::accumulator, 8, 32, 16, float> acc;
+            wmma::fill_fragment(acc, 0.0f);
+            wmma::fragment<wmma::matrix_a, 8, 32, 16, half, wmma::row_major> a;
+            wmma::fragment<wmma::matrix_b, 8, 32, 16, half, wmma::col_major> b;
+#pragma unroll
+            for (int ks = 0; ks < 4; ++ks) {
+                const int d0 = warp * 64 + ks * 16;
+                wmma::load_matrix_sync(b, &kvt[0][d0], LDK);
+                wmma::load_matrix_sync(a, &qh[0][0][d0], LDK);
+                wmma::mma_sync(acc, a, b, acc);
+                wmma::load_matrix_sync(a, &qh[1][0][d0], LDK);
+                wmma::mma_sync(acc, a, b, acc);
+            }
+            wmma::store_matrix_sync(&sg[warp][0][0], acc, LDS, wmma::mem_row_major);
+        }
+        __syncthreads();
+        for (int i = tid; i < G * SUB; i += blockDim.x) {
+            const int r = i / SUB, cc = i % SUB, cell = sub0 + cc;
+            float v = -INFINITY;
+            if (cell < nn) {
+                const float* sc = (const float*) (recs[cell] + f.ks) + kvh * NG;
+                float a = 0.f;
+#pragma unroll
+                for (int g = 0; g < NG; ++g) a += sg[g][r][cc] * sc[g];
+                v = a * scale;
+            }
+            if (cell < kChunkCells) sall[r][cell] = v;
+        }
+    }
+    __syncthreads();
+    {   // each head's max, the weights, their sum: 16 threads a head
+        const int r = tid >> 4, l16 = tid & 15;
+        float mx = -INFINITY;
+        for (int cc = l16; cc < nn; cc += 16) mx = fmaxf(mx, sall[r][cc]);
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o, 16));
+        float sum = 0.f;
+        for (int cc = l16; cc < nn; cc += 16) {
+            const float e = expf(sall[r][cc] - mx);
+            sall[r][cc] = e;
+            sum += e;
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o, 16);
+        if (l16 == 0) {
+            s_m[r] = mx;
+            s_l[r] = sum;
+        }
+    }
+    __syncthreads();
+    // pass 2: the values; warp g's 64 columns take the weights times V's group-g scales
+    wmma::fragment<wmma::accumulator, 8, 32, 16, float> o[2];
+    wmma::fill_fragment(o[0], 0.0f);
+    wmma::fill_fragment(o[1], 0.0f);
+    for (int sub0 = 0; sub0 < nn; sub0 += SUB) {
+        load_codes(sub0, f.v);
+        for (int i = lane; i < G * SUB; i += 32) {
+            const int r = i / SUB, cc = i % SUB, cell = sub0 + cc;
+            float p = 0.f;
+            if (cell < nn) p = sall[r][cell] * ((const float*) (recs[cell] + f.vs))[kvh * NG + warp];
+            const half hi = __float2half_rn(p);
+            pg[warp][0][r][cc] = hi;
+            pg[warp][1][r][cc] = __float2half_rn(p - __half2float(hi));
+        }
+        __syncthreads();
+        wmma::fragment<wmma::matrix_a, 8, 32, 16, half, wmma::row_major> a;
+        wmma::fragment<wmma::matrix_b, 8, 32, 16, half, wmma::row_major> b;
+#pragma unroll
+        for (int ks = 0; ks < SUB / 16; ++ks)
+#pragma unroll
+            for (int nt = 0; nt < 2; ++nt) {
+                wmma::load_matrix_sync(b, &kvt[ks * 16][warp * 64 + nt * 32], LDK);
+                wmma::load_matrix_sync(a, &pg[warp][0][0][ks * 16], LDP);
+                wmma::mma_sync(o[nt], a, b, o[nt]);
+                wmma::load_matrix_sync(a, &pg[warp][1][0][ks * 16], LDP);
+                wmma::mma_sync(o[nt], a, b, o[nt]);
+            }
+        __syncthreads();
+    }
+    float* dst = pacc + ((size_t) (tl * H + kvh * G) * n_chunk + c) * HD + warp * 64;
+    wmma::store_matrix_sync(dst, o[0], (unsigned) (n_chunk * HD), wmma::mem_row_major);
+    wmma::store_matrix_sync(dst + 32, o[1], (unsigned) (n_chunk * HD), wmma::mem_row_major);
+    if (tid < G) {
+        const size_t oi = (size_t) (tl * H + kvh * G + tid) * n_chunk + c;
+        pm[oi] = s_m[tid];
+        pl[oi] = s_l[tid];
+    }
+#endif
+}
 /// k_attn_merge for the selected cells: the chunks merged, times sigmoid(gate).  grid (n_rows), block HD.
 __global__ void k_attn_merge_sel(const float* pacc, const float* pm, const float* pl, const float* gate, const int32_t* nsel,
                                  int t0, int H, int n_chunk, float* out) {
