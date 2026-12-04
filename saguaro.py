@@ -6090,6 +6090,11 @@ def bench_chat(family: str, tokenizer_dir: Path):
             tpl = ChatTemplate(tpl_p)
             return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
         return "<role>SYSTEM</role>detailed thinking off<|role_end|><role>HUMAN</role>{}<|role_end|><role>ASSISTANT</role>\n<think></think>".format
+    if family == "qwen4":      # (Qwen4: its template at effort off - "<think></think>" and no separators)
+        from serve.frontend import ChatTemplate
+        path = Path(tokenizer_dir) / "chat_template.jinja"
+        tpl = ChatTemplate(path if path.exists() else QWEN4_TEMPLATE)
+        return lambda q: tpl.render([{"role": "user", "content": q}], enable_thinking=False)
     if family == "qfn":   # (Qwen's turns, the think block closed: the answer itself)
         return "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n".format
     return "[gMASK]<sop><|user|>\n{}<|assistant|>\n</think>".format
@@ -6200,7 +6205,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     try:
         tok = ST.Tokenizer.from_dir(tp)
         ctx = int(args[args.index("--max-context") + 1]) if "--max-context" in args[:-1] else 32768
-        fmt = bench_chat(config_family(cfg), tp)   # (each family's own chat format, thinking off - #416, #549)
+        fmt = bench_chat(setup_family(cfg), tp)    # (each family's own chat format, thinking off - #416, #549)
         chats = [tok.encode(fmt(q), parse_special=True) for q in BENCH_TOPICS]
         par_plan = None
         if smoke:                                # (the last topic warms up, the first ones are the answers)

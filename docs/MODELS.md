@@ -1,6 +1,6 @@
 # The models
 
-Saguaro runs six models, each on an engine built for it. Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0, IST-DASLab's
+Saguaro runs seven models, each on an engine built for it - Qwen4-35B-A3B the newest ([its section](#qwen4-saguaro-qfn)). Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0, IST-DASLab's
 GSQ-RCO IQ3_S and Coder IQ1_M, and Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own) runs on its own engine,
 `saguaro-qfn` (`engines/qfn`, from Strata): the setup offers it with `--model qwen3.8-flash-next`
 (`--model cyber-frost` for the fine-tune) on Linux,
