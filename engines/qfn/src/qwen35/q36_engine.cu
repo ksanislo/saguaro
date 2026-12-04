@@ -1245,6 +1245,11 @@ struct Model {
     size_t embd_row = 0;
     // the embedding the MTP block reads (a split: a copy on the last GPU, where the block runs; else embd)
     const uint8_t* embd_mtp = nullptr;
+    // The Monitor's VRAM line's `weights` (serve/gpu_map.py, serve/web/monitor.js): the dense weight bytes each
+    // card holds - load()'s bookkeeping of every weight it cudaMalloc's, by the device it landed on - and the
+    // packed Q8_0 decode copies' part of it (`wpack`): the placement gives those back when the experts need their
+    // VRAM, and the line subtracts what is gone (the entries left in `packed` say what remains)
+    std::vector<uint64_t> wbytes, wpack;
 };
 
 constexpr size_t kMmqTail = 4096;
@@ -1809,6 +1814,16 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.freq_base")) m.rope_base = (float) v->num();
     if (const strata::MetaValue* v = gm.meta().get(p + "rope.dimension_count")) m.n_rot = (int) v->u;
     uint64_t bytes = 0;
+    // the Monitor's VRAM line's `weights` (Model::wbytes): what the current device's cudaMalloc's took, by device;
+    // `wpack` the packed Q8_0 decode copies' part of it (the placement may give those back later)
+    std::vector<uint64_t> wbytes, wpack;
+    auto wadd = [&](std::vector<uint64_t>& v, uint64_t nb) {
+        int d = 0;
+        if (cudaGetDevice(&d) == cudaSuccess && d >= 0) {
+            if ((size_t) d >= v.size()) v.resize((size_t) d + 1, 0);
+            v[(size_t) d] += nb;
+        }
+    };
     const strata::GgufModel* src = &gm;   // the file a tensor is read from (the main one, or the MTP GGUF)
     auto find = [&](const std::string& name, size_t& s) -> const strata::TensorInfo* {
         const strata::TensorInfo* t = src->find(name, &s);
@@ -1822,6 +1837,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         size_t s = 0;
         const strata::TensorInfo* t = find(name, s);
         bytes += t->elements() * 4;
+        wadd(wbytes, (uint64_t) t->elements() * 4);
         return upload_f32(*t, src->shard(s).tensor_data(*t));
     };
     auto mat = [&](const std::string& name) -> Mat {
@@ -1840,6 +1856,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         CK(cudaMalloc(&d, nb));
         CK(cudaMemcpy(d, src->shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
         bytes += nb;
+        wadd(wbytes, nb);
         w.d = d;
         // SAGUARO_Q8_PACKED (on by default here): the lossless qs / d plane copy the Q8_0 decode kernels read instead,
         // bitwise the same outputs
@@ -1855,6 +1872,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             CK(cudaGetDevice(&dv));
             m.packed_dev.push_back(dv);
             bytes += nb;
+            wadd(wbytes, nb);
+            wadd(wpack, nb);
         }
         return w;
     };
@@ -1868,6 +1887,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
             std::exit(1);
         }
         bytes += t->elements() * 4;
+        wadd(wbytes, (uint64_t) t->elements() * 4);
         return upload_f32(*t, src->shard(s).tensor_data(*t));
     };
     auto lin = [&](const std::string& name, int64_t n_in, int64_t n_out) -> Lin {
@@ -2007,6 +2027,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         CK(cudaMemcpy(y.router_ext + (size_t) g.n_expert * g.n_embd, y.sh_gate_inp, (size_t) g.n_embd * 4,
                       cudaMemcpyDeviceToDevice));
         bytes += (size_t) (g.n_expert + 1) * g.n_embd * 4;
+        wadd(wbytes, (uint64_t) (g.n_expert + 1) * g.n_embd * 4);
         // the routed experts: [gate | up | down] per expert, the native expert layout
         size_t sg = 0, su = 0, sd = 0;
         const strata::TensorInfo* tg = find(L(l, "ffn_gate_exps.weight"), sg);
@@ -2090,6 +2111,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
                 m.head_lo.n_out = v1;
                 m.head_v1 = v1;
                 bytes += rb * (size_t) v1;
+                wadd(wbytes, rb * (size_t) v1);
                 CK(cudaSetDevice(m.n_split - 1));
                 std::fprintf(stderr, "saguaro q36: the head split: rows 0 .. %d on GPU %d, the rest on GPU %d (SAGUARO_Q36_HEAD_SPLIT)\n",
                              v1 - 1, m.n_split - 2, m.n_split - 1);
@@ -2112,6 +2134,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         CK(cudaMemcpy(d, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
         m.embd = d;
         bytes += nb;
+        wadd(wbytes, nb);
         m.embd_mtp = d;
         vram().take("weights: token embedding");
         if (m.has_mtp && m.n_split > 1) {
@@ -2133,6 +2156,7 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
                 CK(cudaMemcpy(d2, gm.shard(s).tensor_data(*t), nb, cudaMemcpyHostToDevice));
                 m.embd_mtp = d2;
                 bytes += nb;
+                wadd(wbytes, nb);
             }
             vram().take("weights: MTP block's embedding copy");
             CK(cudaSetDevice(0));
@@ -2141,6 +2165,8 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
     for (size_t k = 0; k < m.packed.size(); ++k)
         vram().note(k < m.packed_dev.size() ? m.packed_dev[k] : 0, "packed Q8_0 decode copies (in the dense parts)",
                     (double) std::get<2>(m.packed[k]));
+    m.wbytes = std::move(wbytes);
+    m.wpack = std::move(wpack);
     std::fprintf(stderr, "saguaro q36: %s: %zu tensors (layout checked), %.2f GiB on the GPU in %.1f s (the routed "
                  "experts are placed after the engine's buffers)\n", path.c_str(), checked, (double) bytes / (1 << 30),
                  ms_since(t0) / 1000.0);
@@ -6425,6 +6451,73 @@ struct Serve {
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
 
+    // ---- the Monitor's expert-cache facts (QFN's INFO and STAT lines; serve/web/monitor.js "Where the experts
+    // live"): the hybrid counters' readings at the last STAT and the generated tokens since it, so each line says
+    // this stretch's GPU / CPU share and the CPU pool's and the slot swaps' per token; the window's reading waits
+    // for the second QFN allows (its history keeps a minute), a finished answer's does not
+    long long stat_gpu0 = 0, stat_cpu0 = 0, stat_swap0 = 0;
+    int64_t stat_tok = 0;
+    Clock::time_point stat_last = Clock::now();
+
+    /// Where this load's routed experts live (the Monitor's INFO engine_kind line and STAT lines): the routed
+    /// count, the VRAM slots and their GiB, and the CPU pool's own share - the experts of a hybrid layer no slot
+    /// holds - and its GiB.  A dense model (no routed experts): all zeros.
+    void expert_facts(int64_t& experts, int64_t& vram_slots, double& vram_gb, int64_t& ram_slots,
+                      double& ram_gb) const {
+        experts = vram_slots = ram_slots = 0;
+        vram_gb = ram_gb = 0.0;
+        const Model& M = *E.m;
+        if (M.g.is_dense()) return;
+        const int64_t ne = M.g.n_expert;
+        auto one = [&](const Layer& L) {
+            experts += ne;
+            vram_slots += L.n_slots;
+            vram_gb += (double) L.stride * (double) L.n_slots;
+            if (L.hblobs) {   // (a hybrid layer: the pool holds every expert, the slots the hottest ones)
+                ram_slots += ne - L.n_slots;
+                ram_gb += (double) L.stride * (double) (ne - L.n_slots);
+            }
+        };
+        for (const Layer& L : M.layers) one(L);
+        if (M.has_mtp) one(M.mtp);
+        vram_gb /= 1073741824.0;
+        ram_gb /= 1073741824.0;
+    }
+
+    /// QFN's STAT line (serve/web/monitor.js): the hybrid entries of the stretch since the last reading - the GPU
+    /// slots' share of them, the CPU pool's and the slot swaps' per generated token.  The placement's figures
+    /// (vram_used / vram_slots / ram_used and the GiB) are this load's and never move; disk stays 0 (no SSD tier:
+    /// the pinned pool holds every expert of a hybrid layer).  `force`: a finished answer says its turn's figures
+    /// now; a window's reading waits for the second.  Nothing new since the last line: nothing printed (the
+    /// counters' readings fold into the next one).
+    void stat_emit(bool force = false) {
+        if (E.m->g.is_dense() || stat_tok <= 0) return;
+        if (!force && ms_since(stat_last) < 1000.0) return;
+        int64_t experts = 0, vs = 0, rs = 0;
+        double vgb = 0.0, rgb = 0.0;
+        expert_facts(experts, vs, vgb, rs, rgb);
+        long long gpu = 0, cpu = 0, swaps = 0;
+        for (Engine* e : E.all_engines()) {
+            gpu += e->hy_gpu;
+            cpu += e->hy_cpu;
+            swaps += e->hy_swaps;
+        }
+        const long long dg = gpu - stat_gpu0, dc = cpu - stat_cpu0, ds = swaps - stat_swap0;
+        const long long look = dg + dc;
+        std::printf("STAT vram_hit=%.4f ram_fetch=%.3f disk=0.000 promo=%.3f vram_used=%lld vram_slots=%lld "
+                    "ram_used=%lld ram_gb=%.1f vram_gb=%.1f disk_gb=0.0 active=%d\n",
+                    look > 0 ? (double) dg / (double) look : 0.0,
+                    (double) std::max<long long>(0, dc) / (double) stat_tok,
+                    (double) std::max<long long>(0, ds) / (double) stat_tok,
+                    (long long) vs, (long long) vs, (long long) rs, rgb, vgb, n_active);
+        std::fflush(stdout);
+        stat_gpu0 = gpu;
+        stat_cpu0 = cpu;
+        stat_swap0 = swaps;
+        stat_tok = 0;
+        stat_last = Clock::now();
+    }
+
     // ---- saved conversations: per session its restore points (host RAM; the cells below them are the session's own)
     // and the folder file its turns append to; the RAM cache of displaced conversations; the --session-dir folder
     struct SessX {
@@ -6571,6 +6664,7 @@ struct Serve {
                 ss.live.push_back(fed[j]);
                 std::printf("BT %d %d\n", b, y);
                 ++sl.produced;
+                ++stat_tok;
                 sl.hist.push_back(y);
                 const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                   : !E.room(b, ss.pos + j + 2) ? "length" : nullptr;
@@ -6843,6 +6937,7 @@ struct Serve {
                 if (done) continue;
                 std::printf("BT %d %d\n", b, y);
                 ++sl.produced;
+                ++stat_tok;
                 sl.hist.push_back(y);
                 const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                                   : !E.room(b, ss.pos + j + 2) ? "length" : nullptr;
@@ -6901,8 +6996,14 @@ struct Serve {
                          win_ms[1], win_ms[2], win_ms[3], win_ms[4], win_ms[5], win_ms[6], win_ms[7], win_ms[8]);
     }
 
-    /// One decode window over every active slot: one token each (Qwen4 with drafting: its drafts too, window_spec4).
+    /// One decode window for every active slot (batch), or the other slots' windows between a read's chunks; after
+    /// it the Monitor's STAT line may say this stretch's figures (QFN's, at most once a second - stat_emit).
     void window() {
+        window_go();
+        stat_emit();
+    }
+    /// One decode window over every active slot: one token each (Qwen4 with drafting: its drafts too, window_spec4).
+    void window_go() {
         poll_control();
         if (E.pipe_lanes > 1 && !(E.spec_batch_max > 0 && E.mtp_d > 0) && !E.bmtp) {
             window_pipe();
@@ -6995,6 +7096,7 @@ struct Serve {
             }
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
+            ++stat_tok;
             sl.hist.push_back(y);
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                               : !E.room(b, ss.pos + 1) ? "length" : nullptr;
@@ -7047,6 +7149,7 @@ struct Serve {
             }
             std::printf("BT %d %d\n", b, y);
             ++sl.produced;
+            ++stat_tok;
             sl.hist.push_back(y);
             const char* fin = is_eos(y) ? "stop" : sl.stop ? "cancel" : sl.produced >= sl.max_new ? "length"
                               : !E.room(b, ss.pos + 1) ? "length" : nullptr;
@@ -7831,6 +7934,7 @@ struct Serve {
             }
             std::printf("T %d\n", nx);
             ++produced;
+            ++stat_tok;
             hist.push_back(nx);
             const char* fin = is_eos(nx) ? "stop" : stop.load() ? "cancel" : max_new <= 1 ? "length"
                               : !E.room(E.cur, E.pos + 1) ? "length" : nullptr;
@@ -7872,6 +7976,7 @@ struct Serve {
                 std::printf("T %d\n", t);
                 std::fflush(stdout);
                 ++produced;
+                ++stat_tok;
                 hist.push_back(t);
                 if (is_eos(t)) { finish = "stop"; return false; }
                 if (produced >= max_new) return false;
@@ -7920,6 +8025,7 @@ struct Serve {
         std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
                     decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
+        stat_emit(true);   // (the Monitor's per-turn reading: this answer's GPU / CPU share and per-token figures)
         if (paused.load() && std::strcmp(finish, "cancel") == 0)
             std::fprintf(stderr, "saguaro serve: session %d: answer paused at %lld tokens, the conversation kept\n", s, produced);
         save_turn(s, label);   // --session-dir: the turn on disk, after the answer went out
@@ -7974,6 +8080,61 @@ struct Serve {
             std::printf("INFO context=%d kv=%s kv_resident=%lld kv_bytes_token=%llu mtp=%d turbo=0 engine=%s\n", E.ctx,
                         E.kvf.q8 ? "int8" : "f32", (long long) (E.kv_res > 0 && E.kv_res < E.ctx ? E.kv_res : 0),
                         (unsigned long long) kbt, E.mtp_d, ver);
+        }
+        {   // the Monitor's expert-cache facts (QFN's INFO keys; serve/web/server.js tierShares and serve/web/
+            // monitor.js "Where the experts live"): where this load's routed experts live, the split's shape and -
+            // what QFN has no need to say - the head split and the pipelined lanes; then the Monitor's map of each
+            // card (serve/gpu_map.py): the dense weights the load booked there (Model::wbytes) less the packed Q8_0
+            // decode copies the placement gave back, and this card's layers' expert blobs' bytes and slots
+            const Model& M = *E.m;
+            int64_t experts = 0, vs = 0, rs = 0;
+            double vgb = 0.0, rgb = 0.0;
+            expert_facts(experts, vs, vgb, rs, rgb);
+            std::printf("INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\n",
+                        (long long) experts, (long long) vs, vgb, (long long) rs, rgb);
+            if (experts > 0) {
+                char lanes[32] = "";
+                if (E.pipe_lanes > 0) std::snprintf(lanes, sizeof lanes, " pipe_lanes=%d", E.pipe_lanes);
+                std::printf("INFO expert_slots=%lld expert_cache_mib=%lld hybrid=%d split_gpus=%d%s%s\n",
+                            (long long) vs, (long long) (vgb * 1024.0), M.hybrid ? 1 : 0, M.n_split,
+                            M.head_lo.d ? " head_split=1" : "", lanes);
+            }
+            for (Engine* e : E.all_engines()) {
+                CK(cudaSetDevice(e->dev));
+                char bus[32] = "-";
+                if (cudaDeviceGetPCIBusId(bus, (int) sizeof bus, e->dev) != cudaSuccess) {
+                    std::snprintf(bus, sizeof bus, "-");
+                    (void) cudaGetLastError();
+                }
+                size_t vf = 0, vt = 0;
+                if (cudaMemGetInfo(&vf, &vt) != cudaSuccess) {
+                    vf = vt = 0;
+                    (void) cudaGetLastError();
+                }
+                uint64_t pool = 0, wpack_left = 0;
+                long long sl_n = 0;
+                for (size_t li = 0; li < M.layers.size(); ++li)
+                    if (e->in_range(li)) {
+                        pool += M.layers[li].stride * (uint64_t) M.layers[li].n_slots;
+                        sl_n += M.layers[li].n_slots;
+                    }
+                if (e->mtp_here()) {
+                    pool += M.mtp.stride * (uint64_t) M.mtp.n_slots;
+                    sl_n += M.mtp.n_slots;
+                }
+                for (size_t k = 0; k < M.packed.size(); ++k)
+                    if (k < M.packed_dev.size() && M.packed_dev[k] == e->dev) wpack_left += std::get<2>(M.packed[k]);
+                uint64_t wt = (size_t) e->dev < M.wbytes.size() ? M.wbytes[(size_t) e->dev] : 0;
+                uint64_t pk = (size_t) e->dev < M.wpack.size() ? M.wpack[(size_t) e->dev] : 0;
+                if (pk > wpack_left) wt = wt > (pk - wpack_left) ? wt - (pk - wpack_left) : 0;
+                const long long l1 = (e->hi < 0 ? (long long) M.g.n_layers : e->hi) - 1;
+                std::printf("VRAM dev=%d pci=%s total=%llu free=%llu weights=%llu pool=%llu slots=%lld ctx=%d "
+                            "layers=%lld-%lld\n",
+                            e->dev, bus, (unsigned long long) vt, (unsigned long long) vf, (unsigned long long) wt,
+                            (unsigned long long) pool, sl_n, E.ctx, (long long) e->lo, l1);
+            }
+            CK(cudaSetDevice(E.dev));
+            std::fflush(stdout);
         }
         if (E.m->hybrid && std::getenv("SAGUARO_Q36_FIXED_SLOTS"))   // (tests: saves_check asserts this line)
             std::fprintf(stderr, "saguaro serve: expert slots stay as placed (SAGUARO_Q36_FIXED_SLOTS)\n");
