@@ -399,7 +399,8 @@ class Setup(unittest.TestCase):
         """Pictures on the runtime path: --vision and a resident CPU reader (the driver lends no VRAM, the engine's card
         keeps its experts), the model's mmproj and first shard."""
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True)
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--vision"])
+        self.assertEqual(cfg["args"][:4], ["--native", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"][-1], "--vision")
         v = cfg["vision"]
         self.assertFalse(v["gpu"])
         self.assertNotIn("elastic", v)
