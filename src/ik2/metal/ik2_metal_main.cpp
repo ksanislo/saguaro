@@ -222,6 +222,9 @@ int serve(metal::Engine& eng, const metal::Ik2Config& c, int ctx, metal::Specula
                 L = (size_t) other;
                 how = where >= 0 ? "a parked conversation" : "a saved conversation";
             } else {
+                eng.reset();
+                hist.clear(), pts.clear();
+                convs.new_live();
                 L = 0;
                 how = "a kept conversation did not load: read from the start";
             }
