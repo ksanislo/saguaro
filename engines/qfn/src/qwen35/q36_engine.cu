@@ -41,6 +41,7 @@
 #include "strata/qwen35/session_log.hpp"
 #include "q36_kernels.cuh"
 #include "q36_serve_wire.hpp"
+#include "q36_dflash.cuh"
 #if defined(SAGUARO_Q36_CPU_POOL)
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/pool.hpp"
@@ -2174,6 +2175,7 @@ struct Engine {
             pmk(kPrHcMixA);
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
             layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
+            if (df_tap) df_capture(l, T);
         }
         pmk(kPrIdle);
     }
@@ -2901,6 +2903,7 @@ struct Engine {
         pos = 0;
         sess[(size_t) cur].pos = 0;
         set_delta(0);
+        df_forget(cur);
     }
 
     /// y [T][n_out] = W x [T][n_in] on the native MMVQ, 8 columns per launch.
@@ -3888,11 +3891,12 @@ struct Engine {
         const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
         for (size_t l = 0; l < m->layers.size(); ++l) {
             const Layer& L = m->layers[l];
-            if (L.attn) continue;
+            if (L.attn || !in_range(l)) continue;   // (a split: each GPU its own layers, after its part of the window)
             k_conv_seq<<<C / 128, 128, 0, st>>>(conv[l], v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, n_keep, true);
             k_gdn_seq<<<HV, dim3(128, 4), 0, st>>>(S[l], v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm, m->eps,
                                                    nullptr, HK, HV, n_keep, true);
         }
+        each_part([&](Engine& P) { P.commit(n_keep); });
     }
 
     // ---- the hybrid mode
@@ -4211,6 +4215,7 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             rows_deferred = false;
+            if (dfl) df_after(pos, 1, 0);
             CK(cudaMemcpyAsync(hlast, m->q4 ? x : hmain, (size_t) SW * 4, cudaMemcpyDeviceToDevice, st));
             pos += 1;
             after_rows(1);
@@ -4231,6 +4236,7 @@ struct Engine {
             chunk_pictures(pos, T);
             tr(1, "prompt chunk at cell %lld (%d rows): the main model", (long long) pos, T);
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            if (dfl) df_after(pos, T, pos - i + n - dfl->cfg().window);   // (the rows the drafter's window reads at the end)
             // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
             // MTP K/V, fewer are accepted; the text is the same)
             static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
@@ -4368,6 +4374,7 @@ struct Engine {
         CK(cudaMemcpyAsync(hrow + 32, pick, (size_t) T * 4, cudaMemcpyDeviceToHost, st));
         CK(cudaStreamSynchronize(st));
         for (int r = 0; r < T; ++r) rows_pick[r] = hrow[32 + r];
+        if (dfl && !verify) df_after_rows(gr, G);
         if (!verify)
             for (int g = 0; g < G; ++g) sess[(size_t) gr[g].slot].pos += gr[g].n;
         pos = sess[(size_t) cur].pos;
@@ -4383,6 +4390,23 @@ struct Engine {
         for (int r = 0; r < nb; ++r) gr[r] = {rows[r].slot, 1, {rows[r].tok, 0}};
         run_rows(gr, nb, false);
     }
+    /// A split's later GPU after a verify window over groups (its row tables from part_begin): its GDN layers keep the
+    /// groups' first keep[g] rows (commit_rows' kernels; the positions are the first engine's).
+    void commit_rows_gdn(const int* keep, int G) {
+        const auto& g = m->g;
+        const int HK = (int) g.ssm_k_heads, HV = (int) g.ssm_v_heads, C = (int) g.ssm_conv_channels;
+        for (int i = 0; i < G; ++i) hrow[56 + i] = keep[i];
+        CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
+        for (size_t l = 0; l < m->layers.size(); ++l) {
+            const Layer& L = m->layers[l];
+            if (L.attn || !in_range(l)) continue;
+            k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
+                                                         d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
+            k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm,
+                                                            m->eps, nullptr, HK, HV, 1, true, d_S_tab + l * n_sess,
+                                                            d_gslot, d_grow0, d_gcnt);
+        }
+    }
     /// After run_rows(.., verify = true): the GDN state of group g takes its first keep[g] rows (the conv history and the
     /// recurrence run again over the rows' kept inputs, as commit() does) and the session advances by keep[g].
     void commit_rows(const Group* gr, const int* keep, int G) {
@@ -4393,10 +4417,11 @@ struct Engine {
         CK(cudaMemcpyAsync(d_gcnt, hrow + 56, (size_t) G * 4, cudaMemcpyHostToDevice, st));
         rows_mode = true;
         rows_G = G;
+        each_part([&](Engine& P) { P.commit_rows_gdn(keep, G); });   // (a split: each GPU its own layers)
         run_graph_key(2000 + G, [&] {
             for (size_t l = 0; l < m->layers.size(); ++l) {
                 const Layer& L = m->layers[l];
-                if (L.attn) continue;
+                if (L.attn || !in_range(l)) continue;
                 k_conv_seq<<<dim3(C / 128, G), 128, 0, st>>>(nullptr, v_qkv[l], L.conv, hc, C, 2 * HK, m->eps, 1, true,
                                                              d_conv_tab + l * n_sess, d_gslot, d_grow0, d_gcnt);
                 k_gdn_seq<<<dim3(HV, G), dim3(128, 4), 0, st>>>(nullptr, v_hc[l], C, v_alpha[l], v_beta[l], z, L.ssm_norm,
@@ -4406,6 +4431,7 @@ struct Engine {
         });
         rows_mode = false;
         CK(cudaStreamSynchronize(st));
+        each_part([](Engine& P) { CK(cudaStreamSynchronize(P.st)); });   // (their hrow words are reused)
         for (int i = 0; i < G; ++i) sess[(size_t) gr[i].slot].pos += keep[i];
         pos = sess[(size_t) cur].pos;
     }
@@ -4625,6 +4651,7 @@ struct Engine {
         b.rdelta = a.rdelta;
         b.live = a.live;
         b.imgs = a.imgs;
+        df_forget(dst);
         if (dst == cur) load_cur();
     }
     // ---- a conversation's state as segments (saved conversations, restore points, parking: strata/qwen35/session_log.hpp).
@@ -4930,6 +4957,12 @@ struct Engine {
             int32_t picks[16];
             spec_step(filler, fix, mtp_d, drafts, picks);
         }
+        if (df_d > 0) {
+            std::vector<int32_t> drafts;
+            int32_t picks[16];
+            df_step(filler, df_d, drafts, picks);
+            df_steps = df_offered = df_accepted = 0;
+        }
         CK(cudaStreamSynchronize(st));
         warming = false;
         for (Engine* e : all_engines()) {
@@ -4940,7 +4973,7 @@ struct Engine {
         }
         reset();
         std::fprintf(stderr, "saguaro q36: warmed up in %.1f s (one prompt chunk, a decode step%s)\n",
-                     ms_since(t0) / 1000.0, mtp_d > 0 ? ", a speculative step" : "");
+                     ms_since(t0) / 1000.0, mtp_d > 0 || df_d > 0 ? ", a speculative step" : "");
     }
 
     int greedy() {
@@ -4962,6 +4995,8 @@ struct Engine {
         CK(cudaMemcpyAsync(pick, hpin + 2, 4, cudaMemcpyHostToDevice, st));
         CK(cudaStreamSynchronize(st));
     }
+
+#include "q36_dflash_engine.cuh"   // (members of Engine: DFlash2 drafting)
 };
 
 // ------------------------------------------------------------------------------------------------ expert placement
@@ -6068,9 +6103,16 @@ struct Serve {
                          win_ms[1], win_ms[2], win_ms[3], win_ms[4], win_ms[5], win_ms[6], win_ms[7], win_ms[8]);
     }
 
+#include "q36_dflash_serve.cuh"   // (members of Serve: DFlash2 batch windows)
+
     /// One decode window over every active slot: one token each (Qwen4 with drafting: its drafts too, window_spec4).
     void window() {
         poll_control();
+        if (E.df_d > 0 && E.df_batch_max > 0) {   // (DFlash2: window_df4, q36_dflash_serve.cuh)
+            window_df4();
+            flush_saves();
+            return;
+        }
         if (E.spec_batch_max > 0 && E.mtp_d > 0) {
             window_spec4();
             flush_saves();
@@ -6255,6 +6297,7 @@ struct Serve {
         ss.live.assign(sn.tokens.begin(), sn.tokens.begin() + at);
         ss.imgs = eng_imgs(sn.imgs, at);
         E.set_pos(s, at);
+        E.df_forget(s);   // (the drafter's ring held another conversation, or none)
         SessX& x = sx[(size_t) s];
         x.checks.clear();
         for (const SL::Point& p : sn.points)
@@ -6840,7 +6883,7 @@ struct Serve {
         // requests alone with the MTP block: speculative steps of mtp_d drafts (verified: a greedy request's text is the
         // greedy text; a sampled one draws each token from its own row, the same draws in the same order as without
         // drafts); requests beside others one token at a time
-        const bool spec = E.mtp_d > 0 && !adm;
+        const bool spec = (E.mtp_d > 0 || E.df_d > 0) && !adm;
         std::vector<int32_t> fix, drafts;
         int32_t picks[16];
         bool nx_ready = false;   // nx was drawn by the last speculative step (a sampled request)
@@ -6918,11 +6961,12 @@ struct Serve {
                 window();
                 fix.clear();   // (the window's rows replaced the hidden rows the redo rows would be seeded from)
             }
-            if (spec && n_active == 0 && E.room(E.cur, E.pos + E.mtp_d + 1)) {
-                const int a = E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
+            if (spec && n_active == 0 && E.room(E.cur, E.pos + std::max(E.mtp_d, E.df_d) + 1)) {
+                const int a = E.df_d > 0 ? E.df_step(nx, E.df_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr)
+                                         : E.spec_step(nx, fix, E.mtp_d, drafts, picks, &stop, smp.needs_logits() ? &choose : nullptr);
                 last_row = a;
                 nx_ready = true;
-                offered += E.mtp_d;
+                offered += E.df_d > 0 ? E.df_last_offered : E.mtp_d;
                 accepted += a;
                 // the state now holds x and every accepted draft, whether or not the answer ends inside them (an end of
                 // answer, max_new): the held tokens say so, so a later request that continues this conversation matches them
@@ -7090,7 +7134,8 @@ int serve(Engine& E, const SaveOpts& so, const std::string& model, const std::st
 }  // namespace
 
 int strata::qwen35::run(int argc, char** argv) {
-    std::string model, tokens, force, dump_full, emb_file, mtp_gguf;
+    std::string model, tokens, force, dump_full, emb_file, mtp_gguf, dflash_dir;
+    int dflash_d = 7;   // --dflash-drafts N: the DFlash2 block's drafts verified per step (1 .. 7)
     int ctx = 32768, chunk = 0, n_gen = 64, bench_pp = 0, bench_tg = 0, mtp_d = 0, cpu_threads = 0, hybrid_rows = 128;
     int spec_n = -1;   // --spec N: drafts per step (overrides --mtp's count; 0 = the block loaded, no drafts)
     int mtp_max_t = 0;  // --mtp-max-t T: at most T - 1 drafts a step (0: no cap)
@@ -7140,6 +7185,8 @@ int strata::qwen35::run(int argc, char** argv) {
         }
         else if (a == "--mtp-gguf") mtp_gguf = next();   // Qwen4: the MTP block's own GGUF (--mtp N drafts, default 3)
         else if (a == "--spec") spec_n = std::atoi(next().c_str());
+        else if (a == "--dflash") dflash_dir = next();   // Qwen4: the DFlash2 block drafter's folder (config.json + model.safetensors)
+        else if (a == "--dflash-drafts") dflash_d = std::atoi(next().c_str());
         // the Models page's drafting switch (Flash-Next's window cap): 1 = the block stays loaded, no drafts
         else if (a == "--mtp-max-t") mtp_max_t = std::atoi(next().c_str());
         else if (a == "--draft-vocab") draft_vocab = std::atoi(next().c_str());   // the MTP drafts pick among the first N token ids
@@ -7189,6 +7236,7 @@ int strata::qwen35::run(int argc, char** argv) {
             std::fprintf(stderr,
                          "usage: strata-q36 --model GGUF [--max-context 32768] [--chunk 512] [--no-graph]\n"
                          "       [--mtp N | --mtp MTP.gguf] [--spec N] (MTP drafting: the file's block or Qwen4's MTP GGUF)\n"
+                         "       [--dflash DIR [--dflash-drafts 7]] (Qwen4: the DFlash2 block drafter instead of the MTP block)\n"
                          "       (--serve | --tokens IDS [--n 64] [--force IDS] [--dump-full-logits F] | --bench-pp N "
                          "--bench-tg N)\n");
             return 2;
@@ -7235,6 +7283,19 @@ int strata::qwen35::run(int argc, char** argv) {
         m.split_chunk = chunk > 0 ? chunk : (batch > 1 ? 1024 : 2048);   // (auto on a MoE split: see the chunk rule below)
         if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) m.split_chunk = std::max(256, std::min(4096, std::atoi(cv)));
     }
+    if (!dflash_dir.empty()) {
+        if (dflash_d < 1 || dflash_d > 7) { std::fprintf(stderr, "saguaro q36: --dflash-drafts takes 1 .. 7\n"); return 2; }
+        if (spec_n >= 0) dflash_d = std::min(dflash_d, spec_n);
+        if (mtp_max_t > 0) dflash_d = std::min(dflash_d, mtp_max_t - 1);
+        if (mtp_d > 0 || !mtp_gguf.empty())
+            std::fprintf(stderr, "saguaro q36: --dflash: the DFlash2 drafter drafts, the MTP block is not loaded\n");
+        mtp_d = 0;
+        mtp_gguf.clear();
+        if (dflash_d == 0) {   // (--spec 0 / --mtp-max-t 1: the Models page's drafting off)
+            std::fprintf(stderr, "saguaro q36: --dflash: drafting off (no drafts a step): the drafter is not loaded\n");
+            dflash_dir.clear();
+        }
+    }
     try {
         if (!mtp_gguf.empty() && mtp_d == 0) mtp_d = 3;
         const bool want_mtp = mtp_d > 0;   // (--spec 0 keeps the block loaded: the same VRAM, chunk and slots as drafting)
@@ -7244,6 +7305,14 @@ int strata::qwen35::run(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "saguaro q36: %s\n", e.what());
         return 1;
+    }
+    std::unique_ptr<strata::qwen35::dflash::Drafter> dfl;
+    if (!dflash_dir.empty()) {
+        if (!m.q4) { std::fprintf(stderr, "saguaro q36: --dflash is for Qwen4 models\n"); return 2; }
+        const int dd = m.n_split > 1 ? m.n_split - 1 : 0;   // (the head's GPU)
+        dfl = std::make_unique<strata::qwen35::dflash::Drafter>();
+        if (!dfl->load(dflash_dir, dd, std::max(1, batch), err)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); return 1; }
+        CK(cudaSetDevice(0));
     }
     if (m.q4) {
         if (vision)   // pictures: llama.cpp's qwen4exp rules (rows over the embedding, PLE image id, M-RoPE, pooled keys)
@@ -7351,6 +7420,10 @@ int strata::qwen35::run(int argc, char** argv) {
             e->split_alloc();
         }
     CK(cudaSetDevice(0));
+    if (dfl) {   // the tap buffers before the expert placement (it takes the VRAM left)
+        E.dfl = std::move(dfl);
+        if (!E.df_setup(err)) { std::fprintf(stderr, "saguaro q36: %s\n", err.c_str()); return 1; }
+    }
     if (!(moe_split ? place_experts_split(m, E.all_engines(), expert_vram, cpu_threads, hybrid_rows, expert_slots, err)
                     : place_experts(m, E, expert_vram, cpu_threads, hybrid_rows, expert_slots, err))) {
         std::fprintf(stderr, "saguaro q36: %s\n", err.c_str());
@@ -7403,8 +7476,20 @@ int strata::qwen35::run(int argc, char** argv) {
             std::snprintf(beside, sizeof beside, " while one conversation decodes alone (beside others: one token a step)");
         std::fprintf(stderr, "saguaro q36: Qwen4: MTP drafting on, %d drafts a step, greedy requests%s\n", E.mtp_d, beside);
     }
+    if (E.dfl) {
+        E.df_d = dflash_d;
+        if (const char* v = std::getenv("SAGUARO_Q36_DFLASH_CONF")) E.df_conf = (float) std::atof(v);
+        if (E.n_sess > 1) {
+            const char* v = std::getenv("SAGUARO_Q36_DFLASH_BATCH_MAX");
+            E.df_batch_max = std::max(0, std::min(Engine::kVerify / 2, v ? std::atoi(v) : 4));
+        }
+        std::fprintf(stderr, "saguaro q36: Qwen4: DFlash2 drafting on (%s), up to %d drafts a step%s%s\n", dflash_dir.c_str(), E.df_d,
+                     E.df_conf > 0 ? ", cut where the selector's confidence falls below SAGUARO_Q36_DFLASH_CONF" : "",
+                     E.df_batch_max > 0 ? "; in a batch too (drafts per window by the measured cost, 8 rows a window at most)" : "");
+    }
     if (warm) E.warmup();
     if (serve_mode) {
+        if (E.dfl) std::printf("INFO drafter=dflash2 dflash_drafts=%d\n", E.df_d);
         if (const char* v = std::getenv("SAGUARO_PARK_MIB"); v != nullptr && *v != 0)
             saves.cache_mib = std::strcmp(v, "auto") == 0 ? -1 : std::max<int64_t>(0, std::atoll(v));
         if (const char* v = std::getenv("SAGUARO_PARK_FREE_MIB"); v != nullptr && *v != 0)
@@ -7528,6 +7613,31 @@ int strata::qwen35::run(int argc, char** argv) {
     E.process(prompt.data(), (int64_t) prompt.size(), [](int64_t) {});
     const double pp_ms = ms_since(t0);
     const auto t1 = Clock::now();
+    if (E.df_d > 0 && forced.empty() && !ff) {
+        std::vector<int32_t> drafts;
+        int32_t picks[16];
+        int nx = E.greedy();
+        while ((int) gen.size() < n_gen) {
+            gen.push_back(nx);
+            if ((int) gen.size() >= n_gen) break;
+            const int a = E.df_step(nx, E.df_d, drafts, picks);
+            for (int i = 0; i < a && (int) gen.size() < n_gen; ++i) gen.push_back(drafts[(size_t) i]);
+            nx = picks[a];
+        }
+        gen.resize((size_t) n_gen);
+        std::printf("gen:");
+        for (int t : gen) std::printf(" %d", t);
+        std::printf("\n");
+        const double ms = ms_since(t1);
+        std::fprintf(stderr, "saguaro q36: prompt %zu tokens in %.1f ms, %zu generated in %.1f ms (%.1f tok/s), DFlash2: %lld steps, %lld of "
+                     "%lld drafts accepted (%.0f%%), %.2f tokens a step, drafter %.2f ms a block\n", prompt.size(), pp_ms, gen.size(), ms,
+                     gen.size() / (ms / 1000.0), E.df_steps, E.df_accepted, E.df_offered,
+                     E.df_offered ? 100.0 * E.df_accepted / E.df_offered : 0.0,
+                     E.df_steps ? (double) (E.df_accepted + E.df_steps) / (double) E.df_steps : 0.0,
+                     E.dfl->rounds ? E.dfl->ms_round / (double) E.dfl->rounds : 0.0);
+        kv_report();
+        return 0;
+    }
     if (E.mtp_d > 0 && forced.empty() && !ff) {
         long long offered = 0, accepted = 0;
         std::vector<int32_t> fix, drafts;
