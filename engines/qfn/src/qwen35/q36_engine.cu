@@ -1240,6 +1240,19 @@ struct Model {
 };
 
 constexpr size_t kMmqTail = 4096;
+/// The row tables MMQ reads by expert (ids: `ident`) are read a whole tile past an expert's rows: llama.cpp's
+/// mul_mat_q loads ids_dst[col_low + jt*J + j] for every j < J (up to mmq_x = 128) before it checks the expert's row
+/// count - its own ids come from a pool, so the excess lands in pool memory; ours were cudaMalloc'd to the exact count,
+/// and past the last expert's rows that read could cross into an unmapped page (the layout crash: Qwen4 on a 10,12,11,7
+/// split, a 1024-row chunk - which allocation sits at a page's end follows the layout).  The tables get 4096 entries
+/// more.  SAGUARO_Q36_MMQ_PAD (a bit mask, default 4 = that): 1 = 1 MiB more zero tail after each layer's experts and the
+/// streaming stages, 2 = the MMQ activations 4096 rows more, 4 = the row tables, 8 = the MMQ outputs (diagnostics).
+int mmq_pad_mask() {
+    static const int v = std::getenv("SAGUARO_Q36_MMQ_PAD") ? std::atoi(std::getenv("SAGUARO_Q36_MMQ_PAD")) : 4;
+    return v;
+}
+size_t mmq_tail_alloc() { return kMmqTail + ((mmq_pad_mask() & 1) ? ((size_t) 1 << 20) : 0); }
+int64_t mmq_pad_rows(int bit) { return (mmq_pad_mask() & bit) ? 4096 : 0; }
 size_t gcd_sz(size_t a, size_t b) { return b ? gcd_sz(b, a % b) : a; }
 size_t lcm_sz(size_t a, size_t b) { return a / gcd_sz(a, b) * b; }
 size_t block_bytes(int type) {
@@ -2871,7 +2884,7 @@ struct Engine {
         vx = dalloc(T * g.n_head_kv * g.head_dim); q = dalloc(T * g.n_head * g.head_dim);
         gate = dalloc(T * g.n_head * g.head_dim); att = dalloc(T * g.n_head * g.head_dim);
         logits_r = dalloc(T * (g.n_expert + 1));
-        eparts = dalloc(T * Kp * N); moe_out = dalloc(T * N);
+        eparts = dalloc((T * Kp + (size_t) mmq_pad_rows(8)) * N); moe_out = dalloc(T * N);
         sg = dalloc(T * g.n_ff_shexp); su = dalloc(T * g.n_ff_shexp); shh = dalloc(T * g.n_ff_shexp); sy = dalloc(T * N);
         sgate = dalloc(T); ewts = dalloc(T * Kp); logits = dalloc((size_t) kVerify * g.n_vocab);
         vram().take("buffers: activations x prompt chunk (residual, GDN, attention, MoE parts, logits)");
@@ -2913,14 +2926,16 @@ struct Engine {
             rcur = dalloc_t<int32_t>((size_t) g.n_expert);
             rbounds = dalloc_t<int32_t>((size_t) g.n_expert + 1);
             rmax = dalloc_t<int32_t>(1);
-            ident = dalloc_t<int32_t>((size_t) ne);
-            rinv = dalloc_t<int32_t>((size_t) ne);
+            ident = dalloc_t<int32_t>((size_t) (ne + mmq_pad_rows(4)));
+            rinv = dalloc_t<int32_t>((size_t) (ne + mmq_pad_rows(4)));
             CK(cudaDeviceSynchronize());   // ident's cudaMemset (legacy stream) before the iota on the non-blocking stream
             MMQ::iota(ident, ne, st);
-            CK(cudaMalloc(&mq_x, MMQ::q8_bytes(ne, g.n_embd)));
-            CK(cudaMalloc(&mq_hq, MMQ::q8_bytes(ne, g.n_ff)));
-            mq_gu = dalloc((size_t) ne * 2 * FF);
-            mq_h = dalloc((size_t) ne * FF);
+            CK(cudaMalloc(&mq_x, MMQ::q8_bytes(ne + mmq_pad_rows(2), g.n_embd)));
+            CK(cudaMalloc(&mq_hq, MMQ::q8_bytes(ne + mmq_pad_rows(2), g.n_ff)));
+            CK(cudaMemset(mq_x, 0, MMQ::q8_bytes(ne + mmq_pad_rows(2), g.n_embd)));
+            CK(cudaMemset(mq_hq, 0, MMQ::q8_bytes(ne + mmq_pad_rows(2), g.n_ff)));
+            mq_gu = dalloc((size_t) (ne + mmq_pad_rows(8)) * 2 * FF);
+            mq_h = dalloc((size_t) (ne + mmq_pad_rows(2)) * FF);
         }
         vram().take("buffers: MMQ expert path (chunk x top-k rows)");
         std::fprintf(stderr, "saguaro q36: prompt experts on %s\n", use_mmq ? "MMQ (int8)" : "the native grouped kernels");
@@ -3941,19 +3956,25 @@ struct Engine {
             const int64_t maxr = hpin[10];
             pmk(kPrMoeMmq);
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
+            tr(3, "layer %zu (%d rows): MMQ quantize (%lld entries, at most %lld rows an expert)", li, T, (long long) n_ent,
+               (long long) maxr);
             MMQ::quantize(h, ent_tok, mq_x, L.L.gu_type, N, N, n_ent, st);
             MMQ::Product gu;
             gu.w = wbase; gu.type = L.L.gu_type; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = L.stride;
             gu.n = ne; gu.xq = mq_x; gu.bounds = rbounds; gu.ids = ident; gu.total_rows = n_ent; gu.max_rows = maxr;
             gu.dst = mq_gu; gu.ld_dst = 2 * FF;
+            tr(3, "layer %zu (%d rows): MMQ gate+up (type %d)", li, T, L.L.gu_type);
             mctx->run(gu, st);
+            tr(3, "layer %zu (%d rows): SwiGLU + quantize", li, T);
             MMQ::swiglu(mq_gu, mq_h, n_ent, FF, false, st);
             MMQ::quantize(mq_h, nullptr, mq_hq, L.L.d_type, FF, FF, n_ent, st);
             MMQ::Product dn;
             dn.w = wbase + L.L.down_off; dn.type = L.L.d_type; dn.w_rows = N; dn.w_cols = FF;
             dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.bounds = rbounds; dn.ids = ident;
             dn.total_rows = n_ent; dn.max_rows = maxr; dn.dst = eparts; dn.ld_dst = N;
+            tr(3, "layer %zu (%d rows): MMQ down (type %d)", li, T, L.L.d_type);
             mctx->run(dn, st);
+            tr(3, "layer %zu (%d rows): the shared expert, the combine", li, T);
             if (lhy(li)) stream_done();
             prow = rinv;
         } else {
@@ -5483,8 +5504,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (slots <= 0 && total <= budget2 && total + ((size_t) 256 << 20) <= fr) {
         std::vector<uint8_t> blob;
         for (Layer* L : all) {
-            CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
-            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
+            CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + mmq_tail_alloc()));
+            CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + mmq_tail_alloc()));
             blob.assign(L->L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
                 expert_blob(*L, e, blob.data());
@@ -5566,8 +5587,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     for (size_t li = 0; li < all.size(); ++li) {
         Layer& L = *all[li];
         if (mtp_only && &L != &m.mtp) {   // a main layer: every expert in VRAM, as in the all-in-VRAM placement
-            CK(cudaMalloc(&L.blobs, L.stride * (size_t) ne + kMmqTail));
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + kMmqTail));
+            CK(cudaMalloc(&L.blobs, L.stride * (size_t) ne + mmq_tail_alloc()));
+            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) ne + mmq_tail_alloc()));
             std::vector<uint8_t> blob(L.L.bytes, 0);
             for (int64_t e = 0; e < ne; ++e) {
                 expert_blob(L, e, blob.data());
@@ -5580,8 +5601,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
         off += L.stride * (size_t) ne + kMmqTail;
         L.n_slots = S;
         if (S > 0) {
-            CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
-            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
+            CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + mmq_tail_alloc()));
+            CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + mmq_tail_alloc()));
             CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
         }
         Engine::Hy& H = E.hy[li];
@@ -5613,8 +5634,8 @@ bool place_experts(Model& m, Engine& E, double vram_gib, int threads, int hybrid
     if (staging) {
         CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
         for (int b = 0; b < 2; ++b) {
-            CK(cudaMalloc(&E.stage[b], max_layer + kMmqTail));
-            CK(cudaMemset(E.stage[b], 0, max_layer + kMmqTail));
+            CK(cudaMalloc(&E.stage[b], max_layer + mmq_tail_alloc()));
+            CK(cudaMemset(E.stage[b], 0, max_layer + mmq_tail_alloc()));
             CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
             CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
             CK(cudaEventRecord(E.ev_used[b], E.st));
@@ -5772,8 +5793,8 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         if (!c.hy) {
             std::vector<uint8_t> blob;
             for (Layer* L : c.ls) {
-                CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
-                CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
+                CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + mmq_tail_alloc()));
+                CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + mmq_tail_alloc()));
                 blob.assign(L->L.bytes, 0);
                 for (int64_t e = 0; e < ne; ++e) {
                     expert_blob(*L, e, blob.data());
@@ -5791,8 +5812,8 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
             std::vector<uint8_t> blob;
             for (Layer* L : c.ls) {
                 if (L == &m.mtp) continue;
-                CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + kMmqTail));
-                CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + kMmqTail));
+                CK(cudaMalloc(&L->blobs, L->stride * (size_t) ne + mmq_tail_alloc()));
+                CK(cudaMemset(L->blobs, 0, L->stride * (size_t) ne + mmq_tail_alloc()));
                 blob.assign(L->L.bytes, 0);
                 for (int64_t e = 0; e < ne; ++e) {
                     expert_blob(*L, e, blob.data());
@@ -5820,8 +5841,8 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
         if (c.staging) {
             CK(cudaStreamCreateWithFlags(&E.cst, cudaStreamNonBlocking));
             for (int b = 0; b < 2; ++b) {
-                CK(cudaMalloc(&E.stage[b], c.max_layer + kMmqTail));
-                CK(cudaMemset(E.stage[b], 0, c.max_layer + kMmqTail));
+                CK(cudaMalloc(&E.stage[b], c.max_layer + mmq_tail_alloc()));
+                CK(cudaMemset(E.stage[b], 0, c.max_layer + mmq_tail_alloc()));
                 CK(cudaEventCreateWithFlags(&E.ev_copy[b], cudaEventDisableTiming));
                 CK(cudaEventCreateWithFlags(&E.ev_used[b], cudaEventDisableTiming));
                 CK(cudaEventRecord(E.ev_used[b], E.st));
@@ -5846,8 +5867,8 @@ bool place_experts_split(Model& m, const std::vector<Engine*>& eng, double vram_
             const size_t li = Lp == &m.mtp ? m.layers.size() : (size_t) (Lp - m.layers.data());
             L.n_slots = S;
             if (S > 0) {
-                CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + kMmqTail));
-                CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + kMmqTail));
+                CK(cudaMalloc(&L.blobs, L.stride * (size_t) S + mmq_tail_alloc()));
+                CK(cudaMemset(L.blobs, 0, L.stride * (size_t) S + mmq_tail_alloc()));
                 CK(cudaMemcpy(L.blobs, L.hblobs, L.stride * (size_t) S, cudaMemcpyHostToDevice));
             }
             Engine::Hy& H = E.hy[li];
