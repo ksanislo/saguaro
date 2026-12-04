@@ -1508,8 +1508,8 @@ static int glm_pack_generate(const Options& o) {
     } slot_flush_guard;
     // a .meta of this model -> its tokens, the slot's size and its pictures' hash (false: foreign, damaged or not
     // this model's).  `wrong_tower` (when given): the slot is this model's picture conversation saved with another
-    // picture tower (F4) - the caller leaves it alone (it is read again, and swapping the tower back reads it again)
-    // and says why once, instead of removing it as a foreign slot.
+    // picture tower (F4) - the caller leaves a young one alone (it is read again, and swapping the tower back reads
+    // it again) and says why once, instead of removing it as a foreign slot; an aged one is removed with the rest.
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
                                uint64_t& img, bool* wrong_tower = nullptr) -> bool {
         std::ifstream f(path, std::ios::binary);
@@ -1576,9 +1576,12 @@ static int glm_pack_generate(const Options& o) {
             bool wrong_tower = false;
             if (meta_read(p, fd.toks, fd.bytes, fd.img, &wrong_tower) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days) {
                 found.push_back(std::move(fd));
-            } else if (wrong_tower) {
+            } else if (wrong_tower && slot_age_days(p) <= slot_days) {
                 // F4: this model's picture conversation saved with another picture tower.  Left alone, not removed:
-                // the conversation is read again now, and swapping the tower back reads it again.  Said once.
+                // the conversation is read again now, and swapping the tower back reads it again.  Said once.  An
+                // aged one goes with the rest (q36's folder drops aged files before its scan), so a tower that never
+                // comes back - or a damaged .meta that happens to start with the tower prefix - does not stay here
+                // forever either.
                 ++tower_refused;
                 note("a saved picture conversation is kept but not reused: it was saved with another picture tower "
                      "(its pictures are read again)");
