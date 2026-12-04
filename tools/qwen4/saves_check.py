@@ -156,6 +156,8 @@ def first_diff(a: list, b: list) -> int:
 
 def engine_items(a, env, work: pathlib.Path, results: list):
     items = set(a.items.split(","))
+    if not items & {"points", "restart", "pause", "park"}:
+        return
     base = ["--native", str(a.model), "--max-context", str(a.ctx), "--conversation-cache-mib", "4096"]
     if a.mtp:
         base += ["--mtp", a.mtp]
