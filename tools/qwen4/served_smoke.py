@@ -9,7 +9,7 @@ one PASS / FAIL line each:
   tool        a tool call: get_weather with the city
   parallel    two conversations at once (config "parallel": 2 -> the engine's --batch 2), both right
   drafting    with --mtp SPEC (3: the model file's MTP block; or the MTP GGUF's path): a longer answer, right, and the
-              engine's "drafts accepted A of O" line with O > 0 (the acceptance rate printed); one conversation then
+              engine's "drafts accepted A of O" line with O > 0 (the acceptance rate printed); it runs alone, after "parallel"
   saves       saved conversations: the runtime driver keeps none yet - reported, not a failure
 
     served_smoke.py --root CHECKOUT --gguf SHARD1.gguf [--gpu 0] [--port 8091] [--ctx 16384] [--dry-run]
@@ -165,9 +165,8 @@ def main() -> int:
            "env": {"SAGUARO_NO_LARGEPAGES": "1"}, "cwd": str(root / "engines" / "qfn"), "tokenizer": str(tok),
            "model_name": "Qwen4-35B-A3B-smoke", "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")],
            "port": a.port, "log": str(work / "server.log")}
-    if a.mtp:
+    if a.mtp:   # (as the setup writes it; with "parallel" > 1 a conversation drafts while it decodes alone)
         cfg["args"] += ["--mtp", a.mtp]
-        a.parallel = 1   # (the runtime driver drafts in one conversation)
     if a.parallel > 1:
         cfg["parallel"] = a.parallel
     cfg_path = work / "qwen4-smoke.json"
