@@ -21,6 +21,7 @@
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
 #include "maya/core/glm_residency_report.hpp"   // S3 (a): residency priced in experts, beside the pool line
+#include "maya/core/glm_lane_report.hpp"        // S3 (b): the realized CPU/PCIe split, SAGUARO_GLM_LANE_INFO
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -5265,9 +5266,34 @@ static double plan_share(unsigned long long plan) {
 }
 
 void Glm5Model::lane_drift_check() {
+    // S3 (b) SAGUARO_GLM_LANE_INFO=1 (off by default): every 2,000 lane experts, the split as it RAN - CPU and
+    // PCIe experts a token, the lane's real ms an expert against what the plan was made with (glm_lane_report.hpp).
+    // The load line and lane_retime say what the split is; this says whether it holds on this card at work.
+    static const bool linfo = [] { const char* v = getenv("SAGUARO_GLM_LANE_INFO"); return v != nullptr && std::atoi(v) != 0; }();
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         FastState* F = m->fast_;
-        if (F == nullptr || F->cpu_pool == nullptr || F->cal_key.empty()) continue;
+        if (F == nullptr || F->cpu_pool == nullptr) continue;
+        if (linfo) {
+            const uint64_t e = F->cpu_experts.load();
+            if (e - F->li_e0 >= 2000) {
+                maya::core::GlmLaneReport lr;
+                lr.c_ms = F->rt_c_ms > 0.0 ? F->rt_c_ms : F->cpu_c_ms;   // the cost the split in use was planned with
+                lr.p_ms = F->cpu_p_ms;
+                lr.plan = F->cpu_plan;
+                lr.tokens = (long long) (F->tokens - F->li_t0);
+                lr.cpu_experts = (long long) (e - F->li_e0);
+                // the RAM-tier misses the lane did NOT compute: streamed over PCIe (the disk's reads are its own)
+                const long long dm = (long long) (F->misses.load() - F->li_m0), dd = (long long) (F->disk_reads.load() - F->li_d0);
+                lr.pcie_experts = dm - dd - lr.cpu_experts;
+                if (lr.pcie_experts < 0) lr.pcie_experts = 0;
+                lr.cpu_ms = (double) (F->cpu_us.load() - F->li_us0) / 1000.0;
+                F->li_e0 = e; F->li_us0 = F->cpu_us.load(); F->li_m0 = F->misses.load();
+                F->li_d0 = F->disk_reads.load(); F->li_t0 = F->tokens;
+                const std::string ll = lr.line();
+                if (!ll.empty()) std::fprintf(stderr, "glm fast: CUDA%d %s\n", m->dev_, ll.c_str());
+            }
+        }
+        if (F->cal_key.empty()) continue;
         const uint64_t e = F->cpu_experts.load(), us = F->cpu_us.load();
         if (e - F->drift_e0 < 2000) continue;
         const double ms = (double) (us - F->drift_us0) / 1000.0 / (double) (e - F->drift_e0);

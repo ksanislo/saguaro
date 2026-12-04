@@ -929,6 +929,8 @@ struct Glm5Model::FastState {
     uint64_t rt_e0 = 0, rt_us0 = 0, rt_r0 = 0; // the counters at the window's start
     int rt_windows = 0, rt_changes = 0;        // windows looked at, splits changed
     double rt_c_ms = 0.0;                      // the CPU's cost an expert the split in use was planned with
+    // S3 (b) SAGUARO_GLM_LANE_INFO: the realized split's window bases (lane_drift_check's INFO line)
+    uint64_t li_e0 = 0, li_us0 = 0, li_m0 = 0, li_d0 = 0, li_t0 = 0;
     int rt_dir = 0;                            // the last window's way off it (+1 slower, -1 faster, 0 within 15%)
     double rt_prev_ms = 0.0;                   // ... and its cost an expert
     bool lane_pending = false;                 // the lane and the service thread wait for fast_setup_finish
