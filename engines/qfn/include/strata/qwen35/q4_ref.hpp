@@ -11,9 +11,9 @@
 
 namespace strata::qwen35::q4ref {
 
-/// The cells a query at position n_kv - 1 attends to, as k_idx_select picks them: every cell when n_kv <= the width
-/// (budget + R - 1), else the incomplete tail plus the best whole blocks (ties: the lower block), the last block cut
-/// to the remainder (its lowest cells).  `sc[b]` is complete block b's score.  Sorted ascending.
+/// The cells a query at position n_kv - 1 attends to, as k_idx_select picks them: every cell when the complete blocks
+/// fit the budget, else the incomplete tail plus the budget's best whole blocks (ties: the lower block) - llama.cpp
+/// master's k-pool rule.  Sorted ascending.
 inline std::vector<int> select_cells(const std::vector<float>& sc, int n_kv, int R, int topk) {
     std::vector<int> out;
     const int width = std::min(n_kv, topk + R - 1);
@@ -21,7 +21,7 @@ inline std::vector<int> select_cells(const std::vector<float>& sc, int n_kv, int
         for (int j = 0; j < n_kv; ++j) out.push_back(j);
         return out;
     }
-    const int nb = n_kv / R, tail0 = nb * R, m = width - (n_kv - tail0), need = (m + R - 1) / R, rem = m % R;
+    const int nb = n_kv / R, tail0 = nb * R, need = topk / R, rem = 0;
     std::vector<int> order(nb);
     for (int b = 0; b < nb; ++b) order[b] = b;
     std::stable_sort(order.begin(), order.end(), [&](int a, int b) { return sc[a] > sc[b]; });
@@ -34,17 +34,17 @@ inline std::vector<int> select_cells(const std::vector<float>& sc, int n_kv, int
     return out;
 }
 
-/// llama.cpp's rule, cell by cell (one sequence, text positions = cells): a cell of a complete block scores its block,
-/// a tail cell 1e9; the top `width` cells (ties: the lower cell, the order QFN's select kernel keeps).  Sorted.
+/// llama.cpp master's rule written as pools: the best whole blocks (ties: the lower block), then the tail.  Sorted.
 inline std::vector<int> llama_cells(const std::vector<float>& sc, int n_kv, int R, int topk) {
-    const int width = std::min(n_kv, topk + R - 1);
-    const int tail0 = (n_kv / R) * R;
-    std::vector<float> cell(n_kv);
-    for (int j = 0; j < n_kv; ++j) cell[j] = j >= tail0 ? 1e9f : sc[j / R];
-    std::vector<int> idx(n_kv);
-    for (int j = 0; j < n_kv; ++j) idx[j] = j;
-    std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return cell[a] > cell[b]; });
-    idx.resize(width);
+    // llama.cpp master build_qsa_top_k: top min(n_pool, topk / R) pools by score, their cells, then the tail's cells
+    const int nb = n_kv / R, tail0 = nb * R, take = std::min(nb, topk / R);
+    std::vector<int> blocks(nb);
+    for (int b = 0; b < nb; ++b) blocks[b] = b;
+    std::stable_sort(blocks.begin(), blocks.end(), [&](int a, int b) { return sc[a] > sc[b]; });
+    std::vector<int> idx;
+    for (int i = 0; i < take; ++i)
+        for (int j = 0; j < R; ++j) idx.push_back(blocks[i] * R + j);
+    for (int j = tail0; j < n_kv; ++j) idx.push_back(j);
     std::sort(idx.begin(), idx.end());
     return idx;
 }

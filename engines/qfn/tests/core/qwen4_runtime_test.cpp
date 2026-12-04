@@ -375,10 +375,11 @@ int main(int argc, char** argv) {
                         const auto a = strata::qwen35::q4ref::select_cells(sc, n_kv, R, topk);
                         const auto b = strata::qwen35::q4ref::llama_cells(sc, n_kv, R, topk);
                         ++cases;
-                        same += a == b && (int) a.size() == std::min(n_kv, topk + R - 1);
+                        const int want = n_kv / R <= topk / R ? n_kv : topk + n_kv % R;   // whole blocks + the tail
+                        same += a == b && (int) a.size() == want;
                     }
             }
-        check(same == cases, "selection: the kernel's rule matches llama.cpp's on " + std::to_string(same) + " / " +
+        check(same == cases, "selection: the kernel's rule matches llama.cpp master's on " + std::to_string(same) + " / " +
                                  std::to_string(cases) + " cases (dense, exact, partial block, ties)");
         std::vector<float> sc(10, 0.f);
         sc[2] = 5.f;
@@ -393,10 +394,9 @@ int main(int argc, char** argv) {
         std::vector<float> s2(10, 0.f);
         s2[2] = 5.f;
         const auto f = strata::qwen35::q4ref::select_cells(s2, 43, 4, 4);   // width 7: tail 3 + 4 cells: block 2 whole
-        const auto g = strata::qwen35::q4ref::select_cells(s2, 42, 4, 8);   // width 11: tail 2 + 9: blocks 2, 0, 1 cut to 1
-        check(f == std::vector<int>({8, 9, 10, 11, 40, 41, 42}) &&
-                  g == std::vector<int>({0, 1, 2, 3, 4, 8, 9, 10, 11, 40, 41}),
-              "selection: a budget of one block; the last block cut to the remainder (its lowest cell)");
+        const auto g = strata::qwen35::q4ref::select_cells(s2, 42, 4, 8);   // 2 whole blocks (2, then 0) + the 2 tail cells
+        check(f == std::vector<int>({8, 9, 10, 11, 40, 41, 42}) && g == std::vector<int>({0, 1, 2, 3, 8, 9, 10, 11, 40, 41}),
+              "selection: a budget of one block; whole blocks only, never a cut one (llama.cpp master's k-pool)");
     }
     {
         // the PLE rows: the window cut by an EOS or the sequence start, the session's earlier tokens carried

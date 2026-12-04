@@ -153,9 +153,9 @@ __device__ __forceinline__ uint32_t q4_key(float s) {
     const uint32_t b = __float_as_uint(v);
     return (b & 0x80000000u) ? ~b : (b | 0x80000000u);
 }
-/// Row t's selected cells into sel[t][0 .. nsel[t]): the tail cells (always), then whole blocks by score (ties: the
-/// lower block first), the last block cut to the budget's remainder (its lowest cells).  Everything when the row sees
-/// no more cells than its width.  grid rows, block 1024.
+/// Row t's selected cells into sel[t][0 .. nsel[t]): the tail cells (always), then the budget's whole blocks (top_k / R)
+/// by score (ties: the lower block first), as llama.cpp master's k-pool indexer.  Everything when the row has no more
+/// complete blocks than the budget.  grid rows, block 1024.
 __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, int R, int topk, const int32_t* pos0,
                                                      int t0, int32_t* sel, int32_t* nsel, int cap, Q4Rows rs) {
     __shared__ int hist[256];
@@ -173,7 +173,9 @@ __global__ void __launch_bounds__(1024) k_idx_select(const float* sc, int maxb, 
     }
     const float* s = sc + (size_t) blockIdx.x * maxb;
     const int nb = n_kv / R, tail0 = nb * R, tail = n_kv - tail0;
-    const int m = width - tail, need = (m + R - 1) / R, rem = m % R;
+    // llama.cpp master's k-pool rule (the reference): the budget's whole blocks, then the tail - no partial block
+    const int need = topk / R, rem = 0;
+    (void) width;
     // radix select: thr = the need-th largest key; above = the keys strictly greater
     uint32_t prefix = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
