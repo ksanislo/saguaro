@@ -77,6 +77,8 @@ FORM = {
     "output_hc_down.weight": "BF16", "output_hc_up.weight": "BF16",
     "indexer.k_proj.weight": "BF16", "indexer.q_proj.weight": "BF16",
     "ssm_alpha.weight": "BF16", "ssm_beta.weight": "BF16",
+    # Qwen4's merged forms (the engine reads them as row views; attn_qkv_gate stays native like attn_qkv)
+    "hc_attn_down_inject.weight": "BF16", "hc_ffn_down_inject.weight": "BF16", "ssm_beta_alpha.weight": "BF16",
     "ple_key.weight": "BF16", "ple_value.weight": "BF16", "ple_conv1d.weight": "F16",
     "attn_q_norm.weight": "F32", "attn_k_norm.weight": "F32", "hc_attn_norm.weight": "F32",
     "hc_ffn_norm.weight": "F32", "output_hc_norm.weight": "F32", "indexer.q_norm.weight": "F32",

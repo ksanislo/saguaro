@@ -25,7 +25,16 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; the mma tiles pad the heads to 16 rows
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (Qwen4: 8, rows 8..15 of each tile are zero pad)
+static_assert(G >= 1 && G <= 16, "the prompt kernels hold the heads in two 8-row mma blocks");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
 #define D1_CH 32

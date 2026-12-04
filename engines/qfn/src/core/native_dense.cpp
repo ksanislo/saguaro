@@ -161,7 +161,7 @@ bool eligible(const strata::TensorInfo& tensor, bool include_ple_key) {
     // fallback.
     if (name == "blk.1.ple_key.weight")
         return include_ple_key && (tensor.type == 42 || tensor.type == 18 || tensor.type == 23 || tensor.type == 8);
-    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".ssm_out.weight",
+    static const char* suffixes[] = {".attn_qkv.weight", ".attn_gate.weight", ".attn_qkv_gate.weight", ".ssm_out.weight",
         ".attn_q.weight", ".attn_k.weight", ".attn_v.weight", ".attn_output.weight",
         ".ffn_gate_shexp.weight", ".ffn_up_shexp.weight", ".ffn_down_shexp.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
@@ -381,6 +381,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 // copy stays: the prompt path's GEMMs read it).
                 DevicePtr packed;
                 if (tensor.type == 8 && tensor.name != "blk.1.ple_key.weight" &&   // the PLE has its own kernel
+                    !tensor.name.ends_with(".attn_qkv_gate.weight") &&   // read through row views (merged_views)
                     strata::kernels::native_q8_0_packed_enabled() &&
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1)) {
                     std::vector<uint8_t> host(bytes);
@@ -503,6 +504,17 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 weights_.push_back(item.packed.release());
             }
             weights_.push_back(item.data.release());
+        }
+        // Qwen4's merged tensors: each view reads its parent's GGUF rows at its first row
+        for (const auto& [vn, mv] : table.merged_views()) {
+            const auto pa = table.table_.find(mv.parent);
+            const auto vi = table.table_.find(vn);
+            if (pa == table.table_.end() || vi == table.table_.end() || pa->second.native_data == nullptr) continue;
+            const WeightRef& p = pa->second;
+            vi->second.native_data = (const uint8_t*) p.native_data +
+                (uint64_t) mv.first_row * strata::kernels::native_mmvq_weight_bytes(p.native_type, (int) p.ne0, 1);
+            vi->second.native_type = p.native_type;
+            vi->second.native_q8_1 = p.native_q8_1;
         }
         if (packed_count)
             std::fprintf(stderr, "native dense: SAGUARO_Q8_PACKED=1 packed %zu Q8_0 matrices for decode (+%.1f MiB)\n",
