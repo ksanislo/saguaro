@@ -407,6 +407,7 @@ class Setup(unittest.TestCase):
         self.assertTrue(v["mmproj"].endswith("mmproj-F16.gguf"))
         self.assertEqual(v["model"], str(gguf))
         self.assertTrue(v["exe"].endswith("vision-qfn"))
+        self.assertTrue(v["no_pad_resize"])                              # (Qwen4 only: --no-pad-resize)
 
     def test_pictures_spare_card_reader(self):
         """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""

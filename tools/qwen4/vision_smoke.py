@@ -255,7 +255,7 @@ def main() -> int:
     tok = a.tokenizer or work / "tokenizer"
     tok_cmd = [a.python, str(root / "tools" / "strata_tokenizer.py"), "--gguf", str(a.gguf), "--out", str(work)]
     vision = {"exe": str(vexe), "mmproj": str(a.mmproj), "model": str(a.gguf), "gpu": a.vision_gpu is not None,
-              "max_tokens": 1024 if a.vision_gpu is not None else 576}
+              "max_tokens": 1024 if a.vision_gpu is not None else 576, "no_pad_resize": True}
     if a.vision_gpu is not None:
         vision["cuda_device"] = int(a.vision_gpu)
     cfg = {"exe": str(exe), "args": ["--native", str(a.gguf), "--max-context", str(a.ctx), "--vision"],
