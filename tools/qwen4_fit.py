@@ -182,9 +182,10 @@ def runtime(key: str, path: str | None = None) -> bool:
 
 
 def max_cards(key: str, path: str | None = None) -> int:
-    """A MoE on the runtime driver runs on one GPU (the experts that do not fit computed on the CPU); a dense model
-    splits across a peer group (--split-gpus); the compiled path splits its layers - up to MAX_GROUP."""
-    return 1 if runtime(key, path) and model(key)["kind"] == "moe" else MAX_GROUP
+    """Every path splits its layers across up to MAX_GROUP cards: the runtime driver with --split-gpus (a dense model
+    over a peer group; a MoE over the cards moe_cards picks, each card's hottest experts in its VRAM, the rest computed
+    on the CPU), the compiled path with its layer split."""
+    return MAX_GROUP
 
 
 def print_path(exe, gguf) -> dict:
@@ -234,6 +235,43 @@ def peer_group(cards: list, numa_of) -> list:
     best = max((v for k, v in groups.items() if k is not None),
                key=lambda v: (len(v), card_rank(best_cards(v)[0])))
     return best_cards(best, len(best))
+
+
+def moe_cards(key: str, quant: str, cards: list, numa_of=None, ctx: int = 65536, gguf: Path | None = None,
+              path: str | None = None) -> list:
+    """The cards a runtime MoE runs on: the fewest that hold every expert in VRAM - the best card alone, then one
+    socket pair (peer_group), then all of them - else the set with the most VRAM (fewer cards on a tie): what VRAM
+    does not hold is computed on the CPU, slower than a layer handed to another card.  Best card first."""
+    cands = [best_cards(cards, 1)]
+    if numa_of is not None:
+        cands.append(peer_group(cards, numa_of))
+    cands.append(best_cards(cards, len(cards)))
+    seen, uniq = set(), []
+    for c in cands:
+        k = tuple(id(g) for g in c)
+        if c and k not in seen:
+            seen.add(k)
+            uniq.append(c[:MAX_GROUP])
+    uniq.sort(key=len)
+    for c in uniq:
+        f = fit(key, quant, [g.get("vram_gb") or 0 for g in c], 0, ctx=ctx, gguf=gguf, path=path)
+        if f["runs"] and f["where"] == "vram":
+            return c
+    return max(uniq, key=lambda c: (sum(float(g.get("vram_gb") or 0) for g in c), -len(c)))
+
+
+def split_line(key: str, quant: str, cards: list, ctx: int = 65536, gguf: Path | None = None,
+               path: str | None = None) -> str:
+    """What the setup says of a MoE split: "Qwen4-35B-A3B on 2 GPUs: every expert in VRAM" or "... 24 of 36 GB of
+    experts in VRAM, the rest computed on the CPU"."""
+    f = fit(key, quant, [g.get("vram_gb") or 0 for g in cards], 0, ctx=ctx, gguf=gguf, path=path)
+    w = f["weights_gib"]
+    experts = w * (1 - dense_fraction(key))
+    head = f"{model(key)['name']} on {len(cards)} GPUs (layers split, each card its layers' hottest experts)"
+    if f.get("where") == "vram":
+        return f"{head}: every expert in VRAM"
+    held = max(0.0, experts - f.get("spill_gib", experts))
+    return f"{head}: about {held:.0f} of {experts:.0f} GB of experts in VRAM, the rest computed on the CPU"
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,

@@ -9760,9 +9760,10 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
                        mmproj: Path | None = None, vexe: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
-    GGUF alone: a MoE on one GPU (the experts that do not fit computed on the CPU), a dense model split across one
-    peer group with --split-gpus N (one conversation then), else "parallel" conversations.  Pictures (runtime path, vexe:
-    the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).  No drafter."""
+    GGUF alone: a MoE on the fewest cards that hold its experts in VRAM (Q4F.moe_cards: the best one, one socket pair,
+    all; split with --split-gpus N, "parallel" conversations kept, no drafter on a split; what VRAM does not hold
+    computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
+    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
     step(9, "the configuration and the start script")
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
@@ -9783,17 +9784,27 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if Q4F.has_ple(info or {}):                    # (the engine refuses a dense file with PLE under a split)
             peers = peers[:1]
         cards = peers
+    elif rt and not dense and len(cards) > 1:
+        # (--gpus as given; else the fewest cards that hold every expert, the best card first: it embeds)
+        cards = Q4F.best_cards(cards, len(cards)) if named else \
+            Q4F.moe_cards(m, q, cards, pci_numa, ctx, path=path)
     if len(cards) < len(pc["gpus"]):
         if len(cards) == 1:
             g = cards[0]
             ok(f"{e['name']} runs on one GPU: the {g.get('name') or 'GPU'} ({g.get('vram_gb', 0):.0f} GB, GPU "
                f"{g['index']})" + (" - as --gpu named" if named else " - the best of them") +
                f"; the other card{'s stay' if len(pc['gpus']) > 2 else ' stays'} free")
+        elif rt and not dense:
+            ok(Q4F.split_line(m, q, cards, ctx, path=path) + ": " +
+               " + ".join(f"GPU {g['index']}" for g in cards))
         else:
             ok(f"{e['name']} splits across " + " + ".join(f"GPU {g['index']}" for g in cards) +
                " (one peer group: the split's copies go card to card)")
+    elif rt and not dense and len(cards) > 1:
+        ok(Q4F.split_line(m, q, cards, ctx, path=path) + ": " +
+           " + ".join(f"GPU {g['index']}" for g in cards))
     split = None if rt else Q4F.layer_split(m, cards)
-    split_gpus = len(cards) if rt and dense and len(cards) > 1 else 0
+    split_gpus = len(cards) if rt and len(cards) > 1 else 0
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
@@ -9812,8 +9823,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
             args.append("--vision")
         env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or 1
-        if split_gpus and par > 1:
-            warn(f"answers at once: 1 - a split across {split_gpus} GPUs runs one conversation at a time")
+        if split_gpus and dense and par > 1:
+            warn(f"answers at once: 1 - a dense split across {split_gpus} GPUs runs one conversation at a time")
             par = 1
     else:
         args = ["--pack", str(pack), "--native", str(files[0])]

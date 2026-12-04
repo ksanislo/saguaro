@@ -97,14 +97,29 @@ class Catalog(unittest.TestCase):
 
 
 class Fit(unittest.TestCase):
-    def test_runtime_moe_is_one_gpu(self):
+    def test_runtime_moe_one_card_or_split(self):
         f = F.fit("35b-a3b", "ud-q4_k_xl", [15.0], 64)
         self.assertTrue(f["runs"])
         self.assertEqual(f["where"], "ram")
         self.assertIn("computed on the CPU", f["why"])
         self.assertIn("n-gram table in RAM", f["why"])
-        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "ram")   # (the second card idle)
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "ram")   # (fp32 K/V: 0.2 GB short)
+        self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 4, 128)["where"], "vram")  # (--split-gpus 4)
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
+
+    def test_moe_cards(self):
+        """The fewest cards that hold every expert: one T4 pair for UD-Q4_K_XL, all four T4s for Q8_0 (one pair holds
+        about 24 of its 33 GB); the best card alone where it holds them; else the most VRAM."""
+        t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
+        numa = lambda g: g["index"] // 2   # noqa: E731
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa, ctx=32768)], [0, 1])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
+        p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq1_m", p40)], [1])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", p40)], [1, 0])   # (mixed cards)
+        self.assertIn("on 2 GPUs", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
+        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2], ctx=32768))
+        self.assertIn("computed on the CPU", F.split_line("35b-a3b", "q8_0", t4[:2]))
 
     def test_engram_table_is_ram_not_vram(self):
         """The n-gram table never costs VRAM; short of RAM it is read from the SSD on demand (still runs)."""
@@ -122,7 +137,7 @@ class Fit(unittest.TestCase):
         self.assertTrue(F.fit("27b", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
         self.assertFalse(F.fit("27b", "q8_0", [15.0] * 2, 64)["runs"])
         self.assertEqual(F.max_cards("27b"), F.MAX_GROUP)
-        self.assertEqual(F.max_cards("35b-a3b"), 1)
+        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)          # (a runtime MoE splits too)
         self.assertEqual(F.max_cards("35b-a3b", "compiled"), F.MAX_GROUP)
 
     def test_paths(self):
@@ -415,15 +430,23 @@ class Setup(unittest.TestCase):
               {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]
 
     def test_one_gpu_takes_the_best_card(self):
-        """A one-GPU model (the runtime MoE) runs on the best card - most VRAM, then compute capability, then
-        bandwidth - not the first; and the setup says which."""
+        """A runtime MoE the best card holds whole runs there - most VRAM, then compute capability, then bandwidth -
+        not on the first; and the setup says which."""
         said = io.StringIO()
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said)
-        self.assertEqual(cfg["gpu"], [1])
-        self.assertIn("runs on one GPU: the NVIDIA GeForce RTX 3080 Ti (12 GB, GPU 1) - the best of them; the other "
-                      "card stays free", said.getvalue())
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.T4_P40)
+        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, gpus=self.T4_P40, out=said)
         self.assertEqual(cfg["gpu"], [1])                               # (the P40's 24 GB)
+        self.assertNotIn("--split-gpus", cfg["args"])
+        self.assertIn("runs on one GPU: the Tesla P40 (24 GB, GPU 1) - the best of them; the other card stays free",
+                      said.getvalue())
+
+    def test_moe_split_best_card_first(self):
+        """A runtime MoE no one card holds: split (--split-gpus), the best card first, conversations kept."""
+        said = io.StringIO()
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said, parallel=2)
+        self.assertEqual(cfg["gpu"], [1, 0])
+        self.assertEqual(cfg["args"][-2:], ["--split-gpus", "2"])
+        self.assertEqual(cfg["parallel"], 2)
+        self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
     def test_named_gpu_wins(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=self.RTX[:1], gpu=0)
@@ -475,12 +498,21 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--split-gpus", cfg["args"])
 
     def test_write_config_runtime_moe_one_gpu(self):
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, parallel=3)
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--mtp", "3"])   # (blk.40 in the file)
         self.assertEqual(cfg["parallel"], 3)
+        _, cfg, gguf = self.write("35b-a3b", "ud-iq2_xxs", 4, parallel=3)   # (4 T4s, 2+2: one socket pair holds it)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", "--split-gpus", "2"])
+        self.assertEqual(cfg["parallel"], 3)
+        self.assertNotIn("--mtp", cfg["args"])
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
         self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
+        _, cfg, _ = self.write("35b-a3b", "q8_0", 4)                        # (Q8_0: all four)
+        self.assertEqual(cfg["gpu"], [0, 1, 2, 3])
+        self.assertIn("--split-gpus", cfg["args"])
 
     def test_mtp_q8_0_needs_the_file(self):
         """ggml-org's Q8_0 has no MTP block: the drafter's own GGUF, downloaded; without it no --mtp."""
@@ -511,7 +543,7 @@ class Setup(unittest.TestCase):
 
     def test_pictures_spare_card_reader(self):
         """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, pictures=True)
+        _, cfg, _ = self.write("35b-a3b", "ud-iq1_m", 2, pictures=True)     # (one T4 holds it: the other is spare)
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 1))
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")

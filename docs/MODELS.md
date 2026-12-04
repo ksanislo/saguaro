@@ -389,33 +389,37 @@ tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold:
 Every other quant of unsloth's repo is taken by its name too (`--qwen4-quant UD-Q5_K_XL`).
 
 Where each one fits (`python tools/qwen4_fit.py --table`; the files' sizes - VRAM: every expert on the card; VRAM + RAM:
-the experts that do not fit computed on the CPU from RAM; slow (SSD): some experts read from the SSD; -: does not fit):
+the experts that do not fit computed on the CPU from RAM; slow (SSD): some experts read from the SSD; -: does not fit;
+the 35B splits its layers across the cards when one card does not hold its experts):
 
 | | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: |
 | Qwen4-35B-A3B UD-IQ1_M (10.8 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
 | Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B Q8_0 (37.6 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
+| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
+| Qwen4-35B-A3B Q8_0 (37.6 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
 | Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |
 | Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
-| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | slow (SSD) | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
+| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
 
 - **Engine paths:** `saguaro-qfn` picks its path from the GGUF and the setup asks it (`saguaro-qfn --print-path
   <file>`: one JSON line - compiled, runtime or refused, with the reason). Qwen4-35B-A3B runs on the **runtime** path:
-  no pack (the experts are repacked at load), one GPU (the experts that do not fit computed on the CPU), several
-  conversations at once (`"parallel"`, the engine's `--batch`). A dense Qwen4 splits across the cards of one peer group
+  no pack (the experts are repacked at load), several conversations at once (`"parallel"`, the engine's `--batch`).
+  The setup puts it on the fewest cards that hold its experts - the best card alone, then one socket pair, then all
+  of them - split by layers (`--split-gpus N`; matching cards evenly, mixed cards by their timed speed and free VRAM;
+  each card keeps its layers' hottest experts, what VRAM does not hold is computed on the CPU from RAM; no drafting
+  while split). A dense Qwen4 splits across the cards of one peer group
   (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
   while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
   a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
   linear-attention output gate to SiLU.
 - **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M); by default the largest up to 262144 whose K/V fits the card beside the model - the runtime path sets the whole context's K/V aside on the card at load (about 46 KB a position: 12 GB at 256K, so a 16 GB card gets 256K and keeps fewer experts in VRAM). Linux, NVIDIA (one
-  GPU for the 35B) or one AMD GPU; no Mac engine for it yet.
+  GPU or a split across up to four for the 35B) or one AMD GPU; no Mac engine for it yet.
 - **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
   `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
   high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`
