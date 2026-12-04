@@ -4776,7 +4776,13 @@ struct Engine {
                 // chunk_pictures made; the rows and the map are the block engine's own, set_images gave them to it)
                 if (&M != this) M.map_on = map_on;
                 M.mtp_prompt(toks + i, T, pos);
-                if (&M != this) M.map_on = false;
+                // (the prompt pass ends the block engine's table and rows too - a later draft's positions are cell +
+                // delta, as on one card (this engine's flags end below); a stale table would rotate a draft at a
+                // prompt cell's (t, h, w) or at unwritten ones)
+                if (&M != this) {
+                    M.map_on = false;
+                    M.mtab_now = nullptr;
+                }
                 if (&M != this) CK(cudaSetDevice(dev));
             } else if (mtp_pass) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
