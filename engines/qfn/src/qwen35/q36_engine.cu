@@ -1589,6 +1589,9 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     double cpu_gbs = 12.0;   // the CPU pool's expert rate (GB/s of expert weights read): a share spilled to it costs this
     if (const char* e = std::getenv("SAGUARO_Q36_SPLIT_CPU_GBS")) cpu_gbs = std::max(0.5, std::atof(e));
     const double share = (double) m.top_k / (double) std::max<int64_t>(1, g.n_expert);
+    // (a decode layer's fixed time past its bytes - its ~40 small kernels; 4 T4: ~0.37 ms a layer a row against ~0.22 of
+    // bytes; SAGUARO_Q36_SPLIT_LAYER_MS)
+    const double layer_ms = env_f("SAGUARO_Q36_SPLIT_LAYER_MS", 0.15);
     auto act = [&](int l) { return 0.75 * rest[(size_t) l] + share * ex[(size_t) l]; };   // bytes a decode token reads
     auto fixed = [&](int d) { return (d == 0 ? embd + first_more : 0.0) + (d == n - 1 ? head + mtp : 0.0); };
     // (the placement keeps 768 MiB back on every card - 256 at a fit level - and a zeroed tail after each layer's experts)
@@ -1601,7 +1604,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     auto cost = [&](int d, int a, int b) {   // ms of one decode token over [a, b) on card d
         double gpu = 0, cpu = 0;
         for (int l = a; l < b; ++l) {
-            gpu += act(l) / (bw[(size_t) d] * 1e6);
+            gpu += act(l) / (bw[(size_t) d] * 1e6) + layer_ms;
             cpu += share * ex[(size_t) l] / (cpu_gbs * 1e6);
         }
         return gpu + (1.0 - vram_frac(d, a, b)) * cpu;
