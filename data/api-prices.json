@@ -49,6 +49,14 @@
    "input": 0.075,
    "cached": 0.015,
    "output": 0.3
+  },
+  "qwen4-35b-a3b": {
+   "api": "Qwen Cloud",
+   "openrouter": "qwen/qwen4-35b-a3b",
+   "match": "qwen[-_.]?4[-_.]?35b[-_.]?a3b",
+   "input": 0.06,
+   "cached": 0.003,
+   "output": 0.36
   }
  }
 }
