@@ -203,8 +203,7 @@ float ref_block(int kind, const uint8_t* blk, const uint8_t* aqs) {
 }
 
 void walk_block(int kind, const uint8_t* blk, const uint8_t* aqs, float& acc) {
-    if (kind == dk::KIND_Q8_0) dk::block_q8(blk, aqs, acc);
-    else dk::block_qk(kind, blk, aqs, acc);
+    dk::block_walk(kind, blk, aqs, acc);   // the kernel's own dispatch, not a test-side copy of it
 }
 
 // ---- (3) q81_block against an independent transcription ----

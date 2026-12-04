@@ -177,7 +177,7 @@ __global__ void __launch_bounds__(256) tile_kernel(
         for (int r = 0; r < ROWS_W && warp * ROWS_W + r < nrow; ++r) {
             if (!live) break;
             const uint8_t* wr = base + (int64_t) (row0 + warp * ROWS_W + r) * row_bytes + woff;
-            block_qk(KIND, wr, &stage[buf][lane * NB * Q81_BYTES], acc[r]);
+            block_walk(KIND, wr, &stage[buf][lane * NB * Q81_BYTES], acc[r]);
         }
     }
 

@@ -263,6 +263,15 @@ STRATA_HD inline void block_q8(const uint8_t* blk, const uint8_t* aqs, float& ac
     sub_q8(blk + 2, ld_h(aqs) * ld_h(blk), aqs + 4, acc);
 }
 
+/// The per-block dispatch the tile kernel makes: Q8_0 to `block_q8`, the K-quants and Q5_1 to `block_qk`.  The
+/// CPU test walks through HERE too, so a kernel and a test cannot disagree about it - `block_qk` has no Q8_0
+/// branch on purpose (its Q4_K fall-through read a 34-byte block to blk[143] and 247 bytes past the staged
+/// activation row), and Q8_0 reaching a walk through `supported()`/`Context::run` means the dispatch is live.
+STRATA_HD inline void block_walk(int kind, const uint8_t* blk, const uint8_t* aqs, float& acc) {
+    if (kind == KIND_Q8_0) block_q8(blk, aqs, acc);
+    else block_qk(kind, blk, aqs, acc);
+}
+
 }  // namespace dp4a
 }  // namespace strata::kernels
 
