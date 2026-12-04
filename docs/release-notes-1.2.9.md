@@ -12,8 +12,8 @@ Qwen4 runs on Saguaro: Qwen4-35B-A3B from day one, with pictures and MTP draftin
   computation; on real text our logits track llama.cpp's (a code prompt: the same top token at every position).
 - **Drafting and pictures:** the MTP layer drafts (exact: the same answer as without drafts) and pictures work -
   the picture tower is downloaded with the model.
-- **Not in yet:** context that grows on demand (the K/V is set aside for the whole chosen context at load: 64K by
-  default, longer if the card has room - 1M with elastic memory comes next), the BF16 weights, saved conversations on
+- **Not in yet:** context that grows on demand (the K/V is set aside for the whole chosen context at load: 256K by
+  default on 16 GB cards and larger - int8 K/V and 1M with elastic memory come next), the BF16 weights, saved conversations on
   this model, and a split across several GPUs (next patch).
 
 Based on Project Maya v1.1.90 (as 1.2.8).
