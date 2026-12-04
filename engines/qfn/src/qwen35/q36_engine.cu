@@ -359,6 +359,8 @@ __global__ void k_gemv_f32(const float* W, const float* x, float* y, int n_in, i
     if (lane == 0) y[(size_t) blockIdx.y * n_out + o] = acc;
 }
 unsigned rows8(int n) { return (unsigned) ((n + 7) / 8); }
+/// *p = v, in stream order (a value the host would otherwise stage in a pinned word it may not reuse until the copy ran).
+__global__ void k_set_i32(int32_t* p, int32_t v) { *p = v; }
 /// GDN gate / beta in place for T rows of HV: alpha -> softplus(alpha + dt) * ssm_a, beta -> sigmoid(beta).
 __global__ void k_gdn_gb(float* alpha, const float* dt, const float* ssm_a, float* beta, int HV, int T) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1717,6 +1719,7 @@ bool plan_split(Model& m, const strata::GgufModel& gm, std::string& err) {
     std::vector<Lv> lvs = {{"", c0, false, false, false}};
     if (!(std::getenv("SAGUARO_Q36_SPLIT_FIT") && std::atoi(std::getenv("SAGUARO_Q36_SPLIT_FIT")) == 0)) {
         lvs.push_back({"the attention scores buffer at 64 MB, a 256 MiB reserve", c0, true, true, false});
+        if (!m.split_chunk_forced && c0 > 2048) lvs.push_back({"+ a 2048-token prompt chunk", 2048, true, true, false});
         if (!m.split_chunk_forced && c0 > 1024) lvs.push_back({"+ a 1024-token prompt chunk", 1024, true, true, false});
         if (std::getenv("SAGUARO_Q36_KEEP_PACKED") == nullptr)
             lvs.push_back({"+ no packed Q8_0 decode copies", m.split_chunk_forced ? c0 : std::min(c0, 1024), true, true, true});
@@ -2448,7 +2451,8 @@ struct Engine {
     /// A split's staging (each engine's, before the first forward).
     void split_alloc() {
         const auto& g = m->g;
-        xbuf_bytes = std::max((size_t) tmax * g.hc_dim() * 4, (size_t) kVerify * (g.n_vocab + 1) * 4) + 4096;
+        xbuf_bytes = std::max((size_t) tmax * g.hc_dim() * 4, (size_t) kVerify * (g.n_vocab + 1) * 4) + 4096 +
+                     (size_t) tmax * 4;   // (a prompt chunk's tokens ride along: the MTP block's on the last GPU)
         CK(cudaHostAlloc((void**) &xbuf, xbuf_bytes, cudaHostAllocPortable));
     }
     /// A later GPU's engine before its layers of a forward of T rows: the first engine's per-forward state - the batch
@@ -3797,6 +3801,32 @@ struct Engine {
         }
         return sel_tc_on == 1;
     }
+    /// A prompt chunk's MMQ experts of layer li run without the host sync on their row count: not hybrid (its scores count
+    /// the rows on the host), and every tile width / grid gives the same outputs on every visible GPU (mmq::whole_tiles:
+    /// no stream-k split of a tile along K).  SAGUARO_Q36_MMQ_SYNC=1: the sync as before.
+    std::vector<signed char> mmq_ns;   // per state index: -1 unknown, 0 / 1
+    int32_t* rmax_hint = nullptr;      // pinned, per state index: the rows of the last chunk's busiest expert (a guess)
+    bool mmq_nosync(const Layer& L, size_t li) {
+        static const bool off = [] {
+            const char* v = std::getenv("SAGUARO_Q36_MMQ_SYNC");
+            return v && v[0] == '1';
+        }();
+        if (off || lhy(li)) return false;
+        if (mmq_ns.empty()) {
+            mmq_ns.assign(m->layers.size() + 1, -1);
+            CK(cudaHostAlloc((void**) &rmax_hint, mmq_ns.size() * sizeof(int32_t), cudaHostAllocDefault));
+            std::memset(rmax_hint, 0, mmq_ns.size() * sizeof(int32_t));
+        }
+        signed char& v = mmq_ns[li];
+        if (v < 0) {
+            const int ne = (int) m->g.n_expert;
+            v = MMQ::whole_tiles(L.L.gu_type, 2 * (int64_t) m->g.n_ff, ne) && MMQ::whole_tiles(L.L.d_type, (int64_t) m->g.n_embd, ne)
+                    ? 1 : 0;
+            if (li == 0 || li == m->layers.size())
+                tr(1, "layer %zu: prompt MMQ %s", li, v ? "without a host sync (whole tiles)" : "sized by a host sync");
+        }
+        return v == 1;
+    }
     /// One layer for T rows: x (the residual) += mixer(h); then MoE; x += moe; `hout` = rms(x) * wn (the next norm).
     /// `li` indexes the layer's state; positions *dpos .. + T - 1 (device), p0 the same on the host (eager grids);
     /// `verify`: a verify window - the GDN state is read, not written (commit() writes it for the kept rows).
@@ -4030,12 +4060,24 @@ struct Engine {
             k_route_count<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, rcnt);
             k_route_scan<<<1, 32, 0, st>>>(rcnt, ne, rbounds, rcur, rmax);
             k_route_scatter<<<grid1(n_ent), kThreads, 0, st>>>(ids, (int) n_ent, Kp, rcur, ent_dst, ent_tok, rinv);
-            CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
-            if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
-            CK(cudaStreamSynchronize(st));
-            if (lhy(li))
-                for (int x = 0; x < ne; ++x) hy[li].score[(size_t) x] += h_cnt[li * g.n_expert + x];
-            const int64_t maxr = hpin[10];
+            // the most rows one expert has sizes MMQ's grid and picks its tile width: read back from the device (a host
+            // sync a layer, which held a split's cards to one chunk at a time) - or, where every tile width gives the
+            // same outputs (mmq::whole_tiles), the grid covers T rows (the empty tiles return at once) and the width is
+            // picked for the rows this layer's last chunk had (read back without waiting: only a guess)
+            int64_t maxr = 0, optr = 0;
+            if (mmq_nosync(L, li)) {
+                int32_t& hint = rmax_hint[li];
+                optr = hint > 0 ? std::min<int64_t>(hint, T) : std::min<int64_t>(T, std::max<int64_t>(8, 3 * n_ent / ne));
+                maxr = T;
+                CK(cudaMemcpyAsync(&hint, rmax, 4, cudaMemcpyDeviceToHost, st));
+            } else {
+                CK(cudaMemcpyAsync(hpin + 10, rmax, 4, cudaMemcpyDeviceToHost, st));
+                if (lhy(li)) CK(cudaMemcpyAsync(h_cnt + li * g.n_expert, rcnt, (size_t) ne * 4, cudaMemcpyDeviceToHost, st));
+                CK(cudaStreamSynchronize(st));
+                if (lhy(li))
+                    for (int x = 0; x < ne; ++x) hy[li].score[(size_t) x] += h_cnt[li * g.n_expert + x];
+                maxr = hpin[10];
+            }
             pmk(kPrMoeMmq);
             const uint8_t* wbase = lhy(li) ? stream_take((int) li) : L.blobs;
             tr(3, "layer %zu (%d rows): MMQ quantize (%lld entries, at most %lld rows an expert)", li, T, (long long) n_ent,
@@ -4044,6 +4086,7 @@ struct Engine {
             MMQ::Product gu;
             gu.w = wbase; gu.type = L.L.gu_type; gu.w_rows = 2 * FF; gu.w_cols = N; gu.expert_bytes = L.stride;
             gu.n = ne; gu.xq = mq_x; gu.bounds = rbounds; gu.ids = ident; gu.total_rows = n_ent; gu.max_rows = maxr;
+            gu.opt_rows = optr;
             gu.dst = mq_gu; gu.ld_dst = 2 * FF;
             tr(3, "layer %zu (%d rows): MMQ gate+up (type %d)", li, T, L.L.gu_type);
             mctx->run(gu, st);
@@ -4053,7 +4096,7 @@ struct Engine {
             MMQ::Product dn;
             dn.w = wbase + L.L.down_off; dn.type = L.L.d_type; dn.w_rows = N; dn.w_cols = FF;
             dn.expert_bytes = L.stride; dn.n = ne; dn.xq = mq_hq; dn.bounds = rbounds; dn.ids = ident;
-            dn.total_rows = n_ent; dn.max_rows = maxr; dn.dst = eparts; dn.ld_dst = N;
+            dn.total_rows = n_ent; dn.max_rows = maxr; dn.opt_rows = optr; dn.dst = eparts; dn.ld_dst = N;
             tr(3, "layer %zu (%d rows): MMQ down (type %d)", li, T, L.L.d_type);
             mctx->run(dn, st);
             tr(3, "layer %zu (%d rows): the shared expert, the combine", li, T);
@@ -4143,7 +4186,11 @@ struct Engine {
             });
             Engine* prev = this;
             for (Engine* P : parts) {
-                handoff(*prev, *P, {{prev->x, P->x, (size_t) T * g.hc_dim() * 4}, {prev->pos0, P->pos0, 4}});
+                if (prompt_chunk)   // (a prompt chunk: its tokens too - the MTP block's input on the last GPU)
+                    handoff(*prev, *P, {{prev->x, P->x, (size_t) T * g.hc_dim() * 4}, {prev->pos0, P->pos0, 4},
+                                        {prev->tok, P->tok, (size_t) T * 4}});
+                else
+                    handoff(*prev, *P, {{prev->x, P->x, (size_t) T * g.hc_dim() * 4}, {prev->pos0, P->pos0, 4}});
                 P->part_begin(*this, T);
                 P->mtab_now = mtab_now ? P->d_mtab : nullptr;   // (a picture prompt's positions on this GPU too)
                 const bool last = P == parts.back();
@@ -4175,7 +4222,7 @@ struct Engine {
                 return;
             }
             if (heads > 0) handoff(*prev, *this, {{prev->pick, pick, (size_t) heads * 4}});
-            else wait_for(*prev, *this);
+            else if (!read_pipe) wait_for(*prev, *this);   // (a pipelined read: the first GPU goes on with its next chunk)
             CK(cudaSetDevice(dev));
             return;
         }
@@ -4647,11 +4694,9 @@ struct Engine {
 
     /// q4: the MTP block over a prompt chunk of T rows at cells p .. (this engine: the one with the block, its x the chunk's
     /// residual rows after the trunk): its K / V written, hlast the chunk's last residual row.
-    void mtp_prompt(const int32_t* toks, int T, int64_t p) {
-        if (hpin[1] != (int32_t) p) {   // (a split's last GPU: its pinned word, reused)
-            CK(cudaStreamSynchronize(st));
-            hpin[1] = (int32_t) p;
-        }
+    /// The chunk's tokens are in this engine's `tok` (the first engine's own; a split hands them to the last GPU with the
+    /// residual), its positions set in stream order: no host wait, so the next chunk's first GPU goes on meanwhile.
+    void mtp_prompt(int T, int64_t p) {
         tr(1, "prompt chunk at cell %lld (%d rows): the MTP block", (long long) p, T);
         // q4 seeds: hlast, then the chunk's residual rows 0 .. T - 2 straight from x (read before the block writes
         // x; its last row is kept aside first: the next hlast)
@@ -4660,8 +4705,8 @@ struct Engine {
         // seeds kept aside in xseed4 (the block overwrites x)
         const int piece = (use_mmq && !mtp_mmq && T > kGemmT) ? mtp_piece() : T;
         if (piece >= T) {
-            CK(cudaMemcpyAsync(tok_m, toks, (size_t) T * 4, cudaMemcpyHostToDevice, st));
-            CK(cudaMemcpyAsync(pos0_m, hpin + 1, 4, cudaMemcpyHostToDevice, st));
+            CK(cudaMemcpyAsync(tok_m, tok, (size_t) T * 4, cudaMemcpyDeviceToDevice, st));
+            k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) p);
             forward_mtp(T, p, hlast, false, false, 1, x);
         } else {
             if (!xseed4) {
@@ -4671,10 +4716,8 @@ struct Engine {
             CK(cudaMemcpyAsync(xseed4, x, (size_t) T * SW * 4, cudaMemcpyDeviceToDevice, st));
             for (int c0 = 0; c0 < T; c0 += piece) {
                 const int n = std::min(piece, T - c0);
-                CK(cudaStreamSynchronize(st));   // (the pinned word is reused)
-                hpin[12] = (int32_t) (p + c0);
-                CK(cudaMemcpyAsync(tok_m, toks + c0, (size_t) n * 4, cudaMemcpyHostToDevice, st));
-                CK(cudaMemcpyAsync(pos0_m, hpin + 12, 4, cudaMemcpyHostToDevice, st));
+                CK(cudaMemcpyAsync(tok_m, tok + c0, (size_t) n * 4, cudaMemcpyDeviceToDevice, st));
+                k_set_i32<<<1, 1, 0, st>>>(pos0_m, (int32_t) (p + c0));
                 // row q's seed: the residual of row q - 1 (hlast for the chunk's first row)
                 if (c0 == 0) forward_mtp(n, p, hlast, false, false, 1, xseed4);
                 else forward_mtp(n, p + c0, xseed4 + (size_t) (c0 - 1) * SW, false, false);
@@ -4729,10 +4772,26 @@ struct Engine {
             on_chunk(1);
             return 1;
         }
+        // a split pipelines the read: a chunk's last GPU hands nothing back to the first, which starts the next chunk as soon
+        // as its own layers of this one are done (chunk c + 1 on GPU 0 while chunk c is on GPU 1 ...).  Each GPU's work stays
+        // in its stream's order and a hand-off holds the GPU before it until the copy is taken (got), so a GPU is at most a
+        // chunk ahead of the next; the host waits for the first GPU only.  The read's end (and a cut) waits for every GPU.
+        // SAGUARO_Q36_READ_PIPE=0: every chunk through every GPU before the next (as before).
+        static const bool pipe_env = [] {
+            const char* v = std::getenv("SAGUARO_Q36_READ_PIPE");
+            return !(v && v[0] == '0');
+        }();
+        const bool piped = pipe_env && !parts.empty() && m->q4;
+        auto settle = [&] {   // (every GPU done with the read: what callers read or copy next is in place)
+            if (!piped) return;
+            wait_for(tail(), *this);
+            CK(cudaSetDevice(dev));
+            CK(cudaStreamSynchronize(st));
+        };
         for (int64_t i = 0; i < n; i += tmax) {
             const int T = (int) std::min<int64_t>(tmax, n - i);
             need(cur, pos + T);
-            CK(cudaStreamSynchronize(st));
+            CK(cudaStreamSynchronize(st));   // (the first GPU's: its pinned staging is free again)
             if (prof.on)
                 for (Engine* P : all_engines()) P->prof_chunk = true;
             hpin[1] = (int32_t) pos;
@@ -4742,7 +4801,11 @@ struct Engine {
             ple_stage(toks + i, T);
             chunk_pictures(pos, T);
             tr(1, "prompt chunk at cell %lld (%d rows): the main model", (long long) pos, T);
+            prompt_chunk = true;
+            read_pipe = piped && i + T < n;
             forward(T, pos, i + T == n ? 1 : 0, false, false);
+            read_pipe = false;
+            prompt_chunk = false;
             // (SAGUARO_Q36_MTP_NO_PROMPT=1, a bisection switch: no MTP pass over the prompt - drafts then attend to stale
             // MTP K/V, fewer are accepted; the text is the same)
             static const bool no_mtp_prompt = std::getenv("SAGUARO_Q36_MTP_NO_PROMPT") != nullptr;
@@ -4755,7 +4818,7 @@ struct Engine {
             if (mtp_pass && m->q4) {
                 Engine& M = mtp_eng();   // (a split: the last GPU, whose x holds the chunk's residual rows)
                 if (&M != this) CK(cudaSetDevice(M.dev));
-                M.mtp_prompt(toks + i, T, pos);
+                M.mtp_prompt(T, pos);   // (on the last GPU's stream, after its layers of this chunk)
                 if (&M != this) CK(cudaSetDevice(dev));
             } else if (mtp_pass) {
                 // seeds: h_{q-1} for each row q: hlast, then this chunk's rows 0 .. T - 2 (in `y`, free here)
@@ -4784,10 +4847,12 @@ struct Engine {
             mtab_now = nullptr;
             map_on = false;
             if (!on_chunk(i + T)) {
+                settle();
                 if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
                 return i + T;
             }
         }
+        settle();
         if (m->hybrid && !read_goes_on) rebalance(hybrid_swaps_after_prompt);
         return n;
     }
@@ -4830,6 +4895,8 @@ struct Engine {
     };
     std::vector<Lane> lanes;
     PipeOut* pipe = nullptr;          // forward(): this window is a lane's
+    bool prompt_chunk = false;        // forward(): a prompt chunk (process): a split hands its tokens on too
+    bool read_pipe = false;           // forward(): a pipelined read's chunk before its last: no wait back on the first GPU
     void pipe_init(int n) {
         const auto& g = m->g;
         lanes.resize((size_t) n);
@@ -6424,6 +6491,9 @@ struct Serve {
     // decode windows of the other slots between two chunks of a prompt read: SAGUARO_Q36_READ_WINDOWS (default 1; a chunk
     // takes ~0.15 s at 512 tokens, a window ~0.012 s: more windows give the decoding slots more of the time a read takes)
     int read_windows = 1;
+    // beside a read, the decoding slots' windows take at least this share of a chunk's time (SAGUARO_Q36_READ_SHARE, 0 .. 4:
+    // 0 = read_windows windows a chunk only, the old rule)
+    double read_share = 0.25;
 
     // ---- saved conversations: per session its restore points (host RAM; the cells below them are the session's own)
     // and the folder file its turns append to; the RAM cache of displaced conversations; the --session-dir folder
@@ -6469,6 +6539,7 @@ struct Serve {
 
     explicit Serve(Engine& e, const SaveOpts& so = {}) : E(e), slots((size_t) e.n_sess), sx((size_t) e.n_sess), o(so) {
         if (const char* v = std::getenv("SAGUARO_Q36_READ_WINDOWS")) read_windows = std::max(0, std::min(64, std::atoi(v)));
+        if (const char* v = std::getenv("SAGUARO_Q36_READ_SHARE")) read_share = std::max(0.0, std::min(4.0, std::atof(v)));
         if (o.cache_mib < 0) {   // QFN's rule: from the RAM free now that the model is loaded, up to 8192
             const long long fr = host_free_mib();
             o.cache_mib = fr < 0 ? 4096 : std::min<int64_t>(8192, fr / 2);
@@ -7699,6 +7770,7 @@ struct Serve {
         // server sends the prompt again later: it goes on from there (QFN's #656 give-way)
         int yielded = -1;
         yield_want.store(-1);
+        auto t_chunk = Clock::now();   // (the read's own time since the last decode windows: the share's base)
         auto give_way = [&](int ys, int64_t done) -> bool {
             const int64_t at = (int64_t) reuse + done;
             const char* why = nullptr;
@@ -7732,9 +7804,17 @@ struct Serve {
                 if (n_active > 0 && done < fresh) {
                     poll_control();
                     const auto tw = Clock::now();
-                    // the slots decoding go on between a read's chunks (the last chunk's
-                    for (int w = 0; w < read_windows && n_active > 0; ++w) window();   // logits must stay for the first token)
+                    // the slots decoding go on between a read's chunks (the last chunk's logits must stay for the first
+                    // token): read_windows windows at least, and more until they had read_share of the time the chunk took
+                    // (one window a chunk left them a token every few seconds beside a long read)
+                    const double chunk_ms = std::max(0.0, ms_since(t_chunk));
+                    int w = 0;
+                    while (n_active > 0 && (w < read_windows || ms_since(tw) < read_share * chunk_ms) && w < 256) {
+                        window();
+                        ++w;
+                    }
                     beside_ms += ms_since(tw);
+                    t_chunk = Clock::now();
                 } else {
                     poll_control();
                 }
@@ -8220,10 +8300,12 @@ int strata::qwen35::run(int argc, char** argv) {
         m.split_ctx = ctx;
         m.split_kv_res = kv_resident;
         m.split_sess = std::max(1, batch);
-        m.split_chunk = chunk > 0 ? chunk : (batch > 1 ? 1024 : 2048);   // (auto on a MoE split: see the chunk rule below)
+        // (auto on a MoE split: 4096, plan_split's fit levels step it down to 2048, 1024, 512 where the experts would not fit;
+        // the decoding slots beside a read keep their share of its time by Serve::read_share, not by a small chunk)
+        m.split_chunk = chunk > 0 ? chunk : 4096;
         m.split_chunk_forced = chunk > 0;
         if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) {
-            m.split_chunk = std::max(256, std::min(4096, std::atoi(cv)));
+            m.split_chunk = std::max(256, std::min(8192, std::atoi(cv)));
             m.split_chunk_forced = true;
         }
     }
@@ -8246,7 +8328,7 @@ int strata::qwen35::run(int argc, char** argv) {
     Engine E;
     E.use_graph = graph;
     const bool moe_split = m.n_split > 1 && !m.g.is_dense();
-    if (chunk == 0 && moe_split) chunk = m.split_chunk;   // (the chunk the split was planned for: 2048, 1024 with --batch)
+    if (chunk == 0 && moe_split) chunk = m.split_chunk;   // (the chunk the split was planned for: 4096 or its fit level)
     if (chunk == 0) {
         // auto: the largest chunk (4096 .. 1024) that fits beside every expert in VRAM; 2048 when they will not all fit (a prompt chunk streams every layer's
         // experts over PCIe once, so a bigger chunk pays that once for more tokens)
@@ -8276,7 +8358,8 @@ int strata::qwen35::run(int argc, char** argv) {
             // a bigger prompt chunk feeds the MMQ expert kernels more rows per expert (R9700, UD-Q4_K_XL, pp4096: 512 3390, 1024
             // 4495, 2048 5353, 4096 5750 tok/s): the largest that fits beside the experts.  Its buffers grow by about 0.5 MiB per
             // token (measured 0.47: 1.66 GiB more at 4096 than at 512), the sessions' K / V caches by 50 KB per cell and session.
-            // With several slots a long prompt would hold the other slots' windows for a whole chunk: 1024 at most there.
+            // With several slots the decoding ones keep their share of a long read's time (Serve::read_share) - the chunk
+            // follows the VRAM there too (it was 1024 at most).
             // (measured on a 32 GB R9700 at 8192 cells, 512 chunk: 1.77 GiB of buffers + K / V; the free room after init must still hold
             // every expert and the 0.77 GiB reserve, or place_experts gives the packed decode copies back - slower decode - or goes hybrid)
             const int ns = std::max(1, batch);
@@ -8285,7 +8368,8 @@ int strata::qwen35::run(int argc, char** argv) {
             const double kv_shared = 5120.0;
             const double k16c = m.q4 ? (double) std::min<long long>(ctx, m.g.idx_top_k + m.g.idx_block - 1) : (double) ctx;
             const double sess_extra = std::max(0.0, hold + k16c * kv_shared - 8192.0 * (45056.0 + kv_shared));
-            const int cap = ns > 1 ? 1024 : 4096;
+            const int cap = 4096;
+            (void) ns;
             for (int c : {4096, 2048, 1024})
                 if (c <= cap && (double) experts + 2.75 * GiB + (double) (c - 512) * 0.5 * 1048576.0 + sess_extra <= (double) fr_raw) {   // (no give-back of the packed decode copies for a bigger chunk)
                     chunk = c;
@@ -8297,7 +8381,7 @@ int strata::qwen35::run(int argc, char** argv) {
             const double fr_gib = (double) fr / GiB;
             chunk = fr_gib >= 7.5 ? 2048 : fr_gib >= 5.5 ? 1024 : 512;
         }
-        if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) chunk = std::max(256, std::min(4096, std::atoi(cv)));   // force a chunk (512: the old default)
+        if (const char* cv = std::getenv("SAGUARO_Q36_CHUNK")) chunk = std::max(256, std::min(8192, std::atoi(cv)));   // force a chunk (512: the old default)
         if (std::getenv("SAGUARO_Q36_PLACE_DEBUG"))
             std::fprintf(stderr, "saguaro q36: chunk rule: free %.2f GiB (raw %.2f, with %.2f packed), main experts %.2f GiB, chunk %d\n",
                          fr / 1073741824.0, fr_raw / 1073741824.0, packed / 1073741824.0, experts / 1073741824.0, chunk);

@@ -2533,7 +2533,7 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_KV` | int8 on Qwen4 | the K/V format: `f32` (the fp32 reference), `int8` (the default: a float scale per `SAGUARO_Q36_KV_GROUP` values), `f32q` or `k16`. `f32` rounds differently than int8: it changes the answers |
 | `SAGUARO_Q36_KV_RESIDENT` | 0 | the environment form of `--kv-resident N` |
 | `SAGUARO_Q36_KV_HOLD` | the cells that fit in 35 % of a card | the K/V cells kept in VRAM at load (the rest of the context grows into what is kept back as conversations fill) |
-| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 4096; the environment form of `--chunk`) |
+| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 8192; the environment form of `--chunk`) |
 | `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
 | `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
 | `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |

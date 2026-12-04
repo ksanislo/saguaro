@@ -75,6 +75,10 @@ struct Product {
     const int32_t* bounds = nullptr;
     const int32_t* ids = nullptr;
     int64_t total_rows = 0, max_rows = 0;
+    /// > 0: the rows the tile width is chosen for (llama.cpp's ncols_opt), the grid still covering max_rows - a host-side
+    /// guess when max_rows is only an upper bound (the expert's empty tiles return at once).  The outputs are the same for
+    /// any width only where whole_tiles() says so; 0: max_rows.
+    int64_t opt_rows = 0;
     float* dst = nullptr;
     int64_t ld_dst = 0;
     const float* y_scale = nullptr;     ///< NVFP4 w4a4: the per-row activation scales (fp4_activations)
