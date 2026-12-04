@@ -426,9 +426,10 @@ def read_ref_logits(path) -> tuple[list[list[float]], dict]:
             n_rows, n_vocab, shape = a, v, s
             break
     if not n_vocab:
-        raise SystemExit(f"vs_llamacpp: {path}: no logits header found in {b.size} floats - pass --ref-shape "
-                         f"rows_x_vocab (or vocab_x_rows) and tell the report; a llama-perplexity base file "
-                         f"should start with (n_rows, n_vocab) or (n_vocab, n_rows) as two integers")
+        raise SystemExit(f"vs_llamacpp: {path}: no logits header found in {b.size} floats - a llama-perplexity "
+                         f"base file should start with (n_rows, n_vocab) or (n_vocab, n_rows) as two integers "
+                         f"(u64 or u32); if this build writes another header, say so in the report and extend "
+                         f"the sniff here")
     off = 4 if shape.startswith("u64") else 2     # the header's own size in float32 words
     if b.size < off + n_rows * n_vocab:           # a short file: score the rows it really holds
         n_rows = (b.size - off) // n_vocab
@@ -468,13 +469,11 @@ def parse_ppl_stdout(text: str) -> dict:
     out = {}
     for line in text.splitlines():
         m = PPL_LINE.search(line)
-        if m and ("all" in line or "average" in line or out.get("ppl_lines", 0) >= 0):
-            out["ppl"] = float(m.group(1))
+        if m:
+            out["ppl"] = float(m.group(1))            # the last PPL line wins: the average line comes last
         m = KLD_LINE.search(line)
         if m:
             out["kld_nats_per_token"] = float(m.group(1))
-        if m or ("PPL" in line and "token" in line):
-            out["ppl_lines"] = out.get("ppl_lines", 0) + 1
     return out
 
 
