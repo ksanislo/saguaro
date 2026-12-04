@@ -353,6 +353,7 @@ def fixed_set_sources(rep: int) -> tuple[str, str, str, str]:
             + rd("engines/qfn/src/kernels/cuda/qsa_select.cu", 1700, 1800) + "\n"
             + rd("serve/server.py", 1, 282) + rd("serve/server.py", 286, 320))
     docs = rd("docs/SETTINGS.md", 2187, 2400)
+    code, docs = code.replace("<|", "< |"), docs.replace("<|", "< |")   # (repo files change: keep them marker-free)
     return bodies, code, docs, chat
 
 
