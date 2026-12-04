@@ -2067,11 +2067,14 @@ bool load(const std::string& path, Model& m, std::string& err, bool want_mtp, co
         m.hch_down = lin("output_hc_down.weight", H, g.hc_lr);
         m.hch_up = lin("output_hc_up.weight", g.hc_lr, H);
         m.head = mat(gm.find("output.weight") ? "output.weight" : "token_embd.weight");
-        // SAGUARO_Q36_HEAD_SPLIT=f (a split, P2P between the last two GPUs): the GPU before the last computes the head's
-        // first f of the rows beside the last one's rest (a copy of them there; the last keeps the whole head for drafts)
-        if (const char* hv = std::getenv("SAGUARO_Q36_HEAD_SPLIT"); hv && m.n_split > 1 && m.peer_ok(m.n_split - 2, m.n_split - 1) &&
-                                                                     m.peer_ok(m.n_split - 1, m.n_split - 2)) {
-            const double f = std::atof(hv) > 0 && std::atof(hv) < 1 ? std::atof(hv) : 0.5;
+        // the head split (a split, P2P between the last two GPUs; on by default - 4 T4: solo +4.5 %, batch 4 in 4 lanes
+        // +19 %): the GPU before the last computes the head's first f of the rows beside the last one's rest (a copy of
+        // them there; the last keeps the whole head for drafts).  SAGUARO_Q36_HEAD_SPLIT unset or empty: f = 0.5; 0: off;
+        // a fraction in (0, 1): that f
+        const char* hv = std::getenv("SAGUARO_Q36_HEAD_SPLIT");
+        const double hf = (hv == nullptr || *hv == 0) ? 0.5 : std::atof(hv);
+        if (hf > 0 && hf < 1 && m.n_split > 1 && m.peer_ok(m.n_split - 2, m.n_split - 1) && m.peer_ok(m.n_split - 1, m.n_split - 2)) {
+            const double f = hf;
             const int V = (int) m.head.n_out;
             const int v1 = (int) ((int64_t) (V * f) / 256 * 256);
             const size_t rb = row_bytes(m.head.type, m.head.n_in);
@@ -8399,7 +8402,10 @@ int strata::qwen35::run(int argc, char** argv) {
         // pipelined windows: up to one lane a GPU (SAGUARO_Q36_PIPE=n lanes, 0: off), each GPU's part of a lane's window a
         // graph (SAGUARO_Q36_PIPE_GRAPHS=0: eager)
         const char* v = std::getenv("SAGUARO_Q36_PIPE");
-        E.pipe_lanes = std::max(0, std::min(v ? std::atoi(v) : std::min(2, m.n_split), E.n_sess));   // (2 lanes: 1.35x vs 1.20 with 4 at batch 4)
+        // (4 T4, batch 4: with the head split 4 lanes of 1 1.37x, 2 of 2 1.34x; without it 2 of 2 1.35x, 4 of 1 1.20x - the
+        // last GPU's head paced 4 lanes; batch 8 in 2 lanes of 4: 1.58x)
+        const int dflt = m.head_lo.d ? 4 : 2;
+        E.pipe_lanes = std::max(0, std::min(v && *v ? std::atoi(v) : std::min(dflt, m.n_split), E.n_sess));
         if (E.pipe_lanes == 1) E.pipe_lanes = 0;
         const char* pg = std::getenv("SAGUARO_Q36_PIPE_GRAPHS");
         const bool on = graph && !(pg && std::atoi(pg) == 0);
