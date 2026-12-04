@@ -9,6 +9,15 @@ serve/server.py on a spare port, then OpenAI requests with synthetic PNGs made h
   followup    the "42" conversation continued in text ("add 8 to it") -> 50 (the text position after the picture)
   text        a plain text question beside the pictures still answers (Paris)
 
+and, with --saves (a config with --session-dir), a picture conversation saved and read back:
+
+  disk        a long picture conversation ("42" after a filler system message), the server restarted, the follow-up
+              ("add 8"): the log's read-back from disk, nearly all of it reused, 50; the same follow-up with another
+              picture ("24") reuses nothing past the picture's start
+  save        the engine's own SAVE / RESTORE on its line protocol (vision-qfn's rows, the tokenizer's ids): the
+              conversation SAVEd, a new engine RESTOREs it - another picture reuses nothing past it, the same one
+              nearly all, and the answer stays right
+
 and, with --xcheck (after the server has stopped, the card free again), the logits cross-check against llama.cpp
 master on CPU: tools/qwen4/llm_mtmd_logits_dump.cpp reads the "42" picture with llama.cpp's mtmd, decodes the prompt
 and N greedy tokens and writes the prompt ids, the picture's rows and its logits; strata-q36 then reads the same ids
@@ -17,7 +26,7 @@ half runs on the CPU only and is cached in --xcheck-work (--xcheck-llama-only ru
 
     vision_smoke.py --gguf SHARD1.gguf --mmproj mmproj-F16.gguf [--gpu 0] [--port 8092] [--vision-exe vision-qfn]
                     [--vision-gpu N] [--xcheck] [--q36 build/strata-q36] [--dry-run]
-    vision_smoke.py --config saguaro-qwen4-35b-a3b-ud-iq3_xxs-metal.json [--port 8092]
+    vision_smoke.py --config saguaro-qwen4-35b-a3b-ud-iq3_xxs-metal.json [--port 8092] [--saves]
                     (a setup-written config as it is - the Mac's saguaro-qwen4-metal with its vision-qfn - on the
                     spare port, its log and saved conversations in the work folder)
 
@@ -27,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import re
 import json
 import os
 import pathlib
@@ -151,6 +161,203 @@ def check_text(port: int, ctx: dict):
     return "Paris" in a, repr(a)
 
 
+# ---------------------------------------------------------------------------------------------- saved picture conversations
+FILLER = ("You are a careful assistant who reads pictures closely. " + " ".join(
+    f"Note {i}: answers are short, exact and in plain words; numbers are written as digits, never spelled out."
+    for i in range(1, 61)))
+ASK_NUM = "What number is written in this picture? Answer with the number only."
+ASK_ADD = "Add 8 to that number. Answer with the number only."
+READS = re.compile(r"prompt (\d+) tokens = (\d+) reused \+ (\d+) read")
+
+
+def pic_conv(img: bytes, first: str | None = None) -> list:
+    msgs = [{"role": "system", "content": FILLER}, with_picture(img, ASK_NUM)]
+    if first is not None:
+        msgs += [{"role": "assistant", "content": first}, {"role": "user", "content": ASK_ADD}]
+    return msgs
+
+
+def reads_after(log: pathlib.Path, anchor: str, start: int = 0, wait_s: float = 15.0) -> tuple:
+    """The engine's (prompt, reused, read) of each request after `anchor` (from `start`) in its log, and where the
+    text ends; waits for one at least (the engine writes its line after the answer went out)."""
+    end = time.time() + wait_s
+    while True:
+        text = log_since(log, 0)
+        at = text.find(anchor, start) if anchor else start
+        got = [tuple(map(int, m)) for m in READS.findall(text[at:])] if at >= 0 else []
+        if got or time.time() > end:
+            return got, len(text)
+        time.sleep(0.5)
+
+
+def log_since(log: pathlib.Path, mark: int) -> str:
+    data = log.read_bytes() if log.exists() else b""
+    return (data[mark:] if len(data) >= mark else data).decode("utf-8", "replace")
+
+
+def tokenizer(cfg: dict):
+    sys.path.insert(0, str(ROOT / "tools"))
+    import strata_tokenizer as ST
+    return ST.Tokenizer.from_dir(cfg["tokenizer"])
+
+
+def pic_start(tok) -> int:
+    """The picture's first cell in pic_conv's prompt (the system turn, then the user turn's <|vision_start|>)."""
+    return len(tok.encode(f"<|im_start|>system\n{FILLER}<|im_end|>\n<|im_start|>user\n<|vision_start|>",
+                          parse_special=True))
+
+
+def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
+    """Turn 1 on a running server, its restart, then the follow-ups (same picture, another)."""
+    first = answer(chat(a.port, pic_conv(digits_png()), max_tokens=32, **THINK_OFF))
+    time.sleep(3)   # (the turn's save is written in the background)
+    stop()
+    t0 = time.time()
+    start()
+    load_s = time.time() - t0
+    t1 = time.time()
+    same = answer(chat(a.port, pic_conv(digits_png(), first), max_tokens=32, **THINK_OFF))
+    same_s = time.time() - t1
+    # (the restarted server may begin its log again: from its read-back line on)
+    r1, mark2 = reads_after(log, "read back a saved conversation")
+    text = log_since(log, 0)
+    at = text.rfind("read back a saved conversation")
+    back = [text[at:].splitlines()[0].strip()] if at >= 0 else []
+    t2 = time.time()
+    other = answer(chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF))
+    other_s = time.time() - t2
+    r2, _ = reads_after(log, "", mark2)
+    pic_at = pic_start(tokenizer(cfg))
+    ok = ("42" in first and "50" in same and bool(back) and len(r1) == 1 and r1[0][1] >= r1[0][0] - 64
+          and len(r2) == 1 and r2[0][1] <= pic_at and bool(other))
+    return ok, (f"turn 1 {first!r}; restart {load_s:.0f} s; {back[0] if back else 'NO read-back line'}; same picture: "
+                f"prompt {r1[0][0] if r1 else '?'} = {r1[0][1] if r1 else '?'} reused + {r1[0][2] if r1 else '?'} read, "
+                f"{same!r} ({same_s:.1f} s); another picture: {r2[0][1] if r2 else '?'} reused (picture at {pic_at}), "
+                f"{other!r} ({other_s:.1f} s)")
+
+
+class LineEngine:
+    """saguaro-qwen4-metal on its line protocol: GENI, SAVE / RESTORE, QUIT."""
+
+    def __init__(self, cfg: dict, log: pathlib.Path, timeout: float):
+        args = list(cfg["args"])
+        if "--session-dir" in args[:-1]:   # (SAVE / RESTORE alone: no folder)
+            i = args.index("--session-dir")
+            del args[i:i + 2]
+        self.log = open(log, "a")
+        self.p = subprocess.Popen([cfg["exe"], "--serve", *args], cwd=cfg.get("cwd") or None, stdin=subprocess.PIPE,
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
+                                  env=dict(os.environ, **(cfg.get("env") or {})))
+        end = time.time() + timeout
+        while time.time() < end:
+            line = self.p.stdout.readline()
+            if not line:
+                raise RuntimeError(f"the engine ended before READY (see {log})")
+            if line.startswith("READY"):
+                return
+        raise RuntimeError("no READY in time")
+
+    def cmd(self, line: str, want: tuple) -> list:
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+        out = []
+        while True:
+            x = self.p.stdout.readline()
+            if not x:
+                raise RuntimeError("the engine ended")
+            out.append(x.rstrip("\n"))
+            if x.startswith(want) or x.startswith(("ERR", "SERR")):
+                return out
+
+    def geni(self, sve: pathlib.Path, ids: list, n: int = 24) -> tuple:
+        out = self.cmd(f"GENI {n} {sve} " + ",".join(map(str, ids)), ("DONE",))
+        if not out[-1].startswith("DONE"):
+            raise RuntimeError(out[-1])
+        toks = [int(x.split()[1]) for x in out if x.startswith("T ")]
+        return toks, int(out[-1].split()[8])
+
+    def quit(self):
+        try:
+            self.p.stdin.write("QUIT\n")
+            self.p.stdin.flush()
+            self.p.wait(timeout=120)
+        except Exception:   # noqa: BLE001
+            self.p.kill()
+            self.p.wait()
+        self.log.close()
+
+
+def check_save(a, cfg: dict, work: pathlib.Path) -> tuple:
+    """SAVE in one engine, RESTORE in the next: the pictures decide what is reused."""
+    tok = tokenizer(cfg)
+    v = cfg["vision"]
+    vargs = [v["exe"], "--mmproj", v["mmproj"], "--model", v["model"]] + (["--gpu"] if v.get("gpu") else []) + \
+        ["--max-tokens", str(v.get("max_tokens", 1024))] + (["--no-pad-resize"] if v.get("no_pad_resize") else [])
+    sves = {}
+    with open(work / "vision.log", "a") as vlog:
+        vp = subprocess.Popen(vargs, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vlog, text=True, bufsize=1)
+        try:
+            while not (vp.stdout.readline() or "READY").startswith("READY"):
+                pass
+            for name in ("42", "24"):
+                png_path, sve = work / f"digits-{name}.png", work / f"digits-{name}.sve"
+                png_path.write_bytes(digits_png(name))
+                vp.stdin.write(f"ENC {png_path} {sve}\n")
+                vp.stdin.flush()
+                r = vp.stdout.readline().split()
+                if not r or r[0] != "OK":
+                    raise RuntimeError(f"vision-qfn: {' '.join(r)}")
+                sves[name] = (sve, int(r[1]))
+        finally:
+            vp.stdin.write("QUIT\n")
+            vp.stdin.flush()
+            vp.wait(timeout=60)
+
+    def prompt(n_pad: int, first: str | None = None) -> list:
+        pic = "<|vision_start|>" + "<|image_pad|>" * n_pad + "<|vision_end|>"
+        t = f"<|im_start|>system\n{FILLER}<|im_end|>\n<|im_start|>user\n{pic}{ASK_NUM}<|im_end|>\n"
+        if first is not None:
+            t += f"<|im_start|>assistant\n{first}<|im_end|>\n<|im_start|>user\n{ASK_ADD}<|im_end|>\n"
+        return tok.encode(t + "<|im_start|>assistant\n<think>\n\n</think>\n\n", parse_special=True)
+
+    sve42, n42 = sves["42"]
+    sve24, n24 = sves["24"]
+    if n42 != n24:
+        raise RuntimeError(f"the two pictures differ in size ({n42} vs {n24} rows)")
+    p1 = prompt(n42)
+    pad = tok.encode("<|image_pad|>", parse_special=True)[0]
+    pic_at = p1.index(pad)
+    path = work / "pic-conv.q4mconv"
+    log = work / "engine.log"
+    e = LineEngine(cfg, log, a.load_timeout)
+    try:
+        t1, _ = e.geni(sve42, p1)
+        first = tok.decode([t for t in t1 if t not in (248046, 248044)]).strip()
+        t0 = time.time()
+        saved = e.cmd(f"SAVE {path}", ("SAVED",))[-1]
+        save_s = time.time() - t0
+    finally:
+        e.quit()
+    e = LineEngine(cfg, log, a.load_timeout)
+    try:
+        p2 = prompt(n42, first)
+        restored = e.cmd(f"RESTORE {path}", ("RESTORED",))[-1]
+        _, reuse_other = e.geni(sve24, p2)
+        restored2 = e.cmd(f"RESTORE {path}", ("RESTORED",))[-1]
+        t0 = time.time()
+        t2, reuse_same = e.geni(sve42, p2)
+        same_s = time.time() - t0
+        second = tok.decode([t for t in t2 if t not in (248046, 248044)]).strip()
+    finally:
+        e.quit()
+    held = int(saved.split()[1]) if saved.startswith("SAVED") else -1
+    ok = (saved.startswith("SAVED") and restored.startswith("RESTORED") and restored2.startswith("RESTORED") and
+          "42" in first and reuse_other <= pic_at and reuse_same >= max(pic_at + n42, len(p2) - 64) and "50" in second)
+    return ok, (f"turn 1 {first!r}, {saved} ({save_s:.1f} s); new engine: {restored}; another picture reused "
+                f"{reuse_other} (picture at {pic_at}); {restored2}; same picture reused {reuse_same} of {len(p2)} "
+                f"(held {held}), {second!r} ({same_s:.1f} s)")
+
+
 # ---------------------------------------------------------------------------------------------- the llama.cpp cross-check
 def build_dump(work: pathlib.Path, llama: pathlib.Path) -> pathlib.Path:
     """llm_mtmd_logits_dump against llama.cpp's CPU build (llama/build-cpu/bin: libmtmd, libllama, libggml*)."""
@@ -236,6 +443,8 @@ def main() -> int:
     ap.add_argument("--q36", type=pathlib.Path, default=None, help="strata-q36 (default: ROOT/build-q4-sm75/strata-q36)")
     ap.add_argument("--llama", type=pathlib.Path, default=LLAMA, help="llama.cpp master with a CPU build in build-cpu")
     ap.add_argument("--write-pngs", type=pathlib.Path, default=None, help="write the test pictures there and stop")
+    ap.add_argument("--saves", action="store_true",
+                    help="also the saved picture conversation items (disk, save): a --config with --session-dir")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.config is None and (a.gguf is None or a.mmproj is None):
@@ -286,29 +495,58 @@ def main() -> int:
         if tpl.exists() and not (tok / "chat_template.jinja").exists():
             shutil.copy(tpl, tok / "chat_template.jinja")
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if a.saves and "--session-dir" not in cfg["args"][:-1]:
+        print("FAIL saves: the config has no --session-dir")
+        return 1
     log = open(work / "server.out", "w")
-    p = subprocess.Popen(server, cwd=str(root), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
-    results = []
-    try:
+    srv: dict = {}
+
+    def start():
+        """serve/server.py up and healthy (SystemExit-free: a RuntimeError says why)."""
+        p = subprocess.Popen(server, cwd=str(root), stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+                             env=dict(os.environ, SAGUARO_NO_BROWSER="1"))
+        srv["p"] = p
         t0 = time.time()
         while True:
             if p.poll() is not None:
-                print(f"FAIL load: the server exited ({p.returncode}); see {work / 'server.out'}")
-                return 1
+                raise RuntimeError(f"the server exited ({p.returncode}); see {work / 'server.out'}")
             try:
                 with urllib.request.urlopen(f"http://127.0.0.1:{a.port}/health", timeout=5) as r:
                     if r.status == 200:
-                        break
+                        return
             except (urllib.error.URLError, OSError):
                 pass
             if time.time() - t0 > a.load_timeout:
-                print(f"FAIL load: not ready in {a.load_timeout:.0f} s; see {work / 'server.out'}")
-                return 1
+                raise RuntimeError(f"not ready in {a.load_timeout:.0f} s; see {work / 'server.out'}")
             time.sleep(2)
+
+    def stop():
+        p = srv.pop("p", None)
+        if p is None:
+            return
+        try:
+            os.killpg(p.pid, signal.SIGTERM)
+            p.wait(timeout=90)
+        except Exception:   # noqa: BLE001
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+
+    results = []
+    try:
+        t0 = time.time()
+        try:
+            start()
+        except RuntimeError as e:
+            print(f"FAIL load: {e}")
+            return 1
         print(f"PASS load: ready in {time.time() - t0:.0f} s")
         ctx: dict = {}
-        for name, fn in [("digits", check_digits), ("shape", check_shape), ("describe", check_describe),
-                         ("followup", check_followup), ("text", check_text)]:
+        items = [("digits", check_digits), ("shape", check_shape), ("describe", check_describe),
+                 ("followup", check_followup), ("text", check_text)]
+        if a.saves:
+            items += [("disk", lambda port, c: check_disk(a, cfg, start, stop, work / "server.log")),
+                      ("save", lambda port, c: (stop(), check_save(a, cfg, work))[1])]
+        for name, fn in items:
             t1 = time.time()
             try:
                 ok, why = fn(a.port, ctx)
@@ -317,11 +555,7 @@ def main() -> int:
             results.append(ok)
             print(f"{'PASS' if ok else 'FAIL'} {name}: {why} ({time.time() - t1:.1f} s)", flush=True)
     finally:
-        try:
-            os.killpg(p.pid, signal.SIGTERM)
-            p.wait(timeout=60)
-        except Exception:   # noqa: BLE001
-            os.killpg(p.pid, signal.SIGKILL)
+        stop()
         log.close()
     if a.xcheck:
         try:
