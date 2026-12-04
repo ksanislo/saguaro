@@ -516,6 +516,25 @@ def metal_fit(ws_gib: float, ctx: int, file_gib: float = METAL_FILE_GIB) -> dict
     return {"runs": True, "why": f"the whole model in the GPU's memory ({need:.1f} of {ws_gib:.0f} GB at {ctx} tokens)"}
 
 
+# Drafting on a Mac: the drafter's GGUF mapped (0.40 GB), its int8 fold through the head, the windowed layers' rings,
+# the engine's window records / taps / logits (METAL_DRAFT_BASE_GIB) and the full-context layer's FP16 K and V rows
+# (4 KiB a position).  METAL_DRAFTING: what the setup writes (M2 Max 32 GB, greedy: +6-24% on thinking, edits and long
+# reads, -2% on plain prose and chat).
+METAL_DRAFT_BASE_GIB = 0.55
+METAL_DRAFT_TOKEN_BYTES = 4096
+METAL_DRAFTING = "on"
+
+
+def metal_draft_gib(ctx: int) -> float:
+    """GiB drafting takes beside the model on a Mac at `ctx` (saguaro-ik2-metal's drafter and window buffers)."""
+    return METAL_DRAFT_BASE_GIB + ctx * METAL_DRAFT_TOKEN_BYTES / GIB
+
+
+def metal_draft_fits(ws_gib: float, ctx: int, file_gib: float = METAL_FILE_GIB) -> bool:
+    """Whether the drafter fits beside the model and a context's cache in Metal's working set."""
+    return metal_need_gib(ctx, file_gib) + metal_draft_gib(ctx) + METAL_SPARE_GIB <= ws_gib
+
+
 def metal_context(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> int | None:
     """The context the setup recommends on a Mac: the largest of METAL_CONTEXTS up to METAL_RECOMMEND_MAX that fits;
     None: not even the smallest."""

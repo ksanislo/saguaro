@@ -1011,26 +1011,83 @@ class Metal(unittest.TestCase):
         with patch.object(F, "METAL_READY", True):
             self.assertIsNone(F.unsupported("metal", False, 0, []))
 
+    DRAFTER = {"files": ["dspark-Inkling-2-Mini-Q8_0.gguf"], "sha256": {"dspark-Inkling-2-Mini-Q8_0.gguf": "0" * 64},
+               "download_gb": 0.5}
+
+    def setup(self, t: Path, ws=None, draft="on", drafting=None, have=True, take=True, sha_ok=True):
+        """set_up_ik2_metal with every step but the drafting one patched: (config, gguf, the offer_download mock)."""
+        gguf = t / maya.ik2_entry()["gguf"]
+        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": ws or self.WS}]}
+        with patch.object(maya, "tools_step", return_value=None) as ts, \
+                patch.object(maya, "ik2_metal_build_step", return_value=t / "saguaro-ik2-metal"), \
+                patch.object(maya, "ik2_model_step", return_value=gguf), \
+                patch.object(maya, "ik2_tokenizer_step", return_value=t / "saguaro-ik2" / "tokenizer"), \
+                patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                patch.object(F, "METAL_DRAFTING", draft), \
+                patch.object(maya, "ik2_drafter_model", return_value=self.DRAFTER), \
+                patch.object(maya, "file_incomplete", return_value=not have), \
+                patch.object(maya, "offer_download", return_value=take) as dl, \
+                patch.object(maya, "sha256_checked", return_value=sha_ok), \
+                patch("sys.stdout", new=io.StringIO()):
+            p = maya.set_up_ik2_metal(args(backend="metal", models_dir=str(t), ik2_quant=None, drafting=drafting),
+                                      {}, pc)
+            self.assertEqual(ts.call_args.kwargs, {"need_llama": False})     # (own kernels: no llama.cpp source)
+            self.assertTrue(p.name.endswith("-metal.json"))
+            return json.loads(Path(p).read_text()), gguf, dl
+
     def test_config(self):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            gguf = t / maya.ik2_entry()["gguf"]
-            pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": self.WS}]}
-            with patch.object(maya, "tools_step", return_value=None) as ts, \
-                    patch.object(maya, "ik2_metal_build_step", return_value=t / "saguaro-ik2-metal"), \
-                    patch.object(maya, "ik2_model_step", return_value=gguf), \
-                    patch.object(maya, "ik2_tokenizer_step", return_value=t / "saguaro-ik2" / "tokenizer"), \
-                    patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
-                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
-                    patch("sys.stdout", new=io.StringIO()):
-                p = maya.set_up_ik2_metal(args(backend="metal", models_dir=str(t), ik2_quant=None), {}, pc)
-            cfg = json.loads(Path(p).read_text())
-        self.assertEqual(ts.call_args.kwargs, {"need_llama": False})     # (own kernels: no llama.cpp source)
-        self.assertTrue(p.name.endswith("-metal.json"))
+            cfg, gguf, dl = self.setup(t, have=False)
         self.assertTrue(Path(cfg["exe"]).name.startswith("saguaro-ik2"))   # (the server's family by the exe's name)
         self.assertEqual(maya.Q.family_of(cfg), "ik2")
+        self.assertEqual(cfg["args"][:7], ["--model", str(gguf), "--max-context", "65536", "--drafting", "on", "--draft"])
+        self.assertEqual(Path(cfg["args"][7]).name, "dspark-Inkling-2-Mini-Q8_0.gguf")
+        self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "on"))
+        dl.assert_called_once()                       # (the drafter through the setup's own download path)
+
+    def test_drafting_off_where_it_does_not_pay(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg, gguf, dl = self.setup(Path(t), draft="off")
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536"])
-        self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "off"))
+        self.assertEqual(cfg["installer"]["drafting"], "off")
+        dl.assert_not_called()                        # (no drafter fetched where drafting is off)
+
+    def test_drafting_flag_wins(self):
+        with tempfile.TemporaryDirectory() as t:
+            off, _, dl = self.setup(Path(t), drafting="off")
+        self.assertNotIn("--drafting", off["args"])
+        self.assertEqual(off["installer"]["drafting"], "off")
+        dl.assert_not_called()
+        with tempfile.TemporaryDirectory() as t:
+            on, _, _ = self.setup(Path(t), draft="off", drafting="on")
+        self.assertIn("--draft", on["args"])
+        self.assertEqual(on["installer"]["drafting"], "on")
+
+    def test_drafter_present_is_not_fetched(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg, _, dl = self.setup(Path(t), have=True)
+        self.assertIn("--draft", cfg["args"])
+        dl.assert_not_called()
+
+    def test_lookup_alone_without_the_drafter(self):
+        with tempfile.TemporaryDirectory() as t:      # (declined: drafting stays on with the prompt lookup)
+            cfg, _, _ = self.setup(Path(t), have=False, take=False)
+        self.assertEqual(cfg["args"][-2:], ["--drafting", "on"])
+        self.assertNotIn("--draft", cfg["args"])
+        with tempfile.TemporaryDirectory() as t, patch.object(F, "metal_draft_fits", return_value=False):
+            cfg, _, dl = self.setup(Path(t), have=False)
+        self.assertNotIn("--draft", cfg["args"])
+        dl.assert_not_called()                        # (no room for it: not downloaded)
+
+    def test_drafter_sha_mismatch_fails(self):
+        with tempfile.TemporaryDirectory() as t, self.assertRaises(SystemExit):
+            self.setup(Path(t), have=False, sha_ok=False)
+
+    def test_draft_fit(self):
+        self.assertGreater(F.metal_draft_gib(131072), F.metal_draft_gib(65536))
+        self.assertTrue(F.metal_draft_fits(self.WS, 65536))
 
     def test_tools_step_without_llama(self):
         with patch.object(maya.S, "pip_install"), patch.object(maya.S, "get_llama_cpp") as get, \
@@ -1040,7 +1097,7 @@ class Metal(unittest.TestCase):
 
     def test_flags_the_engine_reads(self):
         src = (ROOT / "src" / "ik2" / "metal" / "ik2_metal_main.cpp").read_text(encoding="utf-8")
-        for flag in ("--model", "--max-context", "--serve"):
+        for flag in ("--model", "--max-context", "--serve", "--drafting", "--draft"):
             self.assertIn(f'"{flag}"', src, flag)
 
 
