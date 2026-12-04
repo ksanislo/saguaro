@@ -55,6 +55,16 @@ constexpr int QK_G1 = 32;     // values per q8_1 group / per Q5_1 / Q8_0 block
 constexpr int TILE_ROWS = 64;  // weight rows a tile block owns
 constexpr int TILE_TOK = 32;   // token columns it owns (one per lane)
 
+/// Bytes in one weight block of `kind`: the field sums of ggml-common.h's structs - Q4_K {d,dmin,scales[12],qs[128]}
+/// = 4+12+128 = 144, Q5_K {...,qh[32],qs[128]} = 4+12+32+128 = 176, Q6_K {ql[128],qh[64],scales[16],d} = 210,
+/// Q5_1 {d,dmin,h,qs[16]} = 24, Q8_0 {d,qs[32]} = 34.  The kernel's strides, the bench and the CPU test derive
+/// every block stride from THIS one constant, and src/kernels/cuda/dp4a_mmq.cu static_asserts each entry against
+/// `sizeof(block_q*_K)` - the assert that the 208-for-Q5_K mix-up should have tripped.
+constexpr int block_bytes(int kind) {
+    return kind == KIND_Q4_K ? 144 : kind == KIND_Q5_K ? 176 : kind == KIND_Q6_K ? 210 :
+           kind == KIND_Q5_1 ? 24 : 34;
+}
+
 /// dp4a over the four signed bytes of two words: __dp4a on the device pass (dp4a.hpp's wrapper below sm_61),
 /// the byte-wise reference on the host pass - the contract dp4a.hpp states for its own vmad fallback.
 STRATA_HD inline int dot4(int a, int b, int c) {
@@ -216,8 +226,8 @@ STRATA_HD inline void sub_q8(const uint8_t* w32, float scale, const uint8_t* aqs
 /// token's activation blocks for those values: aqs points at the token's first activation q8_1 BLOCK (its fp16
 /// d), blocks follow at Q81_BYTES.  Each group's FP32 scales carry the activation block's d (the codes' integer
 /// product is exact, so the two scales compose into the one fmaf pair of fma_combine).  Block field offsets are
-/// ggml-common.h's (Q4_K {d,dmin,scales,qs} 144 B, Q5_K {...,qh[32],qs} 208 B, Q6_K {ql,qh,scales,d} 210 B with
-/// d LAST, Q5_1 {d,m,qh,qs} 24 B).
+/// ggml-common.h's (Q4_K {d,dmin,scales,qs} 144 B, Q5_K {...,qh[32],qs} 176 B, Q6_K {ql,qh,scales,d} 210 B with
+/// d LAST, Q5_1 {d,m,qh,qs} 24 B; block_bytes() carries the table).
 STRATA_HD inline void block_qk(int kind, const uint8_t* blk, const uint8_t* aqs, float& acc) {
     if (kind == KIND_Q5_1) {
         const float da = ld_h(aqs);

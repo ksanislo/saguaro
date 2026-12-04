@@ -30,6 +30,24 @@ void quantize_scatter(const float*, const int32_t*, const int32_t*, void*, int, 
 void run(const Launch&, void*) {}
 }  // namespace strata::kernels::dp4a
 #else
+
+// The strides below walk GGML's own blocks, so the CUDA build pins the header's block-byte table against the
+// ggml-common.h structs at compile time - the assert that a wrong Q5_K size (176, not 208) should trip.
+#define GGML_COMMON_DECL_CUDA
+#define GGML_COMMON_IMPL_CUDA
+#include "ggml-common.h"
+
+static_assert(sizeof(block_q4_K) == (size_t) strata::kernels::dp4a::block_bytes(strata::kernels::dp4a::KIND_Q4_K),
+              "dp4a Q4_K block bytes disagree with ggml-common.h");
+static_assert(sizeof(block_q5_K) == (size_t) strata::kernels::dp4a::block_bytes(strata::kernels::dp4a::KIND_Q5_K),
+              "dp4a Q5_K block bytes disagree with ggml-common.h");
+static_assert(sizeof(block_q6_K) == (size_t) strata::kernels::dp4a::block_bytes(strata::kernels::dp4a::KIND_Q6_K),
+              "dp4a Q6_K block bytes disagree with ggml-common.h");
+static_assert(sizeof(block_q5_1) == (size_t) strata::kernels::dp4a::block_bytes(strata::kernels::dp4a::KIND_Q5_1),
+              "dp4a Q5_1 block bytes disagree with ggml-common.h");
+static_assert(sizeof(block_q8_0) == (size_t) strata::kernels::dp4a::block_bytes(strata::kernels::dp4a::KIND_Q8_0),
+              "dp4a Q8_0 block bytes disagree with ggml-common.h");
+
 namespace strata::kernels::dp4a {
 
 namespace {
@@ -37,16 +55,7 @@ namespace {
 constexpr int pad512(int64_t n) { return (int) ((n + 511) / 512 * 512); }   // mmq::pad512, kept local
 
 int64_t blck(int kind) { return (kind == dp4a::KIND_Q5_1 || kind == dp4a::KIND_Q8_0) ? QK_G1 : QK_KV; }
-int64_t blk_bytes(int kind) {
-    switch (kind) {
-        case dp4a::KIND_Q4_K: return 144;
-        case dp4a::KIND_Q5_K: return 208;
-        case dp4a::KIND_Q6_K: return 210;
-        case dp4a::KIND_Q5_1: return 24;
-        default: return 34;   // Q8_0
-    }
-}
-int64_t row_bytes(int kind, int64_t cols) { return cols / blck(kind) * blk_bytes(kind); }
+int64_t row_bytes(int kind, int64_t cols) { return cols / blck(kind) * block_bytes(kind); }
 int64_t q8_row_bytes(int64_t cols) { return (int64_t) pad512(cols) / QK_G1 * Q81_BYTES; }
 
 int kind_of(int type) {
@@ -117,8 +126,7 @@ __global__ void __launch_bounds__(256) tile_kernel(
         int64_t xq_stride) {
     constexpr int VPI = (KIND == dp4a::KIND_Q4_K || KIND == dp4a::KIND_Q5_K || KIND == dp4a::KIND_Q6_K) ? QK_KV : QK_G1;
     constexpr int NB = VPI / QK_G1;                    // activation blocks staged per iteration
-    constexpr int KB = KIND == dp4a::KIND_Q4_K ? 144 : KIND == dp4a::KIND_Q5_K ? 208 :
-                       KIND == dp4a::KIND_Q6_K ? 210 : KIND == dp4a::KIND_Q5_1 ? 24 : 34;   // weight block bytes
+    constexpr int KB = block_bytes(KIND);              // weight block bytes (asserted against ggml-common.h above)
     constexpr int STAGE_BYTES = TILE_TOK * NB * Q81_BYTES;
     constexpr int ROWS_W = TILE_ROWS / 8;              // weight rows per warp (8 warps)
 

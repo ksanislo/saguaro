@@ -40,7 +40,11 @@ using strata::fp16_to_fp32;
 using strata::read_u16;
 
 constexpr int NK = 5;
-const int kBlkBytes[NK] = {144, 208, 210, 24, 34};   // Q4_K Q5_K Q6_K Q5_1 Q8_0 (ggml-common.h)
+const int kBlkBytes[NK] = {dk::block_bytes(dk::KIND_Q4_K), dk::block_bytes(dk::KIND_Q5_K),
+                           dk::block_bytes(dk::KIND_Q6_K), dk::block_bytes(dk::KIND_Q5_1),
+                           dk::block_bytes(dk::KIND_Q8_0)};   // the header's table - the kernel strides with the
+                                                               // same constant, and its .cu asserts it against the
+                                                               // ggml-common.h structs
 const int kBlkValues[NK] = {256, 256, 256, 32, 32};
 
 int fail(const char* what) {
