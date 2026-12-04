@@ -115,11 +115,12 @@ class Fit(unittest.TestCase):
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
     def test_moe_cards(self):
-        """The fewest cards that hold every expert: one T4 pair for UD-Q4_K_XL, all four T4s for Q8_0 (one pair holds
-        about 24 of its 33 GB); the best card alone where it holds them; else the most VRAM."""
+        """Matching cards: all of them (clocks locked, more T4s never lost: 2 T4 46.1 / 4 T4 47.8 tok/s).  Mixed cards:
+        the fewest that hold every expert - the best card alone where it holds them; else the most VRAM."""
         t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
         numa = lambda g: g["index"] // 2   # noqa: E731
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1, 2, 3])
+        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", t4[:2], numa)], [0, 1])
         self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
         p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
         self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", p40)], [1])
@@ -511,7 +512,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--kv-resident", "32768", "--mtp", "3"])   # (blk.40 in the file)
         self.assertEqual(cfg["parallel"], 3)
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 4, parallel=3)   # (4 T4s, 2+2: one socket pair holds it)
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)   # (2 T4s: both, layers split)
         self.assertEqual(cfg["gpu"], [0, 1])
         self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg),
                                        "--kv-resident", "32768", "--split-gpus", "2"])
@@ -552,9 +553,9 @@ class Setup(unittest.TestCase):
 
     def test_pictures_spare_card_reader(self):
         """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
-        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, pictures=True)   # (one T4 holds it: the other is spare)
-        self.assertEqual(cfg["gpu"], [0])
-        self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 1))
+        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, pictures=True, gpus=self.T4_P40)   # (the P40 holds it: the T4 is spare)
+        self.assertEqual(cfg["gpu"], [1])
+        self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 0))
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")
         self.assertFalse(cfg["vision"]["gpu"])                          # (AMD: one GPU, the CPU reader)
 

@@ -9763,8 +9763,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
                        mmproj: Path | None = None, vexe: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
-    GGUF alone: a MoE on the fewest cards that hold its experts in VRAM (Q4F.moe_cards: the best one, one socket pair,
-    all; split with --split-gpus N, "parallel" conversations kept, no drafter on a split; what VRAM does not hold
+    GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
+    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, no drafter on a split; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
     Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
     step(9, "the configuration and the start script")
@@ -9807,6 +9807,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         ok(Q4F.split_line(m, q, cards, ctx, path=path) + ": " +
            " + ".join(f"GPU {g['index']}" for g in cards))
     split = None if rt else Q4F.layer_split(m, cards)
+    if len(cards) > 1:
+        t4_clock_note(cards)
     split_gpus = len(cards) if rt and len(cards) > 1 else 0
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
@@ -10551,11 +10553,18 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     else:
         ok("no vision tower in this pack: text only")
     cfg_path = write_config_hy4(a, pc, meta, pack, ctx, models, d, quant, lay)   # 8
-    if all("T4" in str(g.get("name", "")) for g in pc["gpus"]) and len(pc["gpus"]) > 2:
-        say("  Tesla T4s idle their clocks while a card waits its turn: lock them before you start (the layer split "
-            "wrote twice as fast locked here, and the speeds above are with them locked) -")
-        say("    sudo nvidia-smi -lgc 1590,1590        (undo: sudo nvidia-smi -rgc; the 70 W power cap still applies)")
+    if len(pc["gpus"]) > 2:
+        t4_clock_note(pc["gpus"])
     return cfg_path
+
+
+def t4_clock_note(cards: list) -> None:
+    """A layer split over Tesla T4s: their clocks idle while a card waits its turn - the setup says to lock them."""
+    if len(cards) < 2 or not all("T4" in str(g.get("name", "")) for g in cards):
+        return
+    say("  Tesla T4s idle their clocks while a card waits its turn: lock them before you start (a layer split "
+        "writes up to twice as fast locked, and the speeds quoted here are with them locked) -")
+    say("    sudo nvidia-smi -lgc 1590,1590        (undo: sudo nvidia-smi -rgc; the 70 W power cap still applies)")
 
 
 def ik2_entry(quant: str | None = None) -> dict:

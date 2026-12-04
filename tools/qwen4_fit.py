@@ -293,11 +293,20 @@ def peer_group(cards: list, numa_of) -> list:
     return best_cards(best, len(best))
 
 
+def matching(cards: list) -> bool:
+    """Every card the same model and memory (a box of T4s)."""
+    return len({(str(g.get("name") or ""), round(float(g.get("vram_gb") or 0)), str(g.get("arch") or "")) for g in cards}) == 1
+
+
 def moe_cards(key: str, quant: str, cards: list, numa_of=None, ctx: int = 65536, gguf: Path | None = None,
               path: str | None = None) -> list:
-    """The cards a runtime MoE runs on: the fewest that hold every expert in VRAM - the best card alone, then one
-    socket pair (peer_group), then all of them - else the set with the most VRAM (fewer cards on a tie): what VRAM
-    does not hold is computed on the CPU, slower than a layer handed to another card.  Best card first."""
+    """The cards a runtime MoE runs on.  Matching cards: all of them (up to MAX_GROUP) - measured on 4 T4s with clocks
+    locked, UD-Q4_K_XL: 1 card 33.3 / 54.6 tok/s solo / two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7.  Mixed
+    cards: the fewest that hold every expert in VRAM - the best card alone, then one socket pair (peer_group), then all
+    of them - else the set with the most VRAM (fewer cards on a tie): what VRAM does not hold is computed on the CPU,
+    slower than a layer handed to another card.  Best card first."""
+    if len(cards) > 1 and matching(cards):   # (matching cards: all of them - with clocks locked more cards never lost)
+        return best_cards(cards, len(cards))[:MAX_GROUP]
     cands = [best_cards(cards, 1)]
     if numa_of is not None:
         cands.append(peer_group(cards, numa_of))

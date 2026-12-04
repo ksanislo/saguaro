@@ -410,16 +410,31 @@ the 35B splits its layers across the cards when one card does not hold its exper
 - **Engine paths:** `saguaro-qfn` picks its path from the GGUF and the setup asks it (`saguaro-qfn --print-path
   <file>`: one JSON line - compiled, runtime or refused, with the reason). Qwen4-35B-A3B runs on the **runtime** path:
   no pack (the experts are repacked at load), several conversations at once (`"parallel"`, the engine's `--batch`).
-  The setup puts it on the fewest cards that hold its experts - the best card alone, then one socket pair, then all
-  of them - split by layers (`--split-gpus N`; matching cards evenly, mixed cards by their timed speed and free VRAM;
-  each card keeps its layers' hottest experts, what VRAM does not hold is computed on the CPU from RAM; no drafting
-  while split). A dense Qwen4 splits across the cards of one peer group
+  The setup puts it on every card of a box of matching cards (4 T4s with clocks locked, UD-Q4_K_XL: 1 card 33.3 /
+  54.6 tokens/s alone / two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7 - more cards never lost); on mixed cards
+  on the fewest that hold its experts - the best card alone, then one socket pair, then all of them - split by layers
+  (`--split-gpus N`; matching cards evenly, mixed cards by their timed speed and free VRAM, `--split-layers` forces the
+  counts; each card keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the
+  CPU from RAM; several conversations at once across the split; no drafting while split). Tesla T4s: lock their clocks
+  for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. A dense Qwen4 splits across the cards of one peer group
   (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
   while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
   a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
   linear-attention output gate to SiLU.
-- **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M); by default the largest up to 262144 whose K/V fits the card beside the model - the runtime path sets the whole context's K/V aside on the card at load (about 46 KB a position: 12 GB at 256K, so a 16 GB card gets 256K and keeps fewer experts in VRAM). Linux, NVIDIA (one
-  GPU or a split across up to four for the 35B) or one AMD GPU; no Mac engine for it yet.
+- **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M). The K/V is int8 (a float scale per 64
+  values; about 15 KB a position over the 10 attention layers and the MTP block, `SAGUARO_Q36_KV=f32` the fp32
+  reference) and backed as a conversation fills (CUDA / HIP virtual memory: an unused context costs nothing). Past 32K
+  the setup writes `--kv-resident 32768`: the newest 32768 positions stay in VRAM, every position is also kept in
+  pinned RAM, and the older blocks the sparse attention selects are read into a slot pool on the card - the same
+  bytes, the same answer. The default context is the largest of 1M / 512K / 256K that the best card (35 % of it for
+  the K/V) and the RAM left beside the CPU's experts serve - 1M on one T4 with 64 GB of RAM, 256K with 32 GB. Linux,
+  NVIDIA (one GPU or a split across up to four for the 35B) or one AMD GPU; no Mac engine for it yet.
+- **Saved conversations:** every turn is written to the model's `var/sessions` in the background (`--session-dir`,
+  QFN's names and limits), a conversation another request displaces parks in RAM (`--conversation-cache-mib auto`,
+  not below 1024 tokens), and a prompt read stops at the turn boundary to keep a restore point - the next turn goes on
+  from its conversation's end or that point, from a session, the RAM cache or the disk. A stopped or paused answer
+  or read keeps what it reached (PAUSE / priority from the server). The files hold the state as segments of the K/V
+  layout and the split they were written with; another layout is refused and read again.
 - **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
   `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
   high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`
@@ -429,8 +444,9 @@ the 35B splits its layers across the cards when one card does not hold its exper
   those in the chat settings, the server does not switch sampling by thinking mode.
 - **Drafting and pictures:** the engine drafts with the MTP block inside every unsloth quant (blk.40, `--mtp 3`);
   ggml-org's Q8_0 has none, so for it the setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
-  2 GB, `--mtp FILE`). A conversation drafts while it decodes alone (beside others: one token a step); the answer is
-  the one without drafts. `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower
+  2 GB, `--mtp FILE`). Up to 4 conversations decoding together draft in one verify window (each keeps its own
+  accepted drafts; drafts per window by the measured cost, `SAGUARO_Q36_MTP_BATCH_MAX`); the answer is the one
+  without drafts. Off on AMD for now (it still hangs on gfx1201) and while split. `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower
   (`mmproj-F16.gguf`, 0.9 GB) and the picture reader (vision-qfn) reads it resident - on a spare NVIDIA card when there
   is one, else on the CPU (up to 576 picture tokens; a few seconds a picture), since the runtime driver lends no VRAM;
   `--no-vision` leaves them off.
