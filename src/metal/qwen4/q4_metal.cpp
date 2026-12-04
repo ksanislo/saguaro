@@ -11,6 +11,9 @@
 //        SAVED / RESTORED <tokens> <bytes> <ms>, SERR <kind> 0 <why>, INFO ctx_source= / sess_event= (q36's), NOTE
 // Conversations outlive their session: a displaced one parks in RAM (--conversation-cache-mib), every turn is saved to
 // --session-dir, and a prompt read stops at its last <|im_start|> to keep a restore point (the next turn goes on there).
+// --mtp N (the model file's MTP block, blk.40) or --mtp <MTP GGUF>: a request decoding alone drafts N tokens a step with
+// llama.cpp's MTP draft context and verifies them in one window (greedy: the same text as without; sampled: one draw a
+// row, in order); DONE's fields 6 / 7 are the drafts accepted / offered.  Batch slots (BGEN) decode one token a window.
 // Memory plan (unified memory): everything on the GPU but the per-layer token table (mmapped, read a few rows a token)
 // and the routed experts of the last layers that do not fit the Metal working set (computed on the CPU from the mmap).
 #include "llama.h"
@@ -119,9 +122,10 @@ std::vector<int32_t> parse_ids(const char* s) {
 /// The routed-expert bytes of every layer (blk.N.ffn_{gate,up,down}_exps) and the other bytes the GPU holds, from the
 /// GGUF headers (all shards).
 struct FilePlan {
-    std::vector<double> exp_bytes;   // by layer
+    std::vector<double> exp_bytes;   // by trunk layer
     double other_gpu = 0, cpu_tables = 0;
-    int n_layer_file = 0;
+    double mtp_bytes = 0;            // the MTP block (blk.<n_trunk>): loaded only to draft with
+    int n_layer_file = 0, n_trunk = 40;
     // the attention layers' K/V geometry (qwen4exp: every full_attention_interval-th layer; the rest are recurrent)
     int n_attn = 10, n_head_kv = 2, d_k = 256, d_v = 256, d_idx = 256;
     /// K/V bytes per token of one sequence (the indexer's keys kept at f16)
@@ -152,6 +156,7 @@ FilePlan plan_of(const std::string& first) {
                 return id < 0 ? dflt : (int) gguf_get_val_u32(g, id);
             };
             const int blocks = u("qwen4exp.block_count", 41) - u("qwen4exp.nextn_predict_layers", 1);
+            fp.n_trunk = blocks;
             const int every = std::max(1, u("qwen4exp.full_attention_interval", 4));
             fp.n_attn = blocks / every;
             fp.n_head_kv = u("qwen4exp.attention.head_count_kv", 2);
@@ -163,7 +168,9 @@ FilePlan plan_of(const std::string& first) {
             const std::string name = gguf_get_tensor_name(g, i);
             const double b = (double) gguf_get_tensor_size(g, i);
             std::smatch mm;
-            if (std::regex_search(name, mm, exps)) {
+            if (name.rfind("blk." + std::to_string(fp.n_trunk) + ".", 0) == 0) {
+                fp.mtp_bytes += b;
+            } else if (std::regex_search(name, mm, exps)) {
                 const int l = std::atoi(mm[1].str().c_str());
                 if ((int) fp.exp_bytes.size() <= l) fp.exp_bytes.resize((size_t) l + 1, 0.0);
                 fp.exp_bytes[(size_t) l] += b;
@@ -201,6 +208,11 @@ struct Sess {
     std::vector<float> lg;
     int32_t lg_pick = -1;
     int64_t lg_at = -1;               // valid while live.size() == lg_at
+    // MTP drafting: the draft K/V holds positions < dft_n, pend_h the state rows of dft_n .. live.size() - 1 (tokens from
+    // live) not decoded there yet, hlast the target's row of the last live position (the next token's state; empty: zeros)
+    int64_t dft_n = 0;
+    std::vector<float> pend_h, hlast;
+    std::map<int64_t, std::vector<float>> hpts;   // hlast at each restore point
 };
 
 struct Engine {
@@ -212,6 +224,13 @@ struct Engine {
     llama_batch batch{};
     long long clock = 0;
 
+    // --mtp: the draft context (ctx_type MTP, paired with ctx) runs the MTP block over the target's hidden rows; n_draft
+    // drafts a step for a request decoding alone
+    llama_context* dctx = nullptr;
+    llama_batch_ext* dbatch = nullptr;
+    int n_draft = 0, n_embd_h = 0;
+    std::vector<float> zeros_h;
+
     llama_memory_t mem() const { return llama_get_memory(ctx); }
     void clear_seq(int s) {
         llama_memory_seq_rm(mem(), s, -1, -1);
@@ -221,6 +240,122 @@ struct Engine {
         ss.file.clear();
         ss.lg.clear();
         ss.lg_at = -1;
+        dft_reset(s);
+    }
+
+    // ---- the draft context's view of session s
+    /// Its draft K/V dropped; drafting goes on from live's end with no history (a conversation restored from a file or
+    /// the RAM cache, a batch slot's): the drafts are poorer for a while, never wrong (the target verifies them).
+    void dft_reset(int s) {
+        if (!dctx) return;
+        Sess& ss = sess[(size_t) s];
+        llama_memory_seq_rm(llama_get_memory(dctx), s, -1, -1);
+        ss.dft_n = (int64_t) ss.live.size();
+        ss.pend_h.clear();
+        ss.hlast.clear();
+        ss.hpts.clear();
+    }
+    size_t pend_rows(const Sess& ss) const { return ss.pend_h.size() / (size_t) n_embd_h; }
+    /// The target just decoded the last n tokens of live for s (batch rows 0 .. n-1): their state rows pend.
+    void dft_track(int s, int n) {
+        if (!dctx) return;
+        Sess& ss = sess[(size_t) s];
+        if (ss.dft_n + (int64_t) pend_rows(ss) + n != (int64_t) ss.live.size()) {
+            dft_reset(s);
+            return;
+        }
+        const std::vector<float>& h0 = ss.hlast.empty() ? zeros_h : ss.hlast;
+        ss.pend_h.insert(ss.pend_h.end(), h0.begin(), h0.end());
+        for (int i = 0; i + 1 < n; ++i) {
+            const float* r = llama_get_embeddings_nextn_ith(ctx, i);
+            ss.pend_h.insert(ss.pend_h.end(), r, r + n_embd_h);
+        }
+        const float* r = llama_get_embeddings_nextn_ith(ctx, n - 1);
+        ss.hlast.assign(r, r + n_embd_h);
+    }
+    /// The pending rows of s into the draft K/V.  False: a decode failed (the draft view starts over).
+    bool dft_flush(int s) {
+        Sess& ss = sess[(size_t) s];
+        const size_t n = pend_rows(ss);
+        size_t done = 0;
+        while (done < n) {
+            const size_t take = std::min<size_t>((size_t) n_batch, n - done);
+            llama_batch_ext_clear(dbatch);
+            for (size_t i = 0; i < take; ++i) dft_add(ss, s, done + i, false);
+            if (llama_process(dctx, LLAMA_PROCESS_TYPE_DECODE, dbatch) != 0) {
+                dft_reset(s);
+                return false;
+            }
+            done += take;
+        }
+        ss.pend_h.clear();
+        ss.dft_n += (int64_t) n;
+        return true;
+    }
+    /// Pending row i of s into the draft batch.
+    void dft_add(const Sess& ss, int s, size_t i, bool out) {
+        const llama_pos p = (llama_pos) (ss.dft_n + (int64_t) i);
+        const int idx = llama_batch_ext_add_token(dbatch, s, ss.live[(size_t) p]);
+        llama_batch_ext_set_pos(dbatch, idx, &p);
+        llama_batch_ext_set_embd_state(dbatch, idx, {ss.pend_h.data() + i * (size_t) n_embd_h, 1, (size_t) n_embd_h});
+        llama_batch_ext_set_output_logits(dbatch, idx, out);
+    }
+    /// Up to D greedy drafts after x (the next token, at position live.size(), not decoded yet).  The draft K/V keeps
+    /// x's row (its state is the target's); the drafts' own rows are dropped (the target's rows replace them).
+    int draft(int s, int32_t x, int D, std::vector<int32_t>& out) {
+        out.clear();
+        Sess& ss = sess[(size_t) s];
+        if (ss.dft_n + (int64_t) pend_rows(ss) != (int64_t) ss.live.size()) dft_reset(s);
+        if (pend_rows(ss) + 1 > (size_t) n_batch && !dft_flush(s)) return 0;
+        const llama_pos P = (llama_pos) ss.live.size();
+        // the first call: the pending rows, then (x, hlast) at P
+        llama_batch_ext_clear(dbatch);
+        const size_t np = pend_rows(ss);
+        for (size_t i = 0; i < np; ++i) dft_add(ss, s, i, false);
+        int last = llama_batch_ext_add_token(dbatch, s, x);
+        llama_batch_ext_set_pos(dbatch, last, &P);
+        const std::vector<float>& h0 = ss.hlast.empty() ? zeros_h : ss.hlast;
+        llama_batch_ext_set_embd_state(dbatch, last, {h0.data(), 1, (size_t) n_embd_h});
+        llama_batch_ext_set_output_logits(dbatch, last, true);
+        if (llama_process(dctx, LLAMA_PROCESS_TYPE_DECODE, dbatch) != 0) {
+            dft_reset(s);
+            return 0;
+        }
+        ss.pend_h.clear();
+        ss.dft_n = (int64_t) P + 1;
+        std::vector<float> h;
+        for (int d = 0; d < D; ++d) {
+            const float* lg = llama_get_logits_ith(dctx, last);
+            out.push_back((int32_t) (std::max_element(lg, lg + n_vocab) - lg));
+            if (d + 1 == D) break;
+            const float* r = llama_get_embeddings_nextn_ith(dctx, last);
+            h.assign(r, r + n_embd_h);
+            llama_batch_ext_clear(dbatch);
+            const llama_pos p = P + 1 + d;
+            last = llama_batch_ext_add_token(dbatch, s, out.back());
+            llama_batch_ext_set_pos(dbatch, last, &p);
+            llama_batch_ext_set_embd_state(dbatch, last, {h.data(), 1, (size_t) n_embd_h});
+            llama_batch_ext_set_output_logits(dbatch, last, true);
+            if (llama_process(dctx, LLAMA_PROCESS_TYPE_DECODE, dbatch) != 0) break;
+        }
+        llama_memory_seq_rm(llama_get_memory(dctx), s, P + 1, -1);
+        return (int) out.size();
+    }
+    /// After a verify window [x, d1 .. dD] at P with a drafts accepted (live already cut to P + a + 1): the accepted
+    /// drafts' state rows pend (the target's rows 0 .. a-1), row a is the next token's state.
+    void dft_accepted(int s, int a) {
+        Sess& ss = sess[(size_t) s];
+        if (ss.dft_n + a != (int64_t) ss.live.size()) {
+            dft_reset(s);
+            return;
+        }
+        ss.pend_h.clear();
+        for (int i = 0; i < a; ++i) {
+            const float* r = llama_get_embeddings_nextn_ith(ctx, i);
+            ss.pend_h.insert(ss.pend_h.end(), r, r + n_embd_h);
+        }
+        const float* r = llama_get_embeddings_nextn_ith(ctx, a);
+        ss.hlast.assign(r, r + n_embd_h);
     }
 
     /// Sequence s's state to the host: whole (K/V, indexer keys, recurrent), or the recurrent part alone (a point).
@@ -259,7 +394,24 @@ struct Engine {
                         ss.points.end());
         ss.lg.clear();
         ss.lg_at = -1;
+        dft_roll(s, p);
         return true;
+    }
+    /// The draft view of s back to p (a restore point of live): its K/V cut there, the next state the point's.
+    void dft_roll(int s, int64_t p) {
+        if (!dctx) return;
+        Sess& ss = sess[(size_t) s];
+        if (ss.dft_n > p) {
+            ss.pend_h.clear();
+            ss.dft_n = p;
+            if (!llama_memory_seq_rm(llama_get_memory(dctx), s, (llama_pos) p, -1)) { dft_reset(s); return; }
+        } else {
+            ss.pend_h.resize((size_t) (p - ss.dft_n) * (size_t) n_embd_h);
+        }
+        auto it = ss.hpts.find(p);
+        if (it != ss.hpts.end()) ss.hlast = it->second;
+        else ss.hlast.clear();
+        ss.hpts.erase(ss.hpts.upper_bound(p), ss.hpts.end());
     }
     /// Keep the logits the cut answer of session s wrote its last token `pick` from.
     void stash(int s, const float* row, int32_t pick) {
@@ -288,6 +440,10 @@ struct Engine {
             sess[(size_t) s].live.insert(sess[(size_t) s].live.end(), t + done, t + done + take);
             done += take;
             last_row = take - 1;
+            if (dctx) {   // (a prompt's chunk goes into the draft K/V now; single tokens wait for the next draft call)
+                dft_track(s, take);
+                if (take > 1 || pend_rows(sess[(size_t) s]) >= 64) dft_flush(s);
+            }
             if (!each(done)) break;
         }
         return done;
@@ -541,6 +697,7 @@ struct Serve {
         if (!E.load_state(s, sn.state)) return false;
         ss.live = std::move(sn.tokens);
         ss.points = std::move(sn.points);
+        E.dft_reset(s);
         if (at < (int64_t) ss.live.size() && !E.roll_to(s, at)) return false;
         return true;
     }
@@ -718,6 +875,37 @@ struct Serve {
         std::fflush(stdout);
     }
 
+    /// One verify window of session s: x (decided, not decoded) and its drafts through the target at once; picks[i] is
+    /// what row i chooses, kept while it equals draft i (cut: x alone kept).  Returns the drafts accepted, -1 on a failure.
+    int verify(int s, int32_t x, const std::vector<int32_t>& dr, std::vector<int32_t>& picks,
+               const std::function<int32_t(int)>& choose, bool cut) {
+        Sess& ss = E.sess[(size_t) s];
+        const int D = (int) dr.size();
+        const int64_t P = (int64_t) ss.live.size();
+        E.batch.n_tokens = D + 1;
+        for (int i = 0; i <= D; ++i) {
+            E.batch.token[i] = i == 0 ? x : dr[(size_t) i - 1];
+            E.batch.pos[i] = (llama_pos) (P + i);
+            E.batch.n_seq_id[i] = 1;
+            E.batch.seq_id[i][0] = s;
+            E.batch.logits[i] = 1;
+        }
+        if (llama_decode(E.ctx, E.batch) != 0) return -1;
+        ss.live.push_back(x);
+        ss.live.insert(ss.live.end(), dr.begin(), dr.end());
+        picks.assign((size_t) D + 1, 0);
+        int a = 0;
+        for (;; ++a) {
+            picks[(size_t) a] = choose(a);
+            if (cut || a >= D || picks[(size_t) a] != dr[(size_t) a]) break;
+        }
+        // the target's state back to x and the kept drafts (the recurrent part from its snapshots: --mtp's n_rs_seq)
+        if (a < D && !llama_memory_seq_rm(E.mem(), s, (llama_pos) (P + a + 1), -1)) return -1;
+        ss.live.resize((size_t) (P + a + 1));
+        E.dft_accepted(s, a);
+        return a;
+    }
+
     void request(const std::string& line) {
         const bool adm = line[0] == 'B';
         if (line.rfind("GENI ", 0) == 0 || line.rfind("BGENI ", 0) == 0) {
@@ -826,6 +1014,12 @@ struct Serve {
                 q4s::Point pt;
                 pt.pos = end;
                 if (E.get_state(s, pt.rs, true)) q4s::add_point(ss.points, std::move(pt));
+                if (E.dctx) {   // (the draft state at the point: what a turn continued from there drafts with)
+                    ss.hpts[end] = ss.hlast;
+                    for (auto it = ss.hpts.begin(); it != ss.hpts.end();)
+                        it = std::any_of(ss.points.begin(), ss.points.end(), [&](const q4s::Point& x) { return x.pos == it->first; })
+                             ? std::next(it) : ss.hpts.erase(it);
+                }
             }
         }
         ss.active = false;
@@ -896,21 +1090,55 @@ struct Serve {
                          prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, cont ? "" : ", done at once");
             return;
         }
-        for (;;) {
-            std::printf("T %d\n", nx);
+        // false: the answer ends here.  A STOP / PAUSE lands at the next token the state does not hold yet: the drafts a
+        // step kept all go out first, so the conversation stands at the last token written (q36's rule)
+        auto emit = [&](int t, bool may_stop) {
+            std::printf("T %d\n", t);
             std::fflush(stdout);
             ++produced;
-            hist.push_back(nx);
-            if (E.is_eos(nx)) { finish = "stop"; break; }
-            if (produced >= max_new) break;
-            if (stop.load()) {   // (the state stands at the last token written; its logits stay for the continuation)
+            hist.push_back(t);
+            if (E.is_eos(t)) { finish = "stop"; return false; }
+            if (produced >= max_new) return false;
+            if (may_stop && stop.load()) {   // (the state stands at the last token written; its logits stay)
                 finish = "cancel";
-                E.stash(s, src, nx);
-                break;
+                E.stash(s, src, t);
+                return false;
             }
+            return true;
+        };
+        std::vector<int32_t> drafts, picks;
+        // row i of a verify window: the token it picks, the drafts before it in the history (one draw a row, in order)
+        auto choose = [&](int i) -> int32_t {
+            const float* r = E.row(i);
+            if (!smp.needs_logits()) return (int32_t) (std::max_element(r, r + E.n_vocab) - r);
+            for (int k = 0; k < i; ++k) hist.push_back(drafts[(size_t) k]);
+            lg.assign(r, r + E.n_vocab);
+            const int y = sample(lg, smp, hist, rng);
+            hist.resize(hist.size() - (size_t) i);
+            return y;
+        };
+        long long offered = 0, accepted = 0;
+        for (;;) {
+            if (!emit(nx, true)) break;
             if ((int64_t) ss.live.size() + 1 >= E.n_ctx) break;
             if (n_active > 0) window();
             kept.clear();
+            // drafting alone (batch slots decoding: one token a window, as before)
+            const int D = (int) std::min<long long>({(long long) E.n_draft, max_new - produced - 1,
+                                                     (long long) E.n_ctx - (long long) ss.live.size() - 2});
+            if (D > 0 && n_active == 0 && E.draft(s, nx, D, drafts) > 0) {
+                const int a = verify(s, nx, drafts, picks, choose, stop.load());
+                if (a < 0) { failed = true; break; }
+                offered += (long long) drafts.size();
+                accepted += a;
+                bool ended = false;
+                for (int i = 0; i < a && !ended; ++i)
+                    if (!emit(drafts[(size_t) i], false)) ended = true;
+                if (ended) break;
+                nx = picks[(size_t) a];
+                src = E.row(a);
+                continue;
+            }
             const int32_t one = nx;
             if (E.feed(s, &one, 1, [](int64_t) { return true; }) < 0) { failed = true; break; }
             row = E.last_row;
@@ -922,16 +1150,16 @@ struct Serve {
             std::fprintf(stderr, "saguaro-qwen4-metal: a decode step failed; the answer ends here\n");
         }
         const double decode_ms = ms_since(d0);
-        std::printf("DONE %lld %zu %.1f %.1f %s 0 0 %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms, decode_ms,
-                    finish, reuse, (long long) fresh);
+        std::printf("DONE %lld %zu %.1f %.1f %s %lld %lld %zu 0 0 0 0 0.0 %lld 0\n", produced, ids.size(), prompt_ms,
+                    decode_ms, finish, accepted, offered, reuse, (long long) fresh);
         std::fflush(stdout);
         if (paused.load() && std::strcmp(finish, "cancel") == 0)
             std::fprintf(stderr, "saguaro serve: session %d: answer paused at %lld tokens, the conversation kept\n", s, produced);
         save_turn(s, label);   // --session-dir: the turn on disk, after the answer went out
         std::fprintf(stderr, "saguaro serve: session %d: prompt %zu tokens = %zu reused + %lld read in %.0f ms (%.1f tok/s), "
-                     "%lld generated in %.0f ms (%.1f tok/s) (%s)\n", s, ids.size(), reuse, (long long) fresh, prompt_ms,
-                     prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced, decode_ms,
-                     decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, finish);
+                     "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld (%s)\n", s, ids.size(), reuse,
+                     (long long) fresh, prompt_ms, prompt_ms > 0 ? 1000.0 * (double) fresh / prompt_ms : 0.0, produced,
+                     decode_ms, decode_ms > 0 ? 1000.0 * (double) produced / decode_ms : 0.0, accepted, offered, finish);
     }
 
     /// The engine's end (QUIT, or the server's pipe closed): every queued save written (up to --session-dir-exit-s).
@@ -1035,7 +1263,8 @@ int usage() {
                  "         [--conversation-cache-mib M|auto] [--conversation-cache-slots N] [--conversation-cache-min-free-mib M]\n"
                  "         [--conversation-cache-min-tokens N]\n"
                  "         [--turn-token ID] [--no-turn-point]\n"
-                 "       --mtp / --vision are not in this first cut (accepted and ignored / refused)\n");
+                 "         [--mtp N|MTP.gguf [--spec N]]   (drafting: N drafts from the model file's MTP block, or the MTP GGUF's)\n"
+                 "       --vision is not in this first cut (accepted; GENI is refused)\n");
     return 2;
 }
 
@@ -1047,6 +1276,8 @@ int main(int argc, char** argv) {
     double reserve_gib = 3.0;
     bool serve_mode = false;
     SaveOpts so;
+    int n_draft = 0, spec_n = -1;
+    std::string mtp_gguf;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -1073,13 +1304,22 @@ int main(int argc, char** argv) {
         else if (a == "--conversation-cache-min-free-mib") so.cache_min_free_mib = std::max<int64_t>(0, std::atoll(next().c_str()));
         else if (a == "--turn-token") so.turn_token = std::atoi(next().c_str());
         else if (a == "--no-turn-point") so.turn_point = false;
-        else if (a == "--mtp") { next(); std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: no drafting in this first cut (ignored)\n"); }
+        else if (a == "--mtp") {   // N drafts from the model file's MTP block (blk.40), or the MTP GGUF's path (3 drafts)
+            const std::string v = next();
+            if (!v.empty() && std::isdigit((unsigned char) v[0])) n_draft = std::atoi(v.c_str());
+            else { mtp_gguf = v; if (n_draft == 0) n_draft = 3; }
+        }
+        else if (a == "--spec") spec_n = std::atoi(next().c_str());   // drafts a step (0: the block loaded, no drafts)
         else if (a == "--vision") { std::fprintf(stderr, "saguaro-qwen4-metal: --vision: no pictures in this first cut (ignored; GENI is refused)\n"); }
         else if (a == "--verbose") g_log_level = GGML_LOG_LEVEL_DEBUG;
         else if (a == "-h" || a == "--help") return usage();
         else { std::fprintf(stderr, "saguaro-qwen4-metal: unknown argument: %s\n", a.c_str()); return usage(); }
     }
     if (!serve_mode || model_path.empty()) return usage();
+    const bool mtp_on = n_draft > 0 || !mtp_gguf.empty();   // the drafter loaded (--spec 0: and idle)
+    if (spec_n >= 0) n_draft = spec_n;
+    if (!mtp_on) n_draft = 0;
+    n_draft = std::max(0, std::min(n_draft, 8));
     if (const char* v = std::getenv("SAGUARO_Q4M_GPU_EXPERT_LAYERS")) gpu_exp_layers = std::atoi(v);
     llama_log_set(log_cb, nullptr);
     llama_backend_init();
@@ -1095,8 +1335,13 @@ int main(int argc, char** argv) {
     const int n_slots = std::max(1, batch_n);
     if (gpu_exp_layers < 0) {
         // the working set: the GPU's own tensors + the K/V and buffers (reserve, more with a longer context / more slots)
-        const double kv_guess = fp.kv_per_token(kv == "q8_0" ? 34.0 / 32.0 : 2.0) * (double) ctx * n_slots;
-        double budget = (double) gfree - fp.other_gpu - reserve_gib * GiB - kv_guess;
+        double kv_guess = fp.kv_per_token(kv == "q8_0" ? 34.0 / 32.0 : 2.0) * (double) ctx * n_slots;
+        double drafter = 0;   // the MTP block's weights (the model file's, or its own GGUF) and its one layer of K/V
+        if (mtp_on) {
+            drafter = mtp_gguf.empty() ? fp.mtp_bytes : [&] { const FilePlan g = plan_of(mtp_gguf); return g.other_gpu + g.mtp_bytes; }();
+            kv_guess += kv_guess / fp.n_attn;
+        }
+        double budget = (double) gfree - fp.other_gpu - drafter - reserve_gib * GiB - kv_guess;
         int n = 0;
         for (double b : fp.exp_bytes) {
             if (budget < b) break;
@@ -1104,9 +1349,9 @@ int main(int argc, char** argv) {
             ++n;
         }
         gpu_exp_layers = n;
-        std::fprintf(stderr, "saguaro-qwen4-metal: Metal working set %.1f GiB: the other weights %.1f GiB, reserve %.1f GiB, "
-                     "K/V ~%.1f GiB -> the experts of layers 0-%d on the GPU (%d of %d), the rest on the CPU\n",
-                     gfree / GiB, fp.other_gpu / GiB, reserve_gib, kv_guess / GiB, n - 1, n, fp.n_layer_file);
+        std::fprintf(stderr, "saguaro-qwen4-metal: Metal working set %.1f GiB: the other weights %.1f GiB, the drafter %.1f GiB, "
+                     "reserve %.1f GiB, K/V ~%.1f GiB -> the experts of layers 0-%d on the GPU (%d of %d), the rest on the CPU\n",
+                     gfree / GiB, fp.other_gpu / GiB, drafter / GiB, reserve_gib, kv_guess / GiB, n - 1, n, fp.n_layer_file);
     }
     std::vector<std::string> pats;
     std::vector<llama_model_tensor_buft_override> ov;
@@ -1124,6 +1369,7 @@ int main(int argc, char** argv) {
     mp.n_gpu_layers = 999;
     mp.tensor_buft_overrides = ov.data();
     mp.load_mode = LLAMA_LOAD_MODE_MMAP;   // (the per-layer token table: read on demand, lazy_mode default)
+    mp.load_mtp = mtp_on && mtp_gguf.empty();
     llama_model* model = llama_model_load_from_file(model_path.c_str(), mp);
     if (!model) { std::fprintf(stderr, "saguaro-qwen4-metal: the model did not load: %s\n", model_path.c_str()); return 1; }
 
@@ -1138,8 +1384,44 @@ int main(int argc, char** argv) {
     cp.no_perf = true;
     if (kv == "q8_0") { cp.type_k = GGML_TYPE_Q8_0; cp.type_v = GGML_TYPE_Q8_0; }
     else if (kv != "f16") { std::fprintf(stderr, "saguaro-qwen4-metal: --kv f16 or q8_0\n"); return 2; }
+    // drafting: the recurrent layers keep the last window's inputs, so a verify window rolls back to its kept drafts
+    cp.n_rs_seq = (uint32_t) n_draft;
     llama_context* lctx = llama_init_from_model(model, cp);
     if (!lctx) { std::fprintf(stderr, "saguaro-qwen4-metal: the context (%d tokens x %d) could not be made\n", ctx, n_slots); return 1; }
+    if (n_draft > 0 && llama_n_rs_seq(lctx) < (uint32_t) n_draft) {
+        std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: this llama.cpp cannot roll the recurrent state back; no drafts\n");
+        n_draft = 0;
+    }
+    // --mtp: the draft context on the MTP block (the model file's blk.40, or the MTP GGUF's), as llama.cpp's draft-mtp
+    llama_model* dmodel = nullptr;
+    llama_context* dctx = nullptr;
+    if (mtp_on) {
+        llama_model* dm = model;
+        if (!mtp_gguf.empty()) {
+            llama_model_params dp = llama_model_default_params();
+            dp.n_gpu_layers = 999;
+            dp.load_mtp = true;
+            dmodel = llama_model_load_from_file(mtp_gguf.c_str(), dp);
+            if (!dmodel) { std::fprintf(stderr, "saguaro-qwen4-metal: the MTP GGUF did not load: %s\n", mtp_gguf.c_str()); return 1; }
+            dm = dmodel;
+        }
+        if (llama_model_n_layer_nextn(dm) < 1) {
+            std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: %s has no MTP block\n", mtp_gguf.empty() ? model_path.c_str() : mtp_gguf.c_str());
+            return 1;
+        }
+        llama_context_params dc = cp;
+        dc.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        dc.ctx_other = lctx;
+        dc.n_rs_seq = 0;
+        dctx = llama_init_from_model(dm, dc);
+        if (!dctx) { std::fprintf(stderr, "saguaro-qwen4-metal: the MTP draft context could not be made\n"); return 1; }
+        if (llama_model_n_embd_out(dm) != llama_model_n_embd_out(model)) {
+            std::fprintf(stderr, "saguaro-qwen4-metal: --mtp: the MTP block's row width does not match the model's\n");
+            return 1;
+        }
+        llama_set_embeddings_nextn(lctx, true, false);   // every row's hidden state (the drafter's input)
+        llama_set_embeddings_nextn(dctx, true, true);
+    }
 
     Engine E;
     E.model = model;
@@ -1151,6 +1433,15 @@ int main(int argc, char** argv) {
     E.n_batch = (int) cp.n_batch;
     E.sess.resize((size_t) n_slots);
     E.batch = llama_batch_init((int) cp.n_batch, 0, 1);
+    if (dctx) {
+        E.dctx = dctx;
+        E.dbatch = llama_batch_ext_init(dctx);
+        E.n_draft = n_draft;
+        E.n_embd_h = llama_model_n_embd_out(model);
+        E.zeros_h.assign((size_t) E.n_embd_h, 0.f);
+        std::fprintf(stderr, "saguaro-qwen4-metal: drafting: %d MTP drafts a step from %s (a request decoding alone; batch "
+                     "slots decode one token a window)\n", n_draft, mtp_gguf.empty() ? "the model file's block" : mtp_gguf.c_str());
+    }
     std::fprintf(stderr, "saguaro-qwen4-metal: ready: context %d, %d slot%s, K/V %s, %d CPU threads, vocab %d\n", ctx, n_slots,
                  n_slots > 1 ? "s" : "", kv.c_str(), threads, E.n_vocab);
     // the identity a saved conversation must match: the model file, the K/V type, the vocabulary, libllama's state layout
@@ -1158,6 +1449,7 @@ int main(int argc, char** argv) {
     char tail[96];
     std::snprintf(tail, sizeof tail, " kv=%s vocab=%d state=%d", kv.c_str(), E.n_vocab, LLAMA_STATE_SEQ_VERSION);
     ident += tail;
+    if (n_draft > 0) ident += " rs=" + std::to_string(n_draft);   // (the recurrent state's layout keeps n_draft inputs)
     // a SIGTERM / SIGINT to the whole process group (the server stopping, Ctrl+C) must not end the engine before the
     // server's QUIT: the turns queued for --session-dir are written then (q36's rule; SIGKILL still ends it)
     std::signal(SIGTERM, SIG_IGN);
@@ -1165,6 +1457,9 @@ int main(int argc, char** argv) {
     Serve sv(E, so, ident);
     const int rc = sv.run();
     llama_batch_free(E.batch);
+    if (E.dbatch) llama_batch_ext_free(E.dbatch);
+    if (dctx) llama_free(dctx);
+    if (dmodel) llama_model_free(dmodel);
     llama_free(lctx);
     llama_model_free(model);
     llama_backend_free();
