@@ -20,6 +20,9 @@
 // router-based predictions, the host guess of the next layers' experts (the conversation's recent picks and the profile's
 // heat) feeds predict during the decode step, and the counters (bytes copied, bytes served, hits on guessed slots) say
 // whether the idle link did carry anything.  Without that switch the ring and its rules are exactly what they were.
+// X2b (the card test) adds to the accounting, not to the rules: a hit taken for an expert the CPU lane would have
+// computed counts on `cpu_hits`, a slot reused before anything read its fill counts on `wasted`, and the per-request
+// line grows those two plus (with the caller's token count) the per-token hit / wasted-copy figures.
 //
 // Switches: SAGUARO_FS_SLOTS (per layer and card), SAGUARO_FS_BUDGET (copies per card per finished window, default 32),
 // SAGUARO_FS_ADMIT (misses within the last 4 windows before an expert is copied, default 1), SAGUARO_FS_DEPTH,
@@ -46,6 +49,7 @@ struct ForesightSwap {
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
         bool by_guess = false;               ///< this slot's copy came from a prediction, not from a miss (X2's counters)
+        bool served = false;                 ///< a plan has read this fill (X2b: a reuse of an unserved fill is a wasted copy)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
@@ -110,6 +114,8 @@ struct ForesightSwap {
     /// first) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
     void hold(int64_t layer, int32_t expert);
     void unhold(int64_t layer, int32_t expert);
+    /// The engine log's per-request line (start-up totals; the serve loop pairs it with a per-request snapshot
+    /// when it wants this request's own per-token figures - X2b).
     std::string report() const;
 
 private:

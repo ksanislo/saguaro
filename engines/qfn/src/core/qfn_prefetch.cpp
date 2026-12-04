@@ -69,10 +69,17 @@ void QfnPrefetch::list_locked(int64_t layer, uint64_t win, std::vector<int32_t>&
 
 std::string QfnPrefetch::report() const {
     std::lock_guard<std::mutex> lk(mu_);
-    char buf[256];
+    char buf[384];
     std::snprintf(buf, sizeof buf, "qfn prefetch: %llu guesses handed, %llu copies queued, over %llu layer steps",
                   (unsigned long long) guesses, (unsigned long long) issued, (unsigned long long) layer_steps);
-    return std::string(buf);
+    std::string r = buf;
+    if (gated > 0) {
+        char extra[128];
+        std::snprintf(extra, sizeof extra, " (%llu layer steps gated: more than one conversation was decoding)",
+                      (unsigned long long) gated);
+        r += extra;
+    }
+    return r;
 }
 
 void QfnPrefetch::log_line_locked(uint64_t win) {

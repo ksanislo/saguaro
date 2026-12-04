@@ -6950,6 +6950,7 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr,
         }
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
+    sl.served = true;   // X2b: this fill earned its bytes; a later reuse no longer calls it wasted
     ptr = sl.dptr;
     ++hits;
     served_bytes += sl.bytes;
@@ -7033,11 +7034,17 @@ bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
     const int best = ring_pick_slot(views, slots);   // a never-used slot waits like a used one only when dropped (kDropped: an owned one)
     if (best < 0) { ++busy; return false; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
-    if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+    if (sl.expert >= 0) {
+        where[(size_t) (layer * n_expert + sl.expert)] = -1;
+        // X2b (the wasted copies): this fill's bytes were copied in and never read before the slot went to
+        // someone else.  A slot an exchange dropped carries kDropped (< 0): the `dropped` counter's, not a waste.
+        if (!sl.served) ++wasted;
+    }
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;
     sl.by_guess = predicted_copy;
+    sl.served = false;
     sl.issued.store(false, std::memory_order_relaxed);
     sl.src = b;
     sl.last_ref = now;
@@ -7059,10 +7066,12 @@ std::string ForesightSwap::report() const {
     char buf[480];
     std::snprintf(buf, sizeof buf, "foresight swap: %llu experts served from the swap space, %llu copies (%llu from the "
                                    "look-ahead or the guess), %llu MiB copied (%.1f MiB of it guessed), %.1f MiB served, "
-                                   "%llu hits on guessed slots, %llu not landed yet, %llu no free slot, %llu over budget%s",
+                                   "%llu hits on guessed slots (%llu on the CPU lane), %llu never-served copies, "
+                                   "%llu not landed yet, %llu no free slot, %llu over budget%s",
                   (unsigned long long) hits, (unsigned long long) copies, (unsigned long long) predicted,
                   (unsigned long long) (copy_bytes >> 20), (double) predicted_bytes / 1048576.0,
                   (double) served_bytes / 1048576.0, (unsigned long long) guess_hits,
+                  (unsigned long long) cpu_hits, (unsigned long long) wasted,
                   (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget,
                   verify ? "" : "");
     std::string r = buf;

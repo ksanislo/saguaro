@@ -23736,6 +23736,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            // X2b (the card rows' per-token figures): the prefetch's and the ring's counters are start-up totals,
+            // so this request's own line snapshots them here and prints the differences against its token count.
+            struct PfSnap {
+                uint64_t guesses, issued, gated, hits, cpu_hits, wasted;
+            };
+            const PfSnap ps0 = drive.d.pf != nullptr
+                ? PfSnap{drive.d.pf->guess_count(), drive.d.pf->issued_count(), drive.d.pf->gated_count(),
+                         drive.d.fs != nullptr ? drive.d.fs->hits : 0, drive.d.fs != nullptr ? drive.d.fs->cpu_hits : 0,
+                         drive.d.fs != nullptr ? drive.d.fs->wasted : 0}
+                : PfSnap{};
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -24862,6 +24872,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (drive.d.fs) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.fs->report().c_str());
             if (drive.d.pf != nullptr) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.pf->report().c_str());
+            if (drive.d.pf != nullptr && produced_n > 0) {   // X2b: this request's own prefetch figures, per token
+                const PfSnap ps1{drive.d.pf->guess_count(), drive.d.pf->issued_count(), drive.d.pf->gated_count(),
+                                 drive.d.fs != nullptr ? drive.d.fs->hits : 0,
+                                 drive.d.fs != nullptr ? drive.d.fs->cpu_hits : 0,
+                                 drive.d.fs != nullptr ? drive.d.fs->wasted : 0};
+                const double tok = (double) produced_n;
+                std::fprintf(stderr, "saguaro serve: qfn prefetch, this request: %.3f guesses, %.3f copies issued, "
+                                     "%.3f hits (%.3f on the CPU lane), %.3f wasted copies per token - %lld tokens, "
+                                     "%lld layer steps gated\n",
+                             (double) (ps1.guesses - ps0.guesses) / tok, (double) (ps1.issued - ps0.issued) / tok,
+                             (double) (ps1.hits - ps0.hits) / tok, (double) (ps1.cpu_hits - ps0.cpu_hits) / tok,
+                             (double) (ps1.wasted - ps0.wasted) / tok, (long long) produced_n,
+                             (long long) (ps1.gated - ps0.gated));
+            }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

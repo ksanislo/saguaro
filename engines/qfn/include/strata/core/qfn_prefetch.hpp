@@ -149,7 +149,9 @@ struct QfnPrefetch {
         return handed;
     }
 
-    /// The end-of-request line (the log's counters; the ring's own numbers ride on `ForesightSwap::report`).
+    /// The end-of-request line (the log's counters; the ring's own numbers, its CPU-lane hits and its wasted
+    /// copies ride on `ForesightSwap::report`).  The counters are start-up totals; the serve loop pairs the line
+    /// with a per-request snapshot (X2b) when it wants this request's own figures per token.
     std::string report() const;
 
     // counters, for the serve loop's log lines (under the mutex)
