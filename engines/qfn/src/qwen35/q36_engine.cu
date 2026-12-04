@@ -1408,13 +1408,46 @@ struct Engine {
     std::vector<Engine*> parts;
     cudaEvent_t ev_x = nullptr;
     bool in_range(size_t li) const { return (int64_t) li >= lo && (hi < 0 || (int64_t) li < hi); }
+    /// SAGUARO_Q4_DUMP=<dir> (debug, eager forwards): the last row's tensors under llama.cpp's cb() names, so a run can
+    /// be diffed against llama.cpp's eval-callback dump (tools/llm_logits_dump.cpp, LLM_CB_DIR) layer by layer.
+    const char* dump_dir = std::getenv("SAGUARO_Q4_DUMP");
+    void dump_row(const std::string& name, const float* base, int64_t width, int T) {
+        if (!dump_dir) return;
+        std::vector<float> v((size_t) width);
+        CK(cudaMemcpyAsync(v.data(), base + (size_t) (T - 1) * width, (size_t) width * 4, cudaMemcpyDeviceToHost, st));
+        CK(cudaStreamSynchronize(st));
+        if (std::FILE* f = std::fopen((std::string(dump_dir) + "/" + name + ".f32").c_str(), "wb")) {
+            std::fwrite(v.data(), 4, v.size(), f);
+            std::fclose(f);
+        }
+    }
     /// q4: layers [a, b) for T rows; each block's input from its mixer.
     void q4_layers(size_t a, size_t b, int T, int64_t p0, const int32_t* dpos, bool graph_mode, bool verify) {
+        const auto& g = m->g;
+        const bool dump = dump_dir && !graph_mode;
+        if (dump) dump_row("hc_init", x, g.hc_dim(), T);
         for (size_t l = a; l < b; ++l) {
             const Layer& L = m->layers[l];
-            if ((int) l == m->ple.layer) ple_apply(T);
+            const std::string il = "-" + std::to_string(l);
+            if ((int) l == m->ple.layer) {
+                ple_apply(T);
+                if (dump) {
+                    dump_row("ple_gate" + il, pgate, g.hc, T);
+                    dump_row("ple_x" + il, x, g.hc_dim(), T);
+                }
+            }
             hc_mix(L.hca_norm, L.hca_down, L.hca_up, &L.hca_inj, T, h, &L.hca_dinj);
+            if (dump) {
+                dump_row("hc_attn_mixed" + il, h, g.n_embd, T);
+                dump_row("hc_attn_inject" + il, hinj4, g.hc, T);
+            }
             layer(L, l, T, p0, dpos, graph_mode, verify, nullptr, nullptr);
+            if (dump) {
+                dump_row((L.attn ? "attn_output" : "linear_attn_out") + il, y, g.n_embd, T);
+                dump_row("hc_ffn_mixed" + il, h, g.n_embd, T);
+                dump_row("ffn_out" + il, g.is_dense() ? sy : fo4, g.n_embd, T);
+                dump_row("l_last" + il, x, g.hc_dim(), T);
+            }
         }
     }
     // q4 PLE: the rows of the next forward (staged by the host before it), the layer's scratch, the current session's history
@@ -2595,12 +2628,16 @@ struct Engine {
         if (m->q4) {
             // Qwen4: hc copies of the embedding; each block reads its mixer's output; the final mixer is the output norm
             K::iq_embed_rows(m->embd_type, m->embd, m->embd_row, tok, T, N, y, st);
+            if (dump_dir && !graph_mode) dump_row("embd", y, N, T);
             const int64_t n = (int64_t) T * g.hc * N;
             k_hc_init<<<grid1(n), kThreads, 0, st>>>(y, x, N, (int) g.hc, n);
             if (parts.empty()) {
                 q4_layers(0, m->layers.size(), T, p0, pos0, graph_mode, verify);
                 hc_mix(m->hch_norm, m->hch_down, m->hch_up, nullptr, T, hmain);
                 if (heads > 0) head_rows(hmain + (size_t) (T - heads) * N, heads, logits, pick);
+                if (dump_dir && !graph_mode) {
+                    dump_row("result_norm", hmain, N, T);
+                }
                 return;
             }
             // --split-gpus: the residual (and the position) handed from GPU to GPU; the last runs the head, its picks
