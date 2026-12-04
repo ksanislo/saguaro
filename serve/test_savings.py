@@ -77,7 +77,7 @@ class Prices(unittest.TestCase):
         self.assertEqual({p["openrouter"] for p in SV.REFERENCES},
                          {"deepseek/deepseek-v4.1-flash-1017", "z-ai/glm-5.3-flash", "minimax/minimax-m3.1-flash",
                           "tencent/hy4-flash", "qwen/qwen3.8-flash", "thinkingmachines/inkling-2-mini",
-                          "qwen/qwen4-35b-a3b"})
+                          "qwen/qwen4-35b-a3b", "inclusionai/ling-3.2-air", "baidu/ernie-5.5-flash-preview"})
 
     def test_peak_hours(self):
         self.assertTrue(SV.deepseek_peak(TUE_PEAK))
@@ -129,17 +129,14 @@ class OfferedFamilies(unittest.TestCase):
         book = SV.PriceBook(None, ROOT / "data" / SV.PRICE_FILE)    # (no folder: no live cache; live off: no fetch)
         maya, qfn, names = self.served()
         self.assertEqual(set(names), set(maya.FAMILIES))            # (every offered family is in the table)
-        # (family -> the price file's entry its names resolve to; None: no entry yet - P1 step 3 gives ling and
-        #  ernie one with a source behind it)
+        # (family -> the price file's entry its names resolve to: every offered family has one - P1 gave ling
+        #  and ernie theirs a source behind it, the REPORT's table has each figure's URL and date)
         own = {"glm": "glm-5.3-flash", "deepseek": "deepseek-v4.1-flash", "minimax": "minimax-m3.1-flash",
-               "qfn": "qwen3.8-flash", "hy4": "hy4-flash", "ik2": "inkling-2-mini", "ling": None, "ernie": None}
+               "qfn": "qwen3.8-flash", "hy4": "hy4-flash", "ik2": "inkling-2-mini",
+               "ling": "ling-3.2-air", "ernie": "ernie-5.5-flash-preview"}
         for fam, entry in own.items():
             for name in names[fam]:
                 fits = [n for n, p in doc["prices"].items() if re.search(p["match"], name, re.I)]
-                if entry is None:
-                    self.assertEqual(fits, [], f"{fam}: {name}")
-                    self.assertIsNone(book.reference(name), name)   # (unpriced until a source says otherwise)
-                    continue
                 self.assertEqual(fits, [entry], f"{fam}: {name}")   # (exactly one entry's match fits it)
                 ref = book.reference(name)
                 self.assertIsNotNone(ref, name)
