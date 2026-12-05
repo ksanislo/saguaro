@@ -2341,6 +2341,9 @@ card A/B on our cards decides (`tools/card_tests/strata0225_ab.sh`).
 | Variable | Default | What it does |
 |---|---|---|
 | `SAGUARO_SMALL_UNR` | off | a bit mask: `1` the BF16 router-shaped read (2560 inputs, 256 threads) with constant trip counts, `2` the GatedDeltaNet a/b projection (2560 inputs) with a constant trip count, `3` both - the same FMAs in the same order, so the loads of several passes are in flight together. `SAGUARO_MMVF_CHECK=1` (diagnostic, with the `1` bit set) also runs the plain loop and prints at exit how many accumulators differed (must be 0). Upstream's Volta / gfx11 default |
+| `SAGUARO_DEQUANT_SIDE` | off | `1`: a prompt read dequantizes each dense weight on a side stream into one of two GEMM scratches (the second taken from the prompt path's region, one more `GEMM_SCRATCH`), so the dequant overlaps the kernels queued ahead of its GEMM; events order every write and read, the same kernels on the same values. CUDA only (HIP: ignored). Prints `SAGUARO_DEQUANT_SIDE=1 not taken` if the side stream cannot be made |
+| `SAGUARO_PLE_COMPACT` | off | `1`: a prompt chunk's PLE rows go to the card as their raw IQ4_NL bytes (1,440 bytes a token instead of 10,240) and are dequantized there, the same floats as the host decode. Needs the PLE table in memory (`--ple-io mmap` or `ram`) and IQ4_NL; otherwise the host-dequantized path, silently |
+| `SAGUARO_PLE_COPY_STREAM` | off | `1`, with `SAGUARO_PLE_COMPACT=1`: those raw rows go up on a stream of their own, the compute stream waiting for them only at the dequant, so the upload overlaps the layers ahead of it; the same bytes and kernels |
 
 **Engine arguments.** in the config's `"args"`; the setup writes what fits this PC and a setup again keeps what the
 config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch` from `"parallel"`, `--layer-split` from
