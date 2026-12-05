@@ -234,7 +234,8 @@ private:
     void gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, mtl::Buffer& Rb, const mtl::Buffer& bo,
                    const mtl::Buffer& inj_in, const mtl::Buffer& inj_out, bool apply, const Act& out, bool final_, int ntok);
     const gguf::Tensor& TM(const std::string& name) const {
-        const gguf::Tensor* x = fm_.find(name);
+        auto it = mtt_.find(name);
+        const gguf::Tensor* x = it != mtt_.end() ? &it->second : fm_.find(name);
         if (!x) { std::fprintf(stderr, "strata metal: the MTP model has no tensor %s\n", name.c_str()); std::exit(2); }
         return *x;
     }
@@ -391,6 +392,11 @@ private:
     gguf::File fm_;
     mtl::Buffer Wm_, mnorm_, mR_, memb_, men_, me2_, mhn_, mh2_, midx_, mbo_, minj_[2], mqids_, mlm_;
     std::map<std::string, size_t> mnorm_off_;
+    // a GGUF's NextN block (Qwen4-35B-A3B's blk.40: the model file's own, or an MTP GGUF) as the draft layer, its
+    // tensors under the drafter's names; llama.cpp's qwen4exp MTP graph: norms as stored, the hidden norm per stream
+    bool mtp_nextn_ = false;
+    std::map<std::string, gguf::Tensor> mtt_;
+    bool mtp_nextn_tensors(const gguf::File& F, std::string& err);
     std::vector<mtl::Buffer> mkq_, mvq_, mksc_, mvsc_, mtail_, mdead_, mpooled_;
     // the draft head over a token subset (data/draft_vocab.bin, as the CUDA drafter): its rows gathered from the head
     mtl::Buffer mhead_;
@@ -558,7 +564,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         // (not the n-gram table: the host reads it from the SSD, the GPU never binds it - in a Gyro file it is 28.8 GB of the one file)
         for (const auto& kv : f_.tensors)
             if (kv.first != "per_layer_token_embd.weight") span = std::max<size_t>(span, kv.second.bytes);
-        for (int l = 0; l < NL; ++l) {
+        for (int l = 0; l <= NL; ++l) {   // (blk.<NL>: an in-file MTP block's experts, bound as one range by the drafter)
             const std::string b = "blk." + std::to_string(l) + ".";
             const gguf::Tensor *g = f_.find(b + "ffn_gate_exps.weight"), *u = f_.find(b + "ffn_up_exps.weight"),
                                *d = f_.find(b + "ffn_down_exps.weight");
@@ -1716,12 +1722,122 @@ bool Window::commit(int n_keep, std::string& err) {
 
 
 // ================================================================================================ the MTP draft layer
+// The NextN block's tensors under the drafter's names (tools/mtp_from_gguf.py's map): the norms copied as stored, the
+// hyper-connection matrices as Q8_0 copies (the gr kernels' format), eh_proj split by input into its embedding and
+// hidden halves (byte copies: a half row is whole blocks).  The indexer is not loaded: the draft attention is dense.
+bool Window::mtp_nextn_tensors(const gguf::File& F, std::string& err) {
+    const std::string b = "blk." + std::to_string(NL) + ".", L = "mtp.layers.0.";
+    const std::pair<std::string, std::string> names[] = {
+        {"mtp.pre_fc_norm_embedding.weight", "nextn.enorm.weight"}, {"mtp.pre_fc_norm_hidden.weight", "nextn.hnorm.weight"},
+        {"mtp.hyper_connection_mixer.hc_norm.weight", "nextn.hc_head_norm.weight"},
+        {"mtp.hyper_connection_mixer.input_mix_weight_down.weight", "nextn.hc_head_down.weight"},
+        {"mtp.hyper_connection_mixer.input_mix_weight_up.weight", "nextn.hc_head_up.weight"},
+        {L + "attn_hyper_connection.hc_norm.weight", "hc_attn_norm.weight"},
+        {L + "attn_hyper_connection.input_mix_weight_down.weight", "hc_attn_down.weight"},
+        {L + "attn_hyper_connection.input_mix_weight_up.weight", "hc_attn_up.weight"},
+        {L + "attn_hyper_connection.block_inject_weight.weight", "hc_attn_inject.weight"},
+        {L + "mlp_hyper_connection.hc_norm.weight", "hc_ffn_norm.weight"},
+        {L + "mlp_hyper_connection.input_mix_weight_down.weight", "hc_ffn_down.weight"},
+        {L + "mlp_hyper_connection.input_mix_weight_up.weight", "hc_ffn_up.weight"},
+        {L + "mlp_hyper_connection.block_inject_weight.weight", "hc_ffn_inject.weight"},
+        {L + "self_attn.q_proj.weight", "attn_q.weight"}, {L + "self_attn.k_proj.weight", "attn_k.weight"},
+        {L + "self_attn.v_proj.weight", "attn_v.weight"}, {L + "self_attn.o_proj.weight", "attn_output.weight"},
+        {L + "self_attn.q_norm.weight", "attn_q_norm.weight"}, {L + "self_attn.k_norm.weight", "attn_k_norm.weight"},
+        {L + "self_attn.indexer.q_layernorm.weight", "indexer.q_norm.weight"},
+        {L + "self_attn.indexer.k_layernorm.weight", "indexer.k_norm.weight"},
+        {L + "mlp.gate.weight", "ffn_gate_inp.weight"}, {L + "mlp.shared_expert_gate.weight", "ffn_gate_inp_shexp.weight"},
+        {L + "mlp.shared_expert.gate_proj.weight", "ffn_gate_shexp.weight"},
+        {L + "mlp.shared_expert.up_proj.weight", "ffn_up_shexp.weight"},
+        {L + "mlp.shared_expert.down_proj.weight", "ffn_down_shexp.weight"},
+        {L + "mlp.experts.gate_up_proj", "ffn_gate_exps.weight"}, {L + "mlp.experts.up_proj", "ffn_up_exps.weight"},
+        {L + "mlp.experts.down_proj", "ffn_down_exps.weight"}, {"mtp.eh_proj", "nextn.eh_proj.weight"}};
+    for (const auto& [to, from] : names) {
+        const gguf::Tensor* x = F.find(b + from);
+        if (x == nullptr) { err = "metal mtp: " + F.path + " has no " + b + from; return false; }
+        mtt_[to] = *x;
+    }
+    // the norms (F32, as stored: the GGUF's converter applied any + 1), every one in mnorm_
+    size_t tot = 0;
+    for (const auto& [name, x] : mtt_)
+        if (name.find("norm") != std::string::npos) {
+            if (x.type != ref::F32) { err = "metal mtp: " + x.name + " is not F32"; return false; }
+            mnorm_off_[name] = tot;
+            tot += (x.bytes + 255) / 256 * 256;
+        }
+    mnorm_ = cx_->alloc(tot + 256);
+    for (const auto& [name, off] : mnorm_off_) {
+        const gguf::Tensor& x = mtt_.at(name);
+        std::memcpy(mnorm_.as<uint8_t>() + off, (const uint8_t*) Wm_.ptr + x.offset, x.bytes);
+    }
+    // the copies in mq8_: the hyper-connection matrices in Q8_0, the two halves of eh_proj in its own type
+    const gguf::Tensor eh = mtt_.at("mtp.eh_proj");
+    const size_t ehr = ref::row_bytes(eh.type, 2 * N), ehh = ref::row_bytes(eh.type, N);
+    if (eh.shape.size() != 2 || eh.shape[0] != (uint64_t) 2 * N || eh.shape[1] != (uint64_t) N || ehr != 2 * ehh) {
+        err = "metal mtp: " + eh.name + " is not [embedding | hidden] -> hidden";
+        return false;
+    }
+    std::vector<std::string> hcm;
+    for (const auto& [name, x] : mtt_)
+        if (name.find("input_mix_weight") != std::string::npos || name.find("block_inject") != std::string::npos) hcm.push_back(name);
+    tot = 0;
+    for (const std::string& name : hcm) {
+        gguf::Tensor q = mtt_.at(name);
+        uint64_t ne = 1;
+        for (uint64_t d : q.shape) ne *= d;
+        if (q.shape[0] % 32 != 0) { err = "metal mtp: " + q.name + " rows are not whole Q8_0 blocks"; return false; }
+        q.type = ref::Q8_0;
+        q.offset = tot;
+        q.bytes = ne / 32 * 34;
+        mq8t_[name] = q;
+        tot += (q.bytes + 255) / 256 * 256;
+    }
+    for (int half = 0; half < 2; ++half) {
+        gguf::Tensor h = eh;
+        h.name = half ? "mtp.fc_hidden.weight" : "mtp.fc_embedding.weight";
+        h.shape = {(uint64_t) N, (uint64_t) N};
+        h.offset = tot;
+        h.bytes = (uint64_t) N * ehh;
+        mq8t_[h.name] = h;
+        tot += (h.bytes + 255) / 256 * 256;
+    }
+    mq8_ = cx_->alloc(tot + 4096);
+    std::vector<float> tmp;
+    for (const std::string& name : hcm) {
+        const gguf::Tensor& x = mtt_.at(name);
+        const uint64_t ne = mq8t_[name].bytes / 34 * 32;
+        tmp.resize(ne);
+        ref::dequant(x.type, (const uint8_t*) Wm_.ptr + x.offset, tmp.data(), ne);
+        ref::quantize_q8_0(tmp.data(), ne, mq8_.as<uint8_t>() + mq8t_[name].offset);
+    }
+    for (int half = 0; half < 2; ++half) {
+        uint8_t* dst = mq8_.as<uint8_t>() + mq8t_[half ? "mtp.fc_hidden.weight" : "mtp.fc_embedding.weight"].offset;
+        const uint8_t* src = (const uint8_t*) Wm_.ptr + eh.offset + (half ? ehh : 0);
+        for (int r = 0; r < N; ++r) std::memcpy(dst + (size_t) r * ehh, src + (size_t) r * ehr, ehh);
+    }
+    return true;
+}
+
 bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err) {
     (void) max_t;
-    if (!fm_.open(gguf_path, err)) return false;
-    madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
-    Wm_ = cx_->wrap(fm_.map, fm_.map_bytes);
-    if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
+    // the model file itself (its blk.<layers> NextN block, read where the window maps it) or a GGUF of its own
+    std::error_code ec;
+    const bool own = std::filesystem::equivalent(gguf_path, f_.path, ec);
+    if (own) {
+        if (stream_) { err = "metal mtp: the model file's MTP block needs every expert in memory (SAGUARO_METAL_STREAM=0)"; return false; }
+        Wm_ = W_;
+        mtp_nextn_ = true;
+    } else {
+        if (!fm_.open(gguf_path, err)) return false;
+        madvise(fm_.map, fm_.map_bytes, MADV_WILLNEED);
+        mtp_nextn_ = fm_.find("blk." + std::to_string(NL) + ".nextn.eh_proj.weight") != nullptr;
+        if (mtp_nextn_ && !add_merged_views(fm_, err)) return false;
+        size_t span = 0;
+        for (const auto& kv : fm_.tensors) span = std::max<size_t>(span, kv.second.bytes);
+        Wm_ = cx_->wrap(fm_.map, fm_.map_bytes, span);
+        if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
+    }
+    if (mtp_nextn_ && !mtp_nextn_tensors(own ? f_ : fm_, err)) return false;
+    if (!mtp_nextn_) {
     // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
     size_t tot = 0;
     for (const auto& kv : fm_.tensors)
@@ -1733,7 +1849,6 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         float* dst = (float*) (mnorm_.as<uint8_t>() + kv.second);
         for (uint64_t i = 0; i < x.bytes / 4; ++i) dst[i] = src[i] + 1.0f;
     }
-    lmtp_ = kcompile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp.metal"}, "#define NO_GGML_COMMON 1\n");
     {
         const char* e = std::getenv("SAGUARO_METAL_MTP_Q8");
         if (!(e && std::string(e) == "0")) {
@@ -1769,11 +1884,14 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             for (auto& x : th) x.join();
         }
     }
+    }   // (the mtp_pack GGUF)
+    lmtp_ = kcompile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp.metal"}, "#define NO_GGML_COMMON 1\n");
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     const int MAXC = (int) max_cells_, MB = MAXC / 4 + 2;
     mR_ = A(4 * MAXT * HC * N); memb_ = A(4 * MAXT * N); men_ = A(4 * MAXT * N); me2_ = A(4 * MAXT * N);
     mhn_ = A(4 * MAXT * HC * N); mh2_ = A(4 * HC * MAXT * N); midx_ = A(4 * MAXT * 640); mbo_ = A(4 * MAXT * N);
     minj_[0] = A(4 * MAXT * HC); minj_[1] = A(4 * MAXT * HC); mqids_ = A(4 * MAXT * 2051); mlm_ = A(4 * (size_t) n_vocab_);
+    if (mtp_nextn_) std::memset(midx_.ptr, 0, 4 * MAXT * 640);   // (the indexer rows qsa_prep reads: none computed)
     auto act = [&](int n) { Act x; x.n = n; x.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return x; };
     XEn_ = act(N); XHn_ = act(N);
     mkq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256)); mvq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256));
@@ -1845,9 +1963,14 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
             }
         }
     }
-    std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
-                 gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
-                 dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
+    if (mtp_nextn_)
+        std::fprintf(stderr, "strata metal: MTP draft layer from %sblk.%d of %s (the NextN block: %zu norms as stored, the "
+                             "hidden norm per stream), draft head over %s tokens\n", own ? "the model file's " : "",
+                     NL, gguf_path.c_str(), mnorm_off_.size(), dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
+    else
+        std::fprintf(stderr, "strata metal: MTP draft layer from %s (%.2f GB, %zu norms folded), draft head over %s tokens\n",
+                     gguf_path.c_str(), fm_.file_bytes / 1e9, mnorm_off_.size(),
+                     dvocab_.empty() ? "all" : std::to_string(dvocab_.size()).c_str());
     return true;
 }
 
@@ -1885,7 +2008,7 @@ void Window::gr_read_m(std::vector<mtl::Dispatch>& ds, const std::string& pre, m
 
 void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR, size_t src_off, int n, const int32_t* tokens,
                         int64_t cell0, bool full, int erow, int slot) {
-    struct RmsArgs { uint32_t n; float eps; };
+    struct RmsArgs { uint32_t n; float eps; uint32_t wrows; };
     struct XpArgs { uint32_t n, n_tok, plane_tok, stride; };
     struct CombArgs { uint32_t n, hc, n_tok, h_stride; };
     // ---- the embedding rows (host tokens: dequantized on the CPU into the shared buffer)
@@ -1896,10 +2019,11 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
             ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[i] * rb,
                          (membp_ ? *membp_ : memb_).as<float>() + (size_t) (erow + i) * N, N);
     const std::string L = "mtp.layers.0.";
-    auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows) {
+    // wrows: the weight's rows (row r scales by row r % wrows: one per hyper-connection stream, else 1)
+    auto rms = [&](const mtl::Buffer& x, size_t xo, const std::string& w, mtl::Buffer& y, int width, int rows, int wrows = 1) {
         mtl::Dispatch d;
         d.p = P(lmtp_, "mtp_rms", {}, "mtp_rms");
-        RmsArgs a{(uint32_t) width, eps_};
+        RmsArgs a{(uint32_t) width, eps_, (uint32_t) wrows};
         d.args = {mtl::Arg::B(x, xo), mtl::Arg::B(mnorm_, NM(w)), mtl::Arg::B(y), mtl::Arg::V(a)};
         d.grid[0] = rows; d.tg[0] = 256;
         push(ds, d);
@@ -1915,6 +2039,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     auto gm = [&](const std::string& name, const Act& x, const mtl::Buffer& y, size_t y_stride, int rows, size_t y_off = 0) {
         // a GEMV on the MTP model's tensor (the window's gemv() reads the main model's buffer)
         const gguf::Tensor& tt = TQ(name);
+        if (mtp_nextn_) { gemv(ds, tt, x, y, y_stride, rows, y_off, &MB(name)); return; }   // (the trunk's tiles for its types)
         const int n_in = (int) tt.shape[0], n_out = tt.shape.size() > 1 ? (int) tt.shape[1] : 1, ty = tt.type;
         int Lq = 16, Rr = 1, S = 4, K = 1;
         if (n_in >= ZV) { Lq = 32; Rr = 1; S = 8; K = 2; }
@@ -1936,7 +2061,9 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     rms(membp_ ? *membp_ : memb_, (size_t) erow * N * 4, "mtp.pre_fc_norm_embedding.weight", men_, N, n);
     xp(men_, 0, XEn_, N, n, N);
     gm("mtp.fc_embedding.weight", XEn_, me2_, N, n);
-    rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, HC * N, n);
+    // the hidden norm: one RMS over the streams (Qwen3.8-Flash-Next's drafter), or one per stream (llama.cpp's qwen4exp)
+    if (mtp_nextn_) rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, N, n * HC, HC);
+    else rms(srcR, src_off, "mtp.pre_fc_norm_hidden.weight", mhn_, HC * N, n);
     for (int c = 0; c < HC; ++c) {
         xp(mhn_, (size_t) c * N * 4, XHn_, N, n, HC * N);
         gm("mtp.fc_hidden.weight", XHn_, mh2_, N, n, (size_t) c * MAXT * N * 4);
@@ -1955,7 +2082,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
     nb_ = true;
     gm(L + "self_attn.v_proj.weight", XA_, vcur_, 512, n);
     nb_ = true;
-    gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, 640, n);
+    if (!mtp_nextn_) gm(L + "self_attn.indexer.index_qk_proj.weight", XA_, midx_, 640, n);   // (no reader: dense attention)
     if (full) {
         nb_ = true;
         gm(L + "self_attn.q_proj.weight", XA_, qfull_, QG, n);
@@ -2014,6 +2141,17 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         a.down_off = td.offset;
         a.gu_stride = (uint64_t) a.gu_row * 2 * NFF;
         a.d_stride = (uint64_t) a.d_row * N;
+        size_t ebase = 0;
+        if (mtp_nextn_) {   // the GGUF's own layout: gate and up apart; bound at the first of the three (a chunked file)
+            const gguf::Tensor& tu = TM(L + "mlp.experts.up_proj");
+            if (tu.type != tgu.type) { std::fprintf(stderr, "strata metal: the MTP block's gate and up types differ\n"); std::exit(2); }
+            a.up_off = tu.offset;
+            a.gu_stride = (uint64_t) a.gu_row * NFF;
+            if (Wm_.chunks) {
+                ebase = (size_t) std::min({a.gate_off, a.up_off, a.down_off});
+                a.gate_off -= ebase; a.up_off -= ebase; a.down_off -= ebase;
+            }
+        }
         a.n_embd = N; a.n_ff = NFF; a.n_tok = 1; a.topk = TOPK; a.n_expert = NEXP;
         const bool dq2 = td.type == ref::Q2_0;
         const int gl = 32, gr = 1, gs = 4, ds_ = 4;
@@ -2044,7 +2182,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                                 std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         g.p = P(lib_, gun, mtl::Constants().b(23, metal_ctab()), gun + (metal_ctab() ? "#ct" : ""));
-        g.args = {mtl::Arg::B(Wm_), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
+        g.args = {mtl::Arg::B(Wm_, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
         g.indirect = &plan_;
@@ -2054,7 +2192,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
         mtl::Dispatch dd;
         dd.p = P(lib_, dnn, {}, dnn);
-        dd.args = {mtl::Arg::B(Wm_), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
+        dd.args = {mtl::Arg::B(Wm_, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
         dd.indirect = &plan_;
         dd.ind_off = P_IDN * 4;
@@ -2787,7 +2925,9 @@ bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     // the MTP model in GGUF form (tools/mtp_pack.py) beside the rt directory: SAGUARO_METAL_MTP_GGUF, else
     // <rt>/../mtp-q2_0.gguf
     std::string path;
+    std::error_code ec;
     if (const char* e = std::getenv("SAGUARO_METAL_MTP_GGUF")) path = e;
+    else if (std::filesystem::is_regular_file(rt_dir, ec)) path = rt_dir;   // --mtp <GGUF>: its NextN block (Qwen4-35B-A3B)
     else {
         std::string d = rt_dir;
         while (!d.empty() && d.back() == '/') d.pop_back();

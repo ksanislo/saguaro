@@ -10,7 +10,7 @@
 #include <metal_stdlib>
 using namespace metal;
 
-struct RmsArgs { uint n; float eps; };
+struct RmsArgs { uint n; float eps; uint wrows; };   // row r scales by w row (r % wrows): per stream, else 1
 
 // grid (rows), 256 threads
 kernel void mtp_rms(device const float* x [[buffer(0)]], device const float* w [[buffer(1)]], device float* y [[buffer(2)]],
@@ -28,7 +28,8 @@ kernel void mtp_rms(device const float* x [[buffer(0)]], device const float* w [
     for (int i = 0; i < 8; ++i) tot += part[i];
     const float rs = rsqrt(tot / float(a.n) + a.eps);
     device float* yr = y + tg.x * a.n;
-    for (uint d = tid; d < a.n; d += 256) yr[d] = xr[d] * rs * w[d];
+    device const float* wr = w + (tg.x % a.wrows) * a.n;
+    for (uint d = tid; d < a.n; d += 256) yr[d] = xr[d] * rs * wr[d];
 }
 
 struct XpArgs { uint n; uint n_tok; uint plane_tok; uint stride; };
