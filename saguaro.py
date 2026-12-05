@@ -2242,6 +2242,13 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              "about 384-458 tok/s and saguaro-qfn answers at ~4-20 tok/s by quant (the GSQ IQ3_S at ~15-16 tok/s "
              "with drafting); the engines not named here are not measured on a Pascal card yet - tell us how it "
              "goes in an issue")
+    if family in ("qfn", "qwen4") and any(int(g["arch"]) in QF.UNTESTED_CC for g in chosen):
+        warn("UNTESTED CARD: compute capability 6.0 (Tesla P100) builds and runs saguaro-qfn on its own sm_60 "
+             "kernels (the FP16 prompt GEMM and selection scorer at 2x FP32 rate, dp4a through the bit-exact "
+             "VMAD form), but no P100 has run Qwen3.8 or Qwen4 for us yet - only the same kernels on a Tesla "
+             "P40 for correctness.  Expect rough edges; docs/P100-TESTING.md says how to measure it (--bench, "
+             "the KL check) and what to send back in an issue.  SAGUARO_HGEMM_SM60=0 / "
+             "SAGUARO_SELECT_SM60=0 in the config fall back to the FP32 paths")
     # (v1.2.1-B review finding 4: CMakeLists.txt's qfn_engine rule takes engines/qfn's pre-Turing (Pascal / Volta)
     #  arch list only when EVERY arch of the list is < 75 - a mixed list keeps _qfn_archs 75, so the build
     #  serves the newer cards and the pre-Turing one gets a binary with no kernel image for it.  The engine's C++

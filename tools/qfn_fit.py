@@ -33,11 +33,15 @@ MIN_RAM_GB = 88.0                                     # ... and RAM: the layout 
 #                                                     #  v1.2.1-D: it is also the expert-size line of the waiver in
 #                                                     #  comfortable(): a quant with fewer experts than this is not
 #                                                     #  called slow by thin RAM alone)
-MIN_CC = 61                                           # NVIDIA, v1.2.1-B: Pascal and newer (a Tesla P40 ran QFN by
+MIN_CC = 60                                           # NVIDIA, v1.2.1-B: Pascal and newer (a Tesla P40 ran QFN by
 #                                                     #  hand: sm_61, 24 GB, 32 GB RAM, UD-Q4 ~4-5 tok/s) - engines/qfn
 #                                                     #  builds the sm_6x / sm_70 archs its arch list names, which
 #                                                     #  needs a CUDA 12.x toolkit: CUDA 13 dropped Pascal
-#                                                     #  (saguaro.py's nvcc_range)
+#                                                     #  (saguaro.py's nvcc_range).  6.0 (Tesla P100) since
+#                                                     #  p100-sm60: dp4a via the bit-exact VMAD form, the sm_60
+#                                                     #  FP16 kernels on by default - not yet run on a real P100
+UNTESTED_CC = (60,)                                   # compute capabilities the engine builds for that no card of
+#                                                     #  ours has run yet: the setup warns loudly (docs/P100-TESTING.md)
 # v1.2.1-B: the TRUE minimum, measured on one card (the 9070 XT box's Monitor, UD-Q4_K_XL): dense weights 3.9 GB (a
 # layer
 # split shares them by the split), the resident K/V window of --kv-resident N (its own bytes: the engine's INFO
