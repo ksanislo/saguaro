@@ -369,15 +369,17 @@ lines back after it.
   and CUDA-compatible Visual Studio version checks still apply.
 - **"nvcc ... cannot build for these GPUs":** Volta needs CUDA 12.x, Blackwell 12.8 or newer. The setup takes the
   newest installed toolkit that fits.
-- **Building without the setup** (`engines/qfn`'s own cmake project, or `tools/qfn/build.sh <new build dir>`):
-  that script is our internal build recipe - users build with `./saguaro.sh --setup`, which does everything the
-  hand recipes used to ask by hand: on an all-Pascal box it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with
-  the reason (CUDA 13 dropped sm_6x and sm_70), passes the cards' `sm_NN`, names the CPU's ISA floor on an older
-  CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`), and builds the picture reader too. A manual build takes the
-  same answers: `tools/qfn/build.sh <new dir> --cuda /usr/local/cuda-12.8 --arch 61` (it refuses sm_6x on a CUDA
-  13 toolkit itself, with the reason and where to get 12.x; `VISION=1` builds the picture reader; `QFN_TARGETS=`
-  picks targets), and `--nvcc` / `--cuda-arch` / `--isa-floor` / `--host-compiler` are the setup's switches for
-  the same choices.
+- **Building without the setup** (`tools/build.py <new build dir>`, or `tools/qfn/build.sh <new build dir>`,
+  a thin wrapper over it): one build entry point for every backend - the setup's own configure lines, so a dev
+  build is the measured build.  `python tools/build.py scratch/build-t4` compiles the engine (sm_75, the
+  measured T4 pair); `--arch 61` builds Pascal (it refuses a CUDA 13 toolkit for sm_6x/sm_70 up front, with the
+  reason and where the 12.x toolkit lives, and takes `--nvcc` / `--host-compiler` / `--isa-floor` like the
+  setup); `--backend hip` (`--arch gfx1201`, `--rocm ...`) and `--backend metal` the AMD and Mac paths;
+  `--vision` builds the picture reader too; `--print` shows the lines without running anything.  USERS build
+  with `./saguaro.sh --setup`, which does everything the hand recipes used to ask by hand: on an all-Pascal box
+  it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with the reason (CUDA 13 dropped sm_6x and sm_70), passes
+  the cards' `sm_NN`, names the CPU's ISA floor on an older CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`),
+  and builds the picture reader too.
 - **"unsupported GNU version":** `./saguaro.sh --setup --host-compiler g++-12` (install `g++-12` first).
 - **`cuda_profiler_api.h` or `nvtx3/nvToolsExt.h` is missing:** Saguaro's CUDA build needs the profiler API and NVTX
   headers as well as `nvcc` and the runtime. Install those development components for your toolkit. With a split
