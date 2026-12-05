@@ -10517,7 +10517,7 @@ QWEN4_COMPILED_METAL_KV_CELL = 13280             # (bytes a cell: 10 attention l
 QWEN4_COMPILED_METAL_DENSE_GIB = 3.1
 QWEN4_COMPILED_METAL_ARENA_SPARE_GIB = 1.0       # (left in Metal's share beside the arena)
 QWEN4_COMPILED_METAL_RAM_KEEP_GIB = 7.0          # (the RAM macOS keeps: the engine's arena_keep, 15% of the RAM at least)
-QWEN4_COMPILED_METAL_RAM_SPARE_GIB = 4.0         # (RAM left beside the arena: a long read's K/V, the 2.5 GiB save floor)
+QWEN4_COMPILED_METAL_RAM_SPARE_GIB = 4.0         # (RAM beside the arena: K/V, the save floor; M2 Max 32 GB at 4.0 kept 1.8 GB free on a 40K read)
 QWEN4_COMPILED_METAL_ARENA_MIN_GIB = 4.0         # (M2 Max, UD-IQ3_XXS with a 4 GB arena: 84% of lookups hit, 31.7 tok/s drafted)
 QWEN4_COMPILED_METAL_MAX_BUFFER = 0.585          # (maxBufferLength / RAM, M2 Max 32 GB: 20.1 GB; UD-Q4_K_XL's 24.7 GB shard 1
                                                  #  keeps its downs 13 GB from its gates, too far apart to be split)
