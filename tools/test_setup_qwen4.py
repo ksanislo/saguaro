@@ -882,6 +882,34 @@ class Metal(unittest.TestCase):
                 if built:
                     self.assertFalse(build.call_args.args[0].rebuild)
 
+    def test_start_rebuilds_the_compiled_configs_reader(self):
+        """saguaro-qfn-qwen4 with pictures: a start compiles its vision-qfn (saguaro-qwen4-metal's build, step 8) when
+        that stamp is stale even though the engine's shared stamp is current, and leaves it when current; a config
+        without pictures never touches it; a missing --mtp GGUF stops the start, --mtp N (path A) is not a file."""
+        mtp = ["--mtp", "/nonexistent/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"]
+        pics = {"exe": str(maya.qfn_qwen4_exe()), "backend": "metal", "args": ["--vision"],
+                "vision": {"exe": str(maya.qwen4_metal_vision_exe())}}
+        meta = {"backend": "metal", "src": "now", "targets": [maya.QFN_QWEN4_TARGET]}
+        for cfg, current, built in ((pics, False, 1), (pics, True, 0), ({**pics, "vision": None}, False, 0)):
+            with mock.patch.object(maya, "qwen4_metal_current", return_value=current), \
+                    mock.patch.object(maya, "qwen4_metal_build_step") as build, \
+                    mock.patch.object(maya, "read_json", return_value=meta), \
+                    mock.patch.object(maya.S, "source_hash", return_value="now"), \
+                    mock.patch.object(maya, "compile_engine_metal") as engine, contextlib.redirect_stdout(io.StringIO()):
+                maya.refresh_engine(cfg)
+            self.assertEqual(build.call_count, built, (bool(cfg["vision"]), current))
+            engine.assert_not_called()                 # (the engine's own stamp is current)
+            if built:
+                self.assertEqual(build.call_args.args[1], 8)
+                self.assertFalse(build.call_args.args[0].rebuild)
+        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), \
+                mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.refresh_metal_inputs({**pics, "args": mtp})
+        self.assertIn("drafter", f.call_args.args[0])
+        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), mock.patch.object(maya, "fail") as f:
+            maya.refresh_metal_inputs({**pics, "args": ["--mtp", "1"]})
+        f.assert_not_called()
+
     def test_current_reads_the_stamp(self):
         """qwen4_metal_current: the exe, vision-qfn and a stamp equal to today's sources; another source hash: stale."""
         with tempfile.TemporaryDirectory() as t:

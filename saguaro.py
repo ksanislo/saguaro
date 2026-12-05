@@ -3300,6 +3300,8 @@ def refresh_engine(cfg: dict) -> None:
             say("  The engine's source changed since it was compiled (an update): compiling what changed ...")
             build(argparse.Namespace(rebuild=False, yes=True))
         return
+    if cfg.get("backend") == "metal":
+        refresh_metal_inputs(cfg)                      # (the reader and the drafter's file: not in the engine's stamp)
     meta = read_json(STAMP)
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
@@ -3359,6 +3361,20 @@ def refresh_engine(cfg: dict) -> None:
              f"{ME} --setup --rebuild finds the compiler and compiles the engine again")
     gpu_ids = meta.get("gpu_ids") or (cfg.get("gpu") if isinstance(cfg.get("gpu"), list) else [0])
     compile_engine(meta["archs"], gpu_ids, nvcc, meta.get("host_compiler"), llama, src, soft=True, target=target)
+
+
+def refresh_metal_inputs(cfg: dict) -> None:
+    """A start: saguaro-qfn-qwen4's vision-qfn (saguaro-qwen4-metal's build, its own stamp) compiled again when stale,
+    and its --mtp file (Qwen4-35B-A3B's NextN block) present.  Metal builds no kq library."""
+    v = cfg.get("vision")
+    if isinstance(v, dict) and v.get("exe") and Path(v["exe"]).resolve() == qwen4_metal_vision_exe().resolve() \
+            and not qwen4_metal_current():
+        say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
+        qwen4_metal_build_step(argparse.Namespace(rebuild=False, yes=True), 8)
+    args = cfg.get("args") or []
+    mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else ""
+    if mtp.endswith(".gguf") and not Path(mtp).exists():
+        fail(f"the drafter's model file is missing ({mtp})", f"run {ME} --setup to repair it")
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
