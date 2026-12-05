@@ -1,5 +1,6 @@
 #include "strata/platform/mac_memory.hpp"
 #if defined(SAGUARO_GPU_METAL)
+#include <sys/mman.h>
 namespace strata::metal_engine {
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt);
 }
@@ -5976,7 +5977,15 @@ int main(int argc, char** argv) {
         cudaError_t solo_alloc;
         {
             const strata::core::DeviceNote dn("the solo session's device state (one carve: ring, state, tables)", solo_carve);
+#if defined(SAGUARO_GPU_METAL)
+            // Metal: the decode window holds its own K/V and state (window.cpp), so the carve is untouched address space,
+            // not a Metal buffer (Qwen4-35B-A3B at 256K: 5.45 GiB of the working set given to nothing)
+            sbuf = mmap(nullptr, solo_carve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            solo_alloc = sbuf != MAP_FAILED ? cudaSuccess : cudaErrorMemoryAllocation;
+            if (sbuf == MAP_FAILED) sbuf = nullptr;
+#else
             solo_alloc = cudaMalloc(&sbuf, solo_carve);
+#endif
         }
         if (solo_alloc != cudaSuccess) {
             std::fprintf(stderr, "saguaro generate: session state allocation failed\n");
@@ -27040,7 +27049,9 @@ vs.d_skip_usage = gs.d_skip_usage;
     (void) cudaFree(d_logits);
     (void) cudaFree(d_emb);
     (void) cudaFree(d_parts);
+#if !defined(SAGUARO_GPU_METAL)   // (Metal: the carve is an anonymous mapping, unmapped with the process)
     (void) cudaFree(sbuf);
+#endif
     (void) cudaFree(arena);
     return 0;
 }
