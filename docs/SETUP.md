@@ -315,10 +315,12 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 
 - **`./saguaro.sh --update [--ref <tag|branch|commit>]`** moves the checkout (default: the latest release tag; a host
   that tracks a branch passes `--ref <branch>` - a beta / development branch updates exactly like a release, only the
-  ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
-  plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
-  build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
-  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  ref differs) and then rebuilds the engines and picture readers of **every installed config** whose source changed:
+  the `saguaro-*.json` files at the root, plus any config a supervisor names (`--config` repeated, `--configs-dir
+  DIR`). A Qwen4 config written by 1.3.1 (engine `saguaro-qfn-qwen4`) is rewritten to `saguaro-qfn` first, the one
+  engine both Qwen models run on since 1.3.2. It compiles in the install's own build dirs, prints what changed and
+  what was compiled, and never starts a server. A build that fails puts the engine (or reader) from before back in
+  place (kept as `<exe>.update-prev` during the build) and exits non-zero. A config whose engine cannot be compared (no build stamp in its
   build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
   to compile it.
 - **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
