@@ -153,6 +153,19 @@ void SessionDir::open() {
     std::error_code ec;
     fs::create_directories(o_.dir, ec);
     std::vector<std::pair<fs::file_time_type, Entry>> found;
+    // a temporary file an interrupted write left (conversation_file.cpp / session_log.cpp: ".<name>.<hex>.tmp") is from
+    // an earlier run - this engine has written nothing yet: it counted toward the cap and was never cleaned
+    const fs::file_time_type started = fs::file_time_type::clock::now();
+    for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
+        std::error_code tc;
+        if (!de.is_regular_file(tc) || de.path().extension() != ".tmp") continue;
+        if (de.last_write_time(tc) >= started || tc) continue;
+        const uint64_t sz = disk_bytes_of(de.path().string());
+        if (!fs::remove(de.path(), tc) || tc) continue;
+        say("drop " + de.path().string() + " (a write an earlier run did not finish)");
+        std::lock_guard<std::mutex> lk(mu_);
+        note_locked("deleted", 0, sz, 0, "stray");
+    }
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         if (de.is_regular_file() && de.path().extension() == kQ36LogExt) {
             const uint64_t sz = disk_bytes_of(de.path().string());
