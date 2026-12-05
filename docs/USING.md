@@ -297,3 +297,29 @@ The same port answers from the first second, before the engine is up: the page a
 |---|---|---|
 | POST | `/api/last-good/start` | the failed page's button: start again with the last good config |
 | POST | `/api/load-again` | the crash page's button: start this config over |
+
+## Saved conversations
+
+Qwen3.8-Flash-Next and Qwen4-35B-A3B keep conversations as they work: the running ones in a RAM cache, and the
+ones that leave it (another conversation takes their slot, RAM runs short) written to the install's session
+folder (`var/models/<model>/sessions`, `--session-dir`) so a returning conversation is read back from its file
+instead of its whole prompt being read again. `./saguaro.sh --setup --session-saves on|evict|off` chooses when
+they reach the disk, written into the config (issue #6):
+
+- **on** (the default): every finished turn is appended to the conversation's session file (`SAGUARO_TURN_SAVE`).
+  The most writing of the three - a long chat's file grows with every turn - and the file is always up to date:
+  whatever the engine kept saved comes back from it.
+- **evict**: a conversation is written only when it leaves the RAM/VRAM cache and at the exit
+  (`SAGUARO_TURN_SAVE=0`). Far less written - the folder holds one save per conversation instead of one per turn -
+  and a returning conversation still restores fast from that file. What `on`'s per-turn appends buy is lost: an
+  engine that died instead of exiting ends with the file at its last eviction or exit, and the turns since are
+  re-read from the prompt.
+- **off**: nothing is saved (`--session-dir-gib 0`): the folder is not opened, nothing is written at turns,
+  evictions or the exit - conversations live in RAM only.
+
+What each mode costs: after a restart or a model switch every conversation is read again - from its file with
+`on`/`evict`, from its prompt with `off`, where nothing was saved and nothing is saved at shutdown either; and
+with more conversations than the cache holds, an evicted one comes back by re-reading its whole prompt - minutes
+at 100K+ tokens - instead of a disk restore (`off`; `on`/`evict` restore it from its file). `evict` writes far
+less than `on` and still restores fast. The folder's size cap stays `--session-dir-gib N` (64; `auto`: the disk
+alone decides); every setting: [SETTINGS.md](SETTINGS.md).

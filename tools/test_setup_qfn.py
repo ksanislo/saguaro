@@ -1785,6 +1785,55 @@ class EnvDrop(unittest.TestCase):
             self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")
 
 
+class SessionSaves(unittest.TestCase):
+    """--session-saves on|evict|off (issue #6): the flag written into the config - evict as SAGUARO_TURN_SAVE=0,
+    off as --session-dir-gib 0 in the args, on dropping a SAGUARO_TURN_SAVE the config before carries - and the
+    command line's --env still winning over it."""
+
+    def test_evict_writes_turn_save_off(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = written_cfg(Path(t), args(session_saves="evict"))
+            self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "0")
+            self.assertNotIn("--session-dir-gib", cfg["args"])
+
+    def test_off_writes_the_engine_s_off(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = written_cfg(Path(t), args(session_saves="off"))
+            a = cfg["args"]
+            self.assertIn("--session-dir-gib", a)
+            self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+            self.assertIn("--session-dir", a)             # (the folder stays named; the engine does not open it)
+            self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
+
+    def test_on_drops_a_turn_save_the_config_before_carries(self):
+        with tempfile.TemporaryDirectory() as t:
+            prev = {"installer": {"family": "qfn"}, "env": {"SAGUARO_TURN_SAVE": "0", "SAGUARO_HAND_SET": "7"}}
+            cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
+            self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
+            self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")
+            self.assertNotIn("--session-dir-gib", cfg["args"])
+
+    def test_without_the_flag_nothing_of_it_is_written(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = written_cfg(Path(t), args())
+            self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
+            self.assertNotIn("--session-dir-gib", cfg["args"])
+
+    def test_off_stays_off_on_a_re_setup_without_the_flag(self):
+        with tempfile.TemporaryDirectory() as t:
+            prev = {"installer": {"family": "qfn"}, "args": ["--session-dir-gib", "0"], "env": {}}
+            cfg = written_cfg(Path(t), args(), old=prev)
+            a = cfg["args"]
+            self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+            cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
+            self.assertNotIn("--session-dir-gib", cfg["args"])
+
+    def test_the_command_line_env_still_wins(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = written_cfg(Path(t), args(session_saves="evict", env=["SAGUARO_TURN_SAVE=1"]))
+            self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "1")
+
+
 class Layouts1To4T4(unittest.TestCase):
     """U7 step 3, judged by the v1.2.1-B policy: one case per (1, 2, 3, 4 Tesla T4) x (UD-Q4_K_XL, Q8_0,
     CYBER-FROST Q5_K_M) x (32, 64, 96, 256 GB RAM), as a fresh setup writes it on a single-socket CPU (no NUMA

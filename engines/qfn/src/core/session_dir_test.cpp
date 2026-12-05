@@ -1,6 +1,7 @@
 // CPU-only tests for --session-dir (include/strata/core/session_dir.hpp): write-behind, supersede, claim, caps,
 // fetch, preload, foreign files.  Built with -DSAGUARO_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/session_dir.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/progress.hpp"
 
 #include <array>
@@ -67,6 +68,21 @@ SavedConversation conv(const std::vector<int32_t>& ids, uint8_t seed, int stages
     SavedConversation c = one(0, stages ? 10 : 48, seed);
     for (int k = 0; k < stages; ++k) c.stage_images.push_back(one(10 + 12 * k, 22 + 12 * k, uint8_t(seed + 10 * (k + 1))));
     return c;
+}
+
+// an image's K/V as the streamed sources write_now takes (the engine reads them off the GPU)
+std::vector<SessionKvSource> sources_of(const SavedConversation& full) {
+    std::vector<SessionKvSource> src;
+    for (const auto& k : full.kv) {
+        SessionKvSource x;
+        x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim;
+        x.page_size = k.page_size; x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
+        const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (size_t i = 0; i < 5; ++i) x.sizes[i] = parts[i]->size();
+        x.read = [parts](size_t part, size_t at, void* dst, size_t n) { return parts[part]->read(dst, at, n); };
+        src.push_back(std::move(x));
+    }
+    return src;
 }
 
 size_t session_files(const fs::path& d) {
@@ -292,16 +308,7 @@ int main() {
         SavedConversation meta = full;
         meta.kv.clear();
         meta.checkpoints = {full.checkpoints[1]};   // the engine passes the deepest only
-        std::vector<SessionKvSource> src;
-        for (const auto& k : full.kv) {
-            SessionKvSource x;
-            x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim;
-            x.page_size = k.page_size; x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
-            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-            for (size_t i = 0; i < 5; ++i) x.sizes[i] = parts[i]->size();
-            x.read = [parts](size_t part, size_t at, void* dst, size_t n) { return parts[part]->read(dst, at, n); };
-            src.push_back(std::move(x));
-        }
+        const std::vector<SessionKvSource> src = sources_of(full);
         size_t b = 0;
         std::string err;
         const size_t before = sd.files();
@@ -347,6 +354,138 @@ int main() {
         got = sd.fetch(rp, {}, false, 0, t);
         check(got && got->live.ids == r && t == (int64_t) r.size(), "kept for a later turn: the open admission reads it back");
         fs::remove_all(d5);
+    }
+    // F5 (Qwen4-35B-A3B on an M2 Max, 12-04): saved straight from the GPU, the same conversation + 1 turn reads it
+    // back from disk, though an older, longer log of it matches first and is refused for RAM (the whole log, 290 MiB)
+    {
+        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-direct-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d6);
+        auto count = [&](const char* ext) {
+            size_t n = 0;
+            for (const auto& e : fs::directory_iterator(d6)) n += e.path().extension() == ext;
+            return n;
+        };
+        const auto q = tokens(600000, 4000);                      // the long text, "Reply OK", its answer
+        auto turn = q; for (int32_t x : tokens(610000, 300)) turn.push_back(x);   // + the next question
+        auto older_ids = turn; older_ids.push_back(7); older_ids.push_back(8);     // + its answer, a round before
+        auto with_kv = [](SavedConversation c) { c.kv[0].k.resize(256 << 10, 3); return c; };
+        SessionDir::Options o = opts(d6, id);
+        o.append = true;
+        o.log_format.chunk_bytes = 4096;
+        std::atomic<bool> short_ram{false};
+        o.limits.admit = [&](uint64_t need, std::string& why) {   // room for a mapped file's copies, not a whole log
+            if (short_ram && need > (64u << 10)) { why = "no RAM to spare (test)"; return false; }
+            return true;
+        };
+        SessionDir sd(o);
+        sd.open();
+        SavedConversation older = with_kv(conv(older_ids, 31));
+        older.checkpoints = {head({turn.begin(), turn.end() - 5}, 32)};   // the previous round's checkpoint
+        sd.write(std::make_shared<SavedConversation>(std::move(older)));
+        sd.flush();
+        check(count(kSessionLogExt) == 1, "direct: the previous round's longer copy is a log");
+        short_ram = true;
+        const SavedConversation full = with_kv(conv(q, 33));
+        SavedConversation meta = full;
+        meta.kv.clear();
+        meta.checkpoints = {full.checkpoints[1]};
+        size_t b = 0;
+        std::string err;
+        check(sd.write_now(meta, sources_of(full), {}, b, err) && count(".session") == 1 && sd.files() == 2,
+              "direct: written straight from the GPU beside the older log");
+        int64_t t = 0;
+        auto got = sd.fetch(turn, {}, false, 0, t);
+        check(got && got->live.ids == q && t == (int64_t) q.size() && got->kv[0].k.external(),
+              "direct: the next turn reads the copy written straight from the GPU, mapped");
+        check(sd.files() == 2 && count(kSessionLogExt) == 1, "direct: the refused log is kept for a later turn");
+        short_ram = false;
+        got = sd.fetch(turn, {}, false, 0, t);
+        check(got && t == (int64_t) turn.size() - 5, "direct: with RAM back, the log's deeper checkpoint wins");
+        fs::remove_all(d6);
+    }
+    // F5: the floors as the engine sets them - a request's own mapped read needs 512 MiB free beyond its copies,
+    // a whole .sessionlog read and the background preload keep the 2560 MiB floor
+    {
+        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-floors-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d7);
+        const uint64_t MiB = 1ull << 20;
+        std::atomic<uint64_t> free_ram{600 * MiB};
+        auto floor_of = [&](uint64_t floor) {
+            return [&free_ram, floor](uint64_t need, std::string& why) {
+                if (conversation_memory_admit(free_ram.load(), need, floor)) return true;
+                why = "under the floor (test)";
+                return false;
+            };
+        };
+        std::vector<std::string> said;
+        std::mutex said_mu;
+        SessionDir::Options o = opts(d7, id);
+        o.limits.admit = floor_of(2560 * MiB);
+        o.limits.admit_mapped = floor_of(512 * MiB);
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
+        auto heard = [&](const char* what) {
+            std::lock_guard<std::mutex> g(said_mu);
+            for (const auto& m : said) if (m.find(what) != std::string::npos) return true;
+            return false;
+        };
+        const auto m = tokens(700000, 2000), l = tokens(710000, 2000);
+        auto mp = m; mp.push_back(1);
+        auto lp = l; lp.push_back(1);
+        {
+            SessionDir::Options w = o;
+            w.append = false;
+            SessionDir sd(w);
+            sd.open();
+            sd.write(std::make_shared<SavedConversation>(conv(m, 41)));   // a .session, read mapped
+            sd.flush();
+            w.append = true;
+            SessionDir sl(w);
+            sl.open();
+            sl.write(std::make_shared<SavedConversation>(conv(l, 42)));   // a .sessionlog, read whole
+            sl.flush();
+        }
+        SessionDir sd(o);
+        sd.open();
+        check(sd.files() == 2, "floors: a mapped file and a log");
+        int64_t t = 0;
+        free_ram = 400 * MiB;
+        check(!sd.fetch(mp, {}, false, 0, t), "floors: a mapped request read is refused at 400 MiB free");
+        free_ram = 600 * MiB;
+        auto got = sd.fetch(mp, {}, false, 0, t);
+        check(got && got->live.ids == m && got->kv[0].k.external(), "floors: a mapped request read is admitted at 600 MiB free");
+        free_ram = 2500 * MiB;
+        check(!sd.fetch(lp, {}, false, 0, t), "floors: a whole .sessionlog read is refused below 2560 MiB");
+        free_ram = 3000 * MiB;
+        check(sd.fetch(lp, {}, false, 0, t).has_value(), "floors: and read above it");
+        {   // the preload keeps what it reads in RAM: the mapped file too keeps the 2560 MiB floor
+            free_ram = 2500 * MiB;
+            SessionDir::Options po = o;
+            po.preload_bytes = 64 * MiB;
+            po.preload_files = 4;
+            SessionDir pd(po);
+            pd.open();
+            pd.start_preload();
+            for (int i = 0; i < 500 && !heard("preload stopped"); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            check(heard("preload stopped") && pd.take_preloaded().empty(), "floors: a preload is refused below 2560 MiB");
+        }
+        {
+            free_ram = 3000 * MiB;
+            SessionDir::Options po = o;
+            po.preload_bytes = 64 * MiB;
+            po.preload_files = 4;
+            SessionDir pd(po);
+            pd.open();
+            pd.start_preload();
+            std::vector<SavedConversation> pre;
+            for (int i = 0; i < 500 && pre.size() < 2; ++i) {
+                for (auto& x : pd.take_preloaded()) pre.push_back(std::move(x));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            check(pre.size() == 2, "floors: and preloads above it");
+        }
+        fs::remove_all(d7);
     }
     // age: a file not written or resumed for max_age is deleted at open
     {

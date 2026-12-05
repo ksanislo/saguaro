@@ -3627,8 +3627,22 @@ def do_update(a) -> int:
     fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
     back with it, so an install is never left with a stamp that says the new source is built over an engine that is
     not - and the exit code says so."""
+    running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    # the checkout moved the code under this process: the rest of the update (which configs move, what is rebuilt)
+    # runs as the NEW version's saguaro.py, once - else a release's own update rules only apply from the next one
+    if running and _git(ROOT, "rev-parse", "HEAD").stdout.strip() != running and \
+            not os.environ.get("SAGUARO_UPDATE_REEXEC") and HERE == ROOT.resolve():
+        argv = [x for x in sys.argv[1:]]
+        if "--ref" in argv[:-1]:
+            argv[argv.index("--ref") + 1] = ref
+        else:
+            argv += ["--ref", ref]
+        say(f"  continuing the update with {now}'s own saguaro.py ...")
+        sys.stdout.flush()
+        os.environ["SAGUARO_UPDATE_REEXEC"] = "1"
+        os.execv(sys.executable, [sys.executable, str(HERE / "saguaro.py"), *argv])
     paths = []
     for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
         if p not in paths:
@@ -3653,6 +3667,16 @@ def do_update(a) -> int:
             warn(f"{p}: cannot be read - skipped")
             failed.append(p)
             continue
+        # the start's engine moves, before deciding what to rebuild: a Qwen4 config still on 1.3.1's saguaro-qfn-qwen4
+        # is checked and rebuilt as saguaro-qfn (else an all-Qwen4 install rebuilt nothing, and a supervised start
+        # never compiles)
+        reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
+        if reader or one:
+            p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            if one:
+                ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
+            if reader:
+                ok(f"{p.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
         select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
                                                                         #  stamp and the engines live in that
                                                                         #  backend's build folder: every snapshot,
@@ -10015,6 +10039,40 @@ def qfn_cpu_info() -> dict:
     return {"sockets": len(pkgs), "cores": len(cores)}
 
 
+def session_saves_mode(a, old: dict | None):
+    """--session-saves as given; not given: "off" when the config before ran with --session-dir-gib 0, so a re-setup or
+    an --update keeps it off (evict stays by itself: its SAGUARO_TURN_SAVE=0 rides in the config before's env)."""
+    mode = getattr(a, "session_saves", None)
+    if mode is None and flag_value((old or {}).get("args") or [], "--session-dir-gib") == "0":
+        return "off"
+    return mode
+
+
+def session_saves_env(mode) -> dict:
+    """--session-saves (issue #6) as the config's env layer, merged after the config before's env and before the
+    command line's --env (which still wins): evict - SAGUARO_TURN_SAVE=0, a conversation is written only when it
+    leaves the RAM/VRAM cache and at the exit, not every turn; on - the engine's own default (a finished turn
+    appended), a SAGUARO_TURN_SAVE the config before carries dropped so "on" says on; off - nothing here: the flag
+    writes --session-dir-gib 0 into the args, and with no folder open there is nothing for a turn save to write."""
+    if mode == "evict":
+        return {"SAGUARO_TURN_SAVE": "0"}
+    if mode == "on":
+        return {"SAGUARO_TURN_SAVE": ENV_DROP}
+    return {}
+
+
+def session_saves_said(mode) -> None:
+    """--session-saves' one line beside the other choices: what the mode writes, and what it costs."""
+    if mode == "evict":
+        ok("session saves: evict - a conversation is written when it leaves the RAM cache and at the exit, not every "
+           "turn (SAGUARO_TURN_SAVE=0): far less written to the session folder, a returning one still restores from "
+           "its file")
+    elif mode == "off":
+        ok("session saves: off - nothing is saved (--session-dir-gib 0): conversations live in RAM only, after a "
+           "restart or a model switch every one is read again from its prompt (minutes at 100K+ tokens), and nothing "
+           "is saved at the exit")
+
+
 def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Path, mtp: Path | None, ctx: int,
                      models: Path, d: Path, prev: dict, vision: dict | None = None) -> Path:
     """saguaro-qwen3.8-flash-next-<quant>[-hip].json (saguaro-cyber-frost[-hip].json for CYBER-FROST, whose config
@@ -10140,11 +10198,16 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                "arrives (the give path needs batch slots, which one card at parallel 1 does not have)")
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
+    saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    if saves == "off":
+        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
                                                        #  than one socket - ./scratch/u6-keys.txt has every key)
-                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
+                    old.get("env"), session_saves_env(saves),
+                    parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
     inst = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10374,10 +10437,13 @@ def set_up_qfn(a, prev: dict) -> Path | None:
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on saguaro-qfn
-# The Qwen4 family (tools/qwen4/models.json, tools/qwen4_fit.py) on QFN's engine: the qwen4exp graph.  No GGUF is
-# published, so the files are made on this PC from Qwen's own repo (tools/qwen4_dayone.py: download, convert with
-# llama.cpp PR 33626, quantize); a GGUF of the user's own (--gguf-dir) is used in place.  Pictures on the runtime path: unsloth's
-# mmproj-F16 (a qwen3vl_merger tower) read by vision-qfn, its rows into the driver (GENI).  The config is QFN's family with the model in its installer record (qwen4_model / quant).
+# The Qwen4 family (tools/qwen4/models.json, tools/qwen4_fit.py) on QFN's engine compiled for the model's sizes: the
+# qwen4exp graph, saguaro-qfn (which reads the sizes from the GGUF) - the compiled path is the only one (the q36
+# runtime driver is gone).  Unsloth's GGUFs are published (Qwen4-35B-A3B); a model the catalog has not released yet is
+# made on this PC from Qwen's own repo (tools/qwen4_dayone.py: download, convert with llama.cpp PR 33626, quantize); a
+# GGUF of the user's own (--gguf-dir) is used in place.  Pictures: unsloth's mmproj-F16 (a qwen3vl_merger tower) read
+# by vision-qfn, its rows into the driver (GENI).  The config is QFN's family with the model in its installer record
+# (qwen4_model / quant).
 QWEN4_DAYONE = ROOT / "tools" / "qwen4_dayone.py"
 
 
@@ -10386,8 +10452,7 @@ def qwen4_about() -> str:
     return ("Qwen's Qwen4-35B-A3B (MoE, 3B active a token, plus a 20B n-gram table kept in RAM) on saguaro-qfn, in "
             "unsloth's GGUFs (UD-IQ1_M 22 GB to UD-Q8_K_XL 62 GB with the table; UD-Q4_K_XL, 36 GB, the default): one "
             "GPU - the experts that do not fit computed on the CPU (UD-IQ2_XXS fits a 16 GB card whole); NVIDIA and "
-            "AMD on Linux; thinking levels, tool calls and pictures, up to a 1M context. Qwen4-27B (dense) "
-            "and a Flash-sized Qwen4 when released. Released: " + (", ".join(rel) if rel else "none yet") + ".")
+            "AMD on Linux; thinking levels, tool calls and pictures, up to a 1M context. Released: " + (", ".join(rel) if rel else "none yet") + ".")
 
 
 def qwen4_choice(a, prev: dict, cards: list, ram: float, backend: str) -> tuple:
@@ -10697,15 +10762,14 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
     dense = e["kind"] != "moe"
-    path = "compiled"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
-    one = Q4F.max_cards(m, path) == 1
+    one = Q4F.max_cards(m) == 1
     cards = pc["gpus"][:1] if one and named else Q4F.best_cards(pc["gpus"], 1) if one else \
-        pc["gpus"][:Q4F.max_cards(m, path)]
+        pc["gpus"][:Q4F.max_cards(m)]
     if len(cards) < len(pc["gpus"]):
         if len(cards) == 1:
             g = cards[0]
@@ -10735,7 +10799,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
     fitted = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
-                     backend=pc.get("backend") or "cuda", ctx=ctx, path=path)
+                     backend=pc.get("backend") or "cuda", ctx=ctx)
     if split:
         # auto (1.3.2): the engine measures this PC's b/a from its own prompt reads (saved beside the expert profile);
         # its seed: 4 x T4's measured rate; any other split with every expert in VRAM RESIDENT_PREFILL_PIPE (measured on
@@ -10754,9 +10818,14 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
+    saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    if saves == "off":
+        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
-                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
+                    old.get("env"), session_saves_env(saves),
+                    parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         par = Q4F.default_parallel(fitted.get("where"), mem_gb()[0], dense) if len(cards) > 1 else 1
@@ -10801,7 +10870,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         ok(f"pictures: ON - {Path(cvision['exe']).name} with {mmproj.name}; it starts when the first picture arrives, "
            f"on {cvision['elastic_mib']} MiB the engine lends it" + (" (--vram-elastic)" if cvram_elastic else ""))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
+    cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": "compiled",
                         **({"drafter": str(drafter)} if drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
@@ -10866,7 +10935,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         fail(f"{Q4F.model(m)['name']} has no compiled build for this PC's cards (saguaro-qfn)",
              "Qwen4-35B-A3B on NVIDIA (Pascal or newer), AMD or a Mac")
     ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], Q4F.max_cards(m))]
-    rec = Q4F.default_context(m, ctx_cards, path="compiled", quant=q, ram_gb=ram)
+    rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
     models = models_folder(a, inst)
@@ -13002,8 +13071,8 @@ def model_option(a) -> str | None:
     if hit is None:
         return (f"--model {a.model}: not a model Saguaro knows - one of " + ", ".join(named_quants()) +
                 f", {DS4}, {MM3}, {HY4}, {ERNIE} (on saguaro-ds4: Maya-XS / -S / -M), cyber-frost = {QFN_SHOWN} CYBER-FROST quant, "
-                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {LING_MODEL_NAME} = {LING_SHOWN}, qwen4-35b-a3b / qwen4-27b = "
-                f"{QWEN4} (once released), or a "
+                f"{Q.IK2_IDS[0]} = {IK2_SHOWN}, {LING_MODEL_NAME} = {LING_SHOWN}, qwen4-35b-a3b = "
+                f"{QWEN4}, or a "
                 "GLM-5.3-Flash download: " + ", ".join(MODELS))
     family, key = hit
     if family == "glm":
@@ -13346,6 +13415,13 @@ def main() -> int:
                          "1).  Qwen3.8-Flash-Next: up to 32 - a layer split runs more than the batch window's 8 rows "
                          "in pipelined groups, the engine says what it uses.  Ling-3.2-air: as many as the card's "
                          "memory backs (the setup refuses a number it does not back; one GPU for now)")
+    ap.add_argument("--session-saves", choices=("on", "evict", "off"),
+                    help="when a QFN engine's saved conversations (Qwen3.8-Flash-Next, Qwen4-35B-A3B on NVIDIA/AMD) "
+                         "reach the disk, written into the config (issue #6): on (the default) every finished turn is "
+                         "appended to its session file; evict: a conversation is written only when it leaves the "
+                         "RAM/VRAM cache and at the exit (SAGUARO_TURN_SAVE=0) - far less written, a returning one "
+                         "still restores from its file; off: nothing is saved (--session-dir-gib 0) - conversations "
+                         "live in RAM only, after a restart or a model switch every one is read again from its prompt")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
                          "programs (default 700), kept in the config")
