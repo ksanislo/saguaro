@@ -20735,6 +20735,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 auto draft_of = [&](size_t k) -> const strata::core::QsaState* {
                     return use_mtp && k + 1 == n_st ? &mtp.kv_state() : nullptr;
                 };
+                // one GPU: the draft layer's K/V when a drafter runs (path B's Qwen4 has none: its empty state is
+                // not part of the file, as the session dir's turn saves already do)
+                auto solo_draft = [&]() -> const strata::core::QsaState* { return use_mtp ? &mtp.kv_state() : nullptr; };
                 if (o.peer_device >= 1) { refuse("session files do not support --peer-device"); continue; }
                 if (o.batch > 0) { refuse("session files do not support --batch (parallel requests)"); continue; }
                 if (o.prompt_cache <= 0) { refuse("session files need --prompt-cache > 0"); continue; }
@@ -20837,7 +20840,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (!(n_st > 0 ? strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
                                                                                      (const strata::core::QsaState*) nullptr, err)
                                        : strata::core::conversation_snapshot_sources(meta, sources, view, ss, g,
-                                                                                     mtp.kv_state(), err))) {
+                                                                                     solo_draft(), err))) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
                         }
@@ -20915,7 +20918,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              limits, ss, g, (const strata::core::QsaState*) nullptr,
                                              (uint64_t) o.max_context, session_max_ckpt_count(o.prompt_cache, o.max_context), err)
                                        : strata::core::conversation_session_read_limits(
-                                             limits, ss, g, mtp.kv_state(), (uint64_t) o.max_context,
+                                             limits, ss, g, solo_draft(), (uint64_t) o.max_context,
                                              session_max_ckpt_count(o.prompt_cache, o.max_context), err))) {
                             refuse(err, strata::core::SessionError::io);
                             continue;
@@ -20952,7 +20955,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     blocking("validate", bytes);
                     if (!(n_st > 0 ? strata::core::conversation_snapshot_validate(image, ss, g,
                                                                                   (const strata::core::QsaState*) nullptr, err)
-                                   : strata::core::conversation_snapshot_validate(image, ss, g, mtp.kv_state(), err))) {
+                                   : strata::core::conversation_snapshot_validate(image, ss, g, solo_draft(), err))) {
                         refuse(err);
                         continue;
                     }
@@ -20997,7 +21000,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const ConvSyncScope ctx_scope(ctx_own, &ctx_streams);
                         restored = (n_st > 0 ? strata::core::conversation_snapshot_restore(
                                                    image, ss, g, (const strata::core::QsaState*) nullptr, err)
-                                             : strata::core::conversation_snapshot_restore(image, ss, g, mtp.kv_state(),
+                                             : strata::core::conversation_snapshot_restore(image, ss, g, solo_draft(),
                                                                                            err)) ==
                                    strata::core::ConversationRestore::restored;
                         for (size_t k = 0; restored && k < n_st; ++k) {   // the later stages, each on its own GPU

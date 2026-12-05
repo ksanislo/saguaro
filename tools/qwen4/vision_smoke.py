@@ -219,12 +219,12 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
     same = answer(chat(a.port, pic_conv(digits_png(), first), max_tokens=32, **THINK_OFF))
     same_s = time.time() - t1
     # (the restarted server may begin its log again: from its read-back line on)
-    # (saguaro-qwen4-metal's read-back line, or QFN's - saguaro-qfn-qwen4 on path B: "... conversation back from disk")
+    # (the read-back line: the runtime driver's, or QFN's compiled engine's "... conversation back from disk")
     text = log_since(log, 0)
-    anchor = "read back a saved conversation" if "read back a saved conversation" in text else "conversation back from disk"
-    r1, mark2 = reads_after(log, anchor)
+    anchor = max(("read back a saved conversation", "conversation back from disk"), key=text.rfind)
+    at = text.rfind(anchor)   # (the last one: an earlier item's conversation may have come back from disk too)
+    r1, mark2 = reads_after(log, anchor, max(at, 0))
     text = log_since(log, 0)
-    at = text.rfind(anchor)
     back = [text[at:].splitlines()[0].strip()] if at >= 0 else []
     t2 = time.time()
     other = answer(chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF))
@@ -243,14 +243,17 @@ class LineEngine:
     """saguaro-qwen4-metal on its line protocol: GENI, SAVE / RESTORE, QUIT."""
 
     def __init__(self, cfg: dict, log: pathlib.Path, timeout: float):
-        args = list(cfg["args"])
+        args, env = list(cfg["args"]), dict(os.environ, **(cfg.get("env") or {}))
+        if len(cfg.get("gpu") or []) > 1:   # (a layer split: the server's own args and cards, e.g. the compiled path's)
+            sys.path.insert(0, str(ROOT))
+            from serve import qfn_engine as QE
+            args, env = QE.engine_args(cfg), QE.child_env(cfg)
         if "--session-dir" in args[:-1]:   # (SAVE / RESTORE alone: no folder)
             i = args.index("--session-dir")
             del args[i:i + 2]
         self.log = open(log, "a")
         self.p = subprocess.Popen([cfg["exe"], "--serve", *args], cwd=cfg.get("cwd") or None, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
-                                  env=dict(os.environ, **(cfg.get("env") or {})))
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1, env=env)
         end = time.time() + timeout
         while time.time() < end:
             line = self.p.stdout.readline()
