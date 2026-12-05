@@ -21,6 +21,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.2 (unreleased)
 
+- **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes
+  only when a conversation leaves memory and at shutdown (far less writing, still fast returns); `off` (or `--session-dir-gib 0`) keeps
+  conversations in RAM only - after a restart, or when one is evicted, its whole prompt is read again. A re-setup keeps the mode.
+- **The Mac's `--update` and a few tests no longer assume Linux; `tools/quality_score.py` sends the server's own model id; TUNING.md
+  describes the compiled Qwen4 engine (T6).**
+- **A save written straight from the GPU is read back on the next turn even when RAM is short (F5, Mac).**
+- **Qwen4's setup sizes memory for the compiled engine** (the old runtime driver's fit is gone; 1M context everywhere, ~0.5 GiB
+  less per card) (T4).
 - **A layer split measures its own prompt pipeline (`--prefill-pipe auto`, issue #4):** the chunk size that keeps every
   card of a split reading at once depends on the PC's b/a (a chunk's fixed cost over a token's): ~500 on 2x P40, 1536 /
   6144 on our 4x T4. The setup wrote a measured number only for 4x T4 and `1` elsewhere, so a 2x P40 read an 8K prompt
@@ -33,6 +41,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   its kernels are compiled for both models' sizes and the one in the GGUF is picked at load. `saguaro-qfn-qwen4` (and
   the Mac's `saguaro-qwen4-metal`) are gone; a start moves an existing Qwen4 config to `saguaro-qfn` and compiles it when
   needed. The same tokens as the two engines before, bit for bit.
+  `./saguaro.sh --update` moves such a config the same way before it checks the engine, so it compiles `saguaro-qfn`
+  there too (rc1 skipped an install whose configs were all Qwen4: "not one of this version's builds"). After it moves the
+  checkout, `--update` now goes on as the new version's own `saguaro.py` (once), so a release's update rules apply to the
+  update that brings it. From 1.3.1 the update still runs 1.3.1's code: run `./saguaro.sh --update` a second time.
 - **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
   `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
   model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another

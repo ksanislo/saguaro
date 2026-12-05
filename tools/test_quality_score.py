@@ -3,7 +3,9 @@ a local port: the answer extraction (the GPQA letter - an answer-word mention, a
 line, exactly one choice named by its text, and refusals for an answer that never commits), the scoring (letter
 and choice-text equivalence; the agentic call's name and every expected argument, 5 and "5" the same value, an
 extra argument tolerated), the 95 % Wilson interval, the JSONL set loader, the resume (an id already in --out is
-never asked again, and a dead port writes an error line instead of stopping the run), and two real runs against
+never asked again, and a dead port writes an error line instead of stopping the run), the model id the runner
+sends (read from GET /v1/models - F11 refuses a request naming a model the server does not run - and no id
+named when the listing is unreachable), and two real runs against
 `python -m serve.server --engine mock` on a free port: the multiple-choice path and the agentic tool-call path.
 
     python -m unittest tools.test_quality_score -v
@@ -175,6 +177,16 @@ class ServerRun(unittest.TestCase):
         return subprocess.run([sys.executable, str(ROOT / "tools" / "quality_score.py"), base,
                                "--out", str(out), "--timeout", "30", *args],
                               cwd=ROOT, capture_output=True, text=True, timeout=180)
+
+    def test_first_model_is_the_servers_own_listed_id(self):
+        """F11: a chat request naming a model this server does not run is refused with a 404, so the runner sends
+        the id GET /v1/models lists - and names no model when the listing cannot be read (the server then answers
+        with the model it runs)."""
+        base = self.serve(["The answer is C."])
+        with urllib.request.urlopen(base + "/v1/models", timeout=10) as r:
+            listed = json.loads(r.read())["data"][0]["id"]
+        self.assertEqual(Q.first_model(base, "", 10), listed)
+        self.assertIsNone(Q.first_model(f"http://127.0.0.1:{free_port()}", "", 5))   # (unreachable)
 
     def test_gpqa_run_scores_the_letter_and_the_ci(self):
         base = self.serve(["Let me look it over.</think>" + NL + NL + "The only mammal is the bat: the answer is C."])

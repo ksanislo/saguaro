@@ -159,8 +159,8 @@ class CudaLines(FakeBuildBase):
         self.assertIn("the setup's build folder", self.quiet.getvalue())
 
     def test_no_llama_cpp_checkout_says_so(self):
-        with self.assertRaises(SystemExit):
-            with redirect_stdout(self.quiet):
+        with self.assertRaises(SystemExit):     # (the toolkit probe stands first: a PC without CUDA, a Mac, stops there)
+            with redirect_stdout(self.quiet), patch.object(BD, "resolve_cuda", return_value=(str(self.nvcc), None)):
                 BD.main([str(self.bdir), "--llama-dir", str(self.root / "nowhere")])
         self.assertIn("no llama.cpp checkout", self.quiet.getvalue())
 

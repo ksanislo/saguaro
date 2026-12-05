@@ -4,7 +4,7 @@ Saguaro runs, in one command: download, check, convert with llama.cpp's convert_
 tools/qwen4/models.json), quantize to the quants the setup offers, then the setup's config.
 
     python tools/qwen4_dayone.py Qwen/Qwen4-35B-A3B --out /opt/llm/models/Qwen4-35B-A3B --dry-run
-    python tools/qwen4_dayone.py /path/to/Qwen4-27B --model 27b --quants q4_k_m --out ... --setup
+    python tools/qwen4_dayone.py /path/to/Qwen4-Next --model next --quants q4_k_m --out ... --setup
 
 --dry-run prints every step's command and checks what it can (the folder's config.json, the tokenizer, the llama.cpp
 checkout) without downloading, converting or writing anything.  HF_TOKEN (or HUGGING_FACE_HUB_TOKEN) from the
@@ -216,7 +216,8 @@ def main(argv=None) -> int:
     ap.add_argument("--any-llama", action="store_true", help="convert with a checkout other than the pinned commit")
     ap.add_argument("--python", default=sys.executable, help="the Python with llama.cpp's converter requirements")
     ap.add_argument("--engine", default=str(ROOT / "build" / "qfn" / "saguaro-qfn"),
-                    help="saguaro-qfn, asked each quant's path (--print-path: compiled = with a pack, runtime = none)")
+                    help="saguaro-qfn, asked each quant's path (--print-path: compiled = with a pack, "
+                         "refused = not for this engine)")
     ap.add_argument("--keep-bf16", action="store_true", help="keep the BF16 GGUF the quants are made from")
     ap.add_argument("--setup", action="store_true", help="then run the setup for the first quant (its config)")
     ap.add_argument("--dry-run", action="store_true", help="print the steps, download / convert / write nothing")
@@ -301,7 +302,7 @@ def main(argv=None) -> int:
     for q, dst in made:
         if a.dry_run or not engine.is_file():
             plan.say(f"  {'would run' if engine.is_file() else 'later (no engine built yet)'}: {engine} "
-                     f"--print-path {dst}" + ("" if engine.is_file() else f" - the catalog says {m.get('path')}"))
+                     f"--print-path {dst}")
             continue
         info = F.print_path(engine, dst)
         paths[q] = info

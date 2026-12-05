@@ -117,6 +117,7 @@ class FakeInstall:
             patch.object(SG, "IK2_EXE", self.build / "saguaro-ik2"),
             patch.object(SG, "LING_EXE", self.build / "saguaro-ling"),
             patch.object(SG, "S", fakeS),
+            patch.object(SG, "mem_gb", return_value=(64.0, 48.0)),   # (macOS reads it through S.out(vm_stat))
             patch.object(SG, "pick_cmake", return_value="cmake"),
             patch.object(SG, "cached_generator", return_value=None),
             patch.object(SG, "venv_tool", return_value=None),
@@ -302,6 +303,54 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
         self.assertFalse(any("already up to date" in x for x in oks), oks)
         self.assertTrue(any("engine not checked (no build stamp" in w for w in warns), warns)
+
+    def test_a_qwen4_config_on_the_old_engine_is_moved_before_the_check(self):
+        """(1.3.2: an install whose configs are all Qwen4 on 1.3.1's saguaro-qfn-qwen4 - --update moves each to
+        saguaro-qfn as the start does, then checks and rebuilds THAT engine; before, it said "not one of this
+        version's builds" and rebuilt nothing, and a supervised start never compiles.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        old = inst.build / "qfn-qwen4" / "saguaro-qfn-qwen4"
+        old.parent.mkdir()
+        old.write_text("engine-qwen4-before")
+        inst.configs["glm"].write_text(json.dumps({"exe": str(old), "gpu": [0], "model_name": "qwen4",
+                                                   "installer": {"family": "qfn", "qwen4_engine": "saguaro-qfn-qwen4"}}))
+        checked = []
+        new = inst.build / "qfn" / "saguaro-qfn"
+        with patch.object(SG, "refresh_engine", side_effect=lambda c: checked.append(c["exe"])), \
+                patch.object(SG, "refresh_vision", return_value=True):
+            rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(checked, [str(new)])                        # (the engine checked is the new one)
+        cfg = json.loads(inst.configs["glm"].read_text())
+        self.assertEqual(cfg["exe"], str(new))                       # (and the config says so on disk)
+        self.assertNotIn("qwen4_engine", cfg["installer"])
+        self.assertTrue(any("Qwen4 runs on saguaro-qfn now" in x for x in oks), oks)
+
+    def test_the_update_continues_as_the_new_version(self):
+        """(1.3.2: the rest of an update runs as the checked-out version's saguaro.py - re-exec'd once, the ref
+        pinned - so a release's own update rules apply to the update that brings it, not only to the next one.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        execs = []
+
+        class Exec(Exception):
+            pass
+
+        def fake_execv(exe, argv):
+            execs.append(argv)
+            raise Exec()
+
+        env = {k: v for k, v in os.environ.items() if k != "SAGUARO_UPDATE_REEXEC"}
+        with patch.object(SG, "HERE", inst.root), patch.object(SG.os, "execv", side_effect=fake_execv), \
+                patch.dict(os.environ, env, clear=True), patch.object(SG.sys, "argv", ["saguaro.py", "--update"]):
+            with self.assertRaises(Exec):
+                self.update_said(inst)
+            self.assertEqual(os.environ.get("SAGUARO_UPDATE_REEXEC"), "1")
+        self.assertEqual(len(execs), 1)
+        self.assertEqual(execs[0][1:], [str(inst.root / "saguaro.py"), "--update", "--ref", "v1.0.1"])
+        with patch.object(SG, "HERE", inst.root), patch.object(SG.os, "execv", side_effect=fake_execv), \
+                patch.dict(os.environ, {"SAGUARO_UPDATE_REEXEC": "1"}):
+            rc, _, _ = self.update_said(FakeInstall(self.tmp / "again", models=("glm",)))
+        self.assertEqual((rc, len(execs)), (0, 1))                   # (once: the new version's run does not again)
 
     @staticmethod
     def update_said(inst):

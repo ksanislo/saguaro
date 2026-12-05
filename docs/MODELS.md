@@ -24,7 +24,7 @@ This page has each one's files, what they need and what is special about it. Bac
 - [Inkling 2 Mini](#inkling-2-mini)
 - [ERNIE-5.5-Flash](#ernie-55-flash)
 - [Qwen3.8-Flash-Next (saguaro-qfn)](#qwen38-flash-next-saguaro-qfn)
-- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (Qwen4-35B-A3B; the 27B and a Flash-sized one when released)
+- [Qwen4 (saguaro-qfn)](#qwen4-saguaro-qfn) (Qwen4-35B-A3B)
 - [Community quants of GLM-5.3-Flash](#community-quants-of-glm-53-flash)
 
 ## All models at a glance
@@ -362,8 +362,9 @@ Its settings: [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); the inst
 256 experts and a shared one a token - plus a 20 B n-gram ("engram") embedding at layer 2 and a 2 B MTP layer; a native
 1M context) on `saguaro-qfn`, from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), pinned and
 sha256-checked: `./setup.sh --model qwen4-35b-a3b` (UD-Q4_K_XL, the default) or `--model qwen4-35b-a3b-ud-iq2_xxs`
-and so on. The dense Qwen4-27B and a Flash-sized Qwen4 are listed but not released yet; when they are, the setup
-offers them from `tools/qwen4/models.json` (`tools/qwen4_dayone.py` converts a repo that has no GGUFs).
+and so on. The engine is built for this model's sizes alone - a dense Qwen4 (the old Qwen4-27B) or a Flash-Next-sized
+one is refused, so the catalog names none; a model is added to `tools/qwen4/models.json` only when the compiled engine
+can run it (`tools/qwen4_dayone.py` converts a repo that has no GGUFs).
 
 Each quant is a folder of two files: the model, and its n-gram table (`-00002-of-00002`, 11.5 GB for UD-IQ1_M to
 UD-Q4_K_XL, 15.4 GB for the Q5 ones, 21.8 GB for UD-Q6_K_XL and UD-Q8_K_XL). The table is looked up a few rows a token:
@@ -394,47 +395,36 @@ the 35B splits its layers across the cards when one card does not hold its exper
 
 | | 1x T4 | 2x T4 | 4x T4 | RX 9070 XT | Tesla P40 | M2 Max 32 GB |
 | :-- | :-: | :-: | :-: | :-: | :-: | :-: |
-| Qwen4-35B-A3B UD-IQ1_M (10.8 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
-| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B Q8_0 (37.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
-| Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
-| Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
-| Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |
-| Qwen4-Flash Q4_K_M (~71 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | VRAM + RAM | slow (SSD) | no engine |
-| Qwen4-Flash Q8_0 (~124 GB) | slow (SSD) | VRAM + RAM | VRAM + RAM | slow (SSD) | slow (SSD) | no engine |
+| Qwen4-35B-A3B UD-IQ1_M (10.8 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | VRAM |
+| Qwen4-35B-A3B UD-IQ2_XXS (11.9 + 11.5 GB) | VRAM | VRAM | VRAM | VRAM | VRAM | VRAM |
+| Qwen4-35B-A3B UD-IQ2_M (15.1 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | VRAM |
+| Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | VRAM |
+| Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM + RAM | VRAM + RAM |
+| Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | VRAM + RAM | slow (SSD) |
+| Qwen4-35B-A3B Q8_0 (37.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | slow (SSD) |
 
-- **Engine paths:** `saguaro-qfn` picks its path from the GGUF and the setup asks it (`saguaro-qfn --print-path
-  <file>`: one JSON line - compiled, runtime or refused, with the reason). Qwen4-35B-A3B runs on the **runtime** path:
-  no pack (the experts are repacked at load), several conversations at once (`"parallel"`, the engine's `--batch`).
-  The setup puts it on every card of a box of matching cards (4 T4s with clocks locked, UD-Q4_K_XL: 1 card 33.3 /
-  54.6 tokens/s alone / two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7 - more cards never lost); on mixed cards
-  on the fewest that hold its experts - the best card alone, then one socket pair, then all of them - split by layers
-  (`--split-gpus N`; matching cards evenly, mixed cards by their timed speed and free VRAM, `--split-layers` forces the
-  counts; each card keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the
-  CPU from RAM; several conversations at once across the split, pipelined through the cards since 1.2.13 -
-  `SAGUARO_Q36_PIPE`: 4 T4s 1.22x at 2 chats, 1.38x at 4, 1.70x at 8 (8 conversations 144 -> 253 tokens/s), and the
-  output head split over the last two cards when they have P2P (`SAGUARO_Q36_HEAD_SPLIT`: +4.5 % alone, +19 % at 4);
-  a split drafts for one conversation alone (below). What to set and what to expect:
-  [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock their clocks
-  for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. A dense Qwen4 splits across the cards of one peer group
-  (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
-  while split. Flash-Next's exact shape takes the **compiled** path, with its pack - one a quant, in
-  `<model folder>/pack-<quant>` (`Qwen4-35B-A3B/pack-ud-iq3_xxs`, `pack-ud-q4_k_xl`). `SAGUARO_QWEN4_PATH=runtime` puts
-  a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
-  linear-attention output gate to SiLU.
-- **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M). The K/V is int8 (a float scale per 64
-  values; about 15 KB a position over the 10 attention layers and the MTP block, `SAGUARO_Q36_KV=f32` the fp32
-  reference) and backed as a conversation fills (CUDA / HIP virtual memory: an unused context costs nothing). Past 32K
-  the setup writes `--kv-resident 32768`: the newest 32768 positions stay in VRAM, every position is also kept in
-  pinned RAM, and the older blocks the sparse attention selects are read into a slot pool on the card - the same
-  bytes, the same answer. The default context is the largest of 1M / 512K / 256K that the best card (35 % of it for
-  the K/V) and the RAM left beside the CPU's experts serve - 1M on one T4 with 64 GB of RAM, 256K with 32 GB. Linux,
-  NVIDIA (one GPU or a split across up to four for the 35B) or one AMD GPU. On a Mac the 35B runs on QFN's Metal
-  engine, the same `saguaro-qfn` as Qwen3.8-Flash-Next (see [METAL.md](METAL.md#qwen4)).
+- **Engine:** Qwen4-35B-A3B runs on QFN's engine compiled for its sizes - `saguaro-qfn`, the one Qwen3.8-Flash-Next
+  runs on; the compiled path is the only one (the q36 runtime driver is gone). The setup asks the engine
+  (`saguaro-qfn --print-path <file>`: one JSON line - compiled or refused, with the reason) and stops if it says
+  anything else. It takes its pack - one a quant, in `<model folder>/pack-<quant>` (`Qwen4-35B-A3B/pack-ud-iq3_xxs`,
+  `pack-ud-q4_k_xl`) - and runs several conversations at once (`"parallel"`, the engine's `--batch`). The setup puts it
+  on every card of a box of matching cards (4 T4s with clocks locked, UD-Q4_K_XL: 1 card 33.3 / 54.6 tokens/s alone /
+  two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7 - more cards never lost); on mixed cards on the fewest that hold
+  its experts - the best card alone, then one socket pair, then all of them - split by layers (`--split-gpus N`;
+  matching cards evenly, mixed cards by their timed speed and free VRAM, `--split-layers` forces the counts; each card
+  keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the CPU from RAM;
+  several conversations at once across the split, pipelined through the cards; a split drafts for one conversation
+  alone (below)). What to set and what to expect: [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock
+  their clocks for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. The engine is
+  built for this model's sizes alone: a dense Qwen4 or a Flash-Next-sized one is refused.
+- **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M). The K/V is int8 (about 10 KB a
+  position over the 10 attention layers) and pinned in RAM as a conversation fills; the setup writes
+  `--kv-resident 32768`: the newest 32768 positions of each layer stay in VRAM (0.3 GB), the whole cache in pinned RAM
+  (about 2.6 GB at 256K, 10.3 at 1M). The default context is the largest of the menu the quant runs at (its weights,
+  the resident window and the buffers on the smallest card) and a full conversation's pinned K/V fits in the RAM the
+  CPU's experts, the n-gram table and 8 GB leave - 1M on one T4 with 64 GB of RAM. Linux, NVIDIA (one GPU or a split
+  across up to four for the 35B) or one AMD GPU. On a Mac the 35B runs on QFN's Metal engine, the same `saguaro-qfn`
+  as Qwen3.8-Flash-Next (see [METAL.md](METAL.md#qwen4)).
 - **Saved conversations:** every turn is written to the model's `var/sessions` in the background (`--session-dir`,
   QFN's names and limits), a conversation another request displaces parks in RAM (`--conversation-cache-mib auto`,
   not below 1024 tokens), and a prompt read stops at the turn boundary to keep a restore point - the next turn goes on

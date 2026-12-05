@@ -79,6 +79,8 @@ class SharedHeader(unittest.TestCase):
     def test_the_header_prints_a_stack_and_dies_by_the_signal(self):
         """The handler proved on a host binary (the smoke Ling's install landed with, 8dc04ed26): a raised
         SIGSEGV prints the FATAL line to stderr and the process dies by the signal - no GPU, no engine build."""
+        if not sys.platform.startswith("linux"):
+            self.skipTest("the handler is Linux only (the header's non-Linux install is the documented no-op)")
         compiler = shutil.which("c++") or shutil.which("g++")
         if compiler is None:
             self.skipTest("a host C++ compiler is needed")

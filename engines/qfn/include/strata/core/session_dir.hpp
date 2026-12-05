@@ -114,6 +114,7 @@ public:
         // SAGUARO_YARN_ELASTIC: the identity of a conversation at the YaRN level (config 0: none); its files read as such
         SessionFileIdentity id_yarn;
         SessionReadLimits limits;              // this runtime's bounds (its stages included); admit = RAM preflight
+                                               // (admit_mapped: a request's own mapped read only, never the preload)
         // the least recently used files go first when the folder is over its cap (or, a safety net, max_files) - and
         // before a write that would cross it; a file not written or resumed for max_age goes in any case.  The cap is
         // on the folder's real size on disk (every file in it, allocated blocks): session_dir_cap(max_bytes, the disk's
@@ -191,6 +192,7 @@ public:
     std::vector<SavedConversation> take_preloaded();
     // The on-disk conversation that continues `ids` furthest when it beats `beat` tokens, read now (or waited for
     // while the preload reads it).  nullopt when none beats it, or the read failed (logged; the file is deleted).
+    // A file the RAM admission refuses is kept for a later turn, and the next file that beats `beat` is tried.
     // A conversation the caller's cache let go of before its file was written (queued behind write_delay, or being
     // written) is not lost: it lives on in the writer's queue, and is taken from there when it beats the files - a
     // queued write is dropped, a running one cancelled (claim) - and returned whole (every checkpoint, no read).
@@ -289,7 +291,8 @@ private:
                    int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why,
                    bool take_back = true);
     // `transient`: the read failed for a reason that is not the file's (not enough RAM right now): keep the file
-    bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient = nullptr) const;
+    bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool request,
+                   bool* transient = nullptr) const;
     void drop_entry_locked(size_t i, const char* why);
     void touch_locked(Entry& e);
     void note_locked(const char* what, uint64_t tokens, uint64_t bytes, double ms, const char* why);
@@ -314,6 +317,7 @@ private:
                   bool cvec) const;
 
     Options o_;
+    SessionReadLimits preload_limits_;   // o_.limits without admit_mapped: a preload keeps what it reads in RAM
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> write_moved_{0};      // the background write's blocks and blocking steps so far

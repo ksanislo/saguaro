@@ -377,6 +377,7 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 | `--speed-calibration` | measure again whether the drafter (DFlash2, or DeepSeek's or MiniMax's DSpark) decodes faster on this PC ([how](SETTINGS.md#the-speed-calibration); 5-30 minutes, with Saguaro stopped) and keep the faster, then start; with `--no-start` only measure |
 | `--drafting measure\|on\|off` | the drafter without the question: `measure` = the speed calibration (the default with `--yes`), `on` = draft with it, `off` = no drafting - both skip the measuring |
 | `--no-speed-calibration` | the same as `--drafting on` |
+| `--session-saves on\|evict\|off` | when Qwen3.8-Flash-Next's and Qwen4-35B-A3B's saved conversations reach the disk (on NVIDIA/AMD; written into the config, issue #6): `on` (the default) appends every finished turn to its session file; `evict` writes a conversation only when it leaves the RAM/VRAM cache and at the exit (`SAGUARO_TURN_SAVE=0`) - far less written, a returning one still restores from its file; `off` saves nothing (`--session-dir-gib 0`) - conversations live in RAM only, after a restart or a model switch every one is read again from its prompt. What each mode costs: [USING.md](USING.md#saved-conversations) |
 | `--yes` | the recommended answers (the model download still needs `--download-model`) |
 | `--plain` | the setup in plain text with typed answers, and Saguaro in the terminal, not on their own screen (a pipe gets this too, and `--yes` a plain setup); the setup screen's whole output is in `maya-setup.log` |
 
