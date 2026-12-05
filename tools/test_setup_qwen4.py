@@ -752,12 +752,13 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_compiled_wanted_is_opt_in(self):
-        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on every saguaro-qfn card (T4, P40, AMD) and a Mac; unset, 27B: no."""
+        """Since 1.3.0 the compiled engine is Qwen4-35B-A3B's default on every saguaro-qfn card (T4, P40, AMD) and a Mac;
+        SAGUARO_QWEN4_PATH=runtime keeps the runtime driver; 27B: no compiled build."""
         t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
         with contextlib.redirect_stdout(io.StringIO()):
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("SAGUARO_QWEN4_PATH", None)
-                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+                self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
             with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}):
                 self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
             with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled"}):
@@ -955,7 +956,8 @@ class Metal(unittest.TestCase):
 
     def setup_cfg(self, t: Path, shard: Path, mmproj: Path | None = None, **kw) -> tuple:
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
-        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
+        with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}), \
+                mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
                 mock.patch.object(maya, "tools_step", return_value=t), \
                 mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
                 mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None) as dl, \
@@ -1210,7 +1212,7 @@ class Metal(unittest.TestCase):
             self.assertEqual(cfg["installer"]["qwen4_engine"], maya.QFN_QWEN4_TARGET)
             self.assertTrue(cfg["tokenizer"].endswith("pack/tokenizer"))
             self.assertNotIn("vision", cfg)
-            self.assertIn("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine", out)
+            self.assertIn("QFN's compiled engine for Qwen4", out)
 
     def test_compiled_path_pictures(self):
         """The mmproj here and vision-qfn built with Qwen4's Metal engine (step 8): the compiled config gets --vision and

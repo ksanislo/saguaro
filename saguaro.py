@@ -10272,10 +10272,12 @@ QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-
 
 
 def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
-    """SAGUARO_QWEN4_PATH=compiled (opt-in, 1.3.0 path B): Qwen4-35B-A3B on QFN's own engine compiled for its sizes
-    (saguaro-qfn-qwen4), on every card saguaro-qfn runs on (NVIDIA, AMD) and on a Mac (QFN's Metal engine built the same
-    way).  The other models keep their engine."""
-    if os.environ.get("SAGUARO_QWEN4_PATH", "").strip().lower() != "compiled":
+    """Qwen4-35B-A3B runs on QFN's own engine compiled for its sizes (saguaro-qfn-qwen4) - the default since 1.3.0 - on
+    every card saguaro-qfn runs on (NVIDIA, AMD) and on a Mac (QFN's Metal engine built the same way).
+    SAGUARO_QWEN4_PATH=runtime keeps the earlier engine (the q36 runtime driver); the other models keep their engine."""
+    want = os.environ.get("SAGUARO_QWEN4_PATH", "").strip().lower()
+    if want == "runtime":
+        ok("SAGUARO_QWEN4_PATH=runtime: the earlier Qwen4 engine (the runtime driver)")
         return False
     be = pc.get("backend") or "cuda"
     why = ("it is built for NVIDIA, AMD and the Mac only" if be not in ("cuda", "hip", "metal") else
@@ -10283,9 +10285,9 @@ def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
            f"saguaro-qfn needs sm_{QF.MIN_CC} or newer on every card"
            if be == "cuda" and any(QF._cc(g) < QF.MIN_CC for g in pc["gpus"]) else None)
     if why:
-        warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
+        (warn if want == "compiled" else say)(f"QFN's compiled Qwen4 engine: {why} - the runtime driver runs it")
         return False
-    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4)")
+    ok("QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4)")
     return True
 
 
