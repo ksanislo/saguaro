@@ -1651,7 +1651,7 @@ class LiveT4Parity(unittest.TestCase):
                  "/opt/llm/models/Qwen3.8-Flash-Next-MTP-Lamina", "--max-context", "1048576", "--kv", "int8",
                  "--kv-resident", "32768", "--vision", "--vram-reserve-mib", "700", "--conversation-cache-mib",
                  "auto", "--conversation-cache-slots", "auto", "--prompt-cache", "64", "--session-dir",
-                 "/opt/llm/var/Qwen3.8-Flash-Next-UD-Q4_K_XL/sessions", "--pool-workers", "19",
+                 "/opt/llm/var/Qwen3.8-Flash-Next-UD-Q4_K_XL/sessions", "--session-dir-gib", "auto", "--pool-workers", "19",
                  "--trim-stage-weights", "--prefill-pipe", "1536", "--conversation-cache-min-tokens", "1024",
                  "--rope-scaling", "yarn", "--rope-scale", "4", "--yarn-orig-ctx", "262144"]
     PATH_FLAGS = ("--pack", "--native", "--expert-profile", "--expert-profile-save", "--mtp", "--session-dir")

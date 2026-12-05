@@ -10083,6 +10083,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     args += ["--max-context", str(ctx), "--kv", "int8", "--kv-resident", str(min(ctx, lay["kv_resident"])),
              "--vram-reserve-mib", str(reserve), "--session-dir", str(var / "sessions")]   # (kv_resident: 32768
                                                                                          #  comfortable, 4096 scaled down)
+    args += ["--session-dir-gib", "auto"]              # (the folder's cap: the disk decides, under its 16 GB floor -
+                                                       #  the engine's own 64 GiB is ~4 conversations at 1M)
     ok(f"VRAM kept free on each GPU: {reserve} MiB " +
        ("(--vram-reserve-mib)" if getattr(a, "vram_reserve_mib", None) is not None else
         f"({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)"))
@@ -10739,6 +10741,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
              "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
              "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+    args += ["--session-dir-gib", "auto"]              # (the folder's cap: the disk decides, under its 16 GB floor)
     if t4:
         args += QF.QUANT_ARGS.get(q, [])
     workers = QF.pool_workers(cpu)
