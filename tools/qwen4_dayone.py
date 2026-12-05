@@ -29,6 +29,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 sys.path.insert(0, str(HERE))
 
+import data_folders  # noqa: E402  the data folder beside the project: saguaro-data, else Saguaro-data, else Maya-data
 import qwen4_fit as F  # noqa: E402
 import strata_tokenizer as ST  # noqa: E402
 
@@ -206,7 +207,8 @@ def main(argv=None) -> int:
     ap.add_argument("--model", help="the catalog's model key (" + ", ".join(F.models()) + "); found when left out")
     ap.add_argument("--quants", help="comma list of the catalog's quant keys (default: every one it offers)")
     ap.add_argument("--revision", default="main", help="the repo revision to download (default main)")
-    ap.add_argument("--out", help="the model folder (default: <SAGUARO_MODELS_DIR or ../Saguaro-data/models>/<Name>)")
+    ap.add_argument("--out", help="the model folder (default: <SAGUARO_MODELS_DIR or ../saguaro-data/models>/<Name>; "
+                                  "an earlier ../Saguaro-data or ../Maya-data is used while saguaro-data is not there)")
     ap.add_argument("--llama-cpp", default=str(DEFAULT_LLAMA),
                     help=f"a llama.cpp checkout at PR 33626 (default {DEFAULT_LLAMA}; --prepare-llama makes it)")
     ap.add_argument("--prepare-llama", action="store_true",
@@ -234,7 +236,7 @@ def main(argv=None) -> int:
     for q in quants:
         if q not in m["quants"]:
             raise SystemExit(f"{m['name']} has no quant {q!r} in the catalog ({', '.join(m['quants'])})")
-    models_dir = Path(os.environ.get("SAGUARO_MODELS_DIR") or ROOT.parent / "Saguaro-data" / "models")
+    models_dir = Path(os.environ.get("SAGUARO_MODELS_DIR") or data_folders.models_dir(ROOT))
     out = Path(a.out).expanduser() if a.out else models_dir / m["name"]
     src = local if local.is_dir() else out / "hf"
     llama = Path(a.llama_cpp).expanduser()

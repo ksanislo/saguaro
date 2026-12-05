@@ -95,6 +95,8 @@ from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
 from saguaro_version import installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
+import data_folders as DF  # noqa: E402  the data folder beside the project: saguaro-data, else Saguaro-data, else
+#  Maya-data, else saguaro-data (the one rule; default_models_dir / models_folder, the Models page, qwen4_dayone)
 import maya_import as MI  # noqa: E402  --import-model: model files downloaded some other way, found by size + sha256
 import maya_quants as Q  # noqa: E402  the quants' names users see (MiniMax M3.1 · Maya-XS) and the older ones as aliases
 import gguf_reader as GR  # noqa: E402  GGUF v3 header reader: a hand-made config's model name from its files (--report, #1)
@@ -2435,9 +2437,10 @@ def glm_fit_lines(cards: list) -> list:
 
 
 def default_models_dir() -> Path:
-    """Saguaro-data/models next to this folder, or an earlier setup's Maya-data/models there while only that one exists."""
-    new, old = ROOT.parent / "Saguaro-data" / "models", ROOT.parent / "Maya-data" / "models"
-    return old if old.is_dir() and not new.exists() else new
+    """<the data folder>/models next to this folder.  The data folder is the first of saguaro-data / Saguaro-data /
+    Maya-data that exists there, else saguaro-data (data_folders - the one rule): a new install creates saguaro-data,
+    an earlier Saguaro-data / Maya-data folder is used as it is until saguaro-data exists (never renamed or moved)."""
+    return DF.models_dir(ROOT)
 
 
 def download_dir(models: Path, quant: str) -> Path:
@@ -12944,7 +12947,8 @@ def main() -> int:
                                        "with --model qwen3.8-flash-next: the folder with that quant's .gguf shards, "
                                        "used in place and checked (its pack goes in the models folder)")
     ap.add_argument("--models-dir", help="where downloaded models go, each in a folder named after it, e.g. "
-                                         "<DIR>/Maya-L/ (default: Saguaro-data/models next to this folder); use "
+                                         "<DIR>/Maya-L/ (default: saguaro-data/models next to this folder - an earlier "
+                                         "Saguaro-data / Maya-data is used while saguaro-data is not there); use "
                                          "a fast NVMe SSD with ~100 GB free")
     ap.add_argument("--gpu", type=int, help="run on this one GPU (CUDA: nvidia-smi; HIP: KFD topology order, on Windows hipInfo's)")
     ap.add_argument("--gpus", help=f"split the model's layers across these GPUs (up to {MAX_GPUS}), e.g. 0,1 or "
