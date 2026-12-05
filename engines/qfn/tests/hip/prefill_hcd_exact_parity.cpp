@@ -9,6 +9,7 @@
 // T is taken by the kernel at all.
 #include <cuda_runtime.h>
 
+#include "strata/core/compiled_geo.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/prefill/gemm.hpp"
 
@@ -41,7 +42,7 @@ int main() {
         std::printf("SKIP: %s is not a gfx11 card\n", prop.gcnArchName);
         return 77;
     }
-    constexpr int64_t N = 320, K = 10240, LDX = K + 64;
+    constexpr int64_t N = strata::geo::kLR, K = strata::geo::kHCD, LDX = K + 64;   // 320 x 10240 (Qwen4 build: 256 x 8192)
     const int64_t Ts[] = {64, 1000, 2047, 2048, 3333, 4096, 6000, 8191, 16384};
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));

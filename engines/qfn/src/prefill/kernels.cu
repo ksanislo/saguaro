@@ -749,7 +749,9 @@ __device__ __forceinline__ void gdn_cp_wait_prev() {   // every group but the ne
     asm volatile("cp.async.wait_group 1;\n" ::);
 #endif
 }
-constexpr int GDN_TB = 8, VPK = HV / HK;   // tokens per staged block, value heads per key head
+constexpr int GDN_TB = 8, VPK = HV / HK;   // tokens per staged block, value heads per key head (3; Qwen4 2)
+static_assert(HV % HK == 0 && VPK >= 1 && VPK <= RG && VPK * 32 <= 256 && C == 2 * HK * S + HV * S,
+              "GDN: value heads per key head fit the row groups (gdn_rec_kh) and the prep's warps; q|k|v channels");
 __global__ void __launch_bounds__(CB * RG) gdn_rec_kh_kernel(float* __restrict__ state, const float* __restrict__ h,
                                                                const float* __restrict__ gate,
                                                                const float* __restrict__ beta,

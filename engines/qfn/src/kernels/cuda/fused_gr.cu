@@ -31,6 +31,8 @@ constexpr int HC = strata::geo::kHC;   // streams
 constexpr int D = N * HC;              // 10240 (8192)
 constexpr int LR = strata::geo::kLR;   // hc_lr: 320 (256)
 constexpr int TV_FULL = N, TV_HALF = N / 2;   // the plain down kernel's two tiles: a whole stream, half a stream
+static_assert(LR % 32 == 0 && LR / 8 >= 32 && LR / 8 <= 64 && N % 512 == 0 && D % 2048 == 0,
+              "fused_gr: a row of w_up is 32-64 chunks of 8 (lanes + tail), tiles and slices of whole rounds");
 // the latency-hidden norm/up (gr_norm_fast_kernel / gr_up_fast_kernel, SAGUARO_GR_FAST): gfx906's, built for CUDA too
 #if defined(SAGUARO_HIP_GFX906) || !defined(__HIPCC__)
 #define STRATA_GR_FAST_BUILD 1
@@ -40,9 +42,9 @@ constexpr int TV_FULL = N, TV_HALF = N / 2;   // the plain down kernel's two til
 static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc && LR == strata::core::kCompiledGeometry.hc_lr, "fused_gr is compiled for core/geometry.hpp");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
-constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one more for the inject rows
+constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 (Qwen4 32) blocks of 8 rows; one more for the inject rows
 constexpr int UP_COLS = 32;                      // columns d per `up` block (x 4 streams = 128 rows)
-constexpr int UP_BLOCKS = N / UP_COLS;           // 80
+constexpr int UP_BLOCKS = N / UP_COLS;           // 80 (64)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -360,7 +362,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
 }
 
 constexpr int UPM_COLS = 16;                      // columns per block (x 4 streams = 64 rows, 8 per warp)
-constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160
+constexpr int UPM_BLOCKS = N / UPM_COLS;          // 160 (128)
 
 // `gr_up_kernel` for T tokens: each row of w_up read once; the T dots reduced by xor so every lane holds every
 // sum, and lane k runs token k's epilogue - the T epilogues in parallel instead of one after another.
@@ -537,7 +539,8 @@ __global__ void __launch_bounds__(THREADS, 4) gr_up75_kernel(GrMulti m) {
 // 143-amdk (SAGUARO_QFUSE_HC): gr_up_multi_kernel with 32 columns a block (512 threads, 80 blocks, the same 8 rows a warp), so a block owns a whole
 // q8_1 group of `mixed` and writes its image itself.  SAGUARO_QFUSE's version (16 columns a block) needs a counter, two fences and a last block
 // to finish the group; this one needs none.  Every row's math is gr_up_multi_kernel's.  Needs q8_mixed set for every token.
-constexpr int Q32_COLS = 32, Q32_THREADS = 512, Q32_WARPS = Q32_THREADS / 32, Q32_BLOCKS = N / Q32_COLS;
+constexpr int Q32_COLS = 32, Q32_THREADS = 512, Q32_WARPS = Q32_THREADS / 32, Q32_BLOCKS = N / Q32_COLS;   // 80 (64) blocks
+static_assert(N % Q32_COLS == 0 && HC * Q32_COLS == 8 * Q32_WARPS, "gr_up_q32: whole q8_1 groups, 8 rows a warp");
 template <int MAX_T = kFusedGrMaxT, bool EXACT_T = false>
 __global__ void __launch_bounds__(Q32_THREADS) gr_up_q32_kernel(GrMulti m) {
     __shared__ __align__(16) float lo[MAX_T][LR];
@@ -811,9 +814,10 @@ __global__ void __launch_bounds__(THREADS) gr_up_v3_kernel(GrMulti m, const floa
 //    accumulates its chunks lane + 32 q in ascending order, as in the plain read with either tile.  Before sm_80
 //    (and on HIP) the staging is a plain copy: the same bits, only not asynchronous.
 constexpr int kHcPlain = 1, kHcSplit = 2, kHcStaged = 3;
-constexpr int H_TILE = N / 2;                          // staged tile: half a stream = 160 chunks of 8, 5 per lane
+constexpr int H_TILE = N / 2;                          // staged tile: half a stream = 160 (128) chunks of 8, 5 (4) per lane
 constexpr int HQ = H_TILE / 8 / 32;
 constexpr int N_HTILES = D / H_TILE;                  // 8
+static_assert(HQ * 8 * 32 == H_TILE && N_HTILES == 2 * HC, "staged tiles");
 static_assert(N % H_TILE == 0, "a staged tile never straddles two streams");
 static_assert(H_TILE % 256 == 0, "a staged tile holds whole rounds of 32 chunks: the plain read's lane order");
 
@@ -869,8 +873,9 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_fast_kernel(GrMulti m) 
     float* xn = m.xn + (size_t) blockIdx.x * D;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
-    // the thread's float4 of stream c: i = 4 t + 1024 k in [c N, (c + 1) N), ascending k; N / 1024 = 2.5 -> at most 3
-    constexpr int KS = 3;
+    // the thread's float4 of stream c: i = 4 t + 1024 k in [c N, (c + 1) N), ascending k; at most ceil(N / 1024): 3 (2 for N 2048)
+    constexpr int KS = (N + THREADS * 4 - 1) / (THREADS * 4);
+    static_assert(KS == (strata::geo::kQwen4 ? 2 : 3), "gr_norm_split_fast: float4 per thread and stream");
     int k0 = (c * N - 4 * t + THREADS * 4 - 1) / (THREADS * 4);
     if (k0 < 0) k0 = 0;
     float4 r[KS], g[KS];
@@ -1393,7 +1398,7 @@ std::atomic<int> g_variant[64];
 // before any is used, and xn stays in registers until rs is known (was: store, then re-read the 40 KB).
 // gr_up: a warp's 8 rows of w_up and their epilogue inputs are loaded before the dots (was: one row's load chain
 // after another).
-constexpr int NQ = D / (THREADS * 4);   // 10 float4 per thread
+constexpr int NQ = D / (THREADS * 4);   // 10 (8) float4 per thread
 static_assert(D % (THREADS * 4) == 0, "whole float4 per thread");
 __global__ void __launch_bounds__(THREADS) gr_norm_fast_kernel(GrMulti m) {
     __shared__ float part[WARPS][HC];
@@ -1537,7 +1542,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_fast_kernel(GrMulti m) {
 // blocks, and a second kernel adds the 5 slice sums in a fixed order and runs the epilogue.  A token's result does
 // not depend on how many tokens share the window (each column is reduced on its own).
 constexpr int GS_SL = 2048;                   // K per slice
-constexpr int GS_S = D / GS_SL;               // 5 slices
+constexpr int GS_S = D / GS_SL;               // 5 slices (Qwen4 4)
 constexpr int GS_ROWS = LR + HC;              // 324: the down rows, then the inject rows
 constexpr int GS_WAVES = 8;
 static_assert(D % GS_SL == 0 && GS_SL == 64 * 8 * 4, "a lane takes 4 chunks of 8 per slice");
@@ -1619,7 +1624,8 @@ constexpr int Q8_RPW = 4;                           // down rows per warp
 constexpr int Q8_RG = LR / (WARPS * Q8_RPW);        // 10 row groups (+1: the inject rows)
 constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;    // 640 (Qwen4 512): 16 chunks, 4 per stream
 constexpr int Q8_CPS = N / Q8_KC;                   // chunks per stream
-constexpr int Q8_SPB = Q8_KC / 128;                 // 5 steps of 4 Q8_0 blocks (8 lanes x 4 values each)
+constexpr int Q8_SPB = Q8_KC / 128;                 // 5 (4) steps of 4 Q8_0 blocks (8 lanes x 4 values each)
+static_assert(LR % (WARPS * Q8_RPW) == 0 && Q8_KC % 128 == 0 && LR <= 3 * 128, "the Q8 read's row groups, steps, up steps");
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
@@ -3024,14 +3030,14 @@ void fused_gr_persist_init() {
         return;
     }
     if (max_t == 0) {
-        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_PERSIST=1 is off here: 80 blocks are not resident at once on %d "
-                             "multiprocessors (the check timed out)\n", dev, mp);
+        std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_PERSIST=1 is off here: %d blocks are not resident at once on %d "
+                             "multiprocessors (the check timed out)\n", dev, hcp::NB, mp);
         return;
     }
     st.max_t = max_t;
     std::fprintf(stderr, "saguaro hc: CUDA%d: SAGUARO_HC_PERSIST=1: the verifier's hyper-connection read runs as one "
-                         "persistent kernel (80 blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
-                         "the check; checked against the default read, max relative difference %.2g)\n", dev, mp, max_t,
+                         "persistent kernel (%d blocks on %d multiprocessors, up to %d tokens; %d token counts timed out in "
+                         "the check; checked against the default read, max relative difference %.2g)\n", dev, hcp::NB, mp, max_t,
                  timeouts, worst);
 }
 

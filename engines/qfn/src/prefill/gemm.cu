@@ -7,6 +7,7 @@
 
 #ifdef SAGUARO_USE_HIP
 #include "wmma_gemm.h"
+#include "strata/core/compiled_geo.hpp"
 #endif
 
 #include <cublas_v2.h>
@@ -885,9 +886,17 @@ bool dense_f32_on() {
 // call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
 // where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
+#if defined(SAGUARO_GEO_QWEN4)
+    // Qwen4's like shapes (qkv / query 8192 x 2048, gate 4096 x 2048, out 2048 x 4096): the same thresholds, not yet
+    // measured on a P40 - run gemm_f32_parity before turning SAGUARO_DENSE_F32 on
+    if (K == 2048 && N == 8192) return 256;
+    if (K == 2048 && N == 4096) return 512;
+    if (N == 2048 && K == 4096) return 4096;
+#else
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
+#endif
     return 0;
 }
 #endif
@@ -901,8 +910,9 @@ void gemm_set_dense_f32(int) {}
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
-    if (!hipblaslt_state_ || N != 320 || K != 10240 || T < 1) {
-        if (N == 320 && K == 10240 && !told.exchange(true))
+    constexpr int64_t kN = strata::geo::kLR, kK = strata::geo::kHCD;   // 320 x 10240 (Qwen4 256 x 8192)
+    if (!hipblaslt_state_ || N != kN || K != kK || T < 1) {
+        if (N == kN && K == kK && !told.exchange(true))
             std::fprintf(stderr, "saguaro: SAGUARO_HCD_EXACT: no hipBLASLt tuning table is loaded, so the exact kernel has nothing to match: "
                                  "the hyper-connection down projection stays on hipBLAS\n");
         return false;
@@ -912,10 +922,10 @@ bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, flo
     const int id = hipblaslt_solution_for(hipblaslt_state_, strata::prefill::hipblaslt::InputType::bf16, T, N, K, N, 0.0f);
     if (id != 1176 && id != 1177) {
         if (T >= 4096 && !told.exchange(true))   // (a short chunk may legitimately get another solution: not worth a line)
-            std::fprintf(stderr, "saguaro: SAGUARO_HCD_EXACT: the tuning table gives the hyper-connection down projection (N 320, K 10240) "
+            std::fprintf(stderr, "saguaro: SAGUARO_HCD_EXACT: the tuning table gives the hyper-connection down projection (N %lld, K %lld) "
                                  "solution %d at T %lld, not 1176 / 1177: hipBLASLt runs it (a changed table or library; "
                                  "tools/hip/gfx1151-hipblaslt-100401.txt is the one measured)\n",
-                         id, (long long) T);
+                         (long long) kN, (long long) kK, id, (long long) T);
         return false;
     }
     return strata_pf_hcdown_exact_bf16(X, ldx, W, Y, T, N, K, stream_);
