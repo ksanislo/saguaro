@@ -25,8 +25,7 @@ Backends: CUDA (NVIDIA), HIP (AMD), plus the per-arch tiers (Turing sm_75, Volta
 
 QFN is Qwen3.8-Flash-Next on `saguaro-qfn` (the tree in `engines/qfn`, imported wholesale from Strata at `4f780fe71`,
 2026-11-19; everything after that is built on top of it here). It is served by the batch-protocol driver
-`serve/qfn_engine.py` — GENERATED from `engines/qfn/serve/server.py` by `tools/saguaro/extract_qfn_engine.py`, so a
-driver feature is fixed in `engines/qfn/serve/server.py` and extracted again, never by hand in the generated file.
+`serve/qfn_engine.py`, which is the source: a driver feature is made there directly.
 Settings sit in three places: the engine's args (the config's `"args"`), the engine's `SAGUARO_*` env (the config's
 `"env"`) and the server's config keys. The full switch tables are in [SETTINGS.md's QFN section](SETTINGS.md#qwen38-flash-next-saguaro-qfn);
 this section is the feature list — every feature, switch and behaviour, how it works in one line and where it came from.
@@ -291,7 +290,7 @@ this section is the feature list — every feature, switch and behaviour, how it
 ### Server and API
 
 - **Batch protocol** — BGEN / BDONE / BSTOP, the server-side slot admission, wrap spill, session files, the vision
-  encoder — the driver's own header (`serve/qfn_engine.py:1-4`, generated from `engines/qfn/serve/server.py`).
+  encoder — the driver's own header (`serve/qfn_engine.py:1-3`).
 - **First-class engine** — `engine_kind=qfn`, TIER_SETS.qfn, qfn thinking fields `1c2b09929` (QFN-first T1); the
   program is named `saguaro-qfn` as shipped `0eefe1aa4`, log prefixes "saguaro <part>:" `e082cb94a`.
 - **/metrics** — `read_states`: each reading chat's RHB state every second `2982523b4`; the session folder's state

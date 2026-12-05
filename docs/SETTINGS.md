@@ -2193,7 +2193,7 @@ untested and refused unless this is set when the setup or `--check` runs (in the
 
 `./saguaro.sh --setup --model qwen3.8-flash-next` sets up Qwen3.8-Flash-Next (unsloth's UD-Q4_K_XL and Q8_0 quants,
 and Blackfrost-AI's CYBER-FROST fine-tune as a quant of its own - see the last section) on
-its own engine, `saguaro-qfn` (the tree in `engines/qfn`), served by its server (`engines/qfn/serve/server.py`). The
+its own engine, `saguaro-qfn` (the tree in `engines/qfn`), served by the shared server's batch driver (`serve/qfn_engine.py`). The
 settings sit in three places, and the tables below cover all three: the engine's command-line options go in the config's
 `"args"`, `SAGUARO_*` environment variables go in the config's `"env"` (the engine's) or in the server's own environment,
 and what is neither goes in the config as its own key. The engine reads a few hundred further `SAGUARO_*` switches for

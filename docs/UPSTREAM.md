@@ -25,7 +25,7 @@ branding). Every upstream release is taken in full. Intakes must stay routine: a
   "maya-ds4:", "ds4:" -> "saguaro ..."), the program, launcher and artifact names in text (maya.py ->
   saguaro.py, ./maya.sh -> ./saguaro.sh, START-MAYA.bat, maya-nightly*, the saguaro-* temp-dir prefixes,
   `[maya]` -> `[saguaro]`) and the brand words in user-visible docs ("restart Maya", "Maya checks ..." ->
-  Saguaro). Inside engines/qfn (the QFN port of Strata), tools/qfn and the generated serve/qfn_engine.py the one
+  Saguaro). Inside engines/qfn (the QFN port of Strata), tools/qfn and serve/qfn_engine.py the one
   command runs the union of the two scripts that have always swept them - the settings and the engine-log-prefix
   passes (a new `MAYA_FOO` setting in a qfn source, a new "strata part:" prefix in a qfn engine log, are caught
   without being listed) - and nothing else there: the internal, name and brand families stop before that tree, so

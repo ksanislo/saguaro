@@ -523,7 +523,6 @@ class QfnContext(unittest.TestCase):
 
 
 QFN_CPP = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
-QFN_DRIVER = (ROOT / "engines" / "qfn" / "serve" / "server.py").read_text(encoding="utf-8")
 QFN_GEN = (ROOT / "serve" / "qfn_engine.py").read_text(encoding="utf-8")
 QFN_KBT, QFN_CTX = 12672, 1048576         # a QFN Q8 position's bytes (12 QSA layers x 1056 B), its 1M context
 
@@ -587,7 +586,7 @@ class QfnStatsToMonitor(unittest.TestCase):
         self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
         self.assertIn('"INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\\n"',
                       QFN_CPP)
-        for src in (QFN_DRIVER, QFN_GEN):
+        for src in (QFN_GEN,):
             self.assertIn('self.info["context_ram"] = ram', src)
             self.assertIn('self.info["slot_memory"] = cards', src)
             self.assertIn('self.info["sessions"]', src)

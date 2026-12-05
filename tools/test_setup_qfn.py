@@ -1975,7 +1975,7 @@ class PicturesOnEveryLayout(unittest.TestCase):
     there are exactly two lend paths: the batch slots' give path (answers at once 2 or more -> --batch N; the
     engine then says "INFO vision_lend=1", generate.cpp:13119-13164, and the server sends VLEND,
     serve/server.py:3105-3139), and the VRAM command on a --vram-elastic expert cache (the config's
-    "vram_elastic": true -> engines/qfn/serve/server.py engine_args:3762-3768; NVIDIA only,
+    "vram_elastic": true -> serve/qfn_engine.py engine_args; NVIDIA only,
     expert_cache.cpp:301, and the engine answers VRAM only with it, generate.cpp:12738-12769).  A one-card config
     (parallel 1, no batch slots) writes the second; four T4s keep U6's give-path config unchanged; a server whose
     engine says neither in its INFO refuses a picture plainly instead of starting the encoder onto a full card
