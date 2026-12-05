@@ -1,13 +1,13 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/core/compiled_geo.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 
 #ifdef SAGUARO_USE_HIP
 #include "wmma_gemm.h"
-#include "strata/core/compiled_geo.hpp"
 #endif
 
 #include <cublas_v2.h>
