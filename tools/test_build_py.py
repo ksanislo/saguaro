@@ -88,7 +88,7 @@ class CudaLines(FakeBuildBase):
     def test_the_dev_build_is_the_setup_s_configure_line(self):
         """sm_75, the measured T4 pair: the top project with -DSAGUARO_QFN=ON, the target saguaro-qfn - the
         same line compile_engine writes for the setup (engines/qfn's own options - the MMQ-tab types, the KQ-tab
-        types, DSV41, the tests, the kq libraries - the top CMakeLists names, see test_qfn_cmake)."""
+        types, the tests, the kq libraries - the top CMakeLists names, see test_qfn_cmake)."""
         self.enter(*self.common())
         self.assertEqual(self.run_main(self.bdir, "--arch", "75"), 0)
         conf = self.cap.conf[0]
