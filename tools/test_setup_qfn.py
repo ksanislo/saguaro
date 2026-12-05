@@ -1045,6 +1045,38 @@ class ReportBenchLog(unittest.TestCase):
         self.assertRegex(text, r"Engine log saguaro-bench-other\.log: the speed and memory lines "
                                r"\(from --compare, the other build, ")
 
+    def test_gguf_counted_in_subfolders(self):
+        # issue #4: the quants live in subfolders of the model folder
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            d = root / "models" / "Qwen4-35B-A3B"
+            (d / "Q8_0").mkdir(parents=True)
+            (d / "pack").mkdir()
+            with open(d / "Q8_0" / "q.gguf", "wb") as f:
+                f.truncate(2_000_000_000)
+            with open(d / "mmproj-F16.gguf", "wb") as f:
+                f.truncate(900_000_000)
+            cfg = json.loads(cfg_path.read_text())
+            cfg["args"] += ["--pack", str(d / "pack")]
+            cfg_path.write_text(json.dumps(cfg))
+            text = self.report(root, cfg_path)
+        self.assertIn(f"model folder {d}: 2.9 GB of GGUF (subfolders included)", text)
+
+    def test_bench_heading_names_its_config(self):
+        bench = "Saguaro v1.3.1 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name + ".bench"), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"## Benchmark (saguaro-bench.txt, from --bench on {cfg_path.name}.bench)\n", text)
+            (root / "saguaro-bench.txt").write_text(bench.format("saguaro-qwen4-35b-a3b-q8_0-p6.json.bench"),
+                                                     encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn("from --bench on saguaro-qwen4-35b-a3b-q8_0-p6.json.bench - NOT the config of the Setup "
+                      "section(s) above)", text)
+
     def test_without_a_bench_log_the_old_wording_stands(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

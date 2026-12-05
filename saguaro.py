@@ -6552,6 +6552,31 @@ def hand_made_model_said(cfg: dict) -> str:
     return f"{name or '?'} ({quant or '?'}){where}"
 
 
+def gguf_bytes(d: Path) -> int:
+    """The *.gguf bytes in `d` and its subfolders (symlinked folders not followed)."""
+    total = 0
+    for root, _dirs, files in os.walk(d):
+        for f in files:
+            if f.endswith(".gguf"):
+                try:
+                    total += (Path(root) / f).stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def bench_heading(text: str, configs: list) -> str:
+    """--report's benchmark heading, naming the config --bench ran (its `setup:` line) and saying so when that is
+    none of the Setup sections' configs (issue #4: a hand-made variant's run beside the configured file's setup)."""
+    m = re.search(r"^setup: (.+?), context ", text, re.M)
+    if not m:
+        return "Benchmark (saguaro-bench.txt, from --bench)"
+    name = m.group(1)
+    base = name[:-len(".bench")] if name.endswith(".bench") else name
+    other = "" if base in configs else " - NOT the config of the Setup section(s) above"
+    return f"Benchmark (saguaro-bench.txt, from --bench on {name}{other})"
+
+
 def report(version: str, backend: str | None = None, cfg_path: Path | None = None) -> int:
     """--report: saguaro-report.txt in the Saguaro folder - this PC, the installed setup and the engine log's speed lines,
     for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
@@ -6625,8 +6650,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             images = "on" if cfg.get("vision") else "off"
         where = ""
         if d is not None and d.exists():
-            gb = sum(p.stat().st_size for p in d.glob("*.gguf")) / 1e9
-            where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF, {shutil.disk_usage(d).free / 1e9:.0f} GB free, "
+            gb = gguf_bytes(d) / 1e9                   # (issue #4: the quants live in subfolders)
+            where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF (subfolders included), "
+                     f"{shutil.disk_usage(d).free / 1e9:.0f} GB free, "
                      f"{'a spinning hard disk' if rotational(d) else 'not a hard disk'}")
         label = Q.config_label(cfg)
         model = f"{label} ({Q.config_key(cfg) or '?'})" if label else hand_made_model_said(cfg)
@@ -6658,7 +6684,8 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             add(f"Engine log {bench_log.name}: the last 25 lines (from {said}, {when})", "\n".join(text[-25:]))
     bench_txt = ROOT / "saguaro-bench.txt"
     if bench_txt.exists():
-        add("Benchmark (saguaro-bench.txt, from --bench)", bench_txt.read_text(encoding="utf-8", errors="replace"))
+        text = bench_txt.read_text(encoding="utf-8", errors="replace")
+        add(bench_heading(text, [c.name for c in have]), text)
     out = ROOT / "saguaro-report.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     say()
