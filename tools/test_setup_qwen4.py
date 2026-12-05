@@ -1126,7 +1126,8 @@ class Metal(unittest.TestCase):
             t = Path(t)
             shard = t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
             pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
-            with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
+            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}), \
+                    mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
                     mock.patch.object(maya, "tools_step", return_value=t), \
                     mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
                     mock.patch.object(maya, "qwen4_download", return_value=None), \
