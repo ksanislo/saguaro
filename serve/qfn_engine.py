@@ -323,7 +323,8 @@ ENGINE_REQUEST = re.compile(
     # "+ 12288 of 98179 read": a request cancelled while its prompt was read (#471)
     r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
     r"\((?P<pp>[\d.]+) tok/s\), "
-    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
+    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)"
+    r"(?: \(the first token only: batch slot (?P<moved>\d+) writes the rest\))?")
 _echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs StrataEngine.__init__ again)
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
@@ -520,7 +521,9 @@ def echo_requests(log_path: str, offset: int) -> None:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
                 print("[saguaro] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
                       "tok/s decode %s tok/s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
-                                                 m["tg"]), flush=True)
+                                                 m["tg"]) +
+                      (" (first token only: batch slot %s writes the rest)" % m["moved"] if m["moved"] else ""),
+                      flush=True)
 
 def experts_loading_words(args: list, size: str) -> str:
     """#505: what the start does with the experts, by the engine's flags (generate.cpp's option parsing): a RAM budget

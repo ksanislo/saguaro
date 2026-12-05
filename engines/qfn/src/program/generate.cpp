@@ -25256,6 +25256,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0), lp_note.c_str());
             std::fflush(stdout);
+            int moved_to = -1;   // the batch slot that writes the rest of this answer (the serve line says so)
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -25426,6 +25427,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 std::printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0, adm_ram ? " ram" : "");
+                if (cont) moved_to = admit_slot;
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
@@ -25488,11 +25490,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
             else
                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
+            // a turn moved into a batch slot wrote only its first token here: the line says where the rest goes
+            char moved_txt[96] = "";
+            if (moved_to >= 0)
+                std::snprintf(moved_txt, sizeof(moved_txt), " (the first token only: batch slot %d writes the rest)",
+                              moved_to);
             std::fprintf(stderr, "saguaro serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
-                                 "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
+                                 "%lld generated in %.0f ms (%.1f tok/s)%s, drafts accepted %lld of %lld, %zu checkpoints%s\n",
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
-                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
+                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, moved_txt, (long long) draft_accepted,
                           (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
             if (solo_drop != 0 || solo_skip != 0) {   // PLAN-turbo-live: the request's own counters, one line
                 unsigned long long c3[3];

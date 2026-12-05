@@ -4350,5 +4350,17 @@ class NetworkSettings(unittest.TestCase):
             self.assertEqual(priority_idle_seconds(), 5.0)      # (and the default stays 5)
 
 
+class EngineRequestLine(unittest.TestCase):
+    def test_a_turn_moved_into_a_batch_slot_says_so(self):
+        """issue #4: the serve line of a turn moved into a batch slot after its first token names the slot."""
+        from serve.qfn_engine import ENGINE_REQUEST
+        m = ENGINE_REQUEST.search("saguaro serve: prompt 130194 tokens = 0 reused + 130194 read in 130006 ms "
+                                  "(1001.4 tok/s), 1 generated in 38 ms (26.4 tok/s) (the first token only: batch slot "
+                                  "3 writes the rest), drafts accepted 0 of 0, 1 checkpoints")
+        self.assertEqual((m["prompt"], m["gen"], m["moved"]), ("130194", "1", "3"))
+        m = ENGINE_REQUEST.search("saguaro serve: prompt 40 tokens = 0 reused + 40 read in 306 ms (131.0 tok/s), "
+                                  "256 generated in 5185 ms (49.4 tok/s), drafts accepted 1 of 2, 0 checkpoints")
+        self.assertEqual((m["gen"], m["moved"]), ("256", None))
+
 if __name__ == "__main__":   # (at the end of the file: with it before the classes defined after it,
     unittest.main()          #  `python -m serve.test_server` silently skipped those tests - U84b nit 6)
