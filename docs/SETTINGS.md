@@ -2659,8 +2659,9 @@ The web page's Saved line counts what the same tokens would have cost on each mo
 nothing leaves the box for prices while it is off**: the figures then come from the table shipped with Saguaro
 (`data/api-prices.json`, refilled from OpenRouter's public list by `tools/refresh_prices.py` at each release;
 Settings > Savings says "built-in prices"). Turning it on - the switch in Settings > Savings (it saves
-`"live_prices": true` in the run config - or, under llama-swap, which owns the run configs, in the savings file
-`token-savings.json` this server already writes, read back at the start behind the environment and the config), or
+`"live_prices": true` in the run config - or, under llama-swap, which owns the run configs, in the install's savings
+file `var/state/token-savings.json` this server already writes, read back at the start behind the environment and the
+config), or
 `SAGUARO_LIVE_PRICES=1` in the environment before a start - makes Saguaro
 fetch OpenRouter's public model list (GET `https://openrouter.ai/api/v1/models`, no key) at most once a day, and at a
 start whose cache has aged past a day, on a background thread that never delays a request or the start. The request

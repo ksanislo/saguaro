@@ -11680,7 +11680,9 @@ def main() -> int:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
         led = savings.ledger_path(p)
-        svc.savings = savings.Ledger(led, p.name, svc.model, models.quant_label(cfg, p),
+        q = models.quant_label(cfg, p)
+        savings.migrate(led, p, svc.model, q)            # (the start's migration: the ledgers of the older places -
+        svc.savings = savings.Ledger(led, savings.entry_key(svc.model, q), svc.model, q,
                                      names=(svc.model_name_pretty, svc.model_quant),   # (/api/savings rows name the
                                      config=p, supervised=bool(supervisor),            #  model as /health does)
                                      live=savings.live_enabled(cfg.get("live_prices"), # (F7: the start's answer -

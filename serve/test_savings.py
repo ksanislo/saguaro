@@ -231,8 +231,18 @@ class Counting(unittest.TestCase):
 
 
 class LedgerPath(unittest.TestCase):
-    def test_default_is_beside_the_config(self):
-        self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {}), Path("/a/b") / SV.FILE)
+    def test_default_is_the_install_state_file(self):
+        # (U2: one fixed state file per install - var/state/, the folder install_state keeps the models' own state
+        # under - not beside the config: a model set up twice keeps one total, and migrate() folds the old places)
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.object(SV, "ROOT", Path(d)):
+                self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {}), Path(d) / "var" / "state" / SV.FILE)
+                self.assertEqual(SV.state_path(), Path(d) / "var" / "state" / SV.FILE)
+        self.assertEqual(SV.state_path(Path("/x")), Path("/x") / "var" / "state" / SV.FILE)
+
+    def test_entry_key_is_the_model_and_quant(self):
+        self.assertEqual(SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash|Maya-M")
+        self.assertEqual(SV.entry_key("glm-5.3-flash"), "glm-5.3-flash")     # (a model without a quant: its name)
 
     def test_env_names_the_file_and_off_keeps_none(self):
         self.assertEqual(SV.ledger_path(Path("/a/b/run.json"), {"SAGUARO_SAVINGS_PATH": "/w/s.json"}), Path("/w/s.json"))
@@ -243,12 +253,134 @@ class LedgerPath(unittest.TestCase):
         import io
         from contextlib import redirect_stdout
         with tempfile.TemporaryDirectory() as d:
-            led = SV.Ledger(Path(d) / "no-such-folder" / SV.FILE, "k.json", "m")
+            (Path(d) / "afile").write_text("x")          # (_save makes the state folder itself: a folder that cannot
+            led = SV.Ledger(Path(d) / "afile" / "no-such-folder" / SV.FILE, "k.json", "m")   #  be made is a file)
             out = io.StringIO()
             with redirect_stdout(out):
                 for _ in range(3):
                     led.add(10, 0, 5)
             self.assertEqual(out.getvalue().count("could not save"), 1)
+
+
+class OneLedgerPerInstall(unittest.TestCase):
+    """U2: the install's ONE ledger (var/state/token-savings.json), its entries keyed by model + quant, and the start's
+    migration of the ledgers in the older places (beside the running config, configs/, the install root) - the owner's
+    "store that file outside the path ... so we don't lose it anymore", done in the tool."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.book = SV.PriceBook(self.root / "var" / "state", FIXTURE)
+        self.state = self.root / "var" / "state" / SV.FILE
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    @staticmethod
+    def bands(**kw):
+        b = SV.zero()
+        for name, counts in kw.items():
+            b[name].update({"input": counts[0], "cached": counts[1], "output": counts[2],
+                            "requests": 1 if any(counts) else 0})
+        return b
+
+    def old_file(self, path, models, **top):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps({"since": 1.0, "models": models, **top}), encoding="utf-8")
+        return path
+
+    def test_a_renamed_config_keeps_its_totals(self):
+        # (the owner's split: a hand config in configs/ and the setup's config at the install root - one model +
+        # quant between them, the old entry keyed by the old config's file name)
+        old = self.old_file(self.root / "configs" / SV.FILE, {
+            "qwen4-hand.json": {"since": 1.0, "model": "qwen4-35b-a3b", "quant": "UD-Q4_K_XL",
+                                "bands": self.bands(base=(1000, 0, 500))}})
+        with mock.patch.object(SV, "ROOT", self.root):
+            moved = SV.migrate(self.state, self.root / "saguaro-qwen4.json", "qwen4-35b-a3b", "UD-Q4_K_XL")
+        self.assertEqual(moved, [old])
+        self.assertFalse(old.exists())
+        self.assertTrue(Path(str(old) + ".migrated").is_file())        # (kept, never folded twice)
+        key = SV.entry_key("qwen4-35b-a3b", "UD-Q4_K_XL")
+        led = SV.Ledger(self.state, key, "qwen4-35b-a3b", "UD-Q4_K_XL", prices=self.book)
+        me = led.doc["models"][key]
+        self.assertEqual(SV.tokens(me["bands"]), {"input": 1000, "cached": 0, "output": 500, "requests": 1})
+        self.assertEqual(me["since"], 1.0)
+
+    def test_two_configs_share_one_ledger(self):
+        a = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
+        a.add(1000, 0, 500, now=TUE_OFF)
+        b = SV.Ledger(self.state, SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL"),
+                      "deepseek-v4.1-flash", "UD-Q8_K_XL", prices=self.book)
+        b.add(2000, 0, 0, now=TUE_OFF)
+        c = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
+        self.assertEqual(set(c.doc["models"]), {SV.entry_key("glm-5.3-flash", "Maya-M"),
+                                                SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL")})
+        self.assertEqual(SV.tokens(c.doc["models"][SV.entry_key("glm-5.3-flash", "Maya-M")]["bands"])["output"], 500)
+        self.assertEqual(SV.tokens(c.doc["models"][SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL")]["bands"])["input"], 2000)
+
+    def test_migration_from_both_old_places(self):
+        # (beside the running config, configs/ and the install root: all folded into the one state file, all kept
+        # as *.migrated; the same model in two of them sums, another model's entry keeps its own key)
+        beside = self.old_file(self.root / "run-dir" / SV.FILE, {
+            "maya-old.json": {"since": 1.0, "model": "glm-5.3-flash", "quant": "Maya-M",
+                              "bands": self.bands(base=(10, 0, 5))}})
+        cfgs = self.old_file(self.root / "configs" / SV.FILE, {
+            "maya-x.json": {"since": 0.5, "model": "glm-5.3-flash", "quant": "Maya-M",
+                            "bands": self.bands(base=(20, 0, 0))}})
+        rootf = self.old_file(self.root / SV.FILE, {
+            "maya-other.json": {"since": 2.0, "model": "deepseek-v4.1-flash", "quant": "UD-Q8_K_XL",
+                                "bands": self.bands(base=(30, 0, 0))}})
+        with mock.patch.object(SV, "ROOT", self.root):
+            moved = SV.migrate(self.state, self.root / "run-dir" / "saguaro-glm.json", "glm-5.3-flash", "Maya-M")
+        self.assertEqual(sorted(map(str, moved)), sorted(map(str, (beside, cfgs, rootf))))
+        for p in (beside, cfgs, rootf):
+            self.assertFalse(p.exists())
+            self.assertTrue(Path(str(p) + ".migrated").is_file())
+        led = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
+        glm = led.doc["models"][SV.entry_key("glm-5.3-flash", "Maya-M")]
+        self.assertEqual(SV.tokens(glm["bands"]), {"input": 30, "cached": 0, "output": 5, "requests": 2})
+        self.assertEqual(glm["since"], 0.5)                              # (the earliest `since` kept)
+        ds = led.doc["models"][SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL")]
+        self.assertEqual(SV.tokens(ds["bands"])["input"], 30)
+
+    def test_a_second_install_keeps_its_own(self):
+        # (production and its beta: the state file is per install - var/state/, as var/models/ is - so neither
+        # install's counts are the other's)
+        beta = self.root / "saguaro-beta"
+        self.assertEqual(SV.state_path(self.root), self.state)
+        self.assertEqual(SV.state_path(beta), beta / "var" / "state" / SV.FILE)
+        a = SV.Ledger(SV.state_path(self.root), SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash",
+                      "Maya-M", prices=self.book)
+        a.add(1000, 0, 0, now=TUE_OFF)
+        b = SV.Ledger(SV.state_path(beta), SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash",
+                      "Maya-M", prices=self.book)
+        self.assertEqual(SV.tokens(b.doc["models"][SV.entry_key("glm-5.3-flash", "Maya-M")]["bands"])["input"], 0)
+        a2 = SV.Ledger(SV.state_path(self.root), SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash",
+                       "Maya-M", prices=self.book)
+        self.assertEqual(SV.tokens(a2.doc["models"][SV.entry_key("glm-5.3-flash", "Maya-M")]["bands"])["input"], 1000)
+
+    def test_the_live_prices_cache_and_the_saved_switch_move(self):
+        old = self.old_file(self.root / "configs" / SV.FILE, {}, live_prices=True,
+                            prices={"glm-5.3-flash": {"input": 1.0, "cached": 0.5, "output": 2.0}})
+        (self.root / "configs" / SV.LIVE_FILE).write_text('{"fetched": 1}', encoding="utf-8")
+        with mock.patch.object(SV, "ROOT", self.root):
+            moved = SV.migrate(self.state, self.root / "configs" / "saguaro-glm.json", "glm-5.3-flash", "Maya-M")
+        self.assertEqual(moved, [old])
+        self.assertTrue((self.root / "var" / "state" / SV.LIVE_FILE).is_file())     # (the cache moved beside the file)
+        self.assertFalse((self.root / "configs" / SV.LIVE_FILE).exists())
+        self.assertIs(SV.saved_live(self.state), True)               # (the supervised switch: the start reads it back)
+        led = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
+        self.assertEqual(led.doc["prices"]["glm-5.3-flash"]["input"], 1.0)   # (the page's prices came too)
+        with mock.patch.object(SV, "ROOT", self.root):
+            self.assertEqual(SV.migrate(self.state, self.root / "configs" / "saguaro-glm.json",
+                                        "glm-5.3-flash", "Maya-M"), [])   # (nothing left to fold: the old files are
+                                                                          #  *.migrated now, and a second start is a no-op)
+
+    def test_off_migrates_nothing(self):
+        old = self.old_file(self.root / SV.FILE, {"maya-x.json": {"since": 1.0, "bands": self.bands(base=(5, 0, 0))}})
+        with mock.patch.object(SV, "ROOT", self.root):
+            self.assertEqual(SV.migrate(None, self.root / "saguaro-glm.json", "glm-5.3-flash", "Maya-M"), [])
+        self.assertTrue(old.is_file())                               # (SAGUARO_SAVINGS_PATH "off": no file, no moving)
 
 
 class Page(unittest.TestCase):
