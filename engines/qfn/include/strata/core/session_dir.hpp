@@ -129,6 +129,7 @@ public:
     std::vector<SavedConversation> take_preloaded();
     // The on-disk conversation that continues `ids` furthest when it beats `beat` tokens, read now (or waited for
     // while the preload reads it).  nullopt when none beats it, or the read failed (logged; the file is deleted).
+    // A file the RAM admission refuses is kept for a later turn, and the next file that beats `beat` is tried.
     // A conversation the caller's cache let go of before its file was written (queued behind write_delay, or being
     // written) is not lost: it lives on in the writer's queue, and is taken from there when it beats the files - a
     // queued write is dropped, a running one cancelled (claim) - and returned whole (every checkpoint, no read).

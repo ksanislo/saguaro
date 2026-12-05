@@ -697,10 +697,12 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
                                                    int64_t beat, int64_t& tokens, bool* in_ram) {
     if (in_ram) *in_ram = false;
     std::unique_lock<std::mutex> lk(mu_);
+    std::vector<std::string> refused;   // files this request's RAM admission turned down (kept, not taken again)
     for (;;) {
         size_t best = entries_.size();
         int64_t best_t = beat;
         for (size_t i = 0; i < entries_.size(); ++i) {
+            if (std::find(refused.begin(), refused.end(), entries_[i].path) != refused.end()) continue;
             const int64_t t = match(entries_[i], ids, imgs, cvec);
             if (t > best_t) { best = i; best_t = t; }
         }
@@ -788,11 +790,9 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
             } else if (transient) {   // kept for a later turn: the RAM was short, not the file
                 entries_[i].state = State::idle;
                 say("read deferred: " + err + " (the file is kept)");
-                cv_.notify_all();
-                // the request must NOT loop back up: the kept entry would re-match unchanged, be taken again,
-                // and be refused again forever.  nullopt (tokens left at 0) sends this request down the plain
-                // prompt path; a later turn with more RAM re-reads the kept file.
-                return std::nullopt;
+                // the next match may fit: Qwen4-35B-A3B's older 11,933-token log wanted 290 MiB, while the same
+                // conversation written straight from the GPU minutes later reads mapped (measured 12-04, F5)
+                refused.push_back(path);
             } else {
                 say("read failed: " + err);
                 drop_entry_locked(i, "unreadable");
