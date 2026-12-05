@@ -2488,7 +2488,7 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
 `./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`'s **runtime** path - the q36 driver
 (`engines/qfn/src/qwen35`, built as `strata-q36`): the GGUF as it is, the experts repacked at load, no pack to build.
 The model, the quant ladder and where each one fits are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn); on a Mac the same
-model runs on its own Metal engine, `saguaro-qwen4-metal` (the last tables here, and [METAL.md](METAL.md#qwen4)). The
+model runs on QFN's Metal engine built for its sizes, `saguaro-qfn-qwen4` ([METAL.md](METAL.md#qwen4)). The
 settings sit in the config's `"args"` (the engine's command-line options) and `"env"` (the engine's environment
 variables); `1` turns a switch on, `0` off, unset the default. Most of the `SAGUARO_Q36_*` switches are development
 and A/B knobs - they are in the last table, with what each one measured against; the rows above are the ones a user
@@ -2569,8 +2569,6 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
 | `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
-| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead). `compiled` (read by `--setup`, in development for 1.3.0): Qwen4-35B-A3B on NVIDIA Turing or newer gets QFN's own engine compiled for its sizes, `saguaro-qfn-qwen4` (built in `<build>/qfn-qwen4`), with a pack and the compiled path's flags; no drafting and no pictures there yet. On a Mac the same switch builds QFN's Metal engine for Qwen4 (`build-metal/qfn-qwen4/saguaro-qfn-qwen4`) with QFN's Metal arguments and every expert resident (`SAGUARO_METAL_STREAM=0`) when the quant and context keep every expert in the GPU's memory, else (or when shard 1 is bigger than one Metal buffer, UD-Q4_K_XL on 32 GB) with the experts streamed from the SSD (`SAGUARO_METAL_STREAM=1`) into an arena of what Metal's share leaves (`SAGUARO_METAL_ARENA_GB`, at least 4 GiB, else `saguaro-qwen4-metal` runs; the arena learns the Mac's routing into the expert profile, `SAGUARO_METAL_EXPERT_PROFILE_SAVE`); it drafts one token a step with the model file's MTP block (`--mtp <shard 1>`, its `blk.40`; `--drafting off` leaves it out) and reads pictures with the usual Mac engine's resident `vision-qfn` and the model's `mmproj-F16.gguf` (`--vision`). The engine holds its window's whole-context K/V from the start (about 22.2 GiB at 256K, 20.6 at 128K with UD-IQ3_XXS; the host's session carve is no Metal buffer), so on a 32 GB Mac 256K with pictures fits beside the reader and is recommended; UD-Q4_K_XL streams, pictures on or off. AMD and Pascal keep their Qwen4 engines; unset, the Mac keeps `saguaro-qwen4-metal` |
-| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead). `compiled` (read by `--setup`, in development for 1.3.0): Qwen4-35B-A3B on NVIDIA Turing or newer gets QFN's own engine compiled for its sizes, `saguaro-qfn-qwen4` (built in `<build>/qfn-qwen4`), with a pack and the compiled path's flags, drafting with the model's own MTP block (`--mtp <the shard holding blk.40>`). AMD, Pascal and the Mac keep their Qwen4 engines |
 | `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |
 | `SAGUARO_Q8_PACKED` | 1 (the engine sets it) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
 | `SAGUARO_MMQ_KQ` | 1 (the engine sets it) | the K-quant MMQ prompt kernels - the qfn section's row above |
@@ -2626,22 +2624,6 @@ say so.
 | `SAGUARO_Q36_STREAM_ALL` | off | `1`: a streamed layer's whole experts from host memory (the PCIe-bound first version) instead of per-expert sources |
 | `SAGUARO_Q36_FIXED_SLOTS` | off | the expert slots as placed, no rebalance between forwards (tests) |
 | `SAGUARO_Q36_PLACE_DEBUG` | off | one line: the chunk rule's free VRAM, expert sizes and chosen chunk |
-
-**The Mac's engine (`saguaro-qwen4-metal`).** The same model through libllama from its own llama.cpp build
-(`src/metal/qwen4`), speaking the same `--serve` lines; the setup writes its config (see [METAL.md](METAL.md#qwen4)).
-Its options, with their defaults: `--native FILE` (required), `--max-context N` (32768; the K/V grows by steps -
-32K, 64K, ... - as conversations fill), `--batch N`, `--gpu-expert-layers N|auto` (how many layers' experts the
-Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture reader's GPU memory), `--no-kv-grow`
-(the whole context's K/V at load), `--threads N` (8), `--kv f16|q8_0` (f16), `--chunk N` (512), the
-`--session-dir` / `--conversation-cache-*` family above (the folder here is bounded by size and count;
-`--session-dir-days` is accepted and ignored), `--turn-token ID`, `--no-turn-point`, `--mtp N|MTP.gguf`,
-`--spec N`, `--vision`, `--verbose`. Its environment:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `SAGUARO_Q4M_GPU_EXPERT_LAYERS` | auto | the environment form of `--gpu-expert-layers` |
-| `SAGUARO_Q4M_KV_GROW` | on | the environment form of `--no-kv-grow` (`0`: the whole context's K/V at load) |
-| `SAGUARO_Q4M_MTP_TIMES` | off | the answer's drafting-step and verify timings on stderr |
 
 ## Ling-3.2-air (saguaro-ling)
 
