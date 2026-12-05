@@ -91,9 +91,11 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 - **Several conversations at once**: `--parallel N` (the setup's flag, kept in the config; the Models page's
   "Answers at once"). Each conversation gets its own span of the elastic context cache - its MLA rows, its drafter
   cache, its recurrent state and its CUDA graphs - on one GPU; the reads go in piece by piece between the other
-  conversations' steps, so a long prompt no longer holds every answer. `tools/ling_fit.py`'s `max_parallel` is the
-  number the card backs at the chosen context beside the expert pool: 24 GB class takes 8 conversations at 32K
-  and 3-4 at the full 262K (q8 buys one more), an 8 GB class card usually one. The engine says its line and
+  conversations' steps, so a long prompt no longer holds every answer. The engine has no fixed conversation count
+  of its own - the card's memory is the limit - and `tools/ling_fit.py`'s `max_parallel` is the number the card
+  backs at the chosen context beside the expert pool: 24 GB class takes 16 conversations at 32K
+  and 3-4 at the full 262K (q8 buys one more), an 8 GB class card usually one. The setup and the menu offer up to
+  32, as the command line does, and refuse a number the card does not back. The engine says its line and
   refuses at its start where the elastic cache is off (`SAGUARO_LING_ELASTIC_KV=0`), with `--tp` or over a layer
   split; `SAGUARO_LING_READ_PIECE` (tokens, 4096) sets how often the reads hand the card around.
 
