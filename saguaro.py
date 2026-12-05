@@ -3664,8 +3664,11 @@ def do_update(a) -> int:
         # is checked and rebuilt as saguaro-qfn (else an all-Qwen4 install rebuilt nothing, and a supervised start
         # never compiles)
         reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
-        if reader or one:
+        bare = migrate_engine_env_names(cfg)
+        if reader or one or bare:
             p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            if bare:
+                ok(f"{p.name}: its engine settings are named SAGUARO_DS4_* / SAGUARO_HY4_* now")
             if one:
                 ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
             if reader:
@@ -6081,6 +6084,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
+    old_env = migrate_engine_env_names(cfg) or old_env   # (DS4_* / HY4_* in its env: SAGUARO_DS4_* / SAGUARO_HY4_*)
     cyber = migrate_cyber_frost(cfg)                   # (CYBER-FROST moved to saguaro-qfn: its old-engine config)
     moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
     reader = migrate_qwen4_mac_vision(cfg)             # (the Mac's vision-qfn moved to build-vision-qfn)
@@ -13142,6 +13146,27 @@ def migrate_env_names(cfg: dict) -> bool:
         out.setdefault(k, v)
     cfg["env"] = out
     return done
+
+
+def migrate_engine_env_names(cfg: dict) -> bool:
+    """A config's "env" with DeepSeek's / ERNIE's / Hy4's bare DS4_X / HY4_X (the engines read only SAGUARO_DS4_X /
+    SAGUARO_HY4_X since 1.3.x): each becomes SAGUARO_<its name>, a SAGUARO_ twin already there keeping its value (the
+    engines read it first before).  True when it changed."""
+    e = cfg.get("env")
+    if not isinstance(e, dict):
+        return False
+    bare = re.compile(r"(?:DS4|HY4)_[A-Z0-9_]+")
+    if not any(bare.fullmatch(str(k)) for k in e):
+        return False
+    out = {}
+    for k, v in e.items():
+        if not bare.fullmatch(str(k)):
+            out[k] = v
+    for k, v in e.items():
+        if bare.fullmatch(str(k)):
+            out.setdefault("SAGUARO_" + str(k), v)
+    cfg["env"] = out
+    return True
 
 
 RETIRED_QWEN4_MAC = "saguaro-qwen4-metal"    # (Qwen4's Mac engine until 1.3.0: QFN's saguaro-qfn replaced it)
