@@ -169,12 +169,13 @@ def drafting_choice(args, env: dict, engine_lines, answers, family: str = "") ->
             #  mtp_max=1 when its drafts are off (--mtp-max-t 1: windows of one token, prompt-lookup drafts only);
             #  no INFO line seen: what the config's args say.  Which drafter --mtp names is the folder: CYBER-FROST's
             #  sits beside its pack as <pack>/mtp (qfn_drafter_step), every other --mtp is the Lamina layer -
-            #  except Qwen4's, which reads its GGUF in place (--native, no --pack): its drafter is the model
+            #  except Qwen4's, which reads its GGUF in place (--native, with or without --pack): its drafter is the model
             #  file's own MTP block (--mtp N) or the MTP GGUF beside it (its Q8_0: --mtp FILE.gguf), never Lamina's)
             mtp = flag("--mtp")
-            if "--native" in a and "--pack" not in a:      # (Qwen4 on saguaro-qfn: the GGUF read in place)
+            native = flag("--native")
+            if native or (mtp and mtp.lower().endswith(".gguf")):   # (Qwen4: --native GGUF, with or without --pack)
                 drafter = ("MTP (the model's own MTP file)" if mtp and mtp.lower().endswith(".gguf")
-                           else "MTP (the model's own block)")
+                           and Path(mtp).name != Path(native or "").name else "MTP (the model's own block)")
             else:
                 drafter = ("MTP (from the model's NextN block)"
                            if mtp and flag("--pack") and Path(mtp).name == "mtp"

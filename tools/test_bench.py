@@ -390,6 +390,11 @@ class BenchStandard(unittest.TestCase):
         self.assertEqual(MB.drafting_choice(rt, {}, [info], [], "qfn"), "MTP (the model's own block)")
         self.assertEqual(MB.drafting_choice(q8, {}, [info], [], "qfn"), "MTP (the model's own MTP file)")
         self.assertEqual(MB.drafting_choice(q8, {}, [], [], "qfn"), "MTP (the model's own MTP file)")
+        # (the compiled QFN engine's config: --pack AND --native, --mtp = the model GGUF itself)
+        g = "/m/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+        live = ["--pack", "/m/Qwen4-35B-A3B/pack-ud-q4_k_xl", "--native", g, "--spec", "3", "--mtp", g]
+        self.assertEqual(MB.drafting_choice(live, {}, [], [], "qfn"), "MTP (the model's own block)")
+        self.assertEqual(MB.drafting_choice(live, {}, [info], [], "qfn"), "MTP (the model's own block)")
         # (drafting off: no --mtp in the config, the engine's INFO says mtp=0)
         undrafted = ["--native", "/m/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf"]
         self.assertEqual(MB.drafting_choice(undrafted, {}, [info.replace("mtp=1", "mtp=0")], [], "qfn"),

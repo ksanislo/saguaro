@@ -52,6 +52,8 @@ INT_CODE_WORDS = {"mmq", "cpu_pause", "store_fence", "engine", "mmq_pool_slab", 
                   "profile_save_test", "ik_oracle", "ik_oracle_help", "glm_maya_sync_test", "gguf_reader_test",
                   "ds4_ablate", "ds4_ablate_junk", "mm3_ablate_missing", "warnings", "prefill", "platform",
                   "core", "spec", "program", "artifact", "ngram", "plan"}
+# engines/qfn's own CMake option names, quoted where they stay STRATA_ (docs/FEATURES.md: the gone Pascal gate)
+INT_KEEP_UPPER = {"STRATA_EXPERIMENTAL_SM60"}
 INT_KEEP_LOWER = re.compile(r"^(fmt|pack|inkling|kq|kq_tab|fmt_test|fmt_gpu_test|ref|tokenizer)\b")
 
 # engines/qfn keeps its own include/strata tree (INTERNAL_SKIP_PATHS): a path into it named from OUR tree
@@ -88,9 +90,10 @@ def int_low_sub(cmake: bool):
 
 
 def int_up_sub(line: str):
-    """STRATA_X -> MAYA_X, but not where the line also names MAYA_X (the older spelling beside the new)"""
+    """STRATA_X -> MAYA_X, but not where the line also names MAYA_X (the older spelling beside the new), and never
+    an INT_KEEP_UPPER name"""
     def f(m):
-        if "MAYA_" + m.group(1) in line:
+        if "MAYA_" + m.group(1) in line or m.group(0) in INT_KEEP_UPPER:
             return m.group(0)
         return "MAYA_" + m.group(1)
     return f
