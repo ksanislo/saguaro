@@ -3437,8 +3437,14 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's)
-    if (strata::geo::kQwen4 && (!o.mtp.empty() || o.draft == "dflash2")) {
+    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's);
+    // on Metal --mtp <GGUF> drafts with the file's NextN block (Qwen4-35B-A3B's blk.40: metal/src/engine/window.cpp)
+#if defined(SAGUARO_GPU_METAL)
+    constexpr bool qwen4_mtp = true;
+#else
+    constexpr bool qwen4_mtp = false;
+#endif
+    if (strata::geo::kQwen4 && ((!qwen4_mtp && !o.mtp.empty()) || o.draft == "dflash2")) {
         std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
                              "yet: decoding without drafting\n");
         o.mtp.clear();
@@ -11243,7 +11249,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                std::error_code mtp_ec;   // --mtp <GGUF> (Qwen4 on Metal: its NextN block) is the one file
+                const bool mtp_file = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp, mtp_ec);
+                in.mtp = o.mtp.empty() ? std::string() : mtp_file ? o.mtp : o.mtp + "/dense.bin";
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
@@ -11253,7 +11261,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
                     if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
                 }
-                if (!o.mtp.empty()) {
+                if (!o.mtp.empty() && !mtp_file) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
