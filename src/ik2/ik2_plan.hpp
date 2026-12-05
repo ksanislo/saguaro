@@ -80,7 +80,8 @@ inline int kv_chunks_for(int n_positions, int rows_per_chunk) {
 // allocated (blas_pending: 0 once reserved) plus the BLAS fallback's slack, and the prompt work buffers not yet
 // grown to the chunk (work_need - work_have).  What cannot be kept free stops the grow with a message, never a crash.
 constexpr size_t kKvGrowRoom = (size_t) 64 << 20;    // (room kept between the tier's reach and zero)
-constexpr size_t kBlasFallbackSlack = (size_t) 64 << 20;   // (hipBLAS / rocBLAS / cuBLAS workspace, allocated on use)
+constexpr size_t kBlasFallbackSlack = (size_t) 128 << 20;   // (hipBLAS / rocBLAS / cuBLAS workspaces and the
+                                                            //  attention's first-use buffers: ~85 MiB on gfx1201)
 inline size_t kv_grow_floor(size_t blas_pending, size_t work_need, size_t work_have) {
     return kKvGrowRoom + kBlasFallbackSlack + blas_pending + (work_need > work_have ? work_need - work_have : 0);
 }

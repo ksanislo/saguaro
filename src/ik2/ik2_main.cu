@@ -634,10 +634,10 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     //  keeps the fallback's slack and the chunk's rows not yet grown free beside the room)
 #ifdef MAYA_USE_HIP
     if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused)
-    const size_t work_need = g_work_rows > 0 && !M.L.empty() &&
-                                     k::experts_rdna_available(M.L[0].ty[0], M.L[0].ty[1], M.L[0].ty[2], M.c.C, M.c.F)
-                                 ? ik2plan::rdna_moe_bytes((size_t) g_work_rows, M.c.E, M.c.C, M.c.F)
-                                 : 0;
+    bool rdna = false;   // (any layer's experts on the grouped AMD path - the prompt passes take it layer by layer)
+    for (const Layer& Ly : M.L) rdna = rdna || k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], M.c.C, M.c.F);
+    const size_t work_need =
+        g_work_rows > 0 && rdna ? ik2plan::rdna_moe_bytes((size_t) g_work_rows, M.c.E, M.c.C, M.c.F) : 0;
 #else
     const size_t work_need = 0;
 #endif
