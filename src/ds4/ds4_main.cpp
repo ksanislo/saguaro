@@ -41,6 +41,7 @@
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -913,8 +914,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // reads on from them.  SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  SAGUARO_DS4_SLOT_GB
-    // (16) caps the folder's .bin files: at start, and after every write, the folder's least recently used conversation
-    // is removed while they are over it (never the one just written, so a conversation bigger than the cap stays).
+    // (16; auto: the disk decides) caps the folder's real use (every file, session_cap.hpp), held under the disk's
+    // 16 GB floor: at start, and before every write, the folder's least recently used conversations are removed to
+    // make room; a write that does not fit even then is refused (the conversation is read again when it comes back).
     // SAGUARO_DS4_SLOT_MIN (1024) is the shortest conversation set aside (a
     // shorter one is read again in about the time its slot would take).  Pictures travel as their marks: where a span
     // starts, the fingerprint of its pixels, its length - not the pixels, not the rows (the KV of the span is what the
@@ -926,7 +928,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);
-    const uint64_t slot_budget = (uint64_t) (env_num("SAGUARO_DS4_SLOT_GB", 16) * 1073741824.0);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(std::getenv("SAGUARO_DS4_SLOT_GB"), 16);
+    maya::session_cap::Folder slot_folder;   // (set with slot_dir below)
     const uint64_t slot_ram_budget = [] {
         const char* k = "SAGUARO_DS4_SLOT_RAM_GB", *v = std::getenv(k);
         if (v == nullptr) return (uint64_t) 0;
@@ -1056,48 +1059,40 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         ram = disk = 0;
         for (const Slot& s : slots) (s.data ? ram : disk) += 1;
     };
-    // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
-    const auto slot_folder_bytes = [&]() {
-        uint64_t total = 0;
-        std::error_code ec;
-        for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {
-            const std::string fn = de.path().filename().string();
-            if (fn.rfind("slot-", 0) == 0 && fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0) {
-                const uint64_t bytes = (uint64_t) std::filesystem::file_size(de.path(), ec);
-                if (!ec) total += bytes;
-            }
+    // room for `need` bytes in the folder (session_cap.hpp: its real use under SAGUARO_DS4_SLOT_GB and the disk's
+    // floor): its least recently used conversations go first, never `keep`; false (+ why): it does not fit and
+    // nothing went
+    const auto slot_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+        std::vector<size_t> at;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].data) continue;   // (a RAM slot: no file)
+            at.push_back(i);
+            files.push_back({slots[i].path, meta_of(slots[i].path)});
+            rec.push_back(slots[i].used);
+            busy.push_back(slots[i].path == keep);
         }
-        return total;
+        const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+        if (!plan.fits) {
+            if (why != nullptr) *why = plan.why;
+            return false;
+        }
+        const size_t dropped = maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        if (dropped > 0)
+            note(std::to_string(dropped) + " least recently used conversation(s) removed to stay under the folder's cap (" +
+                 gb(plan.cap) + ")");
+        return true;
     };
-    // the folder over SAGUARO_DS4_SLOT_GB: its least recently used conversation goes first, and never `keep` (the one just
-    // written), so a conversation bigger than the cap stays
-    const auto slot_trim = [&](const std::string& keep) {
-        const uint64_t before = slot_folder_bytes();
-        size_t dropped = 0;
-        while (slot_folder_bytes() > slot_budget) {
-            size_t lru = SIZE_MAX;
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (!slots[i].data && slots[i].path != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used))
-                    lru = i;
-            if (lru == SIZE_MAX) break;
-            slot_drop(lru);
-            ++dropped;
-        }
-        if (dropped > 0) {
-            char msg[256];
-            std::snprintf(msg, sizeof msg, "the folder held %s (over SAGUARO_DS4_SLOT_GB, %s): %zu least recently used "
-                          "conversation(s) removed, %s left", gb(before).c_str(), gb(slot_budget).c_str(), dropped,
-                          gb(slot_folder_bytes()).c_str());
-            note(msg);
-        }
-    };
+    // the folder over its cap: its least recently used conversations go, never `keep`
+    const auto slot_trim = [&](const std::string& keep) { (void) slot_room(0, keep, nullptr); };
     // a RAM slot into the folder (its bytes, then its .meta); false: not written (its bytes go, then)
     const auto slot_write_file = [&](Slot& s) -> bool {
         std::error_code ec;
-        const auto space = std::filesystem::space(slot_dir, ec);
-        if (!ec && space.available < ((uint64_t) 8 << 30)) {   // (8 GB free, the GLM engine's guard)
-            std::fprintf(stderr, "saguaro ds4 slots: under 8 GB free in %s - the conversation is not written\n",
-                         slot_dir.string().c_str());
+        std::string why;   // (room before the write: the state's bytes and its .meta)
+        if (!slot_room(s.data->size() + s.tokens.size() * 4 + 65536, "", &why)) {
+            std::fprintf(stderr, "saguaro ds4 slots: the conversation is not written - %s\n", why.c_str());
             return false;
         }
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1364,6 +1359,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                       : std::filesystem::path(pack) / "slots";
         std::error_code ec;
         std::filesystem::create_directories(slot_dir, ec);
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = slot_dir.string();
+            fo.max_bytes = slot_budget;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_DS4_SLOT_GB";
+            fo.log = [&](const std::string& m) { note(m); };
+            slot_folder = maya::session_cap::Folder(fo);
+        }
         if (!std::filesystem::is_directory(slot_dir, ec)) {
             std::fprintf(stderr, "saguaro ds4 slots: %s is not writable - conversations are not set aside\n",
                          slot_dir.string().c_str());
@@ -1418,7 +1422,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
             note(msg);
-            slot_trim("");   // (the folder over SAGUARO_DS4_SLOT_GB: the least recently used conversation goes first)
+            slot_trim("");   // (the folder over its cap: the least recently used conversations go first)
         }
     }
     if (slot_max > 0 && slot_ram_budget > 0) {
