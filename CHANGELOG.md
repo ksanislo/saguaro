@@ -48,6 +48,9 @@ the only Qwen4 engine.
 - Fixed in rc5: two quants of one model each get their own pack folder; on the Mac, beta and production keep
   separate state and drafting stays on at 1M; setup flags --allow and --idle-unload; a stop the server began answers
   waiting requests with a clean 503 (no crash message); new installs keep their data in saguaro-data/.
+- Fixed in rc6: the saved-conversation folder holds its size cap on what it really takes on disk (every file in it,
+  room made before each write, least recently used first, never a conversation in use), keeps 16 GB of the disk free
+  (--session-dir-no-reserve for a dedicated drive), and deletes the removed 1.2.x Qwen4 engine's saves it finds there.
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
 **Data folder**
