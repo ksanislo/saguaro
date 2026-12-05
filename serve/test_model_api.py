@@ -110,7 +110,11 @@ class Api(Served):
         s, b = self.req("POST", "/api/generate", {"model": self.run_name, "prompt": "hi", "stream": False})
         self.assertEqual((s, b["done"]), (200, True))
         self.assertIn("hello", b["response"])
-        self.assertEqual(self.req("POST", "/api/chat", {"model": "nope", "messages": [{"role": "user", "content": "x"}]})[0], 404)
+        # (F11 t8: a name no installed model has - a client's own - is answered by the loaded model, not a 404)
+        s, b = self.req("POST", "/api/chat", {"model": "nope", "stream": False,
+                                              "messages": [{"role": "user", "content": "x"}]})
+        self.assertEqual((s, b["done"]), (200, True))
+        self.assertIn("hello", b["message"]["content"])
 
     def test_messages_of_the_wrong_shape_are_a_400(self):
         """A `messages` list with an item that is no object (or no list at all): a 400 in plain words on the OpenAI
