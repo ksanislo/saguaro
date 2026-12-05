@@ -1077,6 +1077,21 @@ class ReportBenchLog(unittest.TestCase):
         self.assertIn("from --bench on saguaro-qwen4-35b-a3b-q8_0-p6.json.bench - NOT the config of the Setup "
                       "section(s) above)", text)
 
+    def test_bench_heading_takes_the_json_config_path(self):
+        bench = "Saguaro v1.3.2 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name), encoding="utf-8")
+            (root / "saguaro-bench.json").write_text(json.dumps(
+                {"schema": 1, "config": str(cfg_path.resolve()), "config_name": cfg_path.name}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"from --bench on {cfg_path.resolve()})\n", text)
+            (root / "saguaro-bench.json").write_text(json.dumps(       # (an older run's json: the text's name stands)
+                {"schema": 1, "config": "/x/other.json", "config_name": "other.json"}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn(f"from --bench on {cfg_path.name})\n", text)
+
     def test_without_a_bench_log_the_old_wording_stands(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

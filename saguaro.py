@@ -6565,14 +6565,18 @@ def gguf_bytes(d: Path) -> int:
     return total
 
 
-def bench_heading(text: str, configs: list) -> str:
-    """--report's benchmark heading, naming the config --bench ran (its `setup:` line) and saying so when that is
-    none of the Setup sections' configs (issue #4: a hand-made variant's run beside the configured file's setup)."""
+def bench_heading(text: str, configs: list, bench_json: dict | None = None) -> str:
+    """--report's benchmark heading, naming the config --bench ran and saying so when that is none of the Setup
+    sections' configs (issue #4: a hand-made variant's run beside the configured file's setup).  saguaro-bench.json's
+    "config" (the full path) when it is the same run as the text file, else the text's `setup:` line."""
     m = re.search(r"^setup: (.+?), context ", text, re.M)
-    if not m:
+    name = m.group(1) if m else None
+    if bench_json and bench_json.get("config") and (name is None or bench_json.get("config_name") == name):
+        name = str(bench_json["config"]).replace(str(Path.home()), "~")
+    if not name:
         return "Benchmark (saguaro-bench.txt, from --bench)"
-    name = m.group(1)
-    base = name[:-len(".bench")] if name.endswith(".bench") else name
+    base = Path(name).name
+    base = base[:-len(".bench")] if base.endswith(".bench") else base
     other = "" if base in configs else " - NOT the config of the Setup section(s) above"
     return f"Benchmark (saguaro-bench.txt, from --bench on {name}{other})"
 
@@ -6685,7 +6689,11 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
     bench_txt = ROOT / "saguaro-bench.txt"
     if bench_txt.exists():
         text = bench_txt.read_text(encoding="utf-8", errors="replace")
-        add(bench_heading(text, [c.name for c in have]), text)
+        try:
+            bj = json.loads((ROOT / "saguaro-bench.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            bj = None
+        add(bench_heading(text, [c.name for c in have], bj if isinstance(bj, dict) else None), text)
     out = ROOT / "saguaro-report.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     say()
