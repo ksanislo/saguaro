@@ -23,7 +23,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-from saguaro_version import saguaro_version  # the version text the banner uses: a clone names its git commit
+from saguaro_version import RELEASE_TAG, saguaro_version  # the version text the banner uses: a clone names its git
+#  commit; the release-tag shape both this and saguaro.py's --update compare by (L9: one place, so neither drifts)
 
 ROOT = Path(__file__).resolve().parents[1]
 REPO = "ksanislo/saguaro"
@@ -32,11 +33,10 @@ RESTART_EXIT = 76                   # ... the dashboard saved a new port: start 
 SUPERVISED = "SAGUARO_RESTART_ON_UPDATE"   # set by saguaro.py for the server it starts: it starts it again after an update
 CHECK_EVERY = 6 * 3600
 RETRY_AFTER = 10 * 60               # GitHub not reached: ask again after this
-TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
 
 
 def vtuple(v):
-    m = TAG.match(str(v or "").strip())
+    m = RELEASE_TAG.match(str(v or "").strip())
     return tuple(int(x) for x in m.groups()) if m else None
 
 

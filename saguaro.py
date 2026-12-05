@@ -92,7 +92,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
-from saguaro_version import installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
+from saguaro_version import RELEASE_TAG, installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import data_folders as DF  # noqa: E402  the data folder beside the project: saguaro-data, else Saguaro-data, else
@@ -3457,7 +3457,6 @@ def refresh_metal_inputs(cfg: dict) -> None:
 
 
 # ----------------------------------------------------------------------------- --update: the stock update path
-RELEASE_TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")        # a release tag's shape (the dashboard's compare, too)
 
 
 def _git(root: Path, *args, timeout=600) -> subprocess.CompletedProcess:
