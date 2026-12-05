@@ -2443,6 +2443,37 @@ def default_models_dir() -> Path:
     return DF.models_dir(ROOT)
 
 
+def data_folder_note() -> str | None:
+    """The setup's line about which data folder is used, when more than one exists beside the project: the first in
+    the order (saguaro-data, then Saguaro-data, then Maya-data) is used, and the others are said to be not used -
+    left as they are, nothing renamed, moved or removed.  None when there is at most one (nothing to clarify)."""
+    folders = DF.existing(ROOT)
+    if len(folders) < 2:
+        return None
+    used, others = folders[0].name, [f.name for f in folders[1:]]
+    listed = " and ".join(others) if len(others) == 2 else ", ".join(others)
+    one = len(others) == 1
+    return (f"data folder: {used}/ is used; {listed} {'is' if one else 'are'} not used "
+            f"(left as {'it is' if one else 'they are'} - nothing is renamed, moved or removed).")
+
+
+def models_folder(a, inst: dict) -> Path:
+    """The models folder this setup uses: --models-dir, else the config's own (its models_dir, or - a config from
+    before that option - its data_dir's models/), else the default data folder's models/ (default_models_dir, which
+    is data_folders' one rule).  A config's explicit models_dir / data_dir is never rewritten.  When the default is
+    used and more than one data folder exists beside the project, the setup says which one it is (data_folder_note)."""
+    if getattr(a, "models_dir", None):
+        return Path(a.models_dir).expanduser().resolve()
+    if inst.get("models_dir"):
+        return Path(inst["models_dir"])
+    if inst.get("data_dir"):
+        return Path(inst["data_dir"]) / "models"
+    note = data_folder_note()
+    if note:
+        say(note)
+    return default_models_dir()
+
+
 def download_dir(models: Path, quant: str) -> Path:
     """A download's folder: <models folder>/<quant> (--models-dir).  Files already there are used where they are:
     in that folder, in <models folder>/glm-5.3-flash-<quant> (an earlier version's downloads), or straight in the
@@ -3639,9 +3670,7 @@ def import_model(a, folder: str) -> int:
         fail(f"{folder} is not a folder", f"{ME} --import-model <the folder with the downloaded files>")
     have = configs()
     inst = (read_json(have[0]).get("installer") or {}) if have else {}
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else
-              Path(inst["data_dir"]) / "models" if inst.get("data_dir") else default_models_dir())
+    models = models_folder(a, inst)
     cat = import_catalog(models)
     say(f"  Looking in {src} for Saguaro's model files (by size and sha256, not by name); they go to {models}")
     got = MI.find(src, cat, progress=say)
@@ -6739,10 +6768,9 @@ def _set_up(a, prev: dict) -> Path | None:
     metal = pc["backend"] == "metal"
     step(2, "your choices")                            # 2
     # the models folder: --models-dir, else the one set up before (a config from before the option has its data
-    # folder, whose models/ held the downloads), else Saguaro-data/models next to this folder
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else
-              Path(inst["data_dir"]) / "models" if inst.get("data_dir") else default_models_dir())
+    # folder, whose models/ held the downloads), else the default data folder's models/ (models_folder - when more
+    # than one data folder exists the setup says which one it is)
+    models = models_folder(a, inst)
     choice = choose_model(a, models, inst)
     if choice[0] == "download":
         ok(f"model: {Q.shown('glm', choice[1])}, in {download_dir(models, choice[1])}")
@@ -7798,8 +7826,7 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's Engram token map normalizes with it)
@@ -8132,8 +8159,7 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
        (" (the elastic caches take the experts' room as a conversation grows; upstream measured to 128K, past "
         "the model's trained reach the answer is extrapolation - docs/ERNIE55.md)" if ctx > 131072 else ""))
     inst = prev.get("installer") or {}
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = ernie_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a, PY_PACKAGES + ["tokenizers"])   # 3 (the pack's tokenizer map normalizes with it)
@@ -8690,8 +8716,7 @@ def set_up_mm3(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
     mm3_context_notes(ctx, vram, total, fmt, need, par, apu)
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -9735,8 +9760,7 @@ def set_up_qfn(a, prev: dict) -> Path | None:
                  "measured on (the RX 9070 XT) - 1 is the measured choice; 2 is what lends the picture encoder "
                  "its batch slots, which is where a higher answer here pays for itself")
     qfn_context_cost(par, ctx, lay)
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = models / m["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -10334,8 +10358,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     rec = Q4F.default_context(m, ctx_cards, path="compiled" if compiled else None, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(qwen4_context_line(ctx, rec, rt_path))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = models / e["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -10584,8 +10607,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
         ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
            ("on (the picture tower, mmproj-F16, read on the GPU)" if pics else
             "off (--no-vision)" if getattr(a, "no_vision", False) else "not for this model yet"))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = models / e["name"]
     ok(f"model folder: {d}")
     if compiled:
@@ -10877,8 +10899,7 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
                          intro=["Context length = how much text the model sees at once. Measured on a Mac up to 32K;",
                                 "past that it runs, unmeasured:"])
     ok(f"context: {ctx} tokens" + (" (recommended)" if ctx == dflt else ""))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = models / m["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -11365,8 +11386,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
              f"{IK2_SHOWN} is the model for one or two 16 GB cards ({ME} --setup --model {Q.IK2_IDS[0]})")
     ctx = choose_context(a, prev_ctx, HY4F.CONTEXTS, lay["context"])
     ok(f"context: {ctx} tokens" + (" (recommended for these cards)" if ctx == lay["context"] else ""))
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = hy4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
@@ -11924,8 +11944,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if pc.get("backend") == "metal":
         return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     amd = pc.get("backend") == "hip"
     quant = choose_ik2_quant(a, prev, [dict(g, vram_gb=ik2_amd_room(g)) if amd else g for g in pc["gpus"]], amd)
     d = ik2_dir(a, models, prev, quant)
@@ -12108,8 +12127,7 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     ok(f"model: {Q.shown('ik2', quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini (Apache 2.0) - {f['why']}")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
     ok("pictures: not on the Mac yet")
-    models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
-              Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models = models_folder(a, inst)
     d = ik2_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
     tools_step(a, need_llama=False)                    # 3 (the Python packages: the tokenizer step reads the GGUF)
@@ -12494,8 +12512,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     step(2, "your choices")                            # 2
     key = ling_choose_quant(a, pc, prev)
     quant_name = ling_table(key) or LING_LOCAL
-    models_root = (Path(a.models_dir).expanduser().resolve() if getattr(a, "models_dir", None) else
-                   Path(inst["models_dir"]) if inst.get("models_dir") else default_models_dir())
+    models_root = models_folder(a, inst)
     same = (inst.get("ling_quant") or None) == key
     if getattr(a, "model_dir", None):
         d = Path(a.model_dir).expanduser().resolve()
