@@ -1675,7 +1675,7 @@ class StartingProfile(unittest.TestCase):
         (self.pack / "ds4.txt").write_text("num_hidden_layers 2\nn_routed_experts 4\nnum_experts_per_tok 2\n")
         self.shipped = self.root / "expert-profile-ds4.bin"
         self.shipped.write_bytes(bytes(range(32)))
-        self.p = patch.object(maya, "SAGUARO_DS4_PROFILE", self.shipped)
+        self.p = patch.object(maya, "DS4_PROFILE", self.shipped)
         self.p.start()
 
     def tearDown(self):
