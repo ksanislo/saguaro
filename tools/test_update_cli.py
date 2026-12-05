@@ -218,6 +218,61 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(built, [])
         self.assertEqual(head(inst.root), "v1.0.0")
 
+    def hip_install(self, inst):
+        """(H1: an AMD / Mac / Intel install - the stamp and the engines live in build-hip/, not build/: a config
+        naming them must be checked and rebuilt against that folder.)"""
+        hip = inst.root / "build-hip"
+        hip.mkdir()
+        (self.tmp / "rocm").mkdir()
+        hexe = hip / "saguaro-glm"
+        hexe.write_text("engine-glm-before")
+        hstamp = hip / "MAYA-BUILD.json"
+        hstamp.write_text(json.dumps({"src": "old", "archs": ["gfx906"], "rocm": str(self.tmp / "rocm"),
+                                      "llama": str(inst.root / "llama"), "targets": ["maya"]}))
+        inst.configs["glm"].write_text(json.dumps({"exe": str(hexe), "backend": "hip", "gpu": [0],
+                                                   "model_name": "glm"}))
+        return hip, hexe, hstamp
+
+    def test_a_hip_config_is_rebuilt_in_its_own_build_folder(self):
+        """(H1: without selecting the config's backend first, do_update read build/'s stamp - absent on a HIP host -
+        and every config was "already up to date" with nothing checked and nothing rebuilt, silently.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        hip, hexe, hstamp = self.hip_install(inst)
+        built = []
+
+        def fake_compile_hip(pc, llama, src, soft=False, target="maya"):
+            built.append(target)
+            hexe.write_text("engine-maya-after")
+            hstamp.write_text(json.dumps({"src": src, "archs": pc["archs"], "rocm": pc["rocm"],
+                                          "llama": str(llama), "targets": [target]}))
+
+        with patch.object(SG, "hip_clang", return_value=str(self.tmp / "rocm" / "bin" / "hipcc")), \
+                patch.object(SG, "compile_engine_hip", side_effect=fake_compile_hip):
+            rc = inst.run_update(built)
+        self.assertEqual(rc, 0)
+        self.assertEqual(built, ["maya"])                              # (the HIP engine was compiled ...)
+        self.assertEqual(hexe.read_text(), "engine-maya-after")
+        self.assertEqual(json.loads(hstamp.read_text())["src"], "new")
+        self.assertEqual(inst.stamp_meta()["src"], "old")              #  ... from build-hip's stamp: build/'s is
+        self.assertFalse(list(hip.glob("*.update-prev")))              #  untouched and no backup is left behind)
+
+    def test_a_hip_config_whose_build_fails_restores_its_own_build_folder(self):
+        """(H1's rollback half: a failed HIP build keeps the engine and the stamp from before - both from
+        build-hip/, the folder this config's engine is in.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        hip, hexe, hstamp = self.hip_install(inst)
+        built = []
+        with patch.object(SG, "hip_clang", return_value=str(self.tmp / "rocm" / "bin" / "hipcc")), \
+                patch.object(SG, "compile_engine_hip", side_effect=SystemExit(1)):
+            rc = inst.run_update(built)
+        self.assertEqual(rc, 1)
+        self.assertEqual(built, [])
+        self.assertEqual(hexe.read_text(), "engine-glm-before")        # (the engine from before is back in place)
+        self.assertEqual(json.loads(hstamp.read_text())["src"], "old") # (and build-hip's stamp went back with it)
+        self.assertEqual(inst.stamp_meta()["src"], "old")              # (build/'s was never touched)
+        self.assertFalse(list(hip.glob("*.update-prev")))
+        self.assertFalse(list(inst.build.glob("*.update-prev")))
+
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
 class UpdateWithAPictureReader(unittest.TestCase):

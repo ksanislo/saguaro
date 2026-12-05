@@ -3601,6 +3601,14 @@ def do_update(a) -> int:
             warn(f"{p}: cannot be read - skipped")
             failed.append(p)
             continue
+        select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
+                                                                        #  stamp and the engines live in that
+                                                                        #  backend's build folder: every snapshot,
+                                                                        #  both refreshes and the rollback below
+                                                                        #  read the config's own folder, not
+                                                                        #  build/ - without this the refreshes
+                                                                        #  found no stamp there and silently
+                                                                        #  did nothing on every non-CUDA host)
         exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
         stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
         exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
