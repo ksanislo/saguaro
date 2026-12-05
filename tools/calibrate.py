@@ -140,6 +140,15 @@ def run(cfg: dict, say=print, start_engine=None) -> dict:
     return measure(args, ids_list, start_engine, say, long_ids=long_ids)
 
 
+def pipe_number(v: str | None) -> float | None:
+    """A config's --prefill-pipe as a number; None for `auto[:SEED]` (the engine measures its own, so --calibrate
+    leaves it) and anything unreadable."""
+    try:
+        return float(v) if v is not None else None
+    except ValueError:
+        return None
+
+
 def long_prompt(tok, nonce: int, n: int = PIPE_TOKENS) -> list[int]:
     """~n tokens of numbered sentences, led by `nonce` so no conversation cache holds a prefix of it."""
     head = f"Request {nonce}. Summarize the following notes in one line.\n"
@@ -203,8 +212,10 @@ def measure(base_args: list[str], ids_list, start_engine, say=print, long_ids=No
                     confirm[k].append(s.rate({"pcie_frac": k[0], "spec_min_p": k[1]}))
         chosen = pick(confirm, dflt) if cand != dflt else dflt
         pipe = None
-        if long_ids is not None and arg_value(base_args, "--prefill-pipe") is not None:
-            d_pipe = float(arg_value(base_args, "--prefill-pipe"))
+        d_pipe = pipe_number(arg_value(base_args, "--prefill-pipe"))
+        if long_ids is not None and d_pipe is None and arg_value(base_args, "--prefill-pipe") is not None:
+            say("    prompt pipe: --prefill-pipe auto - the engine measures it itself, not swept here")
+        if long_ids is not None and d_pipe is not None:
             pipe, by_pipe, pconf = pipe_sweep(s, long_ids, d_pipe, say)
             report.update(pipe_sweep={f"{k:g}": v for k, v in by_pipe.items()},
                           pipe_confirm={f"{k:g}": v for k, v in pconf.items()})

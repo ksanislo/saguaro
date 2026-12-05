@@ -185,5 +185,13 @@ class SetupIntegration(unittest.TestCase):
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
 
 
+class PipeNumber(unittest.TestCase):
+    def test_auto_is_left_to_the_engine(self):
+        self.assertEqual(CAL.pipe_number("500"), 500.0)
+        self.assertIsNone(CAL.pipe_number("auto"))
+        self.assertIsNone(CAL.pipe_number("auto:500"))
+        self.assertIsNone(CAL.pipe_number(None))
+
+
 if __name__ == "__main__":
     unittest.main()
