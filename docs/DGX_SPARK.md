@@ -66,21 +66,18 @@ fits, so there is nothing to gain from it here: the context only costs state and
 The engine answers on an OpenAI-compatible API and serves a dashboard:
 
 ```sh
-./serve-maya.sh            # start (waits until the API answers)
-./serve-maya.sh status     # is it up, and where
-./serve-maya.sh logs       # the server's and the engine's logs
-./serve-maya.sh stop
+./saguaro.sh               # start the installed config (its dashboard and API; Ctrl+C stops it)
+./saguaro.sh --config <config.json>   # start another installed config
 ```
 
 - API: `http://127.0.0.1:8080/v1` (`/v1/chat/completions`, `/v1/responses`, `/v1/messages` for Anthropic's shape)
 - Dashboard: `http://127.0.0.1:8080/`
 
-`serve-maya.sh` finds a server it did not start (one a supervisor or a hand started), so `status` and `stop` work
-whatever started it. The first start reads ~86 GB of experts: about 40 s to load them and warm the tiers, and the
+The first start reads ~86 GB of experts: about 40 s to load them and warm the tiers, and the
 first answers wait for that.
 
 The default config drafts with DFlash2; the parallel-4 config (four requests at once, no drafting) is started with
-`MAYA_CONFIG=$PWD/maya-maya-s-v2-iq2_xxs-parallel4.json ./serve-maya.sh` - stop the running one first, they are the
+`./saguaro.sh --config <the parallel-4 config>` - stop the running one first, they are the
 same model ([Drafting and several requests](#drafting-dflash2-and-several-requests-at-once)).
 
 ```sh
@@ -228,11 +225,11 @@ minutes).
 ### Several requests at once - the parallel-4 config
 
 `--parallel 4` answers up to four requests at once: a token of each goes through the model together, so every dense
-weight is read once for all of them. It is a second config, `maya-maya-s-v2-iq2_xxs-parallel4.json` (the same
+weight is read once for all of them. It is a second config, a copy of the installed one made by hand (the setup writes only the drafting one) with the same
 arguments, `--parallel 4`, no `--dflash` - the drafter is not used with it - and its own engine log), started with:
 
 ```sh
-MAYA_CONFIG=$PWD/maya-maya-s-v2-iq2_xxs-parallel4.json ./serve-maya.sh
+./saguaro.sh --config <the parallel-4 config>
 ```
 
 Measured with the engine's own multi bench (`SAGUARO_GLM_MULTI_BENCH=4,512,256`: four synthetic 512-token prompts,
@@ -253,7 +250,7 @@ the size): with four running, the VRAM hit was 99.8% and a token saw 0.67 disk r
 - One request at a time (a chat, an agent, `opencode`): the default config - DFlash2 drafts, 21.1 tokens/s greedy.
 - Several at once (agents with workers, several people): the parallel-4 config - 30.9 tokens/s in all for four, no
   drafting (a request alone still runs at 17.2).
-- `./serve-maya.sh stop` before switching: the two configs are the same model, so only one can hold the GPU.
+- Stop the running server before switching: the two configs are the same model, so only one can hold the GPU.
 
 ## What was tried on this machine (the enhancement log)
 
