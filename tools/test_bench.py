@@ -191,16 +191,104 @@ class BenchStandard(unittest.TestCase):
         """issue #1 item 6: inside a container nvidia-smi prints every compute app's name as "[Not Found]" and
         the verdict read 'GPU 1 is in use (pid 255188 [Not Found])' - the reporter could not tell their own
         idle 148 MiB ComfyUI from a stranger's.  The reason now says where the process lives and keeps
-        nvidia-smi's memory figure; with no memory figure it says just the pid."""
-        self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1]),
-                         [(1, "a process outside this container, pid 255188, 148 MiB in use")])
-        self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found]", "", [1]),
-                         [(1, "a process outside this container, pid 255188")])
-        self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None), [], 0.1, []),
-                         ["GPU 1 is in use (a process outside this container, pid 255188, 148 MiB in use)"])
+        nvidia-smi's memory figure; with no memory figure it says just the pid.  (The words below are the
+        not-in-a-container ones: issue #3's container wording has its own test below.)"""
+        with patch.object(MB, "in_container", return_value=False):
+            self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1]),
+                             [(1, "a process outside this container, pid 255188, 148 MiB in use")])
+            self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found]", "", [1]),
+                             [(1, "a process outside this container, pid 255188")])
+            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148MiB", "", None), [], 0.1, []),
+                             ["GPU 1 is in use (a process outside this container, pid 255188, 148 MiB in use)"])
         self.assertEqual(MB.gpus_busy_nvidia("1, 255188, [Not Found], 148", "", [1], windows=True),
                          [(1, "pid 255188, 148 MiB in use")])       # (Windows: there is no container there - the
                                                                     #  words stay out of the reason)
+
+    @unittest.skipUnless(MB.os.name == "posix" and not Path("/proc/255188").exists(), "an unseen pid for the fallback")
+    def test_busy_gpus_a_container_says_host_pid_and_may_be_ours(self):
+        """issue #3: inside a container (an unprivileged LXC) nvidia-smi reports HOST pids, so the pid the check
+        named 'a process outside this container' was the reporter's own Saguaro server in the same container.
+        The reason now says the pid is a host pid that may be Saguaro itself - and 'our own Saguaro server'
+        when a server runs here (saguaro_here) and the card's in-use memory is (near) all that process's."""
+        generic = "pid 3785149 (a host pid: inside a container this may be Saguaro itself, 21564 MiB in use)"
+        with patch.object(MB, "in_container", return_value=True), \
+                patch.object(MB, "saguaro_here", return_value=False):
+            self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
+                             [(0, generic)])
+        with patch.object(MB, "in_container", return_value=True), \
+                patch.object(MB, "saguaro_here", return_value=True):
+            # (recognised: a Saguaro server runs here and the card holds (near) only that process's memory)
+            self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
+                             [(0, "pid 3785149 (a host pid: our own Saguaro server, 21564 MiB in use)")])
+            # (not recognised: the card holds far more than the app's figure - a stranger is on it too)
+            self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 5000", [0]),
+                             [(0, generic)])
+            # (no memory figures to match: the host-pid words stand, without a claim)
+            self.assertEqual(MB.gpus_busy_nvidia("0, 3785149, [Not Found]", "", [0]),
+                             [(0, "pid 3785149 (a host pid: inside a container this may be Saguaro itself)")])
+            # (the whole reason line, as the check prints it)
+            self.assertEqual(MB.quiet_reasons(MB.gpus_busy_nvidia("0, 3785149, [Not Found], 21564", "0, 0, 21800", [0]),
+                                              [], 0.1, []),
+                             ["GPU 0 is in use (pid 3785149 (a host pid: our own Saguaro server, 21564 MiB in use))"])
+
+    def test_in_container_detection(self):
+        """The container checks (issue #3): Podman's /run/.containerenv, Docker's /.dockerenv, systemd's
+        $container in pid 1's environment, a cgroup path naming the runtime, and systemd-detect-virt -c
+        (which also catches LXC).  Any hit says container; none, or no way to look, says not."""
+        def detect(files=(), pid1_env=b"", cgroup="", virt="none"):
+            with patch.object(MB.Path, "exists", lambda p: str(p) in files), \
+                    patch.object(MB.Path, "read_bytes", lambda _: pid1_env), \
+                    patch.object(MB.Path, "read_text", lambda *a, **k: cgroup), \
+                    patch.object(MB, "_out", return_value=virt):
+                return MB._detect_container()
+        self.assertFalse(detect())
+        self.assertTrue(detect(files=("/run/.containerenv",)))
+        self.assertTrue(detect(files=("/.dockerenv",)))
+        self.assertTrue(detect(pid1_env=b"HOME=/root\x00container=lxc\x00"))
+        self.assertTrue(detect(cgroup="0::/lxc/abc"))
+        self.assertTrue(detect(virt="lxc\n"))
+        self.assertFalse(detect(virt="none\n"))
+        self.assertFalse(detect(virt=""))                  # (no systemd-detect-virt here: the file checks stand)
+
+    def test_in_container_decides_once(self):
+        MB._CONTAINER = None
+        self.addCleanup(setattr, MB, "_CONTAINER", None)
+        with patch.object(MB, "_detect_container", return_value=True) as det:
+            self.assertTrue(MB.in_container())
+            self.assertTrue(MB.in_container())
+        self.assertEqual(det.call_count, 1)
+
+    def test_saguaro_here_reads_the_cmdlines(self):
+        """A Saguaro server ('serve.server') or engine (one of our binaries) running here - the psutil scan the
+        container recognition leans on.  False without psutil, or when nothing of ours runs."""
+        class P:
+            def __init__(self, pid, cmd):
+                self.pid, self.info = pid, {"cmdline": cmd}
+
+        def fake(procs):
+            return type("m", (), {"process_iter": staticmethod(lambda keys: iter([P(*p) for p in procs])),
+                                  "Error": Exception})
+
+        mine = MB.os.getpid()
+        with patch.dict(sys.modules, {"psutil": fake([(4242, ["python", "-m", "serve.server", "--port", "8080"]),
+                                                      (4243, ["bash", "run.sh"])])}):
+            self.assertTrue(MB.saguaro_here())             # (the server: 'serve.server' in its cmdline)
+        with patch.dict(sys.modules, {"psutil": fake([(4242, ["build/qfn/saguaro-qfn", "--serve", "m.gguf"]),
+                                                      (4243, ["bash", "run.sh"]), (4244, ["vim", "notes.txt"])])}):
+            self.assertTrue(MB.saguaro_here())             # (an engine binary of ours)
+        with patch.dict(sys.modules, {"psutil": fake([(4242, ["bash", "run.sh"]), (4243, ["vim", "notes.txt"]),
+                                                      (4244, ["sh", "saguaro-qwen4.json"])])}):
+            self.assertFalse(MB.saguaro_here())            # (nothing of ours: a config file's name is not a binary)
+        with patch.dict(sys.modules, {"psutil": fake([(mine, ["python", "-m", "serve.server"])])}):
+            self.assertFalse(MB.saguaro_here())            # (this process never counts)
+        with patch.dict(sys.modules, {"psutil": None}):    # (no psutil: the import fails)
+            self.assertFalse(MB.saguaro_here())
+
+    def test_vram_matches(self):
+        self.assertTrue(MB.vram_matches("21564", 21800))     # (the card holds (near) all of that process's)
+        self.assertFalse(MB.vram_matches("21564", 5000))     # (far more on the card: a stranger beside it)
+        self.assertFalse(MB.vram_matches("", 5000))          # (no figure: no claim)
+        self.assertFalse(MB.vram_matches("21564", None))     # (the card's figure missing: no claim)
 
     def test_busy_gpus_an_unseen_name_a_visible_pid_takes_its_comm(self):
         """the same '[Not Found]' when the pid IS visible here (not a container): /proc/<pid>/comm names it."""

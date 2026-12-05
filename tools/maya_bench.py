@@ -329,13 +329,97 @@ def desktop_app(name: str) -> bool:
     return bool(parts) and (parts[-1] in DESKTOP_APPS or "windows" in parts[:-1])
 
 
-def proc_said(pid: str, mib: str, container: bool = True) -> str:
+# (issue #3: inside a container - an unprivileged LXC, Docker, Podman - nvidia-smi names GPU processes by the
+#  HOST's pid, so every one of them looks "outside this container", our own Saguaro server included.  The quiet
+#  check detects the container, says the pid is a host pid that may be Saguaro itself, and recognises our own
+#  server when one runs here and the card's in-use memory is (near) all that process's.)
+ENGINE_NAME = re.compile(r"(?:^|/)(?:saguaro-[a-z0-9_-]+|maya-metal)(?:\.exe)?$", re.I)
+VRAM_MATCH_MIB = 2048      # (a compute app's MiB and the card's total in-use MiB this close apart: the app holds
+                           #  (near) all the card - the candidate for "our own server", not a stranger beside it)
+_CONTAINER = None          # (in_container()'s answer, decided once)
+
+
+def _detect_container() -> bool:
+    """The container checks one by one: Podman's /run/.containerenv, Docker's /.dockerenv, systemd's $container in
+    pid 1's environment, a cgroup path naming docker/lxc/kubepods/containerd/libpod, and systemd-detect-virt -c
+    (which also catches LXC).  Any hit says container; none, or no way to look, says not."""
+    for p in ("/run/.containerenv", "/.dockerenv"):
+        try:
+            if Path(p).exists():
+                return True
+        except OSError:
+            pass
+    try:
+        if b"container=" in Path("/proc/1/environ").read_bytes():
+            return True
+    except OSError:
+        pass
+    try:
+        if re.search(r"docker|lxc|kubepods|containerd|libpod",
+                     Path("/proc/self/cgroup").read_text(errors="replace")):
+            return True
+    except OSError:
+        pass
+    virt = _out(["systemd-detect-virt", "-c"], timeout=5).strip().lower()
+    return bool(virt) and virt not in ("none", "no")
+
+
+def in_container() -> bool:
+    """Are we inside a container (Docker, Podman, LXC, ...)?  nvidia-smi then reports the HOST's pids, and a GPU
+    process this system cannot see may well be our own Saguaro server (issue #3).  Decided once, kept."""
+    global _CONTAINER
+    if _CONTAINER is None:
+        _CONTAINER = _detect_container()
+    return _CONTAINER
+
+
+def saguaro_here() -> bool:
+    """A Saguaro server or engine runs on this system right now (a psutil look at the cmdlines: 'serve.server', or
+    one of our engine binaries - saguaro-qfn, saguaro-glm, maya-metal, ...).  Inside a container nvidia-smi lists
+    GPU processes by host pid and names none of them, so this is how the quiet check can tell 'that pid may be
+    ours' from a stranger's.  False without psutil, or when the scan fails."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    me = os.getpid()
+    try:
+        procs = psutil.process_iter(["cmdline"])
+    except Exception:                                    # noqa: BLE001 - psutil's own idea of a failed scan
+        return False
+    for p in procs:
+        try:
+            if p.pid == me:
+                continue
+            cmd = p.info.get("cmdline") or []
+        except Exception:                                # noqa: BLE001 - a process ended under the scan
+            continue
+        if not cmd:
+            continue
+        if any("serve.server" in c for c in cmd) or any(ENGINE_NAME.search(c) for c in cmd):
+            return True
+    return False
+
+
+def vram_matches(mib: str, used) -> bool:
+    """nvidia-smi's per-process MiB and the card's total in-use MiB within VRAM_MATCH_MIB of each other: the
+    process holds (near) all the card's memory - the figure that makes 'our own server' a fair claim."""
+    num = re.match(r"(\d+)", (mib or "").strip())
+    if not num or used is None:
+        return False
+    return abs(int(num.group(1)) - used) <= VRAM_MATCH_MIB
+
+
+def proc_said(pid: str, mib: str, container: bool = True, ours: bool = False) -> str:
     """An nvidia-smi compute-app row whose process name says nothing - "[Not Found]" is what nvidia-smi prints
     inside a container, where the pid belongs to the host's pid namespace (issue #1 item 6: 'GPU 1 is in use
     (pid 255188 [Not Found])' left the reporter guessing at their own 148 MiB idle ComfyUI).  A pid that IS
     visible here gets its own name from /proc/<pid>/comm; one that is not says where it lives, with nvidia-smi's
-    memory figure.  container=False (the Windows caller: no pid namespaces, no /proc there) keeps the line to
-    the bare pid and figure without the container's words."""
+    memory figure.  Inside a container the pid is a host pid whoever owns it (issue #3: the pid the check called
+    "outside this container" was the reporter's own Saguaro server in the same LXC), so the words say that - and
+    'our own Saguaro server' when the caller matched the process to one running here (ours).  container=False
+    (the Windows caller: no pid namespaces, no /proc there) keeps the line to the bare pid and figure without
+    the container's words."""
     try:
         comm = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
     except (OSError, ValueError):        # no /proc (Windows), a gone process, an odd pid string
@@ -344,15 +428,28 @@ def proc_said(pid: str, mib: str, container: bool = True) -> str:
         return f"pid {pid} {comm}"
     num = re.match(r"(\d+)", mib.strip()) if mib else None
     tail = f", {num.group(1)} MiB in use" if num else ""
-    return f"pid {pid}{tail}" if not container else f"a process outside this container, pid {pid}{tail}"
+    if not container:
+        return f"pid {pid}{tail}"
+    if in_container():
+        who = "a host pid: our own Saguaro server" if ours else "a host pid: inside a container this may be Saguaro itself"
+        return f"pid {pid} ({who}{tail})"
+    return f"a process outside this container, pid {pid}{tail}"
 
 
 def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) -> list:
     """nvidia-smi's compute apps (gpu index,pid,name[,MiB]) and readings (index,utilization %[,MiB in use]) ->
     [(index, why)] of our GPUs (ours: index list, or None for all) another program uses.  Linux: any compute app
-    counts.  Windows: that list holds every program that draws a window, so only one with a memory figure that is
-    not the desktop's counts - and the GPU's own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
+    counts; one whose name says nothing inside a container is said as the host pid it is, and as our own Saguaro
+    server when one runs here and the card's in-use memory matches it (issue #3).  Windows: that list holds every
+    program that draws a window, so only one with a memory figure that is not the desktop's counts - and the GPU's
+    own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
     out, drawing = [], {}
+    mem = {}                                        # (the card's total in-use MiB per GPU index, from the readings)
+    for row in util_csv.splitlines():
+        f = [x.strip() for x in row.split(",")]
+        if len(f) > 2 and f[0].isdigit() and re.match(r"\d", f[2]):
+            mem[int(f[0])] = int(f[2])
+    found_here = None                               # (saguaro_here(), looked up once, only if a row needs it)
     for row in apps_csv.splitlines():
         f = [x.strip() for x in row.split(",")]
         if len(f) >= 3 and f[0].isdigit() and (ours is None or int(f[0]) in ours):
@@ -362,7 +459,11 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
                     drawing.setdefault(int(f[0]), []).append(name)
                 continue
             if name.lower() in ("[not found]", "[n/a]", "unknown", ""):     # (#1 item 6: name the process anyway)
-                out.append((int(f[0]), proc_said(f[1], f[3] if len(f) > 3 else "", container=not windows)))
+                mib = f[3] if len(f) > 3 else ""
+                if found_here is None:
+                    found_here = not windows and in_container() and saguaro_here()
+                out.append((int(f[0]), proc_said(f[1], mib, container=not windows,
+                                                 ours=found_here and vram_matches(mib, mem.get(int(f[0]))))))
                 continue
             out.append((int(f[0]), f"pid {f[1]} {name}"))
     seen = {g for g, _ in out}
