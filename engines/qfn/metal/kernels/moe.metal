@@ -11,6 +11,14 @@
 // The plan is one int buffer (see P_* below).  Expert addressing: MoeArgs (a pack blob or the GGUF tensors):
 // [gate rows | up rows | down rows] in GGUF blocks (tools/iq_pack.py's experts.bin layout).
 
+// the routed experts' count and top-k (the window's prelude sets them for the Qwen4 build: compiled_geo)
+#ifndef MOE_NE
+#define MOE_NE 512
+#endif
+#ifndef MOE_K
+#define MOE_K 10
+#endif
+
 #define P_NG 0
 #define P_IGU 4
 #define P_IDN 8
@@ -119,28 +127,28 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     threadgroup int s_grp[32], s_ent[32];
     if (sg < a.n_tok) {
-        device const float* l = logits + sg * 512;
-        float v[16];
-        for (int i = 0; i < 16; ++i) v[i] = l[lane + 32 * i];
+        device const float* l = logits + sg * MOE_NE;
+        float v[MOE_NE / 32];
+        for (int i = 0; i < MOE_NE / 32; ++i) v[i] = l[lane + 32 * i];
         float mx = -INFINITY;
-        for (int i = 0; i < 16; ++i) mx = max(mx, v[i]);
+        for (int i = 0; i < MOE_NE / 32; ++i) mx = max(mx, v[i]);
         for (ushort m = 16; m > 0; m >>= 1) mx = max(mx, simd_shuffle_xor(mx, m));
         float sum = 0.0f;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < MOE_NE / 32; ++i) {
             v[i] = exp(v[i] - mx);
             sum += v[i];
         }
         for (ushort m = 16; m > 0; m >>= 1) sum += simd_shuffle_xor(sum, m);
         const float rcp = 1.0f / sum;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < MOE_NE / 32; ++i) {
             v[i] *= rcp;
             if (isnan(v[i])) v[i] = -FLT_MAX;
         }
         float selected = 0.0f, ssum = 0.0f;
-        for (int rank = 0; rank < 10; ++rank) {
+        for (int rank = 0; rank < MOE_K; ++rank) {
             float best = v[0];
             int ex = lane;
-            for (int i = 1; i < 16; ++i)
+            for (int i = 1; i < MOE_NE / 32; ++i)
                 if (v[i] > best) { best = v[i]; ex = lane + 32 * i; }
             for (ushort m = 16; m > 0; m >>= 1) {
                 const float ob = simd_shuffle_xor(best, m);
@@ -149,7 +157,7 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
             }
             if ((ex & 31) == lane) {
                 v[ex / 32] = -INFINITY;
-                ids[sg * 10 + rank] = ex;
+                ids[sg * MOE_K + rank] = ex;
                 ssum += best;
             }
             if (rank == lane) selected = best;
@@ -157,7 +165,7 @@ kernel void moe_route(device const float* logits [[buffer(0)]], device int* ids 
         for (ushort m = 16; m > 0; m >>= 1) ssum += simd_shuffle_xor(ssum, m);
         ssum = max(ssum, 6.103515625e-5f);
         const float inv = 1.0f / ssum;
-        if (lane < 10) w[sg * 10 + lane] = selected * inv;
+        if (lane < MOE_K) w[sg * MOE_K + lane] = selected * inv;
     }
     threadgroup_barrier(mem_flags::mem_device);
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
@@ -244,6 +252,27 @@ kernel void moe_gu(device const uchar* W [[buffer(0)]], device const float* x [[
 }
 
 // ---- down ---------------------------------------------------------------------------------------------------------
+// h's unit u as X<F> reads a prepared row: the raw kinds read h itself; Q4_K (Qwen4's down) forms xprep's P4 plane
+// and per-16 sums from the raw h on the fly (the same values and order as xprep's)
+template <int F> struct XD {
+    template <typename P> static inline void load(P xp, P s16, int u, thread float* xs, thread float* xsum) {
+        X<F>::load(xp, s16, u, xs, xsum);
+    }
+};
+template <> struct XD<T_Q4_K> {
+    template <typename P> static inline void load(P xp, P, int u, thread float* xs, thread float* xsum) {
+        const int p0 = 256 * (u >> 3) + 64 * ((u >> 1) & 3) + 16 * (u & 1);
+        const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
+        load16(xp + p0, xs);
+        load16(xp + p0 + 32, xs + 16);
+        float a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        for (int j = 0; j < 16; j += 2) { a0 += xs[j]; a1 += xs[j + 1]; b0 += xs[16 + j]; b1 += xs[16 + j + 1]; }
+        xsum[0] = a0 + a1;
+        xsum[1] = b0 + b1;
+        for (int j = 0; j < 16; ++j) { xs[j] *= p4s[j & 3]; xs[16 + j] *= p4s[j & 3]; }
+    }
+};
+
 template <int F, int LPR, int NR, int NE>
 static inline void dn_body(device const uchar* d0, device const float* h, device const float* hs16, device float* ye,
                            device const int* plan, int c, int row0, int li, constant MoeArgs& a,
@@ -259,7 +288,7 @@ static inline void dn_body(device const uchar* d0, device const float* h, device
         for (int r = 0; r < NR; ++r) Dec<F>::run(d0 + r * a.d_row, u, q[r], sc[r], tab);
         for (int t = 0; t < NE; ++t) {
             float xs[UNIT], xsum[2];
-            X<F>::load(h + (c + t) * int(a.n_ff), hs16 + (c + t) * int(a.n_ff / 16), u, xs, xsum);
+            XD<F>::load(h + (c + t) * int(a.n_ff), hs16 + (c + t) * int(a.n_ff / 16), u, xs, xsum);
             for (int r = 0; r < NR; ++r) ac[r][t] += unit_combine<UNIT>(q[r], sc[r], xs, xsum);
         }
     }
@@ -334,6 +363,7 @@ DN_SET(T_Q5_1) DN_SET(T_Q8_0)
 DN_SET(T_Q2_0)
 DN_SET(T_Q2_0R)
 DN_SET(T_IQ4_NL)
+DN_SET(T_IQ3_S) DN_SET(T_IQ4_XS) DN_SET(T_Q4_K)   // Qwen4's down (FF 512: whole 256-value blocks)
 // Gyro (agentionai's trellis experts): TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down (the CUDA engine's STRATA_GU_FMTS / D_FMTS)
 GU_SET(T_TQK6) GU_SET(T_TQ2T)
 DN_SET(T_TQK7) DN_SET(T_TQ2T)

@@ -13,6 +13,14 @@
 // Per element the arithmetic is gr_norm's (fma(bo, g, R), then (R' * w) * rs); the K order differs (per stream, then
 // the 4 streams in order).
 
+// n_embd and hc_lr (the window's prelude sets them for the Qwen4 build: compiled_geo)
+#ifndef GEO_N
+#define GEO_N 2560
+#endif
+#ifndef GEO_LR
+#define GEO_LR 320
+#endif
+
 #ifndef P_TOKENT
 #define P_TOKENT 532   // moe.metal's plan layout
 #endif
@@ -52,7 +60,7 @@ kernel void gr_down3(device const uchar* w_down [[buffer(0)]], device const ucha
                      uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                      ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT;
-    threadgroup float xs_tg[TT][2560];
+    threadgroup float xs_tg[TT][GEO_N];
     threadgroup float part[8][TT];
     threadgroup float g_tg[TT], rs_tg[TT];
     threadgroup uint tab[fmt<F>::TAB];
@@ -136,7 +144,7 @@ kernel void gr_up3(device const uchar* w_up [[buffer(0)]], device const float* D
                    uint3 tg [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]],
                    ushort lane [[thread_index_in_simdgroup]], ushort tid [[thread_index_in_threadgroup]]) {
     constexpr int UNIT = fmt<F>::UNIT;
-    threadgroup float lo_tg[8][320];
+    threadgroup float lo_tg[8][GEO_LR];
     threadgroup float gate[8][4][16];
     threadgroup float msum[8][16];
     threadgroup uint tab[fmt<F>::TAB];
@@ -204,7 +212,7 @@ GD3(8, 1, 1) GD3(8, 2, 1) GD3(8, 3, 1) GD3(8, 1, 2) GD3(8, 2, 2) GD3(8, 3, 2)
 template [[host_name("gr_up3_30")]] kernel decltype(gr_up3<T_BF16>) gr_up3<T_BF16>;
 template [[host_name("gr_up3_8")]] kernel decltype(gr_up3<T_Q8_0>) gr_up3<T_Q8_0>;
 
-// BF16 only: as gr_down3, but each lane loads its rows' weights (5 units of 16 per row and lane: 2560 = 160 units)
+// BF16 only: as gr_down3, but each lane loads its rows' weights (GEO_N / 512 units of 16 per row and lane: 2560 = 160 units)
 // into registers before the norm phase, so the weight stream is in flight while the threadgroup forms xn.
 template <int TT, int RPS>
 kernel void gr_down3b(device const uchar* w_down [[buffer(0)]], device const uchar* w_inject [[buffer(1)]],
@@ -216,19 +224,19 @@ kernel void gr_down3b(device const uchar* w_down [[buffer(0)]], device const uch
                       device const float* ysh [[buffer(12)]], device const float* sgv [[buffer(13)]],
                       uint3 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
                       ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
-    threadgroup float xs_tg[TT][2560];
+    threadgroup float xs_tg[TT][GEO_N];
     threadgroup float part[8][TT];
     threadgroup float g_tg[TT], rs_tg[TT];
     const int n = int(a.n_embd), hc = int(a.hc), NIN = hc * n, c = int(tg.y);
     const int nrows = int(a.hc_lr) + hc;
     int rows[RPS];
-    uint4 wr[RPS][5][2];
+    uint4 wr[RPS][GEO_N / 512][2];
     for (int k = 0; k < RPS; ++k) {
         rows[k] = (int(tg.x) * 8 + sg) * RPS + k;
         const int rr = min(rows[k], nrows - 1);
         device const uchar* w = rr < int(a.hc_lr) ? w_down + ulong(rr) * a.rb_down : w_inject + ulong(rr - int(a.hc_lr)) * a.rb_down;
         device const uint4* p = (device const uint4*)(w + 2 * (c * n));
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < GEO_N / 512; ++i) {
             wr[k][i][0] = p[2 * (lane + 32 * i)];
             wr[k][i][1] = p[2 * (lane + 32 * i) + 1];
         }
@@ -273,7 +281,7 @@ kernel void gr_down3b(device const uchar* w_down [[buffer(0)]], device const uch
         float acc[RPS][TT];
         for (int k = 0; k < RPS; ++k)
             for (int t = 0; t < TT; ++t) acc[k][t] = 0.0f;
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < GEO_N / 512; ++i) {
             const int u = lane + 32 * i;
             for (int k = 0; k < RPS; ++k) {
                 const uint v[8] = {wr[k][i][0].x, wr[k][i][0].y, wr[k][i][0].z, wr[k][i][0].w,
