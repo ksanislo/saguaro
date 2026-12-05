@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -41,11 +42,12 @@ __device__ __forceinline__ float warp_max(float value) {
     for (int mask = 16; mask; mask >>= 1) value = fmaxf(value, __shfl_xor_sync(0xffffffffu, value, mask, 32));
     return value;
 }
-// PLAN-turbo-live: the picks a row keeps (10 - its request's drop; no table: all 10)
+// PLAN-turbo-live: the picks a row keeps (K - its request's drop; no table: all K)
+template <int K>
 __device__ __forceinline__ int turbo_keep(const int32_t* drop, int row) {
-    if (drop == nullptr) return 10;
+    if (drop == nullptr) return K;
     const int d = drop[row];
-    return d <= 0 ? 10 : d >= 9 ? 1 : 10 - d;
+    return d <= 0 ? K : d >= K - 1 ? 1 : K - d;
 }
 // PLAN-turbo-live skip: is `e` served without leaving this card?  bar 1: resident in VRAM; bar 2: resident or
 // held by the RAM tier.  No table: nothing can be left out (the engine would have run the request exact).
@@ -65,45 +67,49 @@ __device__ __forceinline__ void turbo_count(const TurboRoute& tr, int row, int n
         atomicAdd(tr.stats + (size_t) bucket * 3 + 2, (unsigned long long) n_skip);
     }
 }
+// the pinned kernels for NE experts, top-K: <512, 10> is Flash-Next's (the code as before), <256, 8> Qwen4-35B-A3B's
+template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights, const TurboRoute tr) {
+    static_assert(NE % 32 == 0 && NE / 32 <= 32 && K <= 32 && K <= NE, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
     // Preserve the pinned 32x8 block geometry; only row zero is active here.
     // blockIdx.x = the token (a multi-token launch; 0 for the single one)
-    logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
+    logits += (size_t) blockIdx.x * NE; ids += (size_t) blockIdx.x * K; weights += (size_t) blockIdx.x * K;
     if (threadIdx.y != 0) return;
     const int lane = threadIdx.x;
-    const int keep = turbo_keep(tr.drop, (int) blockIdx.x);
+    const int keep = turbo_keep<K>(tr.drop, (int) blockIdx.x);
     const int bar = tr.skip != nullptr ? tr.skip[blockIdx.x] : 0;
     int n_drop = 0, n_skip = 0;
-    float values[16];
+    float values[V];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
     __syncthreads();
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
     maximum = warp_max(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < V; ++i) {
         values[i] = expf(values[i] - maximum);
         sum += values[i];
     }
     const float reciprocal = 1.0f / warp_sum(sum);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < V; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
     bool alive_lane = true;
     int top1 = 0;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
-        for (int i = 1; i < 16; ++i) {
+        for (int i = 1; i < V; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
 #pragma unroll
@@ -136,47 +142,50 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane == 0) turbo_count(tr, (int) blockIdx.x, 10, n_drop, n_skip);
-    if (lane < 10) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
+    if (lane == 0) turbo_count(tr, (int) blockIdx.x, K, n_drop, n_skip);
+    if (lane < K) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
 }
+template <int NE, int K>
 __launch_bounds__(256, 1)
 __global__ void route_multi(const float* __restrict__ logits, int32_t* __restrict__ ids,
                             float* __restrict__ weights, int n_tok, const TurboRoute tr) {
+    static_assert(NE % 32 == 0 && NE / 32 <= 32 && K <= 32 && K <= NE, "experts in whole warps, at most 32 picks");
+    constexpr int V = NE / 32;
     const int tk = (int) blockIdx.x * 8 + (int) threadIdx.y;
     if (tk >= n_tok) return;
-    logits += (size_t) tk * 512; ids += (size_t) tk * 10; weights += (size_t) tk * 10;
+    logits += (size_t) tk * NE; ids += (size_t) tk * K; weights += (size_t) tk * K;
     const int lane = threadIdx.x;
-    const int keep = turbo_keep(tr.drop, tk);
+    const int keep = turbo_keep<K>(tr.drop, tk);
     const int bar = tr.skip != nullptr ? tr.skip[tk] : 0;
     int n_drop = 0, n_skip = 0;
-    float values[16];
+    float values[V];
 #pragma unroll
-    for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
+    for (int i = 0; i < V; ++i) values[i] = logits[lane + i * 32];
     __syncwarp();
     float maximum = -INFINITY;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    for (int i = 0; i < V; ++i) maximum = max(maximum, values[i]);
     maximum = warp_max(maximum);
     float sum = 0.0f;
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < V; ++i) {
         values[i] = expf(values[i] - maximum);
         sum += values[i];
     }
     const float reciprocal = 1.0f / warp_sum(sum);
 #pragma unroll
-    for (int i = 0; i < 16; ++i) {
+    for (int i = 0; i < V; ++i) {
         values[i] *= reciprocal;
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
     bool alive_lane = true;
     int top1 = 0;
-    for (int rank = 0; rank < 10; ++rank) {
+    for (int rank = 0; rank < K; ++rank) {
         float best = values[0];
         int expert = lane;
 #pragma unroll
-        for (int i = 1; i < 16; ++i) {
+        for (int i = 1; i < V; ++i) {
             if (values[i] > best) { best = values[i]; expert = lane + i * 32; }
         }
 #pragma unroll
@@ -205,8 +214,8 @@ __global__ void route_multi(const float* __restrict__ logits, int32_t* __restric
     }
     selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
     const float inverse_selected_sum = 1.0f / selected_sum;
-    if (lane == 0) turbo_count(tr, tk, 10, n_drop, n_skip);
-    if (lane < 10) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
+    if (lane == 0) turbo_count(tr, tk, K, n_drop, n_skip);
+    if (lane < K) weights[lane] = (lane < keep && alive_lane) ? selected * inverse_selected_sum : 0.0f;
 }
 // The same contract for other (experts, top-k) shapes - Qwen3.6-35B-A3B's 256 / 8 - one warp per token, n_tok tokens
 // (8 per block).  The 512 / 10 path keeps its own kernels above (the Flash-Next bits), this template is only used
@@ -281,7 +290,7 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, tr != nullptr ? *tr : TurboRoute{});
+    route<512, 10><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, tr != nullptr ? *tr : TurboRoute{});
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -290,10 +299,40 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    route_multi<<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+    route_multi<512, 10><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
         logits, ids, weights, n_tok, tr != nullptr ? *tr : TurboRoute{});
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+// the compiled shape's router (compiled_geo kNE / kTopK): Flash-Next's calls above; Qwen4 the same kernels at <256, 8>
+bool native_router_geo_fits(int64_t n_expert, int64_t k) { return n_expert == ::strata::geo::kNE && k == ::strata::geo::kTopK; }
+void native_router_geo(const float* logits, int32_t* ids, float* weights, void* stream, const TurboRoute* tr) {
+    constexpr int NE = ::strata::geo::kNE, K = ::strata::geo::kTopK;
+    if constexpr (NE == 512 && K == 10) {
+        native_router_top10(logits, ids, weights, stream, tr);
+    } else {
+        if (!stream || !valid(logits, NE * 4) || !valid(ids, K * 4) || !valid(weights, K * 4)
+            || overlap(logits, NE * 4, ids, K * 4) || overlap(logits, NE * 4, weights, K * 4)
+            || overlap(ids, K * 4, weights, K * 4))
+            throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
+        route<NE, K><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, tr != nullptr ? *tr : TurboRoute{});
+        const auto error = cudaGetLastError();
+        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    }
+}
+void native_router_geo_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream, const TurboRoute* tr) {
+    constexpr int NE = ::strata::geo::kNE, K = ::strata::geo::kTopK;
+    if constexpr (NE == 512 && K == 10) {
+        native_router_top10_multi(logits, ids, weights, n_tok, stream, tr);
+    } else {
+        if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * NE * 4) || !valid(ids, (size_t) n_tok * K * 4) ||
+            !valid(weights, (size_t) n_tok * K * 4))
+            throw std::invalid_argument("native router (multi) requires a stream and aligned [n,NE]/[n,K] buffers");
+        route_multi<NE, K><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+            logits, ids, weights, n_tok, tr != nullptr ? *tr : TurboRoute{});
+        const auto error = cudaGetLastError();
+        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+    }
 }
 namespace {
 // the drop and the skip after any other top-k.  A pick the row does not run (dropped, or left out by its skip

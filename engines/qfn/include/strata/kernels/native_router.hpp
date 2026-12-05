@@ -40,6 +40,12 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
 /// n_tok rows at once (logits [n,512], ids/weights [n,10]); each row exactly as the single call.
 void native_router_top10_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
                                const TurboRoute* tr = nullptr);
+/// The compiled shape's router (compiled_geo kNE x kTopK; turbo as above): Flash-Next the two calls above, the Qwen4
+/// build the same kernels at 256 x 8.  logits [n, kNE], ids / weights [n, kTopK].
+bool native_router_geo_fits(int64_t n_expert, int64_t k);
+void native_router_geo(const float* logits, int32_t* ids, float* weights, void* stream, const TurboRoute* tr = nullptr);
+void native_router_geo_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream,
+                             const TurboRoute* tr = nullptr);
 // The same drop and skip after any other top-k (ranks in descending weight order): the last drop[row] picks of
 // each row, and every pick the row's skip bar leaves out, become the row's top-1 at weight 0, and the kept
 // weights are renormalised to their sum (clamped as the router's).  A row nothing is left out of is untouched -

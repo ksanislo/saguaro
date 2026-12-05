@@ -10,6 +10,7 @@
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/core/compiled_geo.hpp"
 
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
@@ -28,7 +29,8 @@ namespace {
 // S / CH / NS are the header's (kGdnChunkS / kGdnChunkCH / kGdnChunkNS) so the gate that decides whether a
 // device can launch these tiles reads the very sizes the tiles are made of: the geometry of src/prefill/
 // kernels.cu
-constexpr int S = kGdnChunkS, HK = 16, HV = 48, C = 10240;
+constexpr int S = kGdnChunkS, HK = strata::geo::kHK, HV = strata::geo::kVHeads, C = strata::geo::kC;   // HV 48 (Qwen4 32), C 10240 (8192)
+static_assert(S == strata::geo::kS, "gdn_chunk: the GDN state width");
 constexpr int CH = kGdnChunkCH;                      // tokens per chunk (the reference's chunk)
 constexpr int NS = kGdnChunkNS;                      // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head

@@ -761,11 +761,14 @@ MM3_GGUF_MIN_CC = 70                               # (maya-mm3's own gate: Volta
 QFN = Q.QFN_SHOWN                                  # "Qwen3.8-Flash-Next" (its id for --model; the model folder's prefix)
 QFN_SHOWN = f"{Q.QFN_SHOWN} ({Q.QFN_ENGINE})"
 QFN_TARGET = "saguaro-qfn"
+# path B (1.3.0, opt-in): the same engine compiled for Qwen4-35B-A3B's sizes (-DSAGUARO_GEO_QWEN4=ON), <build>/qfn-qwen4
+QFN_QWEN4_TARGET = "saguaro-qfn-qwen4"
 QFN_MANIFEST = ROOT / "tools" / "qfn" / "download.json"
 QFN_PACK_TOOLS = ("engines/qfn/tools/iq_pack.py", "engines/qfn/tools/strata_tokenizer.py",
                   "engines/qfn/tools/gguf_reader.py")
 QFN_DRAFTER_TOOLS = ("tools/mtp_from_gguf.py", "tools/mtp_rt.py")   # (CYBER-FROST's drafter: from its own NextN block)
 QFN_PROFILE = ROOT / "data" / "expert-profile-qfn.bin"   # (the experts QFN routes most: which start in VRAM and RAM)
+QWEN4_PROFILE = ROOT / "data" / "expert-profile-qwen4.bin"   # (path B: Qwen4-35B-A3B's ranking, as QFN_PROFILE)
 QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # (C18: past 256K the elastic YaRN offers 512K
                                                                  #  and 1M; --context takes any 64K step up to
                                                                  #  QF.CONTEXT_MAX, qfn_fit.YARN_ORIG_CTX)
@@ -876,7 +879,7 @@ def exe_for_target(target: str) -> Path:
     backend (cuda/hip) is known: HIP's engines live in build-hip, so this is what makes the build's "engine compiled"
     line and a config's "exe" name the file the compiler really wrote."""
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, HY4_TARGET: HY4_EXE, IK2_TARGET: IK2_EXE,
-            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe()}[target]
+            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe(), QFN_QWEN4_TARGET: qfn_qwen4_exe()}[target]
 
 
 def family_target(family: str) -> str:
@@ -889,6 +892,11 @@ def qfn_exe() -> Path:
     """saguaro-qfn in this backend's build folder (the top project builds engines/qfn as <build>/qfn; on a Mac
     engines/qfn/metal's own project builds it there under the same name)."""
     return BUILD / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn")
+
+
+def qfn_qwen4_exe() -> Path:
+    """saguaro-qfn-qwen4: QFN's engine compiled for Qwen4-35B-A3B (path B), in its own folder beside <build>/qfn."""
+    return BUILD / "qfn-qwen4" / ("saguaro-qfn-qwen4.exe" if WIN else "saguaro-qfn-qwen4")
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 # the expert profile setup passes to every GLM config (tools/make_profile.py --glm):
 # its ranking of every (layer, expert) pair decides each layer's VRAM slots and which experts start there
@@ -2817,7 +2825,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
-    if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
+    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project: <build>/qfn[-qwen4])
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
@@ -3106,7 +3114,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
-    if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
+    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project for these archs: <build>/qfn[-qwen4])
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
@@ -3292,7 +3300,7 @@ def refresh_engine(cfg: dict) -> None:
     meta = read_json(STAMP)
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
-           EXE.resolve(): "maya"}
+           qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
     target = own.get(exe, "maya")
     if not meta or exe not in own:
         return
@@ -4647,6 +4655,12 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         kept += keep_profile(old, cfg["args"])
         if kept:
             ok("kept from the config before: " + ", ".join(kept))
+    if metal and flag_value(cfg["args"], "--expert-profile-save") == str(pack / "expert-profile.bin"):
+        # (the learned profile is this install's: the shared <model folder>/metal/ copy moved in by its owner)
+        oa = read_json(cfg_path).get("args") or [] if cfg_path.exists() else []
+        mine = install_state(pack.parent) / "expert-profile.bin"
+        take_learned(pack / "expert-profile.bin", mine, str(pack / "expert-profile.bin") in oa)
+        set_arg(cfg["args"], "--expert-profile-save", str(mine))
     if getattr(a, "parallel", None) and not metal:      # (Metal: one conversation)
         set_arg(cfg["args"], "--parallel", a.parallel)
     if pc.get("backend") not in ("hip", "metal") and "--vram-reserve-mib" not in cfg["args"][:-1] and \
@@ -4831,10 +4845,11 @@ def ds4_seed_profile(cfg: dict) -> Path | None:
     reads it and saves what it learns.  Only a profile of the pack's geometry (its layers x routed experts).  The
     profile written, or None."""
     args = cfg.get("args") or []
-    pack = flag_value(args, "--pack")
-    if pack is None or "--expert-profile" in args[:-1] or not DS4_PROFILE.is_file():
-        return None
-    dst = Path(pack) / "expert-profile.bin"
+    pack, named = flag_value(args, "--pack"), flag_value(args, "--expert-profile")
+    state = ROOT / "var" / "models"
+    if pack is None or not DS4_PROFILE.is_file() or (named is not None and Path(named).parent.parent != state):
+        return None                                    # (a profile named by hand: left as it is)
+    dst = Path(named) if named is not None else Path(pack) / "expert-profile.bin"
     if dst.exists():
         return None
     geo = {}
@@ -7680,6 +7695,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # decode 4.4 -> 11.1 tok/s, the same prompt speed
     if hip and not WIN and quant not in DS4_EXL3 and "--ssd-cache" not in args[:-1]:
         args += ["--ssd-cache", "auto"]
+    ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
@@ -7696,7 +7712,9 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
     # (SAGUARO_DS4_SLOT_KEEP=0 turns that off).  The folder is the model's var/slots, like the QFN configs'
     # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
+        env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d, old) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -8028,6 +8046,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         set_arg(args, "--reserve-mib", mib)
         rmark = (mark_reserve, mib) if hip else None
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": ERNIE_MODEL_NAME,
@@ -8043,7 +8062,9 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
     # engine, one rule; the folder is the model's var/slots, a folder the config before names wins
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
+        env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d, old) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -9209,6 +9230,62 @@ def qfn_ram_budget(ram: float) -> int:
     return max(8, int(ram - QFN_RAM_SPARE_GB))
 
 
+STATE_MOVED = "MOVED.txt"   # (the note left in a model folder's old var/ when an install took its state over)
+
+
+def install_state(model_dir: Path, old: dict | None = None) -> Path:
+    """This install's state for a model (sessions, kept slots, the learned expert profile): <install>/var/models/<name>.
+    The model folder is shared by every install on one --models-dir (production and its beta), its state is not.  The
+    install whose config before (old) used the model folder's var/ takes it over by a rename (same disk: instant, no
+    space; a note stays behind); any other install starts empty.  Another disk: the old folder stays this install's."""
+    new = ROOT / "var" / "models" / Path(model_dir).name
+    shared = Path(model_dir) / "var"
+    if new.exists():
+        return new
+    held = shared.is_dir() and any(f.name != STATE_MOVED for f in shared.iterdir())
+    def strings(o):
+        return [o] if isinstance(o, str) else [x for v in (o.values() if isinstance(o, dict) else o if isinstance(
+            o, list) else ()) for x in strings(v)]
+    mine = any(str(shared) in v for v in strings(old or {}))   # (its args or env named the model folder's var/)
+    new.parent.mkdir(parents=True, exist_ok=True)
+    if held and mine:
+        try:
+            os.rename(shared, new)
+        except OSError as e:
+            warn(f"{shared}: not moved into this install ({e.strerror}) - its state stays there")
+            return shared
+        shared.mkdir(exist_ok=True)
+        (shared / STATE_MOVED).write_text(f"This model's state moved to {new} (one install's own; "
+                                          "another install on this models folder starts its own).\n", encoding="utf-8")
+        ok(f"this install's state for {Path(model_dir).name}: moved to {new} (a note stays in {shared})")
+    elif held:
+        ok(f"this install's state for {Path(model_dir).name}: {new}, empty - {shared} is another install's")
+    new.mkdir(parents=True, exist_ok=True)
+    return new
+
+
+def take_learned(src: Path, dst: Path, owner: bool) -> None:
+    """A learned file the engine kept beside shared model files (a pack's expert profile): moved to this install's
+    state when this install's config before used it (rename: same disk), else left for the install that did."""
+    if owner and src.is_file() and not dst.exists():
+        try:
+            os.rename(src, dst)
+            ok(f"the learned {src.name}: moved to this install's {dst}")
+        except OSError as e:
+            warn(f"{src}: not moved into this install ({e.strerror}) - this install learns its own")
+
+
+def ds4_state_profile(d: Path, pack: Path, old: dict | None, args: list) -> None:
+    """saguaro-ds4's --expert-profile in this install's state (the engine's default is the shared pack's own file):
+    the pack's learned one moved in by the install whose config before used it; ds4_seed_profile seeds the rest."""
+    if "--expert-profile" in args[:-1]:
+        return                                         # (one named by hand, or this install's kept from before)
+    oa = (old or {}).get("args") or []
+    dst = install_state(d, old) / "expert-profile.bin"
+    take_learned(pack / "expert-profile.bin", dst, flag_value(oa, "--pack") == str(pack) and "--expert-profile" not in oa)
+    args += ["--expert-profile", str(dst)]
+
+
 def qfn_profile_shape(path: Path):
     """An expert profile's (layers, experts a layer) from its header - "STRP", u32 version, u32 layers, u32 experts
     (engines/qfn/src/core/expert_cache.cpp refuses anything that is not this shape with "a profile for a different
@@ -9329,7 +9406,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
     name = qfn_entry(quant)["name"]
-    var = models / name / "var"
+    var = install_state(models / name, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     ram = mem_gb()[0]
@@ -9901,10 +9978,15 @@ def pci_numa(g: dict) -> int | None:
     return n if n >= 0 else None
 
 
-def qwen4_engine_path(m: str, files: list) -> dict:
+def qwen4_engine_path(m: str, files: list, compiled: bool = False) -> dict:
     """saguaro-qfn --print-path of the GGUF: the engine's own word on its path (compiled / runtime); a file it refuses
-    stops the setup with its reason; an engine that cannot say falls back to the catalog's path."""
-    info = Q4F.print_path(qfn_exe(), files[0])
+    stops the setup with its reason; an engine that cannot say falls back to the catalog's path.  compiled
+    (SAGUARO_QWEN4_PATH=compiled): saguaro-qfn-qwen4's word, which must be "compiled"."""
+    info = Q4F.print_path(qfn_qwen4_exe() if compiled else qfn_exe(), files[0])
+    if compiled and info.get("path") != "compiled":
+        fail(f"saguaro-qfn-qwen4 does not run {files[0].name} on its compiled path: "
+             f"{info.get('reason') or info.get('path') or 'no reason given'}",
+             "unset SAGUARO_QWEN4_PATH for the usual Qwen4 engine - or tell us the file's dims (--print-path prints them)")
     if info.get("path") == "refused":
         fail(f"saguaro-qfn refuses {files[0].name}: {info.get('reason') or 'no reason given'}",
              "another quant or model - or tell us the file's dims (saguaro-qfn --print-path prints them)")
@@ -9936,17 +10018,14 @@ def qwen4_vision_block(vexe: Path, mmproj: Path, files: list, pc: dict, cards: l
 
 def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None, path: str) -> Path | None:
     """Step 8: the picture reader for a Qwen4 whose mmproj is here (the setup downloads it only while pictures are on):
-    vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, the compiled path
-    (no picture rows there yet), or a reader that did not compile."""
+    vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, or a reader that
+    did not compile."""
     step(8, "images (the picture reader)")
     if getattr(a, "no_vision", False):
         ok("skipped (--no-vision): the model reads text only")
         return None
     if mmproj is None:
         warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
-        return None
-    if path != "runtime":
-        warn("pictures run on the engine's runtime path only: the model reads text only")
         return None
     return qfn_vision_reader(a, pc, meta, llama)
 
@@ -9962,16 +10041,39 @@ def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
     return line
 
 
+def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
+    """Path B's --expert-profile, as write_config_qfn's: var/expert-profile.bin of the pack's own shape - the shipped
+    QWEN4_PROFILE when it matches, else a fill-only ranking (tools/make_profile.py --no-base: every pair, layers
+    interleaved), which a layer split needs to start; the engine learns this PC's routing into it."""
+    profile, shape = var / "expert-profile.bin", qfn_expert_shape(pack)
+    if shape is None:
+        return profile if profile.exists() else None
+    if qfn_profile_shape(profile) == shape:
+        return profile
+    if QWEN4_PROFILE.is_file() and qfn_profile_shape(QWEN4_PROFILE) == shape:
+        shutil.copyfile(QWEN4_PROFILE, profile)
+        return profile
+    sys.path.insert(0, str(ROOT / "tools"))
+    import make_profile as MP
+    ranked, _ = MP.rank_profile([], {}, shape[1], no_base=True, n_layer=shape[0])
+    MP.write_profile(str(profile), ranked, shape[1], shape[0])
+    ok(f"expert profile: a fill-only {shape[0]} x {shape[1]} ranking in {profile} (no shipped one of this shape); "
+       "the engine learns this PC's routing into it")
+    return profile
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
-                       mmproj: Path | None = None, vexe: Path | None = None) -> Path:
+                       mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
     best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
-    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block)."""
+    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).
+    exe: the engine (default saguaro-qfn; SAGUARO_QWEN4_PATH=compiled: saguaro-qfn-qwen4 on the compiled branch)."""
     step(9, "the configuration and the start script")
+    exe = exe or qfn_exe()
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
@@ -9980,7 +10082,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     rt = path == "runtime"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    var = d / "var"
+    var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
     one = Q4F.max_cards(m, path) == 1
@@ -10014,6 +10116,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if len(cards) > 1:
         t4_clock_note(cards)
     split_gpus = len(cards) if rt and len(cards) > 1 else 0
+    cvision, cvram_elastic = None, False               # (the compiled path's pictures, below)
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
@@ -10051,16 +10154,38 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--pack", str(pack), "--native", str(files[0])]
         if not dense:
             args += ["--expert-cache", "auto"]
+        # (a native pack needs --spec T >= 2 and a prefill chunk, as Qwen3.8-Flash-Next's config; a split also its
+        #  pipelined reads - QF.plan's split args)
+        args += ["--spec", "3", "--spec-min-p", "0.7"]
+        if split:
+            args += ["--trim-stage-weights", "--prefill-pipe", "1"]
         args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
                  "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
                  "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+        profile = qwen4_compiled_profile(pack, var)
+        if profile is not None:
+            args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
         env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
                **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
                **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
+        # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
+        # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
+        if vexe is not None and mmproj is not None:
+            cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION}
+            if par < 2 and (hip or len(cards) > 1):
+                warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
+                     "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
+                     "one has neither: the model reads text only (--parallel 2 brings the pictures back)")
+                cvision = None
+            elif par < 2:
+                cvram_elastic = True
+                cvision["elastic_mib"] = QFN_VISION["elastic_mib"] + max(512, min(reserve, 1024))
+            if cvision is not None:
+                args.append("--vision")
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
-    cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
+    cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
            "arch": "qwen4exp",
            **({"backend": "hip"} if hip else {}), "gpu": [g["index"] for g in cards],
@@ -10076,6 +10201,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
+    if cvision is not None:
+        cfg["vision"] = cvision
+        if cvram_elastic:
+            cfg["vram_elastic"] = True
+        ok(f"pictures: ON - {Path(cvision['exe']).name} with {mmproj.name}; it starts when the first picture arrives, "
+           f"on {cvision['elastic_mib']} MiB the engine lends it" + (" (--vram-elastic)" if cvram_elastic else ""))
     if rt and vexe is not None and mmproj is not None:
         cfg["vision"] = qwen4_vision_block(vexe, mmproj, files, pc, cards)
         v = cfg["vision"]
@@ -10084,6 +10215,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
             f"on the CPU (up to {v['max_tokens']} picture tokens; the engine's card keeps its VRAM)"))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
+                        **({"qwen4_engine": QFN_QWEN4_TARGET} if exe == qfn_qwen4_exe() else {}),
                         **({"mtp_file": str(mtp)} if mtp is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
@@ -10092,6 +10224,26 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, port)}")
     return cfg_path
+
+
+QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-qfn-qwen4 is compiled for)
+
+
+def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
+    """SAGUARO_QWEN4_PATH=compiled (opt-in, 1.3.0 path B): Qwen4-35B-A3B on QFN's own engine compiled for its sizes
+    (saguaro-qfn-qwen4), on every card saguaro-qfn runs on (NVIDIA, AMD).  The Mac and the other models keep their engine."""
+    if os.environ.get("SAGUARO_QWEN4_PATH", "").strip().lower() != "compiled":
+        return False
+    be = pc.get("backend") or "cuda"
+    why = ("it is built for NVIDIA and AMD cards only for now" if be not in ("cuda", "hip") else
+           f"{Q4F.model(m)['name']} has no compiled build" if m not in QWEN4_COMPILED_MODELS else
+           f"saguaro-qfn needs sm_{QF.MIN_CC} or newer on every card"
+           if be == "cuda" and any(QF._cc(g) < QF.MIN_CC for g in pc["gpus"]) else None)
+    if why:
+        warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
+        return False
+    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; no drafting yet)")
+    return True
 
 
 def set_up_qwen4(a, prev: dict) -> Path | None:
@@ -10129,9 +10281,10 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the best card and the RAM serve - the
     # newest 32768 cells in VRAM, the rest spilled to pinned RAM - grown as a conversation fills; judged on the best card
     # alone, before the MoE's cards are picked for that context)
-    rt_path = Q4F.runtime(m)
+    compiled = qwen4_compiled_wanted(pc, m)            # (SAGUARO_QWEN4_PATH=compiled: the compiled path's context)
+    rt_path = Q4F.runtime(m, "compiled" if compiled else None)
     ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], 1 if rt_path and e.get("kind") == "moe" else Q4F.max_cards(m))]
-    rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
+    rec = Q4F.default_context(m, ctx_cards, path="compiled" if compiled else None, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(qwen4_context_line(ctx, rec, rt_path))
     models = (Path(a.models_dir).expanduser().resolve() if a.models_dir else
@@ -10139,15 +10292,17 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     d = models / e["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama, QFN_TARGET)        # 4
-    if not qfn_exe().exists():
-        fail(f"the engine was not built ({qfn_exe()})", "the reason is in the build's messages above")
+    target = QFN_QWEN4_TARGET if compiled else QFN_TARGET
+    meta = build_step(a, pc, llama, target)            # 4
+    if not exe_for_target(target).exists():
+        fail(f"the engine was not built ({exe_for_target(target)})", "the reason is in the build's messages above" +
+             ("; without SAGUARO_QWEN4_PATH=compiled the setup builds the usual engine" if compiled else ""))
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
     mtp = mmproj = None
-    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off":   # 7: the drafter
+    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off" and not compiled:   # 7
         step(7, "the MTP drafter")
         got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                              need=False)
@@ -10155,7 +10310,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
         got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
-    info = qwen4_engine_path(m, files)                 # (the engine's word: pack or no pack)
+    info = qwen4_engine_path(m, files, compiled)       # (the engine's word: pack or no pack)
     if info["path"] == "runtime":
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
@@ -10163,7 +10318,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
             qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
-                              mmproj=mmproj, vexe=vexe)       # 9
+                              mmproj=mmproj, vexe=vexe, exe=exe_for_target(target))       # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on a Mac
@@ -10357,7 +10512,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
-    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(d / "var" / "sessions"),
+    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(install_state(d, old) / "sessions"),
             "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
     if draft:
         args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
@@ -10539,7 +10694,7 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
-    var = d / "var"
+    var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     if not profile.exists() and QFN_PROFILE.is_file():
@@ -12386,7 +12541,7 @@ def migrate_cyber_frost(cfg: dict) -> bool:
             "--rope-scaling", "yarn", "--rope-scale", QF.yarn_scale_text(int(ctx)),   # (C18: the factor follows
             "--yarn-orig-ctx", str(QF.YARN_ORIG_CTX)]                                 #  the context it keeps)
     if inst.get("model_dir"):
-        new += ["--session-dir", str(Path(inst["model_dir"]) / "var" / "sessions")]
+        new += ["--session-dir", str(install_state(Path(inst["model_dir"]), cfg) / "sessions")]
     cfg["args"] = new
     build = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(cfg.get("backend"), "build")
     cfg["exe"] = str(build / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn"))

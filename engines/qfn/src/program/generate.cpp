@@ -1398,8 +1398,8 @@ void drive_pool(void* user, const float* x_f, const int32_t* ids, const float* w
         // unaffected - it is a per-layer split, and shifting every layer by one preserves both metrics - but
         // anything keyed on the layer index, which is exactly what a cache profile is, would have been wrong.
         const int32_t layer_idx = (int32_t) (t->d.layers - 1);
-        if (layer_idx < 0 || layer_idx >= 48) {
-            std::fprintf(stderr, "saguaro generate: the routing trace saw layer %d, outside 0..47\n", layer_idx);
+        if (layer_idx < 0 || layer_idx >= strata::geo::kLayers) {
+            std::fprintf(stderr, "saguaro generate: the routing trace saw layer %d, outside 0..%d\n", layer_idx, strata::geo::kLayers - 1);
             return;
         }
         const int32_t rec[2] = {layer_idx, (int32_t) k};
@@ -1422,7 +1422,7 @@ void drive_pool_multi(void* user, const float* x_f, const int32_t* ids, int64_t 
     // one record per token.  The multi dispatch fuses the router weights into the kernel and does not surface
     // them, so records carry unit weights: tools/make_profile.py ranks pairs by routed frequency, which is the
     // signal that matters; a one-shot --dump-routing run records true weights if a weighted ranking is wanted.
-    if (t->routing != nullptr && layer >= 0 && layer < 48) {
+    if (t->routing != nullptr && layer >= 0 && layer < strata::geo::kLayers) {
         for (int64_t tok = 0; tok < n_tok; ++tok) {
             const int32_t rec[2] = {(int32_t) layer, (int32_t) k};
             std::fwrite(rec, sizeof rec, 1, t->routing);
@@ -2725,7 +2725,7 @@ static double ple_direct_rows_per_s(strata::kernels::PleTable& t) {
     if (n < 4096) return -1.0;
     constexpr size_t kTok = 4;   // 64 rows a batch
     std::vector<uint32_t> rows(kTok * 16);
-    std::vector<float> out(kTok * 2560);
+    std::vector<float> out(kTok * strata::geo::kN);
     uint64_t x = 0x9E3779B97F4A7C15ull ^ n;
     const auto t0 = std::chrono::steady_clock::now();
     uint64_t done = 0;
@@ -3437,6 +3437,13 @@ int main(int argc, char** argv) {
         }
         }
     }
+    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's)
+    if (strata::geo::kQwen4 && (!o.mtp.empty() || o.draft == "dflash2")) {
+        std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
+                             "yet: decoding without drafting\n");
+        o.mtp.clear();
+        o.draft.clear();
+    }
 #if defined(SAGUARO_USE_HIP)
     {   // gfx1151 (Strix Halo): the switches that are exact there are on by default (strata/core/arch_defaults.hpp); before
         // any engine code reads its switches (they are read at first use), and the user's own settings are kept
@@ -4120,7 +4127,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0;
+        const strata::core::ModelGeometry g0 = strata::core::kCompiledGeometry;   // (the build's shape: 48 x 512, or 40 x 256)
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;

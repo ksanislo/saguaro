@@ -1,5 +1,6 @@
 // src/core/verify.cpp - see include/strata/core/verify.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "strata/core/batch_rows.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -811,7 +812,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: " + why + " (the verify window reproduces the default native decode path)";
         return false;
     }
-    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != 10 || g.ssm_state_size != 128 ||
+    if (!strata::kernels::fused_gr_supported(g.n_embd, g.hc, g.hc_lr) || ss.k != strata::geo::kTopK || g.ssm_state_size != 128 ||
         g.ssm_d_conv != 4) {
         err = "verify: geometry differs from the artifact's";
         return false;
@@ -2040,7 +2041,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         trv.stats = hits_.turbo_stats;
         trv.layer = (int32_t) l;
         trv.n_expert = (int32_t) g.n_expert;
-        const bool nat = native_router_enabled() && NE == 512 && K == 10;
+        const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
         if (dec_batch && n > 1 && w_router != nullptr && nat) {
             try {
                 if (w_sgi != nullptr)
@@ -2050,7 +2051,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
+                native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(SAGUARO_HIP_GFX906)
         } else if (dec_batch) {
@@ -2080,7 +2081,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // SAGUARO_ROUTE_PRIOR=lambda (opt-in, changes the output): the top-10 picked again with a logit bonus for the
         // resident experts; the weights stay the router's (route_prior.cu)
         static const float route_prior = [] { const char* v = std::getenv("SAGUARO_ROUTE_PRIOR"); return v ? (float) std::atof(v) : 0.0f; }();
-        if (route_prior > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr)
+        if (route_prior > 0.0f && native_router_geo_fits(NE, K) && hits_.d_res != nullptr)
             route_prior_top10(logits_ + tb * NE, hits_.d_res + l * g.n_expert, route_prior, ids_ + tb * K, w_ + tb * K, n, cs);
         if (route_resident_cfg().margin > 0.0f && NE == 512 && K == 10 && hits_.d_res != nullptr) {
             // SAGUARO_ROUTE_RESIDENT: after the router, before the plan/doorbell read ids_/w_ (opt-in, changes the output)

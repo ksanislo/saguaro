@@ -10,6 +10,7 @@
 #                                         An arch below 75 needs a CUDA 12.x toolkit: CUDA 13 dropped Pascal (sm_6x)
 #                                         and Volta (sm_70), and the script refuses that pair with the reason and where
 #                                         to get 12.x, instead of letting nvcc fail mid-compile.
+#   --geo qwen4                           build for Qwen4-35B-A3B's sizes (-DSAGUARO_GEO_QWEN4=ON): <dir>/saguaro-qfn-qwen4
 #                                         A CUDA 12.x toolkit whose supported g++ is older than the PC's default g++
 #                                         builds with g++-<cap> (the setup's table, saguaro.cuda_gcc_max), or names
 #                                         the package to install when that g++ is missing.
@@ -20,18 +21,25 @@
 # NATIVE (-DSAGUARO_PORTABLE=OFF: its default ON forces AVX2/FMA/F16C/BMI2, which this Ivy Bridge host lacks - review 11-18).
 set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd); S=$R/engines/qfn
-B=; CUDA=/usr/local/cuda-13.1; ARCH=75
+B=; CUDA=/usr/local/cuda-13.1; ARCH=75; GEO=
 while [ $# -gt 0 ]; do
   case "$1" in
     --cuda)  CUDA=${2:?--cuda takes the toolkit folder or its nvcc}; shift 2 ;;
     --cuda=*) CUDA=${1#--cuda=}; shift ;;
     --arch)  ARCH=${2:?--arch takes the CUDA architectures, e.g. 61 or 75}; shift 2 ;;
     --arch=*) ARCH=${1#--arch=}; shift ;;
-    -h|--help) echo "usage: tools/qfn/build.sh <build dir> [--cuda <toolkit folder or nvcc>] [--arch <list>]   (VISION=1 also builds the picture reader)"; exit 0 ;;
+    --geo)   GEO=${2:?--geo takes qwen4}; shift 2 ;;
+    --geo=*) GEO=${1#--geo=}; shift ;;
+    -h|--help) echo "usage: tools/qfn/build.sh <build dir> [--cuda <toolkit folder or nvcc>] [--arch <list>] [--geo qwen4]   (VISION=1 also builds the picture reader)"; exit 0 ;;
     *) if [ -n "$B" ]; then echo "usage: tools/qfn/build.sh <build dir> [--cuda ...] [--arch ...] (build dir given twice: $B and $1)"; exit 1; fi; B=$1; shift ;;
   esac
 done
 B=${B:?build dir}
+case "$GEO" in
+  '') EXE=saguaro-qfn; GEOFLAG= ;;
+  qwen4) EXE=saguaro-qfn-qwen4; GEOFLAG=-DSAGUARO_GEO_QWEN4=ON ;;
+  *) echo "--geo: '$GEO' is not a compiled geometry (qwen4)"; exit 1 ;;
+esac
 ARCH=${ARCH// /}   # (the setup's --cuda-arch accepts "61, 70"; a space here would split the unquoted $ARCHS in the cmake lines below into a malformed -D and a stray argument)
 GGML=${QFN_GGML_DIR:-$R/third_party/llama.cpp}   # (llama.cpp 3cf03257f, the pin of both trees; the setup fetches it there)
 case "$CUDA" in
@@ -84,9 +92,9 @@ cmake -S $S -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$NVC
   -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DSAGUARO_ENABLE_CUDA=ON -DSAGUARO_ISA_FLOOR=avx -DSAGUARO_BUILD_DSV41=ON \
   -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=$GGML \
   -DSAGUARO_MMQ_TAB=ON -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k;q5_k;q5_1;q8_0" \
-  ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} > $B.cmake.log 2>&1
+  ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} $GEOFLAG > $B.cmake.log 2>&1
 nice -n 5 ninja -C $B ${QFN_TARGETS:-strata strata_kq strata_kq_tab} > $B.build.log 2>&1 || { tail -30 $B.build.log; exit 1; }
-[ -e $B/saguaro-qfn ] || { echo "ninja left no $B/saguaro-qfn"; exit 1; }
+[ -e $B/$EXE ] || { echo "ninja left no $B/$EXE"; exit 1; }
 if [ "${VISION:-0}" = 1 ]; then
   cmake -G Ninja -S $S/tools/vision -B $B-vision -DCMAKE_BUILD_TYPE=Release -DLLAMA_DIR=$GGML -DSAGUARO_VISION_CUDA=ON -DSAGUARO_PORTABLE=OFF \
     -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DCMAKE_CUDA_COMPILER=$NVCC ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} > $B-vision.cmake.log 2>&1

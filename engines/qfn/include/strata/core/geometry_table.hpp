@@ -27,25 +27,7 @@ namespace strata::core {
 enum class GeometryPath { Compiled, Runtime, Refused };
 
 inline const char* geometry_path_name(GeometryPath p) {
-    return p == GeometryPath::Compiled ? "compiled (Flash-Next engine)" : p == GeometryPath::Runtime ? "runtime (q36 driver)" : "refused";
-}
-
-/// Qwen4-35B-A3B as the transformers config (PR 51678) and llama.cpp (PR 33626, 40 layers -> 35B_A3B) give it.
-constexpr ModelGeometry qwen4_35b_a3b() {
-    ModelGeometry g;
-    g.n_embd = 2048;
-    g.n_layers = 40;
-    g.ssm_k_heads = 16;
-    g.ssm_v_heads = 32;
-    g.ssm_value_dim = 128 * 32;
-    g.ssm_conv_channels = 2 * 128 * 16 + 128 * 32;
-    g.n_head = 16;
-    g.n_head_kv = 2;
-    g.idx_q_heads = 4;      // Qwen4MoeTextConfig.indexer_n_heads (the dense config says 16)
-    g.idx_key_dim = 256;
-    g.n_ff = g.n_ff_shexp = 512;
-    g.n_ple_layers = 0;
-    return g;
+    return p == GeometryPath::Compiled ? (geo::kQwen4 ? "compiled (Qwen4-35B-A3B engine)" : "compiled (Flash-Next engine)") : p == GeometryPath::Runtime ? "runtime (q36 driver)" : "refused";
 }
 
 /// Qwen3.6-35B-A3B (qwen35moe): the runtime driver's first model; listed so one table names every shape we run.
@@ -57,6 +39,8 @@ constexpr ModelGeometry qwen36_35b_a3b() {
     g.n_expert = 256;
     g.n_expert_used = 8;
     g.n_mtp_layers = 1;
+    g.n_ple_layers = 0;
+    g.ple_dim = 160;
     return g;
 }
 
@@ -77,10 +61,12 @@ struct GeometryRow {
 
 /// The known shapes.  The expert count, top-k and vocabulary are free in every row (pruned variants); a new
 /// runtime row needs no rebuild, a new compiled row is a second kernel build (not offered yet).
+/// The Qwen4 build (SAGUARO_GEO_QWEN4, saguaro-qfn-qwen4) compiles Qwen4-35B-A3B and runs Flash-Next on the runtime path.
+inline constexpr GeometryPath kFlashNextPath = geo::kQwen4 ? GeometryPath::Runtime : GeometryPath::Compiled;
 inline constexpr GeometryRow kGeometryRows[] = {
-    {"Qwen3.8-Flash-Next / Qwen4 at Flash-Next's size", GeometryPath::Compiled, kCompiledGeometry},
-    {"Qwen4 at Flash-Next's size, indexer 16 x 256", GeometryPath::Compiled, qwen4_flash_wide_indexer()},
-    {"Qwen4-35B-A3B", GeometryPath::Runtime, qwen4_35b_a3b()},
+    {"Qwen3.8-Flash-Next / Qwen4 at Flash-Next's size", kFlashNextPath, ModelGeometry{}},
+    {"Qwen4 at Flash-Next's size, indexer 16 x 256", kFlashNextPath, qwen4_flash_wide_indexer()},
+    {"Qwen4-35B-A3B", geo::kQwen4 ? GeometryPath::Compiled : GeometryPath::Runtime, qwen4_35b_a3b()},
     {"Qwen3.6-35B-A3B", GeometryPath::Runtime, qwen36_35b_a3b()},
 };
 

@@ -21,7 +21,16 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;          // head_dim
-constexpr int G = 12;            // query heads per KV head (24 / 2)
+// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; 8 for Qwen4-35B-A3B (16 / 2)
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (24 / 2; Qwen4 16 / 2)
+static_assert(G % 4 == 0 && G <= 16, "the cell-major folds read G / 4 float4; reduce12 holds up to 16 heads");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
@@ -91,7 +100,31 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
 // Exact-intent score reduce-scatter: the same butterfly pairs as twelve warp_sum calls,
 // with 16 shuffle exchanges instead of 60. Used only by the opt-in gfx906 INT8
 // query-swizzled specialization; softmax, value accumulation and merge are unchanged.
+// G = 8: heads 0..7 only, 9 exchanges (16 -> 8 -> 4 halving, then 2 and 1): each sum the same tree as warp_sum's, so
+// bit for bit the 16-head version with part[8..15] zero; 4 lanes (l .. l^3) per head (kRedOwn).
+template <class X> __device__ __forceinline__ float reduce8_x(const float (&part)[16], int lane, X xch) {
+    float r4[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const bool hi = (lane & 16) != 0;
+        r4[i] = (hi ? part[i + 4] : part[i]) + xch(hi ? part[i] : part[i + 4], 16);
+    }
+    float r2[2];
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const bool hi = (lane & 8) != 0;
+        r2[i] = (hi ? r4[i + 2] : r4[i]) + xch(hi ? r4[i] : r4[i + 2], 8);
+    }
+    const bool hi4 = (lane & 4) != 0;
+    float r1 = (hi4 ? r2[1] : r2[0]) + xch(hi4 ? r2[0] : r2[1], 4);
+    r1 = r1 + xch(r1, 2);
+    return r1 + xch(r1, 1);
+}
+constexpr int kRedOwn = G == 8 ? 3 : 1;   // the lanes that agree on a reduced head: (lane & kRedOwn) == 0 writes it
+static_assert(G == 8 || G == 12, "the reduce-scatters are written for 8 (reduce8_x) and 12 heads (16-slot)");
 __device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int lane) {
+    if constexpr (G == 8)
+        return reduce8_x(part, lane, [](float v, int o) { return __shfl_xor_sync(0xffffffffu, v, o); });
     float r8[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -115,6 +148,7 @@ __device__ __forceinline__ float reduce12_gfx906(const float (&part)[16], int la
     return r1 + __shfl_xor_sync(0xffffffffu, r1, 1);
 }
 __device__ __forceinline__ int reduce12_head_of_lane(int lane) {
+    if constexpr (G == 8) return ((lane >> 4) & 1) * 4 + ((lane >> 3) & 1) * 2 + ((lane >> 2) & 1);
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
@@ -210,7 +244,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
-        if constexpr (REDUCE12) {
+        // G = 8: every kernel takes the reduce-scatter (9 exchanges for 8 warp_sums' 40, the same bits)
+        if constexpr (REDUCE12 || G == 8) {
         float k8[8];
         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
         float part[16];
@@ -227,7 +262,7 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
         for (int h = G; h < 16; ++h) part[h] = 0.0f;
         const float score = reduce12_gfx906(part, lane);
         const int head = reduce12_head_of_lane(lane);
-        if ((lane & 1) == 0 && head < G) sp[head][c] = score * scale;
+        if ((lane & kRedOwn) == 0 && head < G) sp[head][c] = score * scale;
         } else {
         float k8[8];
         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
@@ -404,7 +439,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         for (int h = G; h < 16; ++h) part[h] = 0.0f;
         const float score = reduce12_gfx906(part, lane);
         const int head = reduce12_head_of_lane(lane);
-        if ((lane & 1) == 0 && head < G) spt[c][head] = score * scale;
+        if ((lane & kRedOwn) == 0 && head < G) spt[c][head] = score * scale;
     }
     __syncthreads();
     for (int h = warp; h < G; h += WARPS) {
@@ -425,10 +460,19 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
+#if SAGUARO_QSA_G == 12
         const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
         const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
         const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
         const float pr[G] = {p0.x, p0.y, p0.z, p0.w, p1.x, p1.y, p1.z, p1.w, p2.x, p2.y, p2.z, p2.w};
+#else
+        float pr[G];
+#pragma unroll
+        for (int i = 0; i < G / 4; ++i) {   // G / 4 broadcast float4
+            const float4 pq = *reinterpret_cast<const float4*>(&spt[c][4 * i]);
+            pr[4 * i] = pq.x; pr[4 * i + 1] = pq.y; pr[4 * i + 2] = pq.z; pr[4 * i + 3] = pq.w;
+        }
+#endif
 #pragma unroll
         for (int h = 0; h < G; ++h) acc[h] = fmaf(pr[h], v, acc[h]);
     }
@@ -503,6 +547,18 @@ template <bool DPP> __device__ __forceinline__ float warp_max_x(float v) {
 // every output adds the same two operands at every level, so each sum is bit for bit warp_sum's (float add commutes),
 // for 16 shuffles instead of 12 x 5.  Lane l ends holding head head_of_lane(l); lanes l and l^1 agree.
 template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part)[16], int lane) {
+    if constexpr (G == 8) {
+        auto xch = [](float v, int o) {   // shfl_x needs M as a template argument
+            switch (o) {
+                case 16: return shfl_x<DPP, 16>(v);
+                case 8: return shfl_x<DPP, 8>(v);
+                case 4: return shfl_x<DPP, 4>(v);
+                case 2: return shfl_x<DPP, 2>(v);
+                default: return shfl_x<DPP, 1>(v);
+            }
+        };
+        return reduce8_x(part, lane, xch);
+    }
     float r8[8];
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
@@ -526,6 +582,7 @@ template <bool DPP> __device__ __forceinline__ float reduce12(const float (&part
     return r1 + shfl_x<DPP, 1>(r1);
 }
 __device__ __forceinline__ int head_of_lane(int lane) {
+    if constexpr (G == 8) return reduce12_head_of_lane(lane);
     return ((lane >> 4) & 1) * 8 + ((lane >> 3) & 1) * 4 + ((lane >> 2) & 1) * 2 + ((lane >> 1) & 1);
 }
 
@@ -628,7 +685,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 #pragma unroll
                 for (int h = G; h < 16; ++h) pp[j][h] = 0.0f;
                 const float sj = reduce12<DPP_>(pp[j], lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
+                if ((lane & kRedOwn) == 0 && hd < G) sp[hd][cc[j]] = sj * scale;
             }
         } else {
             for (int k = 0; k < NC; ++k) {   // a masked or out-of-range cell in the group: one cell at a time
@@ -650,7 +707,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
 #pragma unroll
                 for (int h = G; h < 16; ++h) part[h] = 0.0f;
                 const float s = reduce12<DPP_>(part, lane);
-                if ((lane & 1) == 0 && hd < G) sp[hd][c] = s * scale;
+                if ((lane & kRedOwn) == 0 && hd < G) sp[hd][c] = s * scale;
             }
         }
     }
@@ -673,6 +730,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
+#if SAGUARO_QSA_G == 12
     const auto fold = [&](int c, float v) {
         const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
         const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
@@ -683,6 +741,17 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
         acc[8] = fmaf(w2.x, v, acc[8]);  acc[9] = fmaf(w2.y, v, acc[9]);
         acc[10] = fmaf(w2.z, v, acc[10]); acc[11] = fmaf(w2.w, v, acc[11]);
     };
+#else
+    const auto fold = [&](int c, float v) {   // G / 4 float4 (Qwen4: 2)
+        const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
+#pragma unroll
+        for (int i = 0; i < G / 4; ++i) {
+            const float4 w = w4[i];
+            acc[4 * i] = fmaf(w.x, v, acc[4 * i]);         acc[4 * i + 1] = fmaf(w.y, v, acc[4 * i + 1]);
+            acc[4 * i + 2] = fmaf(w.z, v, acc[4 * i + 2]); acc[4 * i + 3] = fmaf(w.w, v, acc[4 * i + 3]);
+        }
+    };
+#endif
     int c = 0;
     // four cells at a time with their V loads issued together (the loop was one dependent load chain per cell);
     // a group holding a masked cell (page -1, rare) leaves this loop and the scalar one below finishes the chunk.

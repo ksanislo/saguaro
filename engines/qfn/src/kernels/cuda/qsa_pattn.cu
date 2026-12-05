@@ -54,7 +54,16 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-constexpr int G = 12;
+// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; Qwen4-35B-A3B 8
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+constexpr int G = SAGUARO_QSA_G;
+static_assert(G == 12 || G == 8, "score_chunk_x's reduce-scatter is written for 12 and 8 heads");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
               G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
               "qsa_pattn is compiled for core/geometry.hpp");
@@ -131,10 +140,18 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // so every score is reduce12's bit for bit.  A pair with an absent / masked cell runs the same code on row 0's staged
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
+#if SAGUARO_QSA_G == 12
 __device__ __forceinline__ int px_head(int i, int lane) {
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
     return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
 }
+#else
+// 8 heads: P_L(i) = 4 ((i / 4) ^ b3) + ((i % 4 + 2 b2) % 4); levels 8 / 4 halve the slots, 2 / 1 as above
+__device__ __forceinline__ int px_head(int i, int lane) {
+    const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
+    return 4 * ((i / 4) ^ b3) + ((i % 4 + 2 * b2) % 4);
+}
+#endif
 __device__ __forceinline__ void load_q_perm(const float* __restrict__ qh, int lane, float4 (&qa)[G], float4 (&qb)[G]) {
 #pragma unroll
     for (int i = 0; i < G; ++i) {
@@ -158,8 +175,12 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
                                               int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
+#if SAGUARO_QSA_G == 12
     const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
     const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
+#else
+    const int h0 = 4 * ((lane >> 3) & 1) + 2 * ((lane >> 2) & 1) + (h2 ? 1 : 0);
+#endif
 #pragma unroll UNR
     for (int i = 0; i < CHUNK / WARPS; i += 2) {
         const int ca = warp + WARPS * i, cb = warp + WARPS * (i + 1);
@@ -180,6 +201,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
+#if SAGUARO_QSA_G == 12
         float r6[6];
 #pragma unroll
         for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
@@ -195,6 +217,18 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
             sp[h0][c1] = o0 * scale;
             if (!h2) sp[h1][c1] = o1 * scale;
         }
+#else
+        float r4[4];
+#pragma unroll
+        for (int s = 0; s < 4; ++s) r4[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 4], 8);
+        float r2[2];
+#pragma unroll
+        for (int s = 0; s < 2; ++s) r2[s] = r4[s] + __shfl_xor_sync(0xffffffffu, r4[s + 2], 4);
+        const float x0 = (h2 ? r2[1] : r2[0]) + __shfl_xor_sync(0xffffffffu, h2 ? r2[0] : r2[1], 2);
+        const float o0 = x0 + __shfl_xor_sync(0xffffffffu, x0, 1);
+        const bool vmine = h16 ? vb : va;
+        if (even && vmine) sp[h0][c1] = o0 * scale;   // head 4 b3 + 2 b2 + b1
+#endif
         if (lane < G) {
             if (!va) sp[lane][ca] = -FLT_MAX;
             if (!vb) sp[lane][cb] = -FLT_MAX;
@@ -318,8 +352,13 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
+#if SAGUARO_QSA_G == 12
             const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
             const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
+#else
+            const float4 w0 = w4[0], w1 = w4[1];
+            const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w};
+#endif
 #pragma unroll
             for (int h = 0; h < G; ++h) {
                 a[0][h] = fmaf(ww[h], v0, a[0][h]);

@@ -33,7 +33,7 @@
 
 namespace strata::kernels {
 namespace {
-constexpr int N = 2560, H = 4, D = N * H, HISTORY = 9;
+constexpr int N = strata::geo::kN, H = strata::geo::kHC, D = N * H, HISTORY = 9;   // N 2560 (Qwen4 2048)
 static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
@@ -42,11 +42,14 @@ __device__ float warp_sum(float x) {
 __global__ void gate_kernel(const float* key, const float* query, float* gate, float scale) {
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
+    // Qwen4 (N 2048 = 4 x 512): only the four slots that hold columns load; slots 4..7 stay the 0 they add
+    constexpr int JN = strata::geo::kQwen4 ? N / 512 : 8;
+    static_assert(N <= 8 * 512 && (!strata::geo::kQwen4 || N % 512 == 0), "gate_kernel: eight 512-column slots");
     float sums[8] = {};
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
+    for (int j = 0; j < JN; ++j) {
         const int d = threadIdx.x + j * 512;
-        const float p = d < N ? __fmul_rn(key[blockIdx.x * N + d], query[blockIdx.x * N + d]) : 0.0f;
+        const float p = (JN * 512 == N || d < N) ? __fmul_rn(key[blockIdx.x * N + d], query[blockIdx.x * N + d]) : 0.0f;
         sums[j] += p;
     }
     float sum = 0;
@@ -97,7 +100,7 @@ __device__ float norm_warp_sum(float value) {
 }
 __global__ void rms_rep_kernel(const float* __restrict__ input, const float* __restrict__ gamma,
                                float* __restrict__ output) {
-    constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 2560 columns
+    constexpr int BlockSize = 1024;             // native_gr_rms_norm_weighted's choice for 1024+ columns (2560 / 2048)
     const int tid = threadIdx.x;
     const size_t row_offset = size_t(blockIdx.x) * N;
     input += row_offset;

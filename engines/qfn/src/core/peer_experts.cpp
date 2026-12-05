@@ -1,5 +1,6 @@
 // src/core/peer_experts.cpp - see include/strata/core/peer_experts.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "strata/core/peer_experts.hpp"
 
 #include "strata/core/device.hpp"   // primary_device() (SAGUARO_PRIMARY_DEVICE)
@@ -27,7 +28,7 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * 10;   // entries per layer: MAXT tokens x top-10
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kTopK;   // entries per layer: MAXT tokens x top-K
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];

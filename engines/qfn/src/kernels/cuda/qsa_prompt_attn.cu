@@ -25,7 +25,21 @@ namespace strata::kernels {
 namespace {
 
 constexpr int HD = 256;           // head_dim
-constexpr int G = 12;             // query heads per KV head
+// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; the mma tiles pad the heads to 16 rows
+#if !defined(SAGUARO_QSA_G)
+#if defined(SAGUARO_GEO_QWEN4)
+#define SAGUARO_QSA_G 8
+#else
+#define SAGUARO_QSA_G 12
+#endif
+#endif
+constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (Qwen4: 8, rows 8..15 of each tile are zero pad)
+static_assert(G >= 1 && G <= 16, "the prompt kernels hold the heads in two 8-row mma blocks");
+// G = 8 (Qwen4): an m16 tile holds the 8 heads' FP16 hi halves in rows 0..7 and their lo halves in rows 8..15, so a
+// q.k / p.v step is one MMA instead of two (INT8 v3: two instead of three); QR the head rows kept in shared memory
+constexpr bool kHL = G == 8;
+constexpr int QR = kHL ? 8 : 16;
+static_assert(G == 8 || G == 12, "the prompt kernels are written for 12 heads (two padded 8-row blocks) or 8 (hi/lo tile)");
 static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
 #ifndef D1_CH
 #define D1_CH 32
@@ -82,6 +96,21 @@ __device__ __forceinline__ uint32_t pack_h2(float lo_k, float hi_k) {   // eleme
     return *reinterpret_cast<uint32_t*>(&h);
 }
 
+// G = 8 (kHL): p.v's A fragment of cells cA, cA + 1 / cB, cB + 1 (p rows of stride ld, times the cells' w) - row
+// gid's FP16 hi half in rows 0..7, its lo half in rows 8..15: one MMA
+__device__ __forceinline__ void pv_frags_hl(const float* P, int ld, int gid, int cA, int cB, float w0, float w1,
+                                            float w2, float w3, uint32_t* ah) {
+    const float* r0 = P + (size_t) gid * ld;
+    const float p00 = r0[cA] * w0, p01 = r0[cA + 1] * w1;
+    const float p02 = r0[cB] * w2, p03 = r0[cB + 1] * w3;
+    ah[0] = pack_h2(p00, p01);
+    ah[2] = pack_h2(p02, p03);
+    const __half2* h = reinterpret_cast<const __half2*>(ah);
+    float2 f;
+    f = __half22float2(h[0]); ah[1] = pack_h2(p00 - f.x, p01 - f.y);
+    f = __half22float2(h[2]); ah[3] = pack_h2(p02 - f.x, p03 - f.y);
+}
+
 // KV_MODE 1: int8 codes + fp16 scale per 64 values. KV_MODE 0: fp16 values (scales 1).
 // KV_MODE 3 (hybrid K8V4): K as mode 1, V as mode 0 - the row's q4_0 blocks are dequantized to fp16 at
 // gather, so everything downstream of the load is the mode-0 V path; the caller un-rotates the output.
@@ -95,8 +124,8 @@ struct Smem {
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;   // elements; 16-byte aligned rows, banks spread
     static constexpr int VROW = (KV_MODE == 1 || KV_MODE == 4) ? HD + 16 : HD + 8;
     static constexpr int NG = KV_MODE == 4 ? HD / QK4_0 : 4;      // scale groups per row (q4_0: 8 of 32, else 4 of 64)
-    __half qh[16][QS];
-    __half ql[16][QS];
+    __half qh[QR][QS];
+    __half ql[QR][QS];
     // int8 K/V (mode 1): K is read only by the scores and V only by p.v, so they share one buffer - V is stored over K
     // after the scores (prompt_attn_kernel).  37.9 -> 29.2 KB: two blocks fit an SM's 64 KB on Turing instead of one.
     struct Rows { KElem k[CH][KROW]; VElem v[CH][VROW]; };
@@ -104,7 +133,7 @@ struct Smem {
     typename std::conditional<KV_MODE == 1 && PF, SharedRows, Rows>::type kv;
     float ks[CH][NG];
     float vs[CH][NG];
-    float s[16][CH + 1];
+    float s[QR][CH + 1];
     float qmax[THREADS / 32];
     float alpha[16];
     float lsum[16];
@@ -141,7 +170,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int i = t; i < 16 * HD; i += THREADS) {
+    for (int i = t; i < QR * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
@@ -325,6 +354,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 for (int kk = 0; kk < KPG; ++kk) {
                     const int k0 = (g * KPG + kk) * 16;
                     uint32_t ah[4], al[4], b[2];
+                    if constexpr (kHL) {   // rows gid: hi, rows gid + 8: the same head's lo half
+                        ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
+                        ah[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig]);
+                        ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
+                        ah[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
+                    } else {
                     ah[0] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig]);
                     ah[1] = *reinterpret_cast<const uint32_t*>(&S.qh[gid + 8][k0 + 2 * tig]);
                     ah[2] = *reinterpret_cast<const uint32_t*>(&S.qh[gid][k0 + 2 * tig + 8]);
@@ -333,6 +368,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     al[1] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig]);
                     al[2] = *reinterpret_cast<const uint32_t*>(&S.ql[gid][k0 + 2 * tig + 8]);
                     al[3] = *reinterpret_cast<const uint32_t*>(&S.ql[gid + 8][k0 + 2 * tig + 8]);
+                    }
                     if constexpr (KV_MODE != 0) {   // modes 1 and 3: the K side is INT8 codes
                         b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig]));
                         b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(&S.kv.k[cb + gid][k0 + 2 * tig + 8]));
@@ -342,9 +378,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     }
                     mma16816(tg, ah, b);
 #ifndef D1_NO_QLO
-                    mma16816(tg, al, b);
+                    if constexpr (!kHL) mma16816(tg, al, b);
 #endif
                 }
+                if constexpr (kHL) { tg[0] += tg[2]; tg[1] += tg[3]; }   // hi + lo
                 const float s0 = S.ks[cb + 2 * tig][g], s1 = S.ks[cb + 2 * tig + 1][g];
                 sc[0] = fmaf(tg[0], s0, sc[0]);
                 sc[1] = fmaf(tg[1], s1, sc[1]);
@@ -354,8 +391,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             const int c = cb + 2 * tig;
             S.s[gid][c] = c < nh ? sc[0] * qdown : -INFINITY;
             S.s[gid][c + 1] = c + 1 < nh ? sc[1] * qdown : -INFINITY;
+            if constexpr (!kHL) {
             S.s[gid + 8][c] = c < nh ? sc[2] * qdown : -INFINITY;
             S.s[gid + 8][c + 1] = c + 1 < nh ? sc[3] * qdown : -INFINITY;
+            }
         }
         __syncthreads();
         if constexpr (PREFETCH) {   // the scores are done with K: V goes over it (read after the softmax's barrier)
@@ -366,8 +405,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
             }
             if (c0 + CH < n) fetch(c0 + CH);   // the next chunk's rows, in flight while this one finishes
         }
-        // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
-        {
+        // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp); G = 8: warps 0-1
+        if (!kHL || t < G * 8) {
             constexpr int PER = CH / 8;
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
@@ -420,11 +459,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.vs[cA][vg] * vup, w1 = S.vs[cA + 1][vg] * vup, w2 = S.vs[cB][vg] * vup,
                             w3 = S.vs[cB + 1][vg] * vup;
+                uint32_t ah[4], al[4];
+                if constexpr (kHL) {
+                    pv_frags_hl(&S.s[0][0], CH + 1, gid, cA, cB, w0, w1, w2, w3, ah);
+                    (void) al;
+                } else {
                 const float p00 = S.s[gid][cA] * w0, p01 = S.s[gid][cA + 1] * w1;
                 const float p10 = S.s[gid + 8][cA] * w0, p11 = S.s[gid + 8][cA + 1] * w1;
                 const float p02 = S.s[gid][cB] * w2, p03 = S.s[gid][cB + 1] * w3;
                 const float p12 = S.s[gid + 8][cB] * w2, p13 = S.s[gid + 8][cB + 1] * w3;
-                uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
@@ -436,6 +479,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     f = __half22float2(h[1]); al[1] = pack_h2(p10 - f.x, p11 - f.y);
                     f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
                     f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
+                }
                 }
 #pragma unroll
                 for (int jj = 0; jj < JPG; ++jj) {
@@ -455,12 +499,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
                     }
                     mma16816(tmp[j], ah, b);
 #ifndef D1_NO_PLO
-                    mma16816(tmp[j], al, b);
+                    if constexpr (!kHL) mma16816(tmp[j], al, b);
 #endif
                 }
             }
             }
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            const float a0 = S.alpha[gid], a1 = kHL ? a0 : S.alpha[gid + 8];   // G = 8: acc[j][2..3] is row gid's lo half
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 const float vdown = vdown_g[j / JPG];
@@ -474,6 +518,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_kernel(const float* __res
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (kHL) {   // the hi and lo halves' sums
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { acc[j][0] += acc[j][2]; acc[j][1] += acc[j][3]; }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = warp * 64 + j * 8 + 2 * tig;
@@ -492,8 +540,8 @@ constexpr int CH2 = 32;
 struct Smem2 {
     int8_t kv[2][4][2][CH2][64];   // stage, warp, K/V, cell, 64 dims in 16-byte pieces XOR-swizzled by the cell
     float sc[2][4][2][CH2];        // stage, warp, K/V scale of the cell for the warp's group
-    float part[4][16][CH2 + 1];    // q.k per dim group
-    float p[16][CH2 + 1];
+    float part[4][QR][CH2 + 1];    // q.k per dim group
+    float p[QR][CH2 + 1];
     float qmax[4];
     float alpha[16];
     float lsum[16];
@@ -506,7 +554,7 @@ struct Smem2 {
 struct Smem2T {
     int8_t kv[1][4][2][CH2][64];
     float sc[1][4][2][CH2];
-    float p[16][CH2 + 1];
+    float p[QR][CH2 + 1];
     float qmax[4];
     float alpha[16];
     float lsum[16];
@@ -588,6 +636,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
             qh[kk][r] = *reinterpret_cast<const uint32_t*>(&hi);
             ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
         }
+        if constexpr (kHL) { qh[kk][1] = ql[kk][0]; qh[kk][3] = ql[kk][2]; }   // rows gid + 8: row gid's lo half
     }
 
     // the chunk pipeline: cells two chunks ahead, their pool rows one chunk ahead, the data (cp.async) one ahead
@@ -671,27 +720,32 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                 b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig)));
                 b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig + 8)));
                 mma16816(tg, qh[kk], b);
-                mma16816(tg, ql[kk], b);
+                if constexpr (!kHL) mma16816(tg, ql[kk], b);
             }
+            if constexpr (kHL) { tg[0] += tg[2]; tg[1] += tg[3]; }   // hi + lo
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[st][warp][0][c], s1 = S.sc[st][warp][0][c + 1];
 #if STRATA_PA_SM80
             S.part[warp][gid][c] = tg[0] * s0;
             S.part[warp][gid][c + 1] = tg[1] * s1;
+            if constexpr (!kHL) {
             S.part[warp][gid + 8][c] = tg[2] * s0;
             S.part[warp][gid + 8][c + 1] = tg[3] * s1;
+            }
 #else
             __syncwarp();   // every lane has read the group's cells: their 512 bytes take its partials
             float* pp = reinterpret_cast<float*>(&S.kv[0][warp][0][0][0]) + nt * 128;
             pp[gid * 8 + 2 * tig] = tg[0] * s0;
             pp[gid * 8 + 2 * tig + 1] = tg[1] * s1;
+            if constexpr (!kHL) {
             pp[(gid + 8) * 8 + 2 * tig] = tg[2] * s0;
             pp[(gid + 8) * 8 + 2 * tig + 1] = tg[3] * s1;
+            }
 #endif
         }
         __syncthreads();
-        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
-        {
+        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread (G = 8: warps 0-1)
+        if (!kHL || t < G * 8) {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
 #pragma unroll
@@ -737,11 +791,15 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
                             w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
+                uint32_t ah[4], al[4];
+                if constexpr (kHL) {
+                    pv_frags_hl(&S.p[0][0], CH2 + 1, gid, cA, cB, w0, w1, w2, w3, ah);
+                    (void) al;
+                } else {
                 const float p00 = S.p[gid][cA] * w0, p01 = S.p[gid][cA + 1] * w1;
                 const float p10 = S.p[gid + 8][cA] * w0, p11 = S.p[gid + 8][cA + 1] * w1;
                 const float p02 = S.p[gid][cB] * w2, p03 = S.p[gid][cB + 1] * w3;
                 const float p12 = S.p[gid + 8][cB] * w2, p13 = S.p[gid + 8][cB + 1] * w3;
-                uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
@@ -754,6 +812,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                     f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
                     f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 }
+                }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = j * 8 + gid;
@@ -763,10 +822,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
                     b[0] = i8x2_to_h2(x0);
                     b[1] = i8x2_to_h2(x1);
                     mma16816(tmp[j], ah, b);
-                    mma16816(tmp[j], al, b);
+                    if constexpr (!kHL) mma16816(tmp[j], al, b);
                 }
             }
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            const float a0 = S.alpha[gid], a1 = kHL ? a0 : S.alpha[gid + 8];   // G = 8: acc[j][2..3] is row gid's lo half
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 acc[j][0] = fmaf(acc[j][0], a0, tmp[j][0] * vdown);
@@ -787,6 +846,10 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_i8_kernel(const float* __
     __syncthreads();
     const float l0 = S.lsum[gid], l1 = S.lsum[gid + 8];
     const float i0 = l0 > 0.0f ? 1.0f / l0 : 0.0f, i1 = l1 > 0.0f ? 1.0f / l1 : 0.0f;
+    if constexpr (kHL) {   // the hi and lo halves' sums
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { acc[j][0] += acc[j][2]; acc[j][1] += acc[j][3]; }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = dim0 + j * 8 + 2 * tig;
@@ -847,6 +910,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
             qh[kk][r] = *reinterpret_cast<const uint32_t*>(&hi);
             ql[kk][r] = *reinterpret_cast<const uint32_t*>(&lo);
         }
+        if constexpr (kHL) { qh[kk][1] = ql[kk][0]; qh[kk][3] = ql[kk][2]; }   // rows gid + 8: row gid's lo half
     }
 
     if (ci0 >= ci1) {   // an empty split: m = -inf, l = 0, acc = 0
@@ -908,18 +972,21 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
                 b[0] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig)));
                 b[1] = i8x2_to_h2(*reinterpret_cast<const uint16_t*>(K + swz(cell, kk * 16 + 2 * tig + 8)));
                 mma16816(tg, qh[kk], b);
-                mma16816(tg, ql[kk], b);
+                if constexpr (!kHL) mma16816(tg, ql[kk], b);
             }
+            if constexpr (kHL) { tg[0] += tg[2]; tg[1] += tg[3]; }   // hi + lo
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[st][warp][0][c], s1 = S.sc[st][warp][0][c + 1];
             S.part[warp][gid][c] = tg[0] * s0;
             S.part[warp][gid][c + 1] = tg[1] * s1;
+            if constexpr (!kHL) {
             S.part[warp][gid + 8][c] = tg[2] * s0;
             S.part[warp][gid + 8][c + 1] = tg[3] * s1;
+            }
         }
         __syncthreads();
-        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
-        {
+        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread (G = 8: warps 0-1)
+        if (!kHL || t < G * 8) {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
 #pragma unroll
@@ -965,11 +1032,15 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
                 const int cA = ks * 16 + 2 * tig, cB = cA + 8;
                 const float w0 = S.sc[st][warp][1][cA] * vup, w1 = S.sc[st][warp][1][cA + 1] * vup,
                             w2 = S.sc[st][warp][1][cB] * vup, w3 = S.sc[st][warp][1][cB + 1] * vup;
+                uint32_t ah[4], al[4];
+                if constexpr (kHL) {
+                    pv_frags_hl(&S.p[0][0], CH2 + 1, gid, cA, cB, w0, w1, w2, w3, ah);
+                    (void) al;
+                } else {
                 const float p00 = S.p[gid][cA] * w0, p01 = S.p[gid][cA + 1] * w1;
                 const float p10 = S.p[gid + 8][cA] * w0, p11 = S.p[gid + 8][cA + 1] * w1;
                 const float p02 = S.p[gid][cB] * w2, p03 = S.p[gid][cB + 1] * w3;
                 const float p12 = S.p[gid + 8][cB] * w2, p13 = S.p[gid + 8][cB + 1] * w3;
-                uint32_t ah[4], al[4];
                 ah[0] = pack_h2(p00, p01);
                 ah[1] = pack_h2(p10, p11);
                 ah[2] = pack_h2(p02, p03);
@@ -982,6 +1053,7 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
                     f = __half22float2(h[2]); al[2] = pack_h2(p02 - f.x, p03 - f.y);
                     f = __half22float2(h[3]); al[3] = pack_h2(p12 - f.x, p13 - f.y);
                 }
+                }
 #pragma unroll
                 for (int j = 0; j < 8; ++j) {
                     const int d = j * 8 + gid;
@@ -991,10 +1063,10 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
                     b[0] = i8x2_to_h2(x0);
                     b[1] = i8x2_to_h2(x1);
                     mma16816(tmp[j], ah, b);
-                    mma16816(tmp[j], al, b);
+                    if constexpr (!kHL) mma16816(tmp[j], al, b);
                 }
             }
-            const float a0 = S.alpha[gid], a1 = S.alpha[gid + 8];
+            const float a0 = S.alpha[gid], a1 = kHL ? a0 : S.alpha[gid + 8];   // G = 8: acc[j][2..3] is row gid's lo half
 #pragma unroll
             for (int j = 0; j < 8; ++j) {
                 acc[j][0] = fmaf(acc[j][0], a0, tmp[j][0] * vdown);
@@ -1011,6 +1083,10 @@ __global__ void __launch_bounds__(THREADS) decode_attn_i8_split_kernel(const flo
     }
     __syncthreads();
     // the split's unnormalized sums and each head row's maximum and sum (the merge rescales and divides)
+    if constexpr (kHL) {   // the hi and lo halves' sums
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { acc[j][0] += acc[j][2]; acc[j][1] += acc[j][3]; }
+    }
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int d = dim0 + j * 8 + 2 * tig;
@@ -1204,6 +1280,13 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 qa[1][ks][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
                 qa[2][ks][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
             }
+        if constexpr (kHL) {   // G = 8: rows gid + 8 of the signed MMA carry row gid's l part, the unsigned one's are zero
+#pragma unroll
+            for (int ks = 0; ks < 2; ++ks) {
+                qa[0][ks][1] = qa[1][ks][0]; qa[0][ks][3] = qa[1][ks][2];
+                qa[2][ks][1] = 0u; qa[2][ks][3] = 0u;
+            }
+        }
     }
 
     const int n_chunks = (n + CH2 - 1) / CH2;
@@ -1258,9 +1341,10 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 b[0] = *reinterpret_cast<const uint32_t*>(K + swz(cell, ks * 32 + tig * 4));
                 b[1] = *reinterpret_cast<const uint32_t*>(K + swz(cell, ks * 32 + 16 + tig * 4));
                 imma16832(ch, qa[0][ks], b);
-                imma16832(cl, qa[1][ks], b);
+                if constexpr (!kHL) imma16832(cl, qa[1][ks], b);
                 imma16832_us(cm, qa[2][ks], b);
             }
+            if constexpr (kHL) { cl[0] = ch[2]; cl[1] = ch[3]; }   // the same exact int32 sums as a third MMA's
             const int c = nt * 8 + 2 * tig;
             const float s0 = S.sc[warp][0][c], s1 = S.sc[warp][0][c + 1];
             S.part[warp][gid][c] = join3(ch[0], cl[0], cm[0]) * qinv[0] * s0;
@@ -1343,6 +1427,10 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                     pa[1][r] = pack4(ll[0], ll[1], ll[2], ll[3]);
                     pa[2][r] = pack4(mm[0], mm[1], mm[2], mm[3]);
                 }
+                if constexpr (kHL) {   // as q's: row gid's l part in rows gid + 8 of the signed MMA
+                    pa[0][1] = pa[1][0]; pa[0][3] = pa[1][2];
+                    pa[2][1] = 0u; pa[2][3] = 0u;
+                }
             }
             // B: this thread's 8 dims (gid * 8 .. + 7) of cells tig * 4 .. + 3 (b0) and 16 + tig * 4 .. + 3 (b1)
             uint32_t bv[2][8];   // [k half][dim j]
@@ -1367,7 +1455,8 @@ __global__ void __launch_bounds__(THREADS, 3) prompt_attn_i8v3_kernel(const floa
                 int ch[4] = {0, 0, 0, 0}, cl[4] = {0, 0, 0, 0}, cm[4] = {0, 0, 0, 0};
                 const uint32_t b[2] = {bv[0][j], bv[1][j]};
                 imma16832(ch, pa[0], b);
-                imma16832(cl, pa[1], b);
+                if constexpr (!kHL) imma16832(cl, pa[1], b);
+                else { cl[0] = ch[2]; cl[1] = ch[3]; }
                 imma16832_us(cm, pa[2], b);
                 acc[j][0] = fmaf(acc[j][0], a0, join3(ch[0], cl[0], cm[0]) * pinv[0]);
                 acc[j][1] = fmaf(acc[j][1], a0, join3(ch[1], cl[1], cm[1]) * pinv[0]);
@@ -1478,6 +1567,9 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
 #define STRATA_PA_VOLTA 0
 #endif
 
+// the 8-row blocks of heads: 12 heads take two (rows 12..15 zero), 8 heads one - the same products, bit for bit
+constexpr int RB70 = (G + 7) / 8;
+static_assert(RB70 * 8 <= QR && (RB70 == 1) == kHL, "the v70 row blocks fit the q / part / s rows kept");
 __device__ __forceinline__ void mma884(float* c, uint32_t a0, uint32_t a1, uint32_t b0, uint32_t b1) {
 #if STRATA_PA_VOLTA
     asm volatile("mma.sync.aligned.m8n8k4.row.col.f32.f16.f16.f32 {%0,%1,%2,%3,%4,%5,%6,%7}, {%8,%9}, {%10,%11}, "
@@ -1495,14 +1587,14 @@ struct Smem70 {
     using VElem = typename std::conditional<KV_MODE == 1, int8_t, __half>::type;
     static constexpr int KROW = KV_MODE == 0 ? HD + 8 : HD + 16;
     static constexpr int VROW = KV_MODE == 1 ? HD + 16 : HD + 8;
-    __half qh[16][QS];
-    __half ql[16][QS];
+    __half qh[QR][QS];
+    __half ql[QR][QS];
     KElem k[CH][KROW];
     VElem v[CH][VROW];
     float ks[CH][4];
     float vs[CH][4];
-    float part[4][16][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
-    float s[16][CH + 4];         // the chunk's probabilities
+    float part[4][QR][CH + 4];   // q.k per dim group (scaled by the cell's K scale)
+    float s[QR][CH + 4];         // the chunk's probabilities
     float qmax[THREADS / 32];
     float alpha[16];
     float lsum[16];
@@ -1541,7 +1633,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     int qe = 0;
     if (qm > 0.0f) frexpf(qm, &qe);                 // qm < 2^qe
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
-    for (int i = t; i < 16 * HD; i += THREADS) {
+    for (int i = t; i < QR * HD; i += THREADS) {
         const int h = i / HD, d = i % HD;
         const float x = h < G ? q[(size_t) h * HD + d] * qup : 0.0f;
         const __half hi = __float2half_rn(x);
@@ -1552,7 +1644,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
 
     float acc[2][2][8];
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
         for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1669,7 +1761,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
         {
             float tg[2][8], tgl[2][8];
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) tg[rb][i] = tgl[rb][i] = 0.0f;
             const int cell_b = qp * 8 + jj;
@@ -1687,7 +1779,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                     b1 = raw.y;
                 }
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RB70; ++rb) {
                     const uint2 ah = *reinterpret_cast<const uint2*>(&S.qh[rb * 8 + jj][d0]);
                     const uint2 al = *reinterpret_cast<const uint2*>(&S.ql[rb * 8 + jj][d0]);
                     mma884(tg[rb], ah.x, ah.y, b0, b1);
@@ -1695,7 +1787,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int i = 0; i < 8; ++i) {
                     const int row = rb * 8 + crow + 2 * ((i >> 1) & 1);
@@ -1704,8 +1796,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 }
         }
         __syncthreads();
-        // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp)
-        {
+        // online softmax: row t/8, 4 cells per thread, 8 threads per row (lanes 8r..8r+7 of a warp); G = 8: warps 0-1
+        if (RB70 == 2 || t < G * 8) {
             constexpr int PER = CH / 8;
             const int r = t >> 3, sub = t & 7;
             float x[PER], mx = -INFINITY;
@@ -1750,7 +1842,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
             const float vup = vmax > 0.0f ? 16384.0f / vmax : 0.0f, vdown = vmax * (1.0f / 16384.0f);
             float tmp[2][2][8], tmpl[2][2][8];   // the hi and lo halves of p in separate chains (see the scores)
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb)
+            for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
                 for (int nt = 0; nt < 2; ++nt)
 #pragma unroll
@@ -1763,7 +1855,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                 for (int e = 0; e < 4; ++e) w[e] = S.vs[c0 + e][warp] * vup;
                 uint2 ah[2], al[2];
 #pragma unroll
-                for (int rb = 0; rb < 2; ++rb) {
+                for (int rb = 0; rb < RB70; ++rb) {
                     const float4 pv = *reinterpret_cast<const float4*>(&S.s[rb * 8 + jj][c0]);
                     const float p0 = pv.x * w[0], p1 = pv.y * w[1], p2 = pv.z * w[2], p3 = pv.w * w[3];
                     ah[rb].x = pack_h2(p0, p1);
@@ -1789,14 +1881,14 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
                         b1 = *reinterpret_cast<const uint32_t*>(&h1);
                     }
 #pragma unroll
-                    for (int rb = 0; rb < 2; ++rb) {
+                    for (int rb = 0; rb < RB70; ++rb) {
                         mma884(tmp[rb][nt], ah[rb].x, ah[rb].y, b0, b1);
                         mma884(tmpl[rb][nt], al[rb].x, al[rb].y, b0, b1);
                     }
                 }
             }
 #pragma unroll
-            for (int rb = 0; rb < 2; ++rb) {
+            for (int rb = 0; rb < RB70; ++rb) {
                 float a_[2];
                 a_[0] = S.alpha[rb * 8 + crow];
                 a_[1] = S.alpha[rb * 8 + crow + 2];
@@ -1821,7 +1913,7 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_v70_kernel(const float* _
     }
     __syncthreads();
 #pragma unroll
-    for (int rb = 0; rb < 2; ++rb)
+    for (int rb = 0; rb < RB70; ++rb)
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
             const int row = rb * 8 + crow + 2 * h;
@@ -1953,6 +2045,8 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                                                                    int page_size, float scale_log2,
                                                                    float* __restrict__ attn, int cap) {
 #if STRATA_PA_WMMA
+    // G = 8 with SPLIT: A rows 0..7 are the heads' FP16 hi halves, rows 8..15 the same heads' lo halves (one WMMA)
+    constexpr bool HLW = kHL && SPLIT;
     __shared__ SmemW S;
     const int qi = blockIdx.x, kvh = blockIdx.y;
     const int n_head = n_kv_heads * G;
@@ -1977,11 +2071,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
     const float qup = ldexpf(1.0f, 14 - qe), qdown = ldexpf(scale_log2, qe - 14);
     // q A fragments of this wave's 64 dims: row = col (heads 12..15 zero), k = dim0 + kk*16 + PA_KOFF(half) + i
     wh8 qh[4], ql[4];
+    const int qrow = HLW ? (col & 7) : col;   // HLW: lanes of rows 8..15 hold their row - 8's lo half
 #pragma unroll
     for (int kk = 0; kk < 4; ++kk) {
         float x[PA_KL];
-        if (col < G) {
-            const float4* src = reinterpret_cast<const float4*>(q + (size_t) col * HD + dim0 + kk * 16 + PA_KOFF(half));
+        if (qrow < G) {
+            const float4* src = reinterpret_cast<const float4*>(q + (size_t) qrow * HD + dim0 + kk * 16 + PA_KOFF(half));
 #pragma unroll
             for (int j = 0; j < PA_KL / 4; ++j) {
                 const float4 a = src[j];
@@ -1997,6 +2092,9 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
             const _Float16 hi = (_Float16) v;
             qh[kk][i] = hi;
             ql[kk][i] = (_Float16) (v - (float) hi);
+        }
+        if constexpr (HLW) {
+            if (col >= 8) qh[kk] = ql[kk];
         }
     }
 
@@ -2072,20 +2170,26 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
             for (int kk = 0; kk < 4; ++kk) {
                 const wh8 b = i8_to_h(cd.kx[nt][kk]);
                 s = wmma_f16(qh[kk], b, s);
-                if constexpr (SPLIT) s = wmma_f16(ql[kk], b, s);
+                if constexpr (SPLIT && !HLW) s = wmma_f16(ql[kk], b, s);
             }
 #pragma unroll
             for (int i = 0; i < 8; ++i) S.part[warp][PA_ROW(i, half)][nt * 16 + col] = s[i] * cd.ksc[nt];
         }
         __syncthreads();
-        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread
-        {
+        // online softmax over the four groups' sum (fixed order): row t/8, 4 cells per thread (HLW: rows 0..7, each
+        // group's hi row r plus its lo row r + 8)
+        if (!HLW || t < G * 8) {
             const int r = t >> 3, sub = t & 7;
             float x[4], mx = -INFINITY;
 #pragma unroll
             for (int j = 0; j < 4; ++j) {
                 const int c = sub * 4 + j;
                 // past the selection, or a masked cell (non-resident page, as in the decode kernel): no weight
+                if constexpr (HLW)
+                    x[j] = S.valid[c] ? ((((S.part[0][r][c] + S.part[0][r + 8][c]) + (S.part[1][r][c] + S.part[1][r + 8][c])) +
+                                          (S.part[2][r][c] + S.part[2][r + 8][c])) + (S.part[3][r][c] + S.part[3][r + 8][c])) * qdown
+                                      : -INFINITY;
+                else
                 x[j] = S.valid[c] ? (((S.part[0][r][c] + S.part[1][r][c]) + S.part[2][r][c]) + S.part[3][r][c]) * qdown
                                   : -INFINITY;
                 mx = fmaxf(mx, x[j]);
@@ -2126,10 +2230,13 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
                 wh8 ah, al;
 #pragma unroll
                 for (int i = 0; i < PA_KL; ++i) {
-                    const float pv = S.p[col][cb + i] * (S.vs[warp][cb + i] * vup);
+                    const float pv = S.p[qrow][cb + i] * (S.vs[warp][cb + i] * vup);
                     const _Float16 hi = (_Float16) pv;
                     ah[i] = hi;
                     al[i] = (_Float16) (pv - (float) hi);
+                }
+                if constexpr (HLW) {
+                    if (col >= 8) ah = al;
                 }
 #pragma unroll
                 for (int j = 0; j < 4; ++j) {
@@ -2138,12 +2245,12 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
 #pragma unroll
                     for (int i = 0; i < PA_KL; ++i) b[i] = (_Float16) (int) (int8_t) S.v[warp][cb + i][d];
                     tmp[j] = wmma_f16(ah, b, tmp[j]);
-                    if constexpr (SPLIT) tmp[j] = wmma_f16(al, b, tmp[j]);
+                    if constexpr (SPLIT && !HLW) tmp[j] = wmma_f16(al, b, tmp[j]);
                 }
             }
             float a[8];
 #pragma unroll
-            for (int i = 0; i < 8; ++i) a[i] = S.alpha[PA_ROW(i, half)];
+            for (int i = 0; i < 8; ++i) a[i] = S.alpha[HLW ? (PA_ROW(i, half) & 7) : PA_ROW(i, half)];
 #pragma unroll
             for (int j = 0; j < 4; ++j)
 #pragma unroll
@@ -2158,6 +2265,18 @@ __global__ void __launch_bounds__(THREADS) prompt_attn_wmma_kernel(const float* 
         Chunk d;
         fetch(row_of(ci), d);
         chunk(d);
+    }
+    if constexpr (HLW) {   // row r's sums plus row r + 8's (its lo half): gfx11 holds both in the lane, gfx12 in lane ^ 16
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+#if STRATA_PA_GFX11
+                if (i < 4) acc[j][i] += acc[j][i + 4];
+#else
+                acc[j][i] += __shfl_xor_sync(0xffffffffu, acc[j][i], 16);
+#endif
+            }
     }
     float inv[8];
 #pragma unroll

@@ -34,6 +34,7 @@
 #include <cuda_runtime.h>
 
 #include "strata/prefill/moe_fused.hpp"
+#include "strata/core/compiled_geo.hpp"
 
 #if defined(__HIPCC__) && (defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || \
                            defined(__gfx1150__) || defined(__gfx1151__))
@@ -47,8 +48,10 @@ namespace strata::prefill::fused::f16 {
 constexpr int AB = 80;           // activation / H bytes per 64 values: 64 codes, {d0, d1}, {sum0, sum1}
 constexpr int THREADS = 256;
 constexpr int ROWS = 128;        // weight rows per work item
-constexpr int GU_NFB = 640 / 64, D_NFB = 2560 / ROWS;   // work items per tile: 64 features, 128 output rows
-constexpr int GU_ACT_LD = 2560 / 64 * AB, H_LD = 640 / 64 * AB;   // bytes per activation / H row
+constexpr int GN = ::strata::geo::kN, GFF = ::strata::geo::kFF;   // compiled_geo: n_embd 2560 / 2048, n_ff 640 / 512
+static_assert(GN % ROWS == 0 && GN % 256 == 0 && GFF % 64 == 0, "f16 prompt experts: whole items and 64-value stages");
+constexpr int GU_NFB = GFF / 64, D_NFB = GN / ROWS;   // work items per tile: 64 features, 128 output rows
+constexpr int GU_ACT_LD = GN / 64 * AB, H_LD = GFF / 64 * AB;   // bytes per activation / H row
 
 /// SAGUARO_PF_F16=1 (on top of SAGUARO_PF_FUSED=1): the covered formats take the F16 kernels on gfx11.
 inline bool requested() {
@@ -225,7 +228,7 @@ __device__ __forceinline__ void gu_epilogue(const v8f (&acc)[BN / 16], uint8_t* 
 }
 
 /// Down epilogue (`lds` at least D_EPI_BYTES, free): each wave's 16 x 16 tile through LDS ([token][row]), then 16
-/// consecutive FP32 rows per routed row into dm [routed row][2560].
+/// consecutive FP32 rows per routed row into dm [routed row][n_embd].
 template <int BN>
 __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t* lds, int tid, int live_tiles, int nrows, int row0,
                                               int fb, float* __restrict__ dm) {
@@ -241,7 +244,7 @@ __device__ __forceinline__ void down_epilogue(const v8f (&acc)[BN / 16], uint8_t
 #pragma unroll
         for (int q = 0; q < 8; ++q) {
             const int flat = q * 32 + lane, t = j * 16 + (flat >> 4);
-            if (t < nrows) dm[(size_t) (row0 + t) * 2560 + r0 + (flat & 15)] = tile[flat];
+            if (t < nrows) dm[(size_t) (row0 + t) * GN + r0 + (flat & 15)] = tile[flat];
         }
         __builtin_amdgcn_wave_barrier();
     }

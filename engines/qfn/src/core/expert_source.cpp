@@ -1,5 +1,6 @@
 // src/core/expert_source.cpp - the adapter.  See the header for the three clauses of the contract.
 #include "strata/platform/mac_memory.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/host_gate.hpp"
@@ -5057,7 +5058,8 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
     // is finite and plausible.  Refuse, name the number, and let the driver report it.
     if (n_embd != H) {
         d.failed = true;
-        d.fail = "the expert kernel is compiled for a 2560-wide activation";
+        static const std::string msg = "the expert kernel is compiled for a " + std::to_string(H) + "-wide activation";
+        d.fail = msg.c_str();   // (d.fail is a const char*: a string that outlives the call)
         d.fail_layer = d.layers;
         return;
     }

@@ -24,6 +24,19 @@ import qwen4_fit as F  # noqa: E402
 import qwen4_dayone as D  # noqa: E402
 
 
+# (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
+_real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+
+
+def _scratch_state(model_dir, old=None):
+    if maya.ROOT == ROOT:
+        return Path(_scratch) / Path(model_dir).name
+    return _real_state(model_dir, old)
+
+
+maya.install_state = _scratch_state
+
+
 def released(*keys):
     """The catalog with these models released (repo kept, or a stand-in for the placeholder)."""
     cat = F.catalog()
@@ -44,10 +57,10 @@ def args(**kw):
 
 
 def saves_args(cfg: dict) -> list:
-    """The runtime path's saved-conversation flags (var/sessions of the model folder, the RAM cache): after --max-context."""
+    """The runtime path's saved-conversation flags (this install's var/models/<model>/sessions, the RAM cache)."""
     a = cfg["args"]
     i = a.index("--session-dir")
-    assert a[i + 1].endswith("var/sessions"), a[i + 1]
+    assert "/var/models/" in a[i + 1] and a[i + 1].endswith("/sessions"), a[i + 1]
     return ["--session-dir", a[i + 1], "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
 
 class Catalog(unittest.TestCase):
@@ -267,6 +280,8 @@ class Fit(unittest.TestCase):
         self.assertIsNone(F.layer_split("35b-a3b", [{"vram_gb": 15}]))
         self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 4), "10,20,30")
         self.assertEqual(F.layer_split("27b", [{"vram_gb": 15}] * 2), "32")
+        # (the first later card starts at layer 2 or later: layers 0-1, the PLE layer, stay on the first card)
+        self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 1}, {"vram_gb": 100}]), "2")
 
     def test_table(self):
         t = F.table()
@@ -526,7 +541,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
 
     def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
-              pictures=False, backend="cuda", **kw):
+              pictures=False, backend="cuda", exe=None, **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
@@ -545,7 +560,8 @@ class Setup(unittest.TestCase):
                 mmproj = d / "mmproj-F16.gguf" if pictures else None
                 vexe = t / "build-vision-qfn" / "bin" / "vision-qfn" if pictures else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
-                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe)
+                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe,
+                                              exe=exe() if callable(exe) else exe)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
 
     RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
@@ -683,8 +699,21 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertNotIn("vision", cfg)
         self.assertNotIn("--vision", cfg["args"])
+
+    def test_pictures_compiled(self):
+        """Path B: pictures as Qwen3.8-Flash-Next's - the elastic reader lent room by the batch slots (several cards,
+        parallel 2), by --vram-elastic on one NVIDIA card at parallel 1, and off on one AMD card at parallel 1."""
         _, cfg, _ = self.write("flash", "q4_k_m", 4, path="compiled", pictures=True)
-        self.assertNotIn("vision", cfg)                                 # (the compiled path: no picture rows yet)
+        self.assertTrue(cfg["vision"]["elastic"] and cfg["vision"]["gpu"])
+        self.assertIn("--vision", cfg["args"])
+        self.assertNotIn("vram_elastic", cfg)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True)
+        self.assertTrue(cfg.get("vram_elastic"))
+        self.assertGreater(cfg["vision"]["elastic_mib"], maya.QFN_VISION["elastic_mib"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True,
+                               backend="hip")
+        self.assertNotIn("vision", cfg)
+        self.assertNotIn("--vision", cfg["args"])
 
     def test_vision_step(self):
         with mock.patch.object(maya, "qfn_vision_reader", lambda *x: Path("/r/vision-qfn")), \
@@ -693,7 +722,8 @@ class Setup(unittest.TestCase):
                              Path("/r/vision-qfn"))
             self.assertIsNone(maya.qwen4_vision_step(args(no_vision=True), {}, {}, Path("."), Path("m.gguf"), "runtime"))
             self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None, "runtime"))
-            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"))
+            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"),
+                             Path("/r/vision-qfn"))
 
     def test_no_drafting_on_amd(self):
         """1.2.9: Qwen4 MTP drafting hangs on HIP, so an AMD config gets no --mtp (pictures and text as usual)."""
@@ -718,6 +748,129 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--mtp", cfg["args"])
         self.assertNotIn("--vision", cfg["args"])
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+
+    def test_compiled_wanted_is_opt_in(self):
+        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on every saguaro-qfn card (T4, P40, AMD); unset, 27B, Mac: no."""
+        t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SAGUARO_QWEN4_PATH", None)
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}):
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled"}):
+                self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
+                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
+                                                           "35b-a3b"))
+                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
+
+    def test_two_installs_share_no_state(self):
+        """Production and its beta on one --models-dir: each install's own state (<install>/var/models/<model>).  The
+        install whose config used the model folder's var/ takes it over by a move (a note stays); another starts empty."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            d = t / "models" / "Qwen4-35B-A3B"
+            (d / "var" / "sessions").mkdir(parents=True)
+            (d / "var" / "sessions" / "old.bin").write_text("prod")
+            prod_cfg = {"args": ["--session-dir", str(d / "var" / "sessions")]}
+            with mock.patch.object(maya, "ROOT", t / "beta"):                    # (new: no config before)
+                beta = _real_state(d, {})
+            self.assertEqual(list(beta.iterdir()), [])                           # (empty, nothing copied)
+            with mock.patch.object(maya, "ROOT", t / "prod"):                    # (the owner: moved)
+                prod = _real_state(d, prod_cfg)
+            self.assertEqual((prod / "sessions" / "old.bin").read_text(), "prod")
+            self.assertEqual([f.name for f in (d / "var").iterdir()], [maya.STATE_MOVED])
+            (beta / "new.bin").write_text("beta")
+            self.assertFalse((prod / "new.bin").exists())
+            with mock.patch.object(maya, "ROOT", t / "other"):                   # (a second owner: empty, said)
+                other = _real_state(d, prod_cfg)
+            self.assertEqual(list(other.iterdir()), [])
+            with mock.patch.object(maya, "ROOT", t / "prod"):                    # (again: the same folder)
+                self.assertEqual(_real_state(d, prod_cfg), prod)
+
+    def test_pack_profile_goes_to_its_owner(self):
+        """saguaro-ds4's learned <pack>/expert-profile.bin: moved into the state of the install whose config used that
+        pack; a new install gets its own path (seeded later), and a profile named by hand is left alone."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            d = t / "models" / "DS"
+            pack = d / "maya-ds4"
+            pack.mkdir(parents=True)
+            (pack / "expert-profile.bin").write_text("learned")
+            with mock.patch.object(maya, "ROOT", t / "beta"):
+                a = ["--pack", str(pack)]
+                maya.ds4_state_profile(d, pack, {}, a)
+            self.assertFalse(Path(a[-1]).exists())
+            self.assertTrue((pack / "expert-profile.bin").is_file())             # (not the new install's)
+            with mock.patch.object(maya, "ROOT", t / "prod"):
+                a = ["--pack", str(pack)]
+                maya.ds4_state_profile(d, pack, {"args": ["--pack", str(pack)]}, a)
+            self.assertEqual(Path(a[-1]).read_text(), "learned")
+            self.assertFalse((pack / "expert-profile.bin").exists())
+            a = ["--pack", str(pack), "--expert-profile", "none"]
+            maya.ds4_state_profile(d, pack, {}, a)
+            self.assertEqual(a[-1], "none")
+
+    def test_compiled_profile(self):
+        """Path B: a layer split needs --expert-profile - the pack's own shape (shipped, else a fill-only ranking)."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            pack, var = Path(t) / "pack", Path(t) / "var"
+            pack.mkdir(); var.mkdir()
+            rows = "".join(f"blk.{i}.attn_norm.weight 0 0 0 0 0 0 0 2048\n" for i in range(41))
+            (pack / "index.txt").write_text(rows + "blk.0.ffn_gate_inp.weight 0 0 0 0 0 0 0 256\n")
+            with mock.patch.object(maya, "QWEN4_PROFILE", Path(t) / "none.bin"):
+                got = maya.qwen4_compiled_profile(pack, var)
+            self.assertEqual(maya.qfn_profile_shape(got), (41, 256))
+            self.assertEqual(maya.qwen4_compiled_profile(pack, var), got)        # (kept: the engine's learned one)
+
+    def test_compiled_engine_and_target(self):
+        exe = maya.exe_for_target(maya.QFN_QWEN4_TARGET)
+        self.assertEqual((exe.parent.name, exe.name.split(".")[0]), ("qfn-qwen4", "saguaro-qfn-qwen4"))
+        self.assertNotEqual(exe, maya.qfn_exe())
+
+    def test_write_config_compiled_qwen4(self):
+        """Path B: Qwen4-35B-A3B on saguaro-qfn-qwen4 - QFN's compiled flags (pack + --native, expert cache, prompt
+        path, int8 K/V), the Qwen4 sampling and arch, no drafter even with its file, no pictures."""
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe,
+                                  mtp_path=True)
+        a = cfg["args"]
+        self.assertTrue(cfg["exe"].endswith("saguaro-qfn-qwen4"))
+        self.assertEqual(a[a.index("--native") + 1], str(gguf))
+        self.assertTrue(a[a.index("--pack") + 1].endswith("pack"))
+        for flag in ("--expert-cache", "--prefill", "--kv-resident", "--session-dir", "--conversation-cache-mib"):
+            self.assertIn(flag, a)
+        self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertEqual(a[a.index("--spec") + 1], "3")                 # (a native pack needs --spec T >= 2)
+        self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
+        _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        if cfg4.get("layer_split"):
+            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1")
+        self.assertNotIn("--mtp", a)
+        self.assertNotIn("--vision", a)
+        self.assertEqual(cfg["arch"], "qwen4exp")
+        self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+        self.assertEqual(cfg["installer"]["qwen4_engine"], maya.QFN_QWEN4_TARGET)
+        self.assertEqual(cfg["installer"]["qwen4_model"], "35b-a3b")
+        self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]),
+                         Q.model_defaults({"installer": {"family": "qfn", "qwen4_model": "35b-a3b",
+                                                         "qwen4_quant": "ud-q4_k_xl"}}))
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        self.assertEqual(cfg["layer_split"], "10,20,30")
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="runtime")
+        self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))           # (the default: unchanged)
+        self.assertNotIn("qwen4_engine", cfg["installer"])
+
+    def test_compiled_engine_path(self):
+        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
+                mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)
+        self.assertEqual(pp.call_args[0][0], maya.qfn_qwen4_exe())
+        self.assertIn("saguaro-qfn-qwen4 does not run x.gguf", f.call_args[0][0])
+        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "qwen4-35b-a3b"}), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)["path"], "compiled")
 
     def test_published_files_in_place_and_entry(self):
         ent = maya.qwen4_entry("35b-a3b", "quant", "ud-iq2_xxs")
@@ -923,6 +1076,7 @@ class Metal(unittest.TestCase):
                     mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                     mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                     mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    mock.patch.object(maya, "install_state", lambda d, old=None: t / "state" / Path(d).name), \
                     contextlib.redirect_stdout(io.StringIO()):
                 p = maya.set_up_qwen4_metal(args(backend="metal", qwen4_quant="ud-q4_k_xl", models_dir=str(t),
                                                  context=262144, parallel=2), {}, pc)
@@ -930,7 +1084,7 @@ class Metal(unittest.TestCase):
         self.assertTrue(p.name.endswith("-metal.json"))
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
         self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0", "--session-dir",
-                                       str(t.resolve() / "Qwen4-35B-A3B" / "var" / "sessions"), "--conversation-cache-mib", "auto",
+                                       str(t / "state" / "Qwen4-35B-A3B" / "sessions"), "--conversation-cache-mib", "auto",
                                        "--conversation-cache-min-tokens", "1024"])
         self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
         self.assertEqual(cfg["installer"]["qwen4_path"], "metal")

@@ -49,8 +49,9 @@ struct TempDir {
 
 struct Q4 {   // a qwen4exp file's metadata values (0: the key is left out)
     uint64_t layers = 40, embd = 2048, heads = 16, heads_kv = 2, key = 256, experts = 512, used = 10, ff = 512, ff_sh = 512,
-             dense_ff = 0, conv = 4, state = 128, groups = 16, v_heads = 32, interval = 4, hc = 4, hc_lr = 320,
-             idx_heads = 4, idx_key = 256, top_k = 2048, ratio = 4, rot = 64, ple = 0, nextn = 0, ple_eos = 248044;
+             dense_ff = 0, conv = 4, state = 128, groups = 16, v_heads = 32, interval = 4, hc = 4, hc_lr = 256,
+             idx_heads = 4, idx_key = 128, top_k = 2048, ratio = 4, rot = 64, ple = 0, nextn = 0, ple_eos = 248044,
+             ple_row = 128;
 };
 
 std::vector<fixture::Kv> metadata(const Q4& d, uint64_t vocab) {
@@ -87,7 +88,7 @@ std::vector<fixture::Kv> metadata(const Q4& d, uint64_t vocab) {
         kv.push_back(fixture::u32(p + "ple.ngram_size", 3));
         kv.push_back(fixture::u32(p + "ple.heads_per_ngram", 8));
         kv.push_back(fixture::u32(p + "ple.conv_kernel", 4));
-        kv.push_back(fixture::u32(p + "embedding_length_per_layer_input", 160));
+        kv.push_back(fixture::u32(p + "embedding_length_per_layer_input", d.ple_row));
         kv.push_back(fixture::u32(p + "ple.eos_token_id", d.ple_eos));
     }
     std::vector<uint64_t> ratios;
@@ -106,8 +107,10 @@ Q4 flash_next() {
     d.heads = 24;
     d.v_heads = 48;
     d.ff = d.ff_sh = 640;
+    d.hc_lr = 320;
     d.idx_key = 128;
     d.ple = 1;
+    d.ple_row = 160;
     return d;
 }
 
@@ -404,9 +407,9 @@ int main(int argc, char** argv) {
         check(q.ok && q.c.path == GeometryPath::Runtime && q.c.row && std::string(q.c.row->name) == "Qwen4-35B-A3B",
               "Qwen4-35B-A3B's metadata -> the runtime driver, its row" + (q.ok ? "" : ": " + q.err));
         check(q.g.n_embd == 2048 && q.g.n_layers == 40 && q.g.n_qsa_layers() == 10 && q.g.ssm_conv_channels == 8192 &&
-                  q.g.n_expert == 512 && q.k == 10 && q.g.idx_key_dim == 256 && q.g.idx_block == 4 && q.g.idx_top_k == 2048 &&
+                  q.g.n_expert == 512 && q.k == 10 && q.g.idx_key_dim == 128 && q.g.hc_lr == 256 && q.g.idx_block == 4 && q.g.idx_top_k == 2048 &&
                   q.g.n_ple_layers == 0 && q.g.n_vocab == 248320,
-              "  hidden 2048, 40 layers (10 attention), conv 8192, 512 experts top-10, indexer 256 wide, block 4, budget 2048");
+              "  hidden 2048, 40 layers (10 attention), conv 8192, 512 experts top-10, indexer 128 wide, hc_lr 256, block 4, budget 2048");
         fixture::write(d.path / "q35.gguf", metadata(Q4{}, 8), {});
         check(has(strata::check_architecture(strata::GgufFile((d.path / "q35.gguf").string())), "block_count = 40"),
               "  the compiled engine's guard still refuses it (its own message)");

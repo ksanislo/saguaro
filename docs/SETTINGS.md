@@ -2489,6 +2489,12 @@ variables); `1` turns a switch on, `0` off, unset the default. Most of the `SAGU
 and A/B knobs - they are in the last table, with what each one measured against; the rows above are the ones a user
 has reason to touch. Rows that change the model's tokens say so; the rest are exact (the same answers).
 
+**Build switch** (CMake, not an environment setting; path B, in development for 1.3.0).
+
+| Switch | Default | What it does |
+|---|---|---|
+| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's own engine a second time for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the file then runs on the compiled path instead of the q36 driver. No drafting there yet (`--mtp` and DFlash2 are refused). OFF builds `saguaro-qfn` exactly as before |
+
 **Command-line options** (the config's `"args"`).
 
 | Option | Default | What it does |
@@ -2555,7 +2561,7 @@ reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N`
 | `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
 | `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
 | `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
-| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead) |
+| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead). `compiled` (read by `--setup`, in development for 1.3.0): Qwen4-35B-A3B on NVIDIA Turing or newer gets QFN's own engine compiled for its sizes, `saguaro-qfn-qwen4` (built in `<build>/qfn-qwen4`), with a pack and the compiled path's flags; no drafting and no pictures there yet. AMD, Pascal and the Mac keep their Qwen4 engines |
 | `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |
 | `SAGUARO_Q8_PACKED` | 1 (the engine sets it) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
 | `SAGUARO_MMQ_KQ` | 1 (the engine sets it) | the K-quant MMQ prompt kernels - the qfn section's row above |

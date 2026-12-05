@@ -159,18 +159,18 @@ inline bool geometry_from_gguf(const strata::GgufFile& meta, ModelGeometry& g, i
 /// defaults, Flash-Next's), as "<what> is <got>, this engine's kernels are built for <want>"; empty when none.
 /// n_expert and top-k are run-time sizes (the Coder ships 256 experts) and n_vocab is the embedding's business.
 inline std::string compiled_geometry_mismatch(const ModelGeometry& g) {
-    ModelGeometry c;
+    ModelGeometry c = kCompiledGeometry;
     // the second compiled indexer (Qwen4: 256 wide; the wide scorer takes 4 / 8 / 16 heads): the first pair as the default
     if (compiled_indexer_ok(g.idx_key_dim, g.idx_q_heads)) {
         c.idx_key_dim = g.idx_key_dim;
         c.idx_q_heads = g.idx_q_heads;
     }
     if (g.is_dense()) return "the model is dense (no experts), this engine's kernels are built for a MoE";
-    // the prompt and verify paths fix top-10 over at most 512 experts (prefill.cpp K / NE, verify.cpp ss.k == 10)
-    if (g.family == c.family && (g.n_expert_used != 10 || g.n_expert > 512)) {
+    // the prompt and verify paths fix top-K over at most NE experts (prefill.cpp K / NE, verify.cpp ss.k == geo::kTopK)
+    if (g.family == c.family && (g.n_expert_used != geo::kTopK || g.n_expert > geo::kNE)) {
         char buf[200];
         std::snprintf(buf, sizeof buf, "expert_used_count is %lld of %lld experts, this engine's prompt and verify paths take "
-                      "10 of at most 512", (long long) g.n_expert_used, (long long) g.n_expert);
+                      "%d of at most %d", (long long) g.n_expert_used, (long long) g.n_expert, geo::kTopK, geo::kNE);
         return buf;
     }
     if (g.family != c.family)
