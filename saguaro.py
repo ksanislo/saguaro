@@ -10445,49 +10445,44 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     # pictures: the mmproj (downloaded once they are on) read by vision-qfn beside the engine, in the same memory
     pics = bool(e.get("pictures") and e.get("mmproj") and Q4F.published(m)) and not getattr(a, "no_vision", False)
-    rec = Q4F.metal_context(m, q, ws[0], ram, vision=pics)
-    # the engine carves its whole context at load: with pictures, the largest context that leaves the reader room
-    crec = qwen4_compiled_metal_pics_ctx(m, q, ws[0], ram) if pics else None
-    if crec and crec < rec and Q4F.fit(m, q, ws, ram, "metal", ctx=crec, vision=True)["where"] == "vram":
-        rec = crec
-    # a context whose full conversation outgrows the RAM stays on the list, labelled; picking it asks once more
-    swaps = {c: Q4F.METAL_SWAP_NOTE for c in Q4F.METAL_CONTEXTS
-             if Q4F.fit(m, q, ws, ram, "metal", ctx=c, vision=pics).get("tail_gib", 0.0) > 0}
-    ctx = choose_context(a, prev_ctx, list(Q4F.METAL_CONTEXTS), rec, extra=swaps)
-    if ctx in swaps and not a.context:
-        warn(f"{context_label(ctx)} on this Mac: {swaps[ctx]}")
-        if ask(f"  Use {context_label(ctx)} anyway?", ["y", "n"], "n", a.yes) != "y":
-            ctx = rec
-    if pics and Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=True)["where"] == "vram" and \
-            (crec is None or ctx > crec):
-        warn(f"pictures: off - at {context_label(ctx)} QFN's Metal engine holds about "
-             f"{qwen4_compiled_metal_gib(m, q, ctx):.1f} GiB of the GPU's memory from the start, no room for the picture "
-             "reader's " + f"{Q4F.METAL_VISION_GIB:.1f} GB: the model reads text only" +
-             (f" (--context {crec} keeps the pictures)" if crec else ""))
+    # the engine's K/V starts at 32K cells and grows with a conversation (copied in 64K steps, given back
+    # after): every context costs the same at load, so the model's own 1M is recommended; the engine holds each request
+    # to the room the Mac has then (the RAM rule, measured live: a prompt that does not fit is refused, an answer shortened)
+    contexts = list(Q4F.catalog()["contexts"])
+    rec = max(contexts)
+    ctx = choose_context(a, prev_ctx, contexts, rec)
+    # what the engine holds from its start, whatever the context: resident, or streamed into an arena (step 9)
+    stream = qwen4_compiled_metal_streams(m, q, ws[0], ram)
+    if pics and not stream and qwen4_compiled_metal_gib(m, q) + Q4F.METAL_VISION_GIB > min(ws[0], Q4F.METAL_SHARE * ram):
+        warn(f"pictures: off - QFN's Metal engine holds about {qwen4_compiled_metal_gib(m, q):.1f} GiB of the GPU's "
+             f"memory from the start, no room for the picture reader's {Q4F.METAL_VISION_GIB:.1f} GB: the model reads "
+             "text only")
         pics = False
-    f = Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=pics)
+    f = Q4F.fit(m, q, ws, ram, "metal", ctx=QWEN4_COMPILED_METAL_KV_FIRST, vision=pics)
     if not f["runs"]:
-        fail(f["why"], "a smaller quant or context, or another model")
+        fail(f["why"], "a smaller quant, or another model")
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
-    ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
-    if f.get("tail_gib", 0.0) > 0:
-        warn(f"a conversation near the full {context_label(ctx)} outgrows the memory by about {f['tail_gib']:.1f} GB: "
-             f"{Q4F.METAL_SWAP_NOTE}")
-    # drafting: the model file's MTP block (blk.40), one draft a step, with every expert on the GPU; a quant without the
-    # block (its own drafter file) stays undrafted
+    ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "") + " - the int8 K/V grows with each "
+       f"conversation ({qwen4_compiled_metal_kv_gib(min(ctx, 262144)):.1f} GB at {context_label(min(ctx, 262144))}, "
+       f"{qwen4_compiled_metal_kv_gib(ctx):.1f} GB at {context_label(ctx)}) and holds "
+       f"{qwen4_compiled_metal_kv_gib(QWEN4_COMPILED_METAL_KV_FIRST):.1f} GB at the start; a conversation that outgrows "
+       "the memory has its answer shortened or its request refused with a message")
+    # drafting: the model file's MTP block (blk.40), one draft a step - on an M2 Max 32 GB UD-IQ3_XXS at 256K wrote 58.6
+    # tok/s against 49.8 with none (2 drafts: 57.4, 3: 50.9: a verify row costs ~8 ms there); only with every expert on
+    # the GPU (CPU experts make a verify row dearer); a quant without the block (its own drafter file) stays undrafted
+    # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0)
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
-    stream = qwen4_compiled_metal_streams(m, q, ram, f["where"], ctx, ws[0])
-    arena = qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, pics) if stream else None
+    arena = qwen4_compiled_metal_arena_gib(ws[0], ram, pics) if stream else None
     if stream and arena < QWEN4_COMPILED_METAL_ARENA_MIN_GIB:
-        bare = qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, False)
+        bare = qwen4_compiled_metal_arena_gib(ws[0], ram, False)
         if not pics or bare < QWEN4_COMPILED_METAL_ARENA_MIN_GIB:
             fail(f"QFN's Metal engine streams {Q.shown('qwen4', f'{m}-{q}')}'s experts from the SSD and needs at least "
-                 f"{QWEN4_COMPILED_METAL_ARENA_MIN_GIB:.0f} GiB of the GPU's memory for them; {context_label(ctx)} "
-                 f"leaves {max(bare, 0):.1f} here", "a smaller context (--context 131072) or quant (UD-IQ3_XXS)")
+                 f"{QWEN4_COMPILED_METAL_ARENA_MIN_GIB:.0f} GiB of the GPU's memory for them; this Mac leaves "
+                 f"{max(bare, 0):.1f} here", "a smaller quant (UD-IQ3_XXS), or a Mac with more memory")
         warn(f"pictures: off - streaming the experts needs at least {QWEN4_COMPILED_METAL_ARENA_MIN_GIB:.0f} GiB of the "
-             f"GPU's memory, and beside the picture reader {context_label(ctx)} leaves {max(arena, 0):.1f}")
+             f"GPU's memory, and beside the picture reader this Mac leaves {max(arena, 0):.1f}")
         pics, arena = False, bare
     if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
         draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and not qwen4_mtp_separate(m, q)
@@ -10511,48 +10506,49 @@ def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64
 
 
 QWEN4_COMPILED_METAL_GEO = (40, 256)             # (Qwen4-35B-A3B's layers and experts: compiled_geo.hpp)
-# saguaro-qfn holds shard 1 wrapped whole and its window's whole-context K/V from the start (the host's session carve
-# is no Metal buffer): M2 Max 32 GB, UD-IQ3_XXS - 4.47 / 2.85 GiB of its 24.96 GiB working set free at 128K / 256K
-QWEN4_COMPILED_METAL_FIXED_GIB = 2.9             # (beside shard 1)
-QWEN4_COMPILED_METAL_PER_K_GIB = 0.0127          # (per 1024 tokens of --max-context)
+# saguaro-qfn holds shard 1 wrapped whole and its buffers from the start; its window's K/V starts at 32K cells and
+# grows with the conversation: M2 Max 32 GB, UD-IQ3_XXS - 5.7 GiB of its 24.96 GiB working set free at 32K and 1M
+QWEN4_COMPILED_METAL_FIXED_GIB = 3.3             # (beside shard 1, the K/V's first 32K cells in it)
+QWEN4_COMPILED_METAL_KV_FIRST = 32768            # (the K/V's first capacity: window.cpp's kKvFirst)
+QWEN4_COMPILED_METAL_KV_CELL = 13280             # (bytes a cell: 10 attention layers' and the MTP block's int8 K/V,
+                                                 #  scales and pooled keys, the RoPE / M-RoPE rows, the score columns)
 # streamed (SAGUARO_METAL_STREAM=1): the dense weights and the MTP block's experts in memory, the routed experts in an
 # arena of what Metal's share leaves (SAGUARO_METAL_ARENA_GB); shard 1 less its 40 layers' experts: UD-Q4_K_XL 2.6 + 0.5
 QWEN4_COMPILED_METAL_DENSE_GIB = 3.1
 QWEN4_COMPILED_METAL_ARENA_SPARE_GIB = 1.0       # (left in Metal's share beside the arena)
+QWEN4_COMPILED_METAL_RAM_KEEP_GIB = 7.0          # (the RAM macOS keeps: the engine's arena_keep, 15% of the RAM at least)
+QWEN4_COMPILED_METAL_RAM_SPARE_GIB = 4.0         # (RAM left beside the arena: a long read's K/V, the 2.5 GiB save floor)
 QWEN4_COMPILED_METAL_ARENA_MIN_GIB = 4.0         # (M2 Max, UD-IQ3_XXS with a 4 GB arena: 84% of lookups hit, 31.7 tok/s drafted)
 QWEN4_COMPILED_METAL_MAX_BUFFER = 0.585          # (maxBufferLength / RAM, M2 Max 32 GB: 20.1 GB; UD-Q4_K_XL's 24.7 GB shard 1
                                                  #  keeps its downs 13 GB from its gates, too far apart to be split)
 
 
-def qwen4_compiled_metal_gib(m: str, q: str, ctx: int) -> float:
-    """GiB of Metal's working set saguaro-qfn holds Qwen4-35B-A3B in from its start at --max-context ctx."""
-    return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
+def qwen4_compiled_metal_gib(m: str, q: str) -> float:
+    """GiB of Metal's working set saguaro-qfn holds from its start, at any --max-context (its K/V grows later)."""
+    return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB
 
 
-def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None, ctx: int, ws: float) -> bool:
-    """Whether saguaro-qfn streams Qwen4-35B-A3B's experts: they do not all fit Metal's share (the fit's "where" is not
-    "vram", or shard 1 beside the whole-context K/V it carves at load outgrows min(ws, METAL_SHARE of the RAM):
-    UD-IQ3_XXS at 1M on 32 GB), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of the RAM)."""
-    return where != "vram" or qwen4_compiled_metal_gib(m, q, ctx) > min(ws, Q4F.METAL_SHARE * ram) or \
+def qwen4_compiled_metal_kv_gib(ctx: int) -> float:
+    """GB of K/V saguaro-qfn holds for a conversation of ctx tokens."""
+    return ctx * QWEN4_COMPILED_METAL_KV_CELL / 1e9
+
+
+def qwen4_compiled_metal_streams(m: str, q: str, ws: float, ram: float) -> bool:
+    """Whether saguaro-qfn streams the experts: what it holds from its start outgrows Metal's share
+    (min(ws, METAL_SHARE of the RAM)), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of
+    the RAM: UD-Q4_K_XL on 32 GB)."""
+    return qwen4_compiled_metal_gib(m, q) > min(ws, Q4F.METAL_SHARE * ram) or \
         Q4F.files(m, q)[0][1] > QWEN4_COMPILED_METAL_MAX_BUFFER * ram * 2 ** 30
 
 
-def qwen4_compiled_metal_arena_gib(m: str, q: str, ctx: int, ws: float, ram: float, pics: bool) -> float:
-    """The streamed expert arena (GiB): Metal's share (min(ws, METAL_SHARE of the RAM)) less what saguaro-qfn
-    holds beside it at --max-context ctx (qwen4_compiled_metal_gib without the routed experts), the picture reader
-    and QWEN4_COMPILED_METAL_ARENA_SPARE_GIB (32 GB, UD-Q4_K_XL: 15.1 GiB at 128K with pictures, 13.5 at 256K)."""
-    held = QWEN4_COMPILED_METAL_DENSE_GIB + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
-    return (min(ws, Q4F.METAL_SHARE * ram) - held - (Q4F.METAL_VISION_GIB if pics else 0.0) -
-            QWEN4_COMPILED_METAL_ARENA_SPARE_GIB)
-
-
-def qwen4_compiled_metal_pics_ctx(m: str, q: str, ws: float, ram: float) -> int | None:
-    """The largest Mac context at which saguaro-qfn (Qwen4-35B-A3B) and the resident picture reader (METAL_VISION_GIB) share
-    Metal's working set (min(ws, METAL_SHARE of the RAM)), None if none does (32 GB: 256K for UD-IQ3_XXS, None for
-    UD-Q4_K_XL)."""
-    room = min(ws, Q4F.METAL_SHARE * ram)
-    return next((c for c in sorted(Q4F.METAL_CONTEXTS, reverse=True)
-                 if qwen4_compiled_metal_gib(m, q, c) + Q4F.METAL_VISION_GIB <= room), None)
+def qwen4_compiled_metal_arena_gib(ws: float, ram: float, pics: bool) -> float:
+    """The streamed expert arena (GiB): Metal's share (min(ws, METAL_SHARE of the RAM)) less
+    QWEN4_COMPILED_METAL_ARENA_SPARE_GIB, and no more than the RAM macOS's keep and QWEN4_COMPILED_METAL_RAM_SPARE_GIB
+    leave, less what saguaro-qfn holds beside it and the picture reader (32 GB, UD-Q4_K_XL: 13.4 GiB with
+    pictures at any context)."""
+    held = QWEN4_COMPILED_METAL_DENSE_GIB + QWEN4_COMPILED_METAL_FIXED_GIB + (Q4F.METAL_VISION_GIB if pics else 0.0)
+    ram_room = ram - max(QWEN4_COMPILED_METAL_RAM_KEEP_GIB, 0.15 * ram) - QWEN4_COMPILED_METAL_RAM_SPARE_GIB
+    return min(min(ws, Q4F.METAL_SHARE * ram) - QWEN4_COMPILED_METAL_ARENA_SPARE_GIB, ram_room) - held
 
 
 def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,
