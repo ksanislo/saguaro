@@ -48,6 +48,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   from before in place and exits non-zero. A supervised start says in one loud line when the engine is stale (it never
   compiles: that would time out the supervisor's health check), the dashboard's About shows the same, and it names the
   channel (release / beta <branch> / commit).  docs/SETUP.md: "Running under llama-swap / systemd".
+- **GLM batched rows (X7/X7B, off unless `SAGUARO_GLM_ROWS_ELASTIC=1`):** the batched decode rows back the elastic contexts they
+  write, in windows of `SAGUARO_GLM_ROWS_ELASTIC_GROW` (16) positions; the log says once whether the rows path engaged or why it
+  is off; with `--kv-streaming` the ring's clock is copied to the cards only when it moved (no change to answers).
+- **A saved picture conversation is bound to its picture reader (F4):** on GLM and the Mac's Qwen4 a conversation that holds
+  pictures is not continued after the mmproj file changes (it is read again, one log line says why); text-only ones stay reusable.
 
 ### Saguaro 1.3.1 (2026-12-05)
 
