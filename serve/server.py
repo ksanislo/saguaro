@@ -187,7 +187,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, THINK_END, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages,
                             deepseek_effort_kwargs, deepseek_images,
                             effort_kwargs,
@@ -976,6 +976,15 @@ THINK_GRACE = 512
 # at the engine's own EOS token it goes on from the quote with this note as the server's (Service.run), at most
 # THINK_RESTARTS times.  The answer's own markers still end the turn, in the answer.
 THINK_RESTARTS = 2
+
+
+def late_close_on() -> bool:
+    """#1286 (SAGUARO_LATE_CLOSE, on by default): after a thinking budget's close, GLM's own second </think> in the
+    answer ends the thinking there (OutputParser.late_close; a whole Chat Completions reply moves the text before it
+    to reasoning_content)."""
+    return os.environ.get("SAGUARO_LATE_CLOSE", "1") != "0"
+
+
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
@@ -2013,6 +2022,14 @@ class StrataEngine:
         if getattr(getattr(self, "proc", None), "returncode", None) in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
                     "of RAM.")
+        if getattr(getattr(self, "proc", None), "returncode", None) == 1:
+            # (upstream #1306: an engine that stops itself names why in its last line, "saguaro ik2: ..." - exit 1 is
+            # never the out-of-memory killer, which ends it with SIGKILL)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"saguaro[ -][\w.-]+(?: [\w.-]+)?: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/ksanislo/saguaro/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -7392,13 +7409,23 @@ class Service:
                                 print(f"[saguaro] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
+                            # one) goes on with its working in the answer and closes it again itself - that second
+                            # </think> ends the thinking (OutputParser.late_close).  GLM only (glm_effort); its close
+                            # is a token here (token_only_end), fed to the parser as the tag below while armed
+                            if think_budget > 0 and n > (soft if soft else think_budget) and late_close_on() \
+                                    and getattr(self.template, "glm_effort", False):
+                                parser.late_close = True
                         text, stopped = detok.push(t), False
                         if t in (self.think_end_id, alt_end) and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
-                            # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
-                            text = ""
+                            # the answer's text (measured: 46 turns of 11-23; an 8-char piece each).  The one
+                            # exception: GLM's second close after a budget's (#1286, parser.late_close armed) - the
+                            # parser takes the tag and drops it, ending the late thinking
+                            text = THINK_END if (parser.late_close and not end_think and parser.state == "content") \
+                                else ""
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
@@ -7555,6 +7582,9 @@ class Service:
                                 said.append(ev.text)
                             elif ev.kind == "reasoning":
                                 reason_said.append(ev.text)
+                            elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
+                                reason_said += said
+                                said.clear()
                             elif ev.kind == "tool_call":
                                 called = True
                             if blocked and (pending or ev.kind.startswith("tool")):
@@ -8017,6 +8047,17 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
                         held_lp += ev.logprobs or []
                         continue
                     yield text_chunk({"content": ev.text}, ev.logprobs)
+                elif ev.kind == "late_close":
+                    # #1286: the text so far was the thinking, closed late by the model itself.  Held JSON-mode text
+                    # goes out as reasoning; a whole reply (openai_collect) moves what it has; a stream already sent it
+                    if json_mode and held:
+                        yield text_chunk({"reasoning_content": "".join(held)}, held_lp, "reasoning_content")
+                        held.clear()
+                        held_lp = []
+                    elif not req.get("stream"):
+                        c = chunk({})
+                        c["saguaro_late_close"] = True
+                        yield c
                 elif ev.kind == "tool_start":
                     streamed[ev.call.id] = calls
                     calls += 1
@@ -8169,6 +8210,12 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
+        if c.get("saguaro_late_close"):           # (#1286: the answer's text so far was the thinking)
+            reasoning += content
+            content.clear()
+            lp_reasoning += lp_content
+            lp_content = []
+            continue
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
@@ -10165,6 +10212,7 @@ SERVER_ENV = ("SAGUARO_ENGINE_STALL_S", "SAGUARO_REQUEST_QUIET_S", "SAGUARO_DRAI
               "SAGUARO_MAX_BODY_MIB", "SAGUARO_FAIR_SLICE_S", "SAGUARO_FAIR_READ_S", "SAGUARO_FAIR_READ_YIELD_S",
               "SAGUARO_DS4_KEEP_THINKING",
               "SAGUARO_SERVER_LOG", "SAGUARO_GLM_THINK_RESERVE", "SAGUARO_LOOP_GUARD", "SAGUARO_QUEUE_PING_S",
+              "SAGUARO_LATE_CLOSE",
               "SAGUARO_PRIORITY_AGE_S", "SAGUARO_PRIORITY_IDLE_S", "SAGUARO_WAIT_EVENT_S", "SAGUARO_WAIT_SPACE_S",
               "SAGUARO_UPDATE_CHECK", "SAGUARO_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
     ("SAGUARO_DS4_RESTORE_POINTS", "SAGUARO_DS4_RESTORE_TAIL")
