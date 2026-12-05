@@ -1,5 +1,6 @@
 // metal/src/engine/stream.cpp - see stream.h.
 #include "stream.h"
+#include "strata/core/compiled_geo.hpp"
 
 #include "ref_quant.h"
 #include "arena_budget.h"
@@ -21,7 +22,7 @@
 namespace strata::metal_engine {
 
 namespace {
-constexpr int NL = 48, NE = 512;
+constexpr int NL = strata::geo::kLayers, NE = strata::geo::kNE;   // compiled_geo: 48 x 512, or 40 x 256 (Qwen4)
 constexpr uint64_t PAGE = 16384;
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int env_int(const char* n, int d) {
