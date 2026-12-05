@@ -1950,6 +1950,24 @@ class StrataEngine:
     def _route(self, line: str) -> bool:
         """Several conversations at once: a request's own lines (T / LP / PP / RESUME / DONE / ERR <rid> ...) go to its
         queue, the engine's (STAT, NOTE) are handled here; True when the line was taken."""
+        if line.startswith("RHB "):
+            # (PLAN-pa10: a reading request's live beat - `RHB rid=<id> ...`, the shared helper's line
+            #  (include/maya/program/read_beat.hpp); routed to its request's queue like its PP lines, the request's
+            #  own loop parses it (_rhb) and books it.  A beat for a request already gone is dropped, as its
+            #  T / PP lines are)
+            rid = 0
+            for tok in line.split()[1:]:
+                if tok.startswith("rid="):
+                    try:
+                        rid = int(tok[4:])
+                    except ValueError:
+                        pass
+                    break
+            with self._routes_lock:
+                q = self._routes.get(rid)
+            if q is not None:
+                q.put(line)
+            return True
         if line.startswith(self._TAGGED):
             f = line.split(None, 2)
             if len(f) >= 2 and f[1].isdigit():
@@ -2157,6 +2175,55 @@ class StrataEngine:
             except ValueError:
                 pass
         return new, ms
+
+    def _rhb(self, line):
+        """`RHB rid=<rid|0> stage=read done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> stage_ms=<ms>
+        pos0=<p> chunk=<c>` (PLAN-pa10): the non-QFN engines' live read beat - the same line QFN's driver parses
+        (serve/qfn_engine.py's _rhb), printed from inside their chunk loops by the shared helper
+        (include/maya/program/read_beat.hpp): GLM, DS4/ERNIE, MM3, Hy4, IK2 and Ling, so the web graph follows
+        their prompt reads at the beat cadence instead of showing the per-chunk PP lines as bursts.  -> the hb
+        dict Service._note_hb takes (the live per-second read rate), or None when the line cannot be parsed.
+        done= is belted per read - never decreasing within one, a new read (another rid or another `new`) starts
+        the belt over - so a progress callback repeating its figure never walks the server's figure back.  The
+        fields are plain integers / floats: int() of the string, no float round-trip; a malformed field reads as
+        absent (the chunk-less beats carry pos0=-1 chunk=0: no unit in flight, nothing to share)."""
+        kv = dict(x.partition("=")[::2] for x in line.split()[1:] if "=" in x)
+        try:
+            done, new, reused, ms = int(kv["done"]), int(kv["new"]), int(kv["reused"]), float(kv["ms"])
+        except (KeyError, ValueError):
+            return None
+        rid = 0
+        try:
+            rid = int(kv.get("rid") or 0)
+        except ValueError:
+            pass
+        belt = getattr(self, "_rhb_belt", None)
+        if belt is None:
+            belt = self._rhb_belt = {}
+        prev = belt.get(rid)
+        if not (prev and prev[0] == new):
+            prev = None                             # a new read (another `new`): the belt starts over
+        if prev:
+            done = max(done, prev[1])               # the belt over this read's beats so far
+        belt[rid] = (new, done)
+        try:
+            stage_ms = float(kv.get("stage_ms") or 0.0)
+        except ValueError:
+            stage_ms = 0.0
+        entry = {"stage": kv.get("stage") or "read", "done": done, "new": new, "reused": reused, "ms": ms,
+                 "stage_ms": stage_ms, "rt": max(0.0, ms - stage_ms), "slot": None, "rid": rid,
+                 "t": time.time()}
+        pi, slash, pn = kv.get("pass", "").partition("/")
+        entry["pass"] = [int(pi), int(pn)] if pi.isdigit() and slash and pn.isdigit() else None
+        try:
+            entry["chunk"] = max(0, int(kv.get("chunk") or 0))
+        except ValueError:
+            entry["chunk"] = 0
+        try:
+            entry["pos0"] = int(kv["pos0"]) if "pos0" in kv else None
+        except ValueError:
+            entry["pos0"] = None
+        return entry
 
     def _parse_done(self, line):
         f = line.split()
@@ -2452,6 +2519,14 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
+                elif line.startswith("RHB "):             # PLAN-pa10: a reading request's live beat (the same
+                    hb = self._rhb(line)                  #  line QFN's driver parses); the hook run() installed
+                    cb = getattr(self._tls, "on_hb", None)   #  books it (Service._note_hb: the live read rate)
+                    if hb is not None and cb:
+                        cb(hb)
+                    if cancel.is_set():
+                        return
+                    yield None
                 elif line.startswith("STAT "):
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
@@ -2701,6 +2776,14 @@ class StrataEngine:
                                 self._tls.own_pp = (self.progress, self.prefill_tok_s_mean)
                                 if cb:
                                     cb(self.progress[0] - self.progress[2], self.prefill_tok_s_mean)
+                    if cancel.is_set():
+                        return
+                    yield None
+                elif line.startswith("RHB "):             # PLAN-pa10: this request's live beat (_route brought
+                    hb = self._rhb(line)                  #  it here, rid-tagged); the hook run() installed books
+                    cb = getattr(self._tls, "on_hb", None)   #  it (Service._note_hb: the live read rate)
+                    if hb is not None and cb:
+                        cb(hb)
                     if cancel.is_set():
                         return
                     yield None
