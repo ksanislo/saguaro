@@ -316,12 +316,14 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
     std::error_code fs_ec;
     gguf_src_ = shared != nullptr ? shared->gguf_src_ : std::filesystem::is_regular_file(rt_dir, fs_ec);
     MtpGgufRt grt;
+#if !defined(SAGUARO_GPU_METAL)   // (Metal's drafter reads the GGUF itself: metal/src/engine/window.cpp)
     if (gguf_src_ && shared == nullptr) {
         const auto t_build = std::chrono::steady_clock::now();
         if (!mtp_rt_from_gguf(rt_dir, {g.n_embd, g.n_ff, g.n_expert, g.hc, g.hc_lr}, grt, err)) return false;
         std::fprintf(stderr, "saguaro mtp: draft layer built from blk.%d of %s in %.1f s (its experts as Q2_0)\n", grt.block,
                      rt_dir.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t_build).count());
     }
+#endif
     // ---- the index and the dense weights
     if (shared == nullptr && gguf_src_) {
         for (const auto& e : grt.index) tensors_.push_back({e.name, e.kind, e.rows, e.cols, e.off, e.bytes});
