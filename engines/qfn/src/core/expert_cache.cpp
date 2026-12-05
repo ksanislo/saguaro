@@ -494,10 +494,13 @@ bool ExpertCache::open(int64_t n_slots, int64_t n_layers, int64_t n_expert, int6
         free_b = device_free_bytes();   // unified memory: what the OS can give back counts (see the header)
         if ((uint64_t) free_b < want) {
             char buf[320];
+            char what[96];   // open_sized passes its summed bytes as n "slots" of 1 B
+            if (blob_bytes == 1) std::snprintf(what, sizeof what, "%lld B", (long long) n_slots);
+            else std::snprintf(what, sizeof what, "%lld slots x %lld B", (long long) n_slots, (long long) blob_bytes);
             std::snprintf(buf, sizeof buf,
-                          "ExpertCache: %lld slots x %lld B = %.2f GiB, but only %.2f GiB of VRAM is free "
-                          "(%.2f GiB of %.2f GiB total). Lower --expert-cache.",
-                          (long long) n_slots, (long long) blob_bytes, (double) want / 1073741824.0,
+                          "ExpertCache: %s = %.2f GiB, but only %.2f GiB of VRAM is free "
+                          "(%.2f GiB in use of %.2f GiB total). Lower --expert-cache.",
+                          what, (double) want / 1073741824.0,
                           (double) free_b / 1073741824.0, (double) (total_b - free_b) / 1073741824.0,
                           (double) total_b / 1073741824.0);
             err = buf;

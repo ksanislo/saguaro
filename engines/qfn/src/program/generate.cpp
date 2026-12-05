@@ -7088,6 +7088,74 @@ int main(int argc, char** argv) {
     // ---- R4's slot storage.  Allocated AFTER the weights and the session, so `cudaMemGetInfo` inside `open`
     // sees the memory this process actually has left rather than the card's idle figure - and refuses with both
     // numbers if the slots do not fit, instead of handing back a cache smaller than it was asked for.
+    // (decided BEFORE the cache is sized: a fall-back backs the context state whole - 1.2 GiB at 1M context on a
+    // single P40 - and the auto size counted that VRAM as free, so the cache overshot and backed off by a quarter)
+    // P124e (round 4, manager card test): the VRAM follow rule (qsa_set_vram_elastic) made the sessions' context-scaled
+    // device state - page tables, pooled indexer keys, the block-score scratch, the RoPE tables - VMM ranges backed
+    // for one start step each.  A conversation that grows past it takes new chunks, and on a card the expert cache
+    // has filled, the room can only come from the cache: the serve loop's give path (SAGUARO_ELASTIC_SLOTS_GIVE),
+    // which needs the cache in VMM.  Where that cannot run, back the context state whole NOW (the free-VRAM figure
+    // the cache then sizes from is today's, and so is every number the card test compares).
+    // P124e (round 5, manager card): round 4 also required the RAM-arena expert tier (srcp == &arena_src), and the
+    // card's own rig cannot have it: --resident-budget-gib implies --mmap-experts (the argument parse sets it), so
+    // on MORTAR - the acceptance rig - the rule ALWAYS fell back to backing --max-context whole: that is the
+    // ~3.4 GiB the card measured between 262144 and 1048576 (and the reason 262144 cost more than round 3's carve).
+    // The arena was never actually needed: the give evicts the cache's COLDEST resident experts, and an evicted
+    // expert answers from wherever the source keeps it - the mapped file tier is exactly the mode where the file
+    // answers (blob_stable/prefetch are the same interface), as they do for every cache miss already.  Any expert
+    // source can feed the relief; only the OTHER guards (below) genuinely stop the give.
+    bool vram_follow_on = strata::core::qsa_vram_follow_active();
+    const bool vram_follow_give =
+        vram_follow_on && srcp != nullptr && o.adapt_async == 0 && !o.prefill_head_alias && o.peer_device < 0 &&
+        !o.vram_elastic && !remote_caches;
+    if (vram_follow_on && !vram_follow_give) {
+        const char* why = srcp == nullptr ? "there is no expert source to read evicted experts from"
+                        : o.adapt_async ? "--adapt-async is on"
+                        : o.prefill_head_alias ? "--prefill-head-alias is on"
+                        : o.peer_device >= 0 ? "--peer-device is on"
+                        : o.vram_elastic ? "--vram-elastic owns the cache's segments"
+                                         : "a helper cache is on another GPU";
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: FELL BACK on CUDA%d (%s): the expert cache gives no "
+                             "room, backing the context's device state whole for --max-context %lld now, as before P124e\n",
+                     primary_device, why, (long long) o.max_context);
+        auto back_whole = [&](strata::core::SessionState& u, int dev) {
+            const strata::core::OnDevice on(dev);
+            if (!strata::core::qsa_scores_back_whole(u.scores_elastic, o.max_context)) return false;
+            for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
+                if (!strata::core::qsa_follow_back_whole(u.qsa_states[u.qsa_ord0 + j])) return false;
+            return u.host_follow == nullptr || strata::core::qsa_follow_back_whole(*u.host_follow);
+        };
+        bool ok = back_whole(ss, primary_device);
+        for (auto& st : stages) ok = ok && back_whole(st->ss, st->dev);
+        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+            const int dev = k == 0 ? primary_device : stages[k - 1]->dev;
+            for (auto& u : bslot_ss[k]) ok = ok && back_whole(*u, dev);
+        }
+        if (!ok) {
+            std::fprintf(stderr, "saguaro generate: the context's device state does not fit in VRAM%s\n",
+                         vram_free_note().c_str());
+            return 1;
+        }
+        vram_follow_on = false;   // (the load's numbers and the fits are today's from here: nothing trails)
+        strata::core::qsa_vram_follow_off();
+    } else if (vram_follow_on) {
+        strata::core::ExpertCache::set_vmm(true);   // the caches (this card and the stages') give chunks through it
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: ENGAGED on CUDA%d (%s): the sessions' context device "
+                             "state (page tables, the indexer's keys, the selection scratch, the RoPE tables) holds "
+                             "%llu MiB at load and grows with each conversation past --max-context's start\n",
+                     primary_device, strata::core::vmm_reason(primary_device),
+                     (unsigned long long)
+                         ((strata::core::qsa_follow_backed_bytes() + strata::core::qsa_scores_backed_bytes(ss.scores_elastic)) >> 20));
+    } else {
+        // P124e (round 5, manager card): the ONE line saying whether the elastic VRAM path is engaged or fell back
+        // is said even when the rule never reached the decision above - with the condition that stopped it.
+        const char* why = strata::core::qsa_vram_follow_wanted()
+                              ? "no streamed session state exists to follow (nothing was made elastic at build time)"
+                              : strata::core::qsa_vram_follow_why();
+        std::fprintf(stderr, "saguaro generate: VRAM follows use: OFF on CUDA%d (%s): the sessions' context device "
+                             "state is carved whole for --max-context %lld, as before P124e\n",
+                     primary_device, why, (long long) o.max_context);
+    }
     mem_mark("the weights, the session and the drafter");
     // P124e (round 5, manager card): the load-time VRAM accounting the card asked for - every named device allocation
     // since startup, with what the card actually CHARGED for it (the free-memory delta: addresses can cost nothing
@@ -7112,6 +7180,7 @@ int main(int argc, char** argv) {
     // THE HEAD BEFORE THE CACHE: the native head and the logits are allocated above, before the expert arena (#620)
     const bool auto_cache = o.expert_cache < 0;
     bool reserve_adapted = false;   // #496: the auto sizing lowered the reserve so a small card's cache fits
+    int64_t auto_after_b = 0;       // what the auto sizing kept free for after the cache beside the reserve (prompt path, draft head)
     // --pipeline-windows: what it allocates on CUDA0 after the cache (see kPipeWindowMib)
     const int64_t pipe_first = o.pipeline_windows <= 0 ? 0
         : (kPipeWindowMib << 20) + (o.pipeline_windows >= 2 ? 2 * (int64_t) gdn_snapshot_bytes(ss) : 0);
@@ -7271,6 +7340,7 @@ int main(int argc, char** argv) {
         }
 #endif
         o.expert_cache = (int) std::max<int64_t>(slots, 0);
+        auto_after_b = (prefill_mib << 20) + mtp_bind;
         std::fprintf(stderr, "saguaro generate: expert cache auto: %.2f GiB free, %d MiB reserved (+%lld MiB for the "
                              "draft head) -> %d slots\n",
                      (double) free_b / 1073741824.0, o.vram_reserve_mib, (long long) (mtp_bind >> 20), o.expert_cache);
@@ -7422,72 +7492,6 @@ int main(int argc, char** argv) {
                          profile.size(), o.expert_profile.c_str(), profile.size());
         o.expert_cache = (int) sized_slots.size();
     }
-    // P124e (round 4, manager card test): the VRAM follow rule (qsa_set_vram_elastic) made the sessions' context-scaled
-    // device state - page tables, pooled indexer keys, the block-score scratch, the RoPE tables - VMM ranges backed
-    // for one start step each.  A conversation that grows past it takes new chunks, and on a card the expert cache
-    // has filled, the room can only come from the cache: the serve loop's give path (SAGUARO_ELASTIC_SLOTS_GIVE),
-    // which needs the cache in VMM.  Where that cannot run, back the context state whole NOW (the free-VRAM figure
-    // the cache then sizes from is today's, and so is every number the card test compares).
-    // P124e (round 5, manager card): round 4 also required the RAM-arena expert tier (srcp == &arena_src), and the
-    // card's own rig cannot have it: --resident-budget-gib implies --mmap-experts (the argument parse sets it), so
-    // on MORTAR - the acceptance rig - the rule ALWAYS fell back to backing --max-context whole: that is the
-    // ~3.4 GiB the card measured between 262144 and 1048576 (and the reason 262144 cost more than round 3's carve).
-    // The arena was never actually needed: the give evicts the cache's COLDEST resident experts, and an evicted
-    // expert answers from wherever the source keeps it - the mapped file tier is exactly the mode where the file
-    // answers (blob_stable/prefetch are the same interface), as they do for every cache miss already.  Any expert
-    // source can feed the relief; only the OTHER guards (below) genuinely stop the give.
-    bool vram_follow_on = strata::core::qsa_vram_follow_active();
-    const bool vram_follow_give =
-        vram_follow_on && srcp != nullptr && o.adapt_async == 0 && !o.prefill_head_alias && o.peer_device < 0 &&
-        !o.vram_elastic && !remote_caches;
-    if (vram_follow_on && !vram_follow_give) {
-        const char* why = srcp == nullptr ? "there is no expert source to read evicted experts from"
-                        : o.adapt_async ? "--adapt-async is on"
-                        : o.prefill_head_alias ? "--prefill-head-alias is on"
-                        : o.peer_device >= 0 ? "--peer-device is on"
-                        : o.vram_elastic ? "--vram-elastic owns the cache's segments"
-                                         : "a helper cache is on another GPU";
-        std::fprintf(stderr, "saguaro generate: VRAM follows use: FELL BACK on CUDA%d (%s): the expert cache gives no "
-                             "room, backing the context's device state whole for --max-context %lld now, as before P124e\n",
-                     primary_device, why, (long long) o.max_context);
-        auto back_whole = [&](strata::core::SessionState& u, int dev) {
-            const strata::core::OnDevice on(dev);
-            if (!strata::core::qsa_scores_back_whole(u.scores_elastic, o.max_context)) return false;
-            for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
-                if (!strata::core::qsa_follow_back_whole(u.qsa_states[u.qsa_ord0 + j])) return false;
-            return u.host_follow == nullptr || strata::core::qsa_follow_back_whole(*u.host_follow);
-        };
-        bool ok = back_whole(ss, primary_device);
-        for (auto& st : stages) ok = ok && back_whole(st->ss, st->dev);
-        for (size_t k = 0; k < bslot_ss.size(); ++k) {
-            const int dev = k == 0 ? primary_device : stages[k - 1]->dev;
-            for (auto& u : bslot_ss[k]) ok = ok && back_whole(*u, dev);
-        }
-        if (!ok) {
-            std::fprintf(stderr, "saguaro generate: the context's device state does not fit in VRAM%s\n",
-                         vram_free_note().c_str());
-            return 1;
-        }
-        vram_follow_on = false;   // (the load's numbers and the fits are today's from here: nothing trails)
-        strata::core::qsa_vram_follow_off();
-    } else if (vram_follow_on) {
-        strata::core::ExpertCache::set_vmm(true);   // the caches (this card and the stages') give chunks through it
-        std::fprintf(stderr, "saguaro generate: VRAM follows use: ENGAGED on CUDA%d (%s): the sessions' context device "
-                             "state (page tables, the indexer's keys, the selection scratch, the RoPE tables) holds "
-                             "%llu MiB at load and grows with each conversation past --max-context's start\n",
-                     primary_device, strata::core::vmm_reason(primary_device),
-                     (unsigned long long)
-                         ((strata::core::qsa_follow_backed_bytes() + strata::core::qsa_scores_backed_bytes(ss.scores_elastic)) >> 20));
-    } else {
-        // P124e (round 5, manager card): the ONE line saying whether the elastic VRAM path is engaged or fell back
-        // is said even when the rule never reached the decision above - with the condition that stopped it.
-        const char* why = strata::core::qsa_vram_follow_wanted()
-                              ? "no streamed session state exists to follow (nothing was made elastic at build time)"
-                              : strata::core::qsa_vram_follow_why();
-        std::fprintf(stderr, "saguaro generate: VRAM follows use: OFF on CUDA%d (%s): the sessions' context device "
-                             "state is carved whole for --max-context %lld, as before P124e\n",
-                     primary_device, why, (long long) o.max_context);
-    }
     // #533: --vram-elastic: the cache in physical segments (the VRAM command resizes it between requests).  One GPU,
     // no helper caches, serve mode: anything else keeps the one cudaMalloc, said once.
     if (o.vram_elastic) {
@@ -7584,7 +7588,13 @@ int main(int argc, char** argv) {
                     std::snprintf(commit, sizeof commit, " (Windows has %.1f GiB of commit left: RAM + page file)",
                                   (double) ms.ullAvailPageFile / 1073741824.0);
 #endif
-                if (auto_cache && failed < 8 && shrink_to(cache_bytes() / 4 * 3)) {
+                // VRAM short of the size (less is free than at the sizing): give back the shortfall and the reserve, not a
+                // quarter; a failure with the VRAM free (the Windows commit above) still steps down by a quarter
+                int64_t keep_bytes = cache_bytes() / 4 * 3;
+                const int64_t free_now = (int64_t) strata::core::device_free_bytes();
+                const int64_t fit_now = free_now - ((int64_t) o.vram_reserve_mib << 20) - pipe_first - auto_after_b;
+                if (free_now > 0 && free_now < cache_bytes() && fit_now > 0) keep_bytes = fit_now;
+                if (auto_cache && failed < 8 && shrink_to(keep_bytes)) {
                     ++failed;
                     std::fprintf(stderr, "saguaro generate: %s%s; trying a smaller expert cache: %d slots\n", err.c_str(),
                                  commit, o.expert_cache);
@@ -7617,9 +7627,14 @@ int main(int argc, char** argv) {
             if (!shrink_to(keep_bytes)) break;
         }
         if (failed > 0 && o.expert_cache > 0)
-            std::fprintf(stderr, "saguaro generate: expert cache: %d slots (%.2f GiB) after %d smaller tries - a bigger "
-                                 "page file lets it use more of the free VRAM\n",
-                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed);
+            std::fprintf(stderr, "saguaro generate: expert cache: %d slots (%.2f GiB) after %d smaller tries%s\n",
+                         o.expert_cache, (double) xcache.bytes() / 1073741824.0, failed,
+#if defined(_WIN32)
+                         " - a bigger page file lets it use more of the free VRAM"
+#else
+                         ""
+#endif
+                         );
     }
     if (o.expert_cache > 0) {
         std::fprintf(stderr, "saguaro generate: expert cache %lld slots, %.2f GiB of VRAM; policy is\n",
