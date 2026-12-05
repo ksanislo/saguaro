@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.2 (release candidate rc2, 2026-12-05)
+### Saguaro 1.3.2 (release candidate rc3, 2026-12-05)
 
 - **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes
   only when a conversation leaves memory and at shutdown (far less writing, still fast returns); `off` (or `--session-dir-gib 0`) keeps
