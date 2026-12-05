@@ -9965,6 +9965,31 @@ def qfn_cpu_info() -> dict:
     return {"sockets": len(pkgs), "cores": len(cores)}
 
 
+def session_saves_env(mode) -> dict:
+    """--session-saves (issue #6) as the config's env layer, merged after the config before's env and before the
+    command line's --env (which still wins): evict - SAGUARO_TURN_SAVE=0, a conversation is written only when it
+    leaves the RAM/VRAM cache and at the exit, not every turn; on - the engine's own default (a finished turn
+    appended), a SAGUARO_TURN_SAVE the config before carries dropped so "on" says on; off - nothing here: the flag
+    writes --session-dir-gib 0 into the args, and with no folder open there is nothing for a turn save to write."""
+    if mode == "evict":
+        return {"SAGUARO_TURN_SAVE": "0"}
+    if mode == "on":
+        return {"SAGUARO_TURN_SAVE": ENV_DROP}
+    return {}
+
+
+def session_saves_said(mode) -> None:
+    """--session-saves' one line beside the other choices: what the mode writes, and what it costs."""
+    if mode == "evict":
+        ok("session saves: evict - a conversation is written when it leaves the RAM cache and at the exit, not every "
+           "turn (SAGUARO_TURN_SAVE=0): far less written to the session folder, a returning one still restores from "
+           "its file")
+    elif mode == "off":
+        ok("session saves: off - nothing is saved (--session-dir-gib 0): conversations live in RAM only, after a "
+           "restart or a model switch every one is read again from its prompt (minutes at 100K+ tokens), and nothing "
+           "is saved at the exit")
+
+
 def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Path, mtp: Path | None, ctx: int,
                      models: Path, d: Path, prev: dict, vision: dict | None = None) -> Path:
     """saguaro-qwen3.8-flash-next-<quant>[-hip].json (saguaro-cyber-frost[-hip].json for CYBER-FROST, whose config
@@ -10090,11 +10115,16 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                "arrives (the give path needs batch slots, which one card at parallel 1 does not have)")
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
+    saves = getattr(a, "session_saves", None)          # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    if saves == "off":
+        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
                                                        #  than one socket - ./scratch/u6-keys.txt has every key)
-                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
+                    old.get("env"), session_saves_env(saves),
+                    parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
     inst = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10689,9 +10719,14 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
+    saves = getattr(a, "session_saves", None)          # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    if saves == "off":
+        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
-                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
+                    old.get("env"), session_saves_env(saves),
+                    parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
@@ -13425,6 +13460,13 @@ def main() -> int:
                          "1).  Qwen3.8-Flash-Next: up to 32 - a layer split runs more than the batch window's 8 rows "
                          "in pipelined groups, the engine says what it uses.  Ling-3.2-air: as many as the card's "
                          "memory backs (the setup refuses a number it does not back; one GPU for now)")
+    ap.add_argument("--session-saves", choices=("on", "evict", "off"),
+                    help="when a QFN engine's saved conversations (Qwen3.8-Flash-Next, Qwen4-35B-A3B on NVIDIA/AMD) "
+                         "reach the disk, written into the config (issue #6): on (the default) every finished turn is "
+                         "appended to its session file; evict: a conversation is written only when it leaves the "
+                         "RAM/VRAM cache and at the exit (SAGUARO_TURN_SAVE=0) - far less written, a returning one "
+                         "still restores from its file; off: nothing is saved (--session-dir-gib 0) - conversations "
+                         "live in RAM only, after a restart or a model switch every one is read again from its prompt")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
                          "programs (default 700), kept in the config")

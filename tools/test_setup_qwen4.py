@@ -753,6 +753,21 @@ class Setup(unittest.TestCase):
             self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.7"])
             self.assertEqual(cfg["installer"]["drafter"], str(gguf))
 
+    def test_session_saves(self):
+        """--session-saves on|evict|off (issue #6) in the compiled config: evict as SAGUARO_TURN_SAVE=0 in the env,
+        off as --session-dir-gib 0 in the args beside --session-dir, and neither of them without the flag."""
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, session_saves="evict")
+        self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "0")
+        self.assertNotIn("--session-dir-gib", cfg["args"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, session_saves="off")
+        a = cfg["args"]
+        self.assertIn("--session-dir", a)                                 # (the folder stays named; the engine does not open it)
+        self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+        self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
+        self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
+        self.assertNotIn("--session-dir-gib", cfg["args"])
+
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
