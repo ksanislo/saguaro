@@ -42,6 +42,7 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/session_cap.hpp"
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -14284,8 +14285,10 @@ int main(int argc, char** argv) {
         //   SAGUARO_IK2_KEEP (4): conversations kept in host memory (0: none - a new conversation drops the old one);
         //   SAGUARO_IK2_KEEP_GB (8): their host memory at most; SAGUARO_IK2_SLOT_DIR: a folder they are saved in when
         //   they leave host memory and when the engine ends, and read back from - across restarts.
-        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64): the
-        //   folder's size at most (the oldest go first); SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
+        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64; auto:
+        //   the disk decides; 0: none written): the folder's real use at most, held under the disk's 16 GB floor, room
+        //   made before each write, the oldest first, never the conversation in the cache (session_cap.hpp);
+        //   SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
         struct Conv {
             std::vector<int> hist;
             std::vector<uint64_t> sig;
@@ -14321,7 +14324,7 @@ int main(int argc, char** argv) {
         const double keep_gb = getenv("SAGUARO_IK2_KEEP_GB") ? std::atof(getenv("SAGUARO_IK2_KEEP_GB")) : 8.0;
         const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
-        const double slot_gb = getenv("SAGUARO_IK2_SLOT_GB") ? std::atof(getenv("SAGUARO_IK2_SLOT_GB")) : 64.0;
+        const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 64);
         auto say = [&](const std::string& m) {
             std::fprintf(stderr, "saguaro ik2 sessions: %s\n", m.c_str());
             if (serve_maya) std::printf("NOTE sessions: %s\n", m.c_str()), std::fflush(stdout);
@@ -14336,6 +14339,45 @@ int main(int argc, char** argv) {
         }();
         constexpr uint64_t kConvMagic = 0x31564e4f43324b49ull;   // "IK2CONV1"
         bool slot_on = false;
+        std::string act_file;   // (the folder's file the conversation in the cache came from)
+        maya::session_cap::Folder slot_folder;
+        // room for `need` bytes in the folder (session_cap.hpp): its files not touched longest go, never act_file nor
+        // `keep`; false (+ why): it does not fit and nothing went.  A kept conversation whose file went: in host
+        // memory, written again when it leaves; only in the folder, its entry loses the file (reap_gone drops it -
+        // not here, a caller may hold a reference into `parked`)
+        auto folder_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            std::vector<std::vector<std::string>> files;
+            std::vector<uint64_t> rec;
+            std::vector<bool> busy;
+            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
+                if (de.path().extension() != ".ik2c") continue;
+                const std::string p = de.path().string();
+                std::error_code tc;
+                files.push_back({p});
+                rec.push_back((uint64_t) fs::last_write_time(de.path(), tc).time_since_epoch().count());
+                busy.push_back(p == act_file || p == keep);
+            }
+            const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+            if (!plan.fits) {
+                if (why != nullptr) *why = plan.why;
+                return false;
+            }
+            for (size_t i : plan.drop) {
+                fs::remove(files[i][0], ec);
+                for (Conv& cv : parked)
+                    if (cv.file == files[i][0]) {
+                        cv.file.clear();
+                        if (cv.loaded) cv.dirty = true;
+                    }
+            }
+            return true;
+        };
+        auto reap_gone = [&]() {   // (kept only in the folder, and its file went)
+            for (size_t j = parked.size(); j-- > 0;)
+                if (!parked[j].loaded && parked[j].file.empty()) parked.erase(parked.begin() + (ptrdiff_t) j);
+        };
         // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
         // snapshots and the rows; written under a temporary name first
         auto conv_write = [&](Conv& cv) -> bool {
@@ -14345,6 +14387,15 @@ int main(int argc, char** argv) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "conv-%016llx.ik2c", (unsigned long long) hsh);
             const std::string path = (fs::path(slot_dir) / nm).string(), tmp = path + ".tmp";
+            {   // (room before the write: the rows and snapshots, the head's tokens, signatures and places)
+                std::string why;
+                const uint64_t need = (uint64_t) cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8 +
+                                      cv.snaps.size() * 64 + slot_ident.size() + 4096;
+                if (!folder_room(need, "", &why)) {
+                    say("a conversation not saved: " + why);
+                    return false;
+                }
+            }
             FILE* f = std::fopen(tmp.c_str(), "wb");
             if (!f) return false;
             bool ok = true;
@@ -14440,26 +14491,9 @@ int main(int argc, char** argv) {
             cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
             return ok;
         };
-        auto folder_trim = [&]() {   // the folder under its size: the files not touched longest go
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            std::vector<std::pair<fs::file_time_type, fs::path>> fl;
-            uint64_t tot = 0;
-            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                if (de.path().extension() != ".ik2c") continue;
-                fl.push_back({fs::last_write_time(de.path(), ec), de.path()});
-                tot += (uint64_t) fs::file_size(de.path(), ec);
-            }
-            std::sort(fl.begin(), fl.end());
-            for (size_t i = 0; i < fl.size() && (double) tot > slot_gb * 1073741824.0; ++i) {
-                tot -= (uint64_t) fs::file_size(fl[i].second, ec);
-                fs::remove(fl[i].second, ec);
-                for (size_t j = 0; j < parked.size(); ++j)
-                    if (parked[j].file == fl[i].second.string()) {
-                        if (parked[j].loaded) parked[j].file.clear(), parked[j].dirty = true;
-                        else parked.erase(parked.begin() + (ptrdiff_t) j--);
-                    }
-            }
+        auto folder_trim = [&]() {   // the folder under its cap (session_cap.hpp); entries left without a file go
+            (void) folder_room(0, "", nullptr);
+            reap_gone();
         };
         if (!slot_dir.empty()) {
             namespace fs = std::filesystem;
@@ -14468,7 +14502,14 @@ int main(int argc, char** argv) {
             if (!fs::is_directory(slot_dir, ec)) {
                 say("folder " + slot_dir + " not usable: conversations are not saved");
             } else {
-                slot_on = true;
+                slot_on = slot_cap != maya::session_cap::kNone;   // (SAGUARO_IK2_SLOT_GB=0: nothing is written)
+                maya::session_cap::Folder::Options fo;
+                fo.dir = slot_dir;
+                fo.max_bytes = slot_cap;
+                fo.keep_free = maya::session_cap::keep_free_setting();
+                fo.setting = "SAGUARO_IK2_SLOT_GB";
+                fo.log = [&](const std::string& m) { say(m); };
+                slot_folder = maya::session_cap::Folder(fo);
                 const double days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
                 int n = 0;
                 for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
@@ -14582,9 +14623,9 @@ int main(int argc, char** argv) {
             hist_sig.clear();
             last.clear();
         };
-        std::string act_file;   // (the folder's file the conversation in the cache came from)
         auto trim_parked = [&]() {   // the kept conversations within their count and memory: the least recent leave
             for (;;) {
+                reap_gone();
                 int n = 0, lru = -1;
                 size_t b = 0;
                 for (int j = 0; j < (int) parked.size(); ++j) {
