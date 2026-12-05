@@ -92,7 +92,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
-from saguaro_version import installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
+from saguaro_version import RELEASE_TAG, installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import data_folders as DF  # noqa: E402  the data folder beside the project: saguaro-data, else Saguaro-data, else
@@ -3365,10 +3365,11 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                           isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
-def refresh_engine(cfg: dict) -> None:
+def refresh_engine(cfg: dict) -> str | None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
-    (the targets share one stamp), so this one is still the old build."""
+    (the targets share one stamp), so this one is still the old build.  Returns why nothing could be compared (no
+    build stamp, an engine this version does not build) - --update says so instead of "up to date" - else None."""
     exe = Path(cfg["exe"]).resolve()
     # the Mac's own-stamp engines (Qwen4 on libllama, Inkling 2 Mini): their build steps, when the source moved
     mac = {qwen4_metal_exe().resolve(): (qwen4_metal_current, qwen4_metal_build_step),
@@ -3385,9 +3386,15 @@ def refresh_engine(cfg: dict) -> None:
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
            qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
-    target = own.get(exe, "maya")
-    if not meta or exe not in own:
-        return
+    if not meta:
+        return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
+    if exe not in own:
+        # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
+        #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
+        warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
+             f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
+        return "not one of this version's builds"
+    target = own[exe]
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)
@@ -3454,6 +3461,243 @@ def refresh_metal_inputs(cfg: dict) -> None:
     mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else ""
     if mtp.endswith(".gguf") and not Path(mtp).exists():
         fail(f"the drafter's model file is missing ({mtp})", f"run {ME} --setup to repair it")
+
+
+# ----------------------------------------------------------------------------- --update: the stock update path
+
+
+def _git(root: Path, *args, timeout=600) -> subprocess.CompletedProcess:
+    """git in this checkout (the update's own commands: fetch, checkout, status - nothing else runs)."""
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def _git_last(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else "no output"
+
+
+def latest_release_tag(root: Path) -> str | None:
+    """The highest release tag this checkout knows (v1.2.16 over v1.9.3 - numbers, not text; tags that are not
+    versions are ignored).  None: no release tag here (then --update needs a --ref)."""
+    r = _git(root, "tag", "--list")
+    if r.returncode:
+        return None
+    best = None
+    for t in r.stdout.split():
+        m = RELEASE_TAG.match(t)
+        if m:
+            key = tuple(int(x) for x in m.groups())
+            if best is None or key > best[0]:
+                best = (key, t)
+    return best[1] if best else None
+
+
+def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool = False) -> bool:
+    """The picture reader's build stamp is this PC's own: compiled from this source, for at least these archs - and,
+    for QFN's reader, on this backend.  The setup's readers and --update's ask here, in one place, so the copies
+    cannot drift (L3: --update compared only the source, so an update that changed the arch list left the reader
+    silently stale, where a start's check would have recompiled it)."""
+    return vmeta.get("src") == src \
+        and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or []) \
+        and (not qfn or vmeta.get("backend") == pc.get("backend"))
+
+
+def refresh_vision(cfg: dict) -> bool:
+    """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
+    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
+    was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
+    build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
+    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled."""
+    vis = cfg.get("vision")
+    if not isinstance(vis, dict) or not vis.get("exe"):
+        return True
+    vexe = Path(str(vis["exe"]))
+    if not vexe.exists():
+        return True
+    meta = read_json(STAMP)
+    if not meta:
+        return True
+    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
+             "fetches it and compiles again")
+        return True
+    pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
+          "archs": meta.get("archs")}
+    if pc["backend"] == "hip":                                # (the engine's stamp names ROCm's root and its bin,
+        pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
+        if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
+            pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
+    qfn = vexe.name.startswith("vision-qfn")
+    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
+    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
+        return True
+    say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
+    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    if not built:
+        warn("the picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return False
+    return True
+
+
+def checkout_ref(ref: str | None) -> str:
+    """The git half of --update (and of --setup --ref: a beta / development branch sets up exactly like a release,
+    the owner's rule - only the ref differs): refuse a folder changed by hand, fetch, check out the ref (default:
+    the latest release tag) and say what moved.  Returns the ref checked out."""
+    if not (ROOT / ".git").exists():
+        fail("this folder is not a git checkout, so it cannot move itself to a ref",
+             "download the new release into a new folder and set it up there (docs/SETUP.md)")
+    r = _git(ROOT, "status", "--porcelain", "--untracked-files=no")
+    if r.returncode != 0:
+        fail(f"git can't read this folder: {_git_last(r.stderr)}", f"run {ME} --update again")
+    if r.stdout.strip():
+        fail("files in this folder were changed by hand (git status lists them): the update would lose them",
+             "commit them or set them aside, then run it again")
+    before = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    origin = _git(ROOT, "remote", "get-url", "origin").returncode == 0
+    r = _git(ROOT, "fetch", "--tags", *(["origin"] if origin else []))
+    if r.returncode:
+        fail(f"git fetch failed: {_git_last(r.stderr)}",
+             "check the network and the remote, then run --update again")
+    ref = ref or latest_release_tag(ROOT)
+    if not ref:
+        fail("this repository has no release tag to update to", f"pass one: {ME} --update --ref <tag|branch|commit>")
+    r = _git(ROOT, "checkout", ref)
+    if r.returncode:
+        fail(f"could not check out {ref}: {_git_last(r.stderr)}", f"check the ref (a tag, branch or commit) and run "
+             f"{ME} --update --ref <ref> again")
+    # (H2: fetch moves the remote-tracking refs, never a local branch: a host that tracks the branch checked out
+    #  its own old branch, a no-op, and the run printed a version move and rebuilt engines from the old source,
+    #  silently.  The branch moves to origin's tip now; when it cannot fast-forward the run refuses, as the
+    #  dashboard's Update does (serve/update.py's _update).)
+    if origin and _git(ROOT, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() == ref:
+        if _git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{ref}").returncode == 0:
+            r = _git(ROOT, "merge", "--ff-only", f"refs/remotes/origin/{ref}")
+            if r.returncode:
+                fail(f"this folder can't move straight to {ref}'s tip ({_git_last(r.stderr)}); update it by hand: "
+                     "git pull", f"reconcile the folder with origin/{ref}, then run {ME} --update --ref {ref} again")
+    after = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    ok(f"Saguaro {before} -> {after} ({ref}); VERSION {installed_version(ROOT) or '?'}")
+    return ref
+
+
+def do_update(a) -> int:
+    """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
+    for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
+    release tag), then rebuild the engines (and the picture readers) of EVERY installed config whose source changed
+    - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
+    fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
+    back with it, so an install is never left with a stamp that says the new source is built over an engine that is
+    not - and the exit code says so."""
+    ref = checkout_ref(a.ref)
+    now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    paths = []
+    for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
+        if p not in paths:
+            paths.append(p)
+    if a.configs_dir is not None:
+        if not a.configs_dir.is_dir():
+            fail(f"--configs-dir: {a.configs_dir} is not a folder")
+        for p in CN.list_configs(a.configs_dir):
+            if p not in paths:
+                paths.append(p)
+    for p in configs():                                       # ... and every config this install wrote at its root
+        if p not in paths:
+            paths.append(p)
+    if not paths:
+        say("No installed configs: there is nothing to rebuild. The code is at "
+            f"{ref} ({now}); set a model up with {ME} --setup.")
+        return 0
+    failed, skipped = [], []
+    for p in paths:
+        cfg = read_json(p)
+        if not cfg:
+            warn(f"{p}: cannot be read - skipped")
+            failed.append(p)
+            continue
+        select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
+                                                                        #  stamp and the engines live in that
+                                                                        #  backend's build folder: every snapshot,
+                                                                        #  both refreshes and the rollback below
+                                                                        #  read the config's own folder, not
+                                                                        #  build/ - without this the refreshes
+                                                                        #  found no stamp there and silently
+                                                                        #  did nothing on every non-CUDA host)
+        exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
+        stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
+        exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
+        backup = None                                                      #  file the build swaps)
+        if exe_before is not None:                            # the engine from before, kept beside it: a failed
+            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule); a
+            backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
+            shutil.copy2(exe, backup)
+        vis = cfg.get("vision")
+        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
+        vbackup = None
+        if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
+            vbackup = vexe.with_name(vexe.name + ".update-prev")   #  failed build must leave it in place too; a
+            vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
+            shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
+        say(f"{p.name}: checking the engine ...")
+        phase, broken, unchecked = "engine", False, None
+        try:
+            unchecked = refresh_engine(cfg)
+            phase = "vision"                                  # (the engine is current now - built or was already,
+            if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
+                broken = True                                 #  leaves both as the one consistent state they are)
+        except SystemExit:                                    # (a fail() in the build: its reason is above)
+            broken = True
+        except Exception as e:                                # (a bug is not a build failure: name it, else the
+            warn(f"{p.name}: the update hit a bug ({type(e).__name__}: {e})")   #  operator sees a tidy summary and
+            broken = True                                     #  no trace of the real cause)
+        if broken:
+            if phase == "engine":
+                if backup is not None:
+                    if exe_before is not None:
+                        os.replace(backup, exe)
+                        warn(f"{p.name}: the engine from before is back in place ({exe})")
+                    else:
+                        backup.unlink(missing_ok=True)
+                    backup = None
+                if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
+                    STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
+                elif STAMP.exists():                          #  would call this install up to date forever, and
+                    STAMP.unlink()                            #  both staleness checks compare only the stamp)
+                if vbackup is not None:                       # (the reader was never reached: its copy goes)
+                    vbackup.unlink(missing_ok=True)
+            else:
+                if backup is not None:                        # (the engine was built and stays; only the reader
+                    backup.unlink(missing_ok=True)            #  goes back to the one from before)
+                if vbackup is not None:
+                    os.replace(vbackup, vexe)
+                    warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
+                    vbackup = None
+            failed.append(p)
+            continue
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        if vbackup is not None:
+            vbackup.unlink(missing_ok=True)
+        rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
+            (exe.is_file() and exe.read_bytes() != exe_before)
+        if unchecked and not rebuilt:
+            warn(f"{p.name}: engine not checked ({unchecked}) - {ME} --setup --rebuild compiles it here")
+            skipped.append(p)
+            continue
+        ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+    say()
+    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
+       f"the picture reader where one is installed)" +
+       ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    if skipped:
+        say(f"  [!]  not checked: {', '.join(str(p) for p in skipped)} (the reason is above)")
+    if failed:
+        say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
+        return 1
+    return 0
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -4576,8 +4820,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
             ok(f"{p.name} downloaded")
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if not (VEXE.exists() and not a.rebuild and vmeta.get("src") == src
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", []))):
+    if not (VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc)):
         if not compile_vision(pc, meta, llama, src):
             warn("the vision encoder did not compile (the reason is above): the model reads text only - "
                  f"{ME} --setup --rebuild tries again")
@@ -8921,8 +9164,7 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
     """build-vision's vision-glm for this PC's GPUs, compiled when it is not there or its source changed."""
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if VEXE.exists() and not a.rebuild and vmeta.get("src") == src \
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", [])):
+    if VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc):
         return True
     if compile_vision(pc, meta, llama, src):
         return True
@@ -9348,12 +9590,12 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
     vexe = qfn_vision_exe(pc.get("backend") == "hip")
     src = S.source_hash(QFN_VISION_SRC)
     vmeta = read_json(QFN_VSTAMP)
-    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
-        if not compile_vision_qfn(pc, meta, llama, src):
-            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
-                 f"{ME} --setup --rebuild tries again")
-            return None
+    if vexe.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc, qfn=True):
+        return vexe
+    if not compile_vision_qfn(pc, meta, llama, src):
+        warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return None
     return vexe
 
 
@@ -13153,9 +13395,25 @@ def main() -> int:
                          "otherwise), on = draft with it, off = without it - both skip the measuring")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
-    ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
-                                              "for --bench or --report (default: most recently used)")
+    ap.add_argument("--config", type=Path, action="append", default=None, metavar="CONFIG",
+                    help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
+                         "for --bench or --report (default: most recently used); repeated, and with --update: "
+                         "the configs a supervisor names, rebuilt along with the install's own")
+    ap.add_argument("--update", action="store_true",
+                    help="update this install: fetch and check out a ref (default: the latest release tag), then "
+                         "rebuild the engines of every installed config whose source changed. Never starts a "
+                         "server - restart it in the supervisor (llama-swap, systemd) after")
+    ap.add_argument("--ref", metavar="REF",
+                    help="with --update or --setup: the tag, branch or commit to move to (default: the latest "
+                         "release tag; a beta / development branch updates and sets up exactly like a release - "
+                         "only the ref differs)")
+    ap.add_argument("--configs-dir", type=Path, metavar="DIR",
+                    help="with --update: also rebuild the engines of the configs in DIR (a supervisor's own folder)")
     a = ap.parse_args()
+    if a.configs_dir is not None and not a.update:
+        ap.error("--configs-dir goes with --update")
+    if a.update and a.setup:
+        ap.error("--setup does not go with --update: update the code first, then set the models up")
     if a.full_build_output:
         os.environ["SAGUARO_BUILD_OUTPUT"] = "full"
     why = model_option(a)
@@ -13163,18 +13421,33 @@ def main() -> int:
         ap.error(why)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
-    if a.config is not None:
-        a.config = CN.resolve(a.config)     # (--config given as the old name after the 1.2.2 rename: it moved)
-        if not a.config.is_file():
-            ap.error(f"config not found: {a.config}")
-        if a.backend and read_json(a.config).get("backend", "cuda") != a.backend:
-            ap.error(f"{a.config}: config backend does not match --backend {a.backend}")
+    a.config_paths = [CN.resolve(p) for p in (a.config or [])]   # (--config repeated; the old name after the
+    for p in a.config_paths:                                        #  1.2.2 rename resolves to the moved file)
+        if not p.is_file():
+            ap.error(f"config not found: {p}")
+        if a.backend and read_json(p).get("backend", "cuda") != a.backend:
+            ap.error(f"{p}: config backend does not match --backend {a.backend}")
+    a.config = a.config_paths[0] if a.config_paths else None       # (the single-config users: --bench, --report,
+                                                                    #  a start - the first one named)
     if not WIN and sys.prefix == sys.base_prefix and not os.environ.get("SAGUARO_SH"):
         # started as `python3 saguaro.py`: a system Python takes no pip installs (PEP 668, "externally-managed-
         # environment") - saguaro.sh makes the private .venv and runs this file with its Python
         say("Starting through ./saguaro.sh, which runs Saguaro with its own Python environment (.venv) ...")
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "saguaro.sh"), *sys.argv[1:]], dict(os.environ, SAGUARO_SH="1"))
+    if len(a.config_paths) > 1 and not a.update:
+        warn(f"--config repeats only with --update (the configs a supervisor names); this run uses the first: "
+             f"{a.config_paths[0]}")                        # (L6: without --update the old single --config took the
+                                                            #  last; repeating it is said, not silently dropped)
+    if a.update:
+        return do_update(a)                               # (the stock update path: move to the ref, rebuild the
+                                                          #  engines that changed, start no server)
+    if a.ref:
+        if not a.setup:
+            ap.error("--ref goes with --update or --setup")
+        checkout_ref(a.ref)                               # (a setup at a branch / tag: the checkout moves there
+                                                          #  first, then the normal setup - a beta branch sets up
+                                                          #  exactly like a release, the owner's rule)
     version = maya_version()
     say(f"Saguaro {saguaro_version(version)} - {', '.join(FAMILY_SHOWN[f] for f in FAMILIES[:-1])} or "
         f"{FAMILY_SHOWN[FAMILIES[-1]]} on your own GPU(s).")
@@ -13205,8 +13478,8 @@ def main() -> int:
             say("  1.2.2's config names: " + ", ".join(renamed) +
                 (" have" if len(renamed) > 1 else " has") + " become the saguaro-<model>.json name, with the files "
                 "beside them; the path the config was started by keeps working.")
-        if a.config is not None:
-            a.config = CN.resolve(a.config)              # (a --config path this very move renamed)
+        a.config_paths = [CN.resolve(p) for p in a.config_paths]   # (a --config path this very move renamed)
+        a.config = a.config_paths[0] if a.config_paths else None
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]

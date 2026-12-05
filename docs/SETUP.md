@@ -245,6 +245,8 @@ engine keeps its conversation where there is time for that).
 downloads the new code (git), compiles only the engine files that changed and loads the same model again - the model
 is not downloaded again, and your settings stay. By hand: `git pull`, then `./setup.sh`.
 (The check asks GitHub for the latest release, at most every six hours; `SAGUARO_UPDATE_CHECK=0` turns it off.)
+An install a supervisor starts (llama-swap, systemd) updates with `./saguaro.sh --update` and a restart of the
+supervised server - [below](#running-under-llama-swap--systemd).
 
 ## Running Saguaro as a systemd service
 
@@ -292,6 +294,42 @@ WantedBy=multi-user.target
 - The model needs the whole machine: stop the service before a calibration, a setup or `--check`, and do not start two
   units on the same GPUs.
 
+## Running under llama-swap / systemd
+
+A supervisor (llama-swap, systemd) starts the servers itself; the dashboard's Update button and the restart it does
+are then the supervisor's business, and Saguaro's own update path is the stock one - exactly what any user's install
+runs:
+
+```sh
+cd /path/to/saguaro
+./saguaro.sh --update            # fetch + checkout, then rebuild what changed; starts no server
+sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-swap reloads its configs)
+```
+
+- **`./saguaro.sh --update [--ref <tag|branch|commit>]`** moves the checkout (default: the latest release tag; a host
+  that tracks a branch passes `--ref <branch>` - a beta / development branch updates exactly like a release, only the
+  ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
+  plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
+  build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
+  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
+  to compile it.
+- **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
+  check): when llama-swap or systemd starts `serve/server.py` whose config's engine was compiled from a source the
+  folder does not have any more, the log carries one loud line naming `./saguaro.sh --update`, and the dashboard's
+  **About** shows the same. Run it, then restart.
+- **Channels.** The dashboard's About shows which channel the install is on - `release` (at a release tag),
+  `beta <branch>` (on a branch) or `commit` - and updates within it: a beta folder's Update button fast-forwards to
+  the branch's tip, a release folder's to the latest release tag. A prerelease says so in its `VERSION` line
+  (e.g. `1.2.17-rc1`, `1.3.0-dev`). A beta install is set up like any other: `./saguaro.sh --setup --ref <branch>`
+  moves the checkout there first, or clone fresh at that ref and run the normal setup.
+- **A second install side by side** (a beta box next to production, e.g. `/opt/llm/saguaro-beta`): a fresh clone at
+  that ref plus the normal setup, with its own configs, build dirs, `var/` sessions, ports and llama-swap / systemd
+  entry - and the model FILES shared with the production install (`--models-dir` pointing at the same folder), never
+  its state. Update each install with its own `./saguaro.sh --update`; they do not touch each other's files.
+- The unit above (`saguaro.sh --config ...`) goes through saguaro.py, which compiles a changed engine at every start;
+  a supervisor that runs `serve/server.py` directly does not - for those, `--update` is the path.
+
 ## Options
 
 | Option | |
@@ -323,6 +361,10 @@ WantedBy=multi-user.target
 | `--nvcc PATH` | build with this CUDA toolkit instead of the newest installed one that fits your GPUs (`--nvcc /usr/local/cuda-12.8/bin/nvcc` beside a CUDA 13 install) |
 | `--cuda-arch N,M` | build the engine for these CUDA architectures instead of what the chosen GPUs report - build on a newer PC to run on a Tesla P40 (`--cuda-arch 61`), or a card whose compute_cap nvidia-smi misreports; an all-below-75 list still asks for a CUDA 12.x toolkit, and CUDA 13 is refused with the reason (issue #1) |
 | `--isa-floor auto\|avx\|none` | the CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build - the QFN engine is the only one with the knob, other targets accept and ignore the switch: auto (the default) names `avx` when the CPU has no AVX2 - Ivy Bridge and the like - and `none` below AVX; `avx` or `none` say it directly, for building on one PC to run on an older one (the hand-built P40 recipe's `-DSAGUARO_ISA_FLOOR=avx`) |
+| `--update` | update this install (the stock path for a supervised install): fetch and check out a ref (default: the latest release tag), then rebuild the engines of every installed config whose source changed - the `saguaro-*.json` files at the root plus `--config` (repeatable) and `--configs-dir` - in the install's own build dirs. Never starts a server; a failed build leaves the engine from before in place and exits non-zero ([below](#running-under-llama-swap--systemd)) |
+| `--ref REF` | with `--update` or `--setup`: the tag, branch or commit to move to (a beta / development branch updates and sets up exactly like a release - only the ref differs) |
+| `--configs-dir DIR` | with `--update`: also rebuild the engines of the configs in DIR (a supervisor's own folder) |
+| `--config FILE` | the installed JSON config to start, or for `--bench` / `--report` (default: the most recently used); repeatable - with `--update`, the configs a supervisor names are rebuilt along with the install's own |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
 | `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4 has nothing to tune (its engine places the experts and sizes its drafts itself); then start; with `--no-start` only tune |
