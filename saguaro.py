@@ -10676,8 +10676,10 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
     if split:
+        # auto (1.3.2): the engine measures this PC's b/a from its own prompt reads (saved beside the expert profile);
+        # 4 x T4's measured rate seeds it, any other split starts from today's chunks evened out (issue #4)
         args += ["--trim-stage-weights", "--prefill-pipe",
-                 QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1"]
+                 QF.pipe_arg(QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1")]
     args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
              "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
              "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)

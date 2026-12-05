@@ -21,6 +21,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.2 (unreleased)
 
+- **A layer split measures its own prompt pipeline (`--prefill-pipe auto`, issue #4):** the chunk size that keeps every
+  card of a split reading at once depends on the PC's b/a (a chunk's fixed cost over a token's): ~500 on 2x P40, 1536 /
+  6144 on our 4x T4. The setup wrote a measured number only for 4x T4 and `1` elsewhere, so a 2x P40 read an 8K prompt
+  in one chunk with the cards taking turns (8K reads 45 % slower than at 500). Now the setup writes `--prefill-pipe auto`
+  on every split (4x T4: `auto:1536` / `auto:6144`, its number as the start): each stage times the chunks it reads anyway
+  (no extra syncs), the engine fits b and a robustly, logs `prefill-pipe auto: b/a N tokens from M reads`, saves it
+  beside the expert profile for the next start and follows drift slowly. An explicit number still fixes it; one card is
+  unchanged. Chunk sizes change a prompt's bits as they always have; the value in force moves only when 15 % off.
 - **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
   `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
   model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
