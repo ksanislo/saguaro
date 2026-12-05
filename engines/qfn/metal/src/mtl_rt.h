@@ -96,6 +96,7 @@ public:
     // context grows with the conversation, as the CUDA engine's elastic pools do).  For buffers nothing reads before
     // writing; the contents are whatever the OS hands out (fresh zero pages in practice)
     Buffer alloc_lazy(size_t bytes);
+    void free_lazy(Buffer& b);                   // an alloc_lazy buffer released and unmapped (a K/V that grew past it)
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)

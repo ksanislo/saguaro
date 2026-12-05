@@ -206,6 +206,15 @@ Buffer Context::alloc_lazy(size_t bytes) {
     return r;
 }
 
+void Context::free_lazy(Buffer& b) {
+    if (b.handle == nullptr) return;
+    const size_t pg = 16384, sz = (b.bytes + pg - 1) / pg * pg;
+    void* p = b.ptr;
+    allocated_ -= b.bytes;
+    free(b);
+    munmap(p, sz);
+}
+
 Buffer Context::wrap(void* p, size_t bytes, size_t max_span) {
     const size_t pg = 16384, maxlen = [impl_->dev maxBufferLength] / pg * pg;
     if (bytes <= maxlen || std::getenv("SAGUARO_METAL_WRAP_SPLIT") && std::string(std::getenv("SAGUARO_METAL_WRAP_SPLIT")) == "0")
