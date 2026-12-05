@@ -562,7 +562,7 @@ class ThroughRun(unittest.TestCase):
         self.httpd.server_close()
 
     def post(self, text):
-        body = json.dumps({"model": "m", "max_tokens": 4, "temperature": 0,
+        body = json.dumps({"max_tokens": 4, "temperature": 0,
                            "messages": [{"role": "user", "content": text}]}).encode()
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=body,
                                      headers={"Content-Type": "application/json"})

@@ -294,7 +294,7 @@ class TakeOver(unittest.TestCase):
         s, _, b = req(self.base, "GET", "/health")
         self.assertEqual((s, json.loads(b)["version"]), (200, SV.SAGUARO_VERSION))
         s, _, b = req(self.base, "POST", "/v1/chat/completions",
-                      {"model": "glm-5.3-flash", "messages": [{"role": "user", "content": "hi"}]})
+                      {"model": self.svc.model, "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
         self.assertEqual(json.loads(b)["choices"][0]["message"]["content"], "hello")
         self.assertEqual(req(self.base, "GET", "/")[0], 200)   # (the page, from the real handler as ever)
@@ -413,11 +413,11 @@ class RealStart(unittest.TestCase):
         self.assertEqual(h["model"], "W20 Fake 9B")
         self.assertEqual(h["line"], "w20: the engine is thinking about its experts")
         self.assertEqual(req(base, "GET", "/")[0], 200)        # (the page on the port, from the first second)
-        s, hd, b = req(base, "POST", "/v1/chat/completions", {"model": "m", "messages": []})
+        s, hd, b = req(base, "POST", "/v1/chat/completions", {"model": "W20 Fake 9B", "messages": []})
         self.assertEqual((s, hd.get("Retry-After"), json.loads(b)), (503, "5", {"error": "the model is loading"}))
         self.wait_health(port, lambda c, b: c == 200)          # (the hand-over: the real service, same port)
         s, _, b = req(base, "POST", "/v1/chat/completions",
-                      {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+                      {"model": "W20 Fake 9B", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
         self.assertIn("mock engine", json.loads(b)["choices"][0]["message"]["content"])
         note = json.loads(NOTE.read_text(encoding="utf-8"))    # (a load that worked is remembered)

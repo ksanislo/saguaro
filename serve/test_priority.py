@@ -1944,7 +1944,7 @@ class WaitKeepAlive(Env):
     def blocked(self, make):
         """Run `make` while the other conversation holds the engine; returns its result."""
         a = threading.Thread(target=self.post,
-                             args=("/v1/chat/completions", {"model": "m", "stream": False,
+                             args=("/v1/chat/completions", {"stream": False,
                                                             "messages": [{"role": "user", "content": "block one"}]}))
         a.start()
         while not self.svc.current_requests:
@@ -1971,7 +1971,7 @@ class WaitKeepAlive(Env):
         return events, comments
 
     def test_a_queued_chat_stream_gets_empty_chunks_and_no_text(self):
-        body = lambda: {"model": "m", "stream": True, "messages": [{"role": "user", "content": "wait one"}]}
+        body = lambda: {"stream": True, "messages": [{"role": "user", "content": "wait one"}]}
         plain, _ = self.sse(self.stream("/v1/chat/completions", body()))
         events, comments = self.blocked(lambda: self.sse(self.stream("/v1/chat/completions", body())))
         text = lambda evs: "".join(p["choices"][0]["delta"].get("content", "") for _n, p in evs)
@@ -1983,7 +1983,7 @@ class WaitKeepAlive(Env):
         self.assertGreater(comments, 0)               # the keep-alive comments stayed too
 
     def test_a_queued_anthropic_stream_pings(self):
-        body = lambda: {"model": "m", "max_tokens": 256, "stream": True,
+        body = lambda: {"max_tokens": 256, "stream": True,
                         "messages": [{"role": "user", "content": "wait one"}]}
         text = lambda evs: "".join(p["delta"]["text"] for n, p in evs
                                    if n == "content_block_delta" and p["delta"].get("type") == "text_delta")
@@ -1994,7 +1994,7 @@ class WaitKeepAlive(Env):
         self.assertGreater(comments, 0)
 
     def test_a_queued_responses_stream_repeats_in_progress(self):
-        body = lambda: {"model": "m", "input": "wait one", "stream": True}
+        body = lambda: {"input": "wait one", "stream": True}
         text = lambda evs: "".join(p["delta"] for n, p in evs if n == "response.output_text.delta")
         plain, _ = self.sse(self.stream("/v1/responses", body()))
         events, comments = self.blocked(lambda: self.sse(self.stream("/v1/responses", body())))
@@ -2006,14 +2006,14 @@ class WaitKeepAlive(Env):
 
     def test_the_ollama_stream_gets_nothing_extra(self):
         self.svc.model_management = True                 # (/api/chat is gated on model management)
-        body = lambda: {"model": "m", "messages": [{"role": "user", "content": "wait one"}], "stream": True}
+        body = lambda: {"messages": [{"role": "user", "content": "wait one"}], "stream": True}
         plain = self.stream("/api/chat", body())
         waited = self.blocked(lambda: self.stream("/api/chat", body()))
         norm = lambda lines: [sorted(json.loads(l)) for l in lines if l.strip()]
         self.assertEqual(norm(waited), norm(plain))    # nothing extra while queued: an empty line breaks ndjson
 
     def test_a_queued_nonstream_answer_gets_its_headers_early(self):
-        body = {"model": "m", "stream": False, "messages": [{"role": "user", "content": "wait one"}]}
+        body = {"stream": False, "messages": [{"role": "user", "content": "wait one"}]}
         plain = json.loads(self.post("/v1/chat/completions", body)[1])
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
@@ -2028,7 +2028,7 @@ class WaitKeepAlive(Env):
     def test_an_http_1_0_client_is_not_answered_with_chunked_padding(self):
         # an HTTP/1.0 client parses no chunked body: it waits quietly (as before R122) and the answer arrives
         # whole - no Transfer-Encoding, no space before the JSON, the status line its own version
-        body = {"model": "m", "stream": False, "messages": [{"role": "user", "content": "wait one"}]}
+        body = {"stream": False, "messages": [{"role": "user", "content": "wait one"}]}
         plain = json.loads(self.post("/v1/chat/completions", body)[1])
         wire = json.dumps(body)
         port = self.httpd.server_address[1]
@@ -2058,7 +2058,7 @@ class WaitKeepAlive(Env):
                     raise RuntimeError("the GPU is busy") #  KeyError reached the client as a "malformed request"
                 return super().generate(ids, max_new, sampling, cancel, embeddings)
         self.svc.engine = Busy(self.tok, {"wait": WaitKeepAlive.WAIT, "block": LONG}, delay_s=0.004)
-        body = {"model": "m", "stream": False, "messages": [{"role": "user", "content": "wait one"}]}
+        body = {"stream": False, "messages": [{"role": "user", "content": "wait one"}]}
         with contextlib.redirect_stdout(io.StringIO()):
             s, out = self.blocked(lambda: self.post("/v1/chat/completions", body))   # it ends after the headers
         self.assertEqual(s, 200)                          # went out, so only the real error can follow -
@@ -2066,7 +2066,7 @@ class WaitKeepAlive(Env):
 
     def test_a_paused_nonstream_answer_gets_its_headers_at_once(self):
         os.environ["SAGUARO_WAIT_SPACE_S"] = "30"        # only the pause starts it, not the waiting
-        body = {"model": "m", "stream": False, "priority": "low",
+        body = {"stream": False, "priority": "low",
                 "messages": [{"role": "user", "content": "block one"}]}
         plain = json.loads(self.post("/v1/chat/completions", body)[1])
         log = io.StringIO()
@@ -2076,7 +2076,7 @@ class WaitKeepAlive(Env):
             a.start()
             while not self.svc.current_requests:
                 time.sleep(0.001)
-            hi = self.post("/v1/chat/completions", {"model": "m", "stream": False, "priority": "high",
+            hi = self.post("/v1/chat/completions", {"stream": False, "priority": "high",
                                                     "messages": [{"role": "user", "content": "wait one"}]})
             a.join(60)
         self.assertTrue(box["long"][1].startswith(b" "))          # the answer was cut: the status went out at once
@@ -2097,7 +2097,7 @@ class WaitKeepAlive(Env):
         # one answers alone on an idle server, slower than SAGUARO_WAIT_SPACE_S: the gate never opens, so the
         # 200 and headers go with the JSON, not before it, and the wire is the pre-R122 one.
         self.svc.engine = ResumingEngine(self.tok, {"wait": WaitKeepAlive.WAIT, "block": LONG}, delay_s=0.002)
-        body = {"model": "m", "stream": False, "messages": [{"role": "user", "content": "block one"}]}
+        body = {"stream": False, "messages": [{"role": "user", "content": "block one"}]}
         s, head, out = self.post_h("/v1/chat/completions", body)          # ~0.8 s at this pace: over the 0.3 s
         self.assertEqual(s, 200)
         self.assertFalse(out.startswith(b" "))         # no padding spaces before the JSON ...
@@ -2121,7 +2121,7 @@ class WaitKeepAlive(Env):
         log = io.StringIO()
         with contextlib.redirect_stdout(log):
             s, out = self.post("/v1/chat/completions",
-                               {"model": "m", "stream": False,
+                               {"stream": False,
                                 "messages": [{"role": "user", "content": "wait one"}]})
         self.assertEqual(s, 400)                       # the error's own status, not a 200 carrying it
         self.assertIn("too long", json.loads(out)["error"]["message"])
@@ -2137,21 +2137,21 @@ class WaitKeepAlive(Env):
             answer_delay = 0.002                       # the read's pace is the shape tested; the answer's is not
         self.svc.engine = QuickRead(self.tok, {"wait": SHORT}, delay_s=0.15)
         events, comments = self.sse(self.stream("/v1/chat/completions", {
-            "model": "m", "stream": True, "messages": [{"role": "user", "content": "wait one"}]}))
+            "stream": True, "messages": [{"role": "user", "content": "wait one"}]}))
         empty = [p for _n, p in events
                  if p["choices"][0]["delta"] == {} and p["choices"][0]["finish_reason"] is None]
         self.assertEqual(empty, [])                    # no empty chunk: a read is not a wait ...
         self.assertGreater(comments, 0)                # ... and the plain keep-alive comments still came
         text = "".join(p["choices"][0]["delta"].get("content", "") for _n, p in events)
         plain = json.loads(self.post("/v1/chat/completions", {            # the same request not streamed:
-            "model": "m", "stream": False,
+            "stream": False,
             "messages": [{"role": "user", "content": "wait one"}]})[1])   #  the same answer, nothing changed
         self.assertEqual(text, plain["choices"][0]["message"]["content"])
         evs, _ = self.sse(self.stream("/v1/messages", {
-            "model": "m", "max_tokens": 256, "stream": True,
+            "max_tokens": 256, "stream": True,
             "messages": [{"role": "user", "content": "wait one"}]}))
         self.assertNotIn("ping", [n for n, _p in evs])                       # no Anthropic ping either
-        evs, _ = self.sse(self.stream("/v1/responses", {"model": "m", "input": "wait one", "stream": True}))
+        evs, _ = self.sse(self.stream("/v1/responses", {"input": "wait one", "stream": True}))
         self.assertEqual([n for n, _p in evs].count("response.in_progress"), 1)   # the start's, alone
 
 
@@ -2178,10 +2178,10 @@ class RequestFields(Env):
             return e.code, e.read()
 
     def test_every_api_takes_the_field(self):
-        chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+        chat = {"messages": [{"role": "user", "content": "hi"}]}
         for path, req in (("/v1/chat/completions", {**chat, "stream": False, "priority": "low"}),
                           ("/v1/messages", {**chat, "max_tokens": 64, "priority": "high"}),
-                          ("/v1/responses", {"model": "m", "input": "hi", "stream": False,
+                          ("/v1/responses", {"input": "hi", "stream": False,
                                              "priority": "low"})):
             s, b = self.post(path, req)
             self.assertEqual(s, 200, f"{path}: {b[:200]!r}")
@@ -2191,23 +2191,23 @@ class RequestFields(Env):
     def test_the_ollama_apis_take_the_field_too(self):
         # (the review's nit 7): /api/chat and /api/generate carry the field through the ollama translation
         # (serve/model_api.py) - asserted at the translation AND sent through both endpoints, bad value included.
-        self.assertEqual(model_api.chat_to_openai({"model": "m", "messages": [{"role": "user", "content": "hi"}],
+        self.assertEqual(model_api.chat_to_openai({"messages": [{"role": "user", "content": "hi"}],
                                                    "priority": "low"})["priority"], "low")
-        self.assertEqual(model_api.generate_to_openai({"model": "m", "prompt": "hi",
+        self.assertEqual(model_api.generate_to_openai({"prompt": "hi",
                                                        "priority": "high"})["priority"], "high")
         was = getattr(self.svc, "model_management", False)
         self.svc.model_management = True                    # (both ollama endpoints are gated on it, as before)
         try:
-            for path, body in (("/api/chat", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            for path, body in (("/api/chat", {"messages": [{"role": "user", "content": "hi"}],
                                               "stream": False, "priority": "low"}),
-                               ("/api/generate", {"model": "m", "prompt": "hi", "stream": False,
+                               ("/api/generate", {"prompt": "hi", "stream": False,
                                                   "priority": "high"})):
                 s, b = self.post(path, body)
                 self.assertEqual(s, 200, f"{path}: {b[:200]!r}")
-            s, b = self.post("/api/chat", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+            s, b = self.post("/api/chat", {"messages": [{"role": "user", "content": "hi"}],
                                                         "stream": False}, {"X-Saguaro-Priority": "high"})
             self.assertEqual(s, 200, b[:200])               # and the header on the ollama body too
-            s, b = self.post("/api/generate", {"model": "m", "prompt": "hi", "stream": False,
+            s, b = self.post("/api/generate", {"prompt": "hi", "stream": False,
                                                "priority": "urgent"})
             self.assertEqual(s, 400)                        # a bad value is a 400 here too, naming the three ...
             self.assertIn('priority: "high", "normal" or "low"', json.loads(b)["error"])   # (ollama's own shape:
@@ -2215,7 +2215,7 @@ class RequestFields(Env):
             self.svc.model_management = was
 
     def test_a_bad_value_is_a_400_that_names_the_field(self):
-        chat = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": False}
+        chat = {"messages": [{"role": "user", "content": "hi"}], "stream": False}
         s, b = self.post("/v1/chat/completions", {**chat, "priority": "urgent"})
         self.assertEqual(s, 400)
         self.assertIn('priority: "high", "normal" or "low"', json.loads(b)["error"]["message"])
@@ -2276,7 +2276,7 @@ class RequestFields(Env):
         try:
             a = threading.Thread(target=self.post,
                                  args=("/v1/chat/completions",
-                                       {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+                                       {"messages": [{"role": "user", "content": "hi"}],
                                         "stream": False, "priority": "low"}))
             a.start()
             time.sleep(0.5)
@@ -2595,14 +2595,14 @@ class ConversationPriorityApi(Env):
             self.svc.engine = MockEngine(self.tok, ["".join(random.Random(17).choices(string.ascii_lowercase,
                                                                                        k=40))])   # (no loop)
             before = {c["id"] for c in self.metrics()["live"]["conversations"]}
-            seen, n = self.stream({"model": "m", "stream": True, "strata_resume": True,
+            seen, n = self.stream({"stream": True, "strata_resume": True,
                                    "messages": [{"role": "user", "content": "one for the chat"}]})
             self.assertGreater(n, 1)                  # (more than the opening chunk: the id rides on a later one)
             self.assertEqual(len(seen), 1, seen)      # once, not on every chunk
             rows = self.metrics()["live"]["conversations"]
             self.assertEqual({c["id"] for c in rows} - before, {seen[0]},
                              "the id the page got is not the row the Monitor shows")
-            seen2, n2 = self.stream({"model": "m", "stream": True,
+            seen2, n2 = self.stream({"stream": True,
                                      "messages": [{"role": "user", "content": "one for the api client"}]})
             self.assertGreater(n2, 1)
             self.assertEqual(seen2, [])               # an API client sees no such field
@@ -2665,7 +2665,7 @@ class ConversationPriorityApi(Env):
         try:
             a = threading.Thread(target=self.post,
                                  args=("/v1/chat/completions",
-                                       {"model": "m", "messages": [{"role": "user", "content": "a slow one"}],
+                                       {"messages": [{"role": "user", "content": "a slow one"}],
                                         "stream": False}))
             a.start()
             time.sleep(0.5)
@@ -2751,14 +2751,14 @@ class PicturesNotStreamed(Env):
         tok = ByteTokenizer()
         red = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC"
         bodies = {
-            "/v1/chat/completions": {"model": "x", "max_tokens": 4, "messages": [{"role": "user", "content": [
+            "/v1/chat/completions": {"max_tokens": 4, "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": red}}, {"type": "text", "text": "colour?"}]}]},
-            "/v1/messages": {"model": "x", "max_tokens": 4, "messages": [{"role": "user", "content": [
+            "/v1/messages": {"max_tokens": 4, "messages": [{"role": "user", "content": [
                 {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": red.split(",")[1]}},
                 {"type": "text", "text": "colour?"}]}]},
-            "/v1/responses": {"model": "x", "max_output_tokens": 4, "input": [{"role": "user", "content": [
+            "/v1/responses": {"max_output_tokens": 4, "input": [{"role": "user", "content": [
                 {"type": "input_image", "image_url": red}, {"type": "input_text", "text": "colour?"}]}]},
-            "/api/chat": {"model": "x", "stream": False, "options": {"num_predict": 4}, "messages": [
+            "/api/chat": {"stream": False, "options": {"num_predict": 4}, "messages": [
                 {"role": "user", "content": "colour?", "images": [red.split(",")[1]]}]},
         }
         with tempfile.TemporaryDirectory() as d:

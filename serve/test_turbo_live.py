@@ -111,26 +111,26 @@ class ServerSide(unittest.TestCase):
 
     def chat(self, **extra):
         status, b = self.post("/v1/chat/completions",
-                              {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, **extra})
+                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")
 
     def page(self, **extra):
         # the web app's own chat request (serve/web/chats.js): strata_resume is what the server marks _api "web"
         status, b = self.post("/v1/chat/completions",
-                              {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
+                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
                                "strata_resume": True, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")
 
     def messages_api(self, **extra):
-        status, b = self.post("/v1/messages", {"model": "m", "messages": [{"role": "user", "content": "hi"}],
+        status, b = self.post("/v1/messages", {"messages": [{"role": "user", "content": "hi"}],
                                                "max_tokens": 4, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")
 
     def responses_api(self, **extra):
-        status, b = self.post("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 4, **extra})
+        status, b = self.post("/v1/responses", {"input": "hi", "max_output_tokens": 4, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")
 
@@ -143,7 +143,7 @@ class ServerSide(unittest.TestCase):
         for bad in ({"drop": 12}, {"skip": "disk"}, "yes"):
             with self.subTest(bad=bad):
                 status, b = self.post("/v1/chat/completions",
-                                      {"model": "m", "messages": [{"role": "user", "content": "hi"}], "turbo": bad})
+                                      {"messages": [{"role": "user", "content": "hi"}], "turbo": bad})
                 self.assertEqual(status, 400, b)
                 self.assertIn("turbo", b["error"]["message"])
 
@@ -251,13 +251,13 @@ class ButtonAndLiveApart(unittest.TestCase):
 
     def chat(self, **extra):
         status, b = self.post("/v1/chat/completions",
-                              {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, **extra})
+                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")
 
     def page(self, **extra):
         status, b = self.post("/v1/chat/completions",
-                              {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
+                              {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 4,
                                "strata_resume": True, **extra})
         self.assertEqual(status, 200, b)
         return self.engine.last_sampling.get("turbo")

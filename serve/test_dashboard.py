@@ -244,7 +244,7 @@ class Dashboard(unittest.TestCase):
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none
         self.engine.last = None
-        self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         row = json.loads(self.req("GET", "/metrics")[2])["requests"][0]
         self.assertIn("drafts_offered", row)
         self.assertIn("spec_off", row)
@@ -253,14 +253,14 @@ class Dashboard(unittest.TestCase):
     def test_chat_gets_503_while_reloading(self):
         os.environ["SAGUARO_MOCK_RELOAD_S"] = "1.5"
         self.req("POST", "/api/context", {"max_context": 16384})
-        s, h, b = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        s, h, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 503)
         self.assertEqual(h.get("Retry-After"), "30")
         self.assertIn("reloading", json.loads(b)["error"]["message"])
         s, _, b = self.req("GET", "/health")
         self.assertEqual(json.loads(b)["status"], "reloading")
         self.wait_reload()
-        s, _, _ = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        s, _, _ = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
 
     def test_out_of_range_and_foreign_pages_are_refused(self):
@@ -302,7 +302,7 @@ class Dashboard(unittest.TestCase):
         tok = ByteTokenizer()
         s, _, b = self.req("POST", "/tokenize", {"content": "hi<|im_end|>"})
         self.assertEqual((s, json.loads(b)["tokens"]), (200, tok.encode("hi<|im_end|>", parse_special=True)))
-        s, _, b = self.req("POST", "/tokenize", {"model": "m", "prompt": "hi<|im_end|>", "parse_special": False})
+        s, _, b = self.req("POST", "/tokenize", {"prompt": "hi<|im_end|>", "parse_special": False})
         j = json.loads(b)
         self.assertEqual((j["tokens"], j["count"]), (tok.encode("hi<|im_end|>"), len("hi<|im_end|>")))
         self.assertEqual(j["max_model_len"], self.svc.engine.max_context)
@@ -331,7 +331,7 @@ class Dashboard(unittest.TestCase):
         self.engine.tok_s = 4000
         rows = []
         for _ in range(3):
-            self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+            self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
             rows.append(json.loads(self.req("GET", "/metrics")[2])["requests"][0])
         peak = json.loads(self.req("GET", "/metrics")[2])["totals"]["peak_decode"]
         top = max(rows, key=lambda r: r["decode_tok_s"])
@@ -341,7 +341,7 @@ class Dashboard(unittest.TestCase):
         self.assertIn(f"maya:decode_peak_tokens_seconds {peak['tok_s']}", b.decode())
         # a short answer, however fast, is not the peak
         self.engine.tok_s = 400000
-        self.req("POST", "/v1/chat/completions", {"model": "m", "max_tokens": 5,
+        self.req("POST", "/v1/chat/completions", {"max_tokens": 5,
                                                   "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["totals"]["peak_decode"], peak)
 
@@ -374,7 +374,7 @@ class Dashboard(unittest.TestCase):
                 svc.current_requests.discard(r)
 
     def test_requests_record_their_api(self):
-        self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         s, _, b = self.req("GET", "/metrics")
         self.assertEqual(json.loads(b)["requests"][0]["api"], "openai")
 

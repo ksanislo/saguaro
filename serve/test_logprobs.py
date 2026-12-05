@@ -187,7 +187,7 @@ class Http(unittest.TestCase):
         return status, json.loads(text)
 
     def chat(self, **kw):
-        return {"model": "m", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], **kw}
+        return {"max_tokens": 64, "messages": [{"role": "user", "content": "hi"}], **kw}
 
 
 class Api(Http):
@@ -283,7 +283,7 @@ class Responses(Http):
     part and its deltas carry the answer's entries, the reasoning item none; without asking, logprobs [] as before."""
 
     def respond(self, **kw):
-        return self.post("/v1/responses", {"model": "m", "input": "hi", "max_output_tokens": 64, **kw})
+        return self.post("/v1/responses", {"input": "hi", "max_output_tokens": 64, **kw})
 
     def test_normalized(self):
         n = normalize_request({"input": "hi", "include": ["message.output_text.logprobs"]})
@@ -308,7 +308,7 @@ class Responses(Http):
 
     def test_streamed_response(self):
         req = urllib.request.Request(self.base + "/v1/responses", data=json.dumps(
-            {"model": "m", "input": "hi", "stream": True, "top_logprobs": 1}).encode(),
+            {"input": "hi", "stream": True, "top_logprobs": 1}).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=30) as r:
             evs = [json.loads(line[6:]) for line in r.read().decode().splitlines() if line.startswith("data: ")]
