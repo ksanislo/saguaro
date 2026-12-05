@@ -7,6 +7,7 @@ speak the same GEN / rid / BGEN lines the real engines do, serve/server.py's --e
     python -m unittest tools.test_bench -v
 """
 from pathlib import Path
+import json
 import sys
 import tempfile
 import unittest
@@ -787,6 +788,69 @@ class BenchParallel(unittest.TestCase):
                                  lambda *a: None)
         self.assertIsNone(run["parallel"])
         self.assertNotIn("several", run["phases"])
+
+
+class BenchTurnRecords(unittest.TestCase):
+    """saguaro-bench.json's turns: every measured request as a turn record (serve/turn_record.py, schema 1) -
+    the same fields GET /metrics/turns serves - from the one-answer phases and the several-at-once rounds."""
+
+    def test_bench_turn_from_done(self):
+        d = MB.parse_done("DONE 256 2048 400.0 5000.0 length 90 100 48".split())
+        r = MB.bench_turn("decode 1", d, (10.0, 10.5, 15.5), 256)
+        self.assertEqual((r["schema"], r["source"], r["label"]), (1, "bench", "decode 1"))
+        self.assertEqual((r["prompt_tokens"], r["reused_tokens"], r["read_tokens"], r["read_ms"]),
+                         (2048, 48, 2000, 400.0))
+        self.assertEqual((r["generated_tokens"], r["engine_generated"], r["engine_write_ms"]), (256, 256, 5000.0))
+        self.assertEqual((r["first_token_ms"], r["write_ms"]), (500.0, 5000.0))
+        self.assertEqual((r["drafts_offered"], r["drafts_accepted"], r["draft_acceptance"]), (100, 90, 0.9))
+        self.assertEqual(r["finish"], "length")
+        from serve import turn_record as TR
+        self.assertEqual(tuple(r), TR.FIELDS)
+
+    def test_run_session_and_slots_carry_turns(self):
+        doc = list(range(20000))
+        prompts, warm = MB.plan_prompts(doc, 32768)
+        plan = MB.plan_parallel(doc, 32768)
+        with tempfile.TemporaryDirectory() as td:
+            run = MB.run_session(([sys.executable, "-c", BenchParallel.MOCK_QFN], None, td,
+                                  Path(td) / "maya-bench.log"), [warm[:40]], prompts, warm, "",
+                                 lambda *a: None, par=plan, cfg_places=1)
+        labels = [t["label"] for t in run["turns"]]
+        self.assertEqual(labels[:1], ["decode 1"])
+        self.assertEqual(sum(x.startswith("prompt ") for x in labels), 6)
+        self.assertEqual(sum(x.startswith("parallel 4 #") for x in labels), 4)
+        dec = run["turns"][0]
+        self.assertEqual((dec["generated_tokens"], dec["prompt_tokens"]), (8, 40))
+        four = [t for t in run["turns"] if t["label"].startswith("parallel 4 #")]
+        self.assertEqual([t["generated_tokens"] for t in four], [1, 8, 8, 8])   # (slot 0 ended at its admission)
+        self.assertEqual([t["prompt_tokens"] for t in four], [2048] * 4)
+        self.assertEqual(four[1]["engine_write_ms"], 300.0)
+        self.assertTrue(all(t["first_token_ms"] is not None and t["end"] >= t["time"] for t in four))
+
+    def test_a_dead_slot_is_an_error_turn(self):
+        plan = MB.plan_parallel(list(range(20000)), 32768)
+        turns = []
+        with tempfile.TemporaryDirectory() as td:
+            s = MB.Session([sys.executable, "-c", BenchParallel.MOCK_QFN_BRE], None, td, Path(td) / "b.log")
+            try:
+                MB.run_parallel(s, plan, 256, 1, lambda *a: None, turns=turns)
+            finally:
+                s.close()
+        bad = [t for t in turns if t["label"] == "parallel 2 #2"][0]
+        self.assertEqual((bad["finish"], bad["error"]), ("error", "no RAM is left"))
+
+    def test_bench_json_names_the_config(self):
+        run = {"turns": [MB.bench_turn("decode 1", MB.parse_done("DONE 8 40 1 2 stop".split()), (1.0, 1.1, 1.2))]}
+        res = {"decode": (20.0, 19.0, 21.0), "prompt": {2048: (600.0, 590.0, 610.0)}}
+        base = {"machine": "box", "gpus": "a GPU", "driver": "1", "model": "m", "date": "2026-12-05"}
+        with tempfile.TemporaryDirectory() as td:
+            out, cfg = Path(td) / "saguaro-bench.json", Path(td) / "configs" / "m.json"
+            maya.bench_json(out, cfg, {}, base, "1.3.2", {"this": [run]}, res)
+            j = json.loads(out.read_text())
+        self.assertEqual((j["schema"], j["config"], j["config_name"]), (1, str(cfg.resolve()), "m.json"))
+        self.assertEqual(j["turns"][0]["config"], str(cfg.resolve()))
+        self.assertEqual(j["turns"][0]["model"], "m")
+        self.assertEqual(j["results"]["prompt_tok_s"], {"2048": [600.0, 590.0, 610.0]})
 
 
 class SharedCpuTiming(unittest.TestCase):
