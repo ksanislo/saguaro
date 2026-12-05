@@ -817,6 +817,11 @@ class Setup(unittest.TestCase):
         for flag in ("--expert-cache", "--prefill", "--kv-resident", "--session-dir", "--conversation-cache-mib"):
             self.assertIn(flag, a)
         self.assertEqual(a[a.index("--kv") + 1], "int8")
+        self.assertEqual(a[a.index("--spec") + 1], "3")                 # (a native pack needs --spec T >= 2)
+        self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
+        _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        if cfg4.get("layer_split"):
+            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1")
         self.assertNotIn("--mtp", a)
         self.assertNotIn("--vision", a)
         self.assertEqual(cfg["arch"], "qwen4exp")

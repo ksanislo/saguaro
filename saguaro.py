@@ -10154,6 +10154,11 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args = ["--pack", str(pack), "--native", str(files[0])]
         if not dense:
             args += ["--expert-cache", "auto"]
+        # (a native pack needs --spec T >= 2 and a prefill chunk, as Qwen3.8-Flash-Next's config; a split also its
+        #  pipelined reads - QF.plan's split args)
+        args += ["--spec", "3", "--spec-min-p", "0.7"]
+        if split:
+            args += ["--trim-stage-weights", "--prefill-pipe", "1"]
         args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
                  "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
                  "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
