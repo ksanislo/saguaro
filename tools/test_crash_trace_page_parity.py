@@ -10,8 +10,8 @@ non-Linux install is the documented no-op; the Metal engines are out of scope by
 Item 22 - the crash page on a failed load (b99538ed5, P125m phase 2) is engine-agnostic: every engine
 config routes through serve/server.py's engine_kind to one of two drivers, and both carry the engine's
 exit code and last log lines on the start-failure exception - the line driver's EngineStartFailed
-(serve/server.py, every non-QFN engine) and the batch driver's EngineDied (serve/qfn_engine.py, extracted
-from engines/qfn/serve/server.py, QFN and the compiled Qwen4) - so LoadState.fail, /health's crashed/
+(serve/server.py, every non-QFN engine) and the batch driver's EngineDied (serve/qfn_engine.py, QFN and the
+compiled Qwen4) - so LoadState.fail, /health's crashed/
 exit_code/exit/lines/again, POST /api/load-again and web/starting.js' crash view draw the same page for
 every engine.  The end-to-end page tests (a real process dying through StrataEngine, the health and the
 page over HTTP, load-again, the crash view on Node) are serve/test_load_crash.py; this module pins the
@@ -170,8 +170,8 @@ class CrashPageRouting(unittest.TestCase):
         self.assertIn("def engine_log_tail(", s)
 
     def test_the_batch_driver_attaches_the_fields_to_engine_died(self):
-        # the extracted driver the shared server runs (serve/qfn_engine.py) and its generator source
-        for rel in ("serve/qfn_engine.py", "engines/qfn/serve/server.py"):
+        # the batch driver the shared server runs
+        for rel in ("serve/qfn_engine.py",):
             with self.subTest(driver=rel):
                 s = text(rel)
                 self.assertIn("def start_log_tail_lines(", s)

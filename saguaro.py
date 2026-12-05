@@ -3258,7 +3258,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
 
 
 METAL_CPP_URL = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"   # (engines/qfn/metal: Apple's headers,
-METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"   #  the pin Strata's setup_mac.py uses)
+METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"   #  pinned by SHA-256)
 
 
 def metal_cpp_step() -> Path:
@@ -6418,7 +6418,7 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           # its per-answer speed (ling stat: ...); what it prints is its own text, not a renamed one
                           r"^saguaro ling:|^ling (?:prompt|stat|split|vram|cal|numa|profile|env|draft)|"
                           # QFN's: each prompt read's own figures (PP ... new_read=, per chunk), the read's RDONE
-                          # summary, the per-card VRAM bookkeeping (read by engines/qfn/serve/server.py), its STAT
+                          # summary, the per-card VRAM bookkeeping (read by serve/qfn_engine.py), its STAT
                           # line (the only place its sustained tok/s appears) and the serve/batch prompt lines
                           r"^PP \d+ \d+ .*\bnew_read=|^RDONE rid=|^VRAM dev=|"
                           r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: |"
@@ -10168,7 +10168,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     # --batch N, and with the GENERIC ELASTIC_* keys the engine then says "INFO vision_lend=1" and takes VLEND -
     # engines/qfn/src/program/generate.cpp:13119-13164), and the VRAM command (the segmented expert cache of an
     # engine started with --vram-elastic, which the config's "vram_elastic": true gives it -
-    # engines/qfn/serve/server.py's engine_args; NVIDIA only: expert_cache.cpp "a segmented expert cache is
+    # serve/qfn_engine.py's engine_args; NVIDIA only: expert_cache.cpp "a segmented expert cache is
     # CUDA-only for now", and the engine answers VRAM only then, generate.cpp:12738-12769).  A one-card config
     # has no batch slots at parallel 1, so it rides the VRAM-command path; where neither path exists (one AMD
     # card, which has no --vram-elastic and no --batch at parallel 1) the setup turns pictures off plainly -

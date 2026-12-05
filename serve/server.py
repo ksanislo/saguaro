@@ -41,9 +41,7 @@ def engine_kind(cfg: dict) -> str | None:
 
 
 # ---- a Qwen3.8-Flash-Next config (engine_kind: batch) runs its driver in THIS server (serve/qfn_engine.py: QFN's own
-# batch-protocol driver, extracted from engines/qfn by tools/saguaro/extract_qfn_engine.py).  (The old SAGUARO_QFN_SHIM
-# path, an os.execv into engines/qfn/serve/server.py, is gone: that server no longer imports here, and every start of
-# a batch config has run the extracted driver since it was written.)
+# batch-protocol driver).
 import argparse
 import atexit
 import collections
@@ -1599,7 +1597,7 @@ def engine_log_tail(log: str | None, offset: int = 0, n: int = 20) -> list:
 # RAM tier and says so - "the expert RAM tier gave %.2f GiB back (%.2f asked)" (engines/qfn/src/core/layer.cpp).
 # What those lines add up to since this start is the Monitor's Experts RAM cell ("current / full GB", its tooltip
 # naming the sum): read from the engine's log as they are written, each line once, the same incremental tail the
-# QFN driver uses for its conversation-cache lines (engines/qfn/serve/server.py, ConvCacheLog).
+# QFN driver uses for its conversation-cache lines (serve/qfn_engine.py, ConvCacheLog).
 EXPERT_RAM_GAVEBACK = re.compile(r"the expert RAM tier gave (\d+(?:\.\d+)?) GiB back")
 
 
@@ -1640,7 +1638,7 @@ class ExpertRamGaveback:
 
 
 # Windows NTSTATUS codes of a process the system ended (a crash, not an exit the engine chose): the same table the
-# batch driver keeps (engines/qfn/serve/server.py), so both engines' crashes say the same thing on the page.
+# batch driver keeps (serve/qfn_engine.py), so both engines' crashes say the same thing on the page.
 _WIN_CRASH = {0xC0000135: "a DLL the program needs was not found", 0xC00000FD: "stack overflow",
               0xC0000005: "bad memory access", 0xC000001D: "illegal instruction (the CPU lacks an instruction it used)",
               0xC0000409: "fast-fail / stack buffer overrun", 0xC0000374: "the heap was corrupted"}

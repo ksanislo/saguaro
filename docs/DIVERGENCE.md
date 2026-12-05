@@ -468,8 +468,8 @@ The Inkling 2 Mini engine (saguaro-ik2), our own port; live since 11-23 as the t
 
 ## QFN
 
-engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.py` is generated from
-`engines/qfn/serve/server.py` by `tools/saguaro/extract_qfn_engine.py`). Biggest first.
+engines/qfn is our own port of Strata (its own CMake project; its driver is `serve/qfn_engine.py`, edited directly
+since 1.3.x - Strata's own server and the generator that extracted the driver from it are deleted). Biggest first.
 
 1. **The sm_75 exact kernel stack.** Why: the T4s are our live box and upstream's kernels leave 3-4x on the table there.
    Where: the umbrella is `strata::sm75_series()` / `sm75_default()` in
@@ -521,7 +521,7 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
    threshold; pictures move with it.
 8. **Batch wrap-spill: what the engine generated past a budget's stop is kept instead of re-read.** Why: a wrapped-up
    answer's continuation re-read the whole conversation (31.8 s gap on a 22.8K conversation).
-   Where: `serve/qfn_engine.py` (generated; `BATCH_WRAP_SPILL`) from `engines/qfn/serve/server.py`.
+   Where: `serve/qfn_engine.py` (`BATCH_WRAP_SPILL`).
    Switch and default: `SAGUARO_BATCH_WRAP_SPILL=1`, off; live on the Q8_0 profile only (ref/ROLLBACK.md:267).
    Gain: wrap gap 36.7 s -> 0.97 s, 14/15 continuations clean (ref/PERF-LEDGER.md:759-763). Exact.
 9. **Route tail skip (drop the 7th-9th of 10 routed experts in decode) - measured and left OFF.**
@@ -593,8 +593,8 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
 One `serve/server.py` for all engines, plus the browser app in `serve/web`.
 
 1. **One server for all six MoE profiles, with QFN's batch driver inside it.** Why: one install, one port, one UI;
-   `--engine qfn` used to exec engines/qfn's own server. Where: `start_qfn()` and `_qfn_engine_class()` in `serve/server.py`, its engine-kind notes at the top, and the generated
-   `serve/qfn_engine.py` (from `engines/qfn/serve/server.py`, by `tools/saguaro/extract_qfn_engine.py`).
+   `--engine qfn` used to exec engines/qfn's own server. Where: `start_qfn()` and `_qfn_engine_class()` in `serve/server.py`, its engine-kind notes at the top, and the driver
+   `serve/qfn_engine.py` (hand-maintained; the generator and engines/qfn/serve are gone).
    Switch and default: none - the old exec-the-other-server shim (`SAGUARO_QFN_SHIM=1`) was removed with that
    server's import. Gain: no speed change - QFN reads unchanged on the shared server
    (Q4 35.9K in 21.4-21.5 s, Q8 27.7 s, ref/PERF-LEDGER.md:94). Exact.
@@ -642,10 +642,8 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    own commit). Switch and default: not runtime - each tool is idempotent and tested, and a missed name is a tool bug
    fixed in the tool (docs/UPSTREAM.md §2). Gain: not measured per run; the target is an intake of "a few hours, not a
    rewrite".
-2. **`tools/saguaro/extract_qfn_engine.py`: the QFN server adapter is generated.** Where: `main()` of
-   `tools/saguaro/extract_qfn_engine.py`, writing `serve/qfn_engine.py`. Switch and default: none - re-run it after
-   changing QFN's server. `serve/test_dashboard.py` reads the generated file (`:429`), so a stale copy fails a test
-   rather than the live box.
+2. **(removed) `tools/saguaro/extract_qfn_engine.py`.** The QFN driver used to be generated from Strata's own server;
+   `serve/qfn_engine.py` is now the source and that server and the generator are deleted.
 3. **The AMD compile checks.** Where: `tools/check_hip_compat.py` + its test `tools/test_hip_compat.py` (every CUDA
    name the HIP build compiles must have a mapping in `include/maya/hip_compat/`; since 90fcee373 it also finds inline
    PTX and CUDA headers an AMD device pass compiles, evaluating each file's `#if` chain for gfx1201 / gfx1100 - no

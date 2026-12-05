@@ -583,7 +583,7 @@ def qfn_yarn_follow(args: list) -> list:
     writer of a QFN context: the Models page (apply), the running server saving a live slider move
     (server._save_context - a 1M move that saved only --max-context left the next start spawning a context its
     factor cannot reach, under-scaled and silent), and the driver rewriting its spawn command
-    (engines/qfn/serve/server.py's set_context, whose copy of this rule it matches - gate on the config's own
+    (serve/qfn_engine.py's set_context, whose copy of this rule it matches - gate on the config's own
     orig and compute with the same number, review finding 3: the constant gate could hand a hand-edited
     config a factor under 1, which the engine refuses)."""
     yctx, yorig = _int(flag(args, "--max-context"), 0), _int(flag(args, "--yarn-orig-ctx"), 0)

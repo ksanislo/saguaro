@@ -434,7 +434,7 @@ class EngineSideContract(unittest.TestCase):
         self.assertIn("stage_ms=%.1f", cpp)          # PP / RDONE / BRP / BRA carry it too (the finished figures)
 
     def test_the_driver_keeps_the_heartbeat_per_reader(self):
-        for rel in ("engines/qfn/serve/server.py", "serve/qfn_engine.py"):
+        for rel in ("serve/qfn_engine.py",):
             text = (ROOT / rel).read_text(encoding="utf-8")
             self.assertIn("def _rhb(self, line):", text)
             self.assertIn('self.read_live = {"solo": None, "slots": {}}', text)

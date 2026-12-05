@@ -1,7 +1,7 @@
 # Every push and pull request: the experimental Metal engines (Apple Silicon) built on GitHub's macOS runner and their
 # small tests - no model files. The `metal` job is maya-metal with its tests on the repository's synthetic GLM fixture.
 # The `qfn-metal` job configures and builds the QFN Metal engine (engines/qfn/metal, the Mac install's) with the same
-# CMake options setup_mac.py uses and runs its no-GPU tests: the hosted runner's GPU is not ours to rely on, so that
+# CMake options saguaro.py's Metal set-up uses and runs its no-GPU tests: the hosted runner's GPU is not ours to rely on, so that
 # job builds and links only. For maya-metal the runner is a virtual Mac: the first step says whether Metal is usable
 # there; without a Metal GPU the GPU tests are skipped (the CPU ones still run).
 name: macos
@@ -118,10 +118,10 @@ jobs:
         if: steps.metal.outputs.gpu != 'yes'
         run: echo "::notice::GPU tests skipped - this runner has no usable Metal device (see the first step)"
 
-  # The QFN Metal engine (engines/qfn/metal, the one setup_mac.py builds on a Mac) built on every push: in 1.2.5 it
+  # The QFN Metal engine (engines/qfn/metal, the one saguaro.py builds on a Mac) built on every push: in 1.2.5 it
   # broke silently more than once (7aee4a31d, d2ac2bcae, f7f654685) because no CI ever compiled it. This job mirrors
-  # the real Mac build - the metal-cpp download, the SHA check and the unpack of setup_mac.py:83-98 / saguaro.py:2795-2812,
-  # and the CMake options of setup_mac.py's build_engine (setup_mac.py:153-154, saguaro.py:2826-2827) - but runs no
+  # the real Mac build - the metal-cpp download, the SHA check and the unpack of saguaro.py's metal_cpp_step,
+  # and the CMake options of its Metal engine build - but runs no
   # Metal kernel (the hosted runner's GPU is not ours to rely on): build, link, and the CPU-only test
   # tests/arena_budget_test.cpp ("No GPU: plain arithmetic", its exit code is the result).
   qfn-metal:
@@ -136,7 +136,7 @@ jobs:
           repository: ggml-org/llama.cpp
           ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
           path: third_party/llama.cpp
-      # Apple's metal-cpp headers, the URL and SHA-256 setup_mac.py:44-45 pins; the unpacked folder is cached (it only
+      # Apple's metal-cpp headers, the URL and SHA-256 saguaro.py's METAL_CPP_URL/METAL_CPP_SHA256 pin; the unpacked folder is cached (it only
       # changes when that pin does), exactly like metal_cpp() returns it when third_party/metal-cpp/Metal/Metal.hpp exists
       - name: Cache metal-cpp
         id: mcpp
@@ -155,7 +155,7 @@ jobs:
           mkdir -p third_party "$RUNNER_TEMP/metal-cpp.tmp"
           unzip -q "$RUNNER_TEMP/metal-cpp_26.zip" -d "$RUNNER_TEMP/metal-cpp.tmp"
           mv "$RUNNER_TEMP/metal-cpp.tmp/metal-cpp" third_party/metal-cpp
-      # the documented way (engines/qfn/metal/CMakeLists.txt:11) with setup_mac.py's options; no -G Ninja: the runner's
+      # the documented way (engines/qfn/metal/CMakeLists.txt:11) with the setup's options; no -G Ninja: the runner's
       # default generator plus `cmake --build` does the same jobs with nothing to install
       - name: Configure qfn-metal
         run: >-
@@ -164,8 +164,8 @@ jobs:
           -DSAGUARO_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
       # everything the project defines (the strata engine -> saguaro-qfn, runtime_hello, and the tests/*.cpp that CMake
       # glob-builds, engines/qfn/metal/CMakeLists.txt:43-49): compiling the parity/bench programs too is the point -
-      # a test that no longer compiles is exactly the silent breakage this job is for. setup_mac.py builds only
-      # `strata` (its installer's speed); CI has the time and the breakage history.
+      # a test that no longer compiles is exactly the silent breakage this job is for. The setup builds only
+      # the engine (its installer's speed); CI has the time and the breakage history.
       - name: Build the engine and its tests
         run: cmake --build build-qfn-metal -j "$(sysctl -n hw.ncpu)"
       # the binary linked and is launchable; --help exits in the argument parser (generate.cpp:2963), before any

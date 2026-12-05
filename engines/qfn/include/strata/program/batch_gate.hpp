@@ -4,7 +4,7 @@
 // the metal_compat shim, the engine would report batch_slots= to the server, take its first BGEN and die in the
 // first batch kernel stub (_Exit(86)) - a crash loop under the server (ref/REPORT-mp1-metal-parallel-audit.md B8).
 // So on Metal --batch is refused outright: the engine reports no slots at all (the INFO line's batch_slots= word is
-// only said with slots), the driver reads 0 and answers one at a time (engines/qfn/serve/server.py:1348-1352), and
+// only said with slots), the driver reads 0 and answers one at a time (serve/qfn_engine.py), and
 // --bench keeps its "(2, 4 not measured: this engine runs 1 answers at once)" row.  Off Metal: today's gate in
 // generate.cpp, every reason said as it was said.
 #pragma once
