@@ -7,7 +7,9 @@ Ollama /api/chat and /api/generate:
 * the loaded model's own names - its /v1/models id, the config's stem (with ":latest" / ".json" / the leading
   family name), the model's own name, an "aliases" one - are answered, and the reply's "model" field is the model
   that answered;
-* a name no installed model has: 404 naming the loaded model;
+* a name no installed model has (a client's own: Claude Code's "claude-...", "gpt-4o", "default", or under
+  llama-swap its own id for this model): answered by the loaded model, supervised or not, one log line per
+  distinct name - /models/load alone answers it with a 404 naming the loaded model;
 * another installed model: the switch (the chat routes under "load_by_name", the Ollama /api as ever), or a 409
   naming the loaded model when this server may not switch (pinned, under a supervisor that owns the switches,
   load-by-name off, or not started by saguaro.sh);
@@ -46,9 +48,9 @@ ALL = CHATS + OLLAMA
 
 
 class Gate(Served):
-    """The rule with no switching on: the loaded model's own names are answered, everything else is refused -
-    a 404 for a name no installed model has, a 409 for another installed model - each naming the loaded model,
-    each logged once, and no answer ever claims another model."""
+    """The rule with no switching on: the loaded model's own names and names no installed model has are
+    answered, another installed model is a 409 naming the loaded model, logged once, and no answer ever claims
+    another model."""
 
     def setUp(self):
         super().setUp()
@@ -118,19 +120,29 @@ class Gate(Served):
         self.answered_model("/v1/chat/completions",          # (the shadowing alias: answered by the loaded model)
                             {"messages": GOOD, "max_tokens": 8, "stream": False, "model": self.other_public})
 
-    def test_an_unknown_name_is_a_404_naming_the_loaded_model(self):
-        for path, body in ALL:
-            for name in (UNKNOWN, "nope"):
-                s, b, log = self.logged("POST", path, {**body, "model": name})
+    def test_an_unknown_name_is_answered_by_the_loaded_model(self):
+        """Claude Code, OpenAI SDK tools and agents send their own names: no installed model has them, so the
+        loaded model answers (the reply's "model" is the loaded one), and each distinct name logs one line - the
+        first time it is seen, not per request."""
+        names = (UNKNOWN, "claude-sonnet-4-5", "gpt-4o", "default")
+        for name in names:
+            for i, (path, body) in enumerate(ALL):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    self.answered_model(path, {**body, "model": name})
+                log = buf.getvalue()
                 with self.subTest(path=path, name=name):
-                    self.assertEqual(s, 404)
-                    err = b["error"]
-                    msg = err if isinstance(err, str) else err["message"]
-                    for want in (name, self.svc.model):
-                        self.assertIn(want, msg)
-                    line = self.refusal_lines(log)
-                    for want in (path, name, "404", "127.0.0.1", "f11-test/1.0"):
-                        self.assertIn(want, line)
+                    self.assertNotIn("model refusal:", log)
+                    lines = [l for l in log.splitlines() if "is not installed here" in l]
+                    self.assertEqual(len(lines), 1 if i == 0 else 0, log)
+                    for want in ([name, "answered by", self.svc.model, path, "127.0.0.1", "f11-test/1.0"]
+                                 if i == 0 else ()):
+                        self.assertIn(want, lines[0])
+        buf = io.StringIO()                                          # (the same name again, case and ":latest" aside:
+        with contextlib.redirect_stdout(buf):                        #  no second line)
+            self.answered_model("/v1/chat/completions",
+                                {**CHATS[0][1], "model": "GPT-4o:latest"})
+        self.assertNotIn("is not installed here", buf.getvalue())
 
     def test_another_installed_model_is_a_409_naming_the_loaded_model(self):
         """load-by-name off (the default) and the Ollama path with no restart here: the request is refused, never
@@ -240,6 +252,15 @@ class Switching(Served):
                 for want in ("llama-swap", self.other_public, self.svc.model):
                     self.assertIn(want, msg)
                 self.refusal(self.refusal_lines(log), path, self.other_public)
+
+    def test_an_unknown_name_is_answered_with_switching_on(self):
+        # a name no installed model has never starts a switch: the loaded model answers it
+        for path, body in ALL:
+            s, b, log = self.logged("POST", path, {**body, "model": "claude-opus-4-1"})
+            with self.subTest(path=path):
+                self.assertEqual(s, 200, b)
+                self.assertNotIn("model switch:", log)
+        self.assertFalse(getattr(self.svc, "model_restart", None))
 
     def test_a_supervisor_s_own_ids_for_the_loaded_model_are_answered(self):
         # llama-swap routes by its own ids and aliases ("qwen4-35b-a3b", "qwen4:35b") and passes the name through:

@@ -1045,6 +1045,53 @@ class ReportBenchLog(unittest.TestCase):
         self.assertRegex(text, r"Engine log saguaro-bench-other\.log: the speed and memory lines "
                                r"\(from --compare, the other build, ")
 
+    def test_gguf_counted_in_subfolders(self):
+        # issue #4: the quants live in subfolders of the model folder
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            d = root / "models" / "Qwen4-35B-A3B"
+            (d / "Q8_0").mkdir(parents=True)
+            (d / "pack").mkdir()
+            with open(d / "Q8_0" / "q.gguf", "wb") as f:
+                f.truncate(2_000_000_000)
+            with open(d / "mmproj-F16.gguf", "wb") as f:
+                f.truncate(900_000_000)
+            cfg = json.loads(cfg_path.read_text())
+            cfg["args"] += ["--pack", str(d / "pack")]
+            cfg_path.write_text(json.dumps(cfg))
+            text = self.report(root, cfg_path)
+        self.assertIn(f"model folder {d}: 2.9 GB of GGUF (subfolders included)", text)
+
+    def test_bench_heading_names_its_config(self):
+        bench = "Saguaro v1.3.1 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name + ".bench"), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"## Benchmark (saguaro-bench.txt, from --bench on {cfg_path.name}.bench)\n", text)
+            (root / "saguaro-bench.txt").write_text(bench.format("saguaro-qwen4-35b-a3b-q8_0-p6.json.bench"),
+                                                     encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn("from --bench on saguaro-qwen4-35b-a3b-q8_0-p6.json.bench - NOT the config of the Setup "
+                      "section(s) above)", text)
+
+    def test_bench_heading_takes_the_json_config_path(self):
+        bench = "Saguaro v1.3.2 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name), encoding="utf-8")
+            (root / "saguaro-bench.json").write_text(json.dumps(
+                {"schema": 1, "config": str(cfg_path.resolve()), "config_name": cfg_path.name}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"from --bench on {cfg_path.resolve()})\n", text)
+            (root / "saguaro-bench.json").write_text(json.dumps(       # (an older run's json: the text's name stands)
+                {"schema": 1, "config": "/x/other.json", "config_name": "other.json"}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn(f"from --bench on {cfg_path.name})\n", text)
+
     def test_without_a_bench_log_the_old_wording_stands(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -1531,7 +1578,7 @@ class NvidiaConfig(unittest.TestCase):
             self.assertEqual(a[a.index("--kv-resident") + 1], "32768")
             self.assertNotIn("--resident-budget-gib", a)      # (252 GB: the page cache holds the experts, as live)
             self.assertIn("--trim-stage-weights", a)
-            self.assertEqual(a[a.index("--prefill-pipe") + 1], "1536")
+            self.assertEqual(a[a.index("--prefill-pipe") + 1], "auto:1536")
             self.assertEqual(a[a.index("--pool-workers") + 1], "19")     # (2 x 10 cores minus the host's)
             self.assertEqual(cfg["env"]["SAGUARO_SM75_PERF"], "1")                # (every card is compute cap 7.5)
             self.assertEqual(cfg["env"]["SAGUARO_KQL"], "3")
@@ -1651,9 +1698,12 @@ class LiveT4Parity(unittest.TestCase):
 
         def machine_free(pairs):     # (the paths, --max-context and --vram-reserve-mib are the intended
             return {(f, v) for f, v in pairs                           #  differences, listed above)
-                    if f not in self.PATH_FLAGS and f not in ("--max-context", "--vram-reserve-mib")}
+                    if f not in self.PATH_FLAGS and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
         self.assertEqual(machine_free(self.flag_pairs(cfg["args"])), machine_free(self.flag_pairs(self.LIVE_ARGS)))
         a = cfg["args"]
+        live = self.LIVE_ARGS
+        self.assertEqual(a[a.index("--prefill-pipe") + 1],             # (1.3.2: the engine measures it, the live
+                         "auto:" + live[live.index("--prefill-pipe") + 1])   #  box's rate seeds it)
         self.assertEqual(a[a.index("--max-context") + 1], "262144")    # (the split's recommendation; live: 1M)
         self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "512")  # (the display rule: no display on a T4;
                                                                        #  the live box holds its setup-time 700)
@@ -1866,7 +1916,7 @@ class Layouts1To4T4(unittest.TestCase):
                 # the pipeline: the split's own keys; the live pipe rate only on the four T4s that were measured
                 self.assertEqual("--trim-stage-weights" in a, n > 1)
                 if n > 1:
-                    pipe = {"ud-q4_k_xl": "1536", "q8_0": "6144"}.get(quant, "1") if n == 4 else "1"
+                    pipe = {"ud-q4_k_xl": "auto:1536", "q8_0": "auto:6144"}.get(quant, "auto") if n == 4 else "auto"
                     self.assertEqual(a[a.index("--prefill-pipe") + 1], pipe)
                 # drafting: the draft layer stays in (off only when the person says so)
                 self.assertIn("--mtp", a)
@@ -1900,14 +1950,14 @@ class Layouts1To4T4(unittest.TestCase):
                                                                             "SAGUARO_PARK_STAGING_MIB")}
         self.assertEqual(cfg["env"], want)
         machine_free = lambda pairs: {(f, v) for f, v in pairs if f not in LiveT4Parity.PATH_FLAGS
-                                      and f not in ("--max-context", "--vram-reserve-mib")}
+                                      and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
         self.assertEqual(machine_free(LiveT4Parity.flag_pairs(cfg["args"])),
                          machine_free(LiveT4Parity.flag_pairs(LiveT4Parity.LIVE_ARGS)))
         self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], "512")   # (headless T4s: the
                                                                                             #  display rule; live: 700)
         self.assertNotIn("--resident-budget-gib", cfg["args"])   # (256 GB: the file cache is the tier, as live)
         self.assertEqual(cfg["layer_split"], "11,24,36")
-        self.assertEqual(cfg["args"][cfg["args"].index("--prefill-pipe") + 1], "1536")
+        self.assertEqual(cfg["args"][cfg["args"].index("--prefill-pipe") + 1], "auto:1536")
         self.assertEqual(cfg["parallel"], 2)                     # (fresh: 2; the live box raised it to 8)
 
 

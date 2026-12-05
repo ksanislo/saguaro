@@ -1,6 +1,6 @@
 // include/strata/core/mtp_gguf.hpp - the MTP drafter's runtime files built in memory from a GGUF's NextN block.
 //
-// `--mtp <GGUF>` (the Qwen4 build: Qwen4-35B-A3B's blk.40, from the model's first shard or its own MTP GGUF) gives the
+// `--mtp <GGUF>` (Qwen4-35B-A3B's blk.40, from the model's first shard or its own MTP GGUF) gives the
 // drafter what tools/mtp_from_gguf.py writes to a folder - dense.txt / dense.bin (the projections as Q8_0, the
 // hyper-connection and router weights as BF16, the norms as F32) and experts.bin (the routed experts as Q2_0 blobs) -
 // without the folder: the same table, layout and rounding, made at load on the CPU's threads.

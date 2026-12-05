@@ -1,4 +1,6 @@
 // src/kernels/cuda/fused_gr.cu - see include/strata/kernels/fused_gr.hpp.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -24,12 +26,14 @@
 #include <vector>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
-constexpr int N = strata::geo::kN;     // n_embd: 2560 (Qwen4 2048)
-constexpr int HC = strata::geo::kHC;   // streams
+constexpr int N = KG::kN;     // n_embd: 2560 (Qwen4 2048)
+constexpr int HC = KG::kHC;   // streams
 constexpr int D = N * HC;              // 10240 (8192)
-constexpr int LR = strata::geo::kLR;   // hc_lr: 320 (256)
+constexpr int LR = KG::kLR;   // hc_lr: 320 (256)
 constexpr int TV_FULL = N, TV_HALF = N / 2;   // the plain down kernel's two tiles: a whole stream, half a stream
 static_assert(LR % 32 == 0 && LR / 8 >= 32 && LR / 8 <= 64 && N % 512 == 0 && D % 2048 == 0,
               "fused_gr: a row of w_up is 32-64 chunks of 8 (lanes + tail), tiles and slices of whole rounds");
@@ -39,7 +43,6 @@ static_assert(LR % 32 == 0 && LR / 8 >= 32 && LR / 8 <= 64 && N % 512 == 0 && D 
 #else
 #define STRATA_GR_FAST_BUILD 0
 #endif
-static_assert(N == strata::core::kCompiledGeometry.n_embd && HC == strata::core::kCompiledGeometry.hc && LR == strata::core::kCompiledGeometry.hc_lr, "fused_gr is compiled for core/geometry.hpp");
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
 constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 (Qwen4 32) blocks of 8 rows; one more for the inject rows
@@ -875,7 +878,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_split_fast_kernel(GrMulti m) 
     const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     // the thread's float4 of stream c: i = 4 t + 1024 k in [c N, (c + 1) N), ascending k; at most ceil(N / 1024): 3 (2 for N 2048)
     constexpr int KS = (N + THREADS * 4 - 1) / (THREADS * 4);
-    static_assert(KS == (strata::geo::kQwen4 ? 2 : 3), "gr_norm_split_fast: float4 per thread and stream");
+    static_assert(KS == (KG::kQwen4 ? 2 : 3), "gr_norm_split_fast: float4 per thread and stream");
     int k0 = (c * N - 4 * t + THREADS * 4 - 1) / (THREADS * 4);
     if (k0 < 0) k0 = 0;
     float4 r[KS], g[KS];
@@ -2212,7 +2215,7 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
-    if constexpr (::strata::geo::kQwen4) {   // K-quant hc_*_up rows: the plain up kernel at their type
+    if constexpr (KG::kQwen4) {   // K-quant hc_*_up rows: the plain up kernel at their type
         if (m.a[0].up_type == 12) { gr_up_q8_kernel<T, 12><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return; }
         if (m.a[0].up_type == 14) { gr_up_q8_kernel<T, 14><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return; }
     }
@@ -2570,7 +2573,7 @@ bool fused_gr_selftest(bool ok_variant[4], std::string why[4]) {
                 m.T = T;
                 launch_multi(m, v + 1, st, nullptr, 0);
             }
-            if (T == 1) fused_gr_read(a[3][0], st);
+            if (T == 1) SAGUARO_KGEO_NS::fused_gr_read(a[3][0], st);
             if (cudaGetLastError() != cudaSuccess || cudaStreamSynchronize(st) != cudaSuccess) {
                 why[0] = "a kernel of the check failed";
                 ok = false;
@@ -3102,4 +3105,23 @@ void fused_gr_persist_init() {}
 bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
 #endif
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_FUSED_GR_API(KGX)                                                                                         \
+    KGX(bool, fused_gr_supported, (int64_t n_embd, int64_t hc, int64_t hc_lr), (n_embd, hc, hc_lr))                     \
+    KGX(void, hc_q8_to_bf16, (const void* codes, const float* scales, uint16_t* out, long long n, void* stream),          \
+      (codes, scales, out, n, stream))                                                                                 \
+    KGX(void, fused_gr_read, (const FusedGrArgs& a, void* stream), (a, stream))                                          \
+    KGX(void, fused_gr_dequant_q8_0, (const uint8_t* q8, uint16_t* bf16, int64_t n_blocks, void* stream),               \
+      (q8, bf16, n_blocks, stream))                                                                                    \
+    KGX(void, fused_gr_quantize_q8_0, (const uint16_t* bf16, uint8_t* out, int64_t n_blocks, void* stream),             \
+      (bf16, out, n_blocks, stream))                                                                                   \
+    KGX(bool, fused_gr_read_multi, (const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,                    \
+                                  unsigned long long* stamp_buf, int stamp_i0), (a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) \
+    KGX(void, fused_gr_set_fast, (int on), (on))                                                                         \
+    KGX(void, fused_gr_check, (), ())                                                                                    \
+    KGX(int, fused_gr_variant, (), ())                                                                                   \
+    KGX(void, fused_gr_persist_init, (), ())                                                                             \
+    KGX(bool, fused_gr_read_persist, (const FusedGrArgs* a, int n_tok, void* stream), (a, n_tok, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_FUSED_GR_API)
 }  // namespace strata::kernels

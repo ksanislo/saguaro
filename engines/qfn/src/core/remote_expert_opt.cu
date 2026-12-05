@@ -1,6 +1,6 @@
 #include "strata/core/remote_expert_opt.hpp"
 #include "strata/core/remote_experts.hpp"
-#include "strata/core/compiled_geo.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/elementwise.hpp"
@@ -11,8 +11,9 @@
 
 namespace strata::core {
 namespace {
-constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int K = strata::geo::kTopK, MAXT = strata::kernels::cpu::MAXT, CAP = MAXT * K;
+const int& H = strata::kernels::cpu::H;   // the loaded shape's n_embd and top-k (host side; the kernels take a Shape)
+const int& K = strata::geo::kTopK;
+constexpr int MAXT = strata::kernels::cpu::MAXT, CAP = MAXT * strata::geo::kMaxTopK;
 struct ReduceMeta { int32_t row[CAP]; float weight[CAP]; };
 
 bool check(cudaError_t status, std::string& err) {
@@ -21,7 +22,9 @@ bool check(cudaError_t status, std::string& err) {
     return false;
 }
 
+template <class G>
 __global__ void reduce_experts(const float* parts, const ReduceMeta* meta, float* sum) {
+    constexpr int H = G::kN, K = G::kTopK;
     const int t = blockIdx.y, c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= H) return;
     float v = 0.0f;
@@ -33,8 +36,10 @@ __global__ void reduce_experts(const float* parts, const ReduceMeta* meta, float
 }
 
 // Like the upstream mapped-row copy, also skip rows returned in the remote sum.
+template <class G>
 __global__ void copy_cpu_rows(float4* dst, const volatile float4* src, const int32_t* mask,
                               const int32_t* hit_rows, const int32_t* count) {
+    constexpr int H = G::kN;
     const int row = blockIdx.x;
     __shared__ int skip;
     if (threadIdx.x == 0) {
@@ -102,8 +107,10 @@ bool RemoteExpertOpt::reduce(RemoteExperts& remote, const void* metadata, std::s
     // finish() synchronizes this stream before the host reads h_out_. When mapped output is available,
     // write the reduced rows there directly, avoiding a separate device-to-host copy for every layer.
     float* sum = remote.zero_copy_ ? remote.z_out_ : p.sum;
-    reduce_experts<<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
-        remote.d_out_, (const ReduceMeta*) metadata, sum);
+    strata::geo::with_shape([&](auto sh) {
+        reduce_experts<decltype(sh)><<<dim3((H + 255) / 256, tokens_), 256, 0, remote.stream_>>>(
+            remote.d_out_, (const ReduceMeta*) metadata, sum);
+    });
     if (remote.zero_copy_) return check(cudaGetLastError(), err);
     return check(cudaMemcpyAsync(remote.h_out_, p.sum, tokens_ * H * sizeof(float),
                                   cudaMemcpyDeviceToHost, remote.stream_), err);
@@ -117,8 +124,10 @@ void RemoteExpertOpt::accumulate(const RemoteExperts& remote) {
 
 void RemoteExpertOpt::copy_rows(float* dst, const float* src, int token_begin, int tokens,
                          const int32_t* hit_rows, const int32_t* count, void* stream) const {
-    copy_cpu_rows<<<tokens * K, 128, 0, (cudaStream_t) stream>>>(
-        (float4*) dst, (const volatile float4*) src, m_mask_ + token_begin * K, hit_rows, count);
+    strata::geo::with_shape([&](auto sh) {
+        copy_cpu_rows<decltype(sh)><<<tokens * K, 128, 0, (cudaStream_t) stream>>>(
+            (float4*) dst, (const volatile float4*) src, m_mask_ + token_begin * K, hit_rows, count);
+    });
 }
 
 void RemoteExpertOpt::combine(float* dst, float* scratch, int token_begin, int tokens,

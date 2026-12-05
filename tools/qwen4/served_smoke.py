@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/qwen4/served_smoke.py - Qwen4 through the normal server, end to end: a setup-written config (the compiled
-engine saguaro-qfn-qwen4 with its pack) copied with only its port, log and saved-conversation folder moved,
+engine saguaro-qfn with its pack) copied with only its port, log and saved-conversation folder moved,
 serve/server.py on a spare port, then OpenAI requests, one PASS / FAIL line each:
 
   answer      a plain question (thinking off) answers correctly and stops at the end token (finish_reason stop)

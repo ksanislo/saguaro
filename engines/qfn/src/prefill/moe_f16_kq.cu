@@ -27,6 +27,8 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "moe_f16_kq.hpp"
 
 #include "moe_f16_common.cuh"
@@ -36,9 +38,11 @@
 #include <algorithm>
 
 namespace strata::prefill::fused::f16kq {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
-using namespace f16;
+using namespace ::strata::prefill::fused::SAGUARO_KGEO_NS::f16;
 
 constexpr int T_Q4_K = GGML_TYPE_Q4_K, T_Q5_K = GGML_TYPE_Q5_K;
 constexpr int GU_NS = GN / 64, D_NS = GFF / 64;   // stages of 64 values (compiled_geo)
@@ -331,4 +335,12 @@ void down(const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* ti
     else down_kernel<kTileRows><<<grid, THREADS, 0, s>>>(b, g, ts, tiles, off, h, dm);
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_MOE_F16_KQ_API(KGX) \
+    KGX(bool, covers, (int gu_type), (gu_type)) \
+    KGX(void, gate_up, (const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert, int64_t work_bound, const uint8_t* act, const int32_t* src, uint8_t* out, cudaStream_t s), (b, g, ts, tiles, off, n, n_expert, work_bound, act, src, out, s)) \
+    KGX(bool, covers_down, (int d_type), (d_type)) \
+    KGX(void, down, (const Batch& b, const NativeGeom& g, const int32_t* ts, const int2* tiles, const int32_t* off, int64_t n, int n_expert, int64_t work_bound, const uint8_t* h, float* dm, cudaStream_t s), (b, g, ts, tiles, off, n, n_expert, work_bound, h, dm, s))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_MOE_F16_KQ_API)
 }  // namespace strata::prefill::fused::f16kq

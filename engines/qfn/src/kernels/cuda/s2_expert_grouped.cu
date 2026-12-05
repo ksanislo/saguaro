@@ -13,6 +13,8 @@
 // partials are reduced through shuffle; the CPU walks every chunk in order with its own accumulator shape.
 // The two agree to float rounding and not to the bit, which is the same contract `s_gemv_parity` carries for
 // the same reason.  `bench/micro/moe_hit_parity.cu` is the check.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/s2_expert_grouped.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/dp4a.hpp"
@@ -32,15 +34,16 @@
 #include <cstring>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 // THE BLOB'S OWN GEOMETRY, from `include/strata/kernels/cpu/expert.hpp`.  Restated as literals because that
 // header is the CPU path's and this file must not silently follow it if the two ever disagree: the sizes below
 // are what the CPU kernel's indexing computes, and `moe_hit_parity` compares the two end to end.
-// (the Qwen4 build: its MTP drafter's Q2_0 blobs, tools/mtp_from_gguf.py - 2048 / 512; row lengths 64 and 16 chunks, even)
-constexpr int H = strata::geo::kQwen4 ? 2048 : 2560;
-constexpr int FF = strata::geo::kQwen4 ? 512 : 640;
-static_assert(H == strata::core::kCompiledGeometry.n_embd && FF == strata::core::kCompiledGeometry.n_ff, "s2_expert_grouped is compiled for core/geometry.hpp");
+// (Qwen4's copy: its MTP drafter's Q2_0 blobs, tools/mtp_from_gguf.py - 2048 / 512; row lengths 64 and 16 chunks, even)
+constexpr int H = KG::kN;
+constexpr int FF = KG::kFF;
 constexpr int QK = 64;                       // Q2_0's group: one fp16 scale per 64 weights
 constexpr int ROW_GU = H / 4;                // 640 B of codes per gate/up row (2 bits per element)
 constexpr int ROW_D = FF / 4;                // 160 B per down row
@@ -1282,4 +1285,20 @@ void moe_hit_grouped_s2_cpu_order(const uint8_t* blob_base, const int32_t* slot_
     check("cpu_order/down", stream);
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_S2_GROUPED_API(KGX) \
+    KGX(uint64_t, moe_hit_grouped_scratch_bytes, (int64_t n_hits, int64_t n_embd, int64_t n_ff), (n_hits, n_embd, n_ff)) \
+    KGX(void, moe_hit_grouped_s2, (const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index, int64_t n_hits, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out, void* stream, const float* x_scales), (blob_base, slot_index, dst_index, n_hits, blob_bytes, x_q8_0, scratch, out, stream, x_scales)) \
+    KGX(void, moe_hit_select, (const int32_t* ids, const int32_t* res_row, int k, int n_expert, int32_t* slot, int32_t* dst, int32_t* count, void* stream), (ids, res_row, k, n_expert, slot, dst, count, stream)) \
+    KGX(void, moe_hit_grouped_s2_dev, (const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index, const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out, void* stream, const float* x_scales), (blob_base, slot_index, dst_index, d_count, cap, blob_bytes, x_q8_0, scratch, out, stream, x_scales)) \
+    KGX(void, moe_hit_add, (float* parts, const float* hit_out, const int32_t* dst, const int32_t* count, int64_t cap, int64_t n_embd, void* stream), (parts, hit_out, dst, count, cap, n_embd, stream)) \
+    KGX(void, moe_grouped_s2, (const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const uint8_t* x_q8_0, const float* x_scales, void* scratch, float* out, void* stream), (grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_0, x_scales, scratch, out, stream)) \
+    KGX(void, moe_group_resident, (const int32_t* ids, int n, int k_per_tok, const uint8_t* base, int64_t blob, unsigned long long* grp_ptr, int32_t* grp_start, int32_t* counts, int32_t* ent_dst, int32_t* ent_tok, void* stream), (ids, n, k_per_tok, base, blob, grp_ptr, grp_start, counts, ent_dst, ent_tok, stream)) \
+    KGX(void, moe_hit_select_multi, (const int32_t* ids, const int32_t* res_row, int n, int n_expert, int32_t* slot, int32_t* dst, int32_t* count, void* stream), (ids, res_row, n, n_expert, slot, dst, count, stream)) \
+    KGX(void, moe_hit_grouped_s2_multi, (const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index, const int32_t* d_count, int64_t cap, int64_t blob_bytes, const uint8_t* x_q8_0, const float* x_scales, int k_per_token, void* scratch, float* out, void* stream), (blob_base, slot_index, dst_index, d_count, cap, blob_bytes, x_q8_0, x_scales, k_per_token, scratch, out, stream)) \
+    KGX(void, moe_grouped_select_old, (int old), (old)) \
+    KGX(int, moe_grouped_last_path, (), ()) \
+    KGX(void, moe_hit_grouped_s2_cpu_order, (const uint8_t* blob_base, const int32_t* slot_index, const int32_t* dst_index, int64_t n_hits, int64_t blob_bytes, const uint8_t* x_q8_0, void* scratch, float* out, void* stream, const float* x_scales, float* gate_up_trace), (blob_base, slot_index, dst_index, n_hits, blob_bytes, x_q8_0, scratch, out, stream, x_scales, gate_up_trace))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_S2_GROUPED_API)
 }  // namespace strata::kernels

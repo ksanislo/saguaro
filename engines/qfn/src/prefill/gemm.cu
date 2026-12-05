@@ -1,13 +1,13 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
+#include "strata/core/compiled_geo.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
 
 #ifdef SAGUARO_USE_HIP
 #include "wmma_gemm.h"
-#include "strata/core/compiled_geo.hpp"
 #endif
 
 #include <cublas_v2.h>
@@ -886,17 +886,17 @@ bool dense_f32_on() {
 // call (the gate projection below ~1300 tokens, the 4096-column output projection near 4096) and well above the T
 // where the two stop agreeing bitwise.  Every other shape (a row slice of a weight too) keeps the FP16 call.
 int64_t dense_f32_min_t(int64_t N, int64_t K) {
-#if defined(SAGUARO_GEO_QWEN4)
-    // Qwen4's like shapes (qkv / query 8192 x 2048, gate 4096 x 2048, out 2048 x 4096): the same thresholds, not yet
-    // measured on a P40 - run gemm_f32_parity before turning SAGUARO_DENSE_F32 on
-    if (K == 2048 && N == 8192) return 256;
-    if (K == 2048 && N == 4096) return 512;
-    if (N == 2048 && K == 4096) return 4096;
-#else
+    if (strata::geo::kQwen4) {
+        // Qwen4's like shapes (qkv / query 8192 x 2048, gate 4096 x 2048, out 2048 x 4096): the same thresholds, not yet
+        // measured on a P40 - run gemm_f32_parity before turning SAGUARO_DENSE_F32 on
+        if (K == 2048 && N == 8192) return 256;
+        if (K == 2048 && N == 4096) return 512;
+        if (N == 2048 && K == 4096) return 4096;
+        return 0;
+    }
     if (K == 2560 && (N == 10240 || N == 12288)) return 256;
     if (K == 2560 && N == 6144) return 512;
     if (N == 2560 && (K == 6144 || K == 4096)) return 4096;
-#endif
     return 0;
 }
 #endif
@@ -910,7 +910,7 @@ void gemm_set_dense_f32(int) {}
 bool Gemm::bf16_hcd_exact(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K) {
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
     static std::atomic<bool> told{false};
-    constexpr int64_t kN = strata::geo::kLR, kK = strata::geo::kHCD;   // 320 x 10240 (Qwen4 256 x 8192)
+    const int64_t kN = strata::geo::kLR, kK = strata::geo::kHCD;   // 320 x 10240 (Qwen4 256 x 8192)
     if (!hipblaslt_state_ || N != kN || K != kK || T < 1) {
         if (N == kN && K == kK && !told.exchange(true))
             std::fprintf(stderr, "saguaro: SAGUARO_HCD_EXACT: no hipBLASLt tuning table is loaded, so the exact kernel has nothing to match: "

@@ -206,9 +206,11 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Disk ordering** — with a session folder a parked conversation never leaves RAM before its file is COMPLETE
   `5f91ad6bb` (P125y c3); a spill or turn save whose RAM preflight refuses writes the deepest checkpoint alone and
   logs one line (SETTINGS.md `SAGUARO_CKPT_SPREAD` row).
-- **Exit-time saves** — `--session-dir-exit-s` (10) caps the engine's exit-time session save `a1329b684` (P125d);
-  `SAGUARO_SHUTDOWN_S` (15 s) bounds the server-side shutdown `b3acbff1c`; every shutdown wait prints where it is
-  `293980bf9`.
+- **Exit-time saves** — `--session-dir-exit-s` caps the engine's exit-time session save `a1329b684` (P125d); since
+  1.3.2 (issue #4) it defaults to auto (what is left to write over the measured write rate; the config's
+  `"exit_save_timeout_s"`), the exit writes straight to disk instead of parking first, and the server waits the
+  announced budget plus the memory's release instead of a fixed 15 s; `SAGUARO_SHUTDOWN_S` (15 s) is the wait before
+  the engine announces it `b3acbff1c`; every shutdown wait prints where it is `293980bf9`.
 - **Slot keep / solo routing** — `SAGUARO_SLOT_KEEP` (on): a conversation with a batch slot keeps it when it goes
   solo — its next request is routed back to that slot instead of paying a re-read into the main context `aaf1b50fd`,
   fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on): a lone request runs in the main context and
@@ -250,7 +252,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   node and its own Drive; with pipelined groups one pinned thread per stage serves its doorbells (`split`: the
   earlier always-own-pool form) — SETTINGS.md; `SPLIT_ENV` in `tools/qfn_fit.py`.
 - **Prefill pipe** — `--prefill-pipe R`: size the prompt chunks so the stages read at once — R is this PC's b/a in
-  tokens (`--calibrate` measures it); `1` only evens out the buffers' chunk count — SETTINGS.md.
+  tokens; `auto[:SEED]` (the setup's default on a split since 1.3.2) measures it from the engine's own prompt reads
+  and saves it beside the expert profile; `1` only evens out the buffers' chunk count — SETTINGS.md.
 - **Peer device** — `--peer-device N`: a second GPU as an adaptive expert-cache tier over P2P (it also computes its
   experts' prompt rows); not with `--layer-split` — SETTINGS.md.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
@@ -376,7 +379,8 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Pascal (sm_60/61)** — a supported tier since 1.2.5: the build is arch-driven, the STRATA_EXPERIMENTAL_SM60 gate
   is gone `ea4fe0ecc` (S11); the opt-in exact twins (until `tools/card_tests/p40_sweep.sh` measures them):
   `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`), `DENSE_F32`,
-  `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`), `DOWN_WS` (decode down projection staged in
+  `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`; ON by default on sm_60/61 since 1.3.2, issue #4's
+  2 x P40 measured reads +4.4-5.8 %), `DOWN_WS` (decode down projection staged in
   shared memory `795497c3d`), `GDN_CHUNK` with an arch gate and an sm_61-sized kkt tile `776675dfd` (the gate asks
   the CARD its opt-in ceiling, not a cc table `8195aa33f`; the rules pinned header-only `95afbc75a`, the test follows
   the new rule `c7e75df67`), `SM61_DEFAULTS` (`nv_default_env()`'s empty scaffold with its own off switch

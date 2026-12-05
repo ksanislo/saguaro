@@ -19,7 +19,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_qsa_indexer.hpp"
-#include "strata/core/geometry.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/mrope.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
@@ -35,7 +35,7 @@ namespace {
 std::atomic<bool> enabled{false};
 // D (the key width) is a template parameter: 128 (Flash-Next, kCompiledGeometry) or 256 (Qwen4's indexer)
 constexpr int D128 = 128, R = 4, ROT = 64, THREADS = 256;
-static_assert(D128 == strata::core::kCompiledGeometry.idx_key_dim && R == strata::core::kCompiledGeometry.idx_block && ROT == strata::core::kCompiledGeometry.n_rot,
+static_assert(D128 == strata::geo::shared_size(&strata::core::ModelGeometry::idx_key_dim) && R == strata::geo::shared_size(&strata::core::ModelGeometry::idx_block) && ROT == strata::geo::shared_size(&strata::core::ModelGeometry::n_rot),
               "native_qsa_indexer is compiled for core/geometry.hpp");
 __device__ float warp_sum(float x) {
 #pragma unroll

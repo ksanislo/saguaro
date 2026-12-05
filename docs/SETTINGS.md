@@ -241,14 +241,14 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_HTTP_BACKLOG`, `SAGUARO_MAX_BODY_MIB` | 256, 256 | the server: connections that may wait to be accepted, and the largest request body in MiB (a larger one gets a 413 before it is read) |
 | `SAGUARO_ENGINE_QUIT_S` | 50 | the server: how long the engine gets to end (and keep its conversation, with `SAGUARO_GLM_SLOT_KEEP`) after a stop - SIGTERM and SIGHUP are handled like Ctrl+C, a second one is ignored (a second Ctrl+C ends the server at once); a supervisor's own grace (llama-swap's `unloadTimeout`) should exceed it |
 | `SAGUARO_ENGINE_WRAP_S` | 40 | the server: on a stop, a request in progress is wrapped up instead of dropped - its thinking is closed at once and it answers for up to this long (then it is cut), so the client gets an answer and the turn ends; requests still queued are refused. Keep it plus the engine's end inside the supervisor's grace (llama-swap's `unloadTimeout`); `0` = cut at once |
-| `SAGUARO_SHUTDOWN_S` | 15 | the server, Qwen engine (batch protocol): how long the whole server-side shutdown gives the engine to end on its own after STOP + QUIT. Past it the server sends SIGKILL at once - the engine ignores SIGTERM under `--serve` by design, so a terminate step would only waste the time (P125a's 6-minute exit); the wait for the killed engine to be reaped stays bounded by 20 s. A supervisor's grace (llama-swap's `unloadTimeout`, lifeline's 10 s) should exceed it. `0` ends the engine at once |
+| `SAGUARO_SHUTDOWN_S` | 15 | the server, Qwen engine (batch protocol): how long the server-side shutdown gives the engine to end on its own after STOP + QUIT before it says what its exit save holds; once it says (`INFO exit_save_s=`), the wait is that save's budget plus the time to free the memory the engine holds (a second a GiB of its resident memory, +10 s). Past it the server sends SIGKILL - the engine ignores SIGTERM under `--serve` by design - and waits for the killed engine as long as freeing its memory takes (at least 20 s, a line every 10 s); still running then, it says so in one line. `0` ends the engine at once. A supervisor's stop timeout must cover the whole stop: see `"exit_save_timeout_s"` |
 | `SAGUARO_FATAL_EXIT_S` | 10 | the server, Qwen engine: after the engine prints a fatal line (one whose GPU state cannot be drained) the server gives it this long to end *itself* before it kills it - recent engines exit on their own in milliseconds, so the reload reports the engine's exit code instead of the kill; an older build waits this grace out. `0` = kill at once (the pre-1.2.5 shape) |
 | `SAGUARO_SUPERVISOR` | auto | the server: the name of a model switcher that owns this server's starts, stops and switches. Left unset it looks at its parent process (llama-swap: our parent after its shell exec'd us) - when its `cmd:` starts us through a wrapper script the parent is that script and the name is missed, so behind llama-swap say it outright: `SAGUARO_SUPERVISOR: llama-swap` in the model's `env` (what that takes over: `/health` names the supervisor, the page's Models list is llama-swap's own, and model switches, config writes, port moves and updates are refused with 409 - the page never fights the supervisor; `""` says there is none). The page's polls ask llama-swap's `/running` either way (P125n: they never load an unloaded model on their own) |
 | `SAGUARO_FAIR_SLICE_S` | 0 (off) | the server: an answer that has been decoding this many seconds while another request waits gives the engine to it and continues afterwards, from where it was (the engine keeps its state with what it wrote: one token is read again). Concurrent chats and an agent's side requests no longer wait for a whole answer (4x RTX 4090, a short question during a 3000-token answer: first token after 34 s -> 13-17 s at 15-20). Each switch sets a conversation aside on disk (0.1-1 s up to 100K tokens on a SATA SSD array), so a slow disk wants a longer slice |
 | `SAGUARO_LOOP_GUARD` | on | the server, every model: an answer that falls into a loop (one block of tokens repeated back to back) is caught as it starts and steered out of it - see [The loop guard](#the-loop-guard). `0` = off (as `"loop_guard": false` in the config) |
 | `SAGUARO_LOOP_GUARD_COLLAPSE_MAX` | 32000 | the server: how many characters of conversation (content, reasoning and tool calls, roughly tokens x 3.5) the loop guard may still rewrite history in. Above it the prompt is left whole - a collapse changes the prompt's prefix, so the engine's snapshot and checkpoints no longer match and the whole conversation is read again (a 126K-token prompt: 16 chunks, about 2 minutes). The generation-side protections (`stops_short`, `keep_going`, the repetition penalty) still apply there. `0` = no limit, the behaviour before this setting. See #702. |
 | `SAGUARO_MODEL_MANAGEMENT` | on | the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is set. `0` = off (as `"model_management": false` in the config); off, they answer 404 |
-| `SAGUARO_LOAD_BY_NAME` | off | the server, needs model management on: `1` = a chat request (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) whose `"model"` names another installed model - its config name or the model's own name, case-insensitive, as `/v1/models` shows them - switches to it the way the Models page's Switch and `/models/load` do (one log line naming the caller: `[saguaro] model switch: OpenAI load-by-name: <requested> -> <config> (from <address>, User-Agent "...")` - every switch and every unload by request logs one like it, with the path it came by), so a client that sends a model id (opencode, Hermes) gets that model, like llama-swap. The request itself gets a 503 with `Retry-After`: the switch ends this server and Saguaro starts again with the named config, so it cannot be answered from here - retry it once `GET /v1/models` shows the new model loaded. A request running on the current model is never cut short: the switch waits for it. F11: the request's `"model"` is checked on every answer path whatever this says - a request naming another model is never answered by the loaded one: the loaded model's own names (its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one) are answered; a name no installed model has is a 404 naming the loaded model; with this setting off, a name for another installed model is a 409 naming the loaded model (the Ollama `/api` and `/models/load` keep switching as they always did). Every refusal logs one line: `[saguaro] model refusal: <path>: "<requested>" -> <code> (from <address>, User-Agent "...")`. Needs the API key from another device, like `/models/load`. As `"load_by_name": true` in the config; `0` turns it back off |
+| `SAGUARO_LOAD_BY_NAME` | off | the server, needs model management on: `1` = a chat request (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) whose `"model"` names another installed model - its config name or the model's own name, case-insensitive, as `/v1/models` shows them - switches to it the way the Models page's Switch and `/models/load` do (one log line naming the caller: `[saguaro] model switch: OpenAI load-by-name: <requested> -> <config> (from <address>, User-Agent "...")` - every switch and every unload by request logs one like it, with the path it came by), so a client that sends a model id (opencode, Hermes) gets that model, like llama-swap. The request itself gets a 503 with `Retry-After`: the switch ends this server and Saguaro starts again with the named config, so it cannot be answered from here - retry it once `GET /v1/models` shows the new model loaded. A request running on the current model is never cut short: the switch waits for it. F11: the request's `"model"` is checked on every answer path whatever this says - a request naming another model is never answered by the loaded one: the loaded model's own names (its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one) are answered; a name no installed model has (a client's own, such as Claude Code's `claude-...` or `gpt-4o`) is answered by the loaded model and logged once per name; with this setting off, a name for another installed model is a 409 naming the loaded model (the Ollama `/api` and `/models/load` keep switching as they always did). Every refusal logs one line: `[saguaro] model refusal: <path>: "<requested>" -> <code> (from <address>, User-Agent "...")`. Needs the API key from another device, like `/models/load`. As `"load_by_name": true` in the config; `0` turns it back off |
 | `SAGUARO_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
 | `SAGUARO_FAIR_READ_S`, `SAGUARO_FAIR_READ_YIELD_S` | 0 (off), 30 | the server, several conversations at once: a prompt the engine has been reading this many seconds while another request waits behind it (sent, nothing heard from it yet) is paused at the engine's next chunk - the engine keeps what it read - and goes on with the rest once the waiting requests have started (at most the yield seconds later). A short turn no longer waits for another chat's whole long read; the read loses a pipeline refill per pause. After upstream PR #144's design |
 | `SAGUARO_PRIORITY_AGE_S` | 0 (off) | the server: set above 0: a queued low request that has waited this many seconds counts as a normal one (see Request priority below). Off by default: a low request waits as long as a higher-priority one uses or waits for the model - it is never dropped or errored for waiting |
@@ -264,7 +264,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_PULL_COMMAND` | unset | the server: a JSON list naming the command that downloads a model, `{model}` replaced by the repo id - it replaces Saguaro's own download in the Models page's download slot |
 | `SAGUARO_RESTART_ON_UPDATE` | unset | the server: set by `saguaro.py` when it starts the server (so it can start it again): a saved port then applies at once - the server ends and starts again on the new port - instead of only at the next start by hand |
 | `SAGUARO_METAL_ARENA_GB` | the setup sizes it | the Qwen engine on Apple Silicon (maya-metal): the streamed expert arena's size in GB of unified memory for the most-used experts; more is faster while macOS does not swap. The setup sizes it from the machine's RAM and keeps a value set by hand |
-| `SAGUARO_METAL_EXPERT_PROFILE_SAVE` | the compiled Qwen4 setup sets it when streaming | the Qwen engines on Apple Silicon (saguaro-qfn, saguaro-qfn-qwen4) streaming their experts: where the arena writes the routing it saw (an expert profile, most-routed first) every 4096 decode windows and at exit; the next start fills the arena from it (`--expert-profile`) |
+| `SAGUARO_METAL_EXPERT_PROFILE_SAVE` | the compiled Qwen4 setup sets it when streaming | saguaro-qfn on Apple Silicon (Qwen3.8-Flash-Next, Qwen4-35B-A3B) streaming their experts: where the arena writes the routing it saw (an expert profile, most-routed first) every 4096 decode windows and at exit; the next start fills the arena from it (`--expert-profile`) |
 | `SAGUARO_IK2_KV` | `f16` | Inkling 2's KV cache format: `f16` or `fp8` (half the cache; a few top-1 tokens can differ) - see [INKLING2.md](INKLING2.md) |
 | `SAGUARO_IK2_VRAM_TRACE` | off | `1`: every VRAM allocation of 1 MiB or more with its source line and the card's free memory after it, as the load makes them; `2`: every allocation (tests) |
 | `SAGUARO_IK2_RECENT` | off (off until the fleet's cards A/B it - the engine switches it on by itself in the bus-fetch decode mode of a looped model from the second start of a Linux + NVIDIA PC there; not yet here, and not on Windows until those cards answer) | `0`: off, `1`: on wherever it can run. The recent experts (one GPU's offload path, the decode mode that fetches every missing expert over the bus; not on a split, not with the dynamic GPU cache, no KV streaming or drafting on the offload path): a part of the VRAM tier's room becomes staging slots that keep the last tokens' fetched experts, so a token finds there what the tokens before it fetched; a prompt reads a kept expert in place, as it reads the tier's. The same answers; nothing where every expert is in VRAM; decode clearly faster on an 8 / 10 GB card in that mode. Windows (compiled, not run on a PC of ours): the kept experts leave more of the model pinned in RAM, and a refused staging allocation ends the keeping for the run in one line, the load going on (`1` on there without the budget check). `N` (2 or more): N staging slots in all (tests) |
@@ -2322,13 +2322,14 @@ manager's card confirmation (the card checks are on his list).
 (SIMT/`__dp4a`, no tensor cores) paths that exist for a Turing or newer card and got an sm_61 twin, so they are
 opt-in on Pascal until a P40 measures them - `tools/card_tests/p40_sweep.sh` is that measurement (5 interleaved
 on/off pairs per switch, a noise arm, and a greedy-token identity gate); the rest of the Pascal family
-(`SAGUARO_Q8_SM60`, `SAGUARO_MTP_Q8_SM60`, `SAGUARO_DENSE_F32`, `SAGUARO_PATTN_SM60`, `SAGUARO_GDN_CHUNK`,
+(`SAGUARO_Q8_SM60`, `SAGUARO_MTP_Q8_SM60`, `SAGUARO_DENSE_F32`, `SAGUARO_PATTN_SM60` (on by default, below), `SAGUARO_GDN_CHUNK`,
 `SAGUARO_SM61_TABLE`) needs the pre-Turing build: an engines/qfn build whose `CMAKE_CUDA_ARCHITECTURES` names the sm_60/61/70 archs (CUDA 12.x) - a supported tier since 1.2.5, no extra flag - and is
 described in `docs/DIVERGENCE.md` items 14 and 4.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SAGUARO_SM61_DEFAULTS` | on (its table is empty) | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `SAGUARO_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. Nothing is measured on a P40 yet, so the table is empty and this changes nothing either way; `tools/card_tests/p40_sweep.sh` fills it and the start-up line names what was set |
+| `SAGUARO_SM61_DEFAULTS` | on | `0`: turn the sm_61 (`nv_default_env()`'s `mj == 6 && mn == 1`) switch table off, as `SAGUARO_SM86_PERF` / `SAGUARO_SM60_PERF` do theirs and `SAGUARO_SM75_STACK=1` turns theirs on. The table holds `SAGUARO_PATTN_SM60` (measured on a P40); `tools/card_tests/p40_sweep.sh` fills the rest and the start-up line names what was set |
+| `SAGUARO_PATTN_SM60` | on on sm_60 / sm_61 (1.3.2; issue #4, 2 x P40, Qwen4 Q8_0: reads +4.4 .. +5.8 % from 2K to 41K tokens, writing unchanged) | the prompt path's sparse attention on the sm_6x score / value kernels instead of the decode kernels 32 queries at a time - bit for bit the same output (`qsa_pattn_parity`), int8 K/V, pre-Turing CUDA build only; `0` keeps the decode kernels. The engine says `saguaro pattn: SAGUARO_PATTN_SM60=1` when it took effect |
 | `SAGUARO_ATTN_V3` | Turing, on by default with the series (K1) | `1`: the INT8 decode attention on the reduced-shuffle kernel (`attn_chunk_q8_v3_kernel`), on any CUDA card including the pre-sm_75 ones, where it replaces PR #540's `attn_chunk_kernel_pre75`; `0` keeps the default kernel (on Turing, `0` wins over the series; `SAGUARO_SM75_PERF=0` turns it off there). The kernel is pure SIMT FP32 with the same operands in the same order, so the tokens are the same and the engine says `saguaro attn-v3:` when it took effect |
 | `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
 | `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |
@@ -2363,7 +2364,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--spec-min-p P` | 0.0 (the setup writes 0.5-0.7) | how sure the draft layer must be to extend a window by another guess |
 | `--mtp-max-t M` | 0: `--spec` | cap the windows at M tokens - `1`: drafts off, prompt-lookup drafts only |
 | `--prefill CHUNK\|auto` | unset (the setup writes `auto`) | batched prompt processing in chunks; `auto`: the largest chunk up to 8192 whose buffers the expert cache can lend (`auto:16384`, `auto:32768` or `SAGUARO_PREFILL_AUTO_MAX` allow bigger ones) |
-| `--prefill-pipe R` | 0: off | a layer split: size the prompt chunks so the stages read at once - R is this PC's b/a in tokens (the setup's `--calibrate` measures it); `1` only evens out the buffers' chunk count |
+| `--prefill-pipe R` | 0: off | a layer split: size the prompt chunks so the stages read at once - R is this PC's b/a in tokens; `1` only evens out the buffers' chunk count. `auto[:SEED]` (the setup's default on a split since 1.3.2; also `SAGUARO_PREFILL_PIPE=auto`): each stage times the chunks it reads, the engine fits b (per chunk) and a (per token, growing with depth) robustly, plans by b/a at each segment's depth once the chunks span enough sizes (until then SEED, default 1, or the value saved for this pack + split in `prefill-pipe.txt` beside `--expert-profile`), logs `prefill-pipe auto: b/a N tokens from M reads`, and follows drift slowly (the value moves only when 15 % off). One card: nothing to pipeline, nothing recorded |
 | `--pcie-frac F` | the model's (0.2 direct for a Q2_0 pack, 0.55 DMA for native packs; a lone GPU refines it in its first decode windows) | the share of the RAM-tier experts computed by the GPU over the PCIe link rather than on the CPU pool |
 | `--pool-workers N` | every physical core but the host's (hybrid CPUs with P-core affinity: P-cores less 1) | the CPU expert pool's worker count |
 | `--pool-cores LIST` | unset | pin the CPU workers to exactly these logical processors (`0,2,4,6`, `2-14:2`, or a list); the config's `"pool_cores"` writes it |
@@ -2381,6 +2382,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--session-dir-no-reserve` | off | keep nothing free on the disk for the cap above (a disk given over to saves); `--session-min-free-mib` (4096) still guards each write |
 | `--session-dir-files N` | 64 | the folder's file count cap |
 | `--session-dir-days N` | 7 | a file not written or resumed for N days goes |
+| `--session-dir-exit-s S\|auto` | auto | the exit-time save's budget (the config's `"exit_save_timeout_s"`): auto - what is left to write over the folder's measured write rate, +50 %, +5 s, in 10-600 s |
 | `--batch N` / `--slots N` | 0: off (the server writes `"parallel"` as `--batch`) | up to N requests decode together in batch slots, each slot a full session on its own; `--batch-mtp`: each slot also verifies one MTP proposal per window; `--batch-groups G`: the slots in G groups pipelined through the split's GPUs |
 | `--vram-elastic` | off (the server writes `"vram_elastic"`) | the expert cache in segments (`--vram-segment-mib`, 512), so `POST /v1/vram` can give VRAM to other programs between requests and take it back |
 | `--peer-device N` | unset | a second GPU as an adaptive expert-cache tier over P2P (it also computes its experts' prompt rows); not with `--layer-split` |
@@ -2417,6 +2419,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"trusted_origins"` | unset | origins counted as Strata's own page for `/settings` and the MCP tools (never a wildcard) |
 | `"max_queue"` | unset: no cap | requests waiting before new ones are refused (0..4096) |
 | `"queue_timeout"` | unset | the seconds a request may wait its turn before it is answered with a timeout |
+| `"exit_save_timeout_s"` | `"auto"` | the Qwen engines (QFN, Qwen4): the whole exit-time save's budget, seconds (the engine's `--session-dir-exit-s`; an explicit flag in `"args"` wins). `"auto"`: what is left to write - the queued saves, plus the new tokens of a conversation its turn save has not covered, written straight to disk (nothing is parked in RAM at exit) - over this run's measured write rate to the session folder (100 MB/s assumed before the first save), +50 % and +5 s, kept in 10-600 s; the engine logs `session dir: exit save: ...` with the figures and `exit save done in T s (estimate B s for about N MiB)`. Past the budget every write stops at its next block and the conversations stay as their last turn saved them. The server waits for it (see `SAGUARO_SHUTDOWN_S`); a start under systemd warns when the unit's `TimeoutStopSec` (llama-swap's unit's, when llama-swap started it) is shorter than a stop with a full context could take |
 | `"idle_unload_s"` | 0: never | unload the model after this many idle seconds; the next request starts the engine again. `./saguaro.sh --setup --idle-unload 600` (or a start with `--idle-unload`) writes it and a setup again keeps it - on a gaming PC a forgotten session then frees the GPU |
 | `"pin_model"` | false | the model that runs is pinned: a request that would switch it - llama.cpp's `/models/load`, a chat's load-by-name, an Ollama `/api` request naming another installed model - is refused with a 409 naming the loaded model; the Models page's own Switch still works (the owner's choice). `--pin-model` on the server's command line sets it too; the setup never writes the key |
 | `"aliases"` | unset | other names this model answers to (a list of names, or one comma-separated string), like llama-server's `--alias` (QFN's #297): `/v1/models` lists each under its own id, and F11's check on a request's `"model"` treats one as the loaded model's own - the request is answered, not refused |
@@ -2488,47 +2491,39 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
-## Qwen4-35B-A3B (saguaro-qfn-qwen4)
+## Qwen4-35B-A3B (saguaro-qfn)
 
-`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on QFN's own engine compiled for its sizes:
-`saguaro-qfn-qwen4` - the `engines/qfn` tree compiled a second time for Qwen4-35B-A3B's geometry
-(`SAGUARO_GEO_QWEN4=ON`, in its own build folder `<build>/qfn-qwen4`). It is Qwen3.8-Flash-Next's engine: the
-same pack, the same command-line options, the same `SAGUARO_*` tuning keys - every row of the
+`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`, the same binary as
+Qwen3.8-Flash-Next: its kernels are compiled for both models' sizes and the engine picks the one in the GGUF at load
+(there is no build switch and no second engine). It is Qwen3.8-Flash-Next's engine: the same pack, the same
+command-line options, the same `SAGUARO_*` tuning keys - every row of the
 [Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
 args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
-are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same compiled engine runs - QFN's Metal engine
-built for Qwen4's sizes (`build-metal/qfn-qwen4`); where its experts do not fit, the setup falls back to the
-older libllama-based Mac engine (`saguaro-qwen4-metal`, the last table of this section;
-[METAL.md](METAL.md#qwen4)).
+are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same model runs on QFN's Metal engine, also
+`saguaro-qfn` ([METAL.md](METAL.md#qwen4)).
 
 The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,
 and with it every `SAGUARO_Q36_*` switch and the `SAGUARO_QWEN4_PATH` / `SAGUARO_QWEN4_GDN_GATE` settings - they
-no longer select anything (the engine refuses the runtime path); an old config's `"env"` can drop them. A Qwen4
-file runs on the compiled path or not at all: the setup asks the engine
-(`saguaro-qfn-qwen4 --print-path <GGUF>`) and stops with its reason when the file's dims do not match the
-compiled geometry.
-
-**Build switch** (CMake, not an environment setting).
-
-| Switch | Default | What it does |
-|---|---|---|
-| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's engine for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the setup builds it for `--model qwen4-35b-a3b`. OFF builds `saguaro-qfn` exactly as before. The Mac's engine (`engines/qfn/metal`) takes the same switch: the kernels get Qwen4's sizes as defines (`build-metal/qfn-qwen4`) |
+no longer select anything; an old config's `"env"` can drop them. The setup asks the engine
+(`saguaro-qfn --print-path <GGUF>`) and stops with its reason when the file's dims match neither model.
 
 **Hyper-connection weights** (environment).
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SAGUARO_HC_Q8` | auto | In `saguaro-qfn` (Flash-Next): `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch in `saguaro-qfn-qwen4`: it always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
+| `SAGUARO_HC_Q8` | auto | On a Flash-Next GGUF: `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch on a Qwen4 GGUF: the engine always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
 
 **Drafting.** The compiled engine drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard
 holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over
 the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `--mtp DIR` reads
-`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused in this build.
+`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused for Qwen4.
 `--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
 **What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
---spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the split itself
-is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
+--spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the pipe: 4 x T4's
+measured value, 500 on any other split with every expert in VRAM - a chunk's fixed expert gather over a token's
+cost, measured on 2 x P40, where 300-1000 all read an 8K prompt ~45 % faster than 1 - else 1; `--calibrate` measures
+this PC's own; the split itself is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
 `--vram-reserve-mib`, `--session-dir`, the conversation-cache family, `--pool-workers` on a multi-socket CPU,
 `--expert-profile` / `--expert-profile-save`, and `--vision` with the elastic picture reader as Flash-Next's.
 The `"env"`: QFN's layout tuning for this PC (the Flash-Next section's rows - the elastic slots, the split's
@@ -2539,22 +2534,6 @@ read-beside family, the NUMA keys, ...) plus the two below.
 | `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
 | `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
 | `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
-
-**The Mac's engine (`saguaro-qwen4-metal`).** The same model through libllama from its own llama.cpp build
-(`src/metal/qwen4`), speaking the same `--serve` lines; the setup writes its config (see [METAL.md](METAL.md#qwen4)).
-Its options, with their defaults: `--native FILE` (required), `--max-context N` (32768; the K/V grows by steps -
-32K, 64K, ... - as conversations fill), `--batch N`, `--gpu-expert-layers N|auto` (how many layers' experts the
-Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture reader's GPU memory), `--no-kv-grow`
-(the whole context's K/V at load), `--threads N` (8), `--kv f16|q8_0` (f16), `--chunk N` (512), the
-`--session-dir` / `--conversation-cache-*` family above (the folder here is bounded by size and count;
-`--session-dir-days` is accepted and ignored), `--turn-token ID`, `--no-turn-point`, `--mtp N|MTP.gguf`,
-`--spec N`, `--vision`, `--verbose`. Its environment:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `SAGUARO_Q4M_GPU_EXPERT_LAYERS` | auto | the environment form of `--gpu-expert-layers` |
-| `SAGUARO_Q4M_KV_GROW` | on | the environment form of `--no-kv-grow` (`0`: the whole context's K/V at load) |
-| `SAGUARO_Q4M_MTP_TIMES` | off | the answer's drafting-step and verify timings on stderr |
 
 ## Ling-3.2-air (saguaro-ling)
 

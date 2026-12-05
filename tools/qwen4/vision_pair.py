@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/qwen4/vision_pair.py - the same picture rows through two Qwen4 engines, greedy, token by token: two
-configs (e.g. saguaro-qfn-qwen4 from two builds, or two quants of the model).  vision-qfn encodes
+configs (e.g. saguaro-qfn from two builds, or two quants of the model).  vision-qfn encodes
 each test picture once (CPU, --no-pad-resize), then each engine (its config's args and cards, one after the other, on
 its line protocol, no server) answers the same GENI prompts; the output says where the two answers part.
 
