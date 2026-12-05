@@ -35,11 +35,13 @@ class Naming(unittest.TestCase):
         self.assertEqual(maya_quants.model_defaults(CFG)[1], "high")
         self.assertIn("qfn", server.LOAD_MILESTONES)                   # (its engine's load lines)
 
-    def test_mac_metal_config_takes_the_batch_driver(self):
-        # saguaro-qfn-qwen4 speaks QFN's batch lines: its arch, not its exe name, picks the driver
-        mac = {**CFG, "exe": "/s/build-metal/qfn-qwen4/saguaro-qfn-qwen4", "arch": "qwen4exp", "backend": "metal"}
+    def test_qwen4_configs_take_the_batch_driver(self):
+        # the Mac's saguaro-qfn and NVIDIA's saguaro-qfn-qwen4 speak QFN's batch lines (the latter by its arch)
+        mac = {**CFG, "exe": "/s/build-metal/qfn/saguaro-qfn", "arch": "qwen4exp", "backend": "metal"}
         self.assertEqual(server.engine_kind(mac), "batch")
-        self.assertEqual(server.engine_kind({**mac, "arch": "glm5"}), "line")
+        cuda = {**CFG, "exe": "/s/build/qfn-qwen4/saguaro-qfn-qwen4", "arch": "qwen4exp"}
+        self.assertEqual(server.engine_kind(cuda), "batch")
+        self.assertEqual(server.engine_kind({**cuda, "arch": "glm5"}), "line")
         self.assertEqual(server.engine_kind({"exe": "C:/s/saguaro-qfn.exe"}), "batch")
         self.assertIsNone(server.engine_kind({"arch": "qwen4exp"}))
 

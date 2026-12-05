@@ -48,7 +48,7 @@ HARDWARE = {
     "Tesla P40": {"cards": [24.0], "ram": 32, "backend": "cuda", "arch": "sm_61"},
     "M2 Max 32 GB": {"cards": [24.0], "ram": 32, "backend": "metal", "arch": "apple"},
 }
-# the Mac (Metal): the setup reads this fit's "runs" / "where" / "tail_gib" for saguaro-qfn-qwen4 (its figures modelled
+# the Mac (Metal): the setup reads this fit's "runs" / "where" / "tail_gib" for saguaro-qfn (its figures modelled
 # on llama.cpp's Metal memory plan; streaming and the arena: saguaro.py QWEN4_COMPILED_METAL_*).  "cards" is the Metal
 # working set (metal_gpus: 0.85 of the RAM; MTLDevice.recommendedMaxWorkingSetSize, 25.0 GiB on a 32 GB M2 Max).  On the
 # GPU: the dense weights, the K/V (q8_0, the whole context, every attention layer's K and V and the indexer's f16 key)

@@ -24,7 +24,7 @@ half runs on the CPU only and is cached in --xcheck-work (--xcheck-llama-only ru
     vision_smoke.py --gguf SHARD1.gguf --mmproj mmproj-F16.gguf [--gpu 0] [--port 8092] [--vision-exe vision-qfn]
                     [--vision-gpu N] [--xcheck] [--q36 build/strata-q36] [--dry-run]
     vision_smoke.py --config saguaro-qwen4-35b-a3b-ud-iq3_xxs-metal.json [--port 8092] [--saves]
-                    (a setup-written config as it is - the Mac's saguaro-qfn-qwen4 with its vision-qfn - on the
+                    (a setup-written config as it is - the Mac's saguaro-qfn with its vision-qfn - on the
                     spare port, its log and saved conversations in the work folder)
 
 Exit 0 when every item passes.
