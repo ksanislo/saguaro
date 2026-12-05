@@ -959,14 +959,16 @@ int main() {
             SessionDir sd(o);
             sd.open();
             const auto e = tokens(900000, 500);
+            auto ep = e; ep.push_back(5);                                // its next turn
             sd.write(std::make_shared<SavedConversation>(conv(e, 4)));   // queued, the cache let go of it
-            auto j = sd.submit_fetch(e, false);
+            check(sd.best_tokens(ep, {}, false) == (int64_t) e.size(), "prefetch: the queued write is matched");
+            auto j = sd.submit_fetch(ep, false);
             j->wait();
             check(!j->image, "prefetch: an image only the writer holds is not taken back");
-            check(sd.best_tokens(e, {}, false) == (int64_t) e.size(), "prefetch: the queued write is still there");
+            check(sd.best_tokens(ep, {}, false) == (int64_t) e.size(), "prefetch: the queued write is still there");
             int64_t t = 0;
             bool ram = false;
-            auto got = sd.fetch(e, {}, false, 0, t, &ram);
+            auto got = sd.fetch(ep, {}, false, 0, t, &ram);
             check(got && got->live.ids == e && ram, "the request's inline fetch takes it back");
         }
         fs::remove_all(d9);
