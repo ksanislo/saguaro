@@ -173,7 +173,7 @@ bool pdep_slow_cpu() {
 // unset: 0 on the CPUs above
 bool iq1_no_pdep() {
     static const bool v = [] {
-        const char* e = std::getenv("DS4_IQ1_PDEP");
+        const char* e = std::getenv("SAGUARO_DS4_IQ1_PDEP");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) == 0;
         return pdep_slow_cpu();
     }();
@@ -882,7 +882,7 @@ int x512_from(int type) {
         int k[3];   // (IQ2_XS, IQ3_XXS, IQ1_M)
     };
     static const From from = [] {
-        const char* v = std::getenv("DS4_IQ512");
+        const char* v = std::getenv("SAGUARO_DS4_IQ512");
         const int mode = v == nullptr || v[0] == '\0' ? -1 : std::atoi(v) != 0 ? 1 : 0;   // (-1 unset)
         const CpuFam f = cpu_fam();
         From m{};
@@ -902,7 +902,7 @@ bool x512_type(int type) {
 template <int TY>
 void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     static const bool w512 = [] {
-        const char* v = std::getenv("DS4_IQ_AVX2");   // (=1: the AVX2 rows on an AVX-512 CPU, to compare)
+        const char* v = std::getenv("SAGUARO_DS4_IQ_AVX2");   // (=1: the AVX2 rows on an AVX-512 CPU, to compare)
         return (TY == 18 || TY == 21) && g_codes_ok && isa().w512 && !(v != nullptr && std::atoi(v) != 0);
     }();
     const int nb = n / QK_K;
@@ -1191,7 +1191,7 @@ double time_variant(int type, int variant, int nt = 1, TvBuf* big = nullptr) {
 // runs checked the same way, then all timed on 64 MB of streamed rows (as the lane's come from RAM) at 1 and 4 tokens
 // in turns, the fastest over both kept (they give the same bits: the choice is time only).  DS4_Q4XV=0: the rows above
 void q4x_pick() {
-    const char* e = std::getenv("DS4_Q4XV");
+    const char* e = std::getenv("SAGUARO_DS4_Q4XV");
     if (e != nullptr && std::atoi(e) == 0) return;
     bool vok[4] = {true, isa().avx2, isa().avx2 && isa().vnni256 && kc::iq3v::vnni_form(), isa().z512};
     for (int v = 1; v <= 3; ++v)
@@ -1256,7 +1256,7 @@ void q4x_pick() {
         rep += " v" + std::to_string(v) + " " + (vok[v] ? std::to_string((int) t1[v]) + "/" + std::to_string((int) t4[v]) : std::string("-"));
     }
     g_q4xv = best;
-    if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+    if (std::getenv("SAGUARO_DS4_IQ_VERBOSE") != nullptr)
         std::fprintf(stderr, "saguaro ds4: CPU lane 4-bit IQ2_XXS rows (us at 1 / 4 tokens):%s -> v%d\n", rep.c_str(), best);
 }
 
@@ -1265,7 +1265,7 @@ void q4x_pick() {
 // faster at 4 tokens, else the native lane's multi-token rows.  DS4_IQ4V=0: never (the native lane's rows, as
 // before); no_timing (DS4_IQ_OWN=1): the widest form that gives ggml-cpu's bits
 bool own_iq4(int type, bool no_timing) {
-    const char* e = std::getenv("DS4_IQ4V");
+    const char* e = std::getenv("SAGUARO_DS4_IQ4V");
     if (e != nullptr && std::atoi(e) == 0) return false;
     bool vok[4] = {false, isa().avx2, isa().avx2 && isa().vnni256 && kc::iq3v::vnni_form(), isa().z512};
     for (int v = 1; v <= 3; ++v)
@@ -1311,7 +1311,7 @@ bool own_iq4(int type, bool no_timing) {
         vrep += " | 4 tokens: native " + std::to_string((int) tn4) + " us, v" + std::to_string(best) + " " +
                 std::to_string((int) tv4) + " us";
     }
-    if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+    if (std::getenv("SAGUARO_DS4_IQ_VERBOSE") != nullptr)
         std::fprintf(stderr, "saguaro ds4: CPU lane %s rows (1 token): native %.0f us,%s -> %s\n", ggml_type_name((ggml_type) type),
                      tn, vrep.c_str(), take ? (std::string("ours (v") + std::to_string(best) + ")").c_str() : "native");
     return take;
@@ -1343,11 +1343,11 @@ bool own(int type) {
     static int mode = -1;   // DS4_IQ_OWN: -1 measured, 0 never, 1 always
     static bool force_avx2 = false, force_gather = false;
     static const bool allowed = [] {
-        const char* v = std::getenv("DS4_IQ_OWN");
+        const char* v = std::getenv("SAGUARO_DS4_IQ_OWN");
         mode = v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
-        const char* a2 = std::getenv("DS4_IQ_AVX2");
+        const char* a2 = std::getenv("SAGUARO_DS4_IQ_AVX2");
         force_avx2 = a2 != nullptr && std::atoi(a2) != 0;
-        const char* gt = std::getenv("DS4_IQ_GATHER");
+        const char* gt = std::getenv("SAGUARO_DS4_IQ_GATHER");
         force_gather = gt != nullptr && std::atoi(gt) != 0;
         g_codes_ok = build_codes3();   // (the 512-bit rows' tables; without them those rows are not used)
         build_ks64();
@@ -1369,7 +1369,7 @@ bool own(int type) {
     // (IQ2 on an AVX-512 CPU: timed against the GLM lane's AVX-512 rows like any native rows - on Sun's Zen 5 the
     //  blend form ran a lane call of IQ2_XXS 11 % faster at one thread, 6 % at 16; DS4_IQ_AVX2=0: the AVX-512 rows
     //  without timing, as before.  IQ1_S has no such rows)
-    const char* a2v = std::getenv("DS4_IQ_AVX2");
+    const char* a2v = std::getenv("SAGUARO_DS4_IQ_AVX2");
     const bool avx2_off = a2v != nullptr && std::atoi(a2v) == 0;
     if (!allowed || ((k == 2 || k == 3) && isa().w512 && avx2_off && !force_avx2) || (k == 4 && !isa().f16c) ||
         ((k == 5 || k == 6) && x512_from(type) == 0))
@@ -1455,7 +1455,7 @@ bool own(int type) {
             int& gv = k == 2 ? g_iq2v : g_iq2sv;
             bool& gmulti = k == 2 ? g_iq2v_multi : g_iq2sv_multi;
             static const bool v_on = [] {   // (DS4_IQ2V=0: never these forms - the lane's rows as before)
-                const char* e = std::getenv("DS4_IQ2V");
+                const char* e = std::getenv("SAGUARO_DS4_IQ2V");
                 return e == nullptr || std::atoi(e) != 0;
             }();
             bool vok[4] = {false, v_on && isa().avx2, v_on && isa().avx2 && isa().vnni256 && kc::iq2v::vnni_form(),
@@ -1494,7 +1494,7 @@ bool own(int type) {
         else if (k == 0) {   // (IQ3_XXS: the second-generation forms, as IQ2's; the calls of several tokens keep the
                              //  rows above unless the form is faster at 4)
             static const bool v_on = [] {   // (DS4_IQ3V=0: never these forms - the rows as before)
-                const char* e = std::getenv("DS4_IQ3V");
+                const char* e = std::getenv("SAGUARO_DS4_IQ3V");
                 return e == nullptr || std::atoi(e) != 0;
             }();
             const bool vn = isa().vnni256 && kc::iq3v::vnni_form();
@@ -1535,7 +1535,7 @@ bool own(int type) {
             }
         }
         ok[k] = std::min(std::min(tb, tg), tv) < 0.9 * tn;
-        if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+        if (std::getenv("SAGUARO_DS4_IQ_VERBOSE") != nullptr)
             std::fprintf(stderr, "saguaro ds4: CPU lane %s rows (%d token%s): native %.0f us, ours %.0f us%s -> %s\n",
                          ggml_type_name((ggml_type) type), nt, nt > 1 ? "s" : "", tn, tb, ((gflag != nullptr ? std::string(" (second form: gather / one table ") + std::to_string((int) tg) + " us)" : std::string()) + vrep).c_str(),
                          ok[k] ? ((k == 2 ? g_iq2v : k == 3 ? g_iq2sv : k == 0 ? g_iq3v : 0) > 0 ? (std::string("ours (v") + std::to_string(k == 2 ? g_iq2v : k == 3 ? g_iq2sv : g_iq3v) + ")").c_str() : gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");
@@ -1697,7 +1697,7 @@ bool iq_cpu_q4x_ok(int type) {
 #if defined(IQ_X86)
     if (type != GGML_TYPE_IQ2_XXS) return false;
     static const bool ok = [] {
-        const char* v = std::getenv("DS4_IQ_Q4X");   // (=0: never)
+        const char* v = std::getenv("SAGUARO_DS4_IQ_Q4X");   // (=0: never)
         if ((v != nullptr && std::atoi(v) == 0) || !isa().avx2) return false;
         const bool good = q4x_grid_ok() && q4x_check();
         if (!good) std::fprintf(stderr, "saguaro ds4: CPU lane: the 4-bit IQ2_XXS rows differ from ggml-cpu's dot in this build - not used\n");

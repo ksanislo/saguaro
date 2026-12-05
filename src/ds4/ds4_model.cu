@@ -58,6 +58,8 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/platform/dedicated.hpp"
+#include "maya/platform/saguaro_env.hpp"
+using maya::platform::saguaro_env;
 #include "maya/platform/idle_gate.hpp"
 
 #include <cublas_v2.h>
@@ -130,10 +132,7 @@ uint64_t ram_avail();
 cudaError_t mem_info(size_t* free_b, size_t* total_b) {
     const cudaError_t e = cudaMemGetInfo(free_b, total_b);
 #if !defined(_WIN32) && !defined(MAYA_USE_HIP)
-    const auto env = [](const char* k) {   // (SAGUARO_DS4_* as SAGUARO_DS4_*, else DS4_*)
-        const char* v = std::getenv((std::string("SAGUARO_") + k).c_str());
-        return v != nullptr ? v : std::getenv(k);
-    };
+    const auto env = saguaro_env;
     static const bool uma_on = tri_of(env("DS4_UMA_FREE")) == 1;
     if (uma_on && e == cudaSuccess) {
         int dev = 0, integ = 0;
@@ -159,7 +158,7 @@ cudaError_t mem_info(size_t* free_b, size_t* total_b) {
             int integ = 0;
             if (cudaDeviceGetAttribute(&integ, cudaDevAttrIntegrated, dev) != cudaSuccess) (void) cudaGetLastError();
             cudaDeviceProp prop{};
-            if (const char* v = std::getenv("DS4_APU_DEDICATED_GB")) {
+            if (const char* v = std::getenv("SAGUARO_DS4_APU_DEDICATED_GB")) {
                 ded = (size_t) (std::atof(v) * 1073741824.0);
             } else if (integ != 0) {
                 if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess)
@@ -1363,7 +1362,7 @@ struct Model::Impl {
     static constexpr int kWarmRows = 32;     // (warm_after: the run's last rows whose picks it reads ahead)
     static constexpr int kPickMax = 2048;   // (from here on the flow: windows' work grows with every 16 tokens)
     int pick_max = kPickMax;                 // DS4_PICK_MAX=N (1..kPickMax): the flow from N tokens, the timing pick below
-    const bool pick_log = ds4_env("DS4_PICK_LOG") != nullptr && std::atoi(ds4_env("DS4_PICK_LOG")) != 0;
+    const bool pick_log = saguaro_env("DS4_PICK_LOG") != nullptr && std::atoi(saguaro_env("DS4_PICK_LOG")) != 0;
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
     WinPlan wplan;
@@ -1396,7 +1395,7 @@ struct Model::Impl {
     // the prompt; each member of such a run ends with its check line.  (Tests) DS4_FLOW_HELPER_FAIL=copy: the first
     // such copy fails as a failed read would; =check: the first compared item's file bytes altered, the check must
     // fail the prompt
-    bool flow_helper = ds4_env("DS4_FLOW_HELPER") != nullptr && std::atoi(ds4_env("DS4_FLOW_HELPER")) != 0;
+    bool flow_helper = saguaro_env("DS4_FLOW_HELPER") != nullptr && std::atoi(saguaro_env("DS4_FLOW_HELPER")) != 0;
     // DS4_READ_HELP=owner:helper[,..] (CUDA ids) + DS4_READ_HELP_SHARE=s: during a prompt's run the helper card runs a
     // fixed share s of the owner's layers' streamed (RAM-tier) experts (logs/maya/DESIGN-ds4-read-helper-20261109.md)
     std::vector<int> read_help_of;   // by CUDA id: the helper's CUDA id, or -1
@@ -1479,18 +1478,18 @@ struct Model::Impl {
                          gb, now_ms() - ts, bad ? " - some NOT pinned: those reads hand back from the files" : "");
     }
     static bool lend_shadow() {
-        static const bool on = std::getenv("DS4_LEND_SHADOW") != nullptr && std::atoi(std::getenv("DS4_LEND_SHADOW")) != 0;
+        static const bool on = std::getenv("SAGUARO_DS4_LEND_SHADOW") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_LEND_SHADOW")) != 0;
         return on;
     }
     static bool read_help_borrow_env() {
-        const char* v = std::getenv("DS4_BORROW");
+        const char* v = std::getenv("SAGUARO_DS4_BORROW");
         return v != nullptr && std::atoi(v) != 0;
     }
     // the env's pairs as devs indices (owner, helper) - no checks (read_help_setup checks them)
     std::vector<std::pair<int, int>> read_help_pairs_env() const {
         std::vector<std::pair<int, int>> out;
-        const char* v = ds4_env("DS4_READ_HELP");
-        const char* sv = ds4_env("DS4_READ_HELP_SHARE");
+        const char* v = saguaro_env("DS4_READ_HELP");
+        const char* sv = saguaro_env("DS4_READ_HELP_SHARE");
         if (v == nullptr || v[0] == '\0' || sv == nullptr || !(std::atof(sv) > 0.0)) return out;
         auto at = [&](int id) {
             for (size_t i = 0; i < devs.size(); ++i)
@@ -1555,10 +1554,10 @@ struct Model::Impl {
         return nullptr;
     }
     const int flow_check_runs =
-        ds4_env("DS4_FLOW_HELPER_CHECK") ? std::max(0, std::atoi(ds4_env("DS4_FLOW_HELPER_CHECK"))) : 0;
+        saguaro_env("DS4_FLOW_HELPER_CHECK") ? std::max(0, std::atoi(saguaro_env("DS4_FLOW_HELPER_CHECK"))) : 0;
     int flow_check_done = 0;          // (the main thread's) the runs checked so far
     bool flow_check_now = false;      // this run compares its pool items (set before its devices start)
-    const std::string flow_helper_fail = std::getenv("DS4_FLOW_HELPER_FAIL") ? std::getenv("DS4_FLOW_HELPER_FAIL") : "";
+    const std::string flow_helper_fail = std::getenv("SAGUARO_DS4_FLOW_HELPER_FAIL") ? std::getenv("SAGUARO_DS4_FLOW_HELPER_FAIL") : "";
     std::atomic<bool> flow_fail_armed{true};   // (DS4_FLOW_HELPER_FAIL: once a load)
     // (an IoQueue thread's copy of a pool's part to pinned staging: the helper is integrated, its memory the host's)
     static bool helper_copy(int dev, void* dst, const void* src, size_t n) {
@@ -1573,7 +1572,7 @@ struct Model::Impl {
                                       // read it: Dev::ev_seed; the next window's taps wait for every one, wait_seed)
     float* d_confv = nullptr;         // on the head device
     int* d_ints = nullptr;            // on the head device: drafts in, picks out
-    float conf_threshold = std::getenv("DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("DS4_DSPARK_CONF")) : 0.5f;
+    float conf_threshold = std::getenv("SAGUARO_DS4_DSPARK_CONF") ? (float) std::atof(std::getenv("SAGUARO_DS4_DSPARK_CONF")) : 0.5f;
     // a sampled round's drafts: the distribution q each one was drawn from (its kept list, on the head device) for
     // verify()'s rule - a point at the draft for the drafter's argmax; and the chain they were drawn with (verify()
     // checks it is its own)
@@ -1610,7 +1609,7 @@ struct Model::Impl {
     std::vector<LogprobRow> lp_rows;
     // (tests) DS4_LOGPROBS_CHECK=1: each pick's rows also computed on the host from its logit rows (logprob_row_host),
     // a line for each that differs and a count every 256 rows checked - the kernel checked on the cards it runs on
-    bool lp_check = ds4_env("DS4_LOGPROBS_CHECK") != nullptr && std::atoi(ds4_env("DS4_LOGPROBS_CHECK")) != 0;
+    bool lp_check = saguaro_env("DS4_LOGPROBS_CHECK") != nullptr && std::atoi(saguaro_env("DS4_LOGPROBS_CHECK")) != 0;
     long long lp_checked = 0, lp_differ = 0;
     LogprobRow* h_lp = nullptr;
     LogprobRow* d_lp = nullptr;
@@ -1621,22 +1620,22 @@ struct Model::Impl {
     // drafts a round either way); DS4_DSPARK_QTEMP=f: those draws at f x the request's temperature (any q keeps the
     // rule exact); DS4_DSPARK_MAX=n: at most n drafts a round; DS4_DSPARK_DUMP=file: the drafter's inputs and outputs
     // (tools/ds4/dspark_ref.py checks them against DeepSeek's checkpoint)
-    bool sample_drafts = std::getenv("DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("DS4_DSPARK_SAMPLE")) != 0;
-    float q_temp_scale = std::getenv("DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("DS4_DSPARK_QTEMP")) : 1.0f;
-    int max_drafts = std::getenv("DS4_DSPARK_MAX") ? std::atoi(std::getenv("DS4_DSPARK_MAX")) : 0;
+    bool sample_drafts = std::getenv("SAGUARO_DS4_DSPARK_SAMPLE") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_DSPARK_SAMPLE")) != 0;
+    float q_temp_scale = std::getenv("SAGUARO_DS4_DSPARK_QTEMP") ? (float) std::atof(std::getenv("SAGUARO_DS4_DSPARK_QTEMP")) : 1.0f;
+    int max_drafts = std::getenv("SAGUARO_DS4_DSPARK_MAX") ? std::atoi(std::getenv("SAGUARO_DS4_DSPARK_MAX")) : 0;
     // DS4_DSPARK_LAZY=0: the drafter's head, markov steps and confidences on every row of its block (else only the
     // rows the round's cut can still keep - the same drafts and confidences, bit for bit)
-    bool draft_lazy = !(std::getenv("DS4_DSPARK_LAZY") != nullptr && std::atoi(std::getenv("DS4_DSPARK_LAZY")) == 0);
-    std::FILE* dump_d = std::getenv("DS4_DSPARK_DUMP") ? std::fopen(std::getenv("DS4_DSPARK_DUMP"), "wb") : nullptr;
+    bool draft_lazy = !(std::getenv("SAGUARO_DS4_DSPARK_LAZY") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_DSPARK_LAZY")) == 0);
+    std::FILE* dump_d = std::getenv("SAGUARO_DS4_DSPARK_DUMP") ? std::fopen(std::getenv("SAGUARO_DS4_DSPARK_DUMP"), "wb") : nullptr;
     float* h_dump = nullptr;          // (the dump's pinned copies: each block's stream, each block's ring)
     uint16_t* h_dump_ring = nullptr;
     // DS4_TOPK_CHECK=1: each window's indexer top k (the segmented one, TopkScratch) again a block a row, the two
     // compared - the calls and the rows that differed, every 256 calls
-    bool topk_check = std::getenv("DS4_TOPK_CHECK") != nullptr;
+    bool topk_check = std::getenv("SAGUARO_DS4_TOPK_CHECK") != nullptr;
     std::atomic<long long> tkc_calls{0}, tkc_bad{0};
     // DS4_INDEX_CHECK=1: each window's indexer scores (the tensor cores' kernel) again on the CUDA cores, into the score
     // rows past the window's - the -inf the same, and the largest difference of the row's largest, every 256 calls
-    bool index_check = std::getenv("DS4_INDEX_CHECK") != nullptr;
+    bool index_check = std::getenv("SAGUARO_DS4_INDEX_CHECK") != nullptr;
     std::atomic<long long> ixc_calls{0}, ixc_bad{0};
     std::atomic<uint32_t> ixc_worst{0};   // (a float's bits)
     void index_check_rows(Dev& d, int il, const float* q, const float* w, const uint8_t* kp, int T, int n, const int* cand,
@@ -1729,7 +1728,7 @@ struct Model::Impl {
     static const std::vector<std::vector<std::vector<int>>>& tp_shares() {
         static const std::vector<std::vector<std::vector<int>>> s = [] {
             std::vector<std::vector<std::vector<int>>> r;
-            const char* e = std::getenv("DS4_TP_SHARES");
+            const char* e = std::getenv("SAGUARO_DS4_TP_SHARES");
             if (e == nullptr || *e == 0) return r;
             std::stringstream gs(e);
             std::string grp;
@@ -1763,7 +1762,7 @@ struct Model::Impl {
     static uint64_t ram_margin() {
         static const uint64_t m = [] {
             double gib = 8.0;
-            if (const char* v = ds4_env("DS4_RAM_MARGIN_GB")) {
+            if (const char* v = saguaro_env("DS4_RAM_MARGIN_GB")) {
                 char* end = nullptr;
                 const double x = std::strtod(v, &end);
                 if (end != v && x >= 0.0 && x <= 4096.0) gib = x;
@@ -1863,7 +1862,7 @@ struct Model::Impl {
     // can keep a conversation backed past the pool - the layers of a kind the cards can give the pool slots from
     // (el_layers_ok, and a lending tail later) - and off, as it always was, where it cannot
     static int el_env() {
-        const char* v = ds4_env("DS4_ELASTIC_CONV");
+        const char* v = saguaro_env("DS4_ELASTIC_CONV");
         return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
     }
     // the layers el_take can move experts out of (its refusal, without the lending chunk's own flags): one-GPU GGUF
@@ -2040,20 +2039,20 @@ struct Model::Impl {
     // the last request the service thread answered (host-mapped): how far behind it is, for the device's own answers
     // (DS4_SELF_ANSWER=0: the device always waits for the service thread's, as before)
     unsigned* lane_done = nullptr;
-    bool self_answer = std::getenv("DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("DS4_SELF_ANSWER")) != 0;
+    bool self_answer = std::getenv("SAGUARO_DS4_SELF_ANSWER") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_SELF_ANSWER")) != 0;
     unsigned seq_issued = 0;
     std::atomic<int> layer_of[kRing];
     std::thread service;
     std::atomic<bool> quit{false};
-    bool sync_decode = std::getenv("DS4_SYNC") != nullptr;
+    bool sync_decode = std::getenv("SAGUARO_DS4_SYNC") != nullptr;
     // a window of one through moe_gate_up / moe_down (DS4_MOE_TOKEN=0: win_experts, whose down rows run
     // before the wait for the CPU lane - the same bits, no faster)
-    bool moe_token_path = std::getenv("DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("DS4_MOE_TOKEN")) != 0;
-    int async_max_t = std::getenv("DS4_ASYNC_T") ? std::atoi(std::getenv("DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
+    bool moe_token_path = std::getenv("SAGUARO_DS4_MOE_TOKEN") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_MOE_TOKEN")) != 0;
+    int async_max_t = std::getenv("SAGUARO_DS4_ASYNC_T") ? std::atoi(std::getenv("SAGUARO_DS4_ASYNC_T")) : 16;   // windows up to this (16 = every window: a row's bits no longer depend on its window's size; 8 before - windows of 9-16 took the host-routed path, another rounding)
     // a layer on one GPU with every expert in its VRAM leaves the host out of its decode: no CPU lane part to wait
     // for, so no mailbox seq and no wait - each wait is a round trip through the host (on Windows HIP, ~1 ms a
     // layer).  DS4_HOST_FREE=0: every layer through the host as before (the same tokens either way)
-    bool host_free_on = std::getenv("DS4_HOST_FREE") == nullptr || std::atoi(std::getenv("DS4_HOST_FREE")) != 0;
+    bool host_free_on = std::getenv("SAGUARO_DS4_HOST_FREE") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_HOST_FREE")) != 0;
     // a window's hc_mix + hc_split on the device's second stream (st2) beside the attention and the MoE - CUDA's: a
     // layer on one GPU each verify round 66.6 vs 68.8 ms on its stream (every layer on one GPU, 9 GPUs, 3.5 bits, the same
     // tokens), a group's beside its all-reduces.  HIP keeps them on the layer's stream: its two cross-stream waits a layer
@@ -2064,7 +2063,7 @@ struct Model::Impl {
 #else
     static constexpr bool kHcStream = true;
 #endif
-    int hc_stream = std::getenv("DS4_HC_STREAM") ? std::atoi(std::getenv("DS4_HC_STREAM")) : -1;
+    int hc_stream = std::getenv("SAGUARO_DS4_HC_STREAM") ? std::atoi(std::getenv("SAGUARO_DS4_HC_STREAM")) : -1;
     bool hc_side() const { return hc_stream < 0 ? kHcStream : hc_stream != 0; }
     // DS4_HC_MIX_SPLIT: a window's hc_mix and hc_split in one launch (hc_mix_split: the block that ends a token's mixes
     // runs its split - the same values, a launch fewer twice a layer).  1: where the two run on the layer's own stream,
@@ -2084,10 +2083,10 @@ struct Model::Impl {
     // layer's critical path.  Only the page cache sees it - the outputs are the same.  DS4_AHEAD=0: off, 2: also the
     // layer after (from L's input too); DS4_AHEAD_EXTRA: guesses past the next layer's top k (< 0: fewer - the guess's
     // picks by rank on Sun: 97 91 81 70 57 41 %, past the top 6 29 20 %: reads wasted on an SSD-bound PC).
-    int ahead_mode = std::getenv("DS4_AHEAD") ? std::atoi(std::getenv("DS4_AHEAD")) : 1;
-    int ahead_extra = std::getenv("DS4_AHEAD_EXTRA") ? std::atoi(std::getenv("DS4_AHEAD_EXTRA")) : 0;
+    int ahead_mode = std::getenv("SAGUARO_DS4_AHEAD") ? std::atoi(std::getenv("SAGUARO_DS4_AHEAD")) : 1;
+    int ahead_extra = std::getenv("SAGUARO_DS4_AHEAD_EXTRA") ? std::atoi(std::getenv("SAGUARO_DS4_AHEAD_EXTRA")) : 0;
     // (DS4_AHEAD_ORDER=0: the CPU lane computes a layer's experts in expert order, not the ones asked for early first)
-    bool ahead_order = std::getenv("DS4_AHEAD_ORDER") == nullptr || std::atoi(std::getenv("DS4_AHEAD_ORDER")) != 0;
+    bool ahead_order = std::getenv("SAGUARO_DS4_AHEAD_ORDER") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_AHEAD_ORDER")) != 0;
     std::vector<uint8_t> ahead_fl;     // [layer][1024]: 1 the top-k guess, 2 any guess, a layer before; 4 two layers before;
                                        // 8 asked for (prefetch)
     std::vector<uint8_t> ahead_rank;   // [layer][1024]: 1 + the expert's rank in the guess a layer before (0: not guessed)
@@ -2181,9 +2180,9 @@ struct Model::Impl {
     // the swap rule: a CPU-lane expert in when its heat passes the coldest VRAM one's x margin + bonus; heat x decay
     // every 256 tokens; at most `inflight` swaps under way (DS4_CACHE_MARGIN / _BONUS / _DECAY / _INFLIGHT)
     static float env_f(const char* k, float d) { return std::getenv(k) ? (float) std::atof(std::getenv(k)) : d; }
-    const float c_margin = env_f("DS4_CACHE_MARGIN", 1.25f), c_bonus = env_f("DS4_CACHE_BONUS", 1.0f),
-                c_decay = env_f("DS4_CACHE_DECAY", 0.9f);
-    const int c_inflight = std::max(1, (int) env_f("DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
+    const float c_margin = env_f("SAGUARO_DS4_CACHE_MARGIN", 1.25f), c_bonus = env_f("SAGUARO_DS4_CACHE_BONUS", 1.0f),
+                c_decay = env_f("SAGUARO_DS4_CACHE_DECAY", 0.9f);
+    const int c_inflight = std::max(1, (int) env_f("SAGUARO_DS4_CACHE_INFLIGHT", (float) kMaxSwaps));
     // the RAM tier (a GGUF's in-place experts, as GLM's: the hottest in VRAM, the next hottest here, the coldest in the
     // files): RAM slots of one expert blob each, filled at load with the hottest experts VRAM does not hold, so the
     // CPU lane reads them from RAM; between windows (cache_tick) a hotter expert from the files takes the place of the
@@ -2208,8 +2207,8 @@ struct Model::Impl {
     // DS4_STREAM_SLOTS: a window's streamed experts at most (pcie::kSlots, 16) - more than the device pulls while
     // the CPU lane computes the rest only queue on it
     bool ln_land = false;   // DS4_LAND (default: ln_one)
-    int ln_win_max = std::getenv("DS4_STREAM_SLOTS") != nullptr
-                         ? std::max(0, std::min(pcie::kSlots, std::atoi(std::getenv("DS4_STREAM_SLOTS"))))
+    int ln_win_max = std::getenv("SAGUARO_DS4_STREAM_SLOTS") != nullptr
+                         ? std::max(0, std::min(pcie::kSlots, std::atoi(std::getenv("SAGUARO_DS4_STREAM_SLOTS"))))
                          : pcie::kSlots;
     // DS4_STREAM_SHARED / SAGUARO_DS4_STREAM_SHARED (off by default until the manager's card test): a verify window
     // streams the experts its tokens SHARE - the ones N or more of the window's tokens route to, most-shared first,
@@ -2295,7 +2294,7 @@ struct Model::Impl {
     const int disk_skip_window = std::max(4, (int) env_f("SAGUARO_DS4_DISK_SKIP_WINDOW", 32.0f));
     const int disk_skip_settle = std::max(4, (int) env_f("SAGUARO_DS4_DISK_SKIP_SETTLE", 64.0f));
     const int disk_skip_budget = std::max(1, (int) env_f("SAGUARO_DS4_DISK_SKIP_BUDGET", 512.0f));
-    const int debug_drop_before = (int) env_f("DS4_DEBUG_DROP_BEFORE_REQ", 0.0f);
+    const int debug_drop_before = (int) env_f("SAGUARO_DS4_DEBUG_DROP_BEFORE_REQ", 0.0f);
     static constexpr size_t kRecent = 512;
     struct SkipAuto {
         std::atomic<bool> on{true};
@@ -2395,7 +2394,7 @@ struct Model::Impl {
     double commit_room() const {
         const os::Commit c = os::commit();
         double avail = c.avail == ~uint64_t{0} ? 1e300 : (double) c.avail;
-        if (const char* v = std::getenv("DS4_COMMIT_CAP_GB")) avail = std::min(avail, std::atof(v) * 1e9);
+        if (const char* v = std::getenv("SAGUARO_DS4_COMMIT_CAP_GB")) avail = std::min(avail, std::atof(v) * 1e9);
         return avail >= 1e300 ? 1e300 : std::max(0.0, avail - commit_margin() - helper_commit());
     }
     // (DS4_HELPER) an integrated helper's pool, committed beside the layer devices' experts: all of DS4_HELPER_GB until
@@ -2403,11 +2402,11 @@ struct Model::Impl {
     double helper_commit() const {
         if (helper_id < 0 || !helper_integrated) return 0.0;
         if (helper_pool == nullptr) return (double) helper_cap;
-        return std::getenv("DS4_COMMIT_CAP_GB") != nullptr ? (double) helper_used : 0.0;
+        return std::getenv("SAGUARO_DS4_COMMIT_CAP_GB") != nullptr ? (double) helper_used : 0.0;
     }
     // a device whose allocations Windows charges to the commit: an integrated GPU (DS4_COMMIT_CAP_GB: any, tests)
     bool commit_charged(const Dev& d) const {
-        if (std::getenv("DS4_COMMIT_CAP_GB") != nullptr) return true;
+        if (std::getenv("SAGUARO_DS4_COMMIT_CAP_GB") != nullptr) return true;
 #if defined(_WIN32)
         int v = 0;
         if (cudaDeviceGetAttribute(&v, cudaDevAttrIntegrated, d.id) != cudaSuccess) {
@@ -2433,9 +2432,8 @@ struct Model::Impl {
     // at most one every SAGUARO_DS4_COPY_SWAP_EVERY tokens (8). The copies keep their RAM (a slot a layer more), so nothing else
     // leaves the page cache for them. (The idea: Abyss's RAM fill for its disk tail skip - zephel01/Abyss v1.3.46,
     // issue #8 there.)
-    static const char* cs_env(const char* name) {   // SAGUARO_DS4_<name> first, else the DS4_<name> itself
-        const char* v = std::getenv((std::string("SAGUARO_DS4_") + name).c_str());
-        return v != nullptr ? v : std::getenv((std::string("DS4_") + name).c_str());
+    static const char* cs_env(const char* name) {   // SAGUARO_DS4_<name>
+        return saguaro_env((std::string("DS4_") + name).c_str());
     }
     bool copy_swap = [] {
         const char* v = cs_env("COPY_SWAP");
@@ -2460,12 +2458,12 @@ struct Model::Impl {
     // protocol at 3.5 bits, 8 / 16 / 24 / 32 of them: 59.0 / 61.5 / 62.2 / 62.9 tok/s, a routing trace's VRAM-neutral
     // optimum ~32), at most DS4_RECENT_FILLS (2) new ones a layer a tick
     int recent_n = 0;
-    const int recent_fills = std::max(1, (int) env_f("DS4_RECENT_FILLS", 2.0f));
+    const int recent_fills = std::max(1, (int) env_f("SAGUARO_DS4_RECENT_FILLS", 2.0f));
     // a fill once the expert was on the CPU lane DS4_RECENT_NEED (2) times in the layer's last DS4_RECENT_WIN (8)
     // ticks: a one-off pick stays out (a routing trace of 12 answers, 16 slots: 8.9% of picks on the CPU lane for
     // 0.29 fills a layer and tick, against 7.7% for 0.95 filling every one)
-    const int recent_need = std::max(1, (int) env_f("DS4_RECENT_NEED", 2.0f));
-    const int recent_win = std::max(1, (int) env_f("DS4_RECENT_WIN", 8.0f));
+    const int recent_need = std::max(1, (int) env_f("SAGUARO_DS4_RECENT_NEED", 2.0f));
+    const int recent_win = std::max(1, (int) env_f("SAGUARO_DS4_RECENT_WIN", 8.0f));
     std::vector<cudaStream_t> rc_cs;            // a device's copy stream for the fills
     std::vector<cudaEvent_t> rc_go;             // (the fills after the main stream's work so far)
     // the fills off the windows' way: a thread of their own issues each fill's copies (on rc_cs, after rc_go) and
@@ -2576,7 +2574,7 @@ struct Model::Impl {
     // exclusive (the serve loop's gate) - logs/maya/PLAN-ds4-reader.md
     static bool reader_env() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_READER");
+            const char* v = saguaro_env("DS4_READER");
             return v != nullptr && std::atoi(v) != 0;
         }();
         return on;
@@ -2614,7 +2612,7 @@ struct Model::Impl {
     // allocation, or the run's own path (layer_chunk / run_dev_chunks) off the run's threads, while a run is in flight
     static bool rd_check() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_CHECK_READER");
+            const char* v = saguaro_env("DS4_CHECK_READER");
             return v != nullptr && std::atoi(v) != 0;
         }();
         return on;
@@ -2698,7 +2696,7 @@ struct Model::Impl {
     int32_t rd_tok(int64_t p) const { return g_rd_seq >= 0 ? rd_toks[(size_t) (p - rd_tok0)] : toks[(size_t) p]; }
     static bool keep_lend_on() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_PROMPT_KEEP_LEND");
+            const char* v = saguaro_env("DS4_PROMPT_KEEP_LEND");
             return v == nullptr || std::atoi(v) != 0;
         }();
         return on;
@@ -2708,24 +2706,24 @@ struct Model::Impl {
     std::thread warm_th;
     std::atomic<bool> warm_stop{false};
     int64_t decay_tokens = 0;
-    bool check_swaps = std::getenv("DS4_CHECK_SWAPS") != nullptr;
+    bool check_swaps = std::getenv("SAGUARO_DS4_CHECK_SWAPS") != nullptr;
     std::vector<float> host_logits;
     std::vector<void*> host_allocs;
-    std::FILE* dump_h = std::getenv("DS4_DUMP_H") ? std::fopen(std::getenv("DS4_DUMP_H"), "wb") : nullptr;
+    std::FILE* dump_h = std::getenv("SAGUARO_DS4_DUMP_H") ? std::fopen(std::getenv("SAGUARO_DS4_DUMP_H"), "wb") : nullptr;
     // DS4_DUMP_L: (threads) every layer's residual streams as records [layer, p0, T, T x hc x dim floats], window or
     // chunk path (tests: where the two part)
-    std::FILE* dump_l = std::getenv("DS4_DUMP_L") ? std::fopen(std::getenv("DS4_DUMP_L"), "wb") : nullptr;
+    std::FILE* dump_l = std::getenv("SAGUARO_DS4_DUMP_L") ? std::fopen(std::getenv("SAGUARO_DS4_DUMP_L"), "wb") : nullptr;
     // DS4_DUMP_R: the chunk path's routing, a record a layer [layer, p0, T, k, n_exp, n_vs, n_slots, kPicks] (int64),
     // then the picks' experts [T kPicks] (the first k of each token's), each expert's virtual slot [n_exp], the
     // slots' row bounds [n_vs + 1], the sorted rows' tokens [T k] (int32), the gate's logits [T n_exp] and its bias
     // [n_exp] (F32)
-    std::FILE* dump_r = std::getenv("DS4_DUMP_R") ? std::fopen(std::getenv("DS4_DUMP_R"), "wb") : nullptr;
+    std::FILE* dump_r = std::getenv("SAGUARO_DS4_DUMP_R") ? std::fopen(std::getenv("SAGUARO_DS4_DUMP_R"), "wb") : nullptr;
     // DS4_DUMP_Y=<layer>:<file> (layer -1: every layer): its expert sets on the chunk path, a record a piece [layer,
     // row0, rows, n_exp, wbase kind (0 VRAM, 1 ring), max_rows] (int64), its bounds [n_exp + 1], its h rows [rows ff]
     // (F16) and y rows [rows dim] (F32)
-    int dump_y_layer = std::getenv("DS4_DUMP_Y") ? std::atoi(std::getenv("DS4_DUMP_Y")) : -1;
+    int dump_y_layer = std::getenv("SAGUARO_DS4_DUMP_Y") ? std::atoi(std::getenv("SAGUARO_DS4_DUMP_Y")) : -1;
     std::FILE* dump_y = [] {
-        const char* v = std::getenv("DS4_DUMP_Y");
+        const char* v = std::getenv("SAGUARO_DS4_DUMP_Y");
         const char* f = v != nullptr ? std::strchr(v, ':') : nullptr;
         return f != nullptr ? std::fopen(f + 1, "wb") : nullptr;
     }();
@@ -2733,7 +2731,7 @@ struct Model::Impl {
     // DS4_PROF: the GPU's time a decoded token by stage - events in stream order at a layer's start, after its
     // attention, after the routing and the shared expert, after the experts' gate / up, after the wait for the CPU
     // lane, after the down pass and the post - read after the token's sync, each the time since the mark before it
-    bool prof_on = std::getenv("DS4_PROF") != nullptr;
+    bool prof_on = std::getenv("SAGUARO_DS4_PROF") != nullptr;
     struct ProfMark {
         int dev;
         cudaEvent_t ev;
@@ -3074,13 +3072,13 @@ struct Model::Impl {
     // DeepSeek EXL3 pack has run it on our machines (a layer split that lends refuses to load where its layers keep too
     // few recent slots for the chunk)
     bool exl3_lend_on() const {
-        const char* v = ds4_env("DS4_EXL3_LEND");
+        const char* v = saguaro_env("DS4_EXL3_LEND");
         return v != nullptr && std::atoi(v) != 0 && devs.size() > 1 && !file_experts && !pk.gguf && o.expert_cache &&
                recent_n > 0;
     }
     static bool tp_borrow_on() {
         const auto on = [](const char* v) { return v != nullptr && std::atoi(v) != 0; };
-        return on(ds4_env("DS4_TP_BORROW")) && on(std::getenv("DS4_FLOW_TP"));
+        return on(saguaro_env("DS4_TP_BORROW")) && on(std::getenv("SAGUARO_DS4_FLOW_TP"));
     }
     // VRAM slot s of layer l, member x's part of it: u bytes a slot in its own allocation, the tail's xstep apart
     static uint8_t* sat(const Layer& l, const Layer& x, int s, size_t u) {
@@ -3098,7 +3096,7 @@ struct Model::Impl {
     // registered) - not wherever the allocating thread ran under MPOL_LOCAL.  Placement only
     static bool numa_stage() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_NUMA_STAGE");
+            const char* v = saguaro_env("DS4_NUMA_STAGE");
             return v != nullptr && std::atoi(v) != 0;
         }();
         return on;
@@ -3212,7 +3210,7 @@ struct Model::Impl {
     }
     template <class T>
     bool gmap(const Group& G, T*& p, size_t n, std::string& err) {
-        static const bool want = std::getenv("DS4_AR_P2P") != nullptr && std::atoi(std::getenv("DS4_AR_P2P")) != 0;
+        static const bool want = std::getenv("SAGUARO_DS4_AR_P2P") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_AR_P2P")) != 0;
         if (!want || G.mem.size() > 4) return hmap(p, n, err);
         const int home = devs[(size_t) G.mem[0]].id;
         // (a member with a small BAR1 - 256 MiB, no ReBAR - takes the copy engines' P2P but not the kernels' loads
@@ -3230,7 +3228,7 @@ struct Model::Impl {
                 (cudaDeviceCanAccessPeer(&can, devs[(size_t) m].id, home) != cudaSuccess || !can))
                 reach = false;
         }
-        if (!reach && std::getenv("DS4_AR_P2P_LOG") != nullptr) {   // (once a group: its first buffer)
+        if (!reach && std::getenv("SAGUARO_DS4_AR_P2P_LOG") != nullptr) {   // (once a group: its first buffer)
             std::string m;
             for (int k : G.mem) m += " CUDA" + std::to_string(devs[(size_t) k].id) + " BAR1 " +
                                      std::to_string(bar1_bytes(devs[(size_t) k].id) >> 20) + " MiB";
@@ -3491,7 +3489,7 @@ struct Model::Impl {
         // ERNIE-5.5's BF16 head as Q8_0 (DS4_ERNIE_HEAD_Q8=0: BF16): half its bytes - VRAM a 128K context's chunked
         // prompts need on a 12 GB card, and a token reads 0.8 GB less (an F16 scale a block of 32, the int8 values
         // rounded to nearest: ggml's Q8_0)
-        static const bool head_q8_on = std::getenv("DS4_ERNIE_HEAD_Q8") == nullptr || std::atoi(std::getenv("DS4_ERNIE_HEAD_Q8")) != 0;
+        static const bool head_q8_on = std::getenv("SAGUARO_DS4_ERNIE_HEAD_Q8") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_ERNIE_HEAD_Q8")) != 0;
         const bool head_q8 = g.ernie && head_q8_on && pre == "head" && t.dtype == "BF16" && !req && k % 32 == 0;
         if (head_q8) {
             std::vector<uint8_t> o((size_t) n * (size_t) (k / 32) * gg::kQ8Bytes);
@@ -3567,18 +3565,13 @@ struct Model::Impl {
     double dense_req_saved = 0, dense_req_ms = 0;
     int dense_req_n = 0, dense_req_cached = 0;
     std::string dense_req_why;   // (the last reason a matrix stayed Q8_0, logged once)
-    // (SAGUARO_DS4_DENSE_REQ in a config, read as SAGUARO_DS4_DENSE_REQ; DS4_DENSE_REQ also taken)
-    static const char* dense_req_env(const char* name) {
-        const char* v = std::getenv((std::string("SAGUARO_") + name).c_str());
-        return v != nullptr ? v : std::getenv(name);
-    }
     static const char* dense_req_name() {
-        const char* v = dense_req_env("DS4_DENSE_REQ");
+        const char* v = saguaro_env("DS4_DENSE_REQ");
         return v != nullptr ? v : "";
     }
     static int dense_req_type(const std::string& pre) {
         static const int t = [] {
-            const char* v = dense_req_env("DS4_DENSE_REQ");
+            const char* v = saguaro_env("DS4_DENSE_REQ");
             if (v == nullptr || *v == 0 || std::string(v) == "off") return -1;
             const std::string s(v);
             const int r = s == "q5_k" ? gg::iq::kQ5_K : s == "q4_k" ? gg::iq::kQ4_K : s == "iq4_xs" ? gg::iq::kIQ4_XS : -1;
@@ -3588,7 +3581,7 @@ struct Model::Impl {
         }();
         if (t < 0) return -1;
         static const std::vector<std::string> names = [] {
-            const char* v = dense_req_env("DS4_DENSE_REQ_MATCH");
+            const char* v = saguaro_env("DS4_DENSE_REQ_MATCH");
             std::string s = v != nullptr ? v : "attn.wq_b,attn.wo_a,attn.wo_b";
             std::vector<std::string> out;
             for (size_t a = 0; a <= s.size();) {
@@ -3761,7 +3754,7 @@ struct Model::Impl {
 #else
         constexpr bool kBf16Default = false;
 #endif
-        static const bool keep_f32 = ds4_env("DS4_ROUTER_BF16") != nullptr ? std::atoi(ds4_env("DS4_ROUTER_BF16")) == 0
+        static const bool keep_f32 = saguaro_env("DS4_ROUTER_BF16") != nullptr ? std::atoi(saguaro_env("DS4_ROUTER_BF16")) == 0
                                                                             : !kBf16Default;
         const Tensor* t = pk.get(name);
         if (keep_f32 || t == nullptr || t->dtype != "BF16") {
@@ -4282,7 +4275,7 @@ struct Model::Impl {
         // (AMD: the prompt GEMMs' measured kernels) the pack's lt-picks.txt, or SAGUARO_DS4_LT_STORE's file - empty: none,
         // each start measures its own and keeps them to itself (a pack that must not change: a run's own store instead)
         const char* lt_store = std::getenv("SAGUARO_DS4_LT_STORE");
-        if (lt_store == nullptr) lt_store = std::getenv("DS4_LT_STORE");
+        if (lt_store == nullptr) lt_store = std::getenv("SAGUARO_DS4_LT_STORE");
         lt::set_store(lt_store != nullptr ? lt_store : (o.pack + "/lt-picks.txt").c_str(), "SAGUARO_DS4_LT_STORE");
         g.from(pk);
         if (g.dim == 0 || g.nl == 0 || (int) g.ratios.size() < g.nl) {
@@ -4310,7 +4303,7 @@ struct Model::Impl {
         if (ids.empty())
             for (int i = 0; i < ndev; ++i) ids.push_back(i);
         if (!helper_parse(ndev, ids, err)) return false;   // (DS4_HELPER: off the layer devices before any of them)
-        if (const char* v = ds4_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
+        if (const char* v = saguaro_env("DS4_WARM_CAP_GB")) warm_cap = std::max(0.0, std::atof(v)) * 1e9;
         devs.resize(ids.size());
         if (prof_on) prof_pool.resize((size_t) ndev);
         for (size_t i = 0; i < ids.size(); ++i) {
@@ -4323,7 +4316,7 @@ struct Model::Impl {
             // RDNA 2 (gfx103x, HIP), where a layer kernel waiting at the greatest priority for work queued at the least
             // (on HIP a copy may run as a kernel on that queue) could stall a short prompt for many seconds or for good
             // (#621, 2x / 4x Radeon PRO V620) - there every stream keeps the default priority, as before v1.1.31.
-            static const char* prio_env = std::getenv("DS4_STREAM_PRIO");
+            static const char* prio_env = std::getenv("SAGUARO_DS4_STREAM_PRIO");
             bool prio_on = prio_env == nullptr || std::atoi(prio_env) != 0;
 #if defined(MAYA_USE_HIP)
             if (prio_env == nullptr) {
@@ -4382,12 +4375,12 @@ struct Model::Impl {
         if (pk.gguf) {
             gg::q8_batch();
             gg::q8_share();
-            if (std::getenv("SAGUARO_DS4_Q8_CHECK") != nullptr || std::getenv("DS4_Q8_CHECK") != nullptr) {
+            if (std::getenv("SAGUARO_DS4_Q8_CHECK") != nullptr || std::getenv("SAGUARO_DS4_Q8_CHECK") != nullptr) {
                 for (int id : ids)
                     if (!gg::q8_batch_check(id, err)) return false;
             }
         }
-        if (const char* v = ds4_env("DS4_HC_FUSE")) {   // (SAGUARO_DS4_HC_FUSE)
+        if (const char* v = saguaro_env("DS4_HC_FUSE")) {   // (SAGUARO_DS4_HC_FUSE)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_HC_FUSE=") + v + ": 2, 1 or 0";
                 return false;
@@ -4412,7 +4405,7 @@ struct Model::Impl {
                                            "(DS4_HC_FUSE=2)"
                                          : "");
         }
-        if (const char* v = ds4_env("DS4_HC_MIX_SPLIT")) {   // (SAGUARO_DS4_HC_MIX_SPLIT)
+        if (const char* v = saguaro_env("DS4_HC_MIX_SPLIT")) {   // (SAGUARO_DS4_HC_MIX_SPLIT)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_HC_MIX_SPLIT=") + v + ": 2, 1 or 0";
                 return false;
@@ -4422,7 +4415,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "saguaro ds4: a window's HC mix and split in one launch %s (DS4_HC_MIX_SPLIT=%d)\n",
                              hc_ms == 2 ? "on the side stream too" : "where they run on the layer's stream", hc_ms);
         }
-        if (const char* v = ds4_env("DS4_MARKOV_Q8")) {   // (SAGUARO_DS4_MARKOV_Q8)
+        if (const char* v = saguaro_env("DS4_MARKOV_Q8")) {   // (SAGUARO_DS4_MARKOV_Q8)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_MARKOV_Q8=") + v + ": 1 or 0";
                 return false;
@@ -4437,7 +4430,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "saguaro ds4: the drafter's markov head as Q8_0 blocks, half its bytes a step - the "
                                      "drafts may change, the verified tokens do not (DS4_MARKOV_Q8)\n");
         }
-        if (const char* v = ds4_env("DS4_HEAD_COLS")) {   // (SAGUARO_DS4_HEAD_COLS)
+        if (const char* v = saguaro_env("DS4_HEAD_COLS")) {   // (SAGUARO_DS4_HEAD_COLS)
             char* end = nullptr;
             const long c = std::strtol(v, &end, 10);
             if (*v == 0 || end == nullptr || *end != 0 || c < 1 || c > x3::kMaxMvCols) {
@@ -4448,7 +4441,7 @@ struct Model::Impl {
             if (pk.gguf)
                 std::fprintf(stderr, "saguaro ds4: the head's GEMV %d activations a pass (DS4_HEAD_COLS)\n", head_cols_gguf);
         }
-        if (const char* v = ds4_env("DS4_DECODE_TRIM")) {   // (SAGUARO_DS4_DECODE_TRIM)
+        if (const char* v = saguaro_env("DS4_DECODE_TRIM")) {   // (SAGUARO_DS4_DECODE_TRIM)
             char* end = nullptr;
             const long b = std::strtol(v, &end, 10);
             if (*v == 0 || end == nullptr || *end != 0 || b < 0 || b > 15) {
@@ -4476,7 +4469,7 @@ struct Model::Impl {
                              decode_trim & 4 ? " the snapshot / latent copies one kernel each;" : "",
                              decode_trim & 8 ? " the drafter's hand-offs by xfer;" : "");
         }
-        if (const char* v = ds4_env("DS4_ROUTE_FUSE")) {   // (SAGUARO_DS4_ROUTE_FUSE)
+        if (const char* v = saguaro_env("DS4_ROUTE_FUSE")) {   // (SAGUARO_DS4_ROUTE_FUSE)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "2") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_ROUTE_FUSE=") + v + ": 2, 1 or 0";
                 return false;
@@ -4506,9 +4499,9 @@ struct Model::Impl {
                 CK(mem_info(&d.free0, &d.total));   // early chunk/split estimates must see the reserved helper pool too
             }
         }
-        if (const char* rh = ds4_env("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && !read_help_borrow_env()) {
+        if (const char* rh = saguaro_env("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && !read_help_borrow_env()) {
             // DS4_READ_HELP (not DS4_BORROW: then the tails hold its buffers): hold the helpers' scratch room (DS4_READ_HELP_MIB, 1024) before expert placement sizes the pools
-            const char* mv = ds4_env("DS4_READ_HELP_MIB");
+            const char* mv = saguaro_env("DS4_READ_HELP_MIB");
             const size_t hold = (size_t) std::max(0, mv != nullptr ? std::atoi(mv) : 1024) << 20;
             // the owner: its landed partial (and DS4_READ_HELP_CHECK's sum + blob), 192 MB each
             const size_t own_hold = (size_t) (read_help_check() ? 384 : 192) << 20;
@@ -4542,7 +4535,7 @@ struct Model::Impl {
         // SAGUARO_DS4_TP_GGUF_UNEVEN=1 (read as SAGUARO_DS4_TP_GGUF_UNEVEN, or DS4_TP_GGUF_UNEVEN): a GGUF's experts split
         // in whole blocks, as even as they go (no flow on its groups yet)
         const char* tpu = std::getenv("SAGUARO_DS4_TP_GGUF_UNEVEN");
-        if (tpu == nullptr) tpu = std::getenv("DS4_TP_GGUF_UNEVEN");
+        if (tpu == nullptr) tpu = std::getenv("SAGUARO_DS4_TP_GGUF_UNEVEN");
         if (const char* v = tpu) {
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_TP_GGUF_UNEVEN=") + v + ": 1 or 0";
@@ -4566,7 +4559,7 @@ struct Model::Impl {
             // DS4_TP_UNEVEN_HEADS=1 (experimental): keep a width the heads do not split in evenly - the layers' own
             // check takes the heads over head_members(tp) of the members, as a non-GGUF pack's do (64 heads, tp 3: 2)
             static const bool uneven_heads = [] {
-                const char* e = std::getenv("DS4_TP_UNEVEN_HEADS");
+                const char* e = std::getenv("SAGUARO_DS4_TP_UNEVEN_HEADS");
                 return e != nullptr && std::atoi(e) != 0;
             }();
             while (tp > 1 && ((uneven ? g.ff / blk < tp : (g.ff % tp != 0 || (g.ff / tp) % blk != 0 || (g.ff / tp) % 128 != 0)) ||
@@ -4644,7 +4637,7 @@ struct Model::Impl {
         // than the RAM)
         chunk = prompt_par ? (o.prefill_chunk >= 0 ? o.prefill_chunk : file_experts ? kVlRows : devs.size() > 1 ? 4096 : 2048)
                            : 0;
-        const char* dc = std::getenv("DS4_CHUNK");   // (tests: down to 16, a short prompt in several chunks)
+        const char* dc = std::getenv("SAGUARO_DS4_CHUNK");   // (tests: down to 16, a short prompt in several chunks)
         if (dc != nullptr) chunk = prompt_par ? std::atoi(dc) : 0;
         else if (chunk > 0 && o.prefill_chunk < 0) chunk = chunk_default(chunk);
         if (g.ernie && !ernie_chunks()) chunk = 0;   // (ERNIE-5.5: a prompt in windows where its chunk path is off)
@@ -4672,10 +4665,10 @@ struct Model::Impl {
             chunk = cpu_share >= 0.4 ? 8192 : 4096;
             if (chunk > 4096) std::fprintf(stderr, "saguaro ds4: prompt chunk %d (about %.0f%% of the experts on the CPU lane)\n", chunk, cpu_share * 100.0);
         }
-        if (const char* v = std::getenv("DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
+        if (const char* v = std::getenv("SAGUARO_DS4_CHUNK_MIN")) chunk_min = std::max(1, std::atoi(v));
         one_gpu_path();   // (the devices, their groups and the helper GPU known: before the recent slots' count)
         // (a GGUF: 32 too while streamed experts land in them, DS4_LAND - the link's bytes stay in VRAM)
-        recent_n = std::max(0, (int) env_f("DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land)) ? 32.0f : 0.0f));
+        recent_n = std::max(0, (int) env_f("SAGUARO_DS4_RECENT", chunk > 0 && (!file_experts || (pk.gguf && ln_land)) ? 32.0f : 0.0f));
         if (chunk > 0) {
             chunk = std::min(kMaxChunk, std::max(dc != nullptr ? 16 : 256, chunk / 16 * 16));
             eg_cap = (size_t) chunk;
@@ -4816,7 +4809,7 @@ struct Model::Impl {
             // with the chunked prompt path: the contiguous split that streams the least into its busiest member (its
             // VRAM short of its layers' experts, per member) - a chunk's groups run as a pipeline, its slowest stage
             // sets the pace; a token's decode passes every layer either way, the experts in VRAM the same in all
-            if (chunk > 0 && groups.size() > 1 && groups.size() <= 6 && std::getenv("DS4_SPLIT") == nullptr) {
+            if (chunk > 0 && groups.size() > 1 && groups.size() <= 6 && std::getenv("SAGUARO_DS4_SPLIT") == nullptr) {
                 const int G = (int) groups.size(), NL = g.nl;
                 std::vector<double> cap(groups.size());
                 for (int gi = 0; gi < G; ++gi) {
@@ -4861,7 +4854,7 @@ struct Model::Impl {
                 }
             }
             // DS4_SPLIT=a,b,..: the trunk layers each group takes (the drafter stays with the first)
-            if (const char* sp = std::getenv("DS4_SPLIT")) {
+            if (const char* sp = std::getenv("SAGUARO_DS4_SPLIT")) {
                 std::vector<int> n;
                 for (const char* q = sp; *q;) {
                     n.push_back(std::atoi(q));
@@ -4876,11 +4869,11 @@ struct Model::Impl {
             // Experimental placement override: keep the trunk's explicit split unchanged.
             // A drafter on a TP lead consumes room that its mate cannot use for paired slots.
             if (g.n_mtp > 0) {
-                if (const char* value = std::getenv("DS4_DSPARK_GROUP")) {
+                if (const char* value = std::getenv("SAGUARO_DS4_DSPARK_GROUP")) {
                     char* end = nullptr;
                     const long group = std::strtol(value, &end, 10);
                     if (end == value || *end != '\0' || group < 0 || group >= (long) groups.size() ||
-                        std::getenv("DS4_SPLIT") == nullptr) {
+                        std::getenv("SAGUARO_DS4_SPLIT") == nullptr) {
                         err = "DS4_DSPARK_GROUP requires a valid group and an explicit DS4_SPLIT";
                         return false;
                     }
@@ -5223,12 +5216,12 @@ struct Model::Impl {
                 return false;
             // 5 members or more: a chunk's sums by the host (DS4_AR_HOST: the members from which, 0 off; threads
             // DS4_AR_HOST_THREADS, 32) - unless DS4_AR_DMA=0 (chunk_allreduce_on: the kernels' own sums then)
-            const char* hm = std::getenv("DS4_AR_HOST");
+            const char* hm = std::getenv("SAGUARO_DS4_AR_HOST");
             const int host_from = hm != nullptr ? std::atoi(hm) : 5;
-            const char* ad = std::getenv("DS4_AR_DMA");
+            const char* ad = std::getenv("SAGUARO_DS4_AR_DMA");
             if (chunk > 0 && (ad == nullptr || std::atoi(ad) != 0) && host_from > 0 && G.arb.nm >= host_from &&
                 G.arb.nm <= 16) {
-                const char* ht = std::getenv("DS4_AR_HOST_THREADS");
+                const char* ht = std::getenv("SAGUARO_DS4_AR_HOST_THREADS");
                 std::vector<int> ids;
                 for (int m : G.mem) ids.push_back(devs[(size_t) m].id);
                 G.hred = std::make_shared<HostReducer>(G.arb, ids, G.arb.stride, ht != nullptr ? std::max(1, std::atoi(ht)) : 32);
@@ -5326,7 +5319,7 @@ struct Model::Impl {
         bool mk_rows = g.n_mtp > 0 && head_nm() > 1;
         for (int m : groups[(size_t) devs[(size_t) head_dev].grp].mem)
             mk_rows = mk_rows && (devs[(size_t) m].mk_share != nullptr || devs[(size_t) m].mk_share_q8 != nullptr);
-        if (mk_rows && !(std::getenv("DS4_MK_SPLIT") != nullptr && std::atoi(std::getenv("DS4_MK_SPLIT")) == 0)) {
+        if (mk_rows && !(std::getenv("SAGUARO_DS4_MK_SPLIT") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_MK_SPLIT")) == 0)) {
             const Tensor* te = pk.get("mtp." + std::to_string(g.n_mtp - 1) + ".markov_head.embed.weight");
             if (te == nullptr || te->dtype != "BF16" || te->bytes != (uint64_t) g.vocab * g.d_rank * 2) {
                 err = "the markov embed: not a BF16 [vocab][rank] table";
@@ -5406,10 +5399,10 @@ struct Model::Impl {
             const unsigned hw = std::thread::hardware_concurrency();
             int nth = hw == 0 ? 16 : (int) std::min(64u, std::max(16u, hw * 2));
 #endif
-            if (const char* e = std::getenv("DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
+            if (const char* e = std::getenv("SAGUARO_DS4_ENGRAM_THREADS")) nth = std::max(1, std::atoi(e));
             const uint64_t avail = ram_room();
             uint64_t mb = avail == ~uint64_t{0} ? 64 : std::min<uint64_t>(256, std::max<uint64_t>(16, (avail >> 20) / 64));
-            if (const char* e = std::getenv("DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
+            if (const char* e = std::getenv("SAGUARO_DS4_ENGRAM_CACHE_MB")) mb = std::strtoull(e, nullptr, 10);
             eg_cache.init((size_t) ((mb << 20) / row), row);
             std::vector<std::string> paths;
             for (const std::string& fn : pk.files) paths.push_back(pk.model_dir + "/" + fn);
@@ -5419,7 +5412,7 @@ struct Model::Impl {
             // ones (DS4_EG_DIRECT=0: buffered, mapped, as before)
             std::vector<char> eg_direct(pk.files.size(), 0);
 #if defined(_WIN32)
-            if (pk.gguf && (std::getenv("DS4_EG_DIRECT") == nullptr || std::atoi(std::getenv("DS4_EG_DIRECT")) != 0)) {
+            if (pk.gguf && (std::getenv("SAGUARO_DS4_EG_DIRECT") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_EG_DIRECT")) != 0)) {
                 std::vector<char> eg_file(pk.files.size(), 0), other(pk.files.size(), 0);
                 for (const auto& kt : pk.t)
                     if (kt.second.file >= 0 && (size_t) kt.second.file < pk.files.size())
@@ -5434,7 +5427,7 @@ struct Model::Impl {
                     }
             }
 #endif
-            if (const char* mode = std::getenv("DS4_ENGRAM_RAM"); mode && std::atoi(mode) != 0) {
+            if (const char* mode = std::getenv("SAGUARO_DS4_ENGRAM_RAM"); mode && std::atoi(mode) != 0) {
                 uint64_t total = 0;
                 for (int li = 0; li < pk.eg_layers; ++li) {
                     const Tensor* tw = pk.get("layers." + std::to_string(g.eg_layers[(size_t) li]) + ".engram.embed.weight");
@@ -5638,7 +5631,7 @@ struct Model::Impl {
             // are given back too, so the pinned buffers allocated after this still find room.  (DS4_TEST_PIN_FAIL=N,
             // tests: part N's pin fails)
             const double tr = now_ms();
-            const char* tf = std::getenv("DS4_TEST_PIN_FAIL");
+            const char* tf = std::getenv("SAGUARO_DS4_TEST_PIN_FAIL");
             const long fail_at = tf != nullptr ? std::atol(tf) : -1;
             size_t n_pin = 0;
             for (; n_pin < host_maps.size(); ++n_pin)
@@ -5670,13 +5663,13 @@ struct Model::Impl {
                             for (int r = 0; r < 3; ++r) flow_part[r] = std::max(flow_part[r], mx_part_bytes(l, r));
                         }
                     }
-                const char* nr = std::getenv("DS4_READERS");
+                const char* nr = std::getenv("SAGUARO_DS4_READERS");
                 const int n_readers = std::max(1, nr != nullptr ? std::atoi(nr) : 8);
-                const bool flow_on = std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0;
+                const bool flow_on = std::getenv("SAGUARO_DS4_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_FLOW")) != 0;
                 // (a tensor-parallel group's members on the flow only with DS4_FLOW_TP=1 for now: each reads the
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
                 // 17-token prompt from the page cache: 2.5-2.7 s on the flow, 1.3-1.6 s in the group's windows)
-                const bool flow_tp = std::getenv("DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("DS4_FLOW_TP")) != 0;
+                const bool flow_tp = std::getenv("SAGUARO_DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FLOW_TP")) != 0;
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
                     if (cp == nullptr || cp->ring == nullptr) continue;
@@ -5723,7 +5716,7 @@ struct Model::Impl {
                 // window, a page fault at a time) - DS4_CHUNK_MIN still overrides
                 bool all_flow = true;
                 for (const auto& cp : chunks) all_flow = all_flow && (cp == nullptr || cp->ring == nullptr || cp->flow);
-                if (all_flow && std::getenv("DS4_CHUNK_MIN") == nullptr) chunk_min = kFlowChunkMin;
+                if (all_flow && std::getenv("SAGUARO_DS4_CHUNK_MIN") == nullptr) chunk_min = kFlowChunkMin;
                 if (down_share()) {   // (DS4_FLOW_DOWN_SHARE: a count a (layer, expert) - the members' flows share it)
                     bool on = tp_uneven && flow_tp;
                     for (const auto& cp : chunks) on = on && (cp == nullptr || cp->ring == nullptr || cp->flow);
@@ -5797,16 +5790,16 @@ struct Model::Impl {
             if (hc_fuse_win && !(hc_fuse_check(err, 1, true) && hc_fuse_check(err, kWin, true)))   // (=2: a window too)
                 return false;
             if (route_fuse && !route_fuse_check(err)) return false;   // (no request yet)
-            if (ds4_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(ds4_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
+            if (saguaro_env("DS4_ROUTER_CHECK") != nullptr && std::atoi(saguaro_env("DS4_ROUTER_CHECK")) != 0 && !router_check(err))
                 return false;   // (SAGUARO_DS4_ROUTER_CHECK=1: at load, no request yet)
             if ((decode_trim & 3) && !trim_q8_check(err)) return false;   // (DS4_DECODE_TRIM: no request yet)
             if ((decode_trim & 12) && !trim_copy_check(err)) return false;
             if (route_fuse_win && !(route_fuse_check(err, 3) && route_fuse_check(err, kWin)))   // (=2: windows too)
                 return false;
-            if (tp_uneven && (std::getenv("SAGUARO_DS4_TP_CHECK") != nullptr || std::getenv("DS4_TP_CHECK") != nullptr) &&
+            if (tp_uneven && (std::getenv("SAGUARO_DS4_TP_CHECK") != nullptr || std::getenv("SAGUARO_DS4_TP_CHECK") != nullptr) &&
                 !tp_check(err))
                 return false;   // (SAGUARO_DS4_TP_CHECK=1: at load, no request yet)
-            if (helper_n > 0 && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
+            if (helper_n > 0 && saguaro_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0) helper_th = std::thread([this] { helper_loop(); });
             if (!ep_open(err)) return false;   // (DS4_EP: before the service thread)
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
@@ -5828,7 +5821,7 @@ struct Model::Impl {
             }
 #endif
         }
-        if (par && (!std::getenv("DS4_COPY_IDLE") || std::atoi(std::getenv("DS4_COPY_IDLE")) != 0)) {
+        if (par && (!std::getenv("SAGUARO_DS4_COPY_IDLE") || std::atoi(std::getenv("SAGUARO_DS4_COPY_IDLE")) != 0)) {
             idle_ev.assign(devs.size(), nullptr);
             idle_win.reset(new std::atomic<unsigned>[devs.size()]);
             for (size_t di = 0; di < devs.size(); ++di) {
@@ -5840,7 +5833,7 @@ struct Model::Impl {
         if (o.expert_cache) {
             size_t maxb = 0;
             for (const Layer& l : L) maxb = std::max(maxb, l.blob);
-            const int nt = std::max(1, std::min(c_inflight, std::getenv("DS4_CACHE_THREADS") ? std::atoi(std::getenv("DS4_CACHE_THREADS"))
+            const int nt = std::max(1, std::min(c_inflight, std::getenv("SAGUARO_DS4_CACHE_THREADS") ? std::atoi(std::getenv("SAGUARO_DS4_CACHE_THREADS"))
                                                                                             : devs.size() > 1 ? 4 : 1));
             sw_bufs.resize((size_t) nt);
             for (SwapBufs& B : sw_bufs) {
@@ -5872,7 +5865,7 @@ struct Model::Impl {
         // Opt-in startup work only: a calibration of one representative layer does not prepare every
         // CPU format, nor both one-token and multi-token backends. Never defer their parity checks to a
         // pool's first routed request when this option is requested; do not skip or weaken those checks.
-        if (const char* v = ds4_env("DS4_CPU_PREPARE_ROWS"); pk.gguf && v && std::strcmp(v, "1") == 0) {
+        if (const char* v = saguaro_env("DS4_CPU_PREPARE_ROWS"); pk.gguf && v && std::strcmp(v, "1") == 0) {
             std::vector<int> types;
             for (const Layer& l : L) {
                 if (l.n_vram >= l.n_exp) continue;
@@ -5884,12 +5877,12 @@ struct Model::Impl {
             std::fprintf(stderr, "saguaro ds4: CPU row checks prepared at load for %zu CPU weight types (DS4_CPU_PREPARE_ROWS)\n", types.size());
         }
         tune_lane();   // (before calibrate_paths: its CPU-lane speed is the chosen pools')
-        pick_len = chunk > 0 ? prompt_pick_length(ds4_env("DS4_PROMPT_PICK")) : 0;
+        pick_len = chunk > 0 ? prompt_pick_length(saguaro_env("DS4_PROMPT_PICK")) : 0;
         if (pick_len > 0)
             std::fprintf(stderr, "saguaro ds4: a prompt's path by its length (DS4_PROMPT_PICK): the chunked pass from %d tokens, "
                                  "windows of %d below\n", std::max(pick_len, chunk_min), kWin);
         else {
-            if (const char* v = ds4_env("DS4_PICK_MAX")) {
+            if (const char* v = saguaro_env("DS4_PICK_MAX")) {
                 pick_max = std::clamp(std::atoi(v), 1, kPickMax);
                 std::fprintf(stderr, "saguaro ds4: a prompt's path: the flow from %d tokens, pick_path below (DS4_PICK_MAX)\n",
                              pick_max);
@@ -5936,7 +5929,7 @@ struct Model::Impl {
     std::mutex blas_mu;
     std::atomic<bool> blas_skip{false};
     void blas_warm_start() {
-        if (chunk <= 0 || chunks.empty() || tri_of(ds4_env("DS4_PROMPT_WARM")) == 0) return;
+        if (chunk <= 0 || chunks.empty() || tri_of(saguaro_env("DS4_PROMPT_WARM")) == 0) return;
         blas_th = std::thread([this] {
             std::lock_guard<std::mutex> lk(blas_mu);
             if (blas_skip.load()) return;
@@ -6064,7 +6057,7 @@ struct Model::Impl {
     int chunk_default(int c0) const {
         const auto env_on = [](const char* k) { return std::getenv(k) == nullptr || std::atoi(std::getenv(k)) != 0; };
         const bool tp_lend = tp_borrow_on();   // (DS4_TP_BORROW: a group's members lend their room as one GPU does)
-        if (!pk.gguf || !file_experts || !(one_gpu_or("DS4_BORROW") || tp_lend) || !env_on("DS4_FLOW")) return c0;
+        if (!pk.gguf || !file_experts || !(one_gpu_or("SAGUARO_DS4_BORROW") || tp_lend) || !env_on("SAGUARO_DS4_FLOW")) return c0;
         for (const Group& G : groups)
             if (G.mem.size() > 1 && !tp_lend) return c0;
         double other_b = 0;
@@ -6100,7 +6093,7 @@ struct Model::Impl {
     // 340) - so the default is capped there; DS4_CHUNK_GFX11=N changes the cap, 0 leaves the default
     int gfx11_chunk_cap(int C) const {
 #if defined(MAYA_USE_HIP)
-        const char* e = std::getenv("DS4_CHUNK_GFX11");
+        const char* e = std::getenv("SAGUARO_DS4_CHUNK_GFX11");
         const int cap = e != nullptr ? std::atoi(e) : kGfx11Chunk;
         if (cap <= 0 || C <= cap || devs.empty()) return C;
         for (const Dev& d : devs) {
@@ -6147,8 +6140,8 @@ struct Model::Impl {
                 break;
             }
         }
-        const char* slab_mb = std::getenv("DS4_ATTN_SLAB_MB");
-        const char* w16_mb = std::getenv("DS4_W16_MB");
+        const char* slab_mb = std::getenv("SAGUARO_DS4_ATTN_SLAB_MB");
+        const char* w16_mb = std::getenv("SAGUARO_DS4_W16_MB");
         const size_t qb = (slab_mb != nullptr ? (size_t) std::max(1, std::atoi(slab_mb)) : auto_mb) << 20;
         c.A = std::max(64, (int) (qb / (size_t) HQ) / 64 * 64);
         c.AI = std::max(32, std::min(128, (int) (((size_t) 64 << 20) / (((size_t) o.max_context + 64) * 4)) / 32 * 32));
@@ -6210,7 +6203,7 @@ struct Model::Impl {
                 continue;
             }
             prompt_par = false;
-            recent_n = std::max(0, (int) env_f("DS4_RECENT", 0.0f));   // (as a load without chunks sets it)
+            recent_n = std::max(0, (int) env_f("SAGUARO_DS4_RECENT", 0.0f));   // (as a load without chunks sets it)
             std::fprintf(stderr, "saguaro ds4: the prompt path's buffers do not fit (%s): prompts run in windows of %d tokens "
                                  "(slower on long prompts; more free GPU memory or a lower --reserve-mib brings the "
                                  "chunks back)\n", aerr.c_str(), kWin);
@@ -6258,15 +6251,15 @@ struct Model::Impl {
         // a device whose trunk layers will all be on the flow (as in load(): a GGUF's in-place experts, each layer on
         // it alone) lends its buffers' room to its experts between prompts - on one GPU (DS4_BORROW=1: on more too,
         // =0: its own room, as before)
-        const bool borrow_on = file_experts && one_gpu_or("DS4_BORROW") &&
-                               (std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0);
+        const bool borrow_on = file_experts && one_gpu_or("SAGUARO_DS4_BORROW") &&
+                               (std::getenv("SAGUARO_DS4_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_FLOW")) != 0);
         const bool x3l = exl3_lend_on();   // (an EXL3 pack's tensor-parallel groups: a group's members all or none)
         // DS4_TP_BORROW=1: a device whose every trunk layer is a tensor-parallel group's member on the flow (the flow's
         // own condition for a member, below in load) lends as such - only when every member of its group does (a
         // group's slots past n_main lie in each member's tail, or in none)
         std::vector<char> tp_ok(devs.size(), 0);
         if (file_experts && tp_borrow_on() &&
-            (std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0)) {
+            (std::getenv("SAGUARO_DS4_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_FLOW")) != 0)) {
             std::vector<char> any(devs.size(), 0);
             for (size_t di = 0; di < devs.size(); ++di) tp_ok[di] = 1;
             for (const Layer& l : L)
@@ -6338,7 +6331,7 @@ struct Model::Impl {
                 // (DS4_RING_MB=auto, opt-in until measured: from this device's VRAM room for experts, what is free now
                 // less --reserve-mib - 64 MB a GB of it, 400 to 1200 MB: the deeper ring lets a prompt queue more of
                 // its likely experts early where the cards cannot hold them, for that much VRAM less for experts)
-                const char* rm = std::getenv("DS4_RING_MB");
+                const char* rm = std::getenv("SAGUARO_DS4_RING_MB");
                 size_t fr = 0, tot = 0;
                 CK(mem_info(&fr, &tot));
                 const double room =
@@ -6403,7 +6396,7 @@ struct Model::Impl {
     // scratch; anything that does not fit turns the feature off with a line (a load never fails for it)
     bool read_help_setup(std::string& err) {
         read_help_release();   // (the room held since load: the scratch below takes it)
-        const char* v = ds4_env("DS4_READ_HELP");
+        const char* v = saguaro_env("DS4_READ_HELP");
         if (v == nullptr || v[0] == '\0') return true;
         auto off = [&](const std::string& why) {
             std::fprintf(stderr, "saguaro ds4: DS4_READ_HELP=%s off: %s\n", v, why.c_str());
@@ -6412,7 +6405,7 @@ struct Model::Impl {
             read_helps.clear();
             return true;
         };
-        const char* sv = ds4_env("DS4_READ_HELP_SHARE");
+        const char* sv = saguaro_env("DS4_READ_HELP_SHARE");
         const double share = sv != nullptr ? std::atof(sv) : 0.0;
         if (!(share > 0.0 && share <= 1.0)) return off("DS4_READ_HELP_SHARE not in (0, 1]");
         if (flow_helper) return off("DS4_FLOW_HELPER is on (one helper scheme at a time)");
@@ -6451,7 +6444,7 @@ struct Model::Impl {
         if (pairs.empty()) return off("no pair");
         // the scratch at chunk = C rows: helper x C*D*4 + x16 C*D*2 + acc C*D*4 + y C*D*4 + h16 C*FF*2 + row_tok / pos /
         // rw C*kPicks*4 each + the ring R*stride; owner C*D*4 (the partial landed); pinned 2*C*D*4 + 3*C*kPicks*4
-        const char* rv = ds4_env("DS4_READ_HELP_RING");
+        const char* rv = saguaro_env("DS4_READ_HELP_RING");
         const int R = std::max(2, rv != nullptr ? std::atoi(rv) : 8);
         const size_t C = (size_t) chunk, D = (size_t) g.dim;
         int n_exp_max = 0;
@@ -6560,7 +6553,7 @@ struct Model::Impl {
         return true;
     }
     static bool read_help_check() {
-        static const bool on = ds4_env("DS4_READ_HELP_CHECK") != nullptr && std::atoi(ds4_env("DS4_READ_HELP_CHECK")) != 0;
+        static const bool on = saguaro_env("DS4_READ_HELP_CHECK") != nullptr && std::atoi(saguaro_env("DS4_READ_HELP_CHECK")) != 0;
         return on;
     }
 
@@ -6571,7 +6564,7 @@ struct Model::Impl {
     // FP16 before it is widened.  SAGUARO_DS4_PROMPT_F16_CHECK=1 counts outputs past FP16's range and says so after each prompt
     bool prompt_f16(const Dev& d) const {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_PROMPT_F16");
+            const char* v = saguaro_env("DS4_PROMPT_F16");
             return v != nullptr && std::atoi(v) != 0;
         }();
         if (!on) return false;
@@ -6589,7 +6582,7 @@ struct Model::Impl {
         return v == 2;
     }
     static int prompt_f16_check() {
-        static const int on = ds4_env("DS4_PROMPT_F16_CHECK") != nullptr && std::atoi(ds4_env("DS4_PROMPT_F16_CHECK")) != 0;
+        static const int on = saguaro_env("DS4_PROMPT_F16_CHECK") != nullptr && std::atoi(saguaro_env("DS4_PROMPT_F16_CHECK")) != 0;
         return on;
     }
 #endif
@@ -6636,11 +6629,11 @@ struct Model::Impl {
     // DS4_FAT_RING=1 (a test reference, slow): every streamed set on the fat path too - with DS4_FAT_ROWS=1 every expert
     // of a read through the FP16 GEMM whatever its placement
     static bool fat_ring_all() {
-        static const bool on = std::getenv("DS4_FAT_RING") != nullptr && std::atoi(std::getenv("DS4_FAT_RING")) != 0;
+        static const bool on = std::getenv("SAGUARO_DS4_FAT_RING") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FAT_RING")) != 0;
         return on;
     }
     static int fat_rows() {
-        static const int n = std::getenv("DS4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("DS4_FAT_ROWS"))) : 64;
+        static const int n = std::getenv("SAGUARO_DS4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("SAGUARO_DS4_FAT_ROWS"))) : 64;
         return n;
     }
     bool fat_ready(Dev& d, Chunk& c, int D, int FF) {
@@ -6656,7 +6649,7 @@ struct Model::Impl {
         for (const Layer& l0 : L)
             for (int m = 0; m < l0.nm; ++m)
                 if (member(l0, m).dev == di) FF = std::max(FF, member(l0, m).ffn);
-        static const int R = std::getenv("DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("DS4_FAT_PIECE"))) : 1024;
+        static const int R = std::getenv("SAGUARO_DS4_FAT_PIECE") ? std::max(64, std::atoi(std::getenv("SAGUARO_DS4_FAT_PIECE"))) : 1024;
         if (cudaSetDevice(d.id) != cudaSuccess || cudaMalloc(&c.fat_w, (size_t) 2 * FF * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_x, (size_t) R * D * 2) != cudaSuccess ||
             cudaMalloc(&c.fat_gu, (size_t) R * 2 * FF * 4) != cudaSuccess) {
@@ -6879,8 +6872,8 @@ struct Model::Impl {
         std::vector<Batch> b;
         size_t cp = 0, kp = 0;        // the next batch to copy, to compute
         std::atomic<size_t> done{0};  // cp, for read_ahead's thread
-        const bool collect_prefill = std::getenv("DS4_PREFILL_STATS") != nullptr &&
-                                     std::atoi(std::getenv("DS4_PREFILL_STATS")) != 0;
+        const bool collect_prefill = std::getenv("SAGUARO_DS4_PREFILL_STATS") != nullptr &&
+                                     std::atoi(std::getenv("SAGUARO_DS4_PREFILL_STATS")) != 0;
         PrefillCounts prefill;
         void report_prefill(int gpu, int tokens, int chunk, double streamed_bytes) const {
             if (!collect_prefill) return;
@@ -6900,7 +6893,7 @@ struct Model::Impl {
     // reading them in the background in large requests, where the copies alone fault the pages in a few at a time -
     // at most DS4_READAHEAD_MB (2048) beyond the batch being copied; each region by its layer's first member alone
     void read_ahead(const Streamer& S, int di, const std::atomic<bool>& stop) const {
-        static const double cap = (std::getenv("DS4_READAHEAD_MB") ? std::atof(std::getenv("DS4_READAHEAD_MB")) : 2048.0) *
+        static const double cap = (std::getenv("SAGUARO_DS4_READAHEAD_MB") ? std::atof(std::getenv("SAGUARO_DS4_READAHEAD_MB")) : 2048.0) *
                                   1048576.0;
         std::deque<std::pair<size_t, double>> issued;   // (batch, bytes) not yet copied
         double ahead = 0;
@@ -7003,13 +6996,13 @@ struct Model::Impl {
     static constexpr int kSkipFiles = -1;
     static int skip_unpicked_rows() {
         static const int n = [] {
-            const char* v = std::getenv("DS4_SKIP_UNPICKED");
+            const char* v = std::getenv("SAGUARO_DS4_SKIP_UNPICKED");
             if (v != nullptr && std::strcmp(v, "alt") == 0) return INT_MIN;
             if (v != nullptr) return std::atoi(v) != 0 ? INT_MAX : 0;
 #if defined(MAYA_USE_HIP)
             return kSkipFiles;
 #else
-            const char* r = std::getenv("DS4_SKIP_UNPICKED_ROWS");
+            const char* r = std::getenv("SAGUARO_DS4_SKIP_UNPICKED_ROWS");
             return r != nullptr ? std::max(0, std::atoi(r)) : 1536;
 #endif
         }();
@@ -7133,7 +7126,7 @@ struct Model::Impl {
     // range leaves the cache once every member counted it (down_reads, IoQueue::Job::share).  The bytes are the same
     static bool down_share() {
         static const bool on = [] {
-            const char* e = ds4_env("DS4_FLOW_DOWN_SHARE");
+            const char* e = saguaro_env("DS4_FLOW_DOWN_SHARE");
             return e != nullptr && std::atoi(e) != 0;
         }();
         return on;
@@ -7148,7 +7141,7 @@ struct Model::Impl {
     // link a streamed expert.  A RAM-tier expert DMA'd from where it lies, or a copy's NH parts: as before
     static bool down_part_env() {
         static const bool on = [] {
-            const char* e = ds4_env("DS4_FLOW_DOWN_PART");
+            const char* e = saguaro_env("DS4_FLOW_DOWN_PART");
             return e != nullptr && std::atoi(e) != 0;
         }();
         return on;
@@ -7166,7 +7159,7 @@ struct Model::Impl {
     // down of its largest split layer.  0 - no scratch - for one GPU's layers, a load without the flow for its groups,
     // or an even split's members (DS4_FLOW_TP without the knob), whose down part keeps its 2D copy (flow_copy)
     size_t flow_down_bytes(int di) const {
-        const bool flow_tp = std::getenv("DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("DS4_FLOW_TP")) != 0;
+        const bool flow_tp = std::getenv("SAGUARO_DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FLOW_TP")) != 0;
         size_t b = 0;
         if (tp_uneven && flow_tp && file_experts)
             for (const Layer& l : L)
@@ -7232,7 +7225,7 @@ struct Model::Impl {
         }
         // (DS4_FLOW_DIRECT=1: a pinned copy (cp_dma) DMA'd in place from its NUMA parts, as copy_streamed does off the
         //  flow - no reader's memcpy into staging first; the same bytes in the ring)
-        static const bool direct = std::getenv("DS4_FLOW_DIRECT") != nullptr && std::atoi(std::getenv("DS4_FLOW_DIRECT")) != 0;
+        static const bool direct = std::getenv("SAGUARO_DS4_FLOW_DIRECT") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FLOW_DIRECT")) != 0;
         if (direct && in_ram && copy_mode && l.nm == 1 && stream_direct(l, e)) {
             it.direct = l.ram[(size_t) e];
             ++c.it_ram;
@@ -7291,7 +7284,7 @@ struct Model::Impl {
     // (a tensor-parallel group's members each decide their own stream and virtual slots - the same, from the same
     // profile and the same routing - and each reads only its part of every expert)
     void flow_spec(Chunk& c, int k, int il, int T) {
-        static const double spec_q = std::getenv("DS4_SPEC_Q") ? std::atof(std::getenv("DS4_SPEC_Q")) : 0.9;
+        static const double spec_q = std::getenv("SAGUARO_DS4_SPEC_Q") ? std::atof(std::getenv("SAGUARO_DS4_SPEC_Q")) : 0.9;
         Layer& l = L[(size_t) il];
         const int mi = flow_mi(c, l);
         int* vs = member(l, mi).vs_pin;
@@ -7310,7 +7303,7 @@ struct Model::Impl {
         // read, and how well the profile guesses depends on the PC's history and the prompt: V100, 64 tokens - 376
         // of 921 likely ones unpicked, 7 GB of 84 read for nothing; Radeon 8065S, 128 and 512 tokens - 44 of 945 and
         // 21 of 1568, the early reads 9-12% faster there)
-        static const double waste = std::getenv("DS4_SPEC_WASTE") ? std::atof(std::getenv("DS4_SPEC_WASTE")) : 0.2;
+        static const double waste = std::getenv("SAGUARO_DS4_SPEC_WASTE") ? std::atof(std::getenv("SAGUARO_DS4_SPEC_WASTE")) : 0.2;
         const bool early = c.it_spec < 2u * (uint64_t) c.ring_n || (double) c.it_spec_unused <= waste * (double) c.it_spec;
         // (DS4_READ_HELP: this device's helper runs its share of the layer's CPU-lane experts - their virtual slots last,
         //  after the owner's, so the owner's batches stay contiguous and the helper's rows are one range)
@@ -7628,7 +7621,7 @@ struct Model::Impl {
                 // VRAM (the fat FP16 GEMM for its busy rows), so lending does not change the read's sums' kind - the
                 // batch run in pieces, lent and not, as the tiles skip every busy expert of a set the fat path has
                 static const bool fat_lent = [] {
-                    const char* v = std::getenv("DS4_FAT_LENT");
+                    const char* v = std::getenv("SAGUARO_DS4_FAT_LENT");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 auto lent_v = [&](size_t i) {
@@ -8065,8 +8058,8 @@ struct Model::Impl {
                 }
                 // (DS4_COMBINE_ROWS=1: over the set's own tokens - a launch the set's rows, not the chunk's tokens;
                 //  the same sums.  A small ring's sets of one expert paid the chunk's tokens each: CUDA1 ~8 s a 28K read)
-                static const bool comb_rows = std::getenv("DS4_COMBINE_ROWS") != nullptr &&
-                                              std::atoi(std::getenv("DS4_COMBINE_ROWS")) != 0;
+                static const bool comb_rows = std::getenv("SAGUARO_DS4_COMBINE_ROWS") != nullptr &&
+                                              std::atoi(std::getenv("SAGUARO_DS4_COMBINE_ROWS")) != 0;
                 if (comb_rows) moe_combine_rows(c.acc, c.y, c.pos, c.row_tok, c.rw, g.ernie ? l.k_exp / 2 : l.k_exp,
                                                 a, a + nrows, D, ss);
                 else moe_combine(c.acc, c.y, c.pos, c.rw, T, g.ernie ? l.k_exp / 2 : l.k_exp, a, a + nrows, D, ss);
@@ -8427,10 +8420,10 @@ struct Model::Impl {
     bool draft_gpus(std::string& err) {
         draft_gpu.clear();
         const char* v = std::getenv("SAGUARO_DS4_DRAFT_GPU");
-        if (v == nullptr) v = std::getenv("DS4_DRAFT_GPU");
+        if (v == nullptr) v = std::getenv("SAGUARO_DS4_DRAFT_GPU");
         if (v == nullptr) return true;
         if (g.n_mtp == 0) { err = "DS4_DRAFT_GPU requires loaded DSpark blocks (--dspark on)"; return false; }
-        if (std::getenv("SAGUARO_DS4_DRAFT_DEV") != nullptr || std::getenv("DS4_DRAFT_DEV") != nullptr) {
+        if (std::getenv("SAGUARO_DS4_DRAFT_DEV") != nullptr || std::getenv("SAGUARO_DS4_DRAFT_DEV") != nullptr) {
             err = "DS4_DRAFT_GPU and DS4_DRAFT_DEV cannot be set together";
             return false;
         }
@@ -8446,7 +8439,7 @@ struct Model::Impl {
     bool draft_devs(std::string& err) {
         draft_dev.clear();
         const char* v = std::getenv("SAGUARO_DS4_DRAFT_DEV");
-        if (v == nullptr) v = std::getenv("DS4_DRAFT_DEV");
+        if (v == nullptr) v = std::getenv("SAGUARO_DS4_DRAFT_DEV");
         if (v == nullptr) return true;
         if (g.n_mtp == 0) {
             err = std::string("DS4_DRAFT_DEV=") + v + ": no DSpark blocks loaded (--dspark none)";
@@ -8500,7 +8493,7 @@ struct Model::Impl {
     // its experts in no other tier
     bool draft_caps(std::string& err) {
         draft_vram.clear();
-        const char* v = ds4_env("DS4_DRAFT_VRAM");
+        const char* v = saguaro_env("DS4_DRAFT_VRAM");
         if (v == nullptr) return true;
         std::vector<long> n;
         bool ok = *v != '\0';
@@ -8702,7 +8695,7 @@ struct Model::Impl {
                 if (l.grp == (int) gi && l.mtp && l.n_cls == 1)
                     for (int e = 0; e < l.n_exp; ++e) dseen = dseen || prof[(size_t) l.il * g.n_exp + e] > 0;
             // (DS4_DRAFT_VRAM: each block's hottest up to its cap, as room goes - the profile's rule below not asked)
-            if (mroom.size() == 1 || !dseen || std::getenv("DS4_PLACE_UNIFORM") != nullptr || !draft_vram.empty()) {
+            if (mroom.size() == 1 || !dseen || std::getenv("SAGUARO_DS4_PLACE_UNIFORM") != nullptr || !draft_vram.empty()) {
                 for (Layer& l : L)   // all of them, as room goes (DS4_DRAFT_VRAM: up to vram_cap)
                     if (l.grp == (int) gi && l.mtp && l.n_cls == 1) {
                         double& r = mroom[bm(l)];
@@ -8761,7 +8754,7 @@ struct Model::Impl {
                     want += (double) ucount(l) * l.n_exp;
                     for (int e = 0; e < l.n_exp; ++e) seen += prof[(size_t) l.il * g.n_exp + e];
                 }
-            if (seen > 0 && std::getenv("DS4_PLACE_UNIFORM") == nullptr) {
+            if (seen > 0 && std::getenv("SAGUARO_DS4_PLACE_UNIFORM") == nullptr) {
                 // by the profile: the room to the experts that take the largest share of their layer's routes a byte
                 // (every layer routes as often; one whose routes spread wider gets more of the room) - each layer's
                 // shares smoothed a tenth toward even, so a layer the profile barely saw is not left without
@@ -8817,7 +8810,7 @@ struct Model::Impl {
                 std::fprintf(stderr, "saguaro ds4: group %zu (%zu GPUs): %.2f GB a member for experts, %d of %d in VRAM\n", gi,
                              groups[gi].mem.size(), budget / 1e9, nv, ne);
                 for (const Layer& l : L)
-                    if (l.grp == (int) gi && std::getenv("DS4_PLACE_DEBUG"))
+                    if (l.grp == (int) gi && std::getenv("SAGUARO_DS4_PLACE_DEBUG"))
                         std::fprintf(stderr, "  layer %d%s: blob %.2f MB, mean unit %.2f MB, member 0 %.2f MB, %d of %d\n",
                                      l.il, l.mtp ? " (mtp)" : "", l.blob / 1e6, ucount(l) / 1e6, unit(member(l, 0)) / 1e6,
                                      l.n_vram, l.n_exp);
@@ -8872,7 +8865,7 @@ struct Model::Impl {
             // (DS4_READ_HELP with DS4_BORROW: the pairs' buffers on this device in the tail too, below the prompt path's)
             size_t help = 0;
             if (read_help_borrow_env()) {
-                const char* rv = ds4_env("DS4_READ_HELP_RING");
+                const char* rv = saguaro_env("DS4_READ_HELP_RING");
                 const int R = std::max(2, rv != nullptr ? std::atoi(rv) : 8);
                 int n_exp_max = 0;
                 for (const Layer& l : L) n_exp_max = std::max(n_exp_max, l.n_exp);
@@ -9153,7 +9146,7 @@ struct Model::Impl {
                     off += align256((size_t) n * 2);
                 }
                 l.hl.bytes = off;
-                const char* packed = std::getenv("DS4_EXL3_PACKED_HOST");
+                const char* packed = std::getenv("SAGUARO_DS4_EXL3_PACKED_HOST");
                 bool eligible = packed && std::atoi(packed) != 0 && !file_experts && NH == 1 &&
                                 l.lay.fmt != gg::kFmtMXFP4 && l.n_cls == 1 && l.nm == 2 &&
                                 (g.ff / l.nm) % 128 == 0;
@@ -9355,7 +9348,7 @@ struct Model::Impl {
         // layer with no copied expert at all - bottlenecks decode on that layer's disk reads.  Interleave each
         // layer's hottest round-robin, so the budget covers every layer once before it doubles anywhere
         // (DS4_COPY_FAIR=0 restores the plain global order)
-        if (std::getenv("DS4_COPY_FAIR") == nullptr || std::atoi(std::getenv("DS4_COPY_FAIR")) != 0) {
+        if (std::getenv("SAGUARO_DS4_COPY_FAIR") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_COPY_FAIR")) != 0) {
             std::map<int, std::vector<const Warm*>> by;
             for (const Warm& w : warm) by[w.layer].push_back(&w);
             std::vector<const std::vector<const Warm*>*> order;
@@ -9452,12 +9445,12 @@ struct Model::Impl {
     // --ssd-cache's size in GB (DS4_STORE_GB when the flag gives none: a number or auto): < 0 auto, 0 off
     double store_request() const {
         if (o.ssd_cache_gb != 0.0) return o.ssd_cache_gb;
-        const char* v = ds4_env("DS4_STORE_GB");
+        const char* v = saguaro_env("DS4_STORE_GB");
         if (v == nullptr || v[0] == '\0') return 0.0;
         return std::string(v) == "auto" ? -1.0 : std::max(0.0, std::atof(v));
     }
     static double store_env(const char* name, double def) {
-        const char* v = ds4_env(name);
+        const char* v = saguaro_env(name);
         return v != nullptr && v[0] != '\0' ? std::atof(v) : def;
     }
     // --ssd-cache: the RAM store over the trunk's in-place CPU-lane experts, set up once VRAM's experts and the RAM
@@ -9514,7 +9507,7 @@ struct Model::Impl {
         c.floor = (size_t) (std::max(0.0, store_env("DS4_STORE_FLOOR_GB", 4.0)) * 1e9);
         c.grow_room = std::max(c.floor, (size_t) (std::max(0.0, store_env("DS4_STORE_GROW_GB", 8.0)) * 1e9));
         c.policy = o.ssd_policy == 1 ? ExpertStore::kLfu : ExpertStore::kLru;
-        if (const char* v = ds4_env("DS4_STORE_POLICY"))   // (beside the flag's default)
+        if (const char* v = saguaro_env("DS4_STORE_POLICY"))   // (beside the flag's default)
             if (o.ssd_policy == 0 && std::string(v) == "lfu") c.policy = ExpertStore::kLfu;
         c.readers = std::max(1, std::min(64, (int) store_env("DS4_STORE_THREADS", 8.0)));
 #if defined(_WIN32)
@@ -9589,16 +9582,16 @@ struct Model::Impl {
         return v == nullptr || std::atoi(v) != 0;
     }
     bool copy_experts(const std::vector<std::pair<int, int>>& hot, std::string& err) {
-        const char* require_ram = std::getenv("DS4_REQUIRE_ALL_RAM");
+        const char* require_ram = std::getenv("SAGUARO_DS4_REQUIRE_ALL_RAM");
         const bool strict_ram = require_ram && std::atoi(require_ram) != 0;
         if (strict_ram && o.mmap_experts != 0) { err = "strict RAM requires --mmap-experts off"; return false; }
         if (o.mmap_experts > 0 || hot.empty()) return true;
 #if defined(_WIN32)
         const bool drop_copy_cache = false, direct_copy = false;
 #else
-        const char* direct_copy_env = std::getenv("DS4_COPY_DIRECT");
+        const char* direct_copy_env = std::getenv("SAGUARO_DS4_COPY_DIRECT");
         const bool direct_copy = direct_copy_env && std::atoi(direct_copy_env) != 0;
-        const char* drop_cache_env = std::getenv("DS4_COPY_DROP_CACHE");
+        const char* drop_cache_env = std::getenv("SAGUARO_DS4_COPY_DROP_CACHE");
         const bool drop_copy_cache = drop_cache_env && std::atoi(drop_cache_env) != 0;
 #endif
         std::atomic<uint64_t> cache_hint_bytes{0}, direct_copy_bytes{0}, buffered_fallback_bytes{0};
@@ -9614,19 +9607,19 @@ struct Model::Impl {
         }
         // NUMA parts: whole rows of each matrix, so any row count the nodes divide
         int nh = (int) std::min<size_t>(2, std::max<size_t>(1, cores.size()));
-        if (const char* v = std::getenv("DS4_COPY_NUMA"))   // (0 / 1: one part; 2-4: that many, a node each; more
+        if (const char* v = std::getenv("SAGUARO_DS4_COPY_NUMA"))   // (0 / 1: one part; 2-4: that many, a node each; more
             nh = std::max(1, std::min(kMaxNH, std::atoi(v)));   // than the host's nodes: a test on fewer)
         if (g.ff % nh != 0 || g.dim % nh != 0) nh = 1;
         // DS4_COPY_INTERLEAVE=1 (a test of the layout): one part, its pages interleaved over the nodes, one pool over every core
-        copy_il = cores.size() > 1 && tri_of(ds4_env("DS4_COPY_INTERLEAVE")) == 1;
+        copy_il = cores.size() > 1 && tri_of(saguaro_env("DS4_COPY_INTERLEAVE")) == 1;
         // DS4_COPY_LOCAL=1: one part, each layer's copies on the NUMA node of its card (card-local DMA for the layer's
         // own reads; the rest as DS4_COPY_INTERLEAVE: one pool over every core)
-        copy_local = cores.size() > 1 && tri_of(ds4_env("DS4_COPY_LOCAL")) == 1;
+        copy_local = cores.size() > 1 && tri_of(saguaro_env("DS4_COPY_LOCAL")) == 1;
         if (copy_local) copy_il = true;
         if (copy_il) nh = 1;
         // DS4_COPY_THP=0: no MADV_HUGEPAGE on the copies (THP only where the kernel has free 2 MB pages, no direct
         // compaction at each fault with the RAM fragmented); -1: MADV_NOHUGEPAGE; unset/1: MADV_HUGEPAGE as before
-        if (const char* v = ds4_env("DS4_COPY_THP"); v != nullptr && v[0] != '\0') copy_thp = std::max(-1, std::min(1, std::atoi(v)));
+        if (const char* v = saguaro_env("DS4_COPY_THP"); v != nullptr && v[0] != '\0') copy_thp = std::max(-1, std::min(1, std::atoi(v)));
         // DS4_COPY_HUGETLB: the copies on explicit 2 MB pages out of the kernel's reserved pool (`sysctl
         // vm.nr_hugepages=N`), so a pin of them (cp_pin, zc_pin) registers 2 MB pages - a transparent-huge-page arena
         // pinned is registered in 4 KB pages, the DMA's translations 512 times as many.  Unset: on only when the
@@ -9646,7 +9639,7 @@ struct Model::Impl {
                 huge_need += (uint64_t) nh * round_up((uint64_t) ns * part, os::kHuge2M);
             }
         }
-        const int huge_env = tri_of(ds4_env("DS4_COPY_HUGETLB"));
+        const int huge_env = tri_of(saguaro_env("DS4_COPY_HUGETLB"));
         const bool huge = copy_hugetlb_on(huge_env, pool, huge_need);
         const uint64_t avail = ram_room();
         // (Windows: the copies are committed memory, within what its commit still has beside the other programs' margin)
@@ -9669,7 +9662,7 @@ struct Model::Impl {
             integ = integ || v != 0;
         }
 #endif
-        const int force_all = tri_of(ds4_env("DS4_COPY_ALL"));
+        const int force_all = tri_of(saguaro_env("DS4_COPY_ALL"));
         const bool auto_all = o.mmap_experts < 0 && copy_all_auto(all, can, (double) kAutoCopyRoom, integ, force_all);
         double budget = strict_ram ? all : (o.mmap_experts == 0 ? std::min(all, can) : auto_all ? all : 0.0);
         if (auto_all)
@@ -9679,7 +9672,7 @@ struct Model::Impl {
         else if (o.mmap_experts < 0 && integ && force_all < 0 && all + (double) kAutoCopyRoom <= can)
             std::fprintf(stderr, "saguaro ds4: --mmap-experts auto: an integrated GPU shares this RAM - the CPU lane's experts "
                                  "(%.1f GB) stay in the files (DS4_COPY_ALL=1 copies them when they fit)\n", all / 1e9);
-        if (!strict_ram) if (const char* v = std::getenv("DS4_COPY_GB")) budget = std::atof(v) * 1e9;
+        if (!strict_ram) if (const char* v = std::getenv("SAGUARO_DS4_COPY_GB")) budget = std::atof(v) * 1e9;
         if (!strict_ram && warm_cap >= 0) budget = std::min(budget, warm_cap);   // (DS4_WARM_CAP_GB)
         if (!strict_ram && o.mmap_experts == 0 && all > can)
             std::fprintf(stderr, "saguaro ds4: --mmap-experts off: the CPU lane's experts (%.1f GB) do not all fit the RAM this "
@@ -9940,7 +9933,7 @@ struct Model::Impl {
                std::to_string((int) (o.vram_experts * 1000));
     }
     static const char* late_fixed() {   // (SAGUARO_DS4_LATE_MB / DS4_LATE_MB, else every engine's SAGUARO_VRAM_LATE_MB)
-        const char* v = ds4_env("DS4_LATE_MB");
+        const char* v = saguaro_env("DS4_LATE_MB");
         return v != nullptr ? v : std::getenv("SAGUARO_VRAM_LATE_MB");
     }
     void late_read() {
@@ -10005,7 +9998,7 @@ struct Model::Impl {
         cudaSetDevice(cur);
     }
     std::string lane_file() const {   // the PCIe lane's times file ("": none)
-        const char* cf = std::getenv("DS4_LANE_CAL");
+        const char* cf = std::getenv("SAGUARO_DS4_LANE_CAL");
         return cf == nullptr ? o.pack + "/lane-times.txt" : std::string(cf) == "none" ? "" : cf;
     }
     bool one_auto = false;   // the one-GPU path on by default (not by DS4_STREAM_WIN / DS4_LAND): one_gpu_plan may end it
@@ -10025,7 +10018,7 @@ struct Model::Impl {
             if (lane_env_off()) {
                 one = false;
                 why = "off (v1.1.27's path: DS4_STREAM=0, nothing streams)";
-            } else if (std::getenv("DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
+            } else if (std::getenv("SAGUARO_DS4_STREAM_FORCE") == nullptr && !lf.empty() &&
                        pcie::cal_get(lf, lane_dev_key(0) + " | lane") == "off") {
                 one = false;
                 why = "off (v1.1.27's path: this GPU's PCIe lane streamed nothing at an earlier start - lane-times.txt "
@@ -10035,10 +10028,10 @@ struct Model::Impl {
 #endif
         ln_one = one;
         one_auto = one;
-        const int w = env_tri("DS4_STREAM_WIN"), d = env_tri("DS4_LAND");
+        const int w = env_tri("SAGUARO_DS4_STREAM_WIN"), d = env_tri("SAGUARO_DS4_LAND");
         ln_win = w < 0 ? one : w != 0;
         ln_land = d < 0 ? one : d != 0;
-        const int r1 = env_tri("DS4_IQ1S_ROWS");   // (1: IQ1_S own multi-token rows off the one-GPU path too)
+        const int r1 = env_tri("SAGUARO_DS4_IQ1S_ROWS");   // (1: IQ1_S own multi-token rows off the one-GPU path too)
         gg::iq_cpu_iq1s_rows(r1 < 0 ? one : r1 != 0);
         if (pk.gguf)
             std::fprintf(stderr, "saguaro ds4: the one-GPU decode path (in-place pulls, windows streamed, landings): %s%s%s\n", why,
@@ -10053,7 +10046,7 @@ struct Model::Impl {
         bool streams = false;
         for (int c : ln_layer) streams = streams || c >= 0;
         const bool hold = lane_env() != nullptr && std::atoi(lane_env()) == 2;   // (DS4_STREAM=2, tests: as it was)
-        if (streams || hold || std::getenv("DS4_STREAM_FORCE") != nullptr) {
+        if (streams || hold || std::getenv("SAGUARO_DS4_STREAM_FORCE") != nullptr) {
             if (pk.gguf)
                 std::fprintf(stderr, "saguaro ds4: the one-GPU decode path: on - the PCIe lane streams CPU-lane experts from "
                                      "RAM on this GPU\n");
@@ -10061,11 +10054,11 @@ struct Model::Impl {
         }
         ln_one = false;
         one_auto = false;
-        if (env_tri("DS4_STREAM_WIN") < 0) ln_win = false;
-        if (env_tri("DS4_LAND") < 0) ln_land = false;
+        if (env_tri("SAGUARO_DS4_STREAM_WIN") < 0) ln_win = false;
+        if (env_tri("SAGUARO_DS4_LAND") < 0) ln_land = false;
         gg::iq_cpu_iq1s_rows(false);
         double gb = 0;
-        if (ln_zc && env_tri("DS4_STREAM_ZC") < 0) {   // (nothing pulls them: the RAM unlocked again)
+        if (ln_zc && env_tri("SAGUARO_DS4_STREAM_ZC") < 0) {   // (nothing pulls them: the RAM unlocked again)
             for (size_t c = 0; c < zc_chunk.size() && c < ram_chunks.size(); ++c)
                 if (zc_chunk[c]) {
                     cudaHostUnregister(ram_chunks[c]);
@@ -10082,7 +10075,7 @@ struct Model::Impl {
                          gb > 0 ? " (the copies' pins given back)" : "");
     }
     bool zc_allowed() const {
-        const char* v = std::getenv("DS4_STREAM_ZC");
+        const char* v = std::getenv("SAGUARO_DS4_STREAM_ZC");
         if ((v != nullptr && std::atoi(v) == 0) || lane_env_off() || !pk.gguf) return false;
         // (off the one-GPU path: only when asked - DS4_STREAM_ZC=1, or SAGUARO_DS4_PIN_BY_NEED's own opt-in)
         if (!ln_one && v == nullptr && !pin_by_need()) return false;
@@ -10187,7 +10180,7 @@ struct Model::Impl {
     // copies - a swap's expert goes back into RAM through a buffer and the CPU) where every device takes it, else
     // as before, said once (a GeForce takes none; HIP: not asked)
     unsigned copy_pin_flags(unsigned f) const {
-        if (tri_of(ds4_env("DS4_COPY_PIN_RO")) != 1) return f;
+        if (tri_of(saguaro_env("DS4_COPY_PIN_RO")) != 1) return f;
         static bool said = false;
 #if !defined(MAYA_USE_HIP)
         bool all = !devs.empty();
@@ -10213,12 +10206,12 @@ struct Model::Impl {
     bool cp_dma = false;
     bool cp_pin_early = false;   // (DS4_PIN_OVERLAP: cp_pin runs beside the copy, before copy_mode is set)
     static bool pin_overlap() {
-        static const bool on = std::getenv("DS4_PIN_OVERLAP") != nullptr && std::atoi(std::getenv("DS4_PIN_OVERLAP")) != 0;
+        static const bool on = std::getenv("SAGUARO_DS4_PIN_OVERLAP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_PIN_OVERLAP")) != 0;
         return on;
     }
     void cp_pin() {
         if ((!copy_mode && !cp_pin_early) || chunk <= 0 || ram_chunks.empty()) return;
-        if (const char* v = std::getenv("DS4_COPY_PIN"); v != nullptr && std::atoi(v) == 0) return;
+        if (const char* v = std::getenv("SAGUARO_DS4_COPY_PIN"); v != nullptr && std::atoi(v) == 0) return;
         const double t0 = now_ms();
         const size_t nc = ram_chunks.size();
         zc_chunk.resize(nc, 0);
@@ -10226,7 +10219,7 @@ struct Model::Impl {
         const unsigned pin_fl = copy_pin_flags(cudaHostRegisterPortable);
         std::atomic<size_t> next{0};
         std::vector<std::thread> th;
-        static const int n_pin = std::getenv("DS4_PIN_THREADS") ? std::max(1, std::min(32, std::atoi(std::getenv("DS4_PIN_THREADS")))) : 8;
+        static const int n_pin = std::getenv("SAGUARO_DS4_PIN_THREADS") ? std::max(1, std::min(32, std::atoi(std::getenv("SAGUARO_DS4_PIN_THREADS")))) : 8;
         for (int t = 0; t < n_pin; ++t)   // (pinning is the kernel's walk of the pages, ~0.6 GB/s a thread)
             th.emplace_back([&] {
                 for (size_t c; (c = next.fetch_add(1)) < nc;)
@@ -10270,7 +10263,7 @@ struct Model::Impl {
     // unpinned (the staging, as when the pin fails).  SAGUARO_DS4_PIN_LAST=1 / 0 forces the order on / off (tests).
     static bool cp_pin_last() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_PIN_LAST");
+            const char* v = saguaro_env("DS4_PIN_LAST");
             if (v != nullptr && v[0] != '\0') return std::atoi(v) != 0;
 #if defined(_WIN32) && !defined(MAYA_USE_HIP)
             return true;
@@ -10282,7 +10275,7 @@ struct Model::Impl {
     }
     static double pin_room_gb() {
         static const double gb = [] {
-            const char* v = ds4_env("DS4_PIN_ROOM_GB");
+            const char* v = saguaro_env("DS4_PIN_ROOM_GB");
             return v != nullptr ? std::max(0.0, std::atof(v)) : 1.0;
         }();
         return gb;
@@ -10429,7 +10422,7 @@ struct Model::Impl {
                             ferr = "uploading helper layer " + std::to_string(l.il) + " expert " + std::to_string(e);
                             failed.store(true); break;
                         }
-                        if (ds4_env("DS4_HELPER_CHECK") != nullptr) {
+                        if (saguaro_env("DS4_HELPER_CHECK") != nullptr) {
                             std::vector<uint8_t> got(l.blob);
                             if (cudaMemcpy(got.data(), l.helper[(size_t) e], l.blob, cudaMemcpyDeviceToHost) != cudaSuccess ||
                                 std::memcmp(got.data(), stage, l.blob) != 0) {
@@ -10623,7 +10616,7 @@ struct Model::Impl {
     // down the lane and the GPU; a short spin sleeps them, a layer then wakes them.  No output changes: every row is
     // one job's sum, whichever thread runs it, whenever it wakes
     static int lane_spin_us(bool* bad = nullptr) {
-        const char* v = ds4_env("DS4_LANE_SPIN_US");
+        const char* v = saguaro_env("DS4_LANE_SPIN_US");
         const size_t len = v == nullptr ? 0 : std::strlen(v);
         bool ok = len >= 1 && len <= 7;
         long n = 0;
@@ -10648,7 +10641,7 @@ struct Model::Impl {
         // 16-core Threadripper, 16 threads 50.6 tok/s against 14 threads 45.9)
         static const int spare_cores = [] {
             const char* v = std::getenv("SAGUARO_DS4_LANE_FREE");
-            if (v == nullptr) v = std::getenv("DS4_LANE_FREE");
+            if (v == nullptr) v = std::getenv("SAGUARO_DS4_LANE_FREE");
             return v != nullptr ? std::max(0, std::atoi(v)) : 2;
         }();
         size_t logical = 0, used = 0;
@@ -10661,7 +10654,7 @@ struct Model::Impl {
             // Opt-in: order only the CPU-lane workers without restricting the rest of the engine.
             // The list is filtered to this part's allowed CPUs and any unlisted CPUs retain their original order.
             if (X == 0 && c.cpus.size() == 1) {
-                const char* order = ds4_env("DS4_CPU_LANE_CPUS");
+                const char* order = saguaro_env("DS4_CPU_LANE_CPUS");
                 if (order != nullptr && *order != 0) {
                     std::vector<int> reordered;
                     for (int cpu : cpu_list(order))
@@ -10700,8 +10693,8 @@ struct Model::Impl {
         const int spin = lane_spin_us(&spin_bad);
         if (spin_bad)
             std::fprintf(stderr, "saguaro ds4: CPU lane: DS4_LANE_SPIN_US=%s is not a whole number of us 0 .. 1000000 - "
-                                 "ignored, its workers spin %d us idle\n", ds4_env("DS4_LANE_SPIN_US"), spin);
-        else if (ds4_env("DS4_LANE_SPIN_US") != nullptr)
+                                 "ignored, its workers spin %d us idle\n", saguaro_env("DS4_LANE_SPIN_US"), spin);
+        else if (saguaro_env("DS4_LANE_SPIN_US") != nullptr)
             std::fprintf(stderr, "saguaro ds4: CPU lane: its workers spin %d us idle before they sleep (DS4_LANE_SPIN_US)\n",
                          spin);
         (void) gg::mx_tier();   // (measured here, not on the first token)
@@ -10819,7 +10812,7 @@ struct Model::Impl {
     bool alloc_seqs(std::string& err) {
         const int n = std::max(1, o.seqs);
         if (n == 1) return true;
-        if (const char* v = ds4_env("DS4_MULTI_ATTN")) {   // (SAGUARO_DS4_MULTI_ATTN)
+        if (const char* v = saguaro_env("DS4_MULTI_ATTN")) {   // (SAGUARO_DS4_MULTI_ATTN)
             if (std::strcmp(v, "1") != 0 && std::strcmp(v, "0") != 0) {
                 err = std::string("DS4_MULTI_ATTN=") + v + ": 1 or 0";
                 return false;
@@ -10945,20 +10938,20 @@ struct Model::Impl {
     std::vector<size_t> el_hold_g;   // [device] DS4_DBG_TAKE_HOLD: the forced take's granules, never given back
     std::vector<std::vector<uint8_t>> el_mark;   // [layer][expert] taken
     static bool el_budget_mode() {
-        const char* a = ds4_env("DS4_ELASTIC_CONV_MB");
-        const char* b = ds4_env("DS4_ELASTIC_CONV_TOKENS");
+        const char* a = saguaro_env("DS4_ELASTIC_CONV_MB");
+        const char* b = saguaro_env("DS4_ELASTIC_CONV_TOKENS");
         return !(a != nullptr && std::atof(a) > 0) && !(b != nullptr && std::atoll(b) > 0);
     }
     static size_t el_budget_bytes() {
-        const char* v = ds4_env("DS4_ELASTIC_BUDGET_MB");
+        const char* v = saguaro_env("DS4_ELASTIC_BUDGET_MB");
         return (size_t) ((v != nullptr && std::atof(v) > 0 ? std::atof(v) : 256.0) * 1048576.0);
     }
     static bool el_take_env() {
-        const char* v = ds4_env("DS4_ELASTIC_TAKE");
+        const char* v = saguaro_env("DS4_ELASTIC_TAKE");
         return v == nullptr || std::atoi(v) != 0;
     }
     static size_t el_env_mb(const char* name, double dflt) {
-        const char* v = ds4_env(name);
+        const char* v = saguaro_env(name);
         return (size_t) ((v != nullptr && std::atof(v) >= 0 ? std::atof(v) : dflt) * 1048576.0);
     }
     bool el_taken(const Layer& l, int e) const {
@@ -10987,7 +10980,7 @@ struct Model::Impl {
         return h;
     }
     static bool el_check() {
-        static const bool on = ds4_env("DS4_CHECK_ELASTIC") != nullptr && std::atoi(ds4_env("DS4_CHECK_ELASTIC")) != 0;
+        static const bool on = saguaro_env("DS4_CHECK_ELASTIC") != nullptr && std::atoi(saguaro_env("DS4_CHECK_ELASTIC")) != 0;
         return on;
     }
     // where a given granule's bytes lie on the host: its slot in the tail's shadow, or the stash page pinned for it
@@ -11086,7 +11079,7 @@ struct Model::Impl {
     // DS4_CHECK_ELASTIC=2: a hash of each card's mapped tail ([0, lo) and [top, end)) - before a prompt's loan, after
     // its hand-back (they must agree: the loan's bytes come back, nothing below top is touched)
     static int el_check_level() {
-        static const int n = ds4_env("DS4_CHECK_ELASTIC") != nullptr ? std::atoi(ds4_env("DS4_CHECK_ELASTIC")) : 0;
+        static const int n = saguaro_env("DS4_CHECK_ELASTIC") != nullptr ? std::atoi(saguaro_env("DS4_CHECK_ELASTIC")) : 0;
         return n;
     }
     std::vector<uint64_t> el_tail_sum0;
@@ -11459,7 +11452,7 @@ struct Model::Impl {
                              (double) (el->made[di] * el->gran) / 1e6, (double) (el->taken_in[di] * el->gran) / 1e6);
     }
     static int64_t el_budget_tokens() {
-        const char* v = ds4_env("DS4_ELASTIC_CONV_TOKENS");
+        const char* v = saguaro_env("DS4_ELASTIC_CONV_TOKENS");
         return v != nullptr && std::atoll(v) > 0 ? std::atoll(v) : 1048576;
     }
     bool el_fill(int n, std::string& err) {
@@ -11468,7 +11461,7 @@ struct Model::Impl {
         el_pool_dev.assign(devs.size(), 0.0);
         // DS4_ELASTIC_CONV_MB=<MB> (a test's knob): the pool's bytes in all instead, no slack - each card its share of
         // a whole context's bytes
-        const char* mbv = ds4_env("DS4_ELASTIC_CONV_MB");
+        const char* mbv = saguaro_env("DS4_ELASTIC_CONV_MB");
         const double mb = mbv != nullptr ? std::atof(mbv) : 0.0;
         el_rmax.assign(devs.size(), 0);
         elt.assign(devs.size(), ElTake{});
@@ -11530,7 +11523,7 @@ struct Model::Impl {
             std::snprintf(b, sizeof b, "%sCUDA%d %.0f (~%.0f without)", per.empty() ? "" : ", ", devs[di].id, n, was);
             per += b;
         }
-        const char* mbv = ds4_env("DS4_ELASTIC_CONV_MB");
+        const char* mbv = saguaro_env("DS4_ELASTIC_CONV_MB");
         const std::string sized =
             mbv != nullptr && std::atof(mbv) > 0 ? std::string("DS4_ELASTIC_CONV_MB=") + mbv
             : el_budget_mode()
@@ -11733,7 +11726,7 @@ struct Model::Impl {
     // shared= are not kept)
     static int marks_cap() {
         static const int n = [] {
-            const char* v = ds4_env("DS4_RESTORE_POINTS");
+            const char* v = saguaro_env("DS4_RESTORE_POINTS");
             return v != nullptr ? std::clamp(std::atoi(v), 0, kMarksMax) : 4;
         }();
         return n;
@@ -11763,7 +11756,7 @@ struct Model::Impl {
             std::vector<MarkUse> u;
             for (const Check& x : mk) u.push_back({x.pos, x.shared, x.used});
             static const int keep_early = [] {
-                const char* v = ds4_env("DS4_RESTORE_KEEP_EARLY");
+                const char* v = saguaro_env("DS4_RESTORE_KEEP_EARLY");
                 return v != nullptr ? std::max(0, std::atoi(v)) : 2;
             }();
             k = (size_t) mark_victim(u, std::min(keep_early, marks_cap() - 1));
@@ -12440,7 +12433,7 @@ struct Model::Impl {
         // when a slot's bytes change meaning, and the sizes of its parts are in the identity too, so a layout change
         // that forgets the bump still does not load.  SAGUARO_DS4_SLOT_ID_ENGINE=1: the build's version in it as before.
         constexpr int kSlotFormat = 1;
-        static const bool by_engine = ds4_env("DS4_SLOT_ID_ENGINE") != nullptr && std::atoi(ds4_env("DS4_SLOT_ID_ENGINE")) != 0;
+        static const bool by_engine = saguaro_env("DS4_SLOT_ID_ENGINE") != nullptr && std::atoi(saguaro_env("DS4_SLOT_ID_ENGINE")) != 0;
         if (by_engine) id << "maya-ds4-session-2 engine=" << MAYA_VERSION;
         else   // (the row sizes a slot body is written in: window ring, compressed KV, indexer keys, restore point)
             id << "maya-ds4-session-3 fmt=" << kSlotFormat << " rows=" << win_rb() << "," << ckv_rb() << "," << ik_rb()
@@ -12528,7 +12521,7 @@ struct Model::Impl {
         // a picture's room: lent on demand (place_experts says by whom) where the prompt runs in chunks; prompts in
         // windows have no buffers to lend it, so the room is the tower's own then - taken here, before the split
         // (the settings' SAGUARO_DS4_VISION_RESIDENT=1, or DS4_VISION_RESIDENT for tests: the room kept, as before)
-        const char* rv = std::getenv("DS4_VISION_RESIDENT");
+        const char* rv = std::getenv("SAGUARO_DS4_VISION_RESIDENT");
         if (rv == nullptr) rv = std::getenv("SAGUARO_DS4_VISION_RESIDENT");
         const bool resident = rv != nullptr && std::atoi(rv) != 0;
         vis_mode = o.vision_only ? kVisFree : chunk > 0 && !resident ? kVisChunk : kVisResident;
@@ -12562,11 +12555,11 @@ struct Model::Impl {
         Chunk* c = chunks.empty() ? nullptr : chunks[0].get();
         // (DS4_VISION_ROOM=tail or =free, tests: that lender even where the prompt buffers would lend the room - the
         //  tail only on a device that has one, Chunk::borrow)
-        static const std::string force = std::getenv("DS4_VISION_ROOM") != nullptr ? std::getenv("DS4_VISION_ROOM") : "";
+        static const std::string force = std::getenv("SAGUARO_DS4_VISION_ROOM") != nullptr ? std::getenv("SAGUARO_DS4_VISION_ROOM") : "";
         const bool chunk_room = force.empty() && c != nullptr && c->room != nullptr && c->room_bytes >= need;
         // (DS4_VISION_LEND=1, tests: the prompt buffers lend the room even to a tower that keeps its own - the experts
         //  placed as with the room kept, so the answers show that where the room is changes nothing)
-        static const bool lend_test = std::getenv("DS4_VISION_LEND") != nullptr && std::atoi(std::getenv("DS4_VISION_LEND")) != 0;
+        static const bool lend_test = std::getenv("SAGUARO_DS4_VISION_LEND") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_VISION_LEND")) != 0;
         if (vis_mode == kVisResident && !(lend_test && chunk_room)) {
             src = kVisResident;
             return vis_res;
@@ -12738,7 +12731,7 @@ struct Model::Impl {
     // the page cache does not hold them).  The same rows in: the same bits
     static bool eg_late_on() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_EG_LATE");
+            const char* v = saguaro_env("DS4_EG_LATE");
             return v != nullptr && std::atoi(v) != 0;
         }();
         return on;
@@ -12921,7 +12914,7 @@ struct Model::Impl {
     // every other read; as many of its first tokens as half the row cache holds (every Engram layer's rows of them)
     void eg_ahead_start(const FeedPlan& plan, const int* tokens, int k) {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_PROMPT_EG_AHEAD");
+            const char* v = saguaro_env("DS4_PROMPT_EG_AHEAD");
             return v == nullptr || std::atoi(v) != 0;
         }();
         eg_ahead_end();
@@ -12975,7 +12968,7 @@ struct Model::Impl {
     // row's expert output.
     using Ent = LaneEnt;
     void run_nodes(int n, const std::function<void(int)>* f, int ph = -1) {
-        static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
+        static const bool stats = std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr;
         if (stats && ph >= 0) {   // (each job's own time, summed: the phase's work beside its wall time)
             std::function<void(int)> g[4];
             for (int X = 0; X < NH; ++X)
@@ -13088,7 +13081,7 @@ struct Model::Impl {
                 // each token's h copied to this job's stack first: read in place, a call of one or two experts - 40 jobs
                 // a node on the one row both nodes' gate/up jobs just wrote - took 200+ us a down job against 15 from
                 // the copy (2-socket Xeon, one expert: 0.67 -> 0.25 ms a call).  DS4_ACT_COPY=0: read in place
-                static const bool act_copy = std::getenv("DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("DS4_ACT_COPY")) != 0;
+                static const bool act_copy = std::getenv("SAGUARO_DS4_ACT_COPY") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_ACT_COPY")) != 0;
                 constexpr size_t kAct = 3072;
                 alignas(64) uint8_t abuf[gg::kMxCpuMaxN * kAct];
                 for (int i = 0; i < en.n; ++i) {
@@ -13109,7 +13102,7 @@ struct Model::Impl {
     // (DS4_LANE_JOBS, #1336; this tree has no DS4_LANE_PARITY, so no lane_par_layer hop here)
     int lane_rows(int rows, int unit) const {
         static const long jobs = [] {
-            const char* v = ds4_env("DS4_LANE_JOBS");
+            const char* v = saguaro_env("DS4_LANE_JOBS");
             return v != nullptr ? std::max(0L, std::strtol(v, nullptr, 10)) : 0L;
         }();
         if (jobs == 0) return 64;
@@ -13148,7 +13141,7 @@ struct Model::Impl {
             for (const Ent& en : ents)
                 if ((l.ram.empty() || l.ram[(size_t) en.e] < 0) && en.src[0] == nullptr)   // (not the store's)
                     for (int r = 0; r < 3; ++r) want.push_back({mx_mat(l, en.e, r), mx_part_bytes(l, r)});
-            static const bool pf_all = std::getenv("DS4_IQ_PF_ALL") != nullptr && std::atoi(std::getenv("DS4_IQ_PF_ALL")) != 0;
+            static const bool pf_all = std::getenv("SAGUARO_DS4_IQ_PF_ALL") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_IQ_PF_ALL")) != 0;
             if (pf_all) os::prefetch(want);
             else os::prefetch_cold(want);
         }
@@ -13319,7 +13312,7 @@ struct Model::Impl {
     void cpu_experts_packed(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
         if (ldx == 0) ldx = (size_t) g.dim;
-        static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
+        static const bool stats = std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr;
         double tph = stats ? now_ms() : 0.0;
         auto phase = [&](int i) {
             if (!stats) return;
@@ -13452,7 +13445,7 @@ struct Model::Impl {
     void cpu_experts(const Layer& l, const float* x, const std::vector<Ent>& ents, size_t ldx = 0,
                      const int* ord = nullptr) {
         if (ldx == 0) ldx = (size_t) g.dim;
-        static const bool stats = std::getenv("DS4_CPU_STATS") != nullptr;
+        static const bool stats = std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr;
         double tph = stats ? now_ms() : 0.0;
         auto phase = [&](int i) {
             if (!stats) return;
@@ -13497,8 +13490,8 @@ struct Model::Impl {
         // DS4_CPU_FLOW=0: the four steps as four batches (as before); DS4_CPU_STATS times them, so it takes them too.
         // DS4_CPU_FLOW_CHECK=1: each call's flow outputs against the steps', bit for bit (twice the time)
         static const bool flow_on =
-            !stats && (std::getenv("DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("DS4_CPU_FLOW")) != 0);
-        static const bool flow_check = flow_on && std::getenv("DS4_CPU_FLOW_CHECK") != nullptr;
+            !stats && (std::getenv("SAGUARO_DS4_CPU_FLOW") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_CPU_FLOW")) != 0);
+        static const bool flow_check = flow_on && std::getenv("SAGUARO_DS4_CPU_FLOW_CHECK") != nullptr;
         const int ne = (int) ents.size();
         exl3_experts(c, x, ldx, ents.data(), ne, part, nodes, phase, flow_on);
         if (flow_check && ne > 0) {
@@ -13619,7 +13612,7 @@ struct Model::Impl {
     }
 
     void cache_loop(SwapBufs& B) {
-        const bool direct_packed = env_f("DS4_EXL3_DIRECT_SWAPS", 0) != 0;
+        const bool direct_packed = env_f("SAGUARO_DS4_EXL3_DIRECT_SWAPS", 0) != 0;
         for (;;) {
             Swap sw;
             {
@@ -13778,7 +13771,7 @@ struct Model::Impl {
     // exercised on demand.  0/absent: off.
     static int rc_fill_fault_rate() {
         static const int rate = [] {
-            const char* v = std::getenv("DS4_FAULT_RC_FILL");
+            const char* v = std::getenv("SAGUARO_DS4_FAULT_RC_FILL");
             return v && *v ? (int) std::strtol(v, nullptr, 10) : 0;
         }();
         return rate;
@@ -14491,7 +14484,7 @@ struct Model::Impl {
     // at the next ticks.  Placement only, the expert cache's own moves (--no-expert-cache: none)
     static double settle_ms() {
         static const double ms = [] {
-            const char* v = ds4_env("DS4_SETTLE_MS");
+            const char* v = saguaro_env("DS4_SETTLE_MS");
             return v != nullptr ? std::max(0.0, std::atof(v)) : 0.0;
         }();
         return ms;
@@ -14629,7 +14622,7 @@ struct Model::Impl {
     }
     // the ring before place_experts (the experts take what it leaves), its stream, flags; off: nothing allocated
     bool xp_alloc(std::string& err) {
-        const char* v = ds4_env("DS4_PREFETCH");
+        const char* v = saguaro_env("DS4_PREFETCH");
         xp_dist = v != nullptr ? std::max(0, std::min(2, std::atoi(v))) : 0;
         if (xp_dist == 0) return true;
         const char* why = !pk.gguf ? "not a GGUF" : !moe_token_path || sync_decode ? "no host-routed decode"
@@ -14640,7 +14633,7 @@ struct Model::Impl {
             return true;
         }
         auto envi = [&](const char* k, int d, int lo, int hi) {
-            const char* x = ds4_env(k);
+            const char* x = saguaro_env(k);
             return std::max(lo, std::min(hi, x != nullptr ? std::atoi(x) : d));
         };
         xp_nslots = envi("DS4_PREFETCH_SLOTS", 16, 1, 32);
@@ -16390,11 +16383,6 @@ struct Model::Impl {
     }
 
     // ---- the helper GPU (DS4_HELPER; the state's note by helper_id)
-    // a DS4_ setting as SAGUARO_DS4_* sets it (read as SAGUARO_DS4_*), else the DS4_* name itself
-    static const char* ds4_env(const char* name) {
-        const char* v = std::getenv((std::string("SAGUARO_") + name).c_str());
-        return v != nullptr ? v : std::getenv(name);
-    }
     static bool helper_owned(const Layer& l, int e) { return !l.helper.empty() && l.helper[(size_t) e] != nullptr; }
     // a layer whose CPU-lane picks the helper may take: a GGUF's trunk layer of one GPU - or, with DS4_TP_GGUF_UNEVEN,
     // of a tensor-parallel group.  A group's helper state (its pool's experts, the table, the recent slots) is member
@@ -16412,19 +16400,19 @@ struct Model::Impl {
     // DS4_HELPER_FAIL=flags|pool (tests): that allocation fails as a real one would - the load's error and the teardown
     // of what was made before it
     static bool helper_fail(const char* what) {
-        const char* v = std::getenv("DS4_HELPER_FAIL");
+        const char* v = std::getenv("SAGUARO_DS4_HELPER_FAIL");
         return v != nullptr && std::strcmp(v, what) == 0;
     }
 
     // DS4_HELPER=<visible GPU> with DS4_HELPER_GB=<its pool, GB>: both or neither (no default size: the pool is the
     // run's to name), the GPU taken off the layer devices before any of them is set up - one --gpus names is refused
     bool helper_parse(int ndev, std::vector<int>& ids, std::string& err) {
-        const char* hv = ds4_env("DS4_HELPER");
-        const char* gv = ds4_env("DS4_HELPER_GB");
+        const char* hv = saguaro_env("DS4_HELPER");
+        const char* gv = saguaro_env("DS4_HELPER_GB");
         if (hv == nullptr && gv == nullptr) {
             for (const char* k : {"DS4_HELPER_RECENT", "DS4_HELPER_RECENT_NEED", "DS4_HELPER_RECENT_WIN",
                                   "DS4_HELPER_RECENT_FILLS"})
-                if (ds4_env(k) != nullptr) {
+                if (saguaro_env(k) != nullptr) {
                     err = std::string(k) + ": the helper's recent slots need DS4_HELPER";
                     return false;
                 }
@@ -16439,11 +16427,11 @@ struct Model::Impl {
                   "> and DS4_HELPER_GB=<its experts' pool, GB> go together";
             return false;
         }
-        if (!pk.gguf && (ds4_env("DS4_HELPER_EXL3") == nullptr || std::strcmp(ds4_env("DS4_HELPER_EXL3"), "1") != 0)) {
+        if (!pk.gguf && (saguaro_env("DS4_HELPER_EXL3") == nullptr || std::strcmp(saguaro_env("DS4_HELPER_EXL3"), "1") != 0)) {
             err = "DS4_HELPER: EXL3 requires opt-in DS4_HELPER_EXL3=1";
             return false;
         }
-        const char* shared = ds4_env("DS4_HELPER_SHARED");
+        const char* shared = saguaro_env("DS4_HELPER_SHARED");
         if (shared != nullptr && std::strcmp(shared, "0") != 0 && std::strcmp(shared, "1") != 0) {
             err = "DS4_HELPER_SHARED: expected 0 or 1";
             return false;
@@ -16466,7 +16454,7 @@ struct Model::Impl {
             err = "DS4_HELPER: no layer device left";
             return false;
         }
-        const char* wv = ds4_env("DS4_WARM_CAP_GB");
+        const char* wv = saguaro_env("DS4_WARM_CAP_GB");
         char* we = nullptr;
         const double wc = wv != nullptr ? std::strtod(wv, &we) : -1.0;
         if (wv == nullptr || we == wv || *we != 0 || !(wc >= 0.0)) {
@@ -16483,7 +16471,7 @@ struct Model::Impl {
                                                                                  &hr_need},
                               Knob{"DS4_HELPER_RECENT_WIN", 1, 64, &hr_win},
                               Knob{"DS4_HELPER_RECENT_FILLS", 1, 16, &hr_fills}}) {
-            const char* v = ds4_env(k.name);
+            const char* v = saguaro_env(k.name);
             if (v == nullptr) continue;
             const size_t n = std::strlen(v);
             bool good = n >= 1 && n <= 2;
@@ -17402,7 +17390,7 @@ struct Model::Impl {
             return false;
         }
         auto on = [](const char* k) {
-            const char* x = ds4_env(k);
+            const char* x = saguaro_env(k);
             return x != nullptr && x[0] != '\0' && std::strcmp(x, "0") != 0;
         };
         std::string bad;
@@ -17970,7 +17958,7 @@ struct Model::Impl {
     // T x k in-VRAM flags), all int32 / uint8, little-endian
     std::FILE* rtrace = nullptr;
     void rtrace_open() {
-        const char* f = std::getenv("DS4_ROUTE_TRACE");
+        const char* f = std::getenv("SAGUARO_DS4_ROUTE_TRACE");
         if (f == nullptr || rtrace != nullptr) return;
         rtrace = std::fopen(f, "wb");
         if (rtrace == nullptr) return;
@@ -17997,15 +17985,15 @@ struct Model::Impl {
         // finds it awake (maya/platform/idle_gate.hpp).  The first route after a quiet spell is answered up to one
         // sleep later, as the GLM path's service thread (src/core/glm_fast_path.cu) already does.
         static const int kIdleMs = [] {
-            const char* v = ds4_env("DS4_SERVICE_IDLE_MS");
+            const char* v = saguaro_env("DS4_SERVICE_IDLE_MS");
             return v ? std::max(0, std::atoi(v)) : 200;
         }();
         static const int kDeepS = [] {
-            const char* v = ds4_env("DS4_SERVICE_DEEP_S");
+            const char* v = saguaro_env("DS4_SERVICE_DEEP_S");
             return v ? std::max(0, std::atoi(v)) : 60;
         }();
         static const int kDeepMs = [] {
-            const char* v = ds4_env("DS4_SERVICE_DEEP_MS");
+            const char* v = saguaro_env("DS4_SERVICE_DEEP_MS");
             return v ? std::max(1, std::atoi(v)) : 100;
         }();
         maya::platform::IdleGate& gate = maya::platform::idle_gate();
@@ -18385,7 +18373,7 @@ struct Model::Impl {
 
     // DS4_STREAM, or the settings' SAGUARO_DS4_STREAM (SAGUARO_DS4_STREAM): 0 off, 2 the slots kept and nothing streamed
     static const char* lane_env() {
-        const char* v = std::getenv("DS4_STREAM");
+        const char* v = std::getenv("SAGUARO_DS4_STREAM");
         return v != nullptr ? v : std::getenv("SAGUARO_DS4_STREAM");
     }
     static bool lane_env_off() {
@@ -18432,9 +18420,9 @@ struct Model::Impl {
                                  "split's cost model aside, ds4_win_shared.hpp)\n", ln_win_shared, ln_win_shared);
         if (!pk.gguf || lane_env_off() || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
-        if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
-        ln_zc_all = std::getenv("DS4_STREAM_ZC_ALL") != nullptr && std::atoi(std::getenv("DS4_STREAM_ZC_ALL")) != 0;
-        ln_zc_nowait = std::getenv("DS4_STREAM_ZC_NOWAIT") != nullptr && std::atoi(std::getenv("DS4_STREAM_ZC_NOWAIT")) != 0;
+        if (const char* v = std::getenv("SAGUARO_DS4_STREAM_FORCE")) ln_force = v;
+        ln_zc_all = std::getenv("SAGUARO_DS4_STREAM_ZC_ALL") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_STREAM_ZC_ALL")) != 0;
+        ln_zc_nowait = std::getenv("SAGUARO_DS4_STREAM_ZC_NOWAIT") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_STREAM_ZC_NOWAIT")) != 0;
         ln_dev.assign(devs.size(), LaneDev{});
         for (size_t di = 0; di < devs.size(); ++di) {
             Dev& d = devs[di];
@@ -18887,7 +18875,7 @@ struct Model::Impl {
     double tok_ab_t0 = 0;
     bool tok_ab_active() const {
         static const bool on = [] {
-            const char* v = std::getenv("DS4_STREAM_TOKEN_AB");
+            const char* v = std::getenv("SAGUARO_DS4_STREAM_TOKEN_AB");
             return v == nullptr || std::atoi(v) != 0;
         }();
         if (!on || !ln_force.empty() || tok_ab.verdict > 0) return false;
@@ -19182,7 +19170,7 @@ struct Model::Impl {
                 C.cold = l.slot[(size_t) e] < 0 && (l.ram.empty() || l.ram[(size_t) e] < 0);
         }
         std::string err;
-        const char* rv = std::getenv("DS4_STREAM_THREADS");
+        const char* rv = std::getenv("SAGUARO_DS4_STREAM_THREADS");
         ln_readers = std::max(1, std::min(8, rv != nullptr ? std::atoi(rv) : 2));
         // (a window's streamed experts need kSlots of pinned staging; a token's alone, kPicks as before)
         if (ln_cls.empty() || !hmap(ln_host, (size_t) (ln_win ? pcie::kSlots : kPicks) * ln_stride, err) ||
@@ -19282,7 +19270,7 @@ struct Model::Impl {
             }
             if (!have) {
                 bool ok = false;
-                const char* dv = std::getenv("DS4_STREAM_DIRECT");
+                const char* dv = std::getenv("SAGUARO_DS4_STREAM_DIRECT");
                 if (D.mode_set) {   // (the GPU's mode: its first class's)
                     ok = lane_time(C, ex, b, cpu);
                 } else if (D.integrated && D.host_dev != nullptr && (dv == nullptr || std::atoi(dv) != 0)) {
@@ -19322,7 +19310,7 @@ struct Model::Impl {
                                       pcie::verdicts_allow(C.ab[0].verdict, C.ab[1].verdict, C.cold);
                 C.win = !ln_force.empty() || measured;   // the baseline's class decision, shared with verify windows
                 C.stream = C.win || ln_zc_all_live;
-                if (std::getenv("DS4_LANE_CHECK") != nullptr) lane_check(C, ex, b);
+                if (std::getenv("SAGUARO_DS4_LANE_CHECK") != nullptr) lane_check(C, ex, b);
             }
             for (void* p : {(void*) b.plan, (void*) b.plan2, (void*) b.w, (void*) b.x, (void*) b.h, (void*) b.sh,
                             (void*) b.out}) {
@@ -20447,7 +20435,7 @@ struct Model::Impl {
     // Decode's all-reduces (G.ar) take DS4_AR2_DECODE's instead.  Another value: the load refuses (-1)
     static int ar2() {
         static const int v = [] {
-            const char* e = ds4_env("DS4_AR2");
+            const char* e = saguaro_env("DS4_AR2");
             if (e == nullptr || *e == 0) return 0;
             const int x = std::atoi(e);
             return (x >= 0 && x <= 2 && std::strspn(e, "0123456789") == std::strlen(e)) ? x : -1;
@@ -20456,7 +20444,7 @@ struct Model::Impl {
     }
     static int ar2_decode() {   // (DS4_AR2_DECODE 0 / 1 / 2: see the groups' setup; another value -1, the load refuses)
         static const int v = [] {
-            const char* e = ds4_env("DS4_AR2_DECODE");
+            const char* e = saguaro_env("DS4_AR2_DECODE");
             if (e == nullptr || *e == 0) return 0;
             const int x = std::atoi(e);
             return (x >= 0 && x <= 2 && std::strspn(e, "0123456789") == std::strlen(e)) ? x : -1;
@@ -20474,7 +20462,7 @@ struct Model::Impl {
                 !chunks[(size_t) G.mem[0]]->flow && !chunks[(size_t) G.mem[1]]->flow);
         if (!eligible) return true; // no allocations, queries or timing for single-GPU/other group shapes
         // (opt-in until a two-GPU AMD PC we can run has measured it: unset = 0, the existing transport)
-        const char* opt = ds4_env("DS4_HIP_PEER_AR");
+        const char* opt = saguaro_env("DS4_HIP_PEER_AR");
         if (!opt || std::strcmp(opt, "0") == 0) return true;
         const bool automatic = std::strcmp(opt, "auto") == 0;
         if (!automatic && std::strcmp(opt, "1") != 0) {
@@ -20486,7 +20474,7 @@ struct Model::Impl {
         // each pair's own measurement budget, from after its setup (DS4_PEER_AR_PROBE_MS, 3000): a slow first pair under
         // host I/O no longer uses up the others' time
         static const double probe_ms = [] {
-            const char* e = ds4_env("DS4_PEER_AR_PROBE_MS");
+            const char* e = saguaro_env("DS4_PEER_AR_PROBE_MS");
             const double v = e ? std::atof(e) : 3000.0;
             return v > 0 ? v : 3000.0;
         }();
@@ -20563,7 +20551,7 @@ struct Model::Impl {
                 // 8x RTX 3090 - the lead (head, a drafter block, restore points) ran more than 2 s behind its partner at one
                 // all-reduce, a skew the host transport just waits out. Maya's request watchdog still catches a real hang.
                 static const double peer_timeout_s = [] {
-                    const char* e = ds4_env("DS4_PEER_AR_TIMEOUT_S");
+                    const char* e = saguaro_env("DS4_PEER_AR_TIMEOUT_S");
                     const double v = e ? std::atof(e) : 60.0;
                     return v > 0 ? v : 60.0;
                 }();
@@ -20607,7 +20595,7 @@ struct Model::Impl {
                 ArGroup ar2_group = G.arb;
                 unsigned* progress = nullptr;
                 // Respect an explicit AR2 setting, including 0. Unset: compare its exact-F32 mode too.
-                if (ds4_env("DS4_AR2") == nullptr) {
+                if (saguaro_env("DS4_AR2") == nullptr) {
                     const size_t bytes = size_t(ar2_group.nm) * ar2_group.slots * kAr2Blocks * 16 * sizeof(unsigned);
                     if (hipHostMalloc((void**) &progress, bytes, hipHostMallocMapped | hipHostMallocPortable) == hipSuccess) {
                         std::memset(progress, 0, bytes);
@@ -20711,7 +20699,7 @@ struct Model::Impl {
     void chunk_allreduce_on(Dev& d, Chunk& c, const ArGroup& ab, int mi, float* buf, int n, cudaStream_t s,
                             ArAux& aux) {
         static const bool dma = [] {
-            const char* e = std::getenv("DS4_AR_DMA");
+            const char* e = std::getenv("SAGUARO_DS4_AR_DMA");
             return e == nullptr || std::atoi(e) != 0;
         }();
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
@@ -20979,8 +20967,8 @@ struct Model::Impl {
         CK(cudaMemcpyAsync(l.vs_dev, l.vs_pin, (size_t) l.n_exp * 4, cudaMemcpyHostToDevice, s));
         moe_sort(c.ridx, T2, KK, l.vs_dev, n_vs, c.bounds, c.row_tok, c.pos, s);
         CK(cudaMemcpyAsync(c.bounds_pin, c.bounds, (size_t) (n_vs + 1) * 4, cudaMemcpyDeviceToHost, s));
-        static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
-                                      std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
+        static const bool pump_wait = std::getenv("SAGUARO_DS4_FLOW_PUMP_WAIT") == nullptr ||
+                                      std::atoi(std::getenv("SAGUARO_DS4_FLOW_PUMP_WAIT")) != 0;
         if (c.flow && pump_wait)
             while (cudaStreamQuery(s) == cudaErrorNotReady) {
                 if (!flow_pump(c, err)) return false;
@@ -21303,7 +21291,7 @@ struct Model::Impl {
         // members or more each slab's sum on ar_s while the next slab computes (every member the same slabs: c.A
         // is the group's, a member without heads its zeros)
         static const bool overlap = [] {
-            const char* e = std::getenv("DS4_AR_OVERLAP");
+            const char* e = std::getenv("SAGUARO_DS4_AR_OVERLAP");
             return e == nullptr || std::atoi(e) != 0;
         }();
         const bool slab_ar = overlap && nm > 2 && c.ar_s != nullptr;
@@ -21397,8 +21385,8 @@ struct Model::Impl {
         // the expert stream's copies keep going while the device runs this layer's attention, routing and shared
         // expert: the next items (this layer's likely experts, queued when the layer before routed) go out as they
         // are ready and ring slots free, not only once the bounds are back (DS4_FLOW_PUMP_WAIT=0: wait as before)
-        static const bool pump_wait = std::getenv("DS4_FLOW_PUMP_WAIT") == nullptr ||
-                                      std::atoi(std::getenv("DS4_FLOW_PUMP_WAIT")) != 0;
+        static const bool pump_wait = std::getenv("SAGUARO_DS4_FLOW_PUMP_WAIT") == nullptr ||
+                                      std::atoi(std::getenv("SAGUARO_DS4_FLOW_PUMP_WAIT")) != 0;
         if (c.flow && pump_wait)
             while (cudaStreamQuery(s) == cudaErrorNotReady) {
                 if (!flow_pump(c, err)) return false;
@@ -21449,8 +21437,8 @@ struct Model::Impl {
             if (!read_help_issue(d, c, L0, wp.k, T, b, err)) return false;   // (DS4_READ_HELP: the helper's range out)
             if (!flow_layer(d, c, L0, mi, wp.k, T, b, err)) return false;
             static const bool flow_ar_dma = [] {
-                const char* on = ds4_env("DS4_FLOW_AR_DMA");
-                const char* wire = std::getenv("DS4_AR_F16");
+                const char* on = saguaro_env("DS4_FLOW_AR_DMA");
+                const char* wire = std::getenv("SAGUARO_DS4_AR_F16");
                 return on != nullptr && std::atoi(on) != 0 && (wire == nullptr || std::atoi(wire) != 0);
             }();
             if (nm > 1) {
@@ -21593,7 +21581,7 @@ struct Model::Impl {
         void wake() { cv.notify_all(); }   // halt/eg_abort are set by other threads, not through this prefetcher
         void work() {
             const size_t per = (size_t) (p->pk.eg_ngram - 1) * p->pk.eg_heads * (p->pk.eg_hd + p->pk.eg_hd / 32);
-            size_t zone = std::getenv("DS4_EG_ZONE_KB") ? (size_t) std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) << 10 : 0;
+            size_t zone = std::getenv("SAGUARO_DS4_EG_ZONE_KB") ? (size_t) std::max(0, std::atoi(std::getenv("SAGUARO_DS4_EG_ZONE_KB"))) << 10 : 0;
             auto publish = [&](size_t u) {
                 {
                     std::lock_guard<std::mutex> lk(mu);
@@ -21628,7 +21616,7 @@ struct Model::Impl {
                     for (int k = start; k < end; ++k) total += run.T[(size_t) k];
                     std::vector<uint8_t> scratch((size_t) total * per);
                     EgBatch b;
-                    static const bool profile = std::getenv("DS4_EG_PROFILE") != nullptr;
+                    static const bool profile = std::getenv("SAGUARO_DS4_EG_PROFILE") != nullptr;
                     const double t0 = now_ms();
                     p->eg_issue(run.p0[(size_t) start], total, li, scratch.data(), b, false, false, true);
                     const double t1 = now_ms();
@@ -21901,7 +21889,7 @@ struct Model::Impl {
         const int B = std::max(1, c.ring_n / Chunk::kParts);
         // (DS4_RUN_TRACE: this device's timeline of the run - each chunk's first layer and its end on the compute stream,
         //  the streamed experts' copies done on the copy stream - from events at the run's start, printed at its end)
-        static const bool trace = std::getenv("DS4_RUN_TRACE") != nullptr;
+        static const bool trace = std::getenv("SAGUARO_DS4_RUN_TRACE") != nullptr;
         std::vector<cudaEvent_t> tr_ev;   // (run start: compute, copies; then a chunk's first layer and end each)
         const auto tr_rec = [&](cudaStream_t st) {
             cudaEvent_t e = nullptr;
@@ -21942,7 +21930,7 @@ struct Model::Impl {
             // lane's reads in windows did: one V100, Maya-S from an NVMe, decode after 17 tokens 12.7 tokens/s read
             // past the cache, 14.0 after windows; a long one's past it, more than the cache holds - DS4_FLOW_BUFFERED,
             // 1024 tokens on one GPU, 0 on more: the longest run read through it)
-            static const int buf_max = std::getenv("DS4_FLOW_BUFFERED") ? std::atoi(std::getenv("DS4_FLOW_BUFFERED"))
+            static const int buf_max = std::getenv("SAGUARO_DS4_FLOW_BUFFERED") ? std::atoi(std::getenv("SAGUARO_DS4_FLOW_BUFFERED"))
                                                                         : devs.size() == 1 ? 1024 : 0;
             int run_n = 0;
             for (int t : run.T) run_n += t;
@@ -22255,7 +22243,7 @@ struct Model::Impl {
         }
         if (c.flow && !read_help_end((int) di, err)) return false;
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
-        if (!c.flow && S.copied + S.skipped > 0 && std::getenv("DS4_FLOW_STATS") != nullptr)
+        if (!c.flow && S.copied + S.skipped > 0 && std::getenv("SAGUARO_DS4_FLOW_STATS") != nullptr)
             std::fprintf(stderr, "saguaro ds4 prompt batches, CUDA%d: %zu experts copied, %zu unpicked experts skipped\n",
                          devs[(size_t) di].id, S.copied, S.skipped);
         return true;
@@ -22267,8 +22255,8 @@ struct Model::Impl {
     // RAM and on ones it reads from the disk first - each timed once, a few experts' worth (DS4_PATH_PICK=0: always the
     // flow, as before)
     void calibrate_paths() {
-        if (chunk <= 0 || chunk_min != kFlowChunkMin || std::getenv("DS4_CHUNK_MIN") != nullptr) return;
-        if (const char* v = std::getenv("DS4_PATH_PICK"))
+        if (chunk <= 0 || chunk_min != kFlowChunkMin || std::getenv("SAGUARO_DS4_CHUNK_MIN") != nullptr) return;
+        if (const char* v = std::getenv("SAGUARO_DS4_PATH_PICK"))
             if (std::atoi(v) == 0) return;
         int di = -1;
         for (size_t i = 0; i < chunks.size() && di < 0; ++i)
@@ -22586,7 +22574,7 @@ struct Model::Impl {
         std::fprintf(stderr, "saguaro ds4: %s\n", msg);
     }
     bool lm_begin(const Run& run) {
-        static const char* env = std::getenv("DS4_LAYER_MAJOR");
+        static const char* env = std::getenv("SAGUARO_DS4_LAYER_MAJOR");
         // SAGUARO_DS4_READ_GROUP=<chunks> (X14): run the layer-major read in groups of this many consecutive chunks,
         // each group on its own (one expert upload serves the group's chunks, re-entered next group) - a smaller host
         // RAM footprint and layer-cache working set at the cost of re-entering each layer once per group. 0 / unset /
@@ -22611,7 +22599,7 @@ struct Model::Impl {
             return false;
         }
         if (env != nullptr && std::atoi(env) == 0) {
-            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: DS4_LAYER_MAJOR=0 turns the layer-major "
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: SAGUARO_DS4_LAYER_MAJOR=0 turns the layer-major "
                                           "path (and the grouping) off", sw);
             rg_note(msg);
             return false;
@@ -22663,7 +22651,7 @@ struct Model::Impl {
             return false;
         }
         size_t lc_bytes = need;
-        if (const char* mb = std::getenv("DS4_LAYER_CACHE_MB")) lc_bytes = std::min(need, (size_t) std::atoll(mb) << 20);
+        if (const char* mb = std::getenv("SAGUARO_DS4_LAYER_CACHE_MB")) lc_bytes = std::min(need, (size_t) std::atoll(mb) << 20);
         else {
             const uint64_t avail = ram_room();
             if (avail != ~uint64_t{0})
@@ -22779,7 +22767,7 @@ struct Model::Impl {
                 if (!el_loan_guard(di, low, "a prompt's chunks (and the read help's buffers)", err)) return false;
             }
         }
-        static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;
+        static const bool check = std::getenv("SAGUARO_DS4_CHECK_LEND") != nullptr;
         x3_check.clear();
         if (check && x3)   // (an EXL3 lender's tail slots as they are, before the room is cleared: borrow_end compares)
             for (const Layer& l : L) {
@@ -23235,7 +23223,7 @@ struct Model::Impl {
         for (auto& b : dev_bytes) b.store(0);
         std::atomic<size_t> next{0};
         std::atomic<int> differ{0};
-        static const bool check = std::getenv("DS4_CHECK_LEND") != nullptr;   // (each one read back, against the file)
+        static const bool check = std::getenv("SAGUARO_DS4_CHECK_LEND") != nullptr;   // (each one read back, against the file)
         std::vector<char> bad(jobs.size(), 0);
         // DS4_LEND_SHADOW: every lending device saved its region at borrow_begin - copied back (all at once), no reads
         bool sh = lend_shadow();
@@ -23416,12 +23404,12 @@ struct Model::Impl {
     // the flow reads past it, and the decode's first tokens read them a page fault at a time - one V100, 64 GB of RAM,
     // Maya-S from an NVMe, after 4K tokens: 2.8 tokens/s the first 64, 8.0 the next.  Only the page cache sees it.
     void warm_after(int n) {
-        static const int wmin = std::getenv("DS4_WARM_MIN") ? std::atoi(std::getenv("DS4_WARM_MIN")) : 512;
+        static const int wmin = std::getenv("SAGUARO_DS4_WARM_MIN") ? std::atoi(std::getenv("SAGUARO_DS4_WARM_MIN")) : 512;
         if (!file_experts || n < wmin || L.empty() || ex0().lay.fmt != gg::kFmtMXFP4) return;
-        if (devs.size() > 1 && std::getenv("DS4_WARM_GB") == nullptr) return;   // (one GPU's, by default)
+        if (devs.size() > 1 && std::getenv("SAGUARO_DS4_WARM_GB") == nullptr) return;   // (one GPU's, by default)
         const uint64_t avail = ram_room();
         double gb = avail == ~uint64_t{0} ? 8.0 : std::min(32.0, std::max(0.0, ((double) avail - (double) ram_margin()) / 2e9));
-        if (const char* v = std::getenv("DS4_WARM_GB")) gb = std::atof(v);
+        if (const char* v = std::getenv("SAGUARO_DS4_WARM_GB")) gb = std::atof(v);
         if (gb <= 0) return;
         std::vector<std::pair<int, int>> w;   // (layer, expert), the order they are read in
         std::vector<char> seen;
@@ -23482,7 +23470,7 @@ struct Model::Impl {
     // little), 0 off
     static int yoco_mode() {
         static const int m = [] {
-            const char* v = std::getenv("DS4_YOCO");
+            const char* v = std::getenv("SAGUARO_DS4_YOCO");
             if (v == nullptr) v = std::getenv("SAGUARO_DS4_PROMPT_SKIP");
             return v != nullptr ? std::atoi(v) : 1;
         }();
@@ -23492,7 +23480,7 @@ struct Model::Impl {
     // member, the others copying from its slots (each member read them itself: the same rows 8 times at --tp 8); its
     // own on the flow or alone (DS4_EG_SHARE=0: every device its own)
     int eg_src_dev(int di) const {
-        static const bool share = std::getenv("DS4_EG_SHARE") == nullptr || std::atoi(std::getenv("DS4_EG_SHARE")) != 0;
+        static const bool share = std::getenv("SAGUARO_DS4_EG_SHARE") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_EG_SHARE")) != 0;
         const Group& G = groups[(size_t) devs[(size_t) di].grp];
         if (!share || G.mem.size() < 2) return di;
         for (int m : G.mem)
@@ -23509,7 +23497,7 @@ struct Model::Impl {
     // (chunk, layer) (flow_next, fl_rows) as on one GPU.  Off: a group on the flow never skips, as before
     static bool yoco_tp() {
         static const bool on = [] {
-            const char* e = ds4_env("DS4_YOCO_TP");
+            const char* e = saguaro_env("DS4_YOCO_TP");
             return e != nullptr && std::atoi(e) != 0;
         }();
         return on;
@@ -23547,7 +23535,7 @@ struct Model::Impl {
         const bool tp = !one && !suffix && yoco_tp_group();   // (DS4_YOCO_TP: the flow too)
         // (DS4_YOCO_FLOW=1: a layer split of single-GPU layers on the flow skips too, the cut at a chunk's start as off
         //  the flow - flow_next / run_dev_chunks already leave out the skipped (chunk, layer)s)
-        static const bool yflow = std::getenv("DS4_YOCO_FLOW") != nullptr && std::atoi(std::getenv("DS4_YOCO_FLOW")) != 0;
+        static const bool yflow = std::getenv("SAGUARO_DS4_YOCO_FLOW") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_YOCO_FLOW")) != 0;
         bool split1 = yflow;
         for (int il = 0; il < g.nl && split1; ++il) split1 = L[(size_t) il].nm == 1;
         for (const auto& c : chunks)
@@ -23577,7 +23565,7 @@ struct Model::Impl {
     int yoco_keep(int yl) const {
         // (DS4_YOCO_KEEP=<rows>: fewer - DeepSeek's own serving replays the last 128 tokens through those layers
         //  (DeepInfer's "SWA bounded replay"), which shifts the answers a little; at least one window)
-        static const int keep_env = std::getenv("DS4_YOCO_KEEP") ? std::atoi(std::getenv("DS4_YOCO_KEEP")) : 0;
+        static const int keep_env = std::getenv("SAGUARO_DS4_YOCO_KEEP") ? std::atoi(std::getenv("SAGUARO_DS4_YOCO_KEEP")) : 0;
         return yl <= 0 ? 0
                : keep_env > 0 ? std::max(keep_env, g.win)
                : yoco_mode() == 2 ? g.win : (g.nl - yl) * (g.win - 1) + g.win;
@@ -23796,8 +23784,8 @@ struct Model::Impl {
         // DS4_READER: the run's device part beside the answers (the serve loop's gate out until the devices are done),
         // everything before and after it exclusive; the experts under its buffers held out for decode (rd_hold)
         // (one GPU with DS4_ENGRAM_PREFETCH: its EgPrefetch is one context - exclusive)
-        const bool eg_pf_one = devs.size() == 1 && std::getenv("DS4_ENGRAM_PREFETCH") != nullptr &&
-                               std::atoi(std::getenv("DS4_ENGRAM_PREFETCH")) > 0;
+        const bool eg_pf_one = devs.size() == 1 && std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH") != nullptr &&
+                               std::atoi(std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH")) > 0;
         const double rd_h0 = now_ms();
         const bool bgr = rd_ok && rd_release && rd_acquire && whole == nullptr && !logits_all && !lm && !prof_on &&
                          !eg_pf_one && !sqs.empty() && (!lent || rd_hold());
@@ -23819,12 +23807,12 @@ struct Model::Impl {
             }
         } lm_end_{this, lm};
         std::unique_ptr<EgPrefetch> prefetch;
-        static const int eg_prefetch_on = std::getenv("DS4_ENGRAM_PREFETCH") ?
-                                          std::max(0, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH"))) : 0;
-        static const int eg_zone_kb = std::getenv("DS4_EG_ZONE_KB") ?
-                                      std::max(0, std::atoi(std::getenv("DS4_EG_ZONE_KB"))) : 0;
-        static const int eg_prefetch_chunks = std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS") ?
-                                              std::max(-1, std::atoi(std::getenv("DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
+        static const int eg_prefetch_on = std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH") ?
+                                          std::max(0, std::atoi(std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH"))) : 0;
+        static const int eg_zone_kb = std::getenv("SAGUARO_DS4_EG_ZONE_KB") ?
+                                      std::max(0, std::atoi(std::getenv("SAGUARO_DS4_EG_ZONE_KB"))) : 0;
+        static const int eg_prefetch_chunks = std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH_CHUNKS") ?
+                                              std::max(-1, std::atoi(std::getenv("SAGUARO_DS4_ENGRAM_PREFETCH_CHUNKS"))) : -1;
         if (eg_prefetch_on && devs.size() == 1 && eg_cache.capacity() > 0) {
             std::vector<std::pair<int, int>> units;
             size_t lookups = 0;
@@ -23901,7 +23889,7 @@ struct Model::Impl {
             if (dense_units && !units.empty() && eg_ahead > 0 && window_lookups <= limit) {
                 prefetch.reset(new EgPrefetch(this, run, std::move(units), lm, eg_ahead));
                 eg_pf = prefetch.get();
-                if (o.verbose || std::getenv("DS4_EG_PROFILE"))
+                if (o.verbose || std::getenv("SAGUARO_DS4_EG_PROFILE"))
                     std::fprintf(stderr,
                                  "saguaro ds4: Engram prefetch: %s, %s, %zu units, chunk %d, ahead %d (%zu tokens max), "
                                  "live <= %zu / %zu rows, zone %d KiB, up to %.1f MiB scratch/layer\n",
@@ -24120,7 +24108,7 @@ struct Model::Impl {
             for (double& v : hprof_ms) v = 0;
             prof_chunk = false;
         }
-        if (o.verbose || std::getenv("DS4_FLOW_STATS") != nullptr) {
+        if (o.verbose || std::getenv("SAGUARO_DS4_FLOW_STATS") != nullptr) {
             const double ms = now_ms() - tl;
             for (size_t di = 0; di < chunks.size(); ++di) {
                 const Chunk& c = *chunks[di];
@@ -24426,7 +24414,7 @@ struct Model::Impl {
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         if (wplan.async) ep_window(T, wplan);                         // (DS4_EP)
-        static const bool prof_any_t = std::getenv("DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
+        static const bool prof_any_t = std::getenv("SAGUARO_DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
         prof_window = prof_on && (T == 1 || prof_any_t);
         prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
         n_logits = std::min(logits_rows, T);
@@ -25131,7 +25119,7 @@ struct Model::Impl {
     // the chunked prompt path for ERNIE-5.5: on unless DS4_ERNIE_CHUNKS=0 asks for windows (upstream's
     // "not in this build yet" note predates layer_chunk_ernie, which is in and dispatched)
     bool ernie_chunks() const {
-        static const bool on = std::getenv("DS4_ERNIE_CHUNKS") == nullptr || std::atoi(std::getenv("DS4_ERNIE_CHUNKS")) != 0;
+        static const bool on = std::getenv("SAGUARO_DS4_ERNIE_CHUNKS") == nullptr || std::atoi(std::getenv("SAGUARO_DS4_ERNIE_CHUNKS")) != 0;
         return on;   // (DS4_ERNIE_CHUNKS=0: prompts in windows)
     }
 
@@ -25184,7 +25172,7 @@ struct Model::Impl {
         }
     }
     bool ernie_rx_setup(std::string& err) {
-        const char* lib = std::getenv("DS4_ERNIE_RX");
+        const char* lib = std::getenv("SAGUARO_DS4_ERNIE_RX");
         if (lib == nullptr || !*lib) return true;
 #if defined(_WIN32)
         std::fprintf(stderr, "saguaro ds4: DS4_ERNIE_RX: Linux only - not used\n");
@@ -25200,8 +25188,8 @@ struct Model::Impl {
             rx_api = nullptr;
             return true;
         }
-        const int dev = std::getenv("DS4_ERNIE_RX_DEVICE") ? std::atoi(std::getenv("DS4_ERNIE_RX_DEVICE")) : 0;
-        const double mib = std::getenv("DS4_ERNIE_RX_MIB") ? std::atof(std::getenv("DS4_ERNIE_RX_MIB")) : 9216.0;
+        const int dev = std::getenv("SAGUARO_DS4_ERNIE_RX_DEVICE") ? std::atoi(std::getenv("SAGUARO_DS4_ERNIE_RX_DEVICE")) : 0;
+        const double mib = std::getenv("SAGUARO_DS4_ERNIE_RX_MIB") ? std::atof(std::getenv("SAGUARO_DS4_ERNIE_RX_MIB")) : 9216.0;
         const size_t budget = (size_t) (std::max(0.0, mib) * 1048576.0);
         const double t0 = now_ms();
         const std::vector<uint32_t>& pf = prof_load.empty() ? prof : prof_load;
@@ -25811,7 +25799,7 @@ struct Model::Impl {
         // (no synchronize here: the next layer's kernels go into the stream while these run.  h_part / h_x are written
         //  again only after the next layer's route has synchronized - its event follows this layer's copies in the
         //  stream; DS4_ERNIE_SYNC=1 waits here as before)
-        static const bool sync_each = std::getenv("DS4_ERNIE_SYNC") != nullptr && std::atoi(std::getenv("DS4_ERNIE_SYNC")) != 0;
+        static const bool sync_each = std::getenv("SAGUARO_DS4_ERNIE_SYNC") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_ERNIE_SYNC")) != 0;
         if (sync_each) CK(cudaStreamSynchronize(s));
         return true;
     }
@@ -26695,17 +26683,17 @@ struct Model::Impl {
     }
 
     void save_profile() const {
-        if (std::getenv("DS4_CPU_STATS") != nullptr && cpu_calls > 0)
+        if (std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr && cpu_calls > 0)
             std::fprintf(stderr, "CPU lane: %ld calls, %.2f experts and %.2f rows a call; per call: gate/up %.3f ms, "
                                  "bands %.3f, down %.3f, down bands %.3f\n", cpu_calls, (double) cpu_ents / cpu_calls,
                          (double) cpu_rows / cpu_calls, cpu_ph_ms[0] / cpu_calls, cpu_ph_ms[1] / cpu_calls,
                          cpu_ph_ms[2] / cpu_calls, cpu_ph_ms[3] / cpu_calls);
-        if (std::getenv("DS4_CPU_STATS") != nullptr && rc_ticks > 0)
+        if (std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr && rc_ticks > 0)
             std::fprintf(stderr, "recent slots: %lld ticks, %.3f ms a tick, %.2f fills started and %.2f mapped a tick, "
                                  "%.2f streamed experts landed a tick\n",
                          (long long) rc_ticks, rc_tick_ms / rc_ticks, (double) rc_fills_started / rc_ticks,
                          (double) rc_fills_done / rc_ticks, (double) rc_lands / rc_ticks);
-        if (std::getenv("DS4_CPU_STATS") != nullptr && cpu_calls > 0) {
+        if (std::getenv("SAGUARO_DS4_CPU_STATS") != nullptr && cpu_calls > 0) {
             const int thr = pools.empty() ? 1 : (int) (pools[0]->size() + (pools.size() > 1 ? pools[1]->size() : 0));
             for (int i = 0; i < 4; ++i)
                 std::fprintf(stderr, "  phase %d: %.1f jobs a call, %.1f us a job; the jobs' time %.0f%% of %d threads x the "
@@ -26970,7 +26958,7 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     if (p.chunk <= 0 || rel.empty() || rel.size() + 1 > (size_t) kSnapN || rel.front() <= 0 || rel.back() >= n - 1)
         return false;
     static const bool on = [] {
-        const char* v = Impl::ds4_env("DS4_MARKS_INSIDE");
+        const char* v = saguaro_env("DS4_MARKS_INSIDE");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on && p.inner_cost(n, rel) <= p.chunk;
@@ -27122,7 +27110,7 @@ void Model::el_give_back_surplus(bool idle) { p_->el_give_back_surplus(idle); }
 size_t Model::el_force_take(size_t mb) {
     size_t n = 0;
     if (p_->el == nullptr) return 0;
-    const char* hv = std::getenv("DS4_DBG_TAKE_HOLD");
+    const char* hv = std::getenv("SAGUARO_DS4_DBG_TAKE_HOLD");
     const bool hold = hv != nullptr && std::atoi(hv) != 0;
     if (hold) p_->el_hold_g.resize(p_->devs.size(), 0);
     for (size_t di = 0; di < p_->devs.size(); ++di) {

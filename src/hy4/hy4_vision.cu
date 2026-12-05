@@ -340,7 +340,7 @@ struct Vision::Impl {
     size_t host_b = 0, last_b = 0;
     bool last_lent = false;
     bool fp16 = false;   // FP16 GEMMs on HIP GPUs without hardware BF16 BLAS (gfx906/gfx10; HY4_VISION_FP16=0|1)
-    bool tf32 = std::getenv("HY4_VISION_F32") == nullptr;   // (attention's products in TF32; =1: plain F32)
+    bool tf32 = std::getenv("SAGUARO_HY4_VISION_F32") == nullptr;   // (attention's products in TF32; =1: plain F32)
     bool f16 = false;   // (HY4_VISION_F16=1: the BF16 GEMMs on FP16 tensor cores - see to16)
 
     ~Impl() {
@@ -442,7 +442,7 @@ struct Vision::Impl {
         dev = dev_;
         VK(cudaSetDevice(dev));
 #if !defined(MAYA_USE_HIP)
-        if (const char* fv = std::getenv("HY4_VISION_F16"); fv != nullptr && std::atoi(fv) != 0) {
+        if (const char* fv = std::getenv("SAGUARO_HY4_VISION_F16"); fv != nullptr && std::atoi(fv) != 0) {
             f16 = true;   // (the name this tree's T4 layout writes: no BF16 tensor cores before sm_80)
             std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");
         }
@@ -452,7 +452,7 @@ struct Vision::Impl {
             // itself on gfx906 / gfx10xx, where hipBLAS has no BF16 GemmEx (gfx1100 / gfx1151 / gfx1201 and
             // CDNA keep BF16)
             cudaDeviceProp pr{};
-            const char* fv = std::getenv("HY4_VISION_FP16");
+            const char* fv = std::getenv("SAGUARO_HY4_VISION_FP16");
             bool need_fp16 = false;
 #if defined(MAYA_USE_HIP)
             if (cudaGetDeviceProperties(&pr, dev) == cudaSuccess) {
@@ -463,7 +463,7 @@ struct Vision::Impl {
             (void) pr;
 #endif
             fp16 = fv != nullptr ? std::atoi(fv) != 0 : need_fp16;
-            if (need_fp16 && std::getenv("HY4_VISION_F32") == nullptr) tf32 = false;
+            if (need_fp16 && std::getenv("SAGUARO_HY4_VISION_F32") == nullptr) tf32 = false;
             // the line REPORT item 3 pins for this switch too, and gfx1030's auto (item 8) must show
             if (fp16 && !f16)
                 std::fprintf(stderr, "saguaro hy4: vision: GEMMs on FP16 tensor cores (BF16 -> FP16, exact in range)\n");

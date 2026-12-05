@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""tools/hy4/slot_keep_test.py - Hy4-Flash's saved conversations (HY4_SLOT_DIR; maya-mm3's SlotStore): a prompt
+"""tools/hy4/slot_keep_test.py - Hy4-Flash's saved conversations (SAGUARO_HY4_SLOT_DIR; maya-mm3's SlotStore): a prompt
 that does not continue the conversation in the model takes the saved one it does continue back, so A, B, A's next
 turn reads only the new tokens - and every answer is the one the conversation gives continued in place, with no
 switch.  Saved and taken back also under KV streaming (--kv-resident), KV spill (--kv-spill-res) and with the
@@ -9,12 +9,12 @@ MTP drafter loaded: the file holds the rows by position and the drafter's mark, 
                                        [--tp 2] [--kv-resident 8192] [--kv-spill-res 65536]
 
 tools/ds4/slot_keep_test.py's engine client and prompts (real text through the pack's tokenizer; greedy, spec=0 so
-the state's position is the answer's), with HY4_HOT=0 (the experts in VRAM do not move between requests: a placement
-moved by the answers before changes the last bits, switch or not) and HY4_ROUTE=lane (a start does not measure a
+the state's position is the answer's), with SAGUARO_HY4_HOT=0 (the experts in VRAM do not move between requests: a placement
+moved by the answers before changes the last bits, switch or not) and SAGUARO_HY4_ROUTE=lane (a start does not measure a
 prompt route of its own).  A continued turn is compared with the same turn continued in place - the same new tokens
 read in the same chunks - never with a read from token 0 (the chunks set a prompt's last bits).  Seven runs of
 `maya-hy4 --serve`:
-  in place  A, A's next turn, B, B's cut-back turn  the reference (no HY4_SLOT_DIR): each turn continues its own
+  in place  A, A's next turn, B, B's cut-back turn  the reference (no SAGUARO_HY4_SLOT_DIR): each turn continues its own
                                                      conversation in the caches
   in place  the same, a second process              the engine's run-to-run determinism (tensor parallel: a start's
                                                      plan can move the last bits - then the checks across processes
@@ -74,11 +74,11 @@ EXPECT: list[str] = []        # (lines the start must print: the layout under te
 
 
 def run(exe, gpus, pack, ctx, slots, keep, steps, max_new, slot_gb=None, extra_env=None):
-    env = {"HY4_HOT": "0", "HY4_ROUTE": "lane"}   # (the route pinned: a start does not measure its own)
+    env = {"SAGUARO_HY4_HOT": "0", "SAGUARO_HY4_ROUTE": "lane"}   # (the route pinned: a start does not measure its own)
     if keep:
-        env["HY4_SLOT_DIR"] = slots   # (naming the folder is the switch: without it nothing is saved)
+        env["SAGUARO_HY4_SLOT_DIR"] = slots   # (naming the folder is the switch: without it nothing is saved)
         if slot_gb is not None:
-            env["HY4_SLOT_GB"] = str(slot_gb)
+            env["SAGUARO_HY4_SLOT_GB"] = str(slot_gb)
     env.update(ENGINE_ENV)
     env.update(extra_env or {})
     args = [*(("--gpus", ",".join(str(g) for g in gpus)) if gpus else ()), "--pack", pack, "--max-context", str(ctx),
@@ -126,7 +126,7 @@ def main() -> int:
     ap.add_argument("--kv-resident", type=int, default=0,
                     help="KV streaming on with N positions of the indexed layers in VRAM (0: the start's own choice)")
     ap.add_argument("--kv-spill-res", type=int, default=0,
-                    help="with --kv-resident: KV spill on, N positions in RAM (HY4_KV_SPILL_RES), the rest on a drive")
+                    help="with --kv-resident: KV spill on, N positions in RAM (SAGUARO_HY4_KV_SPILL_RES), the rest on a drive")
     a_ = ap.parse_args()
     if a_.tp > 1:
         ENGINE_ARGS.extend(["--tp", str(a_.tp)])
@@ -137,7 +137,7 @@ def main() -> int:
         if a_.kv_spill_res > 0:
             spill_dir = tempfile.mkdtemp(prefix="hy4-spill-")
             ENGINE_ARGS.extend(["--kv-spill", "on", "--kv-spill-dir", spill_dir])
-            ENGINE_ENV["HY4_KV_SPILL_RES"] = str(a_.kv_spill_res)
+            ENGINE_ENV["SAGUARO_HY4_KV_SPILL_RES"] = str(a_.kv_spill_res)
             EXPECT.append("KV spill: the indexed layers' rows")
     if not os.path.exists(a_.exe):
         print(f"{a_.exe}: no engine - build it first", flush=True)

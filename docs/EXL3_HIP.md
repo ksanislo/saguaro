@@ -11,13 +11,13 @@ The EXL3 3.5bpw model has integer per-matrix K (3/4 for routed experts, 6 for mo
 ```sh
 python tools/ds4/pack.py --model /path/to/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw
 # After building the HIP engine; this starts its raw token-ID serving protocol.
-DS4_SPLIT=36,4 build-hip/saguaro-ds4 \
+SAGUARO_DS4_SPLIT=36,4 build-hip/saguaro-ds4 \
   --pack /path/to/DeepSeek-V4.1-Flash-1017-EXL3-3.5bpw/maya-ds4 \
   --gpus 0,1,2 --tp 2 --max-context 262144 --reserve-mib 2048 \
   --mmap-experts off --prefill-chunk 2048 --vision off --dspark none --serve
 ```
 
-The measured trial also enabled `DS4_SKIP_UNPICKED=1` from separate PR #297; this kernel change does not include or require that optimization to compile.
+The measured trial also enabled `SAGUARO_DS4_SKIP_UNPICKED=1` from separate PR #297; this kernel change does not include or require that optimization to compile.
 
 ## Validation
 
@@ -33,7 +33,7 @@ Full-model smoke tests produced coherent answers with short and fresh 1K-token p
 
 ## Practical setup measurements
 
-Hardware: Ryzen 9950X, 256 GB RAM, two Radeon AI PRO R9700 32 GB cards plus a 16 GB RX 9070-family card, ROCm 7.14.1. TP2 pair plus singleton, `DS4_SPLIT=36,4`, context 262144, explicit RAM experts, reserve 2048 MiB. DSpark/profiling/flow-TP off.
+Hardware: Ryzen 9950X, 256 GB RAM, two Radeon AI PRO R9700 32 GB cards plus a 16 GB RX 9070-family card, ROCm 7.14.1. TP2 pair plus singleton, `SAGUARO_DS4_SPLIT=36,4`, context 262144, explicit RAM experts, reserve 2048 MiB. DSpark/profiling/flow-TP off.
 
 | Fresh prompt | Previous Q8 setup | EXL3 setup |
 | --- | --- | --- |

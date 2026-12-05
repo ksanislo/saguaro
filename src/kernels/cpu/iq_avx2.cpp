@@ -425,7 +425,7 @@ bool iq1m_pdep() {
         const unsigned family = ((r[0] >> 8) & 15) + ((r[0] >> 20) & 255);
         cpuid0(7, r);
         if (((r[1] >> 8) & 1) == 0) return false;
-        if (const char* v = std::getenv("DS4_IQ1M_PDEP")) return std::atoi(v) != 0;
+        if (const char* v = std::getenv("SAGUARO_DS4_IQ1M_PDEP")) return std::atoi(v) != 0;
         return !amd || family >= 0x19;
     }();
     return pd;

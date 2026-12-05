@@ -7,7 +7,7 @@ What a test copy is (the same surgery tools/card_tests/layer_pause.sh does with 
   * its OWN engine log - cfg["log"] moves under the out folder, so the engine's stderr never lands in the
     install's own log (the card box's live model keeps its file);
   * its OWN session / slot folder - a --session-dir in args (QFN) or the family's slot-dir env
-    (HY4_SLOT_DIR, SAGUARO_MM3_SLOT_DIR, SAGUARO_IK2_SLOT_DIR, SAGUARO_DS4_SLOT_DIR) moves under the out
+    (SAGUARO_HY4_SLOT_DIR, SAGUARO_MM3_SLOT_DIR, SAGUARO_IK2_SLOT_DIR, SAGUARO_DS4_SLOT_DIR) moves under the out
     folder too, so the check never reads or writes the live box's saved conversations;
   * NO api_key - the readiness poll and the requests send none;
   * the port on the command line (--port), not only in the config.
@@ -47,7 +47,7 @@ ROOT = Path(__file__).resolve().parents[2]
 
 # the family's saved-conversation folder, by engine (src/hy4/hy4_main.cpp, src/mm3/mm3_main.cpp,
 # src/ik2/ik2_main.cu, src/ds4/ds4_main.cpp); QFN takes a --session-dir argument instead.
-SLOT_ENV = {"hy4": "HY4_SLOT_DIR", "minimax": "SAGUARO_MM3_SLOT_DIR", "ik2": "SAGUARO_IK2_SLOT_DIR",
+SLOT_ENV = {"hy4": "SAGUARO_HY4_SLOT_DIR", "minimax": "SAGUARO_MM3_SLOT_DIR", "ik2": "SAGUARO_IK2_SLOT_DIR",
             "deepseek": "SAGUARO_DS4_SLOT_DIR"}
 
 # the turn-end marker each family answers with (serve/server.py's stop lists): the text that must NOT

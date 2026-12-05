@@ -23,7 +23,7 @@ for name, n in (("short", 0), ("10k", 10000), ("60k", 60000)):
     (out / f"{name}.ids").write_text(",".join(map(str, ids)))
     print(name, len(ids))
 
-# varied short requests (HY4_HOT's learning, drafting's acceptance): code, prose, reasoning, a list, another language
+# varied short requests (SAGUARO_HY4_HOT's learning, drafting's acceptance): code, prose, reasoning, a list, another language
 VARIED = ("Write a Python function that parses an ISO 8601 date string without using datetime, with tests.",
           "Explain to a new sysadmin how TCP congestion control works, in plain paragraphs.",
           "A farmer has 17 sheep, sells 5, buys 9, and loses a third of the flock to a storm. Reason step by step: how many remain?",

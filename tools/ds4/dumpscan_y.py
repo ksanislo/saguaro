@@ -1,4 +1,4 @@
-"""dumpscan_y.py DUMP_Y DUMP_R --pos P [--layers a-b] - one run's expert set rows (DS4_DUMP_Y, DS4_DUMP_R): position
+"""dumpscan_y.py DUMP_Y DUMP_R --pos P [--layers a-b] - one run's expert set rows (SAGUARO_DS4_DUMP_Y, SAGUARO_DS4_DUMP_R): position
 P's rows a layer - its experts, their rows and P's place in them, |h| and |y| against the layer's median row."""
 import argparse
 import sys

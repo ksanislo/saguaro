@@ -167,7 +167,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_GLM_SPEC_FOLLOW_SAVE` | off | `--spec-follow-save PATH`: each request's decoded token ids are written to that file - the continuation `SAGUARO_GLM_SPEC_FOLLOW` reads |
 | `SAGUARO_GLM_SERVICE_IDLE_MS` | 200 | the engine's tier threads (one per GPU) spin while a decode routes experts and sleep after this long without one, so an idle engine uses ~1% of a core instead of one core per GPU; `0` = spin always |
 | `SAGUARO_GLM_SERVICE_DEEP_S` | 60 | after this many seconds without a request the tier threads sleep on a gate (`SAGUARO_GLM_SERVICE_DEEP_MS`, 100, at a time) instead of waking 500 times a second; the next request's line wakes them at once, so the first token waits for nothing. `0` = never |
-| `SAGUARO_DS4_CPU_PREPARE_ROWS` | off | `1`: at DeepSeek GGUF load, before CPU-lane tuning, run the existing guarded one-token and multi-token row selection/parity checks for each distinct gate/up or down format with experts outside VRAM. IQ1_S also prepares its native multi-token fallback, since the one-GPU plan can later disable its own rows. This moves first-use checks to startup; it keeps the same numerical checks and fallback decisions. Unset or any value other than exactly `1` keeps lazy checks. `DS4_CPU_PREPARE_ROWS` and `SAGUARO_DS4_CPU_PREPARE_ROWS` are aliases (the `SAGUARO_` name is read first). Adds startup work; no steady-state speedup is claimed. Builds with `SAGUARO_NATIVE_EXPERTS=OFF` keep a no-op stub. |
+| `SAGUARO_DS4_CPU_PREPARE_ROWS` | off | `1`: at DeepSeek GGUF load, before CPU-lane tuning, run the existing guarded one-token and multi-token row selection/parity checks for each distinct gate/up or down format with experts outside VRAM. IQ1_S also prepares its native multi-token fallback, since the one-GPU plan can later disable its own rows. This moves first-use checks to startup; it keeps the same numerical checks and fallback decisions. Unset or any value other than exactly `1` keeps lazy checks. Adds startup work; no steady-state speedup is claimed. Builds with `SAGUARO_NATIVE_EXPERTS=OFF` keep a no-op stub. |
 | `SAGUARO_DS4_SERVICE_IDLE_MS` | 200 | DeepSeek's CPU-lane thread: the same stages as `SAGUARO_GLM_SERVICE_IDLE_MS` (spin through a decode, then sleeps of 0.1 ms, 2 ms), where it used to wake every 20 µs for ever; `0` = the old behaviour |
 | `SAGUARO_DS4_SERVICE_DEEP_S` | 60 | DeepSeek's CPU-lane thread after this many seconds without a request: it sleeps on the gate (`SAGUARO_DS4_SERVICE_DEEP_MS`, 100, at a time) until the next request's line; `0` = never |
 | `SAGUARO_GLM_PREFILL_CPU` | on | prompts: the least routed RAM-tier experts are computed on the CPU while the GPU loads the rest over PCIe, the split balanced each layer so both finish together; `0` = off. `SAGUARO_GLM_PREFILL_CPU_ROW_MS` fixes the CPU cost of a row it plans with (default: learned) |
@@ -578,7 +578,7 @@ Only the DeepSeek engine (saguaro-ds4) reports them (`GEN ... logprobs=<n>`: an 
 ...` line after each token's `T` line; its start says `INFO logprobs=20`). A request without them decodes exactly as
 before - no device work, no extra wait; one that asks costs a kernel over the token's logit row (the window's rows with
 drafts) and a small copy a step. Another engine (GLM, MiniMax) answers a request that asks with a 400.
-`SAGUARO_DS4_LOGPROBS_CHECK=1` (tests, off by default; `DS4_LOGPROBS_CHECK` too) also computes each row on the host from its
+`SAGUARO_DS4_LOGPROBS_CHECK=1` (tests, off by default) also computes each row on the host from its
 logits and logs every row that differs by more than 1e-4, and a count every 256 rows.
 
 ## The loop guard
@@ -719,7 +719,7 @@ context shares the memory beside the model among the N conversations.
   every answer is the one it gets alone (the same checks as above, with pieces). A prompt with pictures is read whole.
   A prompt read alone - no other prompt being read, no answer running - goes in one run, the pipeline full, until a
   request comes: the run then ends at the next chunk every stage reaches and the pieces start. A long prompt's skip
-  (`DS4_YOCO`) counts its kept rows from the prompt's end, not each piece's, so a piece before them reads only the
+  (`SAGUARO_DS4_YOCO`) counts its kept rows from the prompt's end, not each piece's, so a piece before them reads only the
   layers up to the skip, as in the read whole. `SAGUARO_DS4_READ_PIECE=<n>` makes a piece n chunks a stage (1), and
   `SAGUARO_DS4_READ_ROUNDS=<n>` lets the running answers write n tokens each between two pieces (1), `SAGUARO_DS4_READ_PIECE_TOKENS=<n>` makes
   a piece n tokens instead (below a chunk a stage too: each piece then its own run through the stages; opt-in, to
@@ -780,10 +780,10 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
-| `DS4_MV_ROWS` | 2 | (environment) the dense low-bit GEMVs (a GGUF's Q5_K / Q6_K / i-quant matrices) at 2 to 16 activations - a multi step's rows, a verify window's: rows a warp (1, 2 or 4), each activation sub-block loaded and summed once for them; the same bits at any value. One activation keeps one row a warp. 4 x T4, `--parallel 4`, 4 x 48 tokens: 22.6 -> 28.8 tok/s in all (the step's dense GEMVs 69 -> 26 ms) |
-| `DS4_MC_COUNTS` | unset | (environment, tests) `--multi-check` then times the first c conversations together for each c listed (`2,3`), fresh from their prompts: one load gives the step's speed at every count |
-| `DS4_MV_PACK` | on | (environment) the same GEMVs at 2 to 16 activations: 2 / 4 / 8 / 16 columns as the activations need (was 4 or 16), and a warp's R x columns sums reduced together - half the shuffles a level while pairs remain, each sum still `warp_sum`'s order, so the same bits. `0`: as before. T4, Q5_K, one layer's GEMVs (ds4_gguf_test --bench-mvq): 2 activations 467 -> 447 us, 4: 572 -> 532, 8: 1197 -> 858. 4 x T4, `--parallel 4`, 4 x 48 tokens, A B B A: 27.1 / 28.1 -> 28.3 / 28.3 tok/s together |
-| `DS4_Q8_ROWS` | on | (environment) a GGUF's dense Q8_0 matrices (`kFmtQ8_0`: attention, shared experts, output of quants that keep them Q8_0) at 2 to 16 activations: `DS4_MV_ROWS` rows a warp, each activation block loaded once for them, and with `DS4_MV_PACK` the sums reduced together; a row a warp at up to 4 activations where every row is longer than 4096 (slower there on a T4). The same bits; `0`: a row a warp, as before. One activation is unchanged (256-299 GB/s on the T4). T4, one layer's GEMVs as Q8_0 (`ds4_gguf_test --bench-mvq 8`): 4 activations 714 -> 670 us, 8: 1237 -> 830 |
+| `SAGUARO_DS4_MV_ROWS` | 2 | (environment) the dense low-bit GEMVs (a GGUF's Q5_K / Q6_K / i-quant matrices) at 2 to 16 activations - a multi step's rows, a verify window's: rows a warp (1, 2 or 4), each activation sub-block loaded and summed once for them; the same bits at any value. One activation keeps one row a warp. 4 x T4, `--parallel 4`, 4 x 48 tokens: 22.6 -> 28.8 tok/s in all (the step's dense GEMVs 69 -> 26 ms) |
+| `SAGUARO_DS4_MC_COUNTS` | unset | (environment, tests) `--multi-check` then times the first c conversations together for each c listed (`2,3`), fresh from their prompts: one load gives the step's speed at every count |
+| `SAGUARO_DS4_MV_PACK` | on | (environment) the same GEMVs at 2 to 16 activations: 2 / 4 / 8 / 16 columns as the activations need (was 4 or 16), and a warp's R x columns sums reduced together - half the shuffles a level while pairs remain, each sum still `warp_sum`'s order, so the same bits. `0`: as before. T4, Q5_K, one layer's GEMVs (ds4_gguf_test --bench-mvq): 2 activations 467 -> 447 us, 4: 572 -> 532, 8: 1197 -> 858. 4 x T4, `--parallel 4`, 4 x 48 tokens, A B B A: 27.1 / 28.1 -> 28.3 / 28.3 tok/s together |
+| `SAGUARO_DS4_Q8_ROWS` | on | (environment) a GGUF's dense Q8_0 matrices (`kFmtQ8_0`: attention, shared experts, output of quants that keep them Q8_0) at 2 to 16 activations: `SAGUARO_DS4_MV_ROWS` rows a warp, each activation block loaded once for them, and with `SAGUARO_DS4_MV_PACK` the sums reduced together; a row a warp at up to 4 activations where every row is longer than 4096 (slower there on a T4). The same bits; `0`: a row a warp, as before. One activation is unchanged (256-299 GB/s on the T4). T4, one layer's GEMVs as Q8_0 (`ds4_gguf_test --bench-mvq 8`): 4 activations 714 -> 670 us, 8: 1237 -> 830 |
 
 #### Pieces, restore points and the parts check
 
@@ -795,17 +795,17 @@ a read up to it leaves. Between two points a long prompt's skip still counts fro
 reads a prompt in one run and again in parts of one chunk of that run's own plan, and compares the two bit for bit,
 with both reads' waits for Engram rows; the other conversation's tokens against its own alone are informational. In
 that check, where the GPUs lend the prompt's buffers their expert slots (a GGUF's experts read in place), the room stays
-lent from one part to the next (`DS4_PROMPT_KEEP_LEND=0`: handed back after every part), and a part's first chunk's
-Engram rows are read while the part before it runs (`DS4_PROMPT_EG_AHEAD=0`: when the part starts). The server does
+lent from one part to the next (`SAGUARO_DS4_PROMPT_KEEP_LEND=0`: handed back after every part), and a part's first chunk's
+Engram rows are read while the part before it runs (`SAGUARO_DS4_PROMPT_EG_AHEAD=0`: when the part starts). The server does
 not read prompts this way: its pieces are the scheduler's above.
 
-`DS4_ENGRAM_THREADS` sets how many threads read a prompt's Engram rows. Rows that are not in the page cache come from
+`SAGUARO_DS4_ENGRAM_THREADS` sets how many threads read a prompt's Engram rows. Rows that are not in the page cache come from
 the SSD, and the threads are its queue: on Linux the default is twice the hardware threads, at least 16 and at most 64
 (a 16-thread host read real-text prompts about 21 % faster with 32 threads than with 8); on Windows 64. Rows already
 in RAM need few threads, so it matters most for Engram tables on an SSD.
 
 A prompt of one chunk (up to `--prefill-chunk` tokens: every short follow-up read) waits for all its Engram rows - both
-tables, about 35 rows a token past the row cache - before its first layer runs. `DS4_EG_LATE=1` starts the layers at
+tables, about 35 rows a token past the row cache - before its first layer runs. `SAGUARO_DS4_EG_LATE=1` starts the layers at
 once: the reader puts each table's rows out as soon as they are read, the first Engram layer's table first, and each
 Engram layer waits for its own. The layers before an Engram layer run while its rows are read, and the second table's
 rows arrive behind the layers in between. The same rows go in, so the answers are bit for bit the same; it pays where
@@ -917,7 +917,7 @@ predicted faster; reads of at least 2,048 new tokens use flow when that path is 
 This learning is automatic. `./saguaro.sh --calibrate` separately tunes GPU grouping and CPU threads under the config's
 memory policy. The Models page's **Experts VRAM does not hold** choice remains unchanged: **Auto** copies them when
 they fit, **From the files** leaves them file-backed, and **In RAM** copies as many as the budget permits.
-`DS4_PATH_PICK=0` is a diagnostic override that selects flow and skips the startup path calibration. It is not needed
+`SAGUARO_DS4_PATH_PICK=0` is a diagnostic override that selects flow and skips the startup path calibration. It is not needed
 to enable size-local feedback, and it is not a universal tuning recommendation.
 
 ## DeepSeek: the PCIe lane
@@ -944,7 +944,7 @@ and several GPUs keep v1.1.27's path unless the settings below are set to 1, and
 it took; on Windows the copies are pinned by need, see `SAGUARO_DS4_PIN_BY_NEED`), and only where experts actually stream from RAM (v1.1.30, #496: the start's timing finds that streaming beats
 the CPU lane for some number of a token's experts; where the CPU lane is as fast - a large GPU beside many cores - the
 path ends after the timing, and from the next start on it is off from the beginning, its VRAM left to experts, while
-`lane-times.txt` keeps that verdict; delete the file to measure again; `DS4_STREAM_WIN=0 DS4_LAND=0 DS4_STREAM_ZC=0`
+`lane-times.txt` keeps that verdict; delete the file to measure again; `SAGUARO_DS4_STREAM_WIN=0 SAGUARO_DS4_LAND=0 SAGUARO_DS4_STREAM_ZC=0`
 keep v1.1.27's path anyway): where the CPU lane's experts are copied into RAM (`--mmap-experts auto` when they all fit, or `off`) on one
 NUMA node, the copies are pinned and mapped, and the GPU pulls a streamed expert straight from
 its copy: it is no longer read into the pinned staging first, so it crosses the RAM once instead of three times and
@@ -960,27 +960,21 @@ experts left in the files); all 101 GB of copies pinned in 3.3 s.
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_STREAM` | on (1) | `0`: every expert VRAM does not hold on the CPU, as before |
-| `DS4_STREAM_TOKEN_AB` | on (1) | `0`: the per-layer check alone decides, as in v1.1.24 |
-| `DS4_STREAM_ZC` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: copied experts pass the pinned staging, as before (the GPU does not pull them in place) |
-| `DS4_STREAM_ZC_ALL` | off (0) | with `DS4_STREAM_ZC=1` and the baseline PCIe lane allowed: after an expert copy is actually pinned, an ordinary one-token route whose picks all have pinned, device-readable copies streams every non-VRAM pick instead of using the measured split. It never overrides a persisted device `lane=off` or changes pre-placement allocation; without usable ZC it is inert. Uncovered routes, the CPU-only/fallback A/B arms, and DSpark verify-window eligibility stay as before; the device-lane decision these flags make is not persisted |
-| `DS4_STREAM_ZC_NOWAIT` | off (0) | with `DS4_STREAM_ZC_ALL` active: an ordinary one-token layer whose every possible non-VRAM expert has a pinned copy skips the empty CPU response and its wait. Partial layer coverage, the whole-step CPU A/B arm, forced routes, helpers, tensor-parallel/drafter layers, skip policies, and DSpark windows keep the original behavior; without active ZC-all this setting is inert |
-| `DS4_STREAM_WIN` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: verify windows do not stream (a single token's experts only, as before) |
-| `DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
+| `SAGUARO_DS4_STREAM_TOKEN_AB` | on (1) | `0`: the per-layer check alone decides, as in v1.1.24 |
+| `SAGUARO_DS4_STREAM_ZC` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: copied experts pass the pinned staging, as before (the GPU does not pull them in place) |
+| `SAGUARO_DS4_STREAM_ZC_ALL` | off (0) | with `SAGUARO_DS4_STREAM_ZC=1` and the baseline PCIe lane allowed: after an expert copy is actually pinned, an ordinary one-token route whose picks all have pinned, device-readable copies streams every non-VRAM pick instead of using the measured split. It never overrides a persisted device `lane=off` or changes pre-placement allocation; without usable ZC it is inert. Uncovered routes, the CPU-only/fallback A/B arms, and DSpark verify-window eligibility stay as before; the device-lane decision these flags make is not persisted |
+| `SAGUARO_DS4_STREAM_ZC_NOWAIT` | off (0) | with `SAGUARO_DS4_STREAM_ZC_ALL` active: an ordinary one-token layer whose every possible non-VRAM expert has a pinned copy skips the empty CPU response and its wait. Partial layer coverage, the whole-step CPU A/B arm, forced routes, helpers, tensor-parallel/drafter layers, skip policies, and DSpark windows keep the original behavior; without active ZC-all this setting is inert |
+| `SAGUARO_DS4_STREAM_WIN` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: verify windows do not stream (a single token's experts only, as before) |
+| `SAGUARO_DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
 | `SAGUARO_DS4_STREAM_SHARED` | off (0) | opt-in until the cards measure it: a verify window streams the experts its tokens *share* in place of the split its cost model picks - the experts `N` or more of the window's tokens route to go to the GPU (most-shared first, `DS4_STREAM_SLOTS` at most), the single-use ones stay on the CPU lane. `1`: the rule at `N=2`; 2-16 set `N`. `DS4_STREAM_SHARED=1` works too. The engine logs the rule's counters, with the windows' tokens-per-expert histogram (`DS4_STREAM_SHARED ... verify windows: windows=.. streamed=.. tokens 1:.. 2:..`) |
-| `SAGUARO_DS4_EP` | off (0) | `1`: static expert-parallel decode - each card of a same-socket pair keeps a pool of its partner's layers' hottest CPU-lane experts and computes them for it on async decode windows (GGUF MXFP4 packs; refuses the helper GPU, `DS4_RECENT`, `DS4_TP_GGUF_UNEVEN`, sync decode). 4x T4: decode solo 12 -> 23 tok/s, 4 chats 16.9 -> 31, a 32K read ~5 % slower. Turns `SAGUARO_DS4_MODULE_WARM` on |
-| `SAGUARO_DS4_EP_SHARE` | 0.5 | with `SAGUARO_DS4_EP`: the share of each card's expert room given to the partner's experts (0.05 .. 0.95) |
-| `SAGUARO_DS4_EP_PAIRS` | `0:1,2:3` | with `SAGUARO_DS4_EP`: the card pairs (CUDA ids) |
-| `SAGUARO_DS4_EP_DEBUG` | off | with `SAGUARO_DS4_EP`: a stall report naming the oldest unanswered partner job |
-| `SAGUARO_DS4_MODULE_WARM` | off (on with `SAGUARO_DS4_EP`) | lazy CUDA module loading with every kernel of the binary loaded at each device's start (more expert room than EAGER, no first-launch stalls); `SAGUARO_DS4_MODULE_WARM_SKIP` = comma-separated kernel-name parts to leave lazy, `SAGUARO_DS4_MODULE_WARM_MB` = the VRAM kept for kernels still loaded later (cuBLAS's) |
-| `SAGUARO_DS4_READ_GROUP` | off | `<chunks>`: the single-GPU layer-major prompt read runs in groups of that many consecutive chunks - one group's activations held in host RAM instead of every chunk's (same answer for any size); one INFO line at the first read says whether it engaged |
-| `DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
-| `DS4_RECENT` | 32 (a GGUF: with `DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
-| `DS4_ERNIE_CHUNKS` | on (1) | ERNIE-5.5-Flash ([ERNIE55.md](ERNIE55.md)): `0` reads prompts in windows of 16 instead of the chunked prompt path (much slower; for comparisons) |
-| `DS4_ERNIE_HEAD_Q8` | on (1) | ERNIE-5.5-Flash: the BF16 head held as Q8_0 at load (half its 1.65 GB: the VRAM a 128K context's chunked prompts need on a 12 GB card, and 0.8 GB less read a token); `0` keeps BF16 |
-| `DS4_ERNIE_SYNC` | off (0) | ERNIE-5.5-Flash: `1` waits for the GPU at each decoded layer's end (as before; a check) |
-| `DS4_ERNIE_RX` | unset | ERNIE-5.5-Flash, Linux, opt-in: the path of `libmaya_ds4_ernie_rx.so` (`tools/ds4/build_ernie_rx.sh`, an AMD card's HIP build of the expert kernels): the card computes the CPU lane's most-routed experts for a decoded token, beside the lane (measured: an RX 6700 10 GB beside an RTX 5070 takes 2977 experts - 44% of the profile's picks, 9.7 GB - and decode goes 17.3-20.4 -> 20.4-21.5 tok/s; [ERNIE55.md](ERNIE55.md#an-amd-card-beside-the-nvidia-one-linux)) |
-| `DS4_ERNIE_RX_DEVICE` | 0 | its HIP ordinal |
-| `DS4_ERNIE_RX_MIB` | 9216 | its experts' budget on the card (MiB) |
+| `SAGUARO_DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
+| `SAGUARO_DS4_RECENT` | 32 (a GGUF: with `SAGUARO_DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
+| `SAGUARO_DS4_ERNIE_CHUNKS` | on (1) | ERNIE-5.5-Flash ([ERNIE55.md](ERNIE55.md)): `0` reads prompts in windows of 16 instead of the chunked prompt path (much slower; for comparisons) |
+| `SAGUARO_DS4_ERNIE_HEAD_Q8` | on (1) | ERNIE-5.5-Flash: the BF16 head held as Q8_0 at load (half its 1.65 GB: the VRAM a 128K context's chunked prompts need on a 12 GB card, and 0.8 GB less read a token); `0` keeps BF16 |
+| `SAGUARO_DS4_ERNIE_SYNC` | off (0) | ERNIE-5.5-Flash: `1` waits for the GPU at each decoded layer's end (as before; a check) |
+| `SAGUARO_DS4_ERNIE_RX` | unset | ERNIE-5.5-Flash, Linux, opt-in: the path of `libmaya_ds4_ernie_rx.so` (`tools/ds4/build_ernie_rx.sh`, an AMD card's HIP build of the expert kernels): the card computes the CPU lane's most-routed experts for a decoded token, beside the lane (measured: an RX 6700 10 GB beside an RTX 5070 takes 2977 experts - 44% of the profile's picks, 9.7 GB - and decode goes 17.3-20.4 -> 20.4-21.5 tok/s; [ERNIE55.md](ERNIE55.md#an-amd-card-beside-the-nvidia-one-linux)) |
+| `SAGUARO_DS4_ERNIE_RX_DEVICE` | 0 | its HIP ordinal |
+| `SAGUARO_DS4_ERNIE_RX_MIB` | 9216 | its experts' budget on the card (MiB) |
 | `SAGUARO_DS4_PIN_BY_NEED` | off (0); on for Windows' one-GPU path | where the system cannot lock every expert copied into RAM for the GPU (Windows locks about half the RAM): `1` pins them a layer at a time, the layers whose copies the routing profile uses most first, until a pin fails or `SAGUARO_DS4_PIN_GB` is reached; the GPU pulls those in place, the rest go through the staging. Without it a pin that fails leaves every copy to the staging (an RTX 3090, Maya-XS, 101 GB of copies held to 50 GB pinned: decode 16.3 -> 20.3 tokens/s; all of them pinned: 29.0). A GPU that does not address registered memory at its host address (Windows' WDDM) takes its mapped address, with one GPU |
 | `SAGUARO_DS4_PIN_GB` | 0 (no cap) | with `SAGUARO_DS4_PIN_BY_NEED`: pin at most this many GB of the copies |
 
@@ -996,12 +990,12 @@ tokens/s.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_COPY_PIN` | on (several GPUs, copies in RAM, chunked prompts) | `0`: the copies are not pinned; the prompt path stages every expert through the CPU, as before |
-| `DS4_FLOW_DIRECT` | off (0) | `1`: on the flow (a GGUF's prompt path), a pinned copy is DMA'd in place from its NUMA parts, as off the flow, instead of copied by the readers into staging first - the same bytes, the same results. 4x T4, a 28K read: the readers' copies held the stream to ~1.7 GB/s a GPU. With `DS4_YOCO_FLOW=1 DS4_COMBINE_ROWS=1` (4x T4, GSQ IQ2_XS, `DS4_RING_MB=390`, A B B A): 28K 88.4 -> 66.0 s, 100K 239.3 -> 183.2 s (opt-in until measured more widely) |
-| `DS4_COMBINE_ROWS` | off (0) | `1`: a prompt chunk's expert outputs added over the set's own tokens, not every token of the chunk - the same sums in the same order; a small prompt ring (one expert a batch) paid ~8 s of combines in a 28K read on a T4 |
+| `SAGUARO_DS4_COPY_PIN` | on (several GPUs, copies in RAM, chunked prompts) | `0`: the copies are not pinned; the prompt path stages every expert through the CPU, as before |
+| `SAGUARO_DS4_FLOW_DIRECT` | off (0) | `1`: on the flow (a GGUF's prompt path), a pinned copy is DMA'd in place from its NUMA parts, as off the flow, instead of copied by the readers into staging first - the same bytes, the same results. 4x T4, a 28K read: the readers' copies held the stream to ~1.7 GB/s a GPU. With `SAGUARO_DS4_YOCO_FLOW=1 SAGUARO_DS4_COMBINE_ROWS=1` (4x T4, GSQ IQ2_XS, `SAGUARO_DS4_RING_MB=390`, A B B A): 28K 88.4 -> 66.0 s, 100K 239.3 -> 183.2 s (opt-in until measured more widely) |
+| `SAGUARO_DS4_COMBINE_ROWS` | off (0) | `1`: a prompt chunk's expert outputs added over the set's own tokens, not every token of the chunk - the same sums in the same order; a small prompt ring (one expert a batch) paid ~8 s of combines in a 28K read on a T4 |
 | `SAGUARO_DS4_PIN_LAST` | on with NVIDIA on Windows, else off | `1`: the copies are pinned at the end of the load, after the engine's own pinned buffers (prompt staging, the CPU lane's rings), and only while `SAGUARO_DS4_PIN_ROOM_GB` more can still be locked - else they stay unpinned and the prompt path stages them, as when the pin fails. Windows caps what one process may lock; pinning 131.8 GB of copies on a 160 GB PC left too little for the staging and the start failed (#589). `0`: pinned as the experts are copied, as on Linux |
 | `SAGUARO_DS4_PIN_ROOM_GB` | 1 | with `SAGUARO_DS4_PIN_LAST`: the room left lockable for what the engine pins later |
-| `DS4_COPY_FAIR` | on (with RAM copies) | `0`: the copy budget takes the experts in one global most-routed order, as before. On: each layer's most-routed experts interleave round-robin, so the budget covers every layer once before it deepens any - a token crosses every layer, and a colder layer with no copied expert at all disk-reads on each of its picks (measured on 2x RTX 3080 + 96 GB RAM, a 155 GB GGUF with 61% of the CPU-lane experts copied: long generations about 3x faster with the fair interleave than over the global order). |
+| `SAGUARO_DS4_COPY_FAIR` | on (with RAM copies) | `0`: the copy budget takes the experts in one global most-routed order, as before. On: each layer's most-routed experts interleave round-robin, so the budget covers every layer once before it deepens any - a token crosses every layer, and a colder layer with no copied expert at all disk-reads on each of its picks (measured on 2x RTX 3080 + 96 GB RAM, a 155 GB GGUF with 61% of the CPU-lane experts copied: long generations about 3x faster with the fair interleave than over the global order). |
 
 ## DeepSeek: long prompts read without the second half's work
 
@@ -1016,11 +1010,11 @@ that. It applies to prompts of ~3,700 new tokens or more, on one GPU (several GP
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_PROMPT_SKIP` | on (1) | `0`: every layer on every token of a prompt, as before; `2`: DeepSeek's own (the last 128 tokens only) |
-| `DS4_YOCO_FLOW` | off (0) | `1`: a layer split of single-GPU layers on the flow takes the skip too (the cut at a chunk's start, as off the flow); without it a split on the flow reads every layer on every row unless the layers from the skip on share one GPU |
-| `SAGUARO_DS4_YOCO_TP` | off | `1`: the skip also for one tensor-parallel group that holds every layer and reads its prompts on the flow (`DS4_FLOW_TP=1`), its rows cut anywhere in a chunk as on one GPU (off the flow a group skips already) |
+| `SAGUARO_DS4_YOCO_FLOW` | off (0) | `1`: a layer split of single-GPU layers on the flow takes the skip too (the cut at a chunk's start, as off the flow); without it a split on the flow reads every layer on every row unless the layers from the skip on share one GPU |
+| `SAGUARO_DS4_YOCO_TP` | off | `1`: the skip also for one tensor-parallel group that holds every layer and reads its prompts on the flow (`SAGUARO_DS4_FLOW_TP=1`), its rows cut anywhere in a chunk as on one GPU (off the flow a group skips already) |
 | `SAGUARO_DS4_DSPARK_CUM` | 0.5 | DSpark drafting: a draft is verified only while the chance that it and every draft before it are kept (the product of their confidences) stays at least this, so a window whose later drafts would likely be lost is not verified whole. The same tokens; a Radeon 8065S with Maya-S decoded 12.04 -> 12.82 tok/s (+6.5%). `0` = off (only each draft's own floor, `--dspark-conf`); a request's `strata_tune` `spec_cum` sets it for that request |
-| `SAGUARO_DS4_DRAFT_COST` | off (0) | opt-in until measured on GPUs. `1`: DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The same tokens: every draft is still verified, only how many are verified changes. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (DS4_DRAFT_COST)`); `DS4_DRAFT_COST=1` works too |
-| `DS4_DSPARK_LAZY` | on (1) | DSpark drafting: the drafter's head, markov steps and confidences run only for the rows the round's cut (`--dspark-conf`, `SAGUARO_DS4_DSPARK_CUM`, `DS4_DSPARK_MAX`) can still keep, in up to three steps, the cut checked on the host after each; a head on one device only (a tensor-parallel head group and `DS4_DSPARK_DUMP` run every row). The same drafts and tokens. `0`: every row, as before |
+| `SAGUARO_DS4_DRAFT_COST` | off (0) | opt-in until measured on GPUs. `1`: DSpark's window by what a verified row costs on this PC, in place of the cut above. Of the drafts above their own floor (`--dspark-conf`), a round verifies as many as commit the most tokens a millisecond: the chance each draft holds (its confidence, moved towards what drafts of that confidence at that position did) against the measured round time of a window of that many rows, kept apart for contexts under 8K, under 64K and longer. A round far slower than its size is known to take (a stall, a cold read) counts as twice that at most; a size measured in a slow stretch, or not yet, is tried again when its drafts are likely to hold. With `--parallel` the windows of a step are planned together at the measured time of a step of that many requests by its rows in all: one request's extra rows are charged for the time they add to the others, and a request whose drafts are likelier to hold may take more than its even share of the 16 rows. The same tokens: every draft is still verified, only how many are verified changes. A request's own `spec_cum` keeps the fixed cut for it. The engine log gives the measured costs after each request (`draft cost (SAGUARO_DS4_DRAFT_COST)`) |
+| `SAGUARO_DS4_DSPARK_LAZY` | on (1) | DSpark drafting: the drafter's head, markov steps and confidences run only for the rows the round's cut (`--dspark-conf`, `SAGUARO_DS4_DSPARK_CUM`, `SAGUARO_DS4_DSPARK_MAX`) can still keep, in up to three steps, the cut checked on the host after each; a head on one device only (a tensor-parallel head group and `SAGUARO_DS4_DSPARK_DUMP` run every row). The same drafts and tokens. `0`: every row, as before |
 | `--suffix-draft` (saguaro-ds4) | 3 (on, NVIDIA and AMD) | (the dashboard's Models page: Prompt lookup) prompt lookup beside DSpark: where the answer repeats earlier context (code edits, quoted text), a round verifies the tokens that followed that earlier occurrence (up to 15, past DSpark's block) instead of DSpark's drafts, when its first token agrees with DSpark's and the measured round times and acceptance say it commits more tokens a millisecond. The same tokens (greedy: identical; sampled: every token still the model's own draw). 9 GPUs (RTX 3090 + 8x RTX 5060 Ti), Mix-256G, `--tp 8`: whole-file edits 84 -> 111 and 96 -> 144 tok/s, ordinary answers unchanged. Without DSpark (`--dspark none` or `off`, or a round after DSpark's drafts all fell below their confidence) the lookup's drafts are weighed against a plain step the same way: EXL3 3.5 bpw, `--tp 8`, no DSpark, a whole-file edit 48 -> 166 tok/s, a JSON list 57 -> 154, prose unchanged. The value is the shortest match it proposes from; `--suffix-draft 0` turns it off; a request's `strata_tune` `suffix_draft` (0/1) sets it for that request. On AMD its long verify windows (up to 16 tokens) do not always give the same bits as the short ones, so a greedy answer can take another word at a near-tie (the same quality); a Strix Halo with DSpark: a whole-file edit 46 -> 58 tok/s, ordinary answers unchanged |
 
 ## DeepSeek: which way a prompt goes, and its buffers
@@ -1044,7 +1038,7 @@ below that prompts run in windows of 16. The log says which.
 | --- | --- | --- |
 | `SAGUARO_DS4_PROMPT_PICK` | the timing pick | `length`: the chunked pass from 96 tokens, windows of 16 below; `length:N`: from N tokens (opt-in until measured) |
 | `SAGUARO_DS4_PROMPT_WARM` | on | `0`: the first chunked prompt pays the GEMM library's start, as before |
-| `DS4_RING_MB` | by the link | the prompt path's staging ring a GPU (MB). Unset: sized at load from the GPU's measured host link - batches (a quarter of the ring each) of about 10 ms of it - one expert where the link takes 1 ms or more for one - at least one expert, at most the 400 MB it was before and 1/16 of the GPU's VRAM room for experts, so a slow link (PCIe Gen2) waits less for each batch and a fast one keeps 400 MB (the log's `prompt ring` line); `auto`: from each GPU's VRAM room for experts at load, 64 MB a GB of it, 400-1200 MB - more of a prompt's likely experts queued early where the GPUs cannot hold them, for that much VRAM less for experts (opt-in until measured) |
+| `SAGUARO_DS4_RING_MB` | by the link | the prompt path's staging ring a GPU (MB). Unset: sized at load from the GPU's measured host link - batches (a quarter of the ring each) of about 10 ms of it - one expert where the link takes 1 ms or more for one - at least one expert, at most the 400 MB it was before and 1/16 of the GPU's VRAM room for experts, so a slow link (PCIe Gen2) waits less for each batch and a fast one keeps 400 MB (the log's `prompt ring` line); `auto`: from each GPU's VRAM room for experts at load, 64 MB a GB of it, 400-1200 MB - more of a prompt's likely experts queued early where the GPUs cannot hold them, for that much VRAM less for experts (opt-in until measured) |
 | `SAGUARO_DS4_SETTLE_MS` | 0 (off) | after a chunked prompt, the expert cache learns from the prompt's picks (as it does from windows) and moves the hottest of them into VRAM in rounds of its usual swap rule, for at most this many ms, so the decode that follows finds them on the card; the first answer token comes that much later. Placement only, as the cache's own moves (opt-in until measured) |
 
 ## DeepSeek: trying the 4.3 GB drafter (setup, opt-in)
@@ -1056,12 +1050,12 @@ below that prompts run in windows of 16. The log says which.
 ## DeepSeek: choosing the drafter GPU group
 
 With several GPU groups, the DSpark drafter normally occupies the first group's lead GPU. Set
-`DS4_DSPARK_GROUP` to a zero-based group index to place its three blocks and experts on another group's lead.
+`SAGUARO_DS4_DSPARK_GROUP` to a zero-based group index to place its three blocks and experts on another group's lead.
 This can free space on a tensor-parallel pair by moving the drafter to a separate GPU. It moves memory pressure
 to the chosen GPU, whose main-model expert cache may shrink; it does not split the drafter across the group.
 
-Use an explicit `DS4_SPLIT` so the trunk layout stays under your control. For example, with three GPUs and
-`--tp 2`, `DS4_SPLIT=36,4 DS4_DSPARK_GROUP=1` puts the first 36 trunk layers on the two-GPU group, the last four
+Use an explicit `SAGUARO_DS4_SPLIT` so the trunk layout stays under your control. For example, with three GPUs and
+`--tp 2`, `SAGUARO_DS4_SPLIT=36,4 SAGUARO_DS4_DSPARK_GROUP=1` puts the first 36 trunk layers on the two-GPU group, the last four
 on the singleton group, and the drafter on that singleton GPU. Group indices refer to the engine's groups,
 not physical GPU indices. The startup message identifies the selected group's lead device.
 
@@ -1077,13 +1071,13 @@ the layers run only on the prompt's last rows - so the layers before it set a ch
 holding them all is slow: its members wait on the host-memory sums every layer, and DeepSeek-V4.1's 2304-wide
 experts (18 blocks of 128) split over 8 GPUs leave two of them 3 blocks a layer that every sum waits for. Two
 groups of four, each taking about half of those layers, run two chunks at once. `--tp 4` makes the groups (the
-RTX 3090 alone, then two of four RTX 5060 Ti) and `DS4_SPLIT=3,10,27` gives the 3090 layers 0-2 and the drafter,
+RTX 3090 alone, then two of four RTX 5060 Ti) and `SAGUARO_DS4_SPLIT=3,10,27` gives the 3090 layers 0-2 and the drafter,
 the first group layers 3-12 and the second 13-39 with the head (the automatic split does not yet weigh the skip:
 it puts every layer before it on one group). RTX 3090 + eight RTX 5060 Ti, EXL3 3.5 bpw, `--prefill-chunk 8192`
 (6400 lent, `SAGUARO_DS4_EXL3_LEND=1`), a fresh 118K-token prompt: `--tp 8` 1,775-1,786 tok/s, this 2,307 (each stage ~1.8-2.1 s a chunk);
 decode at 118K context the same (33.0 against 31.9 tok/s, 32 greedy tokens); perplexity 3.4080 against 3.4083
-(47,081 tokens). `DS4_RECENT=40` lends chunks of 8192: 2,389 tok/s, but fewer experts stay in VRAM (decode at
-118K 28.6). `DS4_SPLIT=3,9,28`: 2,128; `2,10,28`: 2,071; `--tp 9`: 1,558. At short context it answers slower: 12
+(47,081 tokens). `SAGUARO_DS4_RECENT=40` lends chunks of 8192: 2,389 tok/s, but fewer experts stay in VRAM (decode at
+118K 28.6). `SAGUARO_DS4_SPLIT=3,9,28`: 2,128; `2,10,28`: 2,071; `--tp 9`: 1,558. At short context it answers slower: 12
 short prompts with DSpark (temperature 1) 63.7 against 69.8 tok/s - the first group's 10 layers keep ~89% of their
 experts in VRAM, the second's 27 only ~23%, and each token waits on the second's CPU lane.
 
@@ -1114,7 +1108,7 @@ conversation. `SAGUARO_DS4_COPY_SWAP=1` lets the copies follow the routes, as th
 layer's hottest expert read from the files (its heat counts the left-out picks too) takes the place of its coldest
 copy, read by a thread of its own into a free slot the layer keeps (one expert a layer more RAM, ~0.44 GB on Maya-S).
 The copies keep their RAM, so nothing else leaves the page cache for them. The same answers' arithmetic: it changes only
-where experts sit, and so fewer are left out. An RTX 3090 with 128 GB of RAM, Maya-S, `DS4_COPY_GB=96`,
+where experts sit, and so fewer are left out. An RTX 3090 with 128 GB of RAM, Maya-S, `SAGUARO_DS4_COPY_GB=96`,
 `SAGUARO_DS4_DISK_SKIP_W=0.20`, 8,192-token answers: 15.0 / 15.8 -> 15.8 / 15.9 tok/s, 5.0-5.8 -> 3.5-4.5 experts a token
 left out in the second half; after a 4,096-token answer, 6 prompts' KL against no skipping 0.0184 -> 0.0149 (no skip:
 0.0171, all within the noise). The idea is Abyss's RAM fill for its disk tail skip
@@ -1139,13 +1133,13 @@ any other I/O. `--ssd-cache` gives that RAM to a store of whole experts instead 
 - an expert is read whole into a slot of the store's own, past the page cache (Linux: `O_DIRECT`; a file whose
   unbuffered reads fail - some USB bridges refuse them - is read through the page cache from then on, and the log says
   so; on Windows through the files' ordinary handles, so there the page cache still sees the reads - see
-  `DS4_STORE_UNBUFFERED`);
+  `SAGUARO_DS4_STORE_UNBUFFERED`);
 - when it is full, `--ssd-policy` decides which expert gives way: `lru` the least recently asked for, `lfu` the least
   asked for lately (its count decays); never one a token is computing;
-- at load it is filled with the profile's hottest CPU-lane experts, then (`DS4_STORE_SPARE`) with the VRAM experts the
+- at load it is filled with the profile's hottest CPU-lane experts, then (`SAGUARO_DS4_STORE_SPARE`) with the VRAM experts the
   profile counts least - the ones the expert cache gives back to the CPU lane first - and an expert that leaves VRAM is
-  copied into it from VRAM (`DS4_STORE_PUT`), so the lane does not read it from the SSD;
-- a token computes the experts the store holds while it reads the others, each as its read lands (`DS4_STORE_SPLIT`);
+  copied into it from VRAM (`SAGUARO_DS4_STORE_PUT`), so the lane does not read it from the SSD;
+- a token computes the experts the store holds while it reads the others, each as its read lands (`SAGUARO_DS4_STORE_SPLIT`);
 - the PCIe lane, the expert cache's moves into VRAM and the prompt's chunks copy an expert out of the store when it
   holds one, instead of reading it;
 - it grows in chunks while 8 GB of RAM stays free beside it, and gives chunks back when the free RAM falls below 4 GB
@@ -1158,23 +1152,23 @@ measured yet, so it is off by default. It applies to a GGUF's experts read in pl
 `SAGUARO_DS4_RAM_TIER=1`. The engine log says what it took (`ds4: RAM store ...`) and, after a decode, how a token's
 experts came (`RAM store: ...`; STAT lines: `store_hit=`, `store_miss=`, `store_wait_ms=`).
 
-The `DS4_STORE_*` settings go in a config's `"env"`, or as `SAGUARO_DS4_STORE_*` in the settings.
+The `SAGUARO_DS4_STORE_*` settings go in a config's `"env"` or the environment.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `--ssd-cache GB\|auto\|off` (or `DS4_STORE_GB`) | off | the store's size in GB, at most every expert it could hold; `auto`: the free RAM at load (after VRAM's experts and any RAM copies) less `DS4_STORE_ROOM_GB`, not started under 4 GB |
-| `--ssd-policy lru\|lfu` (or `DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full |
-| `DS4_STORE_ROOM_GB` | 12 | `auto` leaves this much of the free RAM to the system and the owner's programs |
-| `DS4_STORE_FLOOR_GB` | 4 | below this much free RAM the store gives chunks back |
-| `DS4_STORE_GROW_GB` | 8 | a new chunk only while this much RAM stays free beside it |
-| `DS4_STORE_THREADS` | 8 | its reading threads |
-| `DS4_STORE_PRELOAD` | 1 | `0`: nothing read at load; the first tokens fill it |
-| `DS4_STORE_SPARE` | 1 | `0`: no VRAM experts in the slots the CPU lane's leave over |
-| `DS4_STORE_PUT` | 1 | `0`: an expert leaving VRAM is not copied into the store (the lane reads it from the SSD when it needs it) |
-| `DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
-| `DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
-| `DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
-| `DS4_STORE_UNBUFFERED` | 0 | Windows: `1` reads with `FILE_FLAG_NO_BUFFERING`, a handle a reading thread; Windows' unbuffered reads of a file the engine also maps take a slow path, so measure it first |
+| `--ssd-cache GB\|auto\|off` (or `SAGUARO_DS4_STORE_GB`) | off | the store's size in GB, at most every expert it could hold; `auto`: the free RAM at load (after VRAM's experts and any RAM copies) less `SAGUARO_DS4_STORE_ROOM_GB`, not started under 4 GB |
+| `--ssd-policy lru\|lfu` (or `SAGUARO_DS4_STORE_POLICY`) | `lru` | which expert gives way when it is full |
+| `SAGUARO_DS4_STORE_ROOM_GB` | 12 | `auto` leaves this much of the free RAM to the system and the owner's programs |
+| `SAGUARO_DS4_STORE_FLOOR_GB` | 4 | below this much free RAM the store gives chunks back |
+| `SAGUARO_DS4_STORE_GROW_GB` | 8 | a new chunk only while this much RAM stays free beside it |
+| `SAGUARO_DS4_STORE_THREADS` | 8 | its reading threads |
+| `SAGUARO_DS4_STORE_PRELOAD` | 1 | `0`: nothing read at load; the first tokens fill it |
+| `SAGUARO_DS4_STORE_SPARE` | 1 | `0`: no VRAM experts in the slots the CPU lane's leave over |
+| `SAGUARO_DS4_STORE_PUT` | 1 | `0`: an expert leaving VRAM is not copied into the store (the lane reads it from the SSD when it needs it) |
+| `SAGUARO_DS4_STORE_SPLIT` | 1 | `0`: a token waits for all its reads, then computes its experts at once |
+| `SAGUARO_DS4_STORE_FLOW` | 1 | `0`: a prompt's chunks read every expert from the files, as without the store |
+| `SAGUARO_DS4_STORE_AHEAD` | 0 | `1`: the lookahead's guesses for the next layers are read into the store behind every demand read, a guess still queued once the token is past its layer dropped. Off: with the store the guesses are not read at all (never into the page cache) |
+| `SAGUARO_DS4_STORE_UNBUFFERED` | 0 | Windows: `1` reads with `FILE_FLAG_NO_BUFFERING`, a handle a reading thread; Windows' unbuffered reads of a file the engine also maps take a slow path, so measure it first |
 
 Not taken over from the design this follows, as they measured as losses there: filling the store in the background
 after the model is ready, the GPU reading the store's slots in place over PCIe, and filling it after each prompt with
@@ -1193,9 +1187,9 @@ skip any experts, and do not promise a speed increase over a warm page cache.
 
 | Setting | Default | Effect |
 | --- | --- | --- |
-| `DS4_ENGRAM_RAM` | `0` | `1`: map and lock both complete Engram tables before serving. The reader copies rows from the locked mappings, including FP8 scales; an unregistered range fails instead of reading the file. Supports Q6_K, MXFP8 and native FP8 + separate scales. Linux; explicitly requesting it on Windows fails. |
-| `DS4_RAM_MARGIN_GB` | `8` | DeepSeek: the system RAM (in GiB, 0 to 4096) the memory planning leaves to everything else when it sizes the expert copies, the warm-up and the prompt caches. A larger value keeps more RAM for other programs; the separate extra room `--mmap-experts auto` wants before it copies every expert is unchanged. It is planning headroom only: later allocations and page-cache growth are not limited by it. `DS4_COPY_GB` and `DS4_WARM_CAP_GB` still cap what is copied or warmed. Logged at start when set. |
-| `DS4_REQUIRE_ALL_RAM` | `0` | `1`, with `--mmap-experts off`: copy every CPU-lane GGUF expert to anonymous RAM. Do not reduce the selection to the available-memory estimate or `DS4_COPY_GB`; insufficient allocation or an incomplete selection fails startup instead of silently leaving experts in their files. |
+| `SAGUARO_DS4_ENGRAM_RAM` | `0` | `1`: map and lock both complete Engram tables before serving. The reader copies rows from the locked mappings, including FP8 scales; an unregistered range fails instead of reading the file. Supports Q6_K, MXFP8 and native FP8 + separate scales. Linux; explicitly requesting it on Windows fails. |
+| `SAGUARO_DS4_RAM_MARGIN_GB` | `8` | DeepSeek: the system RAM (in GiB, 0 to 4096) the memory planning leaves to everything else when it sizes the expert copies, the warm-up and the prompt caches. A larger value keeps more RAM for other programs; the separate extra room `--mmap-experts auto` wants before it copies every expert is unchanged. It is planning headroom only: later allocations and page-cache growth are not limited by it. `SAGUARO_DS4_COPY_GB` and `SAGUARO_DS4_WARM_CAP_GB` still cap what is copied or warmed. Logged at start when set. |
+| `SAGUARO_DS4_REQUIRE_ALL_RAM` | `0` | `1`, with `--mmap-experts off`: copy every CPU-lane GGUF expert to anonymous RAM. Do not reduce the selection to the available-memory estimate or `SAGUARO_DS4_COPY_GB`; insufficient allocation or an incomplete selection fails startup instead of silently leaving experts in their files. |
 
 The second option applies to the GGUF expert-copy path. It does not lock the experts: **locked Engram tables and
 CPU experts copied to RAM are different guarantees**. Ordinary expert RAM can still be swapped by the OS. Budget
@@ -1206,7 +1200,7 @@ options are unset or `0`. Restart the model after changing either option.
 For an existing DeepSeek config, retain its other fields and add to `env`:
 
 ```json
-{"DS4_ENGRAM_RAM": "1", "DS4_REQUIRE_ALL_RAM": "1"}
+{"SAGUARO_DS4_ENGRAM_RAM": "1", "SAGUARO_DS4_REQUIRE_ALL_RAM": "1"}
 ```
 
 Also retain `--mmap-experts off` in the engine's `args`. Neither setting changes context length, DSpark, expert
@@ -1255,10 +1249,10 @@ there is no switch here to change that.
 | `--cpu-threads N` (the config's engine `args`) | a thread per core | at most N threads, a thread per core; nothing is measured |
 | `SAGUARO_DS4_CPU_LANE` | measured | `cores`, `pcores`, `node` or `smt` (a thread per logical CPU): that way, nothing is measured |
 | `SAGUARO_DS4_CPU_LANE_CPUS` | unset (natural core order) | an ordered comma-separated CPU list for one CPU-lane part: listed allowed CPUs are pinned first, duplicates and disallowed CPUs are ignored, and every unlisted allowed CPU is appended in its original order. Use it to spread workers across CCD/L3 groups without applying `taskset` to the rest of the engine; only worker affinity changes, never the arithmetic. See [CPU-lane ordering](DS4_CPU_LANE_ORDER.md) for an example and measurements |
-| `SAGUARO_DS4_LANE_JOBS` (or `DS4_LANE_JOBS`) | unset (off) | a positive number: that many jobs per CPU-lane thread on the IQ and mixed IQ/MXFP4 expert paths - small calls then use fewer rows per job, down to 8 rows for IQ and 32 for MXFP4; unset or `0` keeps the stock 64 rows. The parity path is unchanged |
+| `SAGUARO_DS4_LANE_JOBS` | unset (off) | a positive number: that many jobs per CPU-lane thread on the IQ and mixed IQ/MXFP4 expert paths - small calls then use fewer rows per job, down to 8 rows for IQ and 32 for MXFP4; unset or `0` keeps the stock 64 rows. The parity path is unchanged |
 | `SAGUARO_DS4_PROMPT_F16` | unset (off) | `1`: AMD `gfx103x` only (RX 6000, Radeon PRO V620) - the prompt's dense GEMMs FP16 in and FP16 out (rocBLAS is tuned there only for FP16-out GEMMs), each row widened to FP32 in place. It changes the answers slightly (each output is rounded to FP16 first); other cards and NVIDIA keep the existing path (`saguaro ds4: CUDA0 ...: the prompt's dense GEMMs FP16 in and out` per GPU) |
 | `SAGUARO_DS4_PROMPT_F16_CHECK` | unset (off) | `1`: with the above, the outputs past FP16's range (not finite after widening) are counted and said per GPU after each chunked prompt. Should read 0 |
-| `DS4_COPY_NUMA` (the config's `"env"`) | 2 parts at most | the CPU lane's RAM copies of its experts in this many NUMA parts, `1`-`4`, each on its own node with a worker pool there - so a host of three or four sockets uses them all (the default takes two). 4x Xeon E7-8880 v4 (88 cores), Maya-S + DSpark, `--mmap-experts off`: two RTX 3090s (a pair on sockets 0-1, and one on 2-3, two runs each on the first) 37-39 -> 49 tok/s decode, after a 68K prompt 24-26 -> 32-33 tok/s, the prompt read 644-655 -> 805 tok/s on the first pair (802 both ways on the second); four RTX 3090s (less on the CPU lane) unchanged |
+| `SAGUARO_DS4_COPY_NUMA` (the config's `"env"`) | 2 parts at most | the CPU lane's RAM copies of its experts in this many NUMA parts, `1`-`4`, each on its own node with a worker pool there - so a host of three or four sockets uses them all (the default takes two). 4x Xeon E7-8880 v4 (88 cores), Maya-S + DSpark, `--mmap-experts off`: two RTX 3090s (a pair on sockets 0-1, and one on 2-3, two runs each on the first) 37-39 -> 49 tok/s decode, after a 68K prompt 24-26 -> 32-33 tok/s, the prompt read 644-655 -> 805 tok/s on the first pair (802 both ways on the second); four RTX 3090s (less on the CPU lane) unchanged |
 | `SAGUARO_DS4_LANE_SPIN_US` | 20000 | the lane's workers spin this many us idle before they sleep (0 .. 1000000): a decode hands the lane work on few layers, and on an APU a shorter spin leaves the integrated GPU more of the shared power (the answers are the same) |
 | `SAGUARO_EXL3_NO_VBMI2` | off | `1`: disables the specialized AVX-512 VNNI + VBMI2 (`vpshrdvd` / `vpermt2d`) unpack kernel for EXL3 `K=4` (`K2=8`) rows (`exl3_cpu_rows_acc*`) and falls back to the generic AVX-512 VNNI path. The VBMI2 path executes FMAs in exact `r=0..15` order and produces bit-for-bit identical outputs across `N=1..8` tokens. |
 
@@ -1275,8 +1269,8 @@ measured choice as before. The log says `ds4: CPU lane IQ1_S rows: ours without 
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_IQ1_PDEP` | `0` on AMD family 17h / Hygon, else `1` | `0`: the rows without `pdep` on any CPU (tests: `ds4_iq1_rows_test` checks them against ggml-cpu); `1`: the measured choice (ggml-cpu's dot for a single token) |
-| `DS4_IQ1M_PDEP` | with BMI2: `0` on AMD before family 19h (Zen 3) / Hygon, else `1` | IQ1_M experts' own rows (one token and several): `1` builds the grid indices with `pdep`, `0` with plain table lookups; both bit for bit ggml-cpu's dot (`native_rows_exact_test` checks both; the start check tests the one in use). Only for checking the other form; without BMI2 always `0` |
+| `SAGUARO_DS4_IQ1_PDEP` | `0` on AMD family 17h / Hygon, else `1` | `0`: the rows without `pdep` on any CPU (tests: `ds4_iq1_rows_test` checks them against ggml-cpu); `1`: the measured choice (ggml-cpu's dot for a single token) |
+| `SAGUARO_DS4_IQ1M_PDEP` | with BMI2: `0` on AMD before family 19h (Zen 3) / Hygon, else `1` | IQ1_M experts' own rows (one token and several): `1` builds the grid indices with `pdep`, `0` with plain table lookups; both bit for bit ggml-cpu's dot (`native_rows_exact_test` checks both; the start check tests the one in use). Only for checking the other form; without BMI2 always `0` |
 
 ## DeepSeek: IQ1_S, IQ1_M and IQ2_S experts on the GPU
 
@@ -1291,7 +1285,7 @@ other types, MiniMax's kernels and AMD (HIP) are unchanged.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SAGUARO_DS4_IQ_PERSIST` | on (CUDA, compute capability 8.0 and up) | `0`: the full grids for IQ1_S / IQ1_M / IQ2_S as before (a block a tile, each loading the codebook); the same answers; `1` turns them on for older cards too (a V100 runs about 2% slower with them). `DS4_IQ_RP=4` or `DS4_IQ_AHEAD=1` also keep the full grids for the IQ1 types' token kernels |
+| `SAGUARO_DS4_IQ_PERSIST` | on (CUDA, compute capability 8.0 and up) | `0`: the full grids for IQ1_S / IQ1_M / IQ2_S as before (a block a tile, each loading the codebook); the same answers; `1` turns them on for older cards too (a V100 runs about 2% slower with them). `SAGUARO_DS4_IQ_RP=4` or `SAGUARO_DS4_IQ_AHEAD=1` also keep the full grids for the IQ1 types' token kernels |
 
 ## DeepSeek: IQ4_NL experts
 
@@ -1316,7 +1310,7 @@ log says `ds4: CPU lane iq2_xs rows: AVX-512` when they apply.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
+| `SAGUARO_DS4_IQ512` | by CPU (above) | `1`: these rows for every call of the three types wherever the CPU runs them (tests: `ds4_iq512_rows_test` checks them against ggml-cpu); `0`: never |
 
 ## DeepSeek: a GEMV call's int8 inputs rounded in one launch
 
@@ -1349,7 +1343,7 @@ same. Not on a wave64 build (gfx908).
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_HC_FUSE` | off (0) | `1`: a decoded token's HC split and norm in one launch, the attention input rounded to int8 there; `2`: a verify window's rows too, and the FFN input rounded for the shared expert (the same bits, checked at load) |
-| `SAGUARO_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `DS4_AHEAD` 1, the default) |
+| `SAGUARO_DS4_ROUTE_FUSE` | off (0) | `1`: a decoded token's router stage on a group's lead in two launches instead of four; `2`: a verify window's rows too (the same bits, checked at load; one layer of lookahead, `SAGUARO_DS4_AHEAD` 1, the default) |
 
 ## DeepSeek: the router's weights in BF16
 
@@ -1370,11 +1364,11 @@ The HC mix and split (`hc_mix`, then a one-warp `hc_split`) run twice a layer. W
 one launch now does both: the block that finishes a token's last mix runs that token's split, with the same code, so
 the values are the same. On NVIDIA they run on a second stream beside the attention and the MoE, off the layer's path,
 so there the default keeps the two launches (`2` fuses them there too; not measured yet). On AMD, and with
-`DS4_HC_STREAM=0`, they run on the layer's own stream and take the one launch.
+`SAGUARO_DS4_HC_STREAM=0`, they run on the layer's own stream and take the one launch.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `SAGUARO_DS4_HC_MIX_SPLIT` | `0` | `1`: the HC mix and split in one launch where they run on the layer's own stream (AMD, `DS4_HC_STREAM=0`); `2`: on NVIDIA's side stream too; `0`: two launches everywhere, as before (the same bits every way; opt-in until measured) |
+| `SAGUARO_DS4_HC_MIX_SPLIT` | `0` | `1`: the HC mix and split in one launch where they run on the layer's own stream (AMD, `SAGUARO_DS4_HC_STREAM=0`); `2`: on NVIDIA's side stream too; `0`: two launches everywhere, as before (the same bits every way; opt-in until measured) |
 
 A GGUF pack's output head now takes 8 rows a pass instead of 4. Each pass reads the whole head (129280 rows, or a
 GPU's share of them), so up to 8 rows (the drafter's block, a short verify window) read it once instead of twice, and
@@ -1448,7 +1442,7 @@ type: Project Maya's quants use 256-value blocks, n_ff 2304 = 9 blocks, so `--tp
 two GPUs, with the odd block going round the members layer by layer, as EXL3's split128 does. Each member loads,
 streams and swaps its own range, the shared expert is split at the same range, and each member's exact expert bytes
 are fitted to its own VRAM (a slot fewer at a time when the mean overshoots). A member's prompt copies carry only its
-own part (its gate / up rows and its columns of the down), not the whole expert. With `DS4_FLOW_TP=1` its members take
+own part (its gate / up rows and its columns of the down), not the whole expert. With `SAGUARO_DS4_FLOW_TP=1` its members take
 the prompt flow too, each streaming its own rows, the down gathered on the GPU (on a disk-streaming box the group's
 prompts are much slower off the flow).
 `SAGUARO_DS4_TP_CHECK=1` checks every expert format and rotation at load, before any request: one token through each
@@ -1460,11 +1454,11 @@ for bit.
 | --- | --- | --- |
 | `SAGUARO_DS4_TP_GGUF_UNEVEN` | off | `1`: a GGUF's experts split in whole blocks, as even as they go, so its group can form; with `SAGUARO_DS4_HELPER`, the helper takes the group's layers too (on its lead) |
 | `SAGUARO_DS4_TP_CHECK` | off | `1`: each member's parts checked against the whole expert at load |
-| `SAGUARO_DS4_FLOW_DOWN_SHARE` | off | `1` (with `DS4_FLOW_TP=1`): a group's members read each streamed expert's down from the files once, through the page cache (dropped once every member read it), where each member read it from the disk itself - the same bytes |
-| `SAGUARO_DS4_FLOW_AR_DMA` | off | `1` (on the flow, `DS4_FLOW_TP=1`, and a group of three members or more, with the wire's sums in FP16 - `DS4_AR_F16`, on by default): a prompt chunk's all-reduce goes through `chunk_allreduce`, the helper the batches off the flow already use - the DMA reduce-scatter (`ar_rs16_kernel`), or the host's sums when `SAGUARO_DS4_AR_HOST` covers the group - instead of the group's F32 kernel all-reduce: the same rows, in FP16 on the wire. Two members and `DS4_AR_F16=0` are unchanged. On four mixed-capacity GPUs (two RTX 3090s, two CMP 170HX), weighted `--tp 4`, 50K-token prompt, `--prefill-chunk 4096`, `DS4_FAT_ROWS=64`, three repeats: 1,623.7 tok/s with the setting off, 1,684.5 with the DMA path, 1,734.0 with `SAGUARO_DS4_AR_HOST=4` and its four threads; decode 62.7 / 62.0 / 65.7, inside that box's noise (two copies of the same binary differed by 7% in decode across arms) |
-| `SAGUARO_DS4_FLOW_DOWN_PART` | off | `1` (with `DS4_FLOW_TP=1` and `SAGUARO_DS4_TP_GGUF_UNEVEN`): each member copies only its own columns of a streamed expert's down to the GPU, compacted where it was read, not the whole down and a gather there - the same bytes in its slot (`SAGUARO_DS4_TP_CHECK` checks them at load) |
-| `SAGUARO_DS4_TP_BORROW` | off | `1` (with `DS4_FLOW_TP=1`): a group's members lend the prompt path the room of their last expert slots for its buffers, as one GPU does, so larger chunks (16K / 32K tokens) leave the decode as many VRAM experts; the experts under the buffers stream during the prompt and are read back after it (its time logged, as the decode waits for it) |
-| `SAGUARO_DS4_EXL3_LEND` | off | `1` (opt-in until a DeepSeek EXL3 pack has run it on our machines; never on one GPU, where lent buffers gave wrong answers): an EXL3 pack (its CPU-lane experts copied into RAM) with the expert cache on, on two GPUs or more: every GPU lends the prompt path the expert cache's recent slots for its chunk buffers while a prompt runs - copies of CPU-lane experts, which stream from RAM meanwhile and are copied back after it - so the chunk buffers hold no VRAM of their own between prompts and a larger `--prefill-chunk` costs the decode nothing (8192: as large as the recent slots and the RAM allow - the chunk is lowered to what each GPU's recent slots hold, and the host buffers grow with it). On such a GPU the cache's swap slot sits before the recent slots, so no expert without a copy in RAM is ever lent. A layer of a lending GPU that every expert fitted keeps one of them in RAM, so it has the cache's slots to lend. RTX 3090 + eight RTX 5060 Ti, EXL3 3.5 bpw, `--prefill-chunk 8192` (7424 lent) against 4096 without it: a fresh 118K-token prompt 1,490 -> 1,748 tok/s, an agent's turn of 4,100 tokens 10.1 -> 8.1 s, 1,040 tokens 4.4-4.9 -> 4.1-4.7 s, 5,456 experts a 5060 Ti in VRAM instead of 5,040 (decode at 130K context 54-64 -> 64-70 tok/s), perplexity 3.4117 -> 3.4083. `DS4_CHECK_LEND=1` compares each lent slot's bytes before and after. A layer split that lends refuses to load where its layers keep too few recent slots for the chunk (a smaller `--prefill-chunk` then) |
+| `SAGUARO_DS4_FLOW_DOWN_SHARE` | off | `1` (with `SAGUARO_DS4_FLOW_TP=1`): a group's members read each streamed expert's down from the files once, through the page cache (dropped once every member read it), where each member read it from the disk itself - the same bytes |
+| `SAGUARO_DS4_FLOW_AR_DMA` | off | `1` (on the flow, `SAGUARO_DS4_FLOW_TP=1`, and a group of three members or more, with the wire's sums in FP16 - `SAGUARO_DS4_AR_F16`, on by default): a prompt chunk's all-reduce goes through `chunk_allreduce`, the helper the batches off the flow already use - the DMA reduce-scatter (`ar_rs16_kernel`), or the host's sums when `SAGUARO_DS4_AR_HOST` covers the group - instead of the group's F32 kernel all-reduce: the same rows, in FP16 on the wire. Two members and `SAGUARO_DS4_AR_F16=0` are unchanged. On four mixed-capacity GPUs (two RTX 3090s, two CMP 170HX), weighted `--tp 4`, 50K-token prompt, `--prefill-chunk 4096`, `SAGUARO_DS4_FAT_ROWS=64`, three repeats: 1,623.7 tok/s with the setting off, 1,684.5 with the DMA path, 1,734.0 with `SAGUARO_DS4_AR_HOST=4` and its four threads; decode 62.7 / 62.0 / 65.7, inside that box's noise (two copies of the same binary differed by 7% in decode across arms) |
+| `SAGUARO_DS4_FLOW_DOWN_PART` | off | `1` (with `SAGUARO_DS4_FLOW_TP=1` and `SAGUARO_DS4_TP_GGUF_UNEVEN`): each member copies only its own columns of a streamed expert's down to the GPU, compacted where it was read, not the whole down and a gather there - the same bytes in its slot (`SAGUARO_DS4_TP_CHECK` checks them at load) |
+| `SAGUARO_DS4_TP_BORROW` | off | `1` (with `SAGUARO_DS4_FLOW_TP=1`): a group's members lend the prompt path the room of their last expert slots for its buffers, as one GPU does, so larger chunks (16K / 32K tokens) leave the decode as many VRAM experts; the experts under the buffers stream during the prompt and are read back after it (its time logged, as the decode waits for it) |
+| `SAGUARO_DS4_EXL3_LEND` | off | `1` (opt-in until a DeepSeek EXL3 pack has run it on our machines; never on one GPU, where lent buffers gave wrong answers): an EXL3 pack (its CPU-lane experts copied into RAM) with the expert cache on, on two GPUs or more: every GPU lends the prompt path the expert cache's recent slots for its chunk buffers while a prompt runs - copies of CPU-lane experts, which stream from RAM meanwhile and are copied back after it - so the chunk buffers hold no VRAM of their own between prompts and a larger `--prefill-chunk` costs the decode nothing (8192: as large as the recent slots and the RAM allow - the chunk is lowered to what each GPU's recent slots hold, and the host buffers grow with it). On such a GPU the cache's swap slot sits before the recent slots, so no expert without a copy in RAM is ever lent. A layer of a lending GPU that every expert fitted keeps one of them in RAM, so it has the cache's slots to lend. RTX 3090 + eight RTX 5060 Ti, EXL3 3.5 bpw, `--prefill-chunk 8192` (7424 lent) against 4096 without it: a fresh 118K-token prompt 1,490 -> 1,748 tok/s, an agent's turn of 4,100 tokens 10.1 -> 8.1 s, 1,040 tokens 4.4-4.9 -> 4.1-4.7 s, 5,456 experts a 5060 Ti in VRAM instead of 5,040 (decode at 130K context 54-64 -> 64-70 tok/s), perplexity 3.4117 -> 3.4083. `SAGUARO_DS4_CHECK_LEND=1` compares each lent slot's bytes before and after. A layer split that lends refuses to load where its layers keep too few recent slots for the chunk (a smaller `--prefill-chunk` then) |
 
 A group of two sums its members' partial rows (the attention output's and the MoE's, every layer) by writing its whole
 partial out to host-mapped memory and then reading the other's in, four bytes a lane - one direction of the links at a
@@ -1472,7 +1466,7 @@ time. `SAGUARO_DS4_AR2=1` does a prompt chunk's all-reduces in one launch that w
 other member's rows read 16 bytes a lane: the same sums, bit for bit. `2` also sends both partials as FP16 (half the
 bytes; both members round theirs alike, so they stay equal, but the sums are FP16's, not exact).
 `SAGUARO_DS4_AR2_DECODE=1` takes the decode windows' all-reduces to the same kernel, exact. A group of three or more is
-unchanged, except on the flow (`DS4_FLOW_TP=1`) with `SAGUARO_DS4_FLOW_AR_DMA=1`, which takes its prompt chunks' sums
+unchanged, except on the flow (`SAGUARO_DS4_FLOW_TP=1`) with `SAGUARO_DS4_FLOW_AR_DMA=1`, which takes its prompt chunks' sums
 to the helper the batches off the flow already use (`SAGUARO_DS4_FLOW_AR_DMA` above). `ds4_gguf_test --ar <GPU> <GPU>` checks both
 against the host's sums on two GPUs and times them.
 
@@ -1480,13 +1474,13 @@ against the host's sums on two GPUs and times them.
 | --- | --- | --- |
 | `SAGUARO_DS4_AR2` | off (0) | a group of two's prompt-chunk all-reduces: `1` pipelined in one launch, the same sums; `2` FP16 on the wire (half the bytes, the sums FP16's) |
 | `SAGUARO_DS4_AR2_DECODE` | off (0) | `1`: a group of two's decode-window all-reduces in the same kernel, exact |
-| `DS4_AR_P2P` | off (0) | `1`: a group's all-reduce buffers in its first GPU's memory (above); `DS4_AR_P2P_LOG=1` names a group that stays host-mapped |
+| `SAGUARO_DS4_AR_P2P` | off (0) | `1`: a group's all-reduce buffers in its first GPU's memory (above); `SAGUARO_DS4_AR_P2P_LOG=1` names a group that stays host-mapped |
 | `--prefill-chunk` (DeepSeek, default) | auto: 4096 / 8192 | the prompt chunk a PC sets when the model loads, by the share of the experts on the CPU lane (estimated from the VRAM and the pack): under 40% 4096, 40% and above 8192 (the engine log prints `prompt chunk 8192 (about N% ...)`). It is capped at 8192; a prompt streams every expert from RAM once a chunk, so where the RAM holds most of them the larger chunk reads long prompts up to ~19% faster. `--prefill-chunk N` sets it by hand |
 
-`DS4_AR_P2P=1` puts a group's all-reduce buffers and flags in the memory of its first GPU, the other members reaching them by peer access, where the host-mapped rows were a round trip through RAM. The buffers are moved at the end of the load (peer access enabled earlier broke the load's other kernels). A group of up to four members takes it only when every member's BAR1 is at least 1 GiB (ReBAR on: the kernels' loads and stores through a 256 MiB window hung, even for 64 KB); other groups, and a buffer the first GPU has no room for (raise `--reserve-mib`), stay host-mapped. On AMD (HIP builds) the buffers stay host-mapped whatever the BAR (the peer buffers hung the first request on a pair of RX 7900 XTX, #809); the BAR size in the log is read from the card's largest BAR there. Measured on 6x RTX 3090 (tensor parallel 2, three pairs), 12K real-text prompt: prefill 1041 -> 1290 tokens/s, 24K: 1116 -> 1399, decode 96 -> 103 (one stream); tensor parallel 3: no change. The output of this engine is not bit-for-bit repeatable with or without it (last-row logits differ by up to ~4 between two runs of the same setup); the sums themselves are the same.
-| `SAGUARO_DS4_HIP_PEER_AR` | off (0) | a tensor-parallel pair's prompt-chunk all-reduces straight between the two GPUs' VRAM, exact (member 0's partial plus member 1's): HIP, and NVIDIA built with `DS4_CUDA_PEER_AR` (on; NVLink pairs ~1.3x faster long prompts on 8x RTX 3090). `auto` compares host, AR2 (when unset) and peer once at startup for eligible TP2 prompt groups; `0`/unset: the existing transport, no probing; `1` forces compatible P2P without timing. Requires bidirectional peer access and spare VRAM; explicit AR2 and flow groups retain their paths. `DS4_PEER_AR_TIMEOUT_S` (60) bounds a rank's wait for its partner. See [HIP_PEER_PREFILL.md](HIP_PEER_PREFILL.md) |
-| `SAGUARO_DS4_PEER_VMM` | off (0) | `1` (CUDA builds): a tensor-parallel pair's peer buffers - the exact peer prompt all-reduce's receive rows and flags (`SAGUARO_DS4_HIP_PEER_AR`) and `DS4_AR_P2P`'s - are VMM allocations (`cuMemCreate` + `cuMemSetAccess`) granted to the partner alone, instead of `cudaDeviceEnablePeerAccess`, which maps the partner's whole context through its BAR1 aperture and fails wherever the engine holds more than BAR1 on each GPU (RTX 4090 D 48 GB: a 32 GiB BAR1 against 45-48 GB of DeepSeek EXL3 a GPU, #1202). The same transport and the same sums (member 0's partial plus member 1's), so the same answers; nothing else of either GPU's memory is mapped for the other. On 2x RTX 4090 D (EXL3 2.9 bpw, `--tp 2`) the prompt-chunk all-reduce is several times faster and a long prompt is read faster, decode is the same, and almost none of BAR1 is in use. `init_peer_ar` needs about three chunk rows free when it runs (544 MiB at chunk 8192 with `auto`): a fresh pack at the default reserve can come out short and keep the host transport (the log's `peer prefill all-reduce unavailable` line), so give it `--reserve-mib` (1000 there). With the peer prompt all-reduce on, `DS4_AR_P2P` leaves the unused chunk rows host-mapped. The driver entry points are looked up at run time (no libcuda link). HIP builds: unchanged |
-| `DS4_PEER_AR_PROBE_MS` | 3000 | `SAGUARO_DS4_HIP_PEER_AR=auto`: each pair's startup measurement budget in ms, from after its setup; a probe that does not finish in time keeps the host transport |
+`SAGUARO_DS4_AR_P2P=1` puts a group's all-reduce buffers and flags in the memory of its first GPU, the other members reaching them by peer access, where the host-mapped rows were a round trip through RAM. The buffers are moved at the end of the load (peer access enabled earlier broke the load's other kernels). A group of up to four members takes it only when every member's BAR1 is at least 1 GiB (ReBAR on: the kernels' loads and stores through a 256 MiB window hung, even for 64 KB); other groups, and a buffer the first GPU has no room for (raise `--reserve-mib`), stay host-mapped. On AMD (HIP builds) the buffers stay host-mapped whatever the BAR (the peer buffers hung the first request on a pair of RX 7900 XTX, #809); the BAR size in the log is read from the card's largest BAR there. Measured on 6x RTX 3090 (tensor parallel 2, three pairs), 12K real-text prompt: prefill 1041 -> 1290 tokens/s, 24K: 1116 -> 1399, decode 96 -> 103 (one stream); tensor parallel 3: no change. The output of this engine is not bit-for-bit repeatable with or without it (last-row logits differ by up to ~4 between two runs of the same setup); the sums themselves are the same.
+| `SAGUARO_DS4_HIP_PEER_AR` | off (0) | a tensor-parallel pair's prompt-chunk all-reduces straight between the two GPUs' VRAM, exact (member 0's partial plus member 1's): HIP, and NVIDIA built with `DS4_CUDA_PEER_AR` (on; NVLink pairs ~1.3x faster long prompts on 8x RTX 3090). `auto` compares host, AR2 (when unset) and peer once at startup for eligible TP2 prompt groups; `0`/unset: the existing transport, no probing; `1` forces compatible P2P without timing. Requires bidirectional peer access and spare VRAM; explicit AR2 and flow groups retain their paths. `SAGUARO_DS4_PEER_AR_TIMEOUT_S` (60) bounds a rank's wait for its partner. See [HIP_PEER_PREFILL.md](HIP_PEER_PREFILL.md) |
+| `SAGUARO_DS4_PEER_VMM` | off (0) | `1` (CUDA builds): a tensor-parallel pair's peer buffers - the exact peer prompt all-reduce's receive rows and flags (`SAGUARO_DS4_HIP_PEER_AR`) and `SAGUARO_DS4_AR_P2P`'s - are VMM allocations (`cuMemCreate` + `cuMemSetAccess`) granted to the partner alone, instead of `cudaDeviceEnablePeerAccess`, which maps the partner's whole context through its BAR1 aperture and fails wherever the engine holds more than BAR1 on each GPU (RTX 4090 D 48 GB: a 32 GiB BAR1 against 45-48 GB of DeepSeek EXL3 a GPU, #1202). The same transport and the same sums (member 0's partial plus member 1's), so the same answers; nothing else of either GPU's memory is mapped for the other. On 2x RTX 4090 D (EXL3 2.9 bpw, `--tp 2`) the prompt-chunk all-reduce is several times faster and a long prompt is read faster, decode is the same, and almost none of BAR1 is in use. `init_peer_ar` needs about three chunk rows free when it runs (544 MiB at chunk 8192 with `auto`): a fresh pack at the default reserve can come out short and keep the host transport (the log's `peer prefill all-reduce unavailable` line), so give it `--reserve-mib` (1000 there). With the peer prompt all-reduce on, `SAGUARO_DS4_AR_P2P` leaves the unused chunk rows host-mapped. The driver entry points are looked up at run time (no libcuda link). HIP builds: unchanged |
+| `SAGUARO_DS4_PEER_AR_PROBE_MS` | 3000 | `SAGUARO_DS4_HIP_PEER_AR=auto`: each pair's startup measurement budget in ms, from after its setup; a probe that does not finish in time keeps the host transport |
 ## DeepSeek: helper memory in the Monitor
 
 With `SAGUARO_DS4_HELPER`, the Monitor shows the helper's allocated expert pool as **Helper experts**, separately
@@ -1523,7 +1517,7 @@ room. A request's log then says how many of the drafter's picks took the CPU lan
 `SAGUARO_DS4_MARKOV_Q8=1` keeps the drafter's markov head (its F16 bias over the vocabulary, about 66 MB, read in full by
 every drafted token) as Q8_0 blocks instead, rounded from the pack as it loads (the pack is not changed): half the
 bytes each step reads and half the VRAM. It applies on the drafter's lead and on a head group's members that split
-the markov steps (`DS4_MK_SPLIT`). This changes outputs of the drafter: the bias moves by the rounding, so some drafts
+the markov steps (`SAGUARO_DS4_MK_SPLIT`). This changes outputs of the drafter: the bias moves by the rounding, so some drafts
 may change and fewer or more may be kept. Every draft is still verified, so the answer's tokens stay the model's own
 choices. Opt-in until measured on GPUs.
 
@@ -1585,7 +1579,7 @@ lead's requests take them and each pick's sum joins the lead's CPU part once, be
 | --- | --- | --- |
 | `SAGUARO_DS4_HELPER` | off | the helper's visible GPU index (outside `--gpus` unless shared mode is enabled); with `SAGUARO_DS4_HELPER_GB`. Linux only (tested); Windows + AMD untested |
 | `SAGUARO_DS4_HELPER_GB` | - | its experts' pool, GB |
-| `SAGUARO_DS4_WARM_CAP_GB` | - | required with the helper: the load's experts in host RAM, GB, beside the pool (an integrated GPU's pool is host RAM too); ignored under `DS4_REQUIRE_ALL_RAM=1` (every expert in RAM) |
+| `SAGUARO_DS4_WARM_CAP_GB` | - | required with the helper: the load's experts in host RAM, GB, beside the pool (an integrated GPU's pool is host RAM too); ignored under `SAGUARO_DS4_REQUIRE_ALL_RAM=1` (every expert in RAM) |
 | `SAGUARO_DS4_HELPER_CHECK` | off | `1`: at load, two tokens per expert format through the helper against the CPU lane, and its grouped window path against its per-token one, bit for bit |
 
 Uniform EXL3 layers can also use the helper, including layers sharded across a target TP group. Enable
@@ -1655,13 +1649,13 @@ Serving configs use `SAGUARO_*`; native launches also accept the unprefixed `EXL
 
 ## DeepSeek: packed EXL3 tensor-parallel cache transfers
 
-`DS4_EXL3_PACKED_HOST=1` stores resident EXL3 host experts as GPU-ready member blobs;
+`SAGUARO_DS4_EXL3_PACKED_HOST=1` stores resident EXL3 host experts as GPU-ready member blobs;
 the CPU reads views of those blobs while retaining the original split-K reduction
 order. This layout requires a two-member tensor-parallel group, one
 host NUMA part, uniform integer-bit expert layouts and aligned FFN partitions.
 The additional host storage is checked against the available RAM budget.
 
-With that layout enabled, `DS4_EXL3_DIRECT_SWAPS=1` enables a cache replacement path.
+With that layout enabled, `SAGUARO_DS4_EXL3_DIRECT_SWAPS=1` enables a cache replacement path.
 It copies the GPU-ready member blobs directly between their host and VRAM slots,
 avoiding host reassembly and splitting, and queues both members before waiting.
 The existing GPU-turn copy guards and cache publication rules still apply.
@@ -1669,7 +1663,7 @@ The existing GPU-turn copy guards and cache publication rules still apply.
 Both options default to `0`; unsupported layouts use the original path. They change
 transfer scheduling, not expert selection or compute kernels. Different cache
 completion timing can still change CPU/GPU execution placement and model numerics.
-Use `DS4_CHECK_SWAPS=1` for byte checks against the model files during validation;
+Use `SAGUARO_DS4_CHECK_SWAPS=1` for byte checks against the model files during validation;
 leave those checks off for timing measurements.
 
 ## DeepSeek: the starting expert profile
@@ -1698,8 +1692,8 @@ RX 7900 XTX (layer split, 64K) the shipped profile against none: 38.3 against 35
 | `--profile-readonly` | the expert profile (the pack's, or `--expert-profile`'s) places the experts but is never written back: a test run with another layout, other settings or odd prompts leaves the pack's counts as they were |
 | `--profile-out FILE` | any run: what this run routed alone (the counts read at the start taken off) also goes to `FILE`, whenever the profile is saved (after each answer, at the end) - e.g. `--serve --profile-readonly --profile-out mine.bin` collects a session's routing without touching the pack's |
 | `--spec-eval FILE` (`--n N`, 256) | the DSpark drafter's acceptance: each line of `FILE` a prompt's ids (as `--profile-run`'s), read from a fresh state, then N tokens written after it (greedy; `--temperature` / `--seed` to sample) with every draft verified - no confidence floor or cut, no prompt lookup. Per prompt and in all: tokens a round, drafts kept, per draft position and by the drafter's confidence (tenths), the drafter's and the verify's time a round. The tokens are the model's own as always; only which drafts are verified differs from serving |
-| `DS4_ROUND_LOG=<file>` | (environment) a line a decoding round that drafted, appended: the tag (`ids`, `p<n>` for a `--spec-eval` prompt, `r<n>` / `rid<n>` for a server's request), the position, the source (`dspark` or `lookup`), the drafts made, verified and kept, and the drafter's confidences - acceptance under any confidence floor can be worked out afterwards. One conversation's rounds (not a `--parallel` step of several); off: nothing written, serving unchanged |
-| `--sampler-test N` (with `--ids`) | whether speculative sampling gives the model's own draws: after the prompt and its greedy next token, the token after that is drawn 20 N times from the model's own row and N times through a drafted round (the drafts drawn from the drafter's distribution, `DS4_DSPARK_SAMPLE=1` unless set; `DS4_DSPARK_SAMPLE=0`: its argmax), the state taken back to the prompt each time. A chi-square test compares the two for four sampling chains (the last with penalties, whose drafts are the argmax); p under 0.001 is a `MISMATCH` (exit 1), and the plain draws' two halves give the same test's reference. Use a prompt whose next words are open (a story's middle, not a fact); N 1000 takes a few minutes |
+| `SAGUARO_DS4_ROUND_LOG=<file>` | (environment) a line a decoding round that drafted, appended: the tag (`ids`, `p<n>` for a `--spec-eval` prompt, `r<n>` / `rid<n>` for a server's request), the position, the source (`dspark` or `lookup`), the drafts made, verified and kept, and the drafter's confidences - acceptance under any confidence floor can be worked out afterwards. One conversation's rounds (not a `--parallel` step of several); off: nothing written, serving unchanged |
+| `--sampler-test N` (with `--ids`) | whether speculative sampling gives the model's own draws: after the prompt and its greedy next token, the token after that is drawn 20 N times from the model's own row and N times through a drafted round (the drafts drawn from the drafter's distribution, `SAGUARO_DS4_DSPARK_SAMPLE=1` unless set; `SAGUARO_DS4_DSPARK_SAMPLE=0`: its argmax), the state taken back to the prompt each time. A chi-square test compares the two for four sampling chains (the last with penalties, whose drafts are the argmax); p under 0.001 is a `MISMATCH` (exit 1), and the plain draws' two halves give the same test's reference. Use a prompt whose next words are open (a story's middle, not a fact); N 1000 takes a few minutes |
 
 ## DeepSeek: loading the experts
 
@@ -1775,23 +1769,23 @@ no stalls. That is the machine's setting, not the engine's - a `tmpfiles.d` line
 These options apply only to GGUF CPU experts selected for copying into anonymous RAM
 (`--mmap-experts off` or an explicit copy budget). They do not change routing, tensor bytes, Engram reads,
 CPU/GPU placement, or inference arithmetic. Both default to `0`; the normal buffered read path remains the default. The release of the source pages runs by
-default anyway through `SAGUARO_DS4_LOAD_DROP_CACHE` (above), with this boundary-page rule. `DS4_COPY_DIRECT` is Linux-only.
+default anyway through `SAGUARO_DS4_LOAD_DROP_CACHE` (above), with this boundary-page rule. `SAGUARO_DS4_COPY_DIRECT` is Linux-only.
 
 | Environment variable | Default | Effect |
 |---|---|---|
-| `DS4_COPY_DROP_CACHE` | `0` (the release is on through `SAGUARO_DS4_LOAD_DROP_CACHE`) | `1`: after all three matrices and both NUMA parts of an expert have copied successfully, release whole source pages. Linux uses `POSIX_FADV_DONTNEED`; Windows uses `VirtualUnlock` to remove them from this process's working set while preserving their file-backed contents for a later fault. Partial boundary pages are retained. Global eviction remains advisory, and pages shared with another process can remain cached. |
-| `DS4_COPY_DIRECT` | `0` | `1`: copy expert data through the existing Linux direct-I/O descriptor and a reusable per-worker 4 KiB-aligned staging buffer. The exact bytes are then copied to the NUMA destination. Unsupported or failed direct reads fall back to buffered reads; startup reports direct and fallback byte counts. |
+| `SAGUARO_DS4_COPY_DROP_CACHE` | `0` (the release is on through `SAGUARO_DS4_LOAD_DROP_CACHE`) | `1`: after all three matrices and both NUMA parts of an expert have copied successfully, release whole source pages. Linux uses `POSIX_FADV_DONTNEED`; Windows uses `VirtualUnlock` to remove them from this process's working set while preserving their file-backed contents for a later fault. Partial boundary pages are retained. Global eviction remains advisory, and pages shared with another process can remain cached. |
+| `SAGUARO_DS4_COPY_DIRECT` | `0` | `1`: copy expert data through the existing Linux direct-I/O descriptor and a reusable per-worker 4 KiB-aligned staging buffer. The exact bytes are then copied to the NUMA destination. Unsupported or failed direct reads fall back to buffered reads; startup reports direct and fallback byte counts. |
 
 Put the variables in a model config's `env`, for example:
 
 ```json
-{"DS4_COPY_DROP_CACHE": "1", "DS4_COPY_DIRECT": "0"}
+{"SAGUARO_DS4_COPY_DROP_CACHE": "1", "SAGUARO_DS4_COPY_DIRECT": "0"}
 ```
 
-For direct reads instead, use `DS4_COPY_DROP_CACHE=0`, `DS4_COPY_DIRECT=1`. They can also be combined so that
+For direct reads instead, use `SAGUARO_DS4_COPY_DROP_CACHE=0`, `SAGUARO_DS4_COPY_DIRECT=1`. They can also be combined so that
 buffered fallbacks receive release hints. A hint may affect another process reading the same expert file, so use
 it when startup cache pressure matters more than retaining that file's cache. Other tensor ranges are not explicitly
-advised; OS eviction remains advisory and is page/folio-granular. Windows ignores `DS4_COPY_DIRECT`, but honors the
+advised; OS eviction remains advisory and is page/folio-granular. Windows ignores `SAGUARO_DS4_COPY_DIRECT`, but honors the
 source-page release through `VirtualUnlock`. Direct reads are not necessarily faster than buffered reads with
 source-page release.
 
@@ -1807,7 +1801,7 @@ filesystem for the fixture. Cache residency is diagnostic because DONTNEED does 
 
 The copies of the CPU lane's experts in RAM (`--mmap-experts auto` when they all fit, or `off`) are ordinary memory
 with transparent huge pages. Pinned for the GPUs (on by default with several GPUs and chunked prompts,
-`DS4_COPY_PIN`), such memory is registered in 4 KB pages, so a prompt's DMA from it goes through 512 times as many
+`SAGUARO_DS4_COPY_PIN`), such memory is registered in 4 KB pages, so a prompt's DMA from it goes through 512 times as many
 translations. Where the admin reserves the kernel's pool of explicit 2 MB pages and it holds every copy, the copies
 are taken from it instead (`MAP_HUGETLB`), and the pin keeps 2 MB pages. The pool is not counted in MemAvailable: the
 RAM the copies may take adds its free pages. Without a reserved pool nothing changes.
@@ -1825,8 +1819,8 @@ are taken from its own node first.
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_COPY_HUGETLB` | on when the reserved pool holds every copy | `0`: the ordinary arena; `1`: from the pool as far as it goes, the rest ordinary (a line says when it ran out) |
-| `DS4_NO_HUGEPAGES` (or `SAGUARO_NO_LARGEPAGES`) | off | `1`: the copies' ordinary arena (and the engine's other anonymous buffers) without `MADV_HUGEPAGE`. With transparent huge pages' defrag on `madvise` and the RAM full of page cache, each fault of such a range compacts memory first - Strata's DeepSeek engine saw a 102 GB copy fall to 54 MB/s (kcompactd at 100%) |
-| `DS4_COPY_THP` | `1` | the CPU-lane copies' THP advice only: `0` none (huge pages where the kernel has them free, no compaction at each fault), `-1` `MADV_NOHUGEPAGE`; the same bits either way |
+| `SAGUARO_DS4_NO_HUGEPAGES` (or `SAGUARO_NO_LARGEPAGES`) | off | `1`: the copies' ordinary arena (and the engine's other anonymous buffers) without `MADV_HUGEPAGE`. With transparent huge pages' defrag on `madvise` and the RAM full of page cache, each fault of such a range compacts memory first - Strata's DeepSeek engine saw a 102 GB copy fall to 54 MB/s (kcompactd at 100%) |
+| `SAGUARO_DS4_COPY_THP` | `1` | the CPU-lane copies' THP advice only: `0` none (huge pages where the kernel has them free, no compaction at each fault), `-1` `MADV_NOHUGEPAGE`; the same bits either way |
 | `SAGUARO_DS4_COPY_PIN_RO` | off | `1`: the copies pinned read-only (`cudaHostRegisterReadOnly`; the GPUs only read them), where every GPU takes it - a GeForce does not, and the log says so |
 
 ## DeepSeek: integrated GPUs
@@ -1850,7 +1844,7 @@ until it is measured.
 
 ## DeepSeek: Engram prompt read-ahead
 
-On one GPU with a nonzero `DS4_ENGRAM_CACHE_MB`, `DS4_ENGRAM_PREFETCH=1` reads a prompt's Engram rows into the ordinary
+On one GPU with a nonzero `SAGUARO_DS4_ENGRAM_CACHE_MB`, `SAGUARO_DS4_ENGRAM_PREFETCH=1` reads a prompt's Engram rows into the ordinary
 row cache before the consuming layers ask for them. Sorted canonical rows are read in zones, duplicate destinations are
 filled from the canonical row, and a consumer waits for its own unit rather than racing the prefetcher. This changes I/O
 scheduling only: the row payload presented to the model is the same, and decode does not use the prefetcher.
@@ -1865,14 +1859,14 @@ unit cannot fit the estimate, the ordinary read path is used instead.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_ENGRAM_PREFETCH` | `0` | `1`: enable one-GPU prompt read-ahead; `0`: the existing prompt/decode behavior |
-| `DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | `-1`: automatic cache-budgeted whole/bounded planning; `0`: explicit whole-prompt look-ahead, allowed up to actual row capacity; a positive value fixes look-ahead to that many compute chunks |
+| `SAGUARO_DS4_ENGRAM_PREFETCH` | `0` | `1`: enable one-GPU prompt read-ahead; `0`: the existing prompt/decode behavior |
+| `SAGUARO_DS4_ENGRAM_PREFETCH_CHUNKS` | `-1` | `-1`: automatic cache-budgeted whole/bounded planning; `0`: explicit whole-prompt look-ahead, allowed up to actual row capacity; a positive value fixes look-ahead to that many compute chunks |
 | `SAGUARO_DS4_EG_RANDOM` | off (0) | Linux: `1` turns the kernel's readahead off on the Engram reader's files (its rows are small reads at hashed offsets, so a readahead window is mostly bytes no one asked for, which can push the CPU lane's experts out of the page cache on a PC short of RAM). Off by default: where the page cache has room it made prompts a few percent slower |
-| `DS4_EG_ZONE_KB` | `0` | maximum read-zone span in KiB (capped at 64 MiB); `0`: ordinary row reads. `4096` was validated on Windows with an NVMe Engram file; other storage may prefer another value |
+| `SAGUARO_DS4_EG_ZONE_KB` | `0` | maximum read-zone span in KiB (capped at 64 MiB); `0`: ordinary row reads. `4096` was validated on Windows with an NVMe Engram file; other storage may prefer another value |
 
-`DS4_EG_SORT_MODE=std` forces the portable sort, and `DS4_EG_DEDUP=0` disables post-sort deduplication; both exist as
+`SAGUARO_DS4_EG_SORT_MODE=std` forces the portable sort, and `SAGUARO_DS4_EG_DEDUP=0` disables post-sort deduplication; both exist as
 fallbacks and A/B controls. By default radix32 is used only after every row proves its 32-bit row-ID/byte-offset mapping;
-otherwise radix64 or `std::sort` is used. `DS4_EG_PROFILE=1` logs planning and read/cache timings. Cancellation wakes the
+otherwise radix64 or `std::sort` is used. `SAGUARO_DS4_EG_PROFILE=1` logs planning and read/cache timings. Cancellation wakes the
 prefetch condition variable, and an active batch finishes before its worker can exit. While prefetch is active, `STAT`
 reports `eg_prefetch_rows`, `eg_prefetch_hits`, `eg_prefetch_reads`, `eg_prefetch_io_ms`, and `eg_prefetch_wait_ms`;
 these are separate from the consumer's lookup/on-demand-read counters, so prefetched physical reads are not mislabeled
@@ -1988,7 +1982,7 @@ split in 3 (n_ff 2304: 768 rows a member, whole 256-value blocks) and not in 2.
 
 | Setting | Default | |
 | --- | --- | --- |
-| `DS4_TP_UNEVEN_HEADS` | off | `1`: keep a width the heads do not split in evenly. The heads go over the most members they split among evenly (64 heads over 3: 2 members of 32), the remaining member computes only its FFN share, as a non-GGUF pack's group does; a BF16 / Q8_0 head whose vocabulary does not split evenly takes 128-column shares. The FFN must still split in whole blocks |
+| `SAGUARO_DS4_TP_UNEVEN_HEADS` | off | `1`: keep a width the heads do not split in evenly. The heads go over the most members they split among evenly (64 heads over 3: 2 members of 32), the remaining member computes only its FFN share, as a non-GGUF pack's group does; a BF16 / Q8_0 head whose vocabulary does not split evenly takes 128-column shares. The FFN must still split in whole blocks |
 
 ## DeepSeek: pictures without VRAM between them
 
@@ -1999,7 +1993,7 @@ engine gives it back before the prompt is read. Where the memory comes from depe
 - Usually it is the prompt buffers, which are idle between prompts. This costs nothing.
 - On one GPU with unsloth's GGUFs, the prompt path borrows expert slots of its own, and a picture borrows those same
   slots. The experts in them are read back afterwards, as after a long prompt. A tensor-parallel group's borrowed
-  slots (`DS4_TP_BORROW`) are not lent to pictures: there the tower keeps its room if the prompt buffers are smaller.
+  slots (`SAGUARO_DS4_TP_BORROW`) are not lent to pictures: there the tower keeps its room if the prompt buffers are smaller.
 - Otherwise, a picture takes free memory while it is read.
 
 The pictures of one request share a single borrowing. The monitor's GPU map shows the vision tower only while a
@@ -2138,7 +2132,7 @@ host thread, device and stream, and keeps the existing path during graph capture
 
 HIP automatically uses a smaller EXL3 matrix-vector kernel when every job in a batch has one activation row.
 It keeps workspace for one row instead of eight. A batch containing any multi-row job keeps the generic kernel.
-No setting is needed. Set `DS4_EXL3_MV1=0` in the engine configuration's `env` and restart to force the generic
+No setting is needed. Set `SAGUARO_DS4_EXL3_MV1=0` in the engine configuration's `env` and restart to force the generic
 path; unset it or use `1` to restore automatic single-row selection. Use this exact spelling for the kernel switch.
 
 The input-split planner stays unchanged, preserving the order of partial sums. This does not expand weights, reserve
@@ -2146,7 +2140,7 @@ another expert cache, or change model quantization. It affects native EXL3 matri
 
 ## HIP EXL3 nontemporal weight loads (opt-in)
 
-`DS4_EXL3_NT` makes the EXL3 decode kernels of a device read their weight tiles as nontemporal loads. On gfx11 these
+`SAGUARO_DS4_EXL3_NT` makes the EXL3 decode kernels of a device read their weight tiles as nontemporal loads. On gfx11 these
 are `slc dlc` loads: hit-evict in L0 and L1, stream in L2, and no allocation in the MALL (Infinity Cache), so weights a
 decode step reads once do not displace what the device reads again. The values are the same, so outputs are identical.
 
@@ -2157,7 +2151,7 @@ decode step reads once do not displace what the device reads again. The values a
 | `2` | dense matrix-vector jobs (`mv_kernel`) |
 | `3` | both |
 
-`DS4_EXL3_NT<dev>` (for example `DS4_EXL3_NT2=1`) sets it for one device and takes precedence over `DS4_EXL3_NT`. A
+`SAGUARO_DS4_EXL3_NT<dev>` (for example `SAGUARO_DS4_EXL3_NT2=1`) sets it for one device and takes precedence over `SAGUARO_DS4_EXL3_NT`. A
 window whose groups take more than one pass of eight entries reads its tiles again and keeps the cached loads.
 
 Validation command after building `exl3_test` on an idle GPU:

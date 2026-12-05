@@ -1,4 +1,4 @@
-# Pipelined prompt prefill over a two-GPU layer split (`HY4_PP`)
+# Pipelined prompt prefill over a two-GPU layer split (`SAGUARO_HY4_PP`)
 
 On a layer split over two GPUs, Hy4-Flash reads a long prompt in chunks of `--chunk` tokens (4096 by default). For
 each chunk the engine walks GPU 0's layers, hands the state to GPU 1, walks GPU 1's layers, then runs the head on the
@@ -7,9 +7,9 @@ head GPU - one chunk start to finish before the next begins. The two GPUs take t
 `nsys` on a 2-GPU PC (2x Quadro RTX 5000) reading a 14.7k-token prompt: the two stages alternate per chunk and each
 GPU waits on the other - over the serial read GPU 0 is idle 71.5% of the window and GPU 1 idle 35.4%. GPU 1's busy
 time is the floor for the read, so overlapping GPU 0's next chunk with GPU 1's current chunk is worth roughly the idle
-time; with `HY4_PP` on, GPU 1's idle fell to 10.0% over a 26.3 s window.
+time; with `SAGUARO_HY4_PP` on, GPU 1's idle fell to 10.0% over a 26.3 s window.
 
-`HY4_PP=1` (off by default) reads a prompt of two chunks or more as a two-stage pipeline.
+`SAGUARO_HY4_PP=1` (off by default) reads a prompt of two chunks or more as a two-stage pipeline.
 
 ## What runs where
 
@@ -33,18 +33,18 @@ Every kernel reads the inputs it reads in the serial loop, and each GPU's stream
 order. Only the host-side interleaving of the two GPUs changes. The GPU-to-GPU hops that the serial path orders with
 `cudaStreamSynchronize` are ordered under PP with CUDA events (`ev_s0`, `ev_copied`, `ev_out`, `ev_head`) and a small
 host handshake (`pp.mu` / `pp.cv`: the last chunk each stage has reached), so no buffer is reused before its last
-reader is done. The result is identical bit for bit - checked with `HY4_LOGIT_HASH` (or `--kld`/`--kld-save`) at the
+reader is done. The result is identical bit for bit - checked with `SAGUARO_HY4_LOGIT_HASH` (or `--kld`/`--kld-save`) at the
 deterministic settings (see *Testing*).
 
 The host state a chunk in flight reads is double-buffered so the two stages never write each other's:
 
 - the FFN host buffers (`h_ids`, `h_w`, `h_lat`, `h_cpu`, `h_stage`, `h_pmap`, the lane entries and route scalars)
   move into `struct StageHost sh[2]`; a `thread_local` index picks one (`sh[0]` on every thread but `pp_worker`'s).
-  Without `HY4_PP` only `sh[0]` is allocated or used - the buffers exactly as before.
+  Without `SAGUARO_HY4_PP` only `sh[0]` is allocated or used - the buffers exactly as before.
 - the positions `h_pos` get three pinned slots (chunk `k` uses `k % 3`); the MTP catch-up gets its own.
 - the Engram rows get a second set where stage 1 holds an Engram layer.
 - the CPU lane (`cpu_experts` / `parallel_for`) is called from both stage threads under a new mutex `pp_lane_mu`,
-  taken only while a pipelined forward is in flight; off `HY4_PP` the lane is called from the one engine thread as
+  taken only while a pipelined forward is in flight; off `SAGUARO_HY4_PP` the lane is called from the one engine thread as
   before.
 
 Per-stage expert/lane counters are summed into the model's `Stats` when the forward ends; `end` and `st.tokens`
@@ -54,26 +54,26 @@ advance only over the chunks whose heads were confirmed done.
 
 - `hx`: one chunk's trunk output on the head GPU, `chunk x heads x model_dim` floats (about **192 MB** at the
   Maya-S shapes). Its own allocation from the VRAM the memory plan left free - never taken from the decode-time
-  placement. PP needs the head GPU's free VRAM to hold `hx` **plus** `HY4_PP_KEEP_MB` (256 MB by default) of
+  placement. PP needs the head GPU's free VRAM to hold `hx` **plus** `SAGUARO_HY4_PP_KEEP_MB` (256 MB by default) of
   headroom (`free >= hx + keep`); if less is free, PP stays off with a reason in its INFO line. Lowering
-  `HY4_PP_KEEP_MB` only reduces that headroom requirement - it does not shrink `hx`.
+  `SAGUARO_HY4_PP_KEEP_MB` only reduces that headroom requirement - it does not shrink `hx`.
 - stage-1 pinned host buffers: a second copy of the FFN staging buffers and, where needed, the Engram set - a few
   hundred MB of pinned host memory, sized and logged at the load.
 
 ## When it runs
 
-PP runs only when, at the load: `HY4_PP=1`, not tensor parallel, **exactly two GPUs total** (`G.size() == 2`) and
+PP runs only when, at the load: `SAGUARO_HY4_PP=1`, not tensor parallel, **exactly two GPUs total** (`G.size() == 2`) and
 exactly two layer GPUs with the first GPU's layers a prefix of the trunk, the head on the first GPU, **no vision tower
-loaded**, no KV spill, and `HY4_PROF` / `HY4_DUMP` / `HY4_INJECT` / `HY4_EG_DUMP` and the DFly2 drafter off; and
+loaded**, no KV spill, and `SAGUARO_HY4_PROF` / `SAGUARO_HY4_DUMP` / `SAGUARO_HY4_INJECT` / `SAGUARO_HY4_EG_DUMP` and the DFly2 drafter off; and
 **both GPU-to-GPU directions selected a tested non-host transfer** (`peer_setup` chose `kXPeer`/`kXDriver`, not
 `kXHost` host staging - PP copies the stage hand-offs directly and has no host-staged path, so where upstream found
 the peer/driver copy unsafe, forced off, wrong or IOMMU-affected and fell back to host staging, PP stays off); and
 the extra buffers fit. For a given forward it also needs: two chunks or more, every chunk larger than a token window
 (a few tokens past a chunk boundary take the serial loop), no picture, no KV spill, the prompt route's rates known
-(not being measured), and the 4-bit lane copies settled (`HY4_Q4X=0` lets PP run from the first prompt). Any gate
+(not being measured), and the 4-bit lane copies settled (`SAGUARO_HY4_Q4X=0` lets PP run from the first prompt). Any gate
 false: the serial loop, with one `INFO PP: off (<reason>)` note.
 
-`pp_init()` runs at the end of the warm-up, so **`HY4_NO_WARMUP=1` returns before it and leaves PP off with no INFO
+`pp_init()` runs at the end of the warm-up, so **`SAGUARO_HY4_NO_WARMUP=1` returns before it and leaves PP off with no INFO
 line** (the serial loop runs; no `INFO PP:` line appears at all). Use PP with the warm-up on.
 
 The server (`--serve`) asks `Model::pipelines(n)` and, when it is true, hands the whole prompt body to one
@@ -90,24 +90,24 @@ The server (`--serve`) asks `Model::pipelines(n)` and, when it is true, hands th
 - The extra `hx` buffer (~192 MB VRAM) and the stage-1 pinned buffers.
 - A pipelined chunk's experts are streamed in the same passes as the serial path; the overlap is of the two GPUs, not
   of the within-GPU streaming.
-- With `HY4_PP` off, the serial behaviour is retained: only `sh[0]`'s backing buffers are allocated or used, and no PP
+- With `SAGUARO_HY4_PP` off, the serial behaviour is retained: only `sh[0]`'s backing buffers are allocated or used, and no PP
   CUDA, pinned-host, event, stream or worker-thread resources are created (the `Impl` struct is larger by the PP
   members).
 
 ## Testing
 
-**Byte identity** (upstream-native `HY4_LOGIT_HASH`; `PACK`, `IDS` are paths you set). A prompt whose length is more
+**Byte identity** (upstream-native `SAGUARO_HY4_LOGIT_HASH`; `PACK`, `IDS` are paths you set). A prompt whose length is more
 than twice `--chunk` makes 3+ chunks, so PP engages; the two hashes and row counts must match.
 
 ```sh
 PACK=/path/to/Hy4-Flash-Maya-S/maya-hy4-mtp
 IDS=ids-14k.txt   # a file of comma/space-separated token ids (see below), > 2 x --chunk long
 for pp in 0 1; do
-  CUDA_VISIBLE_DEVICES=0,1 HY4_HOT=0 HY4_Q4X=0 HY4_ROUTE=stream HY4_LOGIT_HASH=1 HY4_PP=$pp \
+  CUDA_VISIBLE_DEVICES=0,1 SAGUARO_HY4_HOT=0 SAGUARO_HY4_Q4X=0 SAGUARO_HY4_ROUTE=stream SAGUARO_HY4_LOGIT_HASH=1 SAGUARO_HY4_PP=$pp \
     build/maya-hy4 --pack "$PACK" --max-context 32768 --chunk 4096 --kv q8 --ids "@$IDS" --gen 16 2>&1 \
-    | grep -E 'HY4_LOGIT_HASH|PP: (on|off|forward)'
+    | grep -E 'SAGUARO_HY4_LOGIT_HASH|PP: (on|off|forward)'
 done
-# the two HY4_LOGIT_HASH lines must be the same hex over the same row count
+# the two SAGUARO_HY4_LOGIT_HASH lines must be the same hex over the same row count
 ```
 
 `--kld REF --kld-save OUT` then `cmp` the two saved files is the equivalent against a reference's logits.
@@ -129,6 +129,6 @@ PY
 ```
 
 **Speed.** `python3 saguaro.py --bench --config "$CONFIG"` before and after on the same binary - prefill at 8192 tokens
-(two chunks) engages PP, 2048 does not. The `--bench` config must **not** set `HY4_PP` in its own `env` (a config's
-`env` overrides the shell's - `serve/server.py`), or the shell's `HY4_PP=0`/`1` arm will be ignored; set `HY4_PP`
-from the shell and leave it out of the config, or use two configs that differ only in `HY4_PP`.
+(two chunks) engages PP, 2048 does not. The `--bench` config must **not** set `SAGUARO_HY4_PP` in its own `env` (a config's
+`env` overrides the shell's - `serve/server.py`), or the shell's `SAGUARO_HY4_PP=0`/`1` arm will be ignored; set `SAGUARO_HY4_PP`
+from the shell and leave it out of the config, or use two configs that differ only in `SAGUARO_HY4_PP`.

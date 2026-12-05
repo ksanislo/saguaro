@@ -1792,8 +1792,8 @@ constexpr bool kAhead = false;
 const Iq1Var& iq1_var() {
     static const Iq1Var v = [] {
         Iq1Var r{1, -1};
-        if (const char* e = std::getenv("DS4_IQ_RP")) r.rp = std::atoi(e) == 4 ? 4 : 1;
-        if (const char* e = std::getenv("DS4_IQ_AHEAD")) r.ah = std::atoi(e) != 0 ? 1 : 0;
+        if (const char* e = std::getenv("SAGUARO_DS4_IQ_RP")) r.rp = std::atoi(e) == 4 ? 4 : 1;
+        if (const char* e = std::getenv("SAGUARO_DS4_IQ_AHEAD")) r.ah = std::atoi(e) != 0 ? 1 : 0;
         return r;
     }();
     return v;
@@ -1806,7 +1806,7 @@ std::atomic<int> g_persist_set{-1};
 int persist_env() {   // -1: not set
     static const int v = [] {
         const char* e = std::getenv("SAGUARO_DS4_IQ_PERSIST");
-        if (e == nullptr) e = std::getenv("DS4_IQ_PERSIST");
+        if (e == nullptr) e = std::getenv("SAGUARO_DS4_IQ_PERSIST");
         return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
     }();
     return v;
@@ -1950,7 +1950,7 @@ void dn_ne(const Args& a, dim3 grid, int ne, cudaStream_t s) {
 }
 static int tc_rows_mult() {   // (set_tc_kernel's RM for this device: DS4_IQ_TC_RM, else 4 on gfx11, else 1)
     static const int env = [] {
-        const char* v = std::getenv("DS4_IQ_TC_RM");
+        const char* v = std::getenv("SAGUARO_DS4_IQ_TC_RM");
         if (v == nullptr) return 0;
         const int n = std::atoi(v);
         return n >= 4 ? 4 : n >= 2 ? 2 : 1;

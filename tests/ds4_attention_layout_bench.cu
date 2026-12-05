@@ -34,9 +34,9 @@ int main(int argc,char**argv){
   CK(hipMalloc(&dq,N*4));CK(hipMalloc(&dsink,c.heads*4));CK(hipMalloc(&storage,(N+8)*4));CK(hipMalloc(&dw,window.size()*2));CK(hipMalloc(&dc,packed.size()));CK(hipMalloc(&di,selected.size()*4));float*out=storage+4;
   CK(hipMemcpy(dq,q.data(),N*4,hipMemcpyHostToDevice));CK(hipMemcpy(dsink,sink.data(),c.heads*4,hipMemcpyHostToDevice));CK(hipMemcpy(dw,window.data(),window.size()*2,hipMemcpyHostToDevice));CK(hipMemcpy(dc,packed.data(),packed.size(),hipMemcpyHostToDevice));CK(hipMemcpy(di,selected.data(),selected.size()*4,hipMemcpyHostToDevice));
   auto run=[&](int group){sparse_attn(dq,dw,dc,di,stride,rows,dsink,c.heads,d,c.T,1.0f/std::sqrt(float(d)),out,stream,kKvFp4,group,nullptr);CK(hipGetLastError());};
-  CK(hipMemsetAsync(storage,0xa5,(N+8)*4,stream));setenv("DS4_HIP_ATTN_SWIZZLE","0",1);run(8);CK(hipStreamSynchronize(stream));CK(hipMemcpy(reference.data(),out,N*4,hipMemcpyDeviceToHost));
+  CK(hipMemsetAsync(storage,0xa5,(N+8)*4,stream));setenv("SAGUARO_DS4_HIP_ATTN_SWIZZLE","0",1);run(8);CK(hipStreamSynchronize(stream));CK(hipMemcpy(reference.data(),out,N*4,hipMemcpyDeviceToHost));
   for(int group:{8,4,2,1})for(int swizzle:{0,1}){
-   setenv("DS4_HIP_ATTN_SWIZZLE",swizzle?"1":"0",1);
+   setenv("SAGUARO_DS4_HIP_ATTN_SWIZZLE",swizzle?"1":"0",1);
    CK(hipMemsetAsync(storage,0xa5,(N+8)*4,stream));run(group);CK(hipStreamSynchronize(stream));CK(hipMemcpy(actual.data(),storage,(N+8)*4,hipMemcpyDeviceToHost));
    size_t mismatch=0,first=N;bool finite=true,guards=true;float max_abs=0;
    for(size_t i=0;i<N;++i){if(bits(actual[i+4])!=bits(reference[i])){++mismatch;first=std::min(first,i);max_abs=std::max(max_abs,std::fabs(actual[i+4]-reference[i]));}finite=finite&&std::isfinite(actual[i+4])&&std::isfinite(reference[i]);}
@@ -44,7 +44,7 @@ int main(int argc,char**argv){
    all_exact=all_exact&&mismatch==0&&finite&&guards;
    std::printf("PARITY case=%s group=%d swizzle=%d floats=%zu mismatches=%zu first=%zu max_abs=%.9g finite=%d guards=%d\n",c.name,group,swizzle,N,mismatch,first,max_abs,int(finite),int(guards));std::fflush(stdout);
   }
-  for(int rep=-2;rep<8;++rep)for(int pos=0;pos<8;++pos){int option=(rep&1)?7-pos:pos;int group=8>>(option/2),swizzle=option&1;setenv("DS4_HIP_ATTN_SWIZZLE",swizzle?"1":"0",1);auto begin=std::chrono::steady_clock::now();CK(hipEventRecord(start,stream));run(group);CK(hipEventRecord(end,stream));CK(hipEventSynchronize(end));float ms;CK(hipEventElapsedTime(&ms,start,end));double wall=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();std::printf("TIME case=%s rep=%d warmup=%d group=%d swizzle=%d gpu_ms=%.9g wall_ms=%.9g\n",c.name,rep,int(rep<0),group,swizzle,ms,wall);std::fflush(stdout);}
+  for(int rep=-2;rep<8;++rep)for(int pos=0;pos<8;++pos){int option=(rep&1)?7-pos:pos;int group=8>>(option/2),swizzle=option&1;setenv("SAGUARO_DS4_HIP_ATTN_SWIZZLE",swizzle?"1":"0",1);auto begin=std::chrono::steady_clock::now();CK(hipEventRecord(start,stream));run(group);CK(hipEventRecord(end,stream));CK(hipEventSynchronize(end));float ms;CK(hipEventElapsedTime(&ms,start,end));double wall=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-begin).count();std::printf("TIME case=%s rep=%d warmup=%d group=%d swizzle=%d gpu_ms=%.9g wall_ms=%.9g\n",c.name,rep,int(rep<0),group,swizzle,ms,wall);std::fflush(stdout);}
   CK(hipFree(dq));CK(hipFree(dsink));CK(hipFree(storage));CK(hipFree(dw));CK(hipFree(dc));CK(hipFree(di));
  }
  CK(hipEventDestroy(start));CK(hipEventDestroy(end));CK(hipStreamDestroy(stream));std::printf("COMPLETE exact=%d\n",int(all_exact));return all_exact?0:3;
