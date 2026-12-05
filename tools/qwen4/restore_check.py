@@ -13,8 +13,11 @@ Items (one PASS / FAIL line each; the answers into <work>/answers.json for --com
           --session-dir (ctx_source=disk, the folder's sess_event=read and the engine's sess_event=restored) while
           slots 2-5 keep emitting tokens: PASS when the short slots' longest silence during the restore stays under
           --max-gap s (the old build: the whole read)
-  ram     --conversation-cache-mib auto: A (from the same folder) into slot 0, displaced by a short one (parked in
-          RAM, sess_event=parked), A's next turn on slot 6: ctx_source=ram and the engine's restore under --ram-ms
+  ram     --conversation-cache-mib auto, the item's OWN folder: A seeded into it (the shared folder a beside run
+          leaves behind holds a deeper copy of this conversation - its restore turn's save - and a file beats the
+          parked copy only when it is NOT deeper, generate.cpp's disk-wins-if-strictly-deeper, so in a shared folder
+          the RAM restore would never be observable), displaced by a short one (parked in RAM, sess_event=parked),
+          A's next turn on slot 6: ctx_source=ram and the engine's restore under --ram-ms
   alone   a fresh engine, A's next turn with nothing else running (read back from disk in line): its answer, and the
           other items' answers to the same prompt, recorded
   many    F10: --many conversations (default 6) seeded one at a time (every conversation its own prompt length, so
@@ -321,24 +324,26 @@ def main() -> int:
         r.until_done(set(range(2, 6)))
         eng.quit()
     if "ram" in items:
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
+        # (the item's own folder: a beside run leaves a deeper copy of this conversation in the shared one - its
+        # restore turn's save - and a file beats the parked copy only when it is NOT deeper, so in a shared folder
+        # the slot-6 turn would come back from disk and the RAM restore would never be observable)
+        ram_sess = work / "sessions-ram"
+        ram_sess.mkdir(exist_ok=True)
+        ram_base = [str(ram_sess) if x == str(sess) else x for x in base]
+        mark0 = log.stat().st_size if log.exists() else 0
+        eng = SC.Engine(str(a.exe), ram_base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
         r = Run(eng, log)
-        seeded = a_ans is None
-        if seeded:
-            r.admit(0, A, a.n)
-            r.until_done({0})
-            a_ans = list(r.out[0])
-            answers["A_first"] = a_ans
-            if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
-                print(f"NOTE ram: A's turn never reached the session folder (see {log})", flush=True)
-        else:
-            r.admit(0, A, a.n)     # (from the folder: quick)
-            r.until_done({0})
+        r.admit(0, A, a.n)
+        r.until_done({0})
+        a_ans = list(r.out[0])
+        answers["A_first"] = a_ans
+        if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
+            print(f"NOTE ram: A's turn never reached the session folder (see {log})", flush=True)
         mark = r.log_mark()
         r.admit(0, shorts[0], 4)   # A displaced: parked in RAM
         r.until_done({0})
         parked = PARKED_LINE.search(r.log_since(mark))
-        budget = BUDGET_LINE.search(r.log_since(0))
+        budget = BUDGET_LINE.search(r.log_since(mark0))
         mark = r.log_mark()
         rb = r.admit(6 % a.parallel, nxt(A, a_ans), a.n)
         r.until_done({6 % a.parallel})
@@ -385,7 +390,11 @@ def main() -> int:
             return lst[k:] + lst[:k]
 
         starts = [u_long[:-2], u_code[:-2], u_prose[:-2]]
-        many_ids = [long_prompt(rot(starts, k), rot(body, k * 1013), a.long - k * 997, head) for k in range(a.many)]
+        # (one start per conversation, rotated by k: rot(starts, k) handed long_prompt the whole list of starts and
+        # nested three lists into the ids - a BGEN line of "[248045,..."; each conversation's start must be a flat
+        # list of tokens, and the rotation keeps every conversation's prompt diverging from the others' early)
+        many_ids = [long_prompt(rot(starts[k % len(starts)], k), rot(body, k * 1013), a.long - k * 997, head)
+                    for k in range(a.many)]
         slot_of = {k: k % a.parallel for k in range(a.many)}
         log1 = work / "engine-many-save.log"
         print(f"many: seeding {a.many} conversations ...", flush=True)
