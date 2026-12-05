@@ -109,9 +109,10 @@ class MetalSetupTests(unittest.TestCase):
         self.assertEqual(cfg["backend"], "metal")
         self.assertEqual(cfg["gpu"], [0])
         self.assertEqual(Path(cfg["exe"]).name, "maya-metal")
-        # the learned expert profile lives with the tokenizer, in <model folder>/metal/
+        # the learned expert profile is this install's state (8a701cd5c: per-install state by ownership), not the
+        # shared <model folder>/metal/ copy beside the tokenizer
         self.assertEqual(cfg["args"], ["--gguf", str(gguf), "--max-context", "16384", "--expert-profile-save",
-                                       str(self.root / "models" / "metal" / "expert-profile.bin")])
+                                       str(maya.install_state(self.root / "models") / "expert-profile.bin")])
         self.assertEqual(cfg["tokenizer"], str(self.root / "models" / "metal" / "tokenizer"))
         self.assertNotIn("--glm-pack", cfg["args"])
         self.assertEqual(cfg["installer"]["draft"], "mtp")
@@ -299,7 +300,9 @@ class MetalSetupTests(unittest.TestCase):
     def test_server_environment_for_metal(self):
         from serve.server import child_env
         cfg = {"backend": "metal", "gpu": [0], "env": {"SAGUARO_METAL_PP_CHUNK": "64"}}
-        env = child_env(cfg)
+        with patch.dict(os.environ):              # (the server's own CUDA_VISIBLE_DEVICES, e.g. a CPU-only test run's
+            os.environ.pop("CUDA_VISIBLE_DEVICES", None)   # empty one, is inherited: the check is that Metal sets none)
+            env = child_env(cfg)
         self.assertEqual(env["SAGUARO_METAL_PP_CHUNK"], "64")        # (maya-metal reads its settings by their SAGUARO_* names)
         self.assertNotIn("CUDA_VISIBLE_DEVICES", env)
 
