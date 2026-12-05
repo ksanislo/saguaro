@@ -393,6 +393,14 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
   target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
+  # saved conversations' disk reads off the serve thread, one helper for every engine (include/maya/program/restore.hpp;
+  # no GPU: the reads are file reads and the reader is handed in)
+  find_package(Threads REQUIRED)
+  add_executable(restore_test tests/restore_test.cpp)
+  target_include_directories(restore_test PRIVATE include)
+  target_link_libraries(restore_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME restore_test COMMAND restore_test)
+  set_tests_properties(restore_test PROPERTIES TIMEOUT 120)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)

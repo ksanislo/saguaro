@@ -33,6 +33,7 @@
 #include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #include "sf_codecs.h"
 #include "strata_inkling.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -14382,9 +14383,16 @@ int main(int argc, char** argv) {
             cv.file = path, cv.dirty = false;
             return true;
         };
-        // head: the tokens and the snapshots' places alone (what a request is matched against)
-        auto conv_read = [&](const std::string& path, Conv& cv, bool head) -> bool {
-            FILE* f = std::fopen(path.c_str(), "rb");
+        // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+        // ported); the parse and the rows into the model stay on this thread
+        maya::restore::Restores restores;
+        // head: the tokens and the snapshots' places alone (what a request is matched against).  `bytes`: the file
+        // already in RAM (moved from), parsed through a memory stream; null: the file opened here.
+        auto conv_read = [&](const std::string& path, Conv& cv, bool head,
+                             std::vector<uint8_t>* bytes = nullptr) -> bool {
+            std::vector<uint8_t> image;   // (the memory stream's buffer: it must outlive f)
+            if (bytes != nullptr) image = std::move(*bytes);
+            FILE* f = bytes != nullptr ? maya::restore::open_bytes(image) : std::fopen(path.c_str(), "rb");
             if (!f) return false;
             bool ok = true;
             auto r = [&](void* p, size_t n) { ok = ok && (n == 0 || std::fread(p, 1, n, f) == n); };
@@ -14439,6 +14447,13 @@ int main(int argc, char** argv) {
             std::fclose(f);
             cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
             return ok;
+        };
+        // (unpark's read: the worker's, waited for here - the request waits for its own; Windows reads inline)
+        auto conv_read_async = [&](const std::string& path, Conv& cv, bool head) -> bool {
+            if constexpr (!maya::restore::kMemStream) return conv_read(path, cv, head);
+            std::vector<uint8_t> bytes;
+            std::string err;
+            return restores.take(path, bytes, err) && conv_read(path, cv, head, &bytes);
         };
         auto folder_trim = [&]() {   // the folder under its size: the files not touched longest go
             namespace fs = std::filesystem;
@@ -14645,7 +14660,7 @@ int main(int argc, char** argv) {
             const double tp = now();
             if (!parked[j].loaded) {
                 Conv cv;
-                if (!conv_read(parked[j].file, cv, false)) {
+                if (!conv_read_async(parked[j].file, cv, false)) {
                     say("a saved conversation could not be read: " + parked[j].file);
                     parked.erase(parked.begin() + j);
                     return -1;

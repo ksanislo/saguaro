@@ -41,6 +41,7 @@
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/restore.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -1041,6 +1042,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (`parked=`), and the Monitor's Context panel counts what sits parked in RAM outside the slots apart from
     // what is in them.  Every change to the RAM slots publishes here, so the beat re-prints on a park or a drop.
     const auto slot_publish = [&]() { m.set_parked_bytes(slot_ram_bytes()); };
+    // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+    // ported): a request waits for its own read, the others go on; slot_load's copy into the model stays here
+    maya::restore::Restores restores;
     const auto slot_drop = [&](size_t i) {
         if (slots[i].data)   // a RAM slot: its buffer simply dies
             slots[i].data.reset();
@@ -1048,6 +1052,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::error_code ec;
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
+            restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
         slot_publish();
@@ -1227,19 +1232,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<maya::ds4::PicMark> marks;
         if (ram) back = m.slot_load(slots[best].data->data(), slots[best].data->size(), (int64_t) whole_len, e, &marks);
         else {
-            std::ifstream f(slots[best].path, std::ios::binary);
             std::vector<uint8_t> file;
-            if (f) {
-                f.seekg(0, std::ios::end);
-                const std::streamoff n = f.tellg();
-                f.seekg(0, std::ios::beg);
-                if (n > 0) {
-                    file.resize((size_t) n);
-                    if (f.read((char*) file.data(), n))
-                        back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
-                    else e = "reading " + slots[best].path + " failed";
-                } else e = slots[best].path + " is empty";
-            } else e = "cannot read " + slots[best].path;
+            if (restores.take(slots[best].path, file, e))
+                back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
         }
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
@@ -1274,6 +1269,21 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                       prompt.size() - len);
         note(msg);
         return len;
+    };
+    // (--parallel: the file a GEN line's best kept conversation must be read from, its read posted; empty: none
+    //  to wait for.  Speculative - slot_take's floor may pick another slot, whose bytes it then reads itself.  A
+    //  picture's request is not deferred: slot_best checks pictures read in prompt_begin.)
+    const auto restore_wait = [&](const std::string& ln) -> std::string {   // the file's path the request waits
+        const bool geni = ln.rfind("GENI ", 0) == 0;                        // for; empty: no deferral
+        if (geni || ln.rfind("GEN ", 0) != 0) return {};
+        Req r;
+        if (!parse_gen(ln, r, false)) return {};
+        size_t len = 0;
+        const size_t best = slot_best(r.ids, {}, 0, len);
+        if (best == SIZE_MAX) return {};
+        const std::string& path = slots[best].path;
+        if (slots[best].data || path.empty()) return {};   // (a RAM slot: nothing to read)
+        return restores.want(path) ? path : std::string();
     };
     // SHARED STARTS (#607): the state at the end of a system prompt and its tools (the shared= restore point of a
     // prompt read from token 0) is also kept apart from its conversation, in RAM, so a NEW conversation behind the same
@@ -2385,6 +2395,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        maya::restore::Deferred<std::string> deferred;   // GEN lines waiting for their conversation's read
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         const bool read_pieces = [] {
             const char* v = std::getenv("SAGUARO_DS4_READ_ORDER");
@@ -2640,8 +2651,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             while (at != read_line.end() && one_piece(*at)) ++at;
             read_line.insert(at, a);
         };
+        bool admit_deferred = false;   // (admit set the line aside for its read: the ones behind go on)
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) -> bool {   // (false: it waits, put back first in line)
+        const auto admit = [&](const std::string& ln) -> bool {   // (false: it waits - deferred for its read,
+            //  out of `waiting`, or put back first in line for room)
+            const std::string rbin = restore_wait(ln);
+            if (!rbin.empty()) {
+                deferred.add(rbin, ln);
+                admit_deferred = true;
+                return false;
+            }
             const bool geni = ln.rfind("GENI ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
@@ -2776,7 +2795,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
                 waiting.pop_front();
-                if (!admit(g)) break;   // (DS4_ELASTIC_CONV: no room yet - a running request's end tries again)
+                admit_deferred = false;
+                if (!admit(g)) {
+                    if (admit_deferred) continue;   // (deferred for its read - out of `waiting`: the ones behind go on)
+                    break;   // (DS4_ELASTIC_CONV: no room yet - a running request's end tries again)
+                }
                 beat();
             }
         };
@@ -3460,11 +3483,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 eng.stop();
                 return;
             }
-            if (waiting.empty()) {
+            if (waiting.empty() && deferred.empty()) {
                 g_busy.store(false);   // (waiting for a request: no watchdog)
                 m.save_profile();
             }
         };
+        // (the landed reads, applied on this thread - posted here by the worker's notify through the rig - and the
+        //  requests that waited for them back in line)
+        const auto restore_land = [&] {
+            const auto file_slot = [&](const std::string& path) {
+                for (size_t i = 0; i < slots.size(); ++i)
+                    if (slots[i].path == path && !slots[i].data) return i;
+                return SIZE_MAX;
+            };
+            restores.land([&](const std::string& path) { return file_slot(path) != SIZE_MAX; },
+                          [&](const std::string& path) { slot_drop(file_slot(path)); },
+                          [&](const std::string& msg) { note(msg); });
+            deferred.release(restores, [&](std::string ln) { waiting.push_back(std::move(ln)); });
+            admit_waiting();
+            settle();
+        };
+        restores.pool.set_notify([&eng, &restore_land] { eng.add([&] { restore_land(); }, kLine); });
         // a line: a request (admitted when a conversation is free), QUIT (every request stopped, the engine's end once
         // they are), anything else answered at once (STOP <rid> is the reader's)
         const auto on_line = [&](const std::string& ln) {
@@ -3501,6 +3540,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         eng.run();
         reader.join();
         if (bg_th.joinable()) bg_th.join();
+        // (the engine's end: no more notes to the rig, then every read in flight lands)
+        restores.pool.set_notify(nullptr);
+        restores.pool.flush();
         // Each idle sequence still owns its conversation when the parallel scheduler exits.
         if (slot_max > 0) {
             for (int s = 0; s < nseq; ++s) {
