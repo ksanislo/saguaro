@@ -9,6 +9,9 @@ started Saguaro server - one server per quant, the same set and flags for all of
 
 Every question is one normal chat request: thinking ON (chat_template_kwargs enable_thinking), temperature 0,
 a max_tokens cap (--max-tokens, default 8192) and a per-question timeout (--timeout, default 600 s). The runner
+first reads the server's own model id from GET /v1/models and sends it with every request (since F11 a request
+naming a model this server does not run is refused with a 404; with no id listed, no model is named and the
+server answers with the model it runs). The runner
 extracts the answer the way the set defines it - for gpqa-diamond the multiple-choice letter (the reply names
 it, or it names exactly one of the choices), for agentic the tool call (its name and arguments must match the
 question's "expect") - appends one JSON line per question to --out (id, answer, correct, tokens, seconds), and
@@ -214,12 +217,31 @@ def is_correct(question: dict, answer) -> bool:
 
 # ------------------------------------------------------------------ the request
 
-def ask(url: str, key: str, question: dict, timeout: float, max_tokens: int) -> dict:
+def first_model(url: str, key: str, timeout: float) -> str | None:
+    """The server's own model id - the first entry of GET /v1/models - or None when the listing is empty,
+    malformed or unreachable.  Since F11 a chat request naming a model this server does not run is refused with
+    a 404, so the runner sends the id the server itself lists, not one it guesses."""
+    headers = {"Authorization": "Bearer " + key} if key else {}
+    req = urllib.request.Request(url.rstrip("/") + "/v1/models", headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.loads(r.read()).get("data") or []
+    except (OSError, urllib.error.URLError, ValueError):
+        return None
+    first = data[0] if data and isinstance(data[0], dict) else {}
+    mid = first.get("id")
+    return str(mid) if mid else None
+
+
+def ask(url: str, key: str, question: dict, timeout: float, max_tokens: int, model: str | None = None) -> dict:
     """One question as a normal chat request (thinking on, temperature 0): the reply's visible text, its tool
-    calls, the completion tokens and the seconds it took."""
-    body = {"model": "strata", "messages": [{"role": "user", "content": str(question["question"])}],
+    calls, the completion tokens and the seconds it took.  `model`: the server's own id from first_model; None
+    names no model, and the server answers with the model it runs."""
+    body = {"messages": [{"role": "user", "content": str(question["question"])}],
             "temperature": 0, "max_tokens": max_tokens,
             "chat_template_kwargs": {"enable_thinking": True}}     # thinking ON: the reasoning the quant actually does
+    if model:
+        body["model"] = model
     if question.get("tools"):
         body["tools"] = question["tools"]
     headers = {"Content-Type": "application/json"}
@@ -268,6 +290,9 @@ def read_done(out_path: Path) -> dict:
 
 
 def run(url: str, key: str, questions: list[dict], out_path: Path, timeout: float, max_tokens: int) -> int:
+    model = first_model(url, key, min(timeout, 30.0))      # the server's own id (F11: a name it does not run is a 404)
+    print(f"model: {model}" if model else "model: (no id in /v1/models - the server answers with the model it runs)",
+          flush=True)
     done = read_done(out_path)
     todo = [q for q in questions if str(q["id"]) not in done]
     if len(todo) < len(questions):
@@ -276,7 +301,7 @@ def run(url: str, key: str, questions: list[dict], out_path: Path, timeout: floa
         for q in todo:
             rec = {"id": q["id"]}
             try:
-                reply = ask(url, key, q, timeout, max_tokens)
+                reply = ask(url, key, q, timeout, max_tokens, model)
                 answer = answer_for(q, reply)
                 rec.update({"answer": answer if answer is not None else "", "correct": is_correct(q, answer),
                             "tokens": reply["tokens"], "seconds": reply["seconds"]})
