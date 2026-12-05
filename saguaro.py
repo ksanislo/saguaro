@@ -3626,11 +3626,45 @@ def import_catalog(models: Path) -> list:
     return cat
 
 
+def import_label_model(label: str) -> str | None:
+    """The --model value a placed file's catalog label names, or None when it names no model of its own (a draft
+    layer's, a picture tower's beside no model): a Qwen4 file set's label (the catalog's model and quant for the
+    folder - the model's name alone would name its default quant); a label that is a --model value as it is (a GLM
+    download's name, Qwen3.8-Flash-Next-Q8_0, Hy4-Flash-Maya-S, Inkling-2-Mini ...); a model folder's path whose
+    head is the model (a vision subfolder's: Maya-S24/vision)."""
+    for m, e in Q.qwen4_catalog()["models"].items():
+        for q, qe in e["quants"].items():
+            if f"{e['name']}/{qe.get('folder') or ''}".rstrip("/").lower() == label.lower():
+                return Q.qwen4_setup_id(m, q)
+    if Q.resolve(label, list(MODELS)) is not None:
+        return label
+    head, _, rest = label.partition("/")
+    return head if rest and Q.resolve(head, list(MODELS)) is not None else None
+
+
+def import_setup_next(placed: list) -> int:
+    """--import-model placed files but this run names no model to set up (issue #3: a script's
+    --setup --import-model FOLDER --yes --no-start exited 0 with no config written, and the second run it asked for
+    was easy to miss): print the command that sets up what was found - the model's own name where the files name
+    exactly one - and return non-zero, so a script cannot end with no config and exit 0."""
+    labels = list(dict.fromkeys(e["label"] for _, _, _, hits in placed for e in hits))
+    names = list(dict.fromkeys(n for n in (import_label_model(l) for l in labels) if n))
+    say()
+    if len(names) == 1:
+        say(f"  Next: {ME} --setup --model {names[0]} - the files are used where they are.")
+    else:
+        say(f"  Next: {ME} --setup --model <name> (the files found are for: {', '.join(labels)}) - the files are "
+            "used where they are.")
+    return 1
+
+
 def import_model(a, folder: str) -> int:
     """--import-model <folder>: find the published model files in a folder by their size and sha256 (whatever the
     downloader named them, in whatever subfolders, also a Hugging Face cache's blobs/snapshots), and move them (same
     drive) or copy them (another drive: --copy) into the models folder's layout; then print what was found, what
-    is missing and what did not match.  Nothing that did not match is touched; nothing is deleted."""
+    is missing and what did not match.  Nothing that did not match is touched; nothing is deleted.  With a.model
+    (and its quant) the setup runs in this same run and writes the config (return 0); without one the exact command
+    that sets the files up is printed and a non-zero code returned (issue #3)."""
     src = Path(folder).expanduser().resolve()
     if not src.is_dir():
         fail(f"{folder} is not a folder", f"{ME} --import-model <the folder with the downloaded files>")
@@ -3678,7 +3712,7 @@ def import_model(a, folder: str) -> int:
         say()
         if ask(f"  Move {len(placed)} file(s) into {models}? (y/n)", ["y", "n"], "y", False) != "y":
             say("  Nothing was moved.")
-            return 0
+            return import_setup_next(placed)
     moved = copied = 0
     skipped_now = []
     for path, real, size, hits in placed:
@@ -3688,8 +3722,14 @@ def import_model(a, folder: str) -> int:
     for line in skipped_now:
         warn(line)
     ok(f"{moved} file(s) moved, {copied} copied into {models}; they are recorded as verified (no second check)")
-    say(f"  Now run {ME} --setup and pick the model (or {ME} --setup --model <name>): the files are used where they are.")
-    return 0
+    if apart and not copy and not (moved or copied):
+        say("  Nothing was placed: the files above are on another drive - pass --copy to copy them into "
+            f"{models}, or move them there by hand.")
+        return import_setup_next(placed)
+    if a.model:
+        say(f"  The files are in place; setting up {a.model} in this same run.")
+        return 0
+    return import_setup_next(placed)
 
 
 def file_url(m: dict, name: str) -> str:
@@ -12928,7 +12968,8 @@ def main() -> int:
                     help="use model files downloaded some other way (a download manager, a copy from another PC, a "
                          "Hugging Face cache): finds Saguaro's published files in FOLDER by size and sha256 (any names, "
                          "any subfolders) and moves them into the models folder, or copies them with --copy when "
-                         "they are on another drive")
+                         "they are on another drive; with --model the setup runs in the same run and writes the "
+                         "config, without one it ends non-zero with the command that sets the model up")
     ap.add_argument("--copy", action="store_true",
                     help="with --import-model: copy files that cannot be moved (another drive); the originals stay")
     ap.add_argument("--download-model", action="store_true",
@@ -13113,7 +13154,11 @@ def main() -> int:
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
-        return import_model(a, a.import_model)
+        rc = import_model(a, a.import_model)
+        if rc:
+            return rc                      # (nothing found, or no model named for this run: the command to run
+            #  next is printed above - issue #3, a script must not end with no config written and exit 0)
+        # (a model named with --import-model: carry on - the setup runs in this same run and writes the config)
     if a.compare and not a.bench:
         ap.error("--compare goes with --bench")
     if a.bench:
