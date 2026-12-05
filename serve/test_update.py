@@ -197,6 +197,18 @@ class Updating(unittest.TestCase):
         u.check(force=True)                                     # (origin's tip is behind HEAD: nothing to offer)
         self.assertFalse(u.info()["newer"])
 
+    def test_holds_is_a_release_this_checkout_already_has(self):
+        """The v1.1.86 rule asked directly (M4): holds() is True when the tag's commit is in HEAD's history - a
+        folder detached at the release holds it, one before the tag does not, and a tag not here cannot be held.
+        The test above keeps the release-path semantics through newer(); this pins holds() itself."""
+        sh(self.clone, "fetch", "-q", "--tags", "origin")
+        self.assertFalse(U.Updater("1.0.0", root=self.clone).holds("v1.0.1"))   # (HEAD is before the tag)
+        sh(self.clone, "checkout", "-q", "--detach", "v1.0.1")
+        u = U.Updater("1.0.1", root=self.clone)
+        self.assertTrue(u.holds("v1.0.1"))                      # (detached at the tag: it IS the release)
+        self.assertFalse(u.holds("v1.0.2"))                     # (no such tag here)
+        self.assertEqual(u.channel["channel"], "release")
+
     def test_local_changes_block_it(self):
         (self.clone / "VERSION").write_text("mine\n")
         info = self.u.info()
