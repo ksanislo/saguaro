@@ -1,5 +1,5 @@
 {
- "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files (ggml-org's Q8_0: one file, its table inside - \"engram_bytes\"), the model and its n-gram (engram) table, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn on the runtime path); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the compiled path's (and the quant menu's basis); the runtime driver's context default is tools/qwen4_fit.py default_context() - the largest of 262144 / 524288 / 1048576 whose int8 K/V fits - in VRAM the newest 32768 cells (--kv-resident), every cell's pooled key and a slot pool, within 35% of the card; the older records in pinned RAM beside the CPU's experts - grown as a conversation fills.",
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files, the model and its n-gram (engram) table; a quant whose files are not that pair says what each file is in \"roles\" (\"header\": metadata only, \"model\": weights, \"table\": the n-gram table alone, \"model+table\": weights and the table, whose bytes are \"engram_bytes\") - ggml-org's Q8_0 since its 2026-12-04 re-upload: a header shard, then the table and part of the weights, then the rest, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn on the runtime path); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the compiled path's (and the quant menu's basis); the runtime driver's context default is tools/qwen4_fit.py default_context() - the largest of 262144 / 524288 / 1048576 whose int8 K/V fits - in VRAM the newest 32768 cells (--kv-resident), every cell's pooled key and a slot pool, within 35% of the card; the older records in pinned RAM beside the CPU's experts - grown as a conversation fills.",
  "llama_cpp": {
   "pr": 33626,
   "repo": "https://github.com/ggml-org/llama.cpp",
@@ -362,14 +362,27 @@
      "type": "Q8_0",
      "folder": "",
      "repo": "ggml-org/Qwen4-35B-A3B-GGUF",
-     "revision": "139730111990ae9f6dee8c4660d15a3b7a127c95",
+     "revision": "06c1bf24df22f0045948928730f4ac8169a81f30",
      "files": {
-      "Qwen4-35B-A3B-Q8_0.gguf": [
-       59402710432,
-       "346e63634df663c8356105ced2f1df51d477f6327b7e5591fb293fca817d23b0"
+      "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf": [
+       10948032,
+       "b03df4acf9c15005f646f0fe5800e08f6612d8e91542037c5efec740752afe97"
+      ],
+      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf": [
+       42619392576,
+       "3c4409015f3c39342f41797094ba5d0789c4001c8cf5ad0162292f9737146ff7"
+      ],
+      "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": [
+       6373625248,
+       "1711040e2f336c3772a028c25efd184327278ee07461ae4f2e913da883f15a8d"
       ]
      },
-     "engram_bytes": 21760487616,
+     "roles": {
+      "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf": "header",
+      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf": "model+table",
+      "Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": "model"
+     },
+     "engram_bytes": 11520258048,
      "mtp_in_file": false,
      "kld": "0.036 (94.0 % same top token, ggml-org's README)"
     }
