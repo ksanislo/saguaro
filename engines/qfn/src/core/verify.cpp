@@ -62,6 +62,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
+#include "strata/kernels/dmtp.hpp"
 #endif
 
 #include <algorithm>
@@ -865,7 +866,9 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (tap_path != nullptr && tap_path[0] == '\0') tap_path = nullptr;
     if ((tap_path != nullptr || !tap_req_.empty()) && lb_ == 0 && le_ == g.n_layers) {
         tap_layers_.clear();
-        if (tap_path == nullptr) {
+        if (tap_path == nullptr && tap_mix_) {
+            for (int l : tap_req_) if (l >= 0 && l < g.n_layers) tap_layers_.push_back(l);
+        } else if (tap_path == nullptr) {
             for (int l : tap_req_) if (l >= 0 && l < g.n_layers - 1) tap_layers_.push_back(l);
         } else {
             const char* tl = std::getenv("SAGUARO_TAP_LAYERS");
@@ -879,7 +882,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             }
         }
         tap_slot_.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot_[(size_t) tap_layers_[i]] = (int) i;
+        tap_mslot_.assign((size_t) g.n_layers + 1, -1);
+        tap_final_ = -1;
+        for (size_t i = 0; i < tap_layers_.size(); ++i) {
+            const int l = tap_layers_[i];
+            if (!tap_mix_ || tap_path != nullptr) tap_slot_[(size_t) l] = (int) i;
+            else if (l == g.n_layers - 1) tap_final_ = (int) i;
+            else tap_mslot_[(size_t) l + 1] = (int) i;
+        }
         const size_t nt = tap_layers_.size();
         if (nt == 0 || cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
             (tap_path != nullptr && (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess ||
@@ -1461,6 +1471,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
         const bool q8_attn = gr_read_group(0, pending, inj2_, inj_);   // true: xq_ holds mixed's q8_1 (SAGUARO_QFUSE)
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (tap_on_ && !batch_rec_ && l < (int64_t) tap_mslot_.size() && tap_mslot_[(size_t) l] >= 0) {   // DMTP: this layer's attention mix
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::dm_tap_rows(mixed_ + tb * N, N, tap_dev_ + ((size_t) tb * nt + (size_t) tap_mslot_[(size_t) l]) * N, nt * N, N, n, cs);
+        }
+#endif
         {   // measurement only: SAGUARO_DUMMY_NODES=k adds k empty kernel nodes per layer (what one node costs in a window)
             static const int dummy = [] { const char* e = std::getenv("SAGUARO_DUMMY_NODES"); return e != nullptr ? std::atoi(e) : 0; }();
             for (int d = 0; d < dummy; ++d) gpu_noop(cs);
@@ -2447,6 +2463,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
             }
         }
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (tap_on_ && !batch_rec_ && tap_final_ >= 0) {   // DMTP: the final mixer's output, all rows
+            const int64_t nt = (int64_t) tap_layers_.size();
+            strata::kernels::dm_tap_rows(head_mixed_, N, tap_dev_ + (size_t) tap_final_ * N, nt * N, N, T, cs);
+        }
+#endif
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);

@@ -383,6 +383,9 @@ public:
     /// each window in a device buffer, tap_dev() = [max_t][n_taps][n_embd] floats, valid until the next window.  Single-stage
     /// verifiers only; SAGUARO_TAP_FILE (research dump) turns the same buffer on without this call.
     void set_taps(const std::vector<int>& layers) { tap_req_ = layers; }
+    /// DMTP (before init): the taps are SGLang's "post_next_hc_mix" instead: for a layer L below the last, the attention mix
+    /// (the hyper-connection read's output) of layer L + 1; for the last layer, the final mixer's output (the head's input).
+    void set_taps_mix(const std::vector<int>& layers) { tap_req_ = layers; tap_mix_ = true; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
 
@@ -740,6 +743,9 @@ private:
     std::vector<int> tap_req_;                    ///< set_taps
     std::vector<int> tap_layers_;                 ///< the tapped layer ids (zero-based, completed outputs)
     std::vector<int> tap_slot_;                   ///< layer -> slot in tap_layers_, or -1
+    bool tap_mix_ = false;                        ///< set_taps_mix: tap_mslot_[l] = the slot of layer l's attention mix (l = L + 1)
+    std::vector<int> tap_mslot_;
+    int tap_final_ = -1;                          ///< set_taps_mix: the final mixer's slot
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_

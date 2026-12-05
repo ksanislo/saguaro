@@ -2206,4 +2206,8 @@ bool MtpDrafter::draft_first(int T, const float* R_row, int32_t token, int64_t c
     return draft(T, toks.data(), cell, 0, drafts, err, probs, min_p, n_drafts);
 }
 
+const void* MtpDrafter::draft_head_weights() const { return dhead_ != nullptr ? (const void*) dhead_ : head_ != nullptr ? head_->weights() : nullptr; }
+int MtpDrafter::draft_head_type() const { return dhead_ != nullptr ? dhead_type_ : head_ != nullptr ? head_->type() : -1; }
+int64_t MtpDrafter::draft_head_rows() const { return dhead_ != nullptr ? n_dvocab_ : n_vocab_; }
+
 }  // namespace strata::core
