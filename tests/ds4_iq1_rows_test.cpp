@@ -101,7 +101,7 @@ int check(int E, int FF, int nt, int r0g, int r1g, int r0d, int r1d, float limit
 
 int main() {
     ggml_cpu_init();
-    const char* e = std::getenv("DS4_IQ1_PDEP");
+    const char* e = std::getenv("SAGUARO_DS4_IQ1_PDEP");
     std::printf("ds4_iq1_rows_test: DS4_IQ1_PDEP=%s, own IQ1_S rows %s\n", e != nullptr ? e : "(unset)",
                 gg::iq_cpu_own_rows(GGML_TYPE_IQ1_S) ? "on" : "off");
     const bool want_own = e != nullptr && std::atoi(e) == 0;

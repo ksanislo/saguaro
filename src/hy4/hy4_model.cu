@@ -277,7 +277,7 @@ void bf16_to_q4_k(const uint16_t* src, size_t rows, int k, uint8_t* dst, size_t 
 }
 bool mtp_q4k_on() {
     static const bool on = [] {
-        const char* e = std::getenv("HY4_MTP_Q4K");
+        const char* e = std::getenv("SAGUARO_HY4_MTP_Q4K");
         return e && std::atoi(e) != 0;
     }();
     return on;
@@ -858,7 +858,7 @@ struct Model::Impl {
             return -1;
         }
     } df;
-    const char* dfly_dump = std::getenv("HY4_DFLY_DUMP");   // (tests: one draft round's inputs and states, dfly_draft)
+    const char* dfly_dump = std::getenv("SAGUARO_HY4_DFLY_DUMP");   // (tests: one draft round's inputs and states, dfly_draft)
     // the CPU lane (the plan put some experts there): its threads, and the pinned rows the FFNs hand it
     std::unique_ptr<Lane> lane;
     std::thread placer;               // (place_experts in the background: the CPU lane's experts over the NUMA nodes)
@@ -1018,9 +1018,9 @@ struct Model::Impl {
     // factors [part][Tc], the sum's and its factors (HY4_TP_F32: the F32 sums)
     uint16_t *tp_part16 = nullptr, *tp_sum16 = nullptr;
     float *tp_pscale = nullptr, *tp_sscale = nullptr;
-    const bool f16_sums = std::getenv("HY4_TP_F32") == nullptr;
+    const bool f16_sums = std::getenv("SAGUARO_HY4_TP_F32") == nullptr;
     int blk_rows() const { return std::max(64, (Tc + kBlk - 1) / kBlk); }
-    const bool blocked = std::getenv("HY4_TP_ONE_BLOCK") == nullptr;   // (HY4_TP_ONE_BLOCK: a chunk's sum in one piece)
+    const bool blocked = std::getenv("SAGUARO_HY4_TP_ONE_BLOCK") == nullptr;   // (HY4_TP_ONE_BLOCK: a chunk's sum in one piece)
     std::vector<unsigned*> tp_cnt;
     unsigned tp_seq = 0, tp_xseq = 0;
     bool tp_broken = false;
@@ -1063,7 +1063,7 @@ struct Model::Impl {
         return B > 0 && U > 0 ? (U >= B ? 1 : (B + U - 1) / U) : 0;
     }
     void pick_unsplit_experts() {
-        const char* e = std::getenv("HY4_TP_EXPERTS");
+        const char* e = std::getenv("SAGUARO_HY4_TP_EXPERTS");
         tp_unsplit.assign((size_t) g.n_layer, 0);
         for (int il = g.n_dense_lead; il < g.n_layer; ++il) {
             int B = 0;
@@ -1387,7 +1387,7 @@ struct Model::Impl {
 
     ~Impl() {
         if (ps.on) {
-            const char* v = std::getenv("HY4_PSTREAM_VERIFY");
+            const char* v = std::getenv("SAGUARO_HY4_PSTREAM_VERIFY");
             if (v && std::atoi(v) != 0) ps_verify();
         }
         pp_release();   // (HY4_PP: thread B stopped, its buffers back)
@@ -1543,7 +1543,7 @@ struct Model::Impl {
         CK(cudaMemcpy(p, h.data(), h.size() * 4, cudaMemcpyHostToDevice));
         return true;
     }
-    bool hc_el() const { return g.hc % 4 == 0 && !std::getenv("HY4_HC_ROWS"); }
+    bool hc_el() const { return g.hc % 4 == 0 && !std::getenv("SAGUARO_HY4_HC_ROWS"); }
     bool hc_fn(Gpu& gp, const std::string& n, float*& p, std::string& err, int rows) {
         return hc_el() ? f32_by_col(gp, n, p, err, rows, g.hc * g.n_embd)
                        : f32(gp, n, p, err, (int64_t) rows * g.hc * g.n_embd);
@@ -1604,7 +1604,7 @@ struct Model::Impl {
     std::mutex narrow_mu;
     std::map<std::string, bool> narrow_ok;
     bool narrowable(const std::string& n) {
-        static const bool off = [] { const char* e = std::getenv("HY4_NARROW"); return e && std::atoi(e) == 0; }();
+        static const bool off = [] { const char* e = std::getenv("SAGUARO_HY4_NARROW"); return e && std::atoi(e) == 0; }();
         if (off) return false;
         {
             std::lock_guard<std::mutex> lk(narrow_mu);
@@ -1797,7 +1797,7 @@ struct Model::Impl {
     // the largest read's rows from the drive a layer copy holds at once (HY4_KV_SPILL_SLOTS)
     int sp_slots() const {
         int f = std::max<int>(32768, (int) deq_rows() + 1024);
-        if (const char* e = std::getenv("HY4_KV_SPILL_SLOTS")) f = std::max(4096, std::atoi(e));
+        if (const char* e = std::getenv("SAGUARO_HY4_KV_SPILL_SLOTS")) f = std::max(4096, std::atoi(e));
         return (int) std::min<int64_t>(f, o.max_ctx);
     }
     // KV spill for this plan where `left` bytes of RAM are free for rows: the newest tier as large as they hold beside
@@ -1807,7 +1807,7 @@ struct Model::Impl {
         const int F = sp_slots(), nix = sp_nix();
         const double rb = (double) kv_rb();
         int64_t m = (int64_t) ((left - (double) nix * members * F * rb) / ((double) nix * rb));
-        if (const char* e = std::getenv("HY4_KV_SPILL_RES")) m = std::atoll(e);
+        if (const char* e = std::getenv("SAGUARO_HY4_KV_SPILL_RES")) m = std::atoll(e);
         m = m / 64 * 64;
         if (m < std::max<int64_t>(65536, 4 * (int64_t) Tc) || m >= o.max_ctx) return false;
         sp_res = m;
@@ -1905,7 +1905,7 @@ struct Model::Impl {
                 sp_io = std::make_unique<Crew>(std::max(4, std::min(16, (int) std::thread::hardware_concurrency() / 2)));
                 sp_mbs = sp_file.measure((size_t) 256 << 20, 4096, 2048);
                 double floor_mbs = 10.0;   // (an NVMe reads ~50 MB/s at one 4 KB read at a time, a SATA SSD ~30, a hard disk ~0.5)
-                if (const char* e = std::getenv("HY4_KV_SPILL_MIN_MBS")) floor_mbs = std::max(0.0, std::atof(e));
+                if (const char* e = std::getenv("SAGUARO_HY4_KV_SPILL_MIN_MBS")) floor_mbs = std::max(0.0, std::atof(e));
                 char sb[480];
                 std::snprintf(sb, sizeof sb, "INFO KV spill: the indexed layers' rows of the newest %lld positions in RAM "
                               "(%.2f GB), the others in %s (up to %.1f GB; the drive reads %.0f MB/s in 4 KB pieces), read "
@@ -2072,7 +2072,7 @@ struct Model::Impl {
     // HY4_KV_VRAM_ELASTIC: on by default (=0 pins the rows whole at the load).  AMD was off for 1.2.5; g15/g16's
     // card check on the RX 9070 XT (12-01: 8K and 40K prompts read, no refused grow) put it back on
     static bool kv_elastic_wanted() {
-        const char* e = std::getenv("HY4_KV_VRAM_ELASTIC");
+        const char* e = std::getenv("SAGUARO_HY4_KV_VRAM_ELASTIC");
         return !(e && *e && std::atoi(e) == 0);
     }
     // (G4) whether the whole-context VRAM rows live as an elastic reservation this build and run: the plan then
@@ -2111,7 +2111,7 @@ struct Model::Impl {
     // host granules), capped at the context - a larger --max-context changes nothing at the load (kv_grow_rows
     // and kv_host_grow back / pin the rest as a conversation writes, one step at a time)
     int64_t kv_charge_cells() const {
-        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        const char* e = std::getenv("SAGUARO_HY4_KV_HOST_STEP");
         return el::charged_rows(o.max_ctx, vram_lazy(), e && *e ? std::atoll(e) : 0);
     }
     // (G4) what the streamed rows need in RAM at the load where the pin is elastic: one step of them; the whole
@@ -2120,7 +2120,7 @@ struct Model::Impl {
         if (!host_elastic()) return kv_host_bytes();
         int nix = 1;
         for (int il = 0; il < g.n_layer; ++il) nix += g.swa[(size_t) il] ? 0 : 1;
-        const char* e = std::getenv("HY4_KV_HOST_STEP");
+        const char* e = std::getenv("SAGUARO_HY4_KV_HOST_STEP");
         const double cells = (double) std::min<int64_t>(o.max_ctx, el::host_step_cells(e && *e ? std::atoll(e) : 0));
         return (double) nix * cells * (double) kv_rb();
     }
@@ -2129,7 +2129,7 @@ struct Model::Impl {
     static bool kv_ram_holds(double host, double& left) {
         const uint64_t avail = ram_available(), ram = ram_total();
         double head = std::max(8.0 * 1073741824.0, 0.1 * (double) ram);
-        if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+        if (const char* h = std::getenv("SAGUARO_HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
         left = avail == 0 ? 1e30 : std::max(0.0, (double) avail - head);
         return avail == 0 || left >= host;
     }
@@ -2137,7 +2137,7 @@ struct Model::Impl {
     //  Maya-XS at 128K it read a 16K prompt 2% faster but a 48K one 1.1% slower, decode equal; off until it is chosen
     //  per PC by a measurement)
     static bool kv_more_on() {
-        const char* e = std::getenv("HY4_KV_MORE");
+        const char* e = std::getenv("SAGUARO_HY4_KV_MORE");
         return e && *e && std::atoi(e) != 0;
     }
     // (the indexer's pooled keys and its value | gate ring: F16 with 8-bit rows - the reference's own cache type -,
@@ -2214,7 +2214,7 @@ struct Model::Impl {
     static constexpr int kStage = 128;   // (a prompt's streamed experts a pass)
     static constexpr int kPs = 96;       // (HY4_PSTREAM: experts a pass, at most - its second buffer's slots)
     char ps_route[160] = {0};           // (its INFO line about the route)
-    bool ps_want = [] { const char* v = std::getenv("HY4_PSTREAM"); return v && std::atoi(v) != 0; }();   // (off; =1: on)
+    bool ps_want = [] { const char* v = std::getenv("SAGUARO_HY4_PSTREAM"); return v && std::atoi(v) != 0; }();   // (off; =1: on)
     int stage_slots() const { return kStage + (ps_want ? kPs : 0); }
     // tensor parallel with the CPU lane: a prompt chunk of this many rows or more has every member send its share of
     // the experts no member holds to its own GPU (kShareThreads copy a member's pass into its bounce); a shorter one
@@ -2256,16 +2256,16 @@ struct Model::Impl {
     // (inside the dense span, past kDenseBase: the gathered rows taken where they are under this share of the span's -
     //  the GEMMs' time goes with the rows; HY4_SPARSE_FRAC, percent; 0: the span's own dense path there)
     int sparse_frac = 75;
-    const bool sparse_stat = std::getenv("HY4_SPARSE_STAT") != nullptr;
+    const bool sparse_stat = std::getenv("SAGUARO_HY4_SPARSE_STAT") != nullptr;
     std::atomic<long long> sp_st[4] = {};   // (sub-batches taken, their rows, not taken, the most rows)
     // HY4_LAT16=1: a prompt chunk's latent rows rounded to F16 once a layer for the routed experts' gate / up sets
     // (their tensor-core tiles then load 8 values at once instead of rounding the F32 rows themselves - the same
     // bits), a Tc x n_lat F16 buffer more a GPU.  Not with tensor parallel.  Off by default
     const bool lat16_on = [] {
-        const char* e = std::getenv("HY4_LAT16");
+        const char* e = std::getenv("SAGUARO_HY4_LAT16");
         return e != nullptr && std::atoi(e) != 0;
     }();
-    const bool ix_check = std::getenv("HY4_IX_CHECK") != nullptr;
+    const bool ix_check = std::getenv("SAGUARO_HY4_IX_CHECK") != nullptr;
     std::atomic<long long> ix_chk[4] = {};   // (tokens, tokens with another pick, picks, other picks)
     // Tensor parallel, the prompt path: every member scored and picked every token of a chunk for its own heads - the
     // same work N times.  With ix_split member m scores and picks its share of the chunk's sub-batches alone, the
@@ -2290,7 +2290,7 @@ struct Model::Impl {
     size_t wc_used = 0;
     std::vector<std::pair<const uint8_t*, size_t>> wc_map;   // (a matrix's bytes -> its F16 rows' offset)
     void wc_reset(bool on) {
-        static const bool off = std::getenv("HY4_WCACHE") && std::getenv("HY4_WCACHE")[0] == '0';
+        static const bool off = std::getenv("SAGUARO_HY4_WCACHE") && std::getenv("SAGUARO_HY4_WCACHE")[0] == '0';
         wc_on = on && !off;
         wc_used = 0;
         wc_map.clear();
@@ -2378,7 +2378,7 @@ struct Model::Impl {
         out_draft.n = (int) rows;
         out_draft.batch = 1;
         out_draft.ld = rb;
-        const char* e = std::getenv("HY4_TP_DRAFT_HEAD");
+        const char* e = std::getenv("SAGUARO_HY4_TP_DRAFT_HEAD");
         if (head_tp && tp > 1 && !(e && std::atoi(e) == 0)) {   // (its rows over the members, as the output head's)
             draft_m.assign((size_t) tp, Mat());
             d_res.assign((size_t) tp, nullptr);
@@ -2514,7 +2514,7 @@ struct Model::Impl {
                 if (integrated != 0) {
                     const uint64_t avail = ram_available(), ram = ram_total();
                     double head = std::max(8.0 * 1073741824.0, 0.1 * (double) ram);
-                    if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+                    if (const char* h = std::getenv("SAGUARO_HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
                     if (avail > 0) {
                         // (the GPU's own share - an APU's BIOS carve-out - is not RAM the system counts: on top)
                         cudaDeviceProp pr{};
@@ -2549,7 +2549,7 @@ struct Model::Impl {
                     }
                     if (integrated != 0) {
                         double ded = 0.0;
-                        if (const char* v = std::getenv("HY4_APU_DEDICATED_GB")) {
+                        if (const char* v = std::getenv("SAGUARO_HY4_APU_DEDICATED_GB")) {
                             ded = std::max(0.0, std::atof(v)) * 1073741824.0;
                         } else {
                             cudaDeviceProp pr{};
@@ -2562,7 +2562,7 @@ struct Model::Impl {
                         if (ded > 0.0 && ded < (double) tot) room = std::max(0.0, ded - (double) (tot - fr));
                         const double ram = (double) ram_total(), commit = (double) commit_available();
                         double head = std::max(8.0 * 1073741824.0, 0.1 * ram);
-                        if (const char* h = std::getenv("HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
+                        if (const char* h = std::getenv("SAGUARO_HY4_RAM_HEADROOM_GB")) head = std::max(0.0, std::atof(h)) * 1073741824.0;
                         if (commit > 0.0) room = std::min(room, std::max(0.0, commit - head));
                         char ub[320];
                         std::snprintf(ub, sizeof ub, "INFO GPU%zu shares the system's memory (Windows): %.1f GB dedicated to "
@@ -2651,7 +2651,7 @@ struct Model::Impl {
         // free then; else the scratch is made longer by what it lacks (vis_keep)
         vis_lend = vis_keep = 0;
         if (vis_room > 0) {
-            const char* vl = std::getenv("HY4_VISION_LEND");
+            const char* vl = std::getenv("SAGUARO_HY4_VISION_LEND");
             vis_lend_on = !(vl && vl[0] == '0');
             if (vis_lend_on) {
                 const int N = (int) std::max<size_t>(1, devs.size());
@@ -2705,7 +2705,7 @@ struct Model::Impl {
                 // the MTP block's pass over a prompt chunk beside the next chunk: on a scratch of its own on the head's
                 // GPU, counted here - where a member's plan does not hold it, the pass runs in line on the head's
                 // scratch (said), and tensor parallel stays
-                const bool want_own = mtp_counted() && !std::getenv("HY4_MTP_SYNC");
+                const bool want_own = mtp_counted() && !std::getenv("SAGUARO_HY4_MTP_SYNC");
                 std::vector<double> fb;
                 auto split = [&](std::string& e) {
                     for (int own = want_own ? 1 : 0; own >= 0; --own) {
@@ -2726,7 +2726,7 @@ struct Model::Impl {
                 };
                 // (--tp auto: where the group of N does not hold the model, one GPU fewer - the one left out holds the
                 //  head, the drafts and a helper's share of the experts - before the layer split.  HY4_TP_DOWN=0: N only)
-                const char* dn = std::getenv("HY4_TP_DOWN");
+                const char* dn = std::getenv("SAGUARO_HY4_TP_DOWN");
                 const int n_min = o.tp < 0 && !(dn && std::atoi(dn) == 0) ? 2 : N, n_all = N;
                 std::string terr;
                 for (int n = N; n >= n_min; --n) {
@@ -2797,7 +2797,7 @@ struct Model::Impl {
                 //  read faster there, unless HY4_TP_LANE=1. HY4_TP_LANE=0: the layer split for every group. The INFO
                 //  line says what the group would hold)
                 {
-                    const char* le = std::getenv("HY4_TP_LANE");
+                    const char* le = std::getenv("SAGUARO_HY4_TP_LANE");
                     const bool lane_set = le && *le;
                     const bool lane_on = lane_set ? std::atoi(le) != 0 : N >= 3;
                     const bool asked = o.tp > 0 || lane_on;
@@ -3171,7 +3171,7 @@ struct Model::Impl {
         std::vector<int> cand;
         for (const auto& [k, v] : kinds)
             if (v.size() > cand.size()) cand = v;
-        if ((int) cand.size() < N && !std::getenv("HY4_TP_MIXED")) {
+        if ((int) cand.size() < N && !std::getenv("SAGUARO_HY4_TP_MIXED")) {
             err = "--tp " + std::to_string(N) + ": " + std::to_string(cand.size()) + " GPUs of one kind (the members' "
                   "copies of the model's state must stay the same bit for bit: GPUs of one kind)";
             return false;
@@ -3192,7 +3192,7 @@ struct Model::Impl {
             cudaDeviceProp pi{};
             CK(cudaGetDeviceProperties(&pi, devs[(size_t) i]));
             if ((pi.major != p0.major || pi.minor != p0.minor || std::strcmp(pi.name, p0.name) != 0) &&
-                !std::getenv("HY4_TP_MIXED")) {
+                !std::getenv("SAGUARO_HY4_TP_MIXED")) {
                 err = std::string("--tp: the members are of different kinds (") + p0.name + ", " + pi.name +
                       ") - their copies of the model's state could drift apart; --gpus with GPUs of one kind as the "
                       "last " + std::to_string(N) + " (HY4_TP_MIXED=1 runs them anyway)";
@@ -3224,7 +3224,7 @@ struct Model::Impl {
                 std::atoi(n.c_str() + 4) < g.n_layer)
                 exp_all += (double) t.bytes;
         hel.clear();
-        const char* he = std::getenv("HY4_TP_HELPER");
+        const char* he = std::getenv("SAGUARO_HY4_TP_HELPER");
         double bw_mem = 1e30;
         for (int i : mem) bw_mem = std::min(bw_mem, G[(size_t) i].bw);
         for (size_t i = 0; i < devs.size() && !(he && std::atoi(he) == 0); ++i) {
@@ -3289,19 +3289,19 @@ struct Model::Impl {
         int lane_head_rows = 0;      // (HY4_TP_HEAD_MEMBER with the CPU lane: the slice the lane's plan counts)
         double lane_head_b = 0;
         {   // (the head's rows over the members too, where their VRAM holds a share: HY4_TP_HEAD=0: the head's GPU alone)
-            const char* e = std::getenv("HY4_TP_HEAD");
+            const char* e = std::getenv("SAGUARO_HY4_TP_HEAD");
             double have = 1e30;
             for (int i : mem) have = std::min(have, free_b[(size_t) i] - (i == head_gpu ? head_b : 0.0));
             // (HY4_TP_HEAD_MEMBER=1: also where the head's GPU is member 0 and whatever the head's type - every member
             //  its quarter of the rows, member 0 the few left over as the head GPU's part; the same logits)
-            const char* hm = std::getenv("HY4_TP_HEAD_MEMBER");
+            const char* hm = std::getenv("SAGUARO_HY4_TP_HEAD_MEMBER");
             const bool on_member = ot && head_gpu == mem[0] && hm && std::atoi(hm) != 0;
             if (ot && ((ot->type == "BF16" && head_gpu != mem[0]) || on_member) && !(e && std::atoi(e) == 0) &&
-                !std::getenv("HY4_DUMP") && !std::getenv("HY4_INJECT")) {
+                !std::getenv("SAGUARO_HY4_DUMP") && !std::getenv("SAGUARO_HY4_INJECT")) {
                 // (the head's GPU: a member's share of the rows - its memory may be faster, but the final state reaches it
                 //  two copies after the members have theirs, and the window ends when the last part is in.
                 //  HY4_TP_HEAD_UNITS: its share in members' shares)
-                const char* hu = std::getenv("HY4_TP_HEAD_UNITS");
+                const char* hu = std::getenv("SAGUARO_HY4_TP_HEAD_UNITS");
                 const int hw = hu ? std::max(1, std::atoi(hu)) : 1;
                 int ru = g.n_vocab / (N + hw) / 8 * 8;
                 if (on_member) {
@@ -3325,7 +3325,7 @@ struct Model::Impl {
         }
         bool fits = true;
         for (int i : mem) fits = fits && need <= free_b[(size_t) i] - (i == head_gpu ? head_b : 0.0);
-        const char* ee = std::getenv("HY4_TP_EXPERTS");
+        const char* ee = std::getenv("SAGUARO_HY4_TP_EXPERTS");
         if (!fits && lane && hel.empty() && !(ee && !std::strcmp(ee, "slices"))) {
             // every member's own parts, one expert of every layer, the prompts' staging slots
             double fixed = 0, one = 0, stage = 0;
@@ -3474,7 +3474,7 @@ struct Model::Impl {
                 node = nd;
             }
         std::vector<int> part_nodes;   // (HY4_TP_PART_NODES=1: members' slices on their GPUs' nodes, helpers' on the sums')
-        if (const char* pn = std::getenv("HY4_TP_PART_NODES"); pn && std::atoi(pn) != 0) {
+        if (const char* pn = std::getenv("SAGUARO_HY4_TP_PART_NODES"); pn && std::atoi(pn) != 0) {
             for (int j = 0; j < tp; ++j) part_nodes.push_back(gpu_numa_node(G[(size_t) mem[(size_t) j]].dev));
             for (int h = 0; h < H; ++h) part_nodes.push_back(node);
             for (int& nd : part_nodes)
@@ -3511,7 +3511,7 @@ struct Model::Impl {
         std::memset(tp_bin, 0, sizeof(unsigned) * kBlk * kLine);
         CK(cudaHostAlloc(&tp_fx, sizeof(unsigned) * kLine, fl));
         CK(cudaHostAlloc(&tp_fhead, sizeof(unsigned) * kLine * (size_t) tp, fl));
-        if (head_tp && !std::getenv("HY4_ROW_TOP_HOST")) {   // (HY4_ROW_TOP_HOST: every row's top found by the caller)
+        if (head_tp && !std::getenv("SAGUARO_HY4_ROW_TOP_HOST")) {   // (HY4_ROW_TOP_HOST: every row's top found by the caller)
             CK(cudaHostAlloc(&h_top, sizeof(float) * 2 * W * (size_t) (tp + 1), fl));
             std::memset(h_top, 0, sizeof(float) * 2 * W * (size_t) (tp + 1));
         }
@@ -3615,14 +3615,14 @@ struct Model::Impl {
     std::vector<int> pin_cpus;
     // HY4_TP_EV: member 0's GPU time by part of each layer (events on its stream: the attention, its sum's wait, the
     // FFN, its sum's wait, the post-mixes), token windows only, printed at the end
-    const bool tp_ev = std::getenv("HY4_TP_EV") != nullptr;
+    const bool tp_ev = std::getenv("SAGUARO_HY4_TP_EV") != nullptr;
     std::vector<cudaEvent_t> evs;   // [layer][7]
     double ev_ms[6] = {0, 0, 0, 0, 0, 0};
     long ev_n = 0;
     std::map<int, std::pair<long, double>> ev_by_t;   // (T: windows, ms in total)
     bool ev_on = false;
     // (HY4_TP_EV=all: every member's marks - a member's phases by window size, to see which one the others wait for)
-    const bool ev_all = std::getenv("HY4_TP_EV") && std::string(std::getenv("HY4_TP_EV")) == "all";
+    const bool ev_all = std::getenv("SAGUARO_HY4_TP_EV") && std::string(std::getenv("SAGUARO_HY4_TP_EV")) == "all";
     std::vector<std::vector<cudaEvent_t>> evs_all;   // [member][layer][7]
     std::map<int, std::vector<double>> eva_ms;       // T: [member][6] ms in total
     std::map<int, long> eva_n;
@@ -3715,15 +3715,15 @@ struct Model::Impl {
     // AMD GPUs read nothing ahead unless asked for); -1: measured on any GPU; 0: off; N: bits, unmeasured (1 the FFN's
     // router, routed down, shared gate / up; 2 its routed up and shared down; 4 the next layer's q_a, kv_a, gate; 8 its
     // other attention matrices).  HY4_PF_BLOCKS: the kernel's blocks
-    const int pf_mode = std::getenv("HY4_PREFETCH") ? std::atoi(std::getenv("HY4_PREFETCH")) : -1;
+    const int pf_mode = std::getenv("SAGUARO_HY4_PREFETCH") ? std::atoi(std::getenv("SAGUARO_HY4_PREFETCH")) : -1;
 #if defined(MAYA_USE_HIP)
-    const bool pf_amd_auto = std::getenv("HY4_PREFETCH") == nullptr;   // (unset: gfx1100 only, where it was measured)
+    const bool pf_amd_auto = std::getenv("SAGUARO_HY4_PREFETCH") == nullptr;   // (unset: gfx1100 only, where it was measured)
 #else
     const bool pf_amd_auto = false;
 #endif
     const int pf_bits = pf_mode > 0 ? pf_mode : 15;
-    const int pf_blocks_env = std::getenv("HY4_PF_BLOCKS") ? std::atoi(std::getenv("HY4_PF_BLOCKS")) : 0;
-    const bool pf_attn_early = !(std::getenv("HY4_PF_ATTN_EARLY") && std::atoi(std::getenv("HY4_PF_ATTN_EARLY")) == 0);
+    const int pf_blocks_env = std::getenv("SAGUARO_HY4_PF_BLOCKS") ? std::atoi(std::getenv("SAGUARO_HY4_PF_BLOCKS")) : 0;
+    const bool pf_attn_early = !(std::getenv("SAGUARO_HY4_PF_ATTN_EARLY") && std::atoi(std::getenv("SAGUARO_HY4_PF_ATTN_EARLY")) == 0);
     static size_t mat_bytes(const Mat& m) { return m.w ? m.ld * (size_t) m.n * (size_t) std::max(1, m.batch) : 0; }
     // (queued on the member's prefetch stream, started when what its main stream holds so far is done; the matrices in
     //  their order as far as the cache holds them)
@@ -3742,7 +3742,7 @@ struct Model::Impl {
         if (gp.s5 == nullptr || gp.pf_cap == 0) return;
         k::Prefetch j, js;
         size_t sum = 0;
-        static const bool small_on = !(std::getenv("HY4_PF_SMALL") && std::atoi(std::getenv("HY4_PF_SMALL")) == 0);
+        static const bool small_on = !(std::getenv("SAGUARO_HY4_PF_SMALL") && std::atoi(std::getenv("SAGUARO_HY4_PF_SMALL")) == 0);
         if (small_on)
             for (const PfSmall& f : first)
                 if (f.p != nullptr && f.n > 0) {
@@ -3808,7 +3808,7 @@ struct Model::Impl {
     // partial - beside that sum's round trip, where they were the layer's first 60 us and more; the mix waits for them.
     // The layer's attention matrices are then read ahead behind that GEMV (its weights fill the cache until then).  The
     // same kernels on the same rows: the same bits.  HY4_EG_EARLY=0: in line, as before
-    const bool eg_early_on = !(std::getenv("HY4_EG_EARLY") && std::getenv("HY4_EG_EARLY")[0] == '0');
+    const bool eg_early_on = !(std::getenv("SAGUARO_HY4_EG_EARLY") && std::getenv("SAGUARO_HY4_EG_EARLY")[0] == '0');
     bool eg_early(const Layer& n, const Gpu& gp, int T) const {
         return eg_early_on && eg_wait && n.eg >= 0 && n.tpm >= 0 && n.il > 0 && T <= W && gp.s4 != nullptr &&
                gp.evg != nullptr && gp.xq4 != nullptr && n.eg_kv.k <= g.n_embd && !dump && !inject && !check_tp;
@@ -3914,7 +3914,7 @@ struct Model::Impl {
     // out with the partial: a layer is 11 or 12 launches fewer of about 46 - the member's host thread, which queues a
     // window's launches, and the GPU's small kernels both.  The same values, the same order: the same bits
     // (HY4_LOGIT_HASH=1 prints a hash of every window's logits to compare).  HY4_Q8_FUSE=0: the launches apart, as before.
-    const bool q8_fuse_on = !(std::getenv("HY4_Q8_FUSE") && std::getenv("HY4_Q8_FUSE")[0] == '0');
+    const bool q8_fuse_on = !(std::getenv("SAGUARO_HY4_Q8_FUSE") && std::getenv("SAGUARO_HY4_Q8_FUSE")[0] == '0');
     bool q8f(int T) const { return q8_fuse_on && T <= W && !dump && !inject; }
     static k::Q8Out q8o(bool on, int8_t* q, float* d, int8_t* q2 = nullptr, float* d2 = nullptr) {
         k::Q8Out o;
@@ -3925,15 +3925,15 @@ struct Model::Impl {
     // expert's GEMVs, lat's int8 rows and the shared expert to its end on the side stream, the router, its picks and
     // the experts' groups on the main one - joined before the experts.  The same kernels on the same inputs: the same
     // bits.  (With q8f: the side chain reads xf's rows from the mix's second copy.)  HY4_FFN_FORK=0: one chain, as before
-    const bool ffn_fork_on = !(std::getenv("HY4_FFN_FORK") && std::getenv("HY4_FFN_FORK")[0] == '0');
+    const bool ffn_fork_on = !(std::getenv("SAGUARO_HY4_FFN_FORK") && std::getenv("SAGUARO_HY4_FFN_FORK")[0] == '0');
     bool ffn_forks(const Layer& l, const Gpu& gp, int T) const {
         return ffn_fork_on && q8f(T) && l.tpm >= 0 && !l.dense && model_sum && gp.s4 != nullptr && gp.evf != nullptr &&
                !l.partial() && fx.mode == 0 && o.profile_out.empty() && !check_tp;
     }
-    const bool logit_hash = std::getenv("HY4_LOGIT_HASH") != nullptr;
+    const bool logit_hash = std::getenv("SAGUARO_HY4_LOGIT_HASH") != nullptr;
     uint64_t lh_sum = 1469598103934665603ull;
     long lh_rows = 0;
-    const bool tp_prof = std::getenv("HY4_TP_PROF") != nullptr;
+    const bool tp_prof = std::getenv("SAGUARO_HY4_TP_PROF") != nullptr;
     // ([0]: token windows, [1]: prompt chunks - those also by token)
     double tp_wait[2][2] = {{0, 0}, {0, 0}}, tp_sum_s[2] = {0, 0}, tp_fwd_s[2] = {0, 0}, tp_prep_s[2] = {0, 0},
            tp_post_s[2] = {0, 0}, tp_eg_s[2] = {0, 0}, win_t0 = 0, eg_last_s = 0;
@@ -4188,7 +4188,7 @@ struct Model::Impl {
     // own address opens the arena there too, exactly as GLM's cache does since P125w.
     bool host_elastic() {
         if (kv_host_lazy < 0) {
-            const char* e = std::getenv("HY4_KV_HOST_ELASTIC");
+            const char* e = std::getenv("SAGUARO_HY4_KV_HOST_ELASTIC");
             const bool want = !(e && *e && std::atoi(e) == 0);
             bool promised = want, proved = false;
             if (promised)
@@ -4237,7 +4237,7 @@ struct Model::Impl {
         const size_t b = (spill() ? (size_t) sp_res + (size_t) sp_m * sp_f : (size_t) o.max_ctx) * kv_rb();
         if (!h) {
             if (host_elastic()) {
-                const char* se = std::getenv("HY4_KV_HOST_STEP");
+                const char* se = std::getenv("SAGUARO_HY4_KV_HOST_STEP");
                 const uint64_t gr = el::host_granule(el::host_step_cells(se && *se ? std::atoll(se) : 0), kv_rb());
                 std::string aerr;
                 auto ar = std::make_unique<maya::core::GranuleArena>();
@@ -5080,8 +5080,8 @@ struct Model::Impl {
         }
         if (!pk.load(o.pack, err)) return false;
         {   // (AMD: the prompt GEMMs' measured kernels - the pack's lt-picks.txt, or HY4_LT_STORE's file; empty: none kept)
-            const char* ls = std::getenv("HY4_LT_STORE");
-            lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "HY4_LT_STORE");
+            const char* ls = std::getenv("SAGUARO_HY4_LT_STORE");
+            lt::set_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str(), "SAGUARO_HY4_LT_STORE");
         }
         g = pk.g;
         if (o.max_ctx <= 0 || o.max_ctx > g.context) o.max_ctx = g.context;
@@ -5095,7 +5095,7 @@ struct Model::Impl {
             o.kv_resident = 32768;
         }
         // (HY4_RING_SLACK=N: a ring's positions beyond its window - tests: a small ring, rewinds past it at small sizes)
-        if (const char* e = std::getenv("HY4_RING_SLACK"))
+        if (const char* e = std::getenv("SAGUARO_HY4_RING_SLACK"))
             if (*e) o.ring_slack = std::max(0, std::atoi(e));
         auto set_chunk = [&](int c) {
             kv_auto_reset();
@@ -5194,7 +5194,7 @@ struct Model::Impl {
                 return t;
             };
             int c = 0;
-            const char* de = std::getenv("HY4_DENSE_MAX");
+            const char* de = std::getenv("SAGUARO_HY4_DENSE_MAX");
             // the whole choice - the chunk, then the span - into c and the plan's state (false: its error in e)
             auto choose = [&](std::string& e) -> bool {
                 c = !chunk_auto ? o.prefill_chunk
@@ -5214,22 +5214,22 @@ struct Model::Impl {
                 tensor_cores = false;   // (AMD: measured slower past kDenseBase on a 16K prompt - the span stays)
 #endif
                 ix_gemm = tensor_cores ? 16 : 0;
-                if (const char* ie = std::getenv("HY4_IX_GEMM")) {
+                if (const char* ie = std::getenv("SAGUARO_HY4_IX_GEMM")) {
                     const int m = std::atoi(ie);
                     ix_gemm = m == 16 || m == 32 ? m : 0;
                 }
-                if (const char* ie = std::getenv("HY4_IX_GEMM_FROM")) ix_gemm_from = std::max(0, std::atoi(ie));
+                if (const char* ie = std::getenv("SAGUARO_HY4_IX_GEMM_FROM")) ix_gemm_from = std::max(0, std::atoi(ie));
                 sparse_attn = tensor_cores;
-                if (const char* se = std::getenv("HY4_SPARSE")) sparse_attn = std::atoi(se) != 0;
-                if (const char* se = std::getenv("HY4_SPARSE_SUB")) sparse_sub = std::max(8, std::min(kSub, std::atoi(se)));
-                if (const char* se = std::getenv("HY4_SPARSE_FRAC")) sparse_frac = std::max(0, std::min(100, std::atoi(se)));
+                if (const char* se = std::getenv("SAGUARO_HY4_SPARSE")) sparse_attn = std::atoi(se) != 0;
+                if (const char* se = std::getenv("SAGUARO_HY4_SPARSE_SUB")) sparse_sub = std::max(8, std::min(kSub, std::atoi(se)));
+                if (const char* se = std::getenv("SAGUARO_HY4_SPARSE_FRAC")) sparse_frac = std::max(0, std::min(100, std::atoi(se)));
 #if defined(MAYA_USE_HIP)
                 ix_split = false;   // (AMD: not measured there)
 #else
                 ix_split = true;
 #endif
-                if (const char* se = std::getenv("HY4_IX_SPLIT")) ix_split = std::atoi(se) != 0;
-                if (const char* se = std::getenv("HY4_IX_SPLIT_FROM")) ix_split_from = std::max(0, std::atoi(se));
+                if (const char* se = std::getenv("SAGUARO_HY4_IX_SPLIT")) ix_split = std::atoi(se) != 0;
+                if (const char* se = std::getenv("SAGUARO_HY4_IX_SPLIT_FROM")) ix_split_from = std::max(0, std::atoi(se));
                 if (de) {
                     const int d = std::min(kDenseTop, std::atoi(de)) / 8 * 8;
                     if (d > kDenseBase) spans.push_back(d);
@@ -5477,18 +5477,18 @@ struct Model::Impl {
             // a lookup reads one 96-byte row of tens of GB: without this, each page fault reads the kernel's read-around
             // (128 KB by default) into the page cache - ~30x the pages the rows need, pushing the CPU lane's experts out
             // of the RAM (read from the disk again at their next use).  HY4_EG_RANDOM=0: the kernel's default
-            if (const char* er = std::getenv("HY4_EG_RANDOM"); er == nullptr || std::atoi(er) != 0) {
+            if (const char* er = std::getenv("SAGUARO_HY4_EG_RANDOM"); er == nullptr || std::atoi(er) != 0) {
                 const uintptr_t a = (uintptr_t) eg_table, b = a & ~(uintptr_t) 4095;
                 (void) madvise((void*) b, eg_bytes + (a - b), MADV_RANDOM);
             }
 #endif
             if (pk.has("engram_eps")) eg_eps = (float) pk.num("engram_eps");
-            if (const char* ee = std::getenv("HY4_ENGRAM_EPS")) eg_eps = (float) std::atof(ee);
+            if (const char* ee = std::getenv("SAGUARO_HY4_ENGRAM_EPS")) eg_eps = (float) std::atof(ee);
             if (!(eg_eps > 0.0f) || eg_eps > 1.0f) {
                 err = "the Engram norms' eps " + std::to_string(eg_eps) + " (engram_eps / HY4_ENGRAM_EPS)";
                 return false;
             }
-            const char* es = std::getenv("HY4_ENGRAM_SCALES");
+            const char* es = std::getenv("SAGUARO_HY4_ENGRAM_SCALES");
             if (pk.has("engram_scales") && !(es && std::atoi(es) == 0)) {
                 const std::string sp0 = pk.str("engram_scales");
                 const std::string sp = !sp0.empty() && sp0[0] == '/' ? sp0 : pk.model_dir + "/" + sp0;
@@ -5500,13 +5500,13 @@ struct Model::Impl {
                 }
                 CK(cudaMallocHost(&h_egs, sizeof(float) * (size_t) pk.eg.modules * Tc * pk.eg.cols()));
             }
-            if (const char* ed = std::getenv("HY4_EG_DUMP")) eg_dump = std::fopen(ed, "wb");
+            if (const char* ed = std::getenv("SAGUARO_HY4_EG_DUMP")) eg_dump = std::fopen(ed, "wb");
             // its pages mapped into this process in the background (mm3::os::populate_mapped: Linux
             // MADV_POPULATE_READ, Windows PrefetchVirtualMemory, else a read a page - on every platform, #1069): a
             // window's lookups land on random pages of tens of GB, and each first touch is a page fault - faults that
             // queue on the process's memory map.  Off unless asked (HY4_EG_POPULATE=1): the table stays on the disk and
             // a looked-up row's page is read at its first use - Maya never pulls an n-gram table into RAM by itself
-            const char* ep = std::getenv("HY4_EG_POPULATE");
+            const char* ep = std::getenv("SAGUARO_HY4_EG_POPULATE");
             const bool eg_populate = ep && std::atoi(ep) != 0;
             {
                 char buf[240];
@@ -5585,7 +5585,7 @@ struct Model::Impl {
             M.il = g.n_layer;
             M.gpu = head_gpu;
             bool ok = load_layer(M, err);
-            const char* dh = std::getenv("HY4_DRAFT_HEAD");
+            const char* dh = std::getenv("SAGUARO_HY4_DRAFT_HEAD");
             if (ok && out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
                 ok = draft_head_q4k(hg, err);
             } else if (ok && out.type == kBF16) {
@@ -5769,7 +5769,7 @@ struct Model::Impl {
                 for (const Layer& l : lane_layers())
                     if (l.partial())
                         lane_bytes += (uint64_t) l.n_lane() * (2 * l.cex.g_stride + l.cex.d_stride);
-                const char* we = std::getenv("HY4_LANE_WARM");
+                const char* we = std::getenv("SAGUARO_HY4_LANE_WARM");
                 const uint64_t avail = ram_available();
                 if (we && std::atoi(we) != 0 && avail > 0 && (double) avail > 1.1 * (double) lane_bytes + 2e9) {
                     info.push_back("INFO CPU lane: its experts are read into memory in the background");
@@ -5895,7 +5895,7 @@ struct Model::Impl {
     // ------------------------------------------------------------ the forward
     // HY4_DUMP=1: the sums of the steps the reference graph names (its eval callback's), for the comparison - rows of
     // `width` values at `off` in rows ld apart
-    const bool dump = std::getenv("HY4_DUMP") != nullptr;
+    const bool dump = std::getenv("SAGUARO_HY4_DUMP") != nullptr;
     void dbg(const char* name, int il, Gpu& gp, const float* p, size_t rows, size_t ld, size_t width = 0,
              size_t off = 0) {
         if (!dump) return;
@@ -5913,9 +5913,9 @@ struct Model::Impl {
     // A file holds the whole prompt's rows (a dump in one ubatch): a window reads its own rows (cur_p0 on).
     // HY4_INJECT_FROM=<pos>: only the windows from that position are measured, the per-name sums printed at the end
     // of each forward (inject_report); one window prompts print every comparison as it is made.
-    const char* inject = std::getenv("HY4_INJECT");
+    const char* inject = std::getenv("SAGUARO_HY4_INJECT");
     // (tests: the layers' time by kind, synced at each step; the names with a leading space are parts of "ffn, experts")
-    const bool prof = (lane_prof().on = std::getenv("HY4_PROF") != nullptr);
+    const bool prof = (lane_prof().on = std::getenv("SAGUARO_HY4_PROF") != nullptr);
     std::map<std::string, double> prof_acc;
     // (a step inside a layer's half, synced: the names with a leading space; part0 starts the clock)
     double prof_mark = 0.0;
@@ -5935,7 +5935,7 @@ struct Model::Impl {
     // maya-ds4's and maya-mm3's prompt GEMMs) - hipBLAS's FP16 GEMM is several times slower on a Radeon.  HY4_LT=0:
     // hipBLAS for all of them, as before.  (CUDA: ds4_lt's functions take nothing, cuBLAS as ever.)
     const bool lt_on = [] {
-        const char* e = std::getenv("HY4_LT");
+        const char* e = std::getenv("SAGUARO_HY4_LT");
         return e == nullptr || std::atoi(e) != 0;
     }();
     void prof_report() {
@@ -5985,7 +5985,7 @@ struct Model::Impl {
         cudaStreamSynchronize(gp.s);
         std::vector<float> h(n);
         cudaMemcpy(h.data(), p, n * 4, cudaMemcpyDeviceToHost);
-        if (std::getenv("HY4_SAVE")) {
+        if (std::getenv("SAGUARO_HY4_SAVE")) {
             std::ofstream f(std::string(inject) + "/ours_" + key + ".bin", std::ios::binary);
             f.write((const char*) h.data(), (std::streamsize) (n * 4));
         }
@@ -5996,7 +5996,7 @@ struct Model::Impl {
             r2 += (double) r[i] * r[i];
             mx = std::max(mx, std::fabs(d));
         }
-        const char* from = std::getenv("HY4_INJECT_FROM");
+        const char* from = std::getenv("SAGUARO_HY4_INJECT_FROM");
         if (from) {
             if (cur_p0 < std::atoll(from)) return;
             auto& a = ref_acc[key];
@@ -6196,7 +6196,7 @@ struct Model::Impl {
         return eight();
 #else
         static const int forced = [] {
-            const char* e = std::getenv("HY4_MV_HEADS");
+            const char* e = std::getenv("SAGUARO_HY4_MV_HEADS");
             return e ? (std::atoi(e) != 0 ? 1 : 0) : -1;
         }();
         if (gp.heads_one < 0 && forced >= 0) gp.heads_one = forced;
@@ -6247,13 +6247,13 @@ struct Model::Impl {
 #if defined(MAYA_USE_HIP)
         return false;
 #else
-        static const bool on = std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) != 0;
+        static const bool on = std::getenv("SAGUARO_HY4_ATTN_FLASH") && std::atoi(std::getenv("SAGUARO_HY4_ATTN_FLASH")) != 0;
         return on;
 #endif
     }
     // (attn_prompt / attn_sparse: the keys padded to a multiple of 8 - HY4_ATTN_PAD8=0: as before)
     static bool pad8() {
-        static const bool on = std::getenv("HY4_ATTN_PAD8") && std::atoi(std::getenv("HY4_ATTN_PAD8")) != 0;
+        static const bool on = std::getenv("SAGUARO_HY4_ATTN_PAD8") && std::atoi(std::getenv("SAGUARO_HY4_ATTN_PAD8")) != 0;
         return on;
     }
     bool attn_prompt(Layer& l, Gpu& gp, int t0, int ts, int64_t p0, bool all, float scale, Deq& dq) {
@@ -6950,7 +6950,7 @@ struct Model::Impl {
     // take at most; HY4_Q4X_PROBE=0: the timed turns run even where the start's probe found them not faster
     std::string q4x_file, q4x_key;   // (the verdict's file and this PC's line in it: empty, not remembered)
     void q4x_start() {
-        const char* qv = std::getenv("HY4_Q4X");
+        const char* qv = std::getenv("SAGUARO_HY4_Q4X");
         const int mode = qv ? std::atoi(qv) : 2;
         if (mode != 1 && mode != 2) return;
         const bool force = mode == 1;
@@ -6967,7 +6967,7 @@ struct Model::Impl {
         const double avail = (double) ram_available(), tot = (double) ram_total();
         const double head = std::max(4.0 * 1073741824.0, 0.1 * tot);
         double budget = avail - lane_b - head;
-        if (const char* gb = std::getenv("HY4_Q4X_GB"))
+        if (const char* gb = std::getenv("SAGUARO_HY4_Q4X_GB"))
             budget = std::min(budget, std::atof(gb) * 1e9);
         else
             budget = std::min(budget, 0.25 * tot);
@@ -6981,7 +6981,7 @@ struct Model::Impl {
         // the verdict this PC measured before (not with HY4_Q4X=1, nor HY4_Q4X_MEASURE=1)
         Q4xMemo memo;
         if (!force) {
-            const char* mf = std::getenv("HY4_Q4X_FILE");
+            const char* mf = std::getenv("SAGUARO_HY4_Q4X_FILE");
             const size_t sl = o.profile.find_last_of("/\\");
             q4x_file = mf && *mf ? std::string(mf)
                        : o.profile.empty() ? std::string()
@@ -6991,7 +6991,7 @@ struct Model::Impl {
             std::snprintf(buf, sizeof buf, "Hy4 %d layers x %d experts of %zu + %zu bytes", g.n_layer, g.n_expert,
                           2 * pe.g_stride, pe.d_stride);
             q4x_key = q4x_memo_key(buf, lane->threads() + 1);
-            const char* again = std::getenv("HY4_Q4X_MEASURE");
+            const char* again = std::getenv("SAGUARO_HY4_Q4X_MEASURE");
             if (!q4x_file.empty() && !(again && std::atoi(again) != 0)) memo = q4x_memo_get(q4x_file, q4x_key);
         }
         if (memo.found && !memo.kept) {
@@ -7018,7 +7018,7 @@ struct Model::Impl {
             std::snprintf(buf, sizeof buf, "INFO CPU lane: a call of 16 experts %.2f ms from the file, %.2f ms as 4-bit "
                           "copies - ", ms_f, ms_q);
             line = buf;
-            const char* pv = std::getenv("HY4_Q4X_PROBE");   // (0: the timed turns decide, whatever the probe says)
+            const char* pv = std::getenv("SAGUARO_HY4_Q4X_PROBE");   // (0: the timed turns decide, whatever the probe says)
             if (!faster && !force) {
                 if (!(pv && std::atoi(pv) == 0)) {
                     info.push_back(line + "the file's rows kept");
@@ -7355,8 +7355,8 @@ struct Model::Impl {
             info.push_back(ps_route);
             return;
         }
-        const char* pin = std::getenv("HY4_ROUTE");
-        const char* fs = std::getenv("HY4_STREAM");
+        const char* pin = std::getenv("SAGUARO_HY4_ROUTE");
+        const char* fs = std::getenv("SAGUARO_HY4_STREAM");
         if ((pin && (pin[0] == 's' || pin[0] == 'l')) || (fs && (fs[0] == '1' || fs[0] == '0'))) {
             const bool s = pin && (pin[0] == 's' || pin[0] == 'l') ? pin[0] == 's' : fs[0] == '1';
             r.mode = s ? 2 : 3;
@@ -7365,15 +7365,15 @@ struct Model::Impl {
             return;
         }
         // (the file: HY4_ROUTE_FILE, else beside the 4-bit copies' verdict - HY4_Q4X_FILE - else beside --profile)
-        const char* rf = std::getenv("HY4_ROUTE_FILE");
-        const char* qf = std::getenv("HY4_Q4X_FILE");
+        const char* rf = std::getenv("SAGUARO_HY4_ROUTE_FILE");
+        const char* qf = std::getenv("SAGUARO_HY4_Q4X_FILE");
         const std::string by = qf && *qf ? std::string(qf) : o.profile;
         const size_t sl = by.find_last_of("/\\");
         r.file = rf && *rf ? std::string(rf)
                  : by.empty() ? std::string()
                               : (sl == std::string::npos ? std::string(".") : by.substr(0, sl)) + "/hy4-prompt-route.txt";
         if (o.trial) r.file.clear();   // (a drafting trial: the moment's timings, nothing remembered)
-        const char* again = std::getenv("HY4_ROUTE_MEASURE");
+        const char* again = std::getenv("SAGUARO_HY4_ROUTE_MEASURE");
         const bool q4x_open = q4x_adaptive && !q4x_decided;   // (its verdict still to come: measured with it in)
         std::string date;
         if (!r.file.empty() && !(again && std::atoi(again) != 0) && !q4x_open) {
@@ -7515,7 +7515,7 @@ struct Model::Impl {
         std::string file, key;
         bool dirty = false;      // the device moved slots since the host's tables were read
         // (HY4_FETCH_PROF=1: one GPU's token windows timed - the host's queueing, the GPU's layers, the wall)
-        const bool prof = std::getenv("HY4_FETCH_PROF") != nullptr;
+        const bool prof = std::getenv("SAGUARO_HY4_FETCH_PROF") != nullptr;
         cudaEvent_t pe0 = nullptr, pe1 = nullptr;
         double p_host = 0, p_gpu = 0, p_wall = 0;
         long long p_tok = 0;
@@ -7659,7 +7659,7 @@ struct Model::Impl {
             info.push_back("INFO HY4_PSTREAM: off (one GPU, the CPU lane, no GPU fetch, no expert profile)");
             return true;
         }
-        if (const char* m = std::getenv("HY4_PSTREAM_MIN_T")) ps.min_T = std::max(64, std::atoi(m));
+        if (const char* m = std::getenv("SAGUARO_HY4_PSTREAM_MIN_T")) ps.min_T = std::max(64, std::atoi(m));
         Gpu& gp = G[0];
         {   // (the copies in RAM, as the GPU fetch's: never at the cost of the rest)
             double need = 0;
@@ -7667,7 +7667,7 @@ struct Model::Impl {
                 if (!l.dense && !l.mtp && l.partial() && l.tpm < 0 && l.gpu == 0 && l.il < g.n_layer) need += (double) l.n_lane() * (double) l.blob;
             const double tot = (double) ram_total(), avail = (double) ram_available();
             double head = std::max(4.0 * 1073741824.0, 0.1 * tot);
-            if (const char* hg = std::getenv("HY4_PSTREAM_HEAD_GB")) head = std::max(head, std::atof(hg) * 1e9);
+            if (const char* hg = std::getenv("SAGUARO_HY4_PSTREAM_HEAD_GB")) head = std::max(head, std::atof(hg) * 1e9);
             if (need > avail - head) {
                 std::snprintf(buf, sizeof buf, "INFO HY4_PSTREAM: off (the copies take %.1f GB of RAM, %.1f GB is free beyond a headroom of %.1f GB)",
                               need / 1e9, std::max(0.0, avail - head) / 1e9, head / 1e9);
@@ -7764,12 +7764,12 @@ struct Model::Impl {
     }
     bool fetch_pending() const { return fx.want == 1 && fx.layers > 0 && !fx.memo; }
     std::string fetch_file() const {
-        if (const char* f = std::getenv("HY4_FETCH_FILE")) return f;
+        if (const char* f = std::getenv("SAGUARO_HY4_FETCH_FILE")) return f;
         auto dir_of = [](const std::string& p) {
             const size_t sl = p.find_last_of("/\\");
             return sl == std::string::npos ? std::string(".") : p.substr(0, sl);
         };
-        if (const char* q = std::getenv("HY4_Q4X_FILE"))
+        if (const char* q = std::getenv("SAGUARO_HY4_Q4X_FILE"))
             if (*q) return dir_of(q) + "/hy4-gpu-fetch.txt";
         if (!o.profile.empty()) return dir_of(o.profile) + "/hy4-gpu-fetch.txt";
         return o.pack + "/hy4-gpu-fetch.txt";
@@ -7792,7 +7792,7 @@ struct Model::Impl {
         return k;
     }
     bool fetch_setup(std::string& err) {
-        const char* ev = std::getenv("HY4_FETCH");
+        const char* ev = std::getenv("SAGUARO_HY4_FETCH");
         const std::string v = !o.gpu_fetch.empty() ? o.gpu_fetch : ev ? std::string(ev) : std::string();
         int k = 0;
         fx.want = fetch_parse(v, k);
@@ -7818,9 +7818,9 @@ struct Model::Impl {
             return s && *s ? std::atof(s) : d;
         };
         fx.k = k;
-        fx.cache = num("HY4_FETCH_CACHE", 1.0) != 0.0;
-        fx.ahead = num("HY4_FETCH_AHEAD", 0.0) != 0.0;
-        fx.decay = (float) std::exp(-1.0 / std::max(1.0, num("HY4_FETCH_HORIZON", 256.0)));
+        fx.cache = num("SAGUARO_HY4_FETCH_CACHE", 1.0) != 0.0;
+        fx.ahead = num("SAGUARO_HY4_FETCH_AHEAD", 0.0) != 0.0;
+        fx.decay = (float) std::exp(-1.0 / std::max(1.0, num("SAGUARO_HY4_FETCH_HORIZON", 256.0)));
         std::vector<Layer*> ls;
         size_t blob = 0;
         long long n_vram = 0;
@@ -7837,8 +7837,8 @@ struct Model::Impl {
         }
         fx.file = fetch_file();
         fx.key = fetch_key(n_vram, blob);
-        const char* a1 = std::getenv("HY4_FETCH_MEASURE");
-        const char* a2 = std::getenv("HY4_Q4X_MEASURE");
+        const char* a1 = std::getenv("SAGUARO_HY4_FETCH_MEASURE");
+        const char* a2 = std::getenv("SAGUARO_HY4_Q4X_MEASURE");
         const bool again = (a1 && std::atoi(a1) != 0) || (a2 && std::atoi(a2) != 0);
         if (fx.want == 1 && !again) {
             const std::string m = pcie::cal_get(fx.file, fx.key);   // "mode k ms_lane ms_gpu ms_mix date"
@@ -7863,8 +7863,8 @@ struct Model::Impl {
         // the copies in RAM, a layer at a time while the RAM holds them
         const double tot = (double) ram_total(), head = std::max(4.0 * 1073741824.0, 0.1 * tot);
         double budget = (double) ram_available() - head;
-        if (const char* gb = std::getenv("HY4_FETCH_GB")) budget = std::min(budget, std::atof(gb) * 1e9);
-        fx.lane_store = lane->nodes() == 1 && num("HY4_FETCH_LANE_FILE", 0.0) == 0.0;
+        if (const char* gb = std::getenv("SAGUARO_HY4_FETCH_GB")) budget = std::min(budget, std::atof(gb) * 1e9);
+        fx.lane_store = lane->nodes() == 1 && num("SAGUARO_HY4_FETCH_LANE_FILE", 0.0) == 0.0;
         bool pin_failed = false;
         int n_copied = 0;
         for (Layer* lp : ls) {
@@ -7976,7 +7976,7 @@ struct Model::Impl {
             CK(cudaEventCreateWithFlags(&gp.fx_ev2, cudaEventDisableTiming));
             int sms = 0;
             cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, gp.dev);
-            fx.blocks = std::max(fx.blocks, (int) num("HY4_FETCH_BLOCKS", 2.0 * std::max(1, sms)));
+            fx.blocks = std::max(fx.blocks, (int) num("SAGUARO_HY4_FETCH_BLOCKS", 2.0 * std::max(1, sms)));
         }
         if (!h_who) CK(cudaMallocHost(&h_who, sizeof(int) * W * 16));
         if (!fetch_rate(*ls.front(), fx.gbs, err)) return false;
@@ -8203,7 +8203,7 @@ struct Model::Impl {
     int64_t grow_lent = 0, grow_back = 0, grow_moves = 0;
     int grow_said = 0;
     bool grow_wanted() const {
-        const char* e = std::getenv("HY4_KV_GROW");
+        const char* e = std::getenv("SAGUARO_HY4_KV_GROW");
         return e && *e && std::atoi(e) != 0 && G.size() == 1 && tp <= 1 && kv_res() == 0 && !o.trial;
     }
     bool grow_any() const {
@@ -8293,7 +8293,7 @@ struct Model::Impl {
     // HY4_HOT (see Hot): its settings and the scores a start begins with - the file's, else the profile's counts
     // as 256 tokens of history, else none.  On unless HY4_HOT=0 (tensor parallel: HY4_HOT=1 only)
     void hot_init() {
-        const char* on = std::getenv("HY4_HOT");
+        const char* on = std::getenv("SAGUARO_HY4_HOT");
         const bool set = on && *on;
         hot.asked = set && std::atoi(on) != 0;
         hot.on = set ? hot.asked : tp <= 1;
@@ -8302,11 +8302,11 @@ struct Model::Impl {
             const char* v = std::getenv(k);
             return v && *v ? std::atof(v) : d;
         };
-        hot.max_swaps = (int) std::min<double>(hot.max_swaps, std::max(0.0, num("HY4_HOT_SWAPS", hot.max_swaps)));
-        hot.horizon = std::max(1.0, num("HY4_HOT_HORIZON", hot.horizon));
-        hot.margin = std::max(0.0, num("HY4_HOT_MARGIN", hot.margin));
-        hot.log = std::getenv("HY4_HOT_LOG") != nullptr;
-        const char* f = std::getenv("HY4_HOT_FILE");
+        hot.max_swaps = (int) std::min<double>(hot.max_swaps, std::max(0.0, num("SAGUARO_HY4_HOT_SWAPS", hot.max_swaps)));
+        hot.horizon = std::max(1.0, num("SAGUARO_HY4_HOT_HORIZON", hot.horizon));
+        hot.margin = std::max(0.0, num("SAGUARO_HY4_HOT_MARGIN", hot.margin));
+        hot.log = std::getenv("SAGUARO_HY4_HOT_LOG") != nullptr;
+        const char* f = std::getenv("SAGUARO_HY4_HOT_FILE");
         hot.file = f ? std::string(f) : o.pack + "/expert-hot.bin";
         const size_t n = (size_t) g.n_layer * g.n_expert;
         hot.score.assign(n, 0.0f);
@@ -8330,11 +8330,11 @@ struct Model::Impl {
         // (HY4_HOT_SEED: the scores Saguaro ships for this model - used where this PC has no file of its own yet, so a
         //  first start places the experts as every start after it; a file here, even an empty one - saguaro
         //  --speed-calibration leaves it - is this PC's own, and the seed is not read)
-        const char* seed = std::getenv("HY4_HOT_SEED");
+        const char* seed = std::getenv("SAGUARO_HY4_HOT_SEED");
         if (!hot.loaded && seed && *seed && !hot.file.empty() && !std::ifstream(hot.file, std::ios::binary).good()) {
             hot.loaded = hot.seeded = read_scores(seed);
         }
-        const char* learn = std::getenv("HY4_HOT_LEARN");
+        const char* learn = std::getenv("SAGUARO_HY4_HOT_LEARN");
         hot.learn = !o.trial && !hot.file.empty() && (!hot.loaded || (learn && std::atoi(learn) != 0));
         if (!hot.loaded && prof_in.size() >= n)
             for (int il = 0; il < g.n_layer; ++il) {
@@ -8597,7 +8597,7 @@ struct Model::Impl {
     }
 
     static int fat_rows() {
-        static const int n = std::getenv("HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("HY4_FAT_ROWS"))) : 0;
+        static const int n = std::getenv("SAGUARO_HY4_FAT_ROWS") ? std::max(0, std::atoi(std::getenv("SAGUARO_HY4_FAT_ROWS"))) : 0;
         return n;
     }
     // one busy expert of a set (slot e: its rows r0 .. r0 + n of the sorted ones) as FP16 GEMMs in the weight band:
@@ -8716,7 +8716,7 @@ struct Model::Impl {
     // (ev_used).  The same passes' sets, the same sums (each expert's rows in one pass either way: its slot is all
     // that differs).  One pass at a time a V100 streamed at ~4 GB/s, the copies, the bus and the sets one after another.
     bool stream_pipe() const {
-        static const bool on = [] { const char* v = std::getenv("HY4_STREAM_PIPE"); return v && std::atoi(v) != 0; }();
+        static const bool on = [] { const char* v = std::getenv("SAGUARO_HY4_STREAM_PIPE"); return v && std::atoi(v) != 0; }();
         return on;
     }
     bool streamed_pipe(Layer& l, Gpu& gp, int T, const std::vector<int>& u, std::string& err) {
@@ -9159,7 +9159,7 @@ struct Model::Impl {
     // after another - on an NVMe ~5 ms a window of 3 tokens once the table's pages had gone cold (a V100 + 62 GB box,
     // Hy4-Flash: a decode round's largest wait).  The same rows: the same bits.  HY4_EG_WILLNEED=0: as before
     static bool eg_willneed_on() {
-        static const bool off = std::getenv("HY4_EG_WILLNEED") && std::getenv("HY4_EG_WILLNEED")[0] == '0';
+        static const bool off = std::getenv("SAGUARO_HY4_EG_WILLNEED") && std::getenv("SAGUARO_HY4_EG_WILLNEED")[0] == '0';
         return !off;
     }
     // (module e's rows of token t of the window at p0: their pages asked for)
@@ -9206,7 +9206,7 @@ struct Model::Impl {
     // ahead: HY4_EG_POPULATE), about a millisecond a window that would hold up every GPU - module by module, each
     // member waiting at an Engram layer for that module's rows alone (the first: layer 1's, a token's 16 rows).
     // eg_ready: (window << 8) | the modules looked up so far.  HY4_EG_ASYNC=0: before the window, in line
-    const bool eg_async = !(std::getenv("HY4_EG_ASYNC") && std::atoi(std::getenv("HY4_EG_ASYNC")) == 0);
+    const bool eg_async = !(std::getenv("SAGUARO_HY4_EG_ASYNC") && std::atoi(std::getenv("SAGUARO_HY4_EG_ASYNC")) == 0);
     std::unique_ptr<Crew> eg_bg;
     std::atomic<unsigned> eg_ready{0}, eg_win{0};
     bool eg_wait = false;
@@ -9331,14 +9331,14 @@ struct Model::Impl {
     // and its probability, the first from the trunk's state at pos - 1 (the ring's), the next from the step before's
     // state; stops after a draft below `floor`.  The MTP cache's rows at pos .. are rewritten by the next forward.
     // HY4_MTP_EAGER=1: every window's MTP rows at its end, as before (the drafts' first step alone)
-    const bool mtp_eager = std::getenv("HY4_MTP_EAGER") != nullptr;
+    const bool mtp_eager = std::getenv("SAGUARO_HY4_MTP_EAGER") != nullptr;
     // (the token path's second stream: HY4_IX_FORK / HY4_ATTN_FORK =0 off, =1 on; unset: fork_wanted's pick by the GPU)
     static int env_tri(const char* n) {
         const char* e = std::getenv(n);
         return e == nullptr || *e == 0 ? -1 : std::atoi(e) != 0 ? 1 : 0;
     }
-    const int ix_fork = env_tri("HY4_IX_FORK");
-    const int attn_fork = env_tri("HY4_ATTN_FORK");
+    const int ix_fork = env_tri("SAGUARO_HY4_IX_FORK");
+    const int attn_fork = env_tri("SAGUARO_HY4_ATTN_FORK");
     // Whether a GPU's token windows take the second stream (set: as set).  Its joins cost a few microseconds each, the
     // chains it overlaps are short kernels: measured slower on Volta (three V100s, tensor parallel, a token a window:
     // -17%), so off there; on the newer GPUs it was measured on, on.  The same sums either way.
@@ -9357,12 +9357,12 @@ struct Model::Impl {
         return p.major >= 8;
 #endif
     }
-    const bool mtp_full = std::getenv("HY4_MTP_FULL") != nullptr;
+    const bool mtp_full = std::getenv("SAGUARO_HY4_MTP_FULL") != nullptr;
     // the last draft's first step: its token and position - the MTP cache's row there is the model's (the trunk's state
     // before it, that token), so a window that starts with them leaves it
     int64_t mtp_apos = -1;
     int mtp_atok = -1;
-    const bool dprof = std::getenv("HY4_DRAFT_PROF") != nullptr;
+    const bool dprof = std::getenv("SAGUARO_HY4_DRAFT_PROF") != nullptr;
     double dp_q[2] = {0, 0}, dp_all[2] = {0, 0}, dp_t0 = 0;
     long dp_n[2] = {0, 0}, dp_rows = 0;
     void draft_report() const {
@@ -9743,7 +9743,7 @@ struct Model::Impl {
             return false;
         }
         // the drafts' head: as the MTP block's (the model's BF16 head rounded to Q4_K; HY4_DRAFT_HEAD=q8: Q8_0)
-        const char* dh = std::getenv("HY4_DRAFT_HEAD");
+        const char* dh = std::getenv("SAGUARO_HY4_DRAFT_HEAD");
         if (out.type == kBF16 && !(dh && std::string(dh) == "q8")) {
             if (!draft_head_q4k(hg, err)) return false;
         } else if (out.type == kBF16) {
@@ -9828,7 +9828,7 @@ struct Model::Impl {
         cudaStream_t s = hg.s;
         const int E = g.n_embd, T = n + 1, maxk = g.ix_top_k + g.ix_kpool, ci = df.c_gate.n;
         const size_t rb = sizeof(float) * (size_t) E;
-        const bool dmp = dfly_dump != nullptr && df.rounds == (std::getenv("HY4_DFLY_DUMP_ROUND") ? std::atoll(std::getenv("HY4_DFLY_DUMP_ROUND")) : 0);
+        const bool dmp = dfly_dump != nullptr && df.rounds == (std::getenv("SAGUARO_HY4_DFLY_DUMP_ROUND") ? std::atoll(std::getenv("SAGUARO_HY4_DFLY_DUMP_ROUND")) : 0);
         ++df.rounds;
         // Build each drafter layer's key lists directly on the GPU (no D2H/sync/H2D round-trip unless dumping)
         if (!dmp) {
@@ -9995,8 +9995,8 @@ struct Model::Impl {
             cur = l.gpu;
         }
         if (cur >= 0 && cur != head_gpu) used[(size_t) cur * n + (size_t) head_gpu] = 1;
-        const char* hs = std::getenv("HY4_HOST_STAGE");
-        const char* hp = std::getenv("HY4_PEER");
+        const char* hs = std::getenv("SAGUARO_HY4_HOST_STAGE");
+        const char* hp = std::getenv("SAGUARO_HY4_PEER");
         const bool force_host = hs && std::atoi(hs) != 0, force_peer = hp && std::atoi(hp) != 0;
         std::vector<char> smmu(n, 0);
         for (size_t i = 0; i < n; ++i) smmu[i] = !force_host && !force_peer && iommu_translates(G[i].dev);
@@ -10086,7 +10086,7 @@ struct Model::Impl {
                 return false;
             }
         }
-        const char* sm = std::getenv("HY4_STAGE_MB");
+        const char* sm = std::getenv("SAGUARO_HY4_STAGE_MB");
         const size_t piece = std::min(full, (size_t) std::max(1, sm ? std::atoi(sm) : 8) << 20);
         std::string say;
         for (size_t a = 0; a < n; ++a)
@@ -10204,7 +10204,7 @@ struct Model::Impl {
         // (a prompt chunk's rows on the lookup threads; a token window's few in line - waking the threads costs more -
         //  or, with tensor parallel, beside the members' launches: window_tp)
         if (!eg_wait) {
-            if (n_look >= 8 && T > W && !std::getenv("HY4_EG_SERIAL")) {
+            if (n_look >= 8 && T > W && !std::getenv("SAGUARO_HY4_EG_SERIAL")) {
                 if (!eg_crew) eg_crew = std::make_unique<Crew>(8);
                 const int nt = eg_crew->size();
                 // (a prompt chunk's rows' pages asked for first, by every lookup thread its share - the reads side by
@@ -10456,7 +10456,7 @@ struct Model::Impl {
     // (HY4_PP) at the load's end, after the warm-up: the gates that hold for the whole run, the buffers, one INFO
     // line.  HY4_PP unset: nothing (no line), the serial loop
     bool pp_init(std::string& err) {
-        const char* env = std::getenv("HY4_PP");
+        const char* env = std::getenv("SAGUARO_HY4_PP");
         if (!env || !*env) return true;
         auto off = [&](const std::string& why) {
             pp_release();
@@ -10503,7 +10503,7 @@ struct Model::Impl {
             CK(cudaSetDevice(ga.dev));
             size_t fr = 0, tot = 0;
             CK(cudaMemGetInfo(&fr, &tot));
-            const char* km = std::getenv("HY4_PP_KEEP_MB");
+            const char* km = std::getenv("SAGUARO_HY4_PP_KEEP_MB");
             const size_t keep = (size_t) std::max(0, km && *km ? std::atoi(km) : 256) << 20;
             char why[200];
             if (fr < pp.hx_b + keep) {
@@ -11043,32 +11043,32 @@ struct Model::Impl {
     // the FFN's partials summed in the model's space - each member's (and helper's) routed sum projected up by
     // ffn_routed_up first: a third less to send than [the latent sum | the shared expert's], the same projections
     // (HY4_TP_LATENT_SUM=1: the latent sum, projected after)
-    const bool model_sum = std::getenv("HY4_TP_LATENT_SUM") == nullptr;
+    const bool model_sum = std::getenv("SAGUARO_HY4_TP_LATENT_SUM") == nullptr;
     // HY4_FUSE=1: the q_b / wo / shared-down GEMVs' int8 rows made in the step before them (k::rms_q8 and the like)
-    const bool fuse = [] { const char* v = std::getenv("HY4_FUSE"); return v && std::atoi(v) != 0; }();
-    const bool check_tp = std::getenv("HY4_TP_CHECK") != nullptr;
+    const bool fuse = [] { const char* v = std::getenv("SAGUARO_HY4_FUSE"); return v && std::atoi(v) != 0; }();
+    const bool check_tp = std::getenv("SAGUARO_HY4_TP_CHECK") != nullptr;
     // (debugging only - the answers are no longer the model's: HY4_TP_SKIP_SUM the host adds nothing, HY4_TP_SKIP_COPY
     //  a chunk's partials and sums are not copied, only their counters - each bounds what that part costs)
-    const bool skip_sum = std::getenv("HY4_TP_SKIP_SUM") != nullptr;
-    const bool skip_copy = std::getenv("HY4_TP_SKIP_COPY") != nullptr;
-    const bool hand_inline = std::getenv("HY4_TP_HAND_INLINE") != nullptr;   // (a window's routing copy on its stream)
-    const bool hand_rot = std::getenv("HY4_TP_HAND0") == nullptr;   // (HY4_TP_HAND0: member 0 hands every layer's)
-    const int ev_m = std::getenv("HY4_TP_EV_M") ? std::atoi(std::getenv("HY4_TP_EV_M")) : 0;   // (HY4_TP_EV's member)
+    const bool skip_sum = std::getenv("SAGUARO_HY4_TP_SKIP_SUM") != nullptr;
+    const bool skip_copy = std::getenv("SAGUARO_HY4_TP_SKIP_COPY") != nullptr;
+    const bool hand_inline = std::getenv("SAGUARO_HY4_TP_HAND_INLINE") != nullptr;   // (a window's routing copy on its stream)
+    const bool hand_rot = std::getenv("SAGUARO_HY4_TP_HAND0") == nullptr;   // (HY4_TP_HAND0: member 0 hands every layer's)
+    const int ev_m = std::getenv("SAGUARO_HY4_TP_EV_M") ? std::atoi(std::getenv("SAGUARO_HY4_TP_EV_M")) : 0;   // (HY4_TP_EV's member)
     // (HY4_TP_SUM_EACH: each part added as it comes - measured slower on a window of 4: the team's one sum over every
     //  part reads each once, the adds read the sum again each time)
-    const bool sum_all = std::getenv("HY4_TP_SUM_EACH") == nullptr;
+    const bool sum_all = std::getenv("SAGUARO_HY4_TP_SUM_EACH") == nullptr;
     // (a token window's sum: every summing thread waits for the members' parts in their order and adds each over its
     //  own values as it comes - when the last member's part comes, its addition alone is left, where the team's sum
     //  of all the parts began then.  The same additions in the same order.  HY4_TP_SUM_STREAM=0: as before)
-    const bool sum_stream = !(std::getenv("HY4_TP_SUM_STREAM") && std::atoi(std::getenv("HY4_TP_SUM_STREAM")) == 0);
+    const bool sum_stream = !(std::getenv("SAGUARO_HY4_TP_SUM_STREAM") && std::atoi(std::getenv("SAGUARO_HY4_TP_SUM_STREAM")) == 0);
     size_t tp_stride() const { return (size_t) Tc * (g.n_lat + g.n_embd); }
     // ------------------------------------------------------------ a prompt chunk in two staggered halves
     // A chunk's rows split in two (A, B): each layer's attention and FFN of one half computed while the other half's
     // sum goes through the host - the members' sums hidden behind their own work.  B's attention at a layer follows A's
     // there (its keys are written), so the halves are the chunk's tokens in order.  The weights are read twice a layer -
     // a chunk's GEMMs are bound by their compute, not by the weights.  (HY4_TP_NO_STAGGER: the chunk in one piece)
-    const bool stagger = std::getenv("HY4_TP_NO_STAGGER") == nullptr;
-    const bool pull_main = std::getenv("HY4_TP_PULL_MAIN") != nullptr;   // (the read-backs on the main stream: before)
+    const bool stagger = std::getenv("SAGUARO_HY4_TP_NO_STAGGER") == nullptr;
+    const bool pull_main = std::getenv("SAGUARO_HY4_TP_PULL_MAIN") != nullptr;   // (the read-backs on the main stream: before)
     bool staggered(int T) const { return stagger && blocked && model_sum && T > 4 * W; }
     static int half_rows(int T) { return T / 2; }
     // gp's buffers for the rows [r0, ...) of the chunk: every row-indexed buffer advanced by r0 rows at its largest row
@@ -11386,7 +11386,7 @@ struct Model::Impl {
             });
         }
         // (HY4_CREW_PIN: a member's thread on its GPU's NUMA node's cores - 1; or one core of them - 2.  Off: wherever)
-        static const int crew_pin = std::getenv("HY4_CREW_PIN") ? std::atoi(std::getenv("HY4_CREW_PIN")) : 0;
+        static const int crew_pin = std::getenv("SAGUARO_HY4_CREW_PIN") ? std::atoi(std::getenv("SAGUARO_HY4_CREW_PIN")) : 0;
         crew->start([&](int m) {
             static thread_local bool placed = false;
             if (crew_pin > 0 && !placed && m < N) {
@@ -11652,7 +11652,7 @@ void Model::iq_give_way(size_t bytes) {
 
 bool Model::load(const Options& o, std::string& err) {
     // (HY4_ATTN_SUB: one GPU, no MTP block - its pass reads a whole chunk's rows in the attention's buffers)
-    if (const char* as = std::getenv("HY4_ATTN_SUB"))
+    if (const char* as = std::getenv("SAGUARO_HY4_ATTN_SUB"))
         m->attn_sub = !o.mtp && o.gpus.size() <= 1 && o.tp <= 1 ? std::max(0, std::atoi(as)) : 0;
     if (!m->load(o, err)) return false;
 #if defined(MAYA_USE_HIP)
@@ -11692,8 +11692,8 @@ bool Model::load(const Options& o, std::string& err) {
             const char* v = std::getenv(k);
             return v && *v ? std::max(1, std::atoi(v)) : d;
         };
-        const int n_warm = envi("HY4_FETCH_WARM", 4), n_time = envi("HY4_FETCH_TOKENS", 32);
-        const int rounds = envi("HY4_FETCH_ROUNDS", 3), n_round = (n_time + rounds - 1) / rounds;
+        const int n_warm = envi("SAGUARO_HY4_FETCH_WARM", 4), n_time = envi("SAGUARO_HY4_FETCH_TOKENS", 32);
+        const int rounds = envi("SAGUARO_HY4_FETCH_ROUNDS", 3), n_round = (n_time + rounds - 1) / rounds;
         const int n_seq = n_warm + n_round;
         std::vector<float> lg((size_t) V);
         std::vector<int> seq((size_t) n_seq, bos);
@@ -11860,8 +11860,8 @@ bool Model::load(const Options& o, std::string& err) {
     // the answers measure the rest, as before)
     auto measure_pc = [&]() -> bool {
         Impl& x = *m;
-        const char* on = std::getenv("HY4_MEASURE");
-        const char* path = std::getenv("HY4_MEASURE_IDS");
+        const char* on = std::getenv("SAGUARO_HY4_MEASURE");
+        const char* path = std::getenv("SAGUARO_HY4_MEASURE_IDS");
         if (!x.lane || (on && std::atoi(on) == 0) || !path || !*path) return true;
         // (the copies' verdict to come, remembered; the route measured once it is in - or now, nothing before it)
         const bool want_q = x.q4x_adaptive && !x.q4x_decided && !x.q4x_file.empty();
@@ -11901,7 +11901,7 @@ bool Model::load(const Options& o, std::string& err) {
         };
         const double t0 = clk();
         const double cap_s = [] {
-            const char* v = std::getenv("HY4_MEASURE_S");
+            const char* v = std::getenv("SAGUARO_HY4_MEASURE_S");
             return v && *v ? std::max(10.0, std::atof(v)) : 300.0;
         }();
         int n_pl = 0;   // (the lane layers: a token's one-token lane calls)
@@ -12047,7 +12047,7 @@ bool Model::load(const Options& o, std::string& err) {
         return true;
     };
     // (the restore points start after the warm-up and the measuring: their forwards are not a client's sequence)
-    if (std::getenv("HY4_NO_WARMUP")) return measure() && m->snap_setup(err);
+    if (std::getenv("SAGUARO_HY4_NO_WARMUP")) return measure() && m->snap_setup(err);
     const double t0 = std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
     const Stats keep = m->st;
     const int T = std::min<int64_t>(m->Tc, m->o.max_ctx - 8), V = m->g.n_vocab;
@@ -12960,7 +12960,7 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     // (the MTP cache's rows from pos0 on are the drafts' own - but the row at pos0 when this is the token the last
     //  drafts started from, there: that one is the model's)
     const bool anchor = pos0 == m->mtp_apos && ids[0] == m->mtp_atok && m->mtp_done == pos0 + 1 && m->imgs.empty() &&
-                        !std::getenv("HY4_MTP_FULL");
+                        !std::getenv("SAGUARO_HY4_MTP_FULL");
     if (!anchor) m->mtp_done = std::min(m->mtp_done, pos0);
     m->mtp_apos = -1;
     m->tokens.insert(m->tokens.end(), ids, ids + n);
@@ -13026,12 +13026,12 @@ int Model::pack_drafters() const {
 int Model::gpu_count() const { return (int) m->G.size(); }
 
 std::string draft_file(const Options& o) {
-    if (const char* f = std::getenv("HY4_DRAFT_FILE")) return f;
+    if (const char* f = std::getenv("SAGUARO_HY4_DRAFT_FILE")) return f;
     auto dir_of = [](const std::string& p) {
         const size_t sl = p.find_last_of("/\\");
         return sl == std::string::npos ? std::string(".") : p.substr(0, sl);
     };
-    if (const char* q = std::getenv("HY4_Q4X_FILE"))
+    if (const char* q = std::getenv("SAGUARO_HY4_Q4X_FILE"))
         if (*q) return dir_of(q) + "/hy4-drafting.txt";
     if (!o.profile.empty()) return dir_of(o.profile) + "/hy4-drafting.txt";
     return std::string();
@@ -13071,7 +13071,7 @@ std::string draft_key(const Options& o) {
     }
     std::string split;
     for (int v : o.layer_split) split += std::to_string(v) + ",";
-    const char* hot = std::getenv("HY4_HOT");
+    const char* hot = std::getenv("SAGUARO_HY4_HOT");
     std::snprintf(buf, sizeof buf, "driver %d|pack %s %lld|ctx %lld chunk %d experts %.3f reserve %.2f tp %d main %d "
                   "kv %d streaming %d resident %lld vision %d split %s fetch %s|HY4_HOT %s", drv, o.pack.c_str(), tsz,
                   (long long) o.max_ctx, o.prefill_chunk, o.vram_experts, o.reserve_gb, o.tp, o.main_gpu, o.kv,

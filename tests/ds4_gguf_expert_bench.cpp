@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "gate %s and up %s differ\n", ggml_type_name((ggml_type) ty[0]), ggml_type_name((ggml_type) ty[1]));
         return 1;
     }
-    const char* ne_env = std::getenv("DS4_BENCH_EXPERTS");
+    const char* ne_env = std::getenv("SAGUARO_DS4_BENCH_EXPERTS");
     const int E = (int) ne[0][0], FF = (int) ne[0][1],
               n_exp = (int) std::min<int64_t>(ne_env ? std::max(1, std::atoi(ne_env)) : 64, ne[0][2]);
     const bool mx = ty[0] == GGML_TYPE_MXFP4 && ty[2] == GGML_TYPE_MXFP4;
@@ -89,7 +89,7 @@ int main(int argc, char** argv) {
         }
     }
     std::vector<int> toks = {1, 2, 4, 8};
-    if (const char* v = std::getenv("DS4_BENCH_TOKENS")) {
+    if (const char* v = std::getenv("SAGUARO_DS4_BENCH_TOKENS")) {
         toks.clear();
         std::stringstream ss(v);
         for (std::string s; std::getline(ss, s, ',');) toks.push_back(std::max(1, std::min(16, std::atoi(s.c_str()))));

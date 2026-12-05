@@ -37,7 +37,7 @@ namespace hy4 {
 
 // ---------------------------------------------------------------- Crew
 Crew::Crew(int n, double spin_s) {
-    if (const char* se = std::getenv("HY4_CREW_SPIN_MS")) spin_s = std::atof(se) * 1e-3;
+    if (const char* se = std::getenv("SAGUARO_HY4_CREW_SPIN_MS")) spin_s = std::atof(se) * 1e-3;
     for (int i = 0; i < n; ++i)
         th_.emplace_back([this, i, spin_s] {
             unpin_this_thread();   // (not the lane caller's one core, when it starts the crew)
@@ -106,7 +106,7 @@ void Crew::wait() {
 // ---------------------------------------------------------------- Summer
 namespace {
 constexpr size_t kTile = 1024;   // (values a pass of the parts: an accumulator in L1)
-const char* const kPerEnv = std::getenv("HY4_SUM_PER");
+const char* const kPerEnv = std::getenv("SAGUARO_HY4_SUM_PER");
 const size_t kPerThread = kPerEnv ? (size_t) std::atol(kPerEnv) : (size_t) 2048;   // (values a thread takes at least:
                                                                                     //  below it fewer threads join)
 constexpr double kSpinS = 0.005;      // (a helper spins this long after its last sum, then sleeps)

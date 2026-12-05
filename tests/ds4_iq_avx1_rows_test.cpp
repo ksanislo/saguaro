@@ -203,7 +203,7 @@ bool cpu_avx1() {
 
 int main(int argc, char** argv) {
     ggml_cpu_init();
-    const char* e = std::getenv("DS4_IQ_OWN");
+    const char* e = std::getenv("SAGUARO_DS4_IQ_OWN");
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         std::printf("ds4_iq_avx1_rows_test --bench: DS4_IQ_OWN=%s, AVX without AVX2 %s, one thread\n",
                     e != nullptr ? e : "(unset)", cpu_avx1() ? "yes" : "no");

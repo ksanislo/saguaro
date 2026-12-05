@@ -1651,8 +1651,8 @@ constexpr bool kAhead = false;
 const Iq1Var& iq1_var() {
     static const Iq1Var v = [] {
         Iq1Var r{1, -1};
-        if (const char* e = std::getenv("DS4_IQ_RP")) r.rp = std::atoi(e) == 4 ? 4 : 1;
-        if (const char* e = std::getenv("DS4_IQ_AHEAD")) r.ah = std::atoi(e) != 0 ? 1 : 0;
+        if (const char* e = std::getenv("SAGUARO_DS4_IQ_RP")) r.rp = std::atoi(e) == 4 ? 4 : 1;
+        if (const char* e = std::getenv("SAGUARO_DS4_IQ_AHEAD")) r.ah = std::atoi(e) != 0 ? 1 : 0;
         return r;
     }();
     return v;
@@ -1665,7 +1665,7 @@ std::atomic<int> g_persist_set{-1};
 int persist_env() {   // -1: not set
     static const int v = [] {
         const char* e = std::getenv("SAGUARO_DS4_IQ_PERSIST");
-        if (e == nullptr) e = std::getenv("DS4_IQ_PERSIST");
+        if (e == nullptr) e = std::getenv("SAGUARO_DS4_IQ_PERSIST");
         return e == nullptr ? -1 : (std::atoi(e) != 0 ? 1 : 0);
     }();
     return v;
@@ -1923,14 +1923,14 @@ template <int T>
 void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
     // (DS4_MV_ROWS: rows a warp at 2 .. 16 activations, 1 / 2 / 4 - the same bits; one activation: one row a warp)
     static const int rw = [] {
-        const char* v = std::getenv("DS4_MV_ROWS");
+        const char* v = std::getenv("SAGUARO_DS4_MV_ROWS");
         const int r = v != nullptr ? std::atoi(v) : 2;
         return r == 1 || r == 2 || r == 4 ? r : 2;
     }();
     // (DS4_MV_PACK=0: 4 or 16 columns and a warp_sum a sum, as before; else 2 / 4 / 8 / 16 columns, the sums reduced
     //  together - the same bits)
     static const bool pk = [] {
-        const char* v = std::getenv("DS4_MV_PACK");
+        const char* v = std::getenv("SAGUARO_DS4_MV_PACK");
         return v == nullptr || std::atoi(v) != 0;
     }();
     const int R = max_c <= 1 ? 1 : max_c > (pk ? 8 : 4) ? std::min(rw, 2) : rw;   // (16 activations: R 4's registers spill)

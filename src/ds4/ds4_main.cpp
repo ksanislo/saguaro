@@ -38,6 +38,8 @@
 #include "ds4_packinfo.hpp"
 #include "ds4_serve_wire.hpp"
 #include "ds4_watchdog.hpp"
+#include "maya/platform/saguaro_env.hpp"
+using maya::platform::saguaro_env;
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/fatal_trace.hpp"
@@ -393,7 +395,7 @@ struct RoundLog {
 RoundLog& round_log() {
     static RoundLog r = [] {
         RoundLog x;
-        if (const char* p = std::getenv("DS4_ROUND_LOG")) {
+        if (const char* p = std::getenv("SAGUARO_DS4_ROUND_LOG")) {
             x.f = std::fopen(p, "a");
             if (x.f == nullptr) std::fprintf(stderr, "saguaro ds4: DS4_ROUND_LOG=%s: cannot open it\n", p);
             else std::fprintf(x.f, "# tag\tposition\tsource\tmade\tverified\tkept\tconfidences\n");
@@ -403,11 +405,6 @@ RoundLog& round_log() {
     return r;
 }
 
-// a DS4_ setting as SAGUARO_DS4_* sets it, else the DS4_* name itself (the model's ds4_env)
-const char* ds4_env(const char* name) {
-    const char* v = std::getenv((std::string("SAGUARO_") + name).c_str());
-    return v != nullptr ? v : std::getenv(name);
-}
 
 // DS4_DRAFT_COST=1 (SAGUARO_DS4_DRAFT_COST): DSpark's window by what a verified row costs on this PC, in place of the
 // fixed cut on the product of the confidences (SAGUARO_DS4_DSPARK_CUM) - the cost-aware window of
@@ -870,7 +867,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     };
     // (DS4_SERVE_DUMP=<prefix>, tests: request i's logits - the prompt's last row, then every decode step's rows - into
     //  <prefix>.<i>.f32, to compare a request's logits byte for byte across processes and histories)
-    const char* dump_prefix = std::getenv("DS4_SERVE_DUMP");
+    const char* dump_prefix = std::getenv("SAGUARO_DS4_SERVE_DUMP");
     int n_req = 0;
     std::vector<float> dump_lg;
     std::FILE* dump_f = nullptr;
@@ -1646,7 +1643,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             // REWIND (SAGUARO_DS4_REWIND=1): the conversation in the model goes back to `limit` itself (its compressed
             // KV kept, ~5.4K tokens read again for the rings) when that reads less than going back to a restore
             // point - an agent's compaction cut or an edit far past its last restore point.  Not across a picture.
-            static const bool rw_on = [] { const char* v = ds4_env("DS4_REWIND"); return v != nullptr && std::atoi(v) > 0; }();
+            static const bool rw_on = [] { const char* v = saguaro_env("DS4_REWIND"); return v != nullptr && std::atoi(v) > 0; }();
             int64_t rw = -1, rw_q = -1;
             if (rw_on && !state_is_prefix && n_state > 0 && (size_t) limit <= n_state) {
                 const int64_t q = m.rewind_from(limit);
@@ -1839,7 +1836,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         m.set_progress(progress);
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)
-        static const bool last_window = std::getenv("DS4_LAST_WINDOW") != nullptr;
+        static const bool last_window = std::getenv("SAGUARO_DS4_LAST_WINDOW") != nullptr;
         m.set_cancel(stop_now);
         std::string err;
         bool ok = true, stopped = false;
@@ -2250,13 +2247,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                     d_acc, d_off, d_acc - lk_a, d_off - lk_o, per_position(s_dec, s).c_str());
         // (DS4_DRAFT_VRAM, read as SAGUARO_DS4_DRAFT_VRAM or DS4_DRAFT_VRAM: the cap's misses - this request's decode,
         //  the drafter's picks)
-        if (std::getenv("SAGUARO_DS4_DRAFT_VRAM") != nullptr || std::getenv("DS4_DRAFT_VRAM") != nullptr)
+        if (std::getenv("SAGUARO_DS4_DRAFT_VRAM") != nullptr || std::getenv("SAGUARO_DS4_DRAFT_VRAM") != nullptr)
             std::fprintf(stderr, "saguaro ds4 serve: drafter experts: %lld picks, %lld of them on the CPU lane (this "
                                  "request's decode; DS4_DRAFT_VRAM)\n",
                          (long long) (s.draft_experts - s_dec.draft_experts),
                          (long long) (s.draft_cpu - s_dec.draft_cpu));
         if (s.hr_maps + s.hr_fails + s.hr_abandoned + s.hr_hits > 0 ||
-            std::getenv("SAGUARO_DS4_HELPER_RECENT") != nullptr || std::getenv("DS4_HELPER_RECENT") != nullptr)
+            std::getenv("SAGUARO_DS4_HELPER_RECENT") != nullptr || std::getenv("SAGUARO_DS4_HELPER_RECENT") != nullptr)
             std::fprintf(stderr, "saguaro ds4 serve: helper recent slots: %lld picks served, %lld mapped, %lld let go, "
                                  "%lld fills not done, %lld left unmapped (this request)\n",
                          (long long) (s.hr_hits - s_dec.hr_hits), (long long) (s.hr_maps - s_dec.hr_maps),
@@ -2417,10 +2414,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // tokens): each piece's run goes through the cards while the answers keep decoding; between two pieces the
         // loop admits the requests that came and reads the prompts whole in one piece, as at a piece boundary
         const bool bg_reader = m.reader_on();
-        const size_t bg_min = env_count("DS4_READER_MIN", m.prompt_chunk() > 0 ? m.prompt_chunk() : 8192);
-        const size_t bg_piece = env_count("DS4_READER_PIECE_TOKENS", (int) read_piece);
+        const size_t bg_min = env_count("SAGUARO_DS4_READER_MIN", m.prompt_chunk() > 0 ? m.prompt_chunk() : 8192);
+        const size_t bg_piece = env_count("SAGUARO_DS4_READER_PIECE_TOKENS", (int) read_piece);
         static const bool bg_check = [] {
-            const char* v = std::getenv("DS4_CHECK_READER");
+            const char* v = std::getenv("SAGUARO_DS4_CHECK_READER");
             return v != nullptr && std::atoi(v) != 0;
         }();
         int64_t eg_last_end[6] = {-1, 0, 0, 0, 0, 0};   // (Engram counters at the last read's end)
@@ -2467,7 +2464,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // back - the least recently used first, each set aside first.  Between turns only: every card is quiet here
         std::vector<double> seq_idle_t((size_t) nseq, 0.0);   // (when each went idle)
         const double el_hold_ms = [] {
-            const char* v = std::getenv("DS4_ELASTIC_HOLD_S");
+            const char* v = std::getenv("SAGUARO_DS4_ELASTIC_HOLD_S");
             return (v != nullptr ? std::max(0.0, std::atof(v)) : 120.0) * 1000.0;
         }();
         const auto el_release = [&](int v) {
@@ -2499,8 +2496,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     continue;
                 }
                 // (DS4_DBG_TAKE_NO_READ=1, debug: no take while a prompt is being read - a request waits for it instead)
-                static const bool no_read = std::getenv("DS4_DBG_TAKE_NO_READ") != nullptr &&
-                                            std::atoi(std::getenv("DS4_DBG_TAKE_NO_READ")) != 0;
+                static const bool no_read = std::getenv("SAGUARO_DS4_DBG_TAKE_NO_READ") != nullptr &&
+                                            std::atoi(std::getenv("SAGUARO_DS4_DBG_TAKE_NO_READ")) != 0;
                 if (!took && no_read &&
                     std::any_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) { return x->reading; })) {
                     took = true;
@@ -2523,7 +2520,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const auto el_idle_trim = [&] {
             if (!m.elastic()) return;
             static const int keep = [] {
-                const char* v = std::getenv("DS4_ELASTIC_KEEP");
+                const char* v = std::getenv("SAGUARO_DS4_ELASTIC_KEEP");
                 return v != nullptr ? std::max(0, std::atoi(v)) : 2;
             }();
             std::vector<int> order;
@@ -2680,7 +2677,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             }
             // DS4_DBG_BIND_FILE=<path> (debug, an identity test at a fixed placement): a file there holds the
             // conversation this request goes to - read and deleted, that conversation's state cleared first
-            static const char* dbg_bind = std::getenv("DS4_DBG_BIND_FILE");
+            static const char* dbg_bind = std::getenv("SAGUARO_DS4_DBG_BIND_FILE");
             if (dbg_bind != nullptr && *dbg_bind != '\0') {
                 if (std::FILE* f = std::fopen(dbg_bind, "r")) {
                     int n = -1;
@@ -2794,14 +2791,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             //  where it in fact succeeded, for an answer backed past that many positions - the give-way runs as it
             //  would; each running request takes part once)
             static const long long dbg_gw = [] {
-                const char* v = std::getenv("DS4_DBG_GIVEWAY_AT");
+                const char* v = std::getenv("SAGUARO_DS4_DBG_GIVEWAY_AT");
                 return v != nullptr ? std::atoll(v) : 0LL;
             }();
             static std::set<long long> dbg_gw_done;
             // (DS4_DBG_TAKE_AT=<positions>, debug: once, when a running answer is backed past that many positions,
             //  every card gives DS4_DBG_TAKE_MB (64) of expert slots through the real take - given back when idle)
             static const long long dbg_take = [] {
-                const char* v = std::getenv("DS4_DBG_TAKE_AT");
+                const char* v = std::getenv("SAGUARO_DS4_DBG_TAKE_AT");
                 return v != nullptr ? std::atoll(v) : 0LL;
             }();
             static bool dbg_take_done = false;
@@ -2809,7 +2806,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 for (const auto& x : acts)
                     if (!x->reading && !x->done && m.seq_backed(x->seq) > dbg_take) {
                         dbg_take_done = true;
-                        const char* mv = std::getenv("DS4_DBG_TAKE_MB");
+                        const char* mv = std::getenv("SAGUARO_DS4_DBG_TAKE_MB");
                         const size_t mb = mv != nullptr && std::atoi(mv) > 0 ? (size_t) std::atoi(mv) : 64;
                         std::fprintf(stderr, "saguaro ds4: DEBUG: DS4_DBG_TAKE_AT=%lld: request %lld backed to %lld positions - "
                                              "every card gives %zu MB of expert slots now\n",
@@ -2832,7 +2829,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     // (DS4_DBG_READ_PAUSE=<n>, debug: after n of its rounds beside a background read, an answer's room
                     //  check fails once, as a short pool would - the real wait path; each request once)
                     static const int dbg_rp = [] {
-                        const char* v = std::getenv("DS4_DBG_READ_PAUSE");
+                        const char* v = std::getenv("SAGUARO_DS4_DBG_READ_PAUSE");
                         return v != nullptr ? std::atoi(v) : 0;
                     }();
                     static std::set<long long> dbg_rp_done;
@@ -3916,7 +3913,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
         alone[(size_t) i].push_back(tok);
         const double t0 = now_ms();
         sa = m.stats();
-        const char* pv = std::getenv("DS4_PROFILE");
+        const char* pv = std::getenv("SAGUARO_DS4_PROFILE");
         const bool prof_a = i == 0 && pv != nullptr && std::strcmp(pv, "alone") == 0;   // (conversation 0's steps alone)
         for (int k = 1; k < n; ++k) {
             if (prof_a && k == std::min(n - 1, 8)) cudaProfilerStart();
@@ -3942,8 +3939,8 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     long long rows = 0, same_rows = 0;
     double max_d = 0;
     std::vector<int> sv((size_t) N), tv((size_t) N);
-    const bool prof = std::getenv("DS4_PROFILE") != nullptr &&   // (nsys --capture-range=cudaProfilerApi: the steps
-                      std::strcmp(std::getenv("DS4_PROFILE"), "alone") != 0;   //  together; =alone: conversation 0's alone)
+    const bool prof = std::getenv("SAGUARO_DS4_PROFILE") != nullptr &&   // (nsys --capture-range=cudaProfilerApi: the steps
+                      std::strcmp(std::getenv("SAGUARO_DS4_PROFILE"), "alone") != 0;   //  together; =alone: conversation 0's alone)
     for (int k = 1; k < n; ++k) {
         if (prof && k == std::min(n - 1, 8)) cudaProfilerStart();
         for (int i = 0; i < N; ++i) {
@@ -3996,7 +3993,7 @@ int check_multi(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     said("alone", s_alone, ms_alone, steps * N);
     said("together", s_together, ms_together, steps);
     // DS4_MC_COUNTS=2,3 (a benchmark): then the first c conversations together, fresh from their prompts, for each c
-    if (const char* cv = std::getenv("DS4_MC_COUNTS"))
+    if (const char* cv = std::getenv("SAGUARO_DS4_MC_COUNTS"))
         for (const int c : parse_ids(cv)) {
             if (c < 1 || c > N) continue;
             for (int i = 0; i < c; ++i) {
@@ -4332,7 +4329,7 @@ int check_rewind(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
     std::string err;
     const int N = (int) ids.size();
     std::vector<int64_t> ps;
-    if (const char* v = std::getenv("DS4_REWIND_AT")) {
+    if (const char* v = std::getenv("SAGUARO_DS4_REWIND_AT")) {
         for (const char* c = v; *c;) {
             ps.push_back(std::atoll(c));
             while (*c && *c != ',') ++c;
@@ -4600,7 +4597,7 @@ int check_marks(maya::ds4::Model& m, const std::vector<int>& ids, int n) {
                 N, at.size(), C, same_last ? "bit for bit" : "DIFFER", diff(one.last, split.last), kl(one.last, split.last),
                 same_again ? "bit for bit" : "DIFFER", d_again, kl_again, n,
                 same_toks ? "the same" : ("differ from token " + std::to_string(t) + " on").c_str(), t1 - t0, t2 - t1);
-    if (const char* f = std::getenv("DS4_MARKS_DUMP")) {   // (the last rows' logits of both reads: <f>.one, <f>.split)
+    if (const char* f = std::getenv("SAGUARO_DS4_MARKS_DUMP")) {   // (the last rows' logits of both reads: <f>.one, <f>.split)
         for (const auto& w : {std::make_pair(std::string(".one"), &one.last), std::make_pair(std::string(".split"), &split.last)})
             if (FILE* fp = std::fopen((std::string(f) + w.first).c_str(), "wb")) {
                 std::fwrite(w.second->data(), 4, w.second->size(), fp);
@@ -4645,10 +4642,10 @@ int main(int argc, char** argv) {
     maya::platform::install_fatal_trace();
     // DS4_READ_HELP: every kernel loaded at CUDA's start - a lazy first launch on a card waits for the card while it
     // spins on a hand-off that waits for the launching thread (two threads in cuLaunchKernel, the read stopped; 11-09)
-    if (const char* rh = std::getenv("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && std::getenv("CUDA_MODULE_LOADING") == nullptr)
+    if (const char* rh = std::getenv("SAGUARO_DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && std::getenv("CUDA_MODULE_LOADING") == nullptr)
         setenv("CUDA_MODULE_LOADING", "EAGER", 0);
-    if (const char* rh = std::getenv("DS4_READ_HELP"); rh != nullptr && rh[0] != '\0')
-        setenv("DS4_XFER_WAIT1", "1", 0);   // (the helper's kernels need SMs beside a card's hand-off waits)
+    if (const char* rh = std::getenv("SAGUARO_DS4_READ_HELP"); rh != nullptr && rh[0] != '\0')
+        setenv("SAGUARO_DS4_XFER_WAIT1", "1", 0);   // (the helper's kernels need SMs beside a card's hand-off waits)
 #if defined(__linux__)
     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
     // then takes hinting faults - the launch thread hundreds a second, the CPU lane's workers on their shared scratch,
@@ -4659,7 +4656,7 @@ int main(int argc, char** argv) {
     // is replaced.
     int pol_mode = 0;
     const bool pol_default = syscall(SYS_get_mempolicy, &pol_mode, nullptr, 0, nullptr, 0) != 0 || pol_mode == 0;
-    if (const char* nb = std::getenv("DS4_NUMA_BALANCE"); pol_default && (nb == nullptr || std::atoi(nb) == 0))
+    if (const char* nb = std::getenv("SAGUARO_DS4_NUMA_BALANCE"); pol_default && (nb == nullptr || std::atoi(nb) == 0))
         if (syscall(SYS_set_mempolicy, 4 /* MPOL_LOCAL */, nullptr, 0) != 0)
             std::fprintf(stderr, "saguaro ds4: set_mempolicy(MPOL_LOCAL) failed (%s): NUMA balancing still scans the engine\n",
                          std::strerror(errno));
@@ -4861,12 +4858,12 @@ int main(int argc, char** argv) {
         suffix_draft = 0;
         // every layer routes every token, as a decode's do: the prompt skip (layers 21-39 of a long run's earlier
         // tokens left out) off unless set
-        const bool skip_set = std::getenv("DS4_YOCO") != nullptr || std::getenv("SAGUARO_DS4_PROMPT_SKIP") != nullptr;
+        const bool skip_set = std::getenv("SAGUARO_DS4_YOCO") != nullptr || std::getenv("SAGUARO_DS4_PROMPT_SKIP") != nullptr;
         if (!skip_set) {
 #if defined(_WIN32)
-            _putenv_s("DS4_YOCO", "0");
+            _putenv_s("SAGUARO_DS4_YOCO", "0");
 #else
-            setenv("DS4_YOCO", "0", 1);
+            setenv("SAGUARO_DS4_YOCO", "0", 1);
 #endif
         }
         std::fprintf(stderr, "profile-run: %s's routing counted into %s; the expert profile %s is only read%s\n",
@@ -4877,11 +4874,11 @@ int main(int argc, char** argv) {
         if (!dspark_set) o.dspark = true;
         suffix_draft = 0;
     }
-    if (sampler_n > 0 && std::getenv("DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
+    if (sampler_n > 0 && std::getenv("SAGUARO_DS4_DSPARK_SAMPLE") == nullptr) {   // (drafts drawn from the drafter's q)
 #if defined(_WIN32)
-        _putenv_s("DS4_DSPARK_SAMPLE", "1");
+        _putenv_s("SAGUARO_DS4_DSPARK_SAMPLE", "1");
 #else
-        setenv("DS4_DSPARK_SAMPLE", "1", 1);
+        setenv("SAGUARO_DS4_DSPARK_SAMPLE", "1", 1);
 #endif
     }
     o.vision_only = !enc_rgb.empty();
@@ -4900,11 +4897,11 @@ int main(int argc, char** argv) {
     if (suffix_draft > 0)
         lk = std::make_unique<Lookup>(suffix_draft, m.verify_max(), (size_t) m.max_context() + 4096);
     std::unique_ptr<DraftCost> dc;   // (DS4_DRAFT_COST: DSpark's window by this PC's measured cost, over the run)
-    if (const char* v = ds4_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
+    if (const char* v = saguaro_env("DS4_DRAFT_COST"); v != nullptr && std::atoi(v) != 0 && m.draft_block() > 0) {
         dc = std::make_unique<DraftCost>(m.verify_max());
         std::fprintf(stderr, "saguaro ds4: DS4_DRAFT_COST: DSpark's window by the measured cost of its rows (opt-in; the "
                              "same tokens)\n");
-    } else if (ds4_env("DS4_DRAFT_COST") != nullptr && std::atoi(ds4_env("DS4_DRAFT_COST")) != 0)
+    } else if (saguaro_env("DS4_DRAFT_COST") != nullptr && std::atoi(saguaro_env("DS4_DRAFT_COST")) != 0)
         std::fprintf(stderr, "saguaro ds4: DS4_DRAFT_COST: no DSpark drafter loaded, nothing to size\n");
     if (serve_mode) {
         g_vram_gpus = o.gpus;
@@ -5019,7 +5016,7 @@ int main(int argc, char** argv) {
     }
     // DS4_BENCH_REPEAT=N: the prompt and the decode N times, the state reset between them and the expert cache kept
     // (the later passes measure a warmed cache, as a server's requests run)
-    const int reps = std::max(1, std::getenv("DS4_BENCH_REPEAT") ? std::atoi(std::getenv("DS4_BENCH_REPEAT")) : 1);
+    const int reps = std::max(1, std::getenv("SAGUARO_DS4_BENCH_REPEAT") ? std::atoi(std::getenv("SAGUARO_DS4_BENCH_REPEAT")) : 1);
     for (int rep = 0; rep < reps; ++rep) {
     if (rep > 0) {
         m.reset();
@@ -5031,7 +5028,7 @@ int main(int argc, char** argv) {
     std::vector<float> lg;
     m.begin_request();
     // DS4_PROFILE_PROMPT: the prompt alone in the capture (nsys --capture-range=cudaProfilerApi), the last pass
-    const bool prof_prompt = std::getenv("DS4_PROFILE_PROMPT") != nullptr && rep == reps - 1;
+    const bool prof_prompt = std::getenv("SAGUARO_DS4_PROFILE_PROMPT") != nullptr && rep == reps - 1;
     const maya::ds4::Stats sp = m.stats();
     if (prof_prompt) cudaProfilerStart();
     const double t0 = now_ms();
@@ -5050,7 +5047,7 @@ int main(int argc, char** argv) {
     if (prof_prompt) cudaProfilerStop();
     std::fprintf(stderr, "prompt: %zu tokens in %.0f ms (%.2f tok/s, windows of %d)\n", ids.size(), t1 - t0,
                  1000.0 * (double) ids.size() / (t1 - t0), window);
-    if (const char* dl = std::getenv("DS4_DUMP_LAST")) {   // the prompt's last row of logits, <file>.<pass>
+    if (const char* dl = std::getenv("SAGUARO_DS4_DUMP_LAST")) {   // the prompt's last row of logits, <file>.<pass>
         std::vector<float> ll;
         std::FILE* f = m.logits(ll) ? std::fopen((std::string(dl) + "." + std::to_string(rep)).c_str(), "wb") : nullptr;
         if (f != nullptr) {
@@ -5066,7 +5063,7 @@ int main(int argc, char** argv) {
     const long long io0 = io_read_bytes();
     std::fprintf(stderr, "prompt's host time: layers %.0f ms, head wait %.0f, Engram waits %.0f, CPU lane %.0f\n",
                  s0.layer_ms - sp.layer_ms, s0.head_ms - sp.head_ms, s0.engram_ms - sp.engram_ms, s0.cpu_ms - sp.cpu_ms);
-    const bool prof = std::getenv("DS4_PROFILE") != nullptr;   // (nsys --capture-range=cudaProfilerApi: the decode alone)
+    const bool prof = std::getenv("SAGUARO_DS4_PROFILE") != nullptr;   // (nsys --capture-range=cudaProfilerApi: the decode alone)
     if (prof && rep == reps - 1) cudaProfilerStart();   // (the last pass)
     std::vector<int> out;
     unsigned long long counter = 0;
