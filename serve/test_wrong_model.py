@@ -108,6 +108,16 @@ class Gate(Served):
         self.assertEqual(self.req("GET", "/props?model=flashy")[0], 200)
         self.assertEqual(self.req("GET", "/props?model=no-such-model")[0], 404)
 
+    def test_an_alias_that_shadows_another_installed_model(self):
+        """N2: the gate answers the loaded model's own names first, so an alias equal to another installed
+        config's name shadows it on the answer paths - the loaded model answers (and loads) that name.  A
+        misconfiguration: main() warns about it at startup (alias_collisions); the loaded model's own stem and a
+        free name collide with nothing, and the shadowed model stays reachable through the Models page."""
+        self.svc.set_aliases([self.other_public, self.run_name, "flashy"])
+        self.assertEqual(self.svc.alias_collisions(), [(self.other_public, self.other.name)])
+        self.answered_model("/v1/chat/completions",          # (the shadowing alias: answered by the loaded model)
+                            {"messages": GOOD, "max_tokens": 8, "stream": False, "model": self.other_public})
+
     def test_an_unknown_name_is_a_404_naming_the_loaded_model(self):
         for path, body in ALL:
             for name in (UNKNOWN, "nope"):

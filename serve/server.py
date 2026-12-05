@@ -4562,6 +4562,24 @@ class Service:
         """F11: the loaded model's own names - the id /v1/models serves and the config's aliases."""
         return [self.model, *self.aliases]
 
+    def alias_collisions(self) -> list:
+        """F11 (review N2): the aliases that are also another installed model's name.  The gate answers the loaded
+        model's own names first (model_names before the listing), so such an alias shadows that model on every
+        answer path - a request for it is answered (and /models/load loads) by the loaded model; the shadowed one
+        stays reachable only through the Models page's Switch.  A misconfiguration to warn about at startup, not
+        to refuse (QFN's set_aliases has the identical semantics): (alias, the shadowed config's file) pairs.
+        Empty when no alias collides - and when there are no aliases or no config to check against."""
+        if not self.aliases or not self.config_path:
+            return []
+        entries = self.model_listing()
+        run = next((m for m in entries if m["running"]), None)
+        out = []
+        for alias in self.aliases:
+            hit = model_api.match_name(alias, entries)
+            if hit is not None and (run is None or hit["file"] != run["file"]):
+                out.append((alias, hit["file"]))
+        return out
+
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
         change to the running one can start Saguaro again at once (saguaro.py started this server)."""
@@ -11740,6 +11758,11 @@ def main() -> int:
                                      live=savings.live_enabled(cfg.get("live_prices"), # (F7: the start's answer -
                                           saved=savings.saved_live(led)))              #  env > config > the ledger)
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
+        for alias, shadowed in svc.alias_collisions():   # F11 (review N2): an alias that is another installed
+            print(f"[saguaro] warning: alias \"{alias}\" is also {shadowed}'s name - the gate answers the loaded "
+                  f"model's own names first, so requests for it reach {svc.model}, not {shadowed} (the Models "
+                  f"page's Switch still reaches it); rename the alias or that model to answer both by name",
+                  flush=True)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)
     if flag:                                            # the model's folder: the parent of the pack or GGUF file
