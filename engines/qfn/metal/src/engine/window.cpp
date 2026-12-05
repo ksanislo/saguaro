@@ -2365,7 +2365,7 @@ std::string gu2_tile(int t) {
     return "_16_64_16_2";
 }
 std::string dn2_tile(int t) {
-    if (t == ref::Q4_K) return "_16_64_128_2";   // Qwen4's down types: IQ3_S (default), IQ4_XS, Q4_K (moe_mm.metal MMDN2)
+    if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return "_16_64_128_2";   // Qwen4's K-quant down (UD-Q4_K_XL: Q5_K / Q6_K)
     return t == ref::IQ4_NL || t == ref::Q5_1 || t == ref::Q8_0 || t == ref::IQ4_XS ? "_16_64_32_2" : "_16_64_16_2";
 }
 }  // namespace

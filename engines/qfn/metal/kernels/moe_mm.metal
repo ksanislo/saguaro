@@ -401,6 +401,7 @@ MM_DN2_SET(T_Q2_0)
 MM_DN2_SET(T_TQK7) MM_DN2_SET(T_TQ2T)
 // Qwen4's down (TN 64: the host's gx_down = n_embd / 64)
 MMDN2(T_IQ3_S, 16, 64, 16, 2) MMDN2(T_IQ3_S, 16, 64, 32, 2) MMDN2(T_IQ4_XS, 16, 64, 32, 2) MMDN2(T_Q4_K, 16, 64, 128, 2)
+MMDN2(T_Q5_K, 16, 64, 128, 2) MMDN2(T_Q6_K, 16, 64, 128, 2)   // Qwen4-35B-A3B UD-Q4_K_XL's down
 MMDN2(T_IQ4_NL, 16, 64, 32, 2) MMDN2(T_IQ4_NL, 16, 64, 64, 2) MMDN2(T_IQ4_NL, 16, 32, 32, 2) MMDN2(T_IQ4_NL, 32, 32, 32, 2) MMDN2(T_IQ4_NL, 16, 128, 32, 4)
 
 // ---- v3: the weights decoded straight into matmul2d's right-input cooperative tensor (single-simdgroup scope),
@@ -933,6 +934,7 @@ kernel void mm_down3(device const uchar* W [[buffer(0)]], device const half* HS 
 MM3_GU(T_Q4_K) MM3_GU(T_Q5_K) MM3_GU(T_Q6_K) MM3_GU(T_Q8_0) MM3_GU(T_IQ4_XS) MM3_GU(T_Q2_0) MM3_GU(T_IQ3_XXS) MM3_GU(T_IQ2_XXS) MM3_GU(T_IQ2_XS) MM3_GU(T_IQ2_S) MM3_GU(T_IQ3_S)
 MM3_DN(T_Q2_0) MM3_DN(T_IQ4_NL) MM3_DN(T_Q5_1) MM3_DN(T_Q8_0)
 MMDN3(T_IQ3_S, 16, 64, 32, 2) MMDN3(T_IQ4_XS, 16, 64, 32, 2) MMDN3(T_Q4_K, 16, 64, 32, 2)   // Qwen4's down (the M5's tile)
+MMDN3(T_Q5_K, 16, 64, 32, 2) MMDN3(T_Q6_K, 16, 64, 32, 2)   // (UD-Q4_K_XL's)
 
 // mm_gu4: mm_gu3 with each decoded right operand (TN x TK weights of gate and of up) applied to MS 16-row token
 // tiles (a tile of 16 * MS rows from the plan, tm = 16 * MS): the decode, which bounds mm_gu3, is shared by MS times

@@ -272,6 +272,23 @@ template <> struct XD<T_Q4_K> {
         for (int j = 0; j < 16; ++j) { xs[j] *= p4s[j & 3]; xs[16 + j] *= p4s[j & 3]; }
     }
 };
+template <> struct XD<T_Q5_K> {   // (UD-Q4_K_XL's down in some layers: Q4_K's layout and P4 plane)
+    template <typename P> static inline void load(P xp, P s16, int u, thread float* xs, thread float* xsum) {
+        XD<T_Q4_K>::load(xp, s16, u, xs, xsum);
+    }
+};
+template <> struct XD<T_Q6_K> {   // UD-Q4_K_XL's Q6_K down: X<T_Q6_K>'s runs, the P2 plane and sums formed from raw h
+    template <typename P> static inline void load(P xp, P, int u, thread float* xs, thread float* xsum) {
+        const int p0 = 256 * (u >> 3) + 128 * ((u >> 2) & 1) + 32 * (u & 1) + 16 * ((u >> 1) & 1);
+        load16(xp + p0, xs);
+        load16(xp + p0 + 64, xs + 16);
+        float a0 = 0, a1 = 0, b0 = 0, b1 = 0;
+        for (int j = 0; j < 16; j += 2) { a0 += xs[j]; a1 += xs[j + 1]; b0 += xs[16 + j]; b1 += xs[16 + j + 1]; }
+        xsum[0] = a0 + a1;
+        xsum[1] = b0 + b1;
+        for (int j = 1; j < 16; j += 2) { xs[j] *= 0.00390625f; xs[16 + j] *= 0.00390625f; }
+    }
+};
 
 template <int F, int LPR, int NR, int NE>
 static inline void dn_body(device const uchar* d0, device const float* h, device const float* hs16, device float* ye,
@@ -364,6 +381,7 @@ DN_SET(T_Q2_0)
 DN_SET(T_Q2_0R)
 DN_SET(T_IQ4_NL)
 DN_SET(T_IQ3_S) DN_SET(T_IQ4_XS) DN_SET(T_Q4_K)   // Qwen4's down (FF 512: whole 256-value blocks)
+DN_SET(T_Q5_K) DN_SET(T_Q6_K)   // Qwen4-35B-A3B UD-Q4_K_XL's down
 // Gyro (agentionai's trellis experts): TQK6 / TQ2_T gate/up, TQK7 / TQ2_T down (the CUDA engine's STRATA_GU_FMTS / D_FMTS)
 GU_SET(T_TQK6) GU_SET(T_TQ2T)
 DN_SET(T_TQK7) DN_SET(T_TQ2T)
