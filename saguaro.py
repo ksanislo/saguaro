@@ -10741,7 +10741,10 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
         return None
     qwen4_engine_path(m, files, compiled=True)         # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
-    profile = d / "var" / "expert-profile-qfn-qwen4.bin"
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
+    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
+    var = install_state(d, old)                        # (this install's own: beta and production never share it)
+    profile = var / "expert-profile-qfn-qwen4.bin"
     if not profile.exists():
         write_flat_profile(profile, *QWEN4_COMPILED_METAL_GEO)
     mmproj = vexe = None
@@ -10749,12 +10752,10 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
         mmproj, vexe = qwen4_metal_pictures(a, d, m, qwen4_metal_build_step(a, 8).parent / "vision-qfn")
     step(9, "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
-    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    (d / "var" / "sessions").mkdir(parents=True, exist_ok=True)
+    (var / "sessions").mkdir(parents=True, exist_ok=True)
     args = ["--pack", str(pack), "--native", str(files[0]), "--ple-gguf", str(files[-1]),
             "--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2",
-            "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(d / "var" / "sessions")]
+            "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     # drafting: --mtp <shard 1> = its blk.40 NextN block, one draft a step in --spec 2's window (M2 Max 32 GB, UD-IQ3_XXS:
     # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose, as on saguaro-qwen4-metal)
     if draft:

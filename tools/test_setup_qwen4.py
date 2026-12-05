@@ -1322,6 +1322,36 @@ class Metal(unittest.TestCase):
         self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("the usual Qwen4 engine runs", out2)
 
+    def test_compiled_path_state_is_the_installs(self):
+        """Two installs on one models folder (production and its beta): saguaro-qfn-qwen4's sessions and expert profile
+        go in each install's var/models/Qwen4-35B-A3B; the install whose config named <model>/var takes it over by a
+        rename, the other starts empty - they never share a path."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            d, prod, beta = t / "Qwen4-35B-A3B", t / "prod", t / "beta"
+            (d / "var" / "sessions").mkdir(parents=True)
+            (d / "var" / "sessions" / "chat.bin").write_text("kept")
+            (d / "var" / "expert-profile-qfn-qwen4.bin").write_text("learned")
+            stem = maya.Q.config_stem("qwen4", "35b-a3b-ud-iq3_xxs")
+            (t / f"{stem}-metal.json").write_text(json.dumps({"args": ["--session-dir", str(d / "var" / "sessions")]}))
+            with mock.patch.object(maya, "ROOT", prod):
+                mine, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, no_vision=True)
+            (t / f"{stem}-metal.json").unlink()        # (the beta: no config of its own before)
+            with mock.patch.object(maya, "ROOT", beta):
+                other, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, no_vision=True)
+            own = prod / "var" / "models" / "Qwen4-35B-A3B"
+            new = beta / "var" / "models" / "Qwen4-35B-A3B"
+            for cfg, var in ((mine, own), (other, new)):
+                a = cfg["args"]
+                self.assertEqual(a[a.index("--session-dir") + 1], str(var / "sessions"))
+                self.assertEqual(a[a.index("--expert-profile") + 1], str(var / "expert-profile-qfn-qwen4.bin"))
+                self.assertFalse(any(str(d / "var") in str(x) for x in a + list(cfg["env"].values())))
+            self.assertEqual((own / "sessions" / "chat.bin").read_text(), "kept")             # (taken over by rename)
+            self.assertEqual((own / "expert-profile-qfn-qwen4.bin").read_text(), "learned")
+            self.assertEqual((new / "expert-profile-qfn-qwen4.bin").read_bytes()[:4], b"STRP")  # (the beta: its own)
+            self.assertEqual(list((new / "sessions").iterdir()), [])
+            self.assertEqual([f.name for f in (d / "var").iterdir()], [maya.STATE_MOVED])
+
     def test_compiled_metal_build(self):
         """compile_engine_metal for QFN_QWEN4_TARGET: engines/qfn/metal with -DSAGUARO_GEO_QWEN4=ON into
         build-metal/qfn-qwen4, stamped under its own target; saguaro-qfn's build passes no such switch."""
