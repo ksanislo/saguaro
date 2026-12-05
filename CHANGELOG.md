@@ -48,6 +48,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1); the
   INFO line and the engine log's counter rows prove the run used it. The card test (solo / 2 chats / a long read,
   on vs off) is with the manager; Metal ignores the switch.
+- **DeepSeek: static expert-parallel decode runs with the live features (`SAGUARO_DS4_EP=1`, default off, card
+  test owed):** the parked same-socket partner pool (pr/ds4-ep-static, pr/ds4-batch-1115) rebased onto this engine -
+  each paired card keeps a pool of its partner's layers' hottest CPU-lane experts, decode's routing hands those picks
+  to the partner (its kernels on a stream of its own) and adds the partial after its own sum, exactly as the prototype
+  did - and it now loads with the reader, borrow + lend-shadow/FAT_LENT, elastic take, prefetch, read help and the
+  expert cache's swaps on: held experts take no owner slot, no swap-in, no prefetch map and no lane pull, the rest
+  work on the owner's own slots, copies and hits untouched. CPU checks of the load's rules (pairs, share, pool):
+  `tests/ds4_ep_test.cpp`.
 
 ### Saguaro 1.3.2 (2026-12-05)
 

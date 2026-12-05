@@ -240,10 +240,13 @@ write the bare form. Biggest first.
     ref/PERF-LEDGER.md:603-605); the Engram decode partition (`DS4_ENGRAM_DECODE_KEEP`, rejected,
     ref/PERF-LEDGER.md:563-568); the read share (`SAGUARO_DS4_READ_SHARE`, which *is* in the tree at
     `src/ds4/ds4_main.cpp:2166`, none of its arms met the 25 %-of-solo bar, ref/PERF-LEDGER.md:506-510);
-    expert-parallel decode (`DS4_EP`, parked: -38 % solo vs live,
-    ref/PERF-LEDGER.md:732-737); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
-    (slower on x86, ref/PERF-LEDGER.md:693-697); `DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
-    ref/PERF-LEDGER.md:588-593); `DS4_SETTLE_FEED` (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
+    expert-parallel decode (`SAGUARO_DS4_EP`, parked at -38 % solo vs live - the prototype,
+    ref/PERF-LEDGER.md:732-737 - rebased onto dev by X10 (12-03) and made aware of the live features (reader, borrow
+    + lend-shadow/FAT_LENT, elastic take, prefetch, read help, expert-cache and copy swaps): in the tree, default OFF,
+    the manager's card test owed); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
+    (slower on x86, ref/PERF-LEDGER.md:693-697); `SAGUARO_DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
+    ref/PERF-LEDGER.md:588-593 - rode EP's rebase: in the tree, off unless set or EP is on); `DS4_SETTLE_FEED`
+    (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
     RAM (`DS4_COPY_LOCAL=1`, decode -3..-4 %, ref/PERF-LEDGER.md:238).
 
 ## MM3

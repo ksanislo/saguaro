@@ -397,6 +397,11 @@ struct Resp {
     int cpu[kWin];   // 1: part[t] is the CPU lane's weighted sum for token t
     float part[kWin][kMaxDim];
 };
+/// (DS4_EP) a VRAM table entry for an expert the owner's partner GPU computes in decode: plan entry 0, not the CPU
+/// lane's (no answer waited for on its account), the token's x published for the partner
+constexpr unsigned long long kEpTag = 1ull;
+/// (DS4_EP) once *flag == seq: out[i] += add[i], i < n (add: the partner's partial, host-mapped)
+void ep_add(float* out, const float* add, int n, const unsigned* flag, unsigned seq, cudaStream_t s);
 /// route() for the T tokens of a window, plus: plan_ptr[t][i] = vram[idx[t][i]] (0: not on the device), each token's x
 /// (dim floats) and picks into the request slot, then T and seq (req null: no request, the plan alone).  resp given
 /// (with cpu_any, a device int left 0, and host_done, the host's last answered seq): when no pick of the window is on
@@ -523,6 +528,9 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 // `s` submitted now (cudaStreamQuery, which does not wait).  Elsewhere nothing.  DS4_WIN_SUBMIT=0: off (A/B tests)
 void win_submit(cudaStream_t s);
 void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s);
+/// xfer_get's wait as one 32-thread block from now on (DS4_XFER_WAIT1's form): DS4_EP needs it - 64 spinning blocks
+/// waiting for a hand-off keep another stream's kernels (the partner's experts) off the card
+void xfer_wait1(bool on);
 /// Waits (one thread) until flags[i * stride] >= seq for i < n (a pipelined chunk's readers have taken a buffer);
 /// set_flag: *flag = v after a system fence (a reader's acknowledgement).
 void wait_flags(const unsigned* flags, int n, int stride, unsigned seq, cudaStream_t s);

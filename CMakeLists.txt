@@ -386,6 +386,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
   target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
+  # DS4_EP's load-time arithmetic (SAGUARO_DS4_EP, X10): the share, the pairs, the pool's greedy pick and the rule
+  # the expert-moving engines follow beside it (src/ds4/ds4_ep.hpp; no GPU, no CUDA - as the line above)
+  add_executable(ds4_ep_test tests/ds4_ep_test.cpp)
+  target_link_libraries(ds4_ep_test PRIVATE maya_warnings)
+  add_test(NAME ds4_ep_test COMMAND ds4_ep_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
