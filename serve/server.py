@@ -8693,13 +8693,16 @@ def make_handler(svc: Service):
             self.end_headers()
             self.answer_started = True
 
-        def _refuse_model(self, path, name, code, message, plain=False):
+        def _refuse_model(self, path, name, code, message, plain=False, llamacpp=False):
             """F11: one log line per refusal - the path it came by, the name the request gave, the code and the
             reason, and who asked (as a switch's line does) - then the refusal itself, in the API's own error
-            shape (the Ollama /api's plain {"error": ...}, the chat routes' {"error": {type, message}}).  False:
+            shape (the Ollama /api's plain {"error": ...}, the chat routes' {"error": {type, message}}, and -
+            /models/load's unknown name - the llama.cpp endpoint's {"error": {"message": ...}}, the shape this
+            endpoint's own 404s have always been, so a client reading error.message does not break).  False:
             the answer is sent and the request goes no further - it is never answered by the loaded model."""
             print(f'[saguaro] model refusal: {path}: "{name}" -> {code} ({self._who()}): {message}', flush=True)
-            self._json(code, {"error": message} if plain
+            self._json(code, {"error": {"message": message}} if llamacpp
+                       else {"error": message} if plain
                        else {"error": {"type": "invalid_request_error", "message": message}})
             return False
 
@@ -8743,7 +8746,7 @@ def make_handler(svc: Service):
                     path, name, 404,
                     (f"model '{name}' not found, try pulling it first - this server runs {svc.model}" if plain else
                      f"model '{name}' not found: no installed model has that name - this server runs {svc.model} "
-                     f"(loaded) and answers requests for it alone"), plain)
+                     f"(loaded) and answers requests for it alone"), plain, llamacpp=load)
             # another installed model: the switch, or the 409 that says why this server cannot - every one naming
             # the loaded model (F11), and every refusal one log line
             loaded = run["file"] if run else svc.model

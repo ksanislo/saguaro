@@ -151,10 +151,14 @@ class Gate(Served):
     def test_models_load_and_unload_follow_the_same_names(self):
         s, b = self.req("POST", "/models/load", {"model": self.svc.model})
         self.assertEqual((s, b["status"]["value"]), (200, "loaded"))
-        s, _ = self.req("POST", "/models/load", {"model": UNKNOWN})
+        s, b, log = self.logged("POST", "/models/load", {"model": UNKNOWN})
         self.assertEqual(s, 404)                                    # (a name no installed model has)
-        s, _ = self.req("POST", "/models/unload", {"model": self.other_public})
-        self.assertEqual(s, 404)                                    # (only the loaded model unloads)
+        self.assertIn(UNKNOWN, b["error"]["message"])               # (the rule's 404 names the loaded model, in the
+        self.assertIn(self.svc.model, b["error"]["message"])        #  endpoint's own {"error": {"message": ...}},
+        for want in ("/models/load", UNKNOWN, "404"):               #  as its 404s and /models/unload's always were)
+            self.assertIn(want, self.refusal_lines(log))
+        s, b = self.req("POST", "/models/unload", {"model": self.other_public})
+        self.assertEqual((s, b["error"]["message"]), (404, "model not found"))   # (only the loaded model unloads)
         s, b = self.req("POST", "/models/load", {"model": self.run_name})
         self.assertEqual((s, b["status"]["value"], b["model"]), (200, "loaded", self.svc.model))
 
