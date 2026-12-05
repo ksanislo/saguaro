@@ -350,16 +350,13 @@ private:
     int last_n_disp_ = 0;
     int32_t last_tokens_[MAXT] = {};
     std::vector<float> last_norm_;   // the window's normalized PLE rows (T x hc_dim), for commit
-    // SAGUARO_METAL_LOGPOS=<path> (test tooling, one-token windows): per decode position the log-probability of the
+    // SAGUARO_METAL_LOGPOS=<path> (test tooling, every head window's rows): per position the log-probability of the
     // token that came next (the next window's input: with --spec-follow, the forced text) and the top 64, in the
     // KL harness's row format (phaseA-tests cuda_p0/cuda_kl.py load_lp): pos, target, lp, argmax, 4 x 0, id:lp ...
     std::FILE* logpos_ = nullptr;
-    bool lp_pend_ = false;
-    int64_t lp_pos_ = 0, lp_first_ = -1;
-    int32_t lp_arg_ = 0;
-    double lp_lse_ = 0.0;
-    std::vector<float> lp_row_;
-    std::vector<std::pair<float, int32_t>> lp_top_;
+    struct LpRow { int64_t pos = 0; int32_t next = -1, am = 0; double lse = 0.0; std::vector<float> row; std::vector<std::pair<float, int32_t>> top; };
+    std::vector<LpRow> lp_rows_;     // the last head window's rows, written once the token after each is known
+    int64_t lp_first_ = -1;
     void logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head);
     // SAGUARO_METAL_PROFILE=1: where a window's time goes, per window size (printed when the window goes away)
     struct Prof { int64_t n = 0; double pre = 0, rg = 0, gpu = 0, fin = 0, all = 0; };
@@ -1173,6 +1170,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     const gguf::Tensor& te = T("token_embd.weight");
     const size_t rb = ref::row_bytes(te.type, N);
     for (int t = 0; t < Tn; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_) { err = "metal window: token " + std::to_string(tokens[t]) + " out of range"; return false; }
         float* r = R_.as<float>() + (size_t) t * HC * N;
         if (const float* img = img_row(pos0 + t)) std::memcpy(r, img, (size_t) N * 4);
         else ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
@@ -1442,33 +1440,37 @@ void Window::logpos(int Tn, const int32_t* tokens, int64_t pos0, bool head) {
     if (path == nullptr || !head) return;
     if (logpos_ == nullptr) logpos_ = std::fopen(path, "ab");
     if (logpos_ == nullptr) return;
-    if (lp_pend_ && Tn >= 1 && pos0 == lp_pos_ + 1) {
-        const int32_t tgt = tokens[0];
-        std::fprintf(logpos_, "%lld\t%d\t%.6f\t%d\t0\t0\t0\t0", (long long) (lp_pos_ - lp_first_), tgt,
-                     (double) lp_row_[(size_t) tgt] - lp_lse_, lp_arg_);
-        for (const auto& [v, id] : lp_top_) std::fprintf(logpos_, "\t%d:%.6f", id, (double) v - lp_lse_);
+    // the last window's rows before this window's start, each with the token that followed it (a verify window's
+    // rows too: a row is kept only where the next input is known)
+    for (const LpRow& r : lp_rows_) {
+        if (r.pos >= pos0) continue;
+        const int32_t tgt = r.pos + 1 == pos0 ? tokens[0] : r.next;
+        if (tgt < 0) continue;
+        std::fprintf(logpos_, "%lld\t%d\t%.6f\t%d\t0\t0\t0\t0", (long long) (r.pos - lp_first_), tgt,
+                     (double) r.row[(size_t) tgt] - r.lse, r.am);
+        for (const auto& [v, id] : r.top) std::fprintf(logpos_, "\t%d:%.6f", id, (double) v - r.lse);
         std::fputc('\n', logpos_);
-        std::fflush(logpos_);
     }
-    lp_pend_ = false;
-    if (Tn != 1) return;
+    std::fflush(logpos_);
+    lp_rows_.clear();
     if (lp_first_ < 0) lp_first_ = pos0;
-    const float* lg = lm_.as<float>();
-    lp_row_.assign(lg, lg + n_vocab_);
-    float mx = lg[0];
-    int32_t am = 0;
-    for (int64_t i = 1; i < n_vocab_; ++i) if (lg[i] > mx) { mx = lg[i]; am = (int32_t) i; }
-    double s = 0.0;
-    for (int64_t i = 0; i < n_vocab_; ++i) s += std::exp((double) (lg[i] - mx));
-    lp_lse_ = (double) mx + std::log(s);
-    lp_arg_ = am;
-    lp_top_.clear();
-    for (int64_t i = 0; i < n_vocab_; ++i) lp_top_.push_back({lg[i], (int32_t) i});
-    std::partial_sort(lp_top_.begin(), lp_top_.begin() + 64, lp_top_.end(),
-                      [](const auto& a, const auto& b) { return a.first > b.first || (a.first == b.first && a.second < b.second); });
-    lp_top_.resize(64);
-    lp_pos_ = pos0;
-    lp_pend_ = true;
+    for (int t = 0; t < Tn; ++t) {
+        const float* lg = lm_.as<float>() + (size_t) t * n_vocab_;
+        LpRow r;
+        r.pos = pos0 + t;
+        r.next = t + 1 < Tn ? tokens[t + 1] : -1;
+        r.row.assign(lg, lg + n_vocab_);
+        float mx = lg[0];
+        for (int64_t i = 1; i < n_vocab_; ++i) if (lg[i] > mx) { mx = lg[i]; r.am = (int32_t) i; }
+        double sum = 0.0;
+        for (int64_t i = 0; i < n_vocab_; ++i) sum += std::exp((double) (lg[i] - mx));
+        r.lse = (double) mx + std::log(sum);
+        for (int64_t i = 0; i < n_vocab_; ++i) r.top.push_back({lg[i], (int32_t) i});
+        std::partial_sort(r.top.begin(), r.top.begin() + 64, r.top.end(),
+                          [](const auto& x, const auto& y) { return x.first > y.first || (x.first == y.first && x.second < y.second); });
+        r.top.resize(64);
+        lp_rows_.push_back(std::move(r));
+    }
 }
 
 void Window::kprof(const std::vector<mtl::Dispatch>& ds, int Tn) {
