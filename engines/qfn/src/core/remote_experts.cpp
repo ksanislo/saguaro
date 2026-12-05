@@ -19,11 +19,7 @@ namespace strata::core {
 namespace {
 SAGUARO_GEO_DERIVED(int64_t, H, strata::kernels::cpu::H);
 SAGUARO_GEO_DERIVED(int64_t, FF, strata::kernels::cpu::FF);
-#if defined(SAGUARO_GEO_RUNTIME)   // (the meta block's arrays: the larger shape's top-K)
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kMaxTopK;
-#else
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kTopK;
-#endif
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kMaxTopK;   // (the meta block's arrays: the larger shape's top-K)
 
 // Small enough to copy as one pinned buffer per layer. The kernels read the
 // individual arrays through pointers into the same device allocation.

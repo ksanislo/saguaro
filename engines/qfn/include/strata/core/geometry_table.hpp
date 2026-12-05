@@ -61,14 +61,8 @@ struct GeometryRow {
 
 /// The known shapes.  The expert count, top-k and vocabulary are free in every row (pruned variants); a new
 /// runtime row needs no rebuild, a new compiled row is a second kernel build (not offered yet).
-/// The Metal build (SAGUARO_GEO_RUNTIME) runs both shapes compiled; the CUDA Qwen4 build (SAGUARO_GEO_QWEN4,
-/// saguaro-qfn-qwen4) compiles Qwen4-35B-A3B and runs Flash-Next on the runtime path.
-#if defined(SAGUARO_GEO_RUNTIME)
+/// saguaro-qfn runs both shapes compiled (the sizes selected at load: select_geometry_for_file).
 inline constexpr GeometryPath kFlashNextPath = GeometryPath::Compiled, kQwen4Path = GeometryPath::Compiled;
-#else
-inline constexpr GeometryPath kFlashNextPath = geo::kQwen4 ? GeometryPath::Runtime : GeometryPath::Compiled;
-inline constexpr GeometryPath kQwen4Path = geo::kQwen4 ? GeometryPath::Compiled : GeometryPath::Runtime;
-#endif
 inline constexpr GeometryRow kGeometryRows[] = {
     {"Qwen3.8-Flash-Next / Qwen4 at Flash-Next's size", kFlashNextPath, ModelGeometry{}},
     {"Qwen4 at Flash-Next's size, indexer 16 x 256", kFlashNextPath, qwen4_flash_wide_indexer()},
@@ -185,8 +179,7 @@ inline GeometryChoice choose_geometry_for(const strata::GgufFile& meta, ModelGeo
     return choose_geometry(g, top_k, std::getenv("SAGUARO_QWEN4_PATH"));
 }
 
-#if defined(SAGUARO_GEO_RUNTIME)
-/// The one dispatch point of the Metal build: the shape of the model file `gguf` (Qwen4-35B-A3B's or Flash-Next's),
+/// The one dispatch point: the shape of the model file `gguf` (Qwen4-35B-A3B's or Flash-Next's),
 /// selected once at the start, before anything reads the sizes.  A file of neither shape keeps Flash-Next's (the
 /// compiled guards refuse it later with the key that differs).
 inline void select_geometry_for_file(const std::string& gguf) {
@@ -202,7 +195,6 @@ inline void select_geometry_for_file(const std::string& gguf) {
     } catch (const std::exception&) {
     }
 }
-#endif
 
 /// `saguaro-qfn --print-path GGUF`'s answer: one JSON line {"path", "row", "reason", "dims"} for the front end; `runtime`
 /// false (a build without the runtime driver) turns a runtime choice into a refusal.  Exit code: 0 runs, 1 refused.

@@ -36,13 +36,7 @@ namespace strata::kernels::cpu {
 SAGUARO_GEO_ALIAS(H, strata::geo::kN);     // n_embd: 2560 (Qwen4 2048)
 SAGUARO_GEO_ALIAS(FF, strata::geo::kFF);    // expert intermediate width: 640 (512)
 SAGUARO_GEO_ALIAS(NE, strata::geo::kNE);    // routed experts per layer: 512 (256)
-#if defined(SAGUARO_GEO_RUNTIME)            // (the arrays below: the larger shape in the one-binary build)
-inline constexpr int H_CAP = strata::geo::kMaxN, FF_CAP = strata::geo::kMaxFF;
-#else
-static_assert(H == strata::core::kCompiledGeometry.n_embd && FF == strata::core::kCompiledGeometry.n_ff,
-              "the CPU expert path is compiled for core/geometry.hpp");
-inline constexpr int H_CAP = H, FF_CAP = FF;
-#endif
+inline constexpr int H_CAP = strata::geo::kMaxN, FF_CAP = strata::geo::kMaxFF;   // (the arrays below: the larger shape)
 inline constexpr int QK = 64;       // QK2_0: weights per fp16 scale
 inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scale
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes

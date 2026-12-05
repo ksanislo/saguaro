@@ -3005,14 +3005,12 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
-#if defined(SAGUARO_GEO_RUNTIME)
     // one binary for Qwen3.8-Flash-Next and Qwen4-35B-A3B: the model file's shape picks the sizes, before anything reads them
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--print-path") == 0) {
             strata::core::select_geometry_for_file(argv[i + 1]);
             break;
         }
-#endif
     // `--print-path GGUF`: which engine path runs the file (compiled / runtime / refused + why), headers only
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--print-path") == 0) {
@@ -4109,7 +4107,7 @@ int main(int argc, char** argv) {
     // every quantized tensor in its GGUF form, so it needs --native (the dense projections, head and embedding
     // come from the model file) and runs its experts in verify windows only (--spec).
     {
-        const strata::core::ModelGeometry g0 = strata::core::kCompiledGeometry;   // (the build's shape: 48 x 512, or 40 x 256)
+        const strata::core::ModelGeometry g0 = strata::core::kCompiledGeometry;   // (the loaded shape: 48 x 512, or 40 x 256)
         if (!strata::kernels::cpu::expert_layout_load(o.pack, g0.n_layers, g0.n_expert, err)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;

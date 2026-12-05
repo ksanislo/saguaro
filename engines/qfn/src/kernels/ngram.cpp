@@ -222,9 +222,6 @@ std::string ple_format_list() {
     return out;
 }
 
-#if !defined(SAGUARO_GEO_RUNTIME)
-static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
-#endif
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;

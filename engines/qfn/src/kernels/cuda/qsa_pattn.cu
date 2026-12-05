@@ -11,6 +11,8 @@
 //     w = __expf(m - M), L = fmaf(l, w, L), acc = fmaf(acc_c, w, acc); out = L > 0 ? acc / L : 0.
 // qsa_pattn_parity compares the outputs with qsa_decode_attn_batch's byte for byte on synthetic selections.
 // Only the default variant of the contributor's PR (#3943) is kept: ps_score_x_kernel + ps_value_d4_kernel.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/qsa_pattn.hpp"
 #include "strata/kernels/kv_q8.hpp"
 #include "strata/core/geometry.hpp"
@@ -30,6 +32,8 @@
 #endif
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 
 // SAGUARO_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
@@ -54,19 +58,10 @@ int pattn_mode() {
 namespace {
 
 constexpr int HD = 256;
-// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; Qwen4-35B-A3B 8
-#if !defined(SAGUARO_QSA_G)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_QSA_G 8
-#else
-#define SAGUARO_QSA_G 12
-#endif
-#endif
-constexpr int G = SAGUARO_QSA_G;
+// G: query heads per KV head, this copy's shape (Flash-Next 12, Qwen4-35B-A3B 8)
+constexpr int G = KG::kG;
 static_assert(G == 12 || G == 8, "score_chunk_x's reduce-scatter is written for 12 and 8 heads");
-static_assert(HD == strata::core::kCompiledGeometry.head_dim &&
-              G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv,
-              "qsa_pattn is compiled for core/geometry.hpp");
+static_assert(HD == KG::kHD, "the head width");
 constexpr int CHUNK = 64;
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -140,7 +135,7 @@ constexpr int NCM = 33;   // chunks the value kernel keeps (cap <= 2112)
 // so every score is reduce12's bit for bit.  A pair with an absent / masked cell runs the same code on row 0's staged
 // codes and that cell's outputs are not stored (it gets -FLT_MAX).  25 shuffles, 25 adds and 4 selects per pair
 // instead of 2 x (15 + 15 + ~30).
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
 __device__ __forceinline__ int px_head(int i, int lane) {
     const int b3 = (lane >> 3) & 1, b2 = (lane >> 2) & 1;
     return 6 * ((i / 6) ^ b3) + ((i % 6 + 3 * b2) % 6);
@@ -175,7 +170,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
                                               const float (*sks)[NSC], const long long* srow, float (*sp)[CHUNK],
                                               int n_here, float scale, int warp, int lane) {
     const bool h16 = (lane & 16) != 0, h2 = (lane & 2) != 0, even = (lane & 1) == 0;
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
     const int hb = 6 * ((lane >> 3) & 1) + 3 * ((lane >> 2) & 1);
     const int h0 = hb + (h2 ? 2 : 0), h1 = hb + 1;
 #else
@@ -201,7 +196,7 @@ __device__ __forceinline__ void score_chunk_x(const float4 (&qa)[G], const float
 #pragma unroll
             for (int s = 0; s < G; ++s) r[s] = dot8(k8, qa[s], qb[s]) + __shfl_xor_sync(0xffffffffu, p2[s], 16);
         }
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
         float r6[6];
 #pragma unroll
         for (int s = 0; s < 6; ++s) r6[s] = r[s] + __shfl_xor_sync(0xffffffffu, r[s + 6], 8);
@@ -352,7 +347,7 @@ __global__ void __launch_bounds__(64) ps_value_d4_kernel(QsaAttnPools p, const i
             const float v0 = (float) (int8_t) (codes & 0xFF) * sc, v1 = (float) (int8_t) ((codes >> 8) & 0xFF) * sc;
             const float v2 = (float) (int8_t) ((codes >> 16) & 0xFF) * sc, v3 = (float) (int8_t) (codes >> 24) * sc;
             const float4* w4 = reinterpret_cast<const float4*>(spt[cl]);
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
             const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
             const float ww[G] = {w0.x, w0.y, w0.z, w0.w, w1.x, w1.y, w1.z, w1.w, w2.x, w2.y, w2.z, w2.w};
 #else
@@ -494,4 +489,11 @@ bool qsa_pattn_batch_any_arch(const float*, const QsaAttnPools&, const int32_t*,
                               float*, uint64_t, float*, int64_t, void*) { return false; }
 #endif
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_QSA_PATTN_API(KGX) \
+    KGX(int, pattn_mode, (), ()) \
+    KGX(bool, qsa_pattn_batch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)) \
+    KGX(bool, qsa_pattn_batch_any_arch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_QSA_PATTN_API)
 }  // namespace strata::kernels

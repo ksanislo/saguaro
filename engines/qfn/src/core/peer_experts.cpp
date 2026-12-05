@@ -28,11 +28,7 @@ bool peer_portable() { return g_peer_portable; }
 namespace {
 
 SAGUARO_GEO_DERIVED(int64_t, H, strata::kernels::cpu::H);
-#if defined(SAGUARO_GEO_RUNTIME)   // (the meta block's arrays: the larger shape's top-K)
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kMaxTopK;
-#else
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kTopK;
-#endif   // entries per layer: MAXT tokens x top-K
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kMaxTopK;   // entries per layer: MAXT tokens x the larger top-K
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];

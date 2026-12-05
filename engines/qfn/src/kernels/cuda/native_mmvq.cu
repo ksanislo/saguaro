@@ -29,6 +29,7 @@
 #include "strata/kernels/iq_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/core/sm75_series.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "s26_tsum.cuh"
 #if !defined(__HIPCC__)
 #include "q8_1_il.cuh"
@@ -3380,15 +3381,19 @@ constexpr IlRows kIlRows_75[] = {
     {23, {{2, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
     {12, {{0, 4, 2, 4, 4}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
     {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
-#if defined(SAGUARO_GEO_QWEN4)
-    // Qwen4's head (248320 x 2048, the n_out >= 12288 class) on a T4: 2 columns 3.01 -> 2.71 ms at 2 rows a warp, 4 columns
-    // 3.26 -> 3.12 ms (opus-pathb-perf micro/il_bench; every rows count is bitwise the same)
-    {14, {{0, 0, 1, 2, 2}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 2}}},   // Q6_K
-#else
     {14, {{0, 0, 1, 2, 1}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 4}}},   // Q6_K
-#endif
     {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
 };
+// Qwen4-35B-A3B's Turing table: its head (248320 x 2048, the n_out >= 12288 class) on a T4: 2 columns 3.01 -> 2.71 ms at
+// 2 rows a warp, 4 columns 3.26 -> 3.12 ms (opus-pathb-perf micro/il_bench; every rows count is bitwise the same)
+constexpr IlRows kIlRows_75_qwen4[] = {
+    {23, {{2, 2, 2, 2, 2}, {2, 2, 4, 2, 4}, {2, 2, 2, 2, 2}}},   // IQ4_XS
+    {12, {{0, 4, 2, 4, 4}, {1, 2, 2, 2, 2}, {1, 2, 2, 2, 2}}},   // Q4_K
+    {13, {{0, 4, 2, 2, 4}, {1, 4, 2, 2, 2}, {1, 1, 2, 2, 2}}},   // Q5_K
+    {14, {{0, 0, 1, 2, 2}, {0, 2, 2, 4, 4}, {0, 4, 4, 4, 2}}},   // Q6_K
+    {11, {{1, 2, 4, 4, 4}, {1, 2, 4, 4, 4}, {1, 2, 2, 2, 2}}},   // Q3_K
+};
+static_assert(sizeof(kIlRows_75_qwen4) == sizeof(kIlRows_75), "the two Turing tables: the same types");
 // 147-verify: 5-8 columns (a verify window of 5+ rows) by n_out class, per architecture; 0 = native_mmvq's kernels.  Every
 // choice is bitwise native_mmvq's output (mmvq_il_parity, T 1-8), so a table is only speed.  Measured on an RTX PRO 5000
 // Blackwell (sm_120) with mmvq_il_parity --bench --emit-table; other cards have no table yet and keep native_mmvq's
@@ -3417,19 +3422,16 @@ constexpr Il1Rows kIl1Rows_61[] = {
     {13, {0, 0, 0, 2, 2}},   // Q5_K
     {11, {0, 0, 2, 2, 2}},   // Q3_K
 };
-#if defined(SAGUARO_GEO_QWEN4)
-// T4, Qwen4's Q6_K head (248320 x 2048): 3.12 -> 2.50 ms at 4 rows a warp (2: 2.54, 1: 2.84; micro/il_bench, bitwise the same)
+// T4, Qwen4-35B-A3B's Q6_K head (248320 x 2048; Qwen4 only): 3.12 -> 2.50 ms at 4 rows a warp (2: 2.54, 1: 2.84;
+// micro/il_bench, bitwise the same)
 constexpr Il1Rows kIl1Rows_75[] = {
     {14, {0, 0, 0, 0, 4}},   // Q6_K
 };
-#endif
 struct Il1Arch { int cc; const Il1Rows* t; size_t n; };
 constexpr Il1Arch kIl1Arch[] = {
     {61, kIl1Rows_61, sizeof(kIl1Rows_61) / sizeof(Il1Rows)},
     {86, kIl1Rows_86, sizeof(kIl1Rows_86) / sizeof(Il1Rows)},
-#if defined(SAGUARO_GEO_QWEN4)
-    {75, kIl1Rows_75, sizeof(kIl1Rows_75) / sizeof(Il1Rows)},
-#endif
+    {75, kIl1Rows_75, sizeof(kIl1Rows_75) / sizeof(Il1Rows)},   // (Qwen4-35B-A3B only: il_rows)
 };
 bool il_env_on(const char* name) {
     const char* v = std::getenv(name);
@@ -3500,7 +3502,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     if (ncols == 1) {   // 143-dense: one column (the plain q8_1 blocks, no interleaved copy); SAGUARO_MMVQ_IL_T1=0 turns it off
         if (!il_t1_on()) return 0;
         for (const Il1Arch& a : kIl1Arch)
-            if (a.cc == cc)
+            if (a.cc == cc && (cc != 75 || strata::geo::kQwen4))
                 for (size_t i = 0; i < a.n; ++i)
                     if (a.t[i].type == type) return a.t[i].r[cls];
         return 0;
@@ -3511,6 +3513,7 @@ int native_mmvq_il_rows_for(int cc, int type, int ncols, int n_out) {
     static const bool own120 = il_env_on("SAGUARO_MMVQ_IL_120");   // 147-verify: =0 gives a big 12.0 card the shared table again
     for (const IlArch& a : kIlArch)
         if (a.cc == cc && a.t != nullptr && (cc != 1201 || own120)) { t = a.t; n = a.n; }
+    if (t == kIlRows_75 && strata::geo::kQwen4) t = kIlRows_75_qwen4;
     for (size_t i = 0; i < n; ++i)
         if (t[i].type == type) return t[i].r[ncols - 2][cls];
     return 0;

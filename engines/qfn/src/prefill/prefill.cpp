@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -137,7 +138,7 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-// compiled_geo.hpp: Flash-Next's sizes or Qwen4-35B-A3B's (N 2048, LR 256, K 8, NE 256, ...): chosen at load on Metal
+// compiled_geo.hpp: Flash-Next's sizes or Qwen4-35B-A3B's (N 2048, LR 256, K 8, NE 256, ...): chosen at load
 SAGUARO_GEO_DERIVED(int64_t, N, strata::geo::kN);
 constexpr int64_t HC = strata::geo::kHC;
 SAGUARO_GEO_DERIVED(int64_t, D, (int64_t) strata::geo::kN * strata::geo::kHC);
@@ -152,12 +153,9 @@ SAGUARO_GEO_DERIVED(int64_t, GUW, 2 * (int64_t) strata::geo::kFF);  // its gate|
 SAGUARO_GEO_DERIVED(int64_t, QG, strata::geo::kQG);
 SAGUARO_GEO_DERIVED(int64_t, NQH, strata::geo::kNHead);
 SAGUARO_GEO_DERIVED(int64_t, QW, strata::geo::kQW);              // 12288 / 24 / 6144
-#if defined(SAGUARO_GEO_RUNTIME)
 constexpr int64_t NE_CAP = strata::geo::kMaxNE;   // (what is sized at compile time: the larger shape's)
-#else
-static_assert(QW == ZV, "the attention q / output rows share the ZV-wide buffers (6144 / 4096 in both shapes)");
-constexpr int64_t NE_CAP = NE;
-#endif
+static_assert(strata::geo::Shape<false>::kQW == strata::geo::Shape<false>::kZV && strata::geo::Shape<true>::kQW == strata::geo::Shape<true>::kZV,
+              "the attention q / output rows share the ZV-wide buffers (6144 / 4096 in both shapes)");
 SAGUARO_GEO_DERIVED(int64_t, kConvCh, strata::geo::kC);   // (run_impl's C is the chunk)
 // one prompt's rows [r0, r0 + n) of a chunk, at positions p0.., read into `ss` (prev: its two tokens before p0)
 struct RunSeg {
@@ -1517,7 +1515,8 @@ void warm_gemm_libraries(int device) {
     if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr int64_t T = 64, Nn = 64, K = LR;   // the hc up GEMM's K (320 / 256)
+    constexpr int64_t T = 64, Nn = 64;
+    const int64_t K = LR;   // the hc up GEMM's K (320 / 256)
     uint16_t *x = nullptr, *w = nullptr;
     float* y = nullptr;
     cudaStream_t st = nullptr;

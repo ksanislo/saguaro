@@ -6,7 +6,7 @@
 // missed experts to copy over PCIe or compute on the CPU.  Unlike SAGUARO_ROUTE_RESIDENT (a missed tail expert swapped
 // for the best resident one within a logit margin), every rank can move, by an amount the logits decide.
 #include "strata/kernels/route_prior.hpp"
-#include "strata/core/compiled_geo.hpp"
+#include "strata/core/kernel_geo.hpp"
 
 #include <cuda_runtime.h>
 
@@ -77,7 +77,10 @@ __global__ void route_prior_k(const float* __restrict__ logits, const int32_t* _
 void route_prior_top10(const float* logits, const int32_t* res_layer, float lambda, int32_t* ids, float* weights,
                              int n_tok, void* stream) {
     if (n_tok <= 0) return;
-    route_prior_k<::strata::geo::kNE, ::strata::geo::kTopK><<<n_tok, 32, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
+    ::strata::geo::with_shape([&](auto sh) {
+        using G = decltype(sh);
+        route_prior_k<G::kNE, G::kTopK><<<n_tok, 32, 0, (cudaStream_t) stream>>>(logits, res_layer, lambda, ids, weights);
+    });
 }
 
 }  // namespace strata::kernels

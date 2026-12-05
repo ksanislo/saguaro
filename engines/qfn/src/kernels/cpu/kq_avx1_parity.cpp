@@ -1,6 +1,6 @@
 // src/kernels/cpu/kq_avx1_parity.cpp - the AVX1 Q4_K / Q5_1 / Q8_0 expert rows (kq_avx1.cpp) against ggml-cpu's own
-// per-token dots, bit for bit.  No GPU, no model: experts of the compiled geometry (expert.hpp: gate/up 640 x 2560, down
-// 2560 x 640; a Qwen4 build 512 x 2048 / 2048 x 512), quantized from random weights by ggml and also random bytes with fp16 scales of every kind
+// per-token dots, bit for bit.  No GPU, no model: experts of Flash-Next's shape (expert.hpp: gate/up 640 x 2560, down
+// 2560 x 640; Qwen4's 512 x 2048 / 2048 x 512 rows: qwen4_quant_exact), quantized from random weights by ggml and also random bytes with fp16 scales of every kind
 // (subnormal and negative included), activations quantized the way the engine quantizes them.
 //
 //     kq_avx1_parity            every row of every token count 1..9, 16, 64 and a few row ranges: memcmp-equal
@@ -12,6 +12,7 @@
 //                               kq128 fast ("fast", SAGUARO_CPU_KERNELS=fast; Q8_0 has no fast form, so new = fast there),
 //                               arms interleaved and rotated per rep, thread k pinned to the k-th CPU of --cpus,
 //                               each thread walking its own experts out of --mb MB (more than L3: DRAM, as decode).
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/cpu/kq_avx1.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert_layout.hpp"
@@ -44,7 +45,7 @@ using Clock = std::chrono::steady_clock;
 
 namespace {
 
-constexpr int kH = cpu::H, kFF = cpu::FF;   // the build's geometry (Flash-Next 2560 x 640, Qwen4 2048 x 512)
+constexpr int kH = strata::geo::FlashNextShape::kN, kFF = strata::geo::FlashNextShape::kFF;   // (cpu::H / FF until a select)
 constexpr int kMaxNT = 64;
 
 std::vector<std::string> split(const std::string& s, char c = ',') {

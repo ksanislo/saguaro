@@ -72,8 +72,6 @@ add_test(NAME runtime_hello COMMAND runtime_hello)
 # The engine: ggml (the native expert formats' type traits and ggml-cpu) from a llama.cpp checkout at the commit the
 # PC build pins (CMakeLists.txt: 3cf03257).
 option(SAGUARO_METAL_ENGINE "Build the engine (strata) for Metal" ON)
-# one engine for Qwen3.8-Flash-Next and Qwen4-35B-A3B: the sizes are picked at load from the model file (compiled_geo.hpp)
-add_compile_definitions(SAGUARO_GEO_RUNTIME=1)
 set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout at the pinned commit")
 if(NOT SAGUARO_METAL_ENGINE)
   return()
