@@ -64,8 +64,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   consecutive chunks, one group layer after layer at a time: one expert upload serves the group's chunks, and
   only one group's states are held, trading streamed bytes for host RAM. Default off / a single-group size is the
   all-chunks pass byte-for-byte; the order is a permutation of the same `(chunk, layer)` units, so the answer is
-  unchanged for any group size (`tests/ds4_read_group_test.cpp`). ON paths need a card (manager) -
-  `ref/DESIGN-ds4-read-group-20261203.md`.
+  unchanged for any group size (`tests/ds4_read_group_test.cpp`). The 12-03 card trial changed nothing: 32K reads with `=2` measured
+  59.7/60.1 s on 4x T4 against 59.6-60.7 s off - a layout where layer-major, and with it the grouping, cannot
+  engage at all - and 26.4/25.3 s on the RX 9070 XT against 25.0-26.6 s off. The first read of a process now
+  prints one plain INFO line saying on/off and the first reason why not, with the gate's numbers.
 
 ### Saguaro 1.3.2 (2026-12-05)
 

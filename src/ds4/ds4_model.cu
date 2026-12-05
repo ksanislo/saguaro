@@ -908,9 +908,10 @@ struct Chunk {
     uint64_t chk_n = 0;                      // (DS4_FLOW_HELPER_CHECK) the run's items compared with the files
     bool buffered = false;                   // the run's reads all through the page cache (a short run: run_dev_chunks)
     // layer-major (a run of several chunks, every layer on this device): the layers one after another, each through
-    // all the chunks; a chunk's state between its layers (h | pre | topk | cand, chunk k at k chunk_hand_bytes()) in
-    // host memory, and the layer cache - RAM slots where the experts a layer's chunk reads from the files are kept for
-    // its later chunks, so each is read once a run
+    // all the chunks; a chunk's state between its layers (h | pre | topk | cand, chunk k at k chunk_hand_bytes() - at
+    // (k % read_group) with SAGUARO_DS4_READ_GROUP, which holds one group's states at a time) in host memory, and the
+    // layer cache - RAM slots where the experts a layer's chunk reads from the files are kept for its later chunks, so
+    // each is read once a run
     bool lm = false, lm_pinned = false;
     uint8_t* lm_state = nullptr;
     size_t lm_state_bytes = 0;
@@ -22532,9 +22533,20 @@ struct Model::Impl {
     // (DS4_LAYER_MAJOR=0: never); then its host memory: the chunks' states (pinned, else pageable) and the layer cache,
     // the largest layer's experts read from the files if RAM allows (ram_avail() less kRamMargin; DS4_LAYER_CACHE_MB
     // sets it) - at least one expert, or not layer-major
+    // X14b (12-03): the card trial changed nothing and proved nothing - its group line printed only with --verbose,
+    // and the 4-card read it ran never enters layer-major at all. So lm_begin reports, once per process at the
+    // first read: SAGUARO_DS4_READ_GROUP on (the groups it will run) or off with the first reason why - the
+    // multi-card pipeline instead of the single-GPU layer-major path, a one-chunk run, DS4_LAYER_MAJOR=0, no flow,
+    // nothing streamed from the files, the "(nk - lm_passes) * file_b <= moved" gate (with its numbers), or host
+    // memory that will not hold the read. One plain INFO line, the house single-line stderr pattern; later reads
+    // prove themselves through the DS4_FLOW_STATS tail, which now follows a line that proved the path ran.
+    static void rg_note(const char* msg) {
+        static std::atomic<bool> once{false};
+        if (once.exchange(true, std::memory_order_relaxed)) return;
+        std::fprintf(stderr, "saguaro ds4: %s\n", msg);
+    }
     bool lm_begin(const Run& run) {
         static const char* env = std::getenv("DS4_LAYER_MAJOR");
-        if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
         // SAGUARO_DS4_READ_GROUP=<chunks> (X14): run the layer-major read in groups of this many consecutive chunks,
         // each group on its own (one expert upload serves the group's chunks, re-entered next group) - a smaller host
         // RAM footprint and layer-cache working set at the cost of re-entering each layer once per group. 0 / unset /
@@ -22543,8 +22555,34 @@ struct Model::Impl {
         const int nk = (int) run.T.size();
         const int rg_g = read_group_parse(rg_env);
         const bool rg = read_group_active(rg_g, nk);
+        const char* sw = rg_env != nullptr ? rg_env : "unset";
+        char msg[280];
+        if (devs.size() != 1) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: this read runs the multi-card pipeline (%zu "
+                                          "devices), not the single-GPU layer-major path the grouping lives in - "
+                                          "experts stream once a chunk", sw, devs.size());
+            rg_note(msg);
+            return false;
+        }
+        if (nk < 2) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: a run of %d chunk is shorter than "
+                                          "layer-major (and its grouping) reads", sw, nk);
+            rg_note(msg);
+            return false;
+        }
+        if (env != nullptr && std::atoi(env) == 0) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: DS4_LAYER_MAJOR=0 turns the layer-major "
+                                          "path (and the grouping) off", sw);
+            rg_note(msg);
+            return false;
+        }
         Chunk& c = *chunks[0];
-        if (!c.flow) return false;
+        if (!c.flow) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the read runs without the flow, which "
+                                          "layer-major (and the grouping) needs", sw);
+            rg_note(msg);
+            return false;
+        }
         size_t need = 0, n_exp = 0, blob_max = 0;
         double file_b = 0;
         for (int il = 0; il < g.nl; ++il) {
@@ -22571,7 +22609,19 @@ struct Model::Impl {
         // layers re-streamed once fewer each, a grouped read saving fewer than the all-chunks pass) beat the host RAM
         // the chunk states cross. OFF (rg false): passes = 1, the original (nk - 1) * file_b test unchanged.
         const long lm_passes = read_group_passes(nk, rg_g);
-        if (need == 0 || (double) (nk - (int) lm_passes) * file_b <= moved) return false;
+        if (need == 0) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: this model streams no experts from the "
+                                          "files, so layer-major would save no read", sw);
+            rg_note(msg);
+            return false;
+        }
+        if ((double) (nk - (int) lm_passes) * file_b <= moved) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the layer-major read is not worth it - "
+                                          "(nk - lm_passes) * file_b <= moved: (%d - %d) * %.1f GB <= %.1f GB",
+                          sw, nk, (int) lm_passes, file_b / 1e9, moved / 1e9);
+            rg_note(msg);
+            return false;
+        }
         size_t lc_bytes = need;
         if (const char* mb = std::getenv("DS4_LAYER_CACHE_MB")) lc_bytes = std::min(need, (size_t) std::atoll(mb) << 20);
         else {
@@ -22579,18 +22629,32 @@ struct Model::Impl {
             if (avail != ~uint64_t{0})
                 lc_bytes = std::min<uint64_t>(need, avail > ram_margin() + state_b ? avail - ram_margin() - state_b : 0);
         }
-        if (lc_bytes < blob_max) return false;
+        if (lc_bytes < blob_max) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the layer cache the host RAM leaves is "
+                                          "%.1f GB, under the largest layer's %.1f GB", sw,
+                          (double) lc_bytes / 1e9, (double) blob_max / 1e9);
+            rg_note(msg);
+            return false;
+        }
         void* st_p = nullptr;
         c.lm_pinned = cudaHostAlloc(&st_p, state_b, cudaHostAllocPortable) == cudaSuccess;
         if (!c.lm_pinned) {
             cudaGetLastError();
             st_p = os::anon_alloc(state_b, -1, 1);
-            if (st_p == nullptr) return false;
+            if (st_p == nullptr) {
+                std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: host RAM would not hold the read's "
+                                              "%d chunk states (%.1f GB)", sw, live_chunks, (double) state_b / 1e9);
+                rg_note(msg);
+                return false;
+            }
         }
         c.lc = (uint8_t*) os::anon_alloc(lc_bytes, -1, 1);
         if (c.lc == nullptr) {
             if (c.lm_pinned) cudaFreeHost(st_p);
             else os::anon_free(st_p, state_b);
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: host RAM would not hold the read's layer "
+                                          "cache (%.1f GB)", sw, (double) lc_bytes / 1e9);
+            rg_note(msg);
             return false;
         }
         c.lm_state = (uint8_t*) st_p;
@@ -22601,6 +22665,17 @@ struct Model::Impl {
         c.read_group = rg ? rg_g : 0;   // 0: the all-chunks layer-major pass (no grouping)
         c.rg_groups = rg ? (uint64_t) read_group_count(nk, rg_g) : 0;
         c.lm = true;
+        if (rg)
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%d on: the read's %d chunks run layer-major in %d "
+                                          "groups of up to %d (%.1f GB of chunk states held at a time)",
+                          rg_g, nk, read_group_count(nk, rg_g), rg_g, (double) state_b / 1e9);
+        else if (rg_g > 1)
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%d off: %d reaches the run's %d chunks - "
+                                          "layer-major reads them in one all-chunks pass", rg_g, rg_g, nk);
+        else
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: layer-major reads the run's %d chunks in "
+                                          "one all-chunks pass", sw, nk);
+        rg_note(msg);
         if (rg && o.verbose)
             std::fprintf(stderr, "saguaro ds4: layer-major read in %d groups of up to %d chunks (SAGUARO_DS4_READ_GROUP=%d)\n",
                          read_group_count(nk, rg_g), rg_g, rg_g);
