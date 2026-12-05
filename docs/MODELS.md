@@ -422,7 +422,8 @@ the 35B splits its layers across the cards when one card does not hold its exper
   [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock their clocks
   for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. A dense Qwen4 splits across the cards of one peer group
   (`--split-gpus N`; on a two-socket box one socket's cards, e.g. 0+1 or 2+3 on 4x T4), one conversation at a time
-  while split. Flash-Next's exact shape takes the **compiled** path, with its pack. `SAGUARO_QWEN4_PATH=runtime` puts
+  while split. Flash-Next's exact shape takes the **compiled** path, with its pack - one a quant, in
+  `<model folder>/pack-<quant>` (`Qwen4-35B-A3B/pack-ud-iq3_xxs`, `pack-ud-q4_k_xl`). `SAGUARO_QWEN4_PATH=runtime` puts
   a Flash-Next-sized file without the n-gram table on the runtime path; `SAGUARO_QWEN4_GDN_GATE=silu` switches the
   linear-attention output gate to SiLU.
 - **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M). The K/V is int8 (a float scale per 64
