@@ -3539,6 +3539,38 @@ class Conversation:
         #  - kept while the conversation is in a slot or parked, gone when the row leaves the cache)
 
 
+class RateSampler:
+    """PLAN-f8: one per-second rate - the tokens actually finished in the last second (read: booked by the drivers'
+    hooks; write: emitted), one sample a second, 0 in a second in which nothing advanced.  `cum` is the monotonic
+    count the drivers book into; a sample is what was booked since the previous sample over the time since it (no
+    window averaging: a steady read's figure moves by the engine's beat - 4 or 5 beats land in a second)."""
+    __slots__ = ("cum", "rate", "at", "an")
+
+    def __init__(self):
+        self.cum, self.rate = 0, 0.0
+        self.at, self.an = None, 0                    # the window's start: (time, count)
+
+    def book(self, d, now):
+        if d <= 0:
+            return
+        if self.at is None or (self.cum == self.an and now - self.at > RATE_SAMPLE_S):
+            self.at = now      # (a stale baseline - nothing booked since a sample long ago: the gap is not this
+            #  work's.  The booking itself counts in the window it opens: it stands for the beat of work before it)
+        self.cum += d
+
+    def sample(self, now) -> int:
+        """Take a sample if a second has passed since the window's start; returns the tokens it counted (0: none)."""
+        if self.at is None or now - self.at < RATE_SAMPLE_S:
+            return 0
+        d = self.cum - self.an
+        if d <= 0:
+            self.rate, self.at = 0.0, now
+            return 0
+        self.rate = d / (now - self.at)
+        self.at, self.an = now, self.cum
+        return d
+
+
 class RequestStat:
     """One request's live figures: when its first answer token came (None while it reads the prompt) and its
     (time, generated) samples over RATE_WINDOW_S for the live decode rate."""
@@ -3589,13 +3621,10 @@ class RequestStat:
         self.read_share_unit, self.read_split_share = None, False   # P124v2 round 5: the last shared unit's
         #  [pos0, best pass fraction] and whether a fraction came back down on the same unit (two cards of a
         #  split read beating it - from the flag on the in-flight share stops: the counter follows the engine)
-        # PLAN-f8: the per-second rate samples - the tokens this chat actually finished in the last sampled second
-        #  (read: booked by the drivers' hooks; write: emitted), 0.0 in a second in which nothing advanced.  The
-        #  monotonic counters are the samples' numerators; the *_samp_* pair is the last sample's baseline.
-        self.read_cum, self.write_cum = 0, 0
-        self.read_rate_1s, self.write_rate_1s = 0.0, 0.0
-        self.read_samp_t, self.read_samp_n = None, 0
-        self.write_samp_t, self.write_samp_n = None, 0
+        # PLAN-f8: this chat's own per-second samples (read: booked by the drivers' hooks; write: emitted)
+        self.rs_read, self.rs_write = RateSampler(), RateSampler()
+        self.read_book_hw, self.read_book_leg = 0, False   # f8: the read tokens booked so far (high-water mark) and
+        #  whether a new admission leg has just started (its first step below the mark is a re-read: counted anew)
         self.read_cur = None        # its read interval in Service.reads while one runs (closed when the answer starts)
         self.at_engine = False                            # it holds an engine place now (a fair slice lets it go)
         self.engine_t0 = None                             # when the engine took it (the real read time starts here)
@@ -3627,6 +3656,30 @@ class RequestStat:
                 "turbo": dict(self.turbo) if self.turbo else None,   # (the Monitor's Turbo badge: its options, none = exact)
                 "tok_s": round(self.write_rate_1s, 1) if self.first_token else None,
                 "elapsed_s": round(now - self.started, 1) if self.started else None}
+
+    @property
+    def read_cum(self):
+        return self.rs_read.cum
+
+    @property
+    def write_cum(self):
+        return self.rs_write.cum
+
+    @property
+    def read_rate_1s(self):
+        return self.rs_read.rate
+
+    @read_rate_1s.setter
+    def read_rate_1s(self, v):
+        self.rs_read.rate = v
+
+    @property
+    def write_rate_1s(self):
+        return self.rs_write.rate
+
+    @write_rate_1s.setter
+    def write_rate_1s(self, v):
+        self.rs_write.rate = v
 
     def clear(self):
         self.base = None
@@ -3718,10 +3771,7 @@ class Service:
         # PLAN-f8: the engine-total per-second rate sampler - the monotonic booked totals (read: every token the
         # reads in flight have booked; write: every token emitted) the engine-total samples divide, the last
         # samples, and each one's baseline (time, count)
-        self._rate_read_cum, self._rate_write_cum = 0, 0
-        self._rate_read, self._rate_write = 0.0, 0.0
-        self._rate_read_t, self._rate_read_base = None, 0
-        self._rate_write_t, self._rate_write_base = None, 0
+        self._rs_read, self._rs_write = RateSampler(), RateSampler()
         self.read_wall_s, self.read_wall_since = 0.0, None   # wall seconds with >=1 prompt reading / >=1 answer writing
         self.decode_wall_s, self.decode_wall_since = 0.0, None
         # the loop guard (serve/loop_guard.py; SAGUARO_LOOP_GUARD=0 / "loop_guard": false: off) and what it did since
@@ -4901,16 +4951,13 @@ class Service:
 
     def _tok_s(self):
         """PLAN-f8: the engine-total WRITE rate - the tokens actually emitted per second over the last sampled
-        second, summed over the chats writing now (the drivers' token hooks feed it, as the reads feed
-        _prefill_tok_s).  One sample per second (RATE_SAMPLE_S), no window averaging; 0.0 while nothing writes.
+        second, summed over every chat (the drivers' token hooks feed it, as the reads feed _prefill_tok_s).
+        One sample per second (RATE_SAMPLE_S), no window averaging; a second with no token samples 0.  The sample
+        is returned even when the answer has just ended: the last second's tokens were written in that second.
         A per-second figure above the peak becomes the peak (_note_peak: ungated)."""
         with self.status_lock:
-            now = time.time()
-            self._sample_rates(now)
-            if not self.status.get("busy") or not self.current_requests:
-                self._rate_write = 0.0        # (nothing writes: no stale sample leaks into a new answer's first second)
-                return 0.0
-            return self._rate_write
+            self._sample_rates(time.time())
+            return self._rs_write.rate
 
     def _note_peak(self, tok_s, tokens, when, engine=False):
         """The Monitor's peak decode (status_lock held): the highest per-second write sample seen (PLAN-f8: no
@@ -4941,103 +4988,63 @@ class Service:
     def _prefill_tok_s(self):
         """PLAN-f8: the engine-total READ rate - the tokens actually finished per second over the last sampled
         second, summed over every read in flight.  The bookings come from the drivers' read hooks (_note_read /
-        _note_hb): the engine's RHB beats book done= plus the layers the chunks in flight have passed (the q36
-        engine sums every in-flight chunk's share, so a pipelined read advances layer by layer instead of landing
-        whole chunks at its end), and the PP / BRA lines the reads' whole chunks.  One sample per second
-        (RATE_SAMPLE_S), no window averaging: 0 in a second in which nothing advanced - a stalled read shows 0,
-        never a frozen figure - and no spike at a read's end: its tokens were booked second by second while it
-        ran.  0.0 while nothing reads."""
+        _note_hb): QFN's RHB done= is counted per layer over every card of a split (read_progress.hpp), plus the
+        in-flight unit's passed share where done still stands at its start (an older engine), and the PP / BRP /
+        BRA lines the reads' whole chunks.  One sample per second (RATE_SAMPLE_S), no window averaging: 0 in a
+        second in which nothing advanced - a stalled read shows 0, never a frozen figure - and no spike at a
+        read's end: its tokens were booked second by second while it ran.  A read shorter than a second (most
+        agent turns on a cached prefix) still shows: the sample is returned after the read ended - its tokens
+        were read in that second."""
         with self.status_lock:
             now = time.time()
             self._sample_rates(now)
-            if not self.status.get("busy"):
-                self._rate_read = 0.0         # (nothing reads: no stale sample leaks into a new read's first second)
-                return 0.0
             for st in self.running:                     # a read whose answer started is over: close its interval
                 if st.first_token is not None:          # (from now on its tokens spread across the read itself)
                     self._read_close(st, st.first_token)
-            if not any(st.at_engine and st.first_token is None for st in self.running):
-                self._rate_read = 0.0
-                return 0.0
-            return self._rate_read
+            return self._rs_read.rate
 
     def _sample_rates(self, now):
-        """(status_lock held; PLAN-f8) the per-second rate samples: for each monotonic counter, the tokens it
-        actually finished since the previous sample - the engine totals (every read in flight's booked tokens;
-        every token emitted) and each chat's own read and write.  One sample per RATE_SAMPLE_S second; between
-        samples the last value stands.  A second in which nothing advanced reads 0.  The peaks are the highest
-        per-second samples seen, ungated."""
-        if self._rate_read_t is None:
-            self._rate_read_t, self._rate_read_base = now, self._rate_read_cum
-        elif now - self._rate_read_t >= RATE_SAMPLE_S:
-            dt = now - self._rate_read_t
-            d = self._rate_read_cum - self._rate_read_base
-            self._rate_read_t, self._rate_read_base = now, self._rate_read_cum
-            self._rate_read = max(0.0, d / dt)
-            if d > 0:
-                self._note_peak_read(self._rate_read, d, now, engine=True)
-        if self._rate_write_t is None:
-            self._rate_write_t, self._rate_write_base = now, self._rate_write_cum
-        elif now - self._rate_write_t >= RATE_SAMPLE_S:
-            dt = now - self._rate_write_t
-            d = self._rate_write_cum - self._rate_write_base
-            self._rate_write_t, self._rate_write_base = now, self._rate_write_cum
-            self._rate_write = max(0.0, d / dt)
-            if d > 0:
-                self._note_peak(self._rate_write, d, now, engine=True)
-        for st in self.running:                        # each chat's own read and write samples
-            if st.read_samp_t is None:
-                if st.read_cum > 0:
-                    st.read_samp_t, st.read_samp_n = now, st.read_cum
-            elif now - st.read_samp_t >= RATE_SAMPLE_S:
-                dt = now - st.read_samp_t
-                d = st.read_cum - st.read_samp_n
-                st.read_samp_t, st.read_samp_n = now, st.read_cum
-                st.read_rate_1s = max(0.0, d / dt)
-                if d > 0:
-                    self._note_peak_read(st.read_rate_1s, d, now)
-            if st.write_samp_t is None:
-                if st.write_cum > 0:
-                    st.write_samp_t, st.write_samp_n = now, st.write_cum
-            elif now - st.write_samp_t >= RATE_SAMPLE_S:
-                dt = now - st.write_samp_t
-                d = st.write_cum - st.write_samp_n
-                st.write_samp_t, st.write_samp_n = now, st.write_cum
-                st.write_rate_1s = max(0.0, d / dt)
-                if d > 0:
-                    self._note_peak(st.write_rate_1s, d, now)
+        """(status_lock held; PLAN-f8) the per-second samples (RateSampler): the engine totals (every read in
+        flight's booked tokens; every token emitted) and each chat's own read and write.  Between samples the last
+        value stands; a second in which nothing advanced reads 0.  The peaks are the highest samples seen, ungated:
+        peak_prefill / peak_decode one chat's own, the *_engine ones the totals."""
+        d = self._rs_read.sample(now)                   # (each peak keeps the tokens its second counted)
+        if d:
+            self._note_peak_read(self._rs_read.rate, d, now, engine=True)
+        d = self._rs_write.sample(now)
+        if d:
+            self._note_peak(self._rs_write.rate, d, now, engine=True)
+        for st in self.running:
+            d = st.rs_read.sample(now)
+            if d:
+                self._note_peak_read(st.rs_read.rate, d, now)
+            d = st.rs_write.sample(now)
+            if d:
+                self._note_peak(st.rs_write.rate, d, now)
 
-    def _book_read(self, stat, d, now):
-        """(status_lock held; PLAN-f8) d read tokens just booked (a beat's done + share, a PP / BRA step): into
-        the request's and the engine's monotonic counters the per-second samples divide, and - when the baseline
-        is STALE (the last sample older than RATE_SAMPLE_S) and these are the first bookings since it - re-anchor
-        it, so the quiet gap before them cannot dilute the first sample (nothing was booked in the gap, by the
-        condition; a booking right after a sample leaves the grid alone).  The booking that re-anchors stands in
-        the first sample's window: a read's tokens were finished when they booked."""
-        if d <= 0:
-            return
-        stat.read_cum += d
-        self._rate_read_cum += d
-        if self._rate_read_t is None or (now - self._rate_read_t > RATE_SAMPLE_S
-                                         and self._rate_read_cum - d == self._rate_read_base):
-            self._rate_read_t = now
-        if stat.read_samp_t is None or (now - stat.read_samp_t > RATE_SAMPLE_S
-                                        and stat.read_cum - d == stat.read_samp_n):
-            stat.read_samp_t = now
+    def _book_read(self, stat, n_read, now):
+        """(status_lock held; PLAN-f8) a read step - the request's read tokens so far, n_read (a beat's done +
+        share, a PP / BRP / BRA step): what it adds above the request's high-water mark (its booked count) goes into
+        the request's and the engine's per-second samplers.  Booked against the high-water mark, never as a step's
+        delta: a split read's BRP (whole chunks the last card finished) trails the beats' per-layer done=, and a
+        step that corrects read_pos down would have its tokens booked again on the way back up.  A real re-read
+        (the restart branch, or a new admission leg starting below the mark) resets the mark."""
+        if stat.read_book_leg:                          # a new admission leg's first step: below the mark it is
+            stat.read_book_leg = False                  #  a retry reading again (a slice's next leg counts on
+            if n_read < stat.read_book_hw:              #  from its base, at or above the mark)
+                stat.read_book_hw = 0
+        d = n_read - stat.read_book_hw
+        if d > 0:
+            stat.read_book_hw = n_read
+            stat.rs_read.book(d, now)
+            self._rs_read.book(d, now)
 
-    def _book_write(self, stat, d, now):
-        """(status_lock held; PLAN-f8) the write counterpart of _book_read: d tokens emitted since the last
-        booking, with the same stale-baseline re-anchor."""
-        if d <= 0:
-            return
-        stat.write_cum += d
-        self._rate_write_cum += d
-        if self._rate_write_t is None or (now - self._rate_write_t > RATE_SAMPLE_S
-                                          and self._rate_write_cum - d == self._rate_write_base):
-            self._rate_write_t = now
-        if stat.write_samp_t is None or (now - stat.write_samp_t > RATE_SAMPLE_S
-                                         and stat.write_cum - d == stat.write_samp_n):
-            stat.write_samp_t = now
+    def _book_write(self, stat, n, now):
+        """(status_lock held; PLAN-f8) the write counterpart of _book_read: the answer's tokens so far, n."""
+        d = n - stat.rs_write.cum
+        if d > 0:
+            stat.rs_write.book(d, now)
+            self._rs_write.book(d, now)
 
     def _read_open(self, stat, now):
         """One read of one request begins: its interval joins the list the window spreads reads over."""
@@ -5113,6 +5120,7 @@ class Service:
         with self.status_lock:
             self._read_close(stat, now)
             stat.engine_t0 = now
+            stat.read_book_leg = True                   # (f8: the booking's high-water mark checks the leg's start)
             stat.read_hb = None                         # (round 3 nit, round 4 commit: the previous read's last
             #  beat is not this read's - _read_span_s subtracts read_hb's stage_ms from the span and the
             #  _note_read belt keys on its done/chunk; both belong to the interval that just closed)
@@ -5172,11 +5180,7 @@ class Service:
         new = hb.get("new") or 0
         if chunk > 0 and pr and pr[1] > 0 and hb.get("stage") != "stage" and new > n and pos0 is not None \
                 and pos0 - (hb.get("reused") or 0) == n:
-            # PLAN-f8: no upper clamp on the fraction - a pipelined read's beat carries the SUM of the layers
-            # the chunks in flight have passed (the q36 engine sums every in-flight chunk's share), which runs
-            # past one chunk's total while later chunks are ahead of the oldest one.  The booking below caps the
-            # summed share at the read's remaining tokens.
-            frac = max(0.0, pr[0] / pr[1])
+            frac = min(1.0, max(0.0, pr[0] / pr[1]))
             # P124v2 (review round 5, P2): on a layer split this guard holds for EVERY card beating the
             # unit in flight (read_progress.hpp:89-101: no part credit while no boundary above the
             # reporting card's position has been revealed, so done stands exactly at the unit start for
@@ -5268,7 +5272,7 @@ class Service:
                 if d:
                     stat.read_pos = n_read
                     r[4].append((now, n_read))
-                self._book_read(stat, d, now)         # (PLAN-f8: the correction included - a negative d books
+                self._book_read(stat, n_read, now)    # (PLAN-f8: a correction below the booked figure books
                 #  nothing: the tokens it takes back were booked by beats that stood)
                 self._read_close(stat, now)             # (the engine's BRA ENDS this read: from here its tokens
                 return                                  #  spread over the read itself, never at its end)
@@ -5280,10 +5284,9 @@ class Service:
                 if not (hb is not None                  # P124v2 round 5 (the review's P1): NOT a restart while a
                         and now - hb.get("at", 0.0)     #  fresh live beat of THIS read (routed to this stat by its
                         <= RATE_WINDOW_S + READ_BEAT_STALE_S   #  slot; its driver belt restarts with new/rid) says
-                        and n_read >= max(hb.get("done") or 0,   #  so: the step agrees with the beat's own done=,
-                                          hb.get("chunk") or 0)  #  at least one WHOLE unit stands closed in the
+                        and n_read >= (hb.get("chunk") or 0)    #  so: at least one WHOLE unit stands closed in the
                         and stat.read_pos - n_read      #  engine's counter (n_read >= its unit's chunk= - a
-                                <= (hb.get("chunk") or 0)):     #  restart of a read whose beats booked only the
+                                <= 3 * (hb.get("chunk") or 0)):  #  restart of a read whose beats booked only the
                     # P124v2 (review round 2): a real restart of this request's prompt (a retry, a slice's leg).  #  share of a still-OPEN first unit has n_read = 0
                     # The engine's counter went back below the live beat's own figure, over one unit's size, or  #  behind that gate and takes the branch below),
                     # with no live beat: close the interval, reset the counter, the engine pair and the span,    #  and the fall is at most that unit's size.  Then
@@ -5308,13 +5311,17 @@ class Service:
                         #  otherwise carry the PREVIOUS read's whole time into the new read's span)
                         stat.engine_t0 = now
                     self._read_open(stat, now)          # (counts from nothing again; the engine's counter reset)
+                    stat.read_book_hw = 0               # (f8: the retry's tokens are read again - booked anew)
+                # (f8: a layer split's BRP - the chunks the LAST card finished - trails the beats' cross-card done= by
+                #  up to (cards - 1) chunks; the production replay read every such BRP as a restart.  A fall within
+                #  3 units of a fresh beat is that lag.)
                 # else (round 5, replacing round 4's belt-UP): let the step book as it came - read_pos corrects
                 # DOWN to the engine's own figure below.  Belting it up kept a split read's leading card above
                 # the engine's cross-card figure until BRA's exact (the review's P2); the cumulative readout of
                 # round 4 already took the interval spike out, without the belt.
             d = n_read - stat.read_pos
             stat.read_pos = n_read
-            self._book_read(stat, d, now)             # (PLAN-f8: into the per-second samples' counters)
+            self._book_read(stat, n_read, now)        # (PLAN-f8: into the per-second samples' counters)
             if stat.read_t0 is None:
                 stat.read_t0 = now
             stat.read_t1 = now
@@ -6236,7 +6243,7 @@ class Service:
                 self.current_requests.add(stat)
                 self._wall_tick()                       # (its read became a write: the wall clocks follow)
             stat.note(now, n)                           # this request's window over the last RATE_WINDOW_S
-            self._book_write(stat, n - stat.write_cum, now)   # (PLAN-f8: the per-second write sample's counter)
+            self._book_write(stat, n, now)              # (PLAN-f8: the per-second write sample's counter)
             stat.generated = n
             k = len(self.current_requests)
             if k > 1:

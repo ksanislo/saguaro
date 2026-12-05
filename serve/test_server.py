@@ -1415,13 +1415,13 @@ class ConversationView(unittest.TestCase):
         import serve.server as srv
         r = srv.RequestStat()
         self.assertEqual(r.view(100.0)["state"], "waiting")
-        r.started, r.prompt_tokens, r.progress, r.prefill_tok_s = 90.0, 5000, (2048, 5000, 0, 1.0), 400.0
+        r.started, r.prompt_tokens, r.progress = 90.0, 5000, (2048, 5000, 0, 1.0)
+        r.read_rate_1s = 400.0                          # (PLAN-f8: the row's read figure is the per-second sample)
         v = r.view(100.0)
         self.assertEqual((v["state"], v["prompt_read"], v["prompt_total"], v["prefill_tok_s"], v["elapsed_s"]),
                          ("reading", 2048, 5000, 400.0, 10.0))
         r.first_token, r.generated = 101.0, 30
-        r.note(101.0, 0)
-        r.note(103.0, 30)
+        r.write_rate_1s = 30.0
         v = r.view(103.0)
         self.assertEqual((v["state"], v["generated"], v["prefill_tok_s"]), ("writing", 30, None))
         self.assertGreater(v["tok_s"], 0)
@@ -1695,7 +1695,11 @@ class MayaOwnReadFields(unittest.TestCase):
             self.assertEqual(stat.read_pos, 3154)                         # only the read's own tokens
             self.assertEqual(svc._read_counted(stat), 3154)
             self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
-            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
+            # PLAN-f8: the live rate is the per-second sample of the tokens that landed - the engine pair is
+            # the row's figure when the read closes, not the live one
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 3154.0)
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154.0)
 
     def test_maya_ling_prints_the_pair_on_every_pp_line(self):
         """L9 (the parity item, as i3 pinned Inkling): maya-ling appends new_read=/read_ms= to both PP shapes -

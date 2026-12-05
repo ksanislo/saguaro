@@ -96,8 +96,10 @@ class ReadWindowSums(unittest.TestCase):
         self.t[0] += 1.0
         svc._note_read(a, 900)                            # 400 read in the last second: a live rate exists
         self.assertGreater(svc._prefill_tok_s(), 0.0)
-        a.first_token = self.t[0]                         # the answer started: no one reads now
-        self.assertEqual(svc._prefill_tok_s(), 0.0)
+        a.first_token = self.t[0]                         # the answer started: no one reads now - the sample
+        self.assertGreater(svc._prefill_tok_s(), 0.0)     #  of the second the read ran in stands for its second
+        self.t[0] += 1.0                                  # (f8: a read shorter than a second must still show)
+        self.assertEqual(svc._prefill_tok_s(), 0.0)       # a second with nothing read: 0
         svc.status["busy"] = False                        # and the whole server idle
         self.assertEqual(svc._prefill_tok_s(), 0.0)
 
@@ -420,8 +422,8 @@ class QfnAdmissionReads(unittest.TestCase):
         eng.slot_q[7].put("BRA 7 1 prompt=5020 reused=5000 read_ms=40 wait_ms=0")
         self.drain(eng)
         self.assertEqual((stat.read_pos, svc._read_counted(stat)), (5020, 5020))
-        # P124v: a 50000 tok/s reading over a 0.1 s leg is a burst, not a speed: a peak needs
-        # PEAK_MIN_SPAN_S of the read's own clock as well as its tokens
+        # f8: a BRA's figure over its 0.1 s leg is never a peak by itself - the peaks are the per-second
+        # samples' (none taken here: nothing polled)
         self.assertIsNone(svc.totals["peak_prefill"])
         self.assertIsNone(svc.totals["peak_prefill_engine"])
 

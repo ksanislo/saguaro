@@ -1,7 +1,7 @@
 """serve/test_read_rate_per_second.py - PLAN-f8: the live read / write rates are per-second samples of the tokens
 actually finished, and the peaks are the highest samples seen.
 
-A fake engine stream of recorded engine lines (the q36 / QFN RHB shapes, the engine's own clocks in ms) driven
+A fake engine stream of recorded engine lines (QFN's RHB shapes, the engine's own clocks in ms) driven
 through the REAL driver's parse (eng._rhb) and the REAL Service's hooks (on_hb / on_read / _note): two overlapping
 reads with RHB every 0.25 s, a 10 s stall, a single-chunk 3000-token read, a decode beside a read - asserting the
 series the graph gets (metrics' live.prefill_tok_s / live.tok_s, the chat rows' own figures) and the peaks:
@@ -105,7 +105,7 @@ class Base(unittest.TestCase):
         return next(c for c in self.svc.metrics()["live"]["chats"] if c["id"] == sid)
 
     def hb(self, slot, done, new, reused, k, layers, ms, chunk, pos0):
-        """One recorded RHB line (the q36 shape): the read's own clock in ms, pass=<k>/<layers> the layers the
+        """One recorded RHB line (QFN's shape, one card): the read's own clock in ms, pass=<k>/<layers> the layers the
         chunks in flight have passed, pos0=/chunk= the unit in flight."""
         return (f"RHB rid=0 stage=read done={done} new={new} reused={reused} pass={k}/{layers} "
                 f"ms={ms} stage_ms=0 pos0={pos0} chunk={chunk} slot={slot}")
@@ -311,7 +311,7 @@ class SampleCadence(Base):
             self.assertIsNone(eng.step(it))
             self.tick()
             series.append(self.live()["prefill_tok_s"])
-            stamps.add(a.read_samp_t)                   # (the chat's grid: one step per sampled second)
+            stamps.add(a.rs_read.at)                    # (the chat's grid: one step per sampled second)
         self.assertEqual(stamps, {1000.0, 1001.0, 1002.0, 1003.0},
                          f"the grid sampled {len(stamps) - 1} times in 3 s - not one a second")
         self.assertEqual(series[0], 0.0)                # (no sample yet at the first poll)
