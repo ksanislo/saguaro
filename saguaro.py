@@ -5633,8 +5633,11 @@ def server_command(cfg_path: Path, a) -> tuple:
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
     cyber = migrate_cyber_frost(cfg)                   # (CYBER-FROST moved to saguaro-qfn: its old-engine config)
-    if renamed or old_env or cyber:
+    moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
+    if renamed or old_env or cyber or moved:
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if moved:
+        ok(f"{cfg_path.name}: its saved state is this install's own now ({moved})")
     if old_env:
         ok(f"{cfg_path.name}: its settings use the SAGUARO_* names now")
     if renamed:
@@ -5687,14 +5690,19 @@ def server_command(cfg_path: Path, a) -> tuple:
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
-    src = None if metal else pack_source(pack)
-    if src is not None and src != EXL3_GGUF and all(s.exists() for s in shard_set(pack.parent / src)):
-        why = pack_stale(pack, shard_set(pack.parent / src))
+    src = pack_source(pack)                            # (None for a GGUF: GLM on Metal, Qwen4 runtime path)
+    gguf = None if native or src is None else flag_value(args, "--native")   # (QFN / Qwen4: the GGUF it reads)
+    if gguf is not None and src != Path(gguf).name:   # (Qwen4 UD-Q4_K_XL's config on UD-IQ3_XXS's shared pack)
+        fail(f"{cfg_path.name}: its pack ({pack}) indexes {src}, not the model file it starts ({Path(gguf).name})",
+             f"run {ME} --setup for this model again: each quant gets its own pack")
+    shards = [] if src is None else shard_set((Path(gguf).parent if gguf else pack.parent) / src)
+    if src is not None and src != EXL3_GGUF and all(s.exists() for s in shards):
+        why = pack_stale(pack, shards)
         if why is not None:
             fail(f"{cfg_path.name}: {why}, so its index of where the tensors sit is wrong",
                  f"run {ME} --setup --repack to build it again (a few minutes)")
         if not (pack / PACK_SOURCES).exists():
-            stamp_pack(pack, shard_set(pack.parent / src))
+            stamp_pack(pack, shards)
     if add_profile(cfg):                               # a config written before the expert profile (an update)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     stale = stale_tuning(cfg)                          # tuned before a driver / P2P change: measured again (#419)
@@ -6308,7 +6316,8 @@ def bench_model_name(cfg: dict) -> str:
         for k in ("--glm-pack", "--pack", "--model"):
             if k in a[:-1]:
                 p = Path(a[a.index(k) + 1])
-                q = (p.parent.name if p.name in ("pack", HY4_PACK, "saguaro-ik2") or p.suffix == ".gguf" else p.name)
+                q = (p.parent.name if p.name in ("pack", HY4_PACK, "saguaro-ik2") or p.suffix == ".gguf" else
+                     p.name[len("pack-"):] if p.name.startswith("pack-") else p.name)   # (pack-ud-q4_k_xl: UD-Q4_K_XL's)
                 break
     return f"{cfg.get('model_name') or config_family(cfg)} {q or '?'}".strip()
 
@@ -9284,6 +9293,29 @@ def install_state(model_dir: Path, old: dict | None = None) -> Path:
     return new
 
 
+def follow_moved_state(cfg: dict) -> Path | None:
+    """A config still naming <model folder>/var after this install took it over (its MOVED.txt there: Qwen4 UD-Q4_K_XL's
+    config once UD-IQ3_XXS's setup moved it): its paths into install_state's folder.  That folder, or None."""
+    out = None
+
+    def follow(v):
+        nonlocal out
+        if not isinstance(v, str) or os.sep not in v:
+            return v
+        p = Path(v)
+        var = next((x for x in (p, *p.parents) if x.name == "var" and (x / STATE_MOVED).is_file()), None)
+        new = None if var is None else ROOT / "var" / "models" / var.parent.name
+        if new is None or not new.is_dir():
+            return v
+        out = new
+        return str(new / p.relative_to(var))
+    if isinstance(cfg.get("args"), list):
+        cfg["args"] = [follow(v) for v in cfg["args"]]
+    if isinstance(cfg.get("env"), dict):
+        cfg["env"] = {k: follow(v) for k, v in cfg["env"].items()}
+    return out
+
+
 def take_learned(src: Path, dst: Path, owner: bool) -> None:
     """A learned file the engine kept beside shared model files (a pack's expert profile): moved to this install's
     state when this install's config before used it (rename: same disk), else left for the install that did."""
@@ -9933,10 +9965,29 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
     return [f]
 
 
-def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool) -> Path:
-    """QFN's pack (engines/qfn/tools/iq_pack.py) of the GGUF, its chat template the Qwen4 one when the GGUF has none."""
+def pack_indexes(pack: Path, files: list) -> bool:
+    """True when the pack in `pack` was built from exactly these model files: its sources.json names them, and its
+    native_experts.txt (a MoE's) names the first one."""
+    names = [r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []]
+    src = pack_source(pack)
+    return bool(names or src) and names in ([], [f.name for f in files]) and src in (None, files[0].name)
+
+
+def qwen4_pack_dir(d: Path, files: list, q: str) -> Path:
+    """A Qwen4 quant's own pack folder, <model folder>/pack-<quant> (UD-IQ3_XXS and UD-Q4_K_XL share the folder).  The
+    shared <model folder>/pack of an earlier setup is renamed to it only when it indexes these very files."""
+    pack, old = d / f"pack-{q}".lower(), d / "pack"
+    if not pack.exists() and old.is_dir() and pack_indexes(old, files):
+        old.rename(pack)
+        ok(f"the pack of {files[0].name}: {old} moved to {pack} (one pack folder a quant)")
+    return pack
+
+
+def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool, q: str) -> Path:
+    """QFN's pack (engines/qfn/tools/iq_pack.py) of the GGUF in its quant's folder (qwen4_pack_dir), its chat template
+    the Qwen4 one when the GGUF has none."""
     step(6, "the pack (the engine's index of the model file)")
-    pack = d / "pack"
+    pack = qwen4_pack_dir(d, files, q)
     tools = S.source_hash(QFN_PACK_TOOLS)
     need = ("index.txt", "dense.bin", "tokenizer/vocab.json") + (() if dense else ("native_experts.txt",))
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
@@ -10359,7 +10410,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
-            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q))   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
     drafter = None
     if info["path"] == "compiled" and e.get("drafting") and getattr(a, "drafting", None) != "off":
@@ -10565,7 +10616,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the compiled engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
-    stream = compiled and qwen4_compiled_metal_streams(m, q, ram, f["where"])
+    stream = compiled and qwen4_compiled_metal_streams(m, q, ram, f["where"], ctx, ws[0])
     arena = qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, pics) if stream else None
     if stream and arena < QWEN4_COMPILED_METAL_ARENA_MIN_GIB:
         roomy = pics and qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, False) >= QWEN4_COMPILED_METAL_ARENA_MIN_GIB
@@ -10575,7 +10626,9 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
              " - the usual Qwen4 engine runs")
         compiled = stream = False
         arena = None
-    if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
+    # (saguaro-qfn-qwen4 keeps every expert on the GPU, resident or in its arena: the CPU-expert rule above is
+    #  saguaro-qwen4-metal's; streamed, M2 Max UD-IQ3_XXS 4 GB arena wrote 31.7 tok/s drafted, 16.9 not)
+    if compiled:
         draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and not qwen4_mtp_separate(m, q)
     if not compiled:
         ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
@@ -10671,10 +10724,12 @@ def qwen4_compiled_metal_gib(m: str, q: str, ctx: int) -> float:
     return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
 
 
-def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None) -> bool:
+def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None, ctx: int, ws: float) -> bool:
     """Whether saguaro-qfn-qwen4 streams the experts: they do not all fit Metal's share (the fit's "where" is not
-    "vram"), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of the RAM)."""
-    return where != "vram" or Q4F.files(m, q)[0][1] > QWEN4_COMPILED_METAL_MAX_BUFFER * ram * 2 ** 30
+    "vram", or shard 1 beside the whole-context K/V it carves at load outgrows min(ws, METAL_SHARE of the RAM):
+    UD-IQ3_XXS at 1M on 32 GB), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of the RAM)."""
+    return where != "vram" or qwen4_compiled_metal_gib(m, q, ctx) > min(ws, Q4F.METAL_SHARE * ram) or \
+        Q4F.files(m, q)[0][1] > QWEN4_COMPILED_METAL_MAX_BUFFER * ram * 2 ** 30
 
 
 def qwen4_compiled_metal_arena_gib(m: str, q: str, ctx: int, ws: float, ram: float, pics: bool) -> float:
@@ -10715,8 +10770,11 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     if files is None:
         return None
     qwen4_engine_path(m, files, compiled=True)         # (the engine's own word: "compiled", or the setup stops)
-    pack = qwen4_pack_step(a, d, files, llama, False)  # 6
-    profile = d / "var" / "expert-profile-qfn-qwen4.bin"
+    pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
+    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
+    var = install_state(d, old)                        # (this install's own: beta and production never share it)
+    profile = var / "expert-profile-qfn-qwen4.bin"
     if not profile.exists():
         write_flat_profile(profile, *QWEN4_COMPILED_METAL_GEO)
     mmproj = vexe = None
@@ -10724,12 +10782,10 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
         mmproj, vexe = qwen4_metal_pictures(a, d, m, qwen4_metal_build_step(a, 8).parent / "vision-qfn")
     step(9, "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
-    old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    (d / "var" / "sessions").mkdir(parents=True, exist_ok=True)
+    (var / "sessions").mkdir(parents=True, exist_ok=True)
     args = ["--pack", str(pack), "--native", str(files[0]), "--ple-gguf", str(files[-1]),
             "--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2",
-            "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(d / "var" / "sessions")]
+            "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     # drafting: --mtp <shard 1> = its blk.40 NextN block, one draft a step in --spec 2's window (M2 Max 32 GB, UD-IQ3_XXS:
     # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose, as on saguaro-qwen4-metal)
     if draft:

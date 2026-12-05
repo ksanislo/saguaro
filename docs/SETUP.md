@@ -81,6 +81,10 @@ It first asks which model to set up:
   never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux; up to a 1M context (int8 K/V grown as
   it fills, the older part in RAM); pictures; drafting with its MTP block, several conversations at once (not on AMD
   yet); saved conversations. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
+  A pack (the compiled path's, and the Mac's) is one a quant, `<model folder>/pack-<quant>`
+  (`Qwen4-35B-A3B/pack-ud-q4_k_xl` beside `pack-ud-iq3_xxs`), so quants set up side by side each keep their own;
+  the shared `pack/` of an earlier setup is renamed to the quant whose files it indexes when that quant is set up
+  again, and a start refuses a config whose pack indexes another quant's files.
 - **Hy4-Flash** (`--model hy4-flash-maya-s`, or `hy4-flash` to be asked the size; `--hy4-quant maya-xs|maya-s|maya-m|maya-l`)
   - Project Maya's GGUF quants of Tencent's model on its own engine (`build/saguaro-hy4`): NVIDIA and AMD, Linux. The setup
   downloads the size's trunk, the n-gram table every size shares (63 GB, linked from another size's folder when one has

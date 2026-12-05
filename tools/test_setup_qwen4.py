@@ -933,16 +933,129 @@ class Setup(unittest.TestCase):
     def test_pack_gets_the_template(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
-            pack = d / "pack"
+            pack = d / "pack-q4_k_m"
             (pack / "tokenizer").mkdir(parents=True)
             for f in ("index.txt", "dense.bin", "tokenizer/vocab.json"):
                 (pack / f).write_text("x")
             with mock.patch.object(maya, "read_json", return_value={"tools": maya.S.source_hash(maya.QFN_PACK_TOOLS)}), \
                     mock.patch.object(maya, "pack_stale", return_value=None), \
                     contextlib.redirect_stdout(io.StringIO()):
-                maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True)
+                maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True, q="Q4_K_M")
             self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
+
+
+class PackPerQuant(unittest.TestCase):
+    """Two quants of Qwen4-35B-A3B in one model folder (UD-IQ3_XXS and UD-Q4_K_XL): each its own pack-<quant>, the
+    shared pack of an earlier setup moved only into the quant it indexes, and a start refuses a pack of another quant."""
+
+    QUANTS = ("UD-IQ3_XXS", "UD-Q4_K_XL")
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name) / "Qwen4-35B-A3B"
+        self.files = {}
+        for q in self.QUANTS:
+            (self.d / q).mkdir(parents=True)
+            fs = [self.d / q / f"Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf" for i in (1, 2)]
+            for f in fs:
+                f.write_bytes(q.encode())
+            self.files[q] = fs
+        self.built = []
+
+    def iq_pack(self, cmd, env=None):
+        """engines/qfn/tools/iq_pack.py's files, its native_experts.txt naming the GGUF it indexed."""
+        gguf, out = Path(cmd[cmd.index("--gguf") + 1]), Path(cmd[cmd.index("--out") + 1])
+        (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+        for f in ("index.txt", "dense.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja"):
+            (out / f).write_text("x")
+        (out / "native_experts.txt").write_text(f"# strata native experts v3: layer ... (n_expert 256, total 1; "
+                                                f"absolute offsets in {gguf.name}, or in the named shard beside it)\n")
+        self.built.append(gguf.name)
+
+    def pack(self, q):
+        with mock.patch.object(maya, "run", side_effect=self.iq_pack), contextlib.redirect_stdout(io.StringIO()):
+            return maya.qwen4_pack_step(args(), self.d, self.files[q], self.d, False, q)
+
+    def test_two_quants_side_by_side(self):
+        p3, p4 = self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")
+        self.assertEqual((p3, p4), (self.d / "pack-ud-iq3_xxs", self.d / "pack-ud-q4_k_xl"))
+        self.assertTrue(maya.pack_indexes(p3, self.files["UD-IQ3_XXS"]))
+        self.assertTrue(maya.pack_indexes(p4, self.files["UD-Q4_K_XL"]))
+        self.assertFalse((self.d / "pack").exists())
+        self.assertEqual((self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")), (p3, p4))   # (again: both kept, none rebuilt)
+        self.assertEqual(len(self.built), 2)
+
+    def test_migration_moves_the_matching_pack_only(self):
+        self.iq_pack(["--gguf", str(self.files["UD-IQ3_XXS"][0]), "--out", str(self.d / "pack")])
+        maya.stamp_pack(self.d / "pack", self.files["UD-IQ3_XXS"])
+        rec = maya.read_json(self.d / "pack" / maya.PACK_SOURCES)
+        rec["tools"] = maya.S.source_hash(maya.QFN_PACK_TOOLS)
+        (self.d / "pack" / maya.PACK_SOURCES).write_text(json.dumps(rec), encoding="utf-8")
+        self.built.clear()
+        (self.d / "var").mkdir()
+        p4 = self.pack("UD-Q4_K_XL")                  # (the other quant: the old pack stays where it is)
+        self.assertTrue(maya.pack_indexes(self.d / "pack", self.files["UD-IQ3_XXS"]))
+        self.assertEqual(self.built, [self.files["UD-Q4_K_XL"][0].name])
+        p3 = self.pack("UD-IQ3_XXS")                  # (its own quant: renamed, not rebuilt)
+        self.assertEqual(self.built, [self.files["UD-Q4_K_XL"][0].name])
+        self.assertFalse((self.d / "pack").exists())
+        self.assertEqual(p3, self.d / "pack-ud-iq3_xxs")
+        self.assertTrue(maya.pack_indexes(p3, self.files["UD-IQ3_XXS"]))
+        self.assertTrue(maya.pack_indexes(p4, self.files["UD-Q4_K_XL"]))
+        self.assertEqual(sorted(e.name for e in self.d.iterdir()),
+                         ["UD-IQ3_XXS", "UD-Q4_K_XL", "pack-ud-iq3_xxs", "pack-ud-q4_k_xl", "var"])
+
+    def test_no_migration_over_an_existing_quant_pack(self):
+        self.iq_pack(["--gguf", str(self.files["UD-IQ3_XXS"][0]), "--out", str(self.d / "pack")])
+        maya.stamp_pack(self.d / "pack", self.files["UD-IQ3_XXS"])
+        (self.d / "pack-ud-iq3_xxs").mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qwen4_pack_dir(self.d, self.files["UD-IQ3_XXS"], "UD-IQ3_XXS"),
+                             self.d / "pack-ud-iq3_xxs")
+        self.assertTrue((self.d / "pack" / "native_experts.txt").is_file())   # (left as it is)
+
+    def start(self, pack, gguf, backend="cuda"):
+        """server_command's file checks for a compiled Qwen4 config: True when they pass (stopped right after)."""
+        root = self.d.parent
+        exe = root / "saguaro-qfn-qwen4"
+        exe.touch()
+        cfg = {"exe": str(exe), "tokenizer": str(pack / "tokenizer"), "gpu": [0], "model_name": "Qwen4-35B-A3B",
+               "backend": backend,
+               "installer": {"family": "qfn", "qwen4_key": "35b-a3b"},
+               "args": ["--pack", str(pack), "--native", str(gguf), "--max-context", "65536"]}
+        path = root / "saguaro-qwen4-35b-a3b.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        a = SimpleNamespace(parallel=None, port=None, host=None, api_key=None, gpus=None, gpu=None, yes=True)
+
+        class Passed(Exception):
+            pass
+        with mock.patch.object(maya, "rename_programs"), mock.patch.object(maya, "select_build_backend"), \
+                mock.patch.object(maya, "add_profile", side_effect=Passed), \
+                mock.patch.object(maya, "fail", side_effect=lambda what, how="": (_ for _ in ()).throw(SystemExit(what))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                maya.server_command(path, a)
+            except Passed:
+                return True
+        return False
+
+    def test_a_start_of_each_quant(self):
+        p3, p4 = self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")
+        self.assertTrue(self.start(p3, self.files["UD-IQ3_XXS"][0]))
+        self.assertTrue(self.start(p4, self.files["UD-Q4_K_XL"][0]))
+        with self.assertRaises(SystemExit) as e:         # (UD-Q4_K_XL's config on UD-IQ3_XXS's pack: refused, not loaded)
+            self.start(p3, self.files["UD-Q4_K_XL"][0])
+        self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
+        with self.assertRaises(SystemExit) as e:         # (the Mac's saguaro-qfn-qwen4 config too)
+            self.start(p3, self.files["UD-Q4_K_XL"][0], backend="metal")
+        self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
+        self.assertTrue(self.start(p4, self.files["UD-Q4_K_XL"][0], backend="metal"))
+        self.files["UD-Q4_K_XL"][1].write_bytes(b"changed")   # (its own files checked now, beside --native)
+        with self.assertRaises(SystemExit) as e:
+            self.start(p4, self.files["UD-Q4_K_XL"][0])
+        self.assertIn("changed after the pack was built", str(e.exception))
 
 
 class Metal(unittest.TestCase):
@@ -1176,10 +1289,12 @@ class Metal(unittest.TestCase):
                                15.1, places=1)
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
                                13.5, places=1)
-        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 32, "vram"))
-        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "vram"))
-        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "ram"))
-        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 48, "vram"))
+        st = maya.qwen4_compiled_metal_streams
+        self.assertTrue(st("35b-a3b", "ud-q4_k_xl", 32, "vram", 131072, 0.85 * 32))
+        self.assertFalse(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 131072, 0.85 * 32))
+        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "ram", 131072, 0.85 * 32))
+        self.assertFalse(st("35b-a3b", "ud-q4_k_xl", 48, "vram", 131072, 0.85 * 48))
+        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 1048576, 0.85 * 32))   # (1M's K/V carve: no room resident)
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
@@ -1208,6 +1323,60 @@ class Metal(unittest.TestCase):
             small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
         self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("the usual Qwen4 engine runs", out2)
+
+    def test_compiled_path_drafts_at_1m(self):
+        """--context 1048576 keeps --mtp as 256K does: saguaro-qwen4-metal's CPU-expert rule is not the compiled
+        engine's; UD-IQ3_XXS at 1M streams into an arena instead (shard 1 and 1M's K/V outgrow 32 GB's Metal share)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            for q, ctx in (("ud-iq3_xxs", 262144), ("ud-iq3_xxs", 1048576), ("ud-q4_k_xl", 1048576)):
+                cfg, out, s1, _ = self.compiled_cfg(t, q, ctx, no_vision=True)
+                a = cfg["args"]
+                self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4", (q, ctx))
+                self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
+                self.assertIn("drafting: one MTP draft a step", out)
+                self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if ctx == 262144 and q == "ud-iq3_xxs" else "1")
+            self.assertGreaterEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), maya.QWEN4_COMPILED_METAL_ARENA_MIN_GIB)
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 1048576, no_vision=True, drafting="off")
+            self.assertNotIn("--mtp", cfg["args"])
+
+    def test_compiled_path_state_is_the_installs(self):
+        """Two installs on one models folder (production and its beta): saguaro-qfn-qwen4's sessions and expert profile
+        go in each install's var/models/Qwen4-35B-A3B; the install whose config named <model>/var takes it over by a
+        rename, the other starts empty - they never share a path."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            d, prod, beta = t / "Qwen4-35B-A3B", t / "prod", t / "beta"
+            (d / "var" / "sessions").mkdir(parents=True)
+            (d / "var" / "sessions" / "chat.bin").write_text("kept")
+            (d / "var" / "expert-profile-qfn-qwen4.bin").write_text("learned")
+            stem = maya.Q.config_stem("qwen4", "35b-a3b-ud-iq3_xxs")
+            (t / f"{stem}-metal.json").write_text(json.dumps({"args": ["--session-dir", str(d / "var" / "sessions")]}))
+            with mock.patch.object(maya, "ROOT", prod):
+                mine, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, no_vision=True)
+            (t / f"{stem}-metal.json").unlink()        # (the beta: no config of its own before)
+            with mock.patch.object(maya, "ROOT", beta):
+                other, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, no_vision=True)
+            own = prod / "var" / "models" / "Qwen4-35B-A3B"
+            new = beta / "var" / "models" / "Qwen4-35B-A3B"
+            for cfg, var in ((mine, own), (other, new)):
+                a = cfg["args"]
+                self.assertEqual(a[a.index("--session-dir") + 1], str(var / "sessions"))
+                self.assertEqual(a[a.index("--expert-profile") + 1], str(var / "expert-profile-qfn-qwen4.bin"))
+                self.assertFalse(any(str(d / "var") in str(x) for x in a + list(cfg["env"].values())))
+            self.assertEqual((own / "sessions" / "chat.bin").read_text(), "kept")             # (taken over by rename)
+            self.assertEqual((own / "expert-profile-qfn-qwen4.bin").read_text(), "learned")
+            self.assertEqual((new / "expert-profile-qfn-qwen4.bin").read_bytes()[:4], b"STRP")  # (the beta: its own)
+            self.assertEqual(list((new / "sessions").iterdir()), [])
+            self.assertEqual([f.name for f in (d / "var").iterdir()], [maya.STATE_MOVED])
+            sib = {"args": ["--session-dir", str(d / "var" / "sessions"), "--native", str(t / "x.gguf")],
+                   "env": {"SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(d / "var" / "expert-profile-qfn-qwen4.bin")}}
+            with mock.patch.object(maya, "ROOT", prod):  # (UD-Q4_K_XL's config of the same install, written before)
+                self.assertEqual(maya.follow_moved_state(sib), own)
+            self.assertEqual(sib["args"], ["--session-dir", str(own / "sessions"), "--native", str(t / "x.gguf")])
+            self.assertEqual(sib["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], str(own / "expert-profile-qfn-qwen4.bin"))
+            with mock.patch.object(maya, "ROOT", t / "third"):   # (an install with no state of its own: left alone)
+                self.assertIsNone(maya.follow_moved_state({"args": ["--session-dir", str(d / "var" / "sessions")]}))
 
     def test_compiled_metal_build(self):
         """compile_engine_metal for QFN_QWEN4_TARGET: engines/qfn/metal with -DSAGUARO_GEO_QWEN4=ON into
