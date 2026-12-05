@@ -1845,7 +1845,14 @@ static int glm_pack_generate(const Options& o) {
         size_t evicted = slots.size();
         {
             std::string why;
-            if (!slot_room(bg ? bytes : 0, path, &why)) {
+            // (a background write's .tmp is already counted by the folder for what it holds so far: only the rest)
+            uint64_t rest = 0;
+            if (bg) {
+                std::error_code tc;
+                const uintmax_t on_disk = std::filesystem::file_size(path + ".tmp", tc);
+                rest = tc || on_disk >= bytes ? (tc ? bytes : 0) : bytes - (uint64_t) on_disk;
+            }
+            if (!slot_room(rest, path, &why)) {
                 slot_drop(slots.size() - 1);
                 note("the conversation is not set aside - " + why);
                 return;
