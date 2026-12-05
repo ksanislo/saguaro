@@ -19,7 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.0 (prerelease rc3, 2026-12-04)
+### Saguaro 1.3.0 (2026-12-04)
+
+Checked as prerelease v1.3.0-rc3, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar
+RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
 the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is
@@ -40,6 +43,12 @@ the only Qwen4 engine.
 - **Removed:** the earlier Qwen4 engine (the q36 runtime driver) and with it the Qwen3.6-35B-A3B (qwen35moe) path;
   Qwen4-35B-A3B runs only on the compiled engine.
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
+
+Known issues (fixed in 1.3.1):
+- Two quants of the same model set up side by side share one pack folder: the quant set up last works; set up the
+  other again to use it.
+- A 32 GB Mac streaming UD-Q4_K_XL takes a 16.3 GB expert arena and swaps a few GB; it works, the arena size is
+  being tuned.
 
 Based on Project Maya v1.1.90.
 
