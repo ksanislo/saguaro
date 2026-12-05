@@ -2484,149 +2484,57 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
-## Qwen4-35B-A3B (runtime engine)
+## Qwen4-35B-A3B (saguaro-qfn-qwen4)
 
-`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`'s **runtime** path - the q36 driver
-(`engines/qfn/src/qwen35`, built as `strata-q36`): the GGUF as it is, the experts repacked at load, no pack to build.
-The model, the quant ladder and where each one fits are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn); on a Mac the same
-model runs on its own Metal engine, `saguaro-qwen4-metal` (the last tables here, and [METAL.md](METAL.md#qwen4)). The
-settings sit in the config's `"args"` (the engine's command-line options) and `"env"` (the engine's environment
-variables); `1` turns a switch on, `0` off, unset the default. Most of the `SAGUARO_Q36_*` switches are development
-and A/B knobs - they are in the last table, with what each one measured against; the rows above are the ones a user
-has reason to touch. Rows that change the model's tokens say so; the rest are exact (the same answers).
+`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on QFN's own engine compiled for its sizes:
+`saguaro-qfn-qwen4` - the `engines/qfn` tree compiled a second time for Qwen4-35B-A3B's geometry
+(`SAGUARO_GEO_QWEN4=ON`, in its own build folder `<build>/qfn-qwen4`). It is Qwen3.8-Flash-Next's engine: the
+same pack, the same command-line options, the same `SAGUARO_*` tuning keys - every row of the
+[Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
+args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
+are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same compiled engine runs - QFN's Metal engine
+built for Qwen4's sizes (`build-metal/qfn-qwen4`); where its experts do not fit, the setup falls back to the
+older libllama-based Mac engine (`saguaro-qwen4-metal`, the last table of this section;
+[METAL.md](METAL.md#qwen4)).
 
-**Build switch** (CMake, not an environment setting; path B, in development for 1.3.0).
+The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,
+and with it every `SAGUARO_Q36_*` switch and the `SAGUARO_QWEN4_PATH` / `SAGUARO_QWEN4_GDN_GATE` settings - they
+no longer select anything (the engine refuses the runtime path); an old config's `"env"` can drop them. A Qwen4
+file runs on the compiled path or not at all: the setup asks the engine
+(`saguaro-qfn-qwen4 --print-path <GGUF>`) and stops with its reason when the file's dims do not match the
+compiled geometry.
+
+**Build switch** (CMake, not an environment setting).
 
 | Switch | Default | What it does |
 |---|---|---|
-| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's own engine a second time for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the file then runs on the compiled path instead of the q36 driver. No drafting there yet (`--mtp` and DFlash2 are refused). OFF builds `saguaro-qfn` exactly as before. The Mac's engine (`engines/qfn/metal`) takes the same switch: the kernels get Qwen4's sizes as defines (`build-metal/qfn-qwen4`) |
-| `SAGUARO_HC_Q8` (in `saguaro-qfn-qwen4`) | on | The compiled Qwen4 engine decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) instead of the pack's BF16 copy, which rounds them; `0` keeps the BF16 read (answers differ by that rounding, inside the engine's run-to-run spread). Quants whose `hc_*_up` is Q4_K / Q6_K keep the BF16 read for that layer pair |
-| `SAGUARO_AB_Q8` (in `saguaro-qfn-qwen4`) | on | The GDN gates (`ssm_beta_alpha`) from the GGUF's own Q8_0 rows, dequantized exactly; `0` keeps the pack's BF16 copy |
-| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's own engine a second time for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the file then runs on the compiled path instead of the q36 driver. It drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `--mtp DIR` reads `tools/mtp_from_gguf.py`'s folder; DFlash2 is refused. OFF builds `saguaro-qfn` exactly as before |
+| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's engine for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the setup builds it for `--model qwen4-35b-a3b`. OFF builds `saguaro-qfn` exactly as before. The Mac's engine (`engines/qfn/metal`) takes the same switch: the kernels get Qwen4's sizes as defines (`build-metal/qfn-qwen4`) |
 
-**Command-line options** (the config's `"args"`).
+**Hyper-connection weights** (environment).
 
-| Option | Default | What it does |
+| Setting | Default | What it does |
 |---|---|---|
-| `--native FILE` | required | the model's GGUF (the quant folder's model file) |
-| `--max-context N` | 32768 | the context; the setup's menu runs 32768 to 1048576 (the native 1M), the K/V int8 and backed as a conversation fills (CUDA / HIP virtual memory: an unused context costs nothing) |
-| `--batch N` (`--slots N`) | 1 | the conversations decoding together (the server's `"parallel"`; the server writes this one) |
-| `--mtp N` or `--mtp FILE` | off | drafting: N drafts a step from the model file's MTP block (blk.40), or an MTP GGUF's path (3 drafts - ggml-org's Q8_0 has no block and the setup downloads one); greedy requests only, and off while a dense model splits |
-| `--mtp-gguf FILE` | - | the MTP block's own GGUF (with `--mtp N`) |
-| `--spec N` | `--mtp`'s count | drafts a step (0: the block loaded, no drafts) |
-| `--mtp-max-t T` | no cap | at most T - 1 drafts a step |
-| `--draft-vocab N` | all | the MTP drafts pick among the first N token ids |
-| `--vision` | off | pictures (GENI): the picture reader (vision-qfn) feeds its rows over the `<\|image_pad\|>` runs; the setup writes it beside the config's `"vision"` entry |
-| `--split-gpus N` | 1 | the layers over N GPUs (the setup splits a 35B across the fewest cards that hold its experts; each card keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the CPU from RAM) |
-| `--split-layers a,b` | planned at load | a MoE split's layer counts per GPU |
-| `--kv-resident N` | off | the newest N positions' K/V in VRAM, every position also kept in pinned RAM, and the older blocks the sparse attention selects read into a slot pool on the card (the setup writes 32768 past 32K); the same bytes, the same answer |
-| `--chunk N` / `--prefill N` / `auto` | auto | the prompt read's chunk in tokens; auto picks the largest that fits beside the experts (512 to 4096 on one card, 1024 at most with several slots, 2048 / 1024 / 512 in the hybrid mode) |
-| `--expert-vram G` | all that fits | GiB for the routed experts (the rest go to the CPU pool) |
-| `--expert-slots N` | 0 (the placement's own) | the expert slots' count; above 0 the placement keeps them instead of giving the packed Q8_0 decode copies back to fit |
-| `--cpu-threads N` (`--pool-workers N`) | 0 (the pool's own) | the CPU expert pool's threads |
-| `--hybrid-rows N` | 128 | the hybrid mode's row batch the expert placement works with |
-| `--session-dir DIR` | unset | the folder every finished turn is appended to (the setup writes the model's `var/sessions`) |
-| `--session-dir-gib N\|auto` | auto | the folder's size cap; `auto`: the folder's bytes + the free space on its disk, less 16 GB kept free, re-evaluated at each save (space freed while running is used; the log's `session dir cap` line says what it came from); `N` (GiB) is the limit you set - held to it, so you control how much disk the saves fill; it stops short of `N` only if the disk would otherwise go below the same 16 GB free |
-| `--session-dir-no-reserve` | off | keep nothing free on the disk for the cap above (the default keeps 16 GB): the saves may fill the disk up to `N` / its free space |
-| `--session-dir-files N` | 64 | the folder's file count cap |
-| `--session-dir-days N` | 7 | the folder's age cap |
-| `--session-dir-exit-s S` | 10.0 | the seconds a stop waits for the last saves |
-| `--conversation-cache-mib M\|auto` | auto | the RAM cache of displaced conversations; `auto`: 2/3 of (MemAvailable once the model is loaded - the RAM floor - what the live sessions' pinned K/V may still grow by, 128K tokens each with `--kv-resident`); the log's `conversation cache:` line says the figures (the setup writes `auto` with a 1024-token floor) |
-| `--conversation-cache-slots N` | 64 | the cache's conversation count |
-| `--conversation-cache-min-free-mib M` | 2560 (`auto`: at least 4 GiB and 1/16 of the RAM) | the cache's floor of free RAM: under it the least recently used parked conversations are released (at a park and at each request) |
-| `--conversation-cache-min-tokens N` | 0 | shorter conversations are neither parked nor cached |
-| `--turn-token ID` | 248045 (`<\|im_start\|>`) | the token a turn boundary is looked for at |
-| `--tail-role-token ID` | -1 | the role token a saved tail is cut at |
+| `SAGUARO_HC_Q8` | auto | In `saguaro-qfn` (Flash-Next): `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch in `saguaro-qfn-qwen4`: it always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
 
-The driver's other options are for testing and measuring, not for a served model: `--serve` (the server's engine
-protocol; the server adds it), `--tokens IDS [--n N] [--force IDS] [--emb FILE] [--dump-full-logits F]` (the
-reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N` / `--bench-batch N`, `--no-graph` /
-`--no-token-graph` (eager decode), `--no-warmup`, `--greedy`, `--gpu` (the launcher applies it), `--max-new N`.
+**Drafting.** The compiled engine drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard
+holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over
+the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `--mtp DIR` reads
+`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused in this build.
+`--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
-**Environment variables** (the config's `"env"`).
+**What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
+--spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the split itself
+is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
+`--vram-reserve-mib`, `--session-dir`, the conversation-cache family, `--pool-workers` on a multi-socket CPU,
+`--expert-profile` / `--expert-profile-save`, and `--vision` with the elastic picture reader as Flash-Next's.
+The `"env"`: QFN's layout tuning for this PC (the Flash-Next section's rows - the elastic slots, the split's
+read-beside family, the NUMA keys, ...) plus the two below.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SAGUARO_Q36_KV` | int8 on Qwen4 | the K/V format: `f32` (the fp32 reference), `int8` (the default: a float scale per `SAGUARO_Q36_KV_GROUP` values), `f32q` or `k16`. `f32` rounds differently than int8: it changes the answers |
-| `SAGUARO_Q36_KV_RESIDENT` | 0 | the environment form of `--kv-resident N` |
-| `SAGUARO_Q36_KV_HOLD` | the cells that fit in 35 % of a card | the K/V cells kept in VRAM at load (the rest of the context grows into what is kept back as conversations fill) |
-| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 8192; the environment form of `--chunk`) |
-| `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
-| `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
-| `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
-| `SAGUARO_Q36_PIN_POOL_MIB` | 2048 | MiB a card of pinned K/V chunks (`--kv-resident`'s host copy) a new conversation's trim keeps for the next restore instead of freeing them: a conversation restored from RAM or disk takes them instead of pinning new ones; `0`: off (freed as before) |
-| `SAGUARO_Q36_COPY_THREADS` | 8 | threads a park's / restore's host K/V copy runs on (past 64 MiB); `1`: one memcpy |
-| `SAGUARO_Q36_RESTORE_BESIDE` | 1 | a saved conversation read back from `--session-dir` is read on a thread of its own while the other slots' decode windows go on (only its request waits); `0`: read on the engine's thread (everything waits). The same bytes either way |
-| `SAGUARO_Q36_READ_WINDOWS` | 1 | without decode twins (`SAGUARO_Q36_READ_BESIDE=0`, or none made): decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
-| `SAGUARO_Q36_READ_BESIDE` | 1 | Qwen4 MoE `--split-gpus` with `--batch`: a decode twin on each card (decode-sized buffers, its own K/V spill slots, a high-priority stream on CUDA) and the decoding slots run on them on a thread of their own while a multi-chunk prompt read fills the cards (QFN's read-beside); `0`: none, the windows run between the read's chunks (`SAGUARO_Q36_READ_SHARE` / `_GAP_MS` / `_WINDOWS`). Off by itself with less than 1 GiB of VRAM free beside the K/V room on a card |
-| `SAGUARO_Q36_BESIDE_LANES` | the split's lanes (`SAGUARO_Q36_PIPE`) | the decode twins' pipelined windows in flight beside a read (up to `--batch`); `1` or `0`: one window at a time through the cards (less decode beside the read, more read) |
-| `SAGUARO_Q36_BESIDE_SHARE` | 1 | while a prompt is read, the decode windows beside it take at most this share of the time (0.05 .. 1; 1 = no limit) |
-| `SAGUARO_Q36_BESIDE_PRIO` | 0 | `1`: the decode beside a read runs on high-priority streams (CUDA) - with several chats decoding the read can then stop for tens of seconds; 0 shares each GPU at the read's priority |
-| `SAGUARO_Q36_BESIDE_GRAPHS` | 1 | the decode twins' pipelined windows as CUDA graphs (as `SAGUARO_Q36_PIPE_GRAPHS`); `0`: eager launches (an A/B) |
-| `SAGUARO_Q36_READ_SHARE` | 0.25 | beside a prompt read, the decoding slots' windows run until they had this share of the time the last chunk took (0 to 4; 0: `SAGUARO_Q36_READ_WINDOWS` windows a chunk only) |
-| `SAGUARO_Q36_READ_GAP_MS` | 0 | the read runs at least this long between two bursts of those windows (a window waits behind a split's pipelined chunks in flight: a burst now and then drains the pipeline less often) |
-| `SAGUARO_Q36_PIPE_MIN_ROWS` | 512 | a pipelined split read is cut into at least 2 chunks a GPU, none smaller than this many tokens, so a read shorter than one chunk still keeps every card busy; `0` reads in whole chunks |
-| `SAGUARO_Q36_PIPE_TRACE` | off | `1`: per chunk of a pipelined split read, the host milliseconds spent enqueueing each GPU's part and GPU 0's waits (a diagnostic) |
-| `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
-| `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
-| `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
-| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead). `compiled` (read by `--setup`, in development for 1.3.0): Qwen4-35B-A3B on NVIDIA Turing or newer gets QFN's own engine compiled for its sizes, `saguaro-qfn-qwen4` (built in `<build>/qfn-qwen4`), with a pack and the compiled path's flags; no drafting and no pictures there yet. On a Mac the same switch builds QFN's Metal engine for Qwen4 (`build-metal/qfn-qwen4/saguaro-qfn-qwen4`) with QFN's Metal arguments and every expert resident (`SAGUARO_METAL_STREAM=0`) when the quant and context keep every expert in the GPU's memory, else (or when shard 1 is bigger than one Metal buffer, UD-Q4_K_XL on 32 GB) with the experts streamed from the SSD (`SAGUARO_METAL_STREAM=1`) into an arena of what Metal's share leaves (`SAGUARO_METAL_ARENA_GB`, at least 4 GiB, else `saguaro-qwen4-metal` runs; the arena learns the Mac's routing into the expert profile, `SAGUARO_METAL_EXPERT_PROFILE_SAVE`); it drafts one token a step with the model file's MTP block (`--mtp <shard 1>`, its `blk.40`; `--drafting off` leaves it out) and reads pictures with the usual Mac engine's resident `vision-qfn` and the model's `mmproj-F16.gguf` (`--vision`). The engine holds its window's whole-context K/V from the start (about 22.2 GiB at 256K, 20.6 at 128K with UD-IQ3_XXS; the host's session carve is no Metal buffer), so on a 32 GB Mac 256K with pictures fits beside the reader and is recommended; UD-Q4_K_XL streams, pictures on or off. AMD and Pascal keep their Qwen4 engines; unset, the Mac keeps `saguaro-qwen4-metal` |
-| `SAGUARO_QWEN4_PATH` | the file's own | `runtime`: put a Flash-Next-sized file without the n-gram table on the runtime path (the engine says so when a file matches the compiled engine instead). `compiled` (read by `--setup`, in development for 1.3.0): Qwen4-35B-A3B on NVIDIA Turing or newer gets QFN's own engine compiled for its sizes, `saguaro-qfn-qwen4` (built in `<build>/qfn-qwen4`), with a pack and the compiled path's flags, drafting with the model's own MTP block (`--mtp <the shard holding blk.40>`). AMD, Pascal and the Mac keep their Qwen4 engines |
-| `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |
-| `SAGUARO_Q8_PACKED` | 1 (the engine sets it) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
-| `SAGUARO_MMQ_KQ` | 1 (the engine sets it) | the K-quant MMQ prompt kernels - the qfn section's row above |
-| `SAGUARO_PARK_MIB` / `SAGUARO_PARK_FREE_MIB` | QFN's rule / 0 | the RAM cache of displaced conversations and its floor of free RAM - the qfn section's rows above, read by this driver too |
-
-**For measuring / debugging only.** Development and A/B switches, verified name by name against
-`engines/qfn/src/qwen35/q36_engine.cu`; none of them is needed to run the model, and the ones that change rounding
-say so.
-
-| Variable | Default | What it does |
-|---|---|---|
-| `SAGUARO_Q36_VRAM_LEDGER` | off | `1`: where each card's VRAM goes - the `cudaMemGetInfo` deltas between phases, summed by category, a table per card at load and warmup |
-| `SAGUARO_Q36_SPLIT_FIT` | on | the MoE split's fit ladder (the levels a card gives up one at a time: the scores buffer at 64 MB, a 1024 then 512-token chunk, the packed decode copies); `0`: the first level only |
-| `SAGUARO_Q36_SPLIT_ENGINE_MIB` | 1050 | the split fit's figure for a card's engine buffers at a 512 chunk |
-| `SAGUARO_Q36_SPLIT_TOKEN_KIB` | 620 | the split fit's figure for a chunk token's buffers |
-| `SAGUARO_Q36_SPLIT_FIRST_MIB` | 404 | the split fit's extra for the first card (the PLE layer, its scratch, the load's own) |
-| `SAGUARO_Q36_SPLIT_CPU_GBS` | 12.0 | the split fit's figure for the CPU pool's expert read rate, GB/s |
-| `SAGUARO_Q36_SPLIT_DRAFT_GRAPH` | on | `0`: the last GPU's chained draft step eager |
-| `SAGUARO_Q36_HEAD_SPLIT` | on when the last two GPUs have P2P (f = 0.5) | a split: the GPU before the last computes the output head's first f of the rows beside the last GPU's rest (a copy of them there; the last keeps the whole head for drafts); unset or empty f = 0.5, `0` off, a fraction in (0, 1) that f (4 T4: solo +4.5 %, batch 4 in 4 lanes +19 %) |
-| `SAGUARO_Q36_PIPE` | 4 with the head split, else 2 | a MoE split decoding several conversations: up to n pipelined lanes across the GPUs (one a GPU), each GPU running its part of a lane's window; `0` (or `1`) one window at a time (4 T4, batch 4: 1.37x with the head split) |
-| `SAGUARO_Q36_PIPE_GRAPHS` | on | with `SAGUARO_Q36_PIPE`: each GPU's part of a lane's window a CUDA graph; `0`: eager |
-| `SAGUARO_Q36_PIPE_LOG` | off | the pipelined windows' host time - launching and waiting a window - on stderr every 256 windows |
-| `SAGUARO_Q36_SPLIT_BALANCE` | off | several conversations on a split: the layer plan minimizes the slowest card's time a window (the last card's head and the first card's PLE counted, so the last card takes fewer layers) instead of an even split (4 T4: 1.36-1.38x, not worth an odd layout) |
-| `SAGUARO_Q36_SPLIT_FIRST_MS` | 0.3 | the split planner's figure for the first GPU's PLE layer's fixed time per window (ms) |
-| `SAGUARO_Q36_SPLIT_GRAPHS` | off | `1`: each GPU's part of every decode / verify window a CUDA graph, not just the pipelined windows' (one window at a time measured no gain) |
-| `SAGUARO_Q36_SPLIT_LAYER_MS` | 0.15 | the split planner's figure for a decode layer's fixed time past its bytes (its ~40 small kernels), ms |
-| `SAGUARO_Q36_MMQ_PAD` | 4 | a bit mask of extra zero padding past the MMQ kernels' reads: 1 = a 1 MiB tail after each layer's experts, 2 = the MMQ activations 4096 rows more, 4 = the row tables, 8 = the MMQ outputs; `0` = the exact sizes (the layout crash's repro) |
-| `SAGUARO_Q36_KEEP_PACKED` | off (the copies may be given back to fit) | keep the packed Q8_0 decode copies through the placement and the split fit's levels |
-| `SAGUARO_Q36_KV_GROUP` | 64 | the int8 K/V: values a scale covers (16 / 32 / 64) |
-| `SAGUARO_Q36_KV_IDX` | int8 | Qwen4: the selection-key rows' format; `f32` keeps them fp32 |
-| `SAGUARO_Q36_KV_VMM` | on CUDA, off HIP | the K/V store grows through virtual memory as a conversation fills; `0` carves it once (the HIP default: growing faults on gfx1201; `=1` grows it anyway) |
-| `SAGUARO_Q36_KV_SLOTS` | the spill's own | the `--kv-resident` slot pool's size on the card |
-| `SAGUARO_Q36_KV_CHECK` | off | `1`: the per-layer K/V read-back check (`tools/qwen4/kv_check.py`) |
-| `SAGUARO_Q36_PROFILE` | off | the per-stage wall-time profile lines |
-| `SAGUARO_Q36_SPEC_PROFILE` | off | `1`: a speculative step's wall time by stage, its drafts and kept rows, a line every 64 steps |
-| `SAGUARO_Q36_MTP_TRACE` | 0 | bisecting a hang: 1 every drafting stage synchronized and named on stderr with a 10 s watchdog, 2 also each layer of those forwards |
-| `SAGUARO_Q36_MTP_PIECE` | the hybrid row batch, else 128 | rows of a piece of the MTP block's prompt pass when its experts are not on MMQ |
-| `SAGUARO_Q36_MTP_SOLO_D` | measured | fixes the drafts-per-step d of a conversation decoding alone (the default picks the d with the most expected tokens per millisecond) |
-| `SAGUARO_Q36_MTP_NO_PROMPT` | off | a bisection switch: no MTP pass over the prompt (drafts then attend to stale MTP K/V, fewer are accepted; the text is the same) |
-| `SAGUARO_Q36_MTP_NO_MMQ` | off | the MTP block's prompt pass off the MMQ kernels (A/B) |
-| `SAGUARO_Q36_NO_MMQ` | off (MMQ runs when built) | `1`: the prompt's expert products off the MMQ int8 kernels (A/B, changes rounding) |
-| `SAGUARO_Q36_MTP_EMBD_VRAM` | off | the MTP block's embedding token rows in VRAM instead of pinned host memory |
-| `SAGUARO_Q36_MTP_BATCH_DRAFTS` | measured | fixes the drafts per active slot of a batch window (A/B) |
-| `SAGUARO_Q36_MTP_BATCH_LOG` | off | the batch drafting's window stats every 64 windows on stderr |
-| `SAGUARO_Q36_GDN_RG` | by the card's SM count | the prompt's delta rule row groups, 8 or 16 (T4 takes 8) |
-| `SAGUARO_Q36_SEL_TC` | on sm_70+ with int8 K/V | `0`: the selected-cell attention's FP32 kernel instead of the tensor-core one (A/B, changes rounding) |
-| `SAGUARO_Q36_SEL_PER_HEAD` | off | `1`: a block per query head in the selected-cell attention (the old kernel) |
-| `SAGUARO_Q36_NO_EXT` | off | `1`: the router without the fused shared-gate column's product |
-| `SAGUARO_Q36_BLAS_F32` | off | the FP32 projections through cuBLAS / hipBLAS SGEMM instead of the engine's split-K kernel (A/B, changes rounding) |
-| `SAGUARO_Q36_OLD_KERNELS` | off (the new kernels run) | the old decode kernels' bits |
-| `SAGUARO_Q36_VERIFY` | off | compare each decode kernel against the old one's bits and count mismatches |
-| `SAGUARO_Q36_VDEBUG` | off | with `SAGUARO_Q36_VERIFY`: a mismatching q8_1 block printed on the host |
-| `SAGUARO_Q36_STREAM_ALL` | off | `1`: a streamed layer's whole experts from host memory (the PCIe-bound first version) instead of per-expert sources |
-| `SAGUARO_Q36_FIXED_SLOTS` | off | the expert slots as placed, no rebalance between forwards (tests) |
-| `SAGUARO_Q36_PLACE_DEBUG` | off | one line: the chunk rule's free VRAM, expert sizes and chosen chunk |
+| `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
+| `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
+| `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
 
 **The Mac's engine (`saguaro-qwen4-metal`).** The same model through libllama from its own llama.cpp build
 (`src/metal/qwen4`), speaking the same `--serve` lines; the setup writes its config (see [METAL.md](METAL.md#qwen4)).

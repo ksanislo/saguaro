@@ -11107,10 +11107,10 @@ def _qfn_engine_class():
 
         @property
         def keeps_stopped_read(self) -> bool:
-            """QFN's and q36's engines (*qfn) keep a cut read (below); another batch-protocol engine (the Mac's
-            saguaro-qwen4-metal) only when its READY says `keepread`."""
+            """QFN's engines (*qfn - saguaro-qfn and its Qwen4 build saguaro-qfn-qwen4) keep a cut read (below);
+            another batch-protocol engine (the Mac's saguaro-qwen4-metal) only when its READY says `keepread`."""
             exe = Path(str(self.spawn[0])).name.lower().removesuffix(".exe")
-            return exe.endswith("qfn") or "keepread" in (getattr(self, "ready_words", None) or ())
+            return exe.endswith(("qfn", "qfn-qwen4")) or "keepread" in (getattr(self, "ready_words", None) or ())
         # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
         #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
@@ -11278,7 +11278,7 @@ def _qfn_engine_class():
                             hcb = getattr(self._tls, "on_hb", None)
                             if hcb is not None:
                                 hcb(hb)
-                            pg = self.progress               # (QFN's PP counts positions, q36's this read's tokens:
+                            pg = self.progress               # (QFN's PP counts positions:
                             rel = (pg[1] == hb.get("new")) if pg else not hb.get("reused")   # follow the PP's own)
                             if rel and hb.get("stage") == "read" and hb.get("new"):   # (the log line's position between PP
                                 d, p = int(hb.get("done") or 0), hb.get("pass")   #  lines: the beat's done plus

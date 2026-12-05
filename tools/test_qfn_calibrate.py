@@ -171,7 +171,7 @@ class SaguaroRouting(unittest.TestCase):
             new = json.loads(p.read_text())
             self.assertNotIn("--mtp-max-t", new["args"])                   # (drafts kept: the config's own --mtp args)
             self.assertEqual(new["installer"]["mtp_calibration"]["kept"], "mtp")
-            self.assertIn("Lamina drafter is faster", out.getvalue())      # (it says what it chose)
+            self.assertIn("MTP drafter is faster", out.getvalue())         # (it says what it chose)
 
     def test_draft_calibration_turns_drafts_off_with_mtp_max_t_1(self):
         with tempfile.TemporaryDirectory() as tmp:

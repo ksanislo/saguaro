@@ -48,7 +48,7 @@ chats while real 100K-250K agent contexts got 35-150 tok/s and minutes-long stal
   2 conversations an hour with 161 GB free) before they fall back to disk; nothing is re-read that could have been kept.
 - [ ] **The saved-conversation folder cap** follows current free disk, not the value at start.
 - [ ] Saves after each turn, restore points at turn boundaries, park/unpark, pause/priority, restart read-back
-  (`tools/qwen4/saves_check.py` style), with and without `--batch` (the park item needs more conversations than slots).
+  (the engine protocol straight: an unbroken run against a saved / restored / paused one, token for token), with and without `--batch` (the park item needs more conversations than slots).
 - [ ] Conversations with pictures save and restore too, and the picture tower is part of their identity.
 
 ## 4. Several GPUs

@@ -5494,13 +5494,9 @@ def calibrate_config(cfg_path: Path) -> bool:
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
         #  what it reads prompts with is measured - the prefill calibration)
         return prefill_calibration(cfg_path, "asked for")
-    if Q.qwen4_key(cfg):                       # (Qwen4's runtime path has none of QFN's tuned settings: nothing to measure)
-        ok(f"{cfg.get('model_name') or 'Qwen4'}: nothing to tune here - its engine places the experts and sizes its "
-           "drafts and prompt chunks on this PC by itself")
-        return False
-    if config_family(cfg) == "qfn":            # (QFN: its engine's own hardware tuning on this PC (the PCIe share, the
-        #  draft floor, the CPU workers - tools/calibrate.py, what the old Strata --calibrate measured), then its
-        #  Lamina drafter measured with its drafts on and off)
+    if config_family(cfg) == "qfn":            # (QFN - Qwen3.8-Flash-Next's and Qwen4's compiled engine alike: its
+        #  engine's own hardware tuning on this PC (the PCIe share, the draft floor, the CPU workers - tools/calibrate.py,
+        #  what the old Strata --calibrate measured), then its MTP drafter measured with its drafts on and off)
         return qfn_calibrate_config(cfg_path)
     if config_family(cfg) == "ling":      # (saguaro-ling measures its expert split and its drafting itself at its
                                           #  first start; --calibrate drops that measurement: the next start re-measures)
@@ -5684,11 +5680,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
         return False
-    if Q.qwen4_key(cfg):                               # (Qwen4: its MTP block drafts by the engine's measured cost)
-        warn(f"no speed calibration for {cfg.get('model_name') or 'Qwen4'}: its engine sizes the MTP drafts itself "
-             f"({ME} --setup --drafting off leaves them out)")
-        return False
-    if config_family(cfg) == "qfn":                  # (QFN: the Lamina drafter of its --mtp folder, on or off)
+    if config_family(cfg) == "qfn":                  # (QFN - Flash-Next's Lamina layer, Qwen4's MTP block: on or off)
         return bool(qfn_draft_calibration(cfg_path) is not None)
     if config_family(cfg) == "ik2":                    # (Inkling 2: --drafting auto measures at the engine's start)
         args = cfg.get("args") or []
@@ -5910,8 +5902,9 @@ def qfn_hardware_calibration(cfg_path: Path) -> bool:
              " (a model server still running?) - stop it, then run ./saguaro.sh --calibrate")
         return False
     say()
-    say("  Tuning Qwen3.8-Flash-Next for this PC: the output speed is measured with a few PCIe shares and draft")
-    say("  floors (on one engine start), then with fewer CPU workers. About 5-10 minutes; the PC is busy meanwhile.")
+    say(f"  Tuning {cfg.get('model_name') or 'Qwen3.8-Flash-Next'} for this PC: the output speed is measured with")
+    say("  a few PCIe shares and draft floors (on one engine start), then with fewer CPU workers. About 5-10 minutes;")
+    say("  the PC is busy meanwhile.")
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
@@ -5935,19 +5928,19 @@ def qfn_hardware_calibration(cfg_path: Path) -> bool:
 
 
 def qfn_draft_calibration(cfg_path: Path) -> bool | None:
-    """QFN's Lamina drafter, measured on this PC: the same answer decoded with its drafts and without them (the engine's
+    """QFN's MTP drafter, measured on this PC: the same answer decoded with its drafts and without them (the engine's
     own decode rate - the same tokens either way), through the batch driver.  The server always loads the drafter (its
-    --mtp folder); its drafts are turned off with --mtp-max-t 1 (windows of one token, prompt-lookup drafts only), kept
-    only when drafting is faster by more than CQ.MIN_GAIN.  The drafter folder is the config's own --mtp arg (the
-    Lamina layer, or CYBER-FROST's built drafter in <pack>/mtp).  True / False: drafting on / off; None: not measured
-    (the reason said)."""
+    --mtp arg); its drafts are turned off with --mtp-max-t 1 (windows of one token, prompt-lookup drafts only), kept
+    only when drafting is faster by more than CQ.MIN_GAIN.  The drafter is the config's own --mtp arg (Flash-Next's
+    Lamina layer, Qwen4's MTP GGUF, or CYBER-FROST's built drafter in <pack>/mtp).  True / False: drafting on / off;
+    None: not measured (the reason said)."""
     cfg = read_json(cfg_path)
     mtp = CQ.mtp_dir(cfg)
     if mtp is None:
         warn("no MTP drafter in the config (--mtp): decoding without it")
         return None
     if not CQ.has_drafter(cfg):
-        warn(f"the Lamina draft layer is not on this PC ({mtp}): decoding without it")
+        warn(f"the MTP drafter is not on this PC ({mtp}): decoding without it")
         return None
     busy = busy_gpus(cfg)
     if busy:
@@ -5956,7 +5949,7 @@ def qfn_draft_calibration(cfg_path: Path) -> bool | None:
              f" (a model server still running?) - it runs at the next start, or: {ME} --speed-calibration")
         return None
     say()
-    say("  Measuring the Lamina drafter on this PC: the same answer written with and without it (the model loads twice,")
+    say("  Measuring the MTP drafter on this PC: the same answer written with and without it (the model loads twice,")
     say("  a few minutes; the model reads a document and answers fresh questions about it, the sustained speeds compare)")
     say("  ...")
     log = cfg.get("log")
@@ -5978,10 +5971,10 @@ def qfn_draft_calibration(cfg_path: Path) -> bool | None:
     cfg_path.write_text(json.dumps(out, indent=1), encoding="utf-8")
     say()
     if keep:
-        ok(f"drafter calibration: the Lamina drafter is faster on this PC - {d:.1f} against {o:.1f} tokens/s "
+        ok(f"drafter calibration: the MTP drafter is faster on this PC - {d:.1f} against {o:.1f} tokens/s "
            f"(+{res['gain'] * 100:.0f}%): Saguaro drafts with it")
     else:
-        ok(f"drafter calibration: the Lamina drafter is not faster on this PC - {d:.1f} against {o:.1f} tokens/s: "
+        ok(f"drafter calibration: the MTP drafter is not faster on this PC - {d:.1f} against {o:.1f} tokens/s: "
            "Saguaro decodes without drafting")
     return keep
 

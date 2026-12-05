@@ -237,7 +237,10 @@ class FreshCloneAndTools(FakeBuildBase):
             self.assertEqual(BD.tool("cmake"), str(vbin / "cmake"))
 
     def test_without_a_venv_tool_falls_to_path(self):
+        # hermetic: the running Python's own bin is the wrapper's .venv (ninja lives there, so the test failed under
+        # it) - sys.executable points at an empty folder of this test's, leaving the repo's .venv and PATH alone
         with patch.object(BD, "ROOT", self.root), \
+                patch.object(sys, "executable", str(self.root / "fake-venv" / "bin" / "python")), \
                 patch.object(BD.shutil, "which", lambda n: f"/usr/bin/{n}"):
             self.assertEqual(BD.tool("ninja"), "/usr/bin/ninja")
 

@@ -1640,8 +1640,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int rg = blockIdx.x, kc = blockIdx.y, c = kc / Q8_CPS;
     const bool inj = rg == Q8_RG;
-    // S25: the inject rows are F32 in the GGUF with BF16-exact values, so by default they are read as the pack's BF16
-    // (exact); a Q8_0 copy (SAGUARO_HC_Q8_INJECT=1) is the other option
+    // S25: the inject rows are F32 in the GGUF with BF16-exact values, so they are read as the pack's BF16 (exact)
     const bool inj_bf16 = inj && m.a[0].q8_inject == nullptr;
     const int nrows = inj ? (((m.a[0].q8_inject != nullptr || m.a[0].w_inject != nullptr) && warp < HC) ? 1 : 0) : Q8_RPW;
     const int row0 = inj ? warp : (rg * WARPS + warp) * Q8_RPW;

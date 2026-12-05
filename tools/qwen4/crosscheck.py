@@ -1,22 +1,16 @@
 #!/usr/bin/env python3
-"""tools/qwen4/crosscheck.py - one Qwen4 GGUF through the two independent engine paths, greedily, and their logits
-compared: the runtime driver (strata-q36, SAGUARO_QWEN4_PATH=runtime) and the compiled engine (saguaro-qfn --native
-with its pack). The pre-release correctness check for a Flash-Next-sized Qwen4 (tools/qwen4/make_synthetic.py writes
-one): two implementations of the same graph agreeing.
+"""tools/qwen4/crosscheck.py - one Qwen4 GGUF through the compiled engine (saguaro-qfn --native with its pack),
+greedily, its logits judged against llama.cpp (the referee) teacher-forced on the engine's own picks. The pre-release
+correctness check for a Flash-Next-sized Qwen4 (tools/qwen4/make_synthetic.py writes one).
 
-Per prompt (a short one, and one past the QSA budget so the indexer's selection runs) both engines decode --gen tokens
-greedily from the same ids; the rows are compared up to the first position whose greedy pick differs (after it the
-contexts differ): the picks, the KL divergence of the distributions, the largest logit difference, the top-5 overlap.
+Per prompt (a short one, and one past the QSA budget so the indexer's selection runs) the engine decodes --gen tokens
+greedily from random ids; llama.cpp (tools/llm_logits_dump.cpp's dump, CPU) reads the prompt plus those picks, and its
+rows at the generated positions are compared with the engine's: KL(llama || engine) and top-1 agreement. Two
+implementations round differently and the first rows after a random prompt are the most sensitive ones (64 ids: KL
+0.09-0.15 on the first row, the old runtime driver 0.11), so the bars catch a wrong graph (nats of KL), not rounding.
 
-    crosscheck.py --model X.gguf --pack DIR [--qfn BIN] [--q36 BIN] [--gen 16] [--lens 64,3000] [--mtp] [--dry-run]
-                  [--llama BIN] [--repeat] [--cpu-share F] [--pcie-frac F]
-
---llama BIN (llama_xcheck.py's llm_logits_dump, CPU): the referee.  Two engines that each round differently are
-further apart than either is from the truth, and on a short prompt the first rows are the most sensitive ones (a
-64-token prompt of random ids: KL(llama || runtime) 0.11 on its first row, the compiled engine 0.09-0.15): there the
-direct comparison measures the position, not the engine.  With --llama each engine's own greedy rows are scored
-against llama.cpp teacher-forced on that engine's picks, and the compiled engine passes when it is as close to
-llama.cpp as the runtime driver is (KL mean <= runtime's x 1.25 + 0.01, top-1 agreement >= runtime's - 0.1).
+    crosscheck.py --model X.gguf --pack DIR --llama BIN [--qfn BIN] [--gen 16] [--lens 64,3000] [--mtp] [--dry-run]
+                  [--repeat] [--cpu-share F] [--pcie-frac F]
 
 Repeatable by default: the compiled engine's two timing-dependent CPU/GPU splits are pinned - the decode's missed
 experts read over PCIe vs computed on the CPU (--pcie-frac, default 0.3; unpinned the start-up probe sets it, e.g.
@@ -45,7 +39,8 @@ import numpy as np
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 BUILD = ROOT / "build-q4-sm75"
-KL_BAR = 0.02          # mean KL per row (two engines' rounding orders; a wrong graph is orders of magnitude above)
+REF_KL_BAR = 0.15      # mean KL(llama || engine) per row: rounding stays under it, a wrong graph is orders of magnitude above
+REF_TOP1 = 0.8         # top-1 agreement with llama.cpp at the generated positions
 
 
 def ids(n: int, seed: int) -> list[int]:
@@ -53,18 +48,16 @@ def ids(n: int, seed: int) -> list[int]:
     return [int(x) for x in rng.integers(1000, 200000, n)]   # ordinary tokens, no specials
 
 
-def commands(a, toks: list[int], q36_out: pathlib.Path, qfn_out: pathlib.Path) -> tuple[list, list]:
+def commands(a, toks: list[int], qfn_out: pathlib.Path) -> list:
     t = ",".join(map(str, toks))
     ctx = str(max(4096, len(toks) + a.gen + 64))
-    q36 = [str(a.q36), "--model", str(a.model), "--tokens", t, "--n", str(a.gen), "--dump-full-logits", str(q36_out),
-           "--max-context", ctx, "--no-graph"]
     # a native pack runs every token through verify windows: --spec T (no drafter: suffix drafts only) and --prefill
     # CHUNK are required; the greedy picks are the plain greedy decode's, the dump one row per generated token
     qfn = [str(a.qfn), "--native", str(a.model), "--pack", str(a.pack), "--tokens", t, "--max-new", str(a.gen),
            "--max-context", ctx, "--greedy", "--spec", "3", "--prefill", "2048", "--dump-logits", str(qfn_out),
            "--expert-profile", str(run_profile(a)), "--expert-cache", "auto", "--pcie-frac", str(a.pcie_frac),
            "--adapt-every", "100000", "--adapt-async", "0", "--adapt-swaps", "0"]
-    return q36, qfn
+    return qfn
 
 
 def run_profile(a) -> pathlib.Path:
@@ -118,10 +111,6 @@ def draft_same(plain: np.ndarray, spec: np.ndarray, floor: float = 0.05) -> tupl
     return False, f" at row {i} (top-two gap {gap:.4f} >= rounding {noise:.4f})"
 
 
-def load_q36(path: pathlib.Path, vocab: int) -> np.ndarray:
-    return np.fromfile(path, dtype="<f4").reshape(-1, vocab)
-
-
 def load_qfn(path: pathlib.Path) -> np.ndarray:
     raw = np.fromfile(path, dtype="<i4", count=2)
     n_vocab, n_rows = int(raw[0]), int(raw[1])
@@ -146,32 +135,9 @@ def referee(llama_rows: np.ndarray, rows: np.ndarray) -> dict:
     return {"rows": n, "kl_mean": float(k.mean()) if n else 0.0, "kl_first": float(k[0]) if n else 0.0, "top1": top1}
 
 
-def referee_ok(compiled: dict, runtime: dict) -> bool:
-    """The compiled engine is as close to llama.cpp as the runtime driver (the reference implementation) is."""
-    return (compiled["kl_mean"] <= max(KL_BAR, runtime["kl_mean"] * 1.25 + 0.01) and
-            compiled["top1"] >= runtime["top1"] - 0.1)
-
-
-def compare(a: np.ndarray, b: np.ndarray) -> dict:
-    """Row by row up to the first differing pick: KL(a || b), max |a - b|, top-5 overlap."""
-    rows, kls = 0, []
-    out = {"rows": 0, "first_divergence": None, "kl_mean": 0.0, "kl_max": 0.0, "max_abs": 0.0, "top5": 1.0}
-    top5 = []
-    for r in range(min(len(a), len(b))):
-        x, y = a[r].astype(np.float64), b[r].astype(np.float64)
-        px = np.exp(x - x.max()); px /= px.sum()
-        py = np.exp(y - y.max()); py /= py.sum()
-        kls.append(float(np.sum(px * (np.log(px + 1e-30) - np.log(py + 1e-30)))))
-        out["max_abs"] = max(out["max_abs"], float(np.max(np.abs(x - y))))
-        top5.append(len(set(np.argsort(-x)[:5]) & set(np.argsort(-y)[:5])) / 5.0)
-        rows += 1
-        if int(np.argmax(x)) != int(np.argmax(y)):
-            out["first_divergence"] = r
-            break
-    out["rows"] = rows
-    if kls:
-        out["kl_mean"], out["kl_max"], out["top5"] = float(np.mean(kls)), float(np.max(kls)), float(np.mean(top5))
-    return out
+def referee_ok(score: dict) -> bool:
+    """The compiled engine is close enough to llama.cpp: a right graph, whatever its rounding."""
+    return score["kl_mean"] <= REF_KL_BAR and score["top1"] >= REF_TOP1
 
 
 def main() -> int:
@@ -179,7 +145,6 @@ def main() -> int:
     ap.add_argument("--model", type=pathlib.Path, required=True)
     ap.add_argument("--pack", type=pathlib.Path, required=True, help="the compiled engine's pack folder (built if empty)")
     ap.add_argument("--qfn", type=pathlib.Path, default=BUILD / "saguaro-qfn")
-    ap.add_argument("--q36", type=pathlib.Path, default=BUILD / "strata-q36")
     ap.add_argument("--gen", type=int, default=16)
     ap.add_argument("--lens", default="64,3000", help="prompt lengths (one past 2051 runs the QSA selection)")
     ap.add_argument("--vocab", type=int, default=248320)
@@ -189,8 +154,8 @@ def main() -> int:
     ap.add_argument("--work", type=pathlib.Path, default=None, help="where the logits go (default: a temp folder)")
     ap.add_argument("--dry-run", action="store_true", help="print the commands only")
     ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
-    ap.add_argument("--llama", type=pathlib.Path, default=None,
-                    help="llm_logits_dump (llama_xcheck.py's, CPU): judge both engines against llama.cpp")
+    ap.add_argument("--llama", type=pathlib.Path, required=True,
+                    help="llm_logits_dump (tools/llm_logits_dump.cpp, CPU): the referee")
     ap.add_argument("--repeat", action="store_true", help="run the compiled engine twice: the dumps must be bit-identical")
     ap.add_argument("--cpu-share", default="0.5", help="SAGUARO_PREFILL_CPU_SHARE for the compiled engine (pinned; 'auto' "
                     "follows timing and is not repeatable)")
@@ -203,7 +168,6 @@ def main() -> int:
     fresh = lambda: shutil.copyfile(a.expert_profile, a.run_profile)
     if not a.dry_run and not a.expert_profile.exists():
         sys.exit(f"crosscheck: no expert profile at {a.expert_profile} (the compiled engine's --spec needs one)")
-    env = dict(os.environ, SAGUARO_QWEN4_PATH="runtime")
     pack_cmd = [sys.executable, str(ROOT / "engines" / "qfn" / "tools" / "iq_pack.py"), "--gguf", str(a.model),
                 "--out", str(a.pack), "--compat-bf16"]
     if not (a.pack / "index.txt").exists():
@@ -219,46 +183,30 @@ def main() -> int:
     ok = True
     for n in [int(x) for x in a.lens.split(",") if x]:
         toks = ids(n, n)
-        q36_out, qfn_out = work / f"q36-{n}.f32", work / f"qfn-{n}.bin"
-        q36, qfn = commands(a, toks, q36_out, qfn_out)
+        qfn_out = work / f"qfn-{n}.bin"
+        qfn = commands(a, toks, qfn_out)
         why = qfn_args_problem(qfn, native_pack(a.pack))
         if why:
             print(f"the compiled command would be refused: {why}")
             return 2
         short = lambda c: shlex.join([x if len(x) < 120 else x[:60] + "...(" + str(x.count(",") + 1) + " ids)" for x in c])
-        print(f"== prompt {n} tokens\n  runtime:  SAGUARO_QWEN4_PATH=runtime {short(q36)}\n  compiled: {short(qfn)}")
+        print(f"== prompt {n} tokens\n  compiled: {short(qfn)}")
         if a.dry_run:
             continue
-        if q36_out.exists() and q36_out.stat().st_size > 0:
-            print(f"  runtime logits reused: {q36_out}")   # same ids (seeded by n), same model: a re-run skips the slow side
-        else:
-            subprocess.run(q36, check=True, env=env, stdout=subprocess.DEVNULL)
         qenv = dict(os.environ, SAGUARO_PREFILL_CPU_SHARE=a.cpu_share)
         fresh()
         subprocess.run(qfn, check=True, stdout=subprocess.DEVNULL, env=qenv)
-        r = load_q36(q36_out, a.vocab)
         c = load_qfn(qfn_out)[-a.gen:]   # the compiled dump starts at prompt position 0
-        res = compare(r, c)
-        # the first pick must agree; a later near-tie flip only ends the comparison (the contexts differ after it)
-        good = res["kl_mean"] <= KL_BAR and res["first_divergence"] != 0
-        print(f"  rows compared {res['rows']}, first differing pick {res['first_divergence']}, KL mean {res['kl_mean']:.5f} "
-              f"max {res['kl_max']:.5f}, max |dlogit| {res['max_abs']:.4f}, top-5 overlap {res['top5']:.3f} -> "
-              f"{'AGREE' if good else 'DIFFER'}{' (the referee decides)' if a.llama else ''}")
-        if a.llama:   # llama.cpp on the prompt + each engine's own picks: the rows at the generated positions
-            scores = {}
-            for name, rows in (("runtime", r), ("compiled", c)):
-                seq = toks + [int(t) for t in np.argmax(rows, axis=1)[:-1]]
-                l_out = work / f"llama-{name}-{n}.f32"
-                subprocess.run([str(a.llama), str(a.model), str(l_out)] + [str(t) for t in seq], check=True,
-                               env=dict(os.environ, CUDA_VISIBLE_DEVICES=""), stdout=subprocess.DEVNULL,
-                               stderr=subprocess.DEVNULL)
-                lr = np.fromfile(l_out, dtype="<f4").reshape(-1, a.vocab)[n - 1:n - 1 + len(rows)]
-                scores[name] = referee(lr, rows)
-                s = scores[name]
-                print(f"  llama.cpp vs {name:8s}: {s['rows']} rows, KL mean {s['kl_mean']:.5f} (first row {s['kl_first']:.5f}), "
-                      f"top-1 {s['top1']:.3f}")
-            good = referee_ok(scores["compiled"], scores["runtime"])
-            print(f"  the compiled engine is {'as close to' if good else 'FURTHER from'} llama.cpp as the runtime driver")
+        # llama.cpp on the prompt + the engine's own picks: its rows at the generated positions
+        seq = toks + [int(t) for t in np.argmax(c, axis=1)[:-1]]
+        l_out = work / f"llama-{n}.f32"
+        subprocess.run([str(a.llama), str(a.model), str(l_out)] + [str(t) for t in seq], check=True,
+                       env=dict(os.environ, CUDA_VISIBLE_DEVICES=""), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        lr = np.fromfile(l_out, dtype="<f4").reshape(-1, a.vocab)[n - 1:n - 1 + len(c)]
+        sc = referee(lr, c)
+        good = referee_ok(sc)
+        print(f"  llama.cpp vs compiled: {sc['rows']} rows, KL mean {sc['kl_mean']:.5f} (first row {sc['kl_first']:.5f}), "
+              f"top-1 {sc['top1']:.3f} -> {'AGREE' if good else 'DIFFER'} (bars KL <= {REF_KL_BAR}, top-1 >= {REF_TOP1})")
         if a.repeat:
             again = work / f"qfn-{n}-again.bin"
             i = qfn.index("--dump-logits")

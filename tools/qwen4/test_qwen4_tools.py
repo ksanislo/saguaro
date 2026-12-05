@@ -19,7 +19,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import crosscheck  # noqa: E402
 import make_synthetic as ms  # noqa: E402
-import readpipe_check as rpc  # noqa: E402
 
 # engines/qfn's reader under a name of its own: on sys.path as "gguf_reader" it shadowed tools/gguf_reader.py for
 # the rest of the suite (saguaro.incomplete's header_end)
@@ -79,35 +78,21 @@ class Synthetic(unittest.TestCase):
 
 
 class Crosscheck(unittest.TestCase):
-    def test_compare(self):
-        a = np.zeros((3, 10), np.float32)
-        a[:, 2] = 5.0
-        b = a.copy()
-        b[1, 3] = 0.01
-        r = crosscheck.compare(a, b)
-        self.assertEqual(r["rows"], 3)
-        self.assertIsNone(r["first_divergence"])
-        self.assertLess(r["kl_mean"], 1e-4)
-        b[2, 7] = 9.0
-        self.assertEqual(crosscheck.compare(a, b)["first_divergence"], 2)
-
     def test_referee(self):
         rng = np.random.default_rng(1)
         ref = rng.normal(size=(4, 50)).astype(np.float32)
         near = ref + 0.01 * rng.normal(size=ref.shape).astype(np.float32)
         far = ref + 1.0 * rng.normal(size=ref.shape).astype(np.float32)
-        rt, c_near, c_far = crosscheck.referee(ref, near), crosscheck.referee(ref, near), crosscheck.referee(ref, far)
-        self.assertEqual(rt["rows"], 4)
-        self.assertLess(rt["kl_mean"], 1e-3)
-        self.assertTrue(crosscheck.referee_ok(c_near, rt))
-        self.assertFalse(crosscheck.referee_ok(c_far, rt))
-        self.assertTrue(crosscheck.referee_ok(c_near, c_far))   # closer to llama.cpp than the runtime: a pass
+        c_near, c_far = crosscheck.referee(ref, near), crosscheck.referee(ref, far)
+        self.assertEqual(c_near["rows"], 4)
+        self.assertLess(c_near["kl_mean"], 1e-3)
+        self.assertTrue(crosscheck.referee_ok(c_near))
+        self.assertFalse(crosscheck.referee_ok(c_far))
 
     def test_compiled_command_is_pinned(self):
-        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), q36=pathlib.Path("q36"),
-                      qfn=pathlib.Path("qfn"), gen=4, pcie_frac=0.3, expert_profile=pathlib.Path("/w/prof.bin"),
+        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), qfn=pathlib.Path("qfn"), gen=4, pcie_frac=0.3, expert_profile=pathlib.Path("/w/prof.bin"),
                       run_profile=pathlib.Path("/w/prof-run.bin"))
-        _, qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("a"), pathlib.Path("b"))
+        qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("b"))
         self.assertEqual(qfn[qfn.index("--pcie-frac") + 1], "0.3")
         self.assertEqual(qfn[qfn.index("--adapt-swaps") + 1], "0")
         self.assertEqual(qfn[qfn.index("--expert-profile") + 1], "/w/prof-run.bin")
@@ -115,13 +100,11 @@ class Crosscheck(unittest.TestCase):
     def test_dry_run(self):
         out = io.StringIO()
         argv = ["crosscheck.py", "--model", "/m/x.gguf", "--pack", "/nonexistent/pack", "--dry-run", "--lens", "8,2100",
-                "--mtp"]
+                "--mtp", "--llama", "/l/llm_logits_dump"]
         with mock.patch.object(sys, "argv", argv), redirect_stdout(out):
             self.assertEqual(crosscheck.main(), 0)
         s = out.getvalue()
         self.assertIn("iq_pack.py", s)
-        self.assertIn("SAGUARO_QWEN4_PATH=runtime", s)
-        self.assertIn("--dump-full-logits", s)
         self.assertIn("--dump-logits", s)
         self.assertIn("2100 ids", s)
         self.assertIn("mtp_from_gguf.py", s)
@@ -135,9 +118,8 @@ class EngineRule(unittest.TestCase):
         self.assertIn("(o.prefill_chunk <= 0 && o.tokens.size() > 1)) {", src)
 
     def test_the_commands_pass_it(self):
-        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), q36=pathlib.Path("q36"),
-                      qfn=pathlib.Path("qfn"), gen=4)
-        _, qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("a"), pathlib.Path("b"))
+        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), qfn=pathlib.Path("qfn"), gen=4)
+        qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("b"))
         self.assertEqual(crosscheck.qfn_args_problem(qfn, True), "")
         bare = [x for x in qfn]
         i = bare.index("--spec")
@@ -149,28 +131,3 @@ class EngineRule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ReadpipeBeside(unittest.TestCase):
-    """readpipe_check's beside baseline: the slots' steady speed, not the first tokens after the admissions."""
-
-    def test_waits_for_warm_slots_and_a_full_window(self):
-        # three slots from t=10 at 40 tok/s each
-        times = {s: [10.0 + i / 40.0 for i in range(1, 2001)] for s in range(3)}
-        self.assertIsNone(rpc.steady_rate(times, 10.0, 64, 8.0, 12.0))   # (warm at 11.6: no whole window yet)
-        rate, lo = rpc.steady_rate(times, 10.0, 64, 8.0, 20.0)
-        self.assertAlmostEqual(lo, 12.0)
-        self.assertAlmostEqual(rate, 40.0, delta=0.2)
-
-    def test_old_baseline_shape(self):
-        # 20 tokens a slot within 0.5 s: the old 5 s window gave ~4 tok/s; the steady rule waits instead
-        times = {s: [10.0 + i * 0.025 for i in range(1, 21)] for s in range(3)}
-        self.assertIsNone(rpc.steady_rate(times, 10.0, 64, 8.0, 10.6))
-
-    def test_first_diff(self):
-        self.assertIsNone(rpc.first_diff([1, 2, 3], [1, 2, 3, 4]))
-        self.assertEqual(rpc.first_diff([1, 2, 3], [1, 5, 3]), 1)
-
-    def test_arms(self):
-        self.assertEqual(rpc.OLD["SAGUARO_Q36_READ_BESIDE"], "0")
-        self.assertEqual(rpc.BESIDE_ARMS["between"][1], {"SAGUARO_Q36_READ_BESIDE": "0"})

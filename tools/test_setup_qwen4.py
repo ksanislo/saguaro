@@ -134,21 +134,6 @@ class Fit(unittest.TestCase):
         self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "vram")  # (--split-gpus 2)
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
-    def test_moe_cards(self):
-        """Matching cards: all of them (clocks locked, more T4s never lost: 2 T4 46.1 / 4 T4 47.8 tok/s).  Mixed cards:
-        the fewest that hold every expert - the best card alone where it holds them; else the most VRAM."""
-        t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
-        numa = lambda g: g["index"] // 2   # noqa: E731
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1, 2, 3])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", t4[:2], numa)], [0, 1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
-        p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", p40)], [1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", p40)], [1, 0])   # (mixed cards)
-        self.assertIn("on 2 GPUs", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("computed on the CPU", F.split_line("35b-a3b", "q8_0", t4[:2]))
-
     def test_engram_table_is_ram_not_vram(self):
         """The n-gram table never costs VRAM; short of RAM it is read from the SSD on demand (still runs)."""
         a, b = F.fit("35b-a3b", "ud-q4_k_xl", [24.0], 96), F.fit("35b-a3b", "ud-q6_k_xl", [24.0], 96)
@@ -428,18 +413,18 @@ class Bench(unittest.TestCase):
                  "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
         self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2]])
 
-    def test_calibrate_has_nothing_to_tune(self):
-        # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
+    def test_calibrate_routes_to_qfns_own(self):
+        # the compiled engine is QFN's: --calibrate runs QFN's hardware tuning and its drafter's on/off check, and
+        # --speed-calibration the drafter check - as for a Flash-Next config (the runtime path's skip is gone)
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "saguaro-qwen4.json"
             p.write_text(json.dumps(self.CFG), encoding="utf-8")
-            with mock.patch.object(maya, "qfn_calibrate_config", side_effect=AssertionError("QFN's tuning")), \
-                 mock.patch.object(maya, "qfn_draft_calibration", side_effect=AssertionError("Lamina")), \
-                 mock.patch.object(maya, "ok") as said, mock.patch.object(maya, "warn") as warned:
-                self.assertFalse(maya.calibrate_config(p))
-                self.assertFalse(maya.speed_calibration(p))
-        self.assertIn("nothing to tune", said.call_args[0][0])
-        self.assertIn("no speed calibration", warned.call_args[0][0])
+            with mock.patch.object(maya, "qfn_calibrate_config", return_value=True) as qfn, \
+                 mock.patch.object(maya, "qfn_draft_calibration", return_value=True) as draft:
+                self.assertTrue(maya.calibrate_config(p))
+                self.assertTrue(maya.speed_calibration(p))
+        self.assertTrue(qfn.called)
+        self.assertTrue(draft.called)
 
 
 class Context(unittest.TestCase):

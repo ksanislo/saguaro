@@ -64,6 +64,8 @@ class Naming(unittest.TestCase):
         e = object.__new__(cls)
         e.spawn, e.ready_words = ("/s/saguaro-qfn", []), ("stop",)   # QFN keeps it without the word
         self.assertTrue(e.keeps_stopped_read)
+        e.spawn = ("/s/saguaro-qfn-qwen4", [])                         # (QFN's engine compiled for Qwen4: the same keep)
+        self.assertTrue(e.keeps_stopped_read)
         e.spawn, e.ready_words = ("/s/saguaro-qwen4-metal", []), ("stop", "pause", "keepread")
         self.assertTrue(e.keeps_stopped_read)
         e.ready_words = ("stop",)                                     # another engine that does not say it: the read runs on
