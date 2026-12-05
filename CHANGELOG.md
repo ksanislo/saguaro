@@ -132,8 +132,12 @@ and keeps displaced conversations in RAM; Inkling drafts on the Mac; prices for 
   conversation read back in 8 s while 4 chats kept writing; before, everything stopped for 8-36 s).
 - **Displaced conversations park in RAM** with a budget from the RAM free after the load (was a fixed share taken once), and come
   back from RAM fast: 110K tokens in 0.44 s (1.2.13: 1.9 s) - pooled pinned memory, copies on several threads.
-- **The saved-conversation folder follows the disk:** `--session-dir-gib auto` (the default) = the folder + the free disk less 16 GB,
-  re-read at each save; a set size is held to; `--session-dir-no-reserve` lets a disk given over to saves fill completely.
+- **The saved-conversation folder holds its cap and leaves the disk 16 GB free** (Qwen4 and Qwen3.8-Flash-Next): the cap
+  (`--session-dir-gib`, 64; `auto`: none set) counts what the folder really takes on disk - every file in it - and is held
+  under the folder + the free disk less 16 GB, re-read at each save; the least recently used conversations go before a save
+  would cross it, never one a chat still holds. Before, files that were not the engine's own (the old Qwen4 driver's saves,
+  now deleted at start) went uncounted: 16 agents filled a 1.9 TB disk to 4 GB free in two hours and every save failed.
+  `--session-dir-no-reserve` lets a disk given over to saves fill completely.
 - **The engine ends at once after its saves** when the server stops it (it waited out the server's grace and was killed - every
   Qwen4 unload or model switch took up to 20 s longer).
 - **The setup gives several conversations at once by default** (8 with 192 GB RAM or more, 4 with 64 GB, 2 below; 1.2.13 wrote 1 -

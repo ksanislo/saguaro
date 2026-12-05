@@ -662,6 +662,10 @@ bool save_core(const std::string& path, const SavedConversation& image, const st
     const uint64_t commit_off = (data_end + 7) / 8 * 8;
     const uint64_t file_end = commit_off + meta.size();
     const uint64_t to_write = file_end - start;
+    if (options.room) {
+        std::string why;
+        if (!options.room(to_write, why)) return fail(SessionError::storage, why);
+    }
     {
         uint64_t avail = 0;
         if (free_bytes(path, avail) && (avail < options.min_free_bytes || to_write > avail - options.min_free_bytes))

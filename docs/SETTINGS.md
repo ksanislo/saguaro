@@ -2374,6 +2374,10 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--conversation-cache-min-free-mib N` | 2560 | the RAM floor kept under MemAvailable and the cgroup limit when parking, saving or restoring |
 | `--memory-limit-mib N` | 0: none | the RAM this engine's container may use when it cannot see its cgroup limit (parking keeps its floor under it) |
 | `--session-dir DIR` | unset | keep the parked conversations on disk too, one file each, written in the background 2 s after parking and appended to as the conversation grows; read back when a request continues one |
+| `--session-dir-gib N\|auto` | 64 | the folder's size cap, on what it takes on disk (every file in it); held under the folder + the disk's free space less 16 GB kept free, re-read at each save (the log's `session dir: cap` line says what it came from); `auto`: no set size, the disk alone decides. The least recently used conversations go before a save that would cross it; one being read or written, or still held by a chat, never goes - a save that does not fit without it is skipped |
+| `--session-dir-no-reserve` | off | keep nothing free on the disk for the cap above (a disk given over to saves); `--session-min-free-mib` (4096) still guards each write |
+| `--session-dir-files N` | 64 | the folder's file count cap |
+| `--session-dir-days N` | 7 | a file not written or resumed for N days goes |
 | `--batch N` / `--slots N` | 0: off (the server writes `"parallel"` as `--batch`) | up to N requests decode together in batch slots, each slot a full session on its own; `--batch-mtp`: each slot also verifies one MTP proposal per window; `--batch-groups G`: the slots in G groups pipelined through the split's GPUs |
 | `--vram-elastic` | off (the server writes `"vram_elastic"`) | the expert cache in segments (`--vram-segment-mib`, 512), so `POST /v1/vram` can give VRAM to other programs between requests and take it back |
 | `--peer-device N` | unset | a second GPU as an adaptive expert-cache tier over P2P (it also computes its experts' prompt rows); not with `--layer-split` |

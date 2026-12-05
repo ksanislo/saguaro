@@ -9,7 +9,12 @@
 #include <filesystem>
 #include <random>
 #include <system_error>
+#include <unordered_map>
 #include <utility>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -46,6 +51,20 @@ SessionPeek peek_of(const SavedConversation& image, uint64_t bytes) {
     return p;
 }
 
+// what a file takes on the disk: its allocated blocks (a sparse or preallocated file counts as it is)
+uint64_t on_disk_bytes(const fs::path& p) {
+#ifndef _WIN32
+    struct stat st {};
+    if (::stat(p.c_str(), &st) == 0) return (uint64_t) st.st_blocks * 512u;
+#endif
+    std::error_code ec;
+    const uint64_t n = (uint64_t) fs::file_size(p, ec);
+    return ec ? 0 : n;
+}
+
+// the removed q36 runtime's saves (1.2.x Qwen4-35B-A3B, "q36-<hex>.q36log") in the same folder: nothing reads them
+constexpr const char* kQ36LogExt = ".q36log";
+
 std::string random_name(const char* ext = ".session") {
     std::random_device rd;
     const uint64_t v = (uint64_t) rd() << 32 ^ rd();
@@ -55,6 +74,40 @@ std::string random_name(const char* ext = ".session") {
 }
 
 } // namespace
+
+std::string SessionDirCap::why() const {
+    char b[360];
+    const double G = 1e9;
+    if (!disk)
+        std::snprintf(b, sizeof b, "%.1f GB (%s; the disk's free space unknown)", (double) bytes / G,
+                      fixed ? "--session-dir-gib" : "the default");
+    else
+        std::snprintf(b, sizeof b, "%.1f GB = %s%.1f GB free on disk + %.1f GB in the folder - %.1f GB kept free "
+                      "(%s; %.1f GB disk)%s", (double) bytes / G, fixed && bytes == fixed ? "--session-dir-gib; disk: " : "",
+                      (double) free / G, (double) folder / G, (double) keep / G,
+                      keep ? "the reserve" : "--session-dir-no-reserve", (double) total / G,
+                      fixed && bytes < fixed ? " (under --session-dir-gib)" : "");
+    return b;
+}
+
+SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes,
+                              uint64_t folder_bytes, uint64_t keep_bytes) {
+    SessionDirCap c;
+    c.fixed = fixed_bytes;
+    c.disk = have_disk;
+    c.free = free_bytes;
+    c.total = total_bytes;
+    c.folder = folder_bytes;
+    if (!have_disk) {
+        c.bytes = fixed_bytes ? fixed_bytes : 64ull << 30;
+        return c;
+    }
+    c.keep = keep_bytes;
+    const uint64_t room = free_bytes + folder_bytes;
+    const uint64_t disk = room > c.keep ? room - c.keep : 0;   // (keep 0: the whole disk may fill)
+    c.bytes = fixed_bytes ? std::min(fixed_bytes, disk) : disk;
+    return c;
+}
 
 SessionDir::SessionDir(Options o) : o_(std::move(o)) {}
 
@@ -90,6 +143,15 @@ void SessionDir::open() {
     fs::create_directories(o_.dir, ec);
     std::vector<std::pair<fs::file_time_type, Entry>> found;
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
+        if (de.is_regular_file() && de.path().extension() == kQ36LogExt) {
+            const uint64_t sz = on_disk_bytes(de.path());
+            std::error_code rc;
+            fs::remove(de.path(), rc);
+            say("drop " + de.path().string() + " (a save of the removed q36 runtime: nothing reads it)");
+            std::lock_guard<std::mutex> lk(mu_);
+            note_locked("deleted", 0, rc ? 0 : sz, 0, "foreign");
+            continue;
+        }
         const bool log = de.path().extension() == kSessionLogExt;
         if (!de.is_regular_file() || (de.path().extension() != ".session" && !log)) continue;
         if (log && !session_log_supported()) continue;   // (not this build's to judge)
@@ -119,9 +181,12 @@ void SessionDir::open() {
         entries_.push_back(std::move(f.second));
     }
     enforce_caps_locked();
+    const Usage u = usage_locked();
     uint64_t total = 0;
-    for (const auto& e : entries_) total += e.peek.bytes;
+    for (uint64_t b : u.entry) total += b;
     say(std::to_string(entries_.size()) + " conversation file(s), " + std::to_string(total >> 20) + " MiB in " + o_.dir);
+    if (u.total > total)
+        say(std::to_string((u.total - total) >> 20) + " MiB of other files in the folder count toward its cap");
     state_locked();   // first: the server's "opened" line names the count from it
     note_locked("opened", 0, total, 0, "start");
     writer_ = std::thread([this] { writer_loop(); });
@@ -276,9 +341,23 @@ size_t SessionDir::files() const {
 
 uint64_t SessionDir::bytes() const {
     std::lock_guard<std::mutex> lk(mu_);
-    uint64_t n = 0;
-    for (const auto& e : entries_) n += e.peek.bytes;
-    return n;
+    return usage_locked().total;
+}
+
+uint64_t SessionDir::cap_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return cap_bytes_;
+}
+
+SessionWriteOptions SessionDir::write_options() {
+    SessionWriteOptions wo;
+    wo.min_free_bytes = o_.min_free_bytes;
+    // the folder makes room under its cap before anything is written (the write's own file is in use: it stays)
+    wo.room = [this](uint64_t bytes, std::string& why) {
+        std::lock_guard<std::mutex> lk(mu_);
+        return make_room_locked(bytes, &why);
+    };
+    return wo;
 }
 
 void SessionDir::writer_loop() {
@@ -323,9 +402,8 @@ void SessionDir::writer_loop() {
         if (path.empty()) path = (fs::path(o_.dir) / random_name(use_log ? kSessionLogExt : ".session")).string();
         lk.unlock();
 
-        SessionWriteOptions wo;
+        SessionWriteOptions wo = write_options();
         wo.deepest_checkpoint_only = true;
-        wo.min_free_bytes = o_.min_free_bytes;
         wo.progress = [this](uint64_t, uint64_t) {
             write_blocking_.store(0, std::memory_order_relaxed);
             write_moved_.fetch_add(1, std::memory_order_relaxed);
@@ -372,6 +450,10 @@ void SessionDir::write_turn(SessionTurnJob job) {
     if (!job.turn || !job.track || job.turn->meta.live.ids.empty()) return;
     {
         std::lock_guard<std::mutex> lk(mu_);
+        // (its place's file stays while the place holds the conversation: the caller drops the track when it changes)
+        tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const auto& w) { return w.expired(); }), tracks_.end());
+        if (std::none_of(tracks_.begin(), tracks_.end(), [&](const auto& w) { return w.lock() == job.track; }))
+            tracks_.push_back(job.track);
         turn_jobs_.push_back(std::move(job));
     }
     cv_.notify_all();
@@ -417,9 +499,8 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
     lk.unlock();
-    SessionWriteOptions wo;
+    SessionWriteOptions wo = write_options();
     wo.deepest_checkpoint_only = true;
-    wo.min_free_bytes = o_.min_free_bytes;
     wo.progress = [this](uint64_t, uint64_t) { if (o_.write_block) o_.write_block(); };
     SessionLogStats ls;
     std::string err;
@@ -430,8 +511,8 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     lk.lock();
     turn_busy_ = false;
     if (ok) {
+        j.track->path = path;   // (first: the caps that run as it is indexed keep a live conversation's file)
         add_written_locked(path, meta, (size_t) ls.file_bytes, ms / 1000.0, nullptr, nullptr, nullptr, &ls);
-        j.track->path = path;
         j.track->commit = ls.commit;
         j.track->written_seq = j.seq;
         j.track->saved_tokens = (int64_t) meta.live.ids.size();
@@ -511,8 +592,7 @@ bool SessionDir::write_now(const SavedConversation& meta, const std::vector<Sess
                            const std::vector<std::vector<SessionKvSource>>& stage_kv, size_t& bytes, std::string& error,
                            const std::vector<ConversationCheckpoint>* chain) {
     const std::string path = (fs::path(o_.dir) / random_name()).string();
-    SessionWriteOptions wo;
-    wo.min_free_bytes = o_.min_free_bytes;
+    SessionWriteOptions wo = write_options();
     SessionStatus st;
     const auto t0 = std::chrono::steady_clock::now();
     const bool ok = meta.stage_images.empty() ? session_file_write(path, meta, kv, id_of(meta), bytes, error, wo, &st)
@@ -796,10 +876,9 @@ void SessionDir::state_locked() {
     std::vector<const Entry*> order;
     for (const auto& e : entries_) order.push_back(&e);
     std::sort(order.begin(), order.end(), [](const Entry* a, const Entry* b) { return a->seq > b->seq; });
-    uint64_t total = 0;
-    for (const auto& e : entries_) total += e.peek.bytes;
+    const uint64_t total = usage_locked().total;   // (the folder on disk)
     std::string j = "sess_json={\"files\":" + std::to_string(entries_.size()) + ",\"bytes\":" + std::to_string(total) +
-                    ",\"max_bytes\":" + std::to_string(o_.max_bytes) + ",\"max_files\":" + std::to_string(o_.max_files) +
+                    ",\"max_bytes\":" + std::to_string(cap_bytes_ ? cap_bytes_ : o_.max_bytes) + ",\"max_files\":" + std::to_string(o_.max_files) +
                     ",\"max_age_days\":" + std::to_string(o_.max_age.count() / 24) + ",\"conversations\":[";
     for (size_t i = 0; i < order.size(); ++i) {
         const Entry& e = *order[i];
@@ -825,23 +904,101 @@ void SessionDir::touch_locked(Entry& e) {
     fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);   // recency survives a restart
 }
 
+SessionDir::Usage SessionDir::usage_locked() const {
+    Usage u;
+    std::unordered_map<std::string, uint64_t> by_name;
+    std::error_code ec;
+    for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
+        std::error_code fc;
+        if (!de.is_regular_file(fc)) continue;
+        const uint64_t n = on_disk_bytes(de.path());
+        u.total += n;
+        by_name[de.path().filename().string()] = n;
+    }
+    u.entry.reserve(entries_.size());
+    for (const Entry& e : entries_) {
+        const auto it = by_name.find(fs::path(e.path).filename().string());
+        u.entry.push_back(it != by_name.end() ? it->second : 0);
+    }
+    return u;
+}
+
+uint64_t SessionDir::cap_locked(uint64_t folder) {
+    uint64_t free = 0, total = 0;
+    bool have = false;
+    if (o_.disk_space) {
+        have = o_.disk_space(free, total);
+    } else {
+        std::error_code ec;
+        const fs::space_info si = fs::space(o_.dir, ec);
+        have = !ec && si.capacity != (uintmax_t) -1 && si.available != (uintmax_t) -1;
+        free = (uint64_t) si.available;
+        total = (uint64_t) si.capacity;
+    }
+    const SessionDirCap c = session_dir_cap(o_.max_bytes, have, free, total, folder, o_.keep_free_bytes);
+    // said at the start, and when it moves by more than 1 GB
+    if (!cap_said_ || (cap_bytes_ > c.bytes ? cap_bytes_ - c.bytes : c.bytes - cap_bytes_) > 1000000000ull) {
+        say("cap " + c.why());
+        cap_said_ = true;
+    }
+    cap_bytes_ = c.bytes;
+    return cap_bytes_;
+}
+
+bool SessionDir::evictable_locked(size_t i) const {
+    const Entry& e = entries_[i];
+    if (e.state != State::idle) return false;   // being read, preloaded for the cache, or written
+    for (const auto& w : tracks_)               // a live conversation's own file (its turn saves extend it)
+        if (const auto t = w.lock(); t && !t->path.empty() && t->path == e.path) return false;
+    return true;
+}
+
+bool SessionDir::make_room_locked(uint64_t need, std::string* why) {
+    tracks_.erase(std::remove_if(tracks_.begin(), tracks_.end(), [](const auto& w) { return w.expired(); }), tracks_.end());
+    Usage u = usage_locked();
+    const uint64_t cap = cap_locked(u.total);
+    uint64_t used = u.total;
+    size_t dropped = 0;
+    const auto over = [&] { return need > cap || used > cap - need; };
+    // a write that would not fit even with every file that may go gone evicts nothing: it is refused
+    uint64_t kept = used;
+    for (size_t i = 0; i < entries_.size(); ++i)
+        if (evictable_locked(i)) kept -= std::min(kept, u.entry[i]);
+    const bool fits = need <= cap && kept <= cap - need;
+    while (fits && over()) {
+        size_t oldest = entries_.size();
+        for (size_t i = 0; i < entries_.size(); ++i)
+            if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
+        if (oldest == entries_.size()) break;   // the rest is in use (or not ours)
+        used -= std::min(used, u.entry[oldest]);
+        u.entry.erase(u.entry.begin() + (std::ptrdiff_t) oldest);
+        drop_entry_locked(oldest, "least recently used, over the folder's cap");
+        ++dropped;
+    }
+    if (dropped) state_locked();
+    if (!over()) return true;
+    if (why != nullptr)
+        *why = "the session folder's cap (" + std::to_string(cap >> 20) + " MiB) would be crossed: " +
+               std::to_string(need >> 20) + " MiB to write, " + std::to_string(kept >> 20) +
+               " MiB in the folder that cannot go now (in use, or not conversation files)";
+    return false;
+}
+
 void SessionDir::enforce_caps_locked() {
     const auto cutoff = std::chrono::system_clock::now() - o_.max_age;
     for (size_t i = 0; i < entries_.size();) {
-        if (entries_[i].state == State::idle && entries_[i].used < cutoff) drop_entry_locked(i, "not used for the folder's age limit");
+        if (evictable_locked(i) && entries_[i].used < cutoff) drop_entry_locked(i, "not used for the folder's age limit");
         else ++i;
     }
+    // the count cap (a safety net), then the size cap on what the folder really takes on the disk
     for (;;) {
-        uint64_t total = 0;
-        for (const auto& e : entries_) total += e.peek.bytes;
-        if (entries_.size() <= o_.max_files && total <= o_.max_bytes) return;
         size_t oldest = entries_.size();
         for (size_t i = 0; i < entries_.size(); ++i)
-            if (entries_[i].state == State::idle && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq))
-                oldest = i;
-        if (oldest == entries_.size()) return;   // everything left is being read: next time
+            if (evictable_locked(i) && (oldest == entries_.size() || entries_[i].seq < entries_[oldest].seq)) oldest = i;
+        if (entries_.size() <= o_.max_files || oldest == entries_.size()) break;
         drop_entry_locked(oldest, "least recently used, over the folder's cap");
     }
+    make_room_locked(0, nullptr);
 }
 
 } // namespace strata::core

@@ -40,6 +40,18 @@ struct SessionTurnJob {
     std::string label;                      // "main", "slot 3"
 };
 
+// The folder's size cap as it stands now: the cap set (--session-dir-gib; 0: none) held under what the disk can give -
+// the folder's own bytes plus the disk's free space, less `keep` bytes kept free (kDirKeepFree; --session-dir-no-reserve:
+// 0): a disk with less free than that keeps nothing in the folder.  Without the disk's figures: the cap set, or 64 GiB.
+struct SessionDirCap {
+    uint64_t bytes = 0, fixed = 0, free = 0, total = 0, folder = 0, keep = 0;
+    bool disk = false;
+    std::string why() const;   // the log's "cap" line
+};
+constexpr uint64_t kDirKeepFree = 16000000000ull;   // what the disk keeps free by default (16 GB)
+SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes,
+                              uint64_t folder_bytes, uint64_t keep_bytes = kDirKeepFree);
+
 class SessionDir {
 public:
     struct Options {
@@ -48,10 +60,17 @@ public:
         // SAGUARO_YARN_ELASTIC: the identity of a conversation at the YaRN level (config 0: none); its files read as such
         SessionFileIdentity id_yarn;
         SessionReadLimits limits;              // this runtime's bounds (its stages included); admit = RAM preflight
-        // the least recently used files go first when the folder is over max_bytes (or, a safety net, max_files);
-        // a file not written or resumed for max_age goes in any case
+        // the least recently used files go first when the folder is over its cap (or, a safety net, max_files) - and
+        // before a write that would cross it; a file not written or resumed for max_age goes in any case.  The cap is
+        // on the folder's real size on disk (every file in it, allocated blocks): session_dir_cap(max_bytes, the disk's
+        // free space, keep_free_bytes), re-read at each write.  Never a file being read or written, nor one a live
+        // conversation's turn saves go to (a SessionTurnTrack still held): a write that would not fit without them
+        // is refused.
         size_t max_files = 64;
-        uint64_t max_bytes = 64ull << 30;
+        uint64_t max_bytes = 64ull << 30;      // 0: the disk alone decides
+        uint64_t keep_free_bytes = kDirKeepFree;
+        // the disk's free and total bytes (tests); unset: the folder's file system
+        std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
         std::chrono::hours max_age{24 * 7};
         uint64_t preload_bytes = 0;            // the background preload stops before this many bytes (0: no preload)
         size_t preload_files = 0;
@@ -132,7 +151,8 @@ public:
     // What is on disk stays what the last turn left; the next turn save of a dropped one is written whole.
     void drop_queued();
     size_t files() const;
-    uint64_t bytes() const;
+    uint64_t bytes() const;                    // the folder's size on disk, every file in it
+    uint64_t cap_bytes() const;                // its cap as last evaluated
 
     // Exposed for tests: does `newer` supersede `older` (the same conversation, further on)?
     static bool supersedes(const ConversationCheckpoint& newer_live, const std::vector<ConversationCheckpoint>& newer_chain,
@@ -175,7 +195,18 @@ private:
     void touch_locked(Entry& e);
     void note_locked(const char* what, uint64_t tokens, uint64_t bytes, double ms, const char* why);
     void state_locked();
+    // the folder's size on disk: every regular file in it (temporary and foreign files too), and each entry's part
+    struct Usage {
+        uint64_t total = 0;
+        std::vector<uint64_t> entry;           // entries_[i]'s file
+    };
+    Usage usage_locked() const;
+    uint64_t cap_locked(uint64_t folder);
+    bool evictable_locked(size_t i) const;
+    // evict the least recently used files until the folder plus `need` bytes fits its cap: false when it does not
+    bool make_room_locked(uint64_t need, std::string* why);
     void enforce_caps_locked();
+    SessionWriteOptions write_options();       // the writes' common options (the free-space floor, make_room)
     int64_t match_image(const SavedConversation& s, const std::vector<int32_t>& ids,
                         const std::vector<ConversationImageKey>& imgs, bool cvec) const;
     void wait_write_locked(std::unique_lock<std::mutex>& lk, const SavedConversation* image, const char* what);
@@ -192,6 +223,9 @@ private:
     std::vector<Entry> entries_;
     std::deque<Job> jobs_;
     std::deque<SessionTurnJob> turn_jobs_;
+    std::vector<std::weak_ptr<SessionTurnTrack>> tracks_;   // the live conversations' tracks: their files stay
+    uint64_t cap_bytes_ = 0;
+    bool cap_said_ = false;
     bool turn_busy_ = false;
     void turn_write(std::unique_lock<std::mutex>& lk);
     std::vector<Ready> ready_;

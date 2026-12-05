@@ -147,6 +147,10 @@ struct SessionWriteOptions {
     // the free-space PREFLIGHT: refused when the disk has less than the new file plus this many bytes free before the
     // write starts.  Not a reservation: other writers can take the space afterwards.
     uint64_t min_free_bytes = 0;
+    // asked once before anything is written, with the bytes the write puts on the disk (a new or rewritten file whole,
+    // an append its new part): false refuses the write (a storage error, `why` its reason).  --session-dir: the
+    // folder makes room under its cap here (session_dir.cpp)
+    std::function<bool(uint64_t bytes, std::string& why)> room;
     bool durable = true;            // flush the file before the rename and (POSIX) the folder after it
     // write only the checkpoints a file carries (session_checkpoint_indexes: the deepest one by token count, or with
     // SAGUARO_CKPT_SPREAD on the spread set), and the same ones of every stage image; none when the stages'

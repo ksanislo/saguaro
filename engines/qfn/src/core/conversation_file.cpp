@@ -1144,6 +1144,14 @@ bool write_impl(const std::string& path, const SavedConversation& image, const s
     }
     const uint64_t payload = sizing.n, total = kHeader + payload + kTrailer;
     st.error = SessionError::io;
+    if (opt.room) {
+        std::string why;
+        if (!opt.room(total, why)) {
+            st.error = SessionError::storage;
+            error = "session file: " + why;
+            return false;
+        }
+    }
     if (opt.min_free_bytes) {
         uint64_t avail = 0;
         if (!free_space(path, avail)) { error = "session file: cannot read the free disk space for " + path; return false; }
