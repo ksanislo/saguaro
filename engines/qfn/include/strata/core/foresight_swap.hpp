@@ -20,6 +20,9 @@
 // router-based predictions, the host guess of the next layers' experts (the conversation's recent picks and the profile's
 // heat) feeds predict during the decode step, and the counters (bytes copied, bytes served, hits on guessed slots) say
 // whether the idle link did carry anything.  Without that switch the ring and its rules are exactly what they were.
+// X2b (the card test) adds to the accounting, not to the rules: a hit taken for an expert the CPU lane would have
+// computed counts on `cpu_hits`, a slot reused before anything read its fill counts on `wasted`, and the per-request
+// line grows those two plus (with the caller's token count) the per-token hit / wasted-copy figures.
 //
 // Switches: SAGUARO_FS_SLOTS (per layer and card), SAGUARO_FS_BUDGET (copies per card per finished window, default 32),
 // SAGUARO_FS_ADMIT (misses within the last 4 windows before an expert is copied, default 1), SAGUARO_FS_DEPTH,
@@ -46,6 +49,7 @@ struct ForesightSwap {
         bool ready = false;                  ///< the copy has landed (dispatch thread only)
         bool loading = false;                ///< a copy is assigned and not yet seen landed (dispatch thread only)
         bool by_guess = false;               ///< this slot's copy came from a prediction, not from a miss (X2's counters)
+        bool served = false;                 ///< a plan has read this fill (X2b: a reuse of an unserved fill is a wasted copy)
         std::atomic<bool> issued{false};     ///< the filler has queued the copy and recorded `ev`
         uint64_t last_ref = 0;               ///< finished-window count when a plan last pointed here
         unsigned long long dptr = 0;         ///< the slot's device address
@@ -72,6 +76,10 @@ struct ForesightSwap {
     uint64_t hits = 0, copies = 0, busy = 0, over_budget = 0, pending = 0, predicted = 0;   // (under smu_)
     // X2: the same accounting in bytes, and the hits the guesses earned (under smu_)
     uint64_t copy_bytes = 0, served_bytes = 0, guess_hits = 0, predicted_bytes = 0;
+    // X2b: of all the served hits, the ones whose expert the CPU lane would have computed without the ring
+    // (the dispatch classifies: the full-miss ordering against the window's PCIe share), and the copies that
+    // landed and were never read when their slot got reused (wasted copies - the card run's guess quality)
+    uint64_t cpu_hits = 0, wasted = 0;
     bool verify = false;                     ///< SAGUARO_FS_VERIFY=1: read every landed slot back and compare (slow, tests)
     uint64_t verify_ok = 0, verify_bad = 0;
     uint64_t dropped = 0;                    ///< slots dropped because an exchange moved their expert's bytes (under smu_)
@@ -85,7 +93,9 @@ struct ForesightSwap {
     ~ForesightSwap();
 
     /// The pool, for a routed expert that is not in the cache: true and its device address when a landed slot holds it.
-    bool take(int64_t layer, int32_t expert, unsigned long long& ptr);
+    /// `cpu_lane` (X2b, the dispatch's classification): the window's plan would have left this expert to the CPU
+    /// lane without the ring (not to the PCIe share) - such a hit saved CPU work and counts on `cpu_hits`.
+    bool take(int64_t layer, int32_t expert, unsigned long long& ptr, bool cpu_lane = false);
     /// The pool, for an expert the CPU computes now: maybe copy it into a slot of its layer for the next windows.
     void note_miss(ExpertSource* src, int64_t layer, int32_t expert);
     /// The router look-ahead (any thread) and X2's guess (SAGUARO_QFN_PREFETCH, see qfn_prefetch.hpp), for an expert
@@ -104,6 +114,8 @@ struct ForesightSwap {
     /// first) and no copy of it is issued until `unhold`, when its bytes sit at their new place.  Any thread.
     void hold(int64_t layer, int32_t expert);
     void unhold(int64_t layer, int32_t expert);
+    /// The engine log's per-request line (start-up totals; the serve loop pairs it with a per-request snapshot
+    /// when it wants this request's own per-token figures - X2b).
     std::string report() const;
 
 private:

@@ -12492,10 +12492,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     pf->rank = env_i("SAGUARO_QFN_PF_RANK", 6, 1, 64);
                     pf->recent_win = env_i("SAGUARO_QFN_PF_RECENT", 8, 1, 100000);
                     pf->log_windows = (uint64_t) env_i("SAGUARO_QFN_PF_LOG", 256, 0, 1 << 28);
+                    // X2b (the lane plan): a single card guesses from its CPU lane's own plan (recents of the
+                    // lane's misses, no heat); a layer split keeps X2's rule.  SAGUARO_QFN_PF_LANE=0/=1 forces;
+                    // the dispatch still stands the lane rule down when a peer or helper card joins.
+                    const char* lpe = std::getenv("SAGUARO_QFN_PF_LANE");
+                    pf->lane_plan = lpe != nullptr ? (std::atoi(lpe) != 0 ? 1 : 0) : (multi_gpu ? 0 : 1);
                     pf->set_profile(profile);   // heat; empty without --expert-profile: the guesses ride on recents alone
                     drive.d.pf = pf.get();
-                    std::printf("INFO qfn_prefetch=1 pf_ring=%d pf_ahead=%d pf_max=%d pf_rank=%d pf_recent=%d\n",
-                                fs_swap->slots, pf->ahead, pf->max_ask, pf->rank, pf->recent_win);
+                    std::printf("INFO qfn_prefetch=1 pf_ring=%d pf_ahead=%d pf_max=%d pf_rank=%d pf_recent=%d pf_lane=%d\n",
+                                fs_swap->slots, pf->ahead, pf->max_ask, pf->rank, pf->recent_win, pf->lane_plan);
                     std::fflush(stdout);
                 }
             }
@@ -16654,6 +16659,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     ++bt_windows;
                     ++wins_done;
                     G.inflight = false;
+                    // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
+                    if (drive.d.pf != nullptr)
+                        drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                     report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                     batch_stat_line(G.active);
                     continue;
@@ -16709,6 +16717,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ++bt_windows;
                 ++wins_done;
                 G.inflight = false;
+                // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
+                if (drive.d.pf != nullptr)
+                    drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                 report_batch_window(G.S, G.active, !pipe_inflight() && !batch_on(), G.started);
                 batch_stat_line(G.active);
             }
@@ -16920,9 +16931,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (batch_telemetry_enabled) stage_in_flight.complete(k, Clock::now());
                     end_slots_vram(pick, k, err);
                     G.inflight = false;
+                    // X2b (the prefetch's solo gate): a window that died after its stage 0 ran - its conversations
+                    // stop counting with it (stage 0 failing added nothing yet)
+                    if (k > 0 && drive.d.pf != nullptr)
+                        drive.d.pf->decoding.fetch_sub(G.active, std::memory_order_relaxed);
                     continue;
                 }
                 stage_group[(size_t) k] = pick;
+                // X2b (the prefetch's solo gate): the group's conversations decode from this first stage's launch
+                if (k == 0 && drive.d.pf != nullptr)
+                    drive.d.pf->decoding.fetch_add(G.active, std::memory_order_relaxed);
                 if (stage_serving) stsv[(size_t) k]->wake();
                 if (conc_serving) {   // the doorbell thread may be waiting between windows: the launch above is seen
                     std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -24008,6 +24026,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                                drive.d.pcie_experts};
             };
             const DecSnap ds0 = dec_snap();
+            // X2b (the card rows' per-token figures): the prefetch's and the ring's counters are start-up totals,
+            // so this request's own line snapshots them here and prints the differences against its token count.
+            struct PfSnap {
+                uint64_t guesses, issued, gated, hits, cpu_hits, wasted;
+            };
+            const PfSnap ps0 = drive.d.pf != nullptr
+                ? PfSnap{drive.d.pf->guess_count(), drive.d.pf->issued_count(), drive.d.pf->gated_count(),
+                         drive.d.fs != nullptr ? drive.d.fs->hits : 0, drive.d.fs != nullptr ? drive.d.fs->cpu_hits : 0,
+                         drive.d.fs != nullptr ? drive.d.fs->wasted : 0}
+                : PfSnap{};
             double dt_run = 0, dt_commit = 0, dt_draft = 0;
             double dt_adapt_wait = 0, dt_adapt_join = 0;   // the tier's wait before a window / join after the draft (ms, summed)
             const int64_t dt_sw0 = ajob ? a_swapped : adapt_nswaps;
@@ -25134,6 +25162,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             if (drive.d.fs) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.fs->report().c_str());
             if (drive.d.pf != nullptr) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.pf->report().c_str());
+            if (drive.d.pf != nullptr && produced_n > 0) {   // X2b: this request's own prefetch figures, per token
+                const PfSnap ps1{drive.d.pf->guess_count(), drive.d.pf->issued_count(), drive.d.pf->gated_count(),
+                                 drive.d.fs != nullptr ? drive.d.fs->hits : 0,
+                                 drive.d.fs != nullptr ? drive.d.fs->cpu_hits : 0,
+                                 drive.d.fs != nullptr ? drive.d.fs->wasted : 0};
+                const double tok = (double) produced_n;
+                std::fprintf(stderr, "saguaro serve: qfn prefetch, this request: %.3f guesses, %.3f copies issued, "
+                                     "%.3f hits (%.3f on the CPU lane), %.3f wasted copies per token - %lld tokens, "
+                                     "%lld layer steps gated\n",
+                             (double) (ps1.guesses - ps0.guesses) / tok, (double) (ps1.issued - ps0.issued) / tok,
+                             (double) (ps1.hits - ps0.hits) / tok, (double) (ps1.cpu_hits - ps0.cpu_hits) / tok,
+                             (double) (ps1.wasted - ps0.wasted) / tok, (long long) produced_n,
+                             (long long) (ps1.gated - ps0.gated));
+            }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

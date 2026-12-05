@@ -1,8 +1,10 @@
 // X2 unit test (no GPU, no CUDA): the SAGUARO_QFN_PREFETCH guess rule - recent picks first (newest first, bounded
 // by recent_win, per layer, deterministic), the profile heat behind them (capped, deduped, out-of-range pairs
-// ignored), the ahead window, the per-step hand cap and the skip filter - and the ring's slot-reuse rule
-// (ring_pick_slot: an untouched slot wins, else the coldest reusable one; depth-blocked slots wait).  The copy and
-// the hit path are ForesightSwap's (its rules are its own); what the test pins is what the guess decides.
+// ignored), the ahead window, the per-step hand cap and the skip filter - the ring's slot-reuse rule
+// (ring_pick_slot: an untouched slot wins, else the coldest reusable one; depth-blocked slots wait) - and X2b's
+// solo gate (more than one conversation decoding: the ask hands nothing) plus the lane-plan list (the CPU
+// lane's own recents, no heat).  The copy and the hit path are ForesightSwap's (its rules are its own); what the
+// test pins is what the guess decides.
 #include "strata/core/qfn_prefetch.hpp"
 
 #include <cstdio>
@@ -195,6 +197,57 @@ int main() {
         p.ask(0, 1, a, SkipNone{});
         check(a.handed.size() == 1 && a.handed[0] == std::make_pair<int64_t, int32_t>(1, 7),
               "only the in-range pick of a valid layer is recorded");
+    }
+
+    // 9. X2b's solo gate: while more than one conversation decodes the ask hands nothing and counts a gated
+    //    step; with one (or none counted) it guesses as before, and record() keeps working while gated.
+    {
+        QfnPrefetch p(4, 8);
+        p.log_windows = 0;
+        p.set_profile({{1, 3}});
+        p.decoding.store(2);
+        Ask a;
+        check(p.ask(0, 0, a, SkipNone{}) == 0 && a.handed.empty(), "two chats decoding: the ask hands nothing");
+        check(p.gated_count() == 1 && p.steps() == 0 && p.guess_count() == 0,
+              "a gated step counts as gated, never as a layer step or a guess");
+        const int32_t w[] = {6};
+        p.record(1, w, 1, 0);   // record goes on while gated: the recents survive the two-chat spell
+        p.decoding.store(1);
+        Ask b;
+        p.max_ask = 4;
+        check(p.ask(0, 0, b, SkipNone{}) == 2 && b.handed[0].second == 6 && b.handed[1].second == 3,
+              "one chat decoding: the gate is open again, and the gated spell's recent leads");
+        p.decoding.store(0);
+        Ask c;
+        check(p.ask(0, 0, c, SkipNone{}) == 2, "nothing counted (the solo paths leave it 0): the gate stays open");
+        p.decoding.store(3);
+        Ask d;
+        p.ask(0, 1, d, SkipNone{});
+        check(p.gated_count() == 2, "four chats gate too");
+    }
+
+    // 10. X2b's lane plan: the list is the CPU lane's own recents and nothing else - the profile's heat is out
+    //     (the dispatch records only the experts its lane computes); with the flag off the same state still
+    //     fills up from heat, X2's rule intact.
+    {
+        QfnPrefetch p(4, 8);
+        p.log_windows = 0;
+        p.max_ask = 8;
+        p.lane_plan = 1;
+        p.set_profile({{1, 5}, {1, 6}});
+        Ask a;
+        check(p.ask(0, 0, a, SkipNone{}) == 0, "lane plan: heat alone guesses nothing");
+        const int32_t w[] = {2, 3};
+        p.record(1, w, 2, 1);   // what the CPU lane computes at layer 1 (the hook filters kind == -1)
+        Ask b;
+        p.ask(0, 1, b, SkipNone{});
+        check(b.handed.size() == 2 && b.handed[0].second == 2 && b.handed[1].second == 3,
+              "lane plan: the lane's recorded picks are handed, in the recents order, heat absent");
+        p.lane_plan = 0;
+        Ask d;
+        p.ask(0, 1, d, SkipNone{});
+        check(d.handed.size() == 4 && d.handed[2].second == 5 && d.handed[3].second == 6,
+              "the flag off: the same state hands recents AND heat (X2's rule unchanged)");
     }
 
     if (g_failures == 0) {

@@ -39,9 +39,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   picks and the profile's heat name each next layer's experts no cache holds, and the Foresight ring's copy stream
   moves them to VRAM beside the CPU's work - the layer's own plan still decides who computes each expert, so the
   token stream is exact with the switch on and off, and a guess that misses just leaves the CPU lane as before.
-  Ring `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1);
-  the INFO line and the engine log's counter rows (guesses, hits, MiB copied/served) prove the run used it. The
-  card test (4x T4, solo / 2 chats / a long read, on vs off) is with the manager; Metal ignores the switch.
+  The card test moved it: +3 % solo on the T4 but a 2-chat loss, and neutral on a single RX 9070 XT whose copies
+  mostly went to experts no lane was going to compute. So the guesses now fly only while ONE conversation decodes
+  (the ring's copies compete with a second chat's expert traffic over the same link), and on a single card they
+  read the CPU lane's own plan - the lane's recent misses, not the router's full picks or the corpus heat
+  (`SAGUARO_QFN_PF_LANE=0` restores the old rule) - while the hits say what they earned: the engine log's rows
+  carry hits and wasted copies per token and how many of the hits landed on CPU-lane experts. Ring
+  `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1); the
+  INFO line and the engine log's counter rows prove the run used it. The card test (solo / 2 chats / a long read,
+  on vs off) is with the manager; Metal ignores the switch.
 
 ### Saguaro 1.3.2 (2026-12-05)
 
