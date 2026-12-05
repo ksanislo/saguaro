@@ -96,6 +96,14 @@ public:
         b.keep_ = std::move(keep);
         return b;
     }
+    // a view of several runs of one mapping, in order (an appending .sessionlog's chunks); the same rules as view()
+    static ConversationBuffer view(std::vector<std::pair<const uint8_t*, size_t>> runs, size_t n,
+                                   std::shared_ptr<const void> keep) {
+        if (runs.size() <= 1) return view(runs.empty() ? nullptr : runs[0].first, n, std::move(keep));
+        ConversationBuffer b = view(runs[0].first, n, std::move(keep));
+        b.runs_ = std::move(runs);
+        return b;
+    }
     static ConversationBuffer alias(const uint8_t* data, size_t n, std::shared_ptr<const void> keep) {
         ConversationBuffer b;
         b.ext_ = data;
@@ -125,7 +133,7 @@ public:
     ConversationBuffer(ConversationBuffer&& other) noexcept
         : segments_(std::move(other.segments_)), size_(std::exchange(other.size_, 0)),
           ext_(std::exchange(other.ext_, nullptr)), keep_(std::move(other.keep_)),
-          charge_(std::exchange(other.charge_, 0)) {}
+          charge_(std::exchange(other.charge_, 0)), runs_(std::move(other.runs_)) {}
     ConversationBuffer& operator=(ConversationBuffer&& other) noexcept {
         if (this == &other) return *this;
         segments_ = std::move(other.segments_);
@@ -133,6 +141,7 @@ public:
         ext_ = std::exchange(other.ext_, nullptr);
         keep_ = std::move(other.keep_);
         charge_ = std::exchange(other.charge_, 0);
+        runs_ = std::move(other.runs_);
         return *this;
     }
 
@@ -299,15 +308,9 @@ private:
     }
     // a view becomes owned segments (a resize of a view)
     void own() {
-        const uint8_t* src = ext_;
-        const size_t n = size_;
-        ext_ = nullptr;
-        size_ = 0;
-        segments_.clear();
-        resize(n);
-        visit(0, n, [&](uint8_t* p, size_t c, size_t at) { std::memcpy(p, src + at, c); return true; });
-        keep_.reset();
-        charge_ = 0;   // owned bytes from here: bytes() counts the segments themselves
+        const ConversationBuffer src = std::move(*this);   // owned and empty from here: bytes() counts the segments
+        resize(src.size_);
+        visit(0, src.size_, [&](uint8_t* p, size_t c, size_t at) { return src.read(p, at, c); });
     }
     template<class Self, class Fn> static bool visit_impl(Self& self, size_t offset, size_t count, Fn fn) {
         if (offset > self.size_ || count > self.size_ - offset) return false;
@@ -315,12 +318,19 @@ private:
             if constexpr (!std::is_const_v<Self>) {
                 return false;   // a view is read-only: writing into it fails (the caller copies or captures fresh)
             } else {
-                while (count) {   // in segment-sized steps, as the owned storage hands them out
-                    const size_t n = std::min(count, segment_bytes);
-                    if (!fn(self.ext_ + offset, n, offset)) return false;
-                    offset += n; count -= n;
+                size_t begin = 0;
+                const bool one = self.runs_.empty();
+                for (size_t r = 0; count && r < (one ? 1 : self.runs_.size()); ++r) {
+                    const uint8_t* base = one ? self.ext_ : self.runs_[r].first;
+                    const size_t end = begin + (one ? self.size_ : self.runs_[r].second);
+                    while (count && offset < end) {   // in segment-sized steps, as the owned storage hands them out
+                        const size_t n = std::min({count, segment_bytes, end - offset});
+                        if (!fn(base + (offset - begin), n, offset)) return false;
+                        offset += n; count -= n;
+                    }
+                    begin = end;
                 }
-                return true;
+                return count == 0;
             }
         }
         size_t begin = 0;
@@ -341,6 +351,7 @@ private:
     const uint8_t* ext_ = nullptr;      // a view's or alias's bytes (none: owned segments)
     std::shared_ptr<const void> keep_;  // keeps a view's mapping, or an alias's holding owner, alive
     size_t charge_ = 0;                 // an alias counts these bytes as RAM (a file mapping's view: 0)
+    std::vector<std::pair<const uint8_t*, size_t>> runs_;   // a view of several runs (empty: ext_ for size_ bytes)
 };
 
 } // namespace strata::core
