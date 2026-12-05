@@ -70,6 +70,7 @@
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -436,8 +437,9 @@ struct Lookup {
 // written under temporary names first; a newer save of a conversation removes its older, shorter ones.  The
 // streamed and the resident layout write the same bytes, so a conversation saved by --kv-streaming continues after a
 // start that runs it in VRAM (and under --parallel, where every conversation has its own cache, saved and read back
-// into the sequence that takes it).  The folder's .bin files are kept under SAGUARO_MM3_SLOT_GB (64), least recently
-// used first out; older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
+// into the sequence that takes it).  The folder's real use is kept under SAGUARO_MM3_SLOT_GB (64; auto: the disk
+// decides) and the disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp);
+// older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
 // saved.
 struct SlotStore {
     struct Slot {
@@ -451,6 +453,8 @@ struct SlotStore {
     size_t min_tokens = 1024;
     uint64_t cap = 64ull << 30;
     bool on = false;
+    maya::session_cap::Folder folder;   // (the cap on the folder's real use, the disk's floor: session_cap.hpp)
+    maya::session_cap::Rate rate;       // (bytes a token of the last save: the room made before the next one)
     // ---- S7: a conversation set aside off the serve thread (parity item 11, mm3_park.hpp).  A park copies the
     // cache into a block of the pool (sized once, out of the engine's RAM budget, reused park after park) and
     // writes its files on the park worker, while the serve loop goes on decoding the others; the conversation is
@@ -498,7 +502,7 @@ struct SlotStore {
         fmt = mm3::MetaFmt(id);
         dir = d;
         if (const char* v = ::mm3::env("MM3_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
-        if (const char* v = ::mm3::env("MM3_SLOT_GB")) cap = (uint64_t) (std::atof(v) * 1073741824.0);
+        cap = maya::session_cap::cap_setting(::mm3::env("MM3_SLOT_GB"), 64);   // (GiB, auto: the disk decides, 0: none)
         const double days = ::mm3::env("MM3_SLOT_DAYS") ? std::atof(::mm3::env("MM3_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -507,6 +511,15 @@ struct SlotStore {
             return;
         }
         on = true;
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = dir.string();
+            fo.max_bytes = cap;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_MM3_SLOT_GB";
+            fo.log = [](const std::string& m) { note(m); };
+            folder = maya::session_cap::Folder(fo);
+        }
         for (const auto& de : fs::directory_iterator(dir, ec)) {
             const std::string pth = de.path().string();
             if (de.path().extension() == ".tmp") {
@@ -536,22 +549,37 @@ struct SlotStore {
         std::filesystem::remove(slots[i].bin.substr(0, slots[i].bin.size() - 4) + ".meta", ec);
         slots.erase(slots.begin() + (long) i);
     }
-    void trim(const std::string& keep) {   // (least recently written first out while over the cap)
+    /// room for `need` bytes in the folder (session_cap.hpp: its real use under the cap and the disk's floor), the
+    /// least recently written going first, never `keep`; false (+ why): it does not fit, nothing was dropped
+    bool room(uint64_t need, const std::string& keep, std::string* why = nullptr) {
         namespace fs = std::filesystem;
-        for (;;) {
-            uint64_t tot = 0;
-            for (const Slot& x : slots) tot += x.bytes;
-            if (tot <= cap || slots.size() <= 1) return;
-            size_t old = (size_t) -1;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (const Slot& x : slots) {
             std::error_code ec;
-            for (size_t i = 0; i < slots.size(); ++i) {
-                if (slots[i].bin == keep) continue;
-                if (old == (size_t) -1 || fs::last_write_time(slots[i].bin, ec) < fs::last_write_time(slots[old].bin, ec))
-                    old = i;
-            }
-            if (old == (size_t) -1) return;
-            drop(old);
+            files.push_back({x.bin, x.bin.substr(0, x.bin.size() - 4) + ".meta"});
+            rec.push_back((uint64_t) fs::last_write_time(x.bin, ec).time_since_epoch().count());
+            busy.push_back(x.bin == keep);
         }
+        const maya::session_cap::Plan p = folder.plan(need, files, rec, busy);
+        if (!p.fits) {
+            if (why != nullptr) *why = p.why;
+            return false;
+        }
+        maya::session_cap::drop_all(p, [&](size_t i) { drop(i); });
+        return true;
+    }
+    /// the folder back under its cap (`keep`: the save just written stays when anything else can go); a save the
+    /// cap cannot hold even alone goes too
+    void trim(const std::string& keep) {
+        std::string why;
+        if (room(0, keep, &why) || keep.empty()) return;
+        for (size_t i = slots.size(); i-- > 0;)
+            if (slots[i].bin == keep) {
+                drop(i);
+                note("a conversation not kept: " + why);
+            }
     }
     static bool prefix_of(const std::vector<int>& a, const std::vector<int>& b) {   // a is a prefix of b
         return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
@@ -626,8 +654,10 @@ struct SlotStore {
         sl.bin = bin;
         sl.toks = std::move(toks);
         sl.bytes = bytes != 0 ? bytes : (uint64_t) std::filesystem::file_size(bin, ec);
+        rate.learn(sl.bytes, sl.toks.size());
         slots.push_back(std::move(sl));
         trim(bin);
+        if (slots.empty() || slots.back().bin != bin) return;   // (over the cap alone: trim dropped it and said so)
         char msg[160];
         std::snprintf(msg, sizeof msg, "saved a conversation of %zu tokens (%.2f GB) in %.1f s",
                       slots.back().toks.size(), (double) slots.back().bytes / 1e9, secs);
@@ -699,10 +729,19 @@ struct SlotStore {
             const int* t = pr.toks(pool);
             if (t != nullptr && state.size() <= pr.n && std::equal(state.begin(), state.end(), t)) return;
         }
+        if (folder.off()) return;   // (SAGUARO_MM3_SLOT_GB=0: nothing is written)
         const double t0 = now();
         char nm[64];
         std::snprintf(nm, sizeof nm, "conv-%016llx", (unsigned long long) fnv(state));
         const std::string bin = (dir / (std::string(nm) + ".bin")).string(), meta = (dir / (std::string(nm) + ".meta")).string();
+        {   // room before the write (session_cap.hpp): the state image's bytes, as the park and the inline save write them
+            const size_t need = m.park_bytes((int) state.size());
+            std::string why;
+            if (!room(need != 0 ? need + fmt.bytes(state.size()) : rate.guess(state.size()), "", &why)) {
+                note("a conversation not saved: " + why);
+                return;
+            }
+        }
         if (park_on) {
             const size_t img = m.park_bytes((int) state.size());
             const long lease = img != 0 ? pool.lease(img + fmt.bytes(state.size())) : -1;
