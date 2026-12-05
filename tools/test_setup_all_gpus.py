@@ -15,8 +15,8 @@ What each family's picker (choose_gpus, as check_pc calls it) answers under --ye
     Hy4 gate at 7.0: the Pascal box is below it).
 
 Issue #4 was Qwen4 borrowing QFN's picker: QFN's one-big-card-of-20-GB rule left the 2x Tesla P40 box on GPU 0
-alone under --yes while --gpus 0,1 split it (Q4F.moe_cards: matching cards -> all of them, measured on 4x Tesla
-T4).  choose_qwen4_gpus is Qwen4's own now; the picker's own tests live in tools/test_setup_qwen4.py
+alone under --yes while --gpus 0,1 split it (the compiled engine splits its layers across every card it is
+given, measured on 4x Tesla T4).  choose_qwen4_gpus is Qwen4's own now; the picker's own tests live in tools/test_setup_qwen4.py
 (Qwen4Gpus), and QFN's unchanged fit is pinned in tools/test_setup_qfn.py (QfnGpus).  check_pc end to end on the
 issue's box: both cards in the config, and the setup says which ("using GPU 0 ... + GPU 1 ...").  ERNIE rides
 DeepSeek's check (family="deepseek"), so it is not listed on its own.

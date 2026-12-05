@@ -2089,12 +2089,11 @@ def choose_qfn_gpus(a, usable: list) -> list:
 
 
 def choose_qwen4_gpus(a, usable: list) -> list:
-    """Qwen4's cards (NVIDIA): the fit splits the model's layers across every suitable card of the box - a box of
-    matching ones never lost a card to more of them (measured on 4x Tesla T4), up to QF.MAX_GROUP; mixed cards run
-    the fewest that hold the model's experts (Q4F.moe_cards, priced by the quant step 2 asks - the config writer
-    narrows and says which).  The picker takes every suitable card up to the split's reach, the best first
-    (Q4F.card_rank), and offers the best card alone as the other choice; asked when the PC has more than one, the
-    whole set recommended - the choice --yes takes too (issue #4: Qwen4's cards were picked by QFN's fit, whose
+    """Qwen4's cards (NVIDIA): the compiled engine splits the model's layers across every card it is given, up to
+    QF.MAX_GROUP, in proportion to each card's VRAM (Q4F.layer_split) - a box of matching ones never lost a card to
+    more of them (measured on 4x Tesla T4).  The picker takes every suitable card up to the split's reach, the best
+    first (Q4F.card_rank), and offers the best card alone as the other choice; asked when the PC has more than one,
+    the whole set recommended - the choice --yes takes too (issue #4: Qwen4's cards were picked by QFN's fit, whose
     one-big-card-of-20-GB rule left a 2x Tesla P40 box on GPU 0 alone while --gpus 0,1 split it)."""
     best = Q4F.best_cards(usable, QF.MAX_GROUP)
     if len(usable) == 1:
@@ -2103,8 +2102,8 @@ def choose_qwen4_gpus(a, usable: list) -> list:
     rows = [(" + ".join(gpu_label(g) for g in o), "recommended" if i == 0 else None, None)
             for i, o in enumerate(opts)]
     pick = choose("Which GPUs?", [f"{QWEN4_SHOWN} runs on one GPU, or splits its layers across up to "
-                                  f"{QF.MAX_GROUP} cards - every card of a matching box (the more cards, the more "
-                                  "experts in VRAM); mixed cards run the fewest that hold the model's experts:"],
+                                  f"{QF.MAX_GROUP} cards, each its share of the layers by its VRAM (the more cards, the "
+                                  "more experts in VRAM):"],
                   rows, 0, a.yes or a.check)
     return opts[pick]
 
