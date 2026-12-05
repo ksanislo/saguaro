@@ -1468,11 +1468,13 @@ static int glm_pack_generate(const Options& o) {
     // longer matches and it is read again instead of continued on the old tower's picture state.  Empty: no tower
     // (--vision-mmproj not given, or it cannot be sized) - picture slots then carry none, as before.
     const std::string tower_field = [&] {
-        if (o.vision_mmproj.empty()) return std::string();
+        const char* ev = getenv("SAGUARO_GLM_VISION_MMPROJ");   // (the server's way; the flag wins)
+        const std::string mm = !o.vision_mmproj.empty() ? o.vision_mmproj : ev && *ev ? std::string(ev) : std::string();
+        if (mm.empty()) return std::string();
         std::error_code ec2;
-        const uintmax_t sz = fs::file_size(o.vision_mmproj, ec2);
+        const uintmax_t sz = fs::file_size(mm, ec2);
         if (ec2) return std::string();
-        return " mmproj=" + fs::path(o.vision_mmproj).filename().string() + ":" + std::to_string((long long) sz);
+        return " mmproj=" + fs::path(mm).filename().string() + ":" + std::to_string((long long) sz);
     }();
     // the identity a picture slot of THIS tower carries (base + tower field); empty when there is no tower
     const std::string pic_identity = tower_field.empty() ? std::string() : slot_identity + tower_field;

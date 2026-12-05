@@ -530,13 +530,13 @@ class Defaults(unittest.TestCase):
         self.assertEqual(server.engine_args(cfg), self.CFG["args"])
         self.assertIn("--layer-split", server.engine_args(dict(cfg, exe="/x/saguaro-glm")))
 
-    def test_vision_mmproj_glm_only(self):   # (F4: only the GLM engine takes the picture tower's file)
+    def test_vision_mmproj_glm_only(self):   # (F4: only the GLM engine hears of the picture tower's file, by env)
         vis = {"vision": {"mmproj": "/m/mmproj-F16.gguf"}}
-        glm = server.engine_args(dict(self.CFG, exe="/x/saguaro-glm", **vis))
-        self.assertEqual(glm[glm.index("--vision-mmproj") + 1], "/m/mmproj-F16.gguf")
-        self.assertNotIn("--vision-mmproj", server.engine_args(dict(self.CFG, **vis)))
-        self.assertNotIn("--vision-mmproj", server.engine_args(dict(self.CFG, exe="/x/saguaro-glm",
-                                                                      vision={"mmproj": "none"})))
+        key = "SAGUARO_GLM_VISION_MMPROJ"
+        self.assertEqual(server.child_env(dict(self.CFG, exe="/x/saguaro-glm", **vis)).get(key), "/m/mmproj-F16.gguf")
+        self.assertNotIn("--vision-mmproj", server.engine_args(dict(self.CFG, exe="/x/saguaro-glm", **vis)))
+        self.assertNotIn(key, server.child_env(dict(self.CFG, **vis)))
+        self.assertNotIn(key, server.child_env(dict(self.CFG, exe="/x/saguaro-glm", vision={"mmproj": "none"})))
 
 
 
