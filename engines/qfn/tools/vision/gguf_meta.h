@@ -7,8 +7,9 @@
 // GGUF (everything before the tensor directory) into a small temporary GGUF without tensors, and loads THAT vocab-only.
 // The weights are never read, mapped or type-checked, and the split keys are dropped so the loader does not go looking
 // for the other shards.  If the header cannot be read (a type this reader does not know), it falls back to loading the
-// file itself, as before.  A pre-tokenizer newer than this llama.cpp (Qwen4's "qwen4" at the engine's pin) is read as
-// "default": the reader tokenizes no text of its own (the picture marker and the special tokens around it only).
+// file itself, as before.  Qwen4's "qwen4" pre-tokenizer is rewritten to the pin's name for the same type, "qwen35"; any
+// other pre-tokenizer newer than this llama.cpp is retried as "default" (the reader tokenizes only the picture marker and
+// the special tokens around it).
 #pragma once
 
 #include "gguf.h"
