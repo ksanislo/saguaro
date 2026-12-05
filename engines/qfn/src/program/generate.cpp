@@ -1071,7 +1071,7 @@ void usage() {
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
                  "  --conversation-cache-read-min-free-mib N  --serve: the same floor for a request's own read of a\n"
-                 "                       mapped session file (.session: its K/V pages go straight to the GPU; default 512)\n"
+                 "                       session file (.session, .sessionlog: K/V mapped, straight to the GPU; default 512)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
                  "                       the container cannot see its real limit (also SAGUARO_MEMORY_LIMIT_MIB; the flag\n"
                  "                       wins; 0 = none). Parking and session save/restore keep their floor under it\n"

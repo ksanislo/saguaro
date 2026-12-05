@@ -221,6 +221,21 @@ int main() {
         SessionStatus rs;
         check(!session_log_read(path("t"), id, got, bytes, e, {}, &rs, lo) && rs.error == SessionError::invalid &&
                   e.find("checksum") != std::string::npos, "a flipped data byte is refused by its chunk's checksum");
+        SessionReadLimits mapped;   // a request's read: K/V checked through the mapping, never copied
+        mapped.admit_mapped = [](uint64_t, std::string&) { return true; };
+        spit(path("t"), newest);
+        check(reads_as(path("t"), conv(3800, 3), mapped), "a mapped read reads back as saved");
+        {
+            const bool kv_mapped = session_log_read(path("t"), id, got, bytes, e, mapped, &rs, lo) && got.kv[0].k.external();
+            check(kv_mapped, "its K/V are views of the file");
+        }
+        for (size_t at : {(size_t) 192 + 70000, newest.size() / 2}) {
+            flip = newest;
+            flip[at] ^= 1;
+            spit(path("t"), flip);
+            check(!session_log_read(path("t"), id, got, bytes, e, mapped, &rs, lo) && rs.error == SessionError::invalid &&
+                      e.find("checksum") != std::string::npos, "a mapped read refuses a flipped byte by its chunk's checksum");
+        }
         spit(path("t"), std::vector<uint8_t>(newest.begin(), newest.begin() + 100));
         check(!session_log_read(path("t"), id, got, bytes, e, {}, &rs, lo), "a stub is refused");
         // a damaged file is replaced whole by the next save

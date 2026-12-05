@@ -290,8 +290,8 @@ struct SessionReadLimits {
     // the RAM PREFLIGHT: asked once the header and identity match and before any payload allocation, with what the
     // parse holds at its peak (session_read_peak_bytes); false refuses the file.  Not a reservation.
     std::function<bool(uint64_t need_bytes, std::string& why)> admit;
-    // a request's mapped read (session_file_map off Windows): its copies go to the GPU at once, so a lower floor
-    // (--conversation-cache-read-min-free-mib) than `admit`'s; unset: `admit`
+    // a request's mapped read (session_file_map off Windows, session_log_read's K/V): its copies go to the GPU at
+    // once, so a lower floor (--conversation-cache-read-min-free-mib) than `admit`'s; unset: `admit`
     std::function<bool(uint64_t need_bytes, std::string& why)> admit_mapped;
     SessionProgress progress;
     // Layer split: the bounds of each later stage's image, in stage order (their admit / progress are not used).

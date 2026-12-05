@@ -30,6 +30,7 @@
 #ifndef _WIN32
 #include <cerrno>
 #include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <unistd.h>
@@ -825,6 +826,13 @@ bool read_chunk(int fd, const Array& a, const Dest& d, uint64_t chunk, uint64_t 
     if (h.digest() != a.chunks[(size_t) i].hash) { errno = EILSEQ; return false; }
     return true;
 }
+// a K/V chunk read through the mapping: its hash only, the bytes stay in the file's pages
+bool check_mapped(const uint8_t* base, const Array& a, uint64_t chunk, uint64_t i) {
+    SessionHasher h(a.key * 0x9E3779B97F4A7C15ull + i);
+    h.update(base + a.chunks[(size_t) i].off, (size_t) chunk_len(a.size, chunk, i));
+    if (h.digest() != a.chunks[(size_t) i].hash) { errno = EILSEQ; return false; }
+    return true;
+}
 // the token ids a later stage shares with the first, and the skeleton's parts into the image
 bool assemble(Skeleton& sk, SavedConversation& out) {
     for (size_t i = 0; i < sk.images.size(); ++i) {
@@ -905,9 +913,24 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
     }
     if (total + o.meta.size() + kData > session_read_max_file_bytes(limits))
         return fail(SessionError::invalid, "larger than this engine's limit");
-    if (limits.admit) {
+    // a request's read (admit_mapped set): the K/V chunks stay in a mapping of the file, as a .session's K/V do,
+    // and only the running state, checkpoints and token lists are read into RAM; the preload reads it all
+    const bool mapped = (bool) limits.admit_mapped;
+    const uint8_t* base = nullptr;
+    std::shared_ptr<const void> keep;
+    uint64_t owned = total;
+    if (mapped) {
+        const size_t len = (size_t) o.slot.off;   // every chunk lies before the commit record
+        void* m = ::mmap(nullptr, len, PROT_READ, MAP_PRIVATE, o.f.fd, 0);
+        if (m == MAP_FAILED) return fail(errno_kind(errno), std::string("mmap: ") + std::strerror(errno));
+        keep = std::shared_ptr<const void>(m, [len](const void* p) { ::munmap(const_cast<void*>(p), len); });
+        base = static_cast<const uint8_t*>(m);
+        for (size_t a = 0; a < sk.arrays.size(); ++a)
+            if (dests[a].buf != nullptr) owned -= sk.arrays[a].size;
+    }
+    if (const auto& admit = mapped ? limits.admit_mapped : limits.admit) {
         std::string why;
-        if (!limits.admit(session_read_peak_bytes(total + o.meta.size()), why))
+        if (!admit(session_read_peak_bytes(owned + o.meta.size()), why))
             return fail(SessionError::memory, why.empty() ? "not enough RAM to read it" : why);
     }
     struct Task { uint32_t a; uint32_t i; };
@@ -916,7 +939,7 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
         for (size_t a = 0; a < sk.arrays.size(); ++a) {
             const Array& arr = sk.arrays[a];
             Dest& d = dests[a];
-            if (d.buf != nullptr) d.buf->resize_for_overwrite((size_t) arr.size);
+            if (d.buf != nullptr) { if (!mapped) d.buf->resize_for_overwrite((size_t) arr.size); }   // (mapped: a view below)
             else if (d.ids != nullptr) d.ids->resize((size_t) (arr.size / 4));
             else d.bytes->resize((size_t) arr.size);
             for (size_t i = 0; i < arr.chunks.size(); ++i) tasks.push_back({(uint32_t) a, (uint32_t) i});
@@ -930,7 +953,9 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
     const int fd = o.f.fd;
     if (!parallel(tasks.size(), log.threads, [&](size_t t) {
             const Task k = tasks[t];
-            if (!read_chunk(fd, sk.arrays[k.a], dests[k.a], o.chunk, k.i)) { err = errno ? errno : EIO; return false; }
+            const bool ok = mapped && dests[k.a].buf != nullptr ? check_mapped(base, sk.arrays[k.a], o.chunk, k.i)
+                                                                 : read_chunk(fd, sk.arrays[k.a], dests[k.a], o.chunk, k.i);
+            if (!ok) { err = errno ? errno : EIO; return false; }
             done.fetch_add(chunk_len(sk.arrays[k.a].size, o.chunk, k.i), std::memory_order_relaxed);
             return true;
         }, [&] {
@@ -942,6 +967,18 @@ bool session_log_read(const std::string& path, const SessionFileIdentity& id, Sa
                     e == EILSEQ ? std::string("a chunk's checksum does not match") : std::string("read error: ") + std::strerror(e));
     }
     if (limits.progress) limits.progress(total, total);
+    for (size_t a = 0; mapped && a < sk.arrays.size(); ++a) {
+        if (dests[a].buf == nullptr) continue;
+        const Array& arr = sk.arrays[a];
+        std::vector<std::pair<const uint8_t*, size_t>> runs;   // adjacent chunks as one run
+        for (size_t i = 0; i < arr.chunks.size(); ++i) {
+            const uint8_t* p = base + arr.chunks[i].off;
+            const size_t n = (size_t) chunk_len(arr.size, o.chunk, i);
+            if (!runs.empty() && runs.back().first + runs.back().second == p) runs.back().second += n;
+            else runs.push_back({p, n});
+        }
+        *dests[a].buf = ConversationBuffer::view(std::move(runs), (size_t) arr.size, keep);
+    }
     SavedConversation out;
     if (!assemble(sk, out)) return fail(SessionError::invalid, "a stage names a checkpoint the first image lacks");
     image = std::move(out);

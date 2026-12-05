@@ -427,7 +427,7 @@ int main() {
             w.append = true;
             SessionDir sl(w);
             sl.open();
-            sl.write(std::make_shared<SavedConversation>(conv(l, 42)));   // a .sessionlog, read whole
+            sl.write(std::make_shared<SavedConversation>(conv(l, 42)));   // a .sessionlog, its K/V read mapped too
             sl.flush();
         }
         SessionDir sd(o);
@@ -439,10 +439,14 @@ int main() {
         free_ram = 600 * MiB;
         auto got = sd.fetch(mp, {}, false, 0, t);
         check(got && got->live.ids == m && got->kv[0].k.external(), "floors: a mapped request read is admitted at 600 MiB free");
-        free_ram = 2500 * MiB;
-        check(!sd.fetch(lp, {}, false, 0, t), "floors: a whole .sessionlog read is refused below 2560 MiB");
-        free_ram = 3000 * MiB;
-        check(sd.fetch(lp, {}, false, 0, t).has_value(), "floors: and read above it");
+        free_ram = 400 * MiB;
+        check(!sd.fetch(lp, {}, false, 0, t), "floors: a .sessionlog request read is refused at 400 MiB free");
+        free_ram = 600 * MiB;
+        got = sd.fetch(lp, {}, false, 0, t);
+        const SavedConversation lw = conv(l, 42);
+        check(got && got->live.ids == l && got->kv[0].k.external() && got->kv[0].k == lw.kv[0].k &&
+                  got->kv[0].v == lw.kv[0].v,
+              "floors: a .sessionlog request read maps its K/V at 600 MiB free, the bytes as saved");
         {   // the preload keeps what it reads in RAM: the mapped file too keeps the 2560 MiB floor
             free_ram = 2500 * MiB;
             SessionDir::Options po = o;
@@ -468,6 +472,9 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(10));
             }
             check(pre.size() == 2, "floors: and preloads above it");
+            bool log_owned = false;
+            for (const auto& x : pre) if (x.live.ids == l) log_owned = !x.kv[0].k.external();
+            check(log_owned, "floors: a preloaded .sessionlog is read into RAM");
         }
         fs::remove_all(d7);
     }
@@ -683,6 +690,20 @@ int main() {
             const SavedConversation want = grown(a2v, 1);
             check(got && got->live.ids == a2v && t == (int64_t) a2v.size() && got->kv[0].k == want.kv[0].k &&
                       !got->kv[0].k.external() && got->checkpoints.size() == 1, "fetch reads the extended file back whole");
+            SessionDir::Options mo = lo;   // a request's mapped read: the appended chunks are several runs of one view
+            mo.limits.admit_mapped = [](uint64_t, std::string&) { return true; };
+            SessionDir md(mo);
+            md.open();
+            got = md.fetch(prompt, {}, false, 0, t);
+            check(got && got->live.ids == a2v && got->kv[0].k.external() && got->kv[0].k == want.kv[0].k &&
+                      got->kv[0].v == want.kv[0].v, "a mapped fetch of the extended file reads the same bytes");
+            if (got) {
+                ConversationBuffer copy = got->kv[0].k;
+                copy.resize(copy.size() + 3);
+                std::vector<uint8_t> x(want.kv[0].k.size()), y(x.size());
+                check(!copy.external() && copy.read(x.data(), 0, x.size()) && want.kv[0].k.read(y.data(), 0, y.size()) &&
+                          x == y, "resizing a several-run view copies every run");
+            }
         }
         {   // a restart finds the appending files; a damaged one is removed like any unreadable file
             { std::ofstream bad(d3 / "deadbeefdeadbeef.sessionlog"); bad << "not a session log"; }
