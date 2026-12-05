@@ -3856,6 +3856,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft dmtp where it cannot run (several conversations, a split, pipelined windows): the MTP drafts with its own
+    // window (--spec 3, the setup's), not DMTP's 8 - an MTP chain of 7 accepts little past its third draft
+    if (o.draft == "dmtp" && (o.batch > 0 || o.pipeline_windows > 0 || multi_gpu)) {
+        std::fprintf(stderr, "saguaro generate: --draft dmtp is for one card and one conversation at a time (not --batch, "
+                             "--pipeline-windows or a layer split): the MTP drafts instead, --spec %d -> %d\n", o.spec, std::min(o.spec, 3));
+        o.draft = "mtp";
+        o.spec = std::min(o.spec, 3);
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -14113,7 +14121,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
+#endif
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
@@ -26692,7 +26703,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
+#endif
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (use_dm) mtp.set_max_drafts(1);   // DMTP: the MTP's chain is T1 alone
