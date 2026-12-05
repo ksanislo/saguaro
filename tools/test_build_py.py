@@ -1,7 +1,10 @@
 """tools/test_build_py.py - U4 step 3: the configure lines tools/build.py generates for each backend are the
 setup's own (it calls saguaro.py's compile_engine / compile_engine_hip / compile_engine_metal_qfn /
-compile_vision_qfn with the build dir patched in), and the refusals come before anything runs.  Driven with
-cmake_steps and pick_cmake patched: no compiler runs, no GPU, no network - the lines are read, not built.
+compile_vision_qfn with the build dir patched in), and the refusals come before anything runs.  i4 (issue #3):
+a fresh clone's missing third_party/llama.cpp is fetched through the setup's own getter (patched here - no
+network), --geo qwen4 reaches the setup's compiled target, and cmake / ninja are found in the repo's .venv/bin
+before PATH, with a clear stop naming the setup when one is in neither.  Driven with cmake_steps and pick_cmake
+patched: no compiler runs, no GPU, no network - the lines are read, not built.
 
     python -m unittest tools.test_build_py -v
 """
@@ -70,7 +73,9 @@ class FakeBuildBase(unittest.TestCase):
                 patch.object(SG, "pick_cmake", lambda: "cmake"),
                 patch.object(SG, "mem_gb", lambda: (192, 128)),
                 patch.object(SG, "qfn_exe", lambda: self.exe),
+                patch.object(BD, "tool", lambda n: f"/usr/bin/{n}"),   # (issue #3's check: hermetic, the real
                 patch.object(SG, "toolchain_for", lambda archs, nv, hc: (nv or str(self.nvcc), None)))
+                                                     #  cmake/ninja are this machine's, not the test's business)
 
     def run_main(self, *args, **kw):
         extra = kw.pop("extra", [])
@@ -158,6 +163,83 @@ class CudaLines(FakeBuildBase):
             with redirect_stdout(self.quiet):
                 BD.main([str(self.bdir), "--llama-dir", str(self.root / "nowhere")])
         self.assertIn("no llama.cpp checkout", self.quiet.getvalue())
+
+    def test_geo_qwen4_builds_the_compiled_target(self):
+        """--geo qwen4 (1.3.0's, kept over the wrapper): the setup's own compiled path - the top CMake's
+        qfn_qwen4_engine branch (Qwen4's sizes, its q6_k downs, -DSAGUARO_GEO_QWEN4=ON), target saguaro-qfn-qwen4,
+        the binary main checks for."""
+        q4 = self.root / "saguaro-qfn-qwen4"
+        q4.touch()
+        self.enter(*self.common(), patch.object(SG, "qfn_qwen4_exe", lambda: q4))
+        self.assertEqual(self.run_main(self.bdir, "--geo", "qwen4"), 0)
+        self.assertEqual(self.cap.build[0][self.cap.build[0].index("--target") + 1], "saguaro-qfn-qwen4")
+        self.assertIn("-DSAGUARO_QFN=ON", self.cap.conf[0])
+
+    def test_a_bad_geo_says_so(self):
+        with self.assertRaises(SystemExit):
+            with redirect_stdout(self.quiet):
+                BD.main([str(self.bdir), "--geo", "banana", "--llama-dir", str(self.llama)])
+        self.assertIn("not a compiled geometry (qwen4)", self.quiet.getvalue())
+
+
+class FreshCloneAndTools(FakeBuildBase):
+    """issue #3: a fresh clone (no third_party/llama.cpp, maybe no cmake/ninja on PATH) builds without anything
+    by hand - the pinned checkout is fetched through the setup's own getter, and the tools are found in this
+    repo's .venv/bin first (the setup's step 3 pip-installs them there), then PATH."""
+
+    def test_a_fresh_clone_fetches_the_pin_itself(self):
+        calls = []
+
+        def fake_get():
+            calls.append(True)
+            llama = self.root / "third_party" / "llama.cpp"      # (what the setup's getter unpacks into)
+            (llama / "ggml").mkdir(parents=True)
+            (llama / "ggml" / "CMakeLists.txt").write_text("", encoding="utf-8")
+            return llama
+
+        self.enter(*self.common(), patch.object(BD, "ROOT", self.root),
+                   patch.object(BD, "get_llama_cpp", fake_get))
+        with redirect_stdout(self.quiet):
+            rc = BD.main([str(self.bdir), "--nvcc", str(self.nvcc)])   # (no --llama-dir: the default, missing)
+        self.assertEqual(rc, 0, self.quiet.getvalue())
+        self.assertEqual(calls, [True])
+        self.assertIn("fetching it at the pin", self.quiet.getvalue())
+        self.assertIn(f"-DSAGUARO_QFN_GGML_DIR={(self.root / 'third_party' / 'llama.cpp').as_posix()}",
+                      self.cap.conf[0])
+
+    def test_an_existing_checkout_is_not_refetched(self):
+        self.enter(*self.common(), patch.object(BD, "ROOT", self.root),
+                   patch.object(BD, "get_llama_cpp",
+                                lambda: self.fail("a checkout that is there is not fetched again")))
+        (self.root / "third_party" / "llama.cpp" / "ggml").mkdir(parents=True)
+        (self.root / "third_party" / "llama.cpp" / "ggml" / "CMakeLists.txt").write_text("", encoding="utf-8")
+        with redirect_stdout(self.quiet):
+            rc = BD.main([str(self.bdir), "--nvcc", str(self.nvcc)])
+        self.assertEqual(rc, 0, self.quiet.getvalue())
+
+    def test_a_tool_in_neither_the_venv_nor_path_says_where_to_get_it(self):
+        self.enter(*self.common(), patch.object(BD, "ROOT", self.root),
+                   patch.object(BD, "tool", lambda n: None))
+        with self.assertRaises(SystemExit):
+            with redirect_stdout(self.quiet):
+                BD.main([str(self.bdir), "--llama-dir", str(self.llama)])
+        out = self.quiet.getvalue()
+        self.assertIn("no cmake and no ninja", out)
+        self.assertIn(str(self.root / ".venv" / "bin"), out)
+        self.assertIn("--setup", out)
+        self.assertEqual(self.cap.conf, [])                      # (nothing configured: the check is before)
+
+    def test_the_repos_venv_comes_before_path(self):
+        vbin = self.root / ".venv" / "bin"
+        vbin.mkdir(parents=True)
+        (vbin / "cmake").touch()
+        with patch.object(BD, "ROOT", self.root):
+            self.assertEqual(BD.tool("cmake"), str(vbin / "cmake"))
+
+    def test_without_a_venv_tool_falls_to_path(self):
+        with patch.object(BD, "ROOT", self.root), \
+                patch.object(BD.shutil, "which", lambda n: f"/usr/bin/{n}"):
+            self.assertEqual(BD.tool("ninja"), "/usr/bin/ninja")
 
 
 class HipLines(FakeBuildBase):

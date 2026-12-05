@@ -1,6 +1,6 @@
 """tools/test_qfn_build_sh.py - tools/qfn/build.sh is a THIN WRAPPER over tools/build.py now (U4: one build
 entry point for every backend - the setup's own configure lines, tools/build.py's --backend cuda / hip / metal).
-What is tested here is the wrapper's own job: its CLI (--cuda / --arch / VISION=1 / QFN_GGML_DIR, the old
+What is tested here is the wrapper's own job: its CLI (--cuda / --arch / --geo / VISION=1 / QFN_GGML_DIR, the old
 option names) mapped onto tools/build.py's, --help, and the usage errors - driven with a fake python3 that
 records its arguments, so nothing builds, no compiler, no GPU, no network.  The configure lines themselves are
 tools/test_build_py.py's (they are saguaro.py's, the setup's own).  The Pascal / Volta on CUDA 13 refusal moved
@@ -86,6 +86,16 @@ class TheWrapperCallsTheOneRecipe(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(args[args.index("--llama-dir") + 1], str(SCRATCH / "my llama"))
 
+    def test_geo_qwen4_goes_on(self):
+        """1.3.0's --geo (kept over the wrapper, i4 step 2): the compiled Qwen4 geometry reaches tools/build.py,
+        which maps it onto the setup's own saguaro-qfn-qwen4 target (tools/test_build_py.py)."""
+        rc, out, args = run(SCRATCH / "b10", "--geo", "qwen4")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(args[args.index("--geo") + 1], "qwen4")
+        rc, out, args = run(SCRATCH / "b11", "--geo=qwen4")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(args[args.index("--geo") + 1], "qwen4")
+
 
 class ItsOwnManners(unittest.TestCase):
     def test_help_lists_the_options_and_names_the_recipe(self):
@@ -93,6 +103,7 @@ class ItsOwnManners(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("--cuda", out)
         self.assertIn("--arch", out)
+        self.assertIn("--geo", out)
         self.assertIn("tools/build.py", out)
 
     def test_build_dir_twice_is_a_usage_error(self):
