@@ -2935,8 +2935,7 @@ bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
     want = std::min(want, cap);
     const double per = (double) kv_cell_bytes(), gb = 1e9;
     // far fewer cells than the K/V holds: the rest goes back at the request's first window (QFN's kvg_trim)
-    static const bool trim = !(std::getenv("SAGUARO_METAL_KV_TRIM") && std::string(std::getenv("SAGUARO_METAL_KV_TRIM")) == "0");
-    kv_shrink_to_ = trim && cap_cells_ > want + 2 * kKvStep && cap_cells_ > kKvFirst ? want : -1;
+    kv_shrink_to_ = cap_cells_ > want + 2 * kKvStep && cap_cells_ > kKvFirst ? want : -1;
     if (want <= cap_cells_) { *room = want; return true; }
     // the memory the K/V may still take: what macOS gives now less what it keeps (arena_budget.h's rule)
     uint64_t phys = 0;
