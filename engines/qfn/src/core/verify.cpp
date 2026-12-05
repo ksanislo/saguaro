@@ -2,6 +2,7 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/core/batch_rows.hpp"
+#include "strata/core/nonfinite.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -5020,10 +5021,8 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
     nf_pos_ = -1;
     nf_mask_ = 0;
     if (!nan_guard_on() || h_nf_ == nullptr || !last_stage()) return;   // (a stage without the head checks nothing)
-    const volatile uint32_t* f = h_nf_;
-    for (int t = 0; t < T && t < strata::kernels::kVerifyMaxT; ++t)
-        for (int b = 0; b < strata::kernels::kNonfiniteBlocks; ++b)
-            if (f[t * strata::kernels::kNonfiniteBlocks + b] != 0) { nf_mask_ |= 1u << t; break; }
+    const int rows = T < strata::kernels::kVerifyMaxT ? T : strata::kernels::kVerifyMaxT;
+    nf_mask_ = strata::core::nonfinite_rows_mask(h_nf_, rows, strata::kernels::kNonfiniteBlocks);
     const std::vector<long long>& inject = nan_inject_list();
     if (!inject.empty()) {
         const long long k = g_nf_windows.fetch_add(1) + 1;
@@ -5032,9 +5031,8 @@ void Verifier::note_nonfinite(int T, const int64_t* pos_b) {
             std::fprintf(stderr, "saguaro verify: SAGUARO_NAN_INJECT: window %lld reported as non-finite\n", k);
         }
     }
-    for (int t = 0; t < T && nf_row_ < 0; ++t)
-        if ((nf_mask_ >> t) & 1u) nf_row_ = t;
-    if (nf_row_ >= 0) nf_pos_ = pos_b != nullptr ? pos_b[nf_row_] : last_pos0_ + nf_row_;
+    nf_row_ = strata::core::nonfinite_first_row(nf_mask_);
+    if (nf_row_ >= 0) nf_pos_ = strata::core::nonfinite_row_pos(nf_row_, pos_b, last_pos0_);
 }
 
 bool Verifier::copy_logits(int t, float* host) const {
