@@ -5787,7 +5787,10 @@ def server_command(cfg_path: Path, a) -> tuple:
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
     if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)     #  config (Metal: one conversation, MP2)
+        if is_qfn_config(cfg):                                            #  config (Metal: one conversation, MP2)
+            cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
+        else:
+            set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
         warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")

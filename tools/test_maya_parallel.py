@@ -30,7 +30,7 @@ class ParallelOptionTests(unittest.TestCase):
         self.addCleanup(mocked.stop)
 
     def config(self, family):
-        exe = self.root / {"glm": "maya", "deepseek": "maya-ds4", "minimax": "maya-mm3"}[family]
+        exe = self.root / {"glm": "maya", "deepseek": "maya-ds4", "minimax": "maya-mm3", "qfn": "saguaro-qfn"}[family]
         exe.touch()
         pack = self.root / "pack"
         pack.mkdir(exist_ok=True)
@@ -96,6 +96,17 @@ class ParallelOptionTests(unittest.TestCase):
                     command, _, _ = maya.server_command(self.path, self.args)
                 self.assertIn(str(self.path), command)
                 self.assertEqual(maya.read_json(self.path)["args"], cfg["args"])
+
+    def test_qfn_start_keeps_parallel_as_the_batch_not_an_engine_flag(self):
+        # (saguaro-qfn has no --parallel - an engine started with it exits 2; its server turns "parallel" into --batch)
+        self.config("qfn")
+        for parallel in (2, 4):
+            self.args.parallel = parallel
+            with patch.object(maya, "rename_programs"):
+                maya.server_command(self.path, self.args)
+            cfg = maya.read_json(self.path)
+            self.assertNotIn("--parallel", cfg["args"])
+            self.assertEqual(cfg["parallel"], parallel)
 
     def test_glm_start_still_saves_parallel_once(self):
         self.config("glm")
