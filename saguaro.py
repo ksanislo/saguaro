@@ -10504,10 +10504,10 @@ def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64
 
 
 QWEN4_COMPILED_METAL_GEO = (40, 256)             # (saguaro-qfn-qwen4's layers and experts: compiled_geo.hpp)
-# saguaro-qfn-qwen4 holds shard 1 wrapped whole and carves its whole context at load (its window's int8 K/V, the host's
-# session state): M2 Max 32 GB, UD-IQ3_XXS - 5.07 / 1.76 / 0 GiB of its 24.96 GiB working set free at 32K / 128K / 256K
+# saguaro-qfn-qwen4 holds shard 1 wrapped whole and its window's whole-context K/V from the start (the host's session carve
+# is no Metal buffer): M2 Max 32 GB, UD-IQ3_XXS - 4.47 / 2.85 GiB of its 24.96 GiB working set free at 128K / 256K
 QWEN4_COMPILED_METAL_FIXED_GIB = 2.9             # (beside shard 1)
-QWEN4_COMPILED_METAL_PER_K_GIB = 0.0338          # (per 1024 tokens of --max-context)
+QWEN4_COMPILED_METAL_PER_K_GIB = 0.0127          # (per 1024 tokens of --max-context)
 # streamed (SAGUARO_METAL_STREAM=1): the dense weights and the MTP block's experts in memory, the routed experts in an
 # arena of what Metal's share leaves (SAGUARO_METAL_ARENA_GB); shard 1 less its 40 layers' experts: UD-Q4_K_XL 2.6 + 0.5
 QWEN4_COMPILED_METAL_DENSE_GIB = 3.1
@@ -10531,7 +10531,7 @@ def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None) 
 def qwen4_compiled_metal_arena_gib(m: str, q: str, ctx: int, ws: float, ram: float, pics: bool) -> float:
     """The streamed expert arena (GiB): Metal's share (min(ws, METAL_SHARE of the RAM)) less what saguaro-qfn-qwen4
     holds beside it at --max-context ctx (qwen4_compiled_metal_gib without the routed experts), the picture reader
-    and QWEN4_COMPILED_METAL_ARENA_SPARE_GIB (32 GB, UD-Q4_K_XL: 12.4 GiB at 128K with pictures, 8.3 at 256K)."""
+    and QWEN4_COMPILED_METAL_ARENA_SPARE_GIB (32 GB, UD-Q4_K_XL: 15.1 GiB at 128K with pictures, 13.5 at 256K)."""
     held = QWEN4_COMPILED_METAL_DENSE_GIB + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
     return (min(ws, Q4F.METAL_SHARE * ram) - held - (Q4F.METAL_VISION_GIB if pics else 0.0) -
             QWEN4_COMPILED_METAL_ARENA_SPARE_GIB)
@@ -10539,7 +10539,7 @@ def qwen4_compiled_metal_arena_gib(m: str, q: str, ctx: int, ws: float, ram: flo
 
 def qwen4_compiled_metal_pics_ctx(m: str, q: str, ws: float, ram: float) -> int | None:
     """The largest Mac context at which saguaro-qfn-qwen4 and the resident picture reader (METAL_VISION_GIB) share
-    Metal's working set (min(ws, METAL_SHARE of the RAM)), None if none does (32 GB: 128K for UD-IQ3_XXS, None for
+    Metal's working set (min(ws, METAL_SHARE of the RAM)), None if none does (32 GB: 256K for UD-IQ3_XXS, None for
     UD-Q4_K_XL)."""
     room = min(ws, Q4F.METAL_SHARE * ram)
     return next((c for c in sorted(Q4F.METAL_CONTEXTS, reverse=True)

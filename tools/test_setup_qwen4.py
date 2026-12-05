@@ -1108,18 +1108,18 @@ class Metal(unittest.TestCase):
             self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")
         self.assertEqual(q4["args"][-1], "--vision")
         self.assertNotIn("--vision", q4t["args"])
-        self.assertEqual(float(q4["env"]["SAGUARO_METAL_ARENA_GB"]) + round(1.2 * 2 ** 30 / 1e9, 1),
-                         float(q4t["env"]["SAGUARO_METAL_ARENA_GB"]))   # (the reader's room comes out of the arena)
+        self.assertAlmostEqual(float(q4["env"]["SAGUARO_METAL_ARENA_GB"]) + 1.2 * 2 ** 30 / 1e9,
+                               float(q4t["env"]["SAGUARO_METAL_ARENA_GB"]), delta=0.11)   # (the reader's room: the arena's)
         self.assertIn("experts: streamed from the SSD", out5)
 
     def test_compiled_path_pictures_memory(self):
-        """32 GB, UD-IQ3_XXS: saguaro-qfn-qwen4 holds ~27.6 GiB from its start at 256K (no room for the reader's 1.2 in the
-        24.96 GiB working set), 23.3 at 128K.  The recommended context with pictures is 128K; --context 262144 keeps
-        256K and turns the pictures off, saying --context 131072 keeps them; --no-vision recommends 256K again."""
-        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 131072)
+        """32 GB, UD-IQ3_XXS: saguaro-qfn-qwen4 holds ~22.2 GiB from its start at 256K (its window's K/V; the host's
+        session carve is no Metal buffer), so the reader's 1.2 fits the 24.96 GiB working set: 256K with pictures is
+        recommended and kept; --no-vision recommends 256K too.  UD-Q4_K_XL streams, so it has no such context."""
+        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 262144)
         self.assertIsNone(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32))
         self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 48, 48), 262144)
-        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs", 262144), 27.6, places=1)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs", 262144), 22.2, places=1)
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
@@ -1128,15 +1128,13 @@ class Metal(unittest.TestCase):
             big, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
             text, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm, no_vision=True)
         ctx = lambda c: c["args"][c["args"].index("--max-context") + 1]
-        self.assertEqual((ctx(rec), rec["args"][-1]), ("131072", "--vision"))
+        self.assertEqual((ctx(rec), rec["args"][-1]), ("262144", "--vision"))
         self.assertIn("vision", rec)
         self.assertEqual(Path(big["exe"]).name, "saguaro-qfn-qwen4")
-        self.assertEqual(ctx(big), "262144")
-        self.assertNotIn("--vision", big["args"])
-        self.assertNotIn("vision", big)
+        self.assertEqual((ctx(big), big["args"][-1]), ("262144", "--vision"))
+        self.assertIn("vision", big)
         self.assertIn("--mtp", big["args"])
-        self.assertIn("pictures: off - at 256K", out2)
-        self.assertIn("(--context 131072 keeps the pictures)", out2)
+        self.assertNotIn("pictures: off", out2)
         self.assertEqual(ctx(text), "262144")
 
     def test_compiled_path_drafting_off(self):
@@ -1155,11 +1153,11 @@ class Metal(unittest.TestCase):
         """Experts that do not all fit (UD-Q4_K_XL at 128K on 32 GB): saguaro-qfn-qwen4 streams them from the SSD
         (SAGUARO_METAL_STREAM=1) into an arena of Metal's share less what it holds beside it, learns the routing into its
         expert profile and drafts with shard 1's MTP block; a setup again writes the engine's choice, keeps an arena set
-        by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB (24 GB at 256K): the usual engine runs."""
+        by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB (16 GB at 256K): the usual engine runs."""
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 131072, 0.85 * 32, 32, True),
-                               12.4, places=1)
+                               15.1, places=1)
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
-                               8.1, places=1)
+                               13.5, places=1)
         self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 32, "vram"))
         self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "vram"))
         self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "ram"))
@@ -1171,7 +1169,7 @@ class Metal(unittest.TestCase):
             prof = a[a.index("--expert-profile") + 1]
             self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
             self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
-            self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0338 * 128 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 128 - 1.0) * 2 ** 30 / 1e9:.1f}")
             self.assertEqual(cfg["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], prof)
             self.assertEqual(a[a.index("--mtp") + 1], str(s1))
             self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
@@ -1179,7 +1177,7 @@ class Metal(unittest.TestCase):
             cfgp = Path(t / f"{maya.Q.config_stem('qwen4', '35b-a3b-ud-q4_k_xl')}-metal.json")
             self.assertEqual(cfg["installer"]["arena_gb"], cfg["env"]["SAGUARO_METAL_ARENA_GB"])
             q32, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768)   # (the setup's own arena follows the context)
-            self.assertEqual(q32["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0338 * 32 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            self.assertEqual(q32["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 32 - 1.0) * 2 ** 30 / 1e9:.1f}")
             cfgp.write_text(json.dumps({**q32, "env": {**q32["env"], "SAGUARO_METAL_ARENA_GB": "9.0",
                                                        "SAGUARO_METAL_STREAM": "0"}}))
             again, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
@@ -1189,7 +1187,7 @@ class Metal(unittest.TestCase):
             self.assertNotIn("SAGUARO_METAL_ARENA_GB", res["env"])
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=24.0)
+            small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
         self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("the usual Qwen4 engine runs", out2)
 
