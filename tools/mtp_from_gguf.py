@@ -16,9 +16,10 @@ input norms (enorm, hnorm) are taken as stored too (--input-norms-plus-one adds 
 gammas).  eh_proj is [embedding | hidden] along its input (--eh-order hidden-first for the other order).
 
 Qwen4-35B-A3B (2048 / 512 / 256 experts, hc_lr 256): the dims come from the file, its hyper-connections' merged
-hc_*_down_inject rows are split into down (hc_lr rows) and inject (hc rows), and the drafter runs with one hnorm RMS
-per stream (saguaro-qfn-qwen4's default).  Its own MTP GGUF (Unsloth's mtp-*.gguf, Q8_0) is a better source than a
-4-bit model file's Q5_K block.  --draft-vocab-first N writes draft_vocab.bin = token ids 0 .. N-1 (the q36 driver's
+hc_*_down_inject rows are split into down (hc_lr rows) and inject (hc rows); the drafter's default pooled hnorm (one RMS
+over the four streams) accepts more drafts than the per-stream form there.  Its own MTP GGUF (Unsloth's mtp-*.gguf,
+Q8_0) accepts slightly more than a 4-bit model file's Q5_K block.  saguaro-qfn-qwen4 also takes the GGUF itself
+(--mtp <GGUF>: this table, built at load).  --draft-vocab-first N writes draft_vocab.bin = token ids 0 .. N-1 (the q36 driver's
 --draft-vocab; 0 = no file, the whole head).
 """
 from __future__ import annotations
@@ -104,8 +105,7 @@ def main() -> int:
     mtp_rt.H, mtp_rt.FF, mtp_rt.NE = H, FF, NE          # (blob_of's layout at this file's sizes)
     mtp_rt.BLOB = 3 * (H * FF * 18 // 64)
     if (H, FF, NE, HC) == (2048, 512, 256, 4):
-        print(f"note: {a.gguf}: Qwen4-35B-A3B's drafter (2048 / 512 / 256 / 4): saguaro-qfn-qwen4 runs it, with one "
-              "hnorm RMS per hyper-connection stream")
+        print(f"note: {a.gguf}: Qwen4-35B-A3B's drafter (2048 / 512 / 256 / 4): saguaro-qfn-qwen4 runs it")
     elif (H, FF, NE, HC) != (2560, 640, 512, 4):
         print(f"note: {a.gguf}: drafter dims hidden {H}, FF {FF}, {NE} experts, hc {HC} (saguaro-qfn's drafters are built "
               "for Flash-Next's 2560 / 640 / 512 / 4 and Qwen4-35B-A3B's 2048 / 512 / 256 / 4)")
