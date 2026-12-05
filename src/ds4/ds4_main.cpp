@@ -87,9 +87,7 @@ namespace maya::ds4 {
 bool module_warm_on() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_DS4_MODULE_WARM");
-        if (v == nullptr) v = std::getenv("DS4_MODULE_WARM");
         const char* ep = std::getenv("SAGUARO_DS4_EP");
-        if (ep == nullptr) ep = std::getenv("DS4_EP");
         const char* ml = std::getenv("CUDA_MODULE_LOADING");
         // (DS4_EP=1 always: a kernel's first load waits for the device's running work, and EP's spinning takes and
         //  hand-off waits are that work - CUDA's lazy-loading deadlock)
@@ -102,7 +100,7 @@ std::pair<int, int> module_warm_current() {
     int n = 0, bad = 0;
 #if !defined(MAYA_USE_HIP) && defined(__linux__)
     std::vector<std::string> skip;
-    if (const char* v = std::getenv("DS4_MODULE_WARM_SKIP"))
+    if (const char* v = std::getenv("SAGUARO_DS4_MODULE_WARM_SKIP"))
         for (const char *p = v, *e; *p != '\0'; p = *e != '\0' ? e + 1 : e) {
             e = std::strchr(p, ',');
             if (e == nullptr) e = p + std::strlen(p);
@@ -4954,7 +4952,7 @@ int main(int argc, char** argv) {
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
     if (maya::ds4::module_warm_on()) {   // (room kept for kernels still loaded lazily later: cuBLAS's; DS4_MODULE_WARM_MB)
-        const char* v = std::getenv("DS4_MODULE_WARM_MB");
+        const char* v = std::getenv("SAGUARO_DS4_MODULE_WARM_MB");
         o.reserve_mib += v != nullptr ? std::max(0, std::atoi(v)) : 16;
     }
     if (!m.load(o, err)) {

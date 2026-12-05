@@ -2220,7 +2220,6 @@ struct Model::Impl {
     WinSharedHist wsh;   // the service thread's counter of the windows the rule chose in (its only caller)
     static int win_shared_n() {   // (1: on at the default threshold; a huge N asks for kWin)
         const char* v = std::getenv("SAGUARO_DS4_STREAM_SHARED");
-        if (v == nullptr) v = std::getenv("DS4_STREAM_SHARED");
         if (v == nullptr || std::atoi(v) <= 0) return 0;
         const int n = std::atoi(v);
         return std::min(n <= 1 ? 2 : n, kWin);
@@ -17396,10 +17395,10 @@ struct Model::Impl {
     static bool ep_layer(const Layer& l) { return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1; }
     static bool ep_owned(const Layer& l, int e) { return !l.ep_at.empty() && l.ep_at[(size_t) e] != nullptr; }
     bool ep_reserve(std::string& err) {
-        const char* v = ds4_env("DS4_EP");
+        const char* v = std::getenv("SAGUARO_DS4_EP");
         if (v == nullptr || std::strcmp(v, "0") == 0) return true;
         if (std::strcmp(v, "1") != 0) {
-            err = std::string("DS4_EP=") + v + ": 1 or 0";
+            err = std::string("SAGUARO_DS4_EP=") + v + ": 1 or 0";
             return false;
         }
         auto on = [](const char* k) {
@@ -17414,7 +17413,7 @@ struct Model::Impl {
         if (helper_id >= 0) bad += " DS4_HELPER";
         if (sync_decode || async_max_t < kWin) bad += " DS4_SYNC / DS4_ASYNC_T < 16 (EP runs on async windows only)";
         if (!bad.empty()) {
-            err = "DS4_EP=1 (static expert parallel decode) refuses:" + bad;
+            err = "SAGUARO_DS4_EP=1 (static expert parallel decode) refuses:" + bad;
             return false;
         }
         // what runs beside it, said at load (INFO): the live features the X10 pass made EP-aware
@@ -17425,15 +17424,15 @@ struct Model::Impl {
         if (el_take_env() && on("DS4_ELASTIC_CONV")) live += " DS4_ELASTIC_TAKE";
         if (o.expert_cache) live += " expert-cache";
         double share = 0.5;
-        if (const char* sv = ds4_env("DS4_EP_SHARE")) {
+        if (const char* sv = std::getenv("SAGUARO_DS4_EP_SHARE")) {
             if (!ep_share_ok(sv)) {
-                err = std::string("DS4_EP_SHARE=") + sv + ": 0.05 .. 0.95";
+                err = std::string("SAGUARO_DS4_EP_SHARE=") + sv + ": 0.05 .. 0.95";
                 return false;
             }
             share = ep_share(sv);
         }
         ep_devs.assign(devs.size(), EpDev{});
-        const char* pv = ds4_env("DS4_EP_PAIRS");
+        const char* pv = std::getenv("SAGUARO_DS4_EP_PAIRS");
         const std::string ps = pv != nullptr ? pv : "0:1,2:3";
         auto di_of = [&](int id) {
             for (size_t i = 0; i < devs.size(); ++i)
@@ -17442,7 +17441,7 @@ struct Model::Impl {
         };
         std::vector<std::pair<int, int>> pairs;
         if (!ep_parse_pairs(ps, di_of, pairs, err)) {
-            if (!err.empty()) err = "DS4_EP_PAIRS=" + ps + ": " + err;
+            if (!err.empty()) err = "SAGUARO_DS4_EP_PAIRS=" + ps + ": " + err;
             return false;
         }
         std::string said;
@@ -17564,7 +17563,7 @@ struct Model::Impl {
         }
         if (!ep_check(err) || !ep_check_routed(err)) return false;
         ep_th = std::thread([this] { ep_loop(); });
-        const char* dv = ds4_env("DS4_EP_DEBUG");
+        const char* dv = std::getenv("SAGUARO_DS4_EP_DEBUG");
         ep_debug = dv != nullptr && std::atoi(dv) != 0;
         if (ep_debug) ep_wd = std::thread([this] { ep_watch(); });
         std::fprintf(stderr, "saguaro ds4: DS4_EP: %d layers split; check passed\n", layers);

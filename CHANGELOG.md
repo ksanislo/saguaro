@@ -48,14 +48,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1); the
   INFO line and the engine log's counter rows prove the run used it. The card test (solo / 2 chats / a long read,
   on vs off) is with the manager; Metal ignores the switch.
-- **DeepSeek: static expert-parallel decode runs with the live features (`SAGUARO_DS4_EP=1`, default off, card
-  test owed):** the parked same-socket partner pool (pr/ds4-ep-static, pr/ds4-batch-1115) rebased onto this engine -
+- **DeepSeek: static expert-parallel decode runs with the live features (`SAGUARO_DS4_EP=1`, default off; on
+  mangonel's 4x T4 since 12-03 - decode solo 12 -> 23 tok/s, 2 chats 15.7 -> 26.4, 4 chats 16.9 -> 31, a 32K read
+  ~5 % slower):** the parked same-socket partner pool (pr/ds4-ep-static, pr/ds4-batch-1115) rebased onto this engine -
   each paired card keeps a pool of its partner's layers' hottest CPU-lane experts, decode's routing hands those picks
   to the partner (its kernels on a stream of its own) and adds the partial after its own sum, exactly as the prototype
   did - and it now loads with the reader, borrow + lend-shadow/FAT_LENT, elastic take, prefetch, read help and the
   expert cache's swaps on: held experts take no owner slot, no swap-in, no prefetch map and no lane pull, the rest
   work on the owner's own slots, copies and hits untouched. CPU checks of the load's rules (pairs, share, pool):
-  `tests/ds4_ep_test.cpp`.
+  `tests/ds4_ep_test.cpp`. EP and its module warm read only their `SAGUARO_` names (`SAGUARO_DS4_EP`, `_EP_SHARE`,
+  `_EP_PAIRS`, `_EP_DEBUG`, `SAGUARO_DS4_MODULE_WARM`, `_MODULE_WARM_SKIP`, `_MODULE_WARM_MB`).
 - **DeepSeek long reads: hold a chunk group's activations in host RAM (X14, `SAGUARO_DS4_READ_GROUP`, default
   off):** the single-GPU layer-major read (`run_dev_layers` / `lm_begin`) runs layer after layer through every
   chunk at once, so each layer's experts are read from the files once for the run - but it pins every chunk's

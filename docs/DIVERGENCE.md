@@ -242,8 +242,9 @@ write the bare form. Biggest first.
     `src/ds4/ds4_main.cpp:2166`, none of its arms met the 25 %-of-solo bar, ref/PERF-LEDGER.md:506-510);
     expert-parallel decode (`SAGUARO_DS4_EP`, parked at -38 % solo vs live - the prototype,
     ref/PERF-LEDGER.md:732-737 - rebased onto dev by X10 (12-03) and made aware of the live features (reader, borrow
-    + lend-shadow/FAT_LENT, elastic take, prefetch, read help, expert-cache and copy swaps): in the tree, default OFF,
-    the manager's card test owed); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
+    + lend-shadow/FAT_LENT, elastic take, prefetch, read help, expert-cache and copy swaps): in the tree, default OFF;
+    live on mangonel's 4x T4 since 12-03: decode solo 12 -> 23, 2 chats 15.7 -> 26.4, 4 chats 16.9 -> 31 tok/s, a 32K
+    read ~5 % slower); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
     (slower on x86, ref/PERF-LEDGER.md:693-697); `SAGUARO_DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
     ref/PERF-LEDGER.md:588-593 - rode EP's rebase: in the tree, off unless set or EP is on); `DS4_SETTLE_FEED`
     (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
