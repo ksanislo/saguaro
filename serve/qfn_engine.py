@@ -1175,6 +1175,15 @@ class StrataEngine:
                     pass
             if line.startswith("INFO ") and self._session_note(line):
                 continue                                # a session note: shown and kept, never an answer
+            if line.startswith("INFO ") and self.info is not None:
+                # an INFO after READY (the batch setup's vision_lend=1; W2: park_pinned_mib / park_credit_mib from
+                # the park tick): it joins the engine's facts, no request sees it (the shared server's _VlenLines
+                # folds the same lines for the batch driver - this pump answers for the standalone one, and its
+                # INFO must not fall through into a request's token stream)
+                for kv in line.split()[1:]:
+                    k, _, v = kv.partition("=")
+                    self.info[k] = int(v) if v.lstrip("-").isdigit() else v
+                continue
             # checked before batch routing: a fatal line is never a slot's own
             if fatal_engine_line(line):
                 # release_gpu_waits invalidates the verifier, even if the native

@@ -20085,6 +20085,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // RAM the asking tick sampled, and the streak of rounds the host never answered (giveback::give_was_answered).
         uint64_t gb_claimed = 0, gb_avail_before = 0;
         int gb_fake = 0;
+        // W2 (PLAN-w2-ram-alert): the last pair the engine told the server about its own RAM share (see the INFO
+        // park_pinned_mib line in the tick): only a changed pair reaches the pipe. UINT64_MAX: nothing said yet.
+        uint64_t park_pin_said = UINT64_MAX, park_cred_said = UINT64_MAX;
         auto park_tick = [&]() {
             if (!conversations.enabled() || park_busy) return;
             const auto now = Clock::now();
@@ -20098,7 +20101,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             // P125y: with nothing parked the tick still has work: the expert tier answers host-RAM pressure and
             // grows back when the RAM is free.
             const bool tier_movable = srcp != &arena_src && src.complement_ready();
-            if (conversations.size() == 0 && pooled == 0 && !tier_movable) return;
+            // W2 (PLAN-w2-ram-alert): the memory below is sampled and the engine's own share said BEFORE the
+            // nothing-to-release return - a resident-RAM box with nothing parked right now is exactly the page's
+            // false alarm (mortar: 10.5 GiB "free", 80 GiB of it pinned by this engine, and the page blamed the
+            // other programs).  P125y already ran this tick for the tier's give-way; now it answers the page too.
             pk::Memory mem;
             const auto reading = strata::core::sample_host_memory();
             if (reading) mem.available = reading->available;
@@ -20136,6 +20142,26 @@ vs.d_skip_usage = gs.d_skip_usage;
                     park_swpio_seen = true;
                 }
             }
+            // W2 (PLAN-w2-ram-alert): the engine's own RAM share for the page.  The Monitor's "RAM is nearly full"
+            // line used to compare the raw free RAM with `park_free_mib` and cry wolf on every resident-RAM box,
+            // because the engine's rule (pressure_need, park_policy.hpp) credits back its own pinned tier and K/V
+            // pool - and stops crediting at the hard floor or while the swap moves (P124x).  The page has its own
+            // MemAvailable reading but no swap one, so the engine says what it credits NOW: `park_pinned_mib` is
+            // the own_pinned behind the rule, `park_credit_mib` that same figure while the credit stands and 0
+            // while it does not (severe / swap_high).  INFO: the server folds it into the engine's facts
+            // (/metrics' engine section), and only a changed pair reaches the pipe.
+            const uint64_t park_credit = (pk::severe(mem, park_lim) || pk::swap_high(mem, park_lim))
+                                             ? 0 : mem.own_pinned;
+            if (mem.own_pinned != park_pin_said || park_credit != park_cred_said) {
+                park_pin_said = mem.own_pinned;
+                park_cred_said = park_credit;
+                std::printf("INFO park_pinned_mib=%llu park_credit_mib=%llu\n",
+                            (unsigned long long) (mem.own_pinned >> 20), (unsigned long long) (park_credit >> 20));
+                std::fflush(stdout);
+            }
+            // P125y: nothing parked, nothing pooled, no movable tier to answer pressure: this tick releases
+            // nothing (the share above was still said - the page asks even when the cache has nothing to give).
+            if (conversations.size() == 0 && pooled == 0 && !tier_movable) return;
             const bool pressed = pk::pressure_need(mem, park_lim) > 0;
             // the hard floor is judged raw: below it the releases must run however big the credit is (F1)
             const bool hard = pk::severe(mem, park_lim);
