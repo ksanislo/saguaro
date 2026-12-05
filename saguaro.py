@@ -5805,7 +5805,9 @@ def server_command(cfg_path: Path, a) -> tuple:
 
 def start(cfg_path: Path, a) -> int:
     """Saguaro's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
-    dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints."""
+    dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints.  --allow /
+    --idle-unload given with a start are written into the config first (kept, as a setup keeps them)."""
+    apply_server_flags(a, cfg_path)
     if setup_screen(a, asks=False):
         import setup_tui
         rc = setup_tui.run(lambda: serve_on_screen(cfg_path, a), maya_version(), None, ME, steps=False)
@@ -6695,12 +6697,60 @@ def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
     return took
 
 
+def server_flag_settings(a) -> dict:
+    """--allow / --idle-unload as the config's "allow" / "idle_unload_s" ({key: value}; None = remove the key).  A
+    network that is not one stops here with the reason (serve/server.py's parse_allow reads the key the same way)."""
+    out = {}
+    allow = getattr(a, "allow", None)
+    if allow is not None:
+        import ipaddress
+        nets = [s.strip() for s in allow.split(",") if s.strip()]
+        for n in nets:
+            try:
+                ipaddress.ip_network(n, strict=False)
+            except ValueError:
+                fail(f"--allow: {n!r} is not a network like 192.168.40.0/22 or an address", "--allow CIDR[,CIDR]")
+        out["allow"] = nets or None
+    idle = getattr(a, "idle_unload", None)
+    if idle is not None:
+        if idle < 0:
+            fail(f"--idle-unload: {idle:g} is below 0", "seconds without a request, 0 = never")
+        out["idle_unload_s"] = int(idle) if float(idle).is_integer() else idle
+    return out
+
+
+def apply_server_flags(a, cfg_path: Path) -> list:
+    """--allow / --idle-unload written into the config (a setup again keeps them: SERVER_KEYS).  -> the keys changed."""
+    want = server_flag_settings(a)
+    cfg = read_json(cfg_path) if want else None
+    if not cfg:
+        return []
+    changed = [k for k, v in want.items() if cfg.get(k) != v]
+    if not changed:
+        return []
+    for k in changed:
+        if want[k] is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = want[k]
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    for k in changed:
+        v = want[k]
+        ok(("client networks: every client" if v is None else "client networks: " + ", ".join(v)) + " (--allow)"
+           if k == "allow" else
+           ("idle unload: never" if not v else f"idle unload: the model unloads after {v:g} s without a request") +
+           " (--idle-unload)")
+    return changed
+
+
 def set_up(a, prev: dict) -> Path | None:
-    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings)."""
+    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings) and
+    the ones given now (apply_server_flags)."""
     before = {str(p): read_json(p) for p in configs()}
     cfg_path = _set_up(a, prev)
     if cfg_path is not None:
         inherit_server_settings(a, cfg_path, before)
+        apply_server_flags(a, cfg_path)
     return cfg_path
 
 
@@ -12911,6 +12961,13 @@ def main() -> int:
     ap.add_argument("--host", help="where the server listens: 127.0.0.1 = this machine only (default), 0.0.0.0 = also "
                                    "other devices on your network (set --api-key too)")
     ap.add_argument("--api-key", help="require this key from API clients and the dashboard")
+    ap.add_argument("--allow", metavar="CIDR[,CIDR]",
+                    help="answer only clients in these networks, e.g. 192.168.40.0/22 (this PC is always let in); "
+                         "kept in the config (\"allow\"), a setup again keeps it; --allow '' answers every client again")
+    ap.add_argument("--idle-unload", type=float, metavar="SECONDS",
+                    help="unload the model after this many seconds without a request, giving its GPU memory back "
+                         "(e.g. 600 on a gaming PC; the next request loads it again; 0 = never, the default); kept in "
+                         "the config (\"idle_unload_s\"), a setup again keeps it")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
