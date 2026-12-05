@@ -122,8 +122,9 @@ beside the model is used as it is. No VRAM is kept for it: the engine borrows ro
 
 On by default: the setup writes `--restore-dir <model folder>/saguaro-ling/restore-points` into the config's
 arguments, and a serve run with no `--restore-dir` keeps its points in that same folder beside the model file
-(`--restore-dir ""` puts them back in memory only, `--restore-dir-max-mb`, default 2048, caps the folder; the
-oldest files go first). The files hold the conversation's tokens in plain form.
+(`--restore-dir ""` puts them back in memory only; `--restore-dir-max-mb` caps the folder's real use - default four
+snapshots at `--ctx` (at least 2048), `auto` lets the disk decide, 0 writes none - always under the disk's free space
+less 16 GB (`SAGUARO_SESSION_KEEP_FREE_GB`); room is made before each write, the oldest files first). The files hold the conversation's tokens in plain form.
 
 ## 8. Not there yet
 

@@ -1315,6 +1315,7 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
                    "lru": f"removed the least recently used conversation ({tokens:,} tokens) to stay under "
                           f"{human_bytes(cap.get('max_bytes', 0))}",
                    "foreign": "removed a file saved by another model or other settings",
+                   "stray": "removed a save an earlier run did not finish",
                    "unreadable": "removed an unreadable conversation file"}
         return f"{reasons.get(why, f'removed {conv}')} ({human_bytes(size)})"
     return None

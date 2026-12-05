@@ -6535,17 +6535,29 @@ void Model::restore_kda_snapshot(const KdaSnapshot& snap) {
     for (auto& gp : gpus_) rope_apply_level(gp, gp.s);
 }
 
+uint64_t Model::restore_dir_cap_bytes() const {
+    if (o_.restore_dir_max_mb == 0) return sys::kRestoreCapNone;
+    if (o_.restore_dir_max_mb == -2) return 0;   // (auto: the disk decides)
+    if (o_.restore_dir_max_mb > 0) return (uint64_t) o_.restore_dir_max_mb << 20;
+    // the default: four snapshots at the whole context (a 1M snapshot is GBs: the old fixed 2 GiB refused every one
+    // past ~260K tokens), never under 2 GiB
+    const auto& k = restore_expect_.key;
+    uint64_t one = 0;
+    if (!sys::compute_restore_file_bytes(restore_expect_, (uint32_t) std::max(1, o_.ctx), 0,
+                                         k.model_id.size() + k.quant_tag.size() + k.engine_version.size(), one))
+        return 0;
+    return std::max<uint64_t>(2048ull << 20, 4 * one);
+}
+
 bool Model::save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const {
     if (dir.empty() || snap.tokens.empty() || snap.mla_lat.empty()) return false;
-    const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
-    return sys::save_restore_file(snap, restore_expect_, dir, cap_b, err);
+    return sys::save_restore_file(snap, restore_expect_, dir, restore_dir_cap_bytes(), err);
 }
 
 bool Model::load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                               std::vector<std::string>* skipped_logs) const {
     if (dir.empty()) return false;
-    const uint64_t cap_b = (uint64_t) o_.restore_dir_max_mb * (1ULL << 20);
-    return sys::load_restore_dir(dir, restore_expect_, cap_b, out, skipped_logs) > 0;
+    return sys::load_restore_dir(dir, restore_expect_, restore_dir_cap_bytes(), out, skipped_logs) > 0;
 }
 
 }  // namespace ling

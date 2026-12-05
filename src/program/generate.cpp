@@ -18,6 +18,7 @@
 #include "maya/platform/env_report.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/exit_save.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
@@ -1394,8 +1395,9 @@ static int glm_pack_generate(const Options& o) {
     // that conversation aside in a file (Glm5Model::slot_save: its snapshot and DSA caches), then takes back the slot
     // it does continue (slot_load) - chats, and an agent's side requests, that interleave no longer re-read each
     // other's prompts.  SAGUARO_GLM_SLOTS=<n> files (default 4, 0 off), for conversations of SAGUARO_GLM_SLOT_MIN tokens
-    // or more (1024), in SAGUARO_GLM_SLOT_DIR (default <pack>/slots, emptied at start), at most SAGUARO_GLM_SLOT_GB on
-    // disk (16) and never below 8 GB free.  A conversation with pictures is set aside too: its slot keeps img_hash() of
+    // or more (1024), in SAGUARO_GLM_SLOT_DIR (default <pack>/slots, emptied at start), the folder's real use at most
+    // SAGUARO_GLM_SLOT_GB (16; auto: the disk decides) held under the disk's 16 GB floor, room made before each write
+    // (session_cap.hpp).  A conversation with pictures is set aside too: its slot keeps img_hash() of
     // them and is taken back only by a prompt with the same pictures at the same places.  Or the slots
     // live in RAM and nothing reaches the disk: SAGUARO_GLM_SLOT_RAM_GB (0, off) caps their bytes there - the states
     // are host buffers that die with the run, so SLOT_DIR, SLOT_GB (1) and the disk-space guard do not apply.
@@ -1429,9 +1431,11 @@ static int glm_pack_generate(const Options& o) {
     const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
     int slot_max = model.fast() && getenv("SAGUARO_GLM_NO_REUSE") == nullptr ? (int) env_num("SAGUARO_GLM_SLOTS", 4) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_GLM_SLOT_MIN", 1024));
-    const uint64_t slot_budget = (uint64_t) (env_num("SAGUARO_GLM_SLOT_GB", 16) * 1073741824.0);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(getenv("SAGUARO_GLM_SLOT_GB"), 16);
+    maya::session_cap::Folder slot_folder;   // (the disk slots' folder and its cap: set with slot_dir below)
+    maya::session_cap::Rate slot_rate;       // (bytes a token of the last slot: the room made before the next one)
     // slots in RAM: the conversation's state is parked in a host buffer instead of a file.  The cap moves to RAM too
-    // (slot_cap below); the states die with the run, so SLOT_KEEP, SLOT_DAYS, SLOT_DIR and the 8 GB-free disk guard
+    // (slot_cap below); the states die with the run, so SLOT_KEEP, SLOT_DAYS, SLOT_DIR and the folder's cap
     // are theirs no longer.  Nothing on the disk is touched: in RAM mode the slots folder is neither used nor wiped.
     const bool slot_ram = env_num("SAGUARO_GLM_SLOT_RAM_GB", 0) > 0;
     const uint64_t slot_cap =
@@ -1569,6 +1573,16 @@ static int glm_pack_generate(const Options& o) {
                                                  : std::filesystem::path(o.glm_pack) / "slots";
         std::error_code ec;
         std::filesystem::create_directories(slot_dir, ec);
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = slot_dir.string();
+            fo.max_bytes = slot_budget;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_GLM_SLOT_GB";
+            fo.log = [&](const std::string& m) { note(m); };
+            slot_folder = maya::session_cap::Folder(fo);
+        }
+        if (slot_folder.off()) slot_max = 0;   // (SAGUARO_GLM_SLOT_GB=0: nothing is written)
         struct Found { std::string bin; std::vector<int32_t> toks; uint64_t bytes; fs::file_time_type t; uint64_t img; };
         std::vector<Found> found;
         size_t refused = 0, tower_refused = 0;
@@ -1702,6 +1716,33 @@ static int glm_pack_generate(const Options& o) {
                 lru = i;
         return lru;
     };
+    // room for `need` bytes in the disk slots' folder (session_cap.hpp: its real use under SAGUARO_GLM_SLOT_GB and the
+    // disk's floor): the least recently used go first (a system prompt's too - #179's rule is LRU only), never `keep`;
+    // false (+ why): it does not fit and nothing went
+    const auto slot_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+        std::vector<size_t> at;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].data) continue;   // (a RAM slot: no file)
+            at.push_back(i);
+            files.push_back({slots[i].path, meta_of(slots[i].path)});
+            rec.push_back(slots[i].used);
+            // (in use too: a file whose read is in flight or landed - restore.hpp's reader holds it - and an exit save
+            //  of this end, which another exit save never evicts, A2)
+            busy.push_back(slots[i].path == keep || slots[i].used > slot_exit_clock ||
+                           restores.in_flight(slots[i].path) || restores.landed(slots[i].path));
+        }
+        const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+        if (!plan.fits) {
+            if (why != nullptr) *why = plan.why;
+            return false;
+        }
+        maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        return true;
+    };
+    if (slot_max > 0 && !slot_ram) (void) slot_room(0, "", nullptr);   // (kept slots over the cap: the oldest go)
     // the conversation in the model (its snapshot, snap_tokens) into a slot.  `detaches`: the caller releases this
     // context right after (seq_release) or the engine is shutting down, so the slot is the conversation's only copy -
     // only then does the pinned host copy go back with the park (P125g).  Every park the conversation continues from
@@ -1760,11 +1801,12 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         std::error_code ec;
-        const auto space = std::filesystem::space(slot_dir, ec);
-        if (!ec && space.available < (uint64_t) 8 << 30) {
-            std::fprintf(stderr, "glm slots: under 8 GB free in %s - the conversation is not set aside\n",
-                         slot_dir.string().c_str());
-            return;
+        {   // room before the write: its size as the last slot's bytes a token (none written yet: the trim after it)
+            std::string why;
+            if (!slot_room(slot_rate.guess(snap_tokens.size()), "", &why)) {
+                note("the conversation is not set aside - " + why);
+                return;
+            }
         }
         const auto t0 = std::chrono::steady_clock::now();
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1797,19 +1839,24 @@ static int glm_pack_generate(const Options& o) {
         }
         slots.push_back({snap_tokens, path, bytes, ++slot_clock});
         slots.back().img = snap_img_hash;
+        slot_rate.learn(bytes, snap_tokens.size());
+        // the folder under its cap with this slot in it: a background write's bytes are not on disk yet (room made
+        // for them), a written one's are; one the cap cannot hold even alone goes again (its write cancelled)
+        size_t evicted = slots.size();
+        {
+            std::string why;
+            if (!slot_room(bg ? bytes : 0, path, &why)) {
+                slot_drop(slots.size() - 1);
+                note("the conversation is not set aside - " + why);
+                return;
+            }
+        }
+        evicted -= slots.size();
         snap_in_slot = true;
         if (detaches)   // P125g: parked AND given up on disk too - the granules go back only with a detaching park
             model.kv_pinned_release();
         uint64_t total = 0;
         for (const auto& s : slots) total += s.bytes;
-        size_t evicted = 0;
-        while (slots.size() > 1 && total > slot_cap) {
-            const size_t i = slot_lru(slots.size() - 1);
-            if (i == SIZE_MAX) break;
-            total -= slots[i].bytes;
-            slot_drop(i);
-            ++evicted;
-        }
         char m[256];
         std::snprintf(m, sizeof m, "saved a %zu-token conversation%s (%s in %.1f s); %zu kept, %s%s",
                       snap_tokens.size(), why, gb(bytes).c_str(),

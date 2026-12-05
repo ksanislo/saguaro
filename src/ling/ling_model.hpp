@@ -114,7 +114,9 @@ struct Options {
     std::string cal_file;            // keyed per-PC calibration file (default data/ling-calibration.txt)
     std::string restore_dir;         // directory for persistent disk restore points; a serve run defaults it to
                                      // ling::sys::default_restore_dir (beside the model), an explicit empty one is OFF
-    size_t restore_dir_max_mb = 2048; // total disk cap for restore_dir in MiB (oldest .lingrp evicted)
+    // restore_dir's cap in MiB on its real use, the least recently written .lingrp first, held under the disk's 16 GB
+    // floor (session_cap.hpp): -1 (default) four snapshots at --ctx; -2 auto (the disk decides); 0 none written
+    int64_t restore_dir_max_mb = -1;
     std::string seam_dir;
     std::string mmproj_path;
 };
@@ -205,6 +207,8 @@ public:
                            const std::vector<std::pair<int64_t, uint64_t>>& pics, bool include_mla = true) const;
     void restore_kda_snapshot(const KdaSnapshot& snap);
     bool save_restore_disk(const KdaSnapshot& snap, const std::string& dir, std::string& err) const;
+    /// restore_dir_max_mb resolved: bytes, 0 auto, sys::kRestoreCapNone none
+    uint64_t restore_dir_cap_bytes() const;
     bool load_restore_disk(const std::string& dir, std::vector<KdaSnapshot>& out,
                            std::vector<std::string>* skipped_logs = nullptr) const;
     bool save_profile_now(const std::string& path, std::string& err) const;
