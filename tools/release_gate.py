@@ -178,7 +178,7 @@ def _config_pick(a) -> str:
     cfg = shlex.quote(a.config) if a.config else ""
     return (f'if [ ! -f {cfg} ]; then echo "the config {a.config} is not on the host"; exit 1; fi\n'
             f'CFG={cfg}\n' if a.config else
-            'CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | head -1)\n'
+            'CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | grep -v "/saguaro-bench.json$" | head -1)\n'
             'if [ -z "$CFG" ]; then echo "no run config (saguaro-*.json) in $BETA: the beta install is not set '
             'up"; exit 1; fi\n')
 

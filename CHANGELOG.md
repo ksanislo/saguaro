@@ -44,7 +44,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   `./saguaro.sh --update` moves such a config the same way before it checks the engine, so it compiles `saguaro-qfn`
   there too (rc1 skipped an install whose configs were all Qwen4: "not one of this version's builds"). After it moves the
   checkout, `--update` now goes on as the new version's own `saguaro.py` (once), so a release's update rules apply to the
-  update that brings it. From 1.3.1 the update still runs 1.3.1's code: run `./saguaro.sh --update` a second time.
+  update that brings it. (1.3.1 has no `--update`: move its checkout first - `git fetch --tags && git checkout <tag>` -
+  then `./saguaro.sh --update --ref <tag>` runs as the new version.) `--bench`'s `saguaro-bench.json` beside the configs
+  is no longer taken for a config (an `--update` after a `--bench` failed on it: "the update hit a bug (KeyError: 'exe')").
 - **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
   `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
   model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another

@@ -27,12 +27,14 @@ SIDECAR_SUFFIXES = (".shared-settings.json", ".turbo.json")
 # a config file's own name, either family (serve/server.py checks a page's name with it)
 CONFIG_NAME = re.compile(r"^(?:" + re.escape(NEW) + "|" + re.escape(OLD) + r")[^/\\]+\.json$")
 GLOBS = (NEW + "*.json", OLD + "*.json")   # the new family first, everywhere a folder is searched
+# files of the family's name that are not configs: --bench's machine-readable result beside saguaro.py
+NOT_CONFIGS = ("saguaro-bench.json", "maya-bench.json")
 
 
 def is_config_name(name) -> bool:
     """A folder entry's name as a config's own (either family), and not one of the sidecars beside it."""
     n = str(name or "")
-    return bool(CONFIG_NAME.match(n)) and not n.endswith(SIDECAR_SUFFIXES)
+    return bool(CONFIG_NAME.match(n)) and not n.endswith(SIDECAR_SUFFIXES) and n not in NOT_CONFIGS
 
 
 def bare(stem) -> str:
@@ -55,7 +57,8 @@ def list_configs(root) -> list:
     """The config files in a folder: both families, the new name winning over the old one of the same model, the
     sidecars beside them left out.  Unsorted; an unreadable folder is []."""
     try:
-        found = [p for pat in GLOBS for p in Path(root).glob(pat) if not p.name.endswith(SIDECAR_SUFFIXES)]
+        found = [p for pat in GLOBS for p in Path(root).glob(pat)
+                 if not p.name.endswith(SIDECAR_SUFFIXES) and p.name not in NOT_CONFIGS]
     except OSError:
         return []
     seen_new = {bare(p.name.removesuffix(".json")) for p in found if p.name.startswith(NEW)}
