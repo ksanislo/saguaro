@@ -194,7 +194,7 @@ class Fit(unittest.TestCase):
         self.assertEqual(len(F.peer_group(cards, lambda g: None)), 4)
 
     def test_mac(self):
-        # (saguaro-qwen4-metal with --no-kv-grow: the working set is min(0.85, 0.78) of the RAM; the dense weights, the
+        # (the Metal fit with --no-kv-grow: the working set is min(0.85, 0.78) of the RAM; the dense weights, the
         # whole context's q8_0 K/V and 3 GiB on the GPU, then the experts layer by layer, the rest on the CPU; the RAM
         # holds it all but the n-gram table's cold rows)
         ws = 0.85 * 32
@@ -208,7 +208,6 @@ class Fit(unittest.TestCase):
             f = F.fit("35b-a3b", "ud-q4_k_xl", [0.85 * 8], 8, "metal", ctx=262144, grow=g)
             self.assertFalse(f["runs"])
             self.assertIn("GPU's share", f["why"])
-        self.assertNotEqual(F.fit("35b-a3b", "ud-q4_k_xl", [ws], 32, "metal")["why"], F.NO_METAL)
 
     def test_mac_grow(self):
         # (the engine's default: the K/V made by steps of 32K, 64K, ... as a conversation grows, each step placing the
@@ -424,9 +423,8 @@ class Bench(unittest.TestCase):
     def test_report_takes_its_speed_lines(self):
         lines = ["saguaro serve: session 0: prompt 9000 tokens = 2000 reused + 7000 read in 3500 ms (2000.0 tok/s), "
                  "120 generated in 2400 ms (50.0 tok/s) (stop)",
-                 "saguaro serve: session dir: 3 files",
-                 "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
-        self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2]])
+                 "saguaro serve: session dir: 3 files"]
+        self.assertEqual(maya.speed_lines(lines), [lines[0]])
 
     def test_calibrate_has_nothing_to_tune(self):
         # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
@@ -500,7 +498,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(maya.FAMILIES.index("qwen4"), maya.FAMILIES.index("qfn") + 1)
         self.assertEqual(maya.family_target("qwen4"), maya.QFN_TARGET)
         self.assertIn("qwen4", maya.PARALLEL_FAMILIES)
-        self.assertIsNone(maya.family_unavailable("qwen4", "metal"))   # (saguaro-qwen4-metal)
+        self.assertIsNone(maya.family_unavailable("qwen4", "metal"))   # (saguaro-qfn-qwen4)
         self.assertIsNotNone(maya.family_unavailable("hy4", "metal"))
         self.assertIsNone(maya.family_unavailable("qwen4", "cuda"))
         self.assertIn("pictures", maya.qwen4_about())
@@ -915,98 +913,110 @@ class PackPerQuant(unittest.TestCase):
 
 
 class Metal(unittest.TestCase):
-    """set_up_qwen4_metal's config: saguaro-qwen4-metal, the q36 driver's arguments it takes, the installer record."""
-
-    def setup_cfg(self, t: Path, shard: Path, mmproj: Path | None = None, **kw) -> tuple:
-        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
-        with mock.patch.object(maya, "qwen4_compiled_wanted", return_value=False), \
-                mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
-                mock.patch.object(maya, "tools_step", return_value=t), \
-                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
-                mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None) as dl, \
-                mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
-                mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
-                mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
-                mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
-                contextlib.redirect_stdout(io.StringIO()) as out:
-            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), **kw), {}, pc)
-        self.downloads = dl.call_args_list
-        return json.loads(Path(p).read_text()), out.getvalue()
+    """set_up_qwen4_mac: saguaro-qfn-qwen4's Mac config, its picture reader, and the start's handling of old configs."""
 
     def test_start_rebuilds_a_stale_engine(self):
-        """A start after an update (About > Updates, a git pull): refresh_engine compiles saguaro-qwen4-metal and
-        saguaro-ik2-metal again through their own build steps when their stamps no longer match the source, and
-        leaves them alone when they do - neither is in the shared engine stamp the other targets use."""
-        for exe, cur, step in ((maya.qwen4_metal_exe(), "qwen4_metal_current", "qwen4_metal_build_step"),
-                               (maya.ik2_metal_exe(), "ik2_metal_current", "ik2_metal_build_step")):
-            cfg = {"exe": str(exe), "backend": "metal"}
-            for current, built in ((False, 1), (True, 0)):
-                with mock.patch.object(maya, cur, return_value=current), \
-                        mock.patch.object(maya, step) as build, mock.patch.object(maya, "read_json") as rj, \
-                        contextlib.redirect_stdout(io.StringIO()):
-                    maya.refresh_engine(cfg)
-                self.assertEqual(build.call_count, built, (exe.name, current))
-                rj.assert_not_called()                 # (the shared stamp is not what decides here)
-                if built:
-                    self.assertFalse(build.call_args.args[0].rebuild)
+        """A start after an update (About > Updates, a git pull): refresh_engine compiles saguaro-ik2-metal again
+        through its own build step when its stamp no longer matches the source, and leaves it alone when it does."""
+        cfg = {"exe": str(maya.ik2_metal_exe()), "backend": "metal"}
+        for current, built in ((False, 1), (True, 0)):
+            with mock.patch.object(maya, "ik2_metal_current", return_value=current), \
+                    mock.patch.object(maya, "ik2_metal_build_step") as build, mock.patch.object(maya, "read_json") as rj, \
+                    contextlib.redirect_stdout(io.StringIO()):
+                maya.refresh_engine(cfg)
+            self.assertEqual(build.call_count, built, current)
+            rj.assert_not_called()                     # (the shared stamp is not what decides here)
 
-    def test_start_rebuilds_the_compiled_configs_reader(self):
-        """saguaro-qfn-qwen4 with pictures: a start compiles its vision-qfn (saguaro-qwen4-metal's build, step 8) when
-        that stamp is stale even though the engine's shared stamp is current, and leaves it when current; a config
-        without pictures never touches it; a missing --mtp GGUF stops the start, --mtp N (path A) is not a file."""
-        mtp = ["--mtp", "/nonexistent/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"]
+    def test_start_rebuilds_the_reader(self):
+        """saguaro-qfn-qwen4 with pictures: a start compiles QFN's vision-qfn (build-vision-qfn, its own stamp) for Metal
+        when it is missing or stale - qfn_vision_reader decides - and stops when it does not compile; a config without
+        pictures never touches it; a missing --mtp GGUF stops the start."""
         pics = {"exe": str(maya.qfn_qwen4_exe()), "backend": "metal", "args": ["--vision"],
-                "vision": {"exe": str(maya.qwen4_metal_vision_exe())}}
-        meta = {"backend": "metal", "src": "now", "targets": [maya.QFN_QWEN4_TARGET]}
-        for cfg, current, built in ((pics, False, 1), (pics, True, 0), ({**pics, "vision": None}, False, 0)):
-            with mock.patch.object(maya, "qwen4_metal_current", return_value=current), \
-                    mock.patch.object(maya, "qwen4_metal_build_step") as build, \
+                "vision": {"exe": str(maya.qfn_vision_exe(False))}}
+        meta = {"backend": "metal", "src": "now", "targets": [maya.QFN_QWEN4_TARGET], "llama": "/llama"}
+        for cfg, calls in ((pics, 1), ({**pics, "vision": None}, 0)):
+            with mock.patch.object(maya, "qfn_vision_reader", return_value=Path("/v")) as reader, \
                     mock.patch.object(maya, "read_json", return_value=meta), \
                     mock.patch.object(maya.S, "source_hash", return_value="now"), \
                     mock.patch.object(maya, "compile_engine_metal") as engine, contextlib.redirect_stdout(io.StringIO()):
                 maya.refresh_engine(cfg)
-            self.assertEqual(build.call_count, built, (bool(cfg["vision"]), current))
+            self.assertEqual(reader.call_count, calls)
             engine.assert_not_called()                 # (the engine's own stamp is current)
-            if built:
-                self.assertEqual(build.call_args.args[1], 8)
-                self.assertFalse(build.call_args.args[0].rebuild)
-        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), \
+            if calls:
+                self.assertEqual(reader.call_args.args[1], {"backend": "metal"})
+                self.assertEqual(reader.call_args.args[3], Path("/llama"))
+                self.assertFalse(reader.call_args.args[0].rebuild)
+        with mock.patch.object(maya, "qfn_vision_reader", return_value=None), mock.patch.object(maya, "read_json", return_value=meta), \
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
-            maya.refresh_metal_inputs({**pics, "args": mtp})
+            maya.refresh_metal_inputs(pics)
+        self.assertIn("picture reader", f.call_args.args[0])
+        mtp = ["--mtp", "/nonexistent/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"]
+        with mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.refresh_metal_inputs({**pics, "vision": None, "args": mtp})
         self.assertIn("drafter", f.call_args.args[0])
-        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), mock.patch.object(maya, "fail") as f:
-            maya.refresh_metal_inputs({**pics, "args": ["--mtp", "1"]})
-        f.assert_not_called()
 
-    def test_current_reads_the_stamp(self):
-        """qwen4_metal_current: the exe, vision-qfn and a stamp equal to today's sources; another source hash: stale."""
+    def test_old_reader_path_is_moved(self):
+        """A config written for the earlier Mac engine's build (build-metal/qwen4/vision-qfn): its vision entry names
+        QFN's reader in build-vision-qfn after the start's migration; other readers stay as they are."""
+        old = {"vision": {"exe": "/i/build-metal/qwen4/vision-qfn", "gpu": True}, "vision_off": None}
+        self.assertTrue(maya.migrate_qwen4_mac_vision(old))
+        self.assertEqual(old["vision"]["exe"], str(maya.qfn_vision_exe(False)))
+        self.assertFalse(maya.migrate_qwen4_mac_vision(old))
+        for exe in ("/i/build-vision-qfn/bin/vision-qfn", "/i/build-metal/qfn/vision-glm"):
+            self.assertFalse(maya.migrate_qwen4_mac_vision({"vision": {"exe": exe}}))
+
+    def test_retired_engine_config_is_set_up_again(self):
+        """A config that runs saguaro-qwen4-metal (production's before 1.3.0): a start runs the setup on it unattended
+        (its port kept); when that leaves it on the old engine the start stops with the repair line."""
+        old = {"exe": "/i/build-metal/qwen4/" + maya.RETIRED_QWEN4_MAC, "backend": "metal", "arch": "qwen4exp",
+               "port": 8080, "installer": {"family": "qfn", "engine": maya.RETIRED_QWEN4_MAC}}
+        self.assertTrue(maya.qwen4_mac_retired(old))
+        self.assertTrue(maya.qwen4_mac_retired({"installer": {"engine": maya.RETIRED_QWEN4_MAC}}))
+        self.assertFalse(maya.qwen4_mac_retired({"exe": str(maya.qfn_qwen4_exe())}))
         with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            exe, vexe = t / "saguaro-qwen4-metal", t / "vision-qfn"
-            exe.write_text(""), vexe.write_text("")
-            with mock.patch.object(maya, "qwen4_metal_exe", return_value=exe), \
-                    mock.patch.object(maya, "qwen4_metal_vision_exe", return_value=vexe), \
-                    mock.patch.object(maya, "qwen4_metal_dirs", return_value=(t, t, t)):
-                (t / "saguaro-qwen4-metal.json").write_text(json.dumps(maya.qwen4_metal_want()))
-                self.assertTrue(maya.qwen4_metal_current())
-                (t / "saguaro-qwen4-metal.json").write_text(json.dumps({**maya.qwen4_metal_want(), "src": "old"}))
-                self.assertFalse(maya.qwen4_metal_current())
+            p = Path(t) / "saguaro-qwen4-35b-a3b-ud-iq3_xxs-metal.json"
+            p.write_text(json.dumps(old))
+            new = {**old, "exe": str(maya.qfn_qwen4_exe()), "installer": {"family": "qfn", "engine": "saguaro-qfn"}}
+            runs = []
+
+            def setup(cmd, **kw):
+                runs.append(cmd)
+                p.write_text(json.dumps(new))
+                return mock.Mock(returncode=0)
+            with mock.patch.object(maya.subprocess, "run", side_effect=setup), \
+                    mock.patch.object(maya, "check_parallel"), mock.patch.object(maya, "rename_programs"), \
+                    mock.patch.object(maya, "select_build_backend", side_effect=SystemExit), \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                maya.server_command(p, args())
+            self.assertEqual(len(runs), 1)
+            self.assertIn("--setup", runs[0])
+            self.assertEqual(runs[0][runs[0].index("--config") + 1], str(p))
+            self.assertEqual(runs[0][runs[0].index("--port") + 1], "8080")
+            p.write_text(json.dumps(old))
+            with mock.patch.object(maya.subprocess, "run", return_value=mock.Mock(returncode=1)), \
+                    mock.patch.object(maya, "check_parallel"), mock.patch.object(maya, "rename_programs"), \
+                    mock.patch.object(maya, "fail", side_effect=SystemExit) as f, \
+                    contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit):
+                maya.server_command(p, args())
+            self.assertIn(maya.RETIRED_QWEN4_MAC, f.call_args.args[0])
+            self.assertIn("--setup", f.call_args.args[1])
 
     def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
                      ram: float = 32.0, **kw) -> tuple:
-        """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked."""
+        """set_up_qwen4_mac: the engine build, pack, --print-path and the picture reader's build mocked."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * ram}]}
         exe = t / "qfn-qwen4" / "saguaro-qfn-qwen4"
         exe.parent.mkdir(parents=True, exist_ok=True)
         exe.write_text("")
-        with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled", **(env or {})}), \
+        vexe = t / "vision-qfn"
+        with mock.patch.dict(os.environ, env or {}), \
                 mock.patch.object(maya, "mem_gb", return_value=(ram, ram - 2)), \
                 mock.patch.object(maya, "tools_step", return_value=t), \
                 mock.patch.object(maya, "build_step", return_value={}) as build, \
                 mock.patch.object(maya, "qfn_qwen4_exe", return_value=exe), \
-                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal") as mbuild, \
+                mock.patch.object(maya, "qfn_vision_reader", side_effect=lambda *a: vexe if vexe.exists() else None) as mbuild, \
                 mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None), \
                 mock.patch.object(maya, "qwen4_files_step", return_value=[shard1, shard2]), \
                 mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
@@ -1015,14 +1025,14 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
-                                        {}, pc)
+            p = maya.set_up_qwen4_mac(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
+                                      {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
         self.reader_builds = mbuild.call_args_list
         return json.loads(Path(p).read_text()), out.getvalue(), shard1, shard2
 
     def test_compiled_path_config(self):
-        """SAGUARO_QWEN4_PATH=compiled on a Mac: saguaro-qfn-qwen4 (built as QFN_QWEN4_TARGET), QFN's pack of shard 1
+        """Qwen4-35B-A3B on a Mac: saguaro-qfn-qwen4 (built as QFN_QWEN4_TARGET), QFN's pack of shard 1
         and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), drafting
         with shard 1's MTP block (--mtp <shard 1>, one draft in --spec 2's window), no pictures; the installer record
         names the path and the engine."""
@@ -1056,8 +1066,8 @@ class Metal(unittest.TestCase):
             self.assertIn("QFN's compiled engine for Qwen4", out)
 
     def test_compiled_path_pictures(self):
-        """The mmproj here and vision-qfn built with Qwen4's Metal engine (step 8): the compiled config gets --vision and
-        the usual Mac engine's resident GPU "vision" entry; no mmproj, no reader or --no-vision: text only.  UD-Q4_K_XL
+        """The mmproj here and QFN's vision-qfn built for Metal (step 8): the config gets --vision and a resident GPU
+        "vision" entry; no mmproj, no reader or --no-vision: text only.  UD-Q4_K_XL
         (its 24.7 GB shard 1 bigger than one Metal buffer on 32 GB) streams its experts, pictures on or off."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
@@ -1079,7 +1089,7 @@ class Metal(unittest.TestCase):
         self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
                                          "max_tokens": 1024, "no_pad_resize": True})
         self.assertEqual(cfg["installer"]["mmproj"], str(mm))
-        self.assertEqual(builds[0].args[1:], (8,))
+        self.assertEqual(builds[0].args[1]["backend"], "metal")
         self.assertIn("pictures: ON - vision-qfn", out)
         for c, o in ((none, out2), (off, out3), (nobuild, out4)):
             self.assertEqual(Path(c["exe"]).name, "saguaro-qfn-qwen4")
@@ -1088,7 +1098,6 @@ class Metal(unittest.TestCase):
         self.assertIn("mmproj-F16.gguf) is not here", out2)
         self.assertEqual(off_builds, [])                              # (--no-vision: no reader built)
         self.assertIn("pictures: off (--no-vision)", out3)
-        self.assertIn("did not compile", out4)
         for c in (q4, q4t):
             self.assertEqual(Path(c["exe"]).name, "saguaro-qfn-qwen4")
             self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")
@@ -1139,7 +1148,8 @@ class Metal(unittest.TestCase):
         """Experts that do not all fit (UD-Q4_K_XL at 128K on 32 GB): saguaro-qfn-qwen4 streams them from the SSD
         (SAGUARO_METAL_STREAM=1) into an arena of Metal's share less what it holds beside it, learns the routing into its
         expert profile and drafts with shard 1's MTP block; a setup again writes the engine's choice, keeps an arena set
-        by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB (16 GB at 256K): the usual engine runs."""
+        by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB: the pictures go off when that leaves the room
+        (32 GB, UD-Q4_K_XL at 128K beside a big reader), else the setup stops (16 GB at 256K)."""
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 131072, 0.85 * 32, 32, True),
                                15.1, places=1)
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
@@ -1175,9 +1185,17 @@ class Metal(unittest.TestCase):
             self.assertNotIn("SAGUARO_METAL_ARENA_GB", res["env"])
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
-            small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
-        self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
-        self.assertIn("the usual Qwen4 engine runs", out2)
+            with mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+                self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
+            self.assertIn("at least 4 GiB", f.call_args.args[0])
+            self.assertIn("smaller context", f.call_args.args[1])
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            with mock.patch.object(maya.Q4F, "METAL_VISION_GIB", 13.0):   # (a reader that eats the arena's room)
+                tight, out3, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072, mmproj=mm)
+            self.assertEqual(tight["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertNotIn("--vision", tight["args"])
+            self.assertIn("pictures: off - streaming the experts", out3)
 
     def test_compiled_path_drafts_at_1m(self):
         """--context 1048576 keeps --mtp as 256K does: saguaro-qwen4-metal's CPU-expert rule is not the compiled
@@ -1254,32 +1272,6 @@ class Metal(unittest.TestCase):
         self.assertNotIn("-DSAGUARO_GEO_QWEN4=ON", conf)
         self.assertEqual(conf[conf.index("-B") + 1], str(maya.BUILD / "qfn"))
         self.assertEqual(meta["targets"], [maya.QFN_QWEN4_TARGET])
-
-    def test_patches(self):
-        """qwen4_metal_patch: the shipped patches apply to llama.cpp once (stamped); changed patches unpack it anew."""
-        self.assertTrue(sorted((maya.QWEN4_METAL_SRC / "patches").glob("*.patch")))
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            (t / "patches").mkdir()
-            (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new\n")
-            src = t / "llama"
-
-            def unpack(commit, dest):
-                dest.mkdir(exist_ok=True)
-                (dest / "f.txt").write_text("old\n")
-                unpacked.append(commit)
-            unpacked = []
-            unpack(None, src)
-            with mock.patch.object(maya, "QWEN4_METAL_SRC", t), mock.patch.object(maya.S, "get_llama_cpp_at", unpack), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                maya.qwen4_metal_patch(src)
-                maya.qwen4_metal_patch(src)                  # stamped: not applied twice
-                self.assertEqual((src / "f.txt").read_text(), "new\n")
-                self.assertEqual(len(unpacked), 1)
-                (t / "patches" / "0001-x.patch").write_text("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+newer\n")
-                maya.qwen4_metal_patch(src)
-                self.assertEqual((src / "f.txt").read_text(), "newer\n")
-                self.assertEqual(unpacked[1:], [maya.QWEN4_METAL_LLAMA])
 
 
 class DayOne(unittest.TestCase):

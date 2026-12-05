@@ -735,28 +735,6 @@ def check_shards(shards):
                  "delete it and run setup again (or copy the whole file into --gguf-dir)")
 
 
-def get_llama_cpp_at(commit: str, dest: Path) -> Path:
-    """llama.cpp at another commit than the pin (Qwen4 on Metal: a newer graph), as a zip into `dest`: no git."""
-    if (dest / "include" / "llama.h").is_file():
-        return dest
-    z = dest.with_name(dest.name + ".zip")
-    download(f"https://github.com/ggml-org/llama.cpp/archive/{commit}.zip", z, f"llama.cpp {commit[:10]} source")
-    tmp = dest.with_name(dest.name + "._unpack")
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        with zipfile.ZipFile(z) as f:
-            f.extractall(tmp)
-    except zipfile.BadZipFile:
-        z.unlink(missing_ok=True)
-        z.with_name(z.name + ".done").unlink(missing_ok=True)
-        fail(f"{z.name} is damaged (the download was cut short)", "run the setup again: it downloads it anew")
-    shutil.rmtree(dest, ignore_errors=True)
-    shutil.move(str(next(tmp.iterdir())), str(dest))
-    shutil.rmtree(tmp, ignore_errors=True)
-    z.unlink(missing_ok=True)
-    return dest
-
-
 def get_llama_cpp():
     """llama.cpp at the pinned commit (ggml for the build, gguf-py for the tools, mtmd for images), as a zip: no git."""
     llama = ROOT / "third_party" / "llama.cpp"
