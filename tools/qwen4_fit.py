@@ -244,10 +244,10 @@ def default_context(key: str, cards: list, path: str | None = None, quant: str |
     """The setup's context for the runtime driver on these cards (VRAM in GB) and RAM: the largest of
     RUNTIME_CONTEXTS whose VRAM K/V fits in KV_SHARE of the smallest card and whose spilled K/V fits in the RAM the
     experts on the CPU and RAM_HEADROOM_GIB leave - 1M on one T4 with 64 GB - else the catalog's
-    largest context that does (a dense model: beside all of its weights); the catalog's "default_context" off the
-    runtime path (the compiled path's resident window)."""
+    largest context that does (a dense model: beside all of its weights).  The compiled path streams its K/V the same
+    way, so the same rule holds there (1.3.0: it used the catalog's 64K)."""
     cat = catalog()
-    if not runtime(key, path) or not cards:
+    if not cards:          # (both engine paths stream the K/V: the newest 32K cells in VRAM, the older grown in RAM)
         return cat["default_context"]
     cards = [float(c) for c in cards][:max_cards(key, path)]
     small, n = min(cards), len(cards)
