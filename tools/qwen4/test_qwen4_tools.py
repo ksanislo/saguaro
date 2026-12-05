@@ -91,6 +91,27 @@ class Crosscheck(unittest.TestCase):
         b[2, 7] = 9.0
         self.assertEqual(crosscheck.compare(a, b)["first_divergence"], 2)
 
+    def test_referee(self):
+        rng = np.random.default_rng(1)
+        ref = rng.normal(size=(4, 50)).astype(np.float32)
+        near = ref + 0.01 * rng.normal(size=ref.shape).astype(np.float32)
+        far = ref + 1.0 * rng.normal(size=ref.shape).astype(np.float32)
+        rt, c_near, c_far = crosscheck.referee(ref, near), crosscheck.referee(ref, near), crosscheck.referee(ref, far)
+        self.assertEqual(rt["rows"], 4)
+        self.assertLess(rt["kl_mean"], 1e-3)
+        self.assertTrue(crosscheck.referee_ok(c_near, rt))
+        self.assertFalse(crosscheck.referee_ok(c_far, rt))
+        self.assertTrue(crosscheck.referee_ok(c_near, c_far))   # closer to llama.cpp than the runtime: a pass
+
+    def test_compiled_command_is_pinned(self):
+        a = mock.Mock(model=pathlib.Path("/m/x.gguf"), pack=pathlib.Path("/p"), q36=pathlib.Path("q36"),
+                      qfn=pathlib.Path("qfn"), gen=4, pcie_frac=0.3, expert_profile=pathlib.Path("/w/prof.bin"),
+                      run_profile=pathlib.Path("/w/prof-run.bin"))
+        _, qfn = crosscheck.commands(a, [1, 2, 3], pathlib.Path("a"), pathlib.Path("b"))
+        self.assertEqual(qfn[qfn.index("--pcie-frac") + 1], "0.3")
+        self.assertEqual(qfn[qfn.index("--adapt-swaps") + 1], "0")
+        self.assertEqual(qfn[qfn.index("--expert-profile") + 1], "/w/prof-run.bin")
+
     def test_dry_run(self):
         out = io.StringIO()
         argv = ["crosscheck.py", "--model", "/m/x.gguf", "--pack", "/nonexistent/pack", "--dry-run", "--lens", "8,2100",

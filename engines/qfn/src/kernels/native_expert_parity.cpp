@@ -59,7 +59,7 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = 2560, FF = 640;
+constexpr int64_t H = strata::geo::kN, FF = strata::geo::kFF;   // the build's geometry (Flash-Next 2560 x 640, Qwen4 2048 x 512)
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,
@@ -92,6 +92,20 @@ int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int se
     std::normal_distribution<float> nd(0.f, 1.f);
     std::vector<float> x((size_t) NT * H);
     for (auto& v : x) v = nd(rng);
+    // SAGUARO_PARITY_X=<file> (SAGUARO_DUMP_MOE_INPUT's {T, N, K} + T x N floats): the expert reads NT real MoE inputs
+    // from row SAGUARO_PARITY_X_ROW on instead of N(0, 1) ones (real hidden states have outlier channels, which a
+    // per-256 activation scale (Q8_K) feels and a per-32 one (q8_1) much less)
+    if (const char* px = std::getenv("SAGUARO_PARITY_X")) {
+        std::FILE* fx = std::fopen(px, "rb");
+        int64_t hdr[3] = {};
+        const int64_t row0 = std::getenv("SAGUARO_PARITY_X_ROW") ? std::atoll(std::getenv("SAGUARO_PARITY_X_ROW")) : 0;
+        bool ok = fx && std::fread(hdr, sizeof hdr, 1, fx) == 1 && hdr[1] == H && row0 >= 0 && row0 + NT <= hdr[0] &&
+                  std::fseek(fx, (long) (sizeof hdr + (size_t) row0 * H * sizeof(float)), SEEK_SET) == 0 &&
+                  std::fread(x.data(), sizeof(float), x.size(), fx) == x.size();
+        if (fx) std::fclose(fx);
+        if (!ok) { std::printf("  %s: SAGUARO_PARITY_X %s is not a MoE input dump of width %lld with %d rows from %lld\n",
+                               label.c_str(), px, (long long) H, NT, (long long) row0); return 1; }
+    }
     std::vector<float> ref((size_t) NT * H), got_c((size_t) NT * H), got_g((size_t) NT * H);
     // APR (--hadamard): the folded expert's reference takes H (s * x) and H (s * h), as llama.cpp's graph does
     std::vector<float> xr(x);
