@@ -117,6 +117,7 @@ class FakeInstall:
             patch.object(SG, "IK2_EXE", self.build / "saguaro-ik2"),
             patch.object(SG, "LING_EXE", self.build / "saguaro-ling"),
             patch.object(SG, "S", fakeS),
+            patch.object(SG, "mem_gb", return_value=(64.0, 48.0)),   # (macOS reads it through S.out(vm_stat))
             patch.object(SG, "pick_cmake", return_value="cmake"),
             patch.object(SG, "cached_generator", return_value=None),
             patch.object(SG, "venv_tool", return_value=None),
