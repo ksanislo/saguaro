@@ -11,18 +11,22 @@
 #                                         one for Pascal/Volta with the reason and where the 12.x toolkit lives)
 #   --arch <list>                         CMAKE_CUDA_ARCHITECTURES (default 75; e.g. 61 for a Tesla P40, 70 for a
 #                                         V100 - those need a CUDA 12.x toolkit, refused up front on CUDA 13)
+#   --geo qwen4                           build for Qwen4-35B-A3B's sizes (the setup's compiled path,
+#                                         -DSAGUARO_GEO_QWEN4=ON): saguaro-qfn-qwen4 in <dir>/qfn-qwen4
 # Output: <dir>/qfn/saguaro-qfn (+ libstrata_kq.so, libstrata_kq_tab.so).  VISION=1 also builds the picture
 # reader (<dir>-vision/bin/vision-qfn).  The whole option set is tools/build.py's (--backend hip / metal too).
 set -eu
 R=$(cd "$(dirname "$0")/../.." && pwd)
-B=; CUDA=; ARCH=
+B=; CUDA=; ARCH=; GEO=
 while [ $# -gt 0 ]; do
   case "$1" in
     --cuda)  CUDA=${2:?--cuda takes the toolkit folder or its nvcc}; shift 2 ;;
     --cuda=*) CUDA=${1#--cuda=}; shift ;;
     --arch)  ARCH=${2:?--arch takes the CUDA architectures, e.g. 61 or 75}; shift 2 ;;
     --arch=*) ARCH=${1#--arch=}; shift ;;
-    -h|--help) echo "usage: tools/qfn/build.sh <build dir> [--cuda <toolkit folder or nvcc>] [--arch <list>]   (VISION=1 also builds the picture reader; the recipe is tools/build.py - one entry point for CUDA / HIP / Pascal / Metal)"; exit 0 ;;
+    --geo)   GEO=${2:?--geo takes qwen4}; shift 2 ;;
+    --geo=*) GEO=${1#--geo=}; shift ;;
+    -h|--help) echo "usage: tools/qfn/build.sh <build dir> [--cuda <toolkit folder or nvcc>] [--arch <list>] [--geo qwen4]   (VISION=1 also builds the picture reader; the recipe is tools/build.py - one entry point for CUDA / HIP / Pascal / Metal)"; exit 0 ;;
     *) if [ -n "$B" ]; then echo "usage: tools/qfn/build.sh <build dir> [--cuda ...] [--arch ...] (build dir given twice: $B and $1)"; exit 1; fi; B=$1; shift ;;
   esac
 done
@@ -41,5 +45,5 @@ if [ -n "$CUDA" ]; then
   esac
 fi
 exec "$PY" "$R/tools/build.py" "$B" --backend cuda \
-  ${NVCC:+--nvcc "$NVCC"} ${ARCH:+--arch "$ARCH"} ${VISION:+--vision} \
+  ${NVCC:+--nvcc "$NVCC"} ${ARCH:+--arch "$ARCH"} ${GEO:+--geo "$GEO"} ${VISION:+--vision} \
   ${QFN_GGML_DIR:+--llama-dir "$QFN_GGML_DIR"}   # (the old script's ggml-checkout override, kept)

@@ -16,13 +16,16 @@ engine without setting a model up.
                                                                 (saguaro.cuda_arch_refusal, as the setup's --nvcc)
     python tools/build.py scratch/build-amd --backend hip       ROCm's clang for gfx1201 (--arch gfx1201,gfx1100)
     python tools/build.py scratch/build-mac --backend metal     engines/qfn/metal (the setup's Metal path)
+    python tools/build.py scratch/build-qwen4 --geo qwen4       Qwen4-35B-A3B's sizes (the setup's compiled path:
+                                                                saguaro-qfn-qwen4, -DSAGUARO_GEO_QWEN4=ON)
     --vision                                                     the picture reader too (<dir>-vision/bin/vision-qfn),
                                                                 as the setup's step 7 (CUDA and HIP)
     --print                                                      the configure and build lines each part gets,
                                                                 without running anything (no compiler, no GPU)
 
 Output: <dir>/qfn/saguaro-qfn (+ libstrata_kq.so, libstrata_kq_tab.so on CUDA; the Metal engine lands in
-<dir>/qfn as well), the stamp in <dir>/QFN-BUILD.json - the live build/'s stamp is never touched."""
+<dir>/qfn as well; --geo qwen4 writes <dir>/qfn-qwen4/saguaro-qfn-qwen4), the stamp in <dir>/QFN-BUILD.json -
+the live build/'s stamp is never touched."""
 from __future__ import annotations
 
 import argparse
@@ -71,6 +74,8 @@ def parse(argv=None) -> argparse.Namespace:
     ap.add_argument("--host-compiler", help="the C++ compiler nvcc uses, e.g. g++-12 (as the setup's switch)")
     ap.add_argument("--isa-floor", choices=("auto", "avx", "none"), default="auto",
                     help="engines/qfn's CPU instruction floor (auto: the setup's probe - avx on an AVX1-only CPU)")
+    ap.add_argument("--geo", help="the compiled geometry: qwen4 (Qwen4-35B-A3B's sizes, -DSAGUARO_GEO_QWEN4=ON -"
+                    " the setup's compiled path; the engine is saguaro-qfn-qwen4, in <dir>/qfn[-qwen4])")
     ap.add_argument("--rocm", help="the ROCm installation for --backend hip (default $ROCM_PATH or /opt/rocm)")
     ap.add_argument("--llama-dir", help="the llama.cpp checkout at the pin (default third_party/llama.cpp)")
     ap.add_argument("--gpu", help="the GPU numbers for the build's environment (CUDA_VISIBLE_DEVICES; default 0)")
@@ -121,6 +126,12 @@ def gpu_ids(a) -> list:
     return [int(x) for x in (a.gpu or "0").replace(" ", "").split(",")]
 
 
+def qfn_target_of(a) -> str:
+    """The QFN target this build writes: saguaro-qfn, or saguaro-qfn-qwen4 for --geo qwen4 (the setup's compiled
+    path - the top CMake's qfn_qwen4_engine branch: Qwen4-35B-A3B's sizes, its q6_k downs, -DSAGUARO_GEO_QWEN4=ON)."""
+    return SG.QFN_QWEN4_TARGET if a.geo == "qwen4" else SG.QFN_TARGET
+
+
 def src_of() -> str:
     global _SRC
     if _SRC is None:
@@ -150,7 +161,7 @@ def run_cuda(a, bdir: Path, llama: Path) -> dict | None:
         nvcc, hc = a.toolchain                    # (resolved in main, before the llama.cpp guard: the Pascal /
                                                  #  Volta-on-CUDA-13 refusal comes first, as tools/qfn/build.sh's did)
     SG.BUILD, SG.STAMP = bdir, bdir / "QFN-BUILD.json"
-    return SG.compile_engine(archs, gpu_ids(a), nvcc, hc, llama, src_of(), target=SG.QFN_TARGET,
+    return SG.compile_engine(archs, gpu_ids(a), nvcc, hc, llama, src_of(), target=qfn_target_of(a),
                              isa_floor=None if a.isa_floor == "auto" else a.isa_floor)
 
 
@@ -161,14 +172,14 @@ def run_hip(a, bdir: Path, llama: Path) -> dict | None:
         fail(f"no ROCm at {root} (its llvm/bin/clang++): --rocm, or ROCm 7 installed (docs/AMD_SAGUARO.md)")
     pc = {"backend": "hip", "archs": archs, "rocm": str(root), "gpus": [{"index": i} for i in gpu_ids(a)]}
     SG.BUILD, SG.STAMP = bdir, bdir / "QFN-BUILD.json"
-    return SG.compile_engine_hip(pc, llama, src_of(), target=SG.QFN_TARGET)
+    return SG.compile_engine_hip(pc, llama, src_of(), target=qfn_target_of(a))
 
 
 def run_metal(a, bdir: Path, llama: Path) -> dict | None:
     SG.BUILD, SG.STAMP = bdir, bdir / "QFN-BUILD.json"
     if a.show:
         SG.metal_cpp_step = lambda: ROOT / "third_party" / "metal-cpp"   # (no download in --print)
-    return SG.compile_engine_metal_qfn(llama, src_of())
+    return SG.compile_engine_metal_qfn(llama, src_of(), qwen4=a.geo == "qwen4")
 
 
 def run_vision(a, llama: Path, meta: dict | None) -> None:
@@ -187,6 +198,8 @@ def run_vision(a, llama: Path, meta: dict | None) -> None:
 
 def main(argv=None) -> int:
     a = parse(argv)
+    if a.geo not in (None, "", "qwen4"):
+        fail(f"--geo: '{a.geo}' is not a compiled geometry (qwen4)")
     if a.backend == "metal" and a.vision:
         say("  --vision: Metal has no picture reader for QFN here - skipped")
         a.vision = False
@@ -211,7 +224,7 @@ def main(argv=None) -> int:
     meta = engine(a, bdir, llama)
     if a.vision:
         run_vision(a, llama, meta)
-    exe = SG.qfn_exe()
+    exe = SG.exe_for_target(qfn_target_of(a))
     if not exe.exists():
         fail(f"the build left no {exe}")
     return 0
