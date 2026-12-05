@@ -56,14 +56,14 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   measures it. A card behind a narrow slot wants a different CPU-lane count from its neighbour: GLM's
   `SAGUARO_GLM_CPU_LANE0` / `SAGUARO_GLM_CPU_LANE1` (an RTX 4070 Ti SUPER on PCIe 3.0 x4 beside an RTX 5070 Ti on
   4.0 x16: 6 / 2 threads beat the default 4 / 4, [SETTINGS.md](SETTINGS.md)).
-- Everything in this subsection was measured on our 4x Tesla T4 (or documented from user reports). **We have never
-  measured a multi-P40 split ourselves**: on such a box treat these as "try and `--bench`", and send a
-  `--report` back - the guide will cite real multi-P40 numbers when they arrive.
+- This subsection was measured on our 4x Tesla T4, and on a 2x Tesla P40 box (issue #4: Qwen4-35B-A3B Q8_0, layer
+  split at 22, 55.0 tok/s with drafting, 656-708 tok/s reading - [BENCHMARKS.md](BENCHMARKS.md)). On other cards treat it
+  as "try and `--bench`", and send a `--report` back.
 
 ### Qwen4-35B-A3B on several GPUs
 
-Since 1.3.0 Qwen4-35B-A3B runs on QFN's own engine (`saguaro-qfn`, the same engine and settings as
-Qwen3.8-Flash-Next), so the Flash-Next items above apply as they are: a multi-card setup writes a layer split
+Since 1.3.0 Qwen4-35B-A3B runs on QFN's own engine (1.3.0 / 1.3.1: `saguaro-qfn-qwen4`, compiled for its sizes;
+since 1.3.2 the one `saguaro-qfn`, the same program and settings as Qwen3.8-Flash-Next), so the Flash-Next items above apply as they are: a multi-card setup writes a layer split
 (`"layer_split"` in the config, handed to the engine as `--layer-split`; 11,22,33 on 4x Tesla T4), the measured
 prompt pipe (`--prefill-pipe`, `auto` measures it on each split), `--pool-workers` and the NUMA keys. Lock the T4
 clocks for any layer split - the "Pin the clocks" item above; the setup says so.

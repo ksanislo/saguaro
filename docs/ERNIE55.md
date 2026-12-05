@@ -27,7 +27,8 @@ What the setup writes as `saguaro-ernie55.json` (and `run-saguaro-ernie55.sh`), 
 
 ```json
 {"exe": "<repo>/build/saguaro-ds4",
- "args": ["--pack", "<model>/maya-ds4", "--gpus", "0", "--max-context", "131072", "--prefill-chunk", "2048"],
+ "args": ["--pack", "<model>/maya-ds4", "--max-context", "131072", "--tp", "1", "--prefill-chunk", "2048"],
+ "gpu": [0],
  "tokenizer": "<model>/maya-ds4/tokenizer", "model_name": "ernie-5.5-flash-preview",
  "sampling": {"temperature": 1.0, "top_p": 0.95}}
 ```
@@ -72,7 +73,7 @@ from then on. Prompts are not helped (the chunked path's). The run's environment
 
 ## 3. What the engine does for it
 
-The architecture beside DeepSeek-V4.1's, as `maya-ds4` runs it (`Geo::ernie`; `layer_ernie` for decode and verify
+The architecture beside DeepSeek-V4.1's, as `saguaro-ds4` runs it (`Geo::ernie`; `layer_ernie` for decode and verify
 windows, `layer_chunk_ernie` for chunked prompts):
 
 | | ERNIE-5.5-Flash | in the engine |

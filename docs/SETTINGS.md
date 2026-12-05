@@ -272,7 +272,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_IK2_RECENT_PCT` | `25` | the recent experts' share of the tier's room in percent (at most the bytes of the experts the room does not hold), dealt over the slot sizes by a token's layer visits (tests) |
 | `SAGUARO_IK2_WLEND`, `SAGUARO_IK2_WLEND_CHECK` | off (off until the fleet's cards A/B it - upstream turns it on by itself in the bus-fetch decode mode of one NVIDIA GPU's offload path) | `0`: off, `1`: on wherever it can run (lane parity too; not with the dynamic GPU cache, no split, KV streaming or drafting on that path). Work-buffer lending: the prompt pass's work buffers are sized for a whole chunk and a token uses their first rows only, so between prompts the rows past the first 128 hold more experts - the next most picked outside the tier - and give them back before a prompt chunk runs. The same answers; it pins and allocates no memory of its own. `SAGUARO_IK2_WLEND_CHECK=1` (tests): every lent expert compared with its bytes in RAM when it is given back |
 | `SAGUARO_IK2_HEADROOM_MB` | unset (off) | experimental (tests; giving the memory back to other programs is not proven yet): `N` = MiB of the card's memory always left free; what is free above N at a request's first token goes to a block of its own that holds more experts (through prompts too), freed at once when other programs leave less than half of N free. The same answers; the same layouts as `SAGUARO_IK2_WLEND` |
-| `SAGUARO_IK2_HOT_POOL` | `0` | `1` with `SAGUARO_IK2_HOT=1` (one GPU, the bus-fetch decode mode): the learned placement deals a slot size's places over all its layers (a looped layer's expert counts every visit; `SAGUARO_IK2_HOT_PRIOR` tokens, 2048, of an even prior) instead of layer by layer. Tests: no gain measured on new prompts beside the recent experts. Intel GPUs (the hot cache itself): on for every model, the trade between any two experts of a slot size whatever their layers, `SAGUARO_IK2_HOT_CORE=keep`: a looped layer's expert in VRAM is never given up (tests) |
+| `SAGUARO_IK2_HOT_POOL` | `0` | `1` with `SAGUARO_IK2_HOT=1` (one GPU, the bus-fetch decode mode): the learned placement deals a slot size's places over all its layers (a looped layer's expert counts every visit; `SAGUARO_IK2_HOT_PRIOR` tokens, 2048, of an even prior) instead of layer by layer. Tests: no gain measured on new prompts beside the recent experts. Intel GPUs (the hot cache itself): on for every model, the trade between any two experts of a slot size whatever their layers |
 | `SAGUARO_IK2_KEEP_EST` | off (`1` asks for it, and it takes effect only where the kept experts are on - `SAGUARO_IK2_RECENT=1`; upstream has it on by default where its recent experts switch on by themselves, which this tree has not switched on yet) | `0`: the decode mode's estimate as before. On: the bus-fetch side counts only the misses the recent experts and the lent rows leave - this PC's own measured share (kept in the calibration file + `.keep` after a bus-fetch run), two thirds of them before a PC has measured |
 | `SAGUARO_IK2_TIER_CACHE_MIN` | on (Windows with one NVIDIA card only; nothing elsewhere) | `0`: the offload path's VRAM tier plan as before. On Windows the experts the tier does not hold are pinned in RAM for the GPU and Windows locks only part of the RAM: where they pass the process's pinning budget (read through DXGI, no pin tried), the tier's pools are planned with the cache path's least a pool from the start, so a refused pin lands on a cache path that can run them instead of ending the start; one NOTE line says so |
 | `SAGUARO_IK2_LANE_ROWS` | the CPU's best | tests: the CPU lane's rows in a form below the CPU's best (`avx2`, `scalar`) - the same answers, the speed of a CPU without the better form; its own calibration |
@@ -2493,6 +2493,15 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
+**AMD arch defaults** (`engines/qfn/src/core/arch_defaults.cpp`). On a Strix Halo (gfx1151) the engine turns on a set
+of kernel switches measured exact (bitwise) there, each unless the environment already names it: prompt
+`SAGUARO_GDN_HEAD`, `SAGUARO_GDN_PP=2`, `SAGUARO_GDN_CONVL2`, `SAGUARO_GDN_NOY`, `SAGUARO_CVEC_FUSE`,
+`SAGUARO_HCD_EXACT`, `SAGUARO_PF_PAD`, `SAGUARO_TOPK_REG_MIN_BLOCKS=4096`; decode `SAGUARO_Q8_PACKED`,
+`SAGUARO_Q6_PACKED`, `SAGUARO_MMVF_ROWS`, `SAGUARO_ATTN_LANECELL`, `SAGUARO_EXPERT_V2`, `SAGUARO_TSUM`, `SAGUARO_LFUSE`,
+`SAGUARO_GDN_SPLIT`, `SAGUARO_QFUSE`, `SAGUARO_PLE_BATCH`, `SAGUARO_SH_STREAM` (and a few more in that file).
+`SAGUARO_GFX1151_DEFAULTS=0` leaves the whole set off. RDNA 4 (gfx1200 / gfx1201) gets the first five prompt switches
+only (the decode half measured slower on an R9700); `SAGUARO_GFX12_DEFAULTS=0` leaves them off.
+
 ## Qwen4-35B-A3B (saguaro-qfn)
 
 `./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`, the same binary as
@@ -2535,7 +2544,7 @@ read-beside family, the NUMA keys, ...) plus the two below.
 |---|---|---|
 | `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
 | `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
-| `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
+| `SAGUARO_Q8_PACKED` | on with Strix Halo (gfx1151, the engine's arch defaults) and Pascal (its Q8_0 kernel), off elsewhere | `1`: the packed Q8_0 decode copy (gfx1151: +2.3 % decode); `0`: decode reads the GGUF layout - the same tokens (Pascal keeps its packed kernel either way) |
 
 ## Ling-3.2-air (saguaro-ling)
 

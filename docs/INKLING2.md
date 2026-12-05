@@ -4,6 +4,11 @@ What an Inkling 2 engine in Maya starts from: the model exactly, the file format
 pass every kernel is parity-tested against, and how each op maps onto what Maya's engines already have. Written
 2026-11-13 against `main` c5842c5 (v1.1.57); the request is issue #974.
 
+In Saguaro: the engine (`src/ik2/`, `saguaro-ik2`) came over from upstream Maya v1.1.72; the phase-1 tools named in
+sections 2 and 3 (`tools/inkling2_gguf.py`, `ref/inkling2.py`, `tests/inkling2_ref_test.py`, `tests/inkling2_real_check.py`)
+stayed upstream and are not in this repository. Saguaro's own checks are `tools/ik2/` (`kl.py`, `t4_check.py`,
+`serve_check.py`) and `tools/test_setup_ik2.py`.
+
 ## 1. The model, exactly
 
 [thinkingmachines/Inkling-2-Small](https://huggingface.co/thinkingmachines/Inkling-2-Small) (Apache 2.0, released
