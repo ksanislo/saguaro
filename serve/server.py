@@ -3959,7 +3959,7 @@ class Service:
 
     def no_live_turbo(self) -> str | None:
         """The model's name when its engine has no live Turbo (NO_LIVE_TURBO by engine, or an engine whose INFO says
-        turbo=0: Qwen4's runtime path and its Mac engine), else None."""
+        turbo=0: Qwen4's Mac engine), else None."""
         name = NO_LIVE_TURBO.get(getattr(self, "engine_kind", None))
         if name is None and (getattr(getattr(self, "engine", None), "info", None) or {}).get("turbo") == 0:
             name = getattr(self, "model_name_pretty", None) or "this model"

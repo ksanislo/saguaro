@@ -1,9 +1,9 @@
-"""Qwen4 (q36): the live prompt-read rate while a read runs.  A q36 chunk is 4096 tokens on a split (seconds of work):
+"""Qwen4: the live prompt-read rate while a read runs.  A chunk is 4096 tokens on a split (seconds of work):
 the engine reports the read between its PP lines with RHB beats (`RHB rid=0 stage=read done= new= reused= pass=i/n
 ms= stage_ms=0 pos0= chunk=`, QFN's heartbeat format), so the Monitor's row, /metrics' live.prefill_tok_s and the
 server's "reading the prompt" log line carry a rate during the read - not 0 / nothing until the first chunk ends.
 
-The real QFN driver + the real Service, against a fake engine speaking q36's lines (BGEN admission, RHB, PP, RDONE)."""
+The real QFN driver + the real Service, against a fake engine speaking the compiled engine's lines (BGEN admission, RHB, PP, RDONE)."""
 import contextlib
 import io
 import json
@@ -131,9 +131,8 @@ class Qwen4LiveReadRate(unittest.TestCase):
         self.assertTrue(any(" tok/s, " in ln for ln in lines), lines)   # the log line carries the rate
 
     def test_the_engine_speaks_it(self):
-        src = (ROOT / "engines/qfn/src/qwen35/q36_engine.cu").read_text(encoding="utf-8")
-        self.assertIn('"RHB rid=0 stage=read done=%lld new=%lld reused=%zu pass=%d/%d ms=%.0f stage_ms=0 pos0=%lld chunk=%d\\n"',
-                      src)
+        src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn('"RHB rid=0 stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f"', src)
 
 
 if __name__ == "__main__":

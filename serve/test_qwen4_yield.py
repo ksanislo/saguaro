@@ -1,7 +1,7 @@
-"""Qwen4 (q36): a long prompt read gives way to a much shorter request (BYIELD <slot> -> YIELDED <slot> <tokens>),
+"""Qwen4: a long prompt read gives way to a much shorter request (BYIELD <slot> -> YIELDED <slot> <tokens>),
 so the short one is answered during the long read and the long read goes on from where it stopped.
 
-The real QFN driver (serve/qfn_engine.py) runs against a fake engine speaking q36's lines (PP per chunk with new_read=,
+The real QFN driver (serve/qfn_engine.py) runs against a fake engine speaking the compiled engine's lines (PP per chunk with new_read=,
 RDONE, DONE cancel, BADM, BT, BDONE)."""
 import os
 import sys
@@ -134,9 +134,9 @@ class Qwen4GivesWay(unittest.TestCase):
 
 
     def test_the_engine_speaks_it(self):
-        src = (Path(__file__).resolve().parents[1] / "engines/qfn/src/qwen35/q36_engine.cu").read_text(encoding="utf-8")
-        self.assertIn('std::printf("YIELDED %d %lld\\n", yielded, (long long) (reuse + got));', src)
-        self.assertIn("if (ctl_req.load()) yield_want.store(std::atoi(it->c_str() + 6));", src)   # (poll_control)
+        src = (Path(__file__).resolve().parents[1] / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn('std::printf("YIELDED %d %lld\\n", yielded_slot, (long long) yielded_at);', src)
+        self.assertIn("want_yield.store(std::atoi(it->c_str() + 7), std::memory_order_release);", src)
 
 
 if __name__ == "__main__":
