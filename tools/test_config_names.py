@@ -50,7 +50,7 @@ class Names(unittest.TestCase):
         for name in ("maya-maya-m.json", "saguaro-mm3.json", "saguaro-x.turbo.json.json"):
             self.assertTrue(CN.is_config_name(name), name)
         for name in ("maya-x.shared-settings.json", "saguaro-x.turbo.json", "run-saguaro-x.sh", ".saguaro-switch.json",
-                     "not-a-config.json", "maya-x.json.prev", ""):
+                     "not-a-config.json", "maya-x.json.prev", "saguaro-bench.json", ""):
             self.assertFalse(CN.is_config_name(name), name)
 
     def test_matches(self):
@@ -78,6 +78,7 @@ class Listing(unittest.TestCase):
             (d / "maya-maya-m.turbo.json").write_text("{}")
             (d / "saguaro-ds4.json.prev").write_text("{}")
             (d / "run-saguaro-ds4.sh").write_text("#!/bin/sh\n")
+            (d / "saguaro-bench.json").write_text("{}")        # (--bench's result, not a model)
             found = {p.name for p in models.config_paths(d)}
             self.assertEqual(found, {"maya-maya-m.json", "saguaro-ds4.json", "maya-mm3.json", "saguaro-shadow.json"})
             with mock.patch.object(maya, "ROOT", d):
