@@ -587,6 +587,30 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
     ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
     n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+17. **Batched restore copy on a persistent copy pool (X3).** Why: the 12-02 live log restored 2.5 GB at 1.2-2.8 GB/s
+    with the split saying `26 threaded / 39 single memcpy` - every K/V part is its own threaded call today, so a
+    13-layer image pays 65 calls, 39 of them one runtime memcpy each under the 4 MiB threshold, and every threaded
+    call spawns and joins its threads afresh. Where: `conversation_kv_restore[_prefix]`
+    (`engines/qfn/src/core/conversation_snapshot.cpp`), the shared worker and pool (`include/strata/core/host_copy.hpp`),
+    the INFO counter and split note in `generate.cpp` (`sess_copy_batched`, `batched <n> layers`); the off-engine
+    reproducer is `bench/micro/park_copy_bench.cpp`.
+    Switch and default: `SAGUARO_RESTORE_BATCH=1`, off; unset/`0` runs the per-part path exactly as before.
+    Gain: dev-box micro-bench (DDR4 dual-socket, not the live box): batched-on-pool 7-9 GB/s against the same
+    shape's warm 3.4-5.4 and cold 2.0-4.3 GB/s (scratch/bench, 12-03); the card numbers are the manager's.
+    Exact: the same bytes in the same order; the residency refresh and the restore's waits are untouched.
+18. **Parked segments placed on the parking thread's NUMA node (X3).** Why: the parked conversation's 16 MiB blocks
+    outlive their first park - the block pool (`SAGUARO_PARK_POOL_MIB`) hands them to whoever parks next, on whichever
+    socket that thread runs on, and the pages never follow their reader: the restore reads parked bytes over the UPI if
+    the parking thread ran on the other socket (the 12-02 restore suspicion next to the pinned-pool work, QFN entry 16).
+    Where: `include/strata/core/conversation_buffer.hpp` (the pool blocks carry their node tag now, a take prefers a
+    same-node block, and a fresh segment's placement is set before its first touch), `src/core/park_numa.cpp` +
+    `include/strata/core/park_numa.hpp` (the hooks: mbind preferred-and-move, get_mempolicy probes, the node of the
+    current CPU), installed from `generate.cpp` at startup; the CPU module is `park_numa_test.cpp`.
+    Switch and default: `SAGUARO_PARK_NUMA=1`, off; unset/`0` leaves the pool exactly as it was (the tests install no
+    hooks). Linux multi-node only: a single-node box says so at startup and ignores it.
+    Gain: pages are placed, not hunted: no `move_pages` per restore; a same-node parked segment reads without crossing
+    sockets. The live halves are the manager's to measure.
+    Exact: the bytes never move once resident - placement only decides where untouched pages land.
 
 ## serve + web
 

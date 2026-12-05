@@ -147,6 +147,21 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_split_failure_test src/core/conversation_split_failure_test.cpp)
   target_include_directories(conversation_split_failure_test PRIVATE include)
   add_test(NAME conversation_split_failure_test COMMAND conversation_split_failure_test)
+  # X3: the threaded host memcpy worker behind the conversation snapshot copies, CPU only
+  find_package(Threads REQUIRED)
+  add_executable(conversation_host_copy_test src/core/conversation_host_copy_test.cpp)
+  target_include_directories(conversation_host_copy_test PRIVATE include)
+  target_link_libraries(conversation_host_copy_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_host_copy_test COMMAND conversation_host_copy_test)
+  # X3: the restore-copy micro-benchmark (host only: the worker, the 16 MiB segments, the platform NUMA queries)
+  add_executable(park_copy_bench bench/micro/park_copy_bench.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
+  target_include_directories(park_copy_bench PRIVATE include)
+  target_link_libraries(park_copy_bench PRIVATE Threads::Threads)
+  # X3: the parked-segment NUMA placement (SAGUARO_PARK_NUMA): hooks, pool tagging, the local-first take
+  add_executable(park_numa_test src/core/park_numa_test.cpp src/core/park_numa.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
+  target_include_directories(park_numa_test PRIVATE include)
+  target_link_libraries(park_numa_test PRIVATE Threads::Threads)
+  add_test(NAME park_numa_test COMMAND park_numa_test)
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
@@ -451,7 +466,7 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
-  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp src/core/numa_place.cpp src/core/graph.cpp src/core/weights.cpp
+  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp src/core/numa_place.cpp src/core/park_numa.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it

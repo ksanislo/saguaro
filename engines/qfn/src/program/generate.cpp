@@ -46,6 +46,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/session_dir.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/park_policy.hpp"
+#include "strata/core/park_numa.hpp"   // X3: SAGUARO_PARK_NUMA - parked 16 MiB segments land on the parking thread's node
 #include "strata/core/ram_giveback_policy.hpp"   // P125y: expert RAM tier first, conversations second, grow back calm
 #include "strata/core/park_release.hpp"
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
@@ -5956,6 +5957,14 @@ int main(int argc, char** argv) {
             for (const int d : devs) nodes.push_back(strata::core::numa_place_node(d));
             numa_layer_nodes = strata::platform::numa_layer_nodes(g.n_layers, split_at, nodes);
         }
+    }
+    // X3 (SAGUARO_PARK_NUMA=1, any card count): the parked conversations' 16 MiB segments land on the parking
+    // thread's NUMA node (placement set before their first touch, and the block pool aims takes at the taker's
+    // node) - the parked bytes' other half, next to SAGUARO_NUMA_PLACE's pinned pools
+    {
+        std::string pn_why;
+        if (strata::core::park_numa_enable(pn_why))
+            std::fprintf(stderr, "saguaro serve: parked K/V NUMA (SAGUARO_PARK_NUMA): %s\n", pn_why.c_str());
     }
     // ---- CUDA0's session, and the stages' sessions: sized to each device's own layer range (the carve).  A
     // stage that runs [lb, le) carves only those layers' GDN rows and QSA pools - before the carve every stage
@@ -11898,8 +11907,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (stored) (f.slot < 0 ? turn_main : turn_slot[(size_t) f.slot]).reset();   // (its file moves on without the track)
                 const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 if (stored) {   // the server's log: a conversation going out, to RAM
-                    std::printf("INFO sess_event=parked sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram\n",
-                                f.ids.size(), snapshot_bytes, park_ms);
+                    // (X3: with SAGUARO_PARK_NUMA on, the parked-segment pool's own counters ride the line -
+                    //  takes / local-node takes / fresh binds since the engine started; the line is the old
+                    //  one exactly, with the switch off)
+                    if (strata::core::park_numa_on()) {
+                        unsigned long long pn_t = 0, pn_l = 0, pn_b = 0;
+                        strata::core::parked_block_pool_numa_stats(pn_t, pn_l, pn_b);
+                        std::printf("INFO sess_event=parked sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram sess_blocks=%llu/%llu/%llu\n",
+                                    f.ids.size(), snapshot_bytes, park_ms, pn_t, pn_l, pn_b);
+                    } else {
+                        std::printf("INFO sess_event=parked sess_tokens=%zu sess_bytes=%zu sess_ms=%.0f sess_why=ram\n",
+                                    f.ids.size(), snapshot_bytes, park_ms);
+                    }
                     std::fflush(stdout);
                 }
                 // P125x review: a park REFUSED for a PAUSED read spills nothing either. The rows left with the
@@ -22258,9 +22277,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 lent_slot = -1;   // (the main session holds the parked conversation now)
                 // the server's log: a conversation coming back in, from RAM or (read before) from disk
                 const double restore_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
-                std::printf("INFO sess_event=restored sess_tokens=%lld sess_bytes=%zu sess_ms=%.0f sess_why=%s\n",
+                // (X3: SAGUARO_RESTORE_BATCH's own counter, read before the split is taken - the INFO line
+                //  proves the feature ran; with it off the field is not printed at all)
+                const long r_batched = strata::core::conversation_snapshot_batched_calls();
+                std::printf("INFO sess_event=restored sess_tokens=%lld sess_bytes=%zu sess_ms=%.0f sess_why=%s%s%s\n",
                             (long long) resume, incoming_bytes, restore_ms,
-                            ctx_from ? ctx_from : "ram");
+                            ctx_from ? ctx_from : "ram",
+                            r_batched > 0 ? " sess_copy_batched=" : "",
+                            r_batched > 0 ? std::to_string(r_batched).c_str() : "");
                 std::fflush(stdout);
                 // (read-stall instrumentation; wait = outside the split, as on the park line - the split of a
                 //  restore can no longer exceed the total printed with it, review F7)
