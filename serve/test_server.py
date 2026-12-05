@@ -3993,7 +3993,8 @@ class QfnBoundedShutdown(unittest.TestCase):
         self.assertIsNone(engine.proc)
         out = buf.getvalue()
         self.assertIn("STOP + QUIT, 1 s of grace", out)
-        self.assertIn("it ignores SIGTERM: killing", out)
+        self.assertIn("QUIT did not end the engine after", out)
+        self.assertIn("killing it", out)
         self.assertIn("killed and reaped", out)
         if os.name == "posix":
             self.assertEqual(victim.returncode, -signal_mod.SIGKILL, "only the kill ended it")
@@ -4020,10 +4021,18 @@ class QfnBoundedShutdown(unittest.TestCase):
         engine = QE.StrataEngine("missing-executable", [], lazy=True)
         proc = unittest.mock.Mock()
         proc.stdin, proc.stdout = io.StringIO(), io.StringIO()
-        proc.poll.side_effect = [None, 0]
-        proc.wait.side_effect = [sp.TimeoutExpired("engine", 15), 0]
+        proc.poll.side_effect = lambda: 0 if proc.kill.called else None
+        proc.pid = 999999999
+
+        def wait(timeout=None):
+            if proc.kill.called:
+                return 0
+            time.sleep(min(timeout or 0, 0.05))
+            raise sp.TimeoutExpired("engine", timeout)
+        proc.wait.side_effect = wait
         engine.proc = proc
-        with unittest.mock.patch.object(sys, "stdout", io.StringIO()):
+        with unittest.mock.patch.dict(os.environ, {"SAGUARO_SHUTDOWN_S": "0.2"}), \
+                unittest.mock.patch.object(sys, "stdout", io.StringIO()):
             engine.close()
         proc.terminate.assert_not_called()
         proc.kill.assert_called_once()

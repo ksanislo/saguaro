@@ -283,7 +283,12 @@ WantedBy=multi-user.target
   in RAM and warms its caches), and the more context you give it (1M tokens, say), the longer. systemd ends a unit that
   is not up inside `TimeoutStartSec` and starts it again, which then loads again, for ever. Set it well above the
   slowest start you have seen by hand (`TimeoutStartSec=infinity` turns it off). `TimeoutStopSec` is the time Saguaro has
-  to save its conversations and free the GPUs after the stop signal; give a big model several minutes.
+  to save its conversations and free the GPUs after the stop signal; give a big model several minutes. The engine
+  sizes its exit save by what is left to write and the disk's measured speed (`"exit_save_timeout_s"` in the config,
+  SETTINGS.md), and the server waits that long plus the time to free its memory: a start warns when the unit's
+  `TimeoutStopSec` is shorter than a stop with a full context could take. Under llama-swap the same holds for
+  llama-swap's own unit (its stop ends the servers it started): give it a drop-in with `TimeoutStopSec=` of a few
+  minutes (`systemctl edit llama-swap`, `[Service]` / `TimeoutStopSec=5min`).
 - **Run the calibration once, by hand, first.** A start measures nothing when nobody is there to wait (a service, a
   pipe, `--yes`): it prints one line naming what it skipped and starts with the engine's defaults. Run the
   calibrations yourself in a terminal while the service is stopped (`./saguaro.sh --config saguaro-<model>.json
