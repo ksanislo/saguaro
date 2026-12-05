@@ -23,6 +23,13 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Qwen4 on QFN's engine: one engine for Qwen4 and Qwen3.8-Flash-Next, with QFN's whole serving stack (in progress).
 
+**Qwen4-35B-A3B on the compiled engine (`SAGUARO_QWEN4_PATH=compiled`)**
+- **Drafting with Qwen4's own MTP block, exactly:** QFN's drafter, built at load from `blk.40` of the model file (`--mtp <GGUF>`,
+  about 5 s), drafts as it does for Qwen3.8-Flash-Next; the answers are the same with drafting on or off (4 T4s: the same
+  tokens; one T4 with experts on the CPU: every logit bitwise at `--pcie-frac 0` - at the default PCIe share the GPU takes
+  some missed experts by window shape and rounds them its own way, as without drafting).
+  4 T4s: 59 -> 92 tok/s answering one chat (89 % of drafts kept; the runtime driver's drafting 82); one T4: 37 -> 50 tok/s.
+
 ### Saguaro 1.2.16 (2026-12-04)
 
 Qwen4 on several GPUs keeps every conversation writing while a long prompt is read, and reads stop stalling under many chats.
