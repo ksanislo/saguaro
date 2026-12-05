@@ -19,11 +19,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.0 (prerelease rc1, 2026-12-04)
+### Saguaro 1.3.0 (prerelease rc2, 2026-12-04)
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
-the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is the
-setup's Qwen4 engine; the earlier one (the runtime driver) stays only for models without a compiled build.
+the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is
+the only Qwen4 engine.
 
 - **Faster where it counts (4x Tesla T4, UD-Q4_K_XL, clocks locked):** one chat 92 tok/s with drafting (the earlier
   engine ~82), 4 chats +30 %, 8 chats +64 %, a 64K-token prompt read 2.4x faster (17.6 s vs 41 s), an 8K read 1.5x.
@@ -37,6 +37,8 @@ setup's Qwen4 engine; the earlier one (the runtime driver) stays only for models
   pipe, pool workers, NUMA), up to 8 conversations where every expert fits.
 - **Mac (Metal):** the compiled engine streams experts through an arena when the model does not fit (UD-Q4_K_XL on a
   32 GB Mac), drafting and pictures included.
+- **Removed:** the earlier Qwen4 engine (the q36 runtime driver) and with it the Qwen3.6-35B-A3B (qwen35moe) path;
+  Qwen4-35B-A3B runs only on the compiled engine.
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
 Based on Project Maya v1.1.90.
