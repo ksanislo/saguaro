@@ -9933,10 +9933,29 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
     return [f]
 
 
-def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool) -> Path:
-    """QFN's pack (engines/qfn/tools/iq_pack.py) of the GGUF, its chat template the Qwen4 one when the GGUF has none."""
+def pack_indexes(pack: Path, files: list) -> bool:
+    """True when the pack in `pack` was built from exactly these model files: its sources.json names them, and its
+    native_experts.txt (a MoE's) names the first one."""
+    names = [r.get("name") for r in read_json(pack / PACK_SOURCES).get("files") or []]
+    src = pack_source(pack)
+    return bool(names or src) and names in ([], [f.name for f in files]) and src in (None, files[0].name)
+
+
+def qwen4_pack_dir(d: Path, files: list, q: str) -> Path:
+    """A Qwen4 quant's own pack folder, <model folder>/pack-<quant> (UD-IQ3_XXS and UD-Q4_K_XL share the folder).  The
+    shared <model folder>/pack of an earlier setup is renamed to it only when it indexes these very files."""
+    pack, old = d / f"pack-{q}".lower(), d / "pack"
+    if not pack.exists() and old.is_dir() and pack_indexes(old, files):
+        old.rename(pack)
+        ok(f"the pack of {files[0].name}: {old} moved to {pack} (one pack folder a quant)")
+    return pack
+
+
+def qwen4_pack_step(a, d: Path, files: list, llama: Path, dense: bool, q: str) -> Path:
+    """QFN's pack (engines/qfn/tools/iq_pack.py) of the GGUF in its quant's folder (qwen4_pack_dir), its chat template
+    the Qwen4 one when the GGUF has none."""
     step(6, "the pack (the engine's index of the model file)")
-    pack = d / "pack"
+    pack = qwen4_pack_dir(d, files, q)
     tools = S.source_hash(QFN_PACK_TOOLS)
     need = ("index.txt", "dense.bin", "tokenizer/vocab.json") + (() if dense else ("native_experts.txt",))
     if not a.repack and read_json(pack / PACK_SOURCES).get("tools") == tools and \
@@ -10359,7 +10378,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         ok("the engine's runtime path (the q36 driver): no pack to build" +
            (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
-            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
+            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q))   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
     drafter = None
     if info["path"] == "compiled" and e.get("drafting") and getattr(a, "drafting", None) != "off":
@@ -10715,7 +10734,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     if files is None:
         return None
     qwen4_engine_path(m, files, compiled=True)         # (the engine's own word: "compiled", or the setup stops)
-    pack = qwen4_pack_step(a, d, files, llama, False)  # 6
+    pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
     profile = d / "var" / "expert-profile-qfn-qwen4.bin"
     if not profile.exists():
         write_flat_profile(profile, *QWEN4_COMPILED_METAL_GEO)

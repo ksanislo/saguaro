@@ -933,16 +933,88 @@ class Setup(unittest.TestCase):
     def test_pack_gets_the_template(self):
         with tempfile.TemporaryDirectory() as t:
             d = Path(t)
-            pack = d / "pack"
+            pack = d / "pack-q4_k_m"
             (pack / "tokenizer").mkdir(parents=True)
             for f in ("index.txt", "dense.bin", "tokenizer/vocab.json"):
                 (pack / f).write_text("x")
             with mock.patch.object(maya, "read_json", return_value={"tools": maya.S.source_hash(maya.QFN_PACK_TOOLS)}), \
                     mock.patch.object(maya, "pack_stale", return_value=None), \
                     contextlib.redirect_stdout(io.StringIO()):
-                maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True)
+                maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True, q="Q4_K_M")
             self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
+
+
+class PackPerQuant(unittest.TestCase):
+    """Two quants of Qwen4-35B-A3B in one model folder (UD-IQ3_XXS and UD-Q4_K_XL): each its own pack-<quant>, the
+    shared pack of an earlier setup moved only into the quant it indexes."""
+
+    QUANTS = ("UD-IQ3_XXS", "UD-Q4_K_XL")
+
+    def setUp(self):
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        self.d = Path(t.name) / "Qwen4-35B-A3B"
+        self.files = {}
+        for q in self.QUANTS:
+            (self.d / q).mkdir(parents=True)
+            fs = [self.d / q / f"Qwen4-35B-A3B-{q}-0000{i}-of-00002.gguf" for i in (1, 2)]
+            for f in fs:
+                f.write_bytes(q.encode())
+            self.files[q] = fs
+        self.built = []
+
+    def iq_pack(self, cmd, env=None):
+        """engines/qfn/tools/iq_pack.py's files, its native_experts.txt naming the GGUF it indexed."""
+        gguf, out = Path(cmd[cmd.index("--gguf") + 1]), Path(cmd[cmd.index("--out") + 1])
+        (out / "tokenizer").mkdir(parents=True, exist_ok=True)
+        for f in ("index.txt", "dense.bin", "tokenizer/vocab.json", "tokenizer/chat_template.jinja"):
+            (out / f).write_text("x")
+        (out / "native_experts.txt").write_text(f"# strata native experts v3: layer ... (n_expert 256, total 1; "
+                                                f"absolute offsets in {gguf.name}, or in the named shard beside it)\n")
+        self.built.append(gguf.name)
+
+    def pack(self, q):
+        with mock.patch.object(maya, "run", side_effect=self.iq_pack), contextlib.redirect_stdout(io.StringIO()):
+            return maya.qwen4_pack_step(args(), self.d, self.files[q], self.d, False, q)
+
+    def test_two_quants_side_by_side(self):
+        p3, p4 = self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")
+        self.assertEqual((p3, p4), (self.d / "pack-ud-iq3_xxs", self.d / "pack-ud-q4_k_xl"))
+        self.assertTrue(maya.pack_indexes(p3, self.files["UD-IQ3_XXS"]))
+        self.assertTrue(maya.pack_indexes(p4, self.files["UD-Q4_K_XL"]))
+        self.assertFalse((self.d / "pack").exists())
+        self.assertEqual((self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")), (p3, p4))   # (again: both kept, none rebuilt)
+        self.assertEqual(len(self.built), 2)
+
+    def test_migration_moves_the_matching_pack_only(self):
+        self.iq_pack(["--gguf", str(self.files["UD-IQ3_XXS"][0]), "--out", str(self.d / "pack")])
+        maya.stamp_pack(self.d / "pack", self.files["UD-IQ3_XXS"])
+        rec = maya.read_json(self.d / "pack" / maya.PACK_SOURCES)
+        rec["tools"] = maya.S.source_hash(maya.QFN_PACK_TOOLS)
+        (self.d / "pack" / maya.PACK_SOURCES).write_text(json.dumps(rec), encoding="utf-8")
+        self.built.clear()
+        (self.d / "var").mkdir()
+        p4 = self.pack("UD-Q4_K_XL")                  # (the other quant: the old pack stays where it is)
+        self.assertTrue(maya.pack_indexes(self.d / "pack", self.files["UD-IQ3_XXS"]))
+        self.assertEqual(self.built, [self.files["UD-Q4_K_XL"][0].name])
+        p3 = self.pack("UD-IQ3_XXS")                  # (its own quant: renamed, not rebuilt)
+        self.assertEqual(self.built, [self.files["UD-Q4_K_XL"][0].name])
+        self.assertFalse((self.d / "pack").exists())
+        self.assertEqual(p3, self.d / "pack-ud-iq3_xxs")
+        self.assertTrue(maya.pack_indexes(p3, self.files["UD-IQ3_XXS"]))
+        self.assertTrue(maya.pack_indexes(p4, self.files["UD-Q4_K_XL"]))
+        self.assertEqual(sorted(e.name for e in self.d.iterdir()),
+                         ["UD-IQ3_XXS", "UD-Q4_K_XL", "pack-ud-iq3_xxs", "pack-ud-q4_k_xl", "var"])
+
+    def test_no_migration_over_an_existing_quant_pack(self):
+        self.iq_pack(["--gguf", str(self.files["UD-IQ3_XXS"][0]), "--out", str(self.d / "pack")])
+        maya.stamp_pack(self.d / "pack", self.files["UD-IQ3_XXS"])
+        (self.d / "pack-ud-iq3_xxs").mkdir()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qwen4_pack_dir(self.d, self.files["UD-IQ3_XXS"], "UD-IQ3_XXS"),
+                             self.d / "pack-ud-iq3_xxs")
+        self.assertTrue((self.d / "pack" / "native_experts.txt").is_file())   # (left as it is)
 
 
 class Metal(unittest.TestCase):
