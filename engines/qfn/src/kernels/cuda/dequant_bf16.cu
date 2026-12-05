@@ -5,6 +5,7 @@
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/tc_sm75.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/native_mmvq.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -321,6 +322,33 @@ __global__ void dequant_q8_0_kernel(const uint8_t* __restrict__ blocks, int64_t 
     for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) o[k] = ((const uint4*) v)[k];
 }
 
+// A one-copy Q8_0 matrix (native_q8_0_planes_register: SAGUARO_Q8_SM60's packed planes, no GGUF blocks): the same
+// values from the qs plane (n_in int8 a row) and the d plane (one fp16 a 32), each by group32's Q8_0 expression -
+// int8 times the scale widened to float - so the output is bitwise the GGUF blocks' (q8_one_copy_parity)
+template <typename T>
+__global__ void dequant_q8_0_planes_kernel(const int8_t* __restrict__ qs, const uint8_t* __restrict__ dpl, int64_t row0,
+                                           int64_t rows, int64_t cols, int64_t ld, bool vec, T* __restrict__ out) {
+    const int64_t gpr = cols / 32;
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= rows * gpr * 4) return;
+    const int64_t g = i >> 2, r = g / gpr, gi = g % gpr;
+    const int piece = (int) (i & 3);
+    const int64_t block = (row0 + r) * gpr + gi;
+    const float d = h2f(dpl + block * 2);
+    const int8_t* q = qs + block * 32 + 8 * piece;
+    __align__(16) T v[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) put(v, k, (float) q[k] * d);
+    T* o = out + r * ld + gi * 32 + 8 * piece;
+    if (vec) {
+#pragma unroll
+        for (int k = 0; k < (int) (8 * sizeof(T) / 16); ++k) reinterpret_cast<uint4*>(o)[k] = ((const uint4*) v)[k];
+    } else {
+#pragma unroll
+        for (int k = 0; k < 8; ++k) o[k] = v[k];
+    }
+}
+
 bool geometry(int type, int& block_elems, int& block_bytes) {
     switch (type) {
     case 2: block_elems = 32; block_bytes = 18; return true;
@@ -352,6 +380,20 @@ void launch(int type, const void* blocks, int64_t row0, int64_t rows, int64_t co
     const unsigned grid = (unsigned) ((total + 255) / 256);
     const uint8_t* p = (const uint8_t*) blocks;
     cudaStream_t st = (cudaStream_t) stream;
+    Q8Planes planes;
+    if (type == 8 && native_q8_0_planes_of(blocks, planes)) {
+        if (planes.n_in != cols || row0 < 0 || row0 + rows > planes.n_out) {
+            std::fprintf(stderr, "dequant: a one-copy Q8_0 matrix (%d x %d) read as rows %lld..%lld of width %lld\n",
+                         planes.n_out, planes.n_in, (long long) row0, (long long) (row0 + rows), (long long) cols);
+            std::exit(1);
+        }
+        const bool vec = (reinterpret_cast<uintptr_t>(out) & 15) == 0 && ((uint64_t) ld * sizeof(T)) % 16 == 0;
+        dequant_q8_0_planes_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(
+            planes.qs, (const uint8_t*) planes.d, row0, rows, cols, ld, vec, out);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "dequant launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (type == 8 && ld == cols && (reinterpret_cast<uintptr_t>(blocks) & 1) == 0 &&
         (reinterpret_cast<uintptr_t>(out) & 15) == 0) {   // contiguous rows only (the kernel writes out + g * 32)
         dequant_q8_0_kernel<T><<<(unsigned) ((4 * total + 255) / 256), 256, 0, st>>>(p, row_bytes, row0, rows, gpr, out);

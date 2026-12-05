@@ -2052,6 +2052,11 @@ std::unordered_map<const void*, Q8Packed>& q8_packed_registry() {
     static std::unordered_map<const void*, Q8Packed> registry;
     return registry;
 }
+// the keys of native_q8_0_planes_register: planes with no GGUF blocks behind them
+std::unordered_map<const void*, Q8Packed>& q8_planes_only() {
+    static std::unordered_map<const void*, Q8Packed> only;
+    return only;
+}
 
 template<int NCOLS>
 void q8_packed_launch(const Q8Packed& w, const Q81Block* x, float* y, cudaStream_t s) {
@@ -2085,7 +2090,8 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
                 return true;
             }
             // a shape the Pascal kernel declines: the exact packed kernel only where it was measured, else the GGUF layout
-            if (!q8_packed_shape(n_in, n_out)) return false;
+            // - or, one copy (no GGUF blocks), the exact packed kernel for every shape: bitwise the GGUF-layout kernels
+            if (!q8_packed_shape(n_in, n_out) && !q8_planes_only().count(weights)) return false;
         }
     }
 #endif
@@ -2343,7 +2349,37 @@ void native_q8_0_packed_register(const void* gguf_weights, const void* packed, i
         Q8Packed{qs, reinterpret_cast<const half*>(qs + std::size_t(n_in) * n_out), n_in, n_out};
 }
 
-void native_q8_0_packed_unregister(const void* gguf_weights) { q8_packed_registry().erase(gguf_weights); }
+void native_q8_0_packed_unregister(const void* gguf_weights) {
+    q8_packed_registry().erase(gguf_weights);
+    q8_planes_only().erase(gguf_weights);
+}
+
+bool native_q8_0_one_copy() {
+#if defined(__HIPCC__)
+    return false;
+#else
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_Q8_ONE_COPY");
+        // SAGUARO_B6_MMVQ_ROWS: a declined multi-column call would take the B6 kernel on the GGUF blocks
+        return q8_sm60_on() && !(v && v[0] == '0') && b6_rows_mode() <= 0;
+    }();
+    return on;
+#endif
+}
+
+void native_q8_0_planes_register(const void* planes, int n_in, int n_out) {
+    native_q8_0_packed_register(planes, planes, n_in, n_out);
+    q8_planes_only()[planes] = q8_packed_registry()[planes];
+}
+
+bool native_q8_0_planes_of(const void* key, Q8Planes& out) {
+    const auto& only = q8_planes_only();
+    if (only.empty()) return false;
+    const auto it = only.find(key);
+    if (it == only.end()) return false;
+    out = Q8Planes{it->second.qs, it->second.d, it->second.n_in, it->second.n_out};
+    return true;
+}
 
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what) {
 #if defined(__HIPCC__)
@@ -3180,6 +3216,8 @@ bool native_mmvq_pair(int ggml_type, const void* w1, const void* w2, const void*
 void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     if (q8_packed_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;   // SAGUARO_Q8_PACKED=1 tensors
+    if (!q8_planes_only().empty() && q8_planes_only().count(weights))
+        throw std::invalid_argument("native MMVQ: a one-copy Q8_0 matrix (packed planes only) has no kernel for this call");
     if (q8g_mmvq(weights, x_q8_1, y, n_in, n_out, ncols, stream)) return;         // SAGUARO_SM75_Q8G=1
     small_mmvq<Q80Block, 8>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
@@ -3198,6 +3236,8 @@ void native_q8_0_turing_report() { q8g_report(); }
 
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
+    if (!q8_planes_only().empty() && q8_planes_only().count(weights))
+        throw std::invalid_argument("native_q8_0_f32: a one-copy Q8_0 matrix (packed planes only) has no GGUF blocks");
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 

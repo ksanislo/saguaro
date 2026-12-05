@@ -61,6 +61,9 @@ std::size_t native_q8_1_il_bytes(int n_in, int ncols) { return native_q8_1_bytes
 bool native_mmvq_il_supported(int, int, int) { return false; }
 bool native_q8_0_packed_eligible(int, int) { return false; }
 bool native_q8_0_packed_enabled() { return false; }
+bool native_q8_0_one_copy() { return false; }   // (SAGUARO_Q8_SM60 one copy: CUDA Pascal only)
+void native_q8_0_planes_register(const void*, int, int) {}
+bool native_q8_0_planes_of(const void*, Q8Planes&) { return false; }
 bool native_q6_k_packed_enabled() { return false; }
 
 }  // namespace strata::kernels
