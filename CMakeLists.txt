@@ -399,6 +399,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(mm3_serve_wire_test tests/mm3_serve_wire_test.cpp)
   target_link_libraries(mm3_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME mm3_serve_wire_test COMMAND mm3_serve_wire_test)
+  # PLAN-pa10: the shared read beat the six non-QFN engines print from inside their chunk loops
+  # (include/maya/program/read_beat.hpp): the line's format, the ~four-a-second rate limit per rid, the done=
+  # belt - host only, no GPU, no CUDA
+  add_executable(read_beat_test tests/read_beat_test.cpp)
+  target_link_libraries(read_beat_test PRIVATE maya_warnings)
+  add_test(NAME read_beat_test COMMAND read_beat_test)
   # maya-ds4's log-probabilities (GEN logprobs=): the reference, the penalties, ties, the kernel's pieces, the LP line
   add_executable(ds4_logprobs_test tests/ds4_logprobs_test.cpp)
   target_link_libraries(ds4_logprobs_test PRIVATE maya_warnings)
