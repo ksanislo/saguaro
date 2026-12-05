@@ -2372,6 +2372,7 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `--conversation-cache-slots N` | 4 (64 with `auto`) | at most N parked conversations |
 | `--conversation-cache-min-tokens N` | 0: park any | park only conversations of at least N tokens, so short side requests do not take the slots a long one needs |
 | `--conversation-cache-min-free-mib N` | 2560 | the RAM floor kept under MemAvailable and the cgroup limit when parking, saving or restoring |
+| `--conversation-cache-read-min-free-mib N` | 512 | the same floor for a request's own read of a mapped session file (`.session`, written straight from the GPU when RAM is short): its K/V pages go to the GPU, only its small copies need RAM; a whole-file `.sessionlog` read and the background preload keep the floor above |
 | `--memory-limit-mib N` | 0: none | the RAM this engine's container may use when it cannot see its cgroup limit (parking keeps its floor under it) |
 | `--session-dir DIR` | unset | keep the parked conversations on disk too, one file each, written in the background 2 s after parking and appended to as the conversation grows; read back when a request continues one |
 | `--batch N` / `--slots N` | 0: off (the server writes `"parallel"` as `--batch`) | up to N requests decode together in batch slots, each slot a full session on its own; `--batch-mtp`: each slot also verifies one MTP proposal per window; `--batch-groups G`: the slots in G groups pipelined through the split's GPUs |

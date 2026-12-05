@@ -48,6 +48,7 @@ public:
         // SAGUARO_YARN_ELASTIC: the identity of a conversation at the YaRN level (config 0: none); its files read as such
         SessionFileIdentity id_yarn;
         SessionReadLimits limits;              // this runtime's bounds (its stages included); admit = RAM preflight
+                                               // (admit_mapped: a request's own mapped read only, never the preload)
         // the least recently used files go first when the folder is over max_bytes (or, a safety net, max_files);
         // a file not written or resumed for max_age goes in any case
         size_t max_files = 64;
@@ -171,7 +172,8 @@ private:
     void writer_loop();
     void preload_loop();
     // `transient`: the read failed for a reason that is not the file's (not enough RAM right now): keep the file
-    bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient = nullptr) const;
+    bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool request,
+                   bool* transient = nullptr) const;
     void drop_entry_locked(size_t i, const char* why);
     void touch_locked(Entry& e);
     void note_locked(const char* what, uint64_t tokens, uint64_t bytes, double ms, const char* why);
@@ -184,6 +186,7 @@ private:
                   bool cvec) const;
 
     Options o_;
+    SessionReadLimits preload_limits_;   // o_.limits without admit_mapped: a preload keeps what it reads in RAM
     mutable std::mutex mu_;
     std::condition_variable cv_;
     std::atomic<uint64_t> write_moved_{0};      // the background write's blocks and blocking steps so far

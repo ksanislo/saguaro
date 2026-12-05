@@ -56,7 +56,7 @@ std::string random_name(const char* ext = ".session") {
 
 } // namespace
 
-SessionDir::SessionDir(Options o) : o_(std::move(o)) {}
+SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) { preload_limits_.admit_mapped = nullptr; }
 
 SessionDir::~SessionDir() {
     {
@@ -546,7 +546,7 @@ void SessionDir::preload_loop() {
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
         bool transient = false;
-        const bool ok = read_file(path, image, err, &transient);
+        const bool ok = read_file(path, image, err, false, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         lk.lock();
         for (size_t i = 0; i < entries_.size(); ++i) {
@@ -698,7 +698,7 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
         bool transient = false;
-        const bool ok = read_file(path, image, err, &transient);
+        const bool ok = read_file(path, image, err, true, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         lk.lock();
         fetching_ = false;
@@ -736,7 +736,8 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
     }
 }
 
-bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient) const {
+bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error, bool request,
+                           bool* transient) const {
     size_t bytes = 0;
     SessionStatus st;
     if (transient) *transient = false;
@@ -744,7 +745,7 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
     auto read = [&](const SessionFileIdentity& id) {
         // (v1/v2: K/V as views into the mapping, no RAM copy; an appending file's chunks are read into owned buffers)
         return log ? session_log_read(path, id, image, bytes, error, o_.limits, &st, o_.log_format)
-                   : session_file_map(path, id, image, bytes, error, o_.limits, &st);
+                   : session_file_map(path, id, image, bytes, error, request ? o_.limits : preload_limits_, &st);
     };
     if (read(o_.id)) return true;
     if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later

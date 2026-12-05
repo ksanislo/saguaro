@@ -869,6 +869,7 @@ struct Options {
     int64_t session_dir_preload_mib = 0;   // 0: lazy - a file is read only when a request continues it
     int conversation_cache_slots = 4;
     int64_t conversation_cache_min_free_mib = 2560;
+    int64_t conversation_cache_read_min_free_mib = 512;   // a request's own mapped read of a session file
     /// --serve: park only conversations of at least this many tokens.  Every parked conversation costs one of
     /// conversation_cache_slots whatever its length, so without it a client that interleaves short side requests
     /// with one long conversation evicts the long one (oldest first).  0 = park every conversation.
@@ -1062,6 +1063,8 @@ void usage() {
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
                  "  --conversation-cache-min-free-mib N  --serve: RAM floor (under MemAvailable, the cgroup limits and\n"
                  "                       --memory-limit-mib) when parking, saving or restoring a session (default 2560)\n"
+                 "  --conversation-cache-read-min-free-mib N  --serve: the same floor for a request's own read of a\n"
+                 "                       mapped session file (.session: its K/V pages go straight to the GPU; default 512)\n"
                  "  --memory-limit-mib N  --serve: the total RAM (MiB) this engine's container or cgroup may use, when\n"
                  "                       the container cannot see its real limit (also SAGUARO_MEMORY_LIMIT_MIB; the flag\n"
                  "                       wins; 0 = none). Parking and session save/restore keep their floor under it\n"
@@ -3236,6 +3239,7 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--conversation-cache-mib" || a == "--conversation-cache-slots" ||
                  a == "--conversation-cache-min-free-mib" || a == "--conversation-cache-min-tokens" ||
+                 a == "--conversation-cache-read-min-free-mib" ||
                  a == "--conversation-cache-park-gain" ||
                  a == "--session-min-free-mib" || a == "--memory-limit-mib") {
             const std::string value = next(a.c_str());
@@ -3254,6 +3258,7 @@ int main(int argc, char** argv) {
             }
             if (a == "--conversation-cache-mib") { o.conversation_cache_mib = number; o.conversation_cache_pool = false; }
             else if (a == "--conversation-cache-min-free-mib") o.conversation_cache_min_free_mib = number;
+            else if (a == "--conversation-cache-read-min-free-mib") o.conversation_cache_read_min_free_mib = number;
             else if (a == "--conversation-cache-min-tokens") o.conversation_cache_min_tokens = number;
             else if (a == "--conversation-cache-park-gain") o.conversation_cache_park_gain = number;
             else if (a == "--session-min-free-mib") o.session_min_free_mib = number;
@@ -16978,6 +16983,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const auto avail = strata::core::available_host_bytes();
                     if (strata::core::conversation_memory_admit(avail, need, floor)) return true;
                     w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB needed)";
+                    return false;
+                };
+                const uint64_t read_floor = (uint64_t) o.conversation_cache_read_min_free_mib << 20;
+                so.limits.admit_mapped = [read_floor](uint64_t need, std::string& w) {
+                    const auto avail = strata::core::available_host_bytes();
+                    if (strata::core::conversation_memory_admit(avail, need, read_floor)) return true;
+                    w = "not enough RAM to read it (" + std::to_string(need >> 20) + " MiB plus a floor of " +
+                        std::to_string(read_floor >> 20) + " MiB needed)";
                     return false;
                 };
                 so.dir = o.session_dir;

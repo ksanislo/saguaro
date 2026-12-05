@@ -1538,9 +1538,10 @@ bool session_file_map(const std::string& path, const SessionFileIdentity& id, Sa
         std::memcpy(&ph, h + kHeader + payload, 8);
         if (ph != in.hash.digest()) { error = "session file: payload checksum mismatch"; return done(false); }
         if (std::memcmp(h + kHeader + payload + 8, kEnd, 8) != 0) { error = "session file: bad end marker"; return done(false); }
-        if (limits.admit) {   // what was copied: the running state, checkpoints and token lists
+        const auto& admit = limits.admit_mapped ? limits.admit_mapped : limits.admit;
+        if (admit) {   // what was copied: the running state, checkpoints and token lists
             std::string why;
-            if (!limits.admit(parsed.bytes(), why)) { st.error = SessionError::memory; error = "session file: " + why; return done(false); }
+            if (!admit(parsed.bytes(), why)) { st.error = SessionError::memory; error = "session file: " + why; return done(false); }
         }
         image = std::move(parsed);
         bytes = len;
