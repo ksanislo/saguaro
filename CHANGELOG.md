@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.0 (prerelease rc2, 2026-12-04)
+### Saguaro 1.3.0 (prerelease rc3, 2026-12-04)
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
 the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is
