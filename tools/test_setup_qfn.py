@@ -1564,6 +1564,68 @@ class LiveT4Parity(unittest.TestCase):
         self.assertEqual(live["args"], self.LIVE_ARGS)
 
 
+class EnvDrop(unittest.TestCase):
+    """U2's ALSO item: `--env KEY=` (an empty value) drops KEY - the setup's merge used to have no way to REMOVE a
+    key an old config (or a layout's class table) carries.  The design is QFN's own: serve/qfn_engine.py's
+    configure_batch_telemetry_env pops an explicitly-off key from the inherited environment, and the engine reads an
+    empty value as unset (engines/qfn/src/program/generate.cpp's elastic_slots_mode: v[0] == '\\0' -> off)."""
+
+    def test_parse_env_an_empty_value_is_the_drop(self):
+        self.assertEqual(maya.parse_env(["FOO=1", "BAR="]), {"FOO": "1", "BAR": maya.ENV_DROP})
+        self.assertEqual(maya.parse_env(["FOO=1"]), {"FOO": "1"})      # (a value is never the drop)
+        self.assertEqual(maya.parse_env([]), {})
+
+    def test_merge_env_drops_and_never_leaks_the_sentinel(self):
+        out = maya.merge_env({"A": "1", "B": "2"}, {"B": maya.ENV_DROP, "C": "3"})
+        self.assertEqual(out, {"A": "1", "C": "3"})
+        self.assertEqual(maya.merge_env({"A": maya.ENV_DROP}), {})     # (a drop with nothing before it: nothing)
+        self.assertEqual(maya.merge_env({"A": "1"}, {"A": "2"}), {"A": "2"})   # (later layers win)
+        json.dumps(out)                                                 # (what is written holds no sentinel)
+
+    def test_a_setup_drops_a_key_the_config_before_carries(self):
+        """write_config_qfn: the old config's env AND the layout's class env both answer to `--env KEY=` - the key
+        is gone from what is written, the keys beside it stay."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "vram_gb": 15.9}]}
+            prev = {"installer": {"family": "qfn"},
+                    "env": {"SAGUARO_PARK_FAST": "1", "SAGUARO_OLD_KEY": "yes", "SAGUARO_MMQ_KQ": "1"}}
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(91.7, 80.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="hip", env=["SAGUARO_PARK_FAST=", "SAGUARO_OLD_KEY="]),
+                                          pc, {}, "ud-q4_k_xl", files, d / "pack",
+                                          models / "Qwen3.8-Flash-Next-MTP-Lamina", 65536, models, d, prev)
+            cfg = json.loads(p.read_text())
+            self.assertNotIn("SAGUARO_PARK_FAST", cfg["env"])          # (the layout's GENERIC key: dropped)
+            self.assertNotIn("SAGUARO_OLD_KEY", cfg["env"])            # (the config before's own key: dropped)
+            self.assertEqual(cfg["env"]["SAGUARO_MMQ_KQ"], "1")        # (the keys beside them: kept)
+            self.assertIn("SAGUARO_ELASTIC_SLOTS", cfg["env"])         # (the rest of GENERIC: untouched)
+            for v in cfg["env"].values():
+                self.assertIsNot(v, maya.ENV_DROP)
+
+    def test_without_a_drop_the_env_is_merged_as_before(self):
+        """The same write with no --env: the old config's env stays merged under the layout's (the behaviour the
+        drop extends, unchanged)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "vram_gb": 15.9}]}
+            prev = {"installer": {"family": "qfn"},
+                    "env": {"SAGUARO_PARK_FAST": "1", "SAGUARO_HAND_SET": "7"}}
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(91.7, 80.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="hip"), pc, {}, "ud-q4_k_xl", files, d / "pack",
+                                          models / "Qwen3.8-Flash-Next-MTP-Lamina", 65536, models, d, prev)
+            cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["env"]["SAGUARO_PARK_FAST"], "1")
+            self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")
+
+
 class Layouts1To4T4(unittest.TestCase):
     """U7 step 3, judged by the v1.2.1-B policy: one case per (1, 2, 3, 4 Tesla T4) x (UD-Q4_K_XL, Q8_0,
     CYBER-FROST Q5_K_M) x (32, 64, 96, 256 GB RAM), as a fresh setup writes it on a single-socket CPU (no NUMA

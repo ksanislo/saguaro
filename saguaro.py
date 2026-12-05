@@ -4512,14 +4512,33 @@ def glm_config_stem(quant: str) -> str:
     return q if q.startswith("maya-") else f"maya-{q}"
 
 
+ENV_DROP = object()        # (--env KEY= with no value: drop KEY from the merged env, as QFN's serve layer drops an
+                           #  explicitly-off key - serve/qfn_engine.py's configure_batch_telemetry_env pops it; the
+                           #  engine itself reads an empty value as unset, generate.cpp's elastic_slots_mode)
+
+
 def parse_env(items) -> dict:
     env = {}
     for it in items:
         k, sep, v = it.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             fail(f"--env takes KEY=VALUE, e.g. --env SAGUARO_GLM_RAM_HEADROOM_GB=4, not {it!r}")
-        env[k] = v                                     # (one setting, one name)
+        env[k] = v if v else ENV_DROP                 # (one setting, one name; an empty value drops the key)
     return env
+
+
+def merge_env(*layers) -> dict:
+    """The env layers merged left to right (the config before, the layout's, the calibration's, --env last): a layer's
+    ENV_DROP value - parse_env's `--env KEY=` - removes the key from what came before it, so a setup can drop a key an
+    old config (or a layout) carries.  The result never holds ENV_DROP: it is written to the config as it is."""
+    out = {}
+    for layer in layers:
+        for k, v in (layer or {}).items():
+            if v is ENV_DROP:
+                out.pop(k, None)
+            else:
+                out[k] = v
+    return out
 
 
 def write_run_script(cfg_path: Path, port: int) -> Path:
@@ -4672,8 +4691,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         if tables:
             # the OS's path-list separator: a ':' would also split a Windows drive letter (C:\...)
             hip_env["SAGUARO_HIPBLASLT_TUNING"] = os.pathsep.join(tables)
-        env = {**hip_env, **env}
-    if env:
+        env = merge_env(hip_env, env)
+    env = merge_env(env)                           # (--env KEY='s drops resolve here: nothing of them is written,
+    if env:                                       #  and a drop with nothing before it leaves no empty env)
         cfg["env"] = env
     if a.host:
         cfg["host"] = a.host
@@ -4744,7 +4764,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     cal = saved_calibration(cfg, any_context=True)     # tuned on this PC for this model (and context) before
     if cal is not None:
         tuned = CAL.apply(cfg.get("env") or {}, cal.get("settings") or {})
-        tuned.update(env)                              # (an --env given now wins)
+        tuned = merge_env(tuned, parse_env(a.env))     # (an --env given now wins; its `KEY=` drops the tuned key)
         if tuned:
             cfg["env"] = tuned
         if cal.get("gpu_env"):                         # (where it was measured: stale_tuning at a start compares)
@@ -7816,7 +7836,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
@@ -8166,7 +8186,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
@@ -8705,7 +8725,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -9642,11 +9662,11 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                "arrives (the give path needs batch slots, which one card at parallel 1 does not have)")
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
-    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1",
-           **lay["env"],                               # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
+    env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
+                    lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
                                                        #  than one socket - ./scratch/u6-keys.txt has every key)
-           **(old.get("env") or {}), **parse_env(a.env)}
+                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
     inst = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10241,9 +10261,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
-    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1",
-           **QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
-           **(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
+                    QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
+                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
@@ -10626,7 +10646,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
         args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
     if mmproj is not None:   # (GENI let through; the engine's plan leaves the reader's memory out of the working set)
         args += ["--vision", "--beside-gib", f"{Q4F.METAL_VISION_GIB:g}"]
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     par = getattr(a, "parallel", None) or old.get("parallel") or 1
     inst2 = {"family": "qfn", "engine": "saguaro-qwen4-metal", "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": {**inst2, "engine": Q.QFN_ENGINE}})
@@ -10963,9 +10983,10 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
         args += ["--suffix-draft", "0"]
     args += ["--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     arena = qfn_metal_arena_gb(quant, ram) if stream else None
-    env = {"SAGUARO_METAL_STREAM": "1" if stream else "0",
-           **({"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {}),
-           **(old.get("env") or {}), **parse_env(a.env)}    # (a setup again keeps the env before - an arena set by hand too)
+    env = merge_env({"SAGUARO_METAL_STREAM": "1" if stream else "0"},
+                    {"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {},
+                    old.get("env"), parse_env(a.env))    # (a setup again keeps the env before - an arena set by hand
+                                                         #  too; --env KEY= drops a key from it)
     if arena:
         ok(f"expert arena: {env.get('SAGUARO_METAL_ARENA_GB')} GB of the unified memory for the most-used experts "
            f"(SAGUARO_METAL_ARENA_GB in the config's env; more is faster while macOS does not swap)")
@@ -11329,10 +11350,10 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**lay["env"], **(old.get("env") or {})}
+    env = merge_env(lay["env"], old.get("env"))
     if not S.cpu_info()[1]:                            # (the CPU lane's 4-bit expert copies need AVX2)
         env.setdefault("HY4_Q4X", "0")
-    env.update(parse_env(a.env))
+    env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -11890,7 +11911,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     #  the experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin)
     if lay.get("path") not in (None, "resident") and IK2_PROFILE.is_file():
         lay_env["SAGUARO_IK2_WARM"] = str(IK2_PROFILE)
-    env = {**(old.get("env") or {}), **lay_env}
+    env = merge_env(old.get("env"), lay_env)
     if pc.get("backend") == "intel":   # (the Arc card through Level Zero, the driver's kernel compile kept between
                                        #  starts, its memory read through sysman - the setup's Intel lines)
         for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
@@ -11898,7 +11919,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
             env.setdefault(k, v)
     for k in IK2F.LAYOUT_ENV - set(lay_env):          # (another layout's settings are not kept: a big card, two cards)
         env.pop(k, None)
-    env.update(parse_env(a.env))                       # (the user's own --env wins)
+    env = merge_env(env, parse_env(a.env))             # (the user's own --env wins; KEY= drops a key)
     if env:
         cfg["env"] = env
     if a.host:
@@ -12145,7 +12166,7 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
            "sampling": sampling, "reasoning_effort": effort, "port": port}
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
@@ -12442,8 +12463,7 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = dict(old.get("env") or {})
-    env.update(parse_env(getattr(a, "env", None) or []))
+    env = merge_env(old.get("env"), parse_env(getattr(a, "env", None) or []))   # (--env KEY= drops a key)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key"):
@@ -12990,7 +13010,9 @@ def main() -> int:
                          "(e.g. 600 on a gaming PC; the next request loads it again; 0 = never, the default); kept in "
                          "the config (\"idle_unload_s\"), a setup again keeps it")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
-                    help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
+                    help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md); "
+                         "an empty value drops the key - --env SAGUARO_GLM_KDA_GRAPH= removes what the config before "
+                         "carries (the engine reads an empty value as unset, so nothing of it reaches the engine)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
     ap.add_argument("--cuda-arch", metavar="N,M",
                     help="build the engine for these CUDA architectures instead of what the chosen GPUs report "
