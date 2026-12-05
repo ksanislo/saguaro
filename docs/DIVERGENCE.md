@@ -663,8 +663,13 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    with this configure's generator, compilers and CPU ISA floor (`-DSAGUARO_ISA_FLOOR=avx` for the Ivy Bridge T4 box),
    and names the pre-Turing archs (their sub-list) only when every arch is < 75 - so a mixed `--gpus` list
    warns instead of building a binary with no kernel image for the old card, and the sub-build inherits the setup's
-   ninja (`CMAKE_MAKE_PROGRAM`), which a PC without ninja on PATH needs. Helpers: `tools/qfn/build.sh`,
-   `tools/qfn/build_hip.sh`, the `qfn-hip-compile` CI job (`.github/workflows/tests.yml:53`), `tools/qfn/kl.py` (the
+   ninja (`CMAKE_MAKE_PROGRAM`), which a PC without ninja on PATH needs. The host compiler the outer build pins
+   (`--host-compiler`, or the setup's pick) goes to the sub-build on every arch list since U4 (before, the T4 path
+   left engines/qfn's nvcc on the default g++). Helpers: `tools/build.py` - the one build entry point for every
+   backend (U4): the setup's own configure lines into a dev build dir, CUDA / HIP / Pascal / Metal, `--vision`,
+   `--print`; `tools/qfn/build.sh` is a thin wrapper over it (its old CLI kept), `tools/qfn/build_hip.sh` stays
+   the engine-internal HIP compile check the `qfn-hip-compile` CI job runs
+   (`.github/workflows/tests.yml:53`), `tools/qfn/kl.py` (the
    quality harness) and `tools/qfn/speed.py`. Gain: not measured (build fixes; the engines' own numbers are in the QFN
    section).
 5. **The setup's QFN fit: what it refuses, warns about, and scales down.** Where: `plan()` and `best_gpus()` in

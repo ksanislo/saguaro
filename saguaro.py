@@ -1949,6 +1949,21 @@ def toolkit_hint(archs) -> str:
             "https://developer.nvidia.com/cuda-downloads")
 
 
+def cuda_arch_refusal(archs, nv_version) -> str | None:
+    """Why a CUDA toolkit cannot build for these GPUs, or None (it can, as far as the release says): CUDA 13
+    dropped Pascal (sm_6x) and Volta (sm_70) - nvcc_range's hi - and nvcc only answers 'Unsupported gpu
+    architecture' mid-compile.  The setup's auto-found toolkits are filtered by nvcc_range (pick_nvcc); this
+    refuses a toolkit given explicitly (--nvcc, tools/build.py's --nvcc) up front, with the reason and where the
+    12.x toolkit lives - what tools/qfn/build.sh said on its own before 1.3.0, now said on every path."""
+    if not archs or not nv_version or min(archs) >= 75:
+        return None
+    _lo, hi = nvcc_range(archs)
+    if not hi or nv_version < hi:
+        return None
+    return (f"CUDA {nv_version[0]}.{nv_version[1]} cannot build for sm_{min(archs)}: CUDA 13 dropped Pascal "
+            f"(sm_6x) and Volta (sm_70). Build for these GPUs with a CUDA 12.x toolkit - {toolkit_hint(archs)}")
+
+
 def cuda_lib_dirs(nvcc: str) -> list:
     """The toolkit's library folders for the engine's LD_LIBRARY_PATH (none for a distribution's /usr/bin/nvcc); on
     Windows its DLL folders (bin, and bin\\x64 in CUDA 13) for the engine's PATH."""
@@ -3051,6 +3066,12 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 
     if nvcc_given:
         nvccs = [(nvcc_given, S.nvcc_version(nvcc_given))]
+        # (U4: a toolkit given explicitly is refused up front when its release dropped these archs - CUDA 13 and
+        #  Pascal/Volta - with the reason and where 12.x lives, instead of nvcc failing mid-compile; the same
+        #  refusal tools/qfn/build.sh carried on its own)
+        refusal = cuda_arch_refusal(archs, nvccs[0][1])
+        if refusal:
+            fail(refusal)
     else:
         seen, found = set(), []
         for c in nvcc_candidates():
