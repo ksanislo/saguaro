@@ -41,6 +41,7 @@
 #include "ds4_path_policy.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
+#include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
@@ -920,6 +921,12 @@ struct Chunk {
     std::vector<int> lc_of;                  // expert -> its slot (-1: none)
     std::vector<int64_t> lc_writer;          // slot -> the item reading its expert into it
     uint64_t it_lc = 0;                      // items taken from the layer cache
+    // SAGUARO_DS4_READ_GROUP=<chunks> (X14): the run is layer-major in groups of this many consecutive chunks, each
+    // group layer after layer on its own (one expert upload serves the group's chunks, re-entered next group). 0: the
+    // all-chunks pass (no grouping). Set in lm_begin from the switch, only while the run is layer-major; the order, the
+    // bounded layer-cache reuse and the byte maths all come from ds4_read_group.hpp (read_group_*).
+    int read_group = 0;                      // chunks per layer-major group (0: off)
+    uint64_t rg_groups = 0;                  // (INFO) the groups a grouped run entered its layers through
     // ERNIE-5.5 (Geo::ernie; lay_chunk): an attention slab's MLA rows (absorbed q, heads' output, the output gate, the
     // indexer's q / weights / picks), a chunk's kva rows, the indexer's keys, the shared expert's output, gate / up's
     // F32 sums for a set whose gate and up differ in type
@@ -7241,7 +7248,7 @@ struct Model::Impl {
                 it.ram = c.lc + (size_t) j * stride;
                 it.after = c.lc_writer[(size_t) j];
                 hit = true;
-            } else if (k + 1 < (int) c.fl_T.size() && c.lc_used < c.lc_n) {   // (a later chunk may pick it)
+            } else if (read_group_keep(k, c.read_group, (int) c.fl_T.size()) && c.lc_used < c.lc_n) {   // (a later chunk of this layer - within the read's group - may pick it)
                 const int jn = c.lc_used++;
                 c.lc_of[(size_t) e] = jn;
                 c.lc_writer[(size_t) jn] = (int64_t) i;
@@ -7357,15 +7364,13 @@ struct Model::Impl {
     bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
         const auto it = std::find(c.fl_layers.begin(), c.fl_layers.end(), il);
         const size_t i = (size_t) (it - c.fl_layers.begin());
-        if (c.lm) {   // (layer-major: the layer's next chunk, then the next layer's first)
-            if (k + 1 < (int) c.fl_T.size()) {
-                k2 = k + 1;
-                il2 = il;
-                return true;
-            }
-            if (i + 1 >= c.fl_layers.size()) return false;
-            k2 = 0;
-            il2 = c.fl_layers[i + 1];
+        if (c.lm) {   // (layer-major: the engine's all-chunks order, or with SAGUARO_DS4_READ_GROUP a group after
+                      //  group - the same (chunk, layer) units, a permutation, so the flow stays in step with the run)
+            int li2 = 0, k2n = 0;
+            if (!read_group_next(k, (int) i, c.read_group, (int) c.fl_T.size(), (int) c.fl_layers.size(), k2n, li2))
+                return false;
+            k2 = k2n;
+            il2 = c.fl_layers[(size_t) li2];
             return true;
         }
         if (i + 1 < c.fl_layers.size()) {
@@ -21704,13 +21709,23 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
         const size_t hb = chunk_hand_bytes();
+        // SAGUARO_DS4_READ_GROUP (X14): run the layer-major read in groups of read_group consecutive chunks, each group
+        // layer after layer on its own (one expert upload serves the group's chunks, re-entered next group). The order
+        // is group, then layer, then the group's chunk - the run's (chunk, layer) units, a permutation of the all-chunks
+        // pass (exact by construction). read_group = 0 (off): gsz = nk, a single group over every chunk, the loop below
+        // reducing to the all-chunks layer-major order the engine took before the switch existed.
+        const int gsz = c.read_group > 1 ? c.read_group : nk;   // the group loop's step (nk: one group when off)
+        const int last_gb = nk > 0 ? ((nk - 1) / gsz) * gsz : 0;   // the last group's first chunk (for the progress store)
+        const bool rg = c.read_group > 1;   // grouping on: a chunk's between-layer state sits at (k % gsz), one group's held
+        const auto state_at = [&](int k) { return c.lm_state + (size_t) (rg ? k % gsz : k) * hb; };
         // the Engram rows: (layer, chunk) after (layer, chunk) in the run's order, each read on a helper thread while
         // the one before runs (slot u % 2, once unit u - 2's copy of it is done)
         std::vector<std::pair<int, int>> egu;   // (Engram layer, chunk)
-        for (int il : c.fl_layers)
-            if (L[(size_t) il].eg >= 0)
-                for (int k = 0; k < nk; ++k)
-                    if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
+        for (int gb = 0; gb < nk; gb += gsz)
+            for (int il : c.fl_layers)
+                if (L[(size_t) il].eg >= 0)
+                    for (int k = gb, kend = std::min(gb + gsz, nk); k < kend; ++k)
+                        if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
         auto read_eg = [this, &c, &run, &egu, eg_per](size_t u) {
             if (u >= 2) cudaEventSynchronize(c.eg_ev[u % 2]);
@@ -21722,11 +21737,13 @@ struct Model::Impl {
         size_t eg_u = 0;
         std::future<void> eg_next;
         if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
+        for (int gb = 0; gb < nk; gb += gsz) {   // (SAGUARO_DS4_READ_GROUP: one group's layer-major pass; off: one group of all)
+        const int kend_g = std::min(gb + gsz, nk);
         for (size_t li = 0; li < c.fl_layers.size(); ++li) {
             const int il = c.fl_layers[li];
             Layer& L0 = L[(size_t) il];
             const bool last_l = li + 1 == c.fl_layers.size();
-            for (int k = 0; k < nk; ++k) {
+            for (int k = gb; k < kend_g; ++k) {
                 if (!run.runs(k, il)) continue;   // (a skipped early chunk: nothing after the yoco layer)
                 if (halt_now()) return halt_end(di, err);   // (a Stop: one GPU, this one)
                 const int64_t p0 = run.p0[(size_t) k];
@@ -21755,7 +21772,7 @@ struct Model::Impl {
                     embed(c.emb, T, c.h, D, H, s);
                     init_pre(c.pre, T, s);
                 } else {   // or its state after the layer before
-                    const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, false);
+                    const Xfer x = chunk_xfer(state_at(k), c, T, false);
                     for (int i = 0; i < x.n; ++i)
                         CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyHostToDevice, s));
                 }
@@ -21775,7 +21792,7 @@ struct Model::Impl {
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
-                    const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, true);
+                    const Xfer x = chunk_xfer(state_at(k), c, T, true);
                     for (int i = 0; i < x.n; ++i)
                         CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDeviceToHost, s));
                     continue;
@@ -21809,7 +21826,8 @@ struct Model::Impl {
                     }
                 }
             }
-            lm_layers.store((int) li + 1, std::memory_order_release);
+            if (gb == last_gb) lm_layers.store((int) li + 1, std::memory_order_release);   // (progress: the last group's layers are the ones every chunk passed)
+        }
         }
         if (c.flow && !read_help_end((int) di, err)) return false;
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
@@ -22517,6 +22535,14 @@ struct Model::Impl {
     bool lm_begin(const Run& run) {
         static const char* env = std::getenv("DS4_LAYER_MAJOR");
         if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
+        // SAGUARO_DS4_READ_GROUP=<chunks> (X14): run the layer-major read in groups of this many consecutive chunks,
+        // each group on its own (one expert upload serves the group's chunks, re-entered next group) - a smaller host
+        // RAM footprint and layer-cache working set at the cost of re-entering each layer once per group. 0 / unset /
+        // "1" / a size that names a single group: the all-chunks pass, exactly as before the switch existed.
+        static const char* rg_env = std::getenv("SAGUARO_DS4_READ_GROUP");
+        const int nk = (int) run.T.size();
+        const int rg_g = read_group_parse(rg_env);
+        const bool rg = read_group_active(rg_g, nk);
         Chunk& c = *chunks[0];
         if (!c.flow) return false;
         size_t need = 0, n_exp = 0, blob_max = 0;
@@ -22534,9 +22560,18 @@ struct Model::Impl {
         }
         int64_t rows = 0;
         for (int T : run.T) rows += T;
-        const size_t hb = chunk_hand_bytes(), state_b = run.T.size() * hb;
+        // the chunk states held between layers: every chunk's at once for the all-chunks pass, one group's at a time
+        // when grouped (run_dev_layers lays chunk k at (k % read_group) and a group finishes before the next starts),
+        // so the pinned host RAM the read holds is the group's worth, not the whole run's
+        const size_t hb = chunk_hand_bytes();
+        const int live_chunks = rg ? std::min(nk, rg_g) : nk;
+        const size_t state_b = (size_t) live_chunks * hb;
         const double moved = 2.0 * (double) rows * ((double) hb / (double) chunk) * (double) g.nl;
-        if (need == 0 || (double) (run.T.size() - 1) * file_b <= moved) return false;
+        // worth it: the expert bytes the layer-major order reads fewer times than the chunk-major one ((nk - passes)
+        // layers re-streamed once fewer each, a grouped read saving fewer than the all-chunks pass) beat the host RAM
+        // the chunk states cross. OFF (rg false): passes = 1, the original (nk - 1) * file_b test unchanged.
+        const long lm_passes = read_group_passes(nk, rg_g);
+        if (need == 0 || (double) (nk - (int) lm_passes) * file_b <= moved) return false;
         size_t lc_bytes = need;
         if (const char* mb = std::getenv("DS4_LAYER_CACHE_MB")) lc_bytes = std::min(need, (size_t) std::atoll(mb) << 20);
         else {
@@ -22563,7 +22598,12 @@ struct Model::Impl {
         c.lc_bytes = lc_bytes;
         c.lc_of.assign(n_exp, -1);
         c.lc_writer.assign(n_exp, -1);
+        c.read_group = rg ? rg_g : 0;   // 0: the all-chunks layer-major pass (no grouping)
+        c.rg_groups = rg ? (uint64_t) read_group_count(nk, rg_g) : 0;
         c.lm = true;
+        if (rg && o.verbose)
+            std::fprintf(stderr, "saguaro ds4: layer-major read in %d groups of up to %d chunks (SAGUARO_DS4_READ_GROUP=%d)\n",
+                         read_group_count(nk, rg_g), rg_g, rg_g);
         lm_layers.store(0);
         return true;
     }
@@ -22581,6 +22621,8 @@ struct Model::Impl {
             os::anon_free(c.lc, c.lc_bytes);
             c.lm_state = c.lc = nullptr;
             c.lm_state_bytes = c.lc_bytes = 0;
+            c.read_group = 0;
+            c.rg_groups = 0;
             c.lm = c.lm_pinned = false;
         }
     }
@@ -23975,10 +24017,17 @@ struct Model::Impl {
                 if (flow_helper)
                     std::snprintf(hps, sizeof hps, ", %llu from the helper's pool (%.1f GB)",
                                   (unsigned long long) c.it_helper, (double) (c.io->device_bytes() - c.io_h0) / 1e9);
-                char lcs[160] = "";
-                if (c.lm)
-                    std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks, %.1f GB "
-                                  "of RAM)", (unsigned long long) c.it_lc, (int) run.T.size(), (double) c.lc_bytes / 1e9);
+                char lcs[256] = "";
+                if (c.lm) {
+                    if (c.read_group > 1)   // (SAGUARO_DS4_READ_GROUP: the chunk groups this read ran layer-major in)
+                        std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks in "
+                                      "groups of %d, %llu groups, %.1f GB of RAM)", (unsigned long long) c.it_lc,
+                                      (int) run.T.size(), c.read_group, (unsigned long long) c.rg_groups,
+                                      (double) c.lc_bytes / 1e9);
+                    else
+                        std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks, %.1f GB "
+                                      "of RAM)", (unsigned long long) c.it_lc, (int) run.T.size(), (double) c.lc_bytes / 1e9);
+                }
                 std::fprintf(stderr,
                              "saguaro ds4 prompt stream, CUDA%d: %d tokens in %.0f ms; %llu experts streamed: %llu from the files "
                              "(%.1f GB, %.2f GB/s: %.1f GB from the disk unbuffered, %.1f GB through the page cache), %llu "

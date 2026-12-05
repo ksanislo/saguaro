@@ -56,6 +56,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   expert cache's swaps on: held experts take no owner slot, no swap-in, no prefetch map and no lane pull, the rest
   work on the owner's own slots, copies and hits untouched. CPU checks of the load's rules (pairs, share, pool):
   `tests/ds4_ep_test.cpp`.
+- **DeepSeek long reads: hold a chunk group's activations in host RAM (X14, `SAGUARO_DS4_READ_GROUP`, default
+  off):** the single-GPU layer-major read (`run_dev_layers` / `lm_begin`) runs layer after layer through every
+  chunk at once, so each layer's experts are read from the files once for the run - but it pins every chunk's
+  state and a whole layer's cache, which fails when host RAM is short and the read falls back to chunk-major
+  (experts streamed once per chunk). `SAGUARO_DS4_READ_GROUP=<chunks>` runs the layer-major read in groups of
+  consecutive chunks, one group layer after layer at a time: one expert upload serves the group's chunks, and
+  only one group's states are held, trading streamed bytes for host RAM. Default off / a single-group size is the
+  all-chunks pass byte-for-byte; the order is a permutation of the same `(chunk, layer)` units, so the answer is
+  unchanged for any group size (`tests/ds4_read_group_test.cpp`). ON paths need a card (manager) -
+  `ref/DESIGN-ds4-read-group-20261203.md`.
 
 ### Saguaro 1.3.2 (2026-12-05)
 
