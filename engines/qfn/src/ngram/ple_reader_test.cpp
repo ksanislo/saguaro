@@ -210,6 +210,20 @@ void format_round_trip(const std::string& dir, const k::PleFormatInfo& f, uint32
                 bad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
             }
             CHECK(bad == 0, "%s: %s: gather_batch differs in %zu rows", f.name, name, bad);
+            // SAGUARO_PLE_COMPACT: the raw rows, decoded as the device does (iq4nl_dequant_row), are gather_batch's floats
+            // bit for bit (the out-of-range row too: +0.0f); only an IQ4_NL table held in memory gives them
+            std::vector<uint8_t> rw(nr * (size_t) k::PLE_ROW_BYTES);
+            const bool want_raw = mode == k::PleIo::Mmap && std::strcmp(f.name, "IQ4_NL") == 0;
+            const bool got_raw = t.gather_raw_iq4nl(br.data(), nt, rw.data());
+            CHECK(got_raw == want_raw, "%s: %s: gather_raw_iq4nl returned %d", f.name, name, (int) got_raw);
+            if (got_raw) {
+                size_t rbad = 0;
+                for (size_t i = 0; i < nr; ++i) {
+                    k::iq4nl_dequant_row(rw.data() + i * k::PLE_ROW_BYTES, ref);
+                    rbad += std::memcmp(bo.data() + i * k::PLE_HEAD_DIM, ref, sizeof ref) != 0;
+                }
+                CHECK(rbad == 0, "%s: %s: gather_raw_iq4nl decodes differently in %zu rows", f.name, name, rbad);
+            }
         }
     }
     std::filesystem::remove(path);
