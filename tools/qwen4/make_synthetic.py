@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """tools/qwen4/make_synthetic.py - a synthetic Flash-Next-sized Qwen4 GGUF: random weights, the real dims, the
-256-wide QSA indexer (16 heads), PLE. For the pre-release cross-check (tools/qwen4/crosscheck.py): the same token ids
-through the runtime driver (strata-q36) and the compiled engine (saguaro-qfn) must give the same logits.
+256-wide QSA indexer (16 heads), PLE. For the pre-release cross-check (tools/qwen4/crosscheck.py): the compiled
+engine (saguaro-qfn) on the same token ids must stay as close to llama.cpp's logits as the bar says.
 
 The tensor types mirror Qwen3.8-Flash-Next UD-Q4_K_XL (Q4_K gate/up, Q5_1 down, Q8_0 dense, BF16 indexer, F32 small
-ones, IQ4_NL PLE table), so both engines read it with the kernels they use for real files. The compiled engine pins
+ones, IQ4_NL PLE table), so the engine reads it with the kernels it uses for real files. The compiled engine pins
 48 layers and its prompt / verify paths top-10 of at most 512 experts, so the file is the flagship's target shape: 48
 layers, 512 experts top-10 (about 80 GB);
 the PLE hash vocabularies are small (the table is ~16 K rows). Metadata and the tokenizer are copied from a real

@@ -70,7 +70,7 @@ class KeyPriorityCeilingOnConversationControl(unittest.TestCase):
     def new_row(self, key):
         """One chat answer from `key`: its conversation row, parked in the cache, is the Monitor's row."""
         s, b = self.post("/v1/chat/completions",
-                         {"model": "m", "messages": [{"role": "user", "content": "hi"}], "stream": False},
+                         {"messages": [{"role": "user", "content": "hi"}], "stream": False},
                          key=key)
         self.assertEqual(s, 200, b)
         with self.svc.status_lock:

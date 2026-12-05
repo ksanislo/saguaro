@@ -99,7 +99,7 @@ class ThinkingBudget(unittest.TestCase):
         else:
             path, body = "/v1/chat/completions", {"messages": messages, "max_tokens": limit,
                                                   "reasoning_effort": effort}
-        status, response = self.post(path, dict(body, model="m"))
+        status, response = self.post(path, body)
         self.assertEqual(status, 200, response)
         self.assertEqual(self.engine.last_max_new, limit)
         return self.engine.last_sampling
@@ -185,10 +185,10 @@ class MaxTokens(unittest.TestCase):
         """-> (status, body, prompt tokens, completion tokens); `budget` is merged into the request as given."""
         msgs = [{"role": "user", "content": text}]
         if api == "openai":
-            s, b = self.post("/v1/chat/completions", {"model": "m", "messages": msgs, **budget})
+            s, b = self.post("/v1/chat/completions", {"messages": msgs, **budget})
             u = b.get("usage", {})
             return s, b, u.get("prompt_tokens"), u.get("completion_tokens")
-        s, b = self.post("/v1/messages", {"model": "m", "messages": msgs, **budget})
+        s, b = self.post("/v1/messages", {"messages": msgs, **budget})
         u = b.get("usage", {})
         return s, b, u.get("input_tokens"), u.get("output_tokens")
 
@@ -638,7 +638,7 @@ class ClientShapes(unittest.TestCase):
         return bytes(i for i in self.engine.last_ids if i < 256).decode("utf-8", "replace")
 
     def test_query_string(self):
-        body = {"model": "x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
+        body = {"max_tokens": 20, "messages": [{"role": "user", "content": "hi"}]}
         for path in ("/v1/messages?beta=true", "/v1/chat/completions?api-version=1", "/v1/messages/?beta=true"):
             status, b = self.post(path, body)
             self.assertEqual(status, 200, (path, b))
@@ -647,7 +647,7 @@ class ClientShapes(unittest.TestCase):
 
     def test_anthropic_mid_conversation_system(self):
         status, b = self.post("/v1/messages?beta=true", {
-            "model": "x", "max_tokens": 50,
+            "max_tokens": 50,
             "system": [{"type": "text", "text": "You are terse."}],
             "messages": [
                 {"role": "user", "content": [{"type": "text", "text": "1+1? digits only"}]},
@@ -661,7 +661,7 @@ class ClientShapes(unittest.TestCase):
 
     def test_openai_late_developer_and_system(self):
         status, b = self.post("/v1/chat/completions", {
-            "model": "x", "max_tokens": 50,
+            "max_tokens": 50,
             "messages": [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hello"},
                          {"role": "assistant", "content": "hi"}, {"role": "developer", "content": "Now use digits."},
                          {"role": "system", "content": "Also this."}, {"role": "user", "content": "1+1?"}]})
@@ -993,7 +993,7 @@ class ReplyOpening(unittest.TestCase):
         svc = Service(Recording(self.tok, "ok", max_context=CTX), self.tok, self.tmpl)
         httpd = serve(svc, port=0)
         try:
-            body = {"model": "m", "max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}
+            body = {"max_tokens": 4, "messages": [{"role": "user", "content": "hi"}]}
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
                                          data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -1197,7 +1197,7 @@ class EngineDeath(unittest.TestCase):
                     with e:
                         return e.code, e.read().decode()
             msgs = [{"role": "user", "content": "hi"}]
-            code, text = post({"model": "m", "messages": msgs, "max_tokens": 50, "stream": True})
+            code, text = post({"messages": msgs, "max_tokens": 50, "stream": True})
             self.assertEqual(code, 200)
             self.assertIn('"error"', text)
             self.assertIn("stopped unexpectedly", text)
@@ -1206,7 +1206,7 @@ class EngineDeath(unittest.TestCase):
             import contextlib
             out = io.StringIO()
             with contextlib.redirect_stdout(out):
-                code, text = post({"model": "m", "messages": msgs, "max_tokens": 50})
+                code, text = post({"messages": msgs, "max_tokens": 50})
             self.assertEqual(code, 200, text)
             self.assertEqual(eng.restarts, 1)
             self.assertEqual(json.loads(text)["usage"]["completion_tokens"], 50)
@@ -1229,9 +1229,9 @@ class EngineDeath(unittest.TestCase):
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            for path, body in [("/v1/chat/completions", {"model": "m", "stream": True, "max_tokens": 20,
+            for path, body in [("/v1/chat/completions", {"stream": True, "max_tokens": 20,
                                                           "messages": [{"role": "user", "content": "hi"}]}),
-                               ("/v1/messages", {"model": "m", "stream": True, "max_tokens": 20,
+                               ("/v1/messages", {"stream": True, "max_tokens": 20,
                                                  "messages": [{"role": "user", "content": "hi"}]})]:
                 req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                                              headers={"Content-Type": "application/json"})
@@ -1279,7 +1279,7 @@ class PromptProgressStream(unittest.TestCase):
                 yield from super().generate(ids, max_new, sampling, cancel, embeddings)
 
         self.svc.engine = Paced(self.tok, ANSWER, max_context=CTX)
-        body = {"model": "m", "stream": True, "return_progress": True, "max_tokens": 20,
+        body = {"stream": True, "return_progress": True, "max_tokens": 20,
                 "messages": [{"role": "user", "content": "hi"}]}
         pps = [c["prompt_progress"] for c in self.read(body) if "prompt_progress" in c]
         self.assertEqual(pps, [{"total": 8192, "cache": 2048, "processed": 4096, "time_ms": 251},
@@ -1288,12 +1288,12 @@ class PromptProgressStream(unittest.TestCase):
                             for c in self.read(body)))
 
     def test_not_asked_for_is_not_sent(self):
-        body = {"model": "m", "stream": True, "max_tokens": 20,
+        body = {"stream": True, "max_tokens": 20,
                 "messages": [{"role": "user", "content": "hi"}]}
         self.assertFalse(any("prompt_progress" in c for c in self.read(body)))
 
     def test_non_stream_is_untouched(self):
-        body = {"model": "m", "return_progress": True, "max_tokens": 20,
+        body = {"return_progress": True, "max_tokens": 20,
                 "messages": [{"role": "user", "content": "hi"}]}
         httpd = serve(self.svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
@@ -1310,40 +1310,74 @@ class PromptProgressStream(unittest.TestCase):
 
 
 class LiveRateBursts(unittest.TestCase):
-    """With drafting the tokens come in bursts (a step's accepted drafts at once, 1 to 4 of them): the live rate must
-    cover its whole RATE_WINDOW_S, not the last few bursts, or it swings far around the true rate (a CLI dashboard
-    read 30-80 tok/s while the engine decoded a steady ~40)."""
+    """With drafting the tokens come in bursts (a step's accepted drafts at once, 1 to 4 of them).  PLAN-f8: the live
+    rate is a per-second sample of the tokens actually emitted (the telemetry polls once a second) - near the true
+    rate on a steady answer, 0 in a second with none, and a burst counts in the second it came."""
+
+    def run_tokens(self, svc, events, until, poll=1.0, t0=1000.0):
+        """Feed (time, stat, n) token counts through Service._note on a mocked clock, polling _tok_s every `poll`
+        seconds as the telemetry does; returns [(time, rate)]."""
+        import serve.server as srv
+        orig, out, now = srv.time.time, [], [t0]
+        srv.time.time = lambda: now[0]
+        try:
+            t_poll, i = t0 + poll, 0
+            while t_poll <= until + 1e-9:
+                while i < len(events) and events[i][0] <= t_poll:
+                    now[0] = events[i][0]
+                    svc._note(events[i][2], [], events[i][1])
+                    i += 1
+                now[0] = t_poll
+                out.append((t_poll, svc._tok_s()))
+                t_poll += poll
+        finally:
+            srv.time.time = orig
+        return out
+
+    def svc(self):
+        tok = ByteTokenizer()
+        s = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        s.status.update(busy=True)
+        return s
 
     def test_bursty_tokens_read_near_the_true_rate(self):
         import random
-        import serve.server as srv
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc, st = self.svc(), RequestStat()
         rnd = random.Random(7)
-        t, n, samples = 1000.0, 0, []
+        t, n, ev = 1000.0, 0, []
         while t < 1012.0:                           # 12 s of steps 50-100 ms apart, 1-4 tokens each: ~40 tok/s
             t += rnd.uniform(0.05, 0.10)
-            for _ in range(rnd.choice((1, 2, 3, 4))):
-                n += 1
-                samples.append((t, n))
-        true_rate = n / (t - 1000.0)
-        reads = []
-        for now in (1004.0, 1006.0, 1008.0, 1010.0, 1012.0):
-            svc.status.update(busy=True, generated=n)
-            st = RequestStat()
-            for t, k in samples:
-                if t <= now:
-                    st.note(t, k)
-            svc.current_requests = {st}
-            orig = srv.time.time
-            srv.time.time = lambda: now
-            try:
-                reads.append(svc._tok_s())
-            finally:
-                srv.time.time = orig
-        for r in reads:
-            self.assertLess(abs(r - true_rate) / true_rate, 0.15, (reads, true_rate))
+            n += rnd.choice((1, 2, 3, 4))
+            ev.append((t, st, n))
+        for tt, r in self.run_tokens(svc, ev, 1012.0)[2:]:   # each second (past the anchoring one): its own tokens
+            want = max([k for te, _s, k in ev if te <= tt] or [0]) - max([k for te, _s, k in ev if te <= tt - 1] or [0])
+            self.assertAlmostEqual(r, want, delta=0.01, msg=f"{tt}: {r} vs {want}")
 
+    def test_concurrent_requests_do_not_mix_their_counts(self):
+        """Two answers decoding at once, each at 40 tok/s, one 800 tokens in and one just started: the live rate is
+        their sum (~80), not the difference of their counts over a fraction of a second (~1600)."""
+        svc, a, b = self.svc(), RequestStat(), RequestStat()
+        ev = []
+        for i in range(400):                        # 10 s, the two requests' tokens interleaved
+            t = 1000.0 + i * 0.025
+            ev.append((t, a, 800 + i))
+            if t >= 1008.0:                         # the second one starts 8 s in
+                ev.append((t, b, 1 + int((t - 1008.0) * 40)))
+        out = dict(self.run_tokens(svc, ev, 1010.0))
+        self.assertLess(abs(out[1010.0] - 80.0), 8.0, out)
+        self.assertLess(abs(out[1005.0] - 40.0), 4.0, out)
+
+    def test_a_burst_after_a_quiet_stretch_is_not_read_as_its_size_over_an_instant(self):
+        """40 tok/s for 3 s, 10 s of nothing, 300 tokens at once: the quiet seconds sample 0 (never a frozen 40),
+        and the burst counts as what it is - 300 tokens in its second, never 300 / 0.3 s = 1000."""
+        svc, st = self.svc(), RequestStat()
+        ev = [(1000.0 + i * 0.025, st, i + 1) for i in range(120)]
+        ev += [(1013.0, st, 420), (1013.3, st, 421)]
+        out = dict(self.run_tokens(svc, ev, 1014.0))
+        self.assertAlmostEqual(out[1002.0], 40.0, delta=2.0)
+        for k in range(1005, 1013):
+            self.assertEqual(out[float(k)], 0.0, out)
+        self.assertEqual((out[1013.0], out[1014.0]), (300.0, 1.0), out)
 
     def read_at(self, svc, now):
         import serve.server as srv
@@ -1353,42 +1387,6 @@ class LiveRateBursts(unittest.TestCase):
             return svc._tok_s()
         finally:
             srv.time.time = orig
-
-    def test_concurrent_requests_do_not_mix_their_counts(self):
-        """Two answers decoding at once (READY multi=<n>), each at 40 tok/s, one 800 tokens in and one just started:
-        the live rate is their sum (~80), not the difference of their counts over a fraction of a second (~1600)."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.status.update(busy=True)
-        import serve.server as srv
-        orig, a, b = srv.time.time, RequestStat(), RequestStat()
-        try:
-            for i in range(400):                    # 10 s, the two requests' tokens interleaved
-                t = 1000.0 + i * 0.025
-                srv.time.time = lambda t=t: t
-                svc._note(800 + i, [], a)
-                if t >= 1008.0:                     # the second one starts 8 s in
-                    svc._note(1 + int((t - 1008.0) * 40), [], b)
-        finally:
-            srv.time.time = orig
-        r = self.read_at(svc, 1010.0)
-        self.assertLess(abs(r - 80.0), 8.0, r)
-
-    def test_a_burst_after_a_quiet_stretch_is_not_read_as_its_size_over_an_instant(self):
-        """40 tok/s for 3 s, 10 s of nothing, 300 tokens at once, one more 0.3 s later: ~29 tok/s over the 10.3 s the
-        301 tokens took, not 300 / 0.3 s = 1000."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.status.update(busy=True)
-        samples = [(1000.0 + i * 0.025, i + 1) for i in range(120)]
-        samples += [(1013.0, 121 + i) for i in range(300)] + [(1013.3, 421)]
-        st = RequestStat()
-        for t, k in samples:
-            st.note(t, k)
-        svc.current_requests = {st}
-        r = self.read_at(svc, 1013.3)
-        self.assertLess(r, 40.0, r)
-        self.assertGreater(r, 20.0, r)
 
     def test_writing_counts_only_the_requests_past_their_prompt(self):
         """live.writing: of the active requests, those writing (the ones the decode total adds up), not one still
@@ -1415,13 +1413,13 @@ class ConversationView(unittest.TestCase):
         import serve.server as srv
         r = srv.RequestStat()
         self.assertEqual(r.view(100.0)["state"], "waiting")
-        r.started, r.prompt_tokens, r.progress, r.prefill_tok_s = 90.0, 5000, (2048, 5000, 0, 1.0), 400.0
+        r.started, r.prompt_tokens, r.progress = 90.0, 5000, (2048, 5000, 0, 1.0)
+        r.read_rate_1s = 400.0                          # (PLAN-f8: the row's read figure is the per-second sample)
         v = r.view(100.0)
         self.assertEqual((v["state"], v["prompt_read"], v["prompt_total"], v["prefill_tok_s"], v["elapsed_s"]),
                          ("reading", 2048, 5000, 400.0, 10.0))
         r.first_token, r.generated = 101.0, 30
-        r.note(101.0, 0)
-        r.note(103.0, 30)
+        r.write_rate_1s = 30.0
         v = r.view(103.0)
         self.assertEqual((v["state"], v["generated"], v["prefill_tok_s"]), ("writing", 30, None))
         self.assertGreater(v["tok_s"], 0)
@@ -1504,7 +1502,7 @@ class LiveRate(unittest.TestCase):
                     live_samples.append((live["generated"], live["tok_s"], live["tok_s_mean"]))
                 time.sleep(0.01)
 
-        body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "temperature": 0,
+        body = json.dumps({"max_tokens": self.TOKENS, "temperature": 0,
                            "messages": [{"role": "user", "content": "hi"}]}).encode()
         watcher = threading.Thread(target=poll, daemon=True)
         watcher.start()
@@ -1543,7 +1541,7 @@ class LiveRate(unittest.TestCase):
         httpd = serve(svc, port=0)
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
-            body = json.dumps({"model": "m", "max_tokens": self.TOKENS, "stream": True,
+            body = json.dumps({"max_tokens": self.TOKENS, "stream": True,
                                "messages": [{"role": "user", "content": "hi"}]}).encode()
             with urllib.request.urlopen(urllib.request.Request(base + "/v1/chat/completions", data=body,
                                                                headers={"Content-Type": "application/json"}),
@@ -1695,7 +1693,11 @@ class MayaOwnReadFields(unittest.TestCase):
             self.assertEqual(stat.read_pos, 3154)                         # only the read's own tokens
             self.assertEqual(svc._read_counted(stat), 3154)
             self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
-            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
+            # PLAN-f8: the live rate is the per-second sample of the tokens that landed - the engine pair is
+            # the row's figure when the read closes, not the live one
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 3154.0)
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154.0)
 
     def test_maya_ling_prints_the_pair_on_every_pp_line(self):
         """L9 (the parity item, as i3 pinned Inkling): maya-ling appends new_read=/read_ms= to both PP shapes -
@@ -1743,7 +1745,7 @@ class SharedSettings(unittest.TestCase):
                 return e.code, json.loads(e.read())
 
     def chat(self, **extra):
-        return self.req("/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}], **extra})
+        return self.req("/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}], **extra})
 
     def tearDown(self):
         self.svc.set_shared(None)
@@ -1875,7 +1877,7 @@ class CorsOptIn(unittest.TestCase):
             with e:
                 return e.code, e.headers, e.read()
 
-    CHAT = {"model": "m", "messages": [{"role": "user", "content": "hi"}]}
+    CHAT = {"messages": [{"role": "user", "content": "hi"}]}
 
     def test_without_the_setting_nothing_changes(self):
         code, h, _ = self.call("OPTIONS", "/v1/chat/completions", {"Origin": self.PAGE, "Access-Control-Request-Method": "POST"})
@@ -2155,7 +2157,7 @@ class WebApp(unittest.TestCase):
                 self.assertEqual(self.get(path)[0], 404)
 
     def test_metrics(self):
-        data = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}).encode()
+        data = json.dumps({"messages": [{"role": "user", "content": "hi"}], "max_tokens": 5}).encode()
         urllib.request.urlopen(urllib.request.Request(self.base + "/v1/chat/completions", data=data,
                                                       headers={"Content-Type": "application/json"}), timeout=10).read()
         code, ctype, body = self.get("/metrics")
@@ -2310,7 +2312,7 @@ class UsageAndStatus(unittest.TestCase):
             return r.status, r.read()
 
     def chat(self, path, stream=False):
-        body = {"model": "x", "max_tokens": 20, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
+        body = {"max_tokens": 20, "messages": [{"role": "user", "content": "hi"}], "stream": stream}
         status, raw = self.request(path, body)
         self.assertEqual(status, 200)
         if not stream:
@@ -2372,7 +2374,7 @@ class UsageAndStatus(unittest.TestCase):
                       ChatTemplate(ROOT / "serve/chat_template.jinja"))
         httpd = serve(svc, port=0)
         try:
-            data = json.dumps({"model": "x", "max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}).encode()
+            data = json.dumps({"max_tokens": 5, "messages": [{"role": "user", "content": "hi"}]}).encode()
             req = urllib.request.Request(f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions", data=data,
                                          headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -2408,7 +2410,7 @@ class CachedTokensClamp(unittest.TestCase):
             return json.loads(r.read())
 
     def test_openai_usage_is_clamped(self):
-        b = self.request("/v1/chat/completions", {"model": "x", "max_tokens": 5,
+        b = self.request("/v1/chat/completions", {"max_tokens": 5,
                                                   "messages": [{"role": "user", "content": "hi"}]})
         u, t = b["usage"], b["timings"]
         self.assertGreater(self.engine.last["reused"], u["prompt_tokens"])   # the engine claimed more than the prompt
@@ -2418,7 +2420,7 @@ class CachedTokensClamp(unittest.TestCase):
         self.assertEqual(self.svc.v1_status()["last_timings"]["cache_n"], u["prompt_tokens"])
 
     def test_anthropic_usage_is_clamped(self):
-        u = self.request("/v1/messages", {"model": "x", "max_tokens": 5,
+        u = self.request("/v1/messages", {"max_tokens": 5,
                                           "messages": [{"role": "user", "content": "hi"}]})["usage"]
         self.assertEqual(u["input_tokens"], 0)                      # all of it "already held"
         self.assertEqual(u["cache_read_input_tokens"], len(self.engine.last_prompt))
@@ -2481,7 +2483,7 @@ class RequestBodies(unittest.TestCase):
     """Bodies refused before they are read, a chunked body, a malformed one, several API keys and the listen backlog
     (from Strata 0.1.41)."""
 
-    MSG = json.dumps({"model": "m", "messages": [{"role": "user", "content": "hi"}]}).encode()
+    MSG = json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode()
 
     @classmethod
     def setUpClass(cls):
@@ -2530,7 +2532,7 @@ class RequestBodies(unittest.TestCase):
 
     def test_a_malformed_body_is_a_400(self):
         self.assertEqual(self.raw("Content-Length: 2\r\n", b"[]")[0], 400)
-        bad = json.dumps({"model": "m", "messages": [{"role": "user", "content": {"no": "list"}}, 7]}).encode()
+        bad = json.dumps({"messages": [{"role": "user", "content": {"no": "list"}}, 7]}).encode()
         code, b = self.raw(f"Content-Length: {len(bad)}\r\n", bad)
         self.assertEqual(code, 400, b)
 
@@ -2678,7 +2680,7 @@ class KeyPriorityHTTP(unittest.TestCase):
     def test_the_key_default_runs_the_request_and_its_name_is_in_the_request_line(self):
         self.svc.api_key = [{"key": "secret-ag-key", "priority": "low", "name": "agents"}]
         try:
-            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            s, _ = self.post({"stream": False, "messages": [{"role": "user", "content": "hi"}]},
                              {"Authorization": "Bearer secret-ag-key"})
             self.assertEqual(s, 200)
             row = self.last_row()
@@ -2699,7 +2701,7 @@ class KeyPriorityHTTP(unittest.TestCase):
         try:
             out = io.StringIO()
             with contextlib.redirect_stdout(out):                   # the once-per-key cap line is the server's print
-                s, _ = self.post({"model": "m", "stream": False, "priority": "high",
+                s, _ = self.post({"stream": False, "priority": "high",
                                   "messages": [{"role": "user", "content": "hi"}]},
                                  {"Authorization": "Bearer capkey"})
             self.assertEqual(s, 200)
@@ -2711,13 +2713,13 @@ class KeyPriorityHTTP(unittest.TestCase):
     def test_a_plain_key_request_is_unaffected(self):
         self.svc.api_key = "plainkey"
         try:
-            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            s, _ = self.post({"stream": False, "messages": [{"role": "user", "content": "hi"}]},
                              {"Authorization": "Bearer plainkey"})
             self.assertEqual(s, 200)
             row = self.last_row()
             self.assertIsNone(row["key"])                           # a string key names nothing
             self.assertEqual(row["priority"], "normal")             # and asks for no level
-            s, _ = self.post({"model": "m", "stream": False, "messages": [{"role": "user", "content": "hi"}]},
+            s, _ = self.post({"stream": False, "messages": [{"role": "user", "content": "hi"}]},
                              {"Authorization": "Bearer wrong"})
             self.assertEqual(s, 401)                                # a wrong key still refused
         finally:
@@ -3096,27 +3098,25 @@ class ModelManagement(unittest.TestCase):
         answers 200 + loading (not the retryable 503).  A chat naming that model keeps the 503: its request cannot be
         served by the model that is starting."""
         self.svc.model_management = True
-        self.svc.model_listing = lambda: [{"file": "run.json", "running": True}]
+        self.svc.model_listing = lambda: [{"file": "run.json", "model": "run-model", "running": True},
+                                          {"file": "other.json", "model": "other-model", "running": False}]
         self.svc.model_restart = {"to": "other.json", "why": "switch", "started": time.time()}   # (the restart is set up)
-        with unittest.mock.patch("serve.model_api.find_config", return_value=Path("other.json")):
-            code, out = self.call("POST", "/models/load", {"model": "other"})
-            self.assertEqual(code, 200)
-            self.assertTrue(out["success"] and out["loading"])
-            self.assertEqual(out["model"], "other:latest")
-            self.assertIn("Saguaro starts again with it", out["message"])
-            code, out = self.call("POST", "/api/generate", {"model": "other", "prompt": "hi"})
-            self.assertEqual(code, 503)                                        # (the chat's retryable 503 stays)
-            self.assertIn("starts again with it", out["error"])
+        code, out = self.call("POST", "/models/load", {"model": "other"})
+        self.assertEqual(code, 200)
+        self.assertTrue(out["success"] and out["loading"])
+        self.assertEqual(out["model"], "other:latest")
+        self.assertIn("Saguaro starts again with it", out["message"])
+        code, out = self.call("POST", "/api/generate", {"model": "other", "prompt": "hi"})
+        self.assertEqual(code, 503)                                        # (the chat's retryable 503 stays)
+        self.assertIn("starts again with it", out["error"])
 
     def test_loading_the_running_model_by_its_config_name_answers(self):
         # (it dropped the connection without a reply: the swap's "it is the one running" was no answer)
         self.svc.model_management = True
         self.svc.model_listing = lambda: [{"file": "run.json", "running": True}]
-        with unittest.mock.patch("serve.model_api.find_config", return_value=Path("run.json")):
-            code, out = self.call("POST", "/models/load", {"model": "run"})
+        code, out = self.call("POST", "/models/load", {"model": "run"})
         self.assertEqual((code, out["status"]["value"], out["model"]), (200, "loaded", self.svc.model))
-        with unittest.mock.patch("serve.model_api.find_config", return_value=Path("other.json")):
-            self.assertEqual(self.call("POST", "/models/unload", {"model": "other"})[0], 404)   # (only the running one unloads)
+        self.assertEqual(self.call("POST", "/models/unload", {"model": "other"})[0], 404)   # (only the running one unloads)
 
     def test_unload_waits_for_a_running_request(self):
         self.svc.model_management = True
@@ -3143,7 +3143,7 @@ class ModelManagement(unittest.TestCase):
         self.assertEqual(self.call("GET", "/status")[0], 200)          # (no key set: open, as before)
 
     def test_a_request_while_the_engine_starts_gets_a_retryable_503(self):
-        body = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+        body = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
         self.engine.max_context = 0                                     # (a start in progress: no READY yet)
         code, out = self.call("POST", "/v1/chat/completions", body)
         self.assertEqual(code, 503)
@@ -3186,7 +3186,7 @@ class GoneClients(unittest.TestCase):
 
     def send(self, stream):
         import socket
-        body = json.dumps({"model": "m", "max_tokens": 8, "stream": stream,
+        body = json.dumps({"max_tokens": 8, "stream": stream,
                            "messages": [{"role": "user", "content": "hi"}]}).encode()
         s = socket.create_connection(("127.0.0.1", self.port))
         s.sendall(b"POST /v1/chat/completions HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\n"
@@ -3259,7 +3259,7 @@ class QueuedKeepAlives(GoneClients):
         self.assertTrue(self.engine.held.wait(5))
         msg = [{"role": "user", "content": "hi"}]
         for path in ("/v1/chat/completions", "/v1/messages"):
-            body = {"model": "m", "max_tokens": 8, "stream": True, "messages": msg}
+            body = {"max_tokens": 8, "stream": True, "messages": msg}
             s = self.send_to(path, body)
             self.assertTrue(self.wait(lambda: self.queued() == 1), path)
             waited = self.read_for(s, 1.0)
@@ -3268,7 +3268,7 @@ class QueuedKeepAlives(GoneClients):
             s.close()
             self.assertTrue(self.wait(lambda: self.queued() == 0), path)   # (gone while queued: left the line)
         # the answer after a wait: unchanged
-        s = self.send_to("/v1/chat/completions", {"model": "m", "max_tokens": 64, "stream": True, "messages": msg})
+        s = self.send_to("/v1/chat/completions", {"max_tokens": 64, "stream": True, "messages": msg})
         self.assertTrue(self.wait(lambda: self.queued() == 1))
         self.assertIn(b": keep-alive", self.read_for(s, 0.5))
         self.engine.release.set()
@@ -3547,7 +3547,7 @@ class MalformedToolCallAnswers(unittest.TestCase):
         try:
             base = f"http://127.0.0.1:{httpd.server_address[1]}"
             req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps({
-                "model": "m", "max_tokens": 512, "messages": [{"role": "user", "content": "Write the plan."}],
+                "max_tokens": 512, "messages": [{"role": "user", "content": "Write the plan."}],
                 "tools": [{"type": "function", "function": self.TOOLS[0]}]}).encode(),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=30) as r:
@@ -4043,7 +4043,7 @@ class GlmQuotedReasoning(unittest.TestCase):
                 try:
                     for stream in (True, False):
                         with self.subTest(stream=stream):
-                            body = {"model": "m", "messages": [{"role": "user", "content": "Explain"}],
+                            body = {"messages": [{"role": "user", "content": "Explain"}],
                                     "stream": stream, "reasoning_effort": "high"}
                             req = urllib.request.Request(
                                 f"http://127.0.0.1:{httpd.server_address[1]}/v1/chat/completions",
@@ -4096,7 +4096,7 @@ class GlmToolProtocol(unittest.TestCase):
             for stream in (False, True):
                 with self.subTest(case=label, stream=stream):
                     engine.script = tok.encode(f"<tool_call>update_record{args}</tool_call>" + IM_END, parse_special=True)
-                    body = {"model": "m", "messages": [{"role": "user", "content": "Call the fixture tool."}],
+                    body = {"messages": [{"role": "user", "content": "Call the fixture tool."}],
                             "tools": [{"type": "function", "function": {"name": "update_record", "parameters": parameters}}],
                             "reasoning_effort": "none", "stream": stream, "max_tokens": 1024}
                     request = urllib.request.Request(url, data=json.dumps(body).encode(),

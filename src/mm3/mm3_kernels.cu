@@ -2856,7 +2856,6 @@ void submit(cudaStream_t s) {
 #if defined(_WIN32)
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_MM3_WIN_SUBMIT");
-        if (v == nullptr) v = std::getenv("MM3_WIN_SUBMIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (on) {

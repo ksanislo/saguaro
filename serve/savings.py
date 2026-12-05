@@ -1,8 +1,11 @@
 """serve/savings.py - what the tokens Saguaro served would have cost on the model's own API: the web app's "Saved" line.
 
 Every finished request adds its tokens to the running model's count: the prompt it read new, the prompt it reused from
-its own cache (an API bills that as cached input, far cheaper) and what it wrote.  The count is kept per model (per run
-config) in token-savings.json beside the configs, so it adds up across starts; "this start" is the server's own.
+its own cache (an API bills that as cached input, far cheaper) and what it wrote.  The count is kept per model + quant
+in the install's ONE state file, var/state/token-savings.json (state_path), shared by every config of the install, so
+it adds up across starts, config renames and folders; at a start migrate() folds the ledgers of the older locations
+(beside the running config, configs/, the install root) into it and keeps each as *.migrated.  "this start" is the
+server's own.
 
 The prices are the model's own API's (the developer's, not a reseller's), per 1M tokens: one source,
 data/api-prices.json, refilled from OpenRouter's public model list at each release (tools/refresh_prices.py rewrites
@@ -44,15 +47,36 @@ from pathlib import Path
 
 FILE = "token-savings.json"
 ROOT = Path(__file__).resolve().parents[1]
+STATE_DIR = ("var", "state")        # the install's own state folder - the one install_state keeps var/ under (its
+                                    # models' sessions and expert profiles): per install, so a second install
+                                    # (production and its beta) keeps its own, as var/models/ does
 
 
-def ledger_path(config: Path, env=None) -> Path | None:
-    """Where the count is kept: beside the run config, or SAGUARO_SAVINGS_PATH (a file; its folder must be writable, the
-    temporary file is written next to it).  "off" (or "none", "0") keeps no file: the count lives only until the stop."""
+def state_path(root=None) -> Path:
+    """The install's ONE savings ledger: <install>/var/state/token-savings.json, shared by every config of the
+    install - the count is the model's, not the config file's (a model set up twice, under two config names and in
+    two folders, keeps one total).  migrate() folds the ledgers of the older locations into it at the start."""
+    return (ROOT if root is None else Path(root)).joinpath(*STATE_DIR, FILE)
+
+
+def ledger_path(config: Path | None = None, env=None) -> Path | None:
+    """Where the count is kept: the install's one state file (var/state/token-savings.json - state_path), or
+    SAGUARO_SAVINGS_PATH (a file; its folder must be writable, the temporary file is written next to it).  "off"
+    (or "none", "0") keeps no file: the count lives only until the stop.  `config` is kept for callers' sake; the
+    state file does not depend on where the config sits - migrate() reads the old beside-the-config ledgers."""
     v = ((os.environ if env is None else env).get("SAGUARO_SAVINGS_PATH") or "").strip()
     if v.lower() in ("off", "none", "0"):
         return None
-    return Path(v).expanduser() if v else Path(config).parent / FILE
+    return Path(v).expanduser() if v else state_path()
+
+
+def entry_key(model, quant=None) -> str:
+    """A ledger entry's key: the model + quant it counts ("deepseek-v4.1-flash|UD-Q8_K_XL", the model alone when it
+    has no quant) - not a config's file name, so a model keeps one entry across renames, folders and installs'
+    configs.  quant_label's figures carry no "|" of their own."""
+    m = str(model or "").strip()
+    q = str(quant or "").strip()
+    return f"{m}|{q}" if q else m
 BANDS = ("base", "peak")
 REFERENCES: list = []                       # (filled below by builtin_table: check_price/reference may run first)
 PRICES_AS_OF = ""
@@ -453,6 +477,18 @@ def bare_config_name(key: str) -> str:
     return k
 
 
+def _fold_into(me: dict, old: dict) -> None:
+    """One ledger entry folded into another: the counts summed per band, the earliest `since` kept.  fold_renamed's
+    rule - and migrate()'s for the entries of the ledgers in the older locations."""
+    if old.get("since") and (not me.get("since") or old["since"] < me["since"]):
+        me["since"] = old["since"]
+    for b, c in (old.get("bands") or {}).items():
+        dst = me.setdefault("bands", {}).setdefault(b, {})
+        for f, v in (c or {}).items():
+            if isinstance(v, (int, float)):
+                dst[f] = dst.get(f, 0) + v
+
+
 def fold_renamed(models: dict, key: str, model) -> list:
     """C122 renamed maya-<x>.json to saguaro-<x>.json (and an older rename left maya-maya-<x>.json): fold the entries
     of THIS config kept under its older names into `key` - counts summed per band, the earliest `since` kept - and drop
@@ -463,16 +499,114 @@ def fold_renamed(models: dict, key: str, model) -> list:
         if old.get("model") not in (None, model):
             continue
         me = models.setdefault(key, {"since": old.get("since") or time.time(), "bands": zero()})
-        if old.get("since") and (not me.get("since") or old["since"] < me["since"]):
-            me["since"] = old["since"]
-        for b, c in (old.get("bands") or {}).items():
-            dst = me.setdefault("bands", {}).setdefault(b, {})
-            for f, v in (c or {}).items():
-                if isinstance(v, (int, float)):
-                    dst[f] = dst.get(f, 0) + v
+        _fold_into(me, old)
         del models[k]
         folded.append(k)
     return folded
+
+
+def old_places(path: Path, config: Path | None = None) -> list:
+    """The places a ledger could be before the install's one state file: beside the running config, the configs
+    folder, the install root - the state file itself and repeats left out."""
+    here = str(Path(path))
+    out, seen = [], {here}
+    cands = []
+    if config is not None:
+        cands.append(Path(config).parent / FILE)
+    cands += [ROOT / "configs" / FILE, ROOT / FILE]
+    for p in cands:
+        if str(p) not in seen:
+            seen.add(str(p))
+            out.append(p)
+    return out
+
+
+def _archive(p: Path) -> Path:
+    """Keep an old file as <p>.migrated; an archive already there (a ledger reappearing at a path migrated before:
+    restored from a backup, re-created by an older server) survives - the new copy gets a numbered suffix."""
+    arch = Path(str(p) + ".migrated")
+    n = 1
+    while arch.exists():
+        arch = Path(f"{p}.migrated.{n}")
+        n += 1
+    os.replace(p, arch)
+    return arch
+
+
+def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
+    """The start's migration into the install's one ledger: every token-savings.json in the old places (old_places:
+    beside the running config, configs/, the install root) is folded into `path` - its entries re-keyed by model +
+    quant (entry_key; an entry naming no model is the running config's, as fold_renamed's), counts summed per band
+    and the earliest `since` kept, the page's prices and a saved live_prices switch taken when the new file has none
+    yet - the openrouter-prices.json cached beside an old ledger moves beside the new file (kept as *.migrated
+    when the new file has a cache of its own), and the old file is renamed *.migrated - never folded twice, and
+    an archive already there survives (a file reappearing at a migrated path gets a numbered suffix).
+    `path` None ("off") migrates nothing.  Returns the old files migrated."""
+    if path is None:
+        return []
+    path = Path(path)
+    moved = []
+    for old in old_places(path, config):
+        if not old.is_file():
+            continue
+        try:
+            d = json.loads(old.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            d = None
+        if isinstance(d, dict) and isinstance(d.get("models"), dict):
+            try:
+                doc = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+            except (OSError, ValueError):
+                doc = {}
+            if not (isinstance(doc, dict) and isinstance(doc.get("models"), dict)):
+                doc = {"since": time.time(), "models": {}}
+            run_key = entry_key(model, quant)
+            folded = []
+            for k, e in (d.get("models") or {}).items():
+                e = e if isinstance(e, dict) else {}
+                dst = run_key if e.get("model") in (None, model) else entry_key(e.get("model"), e.get("quant"))
+                me = doc["models"].setdefault(dst, {"since": e.get("since") or time.time(), "bands": zero()})
+                _fold_into(me, e)
+                for f in ("name_pretty", "name_quant"):     # (the page's name fields: the first entry that has them)
+                    if e.get(f) and not me.get(f):
+                        me[f] = e[f]
+                folded.append(k)
+            for mk, pv in (d.get("prices") or {}).items():
+                doc.setdefault("prices", {}).setdefault(mk, pv)
+            if not isinstance(doc.get("live_prices"), bool) and isinstance(d.get("live_prices"), bool):
+                doc["live_prices"] = d["live_prices"]
+            if d.get("since") and (not doc.get("since") or d["since"] < doc["since"]):
+                doc["since"] = d["since"]
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(json.dumps(doc, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+            print(f"[saguaro] savings: {old} folded into {path}"
+                  f" ({', '.join(folded) if folded else 'no entries'})", flush=True)
+        live_old = old.with_name(LIVE_FILE)                 # (the cached fetch beside it moves the same way)
+        if live_old.is_file():
+            live_new = path.parent / LIVE_FILE
+            if live_new.exists():                           # (the new file's own cache: the old one is kept as
+                _archive(live_old)                          #  *.migrated instead of left beside the migrated ledger)
+            else:
+                live_new.parent.mkdir(parents=True, exist_ok=True)
+                os.replace(live_old, live_new)
+        _archive(old)                                       # (kept as *.migrated, never folded twice)
+        moved.append(old)
+    return moved
+
+
+def open_ledger(config: Path, model, quant=None, names: tuple | None = None, supervised: bool = False,
+                cfg_value=None) -> Ledger:
+    """The Ledger a start opens for the running config - serve/server.py's main() calls this, and the wiring is
+    pinned here: the install's one state file (ledger_path), every older place's ledger folded into it first
+    (migrate - so the moved live-prices cache and the saved switch are what this Ledger reads), and the running
+    entry keyed by model + quant (entry_key), not a config's file name.  live: live_enabled(cfg_value, saved) -
+    F7's start's answer: the environment > the run config's "live_prices" > the ledger file's own switch."""
+    led = ledger_path(config)
+    migrate(led, config, model, quant)
+    return Ledger(led, entry_key(model, quant), model, quant, names=names, config=config, supervised=supervised,
+                  live=live_enabled(cfg_value, saved=saved_live(led)))
 
 
 def cost(bands: dict, ref: dict | None) -> float | None:
@@ -497,7 +631,8 @@ def tokens(bands: dict) -> dict:
 
 
 class Ledger:
-    """The running model's count (`key`: its config's file name) and the others' from the file; one lock for both."""
+    """The running model's count (`key`: entry_key(model, quant) - the model + quant, not a config's file name) and
+    the others' from the file; one lock for both."""
 
     def __init__(self, path: Path | None, key: str, model: str, quant: str | None = None,
                  names: tuple | None = None, prices: PriceBook | None = None,
@@ -636,6 +771,7 @@ class Ledger:
         if self.path is None:
             return
         try:
+            self.path.parent.mkdir(parents=True, exist_ok=True)   # (the install's state folder: made at the first save)
             tmp = self.path.with_name(self.path.name + ".tmp")
             tmp.write_text(json.dumps(self.doc, indent=1), encoding="utf-8")
             os.replace(tmp, self.path)

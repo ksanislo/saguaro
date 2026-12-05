@@ -137,14 +137,14 @@ def main():
             expected[case] = [[numbers[0], 1], [numbers[0] + 1, 2]]
         text = {'type': 'input_text' if api == 'responses' else 'text', 'text': 'CASE=' + case}
         parts = [text] + [media(n, video, api) for n in numbers]
-        body = {'model': 'm', 'messages': [{'role': 'user', 'content': parts}], 'max_tokens': 32,
+        body = {'messages': [{'role': 'user', 'content': parts}], 'max_tokens': 32,
                 'stream': stream, 'reasoning_effort': 'none'}
         route = '/v1/chat/completions'
         if api == 'anthropic':
             route = '/v1/messages'
         elif api == 'responses':
             route = '/v1/responses'
-            body = {'model': 'm', 'input': [{'role': 'user', 'content': parts}], 'max_output_tokens': 32}
+            body = {'input': [{'role': 'user', 'content': parts}], 'max_output_tokens': 32}
         req = urllib.request.Request(base + route, json.dumps(body).encode(),
                                      headers={'Content-Type': 'application/json'})
         try:
@@ -202,7 +202,7 @@ def main():
         before = {p.name for p in vision.dir.glob('req-*.sve')}
         parts = [{'type': 'input_text', 'text': 'CASE=cancelled-preparation'}]
         parts += [media(n, api='responses') for n in range(790000, 790080)]
-        body = {'model': 'm', 'input': [{'role': 'user', 'content': parts}],
+        body = {'input': [{'role': 'user', 'content': parts}],
                 'max_output_tokens': 32, 'background': True, 'store': True}
 
         def api(route, payload=None):

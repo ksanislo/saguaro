@@ -324,7 +324,11 @@ def plan(vram_gbs: list[float] | float, ctx: int, kv: str = DEFAULT_KV, quant: s
 # so the running conversations' caches are bounded to a share of it (MiniMax's rule, MM3_PARALLEL_VRAM_SHARE),
 # the rest kept for experts; the elastic cache backs a conversation deeper only as far as it is read, and what is
 # not read costs nothing, so this worst-case (full-context) bound is the honest one the menu offers.
-PARALLEL_MAX = 8            # (the count every engine's menu stops at, as saguaro-ik2's kParMax)
+PARALLEL_MAX = 32           # (the menu's ceiling, as the command line's 1-32 (p2-concurrency-above-8): Ling's
+                             #  engine has no fixed conversation count of its own - it answers as many as the
+                             #  card's memory backs, and max_parallel's fit below is what says how many; the
+                             #  other engines' menus stop at their engines' own caps - 8 for GLM's, DeepSeek's,
+                             #  MiniMax's and Inkling 2's, 32 for Qwen3.8-Flash-Next's layer split)
 PARALLEL_CONV_SHARE = 1 / 3
 PARALLEL_POOL_MIN_GIB = 0.5   # (never leave the expert pool under this: the card says so and the menu offers 1)
 

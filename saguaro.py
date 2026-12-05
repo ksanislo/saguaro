@@ -91,7 +91,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(HERE / "tools"))
 import setup as S  # noqa: E402  Strata's installer: PC checks, pip, llama.cpp, downloads (nothing runs on import)
 from setup import ask, fail, ok, run, say, step, warn  # noqa: E402
-from saguaro_version import installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
+from saguaro_version import RELEASE_TAG, installed_version, saguaro_version  # noqa: E402  the version text: the banner's and the
 #  dashboard's About, one function (saguaro_version); the VERSION line --bench's header and /health print (installed_version)
 import config_names as CN  # noqa: E402  the run configs' name family (saguaro-<model>.json; maya-<model>.json found too)
 import data_folders as DF  # noqa: E402  the data folder beside the project: saguaro-data, else Saguaro-data, else
@@ -1943,6 +1943,21 @@ def toolkit_hint(archs) -> str:
             "https://developer.nvidia.com/cuda-downloads")
 
 
+def cuda_arch_refusal(archs, nv_version) -> str | None:
+    """Why a CUDA toolkit cannot build for these GPUs, or None (it can, as far as the release says): CUDA 13
+    dropped Pascal (sm_6x) and Volta (sm_70) - nvcc_range's hi - and nvcc only answers 'Unsupported gpu
+    architecture' mid-compile.  The setup's auto-found toolkits are filtered by nvcc_range (pick_nvcc); this
+    refuses a toolkit given explicitly (--nvcc, tools/build.py's --nvcc) up front, with the reason and where the
+    12.x toolkit lives - what tools/qfn/build.sh said on its own before 1.3.0, now said on every path."""
+    if not archs or not nv_version or min(archs) >= 75:
+        return None
+    _lo, hi = nvcc_range(archs)
+    if not hi or nv_version < hi:
+        return None
+    return (f"CUDA {nv_version[0]}.{nv_version[1]} cannot build for sm_{min(archs)}: CUDA 13 dropped Pascal "
+            f"(sm_6x) and Volta (sm_70). Build for these GPUs with a CUDA 12.x toolkit - {toolkit_hint(archs)}")
+
+
 def cuda_lib_dirs(nvcc: str) -> list:
     """The toolkit's library folders for the engine's LD_LIBRARY_PATH (none for a distribution's /usr/bin/nvcc); on
     Windows its DLL folders (bin, and bin\\x64 in CUDA 13) for the engine's PATH."""
@@ -1982,8 +1997,11 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
         return [byid[i] for i in want]
     if family == "ik2":
         return choose_ik2_gpus(a, usable)
-    if family in ("qfn", "qwen4") and usable:
+    if family == "qfn" and usable:
         return choose_qfn_gpus(a, usable)        # (none usable: the usual refusal below)
+    if family == "qwen4" and usable:
+        return choose_qwen4_gpus(a, usable)      # (Qwen4's own fit, not QFN's - issue #4: its cards were picked by
+                                                 #  QFN's one-big-card rule, a 2x Tesla P40 box on GPU 0 alone)
     if not usable:
         fail("none of the GPUs can run this model",
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
@@ -2061,6 +2079,26 @@ def choose_qfn_gpus(a, usable: list) -> list:
             for i, o in enumerate(opts)]
     pick = choose("Which GPUs?", [f"{QFN_SHOWN} runs on one GPU, or splits its {QF.LAYERS} layers across up to "
                                   f"{QF.MAX_GROUP} equal cards:"], rows, 0, a.yes or a.check)
+    return opts[pick]
+
+
+def choose_qwen4_gpus(a, usable: list) -> list:
+    """Qwen4's cards (NVIDIA): the compiled engine splits the model's layers across every card it is given, up to
+    QF.MAX_GROUP, in proportion to each card's VRAM (Q4F.layer_split) - a box of matching ones never lost a card to
+    more of them (measured on 4x Tesla T4).  The picker takes every suitable card up to the split's reach, the best
+    first (Q4F.card_rank), and offers the best card alone as the other choice; asked when the PC has more than one,
+    the whole set recommended - the choice --yes takes too (issue #4: Qwen4's cards were picked by QFN's fit, whose
+    one-big-card-of-20-GB rule left a 2x Tesla P40 box on GPU 0 alone while --gpus 0,1 split it)."""
+    best = Q4F.best_cards(usable, QF.MAX_GROUP)
+    if len(usable) == 1:
+        return best
+    opts = [best, best[:1]]
+    rows = [(" + ".join(gpu_label(g) for g in o), "recommended" if i == 0 else None, None)
+            for i, o in enumerate(opts)]
+    pick = choose("Which GPUs?", [f"{QWEN4_SHOWN} runs on one GPU, or splits its layers across up to "
+                                  f"{QF.MAX_GROUP} cards, each its share of the layers by its VRAM (the more cards, the "
+                                  "more experts in VRAM):"],
+                  rows, 0, a.yes or a.check)
     return opts[pick]
 
 
@@ -2558,17 +2596,54 @@ def setup_family(cfg: dict) -> str:
 # conversations decode together)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "ling", "qfn", "qwen4")
 
+# The engine's own cap on conversations at once - the setup offers no more than its engine runs
+# (p2-concurrency-above-8): GLM's engine takes --parallel 1..8 (src/program/generate.cpp) and its state arenas
+# stop at 8 (src/core/glm_multi.cu clamps SAGUARO_GLM_SEQS to it); DeepSeek's takes a whole number from 1 to 8
+# (src/ds4/ds4_main.cpp); MiniMax's clamps its sequences to 8 (src/mm3/mm3_model.cu); Qwen3.8-Flash-Next's batch
+# window holds 8 rows but a layer split runs more in pipelined groups, so the setup offers up to 32 and the engine
+# says how many it uses (0545c2899).  Ling-3.2-air has no fixed count of its own - its engine answers as many
+# conversations as the card's memory backs (tools/ling_fit.py's max_parallel says how many, the engine refuses what
+# it cannot back) - so its cap is the card's, not a number here.
+PARALLEL_ENGINE_MAX = {
+    "glm": (8, "GLM-5.3-Flash's engine takes --parallel 1..8 and its state arenas stop at 8"),
+    "deepseek": (8, "DeepSeek-V4.1-Flash's engine needs a whole number from 1 to 8 for --parallel"),
+    "minimax": (8, "MiniMax-M3.1-Flash's engine clamps --parallel to 8"),
+    "qfn": (32, "Qwen3.8-Flash-Next's batch window holds 8 rows; a layer split runs more in pipelined groups and "
+                "the engine says how many it uses"),
+    "qwen4": (32, "Qwen3.8-Flash-Next's batch window holds 8 rows; a layer split runs more in pipelined groups and "
+                  "the engine says how many it uses"),
+}
+
 
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2's size from the
-    installed config when there is one, else from the setup's options)."""
-    if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+    installed config when there is one, else from the setup's options).  On a model whose engine answers several:
+    above its engine's own cap, refused with the cap said (the engine runs no more, so the setup offers no more)."""
+    n = getattr(a, "parallel", None)
+    if n is None:
+        return
+    if family not in PARALLEL_FAMILIES:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
         model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN,
                  "ernie": ERNIE}.get(family, Q.SHOWN.get(family, family))
+        if family == "ik2":
+            # (its engine does answer several at once - up to 8, where one GPU holds every expert (kParMax in
+            #  src/ik2/ik2_main.cu) - but the setup's command line does not take --parallel for it: the Models
+            #  page's Answers at once or the config's own --parallel sets them, and a setup again keeps or drops
+            #  them by the layout's fit)
+            fail(f"--parallel is not a setup flag for {model}: its engine answers up to 8 conversations at once "
+                 "where one GPU holds every expert - set Answers at once on the Models page, or the config's own "
+                 "--parallel",
+                 "remove --parallel from this command; saved conversations do not enable simultaneous decoding")
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Ling-3.2-air and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
+    top = PARALLEL_ENGINE_MAX.get(family)
+    if top is not None and int(n) > top[0]:
+        model = {"deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
+                 "glm": Q.SHOWN.get("glm", "GLM-5.3-Flash")}.get(family, Q.SHOWN.get(family, family))
+        fail(f"--parallel {n} on {model}: {top[1]}",
+             f"pass --parallel {top[0]} or fewer - the engine runs no more than that")
 
 
 def choose_family(a, prev: dict) -> str:
@@ -3045,6 +3120,12 @@ def toolchain_for(archs, nvcc_given: str | None, hc_given: str | None) -> tuple:
 
     if nvcc_given:
         nvccs = [(nvcc_given, S.nvcc_version(nvcc_given))]
+        # (U4: a toolkit given explicitly is refused up front when its release dropped these archs - CUDA 13 and
+        #  Pascal/Volta - with the reason and where 12.x lives, instead of nvcc failing mid-compile; the same
+        #  refusal tools/qfn/build.sh carried on its own)
+        refusal = cuda_arch_refusal(archs, nvccs[0][1])
+        if refusal:
+            fail(refusal)
     else:
         seen, found = set(), []
         for c in nvcc_candidates():
@@ -3313,10 +3394,11 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                           isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
-def refresh_engine(cfg: dict) -> None:
+def refresh_engine(cfg: dict) -> str | None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
-    (the targets share one stamp), so this one is still the old build."""
+    (the targets share one stamp), so this one is still the old build.  Returns why nothing could be compared (no
+    build stamp, an engine this version does not build) - --update says so instead of "up to date" - else None."""
     exe = Path(cfg["exe"]).resolve()
     # the Mac's own-stamp engine (Inkling 2 Mini): its build step, when the source moved
     mac = {ik2_metal_exe().resolve(): (ik2_metal_current, ik2_metal_build_step)}
@@ -3332,9 +3414,15 @@ def refresh_engine(cfg: dict) -> None:
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
            EXE.resolve(): "maya"}
-    target = own.get(exe, "maya")
-    if not meta or exe not in own:
-        return
+    if not meta:
+        return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
+    if exe not in own:
+        # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
+        #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
+        warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
+             f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
+        return "not one of this version's builds"
+    target = own[exe]
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)
@@ -3401,6 +3489,243 @@ def refresh_metal_inputs(cfg: dict) -> None:
     mtp = args[args.index("--mtp") + 1] if "--mtp" in args[:-1] else ""
     if mtp.endswith(".gguf") and not Path(mtp).exists():
         fail(f"the drafter's model file is missing ({mtp})", f"run {ME} --setup to repair it")
+
+
+# ----------------------------------------------------------------------------- --update: the stock update path
+
+
+def _git(root: Path, *args, timeout=600) -> subprocess.CompletedProcess:
+    """git in this checkout (the update's own commands: fetch, checkout, status - nothing else runs)."""
+    return subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, timeout=timeout,
+                          stdin=subprocess.DEVNULL)
+
+
+def _git_last(text: str) -> str:
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    return lines[-1] if lines else "no output"
+
+
+def latest_release_tag(root: Path) -> str | None:
+    """The highest release tag this checkout knows (v1.2.16 over v1.9.3 - numbers, not text; tags that are not
+    versions are ignored).  None: no release tag here (then --update needs a --ref)."""
+    r = _git(root, "tag", "--list")
+    if r.returncode:
+        return None
+    best = None
+    for t in r.stdout.split():
+        m = RELEASE_TAG.match(t)
+        if m:
+            key = tuple(int(x) for x in m.groups())
+            if best is None or key > best[0]:
+                best = (key, t)
+    return best[1] if best else None
+
+
+def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool = False) -> bool:
+    """The picture reader's build stamp is this PC's own: compiled from this source, for at least these archs - and,
+    for QFN's reader, on this backend.  The setup's readers and --update's ask here, in one place, so the copies
+    cannot drift (L3: --update compared only the source, so an update that changed the arch list left the reader
+    silently stale, where a start's check would have recompiled it)."""
+    return vmeta.get("src") == src \
+        and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or []) \
+        and (not qfn or vmeta.get("backend") == pc.get("backend"))
+
+
+def refresh_vision(cfg: dict) -> bool:
+    """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
+    build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
+    was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
+    build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
+    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled."""
+    vis = cfg.get("vision")
+    if not isinstance(vis, dict) or not vis.get("exe"):
+        return True
+    vexe = Path(str(vis["exe"]))
+    if not vexe.exists():
+        return True
+    meta = read_json(STAMP)
+    if not meta:
+        return True
+    llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
+             "fetches it and compiles again")
+        return True
+    pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
+          "archs": meta.get("archs")}
+    if pc["backend"] == "hip":                                # (the engine's stamp names ROCm's root and its bin,
+        pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
+        if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
+            pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
+    qfn = vexe.name.startswith("vision-qfn")
+    src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
+    vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
+        return True
+    say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
+    built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
+    if not built:
+        warn("the picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return False
+    return True
+
+
+def checkout_ref(ref: str | None) -> str:
+    """The git half of --update (and of --setup --ref: a beta / development branch sets up exactly like a release,
+    the owner's rule - only the ref differs): refuse a folder changed by hand, fetch, check out the ref (default:
+    the latest release tag) and say what moved.  Returns the ref checked out."""
+    if not (ROOT / ".git").exists():
+        fail("this folder is not a git checkout, so it cannot move itself to a ref",
+             "download the new release into a new folder and set it up there (docs/SETUP.md)")
+    r = _git(ROOT, "status", "--porcelain", "--untracked-files=no")
+    if r.returncode != 0:
+        fail(f"git can't read this folder: {_git_last(r.stderr)}", f"run {ME} --update again")
+    if r.stdout.strip():
+        fail("files in this folder were changed by hand (git status lists them): the update would lose them",
+             "commit them or set them aside, then run it again")
+    before = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    origin = _git(ROOT, "remote", "get-url", "origin").returncode == 0
+    r = _git(ROOT, "fetch", "--tags", *(["origin"] if origin else []))
+    if r.returncode:
+        fail(f"git fetch failed: {_git_last(r.stderr)}",
+             "check the network and the remote, then run --update again")
+    ref = ref or latest_release_tag(ROOT)
+    if not ref:
+        fail("this repository has no release tag to update to", f"pass one: {ME} --update --ref <tag|branch|commit>")
+    r = _git(ROOT, "checkout", ref)
+    if r.returncode:
+        fail(f"could not check out {ref}: {_git_last(r.stderr)}", f"check the ref (a tag, branch or commit) and run "
+             f"{ME} --update --ref <ref> again")
+    # (H2: fetch moves the remote-tracking refs, never a local branch: a host that tracks the branch checked out
+    #  its own old branch, a no-op, and the run printed a version move and rebuilt engines from the old source,
+    #  silently.  The branch moves to origin's tip now; when it cannot fast-forward the run refuses, as the
+    #  dashboard's Update does (serve/update.py's _update).)
+    if origin and _git(ROOT, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() == ref:
+        if _git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{ref}").returncode == 0:
+            r = _git(ROOT, "merge", "--ff-only", f"refs/remotes/origin/{ref}")
+            if r.returncode:
+                fail(f"this folder can't move straight to {ref}'s tip ({_git_last(r.stderr)}); update it by hand: "
+                     "git pull", f"reconcile the folder with origin/{ref}, then run {ME} --update --ref {ref} again")
+    after = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    ok(f"Saguaro {before} -> {after} ({ref}); VERSION {installed_version(ROOT) or '?'}")
+    return ref
+
+
+def do_update(a) -> int:
+    """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
+    for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
+    release tag), then rebuild the engines (and the picture readers) of EVERY installed config whose source changed
+    - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
+    fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
+    back with it, so an install is never left with a stamp that says the new source is built over an engine that is
+    not - and the exit code says so."""
+    ref = checkout_ref(a.ref)
+    now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    paths = []
+    for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
+        if p not in paths:
+            paths.append(p)
+    if a.configs_dir is not None:
+        if not a.configs_dir.is_dir():
+            fail(f"--configs-dir: {a.configs_dir} is not a folder")
+        for p in CN.list_configs(a.configs_dir):
+            if p not in paths:
+                paths.append(p)
+    for p in configs():                                       # ... and every config this install wrote at its root
+        if p not in paths:
+            paths.append(p)
+    if not paths:
+        say("No installed configs: there is nothing to rebuild. The code is at "
+            f"{ref} ({now}); set a model up with {ME} --setup.")
+        return 0
+    failed, skipped = [], []
+    for p in paths:
+        cfg = read_json(p)
+        if not cfg:
+            warn(f"{p}: cannot be read - skipped")
+            failed.append(p)
+            continue
+        select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
+                                                                        #  stamp and the engines live in that
+                                                                        #  backend's build folder: every snapshot,
+                                                                        #  both refreshes and the rollback below
+                                                                        #  read the config's own folder, not
+                                                                        #  build/ - without this the refreshes
+                                                                        #  found no stamp there and silently
+                                                                        #  did nothing on every non-CUDA host)
+        exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
+        stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
+        exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
+        backup = None                                                      #  file the build swaps)
+        if exe_before is not None:                            # the engine from before, kept beside it: a failed
+            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule); a
+            backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
+            shutil.copy2(exe, backup)
+        vis = cfg.get("vision")
+        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
+        vbackup = None
+        if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
+            vbackup = vexe.with_name(vexe.name + ".update-prev")   #  failed build must leave it in place too; a
+            vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
+            shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
+        say(f"{p.name}: checking the engine ...")
+        phase, broken, unchecked = "engine", False, None
+        try:
+            unchecked = refresh_engine(cfg)
+            phase = "vision"                                  # (the engine is current now - built or was already,
+            if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
+                broken = True                                 #  leaves both as the one consistent state they are)
+        except SystemExit:                                    # (a fail() in the build: its reason is above)
+            broken = True
+        except Exception as e:                                # (a bug is not a build failure: name it, else the
+            warn(f"{p.name}: the update hit a bug ({type(e).__name__}: {e})")   #  operator sees a tidy summary and
+            broken = True                                     #  no trace of the real cause)
+        if broken:
+            if phase == "engine":
+                if backup is not None:
+                    if exe_before is not None:
+                        os.replace(backup, exe)
+                        warn(f"{p.name}: the engine from before is back in place ({exe})")
+                    else:
+                        backup.unlink(missing_ok=True)
+                    backup = None
+                if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
+                    STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
+                elif STAMP.exists():                          #  would call this install up to date forever, and
+                    STAMP.unlink()                            #  both staleness checks compare only the stamp)
+                if vbackup is not None:                       # (the reader was never reached: its copy goes)
+                    vbackup.unlink(missing_ok=True)
+            else:
+                if backup is not None:                        # (the engine was built and stays; only the reader
+                    backup.unlink(missing_ok=True)            #  goes back to the one from before)
+                if vbackup is not None:
+                    os.replace(vbackup, vexe)
+                    warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
+                    vbackup = None
+            failed.append(p)
+            continue
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        if vbackup is not None:
+            vbackup.unlink(missing_ok=True)
+        rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
+            (exe.is_file() and exe.read_bytes() != exe_before)
+        if unchecked and not rebuilt:
+            warn(f"{p.name}: engine not checked ({unchecked}) - {ME} --setup --rebuild compiles it here")
+            skipped.append(p)
+            continue
+        ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+    say()
+    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
+       f"the picture reader where one is installed)" +
+       ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    if skipped:
+        say(f"  [!]  not checked: {', '.join(str(p) for p in skipped)} (the reason is above)")
+    if failed:
+        say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
+        return 1
+    return 0
 
 
 # ------------------------------------------------------------------------------------------------ 5. the model
@@ -3651,11 +3976,45 @@ def import_catalog(models: Path) -> list:
     return cat
 
 
+def import_label_model(label: str) -> str | None:
+    """The --model value a placed file's catalog label names, or None when it names no model of its own (a draft
+    layer's, a picture tower's beside no model): a Qwen4 file set's label (the catalog's model and quant for the
+    folder - the model's name alone would name its default quant); a label that is a --model value as it is (a GLM
+    download's name, Qwen3.8-Flash-Next-Q8_0, Hy4-Flash-Maya-S, Inkling-2-Mini ...); a model folder's path whose
+    head is the model (a vision subfolder's: Maya-S24/vision)."""
+    for m, e in Q.qwen4_catalog()["models"].items():
+        for q, qe in e["quants"].items():
+            if f"{e['name']}/{qe.get('folder') or ''}".rstrip("/").lower() == label.lower():
+                return Q.qwen4_setup_id(m, q)
+    if Q.resolve(label, list(MODELS)) is not None:
+        return label
+    head, _, rest = label.partition("/")
+    return head if rest and Q.resolve(head, list(MODELS)) is not None else None
+
+
+def import_setup_next(placed: list) -> int:
+    """--import-model placed files but this run names no model to set up (issue #3: a script's
+    --setup --import-model FOLDER --yes --no-start exited 0 with no config written, and the second run it asked for
+    was easy to miss): print the command that sets up what was found - the model's own name where the files name
+    exactly one - and return non-zero, so a script cannot end with no config and exit 0."""
+    labels = list(dict.fromkeys(e["label"] for _, _, _, hits in placed for e in hits))
+    names = list(dict.fromkeys(n for n in (import_label_model(l) for l in labels) if n))
+    say()
+    if len(names) == 1:
+        say(f"  Next: {ME} --setup --model {names[0]} - the files are used where they are.")
+    else:
+        say(f"  Next: {ME} --setup --model <name> (the files found are for: {', '.join(labels)}) - the files are "
+            "used where they are.")
+    return 1
+
+
 def import_model(a, folder: str) -> int:
     """--import-model <folder>: find the published model files in a folder by their size and sha256 (whatever the
     downloader named them, in whatever subfolders, also a Hugging Face cache's blobs/snapshots), and move them (same
     drive) or copy them (another drive: --copy) into the models folder's layout; then print what was found, what
-    is missing and what did not match.  Nothing that did not match is touched; nothing is deleted."""
+    is missing and what did not match.  Nothing that did not match is touched; nothing is deleted.  With a.model
+    (and its quant) the setup runs in this same run and writes the config (return 0); without one the exact command
+    that sets the files up is printed and a non-zero code returned (issue #3)."""
     src = Path(folder).expanduser().resolve()
     if not src.is_dir():
         fail(f"{folder} is not a folder", f"{ME} --import-model <the folder with the downloaded files>")
@@ -3701,7 +4060,7 @@ def import_model(a, folder: str) -> int:
         say()
         if ask(f"  Move {len(placed)} file(s) into {models}? (y/n)", ["y", "n"], "y", False) != "y":
             say("  Nothing was moved.")
-            return 0
+            return import_setup_next(placed)
     moved = copied = 0
     skipped_now = []
     for path, real, size, hits in placed:
@@ -3711,8 +4070,14 @@ def import_model(a, folder: str) -> int:
     for line in skipped_now:
         warn(line)
     ok(f"{moved} file(s) moved, {copied} copied into {models}; they are recorded as verified (no second check)")
-    say(f"  Now run {ME} --setup and pick the model (or {ME} --setup --model <name>): the files are used where they are.")
-    return 0
+    if apart and not copy and not (moved or copied):
+        say("  Nothing was placed: the files above are on another drive - pass --copy to copy them into "
+            f"{models}, or move them there by hand.")
+        return import_setup_next(placed)
+    if a.model:
+        say(f"  The files are in place; setting up {a.model} in this same run.")
+        return 0
+    return import_setup_next(placed)
 
 
 def file_url(m: dict, name: str) -> str:
@@ -3742,6 +4107,7 @@ def hf_token() -> str | None:
 CURL_RESUME = ["-C", "-", "--speed-limit", "1024", "--speed-time", "60", "--connect-timeout", "30"]
 DL_JOBS = 4         # files fetched at once (Hugging Face sends several streams faster than one)
 DL_STUCK = 30       # runs of curl in a row that add nothing to a file before the setup gives up on it
+DL_STALL_TRIES = 3  # runs in a row that time out without a byte (curl's --speed-time) before it gives up on the address
 
 
 def curl_drops_auth(curl: str) -> bool:
@@ -3780,12 +4146,15 @@ def join_pieces(s: Path, parts: list) -> None:
         pp.unlink(missing_ok=True)
 
 
-def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
+def fetch_files(m: dict, shards: list, missing: list, urls: dict, what=None) -> None:
     """The missing files with curl, DL_JOBS at a time, each resumed where it stopped and run again whenever its
     connection drops or stalls - a download stopped half way (a dropped line, Ctrl+C, a restart) loses nothing: the
     next run continues every file from its size on disk.  A large file goes as DL_PIECES byte ranges at once (pieces
     beside it, each resumed, joined at the end).  One line says how far the model is.  A gated repo's ("gated"): the
-    token in an Authorization header, read by curl from a file only the user can read (not on its command line)."""
+    token in an Authorization header, read by curl from a file only the user can read (not on its command line).
+    `what`: the catalog entry's name, for a refusal's or a stall's message.  A server's HTTP error (404, 403, 5xx -
+    curl's --fail, exit 22) stops at once; a transfer that sends nothing is tried DL_STALL_TRIES times, then stops
+    saying it stalled."""
     want = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
     pieces = {s: piece_paths(s, want[s]) for s in missing}
     # a job: (file, piece index or -1) - its path on disk, the bytes it should end with, the range it asks for
@@ -3809,7 +4178,8 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
         size = lambda p: p.stat().st_size if p.exists() else 0   # noqa: E731
         def on_disk(s):
             return sum(size(pp) for pp, _, _ in pieces[s]) if pieces.get(s) and not s.exists() else size(s)
-        stuck, after, start_size = {j: 0 for j in jobs}, {j: 0.0 for j in jobs}, {}
+        stuck, stalled = {j: 0 for j in jobs}, {j: 0 for j in jobs}
+        after, start_size = {j: 0.0 for j in jobs}, {}
         t0, base, last = time.time(), sum(on_disk(s) if s in pieces else size(s) for s in shards), 0.0
         while queue or running:
             now = time.time()
@@ -3846,11 +4216,24 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                     if j[1] >= 0 and all(size(pp) == b - a + 1 for pp, a, b in pieces[s]):
                         join_pieces(s, pieces[s])
                     continue
+                if rc == 22:   # (--fail: an HTTP error - 404, 403, 5xx: the address is dead, a retry cannot fix it)
+                    S.progress()
+                    fail(f"the server refused the download of {what or j[0].name} "
+                         f"({err[-1] if err else f'curl exit code {rc}'}): {urls[j[0]]}",
+                         "the server will not serve this address - a second try will not change that (the file "
+                         "moved, the pin is old, or access is refused)")
                 stuck[j] = 0 if have > start_size[j] else stuck[j] + 1
+                stalled[j] = 0 if have > start_size[j] else stalled[j] + (1 if rc == 28 else 0)
+                if stalled[j] >= DL_STALL_TRIES:   # (curl's own timeout: --speed-time, --connect-timeout)
+                    S.progress()
+                    fail(f"the download of {what or j[0].name} stalled: {urls[j[0]]} sent no byte, and "
+                         f"{DL_STALL_TRIES} tries in a row added nothing "
+                         f"({err[-1] if err else f'curl exit code {rc}'})",
+                         f"check the connection, then run {ME} --download-model again: it continues where it stopped")
                 if stuck[j] >= DL_STUCK:
                     S.progress()
-                    fail(f"the download of {j[0].name} keeps stopping without progress "
-                         f"({err[-1] if err else f'curl exit code {rc}'})",
+                    fail(f"the download of {what or j[0].name} keeps stopping without progress "
+                         f"({err[-1] if err else f'curl exit code {rc}'}), {urls[j[0]]}",
                          f"check the connection, then run {ME} --download-model again: it continues where it stopped")
                 after[j] = time.time() + min(60, 5 * stuck[j])   # (again at once after progress, slower when stuck)
                 queue.append(j)
@@ -3986,10 +4369,10 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         return False
     d.mkdir(parents=True, exist_ok=True)
     if curl:
-        fetch_files(m, shards, missing, urls)
+        fetch_files(m, shards, missing, urls, what=quant)
     for s in missing:
         if not curl:
-            S.download(urls[s], s, headers={"Authorization": f"Bearer {token}"} if token else None)
+            S.download(urls[s], s, what=quant, headers={"Authorization": f"Bearer {token}"} if token else None)
         why = file_incomplete(m, s)
         if why:
             fail(f"{s.name} after the download: {why}", f"delete it and run {ME} --download-model again")
@@ -4056,7 +4439,8 @@ def drafter_step(models: Path) -> Path:
         dst.unlink()
     say(f"  the DFlash2 drafter: {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face ({DFLASH['repo']}; license "
         f"{DFLASH['license']}: non-commercial use only)")
-    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"])
+    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"],
+          what="the DFlash2 drafter")
     ok(f"the DFlash2 drafter: {dst}")
     return dst
 
@@ -4343,15 +4727,20 @@ def exl3_pack_step(a, d: Path) -> Path:
 
 
 # ------------------------------------------------------------------------------------------------ 7. images
-def fetch(url: str, dst: Path, want: str | None) -> None:
-    """One file, resumable (curl -C -, else Python), then its sha256 when one is published."""
+def fetch(url: str, dst: Path, want: str | None, what: str | None = None) -> None:
+    """One file, resumable (curl -C -, else Python), then its sha256 when one is published.  `what`: the catalog
+    entry's name, for the stop's message.  A server's HTTP error (curl --fail, exit 22) stops at once; the stall
+    guard (CURL_RESUME's --speed-time) keeps a connection that sends nothing from hanging the setup."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("curl"):
-        if run(["curl", "-L", "--fail", "--retry", "5", "-C", "-", "-o", str(dst), url], check=False).returncode != 0:
-            fail(f"the download of {dst.name} stopped (the reason is above)", f"run {ME} --setup again: it "
-                                                                              "continues where it stopped")
+        rc = run(["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(dst), url],
+                 check=False).returncode
+        if rc != 0:
+            why = "the server refused it - an HTTP error" if rc == 22 else "the reason is above"
+            fail(f"the download of {what or dst.name} stopped ({why}): {url}",
+                 f"run {ME} --setup again: it continues where it stopped")
     else:
-        S.download(url, dst)
+        S.download(url, dst, what=what)
     if want and not sha256_ok(dst, want):
         dst.unlink(missing_ok=True)
         fail(f"{dst.name}: the sha256 does not match the published one (the file was removed)",
@@ -4479,12 +4868,11 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
                  "them, --vision-dir <folder> takes them from a folder of yours)")
             return None
         for p in missing:
-            fetch(src_url[p], p, m["sha256"].get(p.name))
+            fetch(src_url[p], p, m["sha256"].get(p.name), what="the vision encoder")
             ok(f"{p.name} downloaded")
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if not (VEXE.exists() and not a.rebuild and vmeta.get("src") == src
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", []))):
+    if not (VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc)):
         if not compile_vision(pc, meta, llama, src):
             warn("the vision encoder did not compile (the reason is above): the model reads text only - "
                  f"{ME} --setup --rebuild tries again")
@@ -4503,14 +4891,33 @@ def glm_config_stem(quant: str) -> str:
     return q if q.startswith("maya-") else f"maya-{q}"
 
 
+ENV_DROP = object()        # (--env KEY= with no value: drop KEY from the merged env, as QFN's serve layer drops an
+                           #  explicitly-off key - serve/qfn_engine.py's configure_batch_telemetry_env pops it; the
+                           #  engine itself reads an empty value as unset, generate.cpp's elastic_slots_mode)
+
+
 def parse_env(items) -> dict:
     env = {}
     for it in items:
         k, sep, v = it.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             fail(f"--env takes KEY=VALUE, e.g. --env SAGUARO_GLM_RAM_HEADROOM_GB=4, not {it!r}")
-        env[k] = v                                     # (one setting, one name)
+        env[k] = v if v else ENV_DROP                 # (one setting, one name; an empty value drops the key)
     return env
+
+
+def merge_env(*layers) -> dict:
+    """The env layers merged left to right (the config before, the layout's, the calibration's, --env last): a layer's
+    ENV_DROP value - parse_env's `--env KEY=` - removes the key from what came before it, so a setup can drop a key an
+    old config (or a layout) carries.  The result never holds ENV_DROP: it is written to the config as it is."""
+    out = {}
+    for layer in layers:
+        for k, v in (layer or {}).items():
+            if v is ENV_DROP:
+                out.pop(k, None)
+            else:
+                out[k] = v
+    return out
 
 
 def write_run_script(cfg_path: Path, port: int) -> Path:
@@ -4663,8 +5070,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         if tables:
             # the OS's path-list separator: a ':' would also split a Windows drive letter (C:\...)
             hip_env["SAGUARO_HIPBLASLT_TUNING"] = os.pathsep.join(tables)
-        env = {**hip_env, **env}
-    if env:
+        env = merge_env(hip_env, env)
+    env = merge_env(env)                           # (--env KEY='s drops resolve here: nothing of them is written,
+    if env:                                       #  and a drop with nothing before it leaves no empty env)
         cfg["env"] = env
     if a.host:
         cfg["host"] = a.host
@@ -4735,7 +5143,7 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     cal = saved_calibration(cfg, any_context=True)     # tuned on this PC for this model (and context) before
     if cal is not None:
         tuned = CAL.apply(cfg.get("env") or {}, cal.get("settings") or {})
-        tuned.update(env)                              # (an --env given now wins)
+        tuned = merge_env(tuned, parse_env(a.env))     # (an --env given now wins; its `KEY=` drops the tuned key)
         if tuned:
             cfg["env"] = tuned
         if cal.get("gpu_env"):                         # (where it was measured: stale_tuning at a start compares)
@@ -5097,13 +5505,9 @@ def calibrate_config(cfg_path: Path) -> bool:
     if config_family(cfg) == "minimax":   # (maya-mm3 sizes its CPU lane by this PC's cores and its pools by its memory:
         #  what it reads prompts with is measured - the prefill calibration)
         return prefill_calibration(cfg_path, "asked for")
-    if Q.qwen4_key(cfg):                       # (Qwen4's runtime path has none of QFN's tuned settings: nothing to measure)
-        ok(f"{cfg.get('model_name') or 'Qwen4'}: nothing to tune here - its engine places the experts and sizes its "
-           "drafts and prompt chunks on this PC by itself")
-        return False
-    if config_family(cfg) == "qfn":            # (QFN: its engine's own hardware tuning on this PC (the PCIe share, the
-        #  draft floor, the CPU workers - tools/calibrate.py, what the old Strata --calibrate measured), then its
-        #  Lamina drafter measured with its drafts on and off)
+    if config_family(cfg) == "qfn":            # (QFN - Qwen3.8-Flash-Next's and Qwen4's compiled engine alike: its
+        #  engine's own hardware tuning on this PC (the PCIe share, the draft floor, the CPU workers - tools/calibrate.py,
+        #  what the old Strata --calibrate measured), then its MTP drafter measured with its drafts on and off)
         return qfn_calibrate_config(cfg_path)
     if config_family(cfg) == "ling":      # (saguaro-ling measures its expert split and its drafting itself at its
                                           #  first start; --calibrate drops that measurement: the next start re-measures)
@@ -5287,11 +5691,7 @@ def speed_calibration(cfg_path: Path, why: str = "") -> bool:
         warn("no speed calibration on Metal: MTP and DFlash2 are both exact, which is faster here is your choice "
              f"({ME} --setup --draft mtp|dflash2)")
         return False
-    if Q.qwen4_key(cfg):                               # (Qwen4: its MTP block drafts by the engine's measured cost)
-        warn(f"no speed calibration for {cfg.get('model_name') or 'Qwen4'}: its engine sizes the MTP drafts itself "
-             f"({ME} --setup --drafting off leaves them out)")
-        return False
-    if config_family(cfg) == "qfn":                  # (QFN: the Lamina drafter of its --mtp folder, on or off)
+    if config_family(cfg) == "qfn":                  # (QFN - Flash-Next's Lamina layer, Qwen4's MTP block: on or off)
         return bool(qfn_draft_calibration(cfg_path) is not None)
     if config_family(cfg) == "ik2":                    # (Inkling 2: --drafting auto measures at the engine's start)
         args = cfg.get("args") or []
@@ -5513,8 +5913,9 @@ def qfn_hardware_calibration(cfg_path: Path) -> bool:
              " (a model server still running?) - stop it, then run ./saguaro.sh --calibrate")
         return False
     say()
-    say("  Tuning Qwen3.8-Flash-Next for this PC: the output speed is measured with a few PCIe shares and draft")
-    say("  floors (on one engine start), then with fewer CPU workers. About 5-10 minutes; the PC is busy meanwhile.")
+    say(f"  Tuning {cfg.get('model_name') or 'Qwen3.8-Flash-Next'} for this PC: the output speed is measured with")
+    say("  a few PCIe shares and draft floors (on one engine start), then with fewer CPU workers. About 5-10 minutes;")
+    say("  the PC is busy meanwhile.")
     log = cfg.get("log")
     since = os.path.getsize(log) if log and os.path.isfile(log) else 0
     try:
@@ -5538,19 +5939,19 @@ def qfn_hardware_calibration(cfg_path: Path) -> bool:
 
 
 def qfn_draft_calibration(cfg_path: Path) -> bool | None:
-    """QFN's Lamina drafter, measured on this PC: the same answer decoded with its drafts and without them (the engine's
+    """QFN's MTP drafter, measured on this PC: the same answer decoded with its drafts and without them (the engine's
     own decode rate - the same tokens either way), through the batch driver.  The server always loads the drafter (its
-    --mtp folder); its drafts are turned off with --mtp-max-t 1 (windows of one token, prompt-lookup drafts only), kept
-    only when drafting is faster by more than CQ.MIN_GAIN.  The drafter folder is the config's own --mtp arg (the
-    Lamina layer, or CYBER-FROST's built drafter in <pack>/mtp).  True / False: drafting on / off; None: not measured
-    (the reason said)."""
+    --mtp arg); its drafts are turned off with --mtp-max-t 1 (windows of one token, prompt-lookup drafts only), kept
+    only when drafting is faster by more than CQ.MIN_GAIN.  The drafter is the config's own --mtp arg (Flash-Next's
+    Lamina layer, Qwen4's MTP GGUF, or CYBER-FROST's built drafter in <pack>/mtp).  True / False: drafting on / off;
+    None: not measured (the reason said)."""
     cfg = read_json(cfg_path)
     mtp = CQ.mtp_dir(cfg)
     if mtp is None:
         warn("no MTP drafter in the config (--mtp): decoding without it")
         return None
     if not CQ.has_drafter(cfg):
-        warn(f"the Lamina draft layer is not on this PC ({mtp}): decoding without it")
+        warn(f"the MTP drafter is not on this PC ({mtp}): decoding without it")
         return None
     busy = busy_gpus(cfg)
     if busy:
@@ -5559,7 +5960,7 @@ def qfn_draft_calibration(cfg_path: Path) -> bool | None:
              f" (a model server still running?) - it runs at the next start, or: {ME} --speed-calibration")
         return None
     say()
-    say("  Measuring the Lamina drafter on this PC: the same answer written with and without it (the model loads twice,")
+    say("  Measuring the MTP drafter on this PC: the same answer written with and without it (the model loads twice,")
     say("  a few minutes; the model reads a document and answers fresh questions about it, the sustained speeds compare)")
     say("  ...")
     log = cfg.get("log")
@@ -5581,10 +5982,10 @@ def qfn_draft_calibration(cfg_path: Path) -> bool | None:
     cfg_path.write_text(json.dumps(out, indent=1), encoding="utf-8")
     say()
     if keep:
-        ok(f"drafter calibration: the Lamina drafter is faster on this PC - {d:.1f} against {o:.1f} tokens/s "
+        ok(f"drafter calibration: the MTP drafter is faster on this PC - {d:.1f} against {o:.1f} tokens/s "
            f"(+{res['gain'] * 100:.0f}%): Saguaro drafts with it")
     else:
-        ok(f"drafter calibration: the Lamina drafter is not faster on this PC - {d:.1f} against {o:.1f} tokens/s: "
+        ok(f"drafter calibration: the MTP drafter is not faster on this PC - {d:.1f} against {o:.1f} tokens/s: "
            "Saguaro decodes without drafting")
     return keep
 
@@ -5697,7 +6098,10 @@ def server_command(cfg_path: Path, a) -> tuple:
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
     if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)     #  config (Metal: one conversation, MP2)
+        if is_qfn_config(cfg):                                            #  config (Metal: one conversation, MP2)
+            cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
+        else:
+            set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
         warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")
@@ -5802,7 +6206,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     say("  " + "-" * 100)
     say(f"  Starting {info['label'] or cfg.get('model_name', MODEL_NAME)} ({cfg_path.name}).")
     say(f"  Dashboard:        http://{here}:{port}/")
-    say(f"  API (OpenAI):     http://{here}:{port}/v1        (any model name; the API key: "
+    say(f"  API (OpenAI):     http://{here}:{port}/v1        (model: its name, or none; the API key: "
         + ("the one you set)" if key else "any)"))
     say(f"  API (Anthropic):  http://{here}:{port}/v1/messages")
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -6240,7 +6644,22 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             add(f"Engine log {log.name}: the speed and memory lines (last 80 of {len(picked)})", "\n".join(picked[-80:]))
             add(f"Engine log {log.name}: the last 25 lines", "\n".join(text[-25:]))
         else:
-            add(f"Engine log {log.name}", "not written yet (start Saguaro once and ask it something)")
+            bench_log = ROOT / "saguaro-bench.log"
+            add(f"Engine log {log.name}",
+                f"the server has not written it; --bench's engine log is {bench_log.name}, below"
+                if bench_log.exists() else "not written yet (start Saguaro once and ask it something)")
+    # issues #3/#4: --report right after --bench had no engine log to show ("not written yet") although --bench ran
+    # the engine - its log (saguaro-bench.log, and --compare's other side's) is shown here too, each said which run
+    # it is from (the file's time: the log holds the last run's session, overwritten each --bench)
+    for bench_log, said in ((ROOT / "saguaro-bench.log", "--bench"),
+                            (ROOT / "saguaro-bench-other.log", "--compare, the other build")):
+        if bench_log.exists():
+            text = bench_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            picked = speed_lines(text)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(bench_log.stat().st_mtime))
+            add(f"Engine log {bench_log.name}: the speed and memory lines (from {said}, {when}; "
+                f"last 80 of {len(picked)})", "\n".join(picked[-80:]))
+            add(f"Engine log {bench_log.name}: the last 25 lines (from {said}, {when})", "\n".join(text[-25:]))
     bench_txt = ROOT / "saguaro-bench.txt"
     if bench_txt.exists():
         add("Benchmark (saguaro-bench.txt, from --bench)", bench_txt.read_text(encoding="utf-8", errors="replace"))
@@ -6534,6 +6953,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     if records:
         with open(ROOT / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
             f.write("\n".join(records) + "\n")
+    bench_json(ROOT / "saguaro-bench.json", cfg_path, cfg, base, version, runs, None if compare else res,
+               compare=compare, smoke=smoke)
     say()
     for x in lines + [""] + records:
         say("  " + x)
@@ -6543,6 +6964,34 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     ok(f"written: {out} (the result line also in {MB.RESULTS_FILE}) - attach it (with {ME} --report) to a speed "
        "report")
     return 0
+
+
+def bench_json(path: Path, cfg_path, cfg, base: dict, version, runs: dict, res: dict | None, compare=None,
+               smoke=False) -> None:
+    """saguaro-bench.json: the machine-readable --bench (schema 1): the config file it ran (its full path - the one
+    the measured engine started from), the build, and every measured request as a turn record - the same fields
+    as the server's GET /metrics/turns (serve/turn_record.py, docs/USING.md "Per-turn records").  --compare: this
+    build's turns under "turns", the other's under "other_turns".  The text file stays for people; this is for
+    scripts."""
+    conf = str(Path(cfg_path).resolve())
+    model = base.get("model")
+
+    def turns(side):
+        return [dict(t, config=conf, model=model) for r in runs.get(side, []) for t in r.get("turns", [])]
+    out = {"schema": 1, "kind": "saguaro-bench", "version": version, "commit": MB.commit_of(ROOT),
+           "config": conf, "config_name": Path(cfg_path).name, "machine": base.get("machine"),
+           "gpus": base.get("gpus"), "driver": base.get("driver"), "model": model, "date": base.get("date"),
+           "time": round(time.time(), 3), "smoke": bool(smoke), "compare": compare or None,
+           "turns": turns("this")}
+    if compare:
+        out["other_turns"] = turns("other")
+    if res is not None:                            # (the medians the text file prints, [median, min, max])
+        out["results"] = {"decode_tok_s": list(res["decode"]),
+                          "prompt_tok_s": {str(n): list(v) for n, v in sorted(res["prompt"].items())}}
+    try:
+        path.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+    except OSError as e:                           # (the text file and the result line are already written)
+        warn(f"{path.name} could not be written: {e}")
 
 
 def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_quiet, t_all) -> list:
@@ -7821,7 +8270,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
@@ -8171,7 +8620,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
@@ -8710,7 +9159,7 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -8827,8 +9276,7 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
     """build-vision's vision-glm for this PC's GPUs, compiled when it is not there or its source changed."""
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if VEXE.exists() and not a.rebuild and vmeta.get("src") == src \
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", [])):
+    if VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc):
         return True
     if compile_vision(pc, meta, llama, src):
         return True
@@ -9256,12 +9704,12 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
     vexe = qfn_vision_exe(pc.get("backend") == "hip")
     src = S.source_hash(QFN_VISION_SRC)
     vmeta = read_json(QFN_VSTAMP)
-    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
-        if not compile_vision_qfn(pc, meta, llama, src):
-            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
-                 f"{ME} --setup --rebuild tries again")
-            return None
+    if vexe.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc, qfn=True):
+        return vexe
+    if not compile_vision_qfn(pc, meta, llama, src):
+        warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return None
     return vexe
 
 
@@ -9649,11 +10097,11 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                "arrives (the give path needs batch slots, which one card at parallel 1 does not have)")
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
-    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1",
-           **lay["env"],                               # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
+    env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
+                    lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
                                                        #  than one socket - ./scratch/u6-keys.txt has every key)
-           **(old.get("env") or {}), **parse_env(a.env)}
+                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the layout or the config before carries)
     inst = {"family": "qfn", "qwen_quant": quant, "engine": Q.QFN_ENGINE}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(qfn_exe()), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10249,9 +10697,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
-    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1",
-           **QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
-           **(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
+                    QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
+                    old.get("env"), parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
@@ -10600,12 +11048,13 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     hand = arena is not None and oenv.get("SAGUARO_METAL_ARENA_GB") not in (None, (old.get("installer") or {}).get("arena_gb"))
     keep = {k: v for k, v in oenv.items() if k not in ("SAGUARO_METAL_STREAM", "SAGUARO_METAL_EXPERT_PROFILE_SAVE",
                                                        "SAGUARO_METAL_ARENA_GB")}
-    env = {"SAGUARO_METAL_STREAM": "1" if arena is not None else "0",
-           **({"SAGUARO_METAL_ARENA_GB": oenv["SAGUARO_METAL_ARENA_GB"] if hand else arena_gb,
-               "SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(profile)} if arena is not None else {}), **keep, **parse_env(a.env)}
+    env = merge_env({"SAGUARO_METAL_STREAM": "1" if arena is not None else "0"},
+                    {"SAGUARO_METAL_ARENA_GB": oenv["SAGUARO_METAL_ARENA_GB"] if hand else arena_gb,
+                     "SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(profile)} if arena is not None else {},
+                    keep, parse_env(a.env))               # (--env KEY= drops a key any layer before it carries)
     if arena is not None:
-        ok(f"experts: streamed from the SSD, the most-used in a {env['SAGUARO_METAL_ARENA_GB']} GB arena of the unified "
-           f"memory (SAGUARO_METAL_ARENA_GB; it learns this Mac's routing into {profile.name})")
+        ok(f"experts: streamed from the SSD, the most-used in a {env.get('SAGUARO_METAL_ARENA_GB')} GB arena of the "
+           f"unified memory (SAGUARO_METAL_ARENA_GB; it learns this Mac's routing into {profile.name})")
     if int(platform_mac_major() or 26) < 26:           # (MetalPerformancePrimitives: macOS 26, as QFN's Mac config)
         for k, v in (("SAGUARO_METAL_PROMPT", "window"), ("SAGUARO_METAL_PROMPT_GEMM", "0"), ("COOP_K4", "0")):
             env.setdefault(k, v)
@@ -10795,9 +11244,10 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
         args += ["--suffix-draft", "0"]
     args += ["--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     arena = qfn_metal_arena_gb(quant, ram) if stream else None
-    env = {"SAGUARO_METAL_STREAM": "1" if stream else "0",
-           **({"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {}),
-           **(old.get("env") or {}), **parse_env(a.env)}    # (a setup again keeps the env before - an arena set by hand too)
+    env = merge_env({"SAGUARO_METAL_STREAM": "1" if stream else "0"},
+                    {"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {},
+                    old.get("env"), parse_env(a.env))    # (a setup again keeps the env before - an arena set by hand
+                                                         #  too; --env KEY= drops a key from it)
     if arena:
         ok(f"expert arena: {env.get('SAGUARO_METAL_ARENA_GB')} GB of the unified memory for the most-used experts "
            f"(SAGUARO_METAL_ARENA_GB in the config's env; more is faster while macOS does not swap)")
@@ -11161,10 +11611,10 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = {**lay["env"], **(old.get("env") or {})}
+    env = merge_env(lay["env"], old.get("env"))
     if not S.cpu_info()[1]:                            # (the CPU lane's 4-bit expert copies need AVX2)
         env.setdefault("HY4_Q4X", "0")
-    env.update(parse_env(a.env))
+    env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     if env:
@@ -11722,7 +12172,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     #  the experts Inkling-2-Mini picks most - data/expert-profile-ik2mini.bin)
     if lay.get("path") not in (None, "resident") and IK2_PROFILE.is_file():
         lay_env["SAGUARO_IK2_WARM"] = str(IK2_PROFILE)
-    env = {**(old.get("env") or {}), **lay_env}
+    env = merge_env(old.get("env"), lay_env)
     if pc.get("backend") == "intel":   # (the Arc card through Level Zero, the driver's kernel compile kept between
                                        #  starts, its memory read through sysman - the setup's Intel lines)
         for k, v in (("ONEAPI_DEVICE_SELECTOR", "level_zero:gpu"), ("SYCL_CACHE_PERSISTENT", "1"),
@@ -11730,7 +12180,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
             env.setdefault(k, v)
     for k in IK2F.LAYOUT_ENV - set(lay_env):          # (another layout's settings are not kept: a big card, two cards)
         env.pop(k, None)
-    env.update(parse_env(a.env))                       # (the user's own --env wins)
+    env = merge_env(env, parse_env(a.env))             # (the user's own --env wins; KEY= drops a key)
     if env:
         cfg["env"] = env
     if a.host:
@@ -11977,7 +12427,7 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     cfg = {"exe": str(exe), "args": ["--model", str(gguf), "--max-context", str(ctx)] + dargs, "cwd": str(ROOT),
            "tokenizer": str(tok), "model_name": IK2_MODEL_NAME, "backend": "metal", "gpu": [0],
            "sampling": sampling, "reasoning_effort": effort, "port": port}
-    env = {**(old.get("env") or {}), **parse_env(a.env)}
+    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
@@ -12274,8 +12724,7 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = dict(old.get("env") or {})
-    env.update(parse_env(getattr(a, "env", None) or []))
+    env = merge_env(old.get("env"), parse_env(getattr(a, "env", None) or []))   # (--env KEY= drops a key)
     if env:
         cfg["env"] = env
     for k in ("host", "api_key"):
@@ -12754,7 +13203,8 @@ def main() -> int:
                     help="use model files downloaded some other way (a download manager, a copy from another PC, a "
                          "Hugging Face cache): finds Saguaro's published files in FOLDER by size and sha256 (any names, "
                          "any subfolders) and moves them into the models folder, or copies them with --copy when "
-                         "they are on another drive")
+                         "they are on another drive; with --model the setup runs in the same run and writes the "
+                         "config, without one it ends non-zero with the command that sets the model up")
     ap.add_argument("--copy", action="store_true",
                     help="with --import-model: copy files that cannot be moved (another drive); the originals stay")
     ap.add_argument("--download-model", action="store_true",
@@ -12834,10 +13284,13 @@ def main() -> int:
                                    "0,1,2,3")
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT})")
     ap.add_argument("--parallel", type=int, choices=range(1, 33), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Qwen3.8-Flash-Next: answer up to "
-                         "N requests at once (1-32, default 1; above 8 a layer split runs them in pipelined groups, the engine says what it uses), kept in the config: they are decoded together, more "
-                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
-                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1)")
+                    help="answer up to N requests at once (default 1, kept in the config): they are decoded together, "
+                         "more tokens per second in all; each extra conversation keeps its own context in VRAM, which "
+                         "the expert cache gives up.  GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: at "
+                         "most 8 - their engines' own cap (MiniMax: no KV streaming and no DSpark while N is above "
+                         "1).  Qwen3.8-Flash-Next: up to 32 - a layer split runs more than the batch window's 8 rows "
+                         "in pipelined groups, the engine says what it uses.  Ling-3.2-air: as many as the card's "
+                         "memory backs (the setup refuses a number it does not back; one GPU for now)")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
                          "programs (default 700), kept in the config")
@@ -12856,7 +13309,9 @@ def main() -> int:
                          "(e.g. 600 on a gaming PC; the next request loads it again; 0 = never, the default); kept in "
                          "the config (\"idle_unload_s\"), a setup again keeps it")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
-                    help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
+                    help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md); "
+                         "an empty value drops the key - --env SAGUARO_GLM_KDA_GRAPH= removes what the config before "
+                         "carries (the engine reads an empty value as unset, so nothing of it reaches the engine)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
     ap.add_argument("--cuda-arch", metavar="N,M",
                     help="build the engine for these CUDA architectures instead of what the chosen GPUs report "
@@ -12919,9 +13374,25 @@ def main() -> int:
                          "otherwise), on = draft with it, off = without it - both skip the measuring")
     ap.add_argument("--no-speed-calibration", action="store_true",
                     help="the same as --drafting on: draft with the drafter without measuring it")
-    ap.add_argument("--config", type=Path, help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
-                                              "for --bench or --report (default: most recently used)")
+    ap.add_argument("--config", type=Path, action="append", default=None, metavar="CONFIG",
+                    help="the installed JSON config to start (its run-saguaro-<model>.sh does), or "
+                         "for --bench or --report (default: most recently used); repeated, and with --update: "
+                         "the configs a supervisor names, rebuilt along with the install's own")
+    ap.add_argument("--update", action="store_true",
+                    help="update this install: fetch and check out a ref (default: the latest release tag), then "
+                         "rebuild the engines of every installed config whose source changed. Never starts a "
+                         "server - restart it in the supervisor (llama-swap, systemd) after")
+    ap.add_argument("--ref", metavar="REF",
+                    help="with --update or --setup: the tag, branch or commit to move to (default: the latest "
+                         "release tag; a beta / development branch updates and sets up exactly like a release - "
+                         "only the ref differs)")
+    ap.add_argument("--configs-dir", type=Path, metavar="DIR",
+                    help="with --update: also rebuild the engines of the configs in DIR (a supervisor's own folder)")
     a = ap.parse_args()
+    if a.configs_dir is not None and not a.update:
+        ap.error("--configs-dir goes with --update")
+    if a.update and a.setup:
+        ap.error("--setup does not go with --update: update the code first, then set the models up")
     if a.full_build_output:
         os.environ["SAGUARO_BUILD_OUTPUT"] = "full"
     why = model_option(a)
@@ -12929,25 +13400,44 @@ def main() -> int:
         ap.error(why)
     if a.vram_reserve_mib is not None and a.vram_reserve_mib < 0:
         ap.error("--vram-reserve-mib takes a number of MiB, 0 or more, e.g. --vram-reserve-mib 2048")
-    if a.config is not None:
-        a.config = CN.resolve(a.config)     # (--config given as the old name after the 1.2.2 rename: it moved)
-        if not a.config.is_file():
-            ap.error(f"config not found: {a.config}")
-        if a.backend and read_json(a.config).get("backend", "cuda") != a.backend:
-            ap.error(f"{a.config}: config backend does not match --backend {a.backend}")
+    a.config_paths = [CN.resolve(p) for p in (a.config or [])]   # (--config repeated; the old name after the
+    for p in a.config_paths:                                        #  1.2.2 rename resolves to the moved file)
+        if not p.is_file():
+            ap.error(f"config not found: {p}")
+        if a.backend and read_json(p).get("backend", "cuda") != a.backend:
+            ap.error(f"{p}: config backend does not match --backend {a.backend}")
+    a.config = a.config_paths[0] if a.config_paths else None       # (the single-config users: --bench, --report,
+                                                                    #  a start - the first one named)
     if not WIN and sys.prefix == sys.base_prefix and not os.environ.get("SAGUARO_SH"):
         # started as `python3 saguaro.py`: a system Python takes no pip installs (PEP 668, "externally-managed-
         # environment") - saguaro.sh makes the private .venv and runs this file with its Python
         say("Starting through ./saguaro.sh, which runs Saguaro with its own Python environment (.venv) ...")
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "saguaro.sh"), *sys.argv[1:]], dict(os.environ, SAGUARO_SH="1"))
+    if len(a.config_paths) > 1 and not a.update:
+        warn(f"--config repeats only with --update (the configs a supervisor names); this run uses the first: "
+             f"{a.config_paths[0]}")                        # (L6: without --update the old single --config took the
+                                                            #  last; repeating it is said, not silently dropped)
+    if a.update:
+        return do_update(a)                               # (the stock update path: move to the ref, rebuild the
+                                                          #  engines that changed, start no server)
+    if a.ref:
+        if not a.setup:
+            ap.error("--ref goes with --update or --setup")
+        checkout_ref(a.ref)                               # (a setup at a branch / tag: the checkout moves there
+                                                          #  first, then the normal setup - a beta branch sets up
+                                                          #  exactly like a release, the owner's rule)
     version = maya_version()
     say(f"Saguaro {saguaro_version(version)} - {', '.join(FAMILY_SHOWN[f] for f in FAMILIES[:-1])} or "
         f"{FAMILY_SHOWN[FAMILIES[-1]]} on your own GPU(s).")
     if a.report:
         return report(version, a.backend, a.config)
     if a.import_model:
-        return import_model(a, a.import_model)
+        rc = import_model(a, a.import_model)
+        if rc:
+            return rc                      # (nothing found, or no model named for this run: the command to run
+            #  next is printed above - issue #3, a script must not end with no config written and exit 0)
+        # (a model named with --import-model: carry on - the setup runs in this same run and writes the config)
     if a.compare and not a.bench:
         ap.error("--compare goes with --bench")
     if a.bench:
@@ -12967,8 +13457,8 @@ def main() -> int:
             say("  1.2.2's config names: " + ", ".join(renamed) +
                 (" have" if len(renamed) > 1 else " has") + " become the saguaro-<model>.json name, with the files "
                 "beside them; the path the config was started by keeps working.")
-        if a.config is not None:
-            a.config = CN.resolve(a.config)              # (a --config path this very move renamed)
+        a.config_paths = [CN.resolve(p) for p in a.config_paths]   # (a --config path this very move renamed)
+        a.config = a.config_paths[0] if a.config_paths else None
     have = configs() if a.config is None else [a.config.resolve()]   # (--config: that one, no question)
     if a.backend:
         have = [p for p in have if read_json(p).get("backend", "cuda") == a.backend]

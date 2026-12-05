@@ -3,7 +3,10 @@
 // Writes a small GGUF by hand (a tokenizer, two tensors of the Strata-private types TQK6 = 145 and TQK7 = 146, and split
 // keys that point at shards which are not there), then checks that
 //   - llama.cpp itself cannot load it (the reason the picture reader used to say "cannot open the text model"),
-//   - strata_open_text_model() can, and sees the same vocabulary.
+//   - strata_open_text_model() can, and sees the same vocabulary,
+//   - a Qwen4 file's pre-tokenizer ("qwen4", which this llama.cpp does not know) is rewritten in the copy to "qwen35"
+//     (llama.cpp PR 33626: the same pre-tokenizer type), so the model opens on the first try - no "unknown
+//     pre-tokenizer type" error at the start (issue #4).
 // Exit code 0 = all checks passed.
 #include "gguf_meta.h"
 
@@ -37,7 +40,7 @@ void check(bool ok, const char* what) {
     if (!ok) ++failures;
 }
 
-bool write_fixture(const std::string& path, size_t& n_vocab, bool split) {
+bool write_fixture(const std::string& path, size_t& n_vocab, bool split, const std::string& pre = "default") {
     std::vector<std::string> tokens;
     for (int i = 0; i < 256; ++i) tokens.push_back(std::string("t") + std::to_string(i));
     tokens.push_back("<|endoftext|>");
@@ -52,7 +55,7 @@ bool write_fixture(const std::string& path, size_t& n_vocab, bool split) {
     o.num<uint64_t>(n_kv);
     o.kv_str("general.architecture", "llama");
     o.kv_str("tokenizer.ggml.model", "gpt2");
-    o.kv_str("tokenizer.ggml.pre", "default");
+    o.kv_str("tokenizer.ggml.pre", pre);
     o.kv_strs("tokenizer.ggml.tokens", tokens);
     o.kv_i32s("tokenizer.ggml.token_type", types);
     o.kv_strs("tokenizer.ggml.merges", {"t1 t2"});
@@ -101,6 +104,30 @@ int main(int argc, char** argv) {
             llama_model_free(m);
         }
         check(how.find("header only") == 0, "by reading the header, not the weights");
+        std::remove(path.c_str());
+    }
+    // Qwen4's pre-tokenizer (issue #4): the pin does not know "qwen4" and used to print
+    // "error loading model vocabulary: unknown pre-tokenizer type: 'qwen4'" on the first attempt, before the
+    // "default" retry carried the load.  The copy now rewrites the name to "qwen35" - the pin's name for the same
+    // pre-tokenizer type - so the first attempt succeeds.  The header copy holds no tensors, so a first-try open can
+    // only mean the pre-tokenizer read: `how` stays "header only" (the retry would say "read as default").
+    {
+        const std::string path = dir + "/strata-vision-gguf-test-qwen4.gguf";
+        size_t n_vocab = 0;
+        check(write_fixture(path, n_vocab, false, "qwen4"), "wrote a GGUF whose pre-tokenizer is qwen4");
+        llama_model_params mp = llama_model_default_params();
+        mp.vocab_only = true;
+        llama_model* plain = llama_model_load_from_file(path.c_str(), mp);
+        std::printf("note  llama.cpp itself %s this file\n", plain ? "accepts" : "refuses");
+        if (plain) llama_model_free(plain);
+        std::string how;
+        llama_model* m = strata_open_text_model(path, &how);
+        check(m != nullptr, ("strata_open_text_model opens it (" + how + ")").c_str());
+        if (m) {
+            check((size_t) llama_vocab_n_tokens(llama_model_get_vocab(m)) == n_vocab, "and sees the whole vocabulary");
+            check(how == "header only", "on the first try: the qwen4 pre-tokenizer read as the pin's qwen35, no error printed");
+            llama_model_free(m);
+        }
         std::remove(path.c_str());
     }
     check(strata_open_text_model(dir + "/does-not-exist.gguf") == nullptr, "a file that is not there gives no model");

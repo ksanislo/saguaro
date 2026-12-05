@@ -1,0 +1,688 @@
+"""tools/test_update_cli.py - U1: the stock update path for a supervised install (llama-swap / systemd),
+./saguaro.sh --update, on a fake install (a throwaway git repo + build dirs + stamp files): it moves the checkout
+to the ref, rebuilds only the engines whose source changed (the vision binaries' stamp rule too), keeps the engine
+from before when a build fails, handles several configs (the install's own and the ones a supervisor names with
+--config / --configs-dir), and two installs on one box do not touch each other's files.  The server's stale-engine
+warning (U1 step 2) is checked where it lives: serve/update.py's engine_stale_note, and serve/server.py's wiring of
+it.  No GPU, no real compile: cmake is replaced.
+
+    python -m unittest tools.test_update_cli -v
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tools"))
+import saguaro as SG  # noqa: E402
+
+HAVE_GIT = shutil.which("git") is not None
+
+
+def sh(cwd, *args):
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "init.defaultBranch=main", *args],
+                   cwd=cwd, check=True, capture_output=True)
+
+
+def tree_snapshot(root: Path) -> dict:
+    """Every file under root as (size, sha256): what an update must not touch in another install."""
+    out = {}
+    for p in sorted(root.rglob("*")):
+        if p.is_file():
+            out[str(p.relative_to(root))] = (p.stat().st_size,
+                                             hashlib.sha256(p.read_bytes()).hexdigest())
+    return out
+
+
+class FakeInstall:
+    """A throwaway install: a git repo (two commits, two release tags), a build/ with one engine per config, the
+    shared stamp at the source before the update, and the configs naming those engines."""
+
+    def __init__(self, root: Path, models=("glm", "ds4")):
+        self.root = root
+        root.mkdir(parents=True)
+        sh(root, "init")
+        (root / "VERSION").write_text("1.0.0\n")
+        sh(root, "add", "VERSION")
+        sh(root, "commit", "-m", "1.0.0")
+        sh(root, "tag", "-a", "v1.0.0", "-m", "v1.0.0")
+        (root / "VERSION").write_text("1.0.1\n")          # (the "new code" a git pull brings)
+        sh(root, "commit", "-am", "1.0.1")
+        sh(root, "tag", "-a", "v1.0.1", "-m", "v1.0.1")
+        sh(root, "checkout", "-q", "v1.0.0")              # (the install sits at the older release)
+        self.build = root / "build"
+        self.build.mkdir()
+        self.nvcc = root / "nvcc"
+        self.nvcc.touch()
+        (root / "llama" / "ggml").mkdir(parents=True)
+        (root / "llama" / "ggml" / "CMakeLists.txt").touch()
+        self.exe = {"glm": self.build / "saguaro-glm", "ds4": self.build / "saguaro-ds4"}
+        for m in models:
+            self.exe[m].write_text(f"engine-{m}-before")
+        self.configs = {}
+        for m in models:
+            self.configs[m] = root / f"saguaro-{m}.json"
+            self.configs[m].write_text(json.dumps({"exe": str(self.exe[m]), "gpu": [0], "model_name": m}))
+        self.stamp = self.build / "MAYA-BUILD.json"
+        self.write_stamp({"src": "old", "archs": ["70"], "nvcc": str(self.nvcc), "gpu_ids": [0],
+                          "llama": str(root / "llama"),
+                          "targets": sorted(f"maya{'-ds4' if m == 'ds4' else ''}" for m in models)})
+
+    def write_stamp(self, meta):
+        self.stamp.write_text(json.dumps(meta, indent=1), encoding="utf-8")
+
+    def stamp_meta(self):
+        return json.loads(self.stamp.read_text(encoding="utf-8"))
+
+    def args(self, **over):
+        a = {"update": True, "ref": None, "config_paths": [], "configs_dir": None}
+        a.update(over)
+        return SimpleNamespace(**a)
+
+    def patches(self, built, fail=False, src="new"):
+        """saguaro.py's globals pointed at this install; cmake replaced (the build recorded, or failing)."""
+        def fake_steps(conf, build_cmd, env, bat, nvcc=None):
+            target = build_cmd[build_cmd.index("--target") + 1]
+            if fail:
+                return "compiling"                      # (a failed build: cmake_steps returns its output)
+            built.append(target)
+            name = {"maya": "saguaro-glm", "maya-ds4": "saguaro-ds4",
+                    "maya-mm3": "saguaro-mm3"}.get(target)
+            if name:
+                (self.build / name).write_text(f"engine-{target}-after")
+            return None
+
+        fakeS = SimpleNamespace(ARM=False, ENGINE_SOURCES=("src",), source_hash=lambda *_: src,
+                                arm_cpu_arch=lambda: None)
+        return [
+            patch.object(SG, "ROOT", self.root), patch.object(SG, "BUILD", self.build),
+            patch.object(SG, "STAMP", self.stamp), patch.object(SG, "VBUILD", self.root / "build-vision"),
+            patch.object(SG, "VSTAMP", self.root / "build-vision" / "MAYA-BUILD.json"),
+            patch.object(SG, "QFN_VBUILD", self.root / "build-vision-qfn"),
+            patch.object(SG, "QFN_VSTAMP", self.root / "build-vision-qfn" / "MAYA-BUILD.json"),
+            patch.object(SG, "EXE", self.exe["glm"]), patch.object(SG, "DS4_EXE", self.exe["ds4"]),
+            patch.object(SG, "MM3_EXE", self.build / "saguaro-mm3"),
+            patch.object(SG, "HY4_EXE", self.build / "saguaro-hy4"),
+            patch.object(SG, "IK2_EXE", self.build / "saguaro-ik2"),
+            patch.object(SG, "LING_EXE", self.build / "saguaro-ling"),
+            patch.object(SG, "S", fakeS),
+            patch.object(SG, "pick_cmake", return_value="cmake"),
+            patch.object(SG, "cached_generator", return_value=None),
+            patch.object(SG, "venv_tool", return_value=None),
+            patch.object(SG, "toolkit_root_defs", return_value=[]),
+            patch.object(SG, "cuda_lib_dirs", return_value=[]),
+            patch.object(SG, "cmake_steps", side_effect=fake_steps),
+        ]
+
+    def run_update(self, built, **over):
+        import contextlib
+        with contextlib.ExitStack() as stack:
+            for p in self.patches(built, **{k: v for k, v in over.items() if k in ("fail", "src")}):
+                stack.enter_context(p)
+            stack.enter_context(patch.object(SG, "say"))
+            stack.enter_context(patch.object(SG, "ok"))
+            stack.enter_context(patch.object(SG, "warn"))
+            rc = SG.do_update(self.args(**over))
+        return rc
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class UpdateOnAFakeInstall(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_update_moves_to_the_latest_release_and_rebuilds_both_engines(self):
+        inst = FakeInstall(self.tmp / "prod")
+        built = []
+        rc = inst.run_update(built)
+        self.assertEqual(rc, 0)
+        self.assertEqual(sorted(built), ["maya", "maya-ds4"])       # (both engines were the old source's)
+        self.assertEqual(head(inst.root), "v1.0.1")                 # (the default ref: the latest release tag)
+        self.assertEqual((inst.root / "VERSION").read_text().strip(), "1.0.1")
+        self.assertEqual(inst.stamp_meta()["src"], "new")
+        self.assertEqual(sorted(inst.stamp_meta()["targets"]), ["maya", "maya-ds4"])
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-maya-after")
+        self.assertEqual(inst.exe["ds4"].read_text(), "engine-maya-ds4-after")
+        self.assertFalse(list(inst.build.glob("*.update-prev")))    # (no backup left behind)
+
+    def test_a_second_update_builds_nothing(self):
+        inst = FakeInstall(self.tmp / "prod")
+        built = []
+        inst.run_update(built)
+        built2 = []
+        rc = inst.run_update(built2)
+        self.assertEqual((rc, built2), (0, []))                     # (the stamp says current: nothing to compile)
+
+    def test_only_the_stale_target_is_rebuilt(self):
+        inst = FakeInstall(self.tmp / "prod")
+        inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
+                          "llama": str(inst.root / "llama"), "targets": ["maya"]})   # (GLM's is current, DeepSeek's
+        built = []                                                          #  was never compiled from this source)
+        rc = inst.run_update(built)
+        self.assertEqual((rc, built), (0, ["maya-ds4"]))
+        self.assertEqual(sorted(inst.stamp_meta()["targets"]), ["maya", "maya-ds4"])
+
+    def test_a_failed_build_keeps_the_previous_engine(self):
+        inst = FakeInstall(self.tmp / "prod")
+        built = []
+        rc = inst.run_update(built, fail=True)
+        self.assertEqual(rc, 1)                                      # (non-zero: the update did not happen)
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertEqual(inst.exe["ds4"].read_text(), "engine-ds4-before")
+        self.assertEqual(inst.stamp_meta()["src"], "old")            # (the stamp still names what IS built)
+        self.assertFalse(list(inst.build.glob("*.update-prev")))
+
+    def test_configs_a_supervisor_names_are_rebuilt_too(self):
+        inst = FakeInstall(self.tmp / "prod")
+        elsewhere = self.tmp / "swap-configs"                        # (llama-swap's own folder of configs)
+        elsewhere.mkdir()
+        (elsewhere / "saguaro-mm3.json").write_text(json.dumps(
+            {"exe": str(inst.build / "saguaro-mm3"), "gpu": [0], "model_name": "minimax"}))
+        inst.build.joinpath("saguaro-mm3").write_text("engine-mm3-before")
+        inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(inst.nvcc), "gpu_ids": [0],
+                          "llama": str(inst.root / "llama"), "targets": ["maya", "maya-ds4"]})
+        built = []
+        rc = inst.run_update(built, config_paths=[elsewhere / "saguaro-mm3.json"], configs_dir=elsewhere)
+        self.assertEqual(rc, 0)
+        self.assertEqual(built, ["maya-mm3"])                       # (only the named config was stale; the named
+        self.assertEqual((inst.build / "saguaro-mm3").read_text(), "engine-maya-mm3-after")   #  twice: --config
+                                                                       #  and --configs-dir name it once)
+
+    def test_a_ref_can_be_named(self):
+        inst = FakeInstall(self.tmp / "prod")
+        built = []
+        rc = inst.run_update(built, ref="v1.0.0")
+        self.assertEqual(rc, 0)
+        self.assertEqual((inst.root / "VERSION").read_text().strip(), "1.0.0")   # (stayed at the older release)
+        self.assertEqual(sorted(built), ["maya", "maya-ds4"])         # (the engines are still rebuilt: their
+                                                                       #  source moved past the stamp either way)
+
+    def test_a_dirty_folder_is_refused(self):
+        inst = FakeInstall(self.tmp / "prod")
+        (inst.root / "VERSION").write_text("mine\n")
+        built = []
+        with self.assertRaises(SystemExit):
+            inst.run_update(built)
+        self.assertEqual(built, [])
+        self.assertEqual(head(inst.root), "v1.0.0")
+
+    def hip_install(self, inst):
+        """(H1: an AMD / Mac / Intel install - the stamp and the engines live in build-hip/, not build/: a config
+        naming them must be checked and rebuilt against that folder.)"""
+        hip = inst.root / "build-hip"
+        hip.mkdir()
+        (self.tmp / "rocm").mkdir()
+        hexe = hip / "saguaro-glm"
+        hexe.write_text("engine-glm-before")
+        hstamp = hip / "MAYA-BUILD.json"
+        hstamp.write_text(json.dumps({"src": "old", "archs": ["gfx906"], "rocm": str(self.tmp / "rocm"),
+                                      "llama": str(inst.root / "llama"), "targets": ["maya"]}))
+        inst.configs["glm"].write_text(json.dumps({"exe": str(hexe), "backend": "hip", "gpu": [0],
+                                                   "model_name": "glm"}))
+        return hip, hexe, hstamp
+
+    def test_a_hip_config_is_rebuilt_in_its_own_build_folder(self):
+        """(H1: without selecting the config's backend first, do_update read build/'s stamp - absent on a HIP host -
+        and every config was "already up to date" with nothing checked and nothing rebuilt, silently.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        hip, hexe, hstamp = self.hip_install(inst)
+        built = []
+
+        def fake_compile_hip(pc, llama, src, soft=False, target="maya"):
+            built.append(target)
+            hexe.write_text("engine-maya-after")
+            hstamp.write_text(json.dumps({"src": src, "archs": pc["archs"], "rocm": pc["rocm"],
+                                          "llama": str(llama), "targets": [target]}))
+
+        with patch.object(SG, "hip_clang", return_value=str(self.tmp / "rocm" / "bin" / "hipcc")), \
+                patch.object(SG, "compile_engine_hip", side_effect=fake_compile_hip):
+            rc = inst.run_update(built)
+        self.assertEqual(rc, 0)
+        self.assertEqual(built, ["maya"])                              # (the HIP engine was compiled ...)
+        self.assertEqual(hexe.read_text(), "engine-maya-after")
+        self.assertEqual(json.loads(hstamp.read_text())["src"], "new")
+        self.assertEqual(inst.stamp_meta()["src"], "old")              #  ... from build-hip's stamp: build/'s is
+        self.assertFalse(list(hip.glob("*.update-prev")))              #  untouched and no backup is left behind)
+
+    def test_a_hip_config_whose_build_fails_restores_its_own_build_folder(self):
+        """(H1's rollback half: a failed HIP build keeps the engine and the stamp from before - both from
+        build-hip/, the folder this config's engine is in.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        hip, hexe, hstamp = self.hip_install(inst)
+        built = []
+        with patch.object(SG, "hip_clang", return_value=str(self.tmp / "rocm" / "bin" / "hipcc")), \
+                patch.object(SG, "compile_engine_hip", side_effect=SystemExit(1)):
+            rc = inst.run_update(built)
+        self.assertEqual(rc, 1)
+        self.assertEqual(built, [])
+        self.assertEqual(hexe.read_text(), "engine-glm-before")        # (the engine from before is back in place)
+        self.assertEqual(json.loads(hstamp.read_text())["src"], "old") # (and build-hip's stamp went back with it)
+        self.assertEqual(inst.stamp_meta()["src"], "old")              # (build/'s was never touched)
+        self.assertFalse(list(hip.glob("*.update-prev")))
+        self.assertFalse(list(inst.build.glob("*.update-prev")))
+
+    def test_a_config_whose_engine_is_not_one_of_this_versions_says_so(self):
+        """(M1: a config naming an engine built elsewhere - a custom path, or a target this saguaro version does
+        not know - cannot be checked or rebuilt here: the run says so instead of "already up to date" in silence.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        other = self.tmp / "elsewhere" / "saguaro-glm"
+        other.parent.mkdir()
+        other.write_text("engine-before")
+        cfg = json.loads(inst.configs["glm"].read_text())
+        cfg["exe"] = str(other)
+        inst.configs["glm"].write_text(json.dumps(cfg))
+        rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(other.read_text(), "engine-before")   # (untouched: there is nothing here to check or rebuild)
+        self.assertTrue(any("elsewhere" in w for w in warns), warns)
+        # (the review's L1: no "already up to date" after it - the config is said as not checked, not counted current)
+        self.assertFalse(any("already up to date" in x for x in oks), oks)
+        self.assertTrue(any("saguaro-glm.json: engine not checked" in w for w in warns), warns)
+        self.assertTrue(any("0/1 configs current" in x for x in oks), oks)
+
+    def test_no_build_stamp_says_not_checked(self):
+        """(The review's L2: an engine whose build stamp is gone has nothing to be compared with - the run says so
+        instead of "already up to date", rc 0, the engine untouched.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        inst.stamp.unlink()
+        rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertFalse(any("already up to date" in x for x in oks), oks)
+        self.assertTrue(any("engine not checked (no build stamp" in w for w in warns), warns)
+
+    @staticmethod
+    def update_said(inst):
+        import contextlib
+        warns, oks = [], []
+        with contextlib.ExitStack() as stack:
+            for p in inst.patches([]):
+                stack.enter_context(p)
+            stack.enter_context(patch.object(SG, "say"))
+            stack.enter_context(patch.object(SG, "ok", side_effect=oks.append))
+            stack.enter_context(patch.object(SG, "warn", side_effect=warns.append))
+            rc = SG.do_update(inst.args())
+        return rc, warns, oks
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class UpdateWithAPictureReader(unittest.TestCase):
+    """--update for a config that has a picture reader: the reader's build is part of the run - one that does not
+    compile fails it, as the engine's does (docs/SETUP.md promises the exit code, M1) - and a reader that dies
+    mid-build leaves the engine it was built with: engine, stamp and reader stay one consistent state (H2: the old
+    code rolled the engine back under a stamp that said the new source was built, and the install was stale
+    silently, for ever)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        self.vexe = self.inst.root / "build-vision" / "bin" / "vision-glm"
+        self.vexe.parent.mkdir(parents=True)
+        self.vexe.write_text("reader-before")
+        cfg = json.loads(self.inst.configs["glm"].read_text())
+        cfg["vision"] = {"exe": str(self.vexe)}
+        self.inst.configs["glm"].write_text(json.dumps(cfg))
+
+    def test_a_reader_that_dies_mid_build_keeps_the_engine_it_was_built_with(self):
+        built = []
+        with patch.object(SG, "compile_vision", side_effect=KeyError("rocm")):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)                                             # (the run fails: the reader is not current)
+        self.assertEqual(built, ["maya"])                                   # (the engine was built ...)
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   # (... and stays - rolling it back
+        self.assertEqual(self.inst.stamp_meta()["src"], "new")              #  under the new stamp is the stale-for-
+        self.assertEqual(self.vexe.read_text(), "reader-before")            #  ever state H2 was; M2: the reader
+        self.assertFalse(list(self.inst.root.rglob("*.update-prev")))       #  from before is back, no backup left)
+
+    def test_the_update_after_a_failed_reader_build_rebuilds_no_engine(self):
+        built = []
+        with patch.object(SG, "compile_vision", side_effect=KeyError("rocm")):
+            self.inst.run_update(built)
+        built2 = []
+        with patch.object(SG, "compile_vision", return_value=True):
+            rc = self.inst.run_update(built2)
+        self.assertEqual((rc, built2), (0, []))                             # (the engine is current - the stamp says
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   #  so; only the reader retries)
+
+    def test_a_reader_that_does_not_compile_fails_the_run(self):
+        built = []
+        with patch.object(SG, "compile_vision", return_value=False):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)                                             # (M1: a failed build exits non-zero, as
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   #  the engine's does)
+        self.assertEqual(self.inst.stamp_meta()["src"], "new")
+        self.assertEqual(self.vexe.read_text(), "reader-before")
+
+    def test_a_failed_engine_build_puts_the_stamp_back_with_the_engine(self):
+        """(H2's other half: whatever stops the engine build, the stamp goes back with the engine - the install is
+        never left with a stamp that says the new source is built over an engine that is not.)"""
+        def writes_a_stamp_then_dies(*args, **kwargs):
+            self.inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(self.inst.nvcc), "gpu_ids": [0],
+                                   "llama": str(self.inst.root / "llama"), "targets": ["maya"]})
+            raise SystemExit(1)
+        built = []
+        with patch.object(SG, "compile_engine", side_effect=writes_a_stamp_then_dies):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertEqual(self.inst.stamp_meta()["src"], "old")              # (the stamp from before, with the engine)
+        self.assertEqual(self.vexe.read_text(), "reader-before")
+        self.assertFalse(list(self.inst.root.rglob("*.update-prev")))
+
+
+class VisionRefresh(unittest.TestCase):
+    """--update's picture-reader half (refresh_vision): the compile it runs gets what that compile asks for - the
+    engine stamp's ROCm root and bin on an AMD box, where the vision build's hip_toolchain reads them (without the
+    root in pc, a Windows HIP install died with a KeyError on every --update that had a picture reader, #345)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.build = self.tmp / "build"
+        self.build.mkdir()
+        (self.tmp / "llama" / "ggml").mkdir(parents=True)
+        (self.tmp / "llama" / "ggml" / "CMakeLists.txt").touch()
+        (self.tmp / "rocm" / "llvm" / "bin").mkdir(parents=True)
+        self.vexe = self.tmp / "build-vision" / "bin" / "vision-glm"
+        self.vexe.parent.mkdir(parents=True)
+        self.vexe.write_text("reader-before")
+
+    def refresh(self, cfg, meta, vmeta=None):
+        """refresh_vision with nothing built and the compile's pc captured (vmeta: the reader's own stamp, if any)."""
+        import contextlib
+        captured = []
+        fakeS = SimpleNamespace(source_hash=lambda *_: "new")
+        qfn = Path(str(cfg["vision"]["exe"])).name.startswith("vision-qfn")
+        vstamp = self.tmp / ("build-vision-qfn" if qfn else "build-vision") / "MAYA-BUILD.json"
+        if vmeta is not None:
+            vstamp.parent.mkdir(parents=True, exist_ok=True)
+            vstamp.write_text(json.dumps(vmeta), encoding="utf-8")
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "VBUILD", self.tmp / "build-vision"),
+                      patch.object(SG, "VSTAMP", self.tmp / "build-vision" / "MAYA-BUILD.json"),
+                      patch.object(SG, "QFN_VBUILD", self.tmp / "build-vision-qfn"),
+                      patch.object(SG, "QFN_VSTAMP", self.tmp / "build-vision-qfn" / "MAYA-BUILD.json"),
+                      patch.object(SG, "S", fakeS),
+                      patch.object(SG, "compile_vision",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "compile_vision_qfn",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+            SG.refresh_vision(cfg)
+        return captured
+
+    def test_a_hip_config_gives_the_vision_build_the_roots_from_the_engine_stamp(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)                        # (the stale reader was compiled ...)
+        self.assertEqual(captured[0]["backend"], "hip")
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))   #  ... with what its HIP build asks for
+
+    def test_a_qfn_reader_gets_the_same(self):
+        qfn = self.tmp / "build-vision-qfn" / "bin" / "vision-qfn"
+        qfn.parent.mkdir(parents=True)
+        qfn.write_text("reader-before")
+        captured = self.refresh({"exe": str(self.build / "saguaro-qfn"), "backend": "hip",
+                                 "vision": {"exe": str(qfn)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))
+
+    def test_a_cuda_config_needs_no_rocm(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "cuda", "nvcc": "/usr/local/cuda/bin/nvcc", "archs": ["75"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("rocm", captured[0])
+
+    def test_a_reader_whose_stamp_misses_the_current_archs_is_compiled_again(self):
+        """(L3: --update's currency rule is the start's one now - a stamp from this source but for other archs is
+        stale, as vision_encoder_ready / qfn_vision_reader have always read it.)"""
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx1030"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "archs": ["gfx906"]})
+        self.assertEqual(len(captured), 1)
+
+    def test_a_qfn_reader_whose_stamp_names_another_backend_is_compiled_again(self):
+        qfn = self.tmp / "build-vision-qfn" / "bin" / "vision-qfn"
+        qfn.parent.mkdir(parents=True)
+        qfn.write_text("reader-before")
+        captured = self.refresh({"exe": str(self.build / "saguaro-qfn"), "backend": "hip",
+                                 "vision": {"exe": str(qfn)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "backend": "cuda", "archs": ["gfx906"]})
+        self.assertEqual(len(captured), 1)
+
+    def test_a_current_reader_is_left_alone(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "archs": ["gfx906", "gfx1030"]})
+        self.assertEqual(captured, [])
+
+
+def head(root: Path) -> str:
+    """What the checkout is at, by tag when it names one (v1.0.1), else the short sha."""
+    r = subprocess.run(["git", "-C", str(root), "describe", "--tags", "--exact-match", "HEAD"],
+                       capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else \
+        subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                       capture_output=True, text=True).stdout.strip()
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class TwoInstalls(unittest.TestCase):
+    """The owner's rule (12-04): a second install side by side (/opt/llm/saguaro-beta) has its own configs, build
+    dirs and state and never touches the production install's - and the other way round."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+
+    def test_each_update_touches_only_its_own_install(self):
+        prod = FakeInstall(self.tmp / "prod", models=("glm",))
+        beta = FakeInstall(self.tmp / "beta", models=("glm",))
+        beta.exe["glm"].write_text("beta-engine-before")
+        built = []
+        self.assertEqual(prod.run_update(built), 0)
+        prod_after = tree_snapshot(prod.root)
+        self.assertEqual(built, ["maya"])
+        built2 = []
+        self.assertEqual(beta.run_update(built2), 0)
+        self.assertEqual(built2, ["maya"])
+        self.assertEqual(tree_snapshot(prod.root), prod_after)      # (the beta update left production exactly as
+        self.assertEqual((beta.root / "VERSION").read_text().strip(), "1.0.1")   #  its own update had it)
+        self.assertEqual((prod.root / "VERSION").read_text().strip(), "1.0.1")
+        self.assertEqual(beta.exe["glm"].read_text(), "engine-maya-after")
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class CheckoutRef(unittest.TestCase):
+    """--ref goes with --setup too (the owner's rule, 12-04: a beta / development branch sets up exactly like a
+    release): the checkout moves to the ref first, then the normal setup runs."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inst = FakeInstall(self.tmp / "prod")
+
+    def test_checkout_ref_moves_and_names_the_ref(self):
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("v1.0.1")
+        self.assertEqual(ref, "v1.0.1")
+        self.assertEqual(head(self.inst.root), "v1.0.1")
+        self.assertEqual((self.inst.root / "VERSION").read_text().strip(), "1.0.1")
+
+    def test_the_default_ref_is_the_latest_release_tag(self):
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), patch.object(SG, "ok"):
+            self.assertEqual(SG.checkout_ref(None), "v1.0.1")
+
+    def test_a_dirty_folder_is_refused(self):
+        (self.inst.root / "VERSION").write_text("mine\n")
+        with patch.object(SG, "ROOT", self.inst.root), patch.object(SG, "say"), \
+                patch.object(SG, "fail", side_effect=SystemExit) as f:
+            with self.assertRaises(SystemExit):
+                SG.checkout_ref(None)
+        self.assertIn("changed by hand", f.call_args.args[0])
+
+    def work_and_clone(self):
+        """A clone of a repo whose origin can move ahead of it: work/ is origin, clone/ the install."""
+        work = self.tmp / "work"
+        sh(self.tmp, "init", "work")
+        (work / "VERSION").write_text("1.0.0\n")
+        sh(work, "add", "VERSION")
+        sh(work, "commit", "-m", "1.0.0")
+        sh(self.tmp, "clone", str(work.resolve()), "clone")
+        return work, self.tmp / "clone"
+
+    def test_a_local_branch_moves_to_its_remote_tip(self):
+        """(H2: the normal state of a host that tracks a branch - git fetch updates the remote-tracking ref, never
+        the local branch, so a bare `git checkout <branch>` is a no-op: the run printed a version move and rebuilt
+        engines from the old source, silently.  The branch moves to origin's tip now.)"""
+        work, prod = self.work_and_clone()
+        (work / "VERSION").write_text("1.0.1\n")
+        sh(work, "commit", "-am", "1.0.1")                  # (origin moves ahead of the clone's local main)
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("main")
+        self.assertEqual(ref, "main")
+        tip = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+        at = subprocess.run(["git", "-C", str(prod), "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+        self.assertEqual(at, tip)                           # (HEAD ends at origin's tip, not where it sat)
+        self.assertEqual((prod / "VERSION").read_text().strip(), "1.0.1")
+
+    def test_a_local_branch_with_commits_of_its_own_is_refused_not_left_silently(self):
+        """(H2's other half: the branch cannot fast-forward - local commits and origin's moved apart.  The old
+        code left HEAD where it was with a success exit; now the run refuses, as the dashboard's Update does.)"""
+        work, prod = self.work_and_clone()
+        (work / "VERSION").write_text("1.0.1\n")
+        sh(work, "commit", "-am", "1.0.1")
+        (prod / "VERSION").write_text("mine\n")
+        sh(prod, "commit", "-am", "mine")
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"), \
+                patch.object(SG, "fail", side_effect=SystemExit) as f:
+            with self.assertRaises(SystemExit):
+                SG.checkout_ref("main")
+        self.assertIn("can't move straight", f.call_args.args[0])
+
+    def test_a_branch_only_here_stays_where_it_is(self):
+        """(A local branch origin does not know has nothing to move to: checked out as before, no refusal.)"""
+        _, prod = self.work_and_clone()
+        sh(prod, "checkout", "-q", "-b", "topic")
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("topic")
+        self.assertEqual(ref, "topic")
+        self.assertEqual(head(prod), head(self.tmp / "work"))
+
+
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class LatestReleaseTag(unittest.TestCase):
+    """latest_release_tag compares by numbers, not text (L10): v1.10.0 is newer than v1.9.3 (text would pick
+    v1.9.3, and a v1.9.10 would sort under v1.9.3), and a tag that is not a version is ignored."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        sh(repo, "init")
+        (repo / "VERSION").write_text("1.0.0\n")
+        sh(repo, "add", "VERSION")
+        sh(repo, "commit", "-m", "1.0.0")
+        for t in ("v1.9.3", "v1.9.10", "v1.10.0", "v1.2.0", "not-a-version"):
+            sh(repo, "tag", "-a", t, "-m", t)
+        self.repo = repo
+
+    def test_the_highest_version_wins_not_the_last_in_text(self):
+        self.assertEqual(SG.latest_release_tag(self.repo), "v1.10.0")
+
+    def test_a_repository_without_a_release_tag_has_none(self):
+        (self.tmp / "bare").mkdir()
+        sh(self.tmp / "bare", "init")
+        (self.tmp / "bare" / "VERSION").write_text("1.0.0\n")
+        sh(self.tmp / "bare", "add", "VERSION")
+        sh(self.tmp / "bare", "commit", "-m", "1.0.0")
+        self.assertIsNone(SG.latest_release_tag(self.tmp / "bare"))
+
+
+class ServerStaleWarning(unittest.TestCase):
+    """U1 step 2: the warning a supervised start prints (and the dashboard's About shows) is engine_stale_note's -
+    the config's engine's build stamp against the folder's source - and serve/server.py wires it into the start and
+    into /health."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.build = self.tmp / "build"
+        self.build.mkdir()
+        (self.tmp / "src").mkdir()
+        (self.tmp / "src" / "engine.cpp").write_text("int main() {}\n")
+        import setup as S
+        self._root, self._sources = S.ROOT, S.ENGINE_SOURCES
+        S.ROOT, S.ENGINE_SOURCES = self.tmp, ("src",)
+        self.addCleanup(self._restore, S)
+        self.S = S
+
+    def _restore(self, S):
+        S.ROOT, S.ENGINE_SOURCES = self._root, self._sources
+
+    def note(self, stamp_src, cfg=None, backend="cuda"):
+        if stamp_src is not None:
+            (self.build / "MAYA-BUILD.json").write_text(json.dumps({"src": stamp_src}), encoding="utf-8")
+        from serve import update as U
+        return U.engine_stale_note(self.tmp, cfg if cfg is not None else {"exe": str(self.build / "saguaro-glm"),
+                                                                          "backend": backend})
+
+    def test_a_changed_source_says_the_command(self):
+        note = self.note("0123456789abcdef")
+        self.assertIsNotNone(note)
+        self.assertIn("--update", note)
+        self.assertIn("0123456789abcdef", note)
+
+    def test_a_matching_stamp_says_nothing(self):
+        self.assertIsNone(self.note(self.S.source_hash(self.S.ENGINE_SOURCES)))
+
+    def test_no_stamp_nothing_to_compare(self):
+        self.assertIsNone(self.note(None))
+
+    def test_the_backend_picks_the_build_folder(self):
+        (self.tmp / "build-hip").mkdir()
+        (self.tmp / "build-hip" / "MAYA-BUILD.json").write_text(json.dumps({"src": "gone"}), encoding="utf-8")
+        self.assertIsNotNone(self.note(None, backend="hip"))         # (HIP's stamp lives in build-hip/)
+
+    def test_server_py_prints_it_under_a_supervisor_and_says_it_in_health(self):
+        src = (ROOT / "serve" / "server.py").read_text(encoding="utf-8")
+        self.assertIn("engine_stale_note", src)                      # (the one function the note comes from)
+        self.assertIn("svc.engine_stale = engine_stale_note(ROOT, cfg)", src)
+        self.assertIn("ENGINE STALE", src)                           # (the loud line, under a supervisor only)
+        self.assertIn('"engine_stale": svc.engine_stale', src)       # (/health carries it to the dashboard)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -87,7 +87,7 @@ class StartingSwitch(unittest.TestCase):
 
     def test_a_plain_start_keeps_the_bare_loading_error_on_the_chat_routes(self):
         self.open()
-        s, _, b = req(self.base, "POST", "/v1/chat/completions", {"model": "m", "messages": []})
+        s, _, b = req(self.base, "POST", "/v1/chat/completions", {"model": "Switch Fake 9B", "messages": []})
         self.assertEqual((s, json.loads(b)), (503, {"error": "the model is loading"}))
 
     def test_the_page_and_the_other_routes_are_unchanged(self):
@@ -152,14 +152,14 @@ class SwitchStart(unittest.TestCase):
         self.assertEqual((s, json.loads(b)["data"][0]["id"], json.loads(b)["data"][0]["status"]["value"]),
                          (200, "Switch Fake 9B", "loading"))
         s, hd, b = req(base, "POST", "/v1/chat/completions",
-                       {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+                       {"model": "Switch Fake 9B", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual((s, hd.get("Retry-After"), json.loads(b)["loading"]),
                          (503, "5", "Switch Fake 9B"))            # (the chat API answers, and says what it waits for)
         self.wait_health(base, lambda c, b: c == 200)             # (the hand-over on the same port)
         s, _, b = req(base, "GET", "/v1/models")
         self.assertEqual((s, json.loads(b)["data"][0]["status"]["value"]), (200, "loaded"))
         s, _, b = req(base, "POST", "/v1/chat/completions",
-                      {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+                      {"model": "Switch Fake 9B", "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
         self.assertIn("mock engine", json.loads(b)["choices"][0]["message"]["content"])
         p.send_signal(15)

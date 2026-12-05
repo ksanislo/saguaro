@@ -73,6 +73,17 @@ def mm3_cfg(d: Path, name="maya-mm3.json", drafter=True, vision=True) -> Path:
     return p
 
 
+def ling_cfg(d: Path, name="maya-ling.json") -> Path:
+    """Ling-3.2-air's config as saguaro.py's write_config_ling writes it (one GPU, the engine's defaults)."""
+    cfg = {"exe": "/b/saguaro-ling", "args": ["--model", str(d / "Ling-3.2-air-Maya-S.gguf"),
+                                              "--max-context", "32768", "--drafting", "auto"],
+           "model_name": "ling-3.2-air", "gpu": [0], "port": 8080,
+           "installer": {"family": "ling", "written": "2026-12-05 09:00"}}
+    p = d / name
+    p.write_text(json.dumps(cfg, indent=1))
+    return p
+
+
 QFN_SHARD = "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
 
 
@@ -536,6 +547,20 @@ class Settings(unittest.TestCase):
         with mock.patch.object(M, "machine_gpus", return_value=[]):
             out = M.listing(self.d, None)
         self.assertEqual([m["file"] for m in out["models"]], [g.name])
+
+    def test_ling_answers_at_once_up_to_thirty_two(self):
+        """p2-concurrency-above-8: Ling's engine has no fixed conversation count of its own (its conversations are
+        a vector sized by --parallel) - the card's memory is the limit and the setup refuses a number the card does
+        not back - so the page offers what the command line offers, 1 to 32; the other engines' menus stop at their
+        engines' own 8 (their branches' tests pin those)."""
+        cfg = M.read(ling_cfg(self.d))
+        new = M.apply(cfg, {"parallel": 16})
+        self.assertEqual(M.flag(new["args"], "--parallel"), "16")
+        self.assertEqual(M.settings_of(new)["parallel"], 16)
+        self.assertEqual(M.flag(M.apply(new, {"parallel": 1})["args"], "--parallel"), "1")
+        for bad in ({"parallel": 33}, {"parallel": 0}, {"parallel": "lots"}):
+            with self.assertRaises(ValueError, msg=bad):
+                M.apply(cfg, bad)
 
 
 class QfnTurbo(unittest.TestCase):

@@ -52,6 +52,7 @@ td.log
 /maya-report.txt
 /maya-bench.txt
 /saguaro-report.txt
+/saguaro-bench.json
 /saguaro-bench.txt
 /saguaro-bench.log
 /saguaro-bench-results.txt

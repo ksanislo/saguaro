@@ -96,6 +96,14 @@ def token_of(line: str, multi: bool):
         return None
 
 
+def _isnum(x) -> bool:
+    try:
+        float(x)
+        return True
+    except ValueError:
+        return False
+
+
 def parse_done(f) -> dict:
     """DONE <produced> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafted> <reused> ... (every
     engine's serve contract); missing trailing fields read as 0."""
@@ -329,13 +337,97 @@ def desktop_app(name: str) -> bool:
     return bool(parts) and (parts[-1] in DESKTOP_APPS or "windows" in parts[:-1])
 
 
-def proc_said(pid: str, mib: str, container: bool = True) -> str:
+# (issue #3: inside a container - an unprivileged LXC, Docker, Podman - nvidia-smi names GPU processes by the
+#  HOST's pid, so every one of them looks "outside this container", our own Saguaro server included.  The quiet
+#  check detects the container, says the pid is a host pid that may be Saguaro itself, and recognises our own
+#  server when one runs here and the card's in-use memory is (near) all that process's.)
+ENGINE_NAME = re.compile(r"(?:^|/)(?:saguaro-[a-z0-9_-]+|maya-metal)(?:\.exe)?$", re.I)
+VRAM_MATCH_MIB = 2048      # (a compute app's MiB and the card's total in-use MiB this close apart: the app holds
+                           #  (near) all the card - the candidate for "our own server", not a stranger beside it)
+_CONTAINER = None          # (in_container()'s answer, decided once)
+
+
+def _detect_container() -> bool:
+    """The container checks one by one: Podman's /run/.containerenv, Docker's /.dockerenv, systemd's $container in
+    pid 1's environment, a cgroup path naming docker/lxc/kubepods/containerd/libpod, and systemd-detect-virt -c
+    (which also catches LXC).  Any hit says container; none, or no way to look, says not."""
+    for p in ("/run/.containerenv", "/.dockerenv"):
+        try:
+            if Path(p).exists():
+                return True
+        except OSError:
+            pass
+    try:
+        if b"container=" in Path("/proc/1/environ").read_bytes():
+            return True
+    except OSError:
+        pass
+    try:
+        if re.search(r"docker|lxc|kubepods|containerd|libpod",
+                     Path("/proc/self/cgroup").read_text(errors="replace")):
+            return True
+    except OSError:
+        pass
+    virt = _out(["systemd-detect-virt", "-c"], timeout=5).strip().lower()
+    return bool(virt) and virt not in ("none", "no")
+
+
+def in_container() -> bool:
+    """Are we inside a container (Docker, Podman, LXC, ...)?  nvidia-smi then reports the HOST's pids, and a GPU
+    process this system cannot see may well be our own Saguaro server (issue #3).  Decided once, kept."""
+    global _CONTAINER
+    if _CONTAINER is None:
+        _CONTAINER = _detect_container()
+    return _CONTAINER
+
+
+def saguaro_here() -> bool:
+    """A Saguaro server or engine runs on this system right now (a psutil look at the cmdlines: 'serve.server', or
+    one of our engine binaries - saguaro-qfn, saguaro-glm, maya-metal, ...).  Inside a container nvidia-smi lists
+    GPU processes by host pid and names none of them, so this is how the quiet check can tell 'that pid may be
+    ours' from a stranger's.  False without psutil, or when the scan fails."""
+    try:
+        import psutil
+    except ImportError:
+        return False
+    me = os.getpid()
+    try:
+        procs = psutil.process_iter(["cmdline"])
+    except Exception:                                    # noqa: BLE001 - psutil's own idea of a failed scan
+        return False
+    for p in procs:
+        try:
+            if p.pid == me:
+                continue
+            cmd = p.info.get("cmdline") or []
+        except Exception:                                # noqa: BLE001 - a process ended under the scan
+            continue
+        if not cmd:
+            continue
+        if any("serve.server" in c for c in cmd) or any(ENGINE_NAME.search(c) for c in cmd):
+            return True
+    return False
+
+
+def vram_matches(mib: str, used) -> bool:
+    """nvidia-smi's per-process MiB and the card's total in-use MiB within VRAM_MATCH_MIB of each other: the
+    process holds (near) all the card's memory - the figure that makes 'our own server' a fair claim."""
+    num = re.match(r"(\d+)", (mib or "").strip())
+    if not num or used is None:
+        return False
+    return abs(int(num.group(1)) - used) <= VRAM_MATCH_MIB
+
+
+def proc_said(pid: str, mib: str, container: bool = True, ours: bool = False) -> str:
     """An nvidia-smi compute-app row whose process name says nothing - "[Not Found]" is what nvidia-smi prints
     inside a container, where the pid belongs to the host's pid namespace (issue #1 item 6: 'GPU 1 is in use
     (pid 255188 [Not Found])' left the reporter guessing at their own 148 MiB idle ComfyUI).  A pid that IS
     visible here gets its own name from /proc/<pid>/comm; one that is not says where it lives, with nvidia-smi's
-    memory figure.  container=False (the Windows caller: no pid namespaces, no /proc there) keeps the line to
-    the bare pid and figure without the container's words."""
+    memory figure.  Inside a container the pid is a host pid whoever owns it (issue #3: the pid the check called
+    "outside this container" was the reporter's own Saguaro server in the same LXC), so the words say that - and
+    'our own Saguaro server' when the caller matched the process to one running here (ours).  container=False
+    (the Windows caller: no pid namespaces, no /proc there) keeps the line to the bare pid and figure without
+    the container's words."""
     try:
         comm = Path(f"/proc/{pid}/comm").read_text(errors="replace").strip()
     except (OSError, ValueError):        # no /proc (Windows), a gone process, an odd pid string
@@ -344,15 +436,28 @@ def proc_said(pid: str, mib: str, container: bool = True) -> str:
         return f"pid {pid} {comm}"
     num = re.match(r"(\d+)", mib.strip()) if mib else None
     tail = f", {num.group(1)} MiB in use" if num else ""
-    return f"pid {pid}{tail}" if not container else f"a process outside this container, pid {pid}{tail}"
+    if not container:
+        return f"pid {pid}{tail}"
+    if in_container():
+        who = "a host pid: our own Saguaro server" if ours else "a host pid: inside a container this may be Saguaro itself"
+        return f"pid {pid} ({who}{tail})"
+    return f"a process outside this container, pid {pid}{tail}"
 
 
 def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) -> list:
     """nvidia-smi's compute apps (gpu index,pid,name[,MiB]) and readings (index,utilization %[,MiB in use]) ->
     [(index, why)] of our GPUs (ours: index list, or None for all) another program uses.  Linux: any compute app
-    counts.  Windows: that list holds every program that draws a window, so only one with a memory figure that is
-    not the desktop's counts - and the GPU's own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
+    counts; one whose name says nothing inside a container is said as the host pid it is, and as our own Saguaro
+    server when one runs here and the card's in-use memory matches it (issue #3).  Windows: that list holds every
+    program that draws a window, so only one with a memory figure that is not the desktop's counts - and the GPU's
+    own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
     out, drawing = [], {}
+    mem = {}                                        # (the card's total in-use MiB per GPU index, from the readings)
+    for row in util_csv.splitlines():
+        f = [x.strip() for x in row.split(",")]
+        if len(f) > 2 and f[0].isdigit() and re.match(r"\d", f[2]):
+            mem[int(f[0])] = int(f[2])
+    found_here = None                               # (saguaro_here(), looked up once, only if a row needs it)
     for row in apps_csv.splitlines():
         f = [x.strip() for x in row.split(",")]
         if len(f) >= 3 and f[0].isdigit() and (ours is None or int(f[0]) in ours):
@@ -362,7 +467,11 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
                     drawing.setdefault(int(f[0]), []).append(name)
                 continue
             if name.lower() in ("[not found]", "[n/a]", "unknown", ""):     # (#1 item 6: name the process anyway)
-                out.append((int(f[0]), proc_said(f[1], f[3] if len(f) > 3 else "", container=not windows)))
+                mib = f[3] if len(f) > 3 else ""
+                if found_here is None:
+                    found_here = not windows and in_container() and saguaro_here()
+                out.append((int(f[0]), proc_said(f[1], mib, container=not windows,
+                                                 ours=found_here and vram_matches(mib, mem.get(int(f[0]))))))
                 continue
             out.append((int(f[0]), f"pid {f[1]} {name}"))
     seen = {g for g, _ in out}
@@ -587,7 +696,10 @@ class Session:
         self.load_s = time.time() - self.t0
 
     def gen(self, ids, n_new):
-        """(DONE fields as a dict, the answer's tokens); raises on ERR."""
+        """(DONE fields as a dict, the answer's tokens); raises on ERR.  self.timing: this request's (sent, first
+        token, DONE) clocks - its turn record's times (bench_turn)."""
+        t_sent = time.time()
+        self.timing = (t_sent, None, None)
         self.p.stdin.write(gen_line(n_new, ids, self.multi))
         self.p.stdin.flush()
         toks = []
@@ -597,6 +709,8 @@ class Session:
                 raise RuntimeError(f"the engine stopped during the benchmark (its log: {self.log_path})")
             t = token_of(line, self.multi)
             if t is not None:
+                if not toks:
+                    self.timing = (t_sent, time.time(), None)
                 toks.append(t)
                 continue
             f = reply_fields(line, self.multi)
@@ -605,6 +719,7 @@ class Session:
                 continue                           #  saguaro-qfn, its STAT speed lines - they go to its stdout)
             if f[0] == "ERR":
                 raise RuntimeError("the engine refused a benchmark request: " + " ".join(f[1:]))
+            self.timing = (t_sent, self.timing[1], time.time())
             return parse_done(f), toks
 
     def close(self) -> float:
@@ -679,6 +794,7 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
     Returns the samples, the greedy tokens of every request (exactness), the several-at-once figures (or None)
     and the wall time of each phase."""
     ph = {}
+    turns = []                                           # (every measured request's turn record: saguaro-bench.json)
     s = Session(*start)
     ph["load"] = s.load_s
     say(f"  {label}loaded in {s.load_s:.0f} s")
@@ -693,6 +809,7 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
             d, tk = s.gen(ids, decode_tokens)
             answers.append(d)
             toks[f"decode {i + 1}"] = tk
+            turns.append(bench_turn(f"decode {i + 1}", d, s.timing, len(tk)))
             say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens)")
         ph["decode"] = time.time() - t
         t = time.time()
@@ -703,18 +820,47 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
                 reads[n].append(prompt_speed(d))
                 reused += d["reused"]
                 toks[f"prompt {n // 1024}K #{k + 1}"] = tk
+                turns.append(bench_turn(f"prompt {n // 1024}K #{k + 1}", d, s.timing, len(tk)))
                 say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({n} tokens)")
         ph["prompts"] = time.time() - t
         if par is not None:
             t = time.time()
-            par_runs = run_parallel(s, par, decode_tokens, cfg_places, say, label)
+            par_runs = run_parallel(s, par, decode_tokens, cfg_places, say, label, turns=turns)
             ph["several"] = time.time() - t
         lines = s.lines
     finally:
         ph["stop"] = s.close()
     lines = lines + s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     return {"answers": answers, "reads": reads, "tokens": toks, "phases": ph, "engine_lines": lines,
-            "reused": reused, "parallel": par_runs}
+            "reused": reused, "parallel": par_runs, "turns": turns}
+
+
+def _turn_record():
+    """serve/turn_record.py (the one turn-record schema the server's GET /metrics/turns uses too)."""
+    try:
+        from serve import turn_record
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from serve import turn_record
+    return turn_record
+
+
+def bench_turn(label: str, d: dict, timing, n_tokens: int | None = None, **kw) -> dict:
+    """One measured request as a turn record (schema 1, source "bench"): the engine's DONE figures (parse_done's
+    dict) and the bench's own clocks - timing = (sent, first token, DONE), time.time() seconds, None: not seen."""
+    TR = _turn_record()
+    sent, first, end = (tuple(timing or ()) + (None, None, None))[:3]
+    produced = d.get("produced")
+    offered = d.get("d_off")
+    return TR.record(source="bench", label=label, time=sent, end=end,
+                     prompt_tokens=d.get("prompt"), reused_tokens=d.get("reused"),
+                     read_tokens=max(0, (d.get("prompt") or 0) - (d.get("reused") or 0)) if d.get("prompt") else None,
+                     read_ms=d.get("prompt_ms"), first_token_ms=TR.ms_between(sent, first),
+                     generated_tokens=n_tokens if n_tokens is not None else produced,
+                     write_ms=TR.ms_between(first, end) if first else None,
+                     engine_generated=produced, engine_write_ms=d.get("decode_ms"),
+                     drafts_offered=offered, drafts_accepted=d.get("d_acc") if offered is not None else None,
+                     finish=kw.pop("finish", None) or d.get("finish") or None, **kw)
 
 
 # ------------------------------------------------------------------------------------------------ several at once
@@ -755,7 +901,7 @@ def _par_line(s) -> tuple:
     return line, f
 
 
-def parallel_phase(s, slices, n_new: int) -> tuple:
+def parallel_phase(s, slices, n_new: int, turns: list | None = None) -> tuple:
     """ref/parallel.py's method on the engine's own lines: every request written before the first answer is read
     (all sent together), then read until every one of them has ended: its DONE / BDONE, an answer ending at its
     admission (BADM <slot> 0), or a slot the engine says died (BRE <slot> <why> - "no RAM is left" - the
@@ -766,7 +912,8 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
     waiting included, or its "failed:" line).  The two several-conversation protocols: rid (READY multi=<n>:
     GEN rid=<id> in, T / DONE <rid> out) and QFN's slots (INFO batch_slots=<n>: BGEN <slot> in, BT / BDONE
     <slot> out, the answer that ends at its admission named by that admission's control DONE and BADM
-    <slot> 0).  One request alone goes on the plain GEN line every engine knows."""
+    <slot> 0).  One request alone goes on the plain GEN line every engine knows.  `turns`: a list each request's
+    turn record (bench_turn, label "parallel <n> #<i>") is appended to."""
     n = len(slices)
     ids_of = lambda ids: ",".join(map(str, ids))                        # noqa: E731
     slots = bool(s.batch) and n > 1                                     # QFN: one request per batch slot
@@ -782,18 +929,51 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
         s.p.stdin.write(rq + "\n")
     s.p.stdin.flush()
     got, waiting = {}, set(range(n))
+    first, done_of, prompt_of = {}, {}, {}        # (the turn records: each request's first token, its end figures,
+    adm_done, ntok, pend = {}, {}, None           #  a slot admission's read figures, the tokens seen)
     failed = {}                                   # (BRE <slot> <why>: the engine's own end of a slot that died;
     admitted = 0                                  #  its reason goes to the table in place of that answer's tok/s)
     while waiting:                                # (QFN: BADM slot 0 means the answer ends at its admission and
         line, f = _par_line(s)                    #  no BDONE will come for it)
         i = None
+        if f and len(f) > 1 and f[1].isdigit() and ((slots and f[0] == "BT") or (s.multi and not slots and f[0] == "T")):
+            first.setdefault(int(f[1]), time.time())           # (a slot's / a rid's own token)
+            ntok[int(f[1])] = ntok.get(int(f[1]), 0) + 1
+        elif f and f[0] == "T" and slots:                      # (an admission's tokens on the control lines: the
+            pend = pend or [time.time(), 0]                    #  slot it belongs to says BADM next)
+            pend[1] += 1
+        elif not slots and not s.multi and f and f[0] == "T" and waiting:
+            first.setdefault(min(waiting), time.time())
+            ntok[min(waiting)] = ntok.get(min(waiting), 0) + 1
+        if slots and f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit() and pend:
+            first.setdefault(int(f[1]), pend[0])
+            ntok[int(f[1])] = ntok.get(int(f[1]), 0) + pend[1]
+            pend = None
         if slots:
             if f and f[0] == "BDONE" and len(f) > 2 and f[1].isdigit():
                 i, produced = int(f[1]), (int(f[2]) if f[2].isdigit() else 0)
+                done_of[i] = {"produced": produced, "finish": f[3] if len(f) > 3 else "",
+                              "decode_ms": float(f[4]) if len(f) > 4 and _isnum(f[4]) else None,
+                              **({"d_acc": int(f[7]), "d_off": int(f[8])} if len(f) > 8 and f[7].isdigit()
+                                 and f[8].isdigit() else {})}
             elif f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit() and f[2] == "0":
                 i, produced = int(f[1]), admitted
+                done_of[i] = adm_done
+            elif f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit():
+                prompt_of[int(f[1])] = adm_done   # (the admission's read: the prompt figures of that slot's turn)
+                continue
             elif f and f[0] == "DONE" and len(f) > 1 and f[1].isdigit():
                 admitted = int(f[1])              # (an admission's first token: its slot says BADM next)
+                adm_done = parse_done(f)
+                continue
+            elif f and f[0] == "BRA" and len(f) > 2 and f[1].isdigit() and f[2] == "1":
+                kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
+                if _isnum(kv.get("prompt", "x")):     # (a slot admission read beside: its own figures)
+                    prompt_of[int(f[1])] = {"prompt": int(float(kv["prompt"])),
+                                            "reused": int(float(kv.get("reused") or 0)),
+                                            "prompt_ms": float(kv["read_ms"]) if _isnum(kv.get("read_ms", "x"))
+                                            else None}
+                s.lines.append(line.rstrip())     # (kept with the engine's other lines, as before)
                 continue
             elif f and f[0] == "BRE" and len(f) > 1 and f[1].isdigit():
                 j = int(f[1])
@@ -807,6 +987,7 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
         elif s.multi:                             # rid-tagged lines, rids 0 .. n-1
             if f and f[0] == "DONE" and len(f) > 1 and f[1].isdigit():
                 i, produced = int(f[1]), parse_done(f[:1] + f[2:])["produced"]
+                done_of[i] = parse_done(f[:1] + f[2:])
             elif not (f and f[0] in ("T", "PP", "PAUSE", "LP")):
                 s.lines.append(line.rstrip())
                 continue
@@ -819,16 +1000,24 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
                 s.lines.append(line.rstrip())
                 continue
             i, produced = min(waiting), parse_done(fields)["produced"]
+            done_of[i] = parse_done(fields)
         if i is not None and i in waiting:
             waiting.discard(i)
             got[i] = (produced, time.time() - t_w[i])
     wall = time.time() - t0
+    if turns is not None:
+        for i in range(n):
+            d = dict(prompt_of.get(i) or {}, **{k: v for k, v in (done_of.get(i) or {}).items() if v is not None})
+            d.setdefault("prompt", len(slices[i]))
+            end = t_w[i] + got[i][1] if i in got else None
+            turns.append(bench_turn(f"parallel {n} #{i + 1}", d, (t_w[i], first.get(i), end), ntok.get(i),
+                                    finish="error" if i in failed else None, error=failed.get(i)))
     total = sum(p for p, _ in got.values()) / wall if wall > 0 else 0.0   # (a failed slot's tokens: unknown, 0)
     return total, ["failed: " + failed[i] if i in failed else (got[i][0] / got[i][1] if got[i][1] > 0 else 0.0)
                    for i in range(n)]
 
 
-def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "") -> dict:
+def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "", turns: list | None = None) -> dict:
     """The several-at-once part of one session: N different 2K prompts sent together for N in 1 / 2 / 4 within
     the engine's places (the config's "parallel" / --parallel / --batch, or what the engine itself said at its
     start), each answer `n_new` greedy tokens; the skipped Ns named for the table."""
@@ -840,7 +1029,7 @@ def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "") -> 
         return out
     run_ns, out["skipped"] = parallel_ns(places)
     for n in run_ns:
-        total, each = parallel_phase(s, plan[size][:n], n_new)
+        total, each = parallel_phase(s, plan[size][:n], n_new, turns=turns)
         say(f"  {label}{n} at once: total {total:6.1f} tok/s, each "
             + ", ".join(x if isinstance(x, str) else f"{x:.1f}" for x in each))
         out["runs"].append((n, total, each))

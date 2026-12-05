@@ -134,21 +134,6 @@ class Fit(unittest.TestCase):
         self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "vram")  # (--split-gpus 2)
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
-    def test_moe_cards(self):
-        """Matching cards: all of them (clocks locked, more T4s never lost: 2 T4 46.1 / 4 T4 47.8 tok/s).  Mixed cards:
-        the fewest that hold every expert - the best card alone where it holds them; else the most VRAM."""
-        t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
-        numa = lambda g: g["index"] // 2   # noqa: E731
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1, 2, 3])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", t4[:2], numa)], [0, 1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
-        p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", p40)], [1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", p40)], [1, 0])   # (mixed cards)
-        self.assertIn("on 2 GPUs", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("computed on the CPU", F.split_line("35b-a3b", "q8_0", t4[:2]))
-
     def test_engram_table_is_ram_not_vram(self):
         """The n-gram table never costs VRAM; short of RAM it is read from the SSD on demand (still runs)."""
         a, b = F.fit("35b-a3b", "ud-q4_k_xl", [24.0], 96), F.fit("35b-a3b", "ud-q6_k_xl", [24.0], 96)
@@ -426,18 +411,18 @@ class Bench(unittest.TestCase):
                  "saguaro serve: session dir: 3 files"]
         self.assertEqual(maya.speed_lines(lines), [lines[0]])
 
-    def test_calibrate_has_nothing_to_tune(self):
-        # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
+    def test_calibrate_routes_to_qfns_own(self):
+        # the compiled engine is QFN's: --calibrate runs QFN's hardware tuning and its drafter's on/off check, and
+        # --speed-calibration the drafter check - as for a Flash-Next config (the runtime path's skip is gone)
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "saguaro-qwen4.json"
             p.write_text(json.dumps(self.CFG), encoding="utf-8")
-            with mock.patch.object(maya, "qfn_calibrate_config", side_effect=AssertionError("QFN's tuning")), \
-                 mock.patch.object(maya, "qfn_draft_calibration", side_effect=AssertionError("Lamina")), \
-                 mock.patch.object(maya, "ok") as said, mock.patch.object(maya, "warn") as warned:
-                self.assertFalse(maya.calibrate_config(p))
-                self.assertFalse(maya.speed_calibration(p))
-        self.assertIn("nothing to tune", said.call_args[0][0])
-        self.assertIn("no speed calibration", warned.call_args[0][0])
+            with mock.patch.object(maya, "qfn_calibrate_config", return_value=True) as qfn, \
+                 mock.patch.object(maya, "qfn_draft_calibration", return_value=True) as draft:
+                self.assertTrue(maya.calibrate_config(p))
+                self.assertTrue(maya.speed_calibration(p))
+        self.assertTrue(qfn.called)
+        self.assertTrue(draft.called)
 
 
 class Context(unittest.TestCase):
@@ -553,6 +538,27 @@ class Setup(unittest.TestCase):
            {"index": 1, "vram_gb": 12.0, "arch": "86", "name": "NVIDIA GeForce RTX 3080 Ti"}]
     T4_P40 = [{"index": 0, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"},
               {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]
+    P40S = [{"index": 0, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"},
+            {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]   # (the issue #4 box)
+
+    def test_two_p40s_picker_feeds_the_split(self):
+        """issue #4 end to end at the config: the picker (choose_qwen4_gpus) hands both Tesla P40s to the compiled
+        config writer, which splits the layers across them (layer_split, the head's work leaving the first card
+        more of them) with the split's pipelined reads and the split + Pascal tuning keys - the layout --gpus 0,1
+        gave, now the --yes / interactive default's own."""
+        cards = maya.choose_gpus(args(yes=True), self.P40S, maya.QF.MIN_CC, "qwen4")
+        self.assertEqual([g["index"] for g in cards], [0, 1])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=cards)
+        a, env = cfg["args"], cfg["env"]
+        self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+        self.assertTrue(cfg["exe"].endswith(maya.QFN_TARGET))
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(cfg["layer_split"], "22")                      # (2 x 24 GB: layers 0-21 on GPU 0)
+        self.assertEqual(cfg["layer_split"], F.layer_split("35b-a3b", cards))
+        self.assertIn("--trim-stage-weights", a)
+        self.assertEqual(a[a.index("--prefill-pipe") + 1], "1")         # (the measured pipe is 4 T4's only)
+        for k, v in {**maya.QF.SPLIT_ENV, **maya.QF.PASCAL_ENV}.items():
+            self.assertEqual(env.get(k), v, k)
 
     def test_parallel_default_from_ram(self):
         """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
@@ -800,6 +806,69 @@ class Setup(unittest.TestCase):
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
 
 
+class Qwen4Gpus(unittest.TestCase):
+    """issue #4: Qwen4's cards are picked by Qwen4's own fit, not QFN's.  QFN's best_gpus takes one big card (20 GB
+    or more) alone - "no split over the bus" - which left a 2x Tesla P40 box on GPU 0 under --yes while --gpus 0,1
+    split it.  The compiled engine splits its layers across every card it is given (measured on 4x
+    Tesla T4: more cards never lost), so choose_qwen4_gpus takes every suitable card up to the split's reach
+    (QF.MAX_GROUP), best first, and offers the best card alone as the other choice.  --yes takes the recommended
+    one - the same the interactive default shows."""
+
+    P40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"} for i in range(2)]
+    T4 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(4)]
+    T4_6 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(6)]
+    MIXED = P40 + [{"index": 2, "name": "GeForce RTX 3060", "vram_gb": 12.0, "arch": "86"}]
+
+    def pick(self, found, **kw):
+        with mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            return [g["index"] for g in maya.choose_gpus(args(**kw), found, maya.QF.MIN_CC, "qwen4")]
+
+    def test_two_p40s_split(self):
+        """The issue's own box: --yes takes both Tesla P40s (QFN's one-big-card rule would have left GPU 0 alone)."""
+        self.assertEqual(self.pick(self.P40), [0, 1])
+
+    def test_four_t4s_all_together(self):
+        self.assertEqual(self.pick(self.T4), [0, 1, 2, 3])
+
+    def test_more_cards_than_the_split_caps_at_max_group(self):
+        """Six cards: the split's reach is QF.MAX_GROUP (4), the best four by card_rank (ties keep the PC's order)."""
+        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3])
+        self.assertEqual(maya.QF.MAX_GROUP, 4)
+
+    def test_mixed_cards_take_every_suitable_one_best_first(self):
+        """Mixed cards: the picker proposes all of them, best first (Q4F.card_rank: VRAM, then compute capability);
+        the compiled config splits the layers across them by each card's VRAM (Q4F.layer_split)."""
+        self.assertEqual(self.pick(self.MIXED), [0, 1, 2])
+
+    def test_one_card_asks_nothing(self):
+        self.assertEqual(self.pick(self.P40[:1]), [0])
+
+    def test_yes_takes_the_recommended_default(self):
+        """--yes and the interactive default agree: the first option is the whole set, marked recommended, and is
+        the default - so the answer without a question (--yes) is the one a default keypress shows."""
+        seen = []
+
+        def fake_choose(question, intro, options, default, yes, outro=()):
+            seen.append({"options": options, "default": default})
+            return default
+        with mock.patch.object(maya, "choose", fake_choose), \
+                mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            got = maya.choose_gpus(args(yes=False), self.P40, maya.QF.MIN_CC, "qwen4")
+        self.assertEqual([g["index"] for g in got], [0, 1])
+        self.assertEqual(seen[0]["default"], 0)
+        self.assertEqual(seen[0]["options"][0][1], "recommended")          # (the whole set, first)
+        self.assertIn("GPU 0", seen[0]["options"][0][0])
+        self.assertIn("GPU 1", seen[0]["options"][0][0])
+        self.assertEqual(seen[0]["options"][1][1], None)                   # (the best card alone: not recommended)
+
+    def test_named_gpus_still_win(self):
+        """--gpus / --gpu name the cards themselves, past the picker (as before)."""
+        self.assertEqual(self.pick(self.P40, gpus="1,0"), [1, 0])
+        self.assertEqual(self.pick(self.P40, gpu=1), [1])
+        with self.assertRaises(SystemExit):                                # (past the split's reach)
+            self.pick(self.T4_6, gpus="0,1,2,3,4")
+
+
 class PackPerQuant(unittest.TestCase):
     """Two quants of Qwen4-35B-A3B in one model folder (UD-IQ3_XXS and UD-Q4_K_XL): each its own pack-<quant>, the
     shared pack of an earlier setup moved only into the quant it indexes, and a start refuses a pack of another quant."""
@@ -1004,8 +1073,9 @@ class Metal(unittest.TestCase):
             self.assertIn("--setup", f.call_args.args[1])
 
     def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
-                     ram: float = 32.0, **kw) -> tuple:
-        """set_up_qwen4_mac: the engine build, pack, --print-path and the picture reader's build mocked."""
+                     ram: float = 32.0, cli_env: list | None = None, **kw) -> tuple:
+        """set_up_qwen4_mac: the engine build, pack, --print-path and the picture reader's build mocked.
+        `env` sets the process environment; `cli_env` is the setup's own --env (a KEY=VALUE list)."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * ram}]}
@@ -1027,7 +1097,8 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            p = maya.set_up_qwen4_mac(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
+            p = maya.set_up_qwen4_mac(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context,
+                                           env=cli_env or [], **kw),
                                       {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
         self.reader_builds = mbuild.call_args_list
@@ -1200,6 +1271,35 @@ class Metal(unittest.TestCase):
             self.assertEqual(tight["env"]["SAGUARO_METAL_STREAM"], "1")
             self.assertNotIn("--vision", tight["args"])
             self.assertIn("pictures: off - streaming the experts", out3)
+
+    def test_compiled_path_env_drop(self):
+        """U2's `--env KEY=` on the compiled Mac path (the review's MEDIUM 1 - the sweep's fourth metal-family
+        writer): the sentinel never reaches the written config.  The arena key the setup's own layer carries, a key
+        the config before keeps and a key that exists nowhere all drop cleanly (a plain dict unpack used to put
+        parse_env's ENV_DROP into the env and json.dumps raised); with no --env the merge is the old dict merge."""
+        stem = maya.Q.config_stem("qwen4", "35b-a3b-ud-q4_k_xl")
+        old = json.dumps({"exe": "old", "env": {"SAGUARO_HAND_SET": "7", "SAGUARO_OLD_KEY": "yes"}})
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / f"{stem}-metal.json").write_text(old, encoding="utf-8")
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072,
+                                               cli_env=["SAGUARO_METAL_ARENA_GB=", "SAGUARO_HAND_SET=",
+                                                        "SAGUARO_NOWHERE="])
+            self.assertNotIn("SAGUARO_METAL_ARENA_GB", cfg["env"])      # (the arena key dropped: no sentinel, no crash)
+            self.assertNotIn("SAGUARO_HAND_SET", cfg["env"])            # (a key the config before kept: dropped)
+            self.assertEqual(cfg["env"]["SAGUARO_OLD_KEY"], "yes")      # (the keys beside them: kept)
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertIn("SAGUARO_METAL_EXPERT_PROFILE_SAVE", cfg["env"])
+            for v in cfg["env"].values():
+                self.assertIsNot(v, maya.ENV_DROP)
+            self.assertIn("experts: streamed from the SSD", out)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / f"{stem}-metal.json").write_text(old, encoding="utf-8")
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
+            self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")       # (no --env: the config before's env merges as before)
+            self.assertEqual(cfg["env"]["SAGUARO_OLD_KEY"], "yes")
+            self.assertIn("SAGUARO_METAL_ARENA_GB", cfg["env"])
 
     def test_compiled_path_drafts_at_1m(self):
         """--context 1048576 keeps --mtp as 256K does (every expert on the GPU, resident or in its arena);

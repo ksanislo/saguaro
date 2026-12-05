@@ -276,7 +276,7 @@ class Http(unittest.TestCase):
             return e.code, e.read().decode()
 
     def chat(self, body, stream):
-        code, out = self.post("/v1/chat/completions", {"model": "x", **body, "stream": stream})
+        code, out = self.post("/v1/chat/completions", {**body, "stream": stream})
         self.assertEqual(code, 200, out)
         if not stream:
             m = json.loads(out)["choices"][0]["message"]
@@ -295,7 +295,7 @@ class Http(unittest.TestCase):
         return r, c, [(nm, json.loads(args)) for nm, args in calls.values()]
 
     def messages(self, body, stream):
-        code, out = self.post("/v1/messages", {"model": "x", "max_tokens": 500, **body, "stream": stream})
+        code, out = self.post("/v1/messages", {"max_tokens": 500, **body, "stream": stream})
         self.assertEqual(code, 200, out)
         if not stream:
             blocks = json.loads(out)["content"]
@@ -315,7 +315,7 @@ class Http(unittest.TestCase):
         return r, c, [b["name"] for b in blocks if b["type"] == "tool_use"], [b["type"] for b in blocks]
 
     def responses(self, body, stream):
-        code, out = self.post("/v1/responses", {"model": "x", **body, "stream": stream})
+        code, out = self.post("/v1/responses", {**body, "stream": stream})
         self.assertEqual(code, 200, out)
         if stream:
             done = [e for e in sse(out) if e.get("type") == "response.completed"]

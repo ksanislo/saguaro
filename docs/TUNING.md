@@ -187,10 +187,10 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 
 ## 4. Per engine: the keys that matter first
 
-- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-runtime-engine), the
-  [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above): `--split-gpus` / `--split-layers` (the layer split),
-  `SAGUARO_Q36_PIPE` + `SAGUARO_Q36_HEAD_SPLIT` (several chats on a split), `--mtp` / `--draft-vocab` +
-  `SAGUARO_Q36_MTP_BATCH_MAX` (drafting), `--kv-resident` (the RAM spill), `"parallel"` (conversations at once).
+- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn), the
+  [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above): the config's `"layer_split"` (the layer split), QFN's
+  split tuning keys (several chats on a split - the Flash-Next section's rows), `--mtp` (drafting with the
+  model's own MTP block), `--kv-resident` (the RAM spill), `"parallel"` (conversations at once).
 - **Qwen3.8-Flash-Next** ([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)): `--prefill-pipe` (calibrated),
   `--pcie-frac`, `--pool-workers` / `--pool-cores` / `--host-core`, `SAGUARO_NUMA_POOL`, `--kv-resident`.
 - **GLM-5.3-Flash** ([SETTINGS.md](SETTINGS.md#tuning-and-settings)): `SAGUARO_GLM_SPLIT` (`auto` prices every

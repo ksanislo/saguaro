@@ -129,6 +129,9 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_GLM_MULTI_MTP_ROWS` | 16 | With `SAGUARO_GLM_MULTI_MTP`: a group's rows at most (8-16); the longest windows give up drafts first when a group's windows do not fit. With `SAGUARO_GLM_GROUP_EXPERTS`, rows past `SAGUARO_GLM_SPLIT_ROWS` group their experts only while every expert is in VRAM (else one row at a time) |
 | `SAGUARO_GLM_MULTI_MTP_MAX` | 4 | With `SAGUARO_GLM_MULTI_MTP`: the windows only while this many requests or fewer run (more: the batched steps without drafts, which keep every GPU busy already - a window's extra rows then cost about what they save); `0` = always |
 | `SAGUARO_GLM_MULTI_MTP_VOCAB` | on | With `SAGUARO_GLM_MULTI_MTP`: the drafts' head runs over the draft vocabulary (the one-GPU MTP decode's); `0` = the whole head |
+| `SAGUARO_GLM_ROWS_ELASTIC` | `0` (off) | Batched decode steps (`--parallel`: one GPU, or a split with `SAGUARO_GLM_SPLIT_ROWS`) and `SAGUARO_GLM_MULTI_MTP` windows on the elastic contexts (`SAGUARO_GLM_ELASTIC`, on by default): `1` backs the elastic context memory under the positions the batched rows write, the way the single-token path does for its one (they bind no sequence and run no `fast_layers`, so without it a step is safe only while the conversation's last token-path step backed ahead of it - a window writes its rows, the NextN block's cache rows and its draft chain past the request's position). A step backs through its last written position plus the grow window (`SAGUARO_GLM_ROWS_ELASTIC_GROW`, see there; the rules: `maya/core/mtp_rows.hpp`), with `SAGUARO_GLM_MULTI_MTP` on the scheduler keeps that much budget per running request before it issues a window, and with `--kv-streaming` the rows register the host copy's rows to the same position. A `glm rows elastic:` stderr line counts the grows. Off: the rows paths leave the elastic backing exactly as they found it |
+| `SAGUARO_GLM_ROWS_ELASTIC_GROW` | 16 | With `SAGUARO_GLM_ROWS_ELASTIC`: the grow window - a rows grow backs this many positions (0-4096) past what its rows write, so a budget-tight card, where the context's own 256-position backing step does not fit and one grow maps exactly what is asked, maps a window's granules once per window instead of one position's every step (`0` = ask exactly what the step writes: a grow on every batched step). The wider ask is taken only where the elastic budget pays for it at that moment, so it never turns a step the exact ask could back into a refused one |
+| `SAGUARO_GLM_VISION_MMPROJ` | the config's `vision.mmproj` (set by the server) | The picture tower file a saved conversation that holds pictures is bound to (its name + size); after the file changes such a slot is kept but read again, text-only slots stay reusable. Empty: picture slots carry no tower, as before F4 |
 | `SAGUARO_GLM_PREFILL_INTERLEAVE` | unset (off) | `--parallel`: `<tokens>[,<rounds>[,cut]]` reads a new prompt in pieces of about `<tokens>` (256 at least) while other requests are running, and between two pieces each running request decodes `<rounds>` (1) more tokens, so a long prompt no longer stops every other conversation for its whole read. By default a piece is a whole number of the chunks the uncut read takes, and each call is cut in exactly those, so the chunk boundaries are the uncut read's; `,cut` takes pieces of exactly `<tokens>` in chunks of their own (shorter stalls; the chunk sizes change the prompt's numerics, as `--prefill N` does). Not bit-exact either way: each piece lends and returns the expert pool's tail, and the decode steps between pieces fetch and promote experts, so which experts a chunk finds in VRAM, staged or on the CPU lane can differ from the uncut read, and with it the order the experts' outputs are summed in. Every piece fills and drains a split's pipeline, and where experts stream from RAM the decoders re-fetch between pieces what each piece's loan set aside, so the read takes longer. A STOP or PAUSE for the request being read ends its read alone. Prompts with images are read whole. With nothing else running the prompt is read in one call, as before (`SAGUARO_GLM_PREFILL_INTERLEAVE_ALWAYS=1`, a test, cuts it anyway) |
 | `SAGUARO_GLM_PREFILL_GAPS` | unset (off) | A split with `SAGUARO_GLM_SPLIT_ROWS`: `<percent>[,<max gap ms>]` lets the running requests decode while a new prompt is read - at the read's chunk boundaries (every part idle, the pipeline and the uncut read's chunk boundaries kept, the expert pool's tail still lent) and once before the read - for about `<percent>`% of the time (1-90; a gap is percent / (100 - percent) of the stage before it, one decode round at least, `<max gap ms>` (4000) at most). With every expert in VRAM the read takes about that share longer, and a running request waits about one pipeline stage instead of the whole read. A round is one token for every running request whatever the budget, so where experts stream from RAM or disk a round inside the loan can take longer than the stage; a gap that overruns `<max gap ms>` ends the gaps of that read (one stderr line says so). Text prompts only; not with `SAGUARO_GLM_PREFILL_CALC` or the dual-link prompt; one GPU or no split rows: off (one stderr line). Inside a gap no expert-tier update runs; a request paused there keeps its state, taken once the read is over. Not bit-exact: a gap's decode can move experts into the card's spare slots, so a later chunk can find other experts resident, staged or on the CPU lane than the uncut read and sum their outputs in another order - greedy answers of long-context requests can differ from the setting off. Takes precedence over `SAGUARO_GLM_PREFILL_INTERLEAVE`. A gap at a chunk boundary runs once the budget earned since the last gap is half a decode round (the last gap's) or more - else that stage adds to the next boundary's - so short chunks (`SAGUARO_GLM_PREFILL_MIN_CHUNKS`) keep about the share (`SAGUARO_GLM_PREFILL_GAP_CREDIT=0`: a gap at every boundary, a round at least each) |
 | `SAGUARO_GLM_PREFILL_MIN_CHUNKS` | unset (off) | A split: `<n>[,<min tokens>]` cuts every prompt-path call into `<n>` chunks at least (1-8), none shorter than `<min tokens>` (512; 256 at least), so the parts pipeline a read that fits in one chunk. Such a read - most of a long tool-using conversation's: a turn on a restored conversation, the rest after a restored system prompt - otherwise runs on one GPU after the other, each idle half the time; in `<n>` chunks each part works `n / (n + parts - 1)` of it (two GPUs: 2 chunks 67%, 3 75%, 4 80%), against a fixed cost per chunk (every MoE layer's routes go to the host for its plan, every expert's weights are read once a chunk) and fewer rows per GEMM. Longer reads keep as many chunks as the largest chunk needs if that is more. Choosing `<n>`: EXL3 experts with at most `SAGUARO_GLM_EXL3_MMA_ROWS` (64) rows in a chunk go through the tensor-core kernels, whose cost grows with the rows, while busier ones are reconstructed to FP16 once a chunk - so chunks of up to ~2K tokens cost about the same per token whatever their size, and cutting a read of 1-4K tokens into them is nearly free, while cutting a long one into chunks under ~2K trades the reconstruction's fixed cost for the kernels' higher one per row: `4` (512 tokens at least) is a good start; more chunks than that, or chunks under 512 tokens, add fixed costs (and decode gaps) for little. With `SAGUARO_GLM_PREFILL_GAPS` a cut read has a decode gap at each boundary that is due (see there). The read is no longer one chunk, so `SAGUARO_GLM_PREFILL_CALC` (one-chunk prompts only) never applies to a cut call. Not bit-exact: the chunk length changes the prompt's arithmetic, as `--prefill N` does (the mixer's sub-batches, the experts' row groups, the order partial sums are added in) - greedy answers can differ from the setting off. One GPU: no effect |
@@ -245,7 +248,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_LOOP_GUARD` | on | the server, every model: an answer that falls into a loop (one block of tokens repeated back to back) is caught as it starts and steered out of it - see [The loop guard](#the-loop-guard). `0` = off (as `"loop_guard": false` in the config) |
 | `SAGUARO_LOOP_GUARD_COLLAPSE_MAX` | 32000 | the server: how many characters of conversation (content, reasoning and tool calls, roughly tokens x 3.5) the loop guard may still rewrite history in. Above it the prompt is left whole - a collapse changes the prompt's prefix, so the engine's snapshot and checkpoints no longer match and the whole conversation is read again (a 126K-token prompt: 16 chunks, about 2 minutes). The generation-side protections (`stops_short`, `keep_going`, the repetition penalty) still apply there. `0` = no limit, the behaviour before this setting. See #702. |
 | `SAGUARO_MODEL_MANAGEMENT` | on | the server: llama.cpp's model management endpoints `POST /models/load`, `POST /models/unload` and `GET /models/sse`, for API clients and commands (load the model, free its GPU memory, watch its state). They need the API key when one is set. `0` = off (as `"model_management": false` in the config); off, they answer 404 |
-| `SAGUARO_LOAD_BY_NAME` | off | the server, needs model management on: `1` = a chat request (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) whose `"model"` names another installed model - its config name or the model's own name, case-insensitive, as `/v1/models` shows them - switches to it the way the Models page's Switch and `/models/load` do (one log line naming the caller: `[saguaro] model switch: OpenAI load-by-name: <requested> -> <config> (from <address>, User-Agent "...")` - every switch and every unload by request logs one like it, with the path it came by), so a client that sends a model id (opencode, Hermes) gets that model, like llama-swap. The request itself gets a 503 with `Retry-After`: the switch ends this server and Saguaro starts again with the named config, so it cannot be answered from here - retry it once `GET /v1/models` shows the new model loaded. A request running on the current model is never cut short: the switch waits for it. Unknown names and the loaded model's own names are answered by the loaded model, as today. Needs the API key from another device, like `/models/load`. As `"load_by_name": true` in the config; `0` turns it back off |
+| `SAGUARO_LOAD_BY_NAME` | off | the server, needs model management on: `1` = a chat request (`/v1/chat/completions`, `/v1/responses`, `/v1/messages`) whose `"model"` names another installed model - its config name or the model's own name, case-insensitive, as `/v1/models` shows them - switches to it the way the Models page's Switch and `/models/load` do (one log line naming the caller: `[saguaro] model switch: OpenAI load-by-name: <requested> -> <config> (from <address>, User-Agent "...")` - every switch and every unload by request logs one like it, with the path it came by), so a client that sends a model id (opencode, Hermes) gets that model, like llama-swap. The request itself gets a 503 with `Retry-After`: the switch ends this server and Saguaro starts again with the named config, so it cannot be answered from here - retry it once `GET /v1/models` shows the new model loaded. A request running on the current model is never cut short: the switch waits for it. F11: the request's `"model"` is checked on every answer path whatever this says - a request naming another model is never answered by the loaded one: the loaded model's own names (its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one) are answered; a name no installed model has is a 404 naming the loaded model; with this setting off, a name for another installed model is a 409 naming the loaded model (the Ollama `/api` and `/models/load` keep switching as they always did). Every refusal logs one line: `[saguaro] model refusal: <path>: "<requested>" -> <code> (from <address>, User-Agent "...")`. Needs the API key from another device, like `/models/load`. As `"load_by_name": true` in the config; `0` turns it back off |
 | `SAGUARO_VIDEO_MAX_FRAMES` | 240 | the server (GLM): the most frames a video may give (read at 4 a second, so 240 = a minute); a longer video is refused before it is decoded, with its length in the message. Every frame takes an image's share of the context. Videos need ffmpeg and ffprobe installed |
 | `SAGUARO_FAIR_READ_S`, `SAGUARO_FAIR_READ_YIELD_S` | 0 (off), 30 | the server, several conversations at once: a prompt the engine has been reading this many seconds while another request waits behind it (sent, nothing heard from it yet) is paused at the engine's next chunk - the engine keeps what it read - and goes on with the rest once the waiting requests have started (at most the yield seconds later). A short turn no longer waits for another chat's whole long read; the read loses a pipeline refill per pause. After upstream PR #144's design |
 | `SAGUARO_PRIORITY_AGE_S` | 0 (off) | the server: set above 0: a queued low request that has waited this many seconds counts as a normal one (see Request priority below). Off by default: a low request waits as long as a higher-priority one uses or waits for the model - it is never dropped or errored for waiting |
@@ -2085,7 +2088,7 @@ Setup and debugging variables:
 | `SAGUARO_MM3_PIPE` | `1` | `--parallel` on a layer split: the GPUs as a pipeline (each holds a different group of the running conversations, the same tokens); `0`: all of them through the GPUs together, one GPU at a time |
 | `SAGUARO_MM3_GRAPH` | `1` | decode on one GPU with every MoE layer host-free: a token's and a verify window's forward replayed as one graph (the same tokens); `0`: launched kernel by kernel |
 | `SAGUARO_MM3_HOST_STAGE` | `0` | several GPUs: `1` hands the activations between GPUs over through pinned host memory on every pair (by default a pair copies peer to peer only where the driver offers it, the IOMMU translates neither GPU and a test copy at load arrives intact, else the shorter wait of the driver's copy and this, timed at load - `SAGUARO_LINK_PICK`; `SAGUARO_MM3_PEER=1` tries peer copies under a translating IOMMU too, still tested) |
-| `SAGUARO_LINK_PICK` | measured | a pair without peer access (saguaro-ik2's two-GPU split, saguaro-mm3's layer split; the upstream `MAYA_LINK_PICK` name works as an alias): at load the driver's copy and pinned host memory are timed on a chain of copies the engine's own size, and the shorter wait is taken (an RTX 5080 + RTX 4060 Ti without P2P: 97-116 us a round trip against 120-170 us by the driver; saguaro-ik2 67.4 -> 73.2 tok/s after a 302-token prompt). `driver` (or `off`): the driver's copy wherever its test passed. `SAGUARO_LINK_PICK_MARGIN`: the percent ours has to be shorter by (5) |
+| `SAGUARO_LINK_PICK` | measured | a pair without peer access (saguaro-ik2's two-GPU split, saguaro-mm3's layer split): at load the driver's copy and pinned host memory are timed on a chain of copies the engine's own size, and the shorter wait is taken (an RTX 5080 + RTX 4060 Ti without P2P: 97-116 us a round trip against 120-170 us by the driver; saguaro-ik2 67.4 -> 73.2 tok/s after a 302-token prompt). `driver` (or `off`): the driver's copy wherever its test passed. `SAGUARO_LINK_PICK_MARGIN`: the percent ours has to be shorter by (5) |
 | `SAGUARO_MM3_RAM_HEADROOM_GB` | AMD `16`; NVIDIA a tenth of the RAM (4-16) | the RAM left to the OS beside the pinned pool and KV streaming's host cache |
 | `SAGUARO_MM3_POOL_REGISTER` | AMD `1`, NVIDIA `0` | the pinned pool as anonymous memory registered with the GPU (`1`) or from the driver's pinned allocator (`0`); on AMD the allocator's pages count against TTM's limit (half the RAM), past which the kernel swaps them out |
 | `SAGUARO_MM3_DIRECT` | AMD `1`, NVIDIA `0` | the experts the pool leaves to the model's files read unbuffered (O_DIRECT, Linux) into pinned blobs (staging) or the CPU lane's own; `0`: through the file mapping and the page cache. On an RX 9070 XT with 91 GB of RAM and Maya-S (a third of the experts on the SSD) prompts 12 -> 45 tok/s, decode 1.8 -> 4 tok/s; the same tokens |
@@ -2098,11 +2101,11 @@ Setup and debugging variables:
 | `SAGUARO_MM3_PROF` | off | debugging: `1` each forward's GPU time by part (events), `2` the same with the host waiting at each part (AMD), and the DSpark proposals' parts |
 | `SAGUARO_MM3_MIN_CC` | - | testing only: `70` lets the setup take GPUs before RTX 30 / A100 (a V100), with a warning |
 | `SAGUARO_MM3_IQ_Q8K` | `1` | GGUF quants: the routed experts' inputs rounded as the CPU lane rounds them (a scale every 256 values), so an expert gives the same sums on the GPU and the CPU; `0`: a scale every 32 |
-| `MM3_TIMING`, `MM3_CONF`, `MM3_LANE_PROF`, `MM3_MISS_STATS`, `MM3_TP_PROF`, `MM3_TP_TRACE`, `MM3_NSYS` | off | debugging: the engine prints timings, the drafts' confidences, the CPU lane's and tensor parallel's profiles |
-| `MM3_PROMOTE` | - | debugging: the expert cache's promotion rule with `--tp` (`threshold,pending,decay`) |
-| `MM3_STRESS`, `MM3_STRESS_T` | off | debugging: a drafting stress run |
-| `MM3_DUMP_KEPT`, `MM3_DUMP_HS` | off | debugging: write the sparse attention's kept blocks / hidden states to files |
-| `MM3_TOPK` | the model's | debugging only: routes each token to this many experts - the answers are no longer the model's |
+| `SAGUARO_MM3_TIMING`, `SAGUARO_MM3_CONF`, `SAGUARO_MM3_LANE_PROF`, `SAGUARO_MM3_MISS_STATS`, `SAGUARO_MM3_TP_PROF`, `SAGUARO_MM3_TP_TRACE`, `SAGUARO_MM3_NSYS` | off | debugging: the engine prints timings, the drafts' confidences, the CPU lane's and tensor parallel's profiles |
+| `SAGUARO_MM3_PROMOTE` | - | debugging: the expert cache's promotion rule with `--tp` (`threshold,pending,decay`) |
+| `SAGUARO_MM3_STRESS`, `SAGUARO_MM3_STRESS_T` | off | debugging: a drafting stress run |
+| `SAGUARO_MM3_DUMP_KEPT`, `SAGUARO_MM3_DUMP_HS` | off | debugging: write the sparse attention's kept blocks / hidden states to files |
+| `SAGUARO_MM3_TOPK` | the model's | debugging only: routes each token to this many experts - the answers are no longer the model's |
 
 ## DeepSeek: routed prompt experts on AMD
 
@@ -2416,6 +2419,8 @@ config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch`
 | `"queue_timeout"` | unset | the seconds a request may wait its turn before it is answered with a timeout |
 | `"idle_unload_s"` | 0: never | unload the model after this many idle seconds; the next request starts the engine again. `./saguaro.sh --setup --idle-unload 600` (or a start with `--idle-unload`) writes it and a setup again keeps it - on a gaming PC a forgotten session then frees the GPU |
 | `"pin_model"` | false | the model that runs is pinned: a request that would switch it - llama.cpp's `/models/load`, a chat's load-by-name, an Ollama `/api` request naming another installed model - is refused with a 409 naming the loaded model; the Models page's own Switch still works (the owner's choice). `--pin-model` on the server's command line sets it too; the setup never writes the key |
+| `"aliases"` | unset | other names this model answers to (a list of names, or one comma-separated string), like llama-server's `--alias` (QFN's #297): `/v1/models` lists each under its own id, and F11's check on a request's `"model"` treats one as the loaded model's own - the request is answered, not refused |
+| `"turn_log"` | false: off | `true`: every turn's record (the same JSON as `GET /metrics/turns`, schema 1) is appended as one line to `<engine log name>-turns.jsonl` beside the engine log; a string: that file instead. See [USING.md, Per-turn records](USING.md#per-turn-records) |
 | `"min_free_vram_mib"` | 0: off | the free VRAM that must exist before loading: a full card is waited on a moment, then requests get 503 until it frees |
 | `"parallel"` | 1: one at a time | up to N requests decode together (`--batch N`), more wait their turn; above 8 the server says the batch window's limit and the engine adjusts (with `--batch-mtp` more ride through the eight-row windows) |
 | `"drafting"` | `auto` | which drafter guesses ahead: `auto`, `mtp`, `dflash2` or `off`; a choice that cannot be applied starts the MTP and leaves the reason in `/metrics` (`drafting_note`) |
@@ -2483,146 +2488,47 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
-## Qwen4-35B-A3B (runtime engine)
+## Qwen4-35B-A3B (saguaro-qfn)
 
-`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`'s **runtime** path - the q36 driver
-(`engines/qfn/src/qwen35`, built as `strata-q36`): the GGUF as it is, the experts repacked at load, no pack to build.
-The model, the quant ladder and where each one fits are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn); on a Mac the same
-model runs on QFN's Metal engine, `saguaro-qfn`, which reads its sizes from the GGUF ([METAL.md](METAL.md#qwen4)). The
-settings sit in the config's `"args"` (the engine's command-line options) and `"env"` (the engine's environment
-variables); `1` turns a switch on, `0` off, unset the default. Most of the `SAGUARO_Q36_*` switches are development
-and A/B knobs - they are in the last table, with what each one measured against; the rows above are the ones a user
-has reason to touch. Rows that change the model's tokens say so; the rest are exact (the same answers).
+`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`, the same binary as
+Qwen3.8-Flash-Next: its kernels are compiled for both models' sizes and the engine picks the one in the GGUF at load
+(there is no build switch and no second engine). It is Qwen3.8-Flash-Next's engine: the same pack, the same
+command-line options, the same `SAGUARO_*` tuning keys - every row of the
+[Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
+args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
+are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same model runs on QFN's Metal engine, also
+`saguaro-qfn` ([METAL.md](METAL.md#qwen4)).
 
-**The compiled path** (`saguaro-qfn`'s Qwen4-35B-A3B: one binary for Qwen3.8-Flash-Next and Qwen4, its kernels compiled
-for both shapes and the one in the GGUF picked at load - there is no build switch).
+The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,
+and with it every `SAGUARO_Q36_*` switch and the `SAGUARO_QWEN4_PATH` / `SAGUARO_QWEN4_GDN_GATE` settings - they
+no longer select anything; an old config's `"env"` can drop them. The setup asks the engine
+(`saguaro-qfn --print-path <GGUF>`) and stops with its reason when the file's dims match neither model.
+
+**Hyper-connection weights** (environment).
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SAGUARO_HC_Q8` | on | The compiled Qwen4 engine decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) instead of the pack's BF16 copy, which rounds them; `0` keeps the BF16 read (answers differ by that rounding, inside the engine's run-to-run spread). Quants whose `hc_*_up` is Q4_K / Q6_K keep the BF16 read for that layer pair |
-| `SAGUARO_AB_Q8` | on | The GDN gates (`ssm_beta_alpha`) from the GGUF's own Q8_0 rows, dequantized exactly; `0` keeps the pack's BF16 copy |
+| `SAGUARO_HC_Q8` | auto | On a Flash-Next GGUF: `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch on a Qwen4 GGUF: the engine always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
 
-**Command-line options** (the config's `"args"`).
+**Drafting.** The compiled engine drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard
+holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over
+the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `--mtp DIR` reads
+`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused for Qwen4.
+`--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
-| Option | Default | What it does |
-|---|---|---|
-| `--native FILE` | required | the model's GGUF (the quant folder's model file) |
-| `--max-context N` | 32768 | the context; the setup's menu runs 32768 to 1048576 (the native 1M), the K/V int8 and backed as a conversation fills (CUDA / HIP virtual memory: an unused context costs nothing) |
-| `--batch N` (`--slots N`) | 1 | the conversations decoding together (the server's `"parallel"`; the server writes this one) |
-| `--mtp N` or `--mtp FILE` | off | drafting: N drafts a step from the model file's MTP block (blk.40), or an MTP GGUF's path (3 drafts - ggml-org's Q8_0 has no block and the setup downloads one); greedy requests only, and off while a dense model splits |
-| `--mtp-gguf FILE` | - | the MTP block's own GGUF (with `--mtp N`) |
-| `--spec N` | `--mtp`'s count | drafts a step (0: the block loaded, no drafts) |
-| `--mtp-max-t T` | no cap | at most T - 1 drafts a step |
-| `--draft-vocab N` | all | the MTP drafts pick among the first N token ids |
-| `--vision` | off | pictures (GENI): the picture reader (vision-qfn) feeds its rows over the `<\|image_pad\|>` runs; the setup writes it beside the config's `"vision"` entry |
-| `--split-gpus N` | 1 | the layers over N GPUs (the setup splits a 35B across the fewest cards that hold its experts; each card keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the CPU from RAM) |
-| `--split-layers a,b` | planned at load | a MoE split's layer counts per GPU |
-| `--kv-resident N` | off | the newest N positions' K/V in VRAM, every position also kept in pinned RAM, and the older blocks the sparse attention selects read into a slot pool on the card (the setup writes 32768 past 32K); the same bytes, the same answer |
-| `--chunk N` / `--prefill N` / `auto` | auto | the prompt read's chunk in tokens; auto picks the largest that fits beside the experts (512 to 4096 on one card, 1024 at most with several slots, 2048 / 1024 / 512 in the hybrid mode) |
-| `--expert-vram G` | all that fits | GiB for the routed experts (the rest go to the CPU pool) |
-| `--expert-slots N` | 0 (the placement's own) | the expert slots' count; above 0 the placement keeps them instead of giving the packed Q8_0 decode copies back to fit |
-| `--cpu-threads N` (`--pool-workers N`) | 0 (the pool's own) | the CPU expert pool's threads |
-| `--hybrid-rows N` | 128 | the hybrid mode's row batch the expert placement works with |
-| `--session-dir DIR` | unset | the folder every finished turn is appended to (the setup writes the model's `var/sessions`) |
-| `--session-dir-gib N\|auto` | auto | the folder's size cap; `auto`: the folder's bytes + the free space on its disk, less 16 GB kept free, re-evaluated at each save (space freed while running is used; the log's `session dir cap` line says what it came from); `N` (GiB) is the limit you set - held to it, so you control how much disk the saves fill; it stops short of `N` only if the disk would otherwise go below the same 16 GB free |
-| `--session-dir-no-reserve` | off | keep nothing free on the disk for the cap above (the default keeps 16 GB): the saves may fill the disk up to `N` / its free space |
-| `--session-dir-files N` | 64 | the folder's file count cap |
-| `--session-dir-days N` | 7 | the folder's age cap |
-| `--session-dir-exit-s S` | 10.0 | the seconds a stop waits for the last saves |
-| `--conversation-cache-mib M\|auto` | auto | the RAM cache of displaced conversations; `auto`: 2/3 of (MemAvailable once the model is loaded - the RAM floor - what the live sessions' pinned K/V may still grow by, 128K tokens each with `--kv-resident`); the log's `conversation cache:` line says the figures (the setup writes `auto` with a 1024-token floor) |
-| `--conversation-cache-slots N` | 64 | the cache's conversation count |
-| `--conversation-cache-min-free-mib M` | 2560 (`auto`: at least 4 GiB and 1/16 of the RAM) | the cache's floor of free RAM: under it the least recently used parked conversations are released (at a park and at each request) |
-| `--conversation-cache-min-tokens N` | 0 | shorter conversations are neither parked nor cached |
-| `--turn-token ID` | 248045 (`<\|im_start\|>`) | the token a turn boundary is looked for at |
-| `--tail-role-token ID` | -1 | the role token a saved tail is cut at |
-
-The driver's other options are for testing and measuring, not for a served model: `--serve` (the server's engine
-protocol; the server adds it), `--tokens IDS [--n N] [--force IDS] [--emb FILE] [--dump-full-logits F]` (the
-reference interface `tools/qwen35/kl.py` reads), `--bench-pp N` / `--bench-tg N` / `--bench-batch N`, `--no-graph` /
-`--no-token-graph` (eager decode), `--no-warmup`, `--greedy`, `--gpu` (the launcher applies it), `--max-new N`.
-
-**Environment variables** (the config's `"env"`).
+**What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
+--spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the split itself
+is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
+`--vram-reserve-mib`, `--session-dir`, the conversation-cache family, `--pool-workers` on a multi-socket CPU,
+`--expert-profile` / `--expert-profile-save`, and `--vision` with the elastic picture reader as Flash-Next's.
+The `"env"`: QFN's layout tuning for this PC (the Flash-Next section's rows - the elastic slots, the split's
+read-beside family, the NUMA keys, ...) plus the two below.
 
 | Variable | Default | What it does |
 |---|---|---|
-| `SAGUARO_Q36_KV` | int8 on Qwen4 | the K/V format: `f32` (the fp32 reference), `int8` (the default: a float scale per `SAGUARO_Q36_KV_GROUP` values), `f32q` or `k16`. `f32` rounds differently than int8: it changes the answers |
-| `SAGUARO_Q36_KV_RESIDENT` | 0 | the environment form of `--kv-resident N` |
-| `SAGUARO_Q36_KV_HOLD` | the cells that fit in 35 % of a card | the K/V cells kept in VRAM at load (the rest of the context grows into what is kept back as conversations fill) |
-| `SAGUARO_Q36_CHUNK` | auto | force the prompt chunk (256 to 8192; the environment form of `--chunk`) |
-| `SAGUARO_Q36_DRAFT_VOCAB` | -1 | the environment form of `--draft-vocab N` |
-| `SAGUARO_Q36_MTP_BATCH_MAX` | 4 | conversations decoding together that draft in one verify window; `0`: drafting alone only (the setup writes `0` for a MoE split - in a batch it broke even on 4 T4s, 1.2.11) |
-| `SAGUARO_Q36_NO_MTP_CPU` | off | the MTP block's experts off the CPU pool: the plain hybrid mode for every layer (the default instead lets the MTP block's experts ride slots + the CPU pool while the main layers stay in VRAM) |
-| `SAGUARO_Q36_PIN_POOL_MIB` | 2048 | MiB a card of pinned K/V chunks (`--kv-resident`'s host copy) a new conversation's trim keeps for the next restore instead of freeing them: a conversation restored from RAM or disk takes them instead of pinning new ones; `0`: off (freed as before) |
-| `SAGUARO_Q36_COPY_THREADS` | 8 | threads a park's / restore's host K/V copy runs on (past 64 MiB); `1`: one memcpy |
-| `SAGUARO_Q36_RESTORE_BESIDE` | 1 | a saved conversation read back from `--session-dir` is read on a thread of its own while the other slots' decode windows go on (only its request waits); `0`: read on the engine's thread (everything waits). The same bytes either way |
-| `SAGUARO_Q36_READ_WINDOWS` | 1 | without decode twins (`SAGUARO_Q36_READ_BESIDE=0`, or none made): decode windows the other slots take between two chunks of a prompt read (0 to 64; more gives the decoding slots more of the time a read takes) |
-| `SAGUARO_Q36_READ_BESIDE` | 1 | Qwen4 MoE `--split-gpus` with `--batch`: a decode twin on each card (decode-sized buffers, its own K/V spill slots, a high-priority stream on CUDA) and the decoding slots run on them on a thread of their own while a multi-chunk prompt read fills the cards (QFN's read-beside); `0`: none, the windows run between the read's chunks (`SAGUARO_Q36_READ_SHARE` / `_GAP_MS` / `_WINDOWS`). Off by itself with less than 1 GiB of VRAM free beside the K/V room on a card |
-| `SAGUARO_Q36_BESIDE_LANES` | the split's lanes (`SAGUARO_Q36_PIPE`) | the decode twins' pipelined windows in flight beside a read (up to `--batch`); `1` or `0`: one window at a time through the cards (less decode beside the read, more read) |
-| `SAGUARO_Q36_BESIDE_SHARE` | 1 | while a prompt is read, the decode windows beside it take at most this share of the time (0.05 .. 1; 1 = no limit) |
-| `SAGUARO_Q36_BESIDE_PRIO` | 0 | `1`: the decode beside a read runs on high-priority streams (CUDA) - with several chats decoding the read can then stop for tens of seconds; 0 shares each GPU at the read's priority |
-| `SAGUARO_Q36_BESIDE_GRAPHS` | 1 | the decode twins' pipelined windows as CUDA graphs (as `SAGUARO_Q36_PIPE_GRAPHS`); `0`: eager launches (an A/B) |
-| `SAGUARO_Q36_READ_SHARE` | 0.25 | beside a prompt read, the decoding slots' windows run until they had this share of the time the last chunk took (0 to 4; 0: `SAGUARO_Q36_READ_WINDOWS` windows a chunk only) |
-| `SAGUARO_Q36_READ_GAP_MS` | 0 | the read runs at least this long between two bursts of those windows (a window waits behind a split's pipelined chunks in flight: a burst now and then drains the pipeline less often) |
-| `SAGUARO_Q36_PIPE_MIN_ROWS` | 512 | a pipelined split read is cut into at least 2 chunks a GPU, none smaller than this many tokens, so a read shorter than one chunk still keeps every card busy; `0` reads in whole chunks |
-| `SAGUARO_Q36_PIPE_TRACE` | off | `1`: per chunk of a pipelined split read, the host milliseconds spent enqueueing each GPU's part and GPU 0's waits (a diagnostic) |
-| `SAGUARO_Q36_READ_PIPE` | 1 | `--split-gpus`: pipeline a prompt read's chunks across the cards (chunk c + 1 on the first while chunk c is on the next); 0: each chunk through every card before the next |
-| `SAGUARO_Q36_MMQ_SYNC` | 0 | 1: size the prompt experts' MMQ from a host read-back of the busiest expert's rows, a host sync per layer per chunk (the default skips it where every MMQ tile width gives the same outputs) |
-| `SAGUARO_Q36_TURN_POINT` | on | `0`: no turn restore points (a prompt read still stops at the turn boundary) |
-| `SAGUARO_QWEN4_GDN_GATE` | the file's | `silu`: the linear-attention output gate as SiLU instead of the file's |
-| `SAGUARO_Q8_PACKED` | 1 (the engine sets it) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
-| `SAGUARO_MMQ_KQ` | 1 (the engine sets it) | the K-quant MMQ prompt kernels - the qfn section's row above |
-| `SAGUARO_PARK_MIB` / `SAGUARO_PARK_FREE_MIB` | QFN's rule / 0 | the RAM cache of displaced conversations and its floor of free RAM - the qfn section's rows above, read by this driver too |
-
-**For measuring / debugging only.** Development and A/B switches, verified name by name against
-`engines/qfn/src/qwen35/q36_engine.cu`; none of them is needed to run the model, and the ones that change rounding
-say so.
-
-| Variable | Default | What it does |
-|---|---|---|
-| `SAGUARO_Q36_VRAM_LEDGER` | off | `1`: where each card's VRAM goes - the `cudaMemGetInfo` deltas between phases, summed by category, a table per card at load and warmup |
-| `SAGUARO_Q36_SPLIT_FIT` | on | the MoE split's fit ladder (the levels a card gives up one at a time: the scores buffer at 64 MB, a 1024 then 512-token chunk, the packed decode copies); `0`: the first level only |
-| `SAGUARO_Q36_SPLIT_ENGINE_MIB` | 1050 | the split fit's figure for a card's engine buffers at a 512 chunk |
-| `SAGUARO_Q36_SPLIT_TOKEN_KIB` | 620 | the split fit's figure for a chunk token's buffers |
-| `SAGUARO_Q36_SPLIT_FIRST_MIB` | 404 | the split fit's extra for the first card (the PLE layer, its scratch, the load's own) |
-| `SAGUARO_Q36_SPLIT_CPU_GBS` | 12.0 | the split fit's figure for the CPU pool's expert read rate, GB/s |
-| `SAGUARO_Q36_SPLIT_DRAFT_GRAPH` | on | `0`: the last GPU's chained draft step eager |
-| `SAGUARO_Q36_HEAD_SPLIT` | on when the last two GPUs have P2P (f = 0.5) | a split: the GPU before the last computes the output head's first f of the rows beside the last GPU's rest (a copy of them there; the last keeps the whole head for drafts); unset or empty f = 0.5, `0` off, a fraction in (0, 1) that f (4 T4: solo +4.5 %, batch 4 in 4 lanes +19 %) |
-| `SAGUARO_Q36_PIPE` | 4 with the head split, else 2 | a MoE split decoding several conversations: up to n pipelined lanes across the GPUs (one a GPU), each GPU running its part of a lane's window; `0` (or `1`) one window at a time (4 T4, batch 4: 1.37x with the head split) |
-| `SAGUARO_Q36_PIPE_GRAPHS` | on | with `SAGUARO_Q36_PIPE`: each GPU's part of a lane's window a CUDA graph; `0`: eager |
-| `SAGUARO_Q36_PIPE_LOG` | off | the pipelined windows' host time - launching and waiting a window - on stderr every 256 windows |
-| `SAGUARO_Q36_SPLIT_BALANCE` | off | several conversations on a split: the layer plan minimizes the slowest card's time a window (the last card's head and the first card's PLE counted, so the last card takes fewer layers) instead of an even split (4 T4: 1.36-1.38x, not worth an odd layout) |
-| `SAGUARO_Q36_SPLIT_FIRST_MS` | 0.3 | the split planner's figure for the first GPU's PLE layer's fixed time per window (ms) |
-| `SAGUARO_Q36_SPLIT_GRAPHS` | off | `1`: each GPU's part of every decode / verify window a CUDA graph, not just the pipelined windows' (one window at a time measured no gain) |
-| `SAGUARO_Q36_SPLIT_LAYER_MS` | 0.15 | the split planner's figure for a decode layer's fixed time past its bytes (its ~40 small kernels), ms |
-| `SAGUARO_Q36_MMQ_PAD` | 4 | a bit mask of extra zero padding past the MMQ kernels' reads: 1 = a 1 MiB tail after each layer's experts, 2 = the MMQ activations 4096 rows more, 4 = the row tables, 8 = the MMQ outputs; `0` = the exact sizes (the layout crash's repro) |
-| `SAGUARO_Q36_KEEP_PACKED` | off (the copies may be given back to fit) | keep the packed Q8_0 decode copies through the placement and the split fit's levels |
-| `SAGUARO_Q36_KV_GROUP` | 64 | the int8 K/V: values a scale covers (16 / 32 / 64) |
-| `SAGUARO_Q36_KV_IDX` | int8 | Qwen4: the selection-key rows' format; `f32` keeps them fp32 |
-| `SAGUARO_Q36_KV_VMM` | on CUDA, off HIP | the K/V store grows through virtual memory as a conversation fills; `0` carves it once (the HIP default: growing faults on gfx1201; `=1` grows it anyway) |
-| `SAGUARO_Q36_KV_SLOTS` | the spill's own | the `--kv-resident` slot pool's size on the card |
-| `SAGUARO_Q36_KV_CHECK` | off | `1`: the per-layer K/V read-back check (`tools/qwen4/kv_check.py`) |
-| `SAGUARO_Q36_PROFILE` | off | the per-stage wall-time profile lines |
-| `SAGUARO_Q36_SPEC_PROFILE` | off | `1`: a speculative step's wall time by stage, its drafts and kept rows, a line every 64 steps |
-| `SAGUARO_Q36_MTP_TRACE` | 0 | bisecting a hang: 1 every drafting stage synchronized and named on stderr with a 10 s watchdog, 2 also each layer of those forwards |
-| `SAGUARO_Q36_MTP_PIECE` | the hybrid row batch, else 128 | rows of a piece of the MTP block's prompt pass when its experts are not on MMQ |
-| `SAGUARO_Q36_MTP_SOLO_D` | measured | fixes the drafts-per-step d of a conversation decoding alone (the default picks the d with the most expected tokens per millisecond) |
-| `SAGUARO_Q36_MTP_NO_PROMPT` | off | a bisection switch: no MTP pass over the prompt (drafts then attend to stale MTP K/V, fewer are accepted; the text is the same) |
-| `SAGUARO_Q36_MTP_NO_MMQ` | off | the MTP block's prompt pass off the MMQ kernels (A/B) |
-| `SAGUARO_Q36_NO_MMQ` | off (MMQ runs when built) | `1`: the prompt's expert products off the MMQ int8 kernels (A/B, changes rounding) |
-| `SAGUARO_Q36_MTP_EMBD_VRAM` | off | the MTP block's embedding token rows in VRAM instead of pinned host memory |
-| `SAGUARO_Q36_MTP_BATCH_DRAFTS` | measured | fixes the drafts per active slot of a batch window (A/B) |
-| `SAGUARO_Q36_MTP_BATCH_LOG` | off | the batch drafting's window stats every 64 windows on stderr |
-| `SAGUARO_Q36_GDN_RG` | by the card's SM count | the prompt's delta rule row groups, 8 or 16 (T4 takes 8) |
-| `SAGUARO_Q36_SEL_TC` | on sm_70+ with int8 K/V | `0`: the selected-cell attention's FP32 kernel instead of the tensor-core one (A/B, changes rounding) |
-| `SAGUARO_Q36_SEL_PER_HEAD` | off | `1`: a block per query head in the selected-cell attention (the old kernel) |
-| `SAGUARO_Q36_NO_EXT` | off | `1`: the router without the fused shared-gate column's product |
-| `SAGUARO_Q36_BLAS_F32` | off | the FP32 projections through cuBLAS / hipBLAS SGEMM instead of the engine's split-K kernel (A/B, changes rounding) |
-| `SAGUARO_Q36_OLD_KERNELS` | off (the new kernels run) | the old decode kernels' bits |
-| `SAGUARO_Q36_VERIFY` | off | compare each decode kernel against the old one's bits and count mismatches |
-| `SAGUARO_Q36_VDEBUG` | off | with `SAGUARO_Q36_VERIFY`: a mismatching q8_1 block printed on the host |
-| `SAGUARO_Q36_STREAM_ALL` | off | `1`: a streamed layer's whole experts from host memory (the PCIe-bound first version) instead of per-expert sources |
-| `SAGUARO_Q36_FIXED_SLOTS` | off | the expert slots as placed, no rebalance between forwards (tests) |
-| `SAGUARO_Q36_PLACE_DEBUG` | off | one line: the chunk rule's free VRAM, expert sizes and chosen chunk |
+| `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
+| `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
+| `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
 
 ## Ling-3.2-air (saguaro-ling)
 
@@ -2640,8 +2546,9 @@ The web page's Saved line counts what the same tokens would have cost on each mo
 nothing leaves the box for prices while it is off**: the figures then come from the table shipped with Saguaro
 (`data/api-prices.json`, refilled from OpenRouter's public list by `tools/refresh_prices.py` at each release;
 Settings > Savings says "built-in prices"). Turning it on - the switch in Settings > Savings (it saves
-`"live_prices": true` in the run config - or, under llama-swap, which owns the run configs, in the savings file
-`token-savings.json` this server already writes, read back at the start behind the environment and the config), or
+`"live_prices": true` in the run config - or, under llama-swap, which owns the run configs, in the install's savings
+file `var/state/token-savings.json` this server already writes, read back at the start behind the environment and the
+config), or
 `SAGUARO_LIVE_PRICES=1` in the environment before a start - makes Saguaro
 fetch OpenRouter's public model list (GET `https://openrouter.ai/api/v1/models`, no key) at most once a day, and at a
 start whose cache has aged past a day, on a background thread that never delays a request or the start. The request

@@ -7,11 +7,13 @@ No GPU, no network.
 """
 from pathlib import Path
 import hashlib
+import http.server
 import json
 import re
 import shutil
 import sys
 import tempfile
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -1595,6 +1597,42 @@ class Download(unittest.TestCase):
         with patch.object(maya, "hf_name", lambda mm, x: x.name), patch.object(maya, "DL_STUCK", 1), \
                 self.assertRaises(SystemExit):
             maya.fetch_files(m, [s], [s], {s: (src / "nothing-here.gguf").as_uri()})
+
+    def test_a_refused_download_stops_at_once(self):
+        hits = []
+
+        class Refused(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                hits.append(self.path)
+                self.send_response(404)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def log_message(self, *args):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Refused)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            src, dst, data, m = self.files(n=1)
+            s = dst / sorted(data)[0]
+            url = f"http://127.0.0.1:{srv.server_address[1]}/dead-pin.gguf"
+            messages = []
+
+            def boom(msg, hint=None, end=None):
+                messages.append(msg)
+                raise SystemExit(1)
+
+            with patch.object(maya, "hf_name", lambda mm, x: x.name), patch.object(maya, "fail", boom), \
+                    self.assertRaises(SystemExit):
+                maya.fetch_files(m, [s], [s], {s: url}, what="the model")
+            self.assertEqual(len(messages), 1)
+            for word in ("404", url, "the model"):
+                self.assertIn(word, messages[0])
+            self.assertEqual(hits, ["/dead-pin.gguf"])   # (one ask: the refusal stops it at once)
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 class Start(unittest.TestCase):

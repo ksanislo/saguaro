@@ -27,7 +27,9 @@ The setup checks all of this, prints the exact command for anything missing, and
 - **Model files downloaded another way** (a download manager, another PC, a Hugging Face cache):
   `./saguaro.sh --import-model FOLDER` finds Saguaro's files in FOLDER by size and checksum, whatever they are
   called, and moves them into place (`--copy` when FOLDER is on another drive; the originals stay). Files that do
-  not match are left alone.
+  not match are left alone. Name the model with `--model` and the setup runs in the same run and writes the
+  config; without one the import ends non-zero, printing the command that sets the model up - a script cannot end
+  with no config written and exit 0.
 - **Every option** (GPUs, context, a model folder you already have, remote access, ...): [Options](#options) below.
 
 > **The start takes a few minutes:** the engine pins most of the free RAM (all but about 6 GB) for its expert
@@ -243,6 +245,8 @@ engine keeps its conversation where there is time for that).
 downloads the new code (git), compiles only the engine files that changed and loads the same model again - the model
 is not downloaded again, and your settings stay. By hand: `git pull`, then `./setup.sh`.
 (The check asks GitHub for the latest release, at most every six hours; `SAGUARO_UPDATE_CHECK=0` turns it off.)
+An install a supervisor starts (llama-swap, systemd) updates with `./saguaro.sh --update` and a restart of the
+supervised server - [below](#running-under-llama-swap--systemd).
 
 ## Running Saguaro as a systemd service
 
@@ -290,6 +294,42 @@ WantedBy=multi-user.target
 - The model needs the whole machine: stop the service before a calibration, a setup or `--check`, and do not start two
   units on the same GPUs.
 
+## Running under llama-swap / systemd
+
+A supervisor (llama-swap, systemd) starts the servers itself; the dashboard's Update button and the restart it does
+are then the supervisor's business, and Saguaro's own update path is the stock one - exactly what any user's install
+runs:
+
+```sh
+cd /path/to/saguaro
+./saguaro.sh --update            # fetch + checkout, then rebuild what changed; starts no server
+sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-swap reloads its configs)
+```
+
+- **`./saguaro.sh --update [--ref <tag|branch|commit>]`** moves the checkout (default: the latest release tag; a host
+  that tracks a branch passes `--ref <branch>` - a beta / development branch updates exactly like a release, only the
+  ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
+  plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
+  build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
+  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
+  to compile it.
+- **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
+  check): when llama-swap or systemd starts `serve/server.py` whose config's engine was compiled from a source the
+  folder does not have any more, the log carries one loud line naming `./saguaro.sh --update`, and the dashboard's
+  **About** shows the same. Run it, then restart.
+- **Channels.** The dashboard's About shows which channel the install is on - `release` (at a release tag),
+  `beta <branch>` (on a branch) or `commit` - and updates within it: a beta folder's Update button fast-forwards to
+  the branch's tip, a release folder's to the latest release tag. A prerelease says so in its `VERSION` line
+  (e.g. `1.2.17-rc1`, `1.3.0-dev`). A beta install is set up like any other: `./saguaro.sh --setup --ref <branch>`
+  moves the checkout there first, or clone fresh at that ref and run the normal setup.
+- **A second install side by side** (a beta box next to production, e.g. `/opt/llm/saguaro-beta`): a fresh clone at
+  that ref plus the normal setup, with its own configs, build dirs, `var/` sessions, ports and llama-swap / systemd
+  entry - and the model FILES shared with the production install (`--models-dir` pointing at the same folder), never
+  its state. Update each install with its own `./saguaro.sh --update`; they do not touch each other's files.
+- The unit above (`saguaro.sh --config ...`) goes through saguaro.py, which compiles a changed engine at every start;
+  a supervisor that runs `serve/server.py` directly does not - for those, `--update` is the path.
+
 ## Options
 
 | Option | |
@@ -298,7 +338,7 @@ WantedBy=multi-user.target
 | `--check` | only check the PC |
 | `--gguf-dir DIR` | use GLM-5.3-Flash GGUF files you already have: their folder, or the `.gguf` file (the first one of a split model) when the folder holds several models. The folder must be writable: the pack goes inside it. A GGUF Saguaro does not list (a pruned model such as RCO-152E included: the shipped expert profile is for 288 experts a layer and is left out of any other count) gets its own sampling (`general.sampling.*`) and chat template from the file, else GLM's |
 | `--models-dir DIR` | where downloaded models go, each in a folder named after it - `DIR/Maya-L/` holds that model's GGUF files (default `../saguaro-data/models`; a new install creates it, and an earlier `../Saguaro-data` or `../Maya-data` is used as it is - never renamed or moved - while `../saguaro-data` is not there); put it on the NVMe |
-| `--import-model FOLDER` | use model files you downloaded some other way (a download manager, a copy from another PC, a Hugging Face cache): finds Saguaro's published files in FOLDER and its subfolders by size and sha256 - their names do not matter - and moves them into `--models-dir`'s layout (same drive) or copies them (another drive, a cache link: `--copy`; the originals stay). Prints what was found, what is missing and what did not match; files that did not match are never touched, and a file already in place is never replaced. Moved files are recorded as verified |
+| `--import-model FOLDER` | use model files you downloaded some other way (a download manager, a copy from another PC, a Hugging Face cache): finds Saguaro's published files in FOLDER and its subfolders by size and sha256 - their names do not matter - and moves them into `--models-dir`'s layout (same drive) or copies them (another drive, a cache link: `--copy`; the originals stay). Prints what was found, what is missing and what did not match; files that did not match are never touched, and a file already in place is never replaced. Moved files are recorded as verified. With `--model` the setup runs in the same run and writes the config; without one it ends non-zero with the command that sets the model up (issue #3) |
 | `--copy` | with `--import-model`: copy the files that cannot be moved |
 | `--download-model` | download the model without asking (the commands and size are still printed) |
 | `--model NAME` | which model and files, without asking. Project Maya's quants by their setup id - the model first, then the tier (XS, S, M, L by the experts' bits): `glm-maya-s`, `glm-maya-s24`, `glm-maya-xs`, `glm-maya-m`, `glm-maya-m-derisked`, `glm-maya-l`, `deepseek-maya-xs`, `deepseek-maya-s`, `deepseek-maya-m` (Maya-M's files are not published yet: named, it says so), `minimax-maya-xs`, `minimax-maya-s`, `hy4-flash-maya-xs`, `hy4-flash-maya-s`, `hy4-flash-maya-m`, `hy4-flash-maya-l` (or the full name, e.g. `MiniMax-M3.1-Flash-Maya-XS`). Or a model, its files asked: `DeepSeek-V4.1-Flash-1017`, `MiniMax-M3.1-Flash`, `Hy4-Flash`, `Inkling-2-Mini` (`inkling-2-mini`, and its Strata packs `inkling-2-mini-sq-20` / `-sq-15` / `-sq-10`), `Qwen3.8-Flash-Next` (`qwen3.8-flash-next`, `-q8_0`, `-iq3_s`, `-coder-iq1_m`; `qfn` and `qfn-q8_0` too) and its CYBER-FROST quant (`cyber-frost`), `Qwen4-35B-A3B` (`qwen4-35b-a3b`, `qwen4-35b-a3b-ud-iq2_m`, `qwen4-35b-a3b-q8` ...). The names used before still work: `Maya-S-v2-IQ2_XXS` (GLM-5.3 · Maya-S), `Maya-S24`, `Maya-M`, `Maya-M-Derisked`, `Maya-L`, and `EXL3-3.05bpw` / `EXL3-4.05bpw` / `EXL3-sc_4.10bpw` - an EXL3 quant of GLM-5.3-Flash at 3.05 or 4.05 bits per weight, or the self-calibrated one at 4.10 with 8-bit attention and shared experts ([3.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/3.05bpw), 125.3 GB; [4.05bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/4.05bpw), 165.2 GB; [sc_4.10bpw](https://huggingface.co/turboderp/GLM-5.3-Flash-exl3/tree/sc_4.10bpw), 167.8 GB; all with the MTP block) that the engine reads in place from its safetensors: NVIDIA, and AMD; 3.05bpw tested on Linux, none measured against the FP8 model (`EXL3-sc_4.10bpw` is not in the setup's list: named by hand, or set up before, it works as before) |
@@ -316,14 +356,18 @@ WantedBy=multi-user.target
 | `--port N`, `--host 0.0.0.0 --api-key KEY` | another port; reachable from your network (always set a key; several: `KEY1,KEY2`). Without them a config the setup writes keeps the server settings it had - a new model's config takes them from the install's most recently used config: `api_key`, `host`, `allow`, `cors_origins`, `mcp_servers`, `idle_unload_s`, `priority_idle_s`, `live_prices`, the port, and (new configs only) `reasoning_effort`; the setup lists what it kept |
 | `--allow CIDR[,CIDR]` | answer only clients in these networks (`192.168.40.0/22`; this PC is always let in), written into the config's `"allow"` and kept by a setup again; `--allow ''` answers every client again |
 | `--idle-unload SECONDS` | unload the model after this many seconds without a request (`600` on a gaming PC: a forgotten session frees the GPU; the next request loads it again; `0` = never), written into `"idle_unload_s"` and kept by a setup again |
-| `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)) |
+| `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)). An empty value drops the key: `--env SAGUARO_GLM_KDA_GRAPH=` removes it from what the config before (or the layout) carried, so nothing of it reaches the engine - the engine reads an empty value as unset, and a setup again would otherwise keep re-adding it |
 | `--host-compiler g++-12` | when your g++ is newer than your CUDA accepts ("unsupported GNU version") |
 | `--nvcc PATH` | build with this CUDA toolkit instead of the newest installed one that fits your GPUs (`--nvcc /usr/local/cuda-12.8/bin/nvcc` beside a CUDA 13 install) |
 | `--cuda-arch N,M` | build the engine for these CUDA architectures instead of what the chosen GPUs report - build on a newer PC to run on a Tesla P40 (`--cuda-arch 61`), or a card whose compute_cap nvidia-smi misreports; an all-below-75 list still asks for a CUDA 12.x toolkit, and CUDA 13 is refused with the reason (issue #1) |
 | `--isa-floor auto\|avx\|none` | the CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build - the QFN engine is the only one with the knob, other targets accept and ignore the switch: auto (the default) names `avx` when the CPU has no AVX2 - Ivy Bridge and the like - and `none` below AVX; `avx` or `none` say it directly, for building on one PC to run on an older one (the hand-built P40 recipe's `-DSAGUARO_ISA_FLOOR=avx`) |
+| `--update` | update this install (the stock path for a supervised install): fetch and check out a ref (default: the latest release tag), then rebuild the engines of every installed config whose source changed - the `saguaro-*.json` files at the root plus `--config` (repeatable) and `--configs-dir` - in the install's own build dirs. Never starts a server; a failed build leaves the engine from before in place and exits non-zero ([below](#running-under-llama-swap--systemd)) |
+| `--ref REF` | with `--update` or `--setup`: the tag, branch or commit to move to (a beta / development branch updates and sets up exactly like a release - only the ref differs) |
+| `--configs-dir DIR` | with `--update`: also rebuild the engines of the configs in DIR (a supervisor's own folder) |
+| `--config FILE` | the installed JSON config to start, or for `--bench` / `--report` (default: the most recently used); repeatable - with `--update`, the configs a supervisor names are rebuilt along with the install's own |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
-| `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4 has nothing to tune (its engine places the experts and sizes its drafts itself); then start; with `--no-start` only tune |
+| `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4's compiled engine is QFN's, so it takes QFN's tuning (the PCIe share, the draft floor, the CPU workers, its MTP drafter measured on and off); then start; with `--no-start` only tune |
 | `--speed-calibration` | measure again whether the drafter (DFlash2, or DeepSeek's or MiniMax's DSpark) decodes faster on this PC ([how](SETTINGS.md#the-speed-calibration); 5-30 minutes, with Saguaro stopped) and keep the faster, then start; with `--no-start` only measure |
 | `--drafting measure\|on\|off` | the drafter without the question: `measure` = the speed calibration (the default with `--yes`), `on` = draft with it, `off` = no drafting - both skip the measuring |
 | `--no-speed-calibration` | the same as `--drafting on` |
@@ -371,15 +415,21 @@ lines back after it.
   and CUDA-compatible Visual Studio version checks still apply.
 - **"nvcc ... cannot build for these GPUs":** Volta needs CUDA 12.x, Blackwell 12.8 or newer. The setup takes the
   newest installed toolkit that fits.
-- **Building without the setup** (`engines/qfn`'s own cmake project, or `tools/qfn/build.sh <new build dir>`):
-  that script is our internal build recipe - users build with `./saguaro.sh --setup`, which does everything the
-  hand recipes used to ask by hand: on an all-Pascal box it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with
-  the reason (CUDA 13 dropped sm_6x and sm_70), passes the cards' `sm_NN`, names the CPU's ISA floor on an older
-  CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`), and builds the picture reader too. A manual build takes the
-  same answers: `tools/qfn/build.sh <new dir> --cuda /usr/local/cuda-12.8 --arch 61` (it refuses sm_6x on a CUDA
-  13 toolkit itself, with the reason and where to get 12.x; `VISION=1` builds the picture reader; `QFN_TARGETS=`
-  picks targets), and `--nvcc` / `--cuda-arch` / `--isa-floor` / `--host-compiler` are the setup's switches for
-  the same choices.
+- **Building without the setup** (`tools/build.py <new build dir>`, or `tools/qfn/build.sh <new build dir>`,
+  a thin wrapper over it): one build entry point for every backend - the setup's own configure lines, so a dev
+  build is the measured build.  `python tools/build.py scratch/build-t4` compiles the engine (sm_75, the
+  measured T4 pair); `--arch 61` builds Pascal (it refuses a CUDA 13 toolkit for sm_6x/sm_70 up front, with the
+  reason and where the 12.x toolkit lives, and takes `--nvcc` / `--host-compiler` / `--isa-floor` like the
+  setup); `--backend hip` (`--arch gfx1201`, `--rocm ...`) and `--backend metal` the AMD and Mac paths;
+  `--geo qwen4` builds Qwen4-35B-A3B's sizes (the setup's compiled path: `saguaro-qfn-qwen4`);
+  `--vision` builds the picture reader too; `--print` shows the lines without running anything.  A fresh
+  clone needs nothing by hand: the build fetches `third_party/llama.cpp` itself at the pinned commit (the
+  setup's own getter) and finds `cmake` / `ninja` in `.venv/bin` first (the setup's step 3 pip-installs them
+  there), then on PATH - a tool in neither stops it with the way to get it (issue #3).  USERS build
+  with `./saguaro.sh --setup`, which does everything the hand recipes used to ask by hand: on an all-Pascal box
+  it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with the reason (CUDA 13 dropped sm_6x and sm_70), passes
+  the cards' `sm_NN`, names the CPU's ISA floor on an older CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`),
+  and builds the picture reader too.
 - **"unsupported GNU version":** `./saguaro.sh --setup --host-compiler g++-12` (install `g++-12` first).
 - **`cuda_profiler_api.h` or `nvtx3/nvToolsExt.h` is missing:** Saguaro's CUDA build needs the profiler API and NVTX
   headers as well as `nvcc` and the runtime. Install those development components for your toolkit. With a split

@@ -7,8 +7,9 @@
 // GGUF (everything before the tensor directory) into a small temporary GGUF without tensors, and loads THAT vocab-only.
 // The weights are never read, mapped or type-checked, and the split keys are dropped so the loader does not go looking
 // for the other shards.  If the header cannot be read (a type this reader does not know), it falls back to loading the
-// file itself, as before.  A pre-tokenizer newer than this llama.cpp (Qwen4's "qwen4" at the engine's pin) is read as
-// "default": the reader tokenizes no text of its own (the picture marker and the special tokens around it only).
+// file itself, as before.  Qwen4's "qwen4" pre-tokenizer is rewritten to the pin's name for the same type, "qwen35"; any
+// other pre-tokenizer newer than this llama.cpp is retried as "default" (the reader tokenizes only the picture marker and
+// the special tokens around it).
 #pragma once
 
 #include "gguf.h"
@@ -62,6 +63,15 @@ inline bool dropped_key(const std::string& k) {
     return k == "split.no" || k == "split.count" || k == "split.tensors.count";
 }
 
+// A pre-tokenizer name this llama.cpp does not know, rewritten in the copy to the name it reads with the same
+// pre-tokenizer type.  Qwen4's "qwen4" becomes "qwen35": llama.cpp PR 33626 gives qwen4 Qwen3.5's split
+// (LLAMA_VOCAB_PRE_TYPE_QWEN35), and this llama.cpp reads that type from "qwen35" - the name Qwen3.8-Flash-Next's
+// GGUFs carry and the pin's loader accepts.  Empty when the name reads as it is.
+inline std::string pre_rewrite(const std::string& pre) {
+    if (pre == "qwen4") return "qwen35";
+    return {};
+}
+
 // Copy the key/value header of `src` into `dst` as a GGUF with no tensors.  False (and `err`) when the header holds
 // something this reader does not handle.
 inline bool copy_meta(const std::string& src, const std::string& dst, std::string& err, const char* pre = nullptr) {
@@ -87,7 +97,17 @@ inline bool copy_meta(const std::string& src, const std::string& dst, std::strin
         if (type == GGUF_TYPE_STRING) {
             std::string v;
             if (!r.str(v)) { err = r.err; return false; }
-            if (keep) gguf_set_val_str(out, key.c_str(), pre && key == "tokenizer.ggml.pre" ? pre : v.c_str());
+            if (keep) {
+                std::string value = v;
+                if (key == "tokenizer.ggml.pre") {
+                    if (pre) value = pre;                              // (the retry's override)
+                    else {
+                        const std::string rw = pre_rewrite(v);         // (a pre-tokenizer this llama.cpp does not know)
+                        if (!rw.empty()) value = rw;
+                    }
+                }
+                gguf_set_val_str(out, key.c_str(), value.c_str());
+            }
         } else if (type == GGUF_TYPE_ARRAY) {
             uint32_t et = 0;
             uint64_t n = 0;
@@ -147,7 +167,7 @@ inline llama_model* strata_open_text_model(const std::string& model, std::string
     if (strata_gguf::copy_meta(model, meta, err)) {
         m = llama_model_load_from_file(meta.c_str(), mp);
         if (how) *how = m ? "header only" : "header copy was not accepted";
-        if (!m && strata_gguf::copy_meta(model, meta, err, "default")) {   // (a pre-tokenizer this llama.cpp does not know)
+        if (!m && strata_gguf::copy_meta(model, meta, err, "default")) {   // (a pre-tokenizer this llama.cpp still does not know)
             m = llama_model_load_from_file(meta.c_str(), mp);
             if (how && m) *how = "header only, its pre-tokenizer read as default";
         }

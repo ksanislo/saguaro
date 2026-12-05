@@ -260,7 +260,7 @@ class ToolLoop(unittest.TestCase):
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
 
     def post(self, body, headers=None, stream=True):
-        body = {"model": "m", "messages": [{"role": "user", "content": "check it"}], "stream": stream, **body}
+        body = {"messages": [{"role": "user", "content": "check it"}], "stream": stream, **body}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json", **(headers or {})})
         try:
@@ -361,7 +361,7 @@ class ToolLoop(unittest.TestCase):
     def test_stop_during_a_tool(self):
         """Closing the connection while a slow tool runs stops the tool (notifications/cancelled) and the loop."""
         self.start(call_script("fake__sleep", seconds=8), "</think>\n\nnever")
-        body = {"model": "m", "messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
+        body = {"messages": [{"role": "user", "content": "x"}], "stream": True, "strata_mcp": True}
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
                                      headers={"Content-Type": "application/json"})
         r = urllib.request.urlopen(req, timeout=30)
@@ -381,7 +381,7 @@ class ToolLoop(unittest.TestCase):
     def test_only_from_the_app_s_own_page(self):
         self.start("</think>\n\nhi")
         req = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
-            {"model": "m", "messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
+            {"messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
             headers={"Content-Type": "text/plain"})                  # a cross-site "simple" request
         with self.assertRaises(urllib.error.HTTPError) as ctx:
             urllib.request.urlopen(req, timeout=10)
@@ -421,7 +421,7 @@ class NoServers(unittest.TestCase):
             with urllib.request.urlopen(base + "/mcp", timeout=10) as r:
                 self.assertEqual(json.loads(r.read()), {"servers": [], "tools": 0})
             req = urllib.request.Request(base + "/v1/chat/completions", data=json.dumps(
-                {"model": "m", "messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
+                {"messages": [{"role": "user", "content": "x"}], "strata_mcp": True}).encode(),
                 headers={"Content-Type": "application/json"})
             with urllib.request.urlopen(req, timeout=10) as r:
                 self.assertEqual(json.loads(r.read())["choices"][0]["message"]["content"], "hi")

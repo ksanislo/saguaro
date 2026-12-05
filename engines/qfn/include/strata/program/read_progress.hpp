@@ -38,7 +38,10 @@ class ReadProgress {
 
     /// A host point between the layer passes: card `lb` has finished `pass` of its `passes` layers while working
     /// on the chunk that starts at the absolute position `pos0` (every token below it that card has read).
-    void report(int64_t lb, int64_t pos0, int64_t pass, int64_t passes) {
+    /// `chunk` (> 0): that chunk's tokens - its end is then a known boundary, so the card at the head of the
+    /// pipeline (or a single card) counts its passed layers of the chunk too and the figure moves layer by layer
+    /// (f8: a one-chunk read on a split otherwise printed done=0 until the chunk ended).  0: as before.
+    void report(int64_t lb, int64_t pos0, int64_t pass, int64_t passes, int64_t chunk = 0) {
         std::lock_guard<std::mutex> lk(mu_);
         if (upto_ <= from_ || total_ <= 0 || passes <= 0) return;
         Card c;
@@ -47,6 +50,7 @@ class ReadProgress {
         c.passes = passes;
         card_[lb] = c;
         mark_bound_(c.p0);   // a position any card reaches is a real chunk boundary (same chunk sequence for all)
+        if (chunk > 0) mark_bound_(clamp_(pos0 + chunk));
         refresh_();
     }
 

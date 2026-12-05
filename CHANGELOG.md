@@ -19,10 +19,54 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.0 (2026-12-04)
+### Saguaro 1.3.2 (unreleased)
 
-Checked as prerelease v1.3.0-rc3, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar
-RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
+- **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
+  `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
+  model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
+  installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
+  switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
+  installed model has is a 404 naming the loaded model (under llama-swap it is llama-swap's own id or alias for this model,
+  and answered). Every refusal logs one line naming the caller. The run config's
+  `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
+  `/v1/models`; the reply's `"model"` field is always the model that answered.
+- **Returning conversations restore together (F10):** several conversations coming back at once are read from the session
+  folder by a reader pool, beside each other, instead of one after another.
+- **A crash prints a stack trace and the dashboard shows the crash page on every engine (P4).**
+- **Pictures on Qwen4:** the picture reader no longer prints a false "unknown pre-tokenizer qwen4" error (I6).
+- **More than 8 conversations** where the engine supports it; the setup says the true limit where it does not (P2).
+- **`--setup --yes` takes every suitable GPU** (I3); **`--report` includes the engine log `--bench` wrote** (I7); `build.sh`
+  works on a fresh clone (I4).
+- **A failed model download stops the setup at once** with the reason, instead of going on to a build that cannot load (I2).
+- **`tools/release_gate.py`:** the prerelease gate (deploy a tag to every host's beta install with the stock tools, smoke, then release), docs/RELEASE-CHECKS.md (U3).
+- **The old Qwen4 runtime engine's leftovers are gone** (its settings, fit code, card scripts and A/B switches); `--calibrate` now runs for Qwen4 like Flash-Next; a stopped prompt read on Qwen4 is kept (the server had treated it as lost) (C6).
+- **The live read speed is live (F8):** the web graph, Monitor and /metrics show a prompt read once a second as it happens (it was 0 until the read ended, then a burst up to 1000x the real rate), short reads show, and the peak is simply the highest second seen. On a layer split the engine now reports each card's progress inside its current chunk.
+- **One savings ledger per install** (the saved-cost total no longer resets across updates or quants); `--setup --env KEY=` with an empty value removes a key (U2). The release gate's smoke loads the web app headless and fails on console errors (T3).
+- **GLM: a saved picture conversation is tied to its picture reader:** with another reader it is kept but read again, never reused wrongly (F4); the GLM engine's batched CPU rows grow with the context (X7/X7B, `SAGUARO_GLM_ROWS_ELASTIC`, off by default).
+- **A stable per-turn record:** `GET /metrics/turns` (schema 1: prompt, reused, read, queue, restore, first token, generated, write time, drafts, finish) for every engine, an optional JSONL file (`"turn_log": true`), and `--bench` writes `saguaro-bench.json` with every measured turn and the config it ran. Engine log lines are not an interface; these are.
+- **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
+- **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
+  out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
+  readers of every installed config whose source changed - never starting a server; a failed build leaves the engine
+  from before in place and exits non-zero. A supervised start says in one loud line when the engine is stale (it never
+  compiles: that would time out the supervisor's health check), the dashboard's About shows the same, and it names the
+  channel (release / beta <branch> / commit).  docs/SETUP.md: "Running under llama-swap / systemd".
+- **GLM batched rows (X7/X7B, off unless `SAGUARO_GLM_ROWS_ELASTIC=1`):** the batched decode rows back the elastic contexts they
+  write, in windows of `SAGUARO_GLM_ROWS_ELASTIC_GROW` (16) positions; the log says once whether the rows path engaged or why it
+  is off; with `--kv-streaming` the ring's clock is copied to the cards only when it moved (no change to answers).
+- **A saved picture conversation is bound to its picture reader (F4):** on GLM and the Mac's Qwen4 a conversation that holds
+  pictures is not continued after the mmproj file changes (it is read again, one log line says why); text-only ones stay reusable.
+
+### Saguaro 1.3.1 (2026-12-05)
+
+1.3.0 was published early, from its third release candidate (rc3), before the fixes below were tested. 1.3.1 is the
+release that went through the full checks: update to it.
+
+### Saguaro 1.3.0 (2026-12-05), as tested in 1.3.1
+
+Checked as prerelease v1.3.0-rc7 with the stock install on every test host: 4x Tesla T4 (CUDA 13), RX 9070 XT (HIP) and
+Tesla P40 (CUDA 12) served under real agent load - answers, pictures, drafting, saved conversations; Apple M2 Max (Metal)
+build and tests on rc7, served under real use on rc5.
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
 the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is
@@ -62,8 +106,6 @@ the only Qwen4 engine.
   (and that the others are not).  A config's `--models-dir`, or its own `models_dir`, still wins.
 
 Known issues (fixed in 1.3.1):
-- Two quants of the same model set up side by side share one pack folder: the quant set up last works; set up the
-  other again to use it.
 - A 32 GB Mac streaming UD-Q4_K_XL takes a 16.3 GB expert arena and swaps a few GB; it works, the arena size is
   being tuned.
 
