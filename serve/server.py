@@ -11035,7 +11035,7 @@ def _qfn_engine_class():
             """QFN's engines (*qfn - saguaro-qfn and its Qwen4 build saguaro-qfn-qwen4) keep a cut read (below);
             another batch-protocol engine (the Mac's saguaro-qwen4-metal) only when its READY says `keepread`."""
             exe = Path(str(self.spawn[0])).name.lower().removesuffix(".exe")
-            return exe.endswith("qfn") or "keepread" in (getattr(self, "ready_words", None) or ())
+            return exe.endswith(("qfn", "qfn-qwen4")) or "keepread" in (getattr(self, "ready_words", None) or ())
         # R122: a stopped (cut) request keeps its conversation LIVE at the token it
         #  reached, also in the middle of a prompt read, and the next request continues from it or parks it -
         #  engines/qfn/src/program/generate.cpp #1620 ("stopped between two windows ... it stays the live
