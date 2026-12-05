@@ -47,6 +47,12 @@ the only Qwen4 engine.
   expert cache from the VRAM really free (it lost ~4 GB of experts to a retry).
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
+**Data folder**
+- **New installs get `saguaro-data/` (lowercase):** the setup downloads to `../saguaro-data/models` beside the project.
+  An earlier `../Saguaro-data` or `../Maya-data` folder is used as it is - never renamed, moved or removed - while
+  `../saguaro-data` is not there; when more than one exists the setup uses `saguaro-data/` and says which one it is
+  (and that the others are not).  A config's `--models-dir`, or its own `models_dir`, still wins.
+
 Known issues (fixed in 1.3.1):
 - Two quants of the same model set up side by side share one pack folder: the quant set up last works; set up the
   other again to use it.
