@@ -2494,6 +2494,8 @@ has reason to touch. Rows that change the model's tokens say so; the rest are ex
 | Switch | Default | What it does |
 |---|---|---|
 | `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's own engine a second time for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the file then runs on the compiled path instead of the q36 driver. No drafting there yet (`--mtp` and DFlash2 are refused). OFF builds `saguaro-qfn` exactly as before |
+| `SAGUARO_HC_Q8` (in `saguaro-qfn-qwen4`) | on | The compiled Qwen4 engine decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) instead of the pack's BF16 copy, which rounds them; `0` keeps the BF16 read (answers differ by that rounding, inside the engine's run-to-run spread). Quants whose `hc_*_up` is Q4_K / Q6_K keep the BF16 read for that layer pair |
+| `SAGUARO_AB_Q8` (in `saguaro-qfn-qwen4`) | on | The GDN gates (`ssm_beta_alpha`) from the GGUF's own Q8_0 rows, dequantized exactly; `0` keeps the pack's BF16 copy |
 
 **Command-line options** (the config's `"args"`).
 
