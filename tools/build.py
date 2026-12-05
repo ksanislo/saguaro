@@ -119,8 +119,8 @@ def build_dir_of(a) -> Path:
 
 def llama_dir(a) -> Path:
     """The llama.cpp checkout the build uses (the pin of both trees): --llama-dir's, or third_party/llama.cpp -
-    which a fresh clone has no yet, so the setup's own getter fetches it at the pinned commit (issue #3: the old
-    build.sh stopped there and named QFN_GGML_DIR instead)."""
+    which a fresh clone has none of yet, so the setup's own getter fetches it at the pinned commit (issue #3: the
+    old build.sh stopped there and named QFN_GGML_DIR instead)."""
     if a.llama_dir:
         llama = Path(a.llama_dir)
         if not a.show and not (llama / "ggml" / "CMakeLists.txt").exists():
