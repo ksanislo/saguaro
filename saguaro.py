@@ -3620,8 +3620,22 @@ def do_update(a) -> int:
     fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
     back with it, so an install is never left with a stamp that says the new source is built over an engine that is
     not - and the exit code says so."""
+    running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
+    # the checkout moved the code under this process: the rest of the update (which configs move, what is rebuilt)
+    # runs as the NEW version's saguaro.py, once - else a release's own update rules only apply from the next one
+    if running and _git(ROOT, "rev-parse", "HEAD").stdout.strip() != running and \
+            not os.environ.get("SAGUARO_UPDATE_REEXEC") and HERE == ROOT.resolve():
+        argv = [x for x in sys.argv[1:]]
+        if "--ref" in argv[:-1]:
+            argv[argv.index("--ref") + 1] = ref
+        else:
+            argv += ["--ref", ref]
+        say(f"  continuing the update with {now}'s own saguaro.py ...")
+        sys.stdout.flush()
+        os.environ["SAGUARO_UPDATE_REEXEC"] = "1"
+        os.execv(sys.executable, [sys.executable, str(HERE / "saguaro.py"), *argv])
     paths = []
     for p in a.config_paths or []:                            # the configs a supervisor names (repeated --config)
         if p not in paths:
