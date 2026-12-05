@@ -70,6 +70,7 @@ see [what you need](docs/SETUP.md#what-you-need) and the [models](docs/MODELS.md
   <a href="docs/SETUP.md">Setup</a> ·
   <a href="docs/SETTINGS.md">Settings</a> ·
   <a href="docs/TUNING.md">Tuning</a> ·
+  <a href="docs/FEATURES.md">Features</a> ·
   <a href="docs/AMD_SAGUARO.md">AMD</a> ·
   <a href="docs/WINDOWS.md">Windows</a> ·
   <a href="docs/METAL.md">Mac</a> ·

@@ -8,6 +8,10 @@ Work through it for every new model family, every new engine path (e.g. a "runti
 and every major model drop (Qwen4 -> Qwen4.x). Each item names what to check and how; tick it only with a measured
 result on cards.
 
+The feature list to compare against is [FEATURES.md](FEATURES.md): every feature built in any engine, per engine,
+each with its commit - QFN first as the reference, then the matrix, then the ranked dropped work. A new engine is
+checked against it row by row; a row it cannot fill is a gap to port, not a new build.
+
 ## 1. The gate: a load-based parity test (do this before any host switches to the new model)
 
 Run the same agent-style workload on the old engine and the new one, same cards, clocks locked:
