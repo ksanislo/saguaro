@@ -25,6 +25,7 @@ int main() {
     const auto t = strata::core::nv_default_env(7, 5);   // K1: the live 4x T4 box's stack is now the sm_75 default
     check(has(t, "SAGUARO_KQ_SPLIT", "1") && has(t, "SAGUARO_EXPERT_V2K", "1") && has(t, "SAGUARO_SM75_Q8ROWS1", "1"),
           "sm_75 table is on by default and has the expert and Q8_0 switches");
+    check(has(t, "SAGUARO_MMQ_DIRECT", "1"), "sm_75 table reads resident experts in place (SAGUARO_MMQ_DIRECT)");
     setenv("SAGUARO_SM75_STACK", "0", 1);
     check(strata::core::nv_default_env(7, 5).empty(), "sm_75 table empty with SAGUARO_SM75_STACK=0");
     setenv("SAGUARO_SM75_STACK", "1", 1);

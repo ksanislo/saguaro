@@ -49,6 +49,8 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_KQ_SPLIT", "1"},       // Q4_K / Q5_K / Q8_0 experts decoded once per window, not once per entry
             {"SAGUARO_EXPERT_V2K", "1"},     // UD-Q4_K_XL's Q4_K|Q5_K gate/up + Q5_1|Q8_0 down: 4 rows a warp, activations in LDS
             {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
+            {"SAGUARO_MMQ_DIRECT", "1"},     // prompt MMQ reads resident experts in place, no per-chunk gather (bitwise;
+                                             //  the 4x T4 configs' env since 11-13, Qwen4 40/40 layers in place)
         };
     } else if (mj == 6 && mn == 0) {
         if (off("SAGUARO_SM60_PERF")) return t;
