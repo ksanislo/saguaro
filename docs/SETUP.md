@@ -311,7 +311,9 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
   ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
   plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
   build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
-  engine from before in place and exits non-zero.
+  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
+  to compile it.
 - **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
   check): when llama-swap or systemd starts `serve/server.py` whose config's engine was compiled from a source the
   folder does not have any more, the log carries one loud line naming `./saguaro.sh --update`, and the dashboard's

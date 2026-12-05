@@ -276,7 +276,6 @@ class UpdateOnAFakeInstall(unittest.TestCase):
     def test_a_config_whose_engine_is_not_one_of_this_versions_says_so(self):
         """(M1: a config naming an engine built elsewhere - a custom path, or a target this saguaro version does
         not know - cannot be checked or rebuilt here: the run says so instead of "already up to date" in silence.)"""
-        import contextlib
         inst = FakeInstall(self.tmp / "prod", models=("glm",))
         other = self.tmp / "elsewhere" / "saguaro-glm"
         other.parent.mkdir()
@@ -284,17 +283,38 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         cfg = json.loads(inst.configs["glm"].read_text())
         cfg["exe"] = str(other)
         inst.configs["glm"].write_text(json.dumps(cfg))
-        warns = []
+        rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(other.read_text(), "engine-before")   # (untouched: there is nothing here to check or rebuild)
+        self.assertTrue(any("elsewhere" in w for w in warns), warns)
+        # (the review's L1: no "already up to date" after it - the config is said as not checked, not counted current)
+        self.assertFalse(any("already up to date" in x for x in oks), oks)
+        self.assertTrue(any("saguaro-glm.json: engine not checked" in w for w in warns), warns)
+        self.assertTrue(any("0/1 configs current" in x for x in oks), oks)
+
+    def test_no_build_stamp_says_not_checked(self):
+        """(The review's L2: an engine whose build stamp is gone has nothing to be compared with - the run says so
+        instead of "already up to date", rc 0, the engine untouched.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        inst.stamp.unlink()
+        rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertFalse(any("already up to date" in x for x in oks), oks)
+        self.assertTrue(any("engine not checked (no build stamp" in w for w in warns), warns)
+
+    @staticmethod
+    def update_said(inst):
+        import contextlib
+        warns, oks = [], []
         with contextlib.ExitStack() as stack:
             for p in inst.patches([]):
                 stack.enter_context(p)
             stack.enter_context(patch.object(SG, "say"))
-            stack.enter_context(patch.object(SG, "ok"))
+            stack.enter_context(patch.object(SG, "ok", side_effect=oks.append))
             stack.enter_context(patch.object(SG, "warn", side_effect=warns.append))
             rc = SG.do_update(inst.args())
-        self.assertEqual(rc, 0)
-        self.assertEqual(other.read_text(), "engine-before")   # (untouched: there is nothing here to check or rebuild)
-        self.assertTrue(any("elsewhere" in w for w in warns), warns)
+        return rc, warns, oks
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")

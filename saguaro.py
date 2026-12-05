@@ -3365,10 +3365,11 @@ def build_step(a, pc, llama: Path, target: str = "maya") -> dict:
                           isa_floor=getattr(a, "isa_floor", None) or None)   # (#1 item 9: --isa-floor, if given)
 
 
-def refresh_engine(cfg: dict) -> None:
+def refresh_engine(cfg: dict) -> str | None:
     """At a start: the engine's source changed since it was compiled (a git pull) - compile what changed.  Also when
     the stamp has this source but not this target: another model's start compiled only its own engine after the pull
-    (the targets share one stamp), so this one is still the old build."""
+    (the targets share one stamp), so this one is still the old build.  Returns why nothing could be compared (no
+    build stamp, an engine this version does not build) - --update says so instead of "up to date" - else None."""
     exe = Path(cfg["exe"]).resolve()
     # the Mac's own-stamp engines (Qwen4 on libllama, Inkling 2 Mini): their build steps, when the source moved
     mac = {qwen4_metal_exe().resolve(): (qwen4_metal_current, qwen4_metal_build_step),
@@ -3386,13 +3387,13 @@ def refresh_engine(cfg: dict) -> None:
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
            qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
     if not meta:
-        return
+        return f"no build stamp in {STAMP.parent}: nothing to compare the engine with"
     if exe not in own:
         # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
         #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
         warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
              f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
-        return
+        return "not one of this version's builds"
     target = own[exe]
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
@@ -3610,7 +3611,7 @@ def do_update(a) -> int:
         say("No installed configs: there is nothing to rebuild. The code is at "
             f"{ref} ({now}); set a model up with {ME} --setup.")
         return 0
-    failed = []
+    failed, skipped = [], []
     for p in paths:
         cfg = read_json(p)
         if not cfg:
@@ -3641,9 +3642,9 @@ def do_update(a) -> int:
             vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
             shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
         say(f"{p.name}: checking the engine ...")
-        phase, broken = "engine", False
+        phase, broken, unchecked = "engine", False, None
         try:
-            refresh_engine(cfg)
+            unchecked = refresh_engine(cfg)
             phase = "vision"                                  # (the engine is current now - built or was already,
             if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
                 broken = True                                 #  leaves both as the one consistent state they are)
@@ -3682,10 +3683,17 @@ def do_update(a) -> int:
             vbackup.unlink(missing_ok=True)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
             (exe.is_file() and exe.read_bytes() != exe_before)
+        if unchecked and not rebuilt:
+            warn(f"{p.name}: engine not checked ({unchecked}) - {ME} --setup --rebuild compiles it here")
+            skipped.append(p)
+            continue
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
     say()
-    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs current (engine, and the picture "
-       f"reader where one is installed)" + ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
+       f"the picture reader where one is installed)" +
+       ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    if skipped:
+        say(f"  [!]  not checked: {', '.join(str(p) for p in skipped)} (the reason is above)")
     if failed:
         say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
         return 1
