@@ -11679,14 +11679,12 @@ def main() -> int:
     if a.config:
         svc.config_path = str(Path(a.config).resolve())  # a context change from the dashboard is saved there
         p = Path(svc.config_path)                        # the tokens it serves, and what its API would have charged
-        led = savings.ledger_path(p)
         q = models.quant_label(cfg, p)
-        savings.migrate(led, p, svc.model, q)            # (the start's migration: the ledgers of the older places -
-        svc.savings = savings.Ledger(led, savings.entry_key(svc.model, q), svc.model, q,
-                                     names=(svc.model_name_pretty, svc.model_quant),   # (/api/savings rows name the
-                                     config=p, supervised=bool(supervisor),            #  model as /health does)
-                                     live=savings.live_enabled(cfg.get("live_prices"), # (F7: the start's answer -
-                                          saved=savings.saved_live(led)))              #  env > config > the ledger)
+        # (the start's migration: the ledgers of the older places fold into the one state file before the Ledger
+        #  reads them; the rows name the model as /health does; F7: env > config > the ledger - all of it in
+        #  open_ledger, and serve/test_savings.py pins the wiring)
+        svc.savings = savings.open_ledger(p, svc.model, q, names=(svc.model_name_pretty, svc.model_quant),
+                                          supervised=bool(supervisor), cfg_value=cfg.get("live_prices"))
         threading.Thread(target=svc.finish_delete, daemon=True).start()   # (the model before, if the page deleted it)
     args = [str(x) for x in cfg.get("args") or []]
     flag = next((f for f in ("--glm-pack", "--gguf") if f in args[:-1]), None)   # (Metal: the first GGUF file, no pack)

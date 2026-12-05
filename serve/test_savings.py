@@ -376,6 +376,32 @@ class OneLedgerPerInstall(unittest.TestCase):
                                         "glm-5.3-flash", "Maya-M"), [])   # (nothing left to fold: the old files are
                                                                           #  *.migrated now, and a second start is a no-op)
 
+    def test_the_starts_wiring_migrates_then_reads(self):
+        """The start's own block (serve/server.py's main calls savings.open_ledger - the review's LOW 2): the
+        install's one state file (ledger_path), the older places folded in BEFORE the Ledger reads them (migrate),
+        the entry keyed by model + quant (entry_key), and the moved cache and saved switch what the start gets
+        (F7: env > config > the ledger)."""
+        old = self.old_file(self.root / "configs" / SV.FILE, {
+            "qwen4-hand.json": {"since": 1.0, "model": "qwen4-35b-a3b", "quant": "UD-Q4_K_XL",
+                                "bands": self.bands(base=(1000, 0, 500))}}, live_prices=True)
+        (self.root / "configs" / SV.LIVE_FILE).write_text('{"fetched": 1}', encoding="utf-8")
+        with mock.patch.object(SV, "ROOT", self.root), \
+                mock.patch.dict(os.environ, {"SAGUARO_SAVINGS_PATH": ""}):
+            led = SV.open_ledger(self.root / "saguaro-qwen4.json", "qwen4-35b-a3b", "UD-Q4_K_XL",
+                                 names=("Qwen4 35B A3B", "UD-Q4_K_XL"), supervised=True)
+        self.assertFalse(old.exists())                               # (folded in, kept as *.migrated)
+        self.assertTrue(Path(str(old) + ".migrated").is_file())
+        key = SV.entry_key("qwen4-35b-a3b", "UD-Q4_K_XL")
+        self.assertEqual((led.path, led.key), (self.state, key))     # (the one state file, the model + quant's key)
+        me = led.doc["models"][key]
+        self.assertEqual(SV.tokens(me["bands"]), {"input": 1000, "cached": 0, "output": 500, "requests": 1})
+        self.assertEqual(me["since"], 1.0)                           # (the earliest `since` kept)
+        self.assertEqual((me["name_pretty"], me["name_quant"]), ("Qwen4 35B A3B", "UD-Q4_K_XL"))
+        self.assertTrue(led.book.live)                               # (the saved switch: the start reads it back)
+        self.assertEqual(led.book.live_file, self.root / "var" / "state" / SV.LIVE_FILE)
+        self.assertTrue(led.book.live_file.is_file())                # (the moved cache is the one the Ledger reads)
+        self.assertIsNone(led.book.thread)                           # (the cache is fresh: no fetch thread, no network)
+
     def test_off_migrates_nothing(self):
         old = self.old_file(self.root / SV.FILE, {"maya-x.json": {"since": 1.0, "bands": self.bands(base=(5, 0, 0))}})
         with mock.patch.object(SV, "ROOT", self.root):

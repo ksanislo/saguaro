@@ -580,6 +580,19 @@ def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
     return moved
 
 
+def open_ledger(config: Path, model, quant=None, names: tuple | None = None, supervised: bool = False,
+                cfg_value=None) -> Ledger:
+    """The Ledger a start opens for the running config - serve/server.py's main() calls this, and the wiring is
+    pinned here: the install's one state file (ledger_path), every older place's ledger folded into it first
+    (migrate - so the moved live-prices cache and the saved switch are what this Ledger reads), and the running
+    entry keyed by model + quant (entry_key), not a config's file name.  live: live_enabled(cfg_value, saved) -
+    F7's start's answer: the environment > the run config's "live_prices" > the ledger file's own switch."""
+    led = ledger_path(config)
+    migrate(led, config, model, quant)
+    return Ledger(led, entry_key(model, quant), model, quant, names=names, config=config, supervised=supervised,
+                  live=live_enabled(cfg_value, saved=saved_live(led)))
+
+
 def cost(bands: dict, ref: dict | None) -> float | None:
     """The API's charge for these tokens, in dollars (None: no known price)."""
     if ref is None:

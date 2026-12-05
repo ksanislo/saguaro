@@ -142,7 +142,9 @@ the old fixture would have started succeeding).
 Product-change modules:
 
 - `serve.test_savings`: **49 OK** (was 42; -1 replaced default-path test, +2 `LedgerPath`, +6 `OneLedgerPerInstall`).
-- `serve.test_server`: **222 OK** (covers the start's wiring: `migrate` + `entry_key` where the Ledger is built).
+- `serve.test_server`: **222 OK** (it builds the Ledger directly - it does not cover the start's wiring; the review
+  round's fix moved the wiring into `serve/savings.py`'s `open_ledger` and pinned it in `serve/test_savings.py`'s
+  `OneLedgerPerInstall.test_the_starts_wiring_migrates_then_reads`).
 
 Setup modules (step 1's cherry-pick, re-run after the ledger change touched nothing there):
 
