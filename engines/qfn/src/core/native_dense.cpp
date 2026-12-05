@@ -540,6 +540,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 packed_keys_.push_back(item.data.get());
                 packed_bytes += item.bytes;
                 ++packed_count;
+                ++packed_copies_;
                 weights_.push_back(item.packed.release());
             }
             weights_.push_back(item.data.release());

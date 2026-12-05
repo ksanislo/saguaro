@@ -2095,7 +2095,9 @@ bool q8_packed_mmvq(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     }
 #endif
-    if (registry.empty() || (ncols > 1 && !g_multi_exact)) return false;   // packed = the EXACT layout only
+    if (registry.empty()) return false;
+    // packed = the EXACT layout only (a one-copy key has no other layout: its packed kernel is the exact one)
+    if (ncols > 1 && !g_multi_exact && !q8_planes_only().count(weights)) return false;
     const auto found = registry.find(weights);
     if (found == registry.end() || found->second.n_in != n_in || found->second.n_out != n_out) return false;
     validate_shape(n_in, ncols, 32);
