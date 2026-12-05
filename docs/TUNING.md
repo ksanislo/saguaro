@@ -56,9 +56,9 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   measures it. A card behind a narrow slot wants a different CPU-lane count from its neighbour: GLM's
   `SAGUARO_GLM_CPU_LANE0` / `SAGUARO_GLM_CPU_LANE1` (an RTX 4070 Ti SUPER on PCIe 3.0 x4 beside an RTX 5070 Ti on
   4.0 x16: 6 / 2 threads beat the default 4 / 4, [SETTINGS.md](SETTINGS.md)).
-- Everything in this subsection was measured on our 4x Tesla T4 (or documented from user reports). **We have never
-  measured a multi-P40 split ourselves**: on such a box treat these as "try and `--bench`", and send a
-  `--report` back - the guide will cite real multi-P40 numbers when they arrive.
+- This subsection was measured on our 4x Tesla T4, and on a 2x Tesla P40 box (issue #4: Qwen4-35B-A3B Q8_0, layer
+  split at 22, 55.0 tok/s with drafting, 656-708 tok/s reading - [BENCHMARKS.md](BENCHMARKS.md)). On other cards treat it
+  as "try and `--bench`", and send a `--report` back.
 
 ### Qwen4-35B-A3B on several GPUs
 
