@@ -10131,7 +10131,8 @@ def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
         warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
         return False
     ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; " +
-       ("MTP drafting where every expert is on the GPU" if backend == "metal" else "no drafting") + ", no pictures yet)")
+       ("MTP drafting where every expert is on the GPU, pictures" if backend == "metal" else
+        "no drafting, no pictures yet") + ")")
     return True
 
 
@@ -10266,11 +10267,11 @@ def qwen4_metal_current() -> bool:
         read_json(qwen4_metal_dirs()[2] / "saguaro-qwen4-metal.json") == qwen4_metal_want()
 
 
-def qwen4_metal_build_step(a) -> Path:
+def qwen4_metal_build_step(a, n: int = 4) -> Path:
     """Step 4 on a Mac: llama.cpp at QWEN4_METAL_LLAMA (a zip from GitHub, tens of MB, into third_party/) built with
     Metal - libllama and the ggml libraries only - then saguaro-qwen4-metal against it.  Skipped when both are built
     from the same sources (a stamp beside the engine)."""
-    step(4, "the engine (Qwen4 on Metal)")
+    step(n, "the engine (Qwen4 on Metal)" if n == 4 else "the picture reader (vision-qfn, built with Qwen4's Metal engine)")
     src, lbuild, ebuild = qwen4_metal_dirs()
     exe = qwen4_metal_exe()
     stamp = ebuild / "saguaro-qwen4-metal.json"
@@ -10317,6 +10318,21 @@ def qwen4_metal_vision_block(vexe: Path, mmproj: Path, files: list) -> dict:
     vocabulary; up to 1024 picture tokens (a 2048 x 2048 warm-up held 1.15 GB on an M2 Max, Q4F.METAL_VISION_GIB)."""
     return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
             "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True}
+
+
+def qwen4_metal_pictures(a, d: Path, m: str, vexe: Path | None) -> tuple:
+    """Step 8 on a Mac: the picture tower (mmproj-F16, downloaded once pictures are on) and vision-qfn (vexe, built
+    beside saguaro-qwen4-metal); (mmproj, vexe), or (None, None) - said why - when the model reads text only."""
+    e = Q4F.model(m)
+    step(8, "images (the picture reader)")
+    got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+    if not got:
+        warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
+        return None, None
+    if vexe is None or not vexe.exists():
+        warn(f"the picture reader did not compile ({vexe}): the model reads text only - {ME} --setup --rebuild tries again")
+        return None, None
+    return got[0], vexe
 
 
 def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
@@ -10373,8 +10389,11 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     compiled = qwen4_compiled_wanted(pc, m)            # (SAGUARO_QWEN4_PATH=compiled: QFN's Metal engine, path B)
     if compiled and f["where"] != "vram":
+        # (the fit holds the picture reader's METAL_VISION_GIB too: UD-Q4_K_XL on 32 GB fits without it, not with it)
+        roomy = pics and Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=False)["where"] == "vram"
         warn("SAGUARO_QWEN4_PATH=compiled: it keeps every expert in the GPU's memory, which this quant and context do "
-             "not leave room for here - the usual Qwen4 engine runs")
+             "not leave room for here" + (" beside the picture reader (--no-vision leaves the room)" if roomy else "") +
+             " - the usual Qwen4 engine runs")
         compiled = False
     if not compiled:
         ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
@@ -10385,7 +10404,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     d = models / e["name"]
     ok(f"model folder: {d}")
     if compiled:
-        return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d, draft=draft)
+        return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d, draft=draft, pics=pics)
     tools_step(a)                                      # 3 (the Python packages: the tokenizer step reads the GGUF)
     exe = qwen4_metal_build_step(a)                    # 4
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
@@ -10393,17 +10412,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     if files is None:
         return None
     pack = qwen4_tokenizer_step(a, d, files)           # 6
-    mmproj = vexe = None
-    if pics:                                           # 8: the picture tower, and the reader built beside the engine
-        step(8, "images (the picture reader)")
-        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
-        mmproj = got[0] if got else None
-        vexe = exe.parent / "vision-qfn"
-        if mmproj is None:
-            warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
-        elif not vexe.exists():
-            warn(f"the picture reader did not compile ({vexe}): the model reads text only - {ME} --setup --rebuild tries again")
-            mmproj = None
+    mmproj, vexe = qwen4_metal_pictures(a, d, m, exe.parent / "vision-qfn") if pics else (None, None)   # 8
     step(9, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
@@ -10463,11 +10472,12 @@ QWEN4_COMPILED_METAL_GEO = (40, 256)             # (saguaro-qfn-qwen4's layers a
 
 
 def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,
-                                draft: bool = False) -> Path | None:
+                                draft: bool = False, pics: bool = False) -> Path | None:
     """SAGUARO_QWEN4_PATH=compiled on a Mac, steps 3-9: QFN's Metal engine built for Qwen4-35B-A3B's sizes
     (build-metal/qfn-qwen4/saguaro-qfn-qwen4), the files, QFN's pack of shard 1 (iq_pack --compat-bf16), the config:
     QFN's Metal arguments with every expert resident (SAGUARO_METAL_STREAM=0), drafting with the model file's MTP block
-    when `draft` (set_up_qwen4_metal's rule), no pictures yet."""
+    when `draft` (set_up_qwen4_metal's rule), pictures when `pics` (the fit held the reader's room): the usual Mac
+    engine's resident vision-qfn, built with it, feeding QFN's --vision rows."""
     e = Q4F.model(m)
     llama = tools_step(a)                              # 3
     build_step(a, pc, llama, QFN_QWEN4_TARGET)         # 4
@@ -10484,6 +10494,9 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     profile = d / "var" / "expert-profile-qfn-qwen4.bin"
     if not profile.exists():
         write_flat_profile(profile, *QWEN4_COMPILED_METAL_GEO)
+    mmproj = vexe = None
+    if pics:   # (Metal has no VLEND lend: the reader stays resident in the unified memory, as saguaro-qwen4-metal's)
+        mmproj, vexe = qwen4_metal_pictures(a, d, m, qwen4_metal_build_step(a, 8).parent / "vision-qfn")
     step(9, "the configuration and the start script")
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
@@ -10496,8 +10509,11 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose, as on saguaro-qwen4-metal)
     if draft:
         args += ["--mtp", str(files[0])]
-    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: not on this "
-       "engine yet")
+    if mmproj is not None:
+        args.append("--vision")
+    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
+       ("on (the picture tower, mmproj-F16, read on the GPU)" if mmproj is not None else
+        "off (--no-vision)" if getattr(a, "no_vision", False) else "off"))
     env = {"SAGUARO_METAL_STREAM": "0", **(old.get("env") or {}), **parse_env(a.env)}
     if int(platform_mac_major() or 26) < 26:           # (MetalPerformancePrimitives: macOS 26, as QFN's Mac config)
         for k, v in (("SAGUARO_METAL_PROMPT", "window"), ("SAGUARO_METAL_PROMPT_GEMM", "0"), ("COOP_K4", "0")):
@@ -10515,8 +10531,13 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
+    if mmproj is not None:
+        cfg["vision"] = qwen4_metal_vision_block(vexe, mmproj, files)
+        ok(f"pictures: ON - {vexe.name} with {mmproj.name}, resident on the GPU (up to {QWEN4_VISION_GPU_TOKENS} picture "
+           f"tokens, about {Q4F.METAL_VISION_GIB:.1f} GB beside the engine)")
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst2, "quant": e["quants"][q]["type"], "qwen4_path": "compiled",
+                        **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "qwen4_engine": QFN_QWEN4_TARGET, "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

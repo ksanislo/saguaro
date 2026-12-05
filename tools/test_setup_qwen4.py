@@ -977,7 +977,8 @@ class Metal(unittest.TestCase):
         self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
 
 
-    def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, **kw) -> tuple:
+    def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
+                     **kw) -> tuple:
         """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
@@ -990,8 +991,8 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya, "tools_step", return_value=t), \
                 mock.patch.object(maya, "build_step", return_value={}) as build, \
                 mock.patch.object(maya, "qfn_qwen4_exe", return_value=exe), \
-                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
-                mock.patch.object(maya, "qwen4_download", return_value=None), \
+                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal") as mbuild, \
+                mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None), \
                 mock.patch.object(maya, "qwen4_files_step", return_value=[shard1, shard2]), \
                 mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                 mock.patch.object(maya, "qwen4_engine_path", return_value={"path": "compiled"}) as path, \
@@ -1002,6 +1003,7 @@ class Metal(unittest.TestCase):
             p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
                                         {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
+        self.reader_builds = mbuild.call_args_list
         return json.loads(Path(p).read_text()), out.getvalue(), shard1, shard2
 
     def test_compiled_path_config(self):
@@ -1038,6 +1040,44 @@ class Metal(unittest.TestCase):
             self.assertTrue(cfg["tokenizer"].endswith("pack/tokenizer"))
             self.assertNotIn("vision", cfg)
             self.assertIn("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine", out)
+
+    def test_compiled_path_pictures(self):
+        """The mmproj here and vision-qfn built with Qwen4's Metal engine (step 8): the compiled config gets --vision and
+        the usual Mac engine's resident GPU "vision" entry; no mmproj, no reader or --no-vision: text only.  UD-Q4_K_XL
+        at 32K fits every expert only without the reader's room: the usual engine runs, saying --no-vision would fit."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+            builds = self.reader_builds
+            none, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+            off, out3, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm, no_vision=True)
+            off_builds = self.reader_builds
+            q4, out5, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm)
+            q4t, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm, no_vision=True)
+            (t / "vision-qfn").unlink()
+            nobuild, out4, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertEqual(cfg["args"][-1], "--vision")
+        self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 256K drafts with pictures on)
+        self.assertNotIn("--beside-gib", cfg["args"])
+        self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
+                                         "max_tokens": 1024, "no_pad_resize": True})
+        self.assertEqual(cfg["installer"]["mmproj"], str(mm))
+        self.assertEqual(builds[0].args[1:], (8,))
+        self.assertIn("pictures: ON - vision-qfn", out)
+        for c, o in ((none, out2), (off, out3), (nobuild, out4)):
+            self.assertEqual(Path(c["exe"]).name, "saguaro-qfn-qwen4")
+            self.assertNotIn("--vision", c["args"])
+            self.assertNotIn("vision", c)
+        self.assertIn("mmproj-F16.gguf) is not here", out2)
+        self.assertEqual(off_builds, [])                              # (--no-vision: no reader built)
+        self.assertIn("pictures: off (--no-vision)", out3)
+        self.assertIn("did not compile", out4)
+        self.assertEqual(Path(q4["exe"]).name, "saguaro-qwen4-metal")
+        self.assertIn("beside the picture reader (--no-vision leaves the room)", out5)
+        self.assertEqual(Path(q4t["exe"]).name, "saguaro-qfn-qwen4")
 
     def test_compiled_path_drafting_off(self):
         """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
