@@ -201,6 +201,7 @@ uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
     (void) gran;   // (alignment 0: the proven shape, whatever the granule)
     hipDeviceptr_t p = 0;
     const int rc = hipMemAddressReserve(&p, va, 0, 0, 0);
+    if (getenv("SAGUARO_GLM_VMM_DEBUG")) std::fprintf(stderr, "VMMDBG reserve %zu MiB at %p\n", va >> 20, (void*) p);   // DEBUG-TEMP
     if (rc != hipSuccess || p == 0) {
         hip_why(why, "hipMemAddressReserve", rc, va, 0);
         hipGetLastError();
@@ -309,6 +310,12 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
     // kernel first names it, and it costs one wait per grow (O(log) over a conversation).
     if (hipSetDevice(dev) != hipSuccess) hipGetLastError();
     const int ms = hipMemset((char*) base + off, 0, bytes);
+    static const bool dbg = getenv("SAGUARO_GLM_VMM_DEBUG") != nullptr;   // DEBUG-TEMP
+    if (dbg) {
+        const int sy = hipDeviceSynchronize();
+        if (sy != hipSuccess) std::fprintf(stderr, "VMMDBG sync after memset of %p (+%zu, base %p): hip %d\n",
+                                           (void*) (base + off), bytes, (void*) base, sy);
+    }
     if (ms != hipSuccess) {
         hip_why(why, "hipMemset after the map", ms, bytes, off);
         hipGetLastError();
