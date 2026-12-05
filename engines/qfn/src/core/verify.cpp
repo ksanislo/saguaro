@@ -29,6 +29,7 @@
 #include "strata/kernels/cpu/expert_layout.hpp"
 #include "strata/kernels/cpu/hadamard.hpp"
 #include "strata/kernels/bf16_gemv.hpp"
+#include "strata/kernels/splitk.hpp"
 #include "strata/kernels/native_router.hpp"
 #include "strata/kernels/native_moe.hpp"
 #include "strata/kernels/cpu/expert.hpp"
@@ -171,6 +172,27 @@ inline bool g_qdedup() { static const bool on = [] { const char* v = std::getenv
 // fork F4 (Eddoursul): 2-4 token dense projections read an interleaved copy of the q8_1 activations (bitwise the same
 // outputs); SAGUARO_MMVQ_IL=0 keeps native_mmvq's multi-column kernels
 inline bool g_mmvq_il() { static const bool on = [] { const char* v = std::getenv("SAGUARO_MMVQ_IL"); return v == nullptr || v[0] != '0'; }(); return on; }
+// qe7: SAGUARO_ROUTER_SPLITK / SAGUARO_GDNAB_SPLITK - the wide batched steps' inner-dimension splits (the
+// router projection and the GDN a/b gates, kernels/splitk.hpp): 2 or 4 splits, anything else (unset included)
+// off.  The split combines the partial sums in split order, which reorders the sum - at a near-tie that can
+// move an answer, so the card A/B with the KL harness decides whether a card keeps it on (docs/SETTINGS.md;
+// REPORT-qe7-router-split.md lists the card runs).  Read once, as the other kernel switches here are.
+inline int g_router_splitk() {
+    static const int v = [] {
+        const char* e = std::getenv("SAGUARO_ROUTER_SPLITK");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n == 2 || n == 4 ? n : 0;
+    }();
+    return v;
+}
+inline int g_gdnab_splitk() {
+    static const int v = [] {
+        const char* e = std::getenv("SAGUARO_GDNAB_SPLITK");
+        const int n = e != nullptr ? std::atoi(e) : 0;
+        return n == 2 || n == 4 ? n : 0;
+    }();
+    return v;
+}
 // 143-amdk: SAGUARO_QFUSE_HC - only the hyper-connection read writes its consumer's q8_1 image (not the GDN recurrence): gfx12 default (=0 / 1 forces off / on)
 inline bool g_qfuse_hc() {
 #if defined(SAGUARO_USE_HIP)
@@ -960,6 +982,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         attn_scratch_ = b.take<float>(T * (uint64_t) attn_scratch_floats_);
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
+        // qe7: the split-K partials' buffer (SAGUARO_ROUTER_SPLITK / SAGUARO_GDNAB_SPLITK), sized for the
+        // larger of the router's rows (n_expert) and a/b's (2 * ssm_v_heads); nullptr while both are off
+        splitk_ = (g_router_splitk() > 0 || g_gdnab_splitk() > 0)
+                      ? b.take<float>(strata::kernels::splitk::splitk_scratch_floats(
+                            std::max<uint64_t>((uint64_t) g.n_expert, 2 * HV)))
+                      : nullptr;
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -1523,6 +1551,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 const bool ab_q8 = wa->hc_q8 != nullptr && wb->hc_q8 != nullptr;
                 auto gdn_ab = [&](const float* x_, const uint16_t*, const uint16_t*, const float* dt_, const float* sa_, float* g_,
                                   float* b_, int n_, int hv_, int nt_, void* st_) {
+                    if (g_gdnab_splitk() > 0 && nt_ >= 2 && splitk_ != nullptr) {
+                        // qe7: a wide window's a/b inner dimension split (SAGUARO_GDNAB_SPLITK, kernels/splitk.hpp);
+                        // a one-row window keeps the single launch - the split's gain scales with the rows and its
+                        // extra reduce launch would cost more than it gives there.  The partials' combine reorders
+                        // the sum, so a near-tie can move: the card A/B's KL harness is the gate (docs/SETTINGS.md)
+                        if (ab_q8)
+                            strata::kernels::gdn_ab_splitk_q8(x_, wa->hc_q8, wb->hc_q8, dt_, sa_, g_, b_, n_, hv_, nt_,
+                                                              g_gdnab_splitk(), splitk_, st_);
+                        else
+                            strata::kernels::gdn_ab_splitk(x_, (const uint16_t*) wa->data, (const uint16_t*) wb->data,
+                                                           dt_, sa_, g_, b_, n_, hv_, nt_, g_gdnab_splitk(), splitk_, st_);
+                        return;
+                    }
                     if (ab_q8) strata::kernels::gdn_ab_multi_q8(x_, wa->hc_q8, wb->hc_q8, dt_, sa_, g_, b_, n_, hv_, nt_, st_);
                     else gdn_ab_multi(x_, (const uint16_t*) wa->data, (const uint16_t*) wb->data, dt_, sa_, g_, b_, n_, hv_, nt_, st_);
                 };
@@ -2066,13 +2107,23 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
         if (dec_batch && n > 1 && w_router != nullptr && nat) {
             try {
-                if (w_sgi != nullptr)
-                    sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
-                                                             logits_ + tb * NE, NE, N, NE, n,
-                                                             (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
-                if (!sg_ready)
-                bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
-                                          NE, n, cs);
+                if (g_router_splitk() > 0 && splitk_ != nullptr) {
+                    // qe7: the router projection's inner dimension split (SAGUARO_ROUTER_SPLITK, kernels/splitk.hpp).
+                    // The aux fusion (SAGUARO_LFUSE's shared-expert gate riding this launch) does not ride it: with
+                    // the split the gate takes shared_expert_multi's own path (sg_ready stays false, as without
+                    // LFUSE).  The partials' combine reorders the sum - a near-tie can move, the card A/B's KL
+                    // harness is the gate (docs/SETTINGS.md)
+                    bf16_gemv_fp32_mmvf_splitk(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE,
+                                               NE, N, NE, n, g_router_splitk(), splitk_, cs);
+                } else {
+                    if (w_sgi != nullptr)
+                        sg_ready = bf16_gemv_fp32_mmvf_multi_aux(mixed_ + tb * N, N, (const uint16_t*) w_router->data,
+                                                                 logits_ + tb * NE, NE, N, NE, n,
+                                                                 (const uint16_t*) w_sgi->data, sh_g_ + tb, 1, cs);
+                    if (!sg_ready)
+                    bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
+                                              NE, n, cs);
+                }
                 native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(SAGUARO_HIP_GFX906)
