@@ -2534,21 +2534,37 @@ def draft_note(a, pc: dict, draft: str) -> str:
     return "none on one GPU (the MTP block pays only where the GPU holds every expert: the engine decodes without it)"
 
 
+def dflash_test_allowed() -> bool:
+    """The manager's card-test switch (SAGUARO_GLM_DFLASH_TEST, default OFF): the engine runs a DFlash2 drafter on
+    every card from Pascal up - below sm_80 the drafter's GEMVs take the dp4a kernels instead of the int8 tensor cores
+    (glm_fast.cu mma_arch: major >= 8 only), and HIP takes its RDNA / tiled kernels (the mma path is CUDA-only) - so
+    the drafter *runs* on a Tesla P40, a Turing card or an RDNA4 GPU; what is unknown is whether it *wins* against the
+    MTP block (or, on one GPU, against not drafting) there.  Upstream hides the choice on those cards (this function's
+    two forced-"mtp" returns), because the tensor-core drafting it measured is sm_80+.  Set this switch to offer
+    DFlash2 there too, so a hand config or the speed calibration can pick it and the card test can time it; unset the
+    setup keeps MTP exactly as before.  It only unlocks the *offer* - a --yes setup still defaults to MTP unless
+    --draft dflash2 names it, so nothing changes for anyone who does not set it."""
+    return os.environ.get("SAGUARO_GLM_DFLASH_TEST", "").strip() not in ("", "0")
+
+
 def choose_draft(a, pc: dict, inst: dict) -> str:
     """"mtp" (the model's own MTP block; the default) or "dflash2" (a DFlash2 drafter, downloaded in step 5): --draft,
     else asked - the earlier setup's answer is the default.  AMD (HIP) setups keep MTP, except one Ryzen AI Max APU
     (hip_unified_memory: Strix / Gorgon Halo), where DFlash2 is measured (a Radeon 8060S with every expert in its
     memory: glm_dflash_test passes; --bench decode +9% against the MTP block, the speed calibration +5%).  So do NVIDIA
-    GPUs before sm_80 (RTX 30 / A100): on Tesla V100s DFlash2 decoded slower than the MTP block (one GPU and two).  A
-    DFlash2 answer is then checked on this PC by the speed calibration (speed_calibration): it stays only where it is
-    faster.  On Metal both are exact and neither is measured: MTP is the default, the choice is yours."""
+    GPUs before sm_80 (Pascal / Volta / Turing): on Tesla V100s DFlash2 decoded slower than the MTP block (one GPU and
+    two), and there the drafter runs on the dp4a GEMVs, not the tensor cores it was measured on.  A DFlash2 answer is
+    then checked on this PC by the speed calibration (speed_calibration): it stays only where it is faster.  On Metal
+    both are exact and neither is measured: MTP is the default, the choice is yours.  Both forced-MTP paths are lifted
+    when SAGUARO_GLM_DFLASH_TEST is set (dflash_test_allowed), so a card outside sm_80 can be tested with DFlash2."""
     if getattr(a, "draft", None):
         return a.draft
     gpus = pc.get("gpus") or []
     one_apu = pc.get("backend") == "hip" and len(gpus) == 1 and hip_unified_memory(gpus[0])
-    if pc.get("backend") == "hip" and not one_apu:
+    allow = dflash_test_allowed()
+    if pc.get("backend") == "hip" and not one_apu and not allow:
         return "mtp"
-    if pc.get("backend") != "hip" and pc.get("archs") and min(int(x) for x in pc["archs"]) < 80:
+    if pc.get("backend") != "hip" and pc.get("archs") and min(int(x) for x in pc["archs"]) < 80 and not allow:
         return "mtp"
     default = inst.get("draft") if inst.get("draft") in DRAFTS else "mtp"
     metal = pc.get("backend") == "metal"
