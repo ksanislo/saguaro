@@ -521,13 +521,26 @@ def old_places(path: Path, config: Path | None = None) -> list:
     return out
 
 
+def _archive(p: Path) -> Path:
+    """Keep an old file as <p>.migrated; an archive already there (a ledger reappearing at a path migrated before:
+    restored from a backup, re-created by an older server) survives - the new copy gets a numbered suffix."""
+    arch = Path(str(p) + ".migrated")
+    n = 1
+    while arch.exists():
+        arch = Path(f"{p}.migrated.{n}")
+        n += 1
+    os.replace(p, arch)
+    return arch
+
+
 def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
     """The start's migration into the install's one ledger: every token-savings.json in the old places (old_places:
     beside the running config, configs/, the install root) is folded into `path` - its entries re-keyed by model +
     quant (entry_key; an entry naming no model is the running config's, as fold_renamed's), counts summed per band
     and the earliest `since` kept, the page's prices and a saved live_prices switch taken when the new file has none
-    yet - the openrouter-prices.json cached beside an old ledger moves beside the new file, and the old file is
-    renamed *.migrated (never folded twice).  `path` None ("off") migrates nothing.  Returns the old files migrated."""
+    yet - the openrouter-prices.json cached beside an old ledger moves beside the new file (kept as *.migrated
+    when the new file has a cache of its own), and the old file is renamed *.migrated (never folded twice).
+    `path` None ("off") migrates nothing.  Returns the old files migrated."""
     if path is None:
         return []
     path = Path(path)
@@ -572,7 +585,9 @@ def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
         live_old = old.with_name(LIVE_FILE)                 # (the cached fetch beside it moves the same way)
         if live_old.is_file():
             live_new = path.parent / LIVE_FILE
-            if not live_new.exists():
+            if live_new.exists():                           # (the new file's own cache: the old one is kept as
+                _archive(live_old)                          #  *.migrated instead of left beside the migrated ledger)
+            else:
                 live_new.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(live_old, live_new)
         os.replace(old, str(old) + ".migrated")

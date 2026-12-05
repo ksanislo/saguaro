@@ -402,6 +402,24 @@ class OneLedgerPerInstall(unittest.TestCase):
         self.assertTrue(led.book.live_file.is_file())                # (the moved cache is the one the Ledger reads)
         self.assertIsNone(led.book.thread)                           # (the cache is fresh: no fetch thread, no network)
 
+    def test_a_colliding_live_cache_is_kept_as_migrated(self):
+        """NIT 3: the new location already has its own openrouter-prices.json: the old cache is kept as *.migrated
+        instead of left beside the migrated ledger - the plan's "live-prices files move the same way" holds on the
+        collision path too, and the new file's own cache is untouched."""
+        old = self.old_file(self.root / "configs" / SV.FILE, {})
+        (self.root / "configs" / SV.LIVE_FILE).write_text('{"old": 1}', encoding="utf-8")
+        (self.root / "var" / "state").mkdir(parents=True, exist_ok=True)
+        (self.root / "var" / "state" / SV.LIVE_FILE).write_text('{"new": 1}', encoding="utf-8")
+        with mock.patch.object(SV, "ROOT", self.root):
+            moved = SV.migrate(self.state, self.root / "configs" / "saguaro-glm.json", "glm-5.3-flash", "Maya-M")
+        self.assertEqual(moved, [old])
+        self.assertFalse((self.root / "configs" / SV.LIVE_FILE).exists())
+        kept = self.root / "configs" / (SV.LIVE_FILE + ".migrated")
+        self.assertTrue(kept.is_file())                              # (the old cache: kept, not left behind)
+        self.assertEqual(kept.read_text(), '{"old": 1}')
+        self.assertEqual((self.root / "var" / "state" / SV.LIVE_FILE).read_text(), '{"new": 1}')   # (untouched)
+        self.assertTrue(Path(str(old) + ".migrated").is_file())      # (the ledger itself migrates as always)
+
     def test_off_migrates_nothing(self):
         old = self.old_file(self.root / SV.FILE, {"maya-x.json": {"since": 1.0, "bands": self.bands(base=(5, 0, 0))}})
         with mock.patch.object(SV, "ROOT", self.root):
