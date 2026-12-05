@@ -37,6 +37,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **More than 8 conversations** where the engine supports it; the setup says the true limit where it does not (P2).
 - **`--setup --yes` takes every suitable GPU** (I3); **`--report` includes the engine log `--bench` wrote** (I7); `build.sh`
   works on a fresh clone (I4).
+- **A failed model download stops the setup at once** with the reason, instead of going on to a build that cannot load (I2).
+- **`tools/release_gate.py`:** the prerelease gate (deploy a tag to every host's beta install with the stock tools, smoke, then release), docs/RELEASE-CHECKS.md (U3).
 - **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
 - **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
   out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
