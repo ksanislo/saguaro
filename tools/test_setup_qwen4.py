@@ -28,10 +28,10 @@ import qwen4_dayone as D  # noqa: E402
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
 
 
-def _scratch_state(model_dir):
+def _scratch_state(model_dir, old=None):
     if maya.ROOT == ROOT:
         return Path(_scratch) / Path(model_dir).name
-    return _real_state(model_dir)
+    return _real_state(model_dir, old)
 
 
 maya.install_state = _scratch_state
@@ -742,26 +742,51 @@ class Setup(unittest.TestCase):
                 self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
 
     def test_two_installs_share_no_state(self):
-        """Production and its beta on one --models-dir: each install's own sessions and profile (<install>/var/models/
-        <model>); a model folder's old var/ is copied into each once, never moved, and neither sees the other's writes."""
+        """Production and its beta on one --models-dir: each install's own state (<install>/var/models/<model>).  The
+        install whose config used the model folder's var/ takes it over by a move (a note stays); another starts empty."""
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
             t = Path(t)
             d = t / "models" / "Qwen4-35B-A3B"
             (d / "var" / "sessions").mkdir(parents=True)
             (d / "var" / "sessions" / "old.bin").write_text("prod")
-            got = {}
-            for inst in ("prod", "beta"):
-                with mock.patch.object(maya, "ROOT", t / inst):
-                    got[inst] = _real_state(d)
-            self.assertNotEqual(got["prod"], got["beta"])
-            for inst in ("prod", "beta"):
-                self.assertEqual((got[inst] / "sessions" / "old.bin").read_text(), "prod")   # (copied in once)
-            self.assertTrue((d / "var" / "sessions" / "old.bin").is_file())                  # (not moved)
-            (got["beta"] / "sessions" / "new.bin").write_text("beta")
-            self.assertFalse((got["prod"] / "sessions" / "new.bin").exists())
-            (d / "var" / "sessions" / "later.bin").write_text("x")                           # (a second setup:
-            with mock.patch.object(maya, "ROOT", t / "prod"):                                #  no copy again)
-                self.assertFalse((_real_state(d) / "sessions" / "later.bin").exists())
+            prod_cfg = {"args": ["--session-dir", str(d / "var" / "sessions")]}
+            with mock.patch.object(maya, "ROOT", t / "beta"):                    # (new: no config before)
+                beta = _real_state(d, {})
+            self.assertEqual(list(beta.iterdir()), [])                           # (empty, nothing copied)
+            with mock.patch.object(maya, "ROOT", t / "prod"):                    # (the owner: moved)
+                prod = _real_state(d, prod_cfg)
+            self.assertEqual((prod / "sessions" / "old.bin").read_text(), "prod")
+            self.assertEqual([f.name for f in (d / "var").iterdir()], [maya.STATE_MOVED])
+            (beta / "new.bin").write_text("beta")
+            self.assertFalse((prod / "new.bin").exists())
+            with mock.patch.object(maya, "ROOT", t / "other"):                   # (a second owner: empty, said)
+                other = _real_state(d, prod_cfg)
+            self.assertEqual(list(other.iterdir()), [])
+            with mock.patch.object(maya, "ROOT", t / "prod"):                    # (again: the same folder)
+                self.assertEqual(_real_state(d, prod_cfg), prod)
+
+    def test_pack_profile_goes_to_its_owner(self):
+        """saguaro-ds4's learned <pack>/expert-profile.bin: moved into the state of the install whose config used that
+        pack; a new install gets its own path (seeded later), and a profile named by hand is left alone."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            d = t / "models" / "DS"
+            pack = d / "maya-ds4"
+            pack.mkdir(parents=True)
+            (pack / "expert-profile.bin").write_text("learned")
+            with mock.patch.object(maya, "ROOT", t / "beta"):
+                a = ["--pack", str(pack)]
+                maya.ds4_state_profile(d, pack, {}, a)
+            self.assertFalse(Path(a[-1]).exists())
+            self.assertTrue((pack / "expert-profile.bin").is_file())             # (not the new install's)
+            with mock.patch.object(maya, "ROOT", t / "prod"):
+                a = ["--pack", str(pack)]
+                maya.ds4_state_profile(d, pack, {"args": ["--pack", str(pack)]}, a)
+            self.assertEqual(Path(a[-1]).read_text(), "learned")
+            self.assertFalse((pack / "expert-profile.bin").exists())
+            a = ["--pack", str(pack), "--expert-profile", "none"]
+            maya.ds4_state_profile(d, pack, {}, a)
+            self.assertEqual(a[-1], "none")
 
     def test_compiled_profile(self):
         """Path B: a layer split needs --expert-profile - the pack's own shape (shipped, else a fill-only ranking)."""
@@ -1021,7 +1046,7 @@ class Metal(unittest.TestCase):
                     mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                     mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                     mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
-                    mock.patch.object(maya, "install_state", lambda d: t / "state" / Path(d).name), \
+                    mock.patch.object(maya, "install_state", lambda d, old=None: t / "state" / Path(d).name), \
                     contextlib.redirect_stdout(io.StringIO()):
                 p = maya.set_up_qwen4_metal(args(backend="metal", qwen4_quant="ud-q4_k_xl", models_dir=str(t),
                                                  context=262144, parallel=2), {}, pc)

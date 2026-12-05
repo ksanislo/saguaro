@@ -263,7 +263,8 @@ class Config(unittest.TestCase):
         p, c = self.write(args())
         self.assertEqual(p.name, "saguaro-ds4.json")
         self.assertEqual(c["args"], ["--pack", str(Path("/m/DS/maya-ds4")), "--max-context", "131072", "--tp", "2",
-                                     "--reserve-mib", "3072"])   # (every vendor now: no display facts here, so the
+                                     "--reserve-mib", "3072", "--expert-profile",   # (this install's own profile)
+                                     str(self.root / "var" / "models" / "DS" / "expert-profile.bin")])   # (every vendor now: no display facts here, so the
                                                                  #  desktop's room: v1.2.1-A)
         self.assertEqual(c["exe"], str(maya.DS4_EXE))
         self.assertEqual(c["tokenizer"], str(Path("/m/DS/maya-ds4/tokenizer")))
@@ -311,7 +312,8 @@ class Config(unittest.TestCase):
     def test_tuned_before_is_used(self):
         self.tuned()
         _, c = self.write(args())
-        self.assertEqual(c["args"][-6:], ["--tp", "8", "--reserve-mib", "3072", "--cpu-threads", "33"])
+        a = [x for i, x in enumerate(c["args"]) if "--expert-profile" not in c["args"][max(0, i - 1):i + 1]]
+        self.assertEqual(a[-6:], ["--tp", "8", "--reserve-mib", "3072", "--cpu-threads", "33"])
         self.tuned(threads=None)                       # (the engine's own threads: no flag)
         (self.root / "saguaro-ds4.json").unlink()      # (a fresh setup: no config before)
         _, c = self.write(args())

@@ -4655,6 +4655,12 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         kept += keep_profile(old, cfg["args"])
         if kept:
             ok("kept from the config before: " + ", ".join(kept))
+    if metal and flag_value(cfg["args"], "--expert-profile-save") == str(pack / "expert-profile.bin"):
+        # (the learned profile is this install's: the shared <model folder>/metal/ copy moved in by its owner)
+        oa = read_json(cfg_path).get("args") or [] if cfg_path.exists() else []
+        mine = install_state(pack.parent) / "expert-profile.bin"
+        take_learned(pack / "expert-profile.bin", mine, str(pack / "expert-profile.bin") in oa)
+        set_arg(cfg["args"], "--expert-profile-save", str(mine))
     if getattr(a, "parallel", None) and not metal:      # (Metal: one conversation)
         set_arg(cfg["args"], "--parallel", a.parallel)
     if pc.get("backend") not in ("hip", "metal") and "--vram-reserve-mib" not in cfg["args"][:-1] and \
@@ -4839,10 +4845,11 @@ def ds4_seed_profile(cfg: dict) -> Path | None:
     reads it and saves what it learns.  Only a profile of the pack's geometry (its layers x routed experts).  The
     profile written, or None."""
     args = cfg.get("args") or []
-    pack = flag_value(args, "--pack")
-    if pack is None or "--expert-profile" in args[:-1] or not DS4_PROFILE.is_file():
-        return None
-    dst = Path(pack) / "expert-profile.bin"
+    pack, named = flag_value(args, "--pack"), flag_value(args, "--expert-profile")
+    state = ROOT / "var" / "models"
+    if pack is None or not DS4_PROFILE.is_file() or (named is not None and Path(named).parent.parent != state):
+        return None                                    # (a profile named by hand: left as it is)
+    dst = Path(named) if named is not None else Path(pack) / "expert-profile.bin"
     if dst.exists():
         return None
     geo = {}
@@ -7688,6 +7695,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # decode 4.4 -> 11.1 tok/s, the same prompt speed
     if hip and not WIN and quant not in DS4_EXL3 and "--ssd-cache" not in args[:-1]:
         args += ["--ssd-cache", "auto"]
+    ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": DS4_ABL_MODEL_NAME if quant in DS4_ABL else DS4_MODEL_NAME,
@@ -7706,7 +7714,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
     if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
         env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d) / "slots")
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d, old) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -8038,6 +8046,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         set_arg(args, "--reserve-mib", mib)
         rmark = (mark_reserve, mib) if hip else None
         ok(f"VRAM kept free on each GPU: {mib} MiB ({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)")
+    ds4_state_profile(d, pack, old, args)
     cfg = {"exe": str(DS4_EXE), "args": args, "cwd": str(ROOT), "tokenizer": str(pack / "tokenizer"),
            **({"backend": "hip"} if hip else {}),
            "model_name": ERNIE_MODEL_NAME,
@@ -8055,7 +8064,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
     # engine, one rule; the folder is the model's var/slots, a folder the config before names wins
     if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
         env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d) / "slots")
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d, old) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -9221,19 +9230,60 @@ def qfn_ram_budget(ram: float) -> int:
     return max(8, int(ram - QFN_RAM_SPARE_GB))
 
 
-def install_state(model_dir: Path) -> Path:
+STATE_MOVED = "MOVED.txt"   # (the note left in a model folder's old var/ when an install took its state over)
+
+
+def install_state(model_dir: Path, old: dict | None = None) -> Path:
     """This install's state for a model (sessions, kept slots, the learned expert profile): <install>/var/models/<name>.
-    The model folder is shared by every install on one --models-dir (production and its beta), its state is not; a
-    state folder the model folder still holds (setups before) is copied in once - copied, as another install may use it."""
+    The model folder is shared by every install on one --models-dir (production and its beta), its state is not.  The
+    install whose config before (old) used the model folder's var/ takes it over by a rename (same disk: instant, no
+    space; a note stays behind); any other install starts empty.  Another disk: the old folder stays this install's."""
     new = ROOT / "var" / "models" / Path(model_dir).name
-    old = Path(model_dir) / "var"
-    if not new.exists() and old.is_dir() and any(old.iterdir()):
-        new.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copytree(old, new, symlinks=True)
-        ok(f"this install's state for {Path(model_dir).name}: {new} (copied from {old}, which stays for any other "
-           "install on this models folder)")
+    shared = Path(model_dir) / "var"
+    if new.exists():
+        return new
+    held = shared.is_dir() and any(f.name != STATE_MOVED for f in shared.iterdir())
+    def strings(o):
+        return [o] if isinstance(o, str) else [x for v in (o.values() if isinstance(o, dict) else o if isinstance(
+            o, list) else ()) for x in strings(v)]
+    mine = any(str(shared) in v for v in strings(old or {}))   # (its args or env named the model folder's var/)
+    new.parent.mkdir(parents=True, exist_ok=True)
+    if held and mine:
+        try:
+            os.rename(shared, new)
+        except OSError as e:
+            warn(f"{shared}: not moved into this install ({e.strerror}) - its state stays there")
+            return shared
+        shared.mkdir(exist_ok=True)
+        (shared / STATE_MOVED).write_text(f"This model's state moved to {new} (one install's own; "
+                                          "another install on this models folder starts its own).\n", encoding="utf-8")
+        ok(f"this install's state for {Path(model_dir).name}: moved to {new} (a note stays in {shared})")
+    elif held:
+        ok(f"this install's state for {Path(model_dir).name}: {new}, empty - {shared} is another install's")
     new.mkdir(parents=True, exist_ok=True)
     return new
+
+
+def take_learned(src: Path, dst: Path, owner: bool) -> None:
+    """A learned file the engine kept beside shared model files (a pack's expert profile): moved to this install's
+    state when this install's config before used it (rename: same disk), else left for the install that did."""
+    if owner and src.is_file() and not dst.exists():
+        try:
+            os.rename(src, dst)
+            ok(f"the learned {src.name}: moved to this install's {dst}")
+        except OSError as e:
+            warn(f"{src}: not moved into this install ({e.strerror}) - this install learns its own")
+
+
+def ds4_state_profile(d: Path, pack: Path, old: dict | None, args: list) -> None:
+    """saguaro-ds4's --expert-profile in this install's state (the engine's default is the shared pack's own file):
+    the pack's learned one moved in by the install whose config before used it; ds4_seed_profile seeds the rest."""
+    if "--expert-profile" in args[:-1]:
+        return                                         # (one named by hand, or this install's kept from before)
+    oa = (old or {}).get("args") or []
+    dst = install_state(d, old) / "expert-profile.bin"
+    take_learned(pack / "expert-profile.bin", dst, flag_value(oa, "--pack") == str(pack) and "--expert-profile" not in oa)
+    args += ["--expert-profile", str(dst)]
 
 
 def qfn_profile_shape(path: Path):
@@ -9356,7 +9406,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
     name = qfn_entry(quant)["name"]
-    var = install_state(models / name)
+    var = install_state(models / name, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     ram = mem_gb()[0]
@@ -10032,7 +10082,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     rt = path == "runtime"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    var = install_state(d)
+    var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
     one = Q4F.max_cards(m, path) == 1
@@ -10457,7 +10507,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
-    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(install_state(d) / "sessions"),
+    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(install_state(d, old) / "sessions"),
             "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
     if draft:
         args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
@@ -10639,7 +10689,7 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
-    var = install_state(d)
+    var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     if not profile.exists() and QFN_PROFILE.is_file():
@@ -12486,7 +12536,7 @@ def migrate_cyber_frost(cfg: dict) -> bool:
             "--rope-scaling", "yarn", "--rope-scale", QF.yarn_scale_text(int(ctx)),   # (C18: the factor follows
             "--yarn-orig-ctx", str(QF.YARN_ORIG_CTX)]                                 #  the context it keeps)
     if inst.get("model_dir"):
-        new += ["--session-dir", str(install_state(Path(inst["model_dir"])) / "sessions")]
+        new += ["--session-dir", str(install_state(Path(inst["model_dir"]), cfg) / "sessions")]
     cfg["args"] = new
     build = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(cfg.get("backend"), "build")
     cfg["exe"] = str(build / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn"))

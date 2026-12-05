@@ -35,10 +35,10 @@ import maya_quants as Q  # noqa: E402
 _real_state, _scratch = maya.install_state, tempfile.mkdtemp()
 
 
-def _scratch_state(model_dir):
+def _scratch_state(model_dir, old=None):
     if maya.ROOT == ROOT:
         return Path(_scratch) / Path(model_dir).name
-    return _real_state(model_dir)
+    return _real_state(model_dir, old)
 
 
 maya.install_state = _scratch_state
