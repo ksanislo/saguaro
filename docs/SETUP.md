@@ -73,8 +73,8 @@ It first asks which model to set up:
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
 - **Qwen4-35B-A3B** (`--model qwen4-35b-a3b`, or `--qwen4-quant <quant>` / `q4` / `q8` without being asked) - Qwen's
-  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`'s runtime path: one GPU, or its layers split
-  across every card of matching ones (mixed cards: the fewest that hold its experts; `--split-gpus N`), the experts
+  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`, Qwen3.8-Flash-Next's engine (one binary for both models): one GPU, or its layers split
+  across every card of matching ones (mixed cards: the fewest that hold its experts; `--gpus` names the cards), the experts
   that do not fit computed on the CPU (T4s: the setup says to lock their clocks). The quant menu has one row per card size - UD-IQ1_M (8 GB cards), UD-IQ2_XXS (12),
   UD-IQ2_M (16: Tesla T4, RX 9070 XT), UD-IQ3_XXS (20), UD-Q4_K_XL (24: Tesla P40), UD-Q6_K (32) from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), and Q8_0 from
   [ggml-org's](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF) - the default is UD-Q4_K_XL wherever RAM holds the experts the card does not (+ the n-gram table + 8 GB), a smaller
@@ -83,7 +83,7 @@ It first asks which model to set up:
   never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux; up to a 1M context (int8 K/V grown as
   it fills, the older part in RAM); pictures; drafting with its MTP block, several conversations at once (not on AMD
   yet); saved conversations. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
-  A pack (the compiled path's, and the Mac's) is one a quant, `<model folder>/pack-<quant>`
+  A pack (NVIDIA, AMD and the Mac alike) is one a quant, `<model folder>/pack-<quant>`
   (`Qwen4-35B-A3B/pack-ud-q4_k_xl` beside `pack-ud-iq3_xxs`), so quants set up side by side each keep their own;
   the shared `pack/` of an earlier setup is renamed to the quant whose files it indexes when that quant is set up
   again, and a start refuses a config whose pack indexes another quant's files.
@@ -167,8 +167,9 @@ It first asks which model to set up:
   (`--drafting off` / `on`, like the other engines' drafters); the config is
   `saguaro-qwen3.8-flash-next-<quant>[-hip].json`, and `--parallel 4` lets several answers be written at once (off by
   default on one 16 GB card, where it measured slower, and 2 across several GPUs). `--calibrate` tunes the PCIe share,
-  the draft floor, the CPU workers and, on a layer split, the prompt pipe (`--prefill-pipe`, by an 8K read's speed) for
-  this PC and measures the drafter, `--speed-calibration` measures the drafter
+  the draft floor and the CPU workers for this PC and measures the drafter (on a layer split the setup writes
+  `--prefill-pipe auto[:SEED]` since 1.3.2: the engine measures the prompt pipe from the reads it does anyway, so
+  `--calibrate` leaves it; only a fixed number there is still swept by an 8K read's speed), `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
   [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
@@ -314,10 +315,12 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 
 - **`./saguaro.sh --update [--ref <tag|branch|commit>]`** moves the checkout (default: the latest release tag; a host
   that tracks a branch passes `--ref <branch>` - a beta / development branch updates exactly like a release, only the
-  ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
-  plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
-  build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
-  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  ref differs) and then rebuilds the engines and picture readers of **every installed config** whose source changed:
+  the `saguaro-*.json` files at the root, plus any config a supervisor names (`--config` repeated, `--configs-dir
+  DIR`). A Qwen4 config written by 1.3.1 (engine `saguaro-qfn-qwen4`) is rewritten to `saguaro-qfn` first, the one
+  engine both Qwen models run on since 1.3.2. It compiles in the install's own build dirs, prints what changed and
+  what was compiled, and never starts a server. A build that fails puts the engine (or reader) from before back in
+  place (kept as `<exe>.update-prev` during the build) and exits non-zero. A config whose engine cannot be compared (no build stamp in its
   build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
   to compile it.
 - **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
@@ -371,6 +374,10 @@ sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-
 | `--ref REF` | with `--update` or `--setup`: the tag, branch or commit to move to (a beta / development branch updates and sets up exactly like a release - only the ref differs) |
 | `--configs-dir DIR` | with `--update`: also rebuild the engines of the configs in DIR (a supervisor's own folder) |
 | `--config FILE` | the installed JSON config to start, or for `--bench` / `--report` (default: the most recently used); repeatable - with `--update`, the configs a supervisor names are rebuilt along with the install's own |
+| `--vision-dir FOLDER` | GLM-5.3-Flash: the folder with the vision encoder's files (`mmproj-GLM-5.3-Flash-F16.gguf`, `GLM-5.3-Flash-vocab.gguf`) when they are not in `<model folder>/vision`, the model folder or the folder above it |
+| `--llama-dir DIR` | a llama.cpp checkout at the pinned commit, instead of downloading its source |
+| `--report` | write `saguaro-report.txt`: this PC, the setup and the engine's log lines a bug report needs |
+| `--bench` | a standard speed test of the installed model, with Saguaro stopped: one warm-up answer, three answers of 256 tokens (greedy, thinking off), 2K and 8K prompts 3 times each, and (`--bench-parallel on`, the default) 1, 2 and 4 2K prompts at once; writes `saguaro-bench.txt` and `saguaro-bench.json`. `--bench-smoke`: two short answers only (does it load and answer). `--compare BUILD` (a Saguaro folder or a git ref) alternates another build on the same files, `--bench-rounds N` (2) times each. `--bench-wait MIN` (10) waits for a quiet machine; `--bench-lock-ok` accepts a GPU lock you hold; `--bench-tokens FILE` saves the greedy tokens; `--bench-text-ref REF` cuts the prompts from another ref's docs |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
 | `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4's compiled engine is QFN's, so it takes QFN's tuning (the PCIe share, the draft floor, the CPU workers, its MTP drafter measured on and off); then start; with `--no-start` only tune |
@@ -428,7 +435,6 @@ lines back after it.
   measured T4 pair); `--arch 61` builds Pascal (it refuses a CUDA 13 toolkit for sm_6x/sm_70 up front, with the
   reason and where the 12.x toolkit lives, and takes `--nvcc` / `--host-compiler` / `--isa-floor` like the
   setup); `--backend hip` (`--arch gfx1201`, `--rocm ...`) and `--backend metal` the AMD and Mac paths;
-  `--geo qwen4` builds Qwen4-35B-A3B's sizes (the setup's compiled path: `saguaro-qfn-qwen4`);
   `--vision` builds the picture reader too; `--print` shows the lines without running anything.  A fresh
   clone needs nothing by hand: the build fetches `third_party/llama.cpp` itself at the pinned commit (the
   setup's own getter) and finds `cmake` / `ninja` in `.venv/bin` first (the setup's step 3 pip-installs them

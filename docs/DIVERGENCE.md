@@ -226,10 +226,9 @@ write the bare form. Biggest first.
     flushed.
 16. **AMD (RX 9070 XT): the engine needed nothing new - the setup writes `--ssd-cache auto`.** Why: DeepSeek's RAM
     store (anonymous slots, O_DIRECT, LRU) already has the memory behaviour ROCm needs; without it the box swaps.
-    Where: the store's sizing in `src/ds4/ds4_store.hpp:40`, the flag passed through by `saguaro.py:6557`.
-    Switch and default: `--ssd-cache auto` on AMD GGUF configs (upstream default off); the setup rule is commit
-    fbbf82c17 on the `saguaro/amd-ds4mm3` lineage - in this tree the flag exists but the setup does not write it, so
-    an AMD DeepSeek config is still made by hand. Gain: decode 4.4 -> 11.1-13.2 tok/s on the 9070 XT
+    Where: the store's sizing in `src/ds4/ds4_store.hpp:40`, the flag passed through by `saguaro.py`.
+    Switch and default: `--ssd-cache auto` on AMD GGUF configs (upstream default off): the setup writes it on AMD
+    under Linux for every DeepSeek quant but the EXL3 ones, unless the args already carry `--ssd-cache`. Gain: decode 4.4 -> 11.1-13.2 tok/s on the 9070 XT
     (4.4 -> 11.1 at ref/reports/REPORT-amd-ds4-mm3.md:57-58, the 13.2 at :19 and :146). Exact for the logits that
     matter: AMD-vs-T4 KL 0.013-0.025 against a
     T4 run-to-run floor of 0.009-0.020 (ref/reports/REPORT-amd-ds4-mm3.md:14).
@@ -594,38 +593,36 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
 One `serve/server.py` for all engines, plus the browser app in `serve/web`.
 
 1. **One server for all six MoE profiles, with QFN's batch driver inside it.** Why: one install, one port, one UI;
-   `--engine qfn` used to exec engines/qfn's own server. Where: `start_qfn()` (`serve/server.py:8193`) and
-   `_qfn_engine_class()` (`:8255`), the engine-kind notes at `:29` and `:38-39`, and the generated
+   `--engine qfn` used to exec engines/qfn's own server. Where: `start_qfn()` and `_qfn_engine_class()` in `serve/server.py`, its engine-kind notes at the top, and the generated
    `serve/qfn_engine.py` (from `engines/qfn/serve/server.py`, by `tools/saguaro/extract_qfn_engine.py`).
-   Switch and default: `SAGUARO_QFN_SHIM=1` falls back to the old exec-the-other-server shim
-   (ref/live-stack-notes.md:20-25). Gain: no speed change - QFN reads unchanged on the shared server
+   Switch and default: none - the old exec-the-other-server shim (`SAGUARO_QFN_SHIM=1`) was removed with that
+   server's import. Gain: no speed change - QFN reads unchanged on the shared server
    (Q4 35.9K in 21.4-21.5 s, Q8 27.7 s, ref/PERF-LEDGER.md:94). Exact.
 2. **Several chats answering at once from one page, per-chat and engine-total speeds labelled, `/health` advertising
    `capabilities`.** Where: `serve/web/chats.js` / `chat-view.js`, `Service.capabilities()`
-   (`serve/server.py:2988`), the `/health` line (`serve/server.py:7147`). Switch and default: none.
+   and the `/health` answer in `serve/server.py`. Switch and default: none.
    Gain (per chat vs engine total, one chat beside another): GLM 4.0 vs 10.3, DS4 7.5 vs 12.8, QFN Q8 9.3 vs
    15.6 tok/s (ref/PERF-LEDGER.md:97).
 3. **Fixed on the way: a new web answer no longer cancels the other chats.** Why: the one-at-a-time rule in
-   `jobs_put` took away every other place. Where: `jobs_put()` (`serve/server.py:6243`), called from the web path at
-    `:7698`. Switch and default: none. Gain: not measured (a behaviour fix; the check was the live box's
+   `jobs_put` took away every other place. Where: `jobs_put()` in `serve/server.py`, called from the web path. Switch and default: none. Gain: not measured (a behaviour fix; the check was the live box's
     `bench/saguaro-one/multichat.py`, a script that is not in this repo - every engine streams the other chat during a
     read and cancels only the asked one, ref/PERF-LEDGER.md:95-96).
 4. **Engines without logprobs answer instead of failing, and QFN's `/metrics` stopped crashing.** Why: clients ask for
    logprobs unconditionally; QFN and MiniMax report none, and `vram()` was read as a method.
-   Where: the capabilities note at `serve/server.py:2981`. Switch and default: none. Gain: not measured
+   Where: the capabilities note in `Service.capabilities()` (`serve/server.py`). Switch and default: none. Gain: not measured
    (ref/PERF-LEDGER.md:98-100).
 5. **The Saguaro rebrand, with the old names kept where a rename would break something.** Where: the `[saguaro]` log
-   prefix (`serve/server.py:247`, and the engines' lines via `tools/saguaro/rename_log_prefixes.py`), the desert theme
+   prefix (`serve/server.py`, and the engines' lines via `tools/saguaro/rename_log_prefixes.py`), the desert theme
    and logo in `serve/web/`. Switch and default: none. Kept on purpose: users' `MAYA_*` / `STRATA_*` setting names, the
    browser's `maya.*` / `strata.*` keys (`serve/web/chats.js:61`, `:88`) and the quant names
    (ref/live-stack-notes.md:24-25). Gain: not measured.
 6. **The UI under llama-swap refuses what the supervisor owns.** Why: a page that switched models or rewrote a config
-   fought the process manager. Where: `supervisor_name()` (`serve/server.py:8183`) and `svc.supervisor` (`:8738`).
+   fought the process manager. Where: `supervisor_name()` and `svc.supervisor` in `serve/server.py`.
    Switch and default: the refusal (409 on switch / update / port / context / Turbo / config writes) is on whenever a
    supervisor is detected; `SAGUARO_SUPERVISOR=""` says there is none and lifts it (ref/ROLLBACK.md:317-319).
    Gain: not measured (a safety change).
 7. **The loop guard, and the fair read pause.** Where: `serve/loop_guard.py` (a request's guard, `:163`) and
-   `fair_read_seconds()` / `fair_read_yield_seconds()` (`serve/server.py:536-549`). Switch and default: the guard is on
+   `fair_read_seconds()` / `fair_read_yield_seconds()` (`serve/server.py`). Switch and default: the guard is on
    (a repeated block ends the answer with finish `stop`, even with `ignore_eos`); `SAGUARO_FAIR_READ_S` (0 = off) and
    `SAGUARO_FAIR_READ_YIELD_S` (30). Effect: synthetic long decodes stop early by design, so a test that needs a fixed
    length must use varied prompts (ref/PERF-LEDGER.md:503-505); a long read pauses for a request waiting behind it.
@@ -645,8 +642,8 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    own commit). Switch and default: not runtime - each tool is idempotent and tested, and a missed name is a tool bug
    fixed in the tool (docs/UPSTREAM.md §2). Gain: not measured per run; the target is an intake of "a few hours, not a
    rewrite".
-2. **`tools/saguaro/extract_qfn_engine.py`: the QFN server adapter is generated.** Where: `main()`,
-   `tools/saguaro/extract_qfn_engine.py:43`, writing `serve/qfn_engine.py`. Switch and default: none - re-run it after
+2. **`tools/saguaro/extract_qfn_engine.py`: the QFN server adapter is generated.** Where: `main()` of
+   `tools/saguaro/extract_qfn_engine.py`, writing `serve/qfn_engine.py`. Switch and default: none - re-run it after
    changing QFN's server. `serve/test_dashboard.py` reads the generated file (`:429`), so a stale copy fails a test
    rather than the live box.
 3. **The AMD compile checks.** Where: `tools/check_hip_compat.py` + its test `tools/test_hip_compat.py` (every CUDA
@@ -680,7 +677,7 @@ The things that keep an intake routine (docs/UPSTREAM.md §2) and what our setup
    `SAGUARO_MTP_Q8_SM60=1`, and `SAGUARO_DENSE_F32=1` only for GSQ IQ3_S (measured exact there). It refuses only what
    cannot run, says so with numbers, and warns then scales down (drafting off, `--kv-resident`, 32K) behind a confirm
    that `--yes` skips. Gain: the RAM tier is decode +32 % / 8K read +20 % (ref/PERF-LEDGER.md:866-867).
-6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py:789`: Metal
+6. **Per-engine setup rules that differ from upstream.** Where: `NO_ENGINE` (`saguaro.py`: Metal
    GLM-only - Hy4 joined HIP at G11 so the hip list is empty now, and saguaro-qfn on NVIDIA since T2 - one card, or
    the layers split across up to four - so the old
    "set up by hand there" note is out of date); `tools/ik2_fit.py:pascal()` (`:364`) with `layout()` (`:373`) leaving
@@ -729,8 +726,8 @@ are dropped at intake.**
 - Intake: upstream hunks touching the removed paths are dropped, not re-added - the rule is written at
   CONTRIBUTING.md:29-33 (added with T8a, d8e8faf84); `tools/saguaro/rename_internal_maya.py` carries no per-file
   exclusion for them (it walks the tree, and the files are simply not there to walk). What is left of the path is the
-  one-way read of old configs: `maya_quants.family_of` reads every old "qwen" config as "qfn" (`saguaro.py:2024`) and
-  `migrate_cyber_frost` rewrites a CYBER-FROST old-engine config into the QFN one (`saguaro.py:8951`, `:706`); the
+  one-way read of old configs: `maya_quants.family_of` reads every old "qwen" config as "qfn" (`tools/maya_quants.py`) and
+  `migrate_cyber_frost` rewrites a CYBER-FROST old-engine config into the QFN one (`saguaro.py`); the
   `QWEN_IDS` aliases, the cyber-frost quant key and `QWEN_EFFORT` stay because the QFN template uses them.
   ref/reports/REPORT-qwen-engines.md:143-171 - the removal plan "if Ken picks option 1" - is what T8a/T8b executed.
 

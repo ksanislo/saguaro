@@ -30,8 +30,9 @@ in the Saguaro folder, and `--report` includes it - so `--bench`, then `--report
 
 Hold a real conversation that runs long, or hand it a document you actually want worked on - tens of thousands
 of tokens, near the context the setup chose. Short chats never reach the context's edge, and that edge is where
-things break. **Qwen4 reserves its context's K/V on the card up front (1.2.9), so a card can run short right
-there**: a load that refuses, or a long conversation that fails near the ceiling, is a finding as it stands -
+things break: Qwen4 and Qwen3.8-Flash-Next grow their context's int8 K/V as a conversation fills it (the older
+part in RAM), so the cards or the RAM can run short only there. A load that refuses, or a long conversation that
+fails near the ceiling, is a finding as it stands -
 say what context was set and paste what the engine said (`--report` carries the log's lines).
 
 ## 4. One picture
