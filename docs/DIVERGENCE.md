@@ -560,8 +560,10 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
 14. **Pascal (Tesla P40): exact FP32 dense GEMMs and packed Q8_0 rows, offered by the setup.** Where:
     `dense_f32_on()` in `engines/qfn/src/prefill/gemm.cu`, the rows in `src/kernels/cuda/native_mmvq.cu`
     (`q8_sm60.cuh`), the env class in `tools/qfn_fit.py` (`PASCAL_ENV`, `PASCAL_ENV_QUANT`).
-    Switch and default: `SAGUARO_DENSE_F32=1`, `SAGUARO_Q8_SM60=1`, `SAGUARO_MTP_Q8_SM60=1`, all opt-in; the setup
-    writes the two Q8 ones on all-sm_6x PCs and `SAGUARO_DENSE_F32` only on GSQ IQ3_S.
+    Switch and default: `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` are the engine's own Pascal defaults since PA9
+    (on on cc 6.x, `=0` opts out, `=1` forces on any card; not bitwise - float rounding only, the manager's
+    KL/greedy check on a Pascal card is the open card check), and the setup still writes them on all-sm_6x PCs;
+    `SAGUARO_DENSE_F32` stays opt-in, written only on GSQ IQ3_S.
     Gain: reads +4.9 % (10.5K) / +1.9 % (33.9K) with DENSE_F32 on a P40 (ref/reports/REPORT-p40-batch.md:45-46).
     Bit-exact: `gemm_f32_parity` 5,201 sizes all bitwise against that cuBLAS 12.0
     (ref/reports/REPORT-p40-batch.md:34) - re-run it if CUDA changes.

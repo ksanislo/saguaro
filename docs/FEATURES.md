@@ -378,7 +378,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   us a read at T 1, bitwise") — SETTINGS.md.
 - **Pascal (sm_60/61)** — a supported tier since 1.2.5: the build is arch-driven, the STRATA_EXPERIMENTAL_SM60 gate
   is gone `ea4fe0ecc` (S11); the opt-in exact twins (until `tools/card_tests/p40_sweep.sh` measures them):
-  `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`), `DENSE_F32`,
+  `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`; ON by default
+  on sm_60/61 since PA9 - not bitwise, float rounding only, `=0` opts out), `DENSE_F32`,
   `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`; ON by default on sm_60/61 since 1.3.2, issue #4's
   2 x P40 measured reads +4.4-5.8 %), `DOWN_WS` (decode down projection staged in
   shared memory `795497c3d`), `GDN_CHUNK` with an arch gate and an sm_61-sized kkt tile `776675dfd` (the gate asks

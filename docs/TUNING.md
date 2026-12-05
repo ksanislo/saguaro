@@ -158,9 +158,11 @@ limit sits on a single card:
   `SAGUARO_SM75_PERF`, `SAGUARO_SM75_STACK`, `SAGUARO_KQL`, `SAGUARO_SM75_Q8G`, `SAGUARO_GDN_KEYHEAD`,
   `SAGUARO_ARGMAX_ROWS_SM70` on a 7.5 card, `SAGUARO_SM70_TABLE` on a 7.0 card. They give bitwise the same
   tokens; leave them alone (`0` only for an A/B).
-- **Pascal (P40 / P100, sm_60/61): opt-in until a P40 measures it.** `SAGUARO_SM61_DEFAULTS`' table is empty; the
-  setup writes `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` (the packed Pascal kernels) for all-sm_6x PCs - that is
-  why a P40 config's `"env"` carries them. Our P40 figures are from **one** P40 (Ryzen 5 3600): 17.8 tok/s
+- **Pascal (P40 / P100, sm_60/61): the packed Q8 kernels are ON by default** since PA9 - `SAGUARO_Q8_SM60` /
+  `SAGUARO_MTP_Q8_SM60` (not bitwise the exact kernels': float rounding only, `0` opts out) and `SAGUARO_PATTN_SM60`
+  (1.3.2, bit for bit). The setup also writes the two Q8 keys for all-sm_6x PCs, so a P40 config's `"env"` still
+  carries them. The exact twins (`SAGUARO_ATTN_V3`, `SAGUARO_ARGMAX_ROWS_SM61`, `SAGUARO_SM61_Q8ROWS1`) stay opt-in
+  until `tools/card_tests/p40_sweep.sh` measures them. Our P40 figures are from **one** P40 (Ryzen 5 3600): 17.8 tok/s
   GSQ-RCO IQ3_S ([BENCHMARKS.md](BENCHMARKS.md)); the 2x P40 30.8 / 18.1 tok/s row is a user's report (#1, 2x Xeon
   E5-2697 v2).
 - **Power caps cost little on these cards**: #1's 2x P40 at a 125 W cap kept its decode speed (30.8 tok/s, the

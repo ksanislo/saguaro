@@ -1947,19 +1947,47 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
     small_mmvq<Weight, Qi>(weights, scratch_q8_1, y, n_in, n_out, ncols, stream);
 }
 
-// SAGUARO_Q8_SM60=1 (opt-in, written for Pascal GP100): every Q8_0 dense matrix and the head get the packed planes
-// below and run q8sm60::kernel on them (q8_sm60.cuh) instead of the exact kernels.
+// SAGUARO_Q8_SM60 (Pascal GP100/GP102): every Q8_0 dense matrix and the head get the packed planes
+// below and run q8sm60::kernel on them (q8_sm60.cuh) instead of the exact kernels.  ON by default on a Pascal
+// (cc 6.x) card since PA9 - the setup wrote =1 for all-sm_6x boxes (tools/qfn_fit.py PASCAL_ENV), so a hand-made
+// config on a Pascal kept the exact kernels.  SAGUARO_Q8_SM60=0 turns it off, =1 forces it on any card for tests
+// (as before).  Not bitwise the exact kernels' (the Pascal kernel sums in another order; float rounding only -
+// q8_sm60.cuh), so the KL/greedy check on a Pascal card stays the manager's open card check.
 bool q8_sm60_on() {
 #if defined(__HIPCC__)
     return false;   // a CUDA kernel for one NVIDIA chip: HIP builds never compile it
 #else
-    static const bool on = [] {
+    static const int env = [] {
         const char* v = std::getenv("SAGUARO_Q8_SM60");
-        const bool yes = v && v[0] == '1' && v[1] == '\0';
-        if (yes) std::fprintf(stderr, "saguaro q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (SAGUARO_Q8_SM60=1)\n");
-        return yes;
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) == 0 ? 0 : 1) : -1;
     }();
-    return on;
+    if (env > 0) {
+        static const bool said = [] {
+            std::fprintf(stderr, "saguaro q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (SAGUARO_Q8_SM60=1)\n");
+            return true;
+        }();
+        (void) said;
+        return true;   // =1 forces it on any card for tests, as before
+    }
+    if (env == 0) return false;
+    static int ok[16] = {};   // per device: 1 a Pascal card (cc 6.x), -1 not, 0 not asked yet
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaGetLastError();
+        ok[dev] = strata::cc_major_of(major) == 6 ? 1 : -1;
+        if (ok[dev] > 0) {   // the PA9 default, named once so a run shows it (as the setup-written =1 did)
+            static const bool said_default = [] {
+                std::fprintf(stderr, "saguaro q8 sm60: Q8_0 decode GEMVs on the Pascal kernel (on by default on this "
+                                     "Pascal card; SAGUARO_Q8_SM60=0 turns it off)\n");
+                return true;
+            }();
+            (void) said_default;
+        }
+    }
+    return ok[dev] > 0;
 #endif
 }
 #if !defined(__HIPCC__)

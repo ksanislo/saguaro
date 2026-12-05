@@ -121,6 +121,9 @@ GENERIC_ARGS = ["--conversation-cache-mib", "auto", "--conversation-cache-slots"
 T4_ONLY_ENV = {"SAGUARO_ARGMAX_ROWS_SM70": "1", "SAGUARO_GDN_KEYHEAD": "1"}
 # PASCAL: every card compute capability 6.x (Tesla P40 / P100, GTX 10): the sm_6x Q8 rows for the model and the
 # MTP drafter (proven on a P40: IQ3_S + MTP ~20 tok/s); DENSE_F32 only on IQ3_S, where it was measured exact there.
+# Since PA9 the two Q8 keys are also the engine's own Pascal defaults (q8_sm60_on() in native_mmvq.cu,
+# mtp_q8_sm60() in mtp.cpp; =0 opts out), so they are belt-and-braces - kept, because test_setup_qfn pins the
+# generated config (as the T4_ENV keys above are).
 PASCAL_ENV = {"SAGUARO_Q8_SM60": "1", "SAGUARO_MTP_Q8_SM60": "1"}
 PASCAL_ENV_QUANT = {"gsq-iq3_s": {"SAGUARO_DENSE_F32": "1"}}
 # MULTI-GPU: the layer split's pipeline (stage pools, NUMA loads, P2P boundaries, reads beside the batch slots and
