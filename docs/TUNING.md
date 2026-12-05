@@ -62,8 +62,8 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
 
 ### Qwen4-35B-A3B on several GPUs
 
-Since 1.3.0 Qwen4-35B-A3B runs on QFN's own engine (`saguaro-qfn`, the same engine and settings as
-Qwen3.8-Flash-Next), so the Flash-Next items above apply as they are: a multi-card setup writes a layer split
+Since 1.3.0 Qwen4-35B-A3B runs on QFN's own engine (1.3.0 / 1.3.1: `saguaro-qfn-qwen4`, compiled for its sizes;
+since 1.3.2 the one `saguaro-qfn`, the same program and settings as Qwen3.8-Flash-Next), so the Flash-Next items above apply as they are: a multi-card setup writes a layer split
 (`"layer_split"` in the config, handed to the engine as `--layer-split`; 11,22,33 on 4x Tesla T4), the measured
 prompt pipe (`--prefill-pipe`, `auto` measures it on each split), `--pool-workers` and the NUMA keys. Lock the T4
 clocks for any layer split - the "Pin the clocks" item above; the setup says so.

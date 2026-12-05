@@ -41,8 +41,8 @@ prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.
 setup leaves it out.
 
 A config from before 1.3.0 that runs the earlier Mac engine (`saguaro-qwen4-metal`) is set up again on
-`saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 beta config that names
-`build-metal/qfn-qwen4/saguaro-qfn-qwen4` is pointed at `build-metal/qfn/saguaro-qfn` (on NVIDIA and AMD likewise:
+`saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 or 1.3.1 config that names
+`build-metal/qfn-qwen4/saguaro-qfn-qwen4` (QFN's engine compiled for Qwen4's sizes alone) is pointed at `build-metal/qfn/saguaro-qfn` (on NVIDIA and AMD likewise:
 `build/qfn-qwen4` and `build-hip/qfn-qwen4` become `build/qfn` and `build-hip/qfn`).
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
