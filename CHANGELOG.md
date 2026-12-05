@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.17 (prerelease rc1, 2026-12-04)
+### Saguaro 1.2.17 (2026-12-04)
 
 Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any prompt of 64 tokens or more.
 
@@ -27,6 +27,8 @@ Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any pro
   so it computed a quarter of the rows - every prompt of 64+ tokens through it went wrong (UD-Q4_K_XL and other K-quant files).
   It gets its own grid now. M2 Max, a 120-token prompt: the 16 greedy tokens now match the window path exactly (they were
   garbage). M5 (its own layout) and every NVIDIA / AMD build are unchanged.
+
+Checked as prerelease v1.2.17-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
 
 Based on Project Maya v1.1.90 (as 1.2.16).
 
