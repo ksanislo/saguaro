@@ -1,6 +1,6 @@
 # Running Ling-3.2-air
 
-What works today, and what does not yet. Ling-3.2-air runs on its own engine, `maya-ling` (`src/ling`), which
+What works today, and what does not yet. Ling-3.2-air runs on its own engine, `saguaro-ling` (`src/ling`, CMake target `maya-ling`), which
 alesha-pro contributed (PR #1224).
 
 ## 1. The model
@@ -25,9 +25,10 @@ alesha-pro contributed (PR #1224).
 | CPU | AVX2; an AVX1-only CPU (a Xeon E5 v2) runs the lane's AVX1 rows, the same bits |
 | AMD on Windows, Mac; several AMD GPUs; older AMD GPUs | not yet: the setup says so in one line and stops |
 
-On AMD the engine is the same program built with ROCm (HIP), as the other models' AMD engines are. Run by Maya's
-team on a Gorgon Halo (Radeon 8065S, gfx1151, Ubuntu, ROCm 7.14); Radeon RX 7000 / 9000 cards build the same engine
-but have not been run here yet. On an APU the GPU's share is the PC's memory less max(8 GB, 10%) for the system
+On AMD the engine is the same program built with ROCm (HIP), as the other models' AMD engines are. Run on an RX 9070 XT
+(gfx1201, 16 GB: Maya-S at 32K read a 2K prompt at ~1800 tok/s and wrote 37.5 tok/s, CHANGELOG 1.2.8) and, by Maya's
+team, on a Gorgon Halo (Radeon 8065S, gfx1151, Ubuntu, ROCm 7.14); Radeon RX 7000 cards build the same engine but
+have not been run here yet. On an APU the GPU's share is the PC's memory less max(8 GB, 10%) for the system
 (and no more than Linux lets the GPU take: `ttm.pages_limit`, see [AMD_SAGUARO.md](AMD_SAGUARO.md)).
 
 ## 3. Setting it up
@@ -52,7 +53,8 @@ Any other GGUF of the model (one file, or a split set by its first shard):
 ./saguaro.sh --setup --model ling-3.2-air --model-dir <folder with the .gguf>
 ```
 
-A Maya size gets its own config (`maya-ling-3.2-air-maya-s.json`), a file of your own `maya-ling-3.2-air.json`.
+A Maya size gets its own config (`saguaro-ling-3.2-air-maya-s.json`), a file of your own `saguaro-ling-3.2-air.json`
+(configs from before 1.2.2, `maya-ling-*.json`, are still found).
 Running the setup again keeps what you set by hand in the config (engine flags such as `--cpu-threads` or
 `--reserve-gb`, the port, the API key, your variables) and leaves a `.bak` of the config before.
 
@@ -79,7 +81,7 @@ Nothing here is a fixed number for one machine: the setup reads the PC, and the 
 - **Several GPUs**: the layers are split across them, the cards ordered by the engine (a card driving a display
   last). Tensor parallel is not there yet.
 - **Expert placement**: at its first start the engine measures how to split the experts between GPU, CPU and SSD on
-  this PC and keeps the result in its calibration file, beside the model (`maya-ling/ling-calibration.txt`).
+  this PC and keeps the result in its calibration file, beside the model (`saguaro-ling/ling-calibration.txt`).
   `./saguaro.sh --calibrate` clears it, and the next start measures again.
 - **Drafting**: `--drafting auto` by default. Where the file has the model's draft block, the engine measures once
   whether drafting makes answers faster on this PC and keeps the faster. `--drafting off` turns it off;

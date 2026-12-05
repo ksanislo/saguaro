@@ -14,7 +14,7 @@ measured figures of every machine, this one among them, are on one screen: [SPEE
 | Qwen4-35B-A3B (unsloth's UD quants, ggml-org's Q8_0) | `saguaro-qfn` (`engines/qfn`), the Qwen3.8-Flash-Next engine | runs on one AMD GPU (configs `saguaro-qwen4-35b-a3b-<quant>-hip.json`; mortar's RX 9070 XT serves UD-Q4_K_XL at 1M); drafts with its MTP block like NVIDIA; pictures need `--parallel 2` or more on AMD ([MODELS.md](MODELS.md)); its figures are on [SPEEDS.md](SPEEDS.md) |
 | Hy4-Flash | `saguaro-hy4` (`maya-hy4`) | builds and runs on an RX 9070 XT (gfx1201): Maya-S IQ2_S answers at 19.3 tok/s writing, 377 reading an 8K prompt, its K/V reserved whole at the load (the growing K/V refused prompts past ~6K tokens - HY4_KV_VRAM_ELASTIC=1 to try it); the setup offers it (`--model hy4-flash-maya-s`, the engine's own card split at a 32K context), the vision tower's FP16 fallback picked per card (BF16 GEMMs need matrix BF16: gfx906 and RDNA 1 / 2 run them in FP16); it stays offered as a choice, not the recommendation (`HY4_AMD_RECOMMENDED` in `saguaro.py`) |
 | Inkling 2 Mini | `saguaro-ik2` | builds and runs on an RX 9070 XT (gfx1201, ROCm 7.1): UD-Q4_K_XL on the offload path about 71 tok/s, every serve check incl. pictures passes; the setup recommends it for one 16-23 GB RDNA 3 / 4 card where no Qwen3.8-Flash-Next quant runs there (a 16 GB card with 96 GB of RAM gets Qwen3.8-Flash-Next in UD-Q4_K_XL); its files question offers unsloth's GGUF and Strata's SQ-20 / SQ-15 / SQ-10 packs |
-| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds for NVIDIA (its seven CMake targets are in the default CUDA build, `REPORT-l0-ling-build.md`), but its HIP compile has never been run: the setup does not offer it on AMD - [below](#ling-32-air) says what it runs on once that check (`tools/hip_syntax_check.py` for `src/ling`) lands |
+| Ling-3.2-air | `saguaro-ling` (`maya-ling`) | builds and runs on an RX 9070 XT (gfx1201; since 1.2.8): Maya-S at 32K read a 2K prompt at ~1800 tok/s and wrote 37.5 tok/s; its K/V grows on ROCm's virtual memory - [below](#ling-32-air) |
 
 `./saguaro.sh --check` on an AMD PC lists the same. Report how a model runs on your card in an
 [issue](https://github.com/ksanislo/saguaro/issues).
@@ -313,15 +313,12 @@ bit-identical. Q8_0 (188 GB) on the same PC: KL 0.0050 against the T4's Q8_0, an
 
 ### Ling-3.2-air
 
-Not on AMD with this version: its engine builds for NVIDIA, but its HIP compile has never been run anywhere, so the
-setup refuses it in step 1 here (the check owed is `tools/hip_syntax_check.py` for `src/ling`, gfx1100 / gfx1201;
-`REPORT-l0-ling-build.md` records the CUDA build). What it runs on when that check lands:
-
-`./saguaro.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`maya-ling`) runs on one RDNA 3 /
+`./saguaro.sh --setup --backend hip --model ling-3.2-air-maya-s` (Linux). Its engine (`saguaro-ling`) runs on one RDNA 3 /
 3.5 / 4 GPU (gfx11 / gfx12) of 8 GB or more - the experts the card does not hold are computed from RAM, as on NVIDIA -
 or a Strix Halo / Gorgon Halo, whose memory is the RAM (the setup counts what the system leaves, less max(8 GB, 10%),
-and the engine keeps that much free beside its expert pool). Run by Maya's team on a Radeon 8065S (Gorgon Halo,
-Ubuntu, ROCm 7.14); Radeon RX 7000 / 9000 cards build the same engine but have not been run here yet. Several AMD GPUs,
+and the engine keeps that much free beside its expert pool). Run on an RX 9070 XT (16 GB, Maya-S at 32K: a 2K prompt read at ~1800 tok/s, 37.5 tok/s writing; CHANGELOG 1.2.8)
+and, by Maya's team, on a Radeon 8065S (Gorgon Halo, Ubuntu, ROCm 7.14); RX 7000 cards build the same engine but
+have not been run here yet. Several AMD GPUs,
 older AMD GPUs and AMD under Windows are refused by the setup in one line. docs/LING.md has the rest.
 ## DeepSeek-V4.1-Flash on AMD
 
