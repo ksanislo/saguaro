@@ -13883,47 +13883,41 @@ vs.d_skip_usage = gs.d_skip_usage;
                     strata::platform::name_this_thread("saguaro-watch");
                     strata::aux_cpus::pin_current_thread();
                     strata::core::Progress& p = strata::core::progress();
-                    uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
-                    auto since = std::chrono::steady_clock::now();
-                    auto io_since = since;
-                    uint64_t io_last = file_tier_activity();
-                    auto io_active_at = since;   // the last second the file tier was busy
-                    bool io_noted = false;
+                    // the decision itself is WatchdogState (progress.hpp), pure and pinned by watchdog_test
+                    strata::core::WatchdogState st;
+                    const int64_t limit_ms = (int64_t) limit * 1000, io_limit_ms = (int64_t) io_limit * 1000;
+                    auto sample = [&]() {
+                        return strata::core::WatchdogSample{strata::core::progress_now_ms(), p.beats.load(),
+                                                            p.busy.load(), file_tier_activity(), p.ticks.load(),
+                                                            p.allow_until_ms.load()};
+                    };
+                    st.tick(sample(), limit_ms, io_limit_ms);   // the thread's own start is the last quiet moment
                     for (;;) {
                         std::this_thread::sleep_for(std::chrono::seconds(1));
-                        const auto now = std::chrono::steady_clock::now();
-                        const uint64_t b = p.beats.load();
-                        if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); continue; }
-                        {   // sampled every second, also during the first `limit` seconds, so a busy file tier is seen
-                            const uint64_t a = file_tier_activity();
-                            if (a >= io_last + 16) io_active_at = now;   // 16 = faults + MiB read in a second: busy
-                            io_last = a;
-                        }
-                        if (now - since < std::chrono::seconds(limit)) continue;
-                        if (io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
-                            // a thrashing host has seconds with almost no reads (one thread waiting on one page while
-                            // swap is written): busy within the last 10 s still counts as slow, not stuck (P2003, 46 GB)
-                            if (now - io_active_at < std::chrono::seconds(10)) {
-                                if (!io_noted) {
-                                    io_noted = true;
-                                    std::fprintf(stderr, "saguaro serve: no step finished for %d s, but the file tier is still being read "
-                                                         "(slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
-                                                 limit, io_limit);
-                                }
-                                continue;
+                        const strata::core::WatchdogSample s = sample();
+                        switch (st.tick(s, limit_ms, io_limit_ms)) {
+                            case strata::core::WatchdogVerdict::NoteSlow:
+                                // a thrashing host has seconds with almost no reads (one thread waiting on one page
+                                // while swap is written): busy within the last 10 s still counts as slow, not stuck
+                                // (P2003, 46 GB)
+                                std::fprintf(stderr, "saguaro serve: no step finished for %d s, but the file tier is still being read "
+                                                     "(slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
+                                             limit, io_limit);
+                                break;
+                            case strata::core::WatchdogVerdict::Fire: {
+                                std::fprintf(stderr, "saguaro serve: no progress for %d s during a request (%s) - stopping "
+                                                     "the engine so the server starts it again (issue #29)%s\n",
+                                             limit, stage_text().c_str(),
+                                             launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
+                                                                 "finish with it (#1341)" : "");
+                                stall_report(stderr, st.ticks_since(s));
+                                strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
+                                std::fflush(stderr);
+                                std::abort();
                             }
+                            case strata::core::WatchdogVerdict::Keep:
+                                break;
                         }
-                        // a blocking step's explicit allowance (session files): still within it, not yet stuck
-                        if (strata::core::progress_now_ms() < p.allow_until_ms.load()) continue;
-                        std::fprintf(stderr, "saguaro serve: no progress for %d s during a request (%s) - stopping "
-                                             "the engine so the server starts it again (issue #29)%s\n",
-                                     limit, stage_text().c_str(),
-                                     launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
-                                                         "finish with it (#1341)" : "");
-                        stall_report(stderr, p.ticks.load() - ticks_at);
-                        strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
-                        std::fflush(stderr);
-                        std::abort();
                     }
                 }).detach();
         }
