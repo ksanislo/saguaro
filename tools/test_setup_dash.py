@@ -10,6 +10,7 @@ import os
 import sys
 import tempfile
 import time
+import threading
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -571,7 +572,11 @@ class Start(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(maya.setup_screen(SimpleNamespace(plain=True, yes=False), asks=False))
 
     async def test_the_loading_box_until_ready_and_a_failure_on_the_log_page(self):
-        server = "import sys, time\ntime.sleep(1.5)\nprint('ready: http://127.0.0.1:9/v1')\ntime.sleep(2)\nsys.exit(3)"
+        # (each step of the stand-in waits for a flag file the test writes: no sleeps to race a loaded box)
+        flags = Path(tempfile.mkdtemp())
+        server = ("import os, sys, time\nw = lambda f: [time.sleep(0.02) for _ in iter(lambda: os.path.exists(f), True)]\n"
+                  f"w({str(flags / 'ready')!r})\nprint('ready: http://127.0.0.1:9/v1')\n"
+                  f"w({str(flags / 'end')!r})\nsys.exit(3)")
         info = {"model": "glm-5.3-flash", "dashboard": "http://127.0.0.1:9/", "api": "http://127.0.0.1:9/v1",
                 "log": None, "key": "", "gpus": [0]}
 
@@ -592,10 +597,12 @@ class Start(unittest.IsolatedAsyncioTestCase):
                 await pilot.pause(1.1)
                 self.assertTrue(app.query_one("#dash-load").display)       # loading: the box, not the numbers
                 self.assertFalse(app.query_one("#dash-gpus").display)
+                (flags / "ready").touch()
                 await until(lambda: app.state[T.SERVE] == "ready")
                 await pilot.pause(1.1)
                 self.assertFalse(app.query_one("#dash-load").display)
                 self.assertTrue(app.query_one("#dash-gpus").display)
+                (flags / "end").touch()
                 await until(lambda: app.pending is not None)               # the server ended: the failure ...
                 self.assertEqual(app.view, T.LOG)                          # ... on the log's page, in sight
                 self.assertTrue(app.query_one("#page").display)
@@ -603,6 +610,8 @@ class Start(unittest.IsolatedAsyncioTestCase):
                 await pilot.press("enter")
             self.assertEqual(app.return_value[0], "fail")
         finally:
+            (flags / "ready").touch()
+            (flags / "end").touch()
             S.UI = None
             bridge.log.close()
 
@@ -638,8 +647,10 @@ class Start(unittest.IsolatedAsyncioTestCase):
         info = {"model": "glm-5.3-flash", "quant": "Maya-L", "context": "32768", "dashboard": "http://127.0.0.1:9/",
                 "api": "http://127.0.0.1:9/v1", "log": None, "key": ""}
 
+        seen = threading.Event()
+
         def body():
-            time.sleep(0.5)                                     # (what runs before Saguaro: an engine update's compile)
+            seen.wait(30)                                       # (what runs before Saguaro: an engine update's compile)
             return S.UI.serve([sys.executable, "-c", server], dict(os.environ, PYTHONUNBUFFERED="1"), info)
         bridge = Bridge(None)
         S.UI = bridge
@@ -647,7 +658,10 @@ class Start(unittest.IsolatedAsyncioTestCase):
         try:
             async with app.run_test(size=(120, 40)) as pilot:
                 await pilot.pause(0.2)
-                self.assertIn("Starting Saguaro", app.query_one("#card").plain)
+                try:
+                    self.assertIn("Starting Saguaro", app.query_one("#card").plain)
+                finally:
+                    seen.set()
                 t0 = time.time()
                 while app.state[T.SERVE] != "ready":
                     self.assertLess(time.time() - t0, 20, "the stand-in server did not get ready")
@@ -756,7 +770,7 @@ class GraphModes(unittest.TestCase):
         series inside 8 cells, where the block form holds 8 samples at that width."""
         from saguaro_top import graphs as G
         D.set_graph_mode("braille")
-        self.assertEqual(D.spark(self.SERIES, 8).plain, G.braille(self.SERIES, 8))
+        self.assertEqual(D.spark(self.SERIES, 8).plain, G.braille(self.SERIES, 8, area=True))   # (filled: 9a3630eb9)
         self.assertEqual(len(D.spark(self.SERIES, 8).plain), 8)
         D.set_graph_mode("block")
         self.assertEqual(len(D.spark(self.SERIES, 8).plain), 8)               # (same width, half the history)
@@ -774,7 +788,7 @@ class GraphModes(unittest.TestCase):
     def test_the_tall_form_is_two_rows_of_eight_levels(self):
         from saguaro_top import graphs as G
         D.set_graph_mode("braille")
-        self.assertEqual(D.spark(self.SERIES, 8, tall=True).plain.split("\n"), G.braille(self.SERIES, 8, 2))
+        self.assertEqual(D.spark(self.SERIES, 8, tall=True).plain.split("\n"), G.braille(self.SERIES, 8, 2, area=True))
         D.set_graph_mode("block")
         self.assertNotIn("\n", D.spark(self.SERIES, 8, tall=True).plain)      # (blocks keep their one row: their
         # (8 levels are already in it, and the boxes around them are built one line a row)
@@ -867,12 +881,16 @@ class Attach(unittest.IsolatedAsyncioTestCase):
     """`./saguaro.sh monitor` as the dashboard attached to a running server (S10): it polls GET /metrics once a
     second, shows the numbers when the server answers and the loading box while it does not, and q quits."""
 
-    def server(self):
+    def server(self, gate=None):
+        """the fake server; with `gate` (a threading.Event) it answers nothing until the test sets it - the state
+        before the first reading is then seen however slowly the app starts (no race on a loaded box)"""
         import http.server
         import threading
 
         class H(http.server.BaseHTTPRequestHandler):
             def do_GET(self):
+                if gate is not None:
+                    gate.wait(30)
                 body = FIXTURE.read_bytes() if self.path == "/metrics" else b'{"status": "ready"}'
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
@@ -887,11 +905,14 @@ class Attach(unittest.IsolatedAsyncioTestCase):
         return httpd
 
     async def test_the_dashboard_attaches_and_q_quits(self):
-        httpd = self.server()
+        import threading
+        gate = threading.Event()
+        httpd = self.server(gate)
         app = D.MonitorApp(f"http://127.0.0.1:{httpd.server_port}", "K", 0.2)
         try:
             async with app.run_test(size=(120, 40)) as pilot:
                 self.assertEqual(app.serving["state"], "Loading the model")   # (until the first reading)
+                gate.set()
                 t0 = time.time()
                 while app.query_one(D.Dashboard).drawn is None:
                     self.assertLess(time.time() - t0, 20, "the dashboard never got a reading")
@@ -925,6 +946,7 @@ class Attach(unittest.IsolatedAsyncioTestCase):
                     D._graph_mode = was
                 await pilot.press("q")
         finally:
+            gate.set()
             httpd.shutdown()
 
     async def test_a_server_still_loading_shows_the_loading_box(self):
