@@ -1,6 +1,7 @@
 // CPU-only tests for --session-dir (include/strata/core/session_dir.hpp): write-behind, supersede, claim, caps,
 // fetch, preload, foreign files.  Built with -DSAGUARO_BUILD_CONVERSATION_TESTS=ON; no CUDA, no model.
 #include "strata/core/session_dir.hpp"
+#include "strata/core/conversation_memory.hpp"
 #include "strata/core/progress.hpp"
 
 #include <array>
@@ -367,6 +368,89 @@ int main() {
         got = sd.fetch(turn, {}, false, 0, t);
         check(got && t == (int64_t) turn.size() - 5, "direct: with RAM back, the log's deeper checkpoint wins");
         fs::remove_all(d6);
+    }
+    // F5: the floors as the engine sets them - a request's own mapped read needs 512 MiB free beyond its copies,
+    // a whole .sessionlog read and the background preload keep the 2560 MiB floor
+    {
+        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-floors-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d7);
+        const uint64_t MiB = 1ull << 20;
+        std::atomic<uint64_t> free_ram{600 * MiB};
+        auto floor_of = [&](uint64_t floor) {
+            return [&free_ram, floor](uint64_t need, std::string& why) {
+                if (conversation_memory_admit(free_ram.load(), need, floor)) return true;
+                why = "under the floor (test)";
+                return false;
+            };
+        };
+        std::vector<std::string> said;
+        std::mutex said_mu;
+        SessionDir::Options o = opts(d7, id);
+        o.limits.admit = floor_of(2560 * MiB);
+        o.limits.admit_mapped = floor_of(512 * MiB);
+        o.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
+        auto heard = [&](const char* what) {
+            std::lock_guard<std::mutex> g(said_mu);
+            for (const auto& m : said) if (m.find(what) != std::string::npos) return true;
+            return false;
+        };
+        const auto m = tokens(700000, 2000), l = tokens(710000, 2000);
+        auto mp = m; mp.push_back(1);
+        auto lp = l; lp.push_back(1);
+        {
+            SessionDir::Options w = o;
+            w.append = false;
+            SessionDir sd(w);
+            sd.open();
+            sd.write(std::make_shared<SavedConversation>(conv(m, 41)));   // a .session, read mapped
+            sd.flush();
+            w.append = true;
+            SessionDir sl(w);
+            sl.open();
+            sl.write(std::make_shared<SavedConversation>(conv(l, 42)));   // a .sessionlog, read whole
+            sl.flush();
+        }
+        SessionDir sd(o);
+        sd.open();
+        check(sd.files() == 2, "floors: a mapped file and a log");
+        int64_t t = 0;
+        free_ram = 400 * MiB;
+        check(!sd.fetch(mp, {}, false, 0, t), "floors: a mapped request read is refused at 400 MiB free");
+        free_ram = 600 * MiB;
+        auto got = sd.fetch(mp, {}, false, 0, t);
+        check(got && got->live.ids == m && got->kv[0].k.external(), "floors: a mapped request read is admitted at 600 MiB free");
+        free_ram = 2500 * MiB;
+        check(!sd.fetch(lp, {}, false, 0, t), "floors: a whole .sessionlog read is refused below 2560 MiB");
+        free_ram = 3000 * MiB;
+        check(sd.fetch(lp, {}, false, 0, t).has_value(), "floors: and read above it");
+        {   // the preload keeps what it reads in RAM: the mapped file too keeps the 2560 MiB floor
+            free_ram = 2500 * MiB;
+            SessionDir::Options po = o;
+            po.preload_bytes = 64 * MiB;
+            po.preload_files = 4;
+            SessionDir pd(po);
+            pd.open();
+            pd.start_preload();
+            for (int i = 0; i < 500 && !heard("preload stopped"); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            check(heard("preload stopped") && pd.take_preloaded().empty(), "floors: a preload is refused below 2560 MiB");
+        }
+        {
+            free_ram = 3000 * MiB;
+            SessionDir::Options po = o;
+            po.preload_bytes = 64 * MiB;
+            po.preload_files = 4;
+            SessionDir pd(po);
+            pd.open();
+            pd.start_preload();
+            std::vector<SavedConversation> pre;
+            for (int i = 0; i < 500 && pre.size() < 2; ++i) {
+                for (auto& x : pd.take_preloaded()) pre.push_back(std::move(x));
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            check(pre.size() == 2, "floors: and preloads above it");
+        }
+        fs::remove_all(d7);
     }
     // age: a file not written or resumed for max_age is deleted at open
     {
