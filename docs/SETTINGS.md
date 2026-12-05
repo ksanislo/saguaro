@@ -2523,8 +2523,10 @@ the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `-
 `--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
 **What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
---spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the split itself
-is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
+--spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the pipe: 4 x T4's
+measured value, 500 on any other split with every expert in VRAM - a chunk's fixed expert gather over a token's
+cost, measured on 2 x P40, where 300-1000 all read an 8K prompt ~45 % faster than 1 - else 1; `--calibrate` measures
+this PC's own; the split itself is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
 `--vram-reserve-mib`, `--session-dir`, the conversation-cache family, `--pool-workers` on a multi-socket CPU,
 `--expert-profile` / `--expert-profile-save`, and `--vision` with the elastic picture reader as Flash-Next's.
 The `"env"`: QFN's layout tuning for this PC (the Flash-Next section's rows - the elastic slots, the split's

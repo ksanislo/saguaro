@@ -558,7 +558,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["layer_split"], "22")                      # (2 x 24 GB: layers 0-21 on GPU 0)
         self.assertEqual(cfg["layer_split"], F.layer_split("35b-a3b", cards))
         self.assertIn("--trim-stage-weights", a)
-        self.assertEqual(a[a.index("--prefill-pipe") + 1], "1")         # (the measured pipe is 4 T4's only)
+        self.assertEqual(a[a.index("--prefill-pipe") + 1], maya.RESIDENT_PREFILL_PIPE)   # (every expert in VRAM)
         for k, v in {**maya.QF.SPLIT_ENV, **maya.QF.PASCAL_ENV}.items():
             self.assertEqual(env.get(k), v, k)
 

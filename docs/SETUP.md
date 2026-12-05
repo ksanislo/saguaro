@@ -167,7 +167,8 @@ It first asks which model to set up:
   (`--drafting off` / `on`, like the other engines' drafters); the config is
   `saguaro-qwen3.8-flash-next-<quant>[-hip].json`, and `--parallel 4` lets several answers be written at once (off by
   default on one 16 GB card, where it measured slower, and 2 across several GPUs). `--calibrate` tunes the PCIe share,
-  the draft floor and the CPU workers for this PC and measures the drafter, `--speed-calibration` measures the drafter
+  the draft floor, the CPU workers and, on a layer split, the prompt pipe (`--prefill-pipe`, by an 8K read's speed) for
+  this PC and measures the drafter, `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
   [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
