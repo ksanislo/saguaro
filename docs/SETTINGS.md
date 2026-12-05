@@ -2535,7 +2535,7 @@ read-beside family, the NUMA keys, ...) plus the two below.
 |---|---|---|
 | `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
 | `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
-| `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
+| `SAGUARO_Q8_PACKED` | on with Strix Halo (gfx1151, the engine's arch defaults) and Pascal (its Q8_0 kernel), off elsewhere | `1`: the packed Q8_0 decode copy (gfx1151: +2.3 % decode); `0`: decode reads the GGUF layout - the same tokens (Pascal keeps its packed kernel either way) |
 
 ## Ling-3.2-air (saguaro-ling)
 
