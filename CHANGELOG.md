@@ -21,6 +21,14 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.2 (unreleased)
 
+- **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes
+  only when a conversation leaves memory and at shutdown (far less writing, still fast returns); `off` (or `--session-dir-gib 0`) keeps
+  conversations in RAM only - after a restart, or when one is evicted, its whole prompt is read again. A re-setup keeps the mode.
+- **The Mac's `--update` and a few tests no longer assume Linux; `tools/quality_score.py` sends the server's own model id; TUNING.md
+  describes the compiled Qwen4 engine (T6).**
+- **A save written straight from the GPU is read back on the next turn even when RAM is short (F5, Mac).**
+- **Qwen4's setup sizes memory for the compiled engine** (the old runtime driver's fit is gone; 1M context everywhere, ~0.5 GiB
+  less per card) (T4).
 - **A layer split measures its own prompt pipeline (`--prefill-pipe auto`, issue #4):** the chunk size that keeps every
   card of a split reading at once depends on the PC's b/a (a chunk's fixed cost over a token's): ~500 on 2x P40, 1536 /
   6144 on our 4x T4. The setup wrote a measured number only for 4x T4 and `1` elsewhere, so a 2x P40 read an 8K prompt
