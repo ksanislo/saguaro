@@ -13379,6 +13379,8 @@ def main() -> int:
     a = ap.parse_args()
     if a.configs_dir is not None and not a.update:
         ap.error("--configs-dir goes with --update")
+    if a.update and a.setup:
+        ap.error("--setup does not go with --update: update the code first, then set the models up")
     if a.full_build_output:
         os.environ["SAGUARO_BUILD_OUTPUT"] = "full"
     why = model_option(a)
@@ -13400,6 +13402,10 @@ def main() -> int:
         say("Starting through ./saguaro.sh, which runs Saguaro with its own Python environment (.venv) ...")
         sys.stdout.flush()
         os.execve("/bin/sh", ["/bin/sh", str(HERE / "saguaro.sh"), *sys.argv[1:]], dict(os.environ, SAGUARO_SH="1"))
+    if len(a.config_paths) > 1 and not a.update:
+        warn(f"--config repeats only with --update (the configs a supervisor names); this run uses the first: "
+             f"{a.config_paths[0]}")                        # (L6: without --update the old single --config took the
+                                                            #  last; repeating it is said, not silently dropped)
     if a.update:
         return do_update(a)                               # (the stock update path: move to the ref, rebuild the
                                                           #  engines that changed, start no server)
