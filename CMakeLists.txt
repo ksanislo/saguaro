@@ -393,6 +393,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
   target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
+  # the saved-conversation folder's cap, one policy for every engine (include/maya/program/session_cap.hpp, QFN's
+  # session_dir policy; no GPU: real files measured through the stat and disk seams)
+  add_executable(session_cap_test tests/session_cap_test.cpp)
+  target_include_directories(session_cap_test PRIVATE include)
+  target_link_libraries(session_cap_test PRIVATE maya_warnings)
+  add_test(NAME session_cap_test COMMAND session_cap_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
