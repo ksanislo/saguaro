@@ -45,7 +45,7 @@ public:
     bool load_dense(gguf::File& f, mtl::Context& cx, const std::vector<std::string>& skip, mtl::Buffer& out,
                     std::string& err);
     // The arena: `budget` bytes of slots, filled from the profile's ranking (or layer-interleaved if none).
-    // min_slots: each size class at least this many slots (576 with prompt chunks, else 64)
+    // min_slots: each size class at least this many slots (NE + 64 with prompt chunks: 576 Flash-Next, 320 Qwen4; else 64)
     // recheck (optional): just before the arena is committed, the bytes it may have now (arena_shrink); when that is
     // less than the arena laid out, nothing is allocated, shrink_to() says how much, and the caller tries again
     bool make_arena(mtl::Context& cx, uint64_t budget, const std::string& profile, int min_slots, std::string& err,
