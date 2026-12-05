@@ -8762,6 +8762,11 @@ def make_handler(svc: Service):
             kind, hit, run = self._model_names_check(name)
             if kind == "loaded":
                 return True
+            if kind == "unknown" and svc.supervisor and not load:
+                # under a supervisor (llama-swap) the request was routed here by the supervisor's own id or alias
+                # for this model ("qwen4-35b-a3b", "qwen4:35b" - names no config here has): the loaded model is
+                # the one it asked for
+                return True
             if kind == "unknown":
                 return self._refuse_model(
                     path, name, 404,

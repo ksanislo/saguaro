@@ -241,6 +241,16 @@ class Switching(Served):
                     self.assertIn(want, msg)
                 self.refusal(self.refusal_lines(log), path, self.other_public)
 
+    def test_a_supervisor_s_own_ids_for_the_loaded_model_are_answered(self):
+        # llama-swap routes by its own ids and aliases ("qwen4-35b-a3b", "qwen4:35b") and passes the name through:
+        # a name no config here has is the supervisor's name for the loaded model
+        self.svc.supervisor = "llama-swap"
+        for path, body in ALL:
+            s, b, log = self.logged("POST", path, {**body, "model": "qwen4:35b-swap-alias"})
+            with self.subTest(path=path):
+                self.assertEqual(s, 200, b)
+                self.assertNotIn("model refusal:", log)
+
     def refusal(self, line, path, name):
         for want in ("model refusal:", path, name, "409"):
             self.assertIn(want, line)

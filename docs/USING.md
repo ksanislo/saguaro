@@ -77,8 +77,8 @@ are stored only when the request says `"store": true`.
 and the Ollama `/api/chat` / `/api/generate`: the loaded model's own names are answered - its `/v1/models` id, its
 config's stem, the model's name, an `"aliases"` one; a name for another installed model switches the server with
 `load_by_name` on and is a 409 naming the loaded model with it off, pinned, or under a supervisor that owns the
-switches; a name no installed model has is a 404 naming the loaded model - a request is never answered by the
-wrong model, and every refusal logs one line naming the caller), `messages`
+switches; a name no installed model has is a 404 naming the loaded model (under a supervisor such as llama-swap it
+is the supervisor's own id or alias for this model, and answered) - a request is never answered by the wrong model, and every refusal logs one line naming the caller), `messages`
 (`system` / `developer` / `user` / `assistant` / `tool`; content a string or parts - text plus `image_url`,
 `input_image` or `video_url` ones; past `tool_calls`; a past `reasoning_content`), `tools` and `tool_choice`
 (`"none"`, `"required"`, or a named function - the answer then starts with the call), `response_format`

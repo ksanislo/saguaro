@@ -5893,7 +5893,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     say("  " + "-" * 100)
     say(f"  Starting {info['label'] or cfg.get('model_name', MODEL_NAME)} ({cfg_path.name}).")
     say(f"  Dashboard:        http://{here}:{port}/")
-    say(f"  API (OpenAI):     http://{here}:{port}/v1        (any model name; the API key: "
+    say(f"  API (OpenAI):     http://{here}:{port}/v1        (model: its name, or none; the API key: "
         + ("the one you set)" if key else "any)"))
     say(f"  API (Anthropic):  http://{here}:{port}/v1/messages")
     if host not in ("127.0.0.1", "localhost", "::1"):
