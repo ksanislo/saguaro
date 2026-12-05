@@ -31,7 +31,7 @@
 
 namespace strata::kernels {
 
-// SAGUARO_PATTN_SM60=1 turns it on (a tester switch, read once).  In a build without the sm_6x kernels it says so and stays off.
+// SAGUARO_PATTN_SM60: on by default on sm_60 / sm_61 (core/nv_defaults.cpp sets it there; =0 turns it off), read once.  In a build without the sm_6x kernels it says so and stays off.
 int pattn_mode() {
     static const int m = [] {
         const char* v = std::getenv("SAGUARO_PATTN_SM60");

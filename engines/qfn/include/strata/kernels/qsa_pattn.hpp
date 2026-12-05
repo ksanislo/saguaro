@@ -16,8 +16,8 @@
 //     kernel).
 // The caller's attention scratch holds the blocks of ~100 queries; a prompt chunk runs in batches of that size.
 //
-// Off unless SAGUARO_PATTN_SM60=1, and compiled only in the CUDA build with SAGUARO_PRE75_BUILD (every other build
-// links stubs that answer false, so the usual attention runs).
+// On by default on sm_60 / sm_61 (core/nv_defaults.cpp; SAGUARO_PATTN_SM60=0 turns it off), and compiled only in the
+// CUDA build with SAGUARO_PRE75_BUILD (every other build links stubs that answer false, so the usual attention runs).
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
@@ -27,7 +27,7 @@
 
 namespace strata::kernels {
 
-/// SAGUARO_PATTN_SM60: 0 off (default, and in a build without the sm_6x kernels); 1 on.
+/// SAGUARO_PATTN_SM60: 1 on (the sm_6x default, set by nv_defaults), 0 off (and in a build without the sm_6x kernels).
 int pattn_mode();
 
 /// qsa_decode_attn_batch for all `n_q` queries of a prompt chunk in one call (int8 K/V, sm_6x, pre-sm_75 build).
