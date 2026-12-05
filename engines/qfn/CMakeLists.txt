@@ -425,6 +425,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(prefill_help_test tests/prefill/prefill_help_test.cpp)
   target_include_directories(prefill_help_test PRIVATE include)
   add_test(NAME prefill_help_test COMMAND prefill_help_test)
+  # SAGUARO_DECODE_WORK_STEAL: a waiting stage card taking the busy stage's expert rows - the gate, the
+  # (layer, expert) share and the off-card cost model (the fleet capture's bandwidths): header-only, no GPU
+  add_executable(work_steal_test tests/core/work_steal_test.cpp)
+  target_include_directories(work_steal_test PRIVATE include)
+  add_test(NAME work_steal_test COMMAND work_steal_test)
 
   # G14: the SAGUARO_GDN_CHUNK arch gate (gdn_chunk_path_of) - the launch bytes tested against the card's
   # own opt-in ceiling (cudaDevAttrMaxSharedMemoryPerBlockOptin, 49152 on sm_6x): both the 66048 B kkt tile
