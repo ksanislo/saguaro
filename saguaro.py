@@ -10788,12 +10788,13 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     hand = arena is not None and oenv.get("SAGUARO_METAL_ARENA_GB") not in (None, (old.get("installer") or {}).get("arena_gb"))
     keep = {k: v for k, v in oenv.items() if k not in ("SAGUARO_METAL_STREAM", "SAGUARO_METAL_EXPERT_PROFILE_SAVE",
                                                        "SAGUARO_METAL_ARENA_GB")}
-    env = {"SAGUARO_METAL_STREAM": "1" if arena is not None else "0",
-           **({"SAGUARO_METAL_ARENA_GB": oenv["SAGUARO_METAL_ARENA_GB"] if hand else arena_gb,
-               "SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(profile)} if arena is not None else {}), **keep, **parse_env(a.env)}
+    env = merge_env({"SAGUARO_METAL_STREAM": "1" if arena is not None else "0"},
+                    {"SAGUARO_METAL_ARENA_GB": oenv["SAGUARO_METAL_ARENA_GB"] if hand else arena_gb,
+                     "SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(profile)} if arena is not None else {},
+                    keep, parse_env(a.env))               # (--env KEY= drops a key any layer before it carries)
     if arena is not None:
-        ok(f"experts: streamed from the SSD, the most-used in a {env['SAGUARO_METAL_ARENA_GB']} GB arena of the unified "
-           f"memory (SAGUARO_METAL_ARENA_GB; it learns this Mac's routing into {profile.name})")
+        ok(f"experts: streamed from the SSD, the most-used in a {env.get('SAGUARO_METAL_ARENA_GB')} GB arena of the "
+           f"unified memory (SAGUARO_METAL_ARENA_GB; it learns this Mac's routing into {profile.name})")
     if int(platform_mac_major() or 26) < 26:           # (MetalPerformancePrimitives: macOS 26, as QFN's Mac config)
         for k, v in (("SAGUARO_METAL_PROMPT", "window"), ("SAGUARO_METAL_PROMPT_GEMM", "0"), ("COOP_K4", "0")):
             env.setdefault(k, v)

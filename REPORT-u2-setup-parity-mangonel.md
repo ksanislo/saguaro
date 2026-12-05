@@ -91,7 +91,10 @@ Cherry-pick of `ef4ab5a7d` (branch `saguaro/q1-u2-env-drop-old`) resolved agains
 
 - `saguaro.py`: `ENV_DROP`, `parse_env` marking an empty value, `merge_env(*layers)`; every env merge converted -
   GLM (`write_config` + the calibration), ds4, ernie, mm3, qfn, qwen4 (the compiled path only), hy4, ik2 (incl.
-  `set_up_ik2_metal`), ling, the three metal writers, and `main()`'s `--help`.
+  `set_up_ik2_metal`), ling, the four metal-family writers, and `main()`'s `--help`. (The fourth -
+  `set_up_qwen4_compiled_metal`, Mac's primary Qwen4 path - was missed by the sweep and converted in the review
+  round: its dict unpack leaked `parse_env`'s sentinel into `json.dumps`, so any `--env KEY=` there crashed the
+  setup; pinned by `tools/test_setup_qwen4.py`'s `test_compiled_path_env_drop`.)
 - Conflict resolutions: the incoming `write_config_qwen4` runtime-branch hunks were DROPPED (the runtime writer
   is gone in 1.3.0 - `0adeacc70`); `docs/SETUP.md` kept HEAD's `--allow CIDR[,CIDR]` and `--idle-unload SECONDS`
   rows and added the incoming `--env KEY=VALUE` row.
