@@ -106,6 +106,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/batch_read.hpp"
 #include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
+#include "strata/program/session_opts.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
@@ -861,7 +862,7 @@ struct Options {
     int prompt_cache = 6;
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
     std::string session_dir;            // --session-dir: parked conversations persisted, one file each (session_dir.hpp)
-    int64_t session_dir_files = 64, session_dir_gib = 64, session_dir_days = 7;   // session_dir_gib 0: auto (the disk decides)
+    int64_t session_dir_files = 64, session_dir_gib = 64, session_dir_days = 7;   // session_dir_gib: 0 off (no saves to disk), -1 auto (the disk decides), else the cap in GiB (session_opts.hpp)
     bool session_dir_no_reserve = false;   // --session-dir-no-reserve: the cap keeps nothing free on the disk (16 GB by default)
     double session_dir_delay_s = -1.0;   // not given: 2 s with appending session files, else 30
     double session_dir_exit_s = 10.0;    // --session-dir-exit-s: the whole exit-time save gets this long (P125d);
@@ -1056,9 +1057,10 @@ void usage() {
                  "                       after the start, newest first, up to MIB (default 0 = lazy only).\n"
                  "                       The least recently used files (written or resumed) go first - before a write\n"
                  "                       that would cross it - when the folder (its size on disk, every file in it) is\n"
-                 "                       over its cap: --session-dir-gib G (64; auto: no set size), held under the\n"
-                 "                       folder + the disk's free space less 16 GB kept free (--session-dir-no-reserve:\n"
-                 "                       none, for a disk given over to saves), re-read at each write; or over\n"
+                 "                       over its cap: --session-dir-gib G (64; auto: no set size; 0: off - no saves\n"
+                 "                       to disk, the conversations live in RAM only), held under the folder + the\n"
+                 "                       disk's free space less 16 GB kept free (--session-dir-no-reserve: none, for\n"
+                 "                       a disk given over to saves), re-read at each write; or over\n"
                  "                       --session-dir-files N (64).  A conversation being read or written, or one a\n"
                  "                       place still holds, never goes: a write that does not fit without it is skipped.\n"
                  "                       A file unused\n"
@@ -3273,7 +3275,7 @@ int main(int argc, char** argv) {
         else if (a == "--session-dir-files") o.session_dir_files = std::max(1LL, std::atoll(next("--session-dir-files")));
         else if (a == "--session-dir-gib") {
             const std::string v = next("--session-dir-gib");
-            o.session_dir_gib = v == "auto" ? 0 : std::max(1LL, std::atoll(v.c_str()));
+            o.session_dir_gib = strata::program::session_dir_gib_parse(v);   // auto: its own value; 0: off
         }
         else if (a == "--session-dir-no-reserve") o.session_dir_no_reserve = true;
         else if (a == "--session-dir-days") o.session_dir_days = std::max(1LL, std::atoll(next("--session-dir-days")));
@@ -16985,7 +16987,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             return ok;
         };
         slot_drop_save = [&](int b, const char* why) { persist_slot(b, false, {}, false, why); };
-        if (!o.session_dir.empty()) {
+        if (!o.session_dir.empty() && o.session_dir_gib == 0) {
+            // --session-dir-gib 0: off - the folder is not opened, nothing is written at turns, evictions or exit
+            std::fprintf(stderr, "saguaro serve: session saves off (--session-dir-gib 0): conversations live in RAM "
+                                 "only - after a restart or a model switch every one is read again from its prompt "
+                                 "(minutes at 100K+ tokens), and nothing is saved at exit\n");
+        }
+        if (!o.session_dir.empty() && o.session_dir_gib != 0) {
             std::string why;
             if (o.prompt_cache <= 0) why = "needs --prompt-cache > 0";   // parking optional: without it, disk only
             else if (o.peer_device >= 1) why = "does not support --peer-device";
@@ -17021,7 +17029,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 };
                 so.dir = o.session_dir;
                 so.max_files = (size_t) o.session_dir_files;
-                so.max_bytes = (uint64_t) o.session_dir_gib << 30;   // (0: auto) - held under the disk's free space less
+                so.max_bytes = o.session_dir_gib > 0 ? (uint64_t) o.session_dir_gib << 30 : 0;   // (auto: 0, the disk decides) - held under the disk's free space less
                 so.keep_free_bytes = o.session_dir_no_reserve ? 0 : strata::core::kDirKeepFree;   // 16 GB kept free
                 so.max_age = std::chrono::hours(24 * o.session_dir_days);
                 // the background preload (opt-in): never more than the cache's budget
