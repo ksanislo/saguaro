@@ -1,33 +1,44 @@
 #!/usr/bin/env python3
-"""tools/qwen4/restore_check.py - displaced conversations on the Qwen4 runtime driver (the q36 engine behind saguaro-qfn),
-on the cards: a restore from disk must not stop the other conversations, a displaced one comes back from RAM, the
-text is the same.  Greedy, the engine protocol straight (--serve --batch N, BGEN slots), SAGUARO_Q36_FIXED_SLOTS=1.
+"""tools/qwen4/restore_check.py - displaced conversations on the compiled QFN engine (engines/qfn's saguaro-qfn, the
+batch protocol serve/qfn_engine.py drives), on the cards: a restore from disk must not stop the other conversations, a
+displaced one comes back from RAM or from the session folder, the text is the same.  Greedy, the engine's own --serve
+line protocol straight (READY / BGEN / BADM / BT / BDONE / BSTOP, the INFO lines' ctx_source= and sess_event= fields -
+the way qfn_engine.py starts and talks to it; serve/server.py drives the same engine over HTTP when it is wanted
+served), sessions in --session-dir.
 
 Items (one PASS / FAIL line each; the answers into <work>/answers.json for --compare):
   beside  --conversation-cache-mib 0 (displacement = disk only): long conversations A and B read into slots 0 / 1,
-          then displaced by short ones; 4 short conversations decode in slots 2-5; A's next turn comes in on slot 0 -
-          it is read back from --session-dir (ctx_source=disk) while slots 2-5 keep emitting tokens: PASS when the
-          short slots' longest silence during the restore stays under --max-gap s (the old build: the whole read)
-  ram     --conversation-cache-mib auto: A (from the same folder) into slot 0, displaced by a short one (parked in RAM),
-          A's next turn on slot 6: ctx_source=ram and the engine's "restored ... in X ms" under --ram-ms
+          then displaced by short ones (each turn saved to the folder behind the engine's back, SAGUARO_TURN_SAVE);
+          4 short conversations decode in slots 2-5; A's next turn comes in on slot 0 - it is read back from
+          --session-dir (ctx_source=disk, the folder's sess_event=read and the engine's sess_event=restored) while
+          slots 2-5 keep emitting tokens: PASS when the short slots' longest silence during the restore stays under
+          --max-gap s (the old build: the whole read)
+  ram     --conversation-cache-mib auto, the item's OWN folder: A seeded into it (the shared folder a beside run
+          leaves behind holds a deeper copy of this conversation - its restore turn's save - and a file beats the
+          parked copy only when it is NOT deeper, generate.cpp's disk-wins-if-strictly-deeper, so in a shared folder
+          the RAM restore would never be observable), displaced by a short one (parked in RAM, sess_event=parked),
+          A's next turn on slot 6: ctx_source=ram and the engine's restore under --ram-ms
   alone   a fresh engine, A's next turn with nothing else running (read back from disk in line): its answer, and the
           other items' answers to the same prompt, recorded
-  many    F10: --many conversations (default 6) saved - built one at a time with the cache off, so each displaced
-          one goes straight to --session-dir - then the engine is RESTARTED and all of their next turns are sent at
-          once: their files read together on the folder's reader pool while the serve loop is elsewhere.  Reported
-          per conversation: ctx source, time to its context line, first token, its read's time (prefetch or inline),
-          and the cards' idle seconds (every card under 10 %).  PASS: all resumed from disk and the window from the
-          first send to the last context line under --many-ratio of the total read time - serialized reads give
-          ~1.0, reads together well under it (the reference box, six serialized: first tokens 26 -> 288 s, the cards
-          under 10 % for 249 of 368 s).  The six answers go into answers.json as M<k>_next_disk_many, for --compare
-          against the old build's run
+  many    F10: --many conversations (default 6) seeded one at a time (every conversation its own prompt length, so
+          each context line and each read is attributed to it), each turn saved to --session-dir, their next turns
+          run once on the live engine (the unbroken answers - the same slots, the same batch shape the reload runs
+          in), then the engine is RESTARTED and all of their next turns are sent at once: their files read together
+          on the folder's reader pool while the serve loop is elsewhere.  Reported per conversation: ctx source, time
+          to its context line, first token, its read's time and kind (sess_event=read, prefetch or inline), its
+          restore's time (sess_event=restored), and whether its answer is the unbroken run's - whether it recalls the
+          conversation's own code - plus the cards' idle seconds (every card under 10 %).  PASS: all resumed from
+          disk, the window from the first send to the last context line under --many-ratio of the total read time
+          (serialized reads give ~1.0, reads together well under it - the reference box, six serialized: first
+          tokens 26 -> 288 s, the cards under 10 % for 249 of 368 s), and every answer identical to the unbroken
+          run's.  The answers go into answers.json as M<k>_next_disk_many (and M<k>_next_unbroken), for --compare
+          against another build's run
 
-    restore_check.py --model SHARD1.gguf --exe build-q36r/saguaro-qfn [--gpu 0,1,2,3] [--parallel 8] [--long 110000]
-                     [--engine-args '--split-gpus 4 --kv-resident 32768 --mtp 3'] [--items beside,ram,alone,many]
+    restore_check.py --model SHARD1.gguf --exe build/saguaro-qfn [--gpu 0,1,2,3] [--parallel 8] [--long 110000]
+                     [--engine-args '--layer-split auto --kv-resident 32768'] [--items beside,ram,alone,many]
                      [--work DIR] [--many 6] [--many-ratio 0.75]
     restore_check.py --compare OLD/answers.json NEW/answers.json     (identical text: every answer, first difference)
 
-SAGUARO_Q36_RESTORE_BESIDE=0 in the environment runs the old in-line read on the new build (the stall, for contrast).
 Exit 0 when every item passes.
 """
 from __future__ import annotations
@@ -47,12 +58,40 @@ import saves_check as SC   # noqa: E402  (Engine, turn_prompts, first_diff, ok)
 
 IM_END, NL = SC.IM_END, SC.NL
 
+# The engine's session-folder and context lines (INFO on stdout): sess_event=read|restored|parked|wrote|turn_saved
+# and the per-request ctx_source= line.  sess_tokens is the file's (or the restored image's) token count, sess_ms the
+# read's / the restore's milliseconds, sess_why prefetch|request for a read, disk|ram for a restore, main|slotN for a
+# turn save; ctx_prompt is the request's prompt length - the conversations carry their own lengths, so every line is
+# attributed to its conversation by these counts.
+SESS_EVENT = re.compile(r"sess_event=(\w+) sess_tokens=(\d+) sess_bytes=(\d+) sess_ms=(\d+) sess_why=(\w+)")
+CTX_LINE = re.compile(r"ctx_source=(\S+) ctx_reused=(\d+) ctx_prompt=(\d+)")
+PARKED_LINE = re.compile(r"conversation cache: parked (\d+) tokens in ([\d.]+) ms")
+RESTORED_LINE = re.compile(r"conversation cache: restored (\d+) tokens \((?:live|checkpoint)\) in ([\d.]+) ms")
+BUDGET_LINE = re.compile(r"conversation cache: (?:one pool with the live K/V \([^)]*\), )?(\d+) MiB for up to"
+                         r" (\d+) parked conversations")
+
 
 def long_prompt(start: list, body: list, n: int, head: list) -> list:
     ids = list(start)
     while len(ids) < n:
         ids += body
     return ids[:n] + [IM_END, NL] + head
+
+
+def wait_saved(r, tokens: int, timeout: float, tol: int = 8):
+    """The session folder (or the RAM cache) holding this conversation: the turn save behind the engine's back
+    (sess_event=turn_saved), a direct write (the cache off: sess_event=wrote) or a park (the cache on:
+    sess_event=parked), with the conversation's token count.  The event's name, or None when it never came."""
+    end = time.time() + timeout
+    mark = 0
+    while time.time() < end:
+        for i in r.e.info[mark:]:
+            m = SESS_EVENT.search(i)
+            if m and m.group(1) in ("turn_saved", "wrote", "parked") and abs(int(m.group(2)) - tokens) <= tol:
+                return m.group(1)
+        mark = len(r.e.info)
+        time.sleep(0.05)
+    return None
 
 
 class Run:
@@ -187,15 +226,17 @@ def main() -> int:
     ap.add_argument("--ctx", type=int, default=262144)
     ap.add_argument("--short-n", type=int, default=3000, help="tokens the short conversations decode")
     ap.add_argument("--n", type=int, default=48, help="tokens of the long conversations' answers")
-    ap.add_argument("--engine-args", default="--split-gpus 4 --kv-resident 32768 --mtp 3")
+    ap.add_argument("--engine-args", default="--layer-split auto --kv-resident 32768")
     ap.add_argument("--items", default="beside,ram,alone")
     ap.add_argument("--max-gap", type=float, default=2.0)
     ap.add_argument("--ram-ms", type=float, default=1000.0)
-    ap.add_argument("--many", type=int, default=6, help="conversations the 'many' item saves and resumes at once")
+    ap.add_argument("--many", type=int, default=6, help="conversations the 'many' item seeds and resumes at once")
     ap.add_argument("--many-ratio", type=float, default=0.75,
                     help="'many' passes under this share of the total read time as its window (serialized: ~1.0)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=1200.0)
+    ap.add_argument("--save-timeout", type=float, default=900.0,
+                    help="seconds a conversation's save may take to reach the session folder")
     ap.add_argument("--compare", nargs=2, type=pathlib.Path)
     a = ap.parse_args()
     if a.compare:
@@ -215,7 +256,7 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     sess = work / "sessions"
     sess.mkdir(exist_ok=True)
-    env = dict(os.environ, SAGUARO_NO_LARGEPAGES="1", SAGUARO_Q36_FIXED_SLOTS="1", SAGUARO_Q36_MTP_BATCH_MAX="0")
+    env = dict(os.environ, SAGUARO_NO_LARGEPAGES="1")
     env["CUDA_VISIBLE_DEVICES"] = env["HIP_VISIBLE_DEVICES"] = a.gpu
     items = set(a.items.split(","))
     u_long, u_prose, u_code, head = SC.turn_prompts()
@@ -241,34 +282,38 @@ def main() -> int:
         r.until_done({0})
         a_ans = list(r.out[0])
         answers["A_first"] = a_ans
+        if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
+            print(f"NOTE beside: A's turn never reached the session folder (see {log})", flush=True)
         r.admit(1, B, a.n)
         r.until_done({1})
+        if wait_saved(r, len(B) + len(r.out[1]), a.save_timeout) is None:
+            print(f"NOTE beside: B's turn never reached the session folder (see {log})", flush=True)
         r.admit(0, shorts[0], 4)   # A and B displaced: with the cache off, only on disk now
         r.admit(1, shorts[1], 4)
         r.until_done({0, 1})
-        time.sleep(5.0)            # (the writer: the folder holds both)
         for s in range(2, 6):
             r.admit(s, shorts[s], a.short_n)
-        time.sleep(3.0)
+        end = time.time() + 300.0   # (decoding when the restore is asked for: every short slot has written a token)
+        while any(not r.bt.get(s) for s in range(2, 6)) and time.time() < end:
+            r.line()
         while eng.q.qsize():
             r.line()
         mark = r.log_mark()
-        live = [s for s in range(2, 6) if s not in r.done]   # (decoding when the restore was asked for)
+        live = [s for s in range(2, 6) if s not in r.done]
         ra = r.admit(0, nxt(A, a_ans), a.n)
         t_end = ra["t_ctx"] or ra["t_badm"]
         # each slot's silence up to the restore's end, or its own end when it finished meanwhile (EOS)
         gaps = {s: max_gap(r.bt.get(s, []), ra["t0"], min(t_end, r.done_t.get(s, t_end))) for s in live}
         toks = {s: sum(1 for t in r.bt.get(s, []) if ra["t0"] < t < t_end) for s in range(2, 6)}
         lg = r.log_since(mark)
-        m = re.search(r"read a saved conversation back in ([\d.]+) s beside (\d+) decode windows", lg)
-        m2 = re.search(r"read back a saved conversation of (\d+) tokens \(continued at (\d+)\) in ([\d.]+) s", lg)
+        m = RESTORED_LINE.search(lg)
         took = t_end - ra["t0"]
         worst = max(gaps.values()) if gaps else float("inf")
         if not live:
             print("NOTE beside: no short slot was decoding when the restore came (raise --short-n)")
         SC.ok("beside", ra["src"] == "disk" and worst < a.max_gap,
               f"ctx_source={ra['src']} reused={ra['reused']}; the restore took {took:.1f} s to its context line"
-              f" ({m2.group(0) if m2 else 'no read-back line'}; {m.group(0) if m else 'read in line'}); the short slots"
+              f" ({m.group(0) if m else 'no restore line'}); the short slots"
               f" wrote {toks} tokens meanwhile, longest silence {worst:.2f} s (max {a.max_gap}; per slot"
               f" { {k: round(v, 2) for k, v in gaps.items()} }, a slot that ended counted to its end)", results)
         r.until_done({0})
@@ -279,50 +324,64 @@ def main() -> int:
         r.until_done(set(range(2, 6)))
         eng.quit()
     if "ram" in items:
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
+        # (the item's own folder: a beside run leaves a deeper copy of this conversation in the shared one - its
+        # restore turn's save - and a file beats the parked copy only when it is NOT deeper, so in a shared folder
+        # the slot-6 turn would come back from disk and the RAM restore would never be observable)
+        ram_sess = work / "sessions-ram"
+        ram_sess.mkdir(exist_ok=True)
+        ram_base = [str(ram_sess) if x == str(sess) else x for x in base]
+        mark0 = log.stat().st_size if log.exists() else 0
+        eng = SC.Engine(str(a.exe), ram_base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
         r = Run(eng, log)
-        if a_ans is None:
-            r.admit(0, A, a.n)
-            r.until_done({0})
-            a_ans = list(r.out[0])
-            answers["A_first"] = a_ans
-        else:
-            r.admit(0, A, a.n)     # (from the folder: quick)
-            r.until_done({0})
+        r.admit(0, A, a.n)
+        r.until_done({0})
+        a_ans = list(r.out[0])
+        answers["A_first"] = a_ans
+        if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
+            print(f"NOTE ram: A's turn never reached the session folder (see {log})", flush=True)
         mark = r.log_mark()
         r.admit(0, shorts[0], 4)   # A displaced: parked in RAM
         r.until_done({0})
-        parked = re.search(r"conversation cache: parked (\d+) tokens in ([\d.]+) ms", r.log_since(mark))
-        budget = re.search(r"conversation cache: (\d+) MiB \(auto: [^\n]*", r.log_since(0))
+        parked = PARKED_LINE.search(r.log_since(mark))
+        budget = BUDGET_LINE.search(r.log_since(mark0))
         mark = r.log_mark()
         rb = r.admit(6 % a.parallel, nxt(A, a_ans), a.n)
         r.until_done({6 % a.parallel})
         lg = r.log_since(mark)
-        m = re.search(r"conversation cache: restored (\d+) tokens \(live\) in ([\d.]+) ms[^\n]*", lg)
+        m = RESTORED_LINE.search(lg)
         ms = float(m.group(2)) if m else float("inf")
         SC.ok("ram", rb["src"] == "ram" and ms < a.ram_ms,
-              f"ctx_source={rb['src']} reused={rb['reused']}; {m.group(0) if m else 'no restore line'} (max {a.ram_ms:.0f} ms);"
-              f" {parked.group(0) if parked else 'no park line'}; {budget.group(0) if budget else 'no budget line'}", results)
+              f"ctx_source={rb['src']} reused={rb['reused']}; {m.group(0) if m else 'no restore line'}"
+              f" (max {a.ram_ms:.0f} ms); {parked.group(0) if parked else 'no park line'};"
+              f" {budget.group(0) if budget else 'no budget line'}", results)
         answers["A_next_ram"] = list(r.out[6 % a.parallel])
         eng.quit()
     if "alone" in items:
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
-        r = Run(eng, log)
         if a_ans is None:
+            # (no item ran before: seed A on its own engine, wait for the folder, then the fresh engine reads it back)
+            eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
+            r = Run(eng, log)
             r.admit(0, A, a.n)
             r.until_done({0})
             a_ans = list(r.out[0])
             answers["A_first"] = a_ans
+            if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
+                print(f"NOTE alone: A's turn never reached the session folder (see {log})", flush=True)
+            eng.quit()
+        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
+        r = Run(eng, log)
         ra = r.admit(0, nxt(A, a_ans), a.n)
         r.until_done({0})
         answers["A_next_disk_alone"] = list(r.out[0])
         SC.ok("alone", ra["src"] == "disk", f"ctx_source={ra['src']} reused={ra['reused']}", results)
         eng.quit()
     if "many" in items:
-        # F10: --many conversations saved (built one at a time, cache off: a displaced one goes straight to disk),
-        # the engine restarted, and all of their next turns sent at once - their files read together on the
-        # folder's reader pool.  Every conversation has its own prompt length (ctx_prompt) and its own saved token
-        # count (sess_tokens), so each context line and each read is attributed to its conversation.
+        # F10: --many conversations seeded one at a time (every turn saved to --session-dir behind the engine's
+        # back), their next turns run once on the live engine - the unbroken answers, the same slots and the same
+        # batch shape the reload runs in - the engine restarted, and all of their next turns sent at once: their
+        # files read together on the folder's reader pool.  Every conversation has its own prompt length
+        # (ctx_prompt) and its own saved token count (sess_tokens), so each context line, restore and read is
+        # attributed to its conversation.
         if a.parallel < a.many:
             raise SystemExit(f"many: --parallel {a.parallel} < --many {a.many}: each conversation needs its own slot")
 
@@ -331,10 +390,14 @@ def main() -> int:
             return lst[k:] + lst[:k]
 
         starts = [u_long[:-2], u_code[:-2], u_prose[:-2]]
-        many_ids = [long_prompt(rot(starts, k), rot(body, k * 1013), a.long - k * 997, head) for k in range(a.many)]
+        # (one start per conversation, rotated by k: rot(starts, k) handed long_prompt the whole list of starts and
+        # nested three lists into the ids - a BGEN line of "[248045,..."; each conversation's start must be a flat
+        # list of tokens, and the rotation keeps every conversation's prompt diverging from the others' early)
+        many_ids = [long_prompt(rot(starts[k % len(starts)], k), rot(body, k * 1013), a.long - k * 997, head)
+                    for k in range(a.many)]
         slot_of = {k: k % a.parallel for k in range(a.many)}
         log1 = work / "engine-many-save.log"
-        print(f"many: saving {a.many} conversations ...", flush=True)
+        print(f"many: seeding {a.many} conversations ...", flush=True)
         eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log1, a.load_timeout)
         r = Run(eng, log1)
         ans: dict = {}
@@ -343,9 +406,24 @@ def main() -> int:
             r.admit(s, many_ids[k], a.n)
             r.until_done({s})
             ans[k] = list(r.out[s])
-            r.admit(s, shorts[k % len(shorts)], 4)   # displaced: with the cache off, straight to disk
-            r.until_done({s})
-            time.sleep(5.0)                          # (the writer: the folder holds it)
+            if wait_saved(r, len(many_ids[k]) + len(ans[k]), a.save_timeout) is None:
+                raise SystemExit(f"many: conversation {k}'s turn never reached the session folder (see {log1})")
+        print(f"many: the unbroken next turns ({a.many} at once) ...", flush=True)
+        ref: dict = {}
+        for k in range(a.many):
+            s = slot_of[k]
+            r.done.discard(s)
+            r.out[s] = []
+            eng.send(f"BGEN {s} {a.n} " + ",".join(map(str, nxt(many_ids[k], ans[k]))))
+        while not set(slot_of.values()) <= r.done:
+            ln, f = r.line()
+            if f and f[0] == "BADM" and len(f) > 2 and int(f[1]) in slot_of.values() and f[2] != "1":
+                r.done.add(int(f[1]))   # (refused: the answer is what the slot wrote, the item fails on it below)
+        for k in range(a.many):
+            ref[k] = list(r.out[slot_of[k]])
+            deep = len(nxt(many_ids[k], ans[k])) + len(ref[k])
+            if wait_saved(r, deep, a.save_timeout) is None:
+                raise SystemExit(f"many: conversation {k}'s next turn never reached the session folder (see {log1})")
         eng.quit()
         # the restart: every conversation comes back from the folder, nothing is held in RAM
         log2 = work / "engine-many-reload.log"
@@ -359,23 +437,40 @@ def main() -> int:
             s = slot_of[k]
             r.done.discard(s)
             r.out[s] = []
-            res[s] = {"k": k, "t0": time.time(), "src": None, "reused": None, "t_ctx": None}
+            res[s] = {"k": k, "t0": time.time(), "src": None, "reused": None, "t_ctx": None,
+                      "restore_ms": None, "read": None}
             eng.send(f"BGEN {s} {a.n} " + ",".join(map(str, nxt(many_ids[k], ans[k]))))
         t_first = min(v["t0"] for v in res.values())
         exp_prompt = {slot_of[k]: len(nxt(many_ids[k], ans[k])) for k in range(a.many)}
+        exp_read = {slot_of[k]: len(nxt(many_ids[k], ans[k])) + len(ref[k]) for k in range(a.many)}
         ctx_disk = 0
         while not set(slot_of.values()) <= r.done:
             ln, f = r.line()
             for i in eng.info[n_info:]:
-                m = re.search(r"ctx_source=(\S+) ctx_reused=(\d+) ctx_prompt=(\d+)", i)
+                m = CTX_LINE.search(i)
                 if m:
                     if m.group(1) == "disk":
                         ctx_disk += 1
                     pr = int(m.group(3))
                     open_s = [s for s in res if res[s]["t_ctx"] is None]
                     hit = min(open_s, key=lambda s: abs(exp_prompt[s] - pr), default=None)
-                    if hit is not None and abs(exp_prompt[hit] - pr) <= 64:   # (the six differ by >= 997)
+                    if hit is not None and abs(exp_prompt[hit] - pr) <= 64:   # (the conversations differ by >= 997)
                         res[hit]["src"], res[hit]["reused"], res[hit]["t_ctx"] = m.group(1), int(m.group(2)), time.time()
+                    continue
+                m = SESS_EVENT.search(i)
+                if not m:
+                    continue
+                what, tk, ms, why = m.group(1), int(m.group(2)), int(m.group(4)), m.group(5)
+                if what == "restored":
+                    open_s = [s for s in res if res[s]["restore_ms"] is None]
+                    hit = min(open_s, key=lambda s: abs(exp_prompt[s] - tk), default=None)
+                    if hit is not None and abs(exp_prompt[hit] - tk) <= 64:
+                        res[hit]["restore_ms"] = ms
+                elif what == "read":
+                    open_s = [s for s in res if res[s]["read"] is None]
+                    hit = min(open_s, key=lambda s: abs(exp_read[s] - tk), default=None)
+                    if hit is not None and abs(exp_read[hit] - tk) <= 300:
+                        res[hit]["read"] = {"ms": ms, "why": why}
             n_info = len(eng.info)
             if f and f[0] == "BADM" and len(f) > 2 and int(f[1]) in res and f[2] != "1":
                 r.done.add(int(f[1]))   # refused: it re-reads from 0, not a restore - the item fails on src below
@@ -383,39 +478,42 @@ def main() -> int:
         t_ctxs = [v["t_ctx"] for v in res.values() if v["t_ctx"] is not None]
         span = (max(t_ctxs) - t_first) if t_ctxs else float("inf")
         t_win = max(t_ctxs) if t_ctxs else t_first
-        # the folder's read events, attributed by the saved token count
+        # the folder's read events (the pool's pre-reads and the inline reads alike)
         reads = []
         for i in eng.info:
-            m = re.search(r"sess_event=read sess_tokens=(\d+) sess_bytes=(\d+) sess_ms=(\d+) sess_why=(\w+)", i)
-            if m:
-                reads.append({"tokens": int(m.group(1)), "ms": int(m.group(3)), "why": m.group(4), "conv": None})
-        exp_tokens = {len(many_ids[k]) + len(ans[k]): k for k in range(a.many)}
-        for rd in reads:
-            ks = [k for t, k in exp_tokens.items() if abs(t - rd["tokens"]) <= 300]
-            if len(ks) == 1:
-                rd["conv"] = ks[0]
+            m = SESS_EVENT.search(i)
+            if m and m.group(1) == "read":
+                reads.append({"tokens": int(m.group(2)), "ms": int(m.group(4)), "why": m.group(5)})
         read_secs = sum(rd["ms"] for rd in reads) / 1000.0
         pre = sum(1 for rd in reads if rd["why"] == "prefetch")
         ratio = span / read_secs if read_secs > 0 else float("inf")
         idle = gpu.idle_s(t_first, t_win)
         disk = sum(1 for v in res.values() if v["src"] == "disk")
+        recalled = 0
         parts = []
         for v in sorted(res.values(), key=lambda v: v["k"]):
-            rd = next((x for x in reads if x["conv"] == v["k"]), None)
-            ts = r.bt.get(slot_of[v["k"]])
+            s = slot_of[v["k"]]
+            ts = r.bt.get(s)
             to_ctx = "?" if v["t_ctx"] is None else "%.1fs" % (v["t_ctx"] - v["t0"])
             ttft = "?" if not ts else "%.1fs" % (ts[0] - v["t0"])
-            rd_s = "-" if rd is None else "%.1fs %s" % (rd["ms"] / 1000.0, rd["why"])
-            parts.append("M%d slot %d: src=%s reused=%s to-ctx=%s ttft=%s read=%s"
-                         % (v["k"], slot_of[v["k"]], v["src"], v["reused"], to_ctx, ttft, rd_s))
-        SC.ok("many", disk == a.many and ratio < a.many_ratio,
+            rd_s = "-" if v["read"] is None else "%.1fs %s" % (v["read"]["ms"] / 1000.0, v["read"]["why"])
+            rs = "-" if v["restore_ms"] is None else "%.0f ms" % v["restore_ms"]
+            d = SC.first_diff(list(r.out.get(s, [])), ref[v["k"]])
+            recalled += d < 0
+            parts.append("M%d slot %d: src=%s reused=%s to-ctx=%s ttft=%s read=%s restore=%s recall=%s"
+                         % (v["k"], s, v["src"], v["reused"], to_ctx, ttft, rd_s, rs,
+                            "identical" if d < 0 else f"differs at token {d}"))
+        SC.ok("many", disk == a.many and ratio < a.many_ratio and recalled == a.many,
               "%d/%d resumed from disk (ctx_source=disk lines: %d); the %d sent at once: first send to last context"
               " line %.1f s over %.1f s of reads (ratio %.2f, passes under %.2f; serialized reads give ~1.00); %d of"
-              " %d read(s) on the pool; cards all under 10 %% for %s; %s"
+              " %d read(s) on the pool; cards all under 10 %% for %s; %d/%d answers identical to the unbroken run's;"
+              " %s"
               % (disk, a.many, ctx_disk, a.many, span, read_secs, ratio, a.many_ratio, pre, len(reads),
-                 "n/a" if idle is None else "%.0f of %.0f s" % (idle, t_win - t_first), "; ".join(parts)), results)
+                 "n/a" if idle is None else "%.0f of %.0f s" % (idle, t_win - t_first), recalled, a.many,
+                 "; ".join(parts)), results)
         for k in range(a.many):
             answers["M%d_next_disk_many" % k] = list(r.out.get(slot_of[k], []))
+            answers["M%d_next_unbroken" % k] = list(ref[k])
         eng.quit()
     for k in ("A_next_disk_beside", "A_next_ram"):
         if k in answers and "A_next_disk_alone" in answers:
