@@ -127,8 +127,36 @@ int main() {
     // rigs: issue #4's 2 x P40 (every expert in VRAM; ~150 ms gather a chunk, ~0.3 ms a token, the indexer's growth
     // from its 548K read), and two 4 x T4 shapes whose b/a is the live configs' (1536 Q4, 6144 Q8 - synthetic: the
     // live numbers came from a chunk sweep, not from per-chunk timings)
+    // issue #4's measured sweep (2 x P40, Qwen4 Q8_0, every expert in VRAM; an ~8K read at each pipe through
+    // strata_tune): the pipeline model k b + n a + (S - 1)(b + a C) fitted to the 1-chunk (678 tok/s) and 2-chunk
+    // (883) reads gives b 147 ms (his timers: the gather ~150 ms a chunk) and a 0.719 ms a token a card - and then
+    // predicts the other three within 4 %.  Its b/a is ~205: what auto would settle at on his box.
+    {
+        const double b = (12288.0 * 8192 / 678 * 1000 / 16384 - 8192.0 / 883 * 1000) / (12288.0 * 2 / 16384 - 3);
+        const double a = (8192.0 / 678 * 1000 - 2 * b) / 16384;
+        struct { int64_t c; double tok_s; } sweep[] = {{2048, 984}, {2304, 982}, {2816, 960}, {4096, 883}, {8192, 678}};
+        const Rig p40{"2 x P40 (sweep fit)", 2, b, a, 0.0, 8192};
+        double worst = 0;
+        for (const auto& x : sweep) {
+            const double pred = 8192.0 / pipe_ms(p40, 8192, 0, x.c) * 1000;
+            worst = std::max(worst, std::fabs(pred / x.tok_s - 1));
+            std::printf("pipe_auto_test: issue #4 sweep: %lld-token chunks measured %4.0f tok/s, the model %4.0f\n",
+                        (long long) x.c, x.tok_s, pred);
+        }
+        std::snprintf(what, sizeof what, "issue #4: b %.0f ms a %.3f ms (b/a %.0f) reproduce his sweep within 4 %% (%.1f %%)",
+                      b, a, b / a, 100 * worst);
+        expect(b > 120 && b < 180 && worst < 0.04, what);
+        // what the rule plans with that b/a for an 8K read, and how it compares with his best measured (984 tok/s)
+        const int64_t c = pa::chunk_for_ratio(8192, 8192, 2, std::llround(b / a));
+        const double pred = 8192.0 / pipe_ms(p40, 8192, 0, c) * 1000;
+        std::printf("pipe_auto_test: issue #4: b/a %.0f plans an 8K read in %lld-token chunks, the model %.0f tok/s "
+                    "(his best, --prefill-pipe 500: 984 measured)\n", b / a, (long long) c, pred);
+        expect(c >= 1024 && c <= 2048, "issue #4: the measured b/a plans 1K-2K chunks for an 8K read");
+    }
+
     const Rig rigs[] = {
         {"2 x P40 (issue #4)", 2, 150.0, 0.30, 0.00135, 8192},
+        {"2 x P40 (sweep fit)", 2, 147.0, 0.719, 0.00135, 8192},
         {"4 x T4, Q4-like", 4, 96.0, 0.0625, 0.0004, 6144},
         {"4 x T4, Q8-like", 4, 400.0, 0.065, 0.0004, 6144},
     };
