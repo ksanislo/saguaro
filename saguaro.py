@@ -10353,7 +10353,12 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     # pictures: the mmproj (downloaded once they are on) read by vision-qfn beside the engine, in the same memory
     pics = bool(e.get("pictures") and e.get("mmproj") and Q4F.published(m)) and not getattr(a, "no_vision", False)
+    compiled = qwen4_compiled_wanted(pc, m)            # (SAGUARO_QWEN4_PATH=compiled: QFN's Metal engine, path B)
     rec = Q4F.metal_context(m, q, ws[0], ram, vision=pics)
+    # the compiled engine carves its whole context at load: with pictures, the largest context that leaves the reader room
+    crec = qwen4_compiled_metal_pics_ctx(m, q, ws[0], ram) if compiled and pics else None
+    if crec and crec < rec and Q4F.fit(m, q, ws, ram, "metal", ctx=crec, vision=True)["where"] == "vram":
+        rec = crec
     # a context whose full conversation outgrows the RAM stays on the list, labelled; picking it asks once more
     swaps = {c: Q4F.METAL_SWAP_NOTE for c in Q4F.METAL_CONTEXTS
              if Q4F.fit(m, q, ws, ram, "metal", ctx=c, vision=pics).get("tail_gib", 0.0) > 0}
@@ -10362,6 +10367,13 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
         warn(f"{context_label(ctx)} on this Mac: {swaps[ctx]}")
         if ask(f"  Use {context_label(ctx)} anyway?", ["y", "n"], "n", a.yes) != "y":
             ctx = rec
+    if compiled and pics and Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=True)["where"] == "vram" and \
+            (crec is None or ctx > crec):
+        warn(f"pictures: off - at {context_label(ctx)} QFN's Metal engine holds about "
+             f"{qwen4_compiled_metal_gib(m, q, ctx):.1f} GiB of the GPU's memory from the start, no room for the picture "
+             "reader's " + f"{Q4F.METAL_VISION_GIB:.1f} GB: the model reads text only" +
+             (f" (--context {crec} keeps the pictures)" if crec else ""))
+        pics = False
     f = Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=pics)
     if not f["runs"]:
         fail(f["why"], "a smaller quant or context, or another model")
@@ -10387,7 +10399,6 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     # growing K/V: every step must keep them (UD-Q4_K_XL drafting with two layers' experts on the CPU wrote 44.9 tok/s for 48.0)
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
-    compiled = qwen4_compiled_wanted(pc, m)            # (SAGUARO_QWEN4_PATH=compiled: QFN's Metal engine, path B)
     if compiled and f["where"] != "vram":
         # (the fit holds the picture reader's METAL_VISION_GIB too: UD-Q4_K_XL on 32 GB fits without it, not with it)
         roomy = pics and Q4F.fit(m, q, ws, ram, "metal", ctx=ctx, vision=False)["where"] == "vram"
@@ -10469,6 +10480,24 @@ def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64
 
 
 QWEN4_COMPILED_METAL_GEO = (40, 256)             # (saguaro-qfn-qwen4's layers and experts: compiled_geo.hpp)
+# saguaro-qfn-qwen4 holds shard 1 wrapped whole and carves its whole context at load (its window's int8 K/V, the host's
+# session state): M2 Max 32 GB, UD-IQ3_XXS - 5.07 / 1.76 / 0 GiB of its 24.96 GiB working set free at 32K / 128K / 256K
+QWEN4_COMPILED_METAL_FIXED_GIB = 2.9             # (beside shard 1)
+QWEN4_COMPILED_METAL_PER_K_GIB = 0.0338          # (per 1024 tokens of --max-context)
+
+
+def qwen4_compiled_metal_gib(m: str, q: str, ctx: int) -> float:
+    """GiB of Metal's working set saguaro-qfn-qwen4 holds from its start at --max-context ctx."""
+    return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
+
+
+def qwen4_compiled_metal_pics_ctx(m: str, q: str, ws: float, ram: float) -> int | None:
+    """The largest Mac context at which saguaro-qfn-qwen4 and the resident picture reader (METAL_VISION_GIB) share
+    Metal's working set (min(ws, METAL_SHARE of the RAM)), None if none does (32 GB: 128K for UD-IQ3_XXS, None for
+    UD-Q4_K_XL)."""
+    room = min(ws, Q4F.METAL_SHARE * ram)
+    return next((c for c in sorted(Q4F.METAL_CONTEXTS, reverse=True)
+                 if qwen4_compiled_metal_gib(m, q, c) + Q4F.METAL_VISION_GIB <= room), None)
 
 
 def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,

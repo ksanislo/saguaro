@@ -1049,18 +1049,18 @@ class Metal(unittest.TestCase):
             t = Path(t)
             mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
             (t / "vision-qfn").write_text("")
-            cfg, out, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm)
             builds = self.reader_builds
-            none, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
-            off, out3, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm, no_vision=True)
+            none, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072)
+            off, out3, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm, no_vision=True)
             off_builds = self.reader_builds
             q4, out5, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm)
             q4t, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm, no_vision=True)
             (t / "vision-qfn").unlink()
-            nobuild, out4, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+            nobuild, out4, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm)
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
         self.assertEqual(cfg["args"][-1], "--vision")
-        self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 256K drafts with pictures on)
+        self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 128K drafts with pictures on)
         self.assertNotIn("--beside-gib", cfg["args"])
         self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
                                          "max_tokens": 1024, "no_pad_resize": True})
@@ -1078,6 +1078,33 @@ class Metal(unittest.TestCase):
         self.assertEqual(Path(q4["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("beside the picture reader (--no-vision leaves the room)", out5)
         self.assertEqual(Path(q4t["exe"]).name, "saguaro-qfn-qwen4")
+
+    def test_compiled_path_pictures_memory(self):
+        """32 GB, UD-IQ3_XXS: saguaro-qfn-qwen4 holds ~27.6 GiB from its start at 256K (no room for the reader's 1.2 in the
+        24.96 GiB working set), 23.3 at 128K.  The recommended context with pictures is 128K; --context 262144 keeps
+        256K and turns the pictures off, saying --context 131072 keeps them; --no-vision recommends 256K again."""
+        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 131072)
+        self.assertIsNone(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32))
+        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 48, 48), 262144)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs", 262144), 27.6, places=1)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            rec, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm)
+            big, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+            text, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm, no_vision=True)
+        ctx = lambda c: c["args"][c["args"].index("--max-context") + 1]
+        self.assertEqual((ctx(rec), rec["args"][-1]), ("131072", "--vision"))
+        self.assertIn("vision", rec)
+        self.assertEqual(Path(big["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertEqual(ctx(big), "262144")
+        self.assertNotIn("--vision", big["args"])
+        self.assertNotIn("vision", big)
+        self.assertIn("--mtp", big["args"])
+        self.assertIn("pictures: off - at 256K", out2)
+        self.assertIn("(--context 131072 keeps the pictures)", out2)
+        self.assertEqual(ctx(text), "262144")
 
     def test_compiled_path_drafting_off(self):
         """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
