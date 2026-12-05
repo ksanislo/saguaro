@@ -3,6 +3,12 @@
 // written), and its files come back into the conversation cache - in the background after the start, newest first,
 // or at once when a request continues one.  Every file is a session file (conversation_file.hpp) bound to this
 // runtime's identity; a file this runtime refuses is deleted.  Pure host code: no CUDA.
+//
+// F10 (parallel restores): a returning conversation's file is read on the folder's own reader pool
+// (submit_fetch / FetchJob) while the serve loop is still on another request, so several returning
+// conversations' files read together on the NVMe instead of one behind the serve loop's work; the
+// request takes its job's result at its fetch site (take_fetch_job).  The bytes are the ones fetch()
+// would read: the same read_file, the same entry states, the same match.
 #pragma once
 
 #include "strata/core/conversation_file.hpp"
@@ -15,6 +21,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -51,6 +58,44 @@ struct SessionDirCap {
 constexpr uint64_t kDirKeepFree = 16000000000ull;   // what the disk keeps free by default (16 GB)
 SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes,
                               uint64_t folder_bytes, uint64_t keep_bytes = kDirKeepFree);
+// F10: one pending restore - the session file a request's prompt continues, queued for the folder's reader pool
+// while the serve loop is still on another request.  The stdin reader submits it when the request's line arrives
+// (submit_fetch); the request takes it at its fetch site (take_fetch_job) and waits for the read to land.  The
+// result is what SessionDir::fetch would return for the same ids: the same read_file, the same match, the same
+// bytes - a pre-read changes when the disk work happens, never what comes back.
+struct FetchJob {
+    std::vector<int32_t> ids;               // the request's tokens (32-bit, as the files hold them)
+    bool cvec = true;                       // the request's steering mode
+    int64_t beat = 0;                       // only a file deeper than this is read (0: the deepest there is)
+    uint64_t seq = 0;                       // the queue order it was submitted in
+    // the pool thread's result, written before the promise is set (a reader that sees `ready()` sees these)
+    std::optional<SavedConversation> image;
+    int64_t tokens = 0;
+    bool in_ram = false;                    // true: taken back from the writer's queue, no file behind it
+    // a request has taken this job (take_fetch_job) and is waiting on it: the pool thread drops it after settling
+    // instead of keeping the result for a later request.  Set under the folder's lock.
+    std::atomic<bool> claimed{false};
+
+    // the pool thread's one way to end the job: the result lands, then the request waiting on wait() is let
+    // go (everything above is readable once ready() says so).  Once only - a job dropped before a pool thread
+    // reached it is settled with no image, and the request falls back to reading inline.
+    void settle(std::optional<SavedConversation> image_, int64_t tokens_, bool in_ram_) {
+        bool expect = false;
+        if (!settled_.compare_exchange_strong(expect, true)) return;
+        image = std::move(image_);
+        tokens = tokens_;
+        in_ram = in_ram_;
+        prom_.set_value();
+    }
+    void wait() { done_.wait(); }
+    bool ready() const { return done_.wait_for(std::chrono::seconds(0)) == std::future_status::ready; }
+
+private:
+    std::promise<void> prom_;
+    std::future<void> done_ = prom_.get_future();
+    std::atomic<bool> settled_{false};
+};
+using FetchJobPtr = std::shared_ptr<FetchJob>;
 
 class SessionDir {
 public:
@@ -80,7 +125,12 @@ public:
         // by what changed instead of writing it whole again.  Off (or unsupported): v1/v2 files, as before.
         bool append = true;
         SessionLogOptions log_format;
+        // F10: reader threads for the pending restores' files (submit_fetch); 0: no pool, fetch reads on the
+        // caller's thread as before.  The serve loop sets it to min(4, the batch's slots).
+        size_t fetch_threads = 0;
         std::function<void(const std::string&)> log;
+        std::function<void(const std::string&, bool)> read_block;  // tests (F10): on the reading thread, before (true) and
+                                                                    // after (false) each file read, with the file's path
         // machine-readable notes for the server, one line each (no newline): an event
         // ("sess_event=<what> sess_tokens=N sess_bytes=B sess_ms=T sess_why=<why>") and, after every change, the
         // folder's state as JSON ("sess_json={...}", no spaces).  Called with the folder's lock held.
@@ -139,6 +189,24 @@ public:
     // anything (the index and the images' tokens only): for a caller deciding where a request goes (a batch slot's
     // admission takes the path that fetches only when this beats what the slots hold).
     int64_t best_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) const;
+    // F10: queue the file a request's prompt continues for the reader pool (the stdin reader calls this when a
+    // text GEN/BGEN line arrives, so several returning conversations' files read together while the serve loop is
+    // still on another request).  nullptr when the folder has no reader pool (fetch_threads 0) or the ids are
+    // empty; the queue is bounded - past its cap the oldest queued job is dropped (its request never came).
+    // The job's result is what fetch() would return for these ids: the same read, the same bytes.
+    FetchJobPtr submit_fetch(const std::vector<int32_t>& ids, bool cvec, int64_t beat = 0);
+    // F10: the request whose tokens are `ids` takes its job.  A settled one (a pool thread already read it) comes
+    // back ready; a pending one is claimed and stays for a pool thread to read, and the request waits on it.  Jobs
+    // queued before a pending one and not claimed are dropped (their requests have gone by: refused, or read beside
+    // the slots).  nullptr when none matches: the caller reads inline with fetch(), as before.
+    FetchJobPtr take_fetch_job(const std::vector<int32_t>& ids, bool cvec);
+    // F10: jobs queued, reading, or settled and untaken (the log line, and the tests)
+    size_t fetch_jobs() const;
+    // F10: a text request line's tokens and steering mode - "GEN <max_new> [key=value ...] <ids>" or
+    // "BGEN <slot> <max_new> [key=value ...] <ids>", the ids comma- or space-separated (the serve loop's own
+    // parsing).  A picture request (GENI / BGENI) is not pre-read: its embeddings' file is not on the line.
+    // False for any other line or a malformed id list.  Static: the stdin reader and the tests use it.
+    static bool prefetch_ids(const std::string& line, std::vector<int32_t>& ids, int& cvec);
     // The engine is quitting: writes from here on are labelled as the shutdown's.
     void begin_exit();
     // Write every queued image now and wait until they are on disk.
@@ -189,6 +257,14 @@ private:
                             const SessionLogStats* log = nullptr);
     void writer_loop();
     void preload_loop();
+    // F10: one reader-pool thread: takes the oldest queued FetchJob and runs fetch_run on it, settling the job
+    void fetch_loop();
+    // fetch()'s body, for both callers: fetch() (the serve thread, as before) and fetch_loop (a pool thread,
+    // F10).  `why` names the caller in the log's and the server's note (request / prefetch).  True when an
+    // image came back; false when nothing matched, the read was deferred (RAM) or failed - the file kept or
+    // dropped exactly as fetch() always did.
+    bool fetch_run(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                   int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why);
     // `transient`: the read failed for a reason that is not the file's (not enough RAM right now): keep the file
     bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient = nullptr) const;
     void drop_entry_locked(size_t i, const char* why);
@@ -233,7 +309,16 @@ private:
     std::shared_ptr<const SavedConversation> writing_img_;   // the running write's image (fetch can take it back)
     uint64_t seq_ = 0, preloaded_bytes_ = 0;
     size_t preloaded_files_ = 0;
-    bool stop_ = false, flushing_ = false, fetching_ = false, exiting_ = false;
+    bool stop_ = false, flushing_ = false, exiting_ = false;
+    // F10: how many reads are in flight (fetch's own and the pool's): the preload waits it out, as the old
+    // single `fetching_` did - a counter, because the pool reads several files at once now
+    std::atomic<int> fetch_active_{0};
+    // F10: the pending restores' queue and its readers (submit_fetch / take_fetch_job / fetch_loop)
+    std::deque<FetchJobPtr> fetch_jobs_;                 // submitted, not yet read by a pool thread
+    std::deque<FetchJobPtr> fetch_ready_;                // read, settled, waiting for their request to take them
+    std::condition_variable fetch_cv_;
+    uint64_t fetch_seq_ = 0;
+    std::vector<std::thread> fetchers_;
     std::thread writer_, preloader_;
 };
 

@@ -820,6 +820,151 @@ int main() {
         }
         fs::remove_all(d7);
     }
+    // F10 (parallel restores): the folder's reader pool - submit_fetch / take_fetch_job / fetch_loop - pre-reads
+    // returning conversations' files together while the serve loop is elsewhere, and a request takes its result at
+    // its fetch site.  The bytes are the ones fetch() would have read: the same match, the same read_file.
+    {
+        // no pool (fetch_threads 0): submit_fetch is a no-op and fetch() reads inline, exactly as before
+        const fs::path d5 = fs::temp_directory_path() / ("strata-sessiondir-f10-nopool-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d5);
+        {
+            SessionDir::Options o = opts(d5, id);
+            o.fetch_threads = 0;
+            SessionDir sd(o);
+            sd.open();
+            auto ids = tokens(500000, 300);
+            sd.write(std::make_shared<SavedConversation>(conv(ids, 1)));
+            sd.flush();
+            check(sd.submit_fetch(ids, false) == nullptr, "no pool: submit_fetch does nothing");
+            int64_t t = 0;
+            auto got = sd.fetch(ids, {}, false, 0, t);
+            check(got && got->live.ids == ids, "no pool: fetch() still reads inline");
+        }
+        fs::remove_all(d5);
+
+        // prefetch_ids: a request line's tokens and steering mode, mirroring the serve loop's own GEN/BGEN parsing
+        {
+            std::vector<int32_t> ids;
+            int cvec = 1;
+            check(SessionDir::prefetch_ids("GEN 100 1,2,3", ids, cvec) && cvec == 1 &&
+                      ids.size() == 3 && ids[0] == 1 && ids[2] == 3,
+                  "GEN: comma-separated ids, cvec defaults to 1");
+            check(SessionDir::prefetch_ids("GEN 100 cvec=0 temperature=0.7 5 6 7", ids, cvec) && cvec == 0 &&
+                      ids.size() == 3 && ids[0] == 5 && ids[2] == 7,
+                  "GEN: cvec=0 key, space-separated ids after the keys");
+            check(SessionDir::prefetch_ids("BGEN 2 100 cvec=1 9,8", ids, cvec) && cvec == 1 &&
+                      ids.size() == 2 && ids[0] == 9 && ids[1] == 8,
+                  "BGEN: the slot is skipped, ids parsed");
+            check(SessionDir::prefetch_ids("\x02" "BGEN 1 100 4,5", ids, cvec) && ids.size() == 2 && ids[0] == 4,
+                  "BGEN behind a slot-admit mark");
+            check(!SessionDir::prefetch_ids("GENI 100 /emb/f 1,2", ids, cvec), "GENI: not pre-read");
+            check(!SessionDir::prefetch_ids("BGENI 1 /emb/f 1,2", ids, cvec), "BGENI: not pre-read");
+            check(!SessionDir::prefetch_ids("STOP", ids, cvec), "a command line is not a request");
+            check(!SessionDir::prefetch_ids("GEN 100 cvec=0", ids, cvec), "no ids: not pre-read");
+            check(!SessionDir::prefetch_ids("GEN 100 1,abc", ids, cvec), "a non-numeric id: not pre-read");
+            check(!SessionDir::prefetch_ids("GEN 100 4294967296", ids, cvec), "an id past int32: not pre-read");
+        }
+
+        // the pool reads several files at once (up to fetch_threads) and each pre-read returns its own conversation
+        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-f10-pool-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d6);
+        {
+            const int N = 4;
+            SessionDir::Options o = opts(d6, id);
+            o.fetch_threads = N;
+            std::atomic<int> inside{0}, max_inside{0};
+            o.read_block = [&](const std::string&, bool begin) {
+                if (begin) {
+                    const int c = ++inside;
+                    int m = max_inside.load();
+                    while (c > m && !max_inside.compare_exchange_weak(m, c)) {}
+                    std::this_thread::sleep_for(std::chrono::milliseconds(50));   // widen the overlap window
+                } else {
+                    --inside;
+                }
+            };
+            SessionDir sd(o);
+            sd.open();
+            std::vector<std::vector<int32_t>> convs;
+            for (int i = 0; i < 6; ++i) {
+                auto ids = tokens(600000 + i * 1000, 500);
+                sd.write(std::make_shared<SavedConversation>(conv(ids, uint8_t(i + 1))));
+                convs.push_back(ids);
+            }
+            sd.flush();
+            std::vector<FetchJobPtr> jobs;
+            for (auto& ids : convs) jobs.push_back(sd.submit_fetch(ids, false));
+            for (auto& j : jobs) j->wait();
+            check(max_inside.load() == N, "the pool reads up to fetch_threads files at once");
+            for (size_t i = 0; i < jobs.size(); ++i)
+                check(jobs[i]->image && jobs[i]->image->live.ids == convs[i], "each pre-read returns its own conversation");
+        }
+        fs::remove_all(d6);
+
+        // take_fetch_job: a settled job is taken at once; an older unclaimed job is dropped; a pending one is
+        // claimed and stays for a pool thread to read.  A gate holds the single reader on a blocker job so the
+        // takes below see the queue exactly as submitted.
+        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-f10-take-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d7);
+        {
+            SessionDir::Options o = opts(d7, id);
+            o.fetch_threads = 1;
+            std::atomic<bool> gate{false}, reading{false};
+            o.read_block = [&](const std::string&, bool begin) {
+                if (begin) {
+                    reading = true;
+                    for (int i = 0; i < 5000 && !gate.load(); ++i)   // the blocker holds the only reader
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+            };
+            SessionDir sd(o);
+            sd.open();
+            auto blocker = tokens(700000, 200);
+            auto ids_a = tokens(710000, 300);
+            auto ids_b = tokens(720000, 400);
+            sd.write(std::make_shared<SavedConversation>(conv(blocker, 1)));
+            sd.write(std::make_shared<SavedConversation>(conv(ids_a, 2)));
+            sd.write(std::make_shared<SavedConversation>(conv(ids_b, 3)));
+            sd.flush();
+            auto jx = sd.submit_fetch(blocker, false);   // the reader takes this and blocks on the gate
+            auto ja = sd.submit_fetch(ids_a, false);
+            auto jb = sd.submit_fetch(ids_b, false);
+            for (int i = 0; i < 5000 && !reading.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            check(reading.load(), "the reader took the blocker job");
+            auto tb = sd.take_fetch_job(ids_b, false);
+            check(tb == jb, "take_fetch_job returns the matching job");
+            check(sd.take_fetch_job(ids_a, false) == nullptr, "the older unclaimed job was dropped");
+            gate = true;                                 // let the reader finish the blocker, then take B
+            tb->wait();
+            check(tb->image && tb->image->live.ids == ids_b, "the claimed job read its conversation");
+            check(jx->ready(), "the blocker job settled");
+        }
+        fs::remove_all(d7);
+
+        // a job a pool thread settled before its request came is kept for that request (take_fetch_job finds it)
+        const fs::path d8 = fs::temp_directory_path() / ("strata-sessiondir-f10-ready-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d8);
+        {
+            SessionDir::Options o = opts(d8, id);
+            o.fetch_threads = 1;
+            SessionDir sd(o);
+            sd.open();
+            auto ids = tokens(800000, 300);
+            sd.write(std::make_shared<SavedConversation>(conv(ids, 1)));
+            sd.flush();
+            auto j = sd.submit_fetch(ids, false);
+            j->wait();                                   // the pool thread reads and settles it (untaken: kept)
+            for (int i = 0; i < 5000 && sd.fetch_jobs() != 1; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            auto t = sd.take_fetch_job(ids, false);
+            check(t == j, "a settled job is taken by its request");
+            check(t->ready() && t->image && t->image->live.ids == ids, "the settled job carries the result");
+        }
+        fs::remove_all(d8);
+    }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);
     return 0;
