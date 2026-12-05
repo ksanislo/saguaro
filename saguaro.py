@@ -3258,7 +3258,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
 
 
 METAL_CPP_URL = "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip"   # (engines/qfn/metal: Apple's headers,
-METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"   #  the pin Strata's setup_mac.py uses)
+METAL_CPP_SHA256 = "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4"   #  pinned by SHA-256)
 
 
 def metal_cpp_step() -> Path:
