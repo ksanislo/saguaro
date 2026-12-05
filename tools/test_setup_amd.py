@@ -205,11 +205,15 @@ class Names(unittest.TestCase):
             root = Path(d) / "saguaro"
             root.mkdir()
             with patch.object(maya, "ROOT", root):
-                self.assertEqual(maya.default_models_dir(), Path(d) / "Saguaro-data" / "models")
+                # (data_folders' one rule: saguaro-data first, then the earlier Saguaro-data / Maya-data; a full suite
+                #  is tools/test_setup_data_folder.py - this is the setup's own folder check)
+                self.assertEqual(maya.default_models_dir(), Path(d) / "saguaro-data" / "models")   # (a new install)
                 (Path(d) / "Maya-data" / "models").mkdir(parents=True)      # (an earlier setup's)
-                self.assertEqual(maya.default_models_dir(), Path(d) / "Maya-data" / "models")
+                self.assertEqual(maya.default_models_dir(), Path(d) / "Maya-data" / "models")      # (only Maya-data: used as it is)
                 (Path(d) / "Saguaro-data" / "models").mkdir(parents=True)
-                self.assertEqual(maya.default_models_dir(), Path(d) / "Saguaro-data" / "models")
+                self.assertEqual(maya.default_models_dir(), Path(d) / "Saguaro-data" / "models")   # (Saguaro-data before Maya-data)
+                (Path(d) / "saguaro-data").mkdir()
+                self.assertEqual(maya.default_models_dir(), Path(d) / "saguaro-data" / "models")   # (saguaro-data first)
 
     def test_calibrations_read_from_the_old_place_until_saved(self):
         with tempfile.TemporaryDirectory() as d:
