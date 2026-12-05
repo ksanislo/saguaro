@@ -27,7 +27,7 @@ import release_gate as RG  # noqa: E402
 
 BETA = "/opt/llm/saguaro-beta"
 GGUF = "/opt/llm/models/qwen4/shard1.gguf"
-STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "restart-saves")
+STEP_NAMES = ("update", "build-log", "report", "served-smoke", "monitor", "page", "restart-saves")
 # the production install as a path component (the beta install's name contains it as a substring, so the
 # lookahead keeps /opt/llm/saguaro-beta out of the match)
 PROD_RE = re.compile(re.escape(RG.PRODUCTION) + r"(?![\w-])")
@@ -208,6 +208,48 @@ class MonitorStep(unittest.TestCase):
     def test_the_port_comes_from_the_config(self):
         s = steps()["monitor"]
         self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)
+
+
+class PageStep(unittest.TestCase):
+    """t3: the gate's smoke loads the web page headless - tools/page_check.py against the install's own server,
+    the browser check before any start (a host with no browser, the Mac, never pays for a model load), the
+    server started and stopped as the monitor step does."""
+
+    def test_the_page_check_runs_against_the_install_own_port(self):
+        s = steps()["page"]
+        self.assertIn('"$BETA/.venv/bin/python" tools/page_check.py "http://127.0.0.1:$PORT"', s)
+        self.assertIn(f'BETA={BETA}', s)
+        self.assertTrue(s.startswith(f"BETA={BETA}\ncd \"$BETA\" || exit 1\n"))
+
+    def test_the_browser_gate_skips_cleanly_before_any_start(self):
+        s = steps()["page"]
+        self.assertIn("page_check.find_browser()", s)               # (the tool's own browser pick: one source)
+        self.assertIn("SKIP page:", s)
+        self.assertIn("by hand", s)                                 # (the clear message where no browser exists)
+        self.assertLess(s.index("SKIP page:"), s.index("nohup ./saguaro.sh"))   # (the gate runs first: no start)
+        self.assertIn('exit 0\nfi', s)                              # (a SKIP is a pass, not a failed release)
+
+    def test_the_server_is_started_and_stopped_as_the_monitor_step_does(self):
+        s = steps()["page"]
+        self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
+        self.assertIn("started=$!", s)
+        self.assertIn("/health", s)
+        self.assertIn('kill "$started"', s)
+        self.assertIn("kill -9", s)
+        self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)      # (the port from the config)
+
+    def test_the_config_resolution_is_the_monitor_step_s(self):
+        self.assertIn('CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | head -1)', steps()["page"])
+        s = steps(config="/opt/llm/saguaro-beta/saguaro-qwen4.json")["page"]
+        self.assertIn('CFG=/opt/llm/saguaro-beta/saguaro-qwen4.json', s)
+        self.assertIn("is not on the host", s)
+        self.assertNotIn("ls -t", s)
+
+    def test_the_step_verdict_is_the_page_check_s(self):
+        s = steps()["page"]
+        self.assertIn("rc=$?", s)
+        self.assertIn("exit $rc", s)                                # (the stop block runs between them)
+        self.assertLess(s.index("rc=$?"), s.index("exit $rc"))
 
 
 class RestartSavesStep(unittest.TestCase):

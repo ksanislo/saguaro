@@ -23,6 +23,10 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 production's)
   monitor       ./saguaro.sh monitor --once against the install's own server (started with the stock start when
                 it is not already up, and stopped again when the gate started it)
+  page          the web app, headless: tools/page_check.py against the install's own server (started with the
+                stock start when it is not already up, and stopped again when the gate started it) - the chat,
+                Models, Monitor and Settings pages in headless chromium, any console error or failed request a
+                FAIL; a host with no browser prints SKIP and passes (the Mac opens its page by hand)
   restart-saves tools/qwen4/saves_check.py --items disk --served: a conversation, the server restarted, the
                 next turn read from disk
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
@@ -85,6 +89,7 @@ def steps_for(host: str, ref: str, a) -> list:
              ("report", _step_report(beta)),
              ("served-smoke", _step_served_smoke(beta, a)),
              ("monitor", _step_monitor(beta, a)),
+             ("page", _step_page(beta, a)),
              ("restart-saves", _step_restart_saves(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
@@ -166,20 +171,25 @@ def _step_served_smoke(beta: str, a) -> str:
     return _served_args(beta, a, "tools/qwen4/served_smoke.py", "--gguf", True)
 
 
-def _step_monitor(beta: str, a) -> str:
-    """The CLI: ./saguaro.sh monitor --once against the install's own server.  When the server is not already up
-    on the config's port, the step starts it with the stock start (and stops it again when it started it); a host
-    whose install runs as a service is monitored as it is."""
-    waits = max(1, a.start_timeout // 2)
+def _config_pick(a) -> str:
+    """The CFG block shared by the steps that run against the install's own server (monitor, page): the config
+    named with --config when there is one (and it must exist), else the beta install's most recently used
+    saguaro-*.json - no config means the install is not set up, and the step says so."""
     cfg = shlex.quote(a.config) if a.config else ""
-    pick = (f'if [ ! -f {cfg} ]; then echo "the config {a.config} is not on the host"; exit 1; fi\n'
+    return (f'if [ ! -f {cfg} ]; then echo "the config {a.config} is not on the host"; exit 1; fi\n'
             f'CFG={cfg}\n' if a.config else
             'CFG=$(ls -t "$BETA"/saguaro-*.json 2>/dev/null | head -1)\n'
             'if [ -z "$CFG" ]; then echo "no run config (saguaro-*.json) in $BETA: the beta install is not set '
             'up"; exit 1; fi\n')
-    return f"""BETA={beta}
-cd "$BETA" || exit 1
-{pick}PORT=$("$BETA/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))' "$CFG" 2>/dev/null)
+
+
+def _server_up(a) -> str:
+    """The PORT/start block shared by those steps: the config's port (8080 when the config does not say), and -
+    when the server is not already answering on it - the stock start (nohup ./saguaro.sh --config), waited for
+    until /health answers or $started dies, the wait a.start_timeout seconds long.  After it, $started names the
+    process the step started ('' when the server was already up) and $PORT the port - _server_down stops it."""
+    waits = max(1, a.start_timeout // 2)
+    return f"""PORT=$("$BETA/.venv/bin/python" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("port", 8080))' "$CFG" 2>/dev/null)
 [ -n "$PORT" ] || PORT=8080
 started=''
 if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
@@ -203,15 +213,53 @@ if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/
     exit 1
   fi
 fi
-echo "the CLI: ./saguaro.sh monitor --once (the install's own port $PORT)"
-./saguaro.sh monitor --once --config "$CFG"
-rc=$?
-if [ -n "$started" ]; then
+"""
+
+
+def _server_down() -> str:
+    """The stop block for what _server_up started: SIGTERM, a moment, then -9 - only when the step started it
+    (a server that was already up, a service of the install, is never touched)."""
+    return """if [ -n "$started" ]; then
   kill "$started" 2>/dev/null
   sleep 5
   kill -0 "$started" 2>/dev/null && kill -9 "$started" 2>/dev/null
 fi
-exit $rc
+"""
+
+
+def _step_monitor(beta: str, a) -> str:
+    """The CLI: ./saguaro.sh monitor --once against the install's own server.  When the server is not already up
+    on the config's port, the step starts it with the stock start (and stops it again when it started it); a host
+    whose install runs as a service is monitored as it is."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_config_pick(a)}{_server_up(a)}echo "the CLI: ./saguaro.sh monitor --once (the install's own port $PORT)"
+./saguaro.sh monitor --once --config "$CFG"
+rc=$?
+{_server_down()}exit $rc
+"""
+
+
+def _step_page(beta: str, a) -> str:
+    """The web app, headless (t3): tools/page_check.py against the install's own server - it loads every page the
+    server serves (the chat, the Models, Monitor and Settings views) in headless chromium and fails on any console
+    error or failed request, naming the first line.  A host with no browser (the Mac) prints SKIP and passes: the
+    browser check runs BEFORE the server start, so a host that cannot check never pays for a model load.  The
+    server itself is the install's own, started and stopped as the monitor step does (_server_up/_server_down);
+    a loaded model is the check's precondition - while it loads every page answers with the loading screen, which
+    passes, so the step is run against the install the monitor step just monitored."""
+    browser_gate = ('if ! "$BETA/.venv/bin/python" -c \'import sys; sys.path.insert(0, "tools"); '
+                    'import page_check; sys.exit(0 if page_check.find_browser() else 1)\' 2>/dev/null; then\n'
+                    '  echo "SKIP page: no chromium/chromium-browser/google-chrome on this host - the pages were '
+                    'not loaded; open the install\'s page by hand"\n'
+                    '  exit 0\n'
+                    'fi\n')
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{browser_gate}{_config_pick(a)}{_server_up(a)}echo "the pages: tools/page_check.py against the install's own server (its port $PORT)"
+"$BETA/.venv/bin/python" tools/page_check.py "http://127.0.0.1:$PORT"
+rc=$?
+{_server_down()}exit $rc
 """
 
 
