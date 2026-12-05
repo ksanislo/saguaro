@@ -24944,6 +24944,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                         drafts[i] = dd[i - 1];
                         dprob[i] = pp[i - 1];
                     }
+                    if (drafted && ss.ple.ready() && ss.ple.table != nullptr) {   // the next window's PLE rows read ahead
+                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                        auto pf = [&](int32_t tok) {
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            prev[0] = prev[1];
+                            prev[1] = tok;
+                            ss.ple.table->prefetch_rows(rows16);
+                        };
+                        pf(outv[(size_t) a]);
+                        for (int i = 0; i + 1 < S_mtp && i < (int) drafts.size(); ++i) pf(drafts[(size_t) i]);
+                    }
                 } else
 #endif
                 drafted = !use_mtp || eos || produced_n >= max_new ||
@@ -26638,6 +26650,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 float pp[strata::core::DmtpDrafter::kTail];
                 if (!dm.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], drafts[0], mtp.head_input(), dd, pp, err)) return false;
                 for (size_t i = 1; i < drafts.size() && i <= (size_t) strata::core::DmtpDrafter::kTail; ++i) { drafts[i] = dd[i - 1]; dprob[i] = pp[i - 1]; }
+                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the next window's PLE rows read ahead, as the DFlash2 path does
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    auto pf = [&](int32_t tok) {
+                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                        prev[0] = prev[1];
+                        prev[1] = tok;
+                        ss.ple.table->prefetch_rows(rows16);
+                    };
+                    pf(outv[(size_t) a_]);
+                    for (int i = 0; i + 1 < S_mtp && i < (int) drafts.size(); ++i) pf(drafts[(size_t) i]);
+                }
                 return true;
             }
 #endif
