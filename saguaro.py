@@ -2621,7 +2621,6 @@ def check_parallel(a, family: str, cfg: dict | None = None) -> None:
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Ling-3.2-air and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
-        return
     top = PARALLEL_ENGINE_MAX.get(family)
     if top is not None and int(n) > top[0]:
         model = {"deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
