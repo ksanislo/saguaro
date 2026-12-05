@@ -13252,6 +13252,7 @@ int main(int argc, char** argv) {
         //  file-info lookup and no per-try measurement runs)
         const auto* head_w = g_kv_vmm ? S.info("output.weight") : nullptr;
         const int head_rows = head_w ? (int) (head_w->elements() / c.C) : 201024;
+        bool blas_refused = false;
         for (int kv8 = kv_want == "fp8" ? 1 : 0; kv8 <= (kv_want == "f16" ? 0 : 1) && !drafter; ++kv8) {
             // (the card review 11-28, its nit and its fail-fast: one log line per try, and a try that cannot
             //  fit does not run - its own bytes beside every expert are the plan's own draft_room figure,
@@ -13300,7 +13301,15 @@ int main(int argc, char** argv) {
                 }
                 }
             } catch (const std::exception& e) {
-                die(e.what());
+                // (a BLAS call refused - #1514: a ROCm build whose BLAS could not load its kernel for the GPU - leaves
+                //  the GPU as it was: the model then runs without drafting, the same answers, said in one line)
+                if (!std::strstr(e.what(), ": cuBLAS ")) die(e.what());
+                if (dr) ik2::draft::destroy(dr);
+                (void) cudaGetLastError();
+                std::printf("NOTE saguaro ik2: the drafter left out: %s - the GPU's BLAS library refused it; the answers "
+                            "are the same, without drafting's speed\n", e.what());
+                blas_refused = true;
+                break;
             }
             g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
             CU(cudaStreamSynchronize(g_s));
@@ -13331,9 +13340,10 @@ int main(int argc, char** argv) {
             if (g_drem.dev >= 0)
                 std::printf("drafter: on GPU %d (SAGUARO_IK2_DRAFT_GPU): its VRAM is that GPU's, GPU 0's expert tier keeps the room\n", g_drem.dev);
         } else {
-            std::printf("NOTE saguaro ik2: the drafter left out: beside it the cache would not hold every expert (%.2f "
-                        "GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
-                        kv_want == "f16" ? " with FP16 context rows" : "");
+            if (!blas_refused)   // (a refused BLAS call: said in the catch)
+                std::printf("NOTE saguaro ik2: the drafter left out: beside it the cache would not hold every expert "
+                            "(%.2f GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
+                            kv_want == "f16" ? " with FP16 context rows" : "");
             draft_path.clear();
         }
         std::fflush(stdout);

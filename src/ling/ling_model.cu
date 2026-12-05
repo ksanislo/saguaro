@@ -1618,7 +1618,8 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         gp.fxs.dst = (unsigned long long*) dev_alloc(gp, (size_t) Wcap * 16 * sizeof(unsigned long long));
         gp.fxs.nf = (unsigned*) dev_alloc(gp, sizeof(unsigned));
         gp.fxs.n_stage = std::max(c.n_used * 2, 16);
-        gp.fxs.stage = (uint8_t*) dev_alloc(gp, (size_t) gp.fxs.n_stage * max_blob_);
+        gp.stage_bytes = (size_t) gp.fxs.n_stage * max_blob_;
+        gp.fxs.stage = (uint8_t*) dev_alloc(gp, gp.stage_bytes);
         gp.fxs.stats = (unsigned long long*) dev_alloc(gp, 8 * sizeof(unsigned long long));
         CK(cudaMemsetAsync(gp.fxs.stats, 0, 8 * sizeof(unsigned long long), gp.s));
 
@@ -3149,6 +3150,17 @@ void Model::ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* 
     }
 }
 
+// The staging slots a layer's misses may take: as many of its blobs as fit in the stage.  The stage is sized by the
+// trunk's largest expert before the draft block is read, and the draft block's experts can be larger (Maya-S: Q4_K
+// beside the trunk's IQ2_XXS): eight staged misses of one draft step wrote past the stage - an illegal memory access
+// with drafting on (upstream #1398).  Misses past the slots are read in place from pinned RAM (the same bits).
+hy4::k::FetchScratch Model::stage_for(const Gpu& gp, const Layer& l) const {
+    hy4::k::FetchScratch fs = gp.fxs;
+    const size_t fit = l.blob > 0 ? gp.stage_bytes / l.blob : 0;
+    fs.n_stage = (int) std::min((size_t) gp.fxs.n_stage, fit);
+    return fs;
+}
+
 void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm, bool tp_partial) {
     const Config& c = c_;
     const bool is_mtp = (il >= c.n_layers);
@@ -3262,7 +3274,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
             finish_add();
             return;
         }
-        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, tp_slave ? 0 : -1,
+        k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), tp_slave ? 0 : -1,
                               !tp_slave && l.n_res > 0 && !o_.repeatable && !o_.no_promo, 0.98f, s);
         if (!tp_slave) hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::plan_experts(gp.d_ids, NU, nullptr, 0, gp.d_plan, s, nullptr, gp.d_w, gp.fxs.eptr, gp.fxs.who);
@@ -3295,7 +3307,7 @@ void Model::ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    k::fetch_resolve_fast(gp.d_ids, 1, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
     k::pack_route_cpu(gp.d_ids, gp.d_w, gp.fxs.who, NU, gp.d_route_pack, s);
     CK(cudaEventRecord(gp.ev_route, s));
 
@@ -5632,7 +5644,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
             finish_add();
             return;
         }
-        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, tp_slave ? 0 : -1,
+        k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), tp_slave ? 0 : -1,
                               !tp_slave && l.n_res > 0 && !o_.repeatable, 0.98f, s);
         if (!tp_slave) hy::fetch_copy(gp.fxs, l.blob, 32, s);
         hy::group_experts(gp.d_ids, W, NU, c.n_expert, nullptr, 0, gp.grp_ptr, gp.grp_start, gp.grp_ent, gp.n_groups,
@@ -5663,7 +5675,7 @@ void Model::ffn_moe_decode_win(Gpu& gp, Layer& l, int il, int W, const float* ne
                           ? std::max(o_.mix_k_gpu, busy_pc_shift_)
                           : 0;
     const bool adapt = (k_gpu > 0 && l.n_res > 0 && !o_.repeatable && !o_.no_promo);
-    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, gp.fxs, k_gpu, adapt, 0.98f, s);
+    k::fetch_resolve_fast(gp.d_ids, W, NU, l.fl, stage_for(gp, l), k_gpu, adapt, 0.98f, s);
     k::pack_route_win_cpu(gp.d_ids, gp.d_w, gp.fxs.who, W * NU, gp.d_route_win, s);
     CK(cudaEventRecord(gp.ev_route, s));
 

@@ -438,6 +438,7 @@ private:
         float* d_top_pair = nullptr;
         float* h_top_pair = nullptr;
         hy4::k::FetchScratch fxs;
+        size_t stage_bytes = 0;   // fxs.stage's size: fxs.n_stage blobs of the largest trunk expert (see stage_for)
         int* h_step = nullptr;
         int* h_ids = nullptr;
         float* h_w = nullptr;
@@ -646,6 +647,7 @@ private:
     void mla_decode(Gpu& gp, Layer& l, int il, bool seam, bool add_to_x = true);
     void ffn_dense_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
     void ffn_moe_decode(Gpu& gp, Layer& l, int il, bool seam, const float* next_norm = nullptr, bool tp_partial = false);
+    hy4::k::FetchScratch stage_for(const Gpu& gp, const Layer& l) const;
     void mtp_prefill_prompt(const int* tokens, int n, int pos0);
 
     void gemm_mat(Gpu& gp, const Mat& m, const uint16_t* a16, int T, float* out_f32);
