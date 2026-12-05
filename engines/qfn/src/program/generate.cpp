@@ -161,7 +161,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include <immintrin.h>
 #endif
 #if defined(SAGUARO_GPU_METAL)
-namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
+namespace strata::metal_engine { void set_model_shard(const char* shard1); void stream_exit(); }   // metal/src/engine/window.cpp
 #endif
 
 #include <array>
@@ -25661,6 +25661,7 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
+        strata::metal_engine::stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(0);

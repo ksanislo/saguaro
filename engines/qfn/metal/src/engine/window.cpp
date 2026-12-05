@@ -2852,6 +2852,11 @@ std::string g_shard1;
 void window_register(void* w);
 bool mtp_load_pending(Window* w, std::string& err);
 void set_model_shard(const char* shard1) { g_shard1 = shard1 ? shard1 : ""; }
+// the serve loop's QUIT ends with _Exit (no atexit): a streamed arena's report and learned profile first
+void stream_exit() {
+    if (g_stream_window) g_stream_window->stream_report(stderr);
+    g_stream_window = nullptr;
+}
 
 // One decode window per process: the prompt path (Prefill::init) may bring it up before the Verifier does.
 namespace {
