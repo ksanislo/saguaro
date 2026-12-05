@@ -73,7 +73,7 @@ It first asks which model to set up:
   an order of magnitude slower on long prompts (a community measurement, 7x RTX 3090, Maya-S read in place: 32K tokens
   99 tokens/s in windows, 1010 in chunks). The GGUFs have no DSpark drafter and no vision tower.
 - **Qwen4-35B-A3B** (`--model qwen4-35b-a3b`, or `--qwen4-quant <quant>` / `q4` / `q8` without being asked) - Qwen's
-  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`'s runtime path: one GPU, or its layers split
+  Qwen4 MoE (35B, 3B active a token, a 20B n-gram table) on `saguaro-qfn`, Qwen3.8-Flash-Next's engine (one binary for both models): one GPU, or its layers split
   across every card of matching ones (mixed cards: the fewest that hold its experts; `--split-gpus N`), the experts
   that do not fit computed on the CPU (T4s: the setup says to lock their clocks). The quant menu has one row per card size - UD-IQ1_M (8 GB cards), UD-IQ2_XXS (12),
   UD-IQ2_M (16: Tesla T4, RX 9070 XT), UD-IQ3_XXS (20), UD-Q4_K_XL (24: Tesla P40), UD-Q6_K (32) from [unsloth's GGUFs](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF), and Q8_0 from
@@ -83,7 +83,7 @@ It first asks which model to set up:
   never VRAM; both are pinned and sha256-checked. NVIDIA (Pascal on) and AMD, Linux; up to a 1M context (int8 K/V grown as
   it fills, the older part in RAM); pictures; drafting with its MTP block, several conversations at once (not on AMD
   yet); saved conversations. [MODELS.md](MODELS.md#qwen4-saguaro-qfn).
-  A pack (the compiled path's, and the Mac's) is one a quant, `<model folder>/pack-<quant>`
+  A pack (NVIDIA, AMD and the Mac alike) is one a quant, `<model folder>/pack-<quant>`
   (`Qwen4-35B-A3B/pack-ud-q4_k_xl` beside `pack-ud-iq3_xxs`), so quants set up side by side each keep their own;
   the shared `pack/` of an earlier setup is renamed to the quant whose files it indexes when that quant is set up
   again, and a start refuses a config whose pack indexes another quant's files.
@@ -428,7 +428,6 @@ lines back after it.
   measured T4 pair); `--arch 61` builds Pascal (it refuses a CUDA 13 toolkit for sm_6x/sm_70 up front, with the
   reason and where the 12.x toolkit lives, and takes `--nvcc` / `--host-compiler` / `--isa-floor` like the
   setup); `--backend hip` (`--arch gfx1201`, `--rocm ...`) and `--backend metal` the AMD and Mac paths;
-  `--geo qwen4` builds Qwen4-35B-A3B's sizes (the setup's compiled path: `saguaro-qfn-qwen4`);
   `--vision` builds the picture reader too; `--print` shows the lines without running anything.  A fresh
   clone needs nothing by hand: the build fetches `third_party/llama.cpp` itself at the pinned commit (the
   setup's own getter) and finds `cmake` / `ninja` in `.venv/bin` first (the setup's step 3 pip-installs them
