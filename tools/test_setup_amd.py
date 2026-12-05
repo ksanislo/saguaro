@@ -359,7 +359,7 @@ class VisionFiles(unittest.TestCase):
         a = SimpleNamespace(no_vision=False, download_model=False, yes=True, rebuild=False, vision_dir=None)
         a.__dict__.update(kw)
         fetched = []
-        with patch.object(maya, "ROOT", d / "install"), patch.object(maya, "fetch", lambda u, p, w: fetched.append(p)), \
+        with patch.object(maya, "ROOT", d / "install"), patch.object(maya, "fetch", lambda u, p, w, what=None: fetched.append(p)), \
                 patch.object(maya, "compile_vision", return_value=False), patch.object(maya, "VEXE", d / "none"), \
                 patch.object(maya.S, "UI", None), patch("sys.stdout", new=io.StringIO()):
             try:
