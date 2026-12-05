@@ -2493,6 +2493,15 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
+**AMD arch defaults** (`engines/qfn/src/core/arch_defaults.cpp`). On a Strix Halo (gfx1151) the engine turns on a set
+of kernel switches measured exact (bitwise) there, each unless the environment already names it: prompt
+`SAGUARO_GDN_HEAD`, `SAGUARO_GDN_PP=2`, `SAGUARO_GDN_CONVL2`, `SAGUARO_GDN_NOY`, `SAGUARO_CVEC_FUSE`,
+`SAGUARO_HCD_EXACT`, `SAGUARO_PF_PAD`, `SAGUARO_TOPK_REG_MIN_BLOCKS=4096`; decode `SAGUARO_Q8_PACKED`,
+`SAGUARO_Q6_PACKED`, `SAGUARO_MMVF_ROWS`, `SAGUARO_ATTN_LANECELL`, `SAGUARO_EXPERT_V2`, `SAGUARO_TSUM`, `SAGUARO_LFUSE`,
+`SAGUARO_GDN_SPLIT`, `SAGUARO_QFUSE`, `SAGUARO_PLE_BATCH`, `SAGUARO_SH_STREAM` (and a few more in that file).
+`SAGUARO_GFX1151_DEFAULTS=0` leaves the whole set off. RDNA 4 (gfx1200 / gfx1201) gets the first five prompt switches
+only (the decode half measured slower on an R9700); `SAGUARO_GFX12_DEFAULTS=0` leaves them off.
+
 ## Qwen4-35B-A3B (saguaro-qfn)
 
 `./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`, the same binary as
