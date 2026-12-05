@@ -278,7 +278,7 @@ the size): with four running, the VRAM hit was 99.8% and a token saw 0.67 disk r
 - **The image encoder** builds for aarch64 (`tools/vision`, CUDA sm_121) and its files exist, but this setup
   deliberately leaves it out (`--no-vision`): 1.1 GB of files and ~320 MB on the GPU for pictures this box does not
   need. Drop the flag and re-run the setup to have it.
-- **Allocation failures no longer end the engine** (the CHANGELOG's Unreleased section has the details): a failure
+- **Allocation failures do not end the engine:** a failure
   in the prompt path ends that request with an error (503) and the next one runs, and where the layout does not fit
   the prompt is read again with a smaller chunk (down to 256 tokens). On a unified device that matters most - an
   out-of-memory moment no longer costs the ~40 s reload and the expert cache rebuild.
