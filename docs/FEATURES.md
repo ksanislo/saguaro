@@ -361,13 +361,15 @@ this section is the feature list — every feature, switch and behaviour, how it
   (`sm75_series.hpp`, mirroring `sm120_series.hpp`; `SAGUARO_SM75_PERF=0` turns the series off, `SAGUARO_EMULATE_CC=75`
   lets a 75-virtual build run it), the CPU default table pinned by `sm75_series_test` `a0946ae57`. The members, each
   with its own switch that wins over the series in both directions: `SM75_STACK` (sets ADAPT_NOWAIT=1, ADAPT_LAG=2,
-  SIDE_MIXER=2, ATTN_DAILY=1, QSA_ROWS=1, KQ_SPLIT=1, EXPERT_V2K=1, SM75_Q8ROWS1=1 unless set by hand), `SM75_Q8G`
+  SIDE_MIXER=2, ATTN_DAILY=1, QSA_ROWS=1, KQ_SPLIT=1, EXPERT_V2K=1, SM75_Q8ROWS1=1, MMQ_DIRECT=1 unless set by hand), `SM75_Q8G`
   (Q8_0 GEMVs at 2-8 columns on the Turing row kernel; `_ROWS` 2, `_MIN_OUT` 2048), `KQL=3` (K-quant and Q8_0
   experts' rows staged into shared memory before the dots; `_GU_P` / `_D_P` / `_WARPS`), `GDN_KEYHEAD` (the sm_80+
   GatedDeltaNet recurrence kernel on sm_75 with plain copies), `ARGMAX_ROWS_SM70` (sm_8x's one-block greedy argmax
   in `sample_tokens`), `ATTN_V3` (INT8 decode attention on the reduced-shuffle kernel — pure SIMT FP32, same tokens),
   `SELECT_SM75` (tiled sparse-attention block scores — changes the answers; `_TPC` key tiles per CTA) — SETTINGS.md
-  Turing table.
+  Turing table.  K3: `MMQ_DIRECT` — the prompt MMQ reads resident experts in their cache slots instead of through a
+  per-chunk gather (bitwise the gathered MMQ; `=2` the A/B reference) — joins the table on a compute-7.5 card; the
+  live 4x T4 configs have set it through their env since 11-13, and a build without `SAGUARO_MMQ_TAB` ignores it.
 - **Volta (sm_70)** — `SAGUARO_SM70_TABLE` (on): PR 1401's three exact paths — the expert rows' shared-memory layout
   (mode 8), the interleaved multi-column GEMVs (`mmvq_il_parity` bitwise), the GR fast path ("V100-SXM2: 50.9 -> 46.7
   us a read at T 1, bitwise") — SETTINGS.md.
