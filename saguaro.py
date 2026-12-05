@@ -2003,8 +2003,11 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
         return [byid[i] for i in want]
     if family == "ik2":
         return choose_ik2_gpus(a, usable)
-    if family in ("qfn", "qwen4") and usable:
+    if family == "qfn" and usable:
         return choose_qfn_gpus(a, usable)        # (none usable: the usual refusal below)
+    if family == "qwen4" and usable:
+        return choose_qwen4_gpus(a, usable)      # (Qwen4's own fit, not QFN's - issue #4: its cards were picked by
+                                                 #  QFN's one-big-card rule, a 2x Tesla P40 box on GPU 0 alone)
     if not usable:
         fail("none of the GPUs can run this model",
              f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
@@ -2082,6 +2085,27 @@ def choose_qfn_gpus(a, usable: list) -> list:
             for i, o in enumerate(opts)]
     pick = choose("Which GPUs?", [f"{QFN_SHOWN} runs on one GPU, or splits its {QF.LAYERS} layers across up to "
                                   f"{QF.MAX_GROUP} equal cards:"], rows, 0, a.yes or a.check)
+    return opts[pick]
+
+
+def choose_qwen4_gpus(a, usable: list) -> list:
+    """Qwen4's cards (NVIDIA): the fit splits the model's layers across every suitable card of the box - a box of
+    matching ones never lost a card to more of them (measured on 4x Tesla T4), up to QF.MAX_GROUP; mixed cards run
+    the fewest that hold the model's experts (Q4F.moe_cards, priced by the quant step 2 asks - the config writer
+    narrows and says which).  The picker takes every suitable card up to the split's reach, the best first
+    (Q4F.card_rank), and offers the best card alone as the other choice; asked when the PC has more than one, the
+    whole set recommended - the choice --yes takes too (issue #4: Qwen4's cards were picked by QFN's fit, whose
+    one-big-card-of-20-GB rule left a 2x Tesla P40 box on GPU 0 alone while --gpus 0,1 split it)."""
+    best = Q4F.best_cards(usable, QF.MAX_GROUP)
+    if len(usable) == 1:
+        return best
+    opts = [best, best[:1]]
+    rows = [(" + ".join(gpu_label(g) for g in o), "recommended" if i == 0 else None, None)
+            for i, o in enumerate(opts)]
+    pick = choose("Which GPUs?", [f"{QWEN4_SHOWN} runs on one GPU, or splits its layers across up to "
+                                  f"{QF.MAX_GROUP} cards - every card of a matching box (the more cards, the more "
+                                  "experts in VRAM); mixed cards run the fewest that hold the model's experts:"],
+                  rows, 0, a.yes or a.check)
     return opts[pick]
 
 

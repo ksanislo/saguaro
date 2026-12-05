@@ -555,6 +555,20 @@ class Setup(unittest.TestCase):
            {"index": 1, "vram_gb": 12.0, "arch": "86", "name": "NVIDIA GeForce RTX 3080 Ti"}]
     T4_P40 = [{"index": 0, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"},
               {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]
+    P40S = [{"index": 0, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"},
+            {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]   # (the issue #4 box)
+
+    def test_two_p40s_picker_feeds_the_split(self):
+        """issue #4 end to end at the config: the picker (choose_qwen4_gpus) hands both Tesla P40s to the config
+        writer, which splits the layers (--split-gpus 2) and says so - the layout --gpus 0,1 gave, now the
+        --yes / interactive default's own."""
+        said = io.StringIO()
+        cards = maya.choose_gpus(args(yes=True), self.P40S, maya.QF.MIN_CC, "qwen4")
+        self.assertEqual([g["index"] for g in cards], [0, 1])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=cards, out=said)
+        self.assertEqual(cfg["gpu"], [0, 1])
+        self.assertEqual(cfg["args"][cfg["args"].index("--split-gpus") + 1], "2")
+        self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
     def test_parallel_default_from_ram(self):
         """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
@@ -799,6 +813,69 @@ class Setup(unittest.TestCase):
                 maya.qwen4_pack_step(args(), d, [d / "x.gguf"], d, dense=True, q="Q4_K_M")
             self.assertEqual((pack / "tokenizer" / "chat_template.jinja").read_text(encoding="utf-8"),
                              maya.QWEN4_TEMPLATE.read_text(encoding="utf-8"))
+
+
+class Qwen4Gpus(unittest.TestCase):
+    """issue #4: Qwen4's cards are picked by Qwen4's own fit, not QFN's.  QFN's best_gpus takes one big card (20 GB
+    or more) alone - "no split over the bus" - which left a 2x Tesla P40 box on GPU 0 under --yes while --gpus 0,1
+    split it.  Qwen4's fit (Q4F.moe_cards) splits a box of matching cards across every one of them (measured on 4x
+    Tesla T4: more cards never lost), so choose_qwen4_gpus takes every suitable card up to the split's reach
+    (QF.MAX_GROUP), best first, and offers the best card alone as the other choice.  --yes takes the recommended
+    one - the same the interactive default shows."""
+
+    P40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"} for i in range(2)]
+    T4 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(4)]
+    T4_6 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(6)]
+    MIXED = P40 + [{"index": 2, "name": "GeForce RTX 3060", "vram_gb": 12.0, "arch": "86"}]
+
+    def pick(self, found, **kw):
+        with mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            return [g["index"] for g in maya.choose_gpus(args(**kw), found, maya.QF.MIN_CC, "qwen4")]
+
+    def test_two_p40s_split(self):
+        """The issue's own box: --yes takes both Tesla P40s (QFN's one-big-card rule would have left GPU 0 alone)."""
+        self.assertEqual(self.pick(self.P40), [0, 1])
+
+    def test_four_t4s_all_together(self):
+        self.assertEqual(self.pick(self.T4), [0, 1, 2, 3])
+
+    def test_more_cards_than_the_split_caps_at_max_group(self):
+        """Six cards: the split's reach is QF.MAX_GROUP (4), the best four by card_rank (ties keep the PC's order)."""
+        self.assertEqual(self.pick(self.T4_6), [0, 1, 2, 3])
+        self.assertEqual(maya.QF.MAX_GROUP, 4)
+
+    def test_mixed_cards_take_every_suitable_one_best_first(self):
+        """Mixed cards: the picker proposes all of them, best first (Q4F.card_rank: VRAM, then compute capability);
+        the config writer narrows to the fewest that hold the experts (Q4F.moe_cards) and says which."""
+        self.assertEqual(self.pick(self.MIXED), [0, 1, 2])
+
+    def test_one_card_asks_nothing(self):
+        self.assertEqual(self.pick(self.P40[:1]), [0])
+
+    def test_yes_takes_the_recommended_default(self):
+        """--yes and the interactive default agree: the first option is the whole set, marked recommended, and is
+        the default - so the answer without a question (--yes) is the one a default keypress shows."""
+        seen = []
+
+        def fake_choose(question, intro, options, default, yes, outro=()):
+            seen.append({"options": options, "default": default})
+            return default
+        with mock.patch.object(maya, "choose", fake_choose), \
+                mock.patch.object(maya, "mem_gb", return_value=(200.0, 190.0)):
+            got = maya.choose_gpus(args(yes=False), self.P40, maya.QF.MIN_CC, "qwen4")
+        self.assertEqual([g["index"] for g in got], [0, 1])
+        self.assertEqual(seen[0]["default"], 0)
+        self.assertEqual(seen[0]["options"][0][1], "recommended")          # (the whole set, first)
+        self.assertIn("GPU 0", seen[0]["options"][0][0])
+        self.assertIn("GPU 1", seen[0]["options"][0][0])
+        self.assertEqual(seen[0]["options"][1][1], None)                   # (the best card alone: not recommended)
+
+    def test_named_gpus_still_win(self):
+        """--gpus / --gpu name the cards themselves, past the picker (as before)."""
+        self.assertEqual(self.pick(self.P40, gpus="1,0"), [1, 0])
+        self.assertEqual(self.pick(self.P40, gpu=1), [1])
+        with self.assertRaises(SystemExit):                                # (past the split's reach)
+            self.pick(self.T4_6, gpus="0,1,2,3,4")
 
 
 class PackPerQuant(unittest.TestCase):

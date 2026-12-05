@@ -2044,6 +2044,20 @@ class QfnGpus(unittest.TestCase):
             self.assertIn("up to 4 GPUs", refusal(lambda: maya.choose_gpus(args(backend="cuda", gpus="0,1,2,3,4"),
                                                                            big, maya.QF.MIN_CC, "qfn")))
 
+    def test_two_p40s_keep_qfn_s_own_fit(self):
+        """issue #4's box, for QFN itself: QFN's fit (best_gpus) takes one card of 20 GB or more alone - no split
+        over the bus - and asks nothing when that is the whole answer.  QFN keeps its own fit (the reference the
+        other families were measured against); Qwen4 no longer borrows the rule - choose_qwen4_gpus splits its own
+        fit's cards (test_setup_qwen4.Qwen4Gpus), which is what issue #4 was about."""
+        p40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61", "driver": "550"} for i in range(2)]
+
+        def asked(*x, **k):
+            raise AssertionError("the picker asked: one big card alone is the whole answer, no question")
+        with patch.object(maya, "choose", asked), patch.object(maya, "mem_gb", return_value=(220.0, 200.0)), \
+                patch.object(maya, "WIN", False):
+            got = maya.choose_gpus(args(backend="cuda"), p40, maya.QF.MIN_CC, "qfn")
+        self.assertEqual([g["index"] for g in got], [0])
+
     def test_cards_below_the_minimum_are_refused_in_one_line(self):
         """v1.2.1-B: only a card that cannot hold the model at all, or RAM under the minimum, stops check_pc -
         in one plain line carrying the numbers, before anything else is asked."""
