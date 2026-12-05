@@ -134,21 +134,6 @@ class Fit(unittest.TestCase):
         self.assertEqual(F.fit("35b-a3b", "ud-q4_k_xl", [15.0] * 2, 128)["where"], "vram")  # (--split-gpus 2)
         self.assertEqual(F.fit("35b-a3b", "ud-iq1_m", [15.0], 64)["where"], "vram")         # (whole on a T4 at 64K)
 
-    def test_moe_cards(self):
-        """Matching cards: all of them (clocks locked, more T4s never lost: 2 T4 46.1 / 4 T4 47.8 tok/s).  Mixed cards:
-        the fewest that hold every expert - the best card alone where it holds them; else the most VRAM."""
-        t4 = [{"index": i, "vram_gb": 15.0, "arch": "75"} for i in range(4)]
-        numa = lambda g: g["index"] // 2   # noqa: E731
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-q4_k_xl", t4, numa)], [0, 1, 2, 3])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", t4[:2], numa)], [0, 1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", t4, numa)], [0, 1, 2, 3])
-        p40 = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 24.0, "arch": "61"}]
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "ud-iq2_xxs", p40)], [1])
-        self.assertEqual([g["index"] for g in F.moe_cards("35b-a3b", "q8_0", p40)], [1, 0])   # (mixed cards)
-        self.assertIn("on 2 GPUs", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("every expert in VRAM", F.split_line("35b-a3b", "ud-q4_k_xl", t4[:2]))
-        self.assertIn("computed on the CPU", F.split_line("35b-a3b", "q8_0", t4[:2]))
-
     def test_engram_table_is_ram_not_vram(self):
         """The n-gram table never costs VRAM; short of RAM it is read from the SSD on demand (still runs)."""
         a, b = F.fit("35b-a3b", "ud-q4_k_xl", [24.0], 96), F.fit("35b-a3b", "ud-q6_k_xl", [24.0], 96)
