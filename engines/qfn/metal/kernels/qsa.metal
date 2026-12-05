@@ -19,7 +19,9 @@
 //
 // RoPE: cos/sin from a host table [pos][32] (double precision, as build_rope_table).
 
-#define QH 24
+#ifndef QH
+#define QH 24   // query heads (16 in the Qwen4 build: the window's prelude, compiled_geo)
+#endif
 #define QKV 2
 #define QD 256
 #define QROT 64
@@ -27,6 +29,7 @@
 #define ID 128
 #define QBUDGET 2051
 #define QCH 64
+#define QROWS (QH + 2 * QKV + IH)   // qsa_prep's head rows; threadgroup QROWS takes the indexer keys
 
 constant int QSA_NTOK [[function_constant(3)]];
 // QSA_MROPE (function constant 24): interleaved M-RoPE (the vision path; strata/kernels/mrope.hpp, ggml IMROPE,
@@ -80,8 +83,8 @@ static inline float norm_rope(float x, float xhi_unused, device const float* g, 
     return o;
 }
 
-// grid (32 rows + 1, n_tok): rows 0..23 q heads, 24..25 k heads, 26..27 v heads, 28..31 indexer q heads;
-// threadgroup 32 (x = 32, y = 0) is the indexer-key threadgroup.  256 threads.
+// grid (QROWS + 1, n_tok): rows 0..QH-1 q heads, then 2 k heads, 2 v heads, 4 indexer q heads (32 rows at QH 24);
+// threadgroup QROWS (y = 0) is the indexer-key threadgroup.  256 threads.
 kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float* kcur [[buffer(1)]],
                      device const float* vcur [[buffer(2)]], device const float* iqraw [[buffer(3)]],
                      device const float* ikraw [[buffer(4)]], device const float* qn [[buffer(5)]],
@@ -98,8 +101,8 @@ kernel void qsa_prep(device const float* qfull [[buffer(0)]], device const float
     threadgroup float row[256];
     threadgroup float amax[8];
     const int r = int(tg.x);
-    if (r == 32) {
-        // the indexer keys, every window token in order (only threadgroup (32, 0) works)
+    if (r == QROWS) {
+        // the indexer keys, every window token in order (only threadgroup (QROWS, 0) works)
         if (tg.y != 0) return;
         for (int t = 0; t < int(a.n_tok); ++t) {
             const uint cell = a.pos0 + uint(t);

@@ -1,8 +1,10 @@
 // metal/src/engine/stream.cpp - see stream.h.
 #include "stream.h"
+#include "strata/core/compiled_geo.hpp"
 
 #include "ref_quant.h"
 #include "arena_budget.h"
+#include "strata/core/expert_cache.hpp"
 
 #include <sys/sysctl.h>
 
@@ -21,7 +23,7 @@
 namespace strata::metal_engine {
 
 namespace {
-constexpr int NL = 48, NE = 512;
+constexpr int NL = strata::geo::kLayers, NE = strata::geo::kNE;   // compiled_geo: 48 x 512, or 40 x 256 (Qwen4)
 constexpr uint64_t PAGE = 16384;
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int env_int(const char* n, int d) {
@@ -48,6 +50,7 @@ bool ExpertStream::wanted(const gguf::File& f, const mtl::Context& cx) {
 }
 
 ExpertStream::~ExpertStream() {
+    save_profile("at exit");
     {
         std::lock_guard<std::mutex> g(mu_);
         stop_ = true;
@@ -395,10 +398,14 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
         std::fprintf(stderr, "strata metal stream: no expert profile at %s: the arena starts layer-interleaved\n", profile.c_str());
     }
     const size_t from_profile = rank.size();
+    prior_ = rank;
+    use_.assign((size_t) NL * NE, 0);
+    if (const char* e = std::getenv("SAGUARO_METAL_EXPERT_PROFILE_SAVE")) save_path_ = e;
+    save_every_ = (uint64_t) std::max(256, env_int("SAGUARO_METAL_PROFILE_SAVE_WINDOWS", 4096));
     for (int e = 0; e < NE; ++e)
         for (int l = 0; l < NL; ++l)
             if (!seen[(size_t) l * NE + e]) rank.push_back({l, e});
-    // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to 512 at once), then the
+    // the pool of each size class: at least min_slots (a prompt chunk's layer needs up to NE at once), then the
     // top-ranked pairs that fit in the budget
     uint64_t used = 0;
     for (const auto& k : cls_) used += (uint64_t) min_slots * k.pages * PAGE;
@@ -629,7 +636,9 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
         if (e < 0 || e >= NE || used[e]) continue;
         used[e] = true;
         want[nw++] = e;
+        if (!prompt && !use_.empty()) ++use_[(size_t) (l * NE + e)];
     }
+    if (!prompt && l == NL - 1 && !save_path_.empty() && windows_ >= saved_at_ + save_every_) save_profile("periodic");
     if (fake_) {
         for (int j = 0; j < nw; ++j)
             if (where_[(size_t) (l * NE + want[j])] < 0) smap_.as<uint32_t>()[l * NE + want[j]] = code_[0];
@@ -794,8 +803,33 @@ void ExpertStream::hold_region(bool hold) {
     }
 }
 
+void ExpertStream::save_profile(const char* why) {
+    if (save_path_.empty() || use_.empty() || windows_ == saved_at_) return;
+    saved_at_ = windows_;
+    // the routed pairs by their decode lookups (most first; ties in the old profile's order), then the old profile's rest
+    std::vector<int> pos((size_t) NL * NE, (int) prior_.size());
+    for (size_t i = 0; i < prior_.size(); ++i) pos[(size_t) (prior_[i].first * NE + prior_[i].second)] = (int) i;
+    std::vector<int> keys;
+    for (int k = 0; k < NL * NE; ++k)
+        if (use_[(size_t) k] > 0) keys.push_back(k);
+    std::sort(keys.begin(), keys.end(), [&](int a, int b) {
+        return use_[(size_t) a] != use_[(size_t) b] ? use_[(size_t) a] > use_[(size_t) b] : pos[(size_t) a] < pos[(size_t) b];
+    });
+    std::vector<std::pair<int32_t, int32_t>> ranked;
+    for (int k : keys) ranked.push_back({k / NE, k % NE});
+    for (const auto& p : prior_)
+        if (use_[(size_t) (p.first * NE + p.second)] == 0) ranked.push_back({p.first, p.second});
+    std::string e;
+    if (strata::core::write_expert_profile(save_path_, NL, NE, ranked, e))
+        std::fprintf(stderr, "strata metal stream: expert profile saved to %s (%s: %zu routed pairs ranked over %llu windows)\n",
+                     save_path_.c_str(), why, keys.size(), (unsigned long long) windows_);
+    else
+        std::fprintf(stderr, "strata metal stream: the expert profile was not saved: %s\n", e.c_str());
+}
+
 void ExpertStream::reset_stats() {
     lookups_ = hits_ = pre_hits_ = late_ = misses_ = pre_issued_ = pre_cancel_ = windows_ = 0;
+    saved_at_ = 0;
     p_lookups_ = p_hits_ = p_pre_ = p_misses_ = p_streamed_ = p_chunks_ = 0;
     p_wait_ms_ = p_host_ms_ = 0;
     bytes_read_ = 0;
@@ -808,7 +842,7 @@ void ExpertStream::report(FILE* f) const {
     if (p_chunks_)
         std::fprintf(f, "expert stream prompts    %llu chunks: %llu distinct lookups (%.1f per layer), in the arena %.4f, streamed "
                         "ahead %.4f, missed %.4f; %llu streamed in; host %.1f ms per chunk, of it waiting %.1f ms\n",
-                     (unsigned long long) p_chunks_, (unsigned long long) p_lookups_, p_lookups_ / 48.0 / p_chunks_,
+                     (unsigned long long) p_chunks_, (unsigned long long) p_lookups_, p_lookups_ / (double) NL / p_chunks_,
                      p_hits_ / std::max(1.0, (double) p_lookups_), p_pre_ / std::max(1.0, (double) p_lookups_),
                      p_misses_ / std::max(1.0, (double) p_lookups_), (unsigned long long) p_streamed_, p_host_ms_ / p_chunks_,
                      p_wait_ms_ / p_chunks_);

@@ -4,9 +4,9 @@
 //   * The dense weights (everything but the routed experts) are read once into one resident shared buffer; the
 //     GGUF is never wrapped as a whole (a 37.6 GB NoCopy buffer cannot be made resident in 32 GB).
 //   * The routed experts live in a resident arena of slots (one shared MTLBuffer), filled straight from the GGUF
-//     with F_NOCACHE preads: one SSD read per expert slice, no staging copy, no page cache.  smap (48 x 512 uint32:
+//     with F_NOCACHE preads: one SSD read per expert slice, no staging copy, no page cache.  smap (NL x NE uint32:
 //     the slot's 16 KiB page in the arena, or ~0) is what the expert kernels read (moe.metal, function constant 20).
-//   * The decode window is one command buffer in 48 segments; after each layer's router the GPU signals a shared
+//   * The decode window is one command buffer in NL segments; after each layer's router the GPU signals a shared
 //     event and waits for the host (mtl_rt run_graph_seg).  The host's turn (at_layer): the window's routed experts
 //     of that layer are looked up, the missing ones read into LRU victims (several reads in flight), smap updated;
 //     then the experts the NEXT layer's router predicts from this layer's FFN input are read ahead on the I/O
@@ -45,7 +45,7 @@ public:
     bool load_dense(gguf::File& f, mtl::Context& cx, const std::vector<std::string>& skip, mtl::Buffer& out,
                     std::string& err);
     // The arena: `budget` bytes of slots, filled from the profile's ranking (or layer-interleaved if none).
-    // min_slots: each size class at least this many slots (576 with prompt chunks, else 64)
+    // min_slots: each size class at least this many slots (NE + 64 with prompt chunks: 576 Flash-Next, 320 Qwen4; else 64)
     // recheck (optional): just before the arena is committed, the bytes it may have now (arena_shrink); when that is
     // less than the arena laid out, nothing is allocated, shrink_to() says how much, and the caller tries again
     bool make_arena(mtl::Context& cx, uint64_t budget, const std::string& profile, int min_slots, std::string& err,
@@ -60,7 +60,7 @@ public:
     const mtl::Buffer& smap() const { return smap_; }
     uint64_t up_in_slot(int l) const { return lay_[(size_t) l].gs; }
     uint64_t down_in_slot(int l) const { return lay_[(size_t) l].gs + lay_[(size_t) l].us; }
-    // The host's turn at layer l: ids = the window's T x topk routed ids; pred = T x 512 router logits of layer l + 1
+    // The host's turn at layer l: ids = the window's T x topk routed ids; pred = T x NE router logits of layer l + 1
     // computed from this layer's FFN input (nullptr: no read-ahead).
     // pred2: layer l + 2's, from the same input (SAGUARO_METAL_PREFETCH2 = its top-k, 0 = off)
     void at_layer(int l, int T, int topk, const int32_t* ids, const float* pred, const float* pred2 = nullptr);
@@ -71,6 +71,9 @@ public:
     void hold_region(bool hold);
     void report(FILE* f) const;
     void reset_stats();
+    // the decode windows' routing ranked into a profile at SAGUARO_METAL_EXPERT_PROFILE_SAVE (every
+    // SAGUARO_METAL_PROFILE_SAVE_WINDOWS windows and at exit): the next start's arena fills from it
+    void save_profile(const char* why);
 
 private:
     uint64_t shrink_to_ = 0;
@@ -101,7 +104,7 @@ private:
     std::vector<Cls> cls_;
     std::vector<Slot> slots_;
     std::vector<uint8_t> retired_;   // slots left unused when the stepped fill stopped at macOS's floor (never in an LRU)
-    std::vector<int32_t> where_;      // (l * 512 + e) -> slot, -1
+    std::vector<int32_t> where_;      // (l * NE + e) -> slot, -1
     std::vector<mtl::Buffer> chunks_;
     std::vector<int> region_slots_;
     uint8_t* region_ = nullptr;
@@ -129,6 +132,11 @@ private:
     std::atomic<uint64_t> bytes_read_{0}, reads_{0};
     double wait_ms_ = 0, host_ms_ = 0, fill_s_ = 0;
     uint64_t fill_bytes_ = 0;
+    // the learned profile: decode lookups per (layer, expert), the profile the arena was filled from
+    std::vector<uint32_t> use_;
+    std::vector<std::pair<int, int>> prior_;
+    std::string save_path_;
+    uint64_t save_every_ = 4096, saved_at_ = 0;
 };
 
 }  // namespace strata::metal_engine

@@ -750,7 +750,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_compiled_wanted_is_opt_in(self):
-        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on every saguaro-qfn card (T4, P40, AMD); unset, 27B, Mac: no."""
+        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on every saguaro-qfn card (T4, P40, AMD) and a Mac; unset, 27B: no."""
         t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
         with contextlib.redirect_stdout(io.StringIO()):
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -764,7 +764,9 @@ class Setup(unittest.TestCase):
                 self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
                                                            "35b-a3b"))
                 self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
-                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
+                mac = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 27.2}]}
+                self.assertTrue(maya.qwen4_compiled_wanted(mac, "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted(mac, "27b"))
 
     def test_two_installs_share_no_state(self):
         """Production and its beta on one --models-dir: each install's own state (<install>/var/models/<model>).  The
@@ -996,6 +998,34 @@ class Metal(unittest.TestCase):
                 if built:
                     self.assertFalse(build.call_args.args[0].rebuild)
 
+    def test_start_rebuilds_the_compiled_configs_reader(self):
+        """saguaro-qfn-qwen4 with pictures: a start compiles its vision-qfn (saguaro-qwen4-metal's build, step 8) when
+        that stamp is stale even though the engine's shared stamp is current, and leaves it when current; a config
+        without pictures never touches it; a missing --mtp GGUF stops the start, --mtp N (path A) is not a file."""
+        mtp = ["--mtp", "/nonexistent/Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"]
+        pics = {"exe": str(maya.qfn_qwen4_exe()), "backend": "metal", "args": ["--vision"],
+                "vision": {"exe": str(maya.qwen4_metal_vision_exe())}}
+        meta = {"backend": "metal", "src": "now", "targets": [maya.QFN_QWEN4_TARGET]}
+        for cfg, current, built in ((pics, False, 1), (pics, True, 0), ({**pics, "vision": None}, False, 0)):
+            with mock.patch.object(maya, "qwen4_metal_current", return_value=current), \
+                    mock.patch.object(maya, "qwen4_metal_build_step") as build, \
+                    mock.patch.object(maya, "read_json", return_value=meta), \
+                    mock.patch.object(maya.S, "source_hash", return_value="now"), \
+                    mock.patch.object(maya, "compile_engine_metal") as engine, contextlib.redirect_stdout(io.StringIO()):
+                maya.refresh_engine(cfg)
+            self.assertEqual(build.call_count, built, (bool(cfg["vision"]), current))
+            engine.assert_not_called()                 # (the engine's own stamp is current)
+            if built:
+                self.assertEqual(build.call_args.args[1], 8)
+                self.assertFalse(build.call_args.args[0].rebuild)
+        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), \
+                mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+            maya.refresh_metal_inputs({**pics, "args": mtp})
+        self.assertIn("drafter", f.call_args.args[0])
+        with mock.patch.object(maya, "qwen4_metal_current", return_value=True), mock.patch.object(maya, "fail") as f:
+            maya.refresh_metal_inputs({**pics, "args": ["--mtp", "1"]})
+        f.assert_not_called()
+
     def test_current_reads_the_stamp(self):
         """qwen4_metal_current: the exe, vision-qfn and a stamp equal to today's sources; another source hash: stale."""
         with tempfile.TemporaryDirectory() as t:
@@ -1091,6 +1121,214 @@ class Metal(unittest.TestCase):
         self.assertEqual(cfg["installer"]["llama"], maya.QWEN4_METAL_LLAMA)
         self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
 
+
+    def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
+                     ram: float = 32.0, **kw) -> tuple:
+        """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked."""
+        shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
+        shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
+        pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * ram}]}
+        exe = t / "qfn-qwen4" / "saguaro-qfn-qwen4"
+        exe.parent.mkdir(parents=True, exist_ok=True)
+        exe.write_text("")
+        with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled", **(env or {})}), \
+                mock.patch.object(maya, "mem_gb", return_value=(ram, ram - 2)), \
+                mock.patch.object(maya, "tools_step", return_value=t), \
+                mock.patch.object(maya, "build_step", return_value={}) as build, \
+                mock.patch.object(maya, "qfn_qwen4_exe", return_value=exe), \
+                mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal") as mbuild, \
+                mock.patch.object(maya, "qwen4_download", return_value=[mmproj] if mmproj else None), \
+                mock.patch.object(maya, "qwen4_files_step", return_value=[shard1, shard2]), \
+                mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
+                mock.patch.object(maya, "qwen4_engine_path", return_value={"path": "compiled"}) as path, \
+                mock.patch.object(maya, "qwen4_pack_step", return_value=t / "pack") as pack, \
+                mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
+                mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
+                                        {}, pc)
+        self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
+        self.reader_builds = mbuild.call_args_list
+        return json.loads(Path(p).read_text()), out.getvalue(), shard1, shard2
+
+    def test_compiled_path_config(self):
+        """SAGUARO_QWEN4_PATH=compiled on a Mac: saguaro-qfn-qwen4 (built as QFN_QWEN4_TARGET), QFN's pack of shard 1
+        and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), drafting
+        with shard 1's MTP block (--mtp <shard 1>, one draft in --spec 2's window), no pictures; the installer record
+        names the path and the engine."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, s1, s2 = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+            builds, paths, packs = self.calls
+            a = cfg["args"]
+            self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+            self.assertEqual(builds[0].args[3], maya.QFN_QWEN4_TARGET)
+            self.assertTrue(paths[0].kwargs.get("compiled"))
+            self.assertEqual(packs[0].args[2], [s1, s2])
+            self.assertEqual(a[a.index("--pack") + 1], str(t / "pack"))
+            self.assertEqual(a[a.index("--native") + 1], str(s1))
+            self.assertEqual(a[a.index("--ple-gguf") + 1], str(s2))
+            self.assertEqual(a[a.index("--spec") + 1], "2")
+            self.assertEqual(a[a.index("--max-context") + 1], "262144")
+            prof = Path(a[a.index("--expert-profile") + 1])
+            self.assertEqual(prof.read_bytes()[:4], b"STRP")
+            import struct
+            self.assertEqual(struct.unpack("<5I", prof.read_bytes()[4:24])[:3], (1, 40, 256))
+            self.assertEqual(a[a.index("--mtp") + 1], str(s1))
+            self.assertIn("drafting: one MTP draft a step", out)
+            for flag in ("--vision", "--kv", "--mtp-max-t"):
+                self.assertNotIn(flag, a)
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0")
+            self.assertEqual((cfg["arch"], cfg["backend"]), ("qwen4exp", "metal"))
+            self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+            self.assertEqual(cfg["installer"]["qwen4_engine"], maya.QFN_QWEN4_TARGET)
+            self.assertTrue(cfg["tokenizer"].endswith("pack/tokenizer"))
+            self.assertNotIn("vision", cfg)
+            self.assertIn("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine", out)
+
+    def test_compiled_path_pictures(self):
+        """The mmproj here and vision-qfn built with Qwen4's Metal engine (step 8): the compiled config gets --vision and
+        the usual Mac engine's resident GPU "vision" entry; no mmproj, no reader or --no-vision: text only.  UD-Q4_K_XL
+        (its 24.7 GB shard 1 bigger than one Metal buffer on 32 GB) streams its experts, pictures on or off."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm)
+            builds = self.reader_builds
+            none, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072)
+            off, out3, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm, no_vision=True)
+            off_builds = self.reader_builds
+            q4, out5, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm)
+            q4t, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768, mmproj=mm, no_vision=True)
+            (t / "vision-qfn").unlink()
+            nobuild, out4, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 131072, mmproj=mm)
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertEqual(cfg["args"][-1], "--vision")
+        self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 128K drafts with pictures on)
+        self.assertNotIn("--beside-gib", cfg["args"])
+        self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
+                                         "max_tokens": 1024, "no_pad_resize": True})
+        self.assertEqual(cfg["installer"]["mmproj"], str(mm))
+        self.assertEqual(builds[0].args[1:], (8,))
+        self.assertIn("pictures: ON - vision-qfn", out)
+        for c, o in ((none, out2), (off, out3), (nobuild, out4)):
+            self.assertEqual(Path(c["exe"]).name, "saguaro-qfn-qwen4")
+            self.assertNotIn("--vision", c["args"])
+            self.assertNotIn("vision", c)
+        self.assertIn("mmproj-F16.gguf) is not here", out2)
+        self.assertEqual(off_builds, [])                              # (--no-vision: no reader built)
+        self.assertIn("pictures: off (--no-vision)", out3)
+        self.assertIn("did not compile", out4)
+        for c in (q4, q4t):
+            self.assertEqual(Path(c["exe"]).name, "saguaro-qfn-qwen4")
+            self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")
+        self.assertEqual(q4["args"][-1], "--vision")
+        self.assertNotIn("--vision", q4t["args"])
+        self.assertAlmostEqual(float(q4["env"]["SAGUARO_METAL_ARENA_GB"]) + 1.2 * 2 ** 30 / 1e9,
+                               float(q4t["env"]["SAGUARO_METAL_ARENA_GB"]), delta=0.11)   # (the reader's room: the arena's)
+        self.assertIn("experts: streamed from the SSD", out5)
+
+    def test_compiled_path_pictures_memory(self):
+        """32 GB, UD-IQ3_XXS: saguaro-qfn-qwen4 holds ~22.2 GiB from its start at 256K (its window's K/V; the host's
+        session carve is no Metal buffer), so the reader's 1.2 fits the 24.96 GiB working set: 256K with pictures is
+        recommended and kept; --no-vision recommends 256K too.  UD-Q4_K_XL streams, so it has no such context."""
+        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 262144)
+        self.assertIsNone(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32))
+        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 48, 48), 262144)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs", 262144), 22.2, places=1)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
+            (t / "vision-qfn").write_text("")
+            rec, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm)
+            big, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
+            text, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm, no_vision=True)
+        ctx = lambda c: c["args"][c["args"].index("--max-context") + 1]
+        self.assertEqual((ctx(rec), rec["args"][-1]), ("262144", "--vision"))
+        self.assertIn("vision", rec)
+        self.assertEqual(Path(big["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertEqual((ctx(big), big["args"][-1]), ("262144", "--vision"))
+        self.assertIn("vision", big)
+        self.assertIn("--mtp", big["args"])
+        self.assertNotIn("pictures: off", out2)
+        self.assertEqual(ctx(text), "262144")
+
+    def test_compiled_path_drafting_off(self):
+        """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
+            with mock.patch.object(maya, "qwen4_mtp_separate", return_value=True):
+                cfg2, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertNotIn("--mtp", cfg2["args"])
+        self.assertIn("drafting: off", out)
+
+    def test_compiled_path_streams(self):
+        """Experts that do not all fit (UD-Q4_K_XL at 128K on 32 GB): saguaro-qfn-qwen4 streams them from the SSD
+        (SAGUARO_METAL_STREAM=1) into an arena of Metal's share less what it holds beside it, learns the routing into its
+        expert profile and drafts with shard 1's MTP block; a setup again writes the engine's choice, keeps an arena set
+        by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB (16 GB at 256K): the usual engine runs."""
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 131072, 0.85 * 32, 32, True),
+                               15.1, places=1)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
+                               13.5, places=1)
+        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 32, "vram"))
+        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "vram"))
+        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "ram"))
+        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 48, "vram"))
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
+            a = cfg["args"]
+            prof = a[a.index("--expert-profile") + 1]
+            self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 128 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], prof)
+            self.assertEqual(a[a.index("--mtp") + 1], str(s1))
+            self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
+            self.assertIn("experts: streamed from the SSD", out)
+            cfgp = Path(t / f"{maya.Q.config_stem('qwen4', '35b-a3b-ud-q4_k_xl')}-metal.json")
+            self.assertEqual(cfg["installer"]["arena_gb"], cfg["env"]["SAGUARO_METAL_ARENA_GB"])
+            q32, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768)   # (the setup's own arena follows the context)
+            self.assertEqual(q32["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 32 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            cfgp.write_text(json.dumps({**q32, "env": {**q32["env"], "SAGUARO_METAL_ARENA_GB": "9.0",
+                                                       "SAGUARO_METAL_STREAM": "0"}}))
+            again, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
+            self.assertEqual((again["env"]["SAGUARO_METAL_STREAM"], again["env"]["SAGUARO_METAL_ARENA_GB"]), ("1", "9.0"))
+            res, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)   # (resident again: no arena, no profile save)
+            self.assertEqual(res["env"]["SAGUARO_METAL_STREAM"], "0")
+            self.assertNotIn("SAGUARO_METAL_ARENA_GB", res["env"])
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
+        self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
+        self.assertIn("the usual Qwen4 engine runs", out2)
+
+    def test_compiled_metal_build(self):
+        """compile_engine_metal for QFN_QWEN4_TARGET: engines/qfn/metal with -DSAGUARO_GEO_QWEN4=ON into
+        build-metal/qfn-qwen4, stamped under its own target; saguaro-qfn's build passes no such switch."""
+        got = []
+        with tempfile.TemporaryDirectory() as t:
+            with mock.patch.object(maya, "pick_cmake", return_value="cmake"), \
+                    mock.patch.object(maya, "venv_tool", return_value=None), \
+                    mock.patch.object(maya.shutil, "which", return_value=None), \
+                    mock.patch.object(maya, "metal_cpp_step", return_value=Path("/m")), \
+                    mock.patch.object(maya, "cmake_steps", side_effect=lambda conf, build, env, x: got.append((conf, build)) or 0), \
+                    mock.patch.object(maya, "STAMP", Path(t) / "stamp.json"), \
+                    mock.patch.object(maya, "read_json", return_value={}), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                meta = maya.compile_engine_metal(Path("/llama"), "src", target=maya.QFN_QWEN4_TARGET)
+                maya.compile_engine_metal(Path("/llama"), "src", target=maya.QFN_TARGET)
+        (conf4, _), (conf, _) = got
+        self.assertIn("-DSAGUARO_GEO_QWEN4=ON", conf4)
+        self.assertEqual(conf4[conf4.index("-B") + 1], str(maya.qfn_qwen4_exe().parent))
+        self.assertNotIn("-DSAGUARO_GEO_QWEN4=ON", conf)
+        self.assertEqual(conf[conf.index("-B") + 1], str(maya.BUILD / "qfn"))
+        self.assertEqual(meta["targets"], [maya.QFN_QWEN4_TARGET])
 
     def test_patches(self):
         """qwen4_metal_patch: the shipped patches apply to llama.cpp once (stamped); changed patches unpack it anew."""
@@ -1226,3 +1464,39 @@ class DefaultParallel(unittest.TestCase):
         self.assertEqual(F.default_parallel("vram", 32, False), 2)
         self.assertEqual(F.default_parallel("ram", 252, False), 2)      # (experts partly outside VRAM)
         self.assertEqual(F.default_parallel("vram", 252, True), 1)      # (a dense split)
+
+
+class StreamExperts(unittest.TestCase):
+    """engines/qfn/metal/tools/stream_experts.py reads the trunk's layers and experts from the GGUF: 48 x 512 for
+    Flash-Next, 40 x 256 for Qwen4-35B-A3B (its NextN block, blk.40, left out) - here on tiny GGUFs."""
+
+    @staticmethod
+    def gguf(path: Path, n_layers: int, n_expert: int, nextn: int) -> None:
+        import struct
+        def s(x): return struct.pack("<Q", len(x)) + x.encode()
+        kv = s("general.alignment") + struct.pack("<II", 4, 32)
+        kv += s("test.nextn_predict_layers") + struct.pack("<II", 4, nextn)
+        tens, off = b"", 0
+        for l in range(n_layers + nextn):
+            for k in ("gate", "up", "down"):
+                tens += s(f"blk.{l}.ffn_{k}_exps.weight") + struct.pack("<I3QIQ", 3, 4, 2, n_expert, 0, off)
+                off += 4 * 2 * n_expert * 4
+        head = b"GGUF" + struct.pack("<IQQ", 3, 3 * (n_layers + nextn), 2) + kv + tens
+        head += b"\0" * ((-len(head)) % 32)
+        path.write_bytes(head + bytes(range(256)) * (off // 256 + 1))
+
+    def test_shape(self):
+        sys.path.insert(0, str(ROOT / "engines" / "qfn" / "metal" / "tools"))
+        import stream_experts as X
+        import metal_repack as R
+        with tempfile.TemporaryDirectory() as t:
+            for nl, ne, nextn in ((40, 256, 1), (48, 512, 0)):
+                p = Path(t) / f"m{nl}.gguf"
+                self.gguf(p, nl, ne, nextn)
+                rd = R.Reader(p)
+                self.assertEqual(X.shape(rd), (nl, ne))
+                rd.f.close()
+                rd, lay, offs, at, data0 = X.plan(p)
+                rd.f.close()
+                self.assertEqual(len(lay), nl)
+                self.assertEqual(lay[0][3], 4 * 2 * 4)        # (one expert's gate slice: 4 x 2 F32)

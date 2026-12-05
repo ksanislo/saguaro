@@ -1,5 +1,6 @@
 #include "strata/platform/mac_memory.hpp"
 #if defined(SAGUARO_GPU_METAL)
+#include <sys/mman.h>
 namespace strata::metal_engine {
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt);
 }
@@ -161,7 +162,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include <immintrin.h>
 #endif
 #if defined(SAGUARO_GPU_METAL)
-namespace strata::metal_engine { void set_model_shard(const char* shard1); }   // metal/src/engine/window.cpp
+namespace strata::metal_engine { void set_model_shard(const char* shard1); void stream_exit(); }   // metal/src/engine/window.cpp
 #endif
 
 #include <array>
@@ -3437,8 +3438,14 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's)
-    if (strata::geo::kQwen4 && (!o.mtp.empty() || o.draft == "dflash2")) {
+    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's);
+    // on Metal --mtp <GGUF> drafts with the file's NextN block (Qwen4-35B-A3B's blk.40: metal/src/engine/window.cpp)
+#if defined(SAGUARO_GPU_METAL)
+    constexpr bool qwen4_mtp = true;
+#else
+    constexpr bool qwen4_mtp = false;
+#endif
+    if (strata::geo::kQwen4 && ((!qwen4_mtp && !o.mtp.empty()) || o.draft == "dflash2")) {
         std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
                              "yet: decoding without drafting\n");
         o.mtp.clear();
@@ -5970,7 +5977,15 @@ int main(int argc, char** argv) {
         cudaError_t solo_alloc;
         {
             const strata::core::DeviceNote dn("the solo session's device state (one carve: ring, state, tables)", solo_carve);
+#if defined(SAGUARO_GPU_METAL)
+            // Metal: the decode window holds its own K/V and state (window.cpp), so the carve is untouched address space,
+            // not a Metal buffer (Qwen4-35B-A3B at 256K: 5.45 GiB of the working set given to nothing)
+            sbuf = mmap(nullptr, solo_carve, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+            solo_alloc = sbuf != MAP_FAILED ? cudaSuccess : cudaErrorMemoryAllocation;
+            if (sbuf == MAP_FAILED) sbuf = nullptr;
+#else
             solo_alloc = cudaMalloc(&sbuf, solo_carve);
+#endif
         }
         if (solo_alloc != cudaSuccess) {
             std::fprintf(stderr, "saguaro generate: session state allocation failed\n");
@@ -11243,7 +11258,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                std::error_code mtp_ec;   // --mtp <GGUF> (Qwen4 on Metal: its NextN block) is the one file
+                const bool mtp_file = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp, mtp_ec);
+                in.mtp = o.mtp.empty() ? std::string() : mtp_file ? o.mtp : o.mtp + "/dense.bin";
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
@@ -11253,7 +11270,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
                     if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
                 }
-                if (!o.mtp.empty()) {
+                if (!o.mtp.empty() && !mtp_file) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
@@ -25653,6 +25670,7 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_GPU_METAL)
         // the stdin reader (detached above) may still take in_mu when the server closes the pipe after QUIT; on macOS
         // locking that mutex once this scope has destroyed it throws (the engine ended with an abort): end here
+        strata::metal_engine::stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
         std::fflush(stdout);
         std::fflush(stderr);
         std::_Exit(0);
@@ -27031,7 +27049,9 @@ vs.d_skip_usage = gs.d_skip_usage;
     (void) cudaFree(d_logits);
     (void) cudaFree(d_emb);
     (void) cudaFree(d_parts);
+#if !defined(SAGUARO_GPU_METAL)   // (Metal: the carve is an anonymous mapping, unmapped with the process)
     (void) cudaFree(sbuf);
+#endif
     (void) cudaFree(arena);
     return 0;
 }

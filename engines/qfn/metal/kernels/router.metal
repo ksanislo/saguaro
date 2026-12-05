@@ -9,28 +9,28 @@ static inline void route_body(device const float* logits, device int* ids, devic
                               constant MoeArgs& a, ushort tid, ushort nth, ushort sg, ushort lane, threadgroup int* s_grp,
                               threadgroup int* s_ent) {
     if (sg < a.n_tok) {
-        device const float* l = logits + sg * 512;
-        float v[16];
-        for (int i = 0; i < 16; ++i) v[i] = l[lane + 32 * i];
+        device const float* l = logits + sg * MOE_NE;
+        float v[MOE_NE / 32];
+        for (int i = 0; i < MOE_NE / 32; ++i) v[i] = l[lane + 32 * i];
         float mx = -INFINITY;
-        for (int i = 0; i < 16; ++i) mx = max(mx, v[i]);
+        for (int i = 0; i < MOE_NE / 32; ++i) mx = max(mx, v[i]);
         for (ushort m = 16; m > 0; m >>= 1) mx = max(mx, simd_shuffle_xor(mx, m));
         float sum = 0.0f;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < MOE_NE / 32; ++i) {
             v[i] = exp(v[i] - mx);
             sum += v[i];
         }
         for (ushort m = 16; m > 0; m >>= 1) sum += simd_shuffle_xor(sum, m);
         const float rcp = 1.0f / sum;
-        for (int i = 0; i < 16; ++i) {
+        for (int i = 0; i < MOE_NE / 32; ++i) {
             v[i] *= rcp;
             if (isnan(v[i])) v[i] = -FLT_MAX;
         }
         float selected = 0.0f, ssum = 0.0f;
-        for (int rank = 0; rank < 10; ++rank) {
+        for (int rank = 0; rank < MOE_K; ++rank) {
             float best = v[0];
             int ex = lane;
-            for (int i = 1; i < 16; ++i)
+            for (int i = 1; i < MOE_NE / 32; ++i)
                 if (v[i] > best) { best = v[i]; ex = lane + 32 * i; }
             for (ushort m = 16; m > 0; m >>= 1) {
                 const float ob = simd_shuffle_xor(best, m);
@@ -39,7 +39,7 @@ static inline void route_body(device const float* logits, device int* ids, devic
             }
             if ((ex & 31) == lane) {
                 v[ex / 32] = -INFINITY;
-                ids[sg * 10 + rank] = ex;
+                ids[sg * MOE_K + rank] = ex;
                 ssum += best;
             }
             if (rank == lane) selected = best;
@@ -47,7 +47,7 @@ static inline void route_body(device const float* logits, device int* ids, devic
         for (ushort m = 16; m > 0; m >>= 1) ssum += simd_shuffle_xor(ssum, m);
         ssum = max(ssum, 6.103515625e-5f);
         const float inv = 1.0f / ssum;
-        if (lane < 10) w[sg * 10 + lane] = selected * inv;
+        if (lane < MOE_K) w[sg * MOE_K + lane] = selected * inv;
     }
     threadgroup_barrier(mem_flags::mem_device);
     plan_body(ids, w, plan, a, tid, nth, sg, lane, s_grp, s_ent);
@@ -68,8 +68,8 @@ kernel void router_route(device const uchar* W [[buffer(0)]], device const float
     threadgroup uint last;
     load_tab<F>(tab, tid, nth);
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    // the GEMV: simdgroup sg -> row tg.x * 16 + sg, 32 lanes over its units
-    const int row = int(tgx) * 16 + sg;
+    // the GEMV: simdgroup sg -> row tg.x * (nth / 32) + sg (16 rows at 512 threads), 32 lanes over its units
+    const int row = int(tgx) * (int(nth) / 32) + sg;
     const int rr = min(row, int(ga.n_out) - 1);
     device const uchar* rp = W + (ulong)rr * ga.row_bytes;
     const int U = int(ga.n_in) / UNIT, s16n = int(ga.n_in) / 16;

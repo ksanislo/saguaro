@@ -51,10 +51,10 @@ bool Window::pc_setup(int C) {
     if (b.C >= C) return true;
     const double t0 = now_ms();
     if (b.C == 0) {
-        b.lib = cx_->compile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal",
+        b.lib = kcompile({"quant.metal", "units.metal", "mma.metal", "dense_mm.metal", "moe_mm.metal", "gr.metal",
                               "gemv.metal", "prompt.metal"});
-        b.lgdn = cx_->compile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
-        b.lqsa = cx_->compile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+        b.lgdn = kcompile({"gdn.metal", "gdn_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
+        b.lqsa = kcompile({"qsa.metal", "qsa_prompt.metal"}, "#define NO_GGML_COMMON 1\n");
         b.k4 = coop_k4();
     }
     b = PromptBufs{b.lib, b.lgdn, b.lqsa, b.k4};   // (re)allocated below for the larger chunk
@@ -68,29 +68,29 @@ bool Window::pc_setup(int C) {
     auto F16 = [&](size_t n) { return cx_->alloc(2 * n); };
     b.R = F32(MT * HC * N); b.bo = F32(MT * N); b.inj[0] = F32(MT * HC); b.inj[1] = F32(MT * HC); b.xn = F32(MT * HC * N);
     b.xnh = F16(MT * HC * N); b.V = F32(MT * (LR + HC)); b.loh = F16(MT * LR); b.mixed = F32(MT * N); b.mixh = F16(MT * N);
-    b.qkv = F32(MT * 10240); b.z = F32(MT * 6144); b.al = F32(MT * 48); b.be = F32(MT * 48); b.yg = F32(MT * 6144);
-    b.ygh = F16(MT * 6144); b.gqn = F32(MT * 16 * 128); b.gkn = F32(MT * 16 * 128); b.gvc = F32(MT * 6144);
-    b.ggb = F32(MT * 48 * 2); b.gkq = F32(MT * 16); b.go = F32(MT * 6144);
-    b.qfull = F32(MT * 12288); b.kcur = F32(MT * 512); b.vcur = F32(MT * 512); b.iqr = F32(MT * 512); b.ikr = F32(MT * 128);
-    b.qcur = F32(MT * 24 * 256); b.qcurh = F16(MT * 24 * 256); b.qidx = F32(MT * 4 * 128); b.scores = F32(MT * MB);
-    b.qids = cx_->alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * 24 * 258); b.XQ = F32(4 * MT * 6144 + MT * 384);
-    b.xqh = F16(MT * 6144);
+    b.qkv = F32(MT * CCH); b.z = F32(MT * ZV); b.al = F32(MT * HV); b.be = F32(MT * HV); b.yg = F32(MT * ZV);
+    b.ygh = F16(MT * ZV); b.gqn = F32(MT * 16 * 128); b.gkn = F32(MT * 16 * 128); b.gvc = F32(MT * ZV);
+    b.ggb = F32(MT * HV * 2); b.gkq = F32(MT * 16); b.go = F32(MT * ZV);
+    b.qfull = F32(MT * QG); b.kcur = F32(MT * 512); b.vcur = F32(MT * 512); b.iqr = F32(MT * 512); b.ikr = F32(MT * 128);
+    b.qcur = F32(MT * QW); b.qcurh = F16(MT * QW); b.qidx = F32(MT * 4 * 128); b.scores = F32(MT * MB);
+    b.qids = cx_->alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * NQH * 258); b.XQ = F32(4 * MT * QW + MT * (QW / 16));
+    b.xqh = F16(MT * QW);
     b.logits = F32(MT * NEXP); b.ids = cx_->alloc(4 * MT * TOPK); b.wts = F32(MT * TOPK);
     b.bcnt = cx_->alloc(4 * (size_t) nblk_max * NEXP); b.boff = cx_->alloc(4 * (size_t) nblk_max * NEXP);
     b.eoff = cx_->alloc(4 * NEXP); b.tiles = cx_->alloc(8 * (size_t) (b.maxrows / PC_TM + 1)); b.meta = cx_->alloc(64);
     b.stok = cx_->alloc(4 * (size_t) b.maxrows); b.sw = F32(b.maxrows); b.pos = cx_->alloc(4 * MT * TOPK);
     b.XS = F16((size_t) b.maxrows * N); b.HS = F16((size_t) b.maxrows * NFF); b.YE = F32((size_t) b.maxrows * N);
     b.yr = F32(MT * N); b.gsh = F32(MT * NFF); b.ush = F32(MT * NFF); b.hh = F16(MT * NFF); b.ys = F32(MT * N); b.sgv = F32(MT);
-    b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR); b.Wqkv = F16((size_t) 10240 * N);
-    b.Wz = F16((size_t) 6144 * N); b.Wal = F16((size_t) 48 * N); b.Wbe = F16((size_t) 48 * N); b.Wout = F16((size_t) N * 6144);
-    b.Wq = F16((size_t) 12288 * N); b.Wk = F16((size_t) 512 * N); b.Wv = F16((size_t) 512 * N); b.Wiq = F16((size_t) 512 * N);
+    b.WD = F16((size_t) (LR + HC) * HC * N); b.WU = F16((size_t) HC * N * LR); b.Wqkv = F16((size_t) CCH * N);
+    b.Wz = F16((size_t) ZV * N); b.Wal = F16((size_t) HV * N); b.Wbe = F16((size_t) HV * N); b.Wout = F16((size_t) N * std::max(ZV, QW));
+    b.Wq = F16((size_t) QG * N); b.Wk = F16((size_t) 512 * N); b.Wv = F16((size_t) 512 * N); b.Wiq = F16((size_t) 512 * N);
     b.Wik = F16((size_t) 128 * N); b.Wr = F16((size_t) NEXP * N); b.Wsg = F16((size_t) N); b.Wshg = F16((size_t) NFF * N);
     b.Wshu = F16((size_t) NFF * N); b.Wshd = F16((size_t) N * NFF);
     // the PLE block's rows and projections
-    b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * 10240); b.pval = F32(MT * N); b.keyn = F32(MT * 10240);
-    b.qn = F32(MT * 10240); b.gated = F32(MT * 10240); b.normW = F32(MT * 10240);
+    b.pemb = F32(MT * N); b.pembh = F16(MT * N); b.pkey = F32(MT * HCD); b.pval = F32(MT * N); b.keyn = F32(MT * HCD);
+    b.qn = F32(MT * HCD); b.gated = F32(MT * HCD); b.normW = F32(MT * HCD);
     if (had_on_) b.mixr = F32(MT * N);
-    b.Wpk = F16((size_t) 10240 * N); b.Wpv = F16((size_t) N * N);
+    b.Wpk = F16((size_t) HCD * N); b.Wpv = F16((size_t) N * N);
     // the expert GEMM tiles (prompt_chain's defaults): v3 gate/up 16,32,32,4 and down 16,64,32,2 with the M5 layout,
     // else v2
     b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 32; b.gu3[3] = 4;
@@ -188,7 +188,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
     };
     const int hp = hp_;
     int gi = 0, qi = 0;
-    for (int l = 0; l < 48; ++l) {
+    for (int l = 0; l < NL; ++l) {
         const std::string bl = "blk." + std::to_string(l) + ".";
         hc_read(bl + "hc_attn", l > 0 && !(l == 1 && ple_on_));
         if (l % 4 != 3) {
@@ -197,25 +197,25 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             dq(T(bl + "ssm_alpha.weight"), b.Wal);
             dq(T(bl + "ssm_beta.weight"), b.Wbe);
             dq(T(bl + "ssm_out.weight"), b.Wout);
-            gemm(b.mixh, b.Wqkv, b.qkv, nT, 10240, N);
-            gemm(b.mixh, b.Wz, b.z, nT, 6144, N);
-            gemm(b.mixh, b.Wal, b.al, nT, 48, N);
-            gemm(b.mixh, b.Wbe, b.be, nT, 48, N);
-            PcGdnPArgs ga{(uint32_t) nT, 16, 48, 10240, eps_, 0};
+            gemm(b.mixh, b.Wqkv, b.qkv, nT, CCH, N);
+            gemm(b.mixh, b.Wz, b.z, nT, ZV, N);
+            gemm(b.mixh, b.Wal, b.al, nT, HV, N);
+            gemm(b.mixh, b.Wbe, b.be, nT, HV, N);
+            PcGdnPArgs ga{(uint32_t) nT, geo::kHK, HV, CCH, eps_, 0};
             D(P_(b.lgdn, "gdn_pre"),
               {mtl::Arg::B(b.qkv), mtl::Arg::B(ghist_[hp][(size_t) gi]), mtl::Arg::B(W_, T(bl + "ssm_conv1d.weight").offset),
                mtl::Arg::B(b.al), mtl::Arg::B(b.be), mtl::Arg::B(W_, T(bl + "ssm_dt.bias").offset),
                mtl::Arg::B(W_, T(bl + "ssm_a").offset), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc),
                mtl::Arg::B(b.ggb), mtl::Arg::B(b.gkq), mtl::Arg::B(ghist_[1 - hp][(size_t) gi]), mtl::Arg::V(ga)},
-              16 + 24, nT, 256);
+              geo::kHK + HV / 2, nT, 256);
             D(P_(b.lgdn, "gdn_scanr_4", mtl::Constants().i(6, 0)),
               {mtl::Arg::B(gst_[(size_t) gi]), mtl::Arg::B(b.gqn), mtl::Arg::B(b.gkn), mtl::Arg::B(b.gvc), mtl::Arg::B(b.ggb),
                mtl::Arg::B(b.gkq), mtl::Arg::B(b.go), mtl::Arg::V(ga)},
-              48 * 4, 1, 32 * 4);
+              HV * 4, 1, 32 * 4);
             D(P_(b.lgdn, "gdn_post"), {mtl::Arg::B(b.go), mtl::Arg::B(b.z), mtl::Arg::B(W_, T(bl + "ssm_norm.weight").offset),
                                       mtl::Arg::B(b.ygh), mtl::Arg::B(b.yg), mtl::Arg::V(ga)},
-              48, nT, 128);
-            gemm(b.ygh, b.Wout, b.bo, nT, N, 6144);
+              HV, nT, 128);
+            gemm(b.ygh, b.Wout, b.bo, nT, N, ZV);
             ++gi;
         } else {
             dq(T(bl + "attn_q.weight"), b.Wq);
@@ -224,7 +224,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             dq(T(bl + "indexer.q_proj.weight"), b.Wiq);
             dq(T(bl + "indexer.k_proj.weight"), b.Wik);
             dq(T(bl + "attn_output.weight"), b.Wout);
-            gemm(b.mixh, b.Wq, b.qfull, nT, 12288, N);
+            gemm(b.mixh, b.Wq, b.qfull, nT, QG, N);
             gemm(b.mixh, b.Wk, b.kcur, nT, 512, N);
             gemm(b.mixh, b.Wv, b.vcur, nT, 512, N);
             gemm(b.mixh, b.Wiq, b.iqr, nT, 512, N);
@@ -237,7 +237,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                mtl::Arg::B(cs_), mtl::Arg::B(b.qcur), mtl::Arg::B(b.qidx), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
                mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)},
-              33, nT, 256);
+              QPREP, nT, 256);
             if (pos0 + nT > PC_QB) {   // some row's context is past the budget: the indexer selects
                 if (b.k4)
                     D(P_(b.lqsa, "qsa_score_mm"), {mtl::Arg::B(b.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
@@ -250,7 +250,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             }
             D(P_(b.lqsa, "qsa_topk"), {mtl::Arg::B(b.scores), mtl::Arg::B(b.qids), mtl::Arg::V(a)}, nT, 1, 1024);
             if (b.k4) {
-                const uint32_t nq = (uint32_t) nT * 24 * 256;
+                const uint32_t nq = (uint32_t) nT * QW;
                 D(P_(b.lqsa, "qsa_q_f16"), {mtl::Arg::B(b.qcur), mtl::Arg::B(b.qcurh), mtl::Arg::V(nq)}, (nq + 255) / 256, 1, 256);
                 D(P_(b.lqsa, "qsa_attn_mm", mtl::Constants().b(7, true), "qsa_attn_mm#k4"),
                   {mtl::Arg::B(b.qcurh), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]),
@@ -262,9 +262,9 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
                                           mtl::Arg::B(b.part), mtl::Arg::V(a)},
                   PC_QCHUNKS, 2, 256, nT);
             }
-            D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, 24, nT, 256);
-            act16(b.XQ, b.xqh, (size_t) nT * 6144);
-            gemm(b.xqh, b.Wout, b.bo, nT, N, 6144);
+            D(P_(b.lqsa, "qsa_merge"), {mtl::Arg::B(b.part), mtl::Arg::B(b.qfull), mtl::Arg::B(b.XQ), mtl::Arg::V(a)}, NQH, nT, 256);
+            act16(b.XQ, b.xqh, (size_t) nT * QW);
+            gemm(b.xqh, b.Wout, b.bo, nT, N, QW);
             ++qi;
         }
         // ---- MoE
@@ -350,7 +350,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             act16(b.pemb, b.pembh, (size_t) nT * N);
             dq(T("blk.1.ple_key.weight"), b.Wpk);
             dq(T("blk.1.ple_value.weight"), b.Wpv);
-            gemm(b.pembh, b.Wpk, b.pkey, nT, 10240, N);
+            gemm(b.pembh, b.Wpk, b.pkey, nT, HCD, N);
             gemm(b.pembh, b.Wpv, b.pval, nT, N, N);
             struct PleArgs { uint32_t n_embd, hc; float eps; } pa2{N, HC, strata::kernels::NG_RMS_EPS};
             auto off = [&](const char* n) { return T(n).offset; };

@@ -35,6 +35,12 @@ void native_router_top10(const float*, int32_t*, float*, void*, const TurboRoute
 void native_router_top10_multi(const float*, int32_t*, float*, int, void*, const TurboRoute*) {
     missing("strata::kernels::native_router_top10_multi");
 }
+// path B's compiled-shape router (native_router.cu): the window routes itself; the host's check answers "no"
+bool native_router_geo_fits(int64_t, int64_t) { return false; }
+void native_router_geo(const float*, int32_t*, float*, void*, const TurboRoute*) { missing("strata::kernels::native_router_geo"); }
+void native_router_geo_multi(const float*, int32_t*, float*, int, void*, const TurboRoute*) {
+    missing("strata::kernels::native_router_geo_multi");
+}
 void turbo_drop_apply(int32_t*, float*, int, int, const TurboRoute&, void*) { missing("strata::kernels::turbo_drop_apply"); }
 void native_qsa_indexer_append(const float*, const int32_t*, int32_t, const float*, float, const QsaIndexerBuffers&, const QsaShapes&,
                                int64_t, const RopeScaling&, void*, const int32_t*) {
