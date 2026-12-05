@@ -4116,6 +4116,7 @@ def hf_token() -> str | None:
 CURL_RESUME = ["-C", "-", "--speed-limit", "1024", "--speed-time", "60", "--connect-timeout", "30"]
 DL_JOBS = 4         # files fetched at once (Hugging Face sends several streams faster than one)
 DL_STUCK = 30       # runs of curl in a row that add nothing to a file before the setup gives up on it
+DL_STALL_TRIES = 3  # runs in a row that time out without a byte (curl's --speed-time) before it gives up on the address
 
 
 def curl_drops_auth(curl: str) -> bool:
@@ -4154,12 +4155,15 @@ def join_pieces(s: Path, parts: list) -> None:
         pp.unlink(missing_ok=True)
 
 
-def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
+def fetch_files(m: dict, shards: list, missing: list, urls: dict, what=None) -> None:
     """The missing files with curl, DL_JOBS at a time, each resumed where it stopped and run again whenever its
     connection drops or stalls - a download stopped half way (a dropped line, Ctrl+C, a restart) loses nothing: the
     next run continues every file from its size on disk.  A large file goes as DL_PIECES byte ranges at once (pieces
     beside it, each resumed, joined at the end).  One line says how far the model is.  A gated repo's ("gated"): the
-    token in an Authorization header, read by curl from a file only the user can read (not on its command line)."""
+    token in an Authorization header, read by curl from a file only the user can read (not on its command line).
+    `what`: the catalog entry's name, for a refusal's or a stall's message.  A server's HTTP error (404, 403, 5xx -
+    curl's --fail, exit 22) stops at once; a transfer that sends nothing is tried DL_STALL_TRIES times, then stops
+    saying it stalled."""
     want = {s: (m.get("files") or {}).get(hf_name(m, s)) for s in shards}
     pieces = {s: piece_paths(s, want[s]) for s in missing}
     # a job: (file, piece index or -1) - its path on disk, the bytes it should end with, the range it asks for
@@ -4183,7 +4187,8 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
         size = lambda p: p.stat().st_size if p.exists() else 0   # noqa: E731
         def on_disk(s):
             return sum(size(pp) for pp, _, _ in pieces[s]) if pieces.get(s) and not s.exists() else size(s)
-        stuck, after, start_size = {j: 0 for j in jobs}, {j: 0.0 for j in jobs}, {}
+        stuck, stalled = {j: 0 for j in jobs}, {j: 0 for j in jobs}
+        after, start_size = {j: 0.0 for j in jobs}, {}
         t0, base, last = time.time(), sum(on_disk(s) if s in pieces else size(s) for s in shards), 0.0
         while queue or running:
             now = time.time()
@@ -4220,11 +4225,24 @@ def fetch_files(m: dict, shards: list, missing: list, urls: dict) -> None:
                     if j[1] >= 0 and all(size(pp) == b - a + 1 for pp, a, b in pieces[s]):
                         join_pieces(s, pieces[s])
                     continue
+                if rc == 22:   # (--fail: an HTTP error - 404, 403, 5xx: the address is dead, a retry cannot fix it)
+                    S.progress()
+                    fail(f"the server refused the download of {what or j[0].name} "
+                         f"({err[-1] if err else f'curl exit code {rc}'}): {urls[j[0]]}",
+                         "the server will not serve this address - a second try will not change that (the file "
+                         "moved, the pin is old, or access is refused)")
                 stuck[j] = 0 if have > start_size[j] else stuck[j] + 1
+                stalled[j] = 0 if have > start_size[j] else stalled[j] + (1 if rc == 28 else 0)
+                if stalled[j] >= DL_STALL_TRIES:   # (curl's own timeout: --speed-time, --connect-timeout)
+                    S.progress()
+                    fail(f"the download of {what or j[0].name} stalled: {urls[j[0]]} sent no byte, and "
+                         f"{DL_STALL_TRIES} tries in a row added nothing "
+                         f"({err[-1] if err else f'curl exit code {rc}'})",
+                         f"check the connection, then run {ME} --download-model again: it continues where it stopped")
                 if stuck[j] >= DL_STUCK:
                     S.progress()
-                    fail(f"the download of {j[0].name} keeps stopping without progress "
-                         f"({err[-1] if err else f'curl exit code {rc}'})",
+                    fail(f"the download of {what or j[0].name} keeps stopping without progress "
+                         f"({err[-1] if err else f'curl exit code {rc}'}), {urls[j[0]]}",
                          f"check the connection, then run {ME} --download-model again: it continues where it stopped")
                 after[j] = time.time() + min(60, 5 * stuck[j])   # (again at once after progress, slower when stuck)
                 queue.append(j)
@@ -4360,10 +4378,10 @@ def offer_download(a, quant: str, d: Path, shards: list, m: dict | None = None) 
         return False
     d.mkdir(parents=True, exist_ok=True)
     if curl:
-        fetch_files(m, shards, missing, urls)
+        fetch_files(m, shards, missing, urls, what=quant)
     for s in missing:
         if not curl:
-            S.download(urls[s], s, headers={"Authorization": f"Bearer {token}"} if token else None)
+            S.download(urls[s], s, what=quant, headers={"Authorization": f"Bearer {token}"} if token else None)
         why = file_incomplete(m, s)
         if why:
             fail(f"{s.name} after the download: {why}", f"delete it and run {ME} --download-model again")
@@ -4430,7 +4448,8 @@ def drafter_step(models: Path) -> Path:
         dst.unlink()
     say(f"  the DFlash2 drafter: {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face ({DFLASH['repo']}; license "
         f"{DFLASH['license']}: non-commercial use only)")
-    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"])
+    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"],
+          what="the DFlash2 drafter")
     ok(f"the DFlash2 drafter: {dst}")
     return dst
 
@@ -4717,15 +4736,20 @@ def exl3_pack_step(a, d: Path) -> Path:
 
 
 # ------------------------------------------------------------------------------------------------ 7. images
-def fetch(url: str, dst: Path, want: str | None) -> None:
-    """One file, resumable (curl -C -, else Python), then its sha256 when one is published."""
+def fetch(url: str, dst: Path, want: str | None, what: str | None = None) -> None:
+    """One file, resumable (curl -C -, else Python), then its sha256 when one is published.  `what`: the catalog
+    entry's name, for the stop's message.  A server's HTTP error (curl --fail, exit 22) stops at once; the stall
+    guard (CURL_RESUME's --speed-time) keeps a connection that sends nothing from hanging the setup."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("curl"):
-        if run(["curl", "-L", "--fail", "--retry", "5", "-C", "-", "-o", str(dst), url], check=False).returncode != 0:
-            fail(f"the download of {dst.name} stopped (the reason is above)", f"run {ME} --setup again: it "
-                                                                              "continues where it stopped")
+        rc = run(["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(dst), url],
+                 check=False).returncode
+        if rc != 0:
+            why = "the server refused it - an HTTP error" if rc == 22 else "the reason is above"
+            fail(f"the download of {what or dst.name} stopped ({why}): {url}",
+                 f"run {ME} --setup again: it continues where it stopped")
     else:
-        S.download(url, dst)
+        S.download(url, dst, what=what)
     if want and not sha256_ok(dst, want):
         dst.unlink(missing_ok=True)
         fail(f"{dst.name}: the sha256 does not match the published one (the file was removed)",
@@ -4853,7 +4877,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
                  "them, --vision-dir <folder> takes them from a folder of yours)")
             return None
         for p in missing:
-            fetch(src_url[p], p, m["sha256"].get(p.name))
+            fetch(src_url[p], p, m["sha256"].get(p.name), what="the vision encoder")
             ok(f"{p.name} downloaded")
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
