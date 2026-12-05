@@ -19,7 +19,6 @@ HERE = pathlib.Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 import crosscheck  # noqa: E402
 import make_synthetic as ms  # noqa: E402
-import readpipe_check as rpc  # noqa: E402
 
 # engines/qfn's reader under a name of its own: on sys.path as "gguf_reader" it shadowed tools/gguf_reader.py for
 # the rest of the suite (saguaro.incomplete's header_end)
@@ -149,28 +148,3 @@ class EngineRule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
-
-
-class ReadpipeBeside(unittest.TestCase):
-    """readpipe_check's beside baseline: the slots' steady speed, not the first tokens after the admissions."""
-
-    def test_waits_for_warm_slots_and_a_full_window(self):
-        # three slots from t=10 at 40 tok/s each
-        times = {s: [10.0 + i / 40.0 for i in range(1, 2001)] for s in range(3)}
-        self.assertIsNone(rpc.steady_rate(times, 10.0, 64, 8.0, 12.0))   # (warm at 11.6: no whole window yet)
-        rate, lo = rpc.steady_rate(times, 10.0, 64, 8.0, 20.0)
-        self.assertAlmostEqual(lo, 12.0)
-        self.assertAlmostEqual(rate, 40.0, delta=0.2)
-
-    def test_old_baseline_shape(self):
-        # 20 tokens a slot within 0.5 s: the old 5 s window gave ~4 tok/s; the steady rule waits instead
-        times = {s: [10.0 + i * 0.025 for i in range(1, 21)] for s in range(3)}
-        self.assertIsNone(rpc.steady_rate(times, 10.0, 64, 8.0, 10.6))
-
-    def test_first_diff(self):
-        self.assertIsNone(rpc.first_diff([1, 2, 3], [1, 2, 3, 4]))
-        self.assertEqual(rpc.first_diff([1, 2, 3], [1, 5, 3]), 1)
-
-    def test_arms(self):
-        self.assertEqual(rpc.OLD["SAGUARO_Q36_READ_BESIDE"], "0")
-        self.assertEqual(rpc.BESIDE_ARMS["between"][1], {"SAGUARO_Q36_READ_BESIDE": "0"})

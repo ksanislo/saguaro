@@ -11,7 +11,7 @@ contexts differ): the picks, the KL divergence of the distributions, the largest
     crosscheck.py --model X.gguf --pack DIR [--qfn BIN] [--q36 BIN] [--gen 16] [--lens 64,3000] [--mtp] [--dry-run]
                   [--llama BIN] [--repeat] [--cpu-share F] [--pcie-frac F]
 
---llama BIN (llama_xcheck.py's llm_logits_dump, CPU): the referee.  Two engines that each round differently are
+--llama BIN (tools/llm_logits_dump.cpp's dump, CPU): the referee.  Two engines that each round differently are
 further apart than either is from the truth, and on a short prompt the first rows are the most sensitive ones (a
 64-token prompt of random ids: KL(llama || runtime) 0.11 on its first row, the compiled engine 0.09-0.15): there the
 direct comparison measures the position, not the engine.  With --llama each engine's own greedy rows are scored
@@ -190,7 +190,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true", help="print the commands only")
     ap.add_argument("--mtp", action="store_true", help="also check drafting from the file's MTP block (compiled engine)")
     ap.add_argument("--llama", type=pathlib.Path, default=None,
-                    help="llm_logits_dump (llama_xcheck.py's, CPU): judge both engines against llama.cpp")
+                    help="llm_logits_dump (tools/llm_logits_dump.cpp, CPU): judge both engines against llama.cpp")
     ap.add_argument("--repeat", action="store_true", help="run the compiled engine twice: the dumps must be bit-identical")
     ap.add_argument("--cpu-share", default="0.5", help="SAGUARO_PREFILL_CPU_SHARE for the compiled engine (pinned; 'auto' "
                     "follows timing and is not repeatable)")
