@@ -326,6 +326,32 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertNotIn("qwen4_engine", cfg["installer"])
         self.assertTrue(any("Qwen4 runs on saguaro-qfn now" in x for x in oks), oks)
 
+    def test_the_update_continues_as_the_new_version(self):
+        """(1.3.2: the rest of an update runs as the checked-out version's saguaro.py - re-exec'd once, the ref
+        pinned - so a release's own update rules apply to the update that brings it, not only to the next one.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        execs = []
+
+        class Exec(Exception):
+            pass
+
+        def fake_execv(exe, argv):
+            execs.append(argv)
+            raise Exec()
+
+        env = {k: v for k, v in os.environ.items() if k != "SAGUARO_UPDATE_REEXEC"}
+        with patch.object(SG, "HERE", inst.root), patch.object(SG.os, "execv", side_effect=fake_execv), \
+                patch.dict(os.environ, env, clear=True), patch.object(SG.sys, "argv", ["saguaro.py", "--update"]):
+            with self.assertRaises(Exec):
+                self.update_said(inst)
+            self.assertEqual(os.environ.get("SAGUARO_UPDATE_REEXEC"), "1")
+        self.assertEqual(len(execs), 1)
+        self.assertEqual(execs[0][1:], [str(inst.root / "saguaro.py"), "--update", "--ref", "v1.0.1"])
+        with patch.object(SG, "HERE", inst.root), patch.object(SG.os, "execv", side_effect=fake_execv), \
+                patch.dict(os.environ, {"SAGUARO_UPDATE_REEXEC": "1"}):
+            rc, _, _ = self.update_said(FakeInstall(self.tmp / "again", models=("glm",)))
+        self.assertEqual((rc, len(execs)), (0, 1))                   # (once: the new version's run does not again)
+
     @staticmethod
     def update_said(inst):
         import contextlib
