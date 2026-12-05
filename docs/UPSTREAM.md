@@ -1,5 +1,11 @@
 # Staying based on upstream: how Saguaro takes Project Maya and Strata changes
 
+> **Policy change (2026-12-05): Saguaro forks from upstream Project Maya at 1.4.0.** The last wholesale intake was upstream
+> v1.1.90. From now on each upstream release is triaged (take / port / skip) and the parts that matter for Saguaro's engines and
+> hardware are ported by hand onto our own code, with the same exactness checks as our own changes; new upstream model support is
+> ported onto Saguaro's shared runtime. The history stays; the rename layer below retires with the 1.4 naming pass.
+
+
 Goal: Saguaro stays upstream Project Maya + our changes on top, with our own names (SAGUARO_*, saguaro-*, Saguaro
 branding). Every upstream release is taken in full. Intakes must stay routine: a few hours, not a rewrite.
 
