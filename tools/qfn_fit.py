@@ -81,6 +81,15 @@ def pipe_arg(seed: str = "1") -> str:
     stage's chunk times) and saves it beside the expert profile; `seed` (a measured rate, else 1: today's chunks
     evened out) plans until it has."""
     return "auto" if seed in ("", "1") else f"auto:{seed}"
+
+
+def pipe_seed(value: str) -> tuple[bool, float]:
+    """A config's --prefill-pipe value read back: (auto?, its number) - "auto" -> (True, 1.0), "auto:500" -> (True,
+    500.0), "1536" -> (False, 1536.0).  --calibrate measures against the number and writes auto:<best> back when the
+    config had auto."""
+    if value.startswith("auto"):
+        return True, float(value[5:]) if value.startswith("auto:") else 1.0
+    return False, float(value)
 # the live configs' T4 tuning env (SAGUARO_SM75_*, KQL, BF16_TC*, MMQ_*): write it only where every chosen card is
 # compute capability 7.5 - it is what makes a 4 x T4 box's cards fast, and untested elsewhere.  Since K1 the exact
 # members (SM75_PERF, SM75_STACK, SM75_Q8G, KQL, ARGMAX_ROWS_SM70, GDN_KEYHEAD) are also the ENGINE's own sm_75

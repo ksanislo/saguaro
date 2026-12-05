@@ -567,5 +567,15 @@ class Cli(unittest.TestCase):
         self.assertIn("does not fit: Qwen3.8-Flash-Next on saguaro-qfn runs on one GPU, or up to 4 equal ones", text)
 
 
+class PipeArg(unittest.TestCase):
+    def test_auto_and_its_seed_round_trip(self):
+        self.assertEqual(F.pipe_arg("1"), "auto")
+        self.assertEqual(F.pipe_arg("1536"), "auto:1536")
+        self.assertEqual(F.pipe_seed("auto"), (True, 1.0))
+        self.assertEqual(F.pipe_seed("auto:500"), (True, 500.0))
+        self.assertEqual(F.pipe_seed("6144"), (False, 6144.0))
+        self.assertEqual(F.pipe_seed(F.pipe_arg("500")), (True, 500.0))
+
+
 if __name__ == "__main__":
     unittest.main()
