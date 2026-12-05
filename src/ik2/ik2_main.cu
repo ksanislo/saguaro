@@ -42,6 +42,7 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/read_beat.hpp"
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -15101,6 +15102,8 @@ int main(int argc, char** argv) {
             std::mt19937_64 rng_g(1234);
             const bool keep_read = keep_read_on();   // (SAGUARO_IK2_KEEP_READ, READY's multi `keepread` word said it)
             bool quit = false;
+            // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the prompt-pass loop
+            maya::program::ReadBeat read_beat;
             auto slot_reset = [&](int s) {
                 bind_slot(M, s);
                 for (int vis = 0; vis < (int) M.V.size(); ++vis) {
@@ -15396,6 +15399,11 @@ int main(int argc, char** argv) {
                                     //  where it started - the reused base never counts - as DS4/MM3 print them; an
                                     //  old server reads the positional fields exactly as before, _pp_read_fields
                                     //  (serve/server.py) takes the key=value pair after them)
+                    // (PLAN-pa10: the live beat - the pass just finished is [r.p0 - n, r.p0); ms is the read's
+                    //  own running time, as PP's read_ms= says it)
+                    read_beat.beat(r.rid, (long long) (r.p0 - (size_t) r.cached),
+                                   (long long) (r.ids.size() - (size_t) r.cached), (long long) r.cached,
+                                   r.read_ms, 0.0, (long long) (r.p0 - (size_t) n), (long long) n);
                     if (last_c) prompt_done(r);
                     break;
                 }
@@ -15765,6 +15773,8 @@ int main(int argc, char** argv) {
             //  the p_ms snapshot below and - P125l review nit - the stopped read's keep snapshot alike)
             static const bool draft_snap = draft_snap_on();   // (one definition: READY's keepread word asks the same thing)
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
+            // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prompt passes
+            maya::program::ReadBeat read_beat;
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
@@ -15805,6 +15815,10 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
+                                read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
+                                               (long long) (ids.size() - (size_t) L), (long long) L,
+                                               read_ms, 0.0, (long long) p0, (long long) n);
                             }
                         }
                         big_end(g_dev[0].W, dev_cache(0), bs);
@@ -15829,6 +15843,10 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
+                                read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
+                                               (long long) (ids.size() - (size_t) L), (long long) L,
+                                               read_ms, 0.0, (long long) p0, (long long) n);
                             }
                         }
                     }

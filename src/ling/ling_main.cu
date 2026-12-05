@@ -23,6 +23,7 @@
 #include "ds4_watchdog.hpp"
 
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/read_beat.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -1386,6 +1387,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             a.cur_tok = sample_one(a, logits, cv.tokens);
             if (!emit_token(a, a.cur_tok)) finish_act(a);
         };
+        // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from read_turn's prefill callback
+        maya::program::ReadBeat read_beat;
         auto read_turn = [&](Act& a) -> int {         // 0 its turn continues, 1 the request ended, 3 GPU fault
             ConvSlot& cv = slots[(size_t) a.conv];
             if (a.cut.load() || g_sig_quit.load()) { cancel_read(a); return 1; }
@@ -1412,6 +1415,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                                     a.r.ids.size(), ms, ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0,
                                     a.reused, tot_new, ms);
                         std::fflush(stdout);
+                        // (PLAN-pa10: the live beat - this callback runs while the segment's prefill runs; the
+                        //  helper's rate limit keeps it to ~four a second per rid, the belt keeps done= from
+                        //  walking back on a repeated figure)
+                        read_beat.beat(a.r.rid, (long long) tot_new, (long long) (a.r.ids.size() - a.reused),
+                                       (long long) a.reused, ms);
                         return !(a.cut.load() || g_sig_quit.load());
                     },
                     &a.cut);
@@ -2116,6 +2124,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         bool fatal_gpu = false;
         const float* logits = nullptr;
         size_t cur_pos = reused;
+        // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prefill callback
+        maya::program::ReadBeat read_beat;
         try {
             for (size_t seg_end : cuts) {
                 const int seg_n = (int) (seg_end - cur_pos);
@@ -2134,6 +2144,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done_abs, r.ids.size(), ms,
                                     ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused, tot_new, ms);
                         std::fflush(stdout);
+                        // (PLAN-pa10: the live beat - this callback runs while the segment's prefill runs; the
+                        //  helper's rate limit keeps it to ~four a second, the belt keeps done= from walking back)
+                        read_beat.beat(0, (long long) tot_new, (long long) (r.ids.size() - reused),
+                                       (long long) reused, ms);
                         if (in.stop.load() || g_sig_quit.load()) {
                             cancelled = true;
                             return false;

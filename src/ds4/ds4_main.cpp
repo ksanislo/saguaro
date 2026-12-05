@@ -42,6 +42,7 @@
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
+#include "maya/program/read_beat.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
@@ -1573,6 +1574,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop's progress
+    // callback - prompt_piece below
+    maya::program::ReadBeat read_beat;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
@@ -1836,6 +1840,10 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         P.done + (size_t) d, total, ms, ms > 0 ? 1000.0 * (double) reread / ms : 0.0, from,
                         reread, ms);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - this callback runs while a chunk runs (about every 50 ms): the
+            //  helper's rate limit keeps it to ~four a second per rid, the belt keeps done= from walking back)
+            read_beat.beat(r.rid >= 0 ? r.rid : 0, (long long) reread, (long long) (total - from),
+                           (long long) from, ms);
         };
         m.set_progress(progress);
         // (DS4_LAST_WINDOW=1: the last token in a window of its own after the checkpoint, as before - for A/B runs)

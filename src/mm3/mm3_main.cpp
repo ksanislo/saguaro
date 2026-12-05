@@ -71,6 +71,7 @@
 #include "mm3_vision.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
+#include "maya/program/read_beat.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 #if defined(_WIN32)
@@ -848,6 +849,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         return e == nullptr || std::atoi(e) != 0;
     }();
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop's pp_line below
+    maya::program::ReadBeat read_beat;
     // (parity audit, shared/server gap: READY says its own `keepread` - P124j's keep of a STOPped read has no switch
     //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
     //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
@@ -989,6 +992,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from, done - from, ms);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - done= is the new tokens finished from the reused base; the whole
+            //  (pipelined) path's chunks land here as they finish, the helper rate-limits them)
+            read_beat.beat(0, (long long) (done - from), (long long) (r.ids.size() - from), (long long) from, ms);
         };
         for (size_t a = from; a < r.ids.size();) {
             const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) C, r.ids.size() - a));
@@ -1336,6 +1342,8 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             SlotStore::note(m.state_refusal());
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop below
+    maya::program::ReadBeat read_beat;
     // (the same words as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
     //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
     //  prompt takes the sequence whose tokens it extends the most) - P124j - and `pause` says the server's fair
@@ -1771,6 +1779,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             std::printf("PP %d %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", g.rid, a, ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2, a - bfrom2, ms);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - the chunk just finished is [a - T, a))
+            read_beat.beat(g.rid, (long long) (a - bfrom2), (long long) (ids.size() - bfrom2), (long long) bfrom2,
+                           ms, 0.0, (long long) (a - (size_t) T), (long long) T);
             // (P124j: the STOP is taken after the LAST chunk too - before, `last` broke to decode first;
             //  the cancel path below keeps what this request read)
             if (in.stop.load() || in.stopped(g.rid)) {
