@@ -1,128 +1,111 @@
-# D6 fix report - REVIEW-RESULT.md (verdict FIX-FIRST) findings, fixed
+# U2 fix report - REVIEW-RESULT.md (verdict FIX-FIRST) findings, fixed
 
-Scope: the fix round on `docs/FEATURES.md` / `REPORT-d6-feature-matrix.md` ordered by REVIEW-RESULT.md against
-PLAN-d6-feature-matrix.md. Three content commits (one per fix section, the plan's "commit per section" convention -
-see NIT 8 below) plus this report. No GPU work, nothing outside the worktree read or written, `serve/qfn_engine.py`
-untouched (the diff is docs-only, so the generator owes nothing).
+Scope: the fix round on this branch (`saguaro/q1-u2-setup-parity-mangonel`, from the review's HEAD `13daa146d`)
+ordered by REVIEW-RESULT.md against PLAN-u2-setup-parity-mangonel.md and REPORT-u2-setup-parity-mangonel.md.
+One commit per finding - MEDIUM 1, LOW 2, NIT 3, NIT 4 - plus this report. No GPU work, nothing outside the
+worktree read, written or listed, `serve/qfn_engine.py` and its source/generator untouched (no engine code changed,
+so the extractor owes nothing; `serve/server.py` is the main server's own source, not the generated file). Tests
+ran one module at a time under `TMPDIR=scratch/tmp` with `/opt/llm/saguaro/.venv/bin/python`. Every finding in the
+review is fixed; none left as "why not".
 
 ## Findings -> what changed
 
-### HIGH 1 - the a4 fold-in was skipped on a false premise - FIXED (commit `28b64d9c6`)
+### MEDIUM 1 - the env-drop sweep missed `set_up_qwen4_compiled_metal` - FIXED (commit `01b1293d4`)
 
-The report was in this repo the whole time: `git reflog show saguaro/q1-a4-checklist-audit` confirms the branch was
-created here 2026-12-04 12:57:08, the report committed at `2ac594512` (16:19:21) and reviewed at `7ff1ba8d3`
-(16:29:37) - all before this round's first D6 commit (`576f1cf21`, 17:31:17). Changed:
+- `saguaro.py`: the writer's env merge converted from the plain dict unpack (`**keep, **parse_env(a.env)`, the one
+  `parse_env` consumer left) to `merge_env({"SAGUARO_METAL_STREAM": ...}, {...arena...}, keep,
+  parse_env(a.env))` - the review's bounded fix, the same layers in the same order, so the written config is
+  byte-identical when no empty value is given and `ENV_DROP` never reaches `json.dumps` (the crash: any `--env
+  KEY=` on Mac's primary Qwen4 path, a regression against base which wrote `KEY=""` there).
+- The `ok()` line the review says to check: `env['SAGUARO_METAL_ARENA_GB']` -> `env.get('SAGUARO_METAL_ARENA_GB')`,
+  exactly as the sibling metal writer's line does (`saguaro.py:10991`'s `set_up_qfn_metal`). A dropped arena key now
+  logs `None` in that line instead of raising (with `merge_env` the key is gone, so the old subscript would have
+  become a `KeyError`; the unfixed unpack formatted the sentinel).
+- Verified the sweep is now complete: every `parse_env` call site in `saguaro.py` resolves through `merge_env`
+  (grepped all 15; the GLM `write_config`'s bare `env = parse_env(a.env)` at :4651 folds through `merge_env` at
+  :4694-4695).
+- Test: `tools/test_setup_qwen4.py`'s `test_compiled_path_env_drop` (the `EnvDrop`-style drop test the review asks
+  for, in the named module): the streaming path (UD-Q4_K_XL at 131072, so the arena layer and the `ok()` line run)
+  with the arena key the setup's own layer carries, a `keep` (config-before) key and a key that exists nowhere all
+  dropped, the neighbours kept, no sentinel in the written env; and the same write with no `--env` keeps the
+  config-before env merged as before. `compiled_cfg` grew a `cli_env` parameter for the setup's own `--env` (its
+  `env` parameter is the process environment; no existing caller passes either, checked).
+- `REPORT-u2`'s completeness sentence (:92-94) corrected in the same commit, as the review directs: "the three
+  metal writers" -> "the four metal-family writers", the fourth (`set_up_qwen4_compiled_metal`) named, the miss and
+  its test noted.
 
-- **The two "had not landed" sentences corrected** to say what actually happened: docs/FEATURES.md's Dropped-work
-  intro now names the report, its commit and branch and says its gaps are items 2-9; REPORT-d6-feature-matrix.md's
-  a4 bullet is rewritten as a correction citing the reflog timeline and `git show` route.
-- **Matrix cells folded in from a4's code audit, each citing a4's file:lines.** The cells the review names:
-  several reads in flight (GLM no, MM3 no, IK2 partial, DS4's deque added), restores (QFN yes, GLM/DS4/MM3/IK2 no -
-  MM3's cell answered the park half), Park in RAM (GLM/DS4/IK2 partial, MM3 no - ParkPool is staging RAM for the
-  file writes), folder caps (all five no), pictures in saves (GLM/DS4 yes, MM3 no, IK2 partial), chunk sizing
-  (MM3 partial, IK2 partial). Plus every other `?` cell a4 answers for the five audited engines, so the fold-in is
-  complete rather than minimal: live read rate (GLM yes, S2.7), read beside decode (GLM/MM3/IK2 yes, S2.5),
-  MMQ (GLM yes, MM3/IK2 n/a, S4.2), batch decode (GLM 1-8, S4.4), conversations pipelined (GLM yes, IK2 no,
-  S4.3), head split (GLM yes, MM3 no, S4.3), MTP (DS4 yes, S4.3), prompt lookup (MM3 solo-path yes, IK2's CUDA
-  suffix drafter added, S4.3), elastic context (IK2 one-GPU yes, S4.1).
-- **The QFN reference section gains its missing restore-thread bullet** (the review noted it never mentioned it):
-  the dedicated admission-restore thread + the session preloader, with a4 S3.1's file:lines.
-- **The `?` list shrank** by every entry a4 answered, with a note naming the audit and what remains unsure.
-- **Dropped work**: a4's eight ranked gaps (by hurt to 100K+ agent fleets) are items 2-9 - read queue + give-way
-  first, serve-thread restores, per-layer syncs, MM3's missing RAM tier + picture saves, folder caps, fixed
-  chunk/budget defaults, IK2's identity, the cap of 8 - plus item 24 for a4's flagged IK2 `check_parallel` /
-  `PARALLEL_FAMILIES` inconsistency. The old items renumbered 10-26 and every cross-reference updated (item 16's
-  "as 7" -> "as 15", the Qwen4-vs-QFN summary's (3)/(4)/(6)/(8)/(12)/(13-15) -> (11)/(12)/(14)/(16)/(20)/(21-23)).
+### LOW 2 - the start's wiring exercised by no test; the report overclaims - FIXED (commit `9d3a9f3b1`)
 
-### HIGH 2 - the give-way row overclaimed MiniMax (PAUSE-wire commits for a BYIELD answer) - FIXED (commit `7bacf9770`)
+- The review's two options were "a test that drives the server's savings block (or extracts it into a helper)".
+  Extracted: `serve/server.py`'s `main()` block (`ledger_path` -> `migrate` -> `Ledger(..., entry_key(...), ...)`)
+  is now `serve/savings.py`'s `open_ledger(config, model, quant, names, supervised, cfg_value)` - the same calls in
+  the same order (`migrate` before the `Ledger` and before `saved_live`, so the moved cache and switch are what the
+  start reads; `live_enabled(cfg_value, saved)`; `SAGUARO_SAVINGS_PATH` "off" -> `path` None -> `migrate` nothing,
+  an in-memory `Ledger`, as before). `main()` calls it with the same arguments. Driving `main()` itself in a test
+  would mean booting the whole server start (args, engine selection, threads); the helper makes the one shipped
+  block a unit, which is what the review asks to pin.
+- Test: `serve/test_savings.py`'s `OneLedgerPerInstall.test_the_starts_wiring_migrates_then_reads` drives
+  `open_ledger` itself: a `configs/` ledger folds in before the `Ledger` reads (totals, earliest `since`, the page's
+  name fields), the entry is `entry_key(model, quant)` in the install's `var/state/token-savings.json`, and the
+  moved `openrouter-prices.json` cache plus the saved `live_prices` switch are what the start gets (a fresh cache:
+  no fetch thread, no network - pinned by `led.book.thread is None`).
+- `REPORT-u2:142` corrected: `serve.test_server` builds `Ledger`s directly and does not cover the wiring;
+  `open_ledger`'s test does. (`serve.test_server` re-run after the refactor: 222 OK - the call site's behaviour is
+  unchanged, only its shape.)
 
-The row is split into its two features, as the review orders:
+### NIT 3 - `migrate` leaves the old live-prices cache behind on a collision - FIXED (commit `8cf40bf5b`)
 
-- **"Give-way of a read - a short request overtakes a long one (BYIELD)"** now carries a4 S2.6's code answers:
-  QFN yes (`SAGUARO_READ_YIELD` + engine-side `BYIELD <slot>`, generate.cpp:14202/:17570-17577, driver cuts),
-  Qwen4 yes (`e4ba02106`), DS4 yes (`Model::set_yield`, ds4_main.cpp:2283-2286/:2617-2624 - a4's yes, not the
-  PAUSE wire), **MM3 no** (a GEN during a long read waits for the whole `admit`, mm3_main.cpp:1854-1868), GLM no,
-  IK2 no, Hy4/Ling `?`.
-- **"Fair pause of a read (PAUSE)"** keeps the pause-wire citations where they belong: QFN layer pause `56755db44`,
-  DS4 `7dc8bf368`, MM3 `8a9667adf` ("fair slices cut with PAUSE, not a bare STOP"), Ling `6d8409024`; Qwen4/GLM/
-  Hy4/IK2 `?`.
-- The `?` list follows the split: give-way answered for GLM/MM3/IK2, "fair pause" the new `?` entry for
-  GLM/Qwen4/Hy4/Inkling (Ling's "give-way beyond the pause" simplified to "give-way" - its pause cell is yes).
+- Cheap, and the plan's "live-prices files ... move the same way" then holds on both paths: when the new location
+  already has its own `openrouter-prices.json`, the old cache is kept as `*.migrated` in place (a small `_archive`
+  helper, which NIT 4 reuses) instead of being left beside the migrated ledger; the new file's own cache is
+  untouched. `migrate`'s docstring says so.
+- Test: `OneLedgerPerInstall.test_a_colliding_live_cache_is_kept_as_migrated` (old cache kept as `.migrated`, new
+  cache byte-identical, the ledger itself migrates as always).
 
-### MEDIUM 3 - the Park-in-RAM row overclaimed MiniMax - FIXED (commit `28b64d9c6`)
+### NIT 4 - a reappearing ledger silently replaces the earlier `.migrated` - FIXED (commit `87936e899`)
 
-MM3's cell now reads **no** with a4 S3.2's citation (no RAM-resident conversation tier; ParkPool `de65fc09e` is
-staging RAM for the file writes only, budget `min(kv_host_bytes/4, ram_avail()/2)`, mm3_main.cpp:560-577 - the
-commit's own message agrees). GLM and DS4 `?` -> partial (fixed env caps, off by default), Inkling yes -> partial
-(on by default but a fixed `SAGUARO_IK2_KEEP_GB` budget, not free RAM). QFN's yes stands (a4 confirms).
+- Cheap once NIT 3's `_archive` exists: the ledger rename goes through the same helper, so an archive already there
+  survives - a `token-savings.json` reappearing at a migrated path (restored from a backup, re-created by an older
+  server) is kept under a numbered suffix (`.migrated.1`, `.migrated.2`, ...) instead of overwriting the earlier
+  archive copy. The plan's "keep the old file as .migrated" implies an archive that survives; the review's own
+  note (counts safe, archive copy lost) is why this was worth the six lines rather than a note-only answer.
+- Test: `OneLedgerPerInstall.test_an_existing_archive_survives` (the earlier archive byte-identical, the numbered
+  copy holds the reappearing file's original content, and the fold still happened).
 
-### MEDIUM 4 - the Restores row: a4's answers, and MM3's cell answered the wrong half - FIXED (commit `28b64d9c6`)
+## Tests (the plan's modules, one at a time, TMPDIR=scratch/tmp, no GPU)
 
-QFN `?` -> **yes** (dedicated restore thread generate.cpp:19123-19172 + the session preloader, session_dir.cpp:
-531-563) and the QFN reference section gained the matching bullet; GLM/DS4/IK2 `?` -> **no** (synchronous
-`slot_load` / unpark, a4 S3.1's file:lines); MM3's "yes parks off the serve thread `02a9bf7d3`" -> **no** - the
-park side is off-thread, but `slots.load` is synchronous inside `admit` (mm3_main.cpp:1707), which is what the row
-asks.
+| module | result | when |
+|---|---|---|
+| `tools.test_setup_qwen4` | **87 OK** (86 + `test_compiled_path_env_drop`) | after MEDIUM 1 |
+| `serve.test_savings` | **50 OK** after LOW 2, **51** after NIT 3, **52** after NIT 4 (three new tests) | after each |
+| `serve.test_server` | **222 OK** | after the LOW 2 commit (server.py's refactor) |
 
-### LOW 5 - four cited hashes with the wrong last character - FIXED (commit `e3ad05493`)
-
-`abdf593ba`->`abdf593b2`, `38d3cb931`->`38d3cb932`, `6250d9160`->`6250d916a`, `0322d362c`->`0322d362e`. All four
-corrected hashes re-verified with `git cat-file -e` and their subjects re-read (they match the cells); the four
-typos do not resolve, as the review found.
-
-### LOW 6 - Dropped-work item 12's prefill_plan path - FIXED (commit `e3ad05493`, item is 20 after renumbering)
-
-Now cites `engines/qfn/include/strata/program/prefill_plan.hpp` + `engines/qfn/tests/program/prefill_plan_test.cpp`
-(both verified present). The bare-filename cite at docs/FEATURES.md:48 was left as the review allows.
-
-### NIT 7 - the MiniMax chunk-sizing cell answered a narrower question than its row - FIXED (commit `28b64d9c6`)
-
-MM3 `yes --chunk + prefill calibration` -> **partial**: the calibration tunes, it does not size against free VRAM -
-default chunk 1024 (mm3_model.hpp:29-30), `plan_memory` never sizes the chunk (mm3_model.cu:2351-2354), no
-load-time free-VRAM scan (a4 S2.1). The Inkling cell on the same row got the same treatment (`--chunk auto`
-exists but is not the default, a4 S2.1).
-
-### NIT 8 - "five commits, one per plan step" vs the plan's "commit per section" - NOTED, convention kept
-
-No change to the old report's wording (it is the historical record of that round; the review says "noted only so
-the fold-in round keeps one convention"). This fix round keeps **one** convention: one commit per fix section -
-`28b64d9c6` (the a4 fold-in), `7bacf9770` (the give-way split), `e3ad05493` (hashes + path), then this report.
-
-## Consequential fixes beyond the review's bounded list
-
-- **REPORT-d6-feature-matrix.md:78** ("Dropped work item 17"): the renumbering made this live pointer stale
-  (verification debt is now item 26); it now says "(Dropped work item 17 - item 26 after the fix round's a4
-  fold-in renumbering)". The historical "17 ranked gaps" line at REPORT:25 describes commit `2f288e5c0` as it was
-  and was left alone.
-- **Fold-in scope**: the review's bounded list names the cells of findings 1-4 and 7; the fold-in also answers the
-  remaining `?` cells a4 covers for GLM/DS4/QFN/IK2/MM3 (listed under HIGH 1), because leaving a4's clear answers
-  as `?` while citing a4 everywhere else would be incoherent and the `?` list would not shrink. Every added cell
-  cites a4's file:lines and is listed above so a reviewer can check exactly what moved.
-- **REPORT-d6's open question** ("re-estimate the Dropped work hours against the a4 audit when REPORT-a4.md
-  lands") is now answered by items 2-9's estimates; the question text is historical and was left as written.
-
-## Tests
-
-- `python -m unittest tools.test_readme_models` - the plan's named module - re-run after the fixes: **OK (1
-  test)**. Docs-only task; no other module is named or owed.
+No other module is owed by this diff: MEDIUM 1 touches only `set_up_qwen4_compiled_metal` (its writer's module,
+`tools.test_setup_qwen4`), LOW 2 the server's savings block (`serve.test_savings` + `serve.test_server`), the nits
+only `migrate()` - and no test module outside `serve/test_savings.py` calls `migrate`/`open_ledger` (grepped
+`serve/test_server.py`, `serve/test_priority.py`, `tools/`), so `serve.test_server`'s 222 stand across the two nit
+commits. `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and `tools/saguaro/extract_qfn_engine.py` are absent
+from the diff - nothing re-extracted.
 
 ## GPU / manager
 
-- **No GPU work was done and none is owed by this diff** - docs only, one CPU test module run. No CUDA/HIP test
-  binaries, no engine runs, no `nvidia-smi`, no path outside the worktree read or written; scratch files only in
-  `scratch/` (the a4 copy the review left at `scratch/a4-report.md` was used as the fold-in source, cross-checked
-  against `git show saguaro/q1-a4-checklist-audit:REPORT-a4-checklist-audit.md` and the code at the cited lines).
-- **GPU tests left to the manager** (none owed by this docs-only fix round): the card list is unchanged - Dropped
-  work item 26 (Ling past 262144, MiniMax past 256K end to end, Hy4 pictures on T4s, Volta sm_70 confirmation,
-  the Pascal twins via `tools/card_tests/p40_sweep.sh`) plus a4's own nine card tests (read-queue waits, per-layer
-  sync cost, decode-during-read speed, restore stall, uneven splits, strata head split, IK2 multi-GPU, the
-  saves_check-style suites, picture conversations).
+- **No GPU work was done and none is owed by this diff**: MEDIUM 1 is the setup's Mac config writer (CPU logic,
+  tested with the engine build mocked), LOW 2 and the nits are server-start CPU logic. No CUDA/HIP test binaries,
+  no engine runs, no `nvidia-smi` load; nothing outside the worktree read, written or listed; scratch files only
+  under `scratch/`.
+- **GPU tests left to the manager** - the list stands unchanged from the report's section 5 / the review's: one
+  start + short prompt + stop per generated config on the T4 box, and the ledger migration's real-data rehearsal
+  (the `[saguaro] savings: ... folded into ...` line, the `*.migrated` renames, the Saved total surviving the
+  move). This round adds no card run and removes none.
 
 ## Commits
 
-- `28b64d9c6` - the a4 fold-in (HIGH 1, MEDIUM 3, MEDIUM 4, NIT 7): cells + QFN restore bullet + `?` list +
-  Dropped work items 2-9/24 + renumbering + the two "had not landed" corrections.
-- `7bacf9770` - the give-way / fair-pause row split (HIGH 2) + the `?` list follow-through.
-- `e3ad05493` - the four hash fixes (LOW 5) + the prefill_plan path (LOW 6).
-- this report (added `-f` past the shared `FIX-REPORT.md` exclude at the shared `.git/info/exclude:43`, the house
-  way).
+- `01b1293d4` - MEDIUM 1: the compiled Mac Qwen4 writer converted to `merge_env` + the `ok()` line's `env.get` +
+  `test_compiled_path_env_drop` + the report's completeness sentence.
+- `9d3a9f3b1` - LOW 2: `savings.open_ledger` (the start's wiring extracted verbatim), `main()` calls it,
+  `test_the_starts_wiring_migrates_then_reads`, `REPORT-u2:142` corrected.
+- `8cf40bf5b` - NIT 3: the colliding live-prices cache kept as `*.migrated` (`_archive`), its test.
+- `87936e899` - NIT 4: the ledger rename through `_archive` (an existing archive survives), its test.
+- this report - replaces the D6 round's `FIX-REPORT.md` at the same path (the house convention: each round's report
+  commits here; the D6 report remains in history at `bc41a5caa`). Each commit stages only its named files; no
+  Co-Authored-By / Assisted-by / Claude-Session / Generated-with trailers.
