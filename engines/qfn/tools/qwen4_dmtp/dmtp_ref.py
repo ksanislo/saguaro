@@ -292,10 +292,12 @@ MAGIC = 0x444D5450
 
 
 def read_dump(path):
-    """dump_dmtp_taps.cpp: header, tokens, taps, (h_MTP, MTP argmax)."""
+    """dump_dmtp_taps.cpp: header (magic, n, n_prompt, n_embd, ntap, has_mtp), tokens[n], taps[n][ntap * N], (h_MTP[n][N], MTP argmax[n]);
+    row p of the MTP pair is (h_{p-1}, x_p): its argmax predicts x_{p+1}."""
     with open(path, "rb") as f:
-        magic, n, n_prompt, N, nt, has_mtp, n_taps = struct.unpack("<7i", f.read(28))
+        magic, n, n_prompt, N, nt, has_mtp = struct.unpack("<6i", f.read(24))
         assert magic == MAGIC, hex(magic)
+        n_taps = n   # every row has its taps (the tool decodes one more greedy step, not stored)
         toks = np.frombuffer(f.read(4 * n), np.int32)
         taps = np.frombuffer(f.read(4 * n_taps * nt * N), np.float32).reshape(n_taps, nt * N)
         hm = am = None
@@ -314,7 +316,8 @@ def main():
     n_prompt, toks, taps, hm, am = read_dump(dump)
     assert hm is not None, "the dump has no MTP rows"
     embed, head = target()
-    D = DMTP(ddir, embed, head, score_start=int(os.environ["SCORE_START"]) if "SCORE_START" in os.environ else None)
+    D = DMTP(ddir, embed, head, score_start=int(os.environ["SCORE_START"]) if "SCORE_START" in os.environ else None,
+             emulate=os.environ.get("EMULATE") == "1", full_window=int(os.environ["FULL_WINDOW"]) if "FULL_WINDOW" in os.environ else None)
     if mode == "accept":
         # anchor A = toks[s] at s (context taps 0 .. s-1); T1 = the MTP's pick for s+1 from (h_{s-1}, A); accepted = the
         # proposals equal to the greedy continuation toks[s+1 ..], in order; tokens per verify step = accepted + 1
