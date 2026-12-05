@@ -3637,8 +3637,9 @@ def do_update(a) -> int:
         vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
-            vbackup = vexe.with_name(vexe.name + ".update-prev")   # failed build must leave it in place too)
-            shutil.copy2(vexe, vbackup)
+            vbackup = vexe.with_name(vexe.name + ".update-prev")   #  failed build must leave it in place too; a
+            vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
+            shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
         say(f"{p.name}: checking the engine ...")
         phase, broken = "engine", False
         try:
