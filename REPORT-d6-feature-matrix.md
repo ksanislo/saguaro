@@ -55,8 +55,13 @@ one per plan step, named files only, no trailers.
   (`T4_ENV`, `T4_ONLY_ENV`, `GENERIC_ENV`, `PASCAL_ENV`, `SPLIT_ENV`, `TOPOLOGY_ENV` - "the live configs' T4
   tuning env", lines 85-134) and `saguaro.py`'s `write_config_qfn` (line 9313), and every arg/env key those write
   is covered in the QFN section; the deviation is stated in FEATURES.md's sources note so a reader knows.
-- **REPORT-a4.md had not landed** (not in the worktree, not in `git log --all`) when this was written - nothing to
-  fold in; the Dropped work section says so and asks for its code-level findings to be merged when it does.
+- **REPORT-a4.md - corrected in the fix round.** This bullet originally claimed the a4 report "had not landed (not
+  in the worktree, not in `git log --all`)". False: `git reflog show saguaro/q1-a4-checklist-audit` shows the report
+  committed at `2ac594512` (2026-12-04 16:19:21) and reviewed at `7ff1ba8d3` (16:29:37), both before this round's
+  first commit (`576f1cf21`, 17:31:17); `git log --all` lists it from 16:19 on, and it reads in-worktree with
+  `git show saguaro/q1-a4-checklist-audit:REPORT-a4-checklist-audit.md`. The fix round folds it in: the matrix
+  cells, the `?` list and the Dropped work ranking (items 2-9 are a4's ranked gaps; the old items renumbered) -
+  see FIX-REPORT.md.
 - **docs/PERF-LEDGER.md does not exist** in this tree (the plan said "if present"); noted in FEATURES.md's intro.
 - **`?` cells are honest gaps in the citation base**, not unknown features: the engines' older histories live in
   the upstream Project Maya/Strata CHANGELOG sections (v1.0.0-v1.1.90) and in code comments; the `?` list at the

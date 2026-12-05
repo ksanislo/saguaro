@@ -198,6 +198,11 @@ this section is the feature list — every feature, switch and behaviour, how it
   checkpoints) `62200d92d`; a park adopts its turn save's running-state copy instead of copying the same bytes
   `175e4a8f1`, `b3166e0ff`; park/restore waits only for its own bytes `6c856de6c` (P125k, wait-set tests `4cdf20c9a`);
   the park's lost seconds are timed `0c8d5a6f6`.
+- **Restores never stall the others** — the admission restore runs on a dedicated thread (`jp->setup =
+  std::thread(...)`, `engines/qfn/src/program/generate.cpp:19123-19172`: a restore waits for the devices, which may
+  be reading another admission's piece) and a background preloader warms sessions (`--session-dir-preload`,
+  `SessionDir::preload_loop`, `engines/qfn/src/core/session_dir.cpp:127`, `:531-563`) — the only engine whose
+  restore never stops the serve loop (a4 S3.1).
 - **Disk ordering** — with a session folder a parked conversation never leaves RAM before its file is COMPLETE
   `5f91ad6bb` (P125y c3); a spill or turn save whose RAM preflight refuses writes the deepest checkpoint alone and
   logs one line (SETTINGS.md `SAGUARO_CKPT_SPREAD` row).
@@ -412,30 +417,30 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 
 | Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
 |---|---|---|---|---|---|---|---|---|
-| **[contract]** Chunked reads, auto chunk sizing | yes `--prefill auto`, SETTINGS | yes `--chunk`/auto, SETTINGS | yes auto prefill retried against the measured pool `42dba3eab` | yes 4K chunks default multi-GPU (v1.1.48), `--prefill-chunk` | yes `--chunk` + prefill calibration, SETTINGS | yes chunked prompts (CHANGELOG 2026-11-21) | yes `--chunk 2048`/`8192` (CHANGELOG 2026-11-22) | yes chunks keep their expanded keys between them `253fdaec7` |
+| **[contract]** Chunked reads, auto chunk sizing | yes `--prefill auto`, SETTINGS | yes `--chunk`/auto, SETTINGS | yes auto prefill retried against the measured pool `42dba3eab` | yes 4K chunks default multi-GPU (v1.1.48), `--prefill-chunk` | partial — `--chunk` + offline calibration tune the chunk, but nothing sizes it against free VRAM: default 1024, `plan_memory` never sizes the chunk (a4 S2.1: `src/mm3/mm3_model.hpp:29-30`, `src/mm3/mm3_model.cu:2351-2354`) | yes chunked prompts (CHANGELOG 2026-11-21) | partial — `--chunk auto` takes the largest of 8192/4096 that keeps every expert in VRAM, but the default is a fixed 2048 (a4 S2.1: `src/ik2/ik2_main.cu:11327`, `:12023-12050`) | yes chunks keep their expanded keys between them `253fdaec7` |
 | **[contract]** Equal chunks, no short tail | yes `3be55513a` (PF1) | no | no | no | no | no | no | no |
-| **[contract]** Live read rate (RHB/PP lines) | yes `8477e8189` + `a07c6ed53` + `2982523b4` | yes "the read rate shows live" (1.2.14) | ? | yes PP `new_read=`/`read_ms=` `4e1014576` | yes `fc002158f` | yes `0825e2e63` | yes PP lines with the live bar `8fa8a1cb0` | ? |
-| **[contract]** Several reads in flight | yes `SAGUARO_SLOT_ADMIT_MULTI`, SETTINGS | yes decode twins read beside `SAGUARO_Q36_READ_BESIDE` (1.2.16) | ? | yes `READ_ORDER=arrival` keeps writing while a prompt reads (v1.1.48) | ? | no — one conversation at a time (HY4-FLASH.md Limits) | ? | partial — `--parallel` interleaves one conversation at a time (LING.md §8) |
-| **[contract]** Read beside decode | yes slot admit `SAGUARO_SLOT_ADMIT`, SETTINGS | yes decode twins, 1.2.16 (`SAGUARO_Q36_READ_BESIDE`) | ? | partial — `READ_ORDER=arrival` (v1.1.48) | ? | no — one conversation (Limits) | ? | partial — one GPU only, interleaved (LING.md §8) |
+| **[contract]** Live read rate (RHB/PP lines) | yes `8477e8189` + `a07c6ed53` + `2982523b4` | yes "the read rate shows live" (1.2.14) | yes PP `new_read=`/`read_ms=` lines (a4 S2.7: `src/program/generate.cpp:3547-3554`) | yes PP `new_read=`/`read_ms=` `4e1014576` | yes `fc002158f` | yes `0825e2e63` | yes PP lines with the live bar `8fa8a1cb0` | ? |
+| **[contract]** Several reads in flight | yes `SAGUARO_SLOT_ADMIT_MULTI`, SETTINGS | yes decode twins read beside `SAGUARO_Q36_READ_BESIDE` (1.2.16) | no — one Reader; the others wait in `pending` (a4 S2.4: `src/program/generate.cpp:2863-2868`, `:3727-3731`) | yes `READ_ORDER=arrival` keeps writing while a prompt reads (v1.1.48); the readers take turns on a `read_line` deque (a4 S2.4: `src/ds4/ds4_main.cpp:2279-2286`) | no — `admit` reads the whole prompt inline on the serve loop; one read progresses at a time (a4 S2.4: `src/mm3/mm3_main.cpp:1628-1720`, `:1854-1868`) | no — one conversation at a time (HY4-FLASH.md Limits) | partial — one read pass per turn, FIFO among readers (a4 S2.4: `src/ik2/ik2_main.cu:15068-15070`) | partial — `--parallel` interleaves one conversation at a time (LING.md §8) |
+| **[contract]** Read beside decode | yes slot admit `SAGUARO_SLOT_ADMIT`, SETTINGS | yes decode twins, 1.2.16 (`SAGUARO_Q36_READ_BESIDE`) | yes — the Reader thread plus `SAGUARO_GLM_PREFILL_INTERLEAVE` (a4 S2.5: `src/program/generate.cpp:1257-1264`, `:2863+`) | partial — `READ_ORDER=arrival` (v1.1.48) | yes (nuance) — decode steps interleave between the read's chunks (`gap_ms`); picture prompts are not interleaved (a4 S2.5: `src/mm3/mm3_main.cpp:1321-1323`, `:1752`, `:1769-1787`) | no — one conversation (Limits) | yes — each turn runs one read pass and every writing conversation's token in one step (a4 S2.5: `src/ik2/ik2_main.cu:15068-15070`) | partial — one GPU only, interleaved (LING.md §8) |
 | **[contract]** Give-way / fair pause of a read | yes layer pause `56755db44` + read yield, SETTINGS | yes a read that gave way leaves no second copy `e4ba02106`; `BESIDE_SHARE` limits the twins (1.2.16) | ? | yes the announced pause is real `7dc8bf368` | yes fair slices cut with PAUSE `8a9667adf` | ? | ? | yes the announced pause is real `6d8409024` (L2) |
 | **[contract]** A stopped read keeps what it read | yes G10 `b6c8946d1` + P125x `a6dd3a7ec` | ? | ? | yes deepest stored state stays live `70464b721`, `2879c3ef6` | yes `READY` announces keepread `87b7f2fce` | yes `87b7f2fce` | yes `87b7f2fce` | ? |
 | **[contract]** CPU lane / RAM tier | yes `--pcie-frac`, pool workers, SETTINGS | yes `--cpu-threads`/`--pool-workers`, SETTINGS | yes shared CPU-lane pool left unpinned when tight `abdf593ba` | yes smaller CPU-lane jobs `a86309ca7`, ordered affinity `38b94bde8` | yes `--cpu-threads`, SETTINGS | yes CPU lane (HY4_SUM_PER, SETTINGS-adjacent docs) | yes AVX-only CPU rows (v1.1.74 section) | yes CPU lane `0962546bb` |
 | **[model]** Tensor-core prompt attention | yes `SAGUARO_ATTN_V3`, `SAGUARO_BF16_TC`, SETTINGS | ? | yes wmma2 MLA prompt attention, MFMA wave64 twin on CDNA `d4b8712b5` | yes RDNA2 FP16-in/out prompts `eb46e8987` | yes `SAGUARO_MM3_ATTN_WIDE`/`_MSA_WIDE`, SETTINGS | yes 3D matrix heads in one GEMV on AMD `e7d2a4d03` | yes fused attention on Turing (one-tile form, CHANGELOG 2026-11-23) | ? |
-| **[model]** MMQ int8 prompt kernels | yes `SAGUARO_MMQ_KQ` (+`_DIRECT`/`_KTAIL`/`_SWIGLU_Q8`), SETTINGS | yes `SAGUARO_Q36_MMQ_SYNC`, SETTINGS | ? | yes expert MMQ incl. IQ1_S `c7180b32d` | ? | yes (HIP scratch row table pad `5d4e62ef2`) | ? | ? |
+| **[model]** MMQ int8 prompt kernels | yes `SAGUARO_MMQ_KQ` (+`_DIRECT`/`_KTAIL`/`_SWIGLU_Q8`), SETTINGS | yes `SAGUARO_Q36_MMQ_SYNC`, SETTINGS | yes — MMQ prompt path with the a3 row-table pad fix, IDS_PAD=512 (a4 S4.2: `include/maya/prefill/moe_mmq.hpp`) | yes expert MMQ incl. IQ1_S `c7180b32d` | n/a — excluded from the MMQ section (a4 S4.2; the latent hy4 copy stays behind `MAYA_DS4_IQ_ONLY`) | yes (HIP scratch row table pad `5d4e62ef2`) | n/a — no MMQ path (a3 cleared it, a4 S4.2) | ? |
 | **[contract]** NUMA placement of the read path | yes `SAGUARO_NUMA_PLACE`/`_POOL`, SETTINGS | ? | yes DFlash verify window on one NUMA node `f4422ff71` | yes `pr/ds4-numa-stage` merged `97ee988dd` | ? | ? | ? | ? |
 
 ### Decode
 
 | Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
 |---|---|---|---|---|---|---|---|---|
-| **[contract]** Batch decode (N chats together) | yes `--batch N`, SETTINGS | yes `--batch`, `8bdcd37be` | ? | yes `--parallel` `df2d53a4d` | yes `--parallel` 1-8, SETTINGS | no — a second request waits (Limits) | yes `--parallel` (v1.1.74 section), graph memory fixed `86bee4be0` | yes `--parallel`, ONE GPU only (LING.md §8) |
-| **[contract]** Conversations pipelined through the cards | partial — `--batch-groups G` + piped MTP, SETTINGS | yes lanes of conversations, a graph per card part `SAGUARO_Q36_PIPE` (1.2.13) | ? | ? | yes `--tp-chunk` pipeline, SETTINGS | no — single conversation | ? | no — `--parallel` refuses the split/`--tp` (LING.md §8) |
+| **[contract]** Batch decode (N chats together) | yes `--batch N`, SETTINGS | yes `--batch`, `8bdcd37be` | yes `--parallel` 1-8, enforced (a4 S4.4: `src/program/generate.cpp:5514-5517`) | yes `--parallel` `df2d53a4d` | yes `--parallel` 1-8, SETTINGS | no — a second request waits (Limits) | yes `--parallel` (v1.1.74 section), graph memory fixed `86bee4be0` | yes `--parallel`, ONE GPU only (LING.md §8) |
+| **[contract]** Conversations pipelined through the cards | partial — `--batch-groups G` + piped MTP, SETTINGS | yes lanes of conversations, a graph per card part `SAGUARO_Q36_PIPE` (1.2.13) | yes — the `multi_issue` pipelined decode, `SAGUARO_GLM_SPLIT_ROWS` (a4 S4.3: `src/program/generate.cpp:2719-2736`) | ? | yes `--tp-chunk` pipeline, SETTINGS | no — single conversation | no — `--tp` refuses `--parallel > 1`; several conversations decoding across a split is not supported (a4 S4.3: `src/ik2/ik2_main.cu:11441`, `:14801`) | no — `--parallel` refuses the split/`--tp` (LING.md §8) |
 | **[contract]** CUDA graphs for decode | yes TokenGraph (stale re-captures `0378df758`) | yes (`--no-graph` opts out), SETTINGS | yes decode layers' graphs default on NVIDIA (v1.1.75, `SAGUARO_GLM_KDA_GRAPH`) | ? | yes `SAGUARO_MM3_GRAPH`, SETTINGS | ? | yes a token's graph on the resident path `314e42d3c` | ? |
-| **[contract]** Output head split over the last cards | no | yes `SAGUARO_Q36_HEAD_SPLIT` when P2P (1.2.13, +19% at 4 chats) | ? | partial — a second PC runs the last layers + head + sampling + DSpark `f4227791f` | ? | ? | ? | ? |
-| **[contract]** Drafting: MTP (and Lamina) | yes `--mtp`/`--spec`/`--spec-min-p`, SETTINGS; in-file NextN `db2e65562` | yes `59a2ae54f`, `--draft-vocab` (1.2.13) | yes NextN split's recurrent-state backup `456a5ca02`; spec sampling `8e32deb0f`, cancel `fd6fa3281` | ? | ? | partial — MTP present but not installed: no faster on 4 T4s (Limits) | ? | yes `--mtp` `0962546bb`, works under `--tp` `d89f550cf` |
+| **[contract]** Output head split over the last cards | no | yes `SAGUARO_Q36_HEAD_SPLIT` when P2P (1.2.13, +19% at 4 chats) | yes — the head's GEMV runs in pieces across the split's parts (a4 S4.3: `src/core/glm_model.cu:1478-1615`) | partial — a second PC runs the last layers + head + sampling + DSpark `f4227791f` | no — the TP path slices the projections by head rows but the head, draft and tower sit on one member (a4 S4.3: `src/mm3/mm3_tp.cu:128`, `:304`) | ? | ? | ? |
+| **[contract]** Drafting: MTP (and Lamina) | yes `--mtp`/`--spec`/`--spec-min-p`, SETTINGS; in-file NextN `db2e65562` | yes `59a2ae54f`, `--draft-vocab` (1.2.13) | yes NextN split's recurrent-state backup `456a5ca02`; spec sampling `8e32deb0f`, cancel `fd6fa3281` | yes — MTP and DSpark batched through `step_multi`/`step_multi_spec` (a4 S4.3) | ? | partial — MTP present but not installed: no faster on 4 T4s (Limits) | ? | yes `--mtp` `0962546bb`, works under `--tp` `d89f550cf` |
 | **[contract]** Drafting: DSpark | n/a — QFN's drafters are MTP + prompt lookup (SETTINGS `--suffix-draft`) | ? | ? | yes DSpark + lookup metrics split `e0aa39358`, block spread default `fffa0250b` | yes `--dspark`/`--dspark-conf`, SETTINGS | yes on AMD, same answers as plain `8d50ceb32` | yes on the Mac: DSpark + prompt lookup, cost-picking controller (1.2.14) | ? |
 | **[model]** Drafting: DFlash2 | ? — the `"drafting"` key names it, SETTINGS | ? | yes `--dflash GGUF`, pipelined verify window on 3+ GPUs `5cd445daf`; GPU-local staging ring `2f2d9660b`; EXL3 +14%/+28% `0cacf7144` | ? | ? | no — DFly2 does not load under tensor parallel (Limits) | ? | ? |
-| **[contract]** Drafting: prompt lookup | yes `--suffix-draft` grows the window, SETTINGS | ? | ? | yes beside `DS4_DSPARK_SAMPLE=1` `54033cf50` | ? | ? | yes on the Mac (1.2.14) | ? |
+| **[contract]** Drafting: prompt lookup | yes `--suffix-draft` grows the window, SETTINGS | ? | ? | yes beside `DS4_DSPARK_SAMPLE=1` `54033cf50` | yes — the suffix (lookup) drafter on the solo path; none under `--parallel` (a4 S4.3: `src/mm3/mm3_main.cpp:405-409`, `:1326`) | ? | yes on the Mac (1.2.14); the suffix drafter also on CUDA (a4 S4.3: `src/ik2/ik2_main.cu:26-27`, `:2029-2064`) | ? |
 | **[contract]** Turbo (expert skipping) | yes live per-request `d79062341`, drop `08d672eda`, skip tiers `34bea2c04`/`99cbd9f79` | ? | yes (v1.1.50 Turbo button; smallest quants keep every expert) | yes (v1.1.50) | yes (v1.1.50) | no — no expert skipping, button hidden (CHANGELOG 2026-11-21) | no — same (CHANGELOG 2026-11-21) | ? |
 
 ### Memory
@@ -443,7 +448,7 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 | Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
 |---|---|---|---|---|---|---|---|---|
 | **[contract]** Expert cache / pool, adaptive | yes `--expert-cache auto` + profile learning, SETTINGS | yes `--expert-vram`, placement keeps hottest experts (SETTINGS) | yes elastic expert pool `2de558c44` | yes expert pool, profile covers the drafter's routes `8773a2915` | yes `--cache-gb`/`--profile`, SETTINGS | yes experts placed by learned scores (CHANGELOG 2026-11-21) | yes offload path's VRAM tier is a GPU cache `#1118` (CHANGELOG 2026-11-23) | yes disjoint VRAM experts under `--tp` `6e29814af` |
-| **[contract]** Elastic context / K/V (VMM growth) | yes `SAGUARO_KV_VRAM_ELASTIC` + elastic slots, `e758a5b07` | yes int8 K/V backed on demand through VMM `4732bd812`, default hold `627e309c5` | yes elastic default `b7c1cd03b`, works with `--kv-streaming` `7dbeff237`, ROCm VMM `2de558c44` | yes elastic KV default `4d1fba6c1`; ERNIE caches through `DS4_ELASTIC_CONV`, 1M offered `a1ddf92f8` | yes elastic index keys default `7755b9516`, host K/V in steps `caaa99287` | yes elastic K/V rows default on AMD `3cc532d49`, on HIP `f2cc3b7ee` | ? | yes elastic YaRN + elastic K/V since 1.2.8 (LING.md §8) |
+| **[contract]** Elastic context / K/V (VMM growth) | yes `SAGUARO_KV_VRAM_ELASTIC` + elastic slots, `e758a5b07` | yes int8 K/V backed on demand through VMM `4732bd812`, default hold `627e309c5` | yes elastic default `b7c1cd03b`, works with `--kv-streaming` `7dbeff237`, ROCm VMM `2de558c44` | yes elastic KV default `4d1fba6c1`; ERNIE caches through `DS4_ELASTIC_CONV`, 1M offered `a1ddf92f8` | yes elastic index keys default `7755b9516`, host K/V in steps `caaa99287` | yes elastic K/V rows default on AMD `3cc532d49`, on HIP `f2cc3b7ee` | yes — VMM-backed elastic KV chunks + `elastic_start`, one GPU; not taken on `--tp`/`--parallel`/EP (a4 S4.1: `src/ik2/ik2_plan.hpp:40-46`, `:53-152`) | yes elastic YaRN + elastic K/V since 1.2.8 (LING.md §8) |
 | **[contract]** KV streaming (host-RAM K/V + resident window) | yes `--kv-resident`, host copy grows with use `747fe1908` | yes `--kv-resident`, SETTINGS | yes latent cache on the granule arena `82851897c`; DFlash2 window + several conversations `0a7413e69` | yes compressed KV + index keys elastic `4d1fba6c1` | yes on by default `--kv-streaming`, SETTINGS | yes saves cover KV streaming + KV spill `7fdefa501` | yes INT4 KV with host streaming, opt-in (CHANGELOG 2026-11-23) | ? |
 | **[contract]** KV quant formats (int8 and lower) | yes `--kv int8\|q4_0\|k8v4`, SETTINGS | yes int8 default, `SAGUARO_Q36_KV` (SETTINGS) | yes int8 KV cache (v1.1.50 Maya-XS) | yes FP4 compressed-KV rows `c37f47324` | yes `--kv-cache int8\|fp8\|fp4`, SETTINGS | yes 8-bit rows under TP (KL 0.06, Limits) | yes `q4` (CHANGELOG 2026-11-23) | ? |
 | **[contract]** Give-way to other apps (VRAM lend) | yes `--vram-elastic`, `POST /v1/vram`, SETTINGS | no | no | no | no | no | no | no |
@@ -457,10 +462,10 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 | **[contract]** Saves to disk (session files) | yes `--session-dir`, sessionlog v3 `f275b54fb` | yes segment log + folder writer `4e9c01d33`…`9e7aba9d5` | yes slot files (version-2 slot `75792f677`) | yes kept conversations on by default `c099a8a6b` | yes M2 saves `441d8b6d6`, `990513daf`, `b27f8d2b6` | partial — off unless `HY4_SLOT_DIR` is named (Limits), `7fdefa501` | yes `SAGUARO_IK2_SLOT_DIR` (v1.1.74 section) | yes kept by default, `.lingrp` `daae526cc` (L2) |
 | **[contract]** Turn saves without parking | yes `SAGUARO_TURN_SAVE` `cd781388b` | yes turns appended `4e9c01d33` | ? | ? | ? | ? | yes snapshot at a prompt's last message (v1.1.74 section) | ? |
 | **[contract]** Restore points at turn boundaries | yes checkpoints + spread `23b686bb4`, message boundary key | yes `85c27adee`, `SAGUARO_Q36_TURN_POINT` (SETTINGS) | yes a checkpoint's restore makes the drafter forget past positions `9365eda0b` | yes keep point taken by progress `73e5666cf`, never inside a picture's span `94568bc49` | ? | ? | yes (v1.1.74 section) | yes `94da3314b` |
-| **[contract]** Park in RAM | yes `--conversation-cache-mib auto` `9e54f92e4` | yes budget from the RAM free after the load (1.2.14), `ec377b3e3` | ? | ? | yes ParkPool `de65fc09e`, parks off the serve thread `02a9bf7d3` | yes displacement save `70668444f` | yes up to four in RAM (v1.1.74 section) | ? |
-| **[contract]** Restores never stall the others | ? | yes disk restores run beside the decode windows (1.2.14, `SAGUARO_Q36_RESTORE_BESIDE`) | ? | ? | yes parks off the serve thread `02a9bf7d3` | ? | ? | ? |
-| **[contract]** Folder cap (disk-following) | ? | yes `--session-dir-gib auto` (1.2.14), `c7decdf31`, `18e85a22b` | ? | ? | ? | ? | ? | ? |
-| **[contract]** Pictures in saves | yes parked images carry the checkpoints (SETTINGS `SAGUARO_CKPT_SPREAD` row) | yes on the Mac (1.2.13), versioned file | ? | ? | ? | no — conversations with pictures are not saved (Limits) | ? | ? |
+| **[contract]** Park in RAM | yes `--conversation-cache-mib auto` `9e54f92e4` | yes budget from the RAM free after the load (1.2.14), `ec377b3e3` | partial — a RAM slot tier exists but `SAGUARO_GLM_SLOT_RAM_GB` defaults 0 (off) and is a fixed env cap, not a free-RAM budget (a4 S3.2: `src/program/generate.cpp:1394-1395`, `:1422-1424`) | partial — same shape: `SAGUARO_DS4_SLOT_RAM_GB` defaults 0 (off), fixed env cap (a4 S3.2: `src/ds4/ds4_main.cpp:913`, `:930-933`) | no — no RAM-resident conversation tier: ParkPool `de65fc09e` is staging RAM for the file writes only, budget `min(kv_host_bytes/4, ram_avail()/2)` (a4 S3.2: `src/mm3/mm3_main.cpp:560-577`) | yes displacement save `70668444f` | partial — on by default but a fixed `SAGUARO_IK2_KEEP_GB` budget, not free RAM (v1.1.74 section; a4 S3.2: `src/ik2/ik2_main.cu:14284-14321`) | ? |
+| **[contract]** Restores never stall the others | yes — the admission restore runs on a dedicated thread + a background session preloader (a4 S3.1: `engines/qfn/src/program/generate.cpp:19123-19172`, `engines/qfn/src/core/session_dir.cpp:531-563`) | yes disk restores run beside the decode windows (1.2.14, `SAGUARO_Q36_RESTORE_BESIDE`) | no — `slot_take` → `slot_load` runs synchronously on the serve loop (a4 S3.1: `src/program/generate.cpp:1717-1760`, `:3931`) | no — `slot_load` runs synchronously inside `admit` on the serve loop (a4 S3.1: `src/ds4/ds4_main.cpp:1228`, `:1663`, `:2726`) | no — `slots.load` is synchronous inside `admit` (a4 S3.1: `src/mm3/mm3_main.cpp:1707`); only the park side is off-thread (`02a9bf7d3`, `src/mm3/mm3_park.hpp`) | ? | no — the unpark is synchronous in the single-stream serve loop (a4 S3.1: `src/ik2/ik2_main.cu:14595-14700`, `:8042`) | ? |
+| **[contract]** Folder cap (disk-following) | no — `--session-dir-gib` = 64 fixed, a save-time free-disk guard, never re-priced from the disk (a4 S3.3: `engines/qfn/src/program/generate.cpp:866`, `:16985`) | yes `--session-dir-gib auto` (1.2.14), `c7decdf31`, `18e85a22b` | no — `SAGUARO_GLM_SLOT_GB` = 16 fixed with an LRU and an 8 GB free-disk guard at save time (a4 S3.3: `src/program/generate.cpp:1418`, `:1661-1665`) | no — `SAGUARO_DS4_SLOT_GB` = 16 fixed, 8 GB free guard (a4 S3.3: `src/ds4/ds4_main.cpp:910-929`, `:1097-1098`) | no — `MM3_SLOT_GB` = 64 fixed with an LRU `trim()` (a4 S3.3: `src/mm3/mm3_main.cpp:439-440`, `:539-556`) | ? | no — `SAGUARO_IK2_SLOT_GB` = 64 fixed (a4 S3.3: `src/ik2/ik2_main.cu:14287-14324`) | ? |
+| **[contract]** Pictures in saves | yes parked images carry the checkpoints (SETTINGS `SAGUARO_CKPT_SPREAD` row) | yes on the Mac (1.2.13), versioned file | yes — a slot keeps the pictures' `img_hash()` (a4 S3.5: `src/program/generate.cpp:1392-1394`, `:1727`; the tower's place in the identity not separately verified) | yes — a kept conversation holds its picture marks; `tools/ds4/slot_image_test.py` covers the image path (a4 S3.5: `src/ds4/ds4_main.cpp:24`) | no — conversations with pictures are not saved; a sequence whose held pictures are non-empty is skipped at both save points (a4 S3.5: `src/mm3/mm3_main.cpp:440-441`, `:1700`, `:1872-1874`) | no — conversations with pictures are not saved (Limits) | partial — the conversation file carries the pictures' hashes and KV snapshots, but the identity is the model's file name/size and the dimensions only (a4 S3.5: `src/ik2/ik2_main.cu:2118-2119`, `:14330-14335`) | ? |
 
 ### Several GPUs
 
@@ -535,20 +540,22 @@ From [METAL.md](METAL.md) and the release notes (1.2.13, 1.2.14):
 
 ### The "?" list (unsure — to verify against the engines' own history)
 
-GLM: live read rate; several reads in flight; read beside decode; give-way; stopped-read keep; MMQ; chunk sizing
-details; batching; lanes; head split; DS4-style DSpark; expert-parallel n/a check; VRAM line; fatal trace; crash
-page; folder cap; turn saves; park in RAM; restores-beside; pictures-in-saves; parallel default; calibration
-details; Turbo per-request shape; AVX2 floor; Pascal; Windows details; Metal context/drafting/conversation details.
+> The a4-checklist-audit (REPORT-a4-checklist-audit.md, `2ac594512` on branch `saguaro/q1-a4-checklist-audit`)
+> audited GLM / DeepSeek / QFN / Inkling / MiniMax in code against the checklist's sections 2-4; every item it
+> answers is folded into the cells above and its entry is gone from this list. What remains is unsure against
+> anything this repo cites.
 
-DeepSeek: live read rate beyond the PP pair; several reads in flight beyond `READ_ORDER=arrival`; batching details;
-lanes; CUDA graphs; MTP; DFlash2; Turbo per-request shape; KV streaming form; elastic context details; turn saves;
-park in RAM; restores-beside; folder cap; pictures-in-saves; parallel default; calibration; VRAM line; crash page;
-Monitor read_states; P2P beyond the cited commits; NUMA details; AVX2 floor; Pascal; Qwen4 HIP.
+GLM: give-way; stopped-read keep; DS4-style DSpark; expert-parallel n/a check; VRAM line; fatal trace; crash
+page; turn saves; parallel default; calibration details; Turbo per-request shape; AVX2 floor; Pascal; Windows
+details; Metal context/drafting/conversation details.
 
-MiniMax: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way beyond PAUSE;
-stopped-read keep beyond `87b7f2fce`; MTP; DFlash2; prompt lookup; Turbo per-request shape; KV streaming form;
-elastic context details; turn saves; restore points; pictures-in-saves; folder cap; parallel default; calibration
-details; VRAM line; crash page; NUMA; AVX2 floor; Pascal; Turing kernel specifics.
+DeepSeek: lanes; CUDA graphs; DFlash2; Turbo per-request shape; KV streaming form; elastic context details; turn
+saves; parallel default; calibration; VRAM line; crash page; Monitor read_states; P2P beyond the cited commits;
+NUMA details; AVX2 floor; Pascal; Qwen4 HIP.
+
+MiniMax: give-way beyond PAUSE; stopped-read keep beyond `87b7f2fce`; MTP; DFlash2; Turbo per-request shape; KV
+streaming form; elastic context details; turn saves; restore points; parallel default; VRAM line; crash page;
+NUMA; AVX2 floor; Pascal; Turing kernel specifics.
 
 Hy4: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way; stopped-read keep
 beyond `87b7f2fce`; MTP install status; DSpark form; prompt lookup; Turbo (no, by design); KV streaming form;
@@ -556,11 +563,9 @@ elastic context details; turn saves; restore points; park in RAM details; restor
 saves (no, by design); parallel default (no, by design); calibration details; VRAM line; fatal trace; crash page;
 Monitor read_states; P2P; NUMA; AVX2 floor (yes, by design); Pascal; Windows details.
 
-Inkling: live read rate beyond the PP lines; several reads in flight; read beside decode; give-way; stopped-read
-keep beyond `87b7f2fce`; MTP; DSpark on CUDA; DFlash2; prompt lookup on CUDA; Turbo (no, by design); KV streaming
-form; elastic context; turn saves; restore points; park in RAM details; restores-beside; folder cap; pictures-in-
-saves; parallel default; calibration details; VRAM line; fatal trace; crash page; Monitor read_states; Pascal;
-Windows details; Metal context/pictures/conversations.
+Inkling: stopped-read keep beyond `87b7f2fce`; MTP; DSpark on CUDA; DFlash2; Turbo (no, by design); KV streaming
+form; turn saves; restore points; parallel default; calibration details; VRAM line; fatal trace; crash page;
+Monitor read_states; Pascal; Windows details; Metal context/pictures/conversations.
 
 Ling: live read rate; several reads in flight; read beside decode; give-way beyond the pause; stopped-read keep;
 DSpark; DFlash2; prompt lookup; Turbo; KV streaming form; KV quant; elastic context details (1.2.8 rows); turn
@@ -581,8 +586,9 @@ commit; the Strata-era origins of the imported features (they ride in at `4f780f
 
 The contract rows ([contract] above) that engines lack or have partially, ranked so the worst user-visible gaps come
 first — this is the work queue. Each item: what is missing, the reference implementation to port from (engine +
-commit + file), a size estimate in hours, and the user impact. The a4-checklist-audit's REPORT-a4.md had not landed
-in this tree when this was written; fold its code-level findings in when it does.
+commit + file), a size estimate in hours, and the user impact. The a4-checklist-audit's report (REPORT-a4-
+checklist-audit.md, `2ac594512` on branch `saguaro/q1-a4-checklist-audit`) is folded in: its code audit answers the
+matrix cells above, and its gaps ranked by the hurt to 100K+ agent fleets are items 2-9 below.
 
 ### Ranked
 
@@ -590,65 +596,122 @@ in this tree when this was written; fold its code-level findings in when it does
    QFN's batch slots (`engines/qfn/src/program/generate.cpp`, `serve/qfn_engine.py` slot admission;
    `b6c8946d1` for the kept-read machinery) or DS4's `--parallel` (`src/ds4`, `df2d53a4d`). Hy4's tensor-parallel
    layout makes this the hard kind. *Estimate:* 40-80 h. *Impact:* high — every multi-user Hy4 box serialises.
-2. **Ling — `--parallel` on one GPU only, interleaved rather than batched.** It refuses the layer split and `--tp`
+2. **MM3 + GLM (+ IK2): one read at a time, and no give-way (a4 S2.4 + S2.6).** MM3 is the worst shape: `admit`
+   reads the whole prompt inline on the serve loop, so a short request that arrives mid-read waits for the entire
+   long read before its own first chunk (`src/mm3/mm3_main.cpp:1628-1720`, `:1854-1868`) — exactly the "short read
+   waits minutes behind a long one" the checklist names. GLM has a background Reader (decode keeps running) but
+   still only one read in flight and no BYIELD (`src/program/generate.cpp:2863-2868`); IK2 is FIFO among readers
+   without give-way (`src/ik2/ik2_main.cu:15068-15070`). At 100K tokens a read is minutes long. *Reference:* DS4's
+   `read_line` deque (`src/ds4/ds4_main.cpp:2279-2286`) + `Model::set_yield` (`:2283-2286`, `:2617-2624`) and QFN's
+   batch reads (`engines/qfn/src/program/generate.cpp:18678-18700`) + engine-side BYIELD (`:14202`,
+   `:17570-17577`). *Estimate:* MM3 24-40 h (inline admit → reader + yield), GLM 16-24 h, IK2 8-16 h. *Impact:*
+   high — a4's top gap for agent fleets.
+3. **GLM, DS4, IK2, MM3: restores run on the serve thread (a4 S3.1).** All four load a restored conversation
+   synchronously while every other conversation waits (`src/program/generate.cpp:1717-1760`;
+   `src/ds4/ds4_main.cpp:1228-1239`; `src/ik2/ik2_main.cu:14595-14700`; `src/mm3/mm3_main.cpp:1707`). A 100K-
+   context conversation's state is large — Qwen4's 8-36 s stalls were the cited case, and these engines have the
+   same shape. *Reference:* QFN's dedicated restore thread + session preloader
+   (`engines/qfn/src/program/generate.cpp:19123-19172`, `engines/qfn/src/core/session_dir.cpp:531-563`).
+   *Estimate:* 8-16 h per engine. *Impact:* high — the biggest throughput cliff after the read queue for fleets
+   whose conversations are displaced and restored constantly.
+4. **MM3 + GLM: per-layer host sync on the read path (a4 S2.3).** MM3 copies every MoE layer's routing to the host
+   and synchronizes per layer per chunk (`src/mm3/mm3_model.cu:4355-4357`); GLM has the same per-layer
+   "route/count sync" (`src/core/glm_prefill.cu:2985`). Both roughly halve long-read throughput on paper — the
+   Qwen4 failure mode, unfixed here. *Reference:* DS4/QFN/IK2's device-side plans (DS4's six syncs across
+   `forward_chunks`, QFN's device-side identity table `engines/qfn/src/program/prefill.cpp:3122`, IK2's
+   `off_lane_wait`). *Estimate:* 16-32 h. *Impact:* medium-high.
+5. **MM3: no RAM park tier at all, and pictures block saves entirely (a4 S3.2 + S3.5).** With many agents and few
+   slots, MM3 falls back to folder reads for everything it displaces (`src/mm3/mm3_main.cpp:440-441`, `:560-577`),
+   and a vision agent's conversation can never be parked or restored — it is re-read from scratch every time it is
+   displaced. GLM/DS4/IK2 have RAM tiers but off-by-default or fixed caps, so the same re-reads happen sooner than
+   they need to. *Reference:* QFN's conversation cache sized from free RAM (`engines/qfn/src/program/generate.cpp:864`,
+   `:11130-11170`) and QFN's parked-images-carry-checkpoints (`23b686bb4`). *Estimate:* 8-16 h park tier + 8-16 h
+   picture saves. *Impact:* medium-high.
+6. **All five: folder caps never re-price against the disk (a4 S3.3).** A 100K-context fleet writes large
+   conversation files; a fixed 16-64 GiB cap with an LRU means either thrash (cap too small for the fleet) or a
+   full disk caught only by the save-time free-disk guard (cap too big). No engine follows current free disk.
+   *Reference:* Qwen4's `--session-dir-gib auto` (1.2.14, `c7decdf31`, `18e85a22b`). *Estimate:* 4-8 h per engine.
+   *Impact:* medium.
+7. **IK2 + MM3: fixed chunk and budget defaults (a4 S2.1 + S3.2).** IK2's default chunk is 2048 unless `auto`
+   (`src/ik2/ik2_main.cu:11327`) and `SAGUARO_IK2_KEEP_GB` = 8.0 is fixed (`:14284-14321`); MM3's default chunk is
+   1024 (`src/mm3/mm3_model.hpp:29-30`) and nothing sizes it against free VRAM. A 256K-ceiling agent on the default
+   settings reads at a quarter of the chunk the card could take. *Reference:* QFN's `--prefill auto` (free-VRAM
+   chunk sizing). *Estimate:* 4-8 h each. *Impact:* medium.
+8. **IK2: weakest conversation identity; MM3: picture conversations do not save (a4 S3.5 + open questions).** IK2's
+   conversation identity is the model's file name and size plus the dimensions (`src/ik2/ik2_main.cu:14330-14335`) —
+   an engine update or a repack that keeps the size would silently restore a conversation onto a different model.
+   *Reference:* QFN's fingerprint + config + engine version + resolved rope
+   (`engines/qfn/include/strata/core/conversation_file.hpp:25-100`). *Estimate:* 8-16 h. *Impact:* medium — a
+   silent wrong-model restore is worse than a refusal.
+9. **Concurrency capped at 8 everywhere (a4 S4.4).** A production profile running more than 8 agents gets queues,
+   not parallelism, on every engine (GLM `src/program/generate.cpp:5514-5517`; DS4 `src/ds4/ds4_main.cpp:4801`;
+   IK2 `src/ik2/ik2_main.cu:8010`; MM3 `src/mm3/mm3_main.cpp:2321`; QFN's eight-row verify window
+   `engines/qfn/src/program/generate.cpp:6112-6145`). *Reference:* none exists — this is a shared design ceiling,
+   not a per-engine port. *Estimate:* large, cross-engine. *Impact:* medium — above 8 agents the excess queues.
+10. **Ling — `--parallel` on one GPU only, interleaved rather than batched.** It refuses the layer split and `--tp`
    with it, and its steps interleave one conversation at a time instead of one batched kernel a round (LING.md §8).
    *Reference:* DS4's batched `--parallel` (`src/ds4`, `df2d53a4d` — "the one-conversation loop backs the answer's
    next round too, as --parallel's does"). *Estimate:* 24-40 h. *Impact:* high — Ling scales to one chat.
-3. **Qwen4 — no layer pause (mid-chunk cut + resume).** Qwen4 has give-way (`e4ba02106`) and beside-share limits
+11. **Qwen4 — no layer pause (mid-chunk cut + resume).** Qwen4 has give-way (`e4ba02106`) and beside-share limits
    (1.2.16), but a cut read does not finish its current layer and resume at the saved layer the way QFN's does.
    *Reference:* QFN P125j (`56755db44`, `engines/qfn/src/program/layer_pause*`, `layer_pause_test.cpp`; batch cover
    `b1eb4ed3f`, resume `3e9d81676`). *Estimate:* 16-24 h. *Impact:* medium-high — a cancelled/priority-cut Qwen4
    read re-reads more than it must (the live comparison owners care about).
-4. **Qwen4 — no checkpoint spread.** Its saves have restore points (`85c27adee`) but not QFN's spread set (newest
+12. **Qwen4 — no checkpoint spread.** Its saves have restore points (`85c27adee`) but not QFN's spread set (newest
    two message starts + one every N tokens back to the start), so a prompt that diverges deep in a long conversation
    re-reads further back than it must. *Reference:* QFN Q11 (`23b686bb4`, `engines/qfn` conv_cache `spread_keep`;
    writers `b7815aa55`, session file `1449ebea9`). *Estimate:* 8-16 h. *Impact:* medium.
-5. **Hy4 — saved conversations off unless a folder is named.** A restart or a model switch re-reads the conversation
+13. **Hy4 — saved conversations off unless a folder is named.** A restart or a model switch re-reads the conversation
    (HY4-FLASH.md Limits). *Reference:* Ling's default-on keeps (`daae526cc`, `src/ling` restore dir) and DS4's
    default-on kept conversations (`c099a8a6b`, `src/ds4`). Hy4 already has the save machinery (`7fdefa501`,
    `src/hy4/hy4_conv.hpp`) — this is the default + the folder discovery. *Estimate:* 4-8 h. *Impact:* medium-high —
    cheap fix, visible loss on every restart.
-6. **Qwen4 — no vision lend (VLEND/VRECLAIM).** The elastic picture encoder's VRAM lending is QFN-engine-side;
+14. **Qwen4 — no vision lend (VLEND/VRECLAIM).** The elastic picture encoder's VRAM lending is QFN-engine-side;
    Qwen4's pictures ride vision-qfn without the lend path on multi-card small-VRAM boxes. *Reference:* QFN
    (`0f75be496`, `c38fc4e80`, `engines/qfn` VLEND handling; `serve/qfn_engine.py` elastic-encoder scheduling).
    *Estimate:* 16-24 h. *Impact:* medium — pictures + several chats on T4-class cards.
-7. **Hy4 / Inkling — no Turbo (no expert skipping).** The Turbo button and per-chat bolt are hidden for both
+15. **Hy4 / Inkling — no Turbo (no expert skipping).** The Turbo button and per-chat bolt are hidden for both
    (CHANGELOG 2026-11-21); their engines have no skip mechanism at all. *Reference:* QFN's router drop + skip tiers
    (`08d672eda`, `34bea2c04`, `99cbd9f79`, `engines/qfn` router) — the mechanism, not just the button.
    *Estimate:* 16-32 h each. *Impact:* medium — the quality/speed knob is missing on two of eight engines.
-8. **Qwen4 — no Turbo.** Same as 7 for the live-comparison engine. *Reference:* as 7. *Estimate:* 16-32 h.
+16. **Qwen4 — no Turbo.** Same as 15 for the live-comparison engine. *Reference:* as 15. *Estimate:* 16-32 h.
    *Impact:* medium.
-9. **GLM — no tensor parallel, no "same answers on every start".** Both explicitly not taken from upstream
+17. **GLM — no tensor parallel, no "same answers on every start".** Both explicitly not taken from upstream
    (CHANGELOG v1.1.75 section). GLM's multi-GPU is the layer split with prestaged parts (`65f07af63` → opt-in
    `d9182006c`). *Reference:* DS4's `--tp` (`src/ds4`, `aff8816a2` peer-VRAM all-reduce; `4df276854` peer access
    per allocation). *Estimate:* 40+ h for TP; the same-answers property needs upstream features the GLM tree does
    not carry. *Impact:* medium — GLM is the Mac's main engine and a large-VRAM CUDA model; TP is the only way past
    layer-split bandwidth limits on small cards.
-10. **Hy4 — pictures are not saved with a conversation.** (HY4-FLASH.md Limits.) *Reference:* Qwen4's Mac picture
+18. **Hy4 — pictures are not saved with a conversation.** (HY4-FLASH.md Limits.) *Reference:* Qwen4's Mac picture
     conversations (1.2.13: saved after the turn and by SAVE, versioned file, reuse only with the same pictures in
     the same places) and QFN's parked-images-carry-checkpoints (`23b686bb4`). *Estimate:* 8-16 h. *Impact:* medium.
-11. **Give-way to other apps (VRAM lend) is QFN-only.** `POST /v1/vram` + the segmented expert cache exist nowhere
+19. **Give-way to other apps (VRAM lend) is QFN-only.** `POST /v1/vram` + the segmented expert cache exist nowhere
     else. *Reference:* QFN `--vram-elastic` (`engines/qfn` vram_policy; `b17004235` live beat). *Estimate:* 16-24 h
     per engine. *Impact:* medium — desktop sharing is a product-contract behaviour (the plan's row list names it).
-12. **Equal chunks (PF1) is QFN-only.** Every other engine still reads a short last chunk (the RX 9070 XT's ~3 s at
+20. **Equal chunks (PF1) is QFN-only.** Every other engine still reads a short last chunk (the RX 9070 XT's ~3 s at
     half power on a 2,662-token tail, SETTINGS). *Reference:* `3be55513a` (`engines/qfn/src/program/prefill_plan.hpp`
     + `prefill_plan_test`). *Estimate:* 4-8 h per engine. *Impact:* low-medium.
-13. **Fatal-signal stack trace parity.** QFN (`3b94f71dc`), DS4 (`f2bed8f91`), MM3 (`3c6bd2002`) and Ling
+21. **Fatal-signal stack trace parity.** QFN (`3b94f71dc`), DS4 (`f2bed8f91`), MM3 (`3c6bd2002`) and Ling
     (`ed010710e`) have it; GLM, Hy4, Inkling, Qwen4 are unverified/missing. *Reference:* the DS4 port pattern
     (`maya::platform::install_fatal_trace()` at the top of main, `f2bed8f91`). *Estimate:* 2-4 h each. *Impact:*
     low-medium — debuggability of field crashes.
-14. **Crash page on a failed load is QFN-only.** *Reference:* `b99538ed5` (P125m part 3: exit code + last ~20 log
+22. **Crash page on a failed load is QFN-only.** *Reference:* `b99538ed5` (P125m part 3: exit code + last ~20 log
     lines, load-again / last-good). *Estimate:* 4-8 h per engine. *Impact:* low-medium — a first-run failure today
     is a dead terminal.
-15. **VRAM-line-per-card parity.** QFN (`b5f4c45f7`) and GLM/DS4/MM3 (`eb091d70c`) print it; Hy4 prints its budget
+23. **VRAM-line-per-card parity.** QFN (`b5f4c45f7`) and GLM/DS4/MM3 (`eb091d70c`) print it; Hy4 prints its budget
     line on HIP only (`ea6921dea`); Inkling, Ling, Qwen4 unverified. *Reference:* `b5f4c45f7` + `serve/gpu_map.py`.
     *Estimate:* 4-8 h each. *Impact:* low — the Monitor's card panel.
-16. **Metal coverage: DeepSeek, MiniMax, Hy4, Ling have no Mac build** — declared out of scope "for now"
+24. **IK2 — `check_parallel` refuses a flag the engine takes (a4 S4.4 flag).** IK2 has had `--parallel` since the
+    1.2.7 multi-keep (`serve/server.py:1744`, `src/ik2/ik2_main.cu:11358`) but is not in `PARALLEL_FAMILIES`, so
+    `check_parallel` refuses it (`saguaro.py:2526-2535`) — the CLI would reject a configuration the engine takes.
+    *Reference:* one entry in `PARALLEL_FAMILIES` (`saguaro.py:2523`), once the owner confirms which side is current
+    (a4 open question). *Estimate:* 1-2 h. *Impact:* low-medium — a working configuration is refused at setup.
+25. **Metal coverage: DeepSeek, MiniMax, Hy4, Ling have no Mac build** — declared out of scope "for now"
     (METAL.md), and the setup stops with that reason. *Reference:* the four existing Metal engines
     (`engines/qfn/metal`, `src/metal/qwen4`, `src/metal`, `saguaro-ik2-metal`). *Estimate:* 40+ h each — this is a
     per-engine port, not a feature. *Impact:* scope decision, not a defect; listed so it is a decision, not an
     accident.
-17. **Verification debt (no code known to be missing, no card run owed):** Ling past the trained 262144 — offered
+26. **Verification debt (no code known to be missing, no card run owed):** Ling past the trained 262144 — offered
     since 1.2.8 but no conversation that long has run on a card (LING.md §8); MiniMax past 256K — "the engine has
     not been run end to end yet" (SETTINGS); Hy4 pictures on Tesla T4s — not measured (CHANGELOG 2026-11-21);
     Volta sm_70 series — "awaiting the manager's card confirmation" (SETTINGS); Pascal twins — unmeasured until
@@ -662,6 +725,6 @@ Qwen4 (the q36 runtime driver) already has, against the QFN reference: batch dec
 (1.2.14), restores beside decode (1.2.14), RAM parking with a budget (1.2.14), folder caps (1.2.14), int8 K/V
 backed on demand (1.2.5-era `4732bd812`), native 1M context, pictures (`b30e06970`, `2455c3849`), MoE split across
 cards (`ebb62c0f0`), head split (1.2.13), give-way without a second copy (`e4ba02106`). What it still lacks against
-QFN: the layer pause (3), the checkpoint spread (4), the vision lend (6), Turbo (8), equal chunks (12), the fatal
-trace / crash page / VRAM line (13-15, unverified), and the slot-keep/solo routing family (QFN `aaf1b50fd`,
+QFN: the layer pause (11), the checkpoint spread (12), the vision lend (14), Turbo (16), equal chunks (20), the fatal
+trace / crash page / VRAM line (21-23, unverified), and the slot-keep/solo routing family (QFN `aaf1b50fd`,
 `ef7cfddb1` — Qwen4's session routing is its own; verify equivalence).
