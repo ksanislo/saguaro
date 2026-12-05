@@ -42,6 +42,9 @@ the only Qwen4 engine.
   32 GB Mac), drafting and pictures included.
 - **Removed:** the earlier Qwen4 engine (the q36 runtime driver) and with it the Qwen3.6-35B-A3B (qwen35moe) path;
   Qwen4-35B-A3B runs only on the compiled engine.
+- Fixed in rc4 (found by production use of rc3): the setup recommends the context the RAM serves (1M) on the compiled
+  path, not 64K; up to 32 conversations at once on a layer split; one GPU with --vram-elastic (a Tesla P40) sizes its
+  expert cache from the VRAM really free (it lost ~4 GB of experts to a retry).
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
 Known issues (fixed in 1.3.1):
