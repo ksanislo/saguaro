@@ -75,7 +75,8 @@ one per plan step, named files only, no trailers.
 - **No GPU work was done and none is owed by this task** - docs only, one CPU test module run. No CUDA/HIP test
   binaries, no engine runs, no `nvidia-smi`, no path outside the worktree read or written (the forbidden config
   path above was not touched).
-- The card-side items the matrix surfaced (Dropped work item 17) are yours when cards are free: Ling past the
+- The card-side items the matrix surfaced (Dropped work item 17 - item 26 after the fix round's a4 fold-in
+  renumbering) are yours when cards are free: Ling past the
   trained 262144 (offered since 1.2.8, no card run yet), MiniMax past 256K end to end, Hy4 pictures on Tesla T4s,
   the Volta sm_70 series confirmation, and the Pascal twins via `tools/card_tests/p40_sweep.sh`.
 - The Dropped work list is ranked and sized; items 1-10 are the ones that change what a user sees per model.
