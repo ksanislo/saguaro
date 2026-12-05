@@ -951,7 +951,10 @@ class ReportBenchLog(unittest.TestCase):
     log too - each bench log said which run it is from (the file's time: it holds the last run's session) - and the
     config's own log points at it when the server never wrote one."""
 
-    BENCH_LOG = ("saguaro q36: context 1048576 cells, prompt chunk 2048, MTP block loaded, 16.59 GiB of VRAM free\n"
+    BENCH_LOG = ("VRAM dev=0 pci=0000:c3:00.0 total=51539607552 free=32212254720 weights=20397051904 "
+                 "kv=2147483648 kv_ram=0 act=402653184 drafter=536870912 window=0 pool=10737418240 tail=0 "
+                 "borrow=0 vision=0 slots=4 ctx=1048576 layers=0-61 kv_room=2147483648 kv_ram_room=0 "
+                 "parked=0 parked_n=0 park_budget=0\n"
                  "llama_model_load: loading model part 1/2\n"
                  "saguaro serve: session 1: prompt 2048 tokens = 0 reused + 2048 read in 3650 ms (561.1 tok/s), "
                  "32 generated in 938 ms (34.1 tok/s), drafts accepted 15 of 38 (length)\n")
@@ -1011,7 +1014,7 @@ class ReportBenchLog(unittest.TestCase):
         self.assertRegex(next(k for k in secs if k.startswith("Engine log saguaro-bench.log: the speed")),
                          r"^Engine log saguaro-bench\.log: the speed and memory lines \(from --bench, "
                          r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}; last 80 of 2\)$")
-        self.assertIn("saguaro q36: context 1048576 cells", speed)
+        self.assertIn("VRAM dev=0 pci=", speed)
         self.assertIn("saguaro serve: session 1: prompt 2048 tokens", speed)
         self.assertNotIn("llama_model_load", speed)          # (not a speed line: only the last-25 section keeps it)
         last = next(v for k, v in secs.items() if k.startswith("Engine log saguaro-bench.log: the last 25"))
