@@ -203,7 +203,8 @@ class SlowZone(unittest.TestCase):
         self.assertTrue(p["slow"])
         self.assertIn("11 GB cards hold", p["slow_why"])
         self.assertEqual((p["context"], p["kv_resident"]), (32768, 4096))
-        self.assertIn("a 32K context instead of 256K", p["turned_off"])
+        self.assertIn("a 32K context instead of 1M", p["turned_off"])   # (the split's reach: 128 GB's page cache
+                                                                        #  holds the experts, so the K/V is free)
         self.assertEqual(p["layer_split"], "24")                   # (the split itself: unchanged by the policy)
 
     def test_four_cards_still_want_the_ram(self):
@@ -286,7 +287,9 @@ class FourT4(unittest.TestCase):
         p = F.plan(t4s(4), 220.0, "ud-q4_k_xl")
         self.assertTrue(p["fits"], p["reason"])
         self.assertEqual(p["layer_split"], "11,24,36")             # (./ref/Qwen3.8-Flash-Next-UD-Q4_K_XL.json)
-        self.assertEqual(p["context"], 262144)
+        self.assertEqual(p["context"], 1048576)                    # (U2b: the YaRN reach - the live box's own -
+                                                                   #  where the pinned K/V fits the RAM's slack)
+        self.assertIn("a 1M context", p["said"])
         self.assertEqual(p["args"], ["--trim-stage-weights", "--prefill-pipe", "auto:1536"] + F.GENERIC_ARGS +
                          ["--prompt-cache", "64"])                 # (the conversation cache; live-ud-q4's prompt cache)
         self.assertTrue(p["t4"] and p["measured"])
@@ -541,8 +544,48 @@ class PolicyMatrix(unittest.TestCase):
     def test_4x_t4_256_gb_ud_q4_stays_the_live_layout(self):
         p = F.plan(t4s(4), 256.0, "ud-q4_k_xl")                    # (LiveT4Parity writes exactly this config)
         self.assertTrue(p["fits"] and not p["slow"])
-        self.assertEqual((p["layer_split"], p["context"], p["kv_resident"]), ("11,24,36", 262144, 32768))
+        self.assertEqual((p["layer_split"], p["context"], p["kv_resident"]), ("11,24,36", 1048576, 32768))
         self.assertTrue(p["measured"])
+
+
+class SplitContext1M(unittest.TestCase):
+    """U2b step 1: the split's recommended context is the YaRN reach (CONTEXT_MAX - the live 4 x T4 box's
+    1048576) wherever the elastic K/V makes it free: the pinned K/V of a full context at the layout's default
+    answers at once (SPLIT_PARALLEL, ~24.8 GiB at 1M) fits beside the expert tier and the system.  Else the
+    split's 262144; one card keeps its measured 65536 either way."""
+
+    def test_the_reach_where_the_pinned_kv_fits(self):
+        for quant in ("ud-q4_k_xl", "q8_0", "cyber-frost-q5_k_m"):
+            with self.subTest(quant=quant):
+                # (256 GB: the page cache holds every one of these quants' experts - no tier - and the K/V of
+                #  1M x 2 fits the slack)
+                self.assertEqual(F.split_recommended_context(256.0, quant, None), 1048576)
+                self.assertEqual(F.plan(t4s(4), 256.0, quant)["context"], 1048576)
+
+    def test_the_256k_where_the_tier_eats_the_room(self):
+        # (96 GB: no quant's experts fit the page cache, so the 76 GiB tier pins beside the K/V - 76 + 24.8 is
+        #  past the 88 the system leaves)
+        for quant in ("ud-q4_k_xl", "q8_0", "cyber-frost-q5_k_m"):
+            with self.subTest(quant=quant):
+                p = F.plan(t4s(4), 96.0, quant)
+                self.assertEqual(p["resident_budget_gib"], 76)
+                self.assertEqual(p["context"], 262144)
+                self.assertIn("a 256K context", p["said"])
+
+    def test_ram_unread_keeps_the_split_context(self):
+        self.assertEqual(F.split_recommended_context(0.0, "ud-q4_k_xl", None), 262144)
+        self.assertEqual(F.plan(t4s(4), 0.0, "ud-q4_k_xl")["context"], 262144)
+
+    def test_one_card_keeps_its_measured_65536(self):
+        self.assertEqual(F.plan(t4s(1), 256.0, "ud-q4_k_xl")["context"], 65536)
+        self.assertEqual(F.plan(t4s(1), 220.0, "ud-q4_k_xl")["context"], 65536)
+
+    def test_the_slow_split_still_says_what_it_gave_up(self):
+        p = F.plan([gpu(i, 11.0, "75", "RTX 2080 Ti") for i in range(4)], 256.0, "ud-q4_k_xl")
+        self.assertTrue(p["fits"] and p["slow"])
+        self.assertEqual(p["context"], 32768)
+        self.assertIn("a 32K context instead of 1M", p["turned_off"])   # (the reach the RAM would serve, scaled
+                                                                        #  down on the small cards)
 
     def test_cc_reads_an_amd_arch_as_zero(self):
         self.assertEqual(F._cc(amd()), 0)

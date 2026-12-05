@@ -1616,15 +1616,16 @@ class NvidiaConfig(unittest.TestCase):
 class LiveT4Parity(unittest.TestCase):
     """U6 step 5: what a fresh `./saguaro.sh --setup --model qwen3.8-flash-next` writes on the live machine's
     shape (4x Tesla T4, 2-socket 10+10-core CPU, 252 GB) is the live UD-Q4 config (./ref/live-ud-q4.json): the
-    env and args equal bar the paths, the context and these intended differences:
+    env and args equal bar the paths and these intended differences:
       - env SAGUARO_BATCH_READS_OVERTAKE, SAGUARO_PARK_STAGING_MIB: read nowhere in engine or server, not written;
       - env SAGUARO_GDN_KEYHEAD: the ref's value is "<removed>" (./ref/live-ud-q4.json:59); the setup writes the
         documented sm_75 opt-in, 1 (prefill/kernels.cu: "SAGUARO_GDN_KEYHEAD=1 also takes it on sm_75");
-      - --max-context: the split recommends 262144, the live config was raised to 1048576;
       - --vram-reserve-mib: the live box was set up before v1.2.1-A and holds 700; a fresh setup writes the
         display rule's 512 - nvidia-smi's display_active says Disabled on these compute-only T4s;
       - --resident-budget-gib: neither has one (252 GB: the page cache holds the experts);
-      - the file paths, the port, the log, the installer block: this machine's, not the 4 x T4 box's."""
+      - the file paths, the port, the log, the installer block: this machine's, not the 4 x T4 box's.
+    (U2b step 1: --max-context no longer differs - the split recommends the YaRN reach, 1048576, wherever the
+    pinned K/V fits the RAM's slack, so a fresh setup writes the live box's own 1048576.)"""
 
     LIVE_ENV = {  # (./ref/live-ud-q4.json's env, copied: ref/ is not in the repository)
         "SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_SM75_PERF": "1", "SAGUARO_SM75_STACK": "1", "SAGUARO_KQL": "3",
@@ -1669,8 +1670,11 @@ class LiveT4Parity(unittest.TestCase):
                 patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
             p = maya.write_config_qfn(args(backend="cuda"), pc, {}, "ud-q4_k_xl", files, d / "pack",
-                                      models / "Qwen3.8-Flash-Next-MTP-Lamina", 262144, models, d, {}, vision)
-        return json.loads(p.read_text())
+                                      models / "Qwen3.8-Flash-Next-MTP-Lamina",
+                                      maya.QF.plan(pc["gpus"], 252.0, "ud-q4_k_xl")["context"],  # (the split's
+                                      models, d, {}, vision)                                      #  recommendation,
+        return json.loads(p.read_text())                                                          #  as set_up_qfn
+                                                                                                  #  hands it over)
 
     @staticmethod
     def flag_pairs(argv):
@@ -1696,15 +1700,17 @@ class LiveT4Parity(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = self.written(Path(t))
 
-        def machine_free(pairs):     # (the paths, --max-context and --vram-reserve-mib are the intended
-            return {(f, v) for f, v in pairs                           #  differences, listed above)
-                    if f not in self.PATH_FLAGS and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
+        def machine_free(pairs):     # (the paths, --vram-reserve-mib and --prefill-pipe are the intended
+            return {(f, v) for f, v in pairs                           #  differences, listed above; --max-context
+                    if f not in self.PATH_FLAGS                        #  is compared - U2b: setup now recommends
+                    and f not in ("--vram-reserve-mib", "--prefill-pipe")}   #  1M; 1.3.2: the pipe's auto:<rate>)
         self.assertEqual(machine_free(self.flag_pairs(cfg["args"])), machine_free(self.flag_pairs(self.LIVE_ARGS)))
         a = cfg["args"]
         live = self.LIVE_ARGS
         self.assertEqual(a[a.index("--prefill-pipe") + 1],             # (1.3.2: the engine measures it, the live
                          "auto:" + live[live.index("--prefill-pipe") + 1])   #  box's rate seeds it)
-        self.assertEqual(a[a.index("--max-context") + 1], "262144")    # (the split's recommendation; live: 1M)
+        self.assertEqual(a[a.index("--max-context") + 1], "1048576")    # (the split's recommendation: the YaRN
+                                                                        #  reach, the live box's own - U2b step 1)
         self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "512")  # (the display rule: no display on a T4;
                                                                        #  the live box holds its setup-time 700)
         self.assertNotIn("--resident-budget-gib", a)                   # (252 GB: neither config pins a tier)
@@ -1843,7 +1849,9 @@ class Layouts1To4T4(unittest.TestCase):
     the drafting; 32 and 64 GB fit too (v1.2.1-B refused nothing here), slowly: the written config comes scaled
     down (32K, --kv-resident 4096, drafting off and recorded).  4x T4 + 256 GB UD-Q4 is U6's pinned
     live-equivalent config.  Nothing of the matrix is refused: 32 GB is over the RAM minimum, the T4 over the
-    card's (8.7 GB even at Q8_0)."""
+    card's (8.7 GB even at Q8_0).  (U2b step 1: the split's written context follows the RAM - the YaRN reach,
+    1048576, at 256 GB where no tier pins and the K/V is free, 262144 at 96 GB where the 76 GiB tier pins
+    beside it.)"""
 
     QUANTS = ["ud-q4_k_xl", "q8_0", "cyber-frost-q5_k_m"]
     RAMS = [32.0, 64.0, 96.0, 256.0]
@@ -1911,7 +1919,11 @@ class Layouts1To4T4(unittest.TestCase):
                 # server's own values on four T4s (CYBER-FROST never measured: the even split, pipe 1)
                 self.assertEqual(cfg.get("layer_split"), even.get(n) or (self.SPLIT[quant] if n == 4 else None),
                                  f"{n} {quant}")
-                self.assertEqual(a[a.index("--max-context") + 1], "65536" if n == 1 else "262144")
+                self.assertEqual(a[a.index("--max-context") + 1],
+                                 "65536" if n == 1 else ("1048576" if ram == 256.0 else "262144"))
+                                 # (U2b step 1: one card keeps its measured 65536; a split gets the YaRN reach
+                                 #  where the pinned K/V fits - 256 GB, no tier - and 262144 at 96 GB, where the
+                                 #  76 GiB tier pins beside it)
                 self.assertEqual(a[a.index("--kv-resident") + 1], "32768")
                 # the RAM tier (U6's rule, per quant's bytes): at 96 GB no quant's experts fit the page cache
                 # beside the 20 GB spare, so all three pin the 76 GiB tier; at 256 GB all leave it to the cache
@@ -1951,7 +1963,8 @@ class Layouts1To4T4(unittest.TestCase):
 
     def test_four_t4s_256_gb_ud_q4_is_the_pinned_live_config(self):
         """U6 pinned the live UD-Q4 machine's env/args (LiveT4Parity, 252 GB); the same shape at 256 GB
-        (its experts all sit in the page cache either way) writes exactly that."""
+        (its experts all sit in the page cache either way) writes exactly that - --max-context included since
+        U2b step 1: the split's recommendation is the YaRN reach here, the live box's own 1048576."""
         vision = {"exe": "vision-qfn", "mmproj": "m.gguf", "model": "s.gguf", "gpu": True, **maya.QFN_VISION}
         with tempfile.TemporaryDirectory() as t:
             cfg = self.written(Path(t), 4, "ud-q4_k_xl", 256.0, sockets=2, cores=20, vision=vision)
@@ -1959,9 +1972,10 @@ class Layouts1To4T4(unittest.TestCase):
                                                                             "SAGUARO_PARK_STAGING_MIB")}
         self.assertEqual(cfg["env"], want)
         machine_free = lambda pairs: {(f, v) for f, v in pairs if f not in LiveT4Parity.PATH_FLAGS
-                                      and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
+                                      and f not in ("--vram-reserve-mib", "--prefill-pipe")}
         self.assertEqual(machine_free(LiveT4Parity.flag_pairs(cfg["args"])),
                          machine_free(LiveT4Parity.flag_pairs(LiveT4Parity.LIVE_ARGS)))
+        self.assertEqual(cfg["args"][cfg["args"].index("--max-context") + 1], "1048576")   # (the live box's own)
         self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], "512")   # (headless T4s: the
                                                                                             #  display rule; live: 700)
         self.assertNotIn("--resident-budget-gib", cfg["args"])   # (256 GB: the file cache is the tier, as live)
