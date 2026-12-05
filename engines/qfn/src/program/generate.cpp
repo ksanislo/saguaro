@@ -15219,9 +15219,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 (void) strata::core::qsa_slot_budget_add(vdev, (uint64_t) std::min(room, holes) * G);
         };
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
-            if (!eslots_on) return;
+            // (1.3.0 fix: with no elastic slots but the give path on - the context's VRAM-follow state, e.g. one 16 GB
+            // card at 1M context - CUDA0's settle still runs for a pending VLEND / VRECLAIM, or no VLENT ever came)
+            const bool vlen_work = vlen_pending || vlen_reclaim_pending ||
+                                   in_shared->vlen_cmd.load(std::memory_order_acquire) != 0;
+            if (!strata::program::vlen_pause::settle_runs(eslots_on, give_on, k == 0, vlen_work)) return;
             const strata::core::OnDevice on_k(eslot_dev(k));
-            for (size_t b = 0; b < bs.size(); ++b) {
+            for (size_t b = 0; eslots_on && b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 strata::core::SessionState& u = *bslot_ss[k][b];
                 if (sl.active || sl.reading || u.slot_cells < 0) continue;   // (SAGUARO_SLOT_ADMIT: a read writes it)
@@ -20281,11 +20285,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 else if (live_ok) kv_print_check(-1, live, at);
             };
         auto eidle_tick = [&]() -> bool {
-            if (!eidle_on) return true;
+            if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
             vlen_consume();   // review 4: a lend the stdin reader took is pending here too (the idle path runs the step)
             if ((vlen_pending || vlen_reclaim_pending) && !conc_serving && !in_prompt_read && !share_live &&
                 cy_held_n == 0 && !adm_active && !pipe_inflight() && !batch_on())
                 for (size_t k = 0; k < bslot_ss.size(); ++k) elastic_idle(k, true, -1);   // (CUDA0 quiet: step now)
+            if (!eidle_on) return true;   // (the give path alone: the VLEND / VRECLAIM step above is all it does here)
             const auto now = Clock::now();
             if (now - eidle_last < std::chrono::milliseconds(500)) return true;
             eidle_last = now;
@@ -20528,7 +20533,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fflush(stderr);
                     }
                 }
-            } else if (eidle_on || conversations.enabled()) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
+            } else if (strata::program::vlen_pause::idle_waits(eidle_on, conversations.enabled(), give_on)) {   // SAGUARO_ELASTIC_IDLE: the idle slots are looked at every
                 bool got = false;    // second while no line comes, and at every line; the parked conversations too
                 for (;;) {
                     if (!eidle_tick()) return 1;

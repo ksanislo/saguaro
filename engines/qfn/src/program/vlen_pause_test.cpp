@@ -6,10 +6,13 @@
 //   3. the pause closes when the step comes due; it also closes (not-done) when the 2 s cap passes;
 //   4. a blocked tick (a prompt read / concurrent serving) neither arms, holds, steps, nor closes;
 //   5. the regression: a fake decode loop of piped windows - where a CUDA0 window is in flight at every launch gate -
-//      reaches the pause with this state machine, but would never have reached it through the old gate-only placement.
+//      reaches the pause with this state machine, but would never have reached it through the old gate-only placement;
+//   6. 1.3.0 (AMD, one card, 1M context): with the give path on through the VRAM-follow state alone (no elastic slots),
+//      an idle engine's loop still reaches the VLEND step - the old elastic-slot gates never did (no VLENT, ever).
 #include "strata/program/vlen_pause.hpp"
 
 #include <cstdio>
+#include <initializer_list>
 
 namespace vp = strata::program::vlen_pause;
 
@@ -119,6 +122,31 @@ int main() {
         check(!old_reached, "the old gate-only placement never reaches the pause in a piped decode loop");
         check(f.armed == false && f.printed == 1 && f.closes_due == 1 && f.ever_held && f.ever_stepped,
               "the per-tick state machine reaches the pause, holds CUDA0, steps once quiet, and closes (came due)");
+    }
+
+    {   // 6. the 1.3.0 regression: the give path on with the follow state alone, an idle engine, a VLEND read
+        // A replica of the idle serve loop: the wait wakes on the reader's command and runs the idle tick, which
+        // consumes the command and runs CUDA0's settle; the settle is where the step (vlen_tick) answers VLENT.
+        auto reaches_step = [](bool eslots_on, bool give_on, bool convs, bool old_gates) {
+            const bool eidle_on = eslots_on && give_on;   // (generate.cpp: eidle_on needs elastic slots)
+            const bool waits = old_gates ? (eidle_on || convs) : vp::idle_waits(eidle_on, convs, give_on);
+            if (!waits) return false;   // (blocked on the next line: the reader's command never wakes it)
+            const bool ticks = old_gates ? eidle_on : vp::idle_ticks(eidle_on, give_on);
+            if (!ticks) return false;   // (the tick returned before it consumed the command)
+            const bool vlen_work = true;   // (consumed: a VLEND is pending now)
+            return old_gates ? eslots_on : vp::settle_runs(eslots_on, give_on, true, vlen_work);
+        };
+        for (const bool convs : {false, true}) {
+            check(!reaches_step(false, true, convs, true), convs ? "old gates: follow state, --session-dir: no VLENT"
+                                                                 : "old gates: follow state, no sessions: no VLENT");
+            check(reaches_step(false, true, convs, false), convs ? "follow state, --session-dir: the VLEND steps"
+                                                                 : "follow state, no sessions: the VLEND steps");
+            check(reaches_step(true, true, convs, false), "elastic slots: the VLEND steps (as before)");
+        }
+        check(!vp::settle_runs(false, true, true, false), "follow state, nothing pending: no settle (as before)");
+        check(!vp::settle_runs(false, true, false, true), "follow state: only CUDA0's settle runs for the step");
+        check(!vp::settle_runs(false, false, true, true), "no give path: no settle (the command answers ERR)");
+        check(vp::settle_runs(true, false, false, false), "elastic slots: every settle runs (as before)");
     }
 
     std::printf("%s\n", g_fail == 0 ? "vlen_pause_test: ok" : "vlen_pause_test: FAILED");

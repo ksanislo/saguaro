@@ -56,4 +56,23 @@ inline Out decide(const In& s) {
     return o;
 }
 
+// Where the serve loop reaches the step at all (1.3.0, AMD RX 9070 XT at 1M context: every VLEND went unanswered).
+// The give path is on with elastic slots OR with the context's VRAM-follow state alone (one card at a big context:
+// the slots are carved whole, the conversations' device state follows them).  The settle, the idle tick and the idle
+// wait were gated on elastic slots, so with the follow state alone the reader took the VLEND and nothing stepped it.
+
+/// Whether card k's settle (elastic_idle) runs: always with elastic slots; with the give path alone only on CUDA0,
+/// only while a VLEND / VRECLAIM is read or pending (its give / take-back is the whole settle then).
+inline bool settle_runs(bool eslots_on, bool give_on, bool card0, bool vlen_work) {
+    return eslots_on || (give_on && card0 && vlen_work);
+}
+
+/// Whether the idle tick runs (it consumes the reader's command and steps it on a quiet CUDA0).
+inline bool idle_ticks(bool eidle_on, bool give_on) { return eidle_on || give_on; }
+
+/// Whether the idle wait polls (wakes on the reader's command and ticks) instead of blocking on the next line.
+inline bool idle_waits(bool eidle_on, bool conversations_on, bool give_on) {
+    return eidle_on || conversations_on || give_on;
+}
+
 }  // namespace strata::program::vlen_pause
