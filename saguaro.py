@@ -10008,6 +10008,15 @@ def qfn_cpu_info() -> dict:
     return {"sockets": len(pkgs), "cores": len(cores)}
 
 
+def session_saves_mode(a, old: dict | None):
+    """--session-saves as given; not given: "off" when the config before ran with --session-dir-gib 0, so a re-setup or
+    an --update keeps it off (evict stays by itself: its SAGUARO_TURN_SAVE=0 rides in the config before's env)."""
+    mode = getattr(a, "session_saves", None)
+    if mode is None and flag_value((old or {}).get("args") or [], "--session-dir-gib") == "0":
+        return "off"
+    return mode
+
+
 def session_saves_env(mode) -> dict:
     """--session-saves (issue #6) as the config's env layer, merged after the config before's env and before the
     command line's --env (which still wins): evict - SAGUARO_TURN_SAVE=0, a conversation is written only when it
@@ -10158,7 +10167,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
                "arrives (the give path needs batch slots, which one card at parallel 1 does not have)")
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
-    saves = getattr(a, "session_saves", None)          # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
     if saves == "off":
         args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
     session_saves_said(saves)
@@ -10777,7 +10786,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     profile = qwen4_compiled_profile(pack, var)
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
-    saves = getattr(a, "session_saves", None)          # (--session-saves on|evict|off: issue #6, the QFN engine's)
+    saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
     if saves == "off":
         args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
     session_saves_said(saves)

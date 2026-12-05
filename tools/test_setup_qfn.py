@@ -1819,6 +1819,15 @@ class SessionSaves(unittest.TestCase):
             self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
             self.assertNotIn("--session-dir-gib", cfg["args"])
 
+    def test_off_stays_off_on_a_re_setup_without_the_flag(self):
+        with tempfile.TemporaryDirectory() as t:
+            prev = {"installer": {"family": "qfn"}, "args": ["--session-dir-gib", "0"], "env": {}}
+            cfg = written_cfg(Path(t), args(), old=prev)
+            a = cfg["args"]
+            self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+            cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
+            self.assertNotIn("--session-dir-gib", cfg["args"])
+
     def test_the_command_line_env_still_wins(self):
         with tempfile.TemporaryDirectory() as t:
             cfg = written_cfg(Path(t), args(session_saves="evict", env=["SAGUARO_TURN_SAVE=1"]))
