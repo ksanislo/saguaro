@@ -1289,10 +1289,12 @@ class Metal(unittest.TestCase):
                                15.1, places=1)
         self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
                                13.5, places=1)
-        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 32, "vram"))
-        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "vram"))
-        self.assertTrue(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-iq3_xxs", 32, "ram"))
-        self.assertFalse(maya.qwen4_compiled_metal_streams("35b-a3b", "ud-q4_k_xl", 48, "vram"))
+        st = maya.qwen4_compiled_metal_streams
+        self.assertTrue(st("35b-a3b", "ud-q4_k_xl", 32, "vram", 131072, 0.85 * 32))
+        self.assertFalse(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 131072, 0.85 * 32))
+        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "ram", 131072, 0.85 * 32))
+        self.assertFalse(st("35b-a3b", "ud-q4_k_xl", 48, "vram", 131072, 0.85 * 48))
+        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 1048576, 0.85 * 32))   # (1M's K/V carve: no room resident)
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
@@ -1321,6 +1323,22 @@ class Metal(unittest.TestCase):
             small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
         self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("the usual Qwen4 engine runs", out2)
+
+    def test_compiled_path_drafts_at_1m(self):
+        """--context 1048576 keeps --mtp as 256K does: saguaro-qwen4-metal's CPU-expert rule is not the compiled
+        engine's; UD-IQ3_XXS at 1M streams into an arena instead (shard 1 and 1M's K/V outgrow 32 GB's Metal share)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            for q, ctx in (("ud-iq3_xxs", 262144), ("ud-iq3_xxs", 1048576), ("ud-q4_k_xl", 1048576)):
+                cfg, out, s1, _ = self.compiled_cfg(t, q, ctx, no_vision=True)
+                a = cfg["args"]
+                self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4", (q, ctx))
+                self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
+                self.assertIn("drafting: one MTP draft a step", out)
+                self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if ctx == 262144 and q == "ud-iq3_xxs" else "1")
+            self.assertGreaterEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), maya.QWEN4_COMPILED_METAL_ARENA_MIN_GIB)
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 1048576, no_vision=True, drafting="off")
+            self.assertNotIn("--mtp", cfg["args"])
 
     def test_compiled_path_state_is_the_installs(self):
         """Two installs on one models folder (production and its beta): saguaro-qfn-qwen4's sessions and expert profile

@@ -10590,7 +10590,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and f["where"] == "vram" and \
         f.get("full_spill_gib", 0.0) == 0 and not qwen4_mtp_separate(m, q)
     # the compiled engine streams the experts that do not fit (or a shard 1 bigger than one Metal buffer) from the SSD
-    stream = compiled and qwen4_compiled_metal_streams(m, q, ram, f["where"])
+    stream = compiled and qwen4_compiled_metal_streams(m, q, ram, f["where"], ctx, ws[0])
     arena = qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, pics) if stream else None
     if stream and arena < QWEN4_COMPILED_METAL_ARENA_MIN_GIB:
         roomy = pics and qwen4_compiled_metal_arena_gib(m, q, ctx, ws[0], ram, False) >= QWEN4_COMPILED_METAL_ARENA_MIN_GIB
@@ -10600,7 +10600,9 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
              " - the usual Qwen4 engine runs")
         compiled = stream = False
         arena = None
-    if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
+    # (saguaro-qfn-qwen4 keeps every expert on the GPU, resident or in its arena: the CPU-expert rule above is
+    #  saguaro-qwen4-metal's; streamed, M2 Max UD-IQ3_XXS 4 GB arena wrote 31.7 tok/s drafted, 16.9 not)
+    if compiled:
         draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and not qwen4_mtp_separate(m, q)
     if not compiled:
         ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: " +
@@ -10696,10 +10698,12 @@ def qwen4_compiled_metal_gib(m: str, q: str, ctx: int) -> float:
     return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB + QWEN4_COMPILED_METAL_PER_K_GIB * ctx / 1024
 
 
-def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None) -> bool:
+def qwen4_compiled_metal_streams(m: str, q: str, ram: float, where: str | None, ctx: int, ws: float) -> bool:
     """Whether saguaro-qfn-qwen4 streams the experts: they do not all fit Metal's share (the fit's "where" is not
-    "vram"), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of the RAM)."""
-    return where != "vram" or Q4F.files(m, q)[0][1] > QWEN4_COMPILED_METAL_MAX_BUFFER * ram * 2 ** 30
+    "vram", or shard 1 beside the whole-context K/V it carves at load outgrows min(ws, METAL_SHARE of the RAM):
+    UD-IQ3_XXS at 1M on 32 GB), or shard 1 is bigger than one Metal buffer (QWEN4_COMPILED_METAL_MAX_BUFFER of the RAM)."""
+    return where != "vram" or qwen4_compiled_metal_gib(m, q, ctx) > min(ws, Q4F.METAL_SHARE * ram) or \
+        Q4F.files(m, q)[0][1] > QWEN4_COMPILED_METAL_MAX_BUFFER * ram * 2 ** 30
 
 
 def qwen4_compiled_metal_arena_gib(m: str, q: str, ctx: int, ws: float, ram: float, pics: bool) -> float:
