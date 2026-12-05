@@ -28,10 +28,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   compiles: that would time out the supervisor's health check), the dashboard's About shows the same, and it names the
   channel (release / beta <branch> / commit).  docs/SETUP.md: "Running under llama-swap / systemd".
 
-### Saguaro 1.3.0 (2026-12-04)
+### Saguaro 1.3.1 (2026-12-05)
 
-Checked as prerelease v1.3.0-rc3, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar
-RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
+1.3.0 was published early, from its third release candidate (rc3), before the fixes below were tested. 1.3.1 is the
+release that went through the full checks: update to it.
+
+### Saguaro 1.3.0 (2026-12-05), as tested in 1.3.1
+
+Checked as prerelease v1.3.0-rc7 with the stock install on every test host: 4x Tesla T4 (CUDA 13), RX 9070 XT (HIP) and
+Tesla P40 (CUDA 12) served under real agent load - answers, pictures, drafting, saved conversations; Apple M2 Max (Metal)
+build and tests on rc7, served under real use on rc5.
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
 the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is
@@ -71,8 +77,6 @@ the only Qwen4 engine.
   (and that the others are not).  A config's `--models-dir`, or its own `models_dir`, still wins.
 
 Known issues (fixed in 1.3.1):
-- Two quants of the same model set up side by side share one pack folder: the quant set up last works; set up the
-  other again to use it.
 - A 32 GB Mac streaming UD-Q4_K_XL takes a 16.3 GB expert arena and swaps a few GB; it works, the arena size is
   being tuned.
 
