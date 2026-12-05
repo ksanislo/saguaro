@@ -5633,8 +5633,11 @@ def server_command(cfg_path: Path, a) -> tuple:
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
     cyber = migrate_cyber_frost(cfg)                   # (CYBER-FROST moved to saguaro-qfn: its old-engine config)
-    if renamed or old_env or cyber:
+    moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
+    if renamed or old_env or cyber or moved:
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if moved:
+        ok(f"{cfg_path.name}: its saved state is this install's own now ({moved})")
     if old_env:
         ok(f"{cfg_path.name}: its settings use the SAGUARO_* names now")
     if renamed:
@@ -9288,6 +9291,29 @@ def install_state(model_dir: Path, old: dict | None = None) -> Path:
         ok(f"this install's state for {Path(model_dir).name}: {new}, empty - {shared} is another install's")
     new.mkdir(parents=True, exist_ok=True)
     return new
+
+
+def follow_moved_state(cfg: dict) -> Path | None:
+    """A config still naming <model folder>/var after this install took it over (its MOVED.txt there: Qwen4 UD-Q4_K_XL's
+    config once UD-IQ3_XXS's setup moved it): its paths into install_state's folder.  That folder, or None."""
+    out = None
+
+    def follow(v):
+        nonlocal out
+        if not isinstance(v, str) or os.sep not in v:
+            return v
+        p = Path(v)
+        var = next((x for x in (p, *p.parents) if x.name == "var" and (x / STATE_MOVED).is_file()), None)
+        new = None if var is None else ROOT / "var" / "models" / var.parent.name
+        if new is None or not new.is_dir():
+            return v
+        out = new
+        return str(new / p.relative_to(var))
+    if isinstance(cfg.get("args"), list):
+        cfg["args"] = [follow(v) for v in cfg["args"]]
+    if isinstance(cfg.get("env"), dict):
+        cfg["env"] = {k: follow(v) for k, v in cfg["env"].items()}
+    return out
 
 
 def take_learned(src: Path, dst: Path, owner: bool) -> None:

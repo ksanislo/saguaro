@@ -1369,6 +1369,14 @@ class Metal(unittest.TestCase):
             self.assertEqual((new / "expert-profile-qfn-qwen4.bin").read_bytes()[:4], b"STRP")  # (the beta: its own)
             self.assertEqual(list((new / "sessions").iterdir()), [])
             self.assertEqual([f.name for f in (d / "var").iterdir()], [maya.STATE_MOVED])
+            sib = {"args": ["--session-dir", str(d / "var" / "sessions"), "--native", str(t / "x.gguf")],
+                   "env": {"SAGUARO_METAL_EXPERT_PROFILE_SAVE": str(d / "var" / "expert-profile-qfn-qwen4.bin")}}
+            with mock.patch.object(maya, "ROOT", prod):  # (UD-Q4_K_XL's config of the same install, written before)
+                self.assertEqual(maya.follow_moved_state(sib), own)
+            self.assertEqual(sib["args"], ["--session-dir", str(own / "sessions"), "--native", str(t / "x.gguf")])
+            self.assertEqual(sib["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], str(own / "expert-profile-qfn-qwen4.bin"))
+            with mock.patch.object(maya, "ROOT", t / "third"):   # (an install with no state of its own: left alone)
+                self.assertIsNone(maya.follow_moved_state({"args": ["--session-dir", str(d / "var" / "sessions")]}))
 
     def test_compiled_metal_build(self):
         """compile_engine_metal for QFN_QWEN4_TARGET: engines/qfn/metal with -DSAGUARO_GEO_QWEN4=ON into
