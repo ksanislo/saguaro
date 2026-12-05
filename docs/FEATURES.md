@@ -400,4 +400,181 @@ this section is the feature list — every feature, switch and behaviour, how it
   stale comments renamed `d2ac2bcae`; settings are SAGUARO_*, not MAYA_*/STRATA_*, no aliases `3e0ef5fd6`; the
   prune: Saguaro uses QFN's engine, its build and the generator's code, not the vendored whole product `f5ec61040`.
 
+## The feature matrix
+
+The union of every feature built in any engine — a feature built for one engine is a row even if no other engine has
+it. Columns: the eight CUDA/HIP engines (QFN is the reference; see the section above) — the Metal builds have their
+own table below. **[contract]** rows are user-visible behaviour every engine should have (the product contract);
+**[model]** rows are model-specific (the cell says why or `n/a`). Every `yes` cites a commit or a CHANGELOG
+version/section; `?` means unsure — the whole list is at the end of this section.
+
+### Prompt reads
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Chunked reads, auto chunk sizing | yes `--prefill auto`, SETTINGS | yes `--chunk`/auto, SETTINGS | yes auto prefill retried against the measured pool `42dba3eab` | yes 4K chunks default multi-GPU (v1.1.48), `--prefill-chunk` | yes `--chunk` + prefill calibration, SETTINGS | yes chunked prompts (CHANGELOG 2026-11-21) | yes `--chunk 2048`/`8192` (CHANGELOG 2026-11-22) | yes chunks keep their expanded keys between them `253fdaec7` |
+| **[contract]** Equal chunks, no short tail | yes `3be55513a` (PF1) | no | no | no | no | no | no | no |
+| **[contract]** Live read rate (RHB/PP lines) | yes `8477e8189` + `a07c6ed53` + `2982523b4` | yes "the read rate shows live" (1.2.14) | ? | yes PP `new_read=`/`read_ms=` `4e1014576` | yes `fc002158f` | yes `0825e2e63` | yes PP lines with the live bar `8fa8a1cb0` | ? |
+| **[contract]** Several reads in flight | yes `SAGUARO_SLOT_ADMIT_MULTI`, SETTINGS | yes decode twins read beside `SAGUARO_Q36_READ_BESIDE` (1.2.16) | ? | yes `READ_ORDER=arrival` keeps writing while a prompt reads (v1.1.48) | ? | no — one conversation at a time (HY4-FLASH.md Limits) | ? | partial — `--parallel` interleaves one conversation at a time (LING.md §8) |
+| **[contract]** Read beside decode | yes slot admit `SAGUARO_SLOT_ADMIT`, SETTINGS | yes decode twins, 1.2.16 (`SAGUARO_Q36_READ_BESIDE`) | ? | partial — `READ_ORDER=arrival` (v1.1.48) | ? | no — one conversation (Limits) | ? | partial — one GPU only, interleaved (LING.md §8) |
+| **[contract]** Give-way / fair pause of a read | yes layer pause `56755db44` + read yield, SETTINGS | yes a read that gave way leaves no second copy `e4ba02106`; `BESIDE_SHARE` limits the twins (1.2.16) | ? | yes the announced pause is real `7dc8bf368` | yes fair slices cut with PAUSE `8a9667adf` | ? | ? | yes the announced pause is real `6d8409024` (L2) |
+| **[contract]** A stopped read keeps what it read | yes G10 `b6c8946d1` + P125x `a6dd3a7ec` | ? | ? | yes deepest stored state stays live `70464b721`, `2879c3ef6` | yes `READY` announces keepread `87b7f2fce` | yes `87b7f2fce` | yes `87b7f2fce` | ? |
+| **[contract]** CPU lane / RAM tier | yes `--pcie-frac`, pool workers, SETTINGS | yes `--cpu-threads`/`--pool-workers`, SETTINGS | yes shared CPU-lane pool left unpinned when tight `abdf593ba` | yes smaller CPU-lane jobs `a86309ca7`, ordered affinity `38b94bde8` | yes `--cpu-threads`, SETTINGS | yes CPU lane (HY4_SUM_PER, SETTINGS-adjacent docs) | yes AVX-only CPU rows (v1.1.74 section) | yes CPU lane `0962546bb` |
+| **[model]** Tensor-core prompt attention | yes `SAGUARO_ATTN_V3`, `SAGUARO_BF16_TC`, SETTINGS | ? | yes wmma2 MLA prompt attention, MFMA wave64 twin on CDNA `d4b8712b5` | yes RDNA2 FP16-in/out prompts `eb46e8987` | yes `SAGUARO_MM3_ATTN_WIDE`/`_MSA_WIDE`, SETTINGS | yes 3D matrix heads in one GEMV on AMD `e7d2a4d03` | yes fused attention on Turing (one-tile form, CHANGELOG 2026-11-23) | ? |
+| **[model]** MMQ int8 prompt kernels | yes `SAGUARO_MMQ_KQ` (+`_DIRECT`/`_KTAIL`/`_SWIGLU_Q8`), SETTINGS | yes `SAGUARO_Q36_MMQ_SYNC`, SETTINGS | ? | yes expert MMQ incl. IQ1_S `c7180b32d` | ? | yes (HIP scratch row table pad `5d4e62ef2`) | ? | ? |
+| **[contract]** NUMA placement of the read path | yes `SAGUARO_NUMA_PLACE`/`_POOL`, SETTINGS | ? | yes DFlash verify window on one NUMA node `f4422ff71` | yes `pr/ds4-numa-stage` merged `97ee988dd` | ? | ? | ? | ? |
+
+### Decode
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Batch decode (N chats together) | yes `--batch N`, SETTINGS | yes `--batch`, `8bdcd37be` | ? | yes `--parallel` `df2d53a4d` | yes `--parallel` 1-8, SETTINGS | no — a second request waits (Limits) | yes `--parallel` (v1.1.74 section), graph memory fixed `86bee4be0` | yes `--parallel`, ONE GPU only (LING.md §8) |
+| **[contract]** Conversations pipelined through the cards | partial — `--batch-groups G` + piped MTP, SETTINGS | yes lanes of conversations, a graph per card part `SAGUARO_Q36_PIPE` (1.2.13) | ? | ? | yes `--tp-chunk` pipeline, SETTINGS | no — single conversation | ? | no — `--parallel` refuses the split/`--tp` (LING.md §8) |
+| **[contract]** CUDA graphs for decode | yes TokenGraph (stale re-captures `0378df758`) | yes (`--no-graph` opts out), SETTINGS | yes decode layers' graphs default on NVIDIA (v1.1.75, `SAGUARO_GLM_KDA_GRAPH`) | ? | yes `SAGUARO_MM3_GRAPH`, SETTINGS | ? | yes a token's graph on the resident path `314e42d3c` | ? |
+| **[contract]** Output head split over the last cards | no | yes `SAGUARO_Q36_HEAD_SPLIT` when P2P (1.2.13, +19% at 4 chats) | ? | partial — a second PC runs the last layers + head + sampling + DSpark `f4227791f` | ? | ? | ? | ? |
+| **[contract]** Drafting: MTP (and Lamina) | yes `--mtp`/`--spec`/`--spec-min-p`, SETTINGS; in-file NextN `db2e65562` | yes `59a2ae54f`, `--draft-vocab` (1.2.13) | yes NextN split's recurrent-state backup `456a5ca02`; spec sampling `8e32deb0f`, cancel `fd6fa3281` | ? | ? | partial — MTP present but not installed: no faster on 4 T4s (Limits) | ? | yes `--mtp` `0962546bb`, works under `--tp` `d89f550cf` |
+| **[contract]** Drafting: DSpark | n/a — QFN's drafters are MTP + prompt lookup (SETTINGS `--suffix-draft`) | ? | ? | yes DSpark + lookup metrics split `e0aa39358`, block spread default `fffa0250b` | yes `--dspark`/`--dspark-conf`, SETTINGS | yes on AMD, same answers as plain `8d50ceb32` | yes on the Mac: DSpark + prompt lookup, cost-picking controller (1.2.14) | ? |
+| **[model]** Drafting: DFlash2 | ? — the `"drafting"` key names it, SETTINGS | ? | yes `--dflash GGUF`, pipelined verify window on 3+ GPUs `5cd445daf`; GPU-local staging ring `2f2d9660b`; EXL3 +14%/+28% `0cacf7144` | ? | ? | no — DFly2 does not load under tensor parallel (Limits) | ? | ? |
+| **[contract]** Drafting: prompt lookup | yes `--suffix-draft` grows the window, SETTINGS | ? | ? | yes beside `DS4_DSPARK_SAMPLE=1` `54033cf50` | ? | ? | yes on the Mac (1.2.14) | ? |
+| **[contract]** Turbo (expert skipping) | yes live per-request `d79062341`, drop `08d672eda`, skip tiers `34bea2c04`/`99cbd9f79` | ? | yes (v1.1.50 Turbo button; smallest quants keep every expert) | yes (v1.1.50) | yes (v1.1.50) | no — no expert skipping, button hidden (CHANGELOG 2026-11-21) | no — same (CHANGELOG 2026-11-21) | ? |
+
+### Memory
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Expert cache / pool, adaptive | yes `--expert-cache auto` + profile learning, SETTINGS | yes `--expert-vram`, placement keeps hottest experts (SETTINGS) | yes elastic expert pool `2de558c44` | yes expert pool, profile covers the drafter's routes `8773a2915` | yes `--cache-gb`/`--profile`, SETTINGS | yes experts placed by learned scores (CHANGELOG 2026-11-21) | yes offload path's VRAM tier is a GPU cache `#1118` (CHANGELOG 2026-11-23) | yes disjoint VRAM experts under `--tp` `6e29814af` |
+| **[contract]** Elastic context / K/V (VMM growth) | yes `SAGUARO_KV_VRAM_ELASTIC` + elastic slots, `e758a5b07` | yes int8 K/V backed on demand through VMM `4732bd812`, default hold `627e309c5` | yes elastic default `b7c1cd03b`, works with `--kv-streaming` `7dbeff237`, ROCm VMM `2de558c44` | yes elastic KV default `4d1fba6c1`; ERNIE caches through `DS4_ELASTIC_CONV`, 1M offered `a1ddf92f8` | yes elastic index keys default `7755b9516`, host K/V in steps `caaa99287` | yes elastic K/V rows default on AMD `3cc532d49`, on HIP `f2cc3b7ee` | ? | yes elastic YaRN + elastic K/V since 1.2.8 (LING.md §8) |
+| **[contract]** KV streaming (host-RAM K/V + resident window) | yes `--kv-resident`, host copy grows with use `747fe1908` | yes `--kv-resident`, SETTINGS | yes latent cache on the granule arena `82851897c`; DFlash2 window + several conversations `0a7413e69` | yes compressed KV + index keys elastic `4d1fba6c1` | yes on by default `--kv-streaming`, SETTINGS | yes saves cover KV streaming + KV spill `7fdefa501` | yes INT4 KV with host streaming, opt-in (CHANGELOG 2026-11-23) | ? |
+| **[contract]** KV quant formats (int8 and lower) | yes `--kv int8\|q4_0\|k8v4`, SETTINGS | yes int8 default, `SAGUARO_Q36_KV` (SETTINGS) | yes int8 KV cache (v1.1.50 Maya-XS) | yes FP4 compressed-KV rows `c37f47324` | yes `--kv-cache int8\|fp8\|fp4`, SETTINGS | yes 8-bit rows under TP (KL 0.06, Limits) | yes `q4` (CHANGELOG 2026-11-23) | ? |
+| **[contract]** Give-way to other apps (VRAM lend) | yes `--vram-elastic`, `POST /v1/vram`, SETTINGS | no | no | no | no | no | no | no |
+| **[contract]** 1M-class context | yes to 1048576 on elastic YaRN, SETTINGS | yes native 1M menu, int8 K/V backed as it fills (SETTINGS) | yes to 1M on CUDA/HIP (METAL.md) | yes setup offers up to 1M `a1ddf92f8` | yes 32K-1M offered; past 256K not run end to end yet (SETTINGS) | 131K measured (CHANGELOG 2026-11-21) | ? | past 262144 on offer since 1.2.8, no card run yet (LING.md §8) |
+| **[contract]** SSD / file expert tier | yes FileExpertSource + complement, `817ed91c1` | yes CPU from the mapped file (SETTINGS) | yes RAM tier, Windows pinning cap `717085e01` | yes n-gram tables from the SSD, parallel reads (v1.1.43) | yes O_DIRECT unbuffered reads `153e3874f` | yes (TP streams weights from host) | yes offload path streams from RAM (v1.1.74 section) | yes SSD expert tier `0962546bb`, buffered/direct reads `94da3314b` |
+
+### Conversations
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Saves to disk (session files) | yes `--session-dir`, sessionlog v3 `f275b54fb` | yes segment log + folder writer `4e9c01d33`…`9e7aba9d5` | yes slot files (version-2 slot `75792f677`) | yes kept conversations on by default `c099a8a6b` | yes M2 saves `441d8b6d6`, `990513daf`, `b27f8d2b6` | partial — off unless `HY4_SLOT_DIR` is named (Limits), `7fdefa501` | yes `SAGUARO_IK2_SLOT_DIR` (v1.1.74 section) | yes kept by default, `.lingrp` `daae526cc` (L2) |
+| **[contract]** Turn saves without parking | yes `SAGUARO_TURN_SAVE` `cd781388b` | yes turns appended `4e9c01d33` | ? | ? | ? | ? | yes snapshot at a prompt's last message (v1.1.74 section) | ? |
+| **[contract]** Restore points at turn boundaries | yes checkpoints + spread `23b686bb4`, message boundary key | yes `85c27adee`, `SAGUARO_Q36_TURN_POINT` (SETTINGS) | yes a checkpoint's restore makes the drafter forget past positions `9365eda0b` | yes keep point taken by progress `73e5666cf`, never inside a picture's span `94568bc49` | ? | ? | yes (v1.1.74 section) | yes `94da3314b` |
+| **[contract]** Park in RAM | yes `--conversation-cache-mib auto` `9e54f92e4` | yes budget from the RAM free after the load (1.2.14), `ec377b3e3` | ? | ? | yes ParkPool `de65fc09e`, parks off the serve thread `02a9bf7d3` | yes displacement save `70668444f` | yes up to four in RAM (v1.1.74 section) | ? |
+| **[contract]** Restores never stall the others | ? | yes disk restores run beside the decode windows (1.2.14, `SAGUARO_Q36_RESTORE_BESIDE`) | ? | ? | yes parks off the serve thread `02a9bf7d3` | ? | ? | ? |
+| **[contract]** Folder cap (disk-following) | ? | yes `--session-dir-gib auto` (1.2.14), `c7decdf31`, `18e85a22b` | ? | ? | ? | ? | ? | ? |
+| **[contract]** Pictures in saves | yes parked images carry the checkpoints (SETTINGS `SAGUARO_CKPT_SPREAD` row) | yes on the Mac (1.2.13), versioned file | ? | ? | ? | no — conversations with pictures are not saved (Limits) | ? | ? |
+
+### Several GPUs
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Layer split / planner | yes `--layer-split` auto + `tools/qfn_fit.py` planner | yes MoE split `--split-gpus` planned blocks `ebb62c0f0` (not a layer split `05865bfd1`) | yes parts, auto layer split for EXL3 `1a860faf2`; prestage opt-in `d9182006c` | yes `--tp` + parts | yes `--tp` groups of 4/2, layer-split fallback (SETTINGS) | yes tensor parallel over the cards (CHANGELOG 2026-11-21) | yes two GPUs with the experts split (v1.1.74 section) | yes `--layer-split N0,N1` `4f670cdd4` |
+| **[contract]** Tensor parallel | no | no — `--split-gpus` is a MoE split `05865bfd1` | no — not taken (v1.1.75) | yes `--tp`, exact peer-VRAM all-reduce `aff8816a2`, ReBAR P2P opt-in (v1.1.50 `#762`) | yes `--tp` (SETTINGS) | yes TP, token windows ~30% faster `b56f90863` | partial — experts split over two GPUs, not TP | yes opt-in `--tp` `6e29814af`, zero-CPU-sync mapped-PCIe signaling `b20cfa216` |
+| **[contract]** P2P / link pick | yes `SAGUARO_P2P_HANDOFF`, `--peer-device`, SETTINGS | yes head split when the cards have P2P (1.2.13) | yes experimental MI50/gfx906 P2P split hops `6665bc0c0` | yes peer access per allocation `4df276854`, identical-GPU pairing `9659ae12a` | yes `MAYA_LINK_PICK` timed at load `a17693f5d`, `SAGUARO_MM3_HOST_STAGE` | ? | yes LINK_PICK (67.4 -> 73.2 tok/s, SETTINGS MM3 table) | yes mapped-PCIe direct signaling `b20cfa216` |
+| **[contract]** NUMA staging | yes `SAGUARO_NUMA_PLACE`/`_POOL`, `SAGUARO_PARALLEL_LOAD`, SETTINGS | ? | yes DFlash window on one node `f4422ff71` | yes `pr/ds4-numa-stage` `97ee988dd` | ? | ? | ? | ? |
+| **[contract]** Parallel load | yes `SAGUARO_PARALLEL_LOAD` (+`_REGISTER`), SETTINGS | ? | ? | ? | ? | yes `kv_load_mu` around the parallel layer load (upstream #1371 port `90f9c1d8d`) | ? | ? |
+| **[contract]** Data-parallel replicas | yes `"replicas"` config key, SETTINGS | yes (server-level key) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) |
+| **[model]** Expert parallel (EP) | n/a — layer split + peer device | no | n/a | n/a | n/a | n/a | yes dual-GPU EP support `0486c9f5c` | n/a |
+
+### Pictures
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Vision tower | yes `--vision` + vision-qfn, SETTINGS | yes picture rows over the embedding `b30e06970`, vision-qfn reads its GGUF's pre-tokenizer `2455c3849` | yes `vision-glm`, on the GPU through Metal too (METAL.md); reads pictures on AMD (v1.1.75 section) | yes tower, cuBLAS handles at the first picture on AMD `6c7fdadd1`; unsloth mmproj (v1.1.43) | yes `--vision` on by the setup, companions ~4 GB (SETTINGS) | yes BF16 packing on Windows/AMD `070e0d2c4`; not measured on T4s (CHANGELOG 2026-11-21) | yes image rows in place of the image tokens (GENI) `38d3cb931` | yes `0962546bb` |
+| **[contract]** Elastic encoder / VRAM lend for pictures | yes VLEND/VRECLAIM `0f75be496`, every 1-4 T4 layout `c38fc4e80` | ? (vision-qfn shared; the lend path is QFN-engine-side) | no | no | no | no | no | no |
+| **[model]** No-padding resize | no | yes `--no-pad-resize`, Qwen4 only `7de6d60f7` | n/a | n/a | n/a | n/a | n/a | n/a |
+
+### Server and reporting
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** `kv_bytes_token` / `kv_ram_bytes` in INFO | yes `c37f47324` | ? | yes `c37f47324` | yes `c37f47324` | yes `c37f47324` | yes `be7742c2c` | ? | ? |
+| **[contract]** VRAM line per card | yes `b5f4c45f7` (+`a3d9fb60a`, `eb091d70c`) | ? (diagnosis ledger `SAGUARO_Q36_VRAM_LEDGER`, 1.2.13) | yes `eb091d70c` | yes `eb091d70c` | yes `eb091d70c` | yes on HIP `ea6921dea` | ? | ? |
+| **[contract]** Fatal-signal stack trace | yes `3b94f71dc` | ? | ? | yes `f2bed8f91` | yes `3c6bd2002` | ? | ? | yes `ed010710e` (L2, copied from QFN) |
+| **[contract]** Crash page on a failed load | yes `b99538ed5` (P125m) | ? | ? | ? | ? | ? | ? | ? |
+| **[contract]** Monitor facts | yes mtp= `65f5d8134`, STAT tier line `811f7a93d`, read_states `2982523b4` | ? | yes live draft acceptance for every drafter `5314d8a82`; Speculation card (v1.1.43) | yes Speculation card (v1.1.43) | yes Speculation card (v1.1.43) | yes experts card + Saved line (CHANGELOG 2026-11-21, v1.1.75 section) | yes expert-cache hits `SAGUARO_IK2_STATS` (CHANGELOG 2026-11-22) | ? |
+| **[contract]** Log timestamps / request lines | yes `SAGUARO_LOG_TIME` (v1.1.50 `#783`, server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) |
+| **[contract]** `/metrics` + event log | yes rich: read_states, session folder `40cbc04c7`, parked budget `773d3b3d4`, turn saves `c8819a765` | ? | ? | ? | ? | ? | ? | ? |
+| **[contract]** `--bench` / `--bench --compare` | yes (v1.1.75 section, server-level) | yes `--bench-pp`/`--bench-tg`/`--bench-batch N` `6250d9160` + `tools/qwen4/split_check.py` | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes `--bench` knows the model (LING.md §9) |
+
+### Setup
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Fit by cards/RAM, recommend | yes `tools/qfn_fit.py` + `write_config_qfn` | yes (SETTINGS; quant ladder in MODELS.md) | yes largest quant that fits VRAM+RAM, recommended on AMD (v1.1.75 section) | yes (v1.1.43/44 quant list) | yes (SETTINGS) | yes refuses with the reason where its non-expert parts do not fit (CHANGELOG 2026-11-21) | yes 1-2 16 GB cards model (CHANGELOG 2026-11-21) | yes setup/picker/Models page `6bf49f1c4` |
+| **[contract]** Parallel default by the PC | ? | yes 8/4/2 by RAM (1.2.14, issue #2) | ? | ? | ? | no — one conversation | ? | no — one GPU |
+| **[contract]** Speed calibration | yes `--calibrate` (prefill-pipe b/a) | ? | yes calibration in the fast path `a4a45bd71` | ? | yes `--calibrate-prefill` (SETTINGS) | yes prefetch measured per GPU at the start (Limits) | yes drafting gate measured (v1.1.75 section) | yes "what the engine measures" (LING.md §4) |
+| **[contract]** Prices for every model | yes `data/api-prices.json` (1.2.14, server-level) | yes (1.2.14) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) |
+| **[contract]** No silent defaults / `--yes` | yes (v1.1.75 section, setup-level) | yes (setup-level) | yes (setup-level) | yes (setup-level) | yes (setup-level) | yes (setup-level) | yes (setup-level) | yes (setup-level) |
+| **[contract]** Models page: download/swap/delete | yes (v1.1.50, server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) |
+
+### Hardware
+
+| Feature | QFN | Qwen4 | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
+|---|---|---|---|---|---|---|---|---|
+| **[contract]** Turing (sm_75) kernels | yes the bitwise series, default on cc 7.5 `24ee93d3b` (K1) | yes — measured on 4x T4 (1.2.13-1.2.16) | yes sm_75 build fixes `f5261db4b` | yes sm_75 build fixes `f5261db4b`; attn-v7-t4 branch `0ea691582` | yes (built for Turing, v1.1.72 engines) | yes built for sm_75 (CHANGELOG 2026-11-21) | yes Turing kernels + fused attention (v1.1.74 section, CHANGELOG 2026-11-23) | yes builds at sm_75 `59e31f6b3` (L0) |
+| **[contract]** CPU without AVX2 / AVX1 rows | ? | yes CPU ISA floor on CPUs without AVX2, g++-12 (1.2.13, issue #1) | ? | yes `pr/avx1-iq1-q2k` `356d60837`, MXFP4 avx1 `53e342225` | ? | yes built for CPUs without AVX2 (CHANGELOG 2026-11-21) | yes AVX-only CPU rows (v1.1.74 section) | ? |
+| **[contract]** Pascal (sm_60/61) | yes a supported tier since 1.2.5 `ea4fe0ecc`, P40 twins `88f467e67`/`9e1109d50`/`0da6b67b0`, setup builds for a P40 by itself (1.2.13) | ? (1.2.13's Pascal row is the setup's; the q36 kernels ?) | ? | ? | ? | ? | ? | yes sm_61 device pass `f5d46e50c` (L5) |
+| **[contract]** AMD / HIP | yes experimental `4307a88f5`, hip_compat `c2edfb3d4`, RDNA warp sums `988154c68` | ? | yes HIP, MFMA twin `d4b8712b5`, RDNA recommended (v1.1.75 section) | yes HIP build `90f9c1d8d`, RDNA4 FP8 prefill `bf6e269f8`, Strix/Gorgon +5% (v1.1.46) | yes extensive AMD work `153e3874f`, `3eecd96cb`, `f36918cd1` | yes AMD elastic default `3cc532d49`, RX 9070 XT | yes from 12 GB (v1.1.75 section), RDNA matrix cores `63d708f74`/`ccea415e0` | yes on AMD under Linux `0322d362c`, RX 7000/9000 decode `d0969995a` |
+| **[contract]** Windows | yes (server + engine; `SAGUARO_NO_LARGEPAGES`' MEM_LARGE_PAGES path) | ? | yes RAM tier's pinning cap under Windows' budget `717085e01` | yes in-place memory trim settings reach the engine (v1.1.46 `#728`) | yes `SAGUARO_MM3_WIN_SUBMIT` (SETTINGS) | yes vision BF16 packs `070e0d2c4` | yes native MSVC, CUDA 13 `0486c9f5c` | yes OS layer's Windows paths `9187bcc4e` |
+| **[contract]** Metal (Mac) | yes `engines/qfn/metal` (table below) | yes `src/metal/qwen4` (table below) | yes `src/metal` (experimental; table below) | no — NVIDIA/AMD only for now (METAL.md) | no (METAL.md) | no (METAL.md) | yes `saguaro-ik2-metal` (table below) | no (not offered; METAL.md) |
+
+### Metal (Mac) builds
+
+From [METAL.md](METAL.md) and the release notes (1.2.13, 1.2.14):
+
+| | QFN Metal | Qwen4 Metal | GLM Metal | Inkling Metal |
+|---|---|---|---|---|
+| Engine | `engines/qfn/metal` (`312f0320e`, `e98b488d8`) | `src/metal/qwen4`, `saguaro-qwen4-metal`, llama.cpp pin `59b716523` (METAL.md) | `src/metal` (`glm_metal.cpp`), experimental (METAL.md) | `saguaro-ik2-metal` (1.2.13/1.2.14) |
+| Models offered | the two streaming quants (gsq-iq3_s, ud-q4_k_xl) | qwen4-35b-a3b | GLM-5.3-Flash | Inkling 2 Mini |
+| Context | 16384-262144 (the trained context; no elastic YaRN on the Mac yet — METAL.md) | menu from the fit; K/V grows in steps 32K/64K/128K… with its own expert placement (METAL.md) | stops at 131072 (METAL.md) | ? |
+| Pictures | no tower yet (METAL.md) | yes, vision-qfn against the Metal libllama with mtmd (1.2.13) | yes `vision-glm`, on the GPU (METAL.md) | ? |
+| Drafting | no draft layer yet (METAL.md) | ? | MTP block or DFlash2 `--draft dflash2` (METAL.md) | yes DSpark + prompt lookup, cost-picking controller (1.2.14) |
+| Conversations | save/restore through the decode window `466962d1b` | yes: turns saved, displaced parked, restore points (METAL.md); picture conversations saved (1.2.13) | ? | ? |
+| Several at once | no — the `--batch` off-gate says so once `3b0df8469` | yes `--parallel N`, each with its own K/V (METAL.md) | one conversation at a time (METAL.md) | ? |
+| K/V growth | the decode window's K/V grows with the conversation `821b603ee` | yes, in steps, conversations carried over (METAL.md) | ? | ? |
+| Notes | Mac figures in SPEEDS.md | no live Turbo on the Mac yet (METAL.md); prompt reading 3.4x faster came to Inkling, not here | upstream #334 lineage (METAL.md) | prompt reading ~3.4x faster, 64x32 matrix-unit tiles (1.2.13) |
+
+### The "?" list (unsure — to verify against the engines' own history)
+
+GLM: live read rate; several reads in flight; read beside decode; give-way; stopped-read keep; MMQ; chunk sizing
+details; batching; lanes; head split; DS4-style DSpark; expert-parallel n/a check; VRAM line; fatal trace; crash
+page; folder cap; turn saves; park in RAM; restores-beside; pictures-in-saves; parallel default; calibration
+details; Turbo per-request shape; AVX2 floor; Pascal; Windows details; Metal context/drafting/conversation details.
+
+DeepSeek: live read rate beyond the PP pair; several reads in flight beyond `READ_ORDER=arrival`; batching details;
+lanes; CUDA graphs; MTP; DFlash2; Turbo per-request shape; KV streaming form; elastic context details; turn saves;
+park in RAM; restores-beside; folder cap; pictures-in-saves; parallel default; calibration; VRAM line; crash page;
+Monitor read_states; P2P beyond the cited commits; NUMA details; AVX2 floor; Pascal; Qwen4 HIP.
+
+MiniMax: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way beyond PAUSE;
+stopped-read keep beyond `87b7f2fce`; MTP; DFlash2; prompt lookup; Turbo per-request shape; KV streaming form;
+elastic context details; turn saves; restore points; pictures-in-saves; folder cap; parallel default; calibration
+details; VRAM line; crash page; NUMA; AVX2 floor; Pascal; Turing kernel specifics.
+
+Hy4: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way; stopped-read keep
+beyond `87b7f2fce`; MTP install status; DSpark form; prompt lookup; Turbo (no, by design); KV streaming form;
+elastic context details; turn saves; restore points; park in RAM details; restores-beside; folder cap; pictures-in-
+saves (no, by design); parallel default (no, by design); calibration details; VRAM line; fatal trace; crash page;
+Monitor read_states; P2P; NUMA; AVX2 floor (yes, by design); Pascal; Windows details.
+
+Inkling: live read rate beyond the PP lines; several reads in flight; read beside decode; give-way; stopped-read
+keep beyond `87b7f2fce`; MTP; DSpark on CUDA; DFlash2; prompt lookup on CUDA; Turbo (no, by design); KV streaming
+form; elastic context; turn saves; restore points; park in RAM details; restores-beside; folder cap; pictures-in-
+saves; parallel default; calibration details; VRAM line; fatal trace; crash page; Monitor read_states; Pascal;
+Windows details; Metal context/pictures/conversations.
+
+Ling: live read rate; several reads in flight; read beside decode; give-way beyond the pause; stopped-read keep;
+DSpark; DFlash2; prompt lookup; Turbo; KV streaming form; KV quant; elastic context details (1.2.8 rows); turn
+saves; park in RAM; restores-beside; folder cap; pictures-in-saves; parallel default (no, by design); calibration
+details; VRAM line; crash page; Monitor read_states; AVX2 floor; Pascal beyond L5; Metal.
+
+Qwen4: live read rate mechanism (the 1.2.14 line says it shows live — the RHB/PP form ?); several reads in flight
+beyond the twins; give-way beyond `e4ba02106`; stopped-read keep; MTP under batch (yes `eadbc7d7e` — the gate
+?); DSpark; DFlash2; prompt lookup; Turbo; KV streaming form; elastic context beyond VMM backing; turn saves
+beyond the segment log; restore points beyond `85c27adee`; park in RAM details; restores-beside (yes 1.2.14);
+folder cap (yes 1.2.14); pictures-in-saves (yes on the Mac, 1.2.13); parallel default (yes 1.2.14); calibration;
+VRAM line; fatal trace; crash page; Monitor read_states; HIP; Pascal; Windows; Metal drafting/context.
+
+QFN (the few not cited above): the `"drafting": dflash2` option's engine-side implementation; `--suffix-draft`'s
+commit; the Strata-era origins of the imported features (they ride in at `4f780fe71`).
+
 <!-- SECTIONS -->
