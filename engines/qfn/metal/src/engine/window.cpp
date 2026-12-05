@@ -395,7 +395,7 @@ private:
     bool mtp_on_ = false;
     int lmtp_ = -1;
     gguf::File fm_;
-    mtl::Buffer Wm_, mnorm_, mR_, memb_, men_, me2_, mhn_, mh2_, midx_, mbo_, minj_[2], mqids_, mlm_;
+    mtl::Buffer Wm_, Wme_, mnorm_, mR_, memb_, men_, me2_, mhn_, mh2_, midx_, mbo_, minj_[2], mqids_, mlm_;
     std::map<std::string, size_t> mnorm_off_;
     // a GGUF's NextN block (Qwen4-35B-A3B's blk.40: the model file's own, or an MTP GGUF) as the draft layer, its
     // tensors under the drafter's names; llama.cpp's qwen4exp MTP graph: norms as stored, the hidden norm per stream
@@ -1828,8 +1828,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     std::error_code ec;
     const bool own = std::filesystem::equivalent(gguf_path, f_.path, ec);
     if (own) {
-        if (stream_) { err = "metal mtp: the model file's MTP block needs every expert in memory (SAGUARO_METAL_STREAM=0)"; return false; }
-        Wm_ = W_;
+        Wm_ = W_;   // (streaming: the dense buffer, blk.<NL>'s dense tensors included; its experts are copied below)
         mtp_nextn_ = true;
     } else {
         if (!fm_.open(gguf_path, err)) return false;
@@ -1842,6 +1841,20 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
         if (Wm_.handle == nullptr) { err = "metal mtp: cannot wrap " + gguf_path; return false; }
     }
     if (mtp_nextn_ && !mtp_nextn_tensors(own ? f_ : fm_, err)) return false;
+    if (own && stream_) {   // Qwen4-35B-A3B streamed: blk.40's experts read once into their own resident buffer (0.4-0.5 GiB)
+        const char* ex[] = {"mlp.experts.gate_up_proj", "mlp.experts.up_proj", "mlp.experts.down_proj"};
+        uint64_t tot = 0;
+        for (const char* n : ex) tot += (mtt_.at(std::string("mtp.layers.0.") + n).bytes + 255) / 256 * 256;
+        Wme_ = cx_->alloc((tot + 16383) / 16384 * 16384);
+        uint64_t o = 0;
+        for (const char* n : ex) {
+            gguf::Tensor& x = mtt_.at(std::string("mtp.layers.0.") + n);
+            if (!st_->read(Wme_.as<uint8_t>() + o, x.bytes, x.offset)) { err = "metal mtp: reading the MTP block's experts failed"; return false; }
+            x.offset = o;
+            o += (x.bytes + 255) / 256 * 256;
+        }
+        std::fprintf(stderr, "strata metal stream: the model file's MTP block (blk.%d) keeps its experts in memory (%.2f GB)\n", NL, tot / 1e9);
+    }
     if (!mtp_nextn_) {
     // vLLM's GemmaRMSNorm scales by (1 + w): the F32 norms folded once (tools/mtp_rt.py does the same for CUDA)
     size_t tot = 0;
@@ -2152,7 +2165,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
             if (tu.type != tgu.type) { std::fprintf(stderr, "strata metal: the MTP block's gate and up types differ\n"); std::exit(2); }
             a.up_off = tu.offset;
             a.gu_stride = (uint64_t) a.gu_row * NFF;
-            if (Wm_.chunks) {
+            if (Wm_.chunks && !Wme_.handle) {
                 ebase = (size_t) std::min({a.gate_off, a.up_off, a.down_off});
                 a.gate_off -= ebase; a.up_off -= ebase; a.down_off -= ebase;
             }
@@ -2187,7 +2200,8 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                                 std::to_string(dr) + "_" + std::to_string(ds_);
         mtl::Dispatch g;
         g.p = P(lib_, gun, mtl::Constants().b(23, metal_ctab()), gun + (metal_ctab() ? "#ct" : ""));
-        g.args = {mtl::Arg::B(Wm_, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
+        const mtl::Buffer& EWm = Wme_.handle ? Wme_ : Wm_;   // (streaming: the MTP block's experts in their own buffer)
+        g.args = {mtl::Arg::B(EWm, ebase), mtl::Arg::B(XF_.b, XF_.plane_bytes() * xkind(tgu.type)), mtl::Arg::B(h_), mtl::Arg::B(plan_),
                   mtl::Arg::V(a), mtl::Arg::B(XF_.b, XF_.plane_bytes() * 4)};
         g.tg[0] = 32 * gs;
         g.indirect = &plan_;
@@ -2197,7 +2211,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         gm(L + "mlp.shared_expert.down_proj.weight", XH_, ysh_, N, 1);
         mtl::Dispatch dd;
         dd.p = P(lib_, dnn, {}, dnn);
-        dd.args = {mtl::Arg::B(Wm_, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
+        dd.args = {mtl::Arg::B(EWm, ebase), mtl::Arg::B(h_), mtl::Arg::B(ye_), mtl::Arg::B(plan_), mtl::Arg::V(a), mtl::Arg::B(h_)};
         dd.tg[0] = 32 * ds_;
         dd.indirect = &plan_;
         dd.ind_off = P_IDN * 4;
