@@ -19,8 +19,9 @@ YaRN table above it), but the Metal decode window rotates with its own plain RoP
 YaRN switch is NVIDIA / AMD only, so the Mac menu stops at the trained context until the Metal engine has them. The
 window's K/V is backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
 
-<a id="qwen4"></a>Qwen4-35B-A3B runs on the Mac on QFN's Metal engine (`engines/qfn/metal`) built for its sizes,
-`saguaro-qfn-qwen4` (in `build-metal/qfn-qwen4`), over QFN's pack of the first shard. The engine holds shard 1 and its
+<a id="qwen4"></a>Qwen4-35B-A3B runs on the Mac on QFN's Metal engine (`engines/qfn/metal`), the same `saguaro-qfn`
+(in `build-metal/qfn`) that runs Qwen3.8-Flash-Next: it reads the model's sizes from the GGUF at load. It runs over
+QFN's pack of the first shard. The engine holds shard 1 and its
 window's whole-context K/V from the start (about 20.6 GiB of the working set at 128K, 22.2 at 256K with UD-IQ3_XXS).
 When every expert fits in Metal's share of the memory they stay resident (`SAGUARO_METAL_STREAM=0`); otherwise - or
 when shard 1 is bigger than one Metal buffer, UD-Q4_K_XL on 32 GB - the experts are streamed from the SSD into an arena
@@ -40,7 +41,8 @@ prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.
 setup leaves it out.
 
 A config from before 1.3.0 that runs the earlier Mac engine (`saguaro-qwen4-metal`) is set up again on
-`saguaro-qfn-qwen4` at its next start, its context, port and model files kept.
+`saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 beta config that names
+`build-metal/qfn-qwen4/saguaro-qfn-qwen4` is pointed at `build-metal/qfn/saguaro-qfn`.
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
