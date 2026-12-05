@@ -25781,13 +25781,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save).count();
             if (!done) {   // queued writes stop at their next block; the exit waits for none of them
                 sdir->drop_queued();
-                std::fprintf(stderr, "saguaro serve: session save stopped at exit after %.1f s (the budget, %s): the "
-                                     "conversations stay saved from their last turn\n",
-                             took, auto_budget ? "auto" : "--session-dir-exit-s");
+                std::fprintf(stderr, "saguaro serve: session save stopped at exit after %.1f s (the budget, %s, for "
+                                     "about %llu MiB): the conversations stay saved from their last turn\n",
+                             took, auto_budget ? "auto" : "--session-dir-exit-s", (unsigned long long) (est_bytes >> 20));
             } else
-                std::fprintf(stderr, "saguaro serve: session dir: exit save done in %.1f s (budget %.0f s); %zu file(s), "
-                                     "%llu MiB on disk\n",
-                             took, budget, sdir->files(), (unsigned long long) (sdir->bytes() >> 20));
+                std::fprintf(stderr, "saguaro serve: session dir: exit save done in %.1f s (estimate %.0f s for about "
+                                     "%llu MiB); %zu file(s), %llu MiB on disk\n",
+                             took, budget, (unsigned long long) (est_bytes >> 20), sdir->files(),
+                             (unsigned long long) (sdir->bytes() >> 20));
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(SAGUARO_GPU_METAL)
