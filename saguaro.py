@@ -277,6 +277,11 @@ MODELS = {
         "repo": "peasantsmith/GLM-5.3-Flash-Maya-GGUF", "revision": "main", "folder": "Maya-L",
         "file": "GLM-5.3-Flash-Maya-L-IQ3_S-{i:05d}-of-{n:05d}.gguf",
         "was": ["GLM-5.3-Flash-Maya-L-{i:05d}-of-{n:05d}.gguf"], "shards": 4, "download_gb": 156.3,
+        "context": 1048576,                          # (U2b step 2: the engine's elastic caches make a context not
+                                                     #  in use cost nothing at the load - 0 MiB pinned, the latent
+                                                     #  cache grows a granule at a time - and Maya-L at 1M is
+                                                     #  measured on the 4 x T4 box (docs/BENCHMARKS.md); the Mac's
+                                                     #  menu keeps its measured 131072)
         "sha256": {
             "GLM-5.3-Flash-Maya-L-IQ3_S-00001-of-00004.gguf":
                 ["c41aeaf3a3e0022150b7c355e7f4df6c92ba68c4794e3e827e02e56b54886b9e",

@@ -1,9 +1,11 @@
-"""The thinking budget: GLM's default 8192 (others 32768, a user's value kept) and the dashboard's field (live + saved)."""
+"""The thinking budget: GLM's default 8192 (others 32768, a user's value kept) and the dashboard's field (live + saved).
+(U2b step 2 also pins here: Maya-L's catalog context recommendation - the class GlmMayaLContext.)"""
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path[:0] = [str(ROOT / "serve"), str(ROOT / "tools"), str(ROOT)]
@@ -105,6 +107,33 @@ class GlmMayaXS(unittest.TestCase):
         self.assertEqual(maya.recommended_context(("download", "Maya-S-v2-IQ2_XXS"), {"gpus": []}), maya.DEFAULT_CONTEXT)
         self.assertEqual(maya.glm_sampling(("download", "Maya-XS-IQ1_S"), "Maya-XS-IQ1_S"),
                          {"temperature": 0.7, "top_p": 0.95, "min_p": 0.05})
+
+
+class GlmMayaLContext(unittest.TestCase):
+    """U2b step 2: Maya-L's catalog entry asks for the 1M the engine's elastic caches make free at the load
+    (0 MiB pinned, the latent cache grows a granule at a time as a conversation reaches past it - CHANGELOG 1.2.5;
+    measured on the 4 x T4 box's own shape, docs/BENCHMARKS.md).  The quants without a "context" key keep the
+    usual default, and the Mac's menu keeps its measured 131072 (recommended_context's metal branch)."""
+
+    def test_maya_l_asks_for_the_reach(self):
+        import saguaro as maya
+        pc = {"backend": "cuda", "gpus": [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}
+                                          for i in range(4)]}
+        with patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
+            self.assertEqual(maya.recommended_context(("download", "Maya-L"), pc), 1048576)
+        self.assertIn(1048576, maya.CONTEXTS)                       # (the menu reaches it)
+
+    def test_the_other_quants_keep_the_usual_default(self):
+        import saguaro as maya
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}]}
+        with patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
+            for q in ("Maya-S-v2-IQ2_XXS", "Maya-S24", "Maya-M", "Maya-M-Derisked"):
+                self.assertEqual(maya.recommended_context(("download", q), pc), maya.DEFAULT_CONTEXT, q)
+
+    def test_metal_keeps_its_measured_menu(self):
+        import saguaro as maya
+        self.assertEqual(maya.recommended_context(("download", "Maya-L"), {"backend": "metal", "gpus": []}),
+                         maya.DEFAULT_CONTEXT)
 
 
 if __name__ == "__main__":
