@@ -544,6 +544,12 @@ export function About() {   // (exported for serve/test_dashboard.py: it walks t
     try { setLog(await fetchReport()); } catch (e) { toast("error", "No report", e.message, 5000); }
   };
   return html`<h3>About and updates</h3>
+    ${S.health && S.health.engine_stale ? html`<div class="update update--danger" aria-live="polite"><${Icon} name="warning"/>
+      <span class="update__text"><b>The engine is stale</b><span>${S.health.engine_stale}</span></span></div>` : null}
+    ${S.update && S.update.channel && S.update.channel.channel ? html`<p class="set-note">Channel:
+      ${S.update.channel.channel === "release" ? `release ${S.update.channel.version || S.update.channel.ref}`
+        : S.update.channel.channel === "beta" ? `beta ${S.update.channel.branch} - updates stay within it`
+        : `commit ${S.update.channel.ref}`}</p>` : null}
     ${S.health.supervisor ? null : html`<${UpdateCard}/>`}
     <dl class="facts">${facts().map(([k, v]) => html`<dt>${k}</dt><dd>${v}</dd>`)}</dl>
     <div class="set-row set-row--top">

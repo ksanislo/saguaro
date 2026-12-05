@@ -1,10 +1,12 @@
 // --session-dir: a folder of session files, one per conversation (session_dir.hpp).
 #include "strata/core/session_dir.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
 #include <cinttypes>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <random>
@@ -116,10 +118,19 @@ SessionDir::~SessionDir() {
         std::lock_guard<std::mutex> lk(mu_);
         stop_ = true;
         flushing_ = true;   // the writer writes what is queued before it stops
+        // F10: no request is coming to take a queued job now - settle every pending one (a request still waiting
+        // on a job that will never be read is let go, to read inline), drop them, and wake the readers so they
+        // see stop_.  The settled-and-untaken jobs go with the folder.
+        for (auto& j : fetch_jobs_) j->settle(std::nullopt, 0, false);
+        fetch_jobs_.clear();
+        fetch_ready_.clear();
     }
     cv_.notify_all();
+    fetch_cv_.notify_all();
     if (preloader_.joinable()) preloader_.join();
     if (writer_.joinable()) writer_.join();
+    for (std::thread& t : fetchers_)
+        if (t.joinable()) t.join();
 }
 
 void SessionDir::say(const std::string& m) const {
@@ -144,7 +155,7 @@ void SessionDir::open() {
     std::vector<std::pair<fs::file_time_type, Entry>> found;
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         if (de.is_regular_file() && de.path().extension() == kQ36LogExt) {
-            const uint64_t sz = on_disk_bytes(de.path());
+            const uint64_t sz = disk_bytes_of(de.path().string());
             std::error_code rc;
             fs::remove(de.path(), rc);
             say("drop " + de.path().string() + " (a save of the removed q36 runtime: nothing reads it)");
@@ -190,6 +201,16 @@ void SessionDir::open() {
     state_locked();   // first: the server's "opened" line names the count from it
     note_locked("opened", 0, total, 0, "start");
     writer_ = std::thread([this] { writer_loop(); });
+    // F10: the reader pool (fetch_threads > 0): threads waiting on submit_fetch's queue, reading returning
+    // conversations' files while the serve loop is elsewhere.  Started here, next to the writer.
+    for (size_t i = 0; i < o_.fetch_threads; ++i) {
+        fetchers_.emplace_back([this, i] {
+#if !defined(_WIN32)
+            strata::platform::name_this_thread("saguaro-sessrd", (int) i);
+#endif
+            fetch_loop();
+        });
+    }
 }
 
 void SessionDir::start_preload() {
@@ -330,6 +351,9 @@ void SessionDir::drop_queued() {
     for (SessionTurnJob& j : turn_jobs_) j.track->broken = true;   // its turn did not land: the next one goes whole
     turn_jobs_.clear();
     if (writing_ != nullptr) write_cancel_.store(writing_, std::memory_order_relaxed);   // stops at its next block
+    // (a running turn save, too: the deadline its cancel test reads is now)
+    exit_deadline_.store(std::max<int64_t>(1, std::chrono::steady_clock::now().time_since_epoch().count()),
+                         std::memory_order_relaxed);
     cv_.notify_all();
     say("dropped " + std::to_string(n) + " queued write(s) at exit: what is on disk is what the last turn left");
 }
@@ -414,7 +438,7 @@ void SessionDir::writer_loop() {
             write_moved_.fetch_add(1, std::memory_order_relaxed);
         };
         const SavedConversation* const img = job.image.get();
-        wo.cancelled = [this, img] { return write_cancel_.load(std::memory_order_relaxed) == img; };
+        wo.cancelled = [this, img] { return write_cancel_.load(std::memory_order_relaxed) == img || past_exit_deadline(); };
         size_t written = 0;
         std::string err;
         SessionStatus st;
@@ -431,6 +455,7 @@ void SessionDir::writer_loop() {
             for (Entry& e : entries_)
                 if (e.path == path && e.state == State::writing) e.state = State::idle;
         if (ok) {
+            note_rate_locked(use_log ? ls.written_bytes : (uint64_t) written, s);
             add_written_locked(path, *job.image, use_log ? (size_t) ls.file_bytes : written, s, "wrote", nullptr,
                                job.image, use_log ? &ls : nullptr);
         } else if (write_cancel_.load(std::memory_order_relaxed) == job.image.get()) {
@@ -498,10 +523,12 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     const bool extend = !path.empty();
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
+    turn_writing_bytes_ = j.turn->bytes();
     lk.unlock();
     SessionWriteOptions wo = write_options();
     wo.deepest_checkpoint_only = true;
     wo.progress = [this](uint64_t, uint64_t) { if (o_.write_block) o_.write_block(); };
+    wo.cancelled = [this] { return past_exit_deadline(); };   // (drop_queued at exit: it stops at its next block)
     SessionLogStats ls;
     std::string err;
     SessionStatus st;
@@ -510,7 +537,9 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     lk.lock();
     turn_busy_ = false;
+    turn_writing_bytes_ = 0;
     if (ok) {
+        note_rate_locked(ls.written_bytes, ms / 1000.0);
         j.track->path = path;   // (first: the caps that run as it is indexed keep a live conversation's file)
         add_written_locked(path, meta, (size_t) ls.file_bytes, ms / 1000.0, nullptr, nullptr, nullptr, &ls);
         j.track->commit = ls.commit;
@@ -595,6 +624,7 @@ bool SessionDir::write_now(const SavedConversation& meta, const std::vector<Sess
     SessionWriteOptions wo = write_options();
     SessionStatus st;
     const auto t0 = std::chrono::steady_clock::now();
+    wo.cancelled = [this] { return past_exit_deadline(); };
     const bool ok = meta.stage_images.empty() ? session_file_write(path, meta, kv, id_of(meta), bytes, error, wo, &st)
                                               : session_file_write(path, meta, kv, stage_kv, id_of(meta), bytes, error, wo, &st);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -604,14 +634,16 @@ bool SessionDir::write_now(const SavedConversation& meta, const std::vector<Sess
         note_locked("write_failed", meta.live.ids.size(), 0, s * 1000.0, "error");
         return false;
     }
-    add_written_locked(path, meta, bytes, s, "wrote (directly, low RAM)", chain);
+    note_rate_locked(bytes, s);
+    add_written_locked(path, meta, bytes, s, exiting_ ? "wrote (straight to disk, at exit)" : "wrote (directly, low RAM)",
+                       chain);
     return true;
 }
 
 void SessionDir::preload_loop() {
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
-        cv_.wait(lk, [&] { return stop_ || !fetching_; });   // a request's own read goes first
+        cv_.wait(lk, [&] { return stop_ || fetch_active_.load() == 0; });   // a request's own read goes first
         if (stop_) return;
         Entry* pick = nullptr;
         for (auto& e : entries_)
@@ -692,10 +724,193 @@ int64_t SessionDir::best_tokens(const std::vector<int32_t>& ids, const std::vect
     return t;
 }
 
+// F10: the reader pool (submit_fetch / take_fetch_job / fetch_loop).  A returning conversation's file is read on a
+// pool thread while the serve loop is still on another request, so several returning files read together on the
+// NVMe instead of one behind the serve loop's work.  The bytes are the ones fetch() would read: fetch_run is
+// fetch()'s own body, with the same match, the same entry states, the same read_file.
+namespace {
+constexpr size_t kFetchQueueCap = 32;   // pending restores beyond this: the oldest unclaimed one is dropped
+constexpr size_t kFetchReadyCap = 32;   // settled restores kept for a later request: the oldest is dropped
+}
+
+FetchJobPtr SessionDir::submit_fetch(const std::vector<int32_t>& ids, bool cvec, int64_t beat) {
+    if (ids.empty() || o_.fetch_threads == 0) return nullptr;
+    auto job = std::make_shared<FetchJob>();
+    job->ids = ids;
+    job->cvec = cvec;
+    job->beat = beat;
+    {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (stop_) return nullptr;
+        // bounded: past the cap the oldest job no request has claimed goes (its request never came).  A claimed
+        // job stays - its request is waiting on it - so the queue may briefly exceed the cap rather than starve one.
+        while (fetch_jobs_.size() >= kFetchQueueCap) {
+            auto it = std::find_if(fetch_jobs_.begin(), fetch_jobs_.end(),
+                                   [](const FetchJobPtr& j) { return !j->claimed.load(); });
+            if (it == fetch_jobs_.end()) break;
+            fetch_jobs_.erase(it);
+        }
+        job->seq = ++fetch_seq_;
+        fetch_jobs_.push_back(job);
+    }
+    fetch_cv_.notify_one();
+    return job;
+}
+
+FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cvec) {
+    std::lock_guard<std::mutex> lk(mu_);
+    const auto matches = [&](const FetchJobPtr& j) { return j->ids == ids && j->cvec == cvec; };
+    // 1. a settled job for these ids: a pool thread has already read it.  Take it - its wait() returns at once.
+    for (size_t i = 0; i < fetch_ready_.size(); ++i) {
+        if (matches(fetch_ready_[i])) {
+            FetchJobPtr job = fetch_ready_[i];
+            fetch_ready_.erase(fetch_ready_.begin() + (std::ptrdiff_t) i);
+            return job;
+        }
+    }
+    // 2. a pending job for these ids: the oldest match.  It stays in the queue for a pool thread to read (the
+    //    request waits on it) and is claimed, so the queue cap and a later take leave it be.  Unclaimed jobs
+    //    queued before it are dropped - their requests have gone by (refused, or read beside the slots); a claimed
+    //    one stays, its request still waiting on it.
+    auto match_it = std::find_if(fetch_jobs_.begin(), fetch_jobs_.end(), matches);
+    if (match_it == fetch_jobs_.end()) {
+        // 3. a job a pool thread is reading right now: claim it and wait on its read rather than read the file again
+        for (auto& j : fetch_inflight_)
+            if (matches(j) && !j->claimed.load()) { j->claimed.store(true); return j; }
+        return nullptr;
+    }
+    FetchJobPtr job = *match_it;
+    std::deque<FetchJobPtr> kept;
+    bool seen_match = false;
+    for (auto& j : fetch_jobs_) {
+        if (!seen_match && j == job) { seen_match = true; kept.push_back(j); continue; }
+        if (!seen_match && !j->claimed.load()) continue;               // stale, queued before the match: drop
+        kept.push_back(j);
+    }
+    fetch_jobs_.swap(kept);
+    job->claimed.store(true);
+    return job;
+}
+
+size_t SessionDir::fetch_jobs() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return fetch_jobs_.size() + fetch_ready_.size();   // queued for a reader, or settled and not yet taken
+}
+
+void SessionDir::fetch_loop() {
+    for (;;) {
+        FetchJobPtr job;
+        {
+            std::unique_lock<std::mutex> lk(mu_);
+            fetch_cv_.wait(lk, [&] { return stop_ || !fetch_jobs_.empty(); });
+            if (stop_) return;
+            if (fetch_jobs_.empty()) continue;
+            job = fetch_jobs_.front();
+            fetch_jobs_.pop_front();
+            fetch_inflight_.push_back(job);   // a request arriving mid-read claims it here (take_fetch_job)
+        }
+        // the read runs off the folder's lock (fetch_run takes it again for the match and the entry states); the
+        // request waiting on job->wait() is let go only once the result is in
+        SavedConversation out;
+        int64_t tokens = 0;
+        bool in_ram = false;
+        const bool ok = fetch_run(job->ids, {}, job->cvec, job->beat, out, tokens, in_ram, "prefetch", false);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            // settled under the lock, so a take sees the job either in flight (claims it, waits) or settled below
+            job->settle(ok ? std::optional<SavedConversation>(std::move(out)) : std::nullopt, ok ? tokens : 0, in_ram);
+            fetch_inflight_.erase(std::remove(fetch_inflight_.begin(), fetch_inflight_.end(), job), fetch_inflight_.end());
+            // no request has claimed this one: keep the result so a request for these ids that comes later does
+            // not read the file again.  Bounded - the oldest settled job goes.  A claimed job's request holds it
+            // (settle() let it go); the pool thread drops its reference.
+            if (!job->claimed.load()) {
+                while (fetch_ready_.size() >= kFetchReadyCap) fetch_ready_.pop_front();
+                fetch_ready_.push_back(job);
+            }
+        }
+    }
+}
+
+// A text request line's tokens and steering mode (prefetch_ids).  Mirrors the serve loop's own parsing:
+//   GEN  <max_new> [key=value ...] <ids>
+//   BGEN <slot> <max_new> [key=value ...] <ids>
+// the ids comma- or space-separated, the keys (token with '=') between max_new and the ids.  cvec defaults to 1
+// (on), as the engine's req_cvec does.  A picture request (GENI / BGENI) is not pre-read - its embeddings' file is
+// not on the line - and neither is any other line.  Returns false for those, and for a malformed id list.
+bool SessionDir::prefetch_ids(const std::string& line, std::vector<int32_t>& ids, int& cvec) {
+    ids.clear();
+    cvec = 1;
+    // a leading slot-admit mark (\x01 / \x02) is the serve loop's, not part of the request
+    size_t p = 0;
+    while (p < line.size() && (line[p] == '\x01' || line[p] == '\x02')) ++p;
+    const auto starts_with = [&](const char* s, size_t n) { return line.compare(p, n, s) == 0; };
+    const bool bgen = starts_with("BGEN ", 5);
+    const bool gen = starts_with("GEN ", 4);
+    if (!bgen && !gen) return false;                       // GENI / BGENI / anything else: not pre-read
+    p += bgen ? 5 : 4;
+    // skip a token (a run of non-space): the slot and max_new for BGEN, max_new for GEN.  Their values do not
+    // matter here (the file is found by ids and cvec alone); a line missing one is malformed.
+    const auto skip_tok = [&](size_t& q) -> bool {
+        while (q < line.size() && line[q] == ' ') ++q;
+        const size_t s = q;
+        while (q < line.size() && line[q] != ' ') ++q;
+        return q > s;
+    };
+    if (bgen && !skip_tok(p)) return false;                // the slot
+    if (!skip_tok(p)) return false;                        // max_new
+    // the keys: each token with '='; cvec=0|1 is the one that matters here.  The ids start at the first token
+    // without '=' (the serve loop's own rule), so rewind to it and stop.
+    for (;;) {
+        while (p < line.size() && line[p] == ' ') ++p;
+        if (p >= line.size()) return false;                // no ids
+        const size_t start = p;
+        while (p < line.size() && line[p] != ' ') ++p;
+        const std::string tok = line.substr(start, p - start);
+        const size_t eq = tok.find('=');
+        if (eq == std::string::npos) { p = start; break; }   // this token is the ids: rewind to it
+        if (tok.compare(0, eq, "cvec") == 0) cvec = std::atoi(tok.c_str() + eq + 1);
+        // every other key is irrelevant to the match (the file is found by ids and cvec alone)
+    }
+    // the ids: comma- or space-separated int32, as parse_i64_list reads them
+    std::string rest = line.substr(p);
+    for (char& c : rest)
+        if (c == ',') c = ' ';
+    size_t i = 0;
+    while (i < rest.size()) {
+        while (i < rest.size() && rest[i] == ' ') ++i;
+        if (i >= rest.size()) break;
+        const size_t s = i;
+        while (i < rest.size() && rest[i] != ' ') ++i;
+        const std::string tok = rest.substr(s, i - s);
+        char* e = nullptr;
+        const long long v = std::strtoll(tok.c_str(), &e, 10);
+        if (e == tok.c_str() || *e != '\0') return false;   // not a number
+        if (v < 0 || v > 2147483647LL) return false;        // out of the int32 range the files hold
+        ids.push_back((int32_t) v);
+    }
+    return !ids.empty();
+}
+
 std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& ids,
                                                    const std::vector<ConversationImageKey>& imgs, bool cvec,
                                                    int64_t beat, int64_t& tokens, bool* in_ram) {
     if (in_ram) *in_ram = false;
+    SavedConversation out;
+    int64_t t = 0;
+    bool ram = false;
+    if (!fetch_run(ids, imgs, cvec, beat, out, t, ram, "request")) return std::nullopt;
+    tokens = t;
+    if (in_ram) *in_ram = ram;
+    return out;
+}
+
+// F10: fetch()'s body, for fetch() (the serve thread) and fetch_loop (a pool thread) alike.  `why` names the
+// caller in the log line and the server's note; everything else - the match, the entry states, the wait for a
+// preload or a running write, the RAM deferral - is exactly what the inline read did.
+bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
+                           int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why,
+                           bool take_back) {
+    in_ram = false;
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
         size_t best = entries_.size();
@@ -721,17 +936,19 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
             // (the writer's job + writing_img_)
             if (t > mem_t && writing_img_.use_count() == 2) { mem = writing_img_; mem_t = t; mem_running = true; }
         }
+        if (mem && !take_back) return false;   // the writer's only copy: the request's inline fetch takes it back
         if (mem) {
             const auto t0 = std::chrono::steady_clock::now();
             if (mem_running) {
-                wait_write_locked(lk, mem.get(), "request: stopping the write of the conversation it takes back");
+                const std::string what = std::string(why) + ": stopping the write of the conversation it takes back";
+                wait_write_locked(lk, mem.get(), what.c_str());
             } else {
                 jobs_.erase(std::remove_if(jobs_.begin(), jobs_.end(), [&](const Job& j) { return j.image == mem; }),
                             jobs_.end());
             }
             // (the writer let go of it under this lock: the only reference left is `mem`)
             if (mem.use_count() == 1) {
-                SavedConversation out = std::move(const_cast<SavedConversation&>(*mem));
+                out = std::move(const_cast<SavedConversation&>(*mem));
                 mem.reset();
                 const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
                 char b[200];
@@ -740,12 +957,12 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
                 say(b);
                 note_locked("taken_back", out.live.ids.size(), 0, ms, mem_running ? "running" : "queued");
                 tokens = mem_t;
-                if (in_ram) *in_ram = true;
-                return out;
+                in_ram = true;
+                return true;
             }
             continue;   // (someone took a reference meanwhile: look again)
         }
-        if (best == entries_.size()) return std::nullopt;
+        if (best == entries_.size()) return false;
         Entry& e = entries_[best];
         const std::string path = e.path;
         if (e.state == State::loading || e.state == State::writing) {   // being read by the preload, or extended
@@ -759,27 +976,29 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
         if (e.state == State::preloaded) {
             for (size_t r = 0; r < ready_.size(); ++r) {
                 if (ready_[r].path != path) continue;
-                SavedConversation out = std::move(ready_[r].image);
+                out = std::move(ready_[r].image);
                 ready_.erase(ready_.begin() + (std::ptrdiff_t) r);
                 e.state = State::idle;
                 touch_locked(e);
                 tokens = best_t;
-                return out;
+                return true;
             }
             e.state = State::idle;
             continue;
         }
         e.state = State::loading;
-        fetching_ = true;
+        fetch_active_.fetch_add(1);
         lk.unlock();
+        if (o_.read_block) o_.read_block(path, true);
         SavedConversation image;
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
         bool transient = false;
         const bool ok = read_file(path, image, err, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        if (o_.read_block) o_.read_block(path, false);
         lk.lock();
-        fetching_ = false;
+        fetch_active_.fetch_sub(1);
         for (size_t i = 0; i < entries_.size(); ++i) {
             if (entries_[i].path != path) continue;
             if (ok) {
@@ -790,9 +1009,9 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
                 say("read deferred: " + err + " (the file is kept)");
                 cv_.notify_all();
                 // the request must NOT loop back up: the kept entry would re-match unchanged, be taken again,
-                // and be refused again forever.  nullopt (tokens left at 0) sends this request down the plain
+                // and be refused again forever.  false (tokens left at 0) sends this request down the plain
                 // prompt path; a later turn with more RAM re-reads the kept file.
-                return std::nullopt;
+                return false;
             } else {
                 say("read failed: " + err);
                 drop_entry_locked(i, "unreadable");
@@ -802,16 +1021,19 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
         cv_.notify_all();
         if (ok) {
             char b[160];
-            std::snprintf(b, sizeof b, "read %zu tokens for this request in %.1f s", image.live.ids.size(), s);
+            std::snprintf(b, sizeof b, std::strcmp(why, "prefetch") == 0 ? "pre-read %zu tokens on the reader pool in %.1f s"
+                                                                         : "read %zu tokens for this request in %.1f s",
+                          image.live.ids.size(), s);
             say(b);
             {   // (the folder's lock is held again here)
                 uint64_t sz = 0;
                 for (const auto& x : entries_) if (x.path == path) sz = x.peek.bytes;
-                note_locked("read", image.live.ids.size(), sz, s * 1000.0, "request");
+                note_locked("read", image.live.ids.size(), sz, s * 1000.0, why);
                 state_locked();
             }
+            out = std::move(image);
             tokens = best_t;
-            return image;
+            return true;
         }
     }
 }
@@ -892,6 +1114,35 @@ void SessionDir::state_locked() {
     o_.event(j);
 }
 
+void SessionDir::set_exit_deadline(std::chrono::steady_clock::time_point deadline) {
+    exit_deadline_.store(std::max<int64_t>(1, deadline.time_since_epoch().count()), std::memory_order_relaxed);
+}
+
+bool SessionDir::past_exit_deadline() const {
+    const int64_t d = exit_deadline_.load(std::memory_order_relaxed);
+    return d != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= d;
+}
+
+uint64_t SessionDir::pending_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t n = turn_writing_bytes_;
+    for (const Job& j : jobs_) n += j.image->bytes();
+    for (const SessionTurnJob& j : turn_jobs_) n += j.turn->bytes();
+    if (writing_img_) n += writing_img_->bytes();
+    return n;
+}
+
+void SessionDir::note_rate_locked(uint64_t bytes, double s) {
+    if (bytes == 0 || !(s > 0.0)) return;
+    rate_bytes_ += bytes;
+    rate_s_ += s;
+}
+
+double SessionDir::write_rate() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return rate_bytes_ >= (64ull << 20) && rate_s_ > 0.0 ? (double) rate_bytes_ / rate_s_ : 0.0;
+}
+
 void SessionDir::begin_exit() {
     std::lock_guard<std::mutex> lk(mu_);
     exiting_ = true;
@@ -904,6 +1155,10 @@ void SessionDir::touch_locked(Entry& e) {
     fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);   // recency survives a restart
 }
 
+uint64_t SessionDir::disk_bytes_of(const std::string& path) const {
+    return o_.stat_bytes ? o_.stat_bytes(path) : on_disk_bytes(path);
+}
+
 SessionDir::Usage SessionDir::usage_locked() const {
     Usage u;
     std::unordered_map<std::string, uint64_t> by_name;
@@ -911,7 +1166,7 @@ SessionDir::Usage SessionDir::usage_locked() const {
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         std::error_code fc;
         if (!de.is_regular_file(fc)) continue;
-        const uint64_t n = on_disk_bytes(de.path());
+        const uint64_t n = disk_bytes_of(de.path().string());
         u.total += n;
         by_name[de.path().filename().string()] = n;
     }

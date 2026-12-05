@@ -475,13 +475,13 @@ class Responses(ResponseCase):
         self.script([CALL, "73", "Follow-up"])
         with openai.OpenAI(base_url=self.base + "/v1", api_key="local", max_retries=0,
                            _strict_response_validation=True) as client:
-            with client.responses.stream(model="m", input="look up alpha", tools=TOOLS,
+            with client.responses.stream(model=self.svc.model, input="look up alpha", tools=TOOLS,
                                          reasoning={"effort": "none"}, store=True) as stream:
                 for _ in stream:
                     pass
                 first = stream.get_final_response()
             self.assertEqual(client.responses.retrieve(first.id).output[0].call_id, first.output[0].call_id)
-            second = client.responses.create(model="m", previous_response_id=first.id, store=True, tools=TOOLS,
+            second = client.responses.create(model=self.svc.model, previous_response_id=first.id, store=True, tools=TOOLS,
                 reasoning={"effort": "none"}, input=[{"type": "function_call_output", "call_id": first.output[0].call_id,
                                                        "output": "73"}])
             self.assertEqual(second.output_text, "73")
@@ -492,7 +492,7 @@ class Responses(ResponseCase):
             client.responses.delete(first.id)
             with self.assertRaises(openai.NotFoundError):
                 client.responses.retrieve(first.id)
-            third = client.responses.create(model="m", previous_response_id=second.id,
+            third = client.responses.create(model=self.svc.model, previous_response_id=second.id,
                                              input="continue", reasoning={"effort": "none"})
             self.assertEqual(third.output_text, "Follow-up")
 
@@ -500,21 +500,21 @@ class Responses(ResponseCase):
     def test_official_sdk_create_and_stream(self):
         with openai.OpenAI(base_url=self.base + "/v1", api_key="local", max_retries=0,
                            _strict_response_validation=True) as client:
-            out = client.responses.create(model="m", input="hi", reasoning={"effort": "none"}, store=False)
+            out = client.responses.create(model=self.svc.model, input="hi", reasoning={"effort": "none"}, store=False)
             self.assertEqual(out.output_text, "Hello")
-            with client.responses.stream(model="m", input="hi", reasoning={"effort": "none"}, store=False) as stream:
+            with client.responses.stream(model=self.svc.model, input="hi", reasoning={"effort": "none"}, store=False) as stream:
                 text = "".join(event.delta for event in stream if event.type == "response.output_text.delta")
                 out = stream.get_final_response()
             self.assertEqual((text, out.output_text), ("Hello", "Hello"))
             self.script([CALL, "73"])
-            with client.responses.stream(model="m", input="look up alpha", tools=TOOLS,
+            with client.responses.stream(model=self.svc.model, input="look up alpha", tools=TOOLS,
                                          reasoning={"effort": "none"}, store=False) as stream:
                 for _ in stream:
                     pass
                 call = stream.get_final_response().output[0]
             history = [{"role": "user", "content": "look up alpha"}, call.to_dict(),
                        {"type": "function_call_output", "call_id": call.call_id, "output": "73"}]
-            out = client.responses.create(model="m", input=history, tools=TOOLS,
+            out = client.responses.create(model=self.svc.model, input=history, tools=TOOLS,
                                           reasoning={"effort": "none"}, store=False)
             self.assertEqual(out.output_text, "73")
 

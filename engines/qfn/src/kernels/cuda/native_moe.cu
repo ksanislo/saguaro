@@ -21,6 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_moe.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cstddef>
@@ -31,16 +32,8 @@
 namespace strata::kernels {
 namespace {
 std::atomic<bool> enabled{false};
-// path B: the unrolled combines' top-k, from agent 1's compiled_geo.hpp (strata::geo::kTopK) once merged
-#if !defined(SAGUARO_MOE_K)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_MOE_K 8
-#else
-#define SAGUARO_MOE_K 10
-#endif
-#endif
-constexpr int kMoeK = SAGUARO_MOE_K;
-static_assert(kMoeK >= 1 && kMoeK <= 15, "the hits mask holds up to 15 experts");
+// the unrolled combines' top-k: the loaded shape's (kernel_geo.hpp), one instance per shape
+static_assert(strata::geo::Shape<false>::kTopK <= 15 && strata::geo::Shape<true>::kTopK <= 15, "the hits mask holds up to 15 experts");
 // GATED (S26 SAGUARO_LFUSE): `shared` is the shared expert's unscaled output and sg its raw gate logit per token;
 // the row is scaled here as shared_expert_multi did (native_scalar_sigmoid_multi_kernel's expression, then one
 // rounded multiply = scale_rows_kernel's `out *= g`), then added as before
@@ -177,12 +170,14 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
             || overlap(output, row_bytes, weights, weight_bytes)
             || (shared && overlap(output, row_bytes, shared, row_bytes)))
         throw std::invalid_argument("native MoE combine requires aligned spans and disjoint output");
-    if (k == kMoeK && shared != nullptr && (n_embd & 3) == 0 &&
+    if (k == strata::geo::kTopK && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_topk_vec4<kMoeK><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4);
+        strata::geo::with_shape([&](auto sh) {
+            combine_topk_vec4<decltype(sh)::kTopK><<<unsigned((n4 + 127) / 128), 128, 0, static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        });
     } else {
         combine<<<unsigned((n_embd + 255) / 256), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k));
@@ -191,7 +186,7 @@ void native_moe_combine(const float* parts, const float* weights, const float* s
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
 bool native_moe_combine_hits_supported(const float* parts, const float* shared, const float* output, int64_t n_embd, int64_t k, int n_tok) {
-    return k == kMoeK && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
+    return k == strata::geo::kTopK && shared != nullptr && n_tok >= 1 && n_tok <= 8 && n_embd > 0 && (n_embd & 3) == 0 &&
            (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0;
 }
 void native_moe_combine_multi_hits_added(const float* parts, const float* hits, const int32_t* dst, const int32_t* count,
@@ -200,9 +195,12 @@ void native_moe_combine_multi_hits_added(const float* parts, const float* hits, 
     if (!stream || !native_moe_combine_hits_supported(parts, shared, output, n_embd, k, n_tok) || ((uintptr_t) hits & 15u) != 0)
         throw std::invalid_argument("native MoE combine (hits added) requires the compiled top-k, aligned spans, 1..8 tokens");
     const int64_t n4 = n_embd >> 2;
-    combine_topk_vec4_hits<kMoeK><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-        reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
-        reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    strata::geo::with_shape([&](auto sh) {
+        combine_topk_vec4_hits<decltype(sh)::kTopK><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0,
+                                                       static_cast<cudaStream_t>(stream)>>>(
+            reinterpret_cast<const float4*>(parts), reinterpret_cast<const float4*>(hits), dst, count, weights,
+            reinterpret_cast<const float4*>(shared), reinterpret_cast<float4*>(output), n4);
+    });
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -210,12 +208,15 @@ void native_moe_combine_multi(const float* parts, const float* weights, const fl
                               int64_t n_embd, int64_t k, int n_tok, void* stream) {
     if (!stream || n_embd <= 0 || k < 1 || k > 15 || n_tok < 1)
         throw std::invalid_argument("native MoE combine (multi) requires a stream, width, 1..15 experts, tokens");
-    if (k == kMoeK && shared != nullptr && (n_embd & 3) == 0 &&
+    if (k == strata::geo::kTopK && shared != nullptr && (n_embd & 3) == 0 &&
         (((uintptr_t) parts | (uintptr_t) shared | (uintptr_t) output) & 15u) == 0) {
         const int64_t n4 = n_embd >> 2;
-        combine_topk_vec4<kMoeK><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0, static_cast<cudaStream_t>(stream)>>>(
-            reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
-            reinterpret_cast<float4*>(output), n4);
+        strata::geo::with_shape([&](auto sh) {
+            combine_topk_vec4<decltype(sh)::kTopK><<<dim3(unsigned((n4 + 127) / 128), (unsigned) n_tok), 128, 0,
+                                                     static_cast<cudaStream_t>(stream)>>>(
+                reinterpret_cast<const float4*>(parts), weights, reinterpret_cast<const float4*>(shared),
+                reinterpret_cast<float4*>(output), n4);
+        });
     } else {
         combine<<<dim3(unsigned((n_embd + 255) / 256), (unsigned) n_tok), 256, 0, static_cast<cudaStream_t>(stream)>>>(
             parts, weights, shared, output, n_embd, int(k));

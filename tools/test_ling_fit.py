@@ -215,12 +215,17 @@ class TestLingFit(unittest.TestCase):
 
     def test_parallel_room(self):
         """L9: the conversations --parallel may offer - one conversation's full-context cost (MLA + drafter rows +
-        KDA state) out of a share of the single plan's expert-pool budget, on the engine's one-GPU shape only."""
+        KDA state) out of a share of the single plan's expert-pool budget, on the engine's one-GPU shape only.
+        The engine has no fixed conversation count of its own (p2-concurrency-above-8): PARALLEL_MAX is the menu's
+        ceiling (the command line's 32) and the card's memory is the limit - a card that backs more than the old
+        menu's 8 is offered them."""
         self.assertAlmostEqual(LINGF.conv_gib(32768, "f16"),
                                LINGF.kv_gib(32768, "f16", include_mtp=True) + LINGF.KDA_STATE_GIB, places=9)
+        self.assertEqual(LINGF.PARALLEL_MAX, 32)
         # a 24 GB card: deep at short contexts (the caches are small), few at 262K, and q8 buys more
         self.assertEqual(LINGF.max_parallel(24.0, 8192, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
-        self.assertEqual(LINGF.max_parallel(24.0, 32768, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
+        self.assertEqual(LINGF.max_parallel(24.0, 32768, "f16", gguf_gib=55.6), 16)   # (the card's room, past 8)
+        self.assertEqual(LINGF.max_parallel(48.0, 32768, "f16", gguf_gib=55.6), LINGF.PARALLEL_MAX)
         self.assertEqual(LINGF.max_parallel(24.0, 131072, "f16", gguf_gib=55.6), 5)
         self.assertEqual(LINGF.max_parallel(24.0, 262144, "f16", gguf_gib=55.6), 3)
         self.assertGreater(LINGF.max_parallel(24.0, 262144, "q8", gguf_gib=55.6),

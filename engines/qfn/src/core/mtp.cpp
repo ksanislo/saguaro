@@ -353,7 +353,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
             tensors_.push_back(t);
         }
-        // a drafter of another shape (Flash-Next's 2560 wide in the Qwen4 build, or the reverse) is refused here
+        // a drafter of another shape (Flash-Next's 2560 wide beside a Qwen4 model, or the reverse) is refused here
         for (const auto& t : tensors_)
             if (t.name == "fc_embedding.weight" && (t.rows != g.n_embd || t.cols != g.n_embd)) {
                 err = "mtp: " + rt_dir + " is a drafter " + std::to_string(t.cols) + " wide, this engine's model is " +

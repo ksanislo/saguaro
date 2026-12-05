@@ -30,30 +30,29 @@
 namespace strata::kernels {
 
 // ---- geometry, every value confirmed against the artifact (docs/gguf-metadata.txt) ----
-inline constexpr int NG_N_EMBD = strata::geo::kN;         // n_embd: 2560 (Qwen4 2048)
-inline constexpr int PLE_HEAD_DIM = strata::geo::kPleRow;  // qwen4exp.embedding_length_per_layer_input: 160 (Qwen4 128)
+SAGUARO_GEO_ALIAS(NG_N_EMBD, strata::geo::kN);         // n_embd: 2560 (Qwen4 2048)
+SAGUARO_GEO_ALIAS(PLE_HEAD_DIM, strata::geo::kPleRow);  // qwen4exp.embedding_length_per_layer_input: 160 (Qwen4 128)
 inline constexpr int NGRAM_SIZE = 3;            // qwen4exp.ple.ngram_size
 inline constexpr int HEADS_PER_NGRAM = 8;       // qwen4exp.ple.heads_per_ngram
 inline constexpr int PLE_N_HEADS = (NGRAM_SIZE - 1) * HEADS_PER_NGRAM;   // 16
 inline constexpr int PLE_CONV_KERNEL = 4;       // qwen4exp.ple.conv_kernel
 inline constexpr int32_t PLE_EOS_TOKEN_ID = 248044;
 inline constexpr int NG_HC = 4;                 // hyper_connection.count
-inline constexpr int NG_HC_DIM = NG_HC * NG_N_EMBD;                      // 10240
+SAGUARO_GEO_DERIVED(int, NG_HC_DIM, NG_HC * NG_N_EMBD);                     // 10240
 inline constexpr int NG_HIST = (PLE_CONV_KERNEL - 1) * NGRAM_SIZE;       // 9
 inline constexpr int32_t TOKEN_NULL = -1;       // LLAMA_TOKEN_NULL
 inline constexpr float NG_RMS_EPS = 1e-6f;
 
 // The table: [160, 320001536] IQ4_NL.  ne0 = 160 is the FAST axis, so one row is 160 contiguous elements =
 // 5 blocks of 32 at 18 bytes = 90 bytes.  The head-slowest flatten then makes 16 rows exactly n_embd = 2560.
-inline constexpr uint64_t PLE_TABLE_ROWS = strata::geo::kQwen4 ? 160003584ull : 320001536ull;   // Qwen4: [128, 160003584]
-static_assert(PLE_N_HEADS * PLE_HEAD_DIM == NG_N_EMBD, "16 PLE heads of a row are n_embd wide");
-inline constexpr int PLE_ROW_BYTES = (PLE_HEAD_DIM / 32) * 18;           // 90: an IQ4_NL row
-inline constexpr int PLE_ROW_BYTES_FP8 = PLE_HEAD_DIM;                   // 160: an F8_E4M3 row, one byte a value
-inline constexpr int PLE_ROW_BYTES_Q5_1 = (PLE_HEAD_DIM / 32) * 24;     // 120: a Q5_1 row (a Q5_K_M finetune)
-inline constexpr int PLE_ROW_BYTES_Q8_0 = (PLE_HEAD_DIM / 32) * 34;     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
-inline constexpr int PLE_ROW_BYTES_BF16 = PLE_HEAD_DIM * 2;             // 320: a BF16 row, two bytes a value
-inline constexpr int PLE_ROW_BYTES_NVFP4 = PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16;   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
-inline constexpr int PLE_ROW_BYTES_MAX = PLE_ROW_BYTES_BF16;             // the widest row any format in `ple_formats()` has
+SAGUARO_GEO_DERIVED(uint64_t, PLE_TABLE_ROWS, strata::geo::kQwen4 ? 160003584ull : 320001536ull);   // Qwen4: [128, 160003584]
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES, (PLE_HEAD_DIM / 32) * 18);          // 90: an IQ4_NL row
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES_FP8, PLE_HEAD_DIM);                  // 160: an F8_E4M3 row, one byte a value
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES_Q5_1, (PLE_HEAD_DIM / 32) * 24);     // 120: a Q5_1 row (a Q5_K_M finetune)
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES_Q8_0, (PLE_HEAD_DIM / 32) * 34);     // 170: a Q8_0 row (UD-Q6_K_XL, Swift-1.5 Q4_K_L)
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES_BF16, PLE_HEAD_DIM * 2);            // 320: a BF16 row, two bytes a value
+SAGUARO_GEO_DERIVED(int, PLE_ROW_BYTES_NVFP4, PLE_HEAD_DIM / 2 + PLE_HEAD_DIM / 16);   // 90: 80 B of E2M1 codes + 10 E4M3 block scales
+inline constexpr int PLE_ROW_BYTES_MAX = strata::geo::kMaxPleRow * 2;   // the widest row any format in `ple_formats()` has
 
 /// THE FORMATS OF THE TABLE, ONE ROW EACH. A table type is one entry here (its GGUF type name, the bytes of one
 /// 160-value row, how to turn a row into floats) and nothing else: `PleTable::open`, `format()`, the reader's row size,

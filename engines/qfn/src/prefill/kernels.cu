@@ -1,4 +1,6 @@
 // src/prefill/kernels.cu - see include/strata/prefill/kernels.hpp.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
 #include "strata/kernels/mrope.hpp"
@@ -6,7 +8,6 @@
 #include "strata/kernels/router_top10.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
-#include "strata/core/compiled_geo.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -21,12 +22,13 @@
 #include <cstring>
 
 namespace strata::prefill {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
-namespace geo = strata::geo;   // compiled_geo.hpp: Flash-Next, or Qwen4-35B-A3B under SAGUARO_GEO_QWEN4
-constexpr int N = geo::kN, HC = geo::kHC, D = N * HC, LR = geo::kLR;
-constexpr int S = geo::kS, HK = geo::kHK, HV = geo::kVHeads, C = geo::kC;
-constexpr int TOPK = geo::kTopK, FFW = geo::kFF, NQH = geo::kNHead;   // top-k 10 (8), expert FF 640 (512), query heads 24 (16)
+constexpr int N = KG::kN, HC = KG::kHC, D = N * HC, LR = KG::kLR;
+constexpr int S = KG::kS, HK = KG::kHK, HV = KG::kVHeads, C = KG::kC;
+constexpr int TOPK = KG::kTopK, FFW = KG::kFF, NQH = KG::kNHead;   // top-k 10 (8), expert FF 640 (512), query heads 24 (16)
 
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
@@ -3021,4 +3023,50 @@ void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t 
     check("gate_attn");
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_PREFILL_KERNELS_API(KGX) \
+    KGX(void, gr_norm, (const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, bool f16img), (R, w_norm, eps, xn, xn16, T, stream, xn16_lo, f16img)) \
+    KGX(void, gr_norm_rs, (const float* R, const float* w_norm, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, w_norm, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_mix_r, (const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo), (R, rs, w_norm, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo)) \
+    KGX(bool, gr_upmix, (const uint16_t* lo16, const uint16_t* w_up, const float* R, const float* rs, const float* w_norm, float* mixed, uint16_t* mixed16, uint16_t* mixed_h, int64_t T, void* stream), (lo16, w_up, R, rs, w_norm, mixed, mixed16, mixed_h, T, stream)) \
+    KGX(void, gr_write_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, bo, inj, inj_ld, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_write_cvec_norm_rs, (float* R, const float* bo, const float* inj, int64_t inj_ld, const float* v_l, const float* s_l, const int* on, int mode, const float* w_norm_next, float eps, float* rs, uint16_t* xn16, int64_t T, void* stream, uint16_t* xn16_lo, int64_t ldx, bool f16img), (R, bo, inj, inj_ld, v_l, s_l, on, mode, w_norm_next, eps, rs, xn16, T, stream, xn16_lo, ldx, f16img)) \
+    KGX(void, gr_silu, (const float* lo, uint16_t* lo16, int64_t T, void* stream, uint16_t* lo16_lo), (lo, lo16, T, stream, lo16_lo)) \
+    KGX(void, set_act_f16, (bool on), (on)) \
+    KGX(void, set_f16_range, (bool on), (on)) \
+    KGX(bool, f16_range_read, (float& max_abs, unsigned long long& over, bool reset), (max_abs, over, reset)) \
+    KGX(void, gr_mix, (const float* xn, const float* gated, float* mixed, uint16_t* mixed16, int64_t T, void* stream, uint16_t* mixed_h, uint16_t* mixed16_lo), (xn, gated, mixed, mixed16, T, stream, mixed_h, mixed16_lo)) \
+    KGX(void, gr_write, (float* R, const float* bo, const float* inj, int64_t inj_ld, int64_t T, void* stream), (R, bo, inj, inj_ld, T, stream)) \
+    KGX(void, gr_broadcast, (const float* e, float* R, int64_t T, void* stream), (e, R, T, stream)) \
+    KGX(void, gdn_gates, (const float* ab, const float* dt, const float* ssm_a, float* gate, float* beta, int64_t T, void* stream), (ab, dt, ssm_a, gate, beta, T, stream)) \
+    KGX(void, gdn_conv, (float* history, const float* qkv, const float* conv_w, float* h, int64_t T, float eps, void* stream), (history, qkv, conv_w, h, T, eps, stream)) \
+    KGX(void, gdn_recurrence, (float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16), (state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16)) \
+    KGX(void, gdn_recurrence_reserve, (), ()) \
+    KGX(void, gdn_recurrence_variant, (int variant, float* state, const float* h, const float* gate, const float* beta, const float* z, const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream, int64_t ld16), (variant, state, h, gate, beta, z, gamma, eps, y, y16, T, stream, ld16)) \
+    KGX(void, route, (const float* logits, int32_t* ids, float* weights, int64_t T, int64_t n_expert, void* stream), (logits, ids, weights, T, n_expert, stream)) \
+    KGX(void, blob_dequant, (const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream), (blob, gu16, down16, stream)) \
+    KGX(void, swiglu_interleaved, (const float* gu, uint16_t* h16, int64_t n, void* stream), (gu, h16, n, stream)) \
+    KGX(void, swiglu_split_f16, (const float* gu, uint16_t* h16, int64_t rows, int n_ff, bool interleaved, void* stream), (gu, h16, rows, n_ff, interleaved, stream)) \
+    KGX(void, swiglu_pair, (const float* g, const float* u, uint16_t* h16, int64_t n, void* stream), (g, u, h16, n, stream)) \
+    KGX(void, copy_i32, (int32_t* dst, const int32_t* src, int64_t n, void* stream), (dst, src, n, stream)) \
+    KGX(void, copy_f32_wide, (float* dst, const float* src, int64_t n, void* stream), (dst, src, n, stream)) \
+    KGX(void, gather_rows16, (const uint16_t* x16, const int32_t* src, uint16_t* dst16, int64_t n, int64_t width, void* stream), (x16, src, dst16, n, width, stream)) \
+    KGX(void, moe_combine, (const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, float* bo, int64_t T, void* stream, const float* row_sd), (D, slot, w, shared, sg, bo, T, stream, row_sd)) \
+    KGX(void, moe_combine_peer, (const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, const float* peer, int64_t rows_local, float* bo, int64_t T, void* stream), (D, slot, w, shared, sg, peer, rows_local, bo, T, stream)) \
+    KGX(void, peer_scatter_add, (float* sum, const float* rows, const float* wk, const int32_t* pair, int64_t n, void* stream), (sum, rows, wk, pair, n, stream)) \
+    KGX(void, peer_gather_add, (float* sum, const float* rows, int64_t r0, const float* wk, const int32_t* pair, const int32_t* tok, const int32_t* start, const int32_t* list, int64_t n_tok, void* stream), (sum, rows, r0, wk, pair, tok, start, list, n_tok, stream)) \
+    KGX(void, moe_combine_peer16, (const float* D, const int32_t* slot, const float* w, const float* shared, const float* sg, const uint16_t* peer16, int64_t rows_local, float* bo, int64_t T, void* stream), (D, slot, w, shared, sg, peer16, rows_local, bo, T, stream)) \
+    KGX(void, sums_to_f16, (const float* x, uint16_t* y, int64_t n, void* stream), (x, y, n, stream)) \
+    KGX(void, f16_to_f32_wide, (float* dst, const uint16_t* src, int64_t n, void* stream), (dst, src, n, stream)) \
+    KGX(void, rms_rows, (float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, float eps, void* stream), (x, w, rows, cols, ld, eps, stream)) \
+    KGX(void, rope, (float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, const strata::kernels::RopeScaling& scaling, void* stream), (x, T, heads, dim, ld, pos0, scaling, stream)) \
+    KGX(void, split_q, (const float* q_full, float* q, int64_t T, void* stream), (q_full, q, T, stream)) \
+    KGX(void, gate_attn, (const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream, int64_t ld16), (attn, q_full, out16, T, stream, ld16)) \
+    KGX(void, kv_append, (const float* K, const float* V, int64_t T, int64_t pos0, const int32_t* page_table, int64_t page_size, uint16_t* k_pool, uint16_t* v_pool, int8_t* k_q, int8_t* v_q, uint16_t* k_scale, uint16_t* v_scale, void* stream, const strata::kernels::KvHostPools* host, const strata::kernels::KvHostPools* stage), (K, V, T, pos0, page_table, page_size, k_pool, v_pool, k_q, v_q, k_scale, v_scale, stream, host, stage)) \
+    KGX(void, to_f16, (const float* x, uint16_t* y, int64_t n, void* stream), (x, y, n, stream)) \
+    KGX(void, to_bf16, (const float* x, uint16_t* y, int64_t n, void* stream, uint16_t* ylo), (x, y, n, stream, ylo)) \
+    KGX(void, round_f16, (const float* x, float* y, int64_t n, void* stream), (x, y, n, stream)) \
+    KGX(void, blob_dequant_f16, (const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream), (blob, gu16, down16, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_PREFILL_KERNELS_API)
 }  // namespace strata::prefill

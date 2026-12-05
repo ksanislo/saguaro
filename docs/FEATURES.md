@@ -206,9 +206,11 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Disk ordering** — with a session folder a parked conversation never leaves RAM before its file is COMPLETE
   `5f91ad6bb` (P125y c3); a spill or turn save whose RAM preflight refuses writes the deepest checkpoint alone and
   logs one line (SETTINGS.md `SAGUARO_CKPT_SPREAD` row).
-- **Exit-time saves** — `--session-dir-exit-s` (10) caps the engine's exit-time session save `a1329b684` (P125d);
-  `SAGUARO_SHUTDOWN_S` (15 s) bounds the server-side shutdown `b3acbff1c`; every shutdown wait prints where it is
-  `293980bf9`.
+- **Exit-time saves** — `--session-dir-exit-s` caps the engine's exit-time session save `a1329b684` (P125d); since
+  1.3.2 (issue #4) it defaults to auto (what is left to write over the measured write rate; the config's
+  `"exit_save_timeout_s"`), the exit writes straight to disk instead of parking first, and the server waits the
+  announced budget plus the memory's release instead of a fixed 15 s; `SAGUARO_SHUTDOWN_S` (15 s) is the wait before
+  the engine announces it `b3acbff1c`; every shutdown wait prints where it is `293980bf9`.
 - **Slot keep / solo routing** — `SAGUARO_SLOT_KEEP` (on): a conversation with a batch slot keeps it when it goes
   solo — its next request is routed back to that slot instead of paying a re-read into the main context `aaf1b50fd`,
   fixed in the generated source `f6592ec3e`; `SAGUARO_SLOT_SOLO` (on): a lone request runs in the main context and
@@ -250,7 +252,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   node and its own Drive; with pipelined groups one pinned thread per stage serves its doorbells (`split`: the
   earlier always-own-pool form) — SETTINGS.md; `SPLIT_ENV` in `tools/qfn_fit.py`.
 - **Prefill pipe** — `--prefill-pipe R`: size the prompt chunks so the stages read at once — R is this PC's b/a in
-  tokens (`--calibrate` measures it); `1` only evens out the buffers' chunk count — SETTINGS.md.
+  tokens; `auto[:SEED]` (the setup's default on a split since 1.3.2) measures it from the engine's own prompt reads
+  and saves it beside the expert profile; `1` only evens out the buffers' chunk count — SETTINGS.md.
 - **Peer device** — `--peer-device N`: a second GPU as an adaptive expert-cache tier over P2P (it also computes its
   experts' prompt rows); not with `--layer-split` — SETTINGS.md.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
@@ -361,20 +364,23 @@ this section is the feature list — every feature, switch and behaviour, how it
   (`sm75_series.hpp`, mirroring `sm120_series.hpp`; `SAGUARO_SM75_PERF=0` turns the series off, `SAGUARO_EMULATE_CC=75`
   lets a 75-virtual build run it), the CPU default table pinned by `sm75_series_test` `a0946ae57`. The members, each
   with its own switch that wins over the series in both directions: `SM75_STACK` (sets ADAPT_NOWAIT=1, ADAPT_LAG=2,
-  SIDE_MIXER=2, ATTN_DAILY=1, QSA_ROWS=1, KQ_SPLIT=1, EXPERT_V2K=1, SM75_Q8ROWS1=1 unless set by hand), `SM75_Q8G`
+  SIDE_MIXER=2, ATTN_DAILY=1, QSA_ROWS=1, KQ_SPLIT=1, EXPERT_V2K=1, SM75_Q8ROWS1=1, MMQ_DIRECT=1 unless set by hand), `SM75_Q8G`
   (Q8_0 GEMVs at 2-8 columns on the Turing row kernel; `_ROWS` 2, `_MIN_OUT` 2048), `KQL=3` (K-quant and Q8_0
   experts' rows staged into shared memory before the dots; `_GU_P` / `_D_P` / `_WARPS`), `GDN_KEYHEAD` (the sm_80+
   GatedDeltaNet recurrence kernel on sm_75 with plain copies), `ARGMAX_ROWS_SM70` (sm_8x's one-block greedy argmax
   in `sample_tokens`), `ATTN_V3` (INT8 decode attention on the reduced-shuffle kernel — pure SIMT FP32, same tokens),
   `SELECT_SM75` (tiled sparse-attention block scores — changes the answers; `_TPC` key tiles per CTA) — SETTINGS.md
-  Turing table.
+  Turing table.  K3: `MMQ_DIRECT` — the prompt MMQ reads resident experts in their cache slots instead of through a
+  per-chunk gather (bitwise the gathered MMQ; `=2` the A/B reference) — joins the table on a compute-7.5 card; the
+  live 4x T4 configs have set it through their env since 11-13, and a build without `SAGUARO_MMQ_TAB` ignores it.
 - **Volta (sm_70)** — `SAGUARO_SM70_TABLE` (on): PR 1401's three exact paths — the expert rows' shared-memory layout
   (mode 8), the interleaved multi-column GEMVs (`mmvq_il_parity` bitwise), the GR fast path ("V100-SXM2: 50.9 -> 46.7
   us a read at T 1, bitwise") — SETTINGS.md.
 - **Pascal (sm_60/61)** — a supported tier since 1.2.5: the build is arch-driven, the STRATA_EXPERIMENTAL_SM60 gate
   is gone `ea4fe0ecc` (S11); the opt-in exact twins (until `tools/card_tests/p40_sweep.sh` measures them):
   `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`), `DENSE_F32`,
-  `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`), `DOWN_WS` (decode down projection staged in
+  `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`; ON by default on sm_60/61 since 1.3.2, issue #4's
+  2 x P40 measured reads +4.4-5.8 %), `DOWN_WS` (decode down projection staged in
   shared memory `795497c3d`), `GDN_CHUNK` with an arch gate and an sm_61-sized kkt tile `776675dfd` (the gate asks
   the CARD its opt-in ceiling, not a cc table `8195aa33f`; the rules pinned header-only `95afbc75a`, the test follows
   the new rule `c7e75df67`), `SM61_DEFAULTS` (`nv_default_env()`'s empty scaffold with its own off switch

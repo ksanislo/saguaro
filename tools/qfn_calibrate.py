@@ -50,18 +50,20 @@ def without(args: list, name: str) -> list:
 
 
 def mtp_dir(cfg: dict) -> Path | None:
-    """The Lamina draft layer this config drafts with: its own --mtp folder (the setup downloads it into its
-    models folder; the live configs name it by hand - ./ref/*.json).  None: no --mtp in its args at all."""
+    """The MTP drafter this config drafts with, as its own --mtp arg names it: the Lamina folder (the setup downloads
+    it into its models folder; the live configs name it by hand - ./ref/*.json) or Qwen4's MTP GGUF (the engine builds
+    its drafter from the file at load).  None: no --mtp in its args at all."""
     args = [str(x) for x in (cfg.get("args") or [])]
     d = option(args, "--mtp")
     return Path(d) if d else None
 
 
 def has_drafter(cfg: dict) -> bool:
-    """The config's --mtp folder on this PC with its files (dense.txt is the layer's index - every Lamina
-    download of it carries it, tools/qfn/download.json)."""
+    """The config's --mtp drafter on this PC: the Lamina folder with its files (dense.txt is the layer's index - every
+    Lamina download of it carries it, tools/qfn/download.json), or Qwen4's MTP GGUF (the file the engine builds the
+    drafter from at load)."""
     d = mtp_dir(cfg)
-    return d is not None and (d / "dense.txt").is_file()
+    return d is not None and ((d / "dense.txt").is_file() or d.is_file())
 
 
 def with_drafting(cfg: dict, on: bool) -> dict:
@@ -126,13 +128,13 @@ def run(cfg: dict, say=print, start_engine=None) -> dict:
     res: dict = {}
     try:
         warm, questions, n_doc = CD.requests(cfg)
-        for i, (key, on, label) in enumerate((("off", False, "without drafting"), ("on", True, "the Lamina layer"))):
+        for i, (key, on, label) in enumerate((("off", False, "without drafting"), ("on", True, "the MTP drafter"))):
             with tempfile.TemporaryDirectory(prefix="qfn-speed-") as tmp:   # (each side from the PC's own profile)
                 c = profile_copy(with_drafting(cfg, on), Path(tmp))
                 res[key] = CD.measure(c, label, warm, questions, n_doc, start_engine, say, f"[{i + 1}/2] ")
     finally:
         CD.MIN_TOKENS, CD.DOC_TOKENS = saved
-    for key, label in (("off", "without drafting"), ("on", "the Lamina layer")):
+    for key, label in (("off", "without drafting"), ("on", "the MTP drafter")):
         if res[key]["tokens"] < MIN_TOKENS // 2:
             raise RuntimeError(f"{label} wrote only {res[key]['tokens']} tokens: too few for a sustained speed")
     o, d = res["off"]["tok_s"], res["on"]["tok_s"]

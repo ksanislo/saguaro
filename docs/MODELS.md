@@ -442,8 +442,8 @@ the 35B splits its layers across the cards when one card does not hold its exper
   pinned RAM, and the older blocks the sparse attention selects are read into a slot pool on the card - the same
   bytes, the same answer. The default context is the largest of 1M / 512K / 256K that the best card (35 % of it for
   the K/V) and the RAM left beside the CPU's experts serve - 1M on one T4 with 64 GB of RAM, 256K with 32 GB. Linux,
-  NVIDIA (one GPU or a split across up to four for the 35B) or one AMD GPU. On a Mac the 35B runs on its own Metal
-  engine, `saguaro-qwen4-metal` (see [METAL.md](METAL.md#qwen4)).
+  NVIDIA (one GPU or a split across up to four for the 35B) or one AMD GPU. On a Mac the 35B runs on QFN's Metal
+  engine, the same `saguaro-qfn` as Qwen3.8-Flash-Next (see [METAL.md](METAL.md#qwen4)).
 - **Saved conversations:** every turn is written to the model's `var/sessions` in the background (`--session-dir`,
   QFN's names and limits), a conversation another request displaces parks in RAM (`--conversation-cache-mib auto`,
   not below 1024 tokens), and a prompt read stops at the turn boundary to keep a restore point - the next turn goes on
@@ -451,7 +451,7 @@ the 35B splits its layers across the cards when one card does not hold its exper
   or read keeps what it reached (PAUSE / priority from the server). The files hold the state as segments of the K/V
   layout and the split they were written with; another layout is refused and read again. A prompt read reports its
   own tokens and time (the read tok/s on the page and in `/metrics`); no live Turbo (the engine skips no experts) and
-  nothing for `--calibrate` to tune.
+  `--calibrate` runs QFN's tuning on it (the PCIe share, the draft floor, the CPU workers, the MTP drafter on/off).
 - **Thinking and tools:** Qwen's own template (`tokenizer-compat/chat_template.jinja`, also
   `tools/qwen4/chat_template.jinja`): `<think>` + reasoning + `</think>` with no separators; the levels are xhigh /
   high (its default) / low / off - every client's word maps onto them (`max` is xhigh, `medium` high, `none` / `off`

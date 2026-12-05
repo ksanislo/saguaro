@@ -49,6 +49,9 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_KQ_SPLIT", "1"},       // Q4_K / Q5_K / Q8_0 experts decoded once per window, not once per entry
             {"SAGUARO_EXPERT_V2K", "1"},     // UD-Q4_K_XL's Q4_K|Q5_K gate/up + Q5_1|Q8_0 down: 4 rows a warp, activations in LDS
             {"SAGUARO_SM75_Q8ROWS1", "1"},   // dense Q8_0 GEMVs: one row per block at n_out >= 2048 (sm_86's rule)
+            {"SAGUARO_MMQ_DIRECT", "1"},     // K3: prompt MMQ reads resident experts in place, no per-chunk gather
+                                             // (bitwise; the live T4 configs' env since 11-13, Qwen4's K-quant types
+                                             // all in strata_kq_tab; a build without SAGUARO_MMQ_TAB ignores it)
         };
     } else if (mj == 6 && mn == 0) {
         if (off("SAGUARO_SM60_PERF")) return t;
@@ -61,17 +64,19 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_B6_MMVQ_ROWS", "1"},        // -1.3
             {"SAGUARO_FUSE_DECODE", "1"},         // -1.3
             {"SAGUARO_GR_UP75", "1"},             // -1.2
+            {"SAGUARO_PATTN_SM60", "1"},          // the prompt attention's sm_6x kernels: bit for bit the decode path's
         };
     } else if (mj == 6 && mn == 1) {
-        // Pascal GP102 (Tesla P40 / P4, GTX 10): the key is here, the table is EMPTY - nothing has been measured on a
-        // P40 yet (ref/REPORT-a2-p40-qfn-audit.md item 1: the sm_60 stack above never fires on 6.1).  The sweep
-        // tools/card_tests/p40_sweep.sh measures the candidates (the sm_60 stack's seven: SAGUARO_ADAPT_NOWAIT, ADAPT_LAG,
-        // SIDE_MIXER, FUSE_WAIT, B6_MMVQ_ROWS, FUSE_DECODE, GR_UP75, plus QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61,
-        // SM61_Q8ROWS1, PATTN_SM60 and GDN_CHUNK), interleaved on/off with a noise arm; a switch joins this table only
-        // when it is faster there AND its greedy tokens equal the default's (PATTN_SM60 by qsa_pattn_parity; GDN_CHUNK
-        // changes bits and needs tools/qfn/kl.py, so it never joins an exact table).  A member is dropped with NAME=0.
+        // Pascal GP102 (Tesla P40 / P4, GTX 10): the sm_60 stack above never fires on 6.1.  tools/card_tests/p40_sweep.sh
+        // measures the other candidates (the sm_60 stack's seven, QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61, SM61_Q8ROWS1,
+        // GDN_CHUNK); a switch joins only when it is faster on a P40 AND its greedy tokens equal the default's (GDN_CHUNK
+        // changes bits, so never).  A member is dropped with NAME=0.
         if (off("SAGUARO_SM61_DEFAULTS")) return t;   // =0 turns the table off, as the other tables' switches do
-        t = {};   // EMPTY until the P40 sweep fills it
+        t = {
+            // issue #4, 2 x P40, Qwen4 Q8_0: reads +4.4 .. +5.8 % (2K - 41K), writing unchanged; bit for bit the
+            // decode kernels' attention (qsa_pattn_parity), so the tokens are the same
+            {"SAGUARO_PATTN_SM60", "1"},
+        };
     }
     return t;
 }

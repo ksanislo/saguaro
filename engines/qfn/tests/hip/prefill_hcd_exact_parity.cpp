@@ -29,7 +29,8 @@
     } \
 } while (0)
 
-int main() {
+int main(int argc, char** argv) {
+    strata::geo::select(argc > 1 && std::string(argv[1]) == "--qwen4");   // the shape under test (one binary runs both)
     if (std::getenv("SAGUARO_HIPBLASLT_TUNING") == nullptr) {
         std::printf("SKIP: SAGUARO_HIPBLASLT_TUNING is not set (the kernel runs only where the table picks solution 1176 / 1177)\n");
         return 77;
@@ -42,7 +43,7 @@ int main() {
         std::printf("SKIP: %s is not a gfx11 card\n", prop.gcnArchName);
         return 77;
     }
-    constexpr int64_t N = strata::geo::kLR, K = strata::geo::kHCD, LDX = K + 64;   // 320 x 10240 (Qwen4 build: 256 x 8192)
+    const int64_t N = strata::geo::kLR, K = strata::geo::kHCD, LDX = K + 64;   // 320 x 10240 (Qwen4: 256 x 8192)
     const int64_t Ts[] = {64, 1000, 2047, 2048, 3333, 4096, 6000, 8191, 16384};
     hipStream_t stream;
     HIP_CHECK(hipStreamCreate(&stream));

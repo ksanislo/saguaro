@@ -13,11 +13,73 @@ A fourth (section 4) keeps a load from holding memory that no context is using.
 | `tools/mem_vs_ctx.py <config>` | does the model hold the same memory at load whatever `--max-context` says | yes (two loads) |
 | `tools/refresh_prices.py` | before cutting the release: refill the shipped Saved-line price fallback `data/api-prices.json` from OpenRouter's public model list (the file's `match`, `api`, `peak` and ids stay as written; docs/SETTINGS.md) | no |
 | `tools/check_pre75.py` | do the CUDA sources the Pascal builds compile (saguaro-ik2, engines/qfn) keep every sm_70+ device intrinsic (`__nanosleep`, wmma, mma.sync / cp.async PTX, ...) inside a guard that excludes `__CUDA_ARCH__ < 700` - run it in CI (every push, `tests.yml`), and build QFN and ik2 for sm_61 on the P40 box before cutting a release: GitHub's runners cannot build CUDA for sm_61, and 1.2.5 shipped an unguarded `__nanosleep` in saguaro-ik2 that way | no |
+| `tools/release_gate.py <host> <ref>` | the deployment gate (below) on one test host: the candidate installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` over ssh, the per-host steps run, a PASS / FAIL / AWAY table; `--release <ref>` prints the release commands only for a commit whose rc passed the gate on every host | no (it drives the hosts; the steps run there) |
 
 The first three sit on `./saguaro.sh --bench` (the speed-test standard: quiet machine, GPU lock, warm-up, 3 answers of
 256 tokens, the 2K / 8K prompts, greedy, thinking off, and after them 1 / 2 / 4 different 2K prompts sent together
 within the config's places - the total tok/s and each answer's own, queueing included, `--bench-parallel off` skips
 that section) and on the config the setup wrote - never a hand-written one.
+
+## The deployment gate: every release is a prerelease first, and passes on the four hosts before it ships
+
+**The first rule:** every release - hotfixes included - starts as a PRERELEASE. Tag the candidate `vX.Y.Z-rcN`
+(VERSION `X.Y.Z-rcN`), `gh release create --prerelease`, and let the gate below deploy it onto the four test hosts'
+`/opt/llm/saguaro-beta` with the stock commands. Only after the gate passes is the SAME commit tagged `vX.Y.Z` (a
+VERSION bump commit only) and released. The About/Update path offers prereleases only to installs on the beta
+channel - a production install never sees an rc. `tools/release_gate.py` **refuses to print a release command for a
+commit with no passing rc**.
+
+The candidate (a branch or an rc tag) is installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` -
+a second install beside production, which the gate never touches, nor its ports - on every test host:
+
+| Host | What it is |
+|---|---|
+| mangonel | 4x Tesla T4, CUDA 13, AVX1, llama-swap |
+| mortar | RX 9070 XT (HIP) |
+| Paul's box | Tesla P40 (sm_61, CUDA 12 - the toolkit that broke 1.2.14's build) |
+| the Mac | Apple Silicon (Metal) |
+
+Each host, in order:
+
+1. the build log clean - the stock install/update (`./saguaro.sh`, `--yes --no-start` so the gate owns the
+   server's lifecycle) recompiles what changed, and its `maya-setup.log` / `build-engine.log` carry no stop or
+   error line,
+2. `./saguaro.sh --report`,
+3. `served_smoke` - answer / stream / thinking / tool / parallel / drafting (`tools/qwen4/served_smoke.py`) against
+   the beta install's own server, on its own port (never production's),
+4. the CLI: `./saguaro.sh monitor --once`,
+5. the web page, headless - `tools/page_check.py` against the install's own server: the chat, Models, Monitor
+   and Settings views load in headless chromium and any console error or failed request fails the step (the
+   first line is named). A host with no browser (the Mac) prints SKIP and passes - the browser check runs
+   before any server start, so such a host never pays for a model load; open its page by hand there.
+6. a restart with saves - the server comes back and the saved conversation does
+   (`tools/qwen4/saves_check.py --items disk --served`),
+7. for the engines that changed, a short load run (`tools/parity_load.py --steady-s 120`).
+
+Only when all four pass: tag, release, then update production with the same commands.
+
+Which incidents it would have caught: **1.2.15** (the CUDA 12 build that broke every Pascal box - the gate builds
+on the P40 before the release), **1.2.14's missing CLI on mangonel** (the `monitor --once` line), and **mortar's
+stale config** (the beta install is redeployed from the candidate, never left running what it was).
+
+**Away hosts.** Hosts are not always all available. The gate passes when the rc passed on EVERY host that is
+available to run it; the gate's table records each host as **PASS / FAIL / AWAY**, an AWAY with its reason
+(unreachable, on hold by its owner, hardware down). A reachable host that was not run is a FAIL, not AWAY. The
+release notes' check line lists which hosts the rc passed on.
+
+**Test releases.** `/opt/llm/saguaro-beta` is ALSO where test releases go: a feature branch is deployed there with
+the stock commands on every host to verify it is operational - card tests run against the beta install's server,
+not a dev tree's binary. Local work outside the two installs (dev worktrees, scratch builds) is temporary, only
+while actively working on a branch. The gate script's `<host> <ref>` mode does exactly this deploy for any ref (a
+"test release"):
+
+```
+python tools/release_gate.py mangonel v1.3.0-rc8 --dry-run   # the host's commands, nothing run
+python tools/release_gate.py mangonel v1.3.0-rc8             # run the gate on mangonel
+python tools/release_gate.py mortar v1.3.0-rc8 --away "hardware down"   # record an AWAY, run nothing
+python tools/release_gate.py --table v1.3.0-rc8              # the recorded PASS / FAIL / AWAY table
+python tools/release_gate.py --release v1.3.0-rc8            # the release commands - only with a passing rc
+```
 
 ## 1. What changed -> what to test
 
@@ -218,6 +280,10 @@ new regression; record its figures either way. Every other engine must PASS on e
 
 ## How a release uses it
 
+0. The deployment gate (the section above): tag the candidate `vX.Y.Z-rcN` (`gh release create --prerelease`), run
+   `tools/release_gate.py <host> <ref>` on every test host - the gate passes when the rc passed on every host that
+   was available to run it - and only then `tools/release_gate.py --release <ref>` prints the release commands
+   (the VERSION bump, the `vX.Y.Z` tag, the release; production is updated with the same stock commands).
 1. `python tools/maya_changed.py <previous tag>` -> the FULL / SMOKE plan, the builds, the suites.
 2. Read last night's `saguaro-nightly-status.txt` on each machine. A model that is SMOKE in the plan and PASS there is
    done. A FULL model that is PASS there has its compare and saved-answer rows done for that machine's layouts.

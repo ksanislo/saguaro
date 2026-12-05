@@ -167,7 +167,8 @@ It first asks which model to set up:
   (`--drafting off` / `on`, like the other engines' drafters); the config is
   `saguaro-qwen3.8-flash-next-<quant>[-hip].json`, and `--parallel 4` lets several answers be written at once (off by
   default on one 16 GB card, where it measured slower, and 2 across several GPUs). `--calibrate` tunes the PCIe share,
-  the draft floor and the CPU workers for this PC and measures the drafter, `--speed-calibration` measures the drafter
+  the draft floor, the CPU workers and, on a layer split, the prompt pipe (`--prefill-pipe`, by an 8K read's speed) for
+  this PC and measures the drafter, `--speed-calibration` measures the drafter
   alone and keeps the faster, and `--bench` benchmarks the model - all on `saguaro-qfn`. Its settings:
   [SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn); what it is and its measured speeds:
   [MODELS.md](MODELS.md#qwen38-flash-next-saguaro-qfn); the AMD install and its measurements:
@@ -245,6 +246,8 @@ engine keeps its conversation where there is time for that).
 downloads the new code (git), compiles only the engine files that changed and loads the same model again - the model
 is not downloaded again, and your settings stay. By hand: `git pull`, then `./setup.sh`.
 (The check asks GitHub for the latest release, at most every six hours; `SAGUARO_UPDATE_CHECK=0` turns it off.)
+An install a supervisor starts (llama-swap, systemd) updates with `./saguaro.sh --update` and a restart of the
+supervised server - [below](#running-under-llama-swap--systemd).
 
 ## Running Saguaro as a systemd service
 
@@ -280,7 +283,12 @@ WantedBy=multi-user.target
   in RAM and warms its caches), and the more context you give it (1M tokens, say), the longer. systemd ends a unit that
   is not up inside `TimeoutStartSec` and starts it again, which then loads again, for ever. Set it well above the
   slowest start you have seen by hand (`TimeoutStartSec=infinity` turns it off). `TimeoutStopSec` is the time Saguaro has
-  to save its conversations and free the GPUs after the stop signal; give a big model several minutes.
+  to save its conversations and free the GPUs after the stop signal; give a big model several minutes. The engine
+  sizes its exit save by what is left to write and the disk's measured speed (`"exit_save_timeout_s"` in the config,
+  SETTINGS.md), and the server waits that long plus the time to free its memory: a start warns when the unit's
+  `TimeoutStopSec` is shorter than a stop with a full context could take. Under llama-swap the same holds for
+  llama-swap's own unit (its stop ends the servers it started): give it a drop-in with `TimeoutStopSec=` of a few
+  minutes (`systemctl edit llama-swap`, `[Service]` / `TimeoutStopSec=5min`).
 - **Run the calibration once, by hand, first.** A start measures nothing when nobody is there to wait (a service, a
   pipe, `--yes`): it prints one line naming what it skipped and starts with the engine's defaults. Run the
   calibrations yourself in a terminal while the service is stopped (`./saguaro.sh --config saguaro-<model>.json
@@ -291,6 +299,42 @@ WantedBy=multi-user.target
   engine writes its own log to the file named by `"log"` in the config, `saguaro-<model>.log` beside it by default.
 - The model needs the whole machine: stop the service before a calibration, a setup or `--check`, and do not start two
   units on the same GPUs.
+
+## Running under llama-swap / systemd
+
+A supervisor (llama-swap, systemd) starts the servers itself; the dashboard's Update button and the restart it does
+are then the supervisor's business, and Saguaro's own update path is the stock one - exactly what any user's install
+runs:
+
+```sh
+cd /path/to/saguaro
+./saguaro.sh --update            # fetch + checkout, then rebuild what changed; starts no server
+sudo systemctl restart saguaro   # ... or restart the supervised servers (llama-swap reloads its configs)
+```
+
+- **`./saguaro.sh --update [--ref <tag|branch|commit>]`** moves the checkout (default: the latest release tag; a host
+  that tracks a branch passes `--ref <branch>` - a beta / development branch updates exactly like a release, only the
+  ref differs) and then rebuilds the engines of **every installed config**: the `saguaro-*.json` files at the root,
+  plus any config a supervisor names (`--config` repeated, `--configs-dir DIR`). It compiles in the install's own
+  build dirs, prints what changed and what was compiled, and never starts a server. A build that fails leaves the
+  engine from before in place and exits non-zero. A config whose engine cannot be compared (no build stamp in its
+  build dir, or an engine this version does not build) is said as "not checked", with `--setup --rebuild` as the way
+  to compile it.
+- **A stale engine is said, never compiled at a supervised start** (that would time out the supervisor's health
+  check): when llama-swap or systemd starts `serve/server.py` whose config's engine was compiled from a source the
+  folder does not have any more, the log carries one loud line naming `./saguaro.sh --update`, and the dashboard's
+  **About** shows the same. Run it, then restart.
+- **Channels.** The dashboard's About shows which channel the install is on - `release` (at a release tag),
+  `beta <branch>` (on a branch) or `commit` - and updates within it: a beta folder's Update button fast-forwards to
+  the branch's tip, a release folder's to the latest release tag. A prerelease says so in its `VERSION` line
+  (e.g. `1.2.17-rc1`, `1.3.0-dev`). A beta install is set up like any other: `./saguaro.sh --setup --ref <branch>`
+  moves the checkout there first, or clone fresh at that ref and run the normal setup.
+- **A second install side by side** (a beta box next to production, e.g. `/opt/llm/saguaro-beta`): a fresh clone at
+  that ref plus the normal setup, with its own configs, build dirs, `var/` sessions, ports and llama-swap / systemd
+  entry - and the model FILES shared with the production install (`--models-dir` pointing at the same folder), never
+  its state. Update each install with its own `./saguaro.sh --update`; they do not touch each other's files.
+- The unit above (`saguaro.sh --config ...`) goes through saguaro.py, which compiles a changed engine at every start;
+  a supervisor that runs `serve/server.py` directly does not - for those, `--update` is the path.
 
 ## Options
 
@@ -318,14 +362,18 @@ WantedBy=multi-user.target
 | `--port N`, `--host 0.0.0.0 --api-key KEY` | another port; reachable from your network (always set a key; several: `KEY1,KEY2`). Without them a config the setup writes keeps the server settings it had - a new model's config takes them from the install's most recently used config: `api_key`, `host`, `allow`, `cors_origins`, `mcp_servers`, `idle_unload_s`, `priority_idle_s`, `live_prices`, the port, and (new configs only) `reasoning_effort`; the setup lists what it kept |
 | `--allow CIDR[,CIDR]` | answer only clients in these networks (`192.168.40.0/22`; this PC is always let in), written into the config's `"allow"` and kept by a setup again; `--allow ''` answers every client again |
 | `--idle-unload SECONDS` | unload the model after this many seconds without a request (`600` on a gaming PC: a forgotten session frees the GPU; the next request loads it again; `0` = never), written into `"idle_unload_s"` and kept by a setup again |
-| `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)) |
+| `--env KEY=VALUE` | an engine setting kept in the config (see [Tuning](SETTINGS.md)). An empty value drops the key: `--env SAGUARO_GLM_KDA_GRAPH=` removes it from what the config before (or the layout) carried, so nothing of it reaches the engine - the engine reads an empty value as unset, and a setup again would otherwise keep re-adding it |
 | `--host-compiler g++-12` | when your g++ is newer than your CUDA accepts ("unsupported GNU version") |
 | `--nvcc PATH` | build with this CUDA toolkit instead of the newest installed one that fits your GPUs (`--nvcc /usr/local/cuda-12.8/bin/nvcc` beside a CUDA 13 install) |
 | `--cuda-arch N,M` | build the engine for these CUDA architectures instead of what the chosen GPUs report - build on a newer PC to run on a Tesla P40 (`--cuda-arch 61`), or a card whose compute_cap nvidia-smi misreports; an all-below-75 list still asks for a CUDA 12.x toolkit, and CUDA 13 is refused with the reason (issue #1) |
 | `--isa-floor auto\|avx\|none` | the CPU instruction floor of an all-pre-Turing (Pascal / Volta) QFN engine build - the QFN engine is the only one with the knob, other targets accept and ignore the switch: auto (the default) names `avx` when the CPU has no AVX2 - Ivy Bridge and the like - and `none` below AVX; `avx` or `none` say it directly, for building on one PC to run on an older one (the hand-built P40 recipe's `-DSAGUARO_ISA_FLOOR=avx`) |
+| `--update` | update this install (the stock path for a supervised install): fetch and check out a ref (default: the latest release tag), then rebuild the engines of every installed config whose source changed - the `saguaro-*.json` files at the root plus `--config` (repeatable) and `--configs-dir` - in the install's own build dirs. Never starts a server; a failed build leaves the engine from before in place and exits non-zero ([below](#running-under-llama-swap--systemd)) |
+| `--ref REF` | with `--update` or `--setup`: the tag, branch or commit to move to (a beta / development branch updates and sets up exactly like a release - only the ref differs) |
+| `--configs-dir DIR` | with `--update`: also rebuild the engines of the configs in DIR (a supervisor's own folder) |
+| `--config FILE` | the installed JSON config to start, or for `--bench` / `--report` (default: the most recently used); repeatable - with `--update`, the configs a supervisor names are rebuilt along with the install's own |
 | `--rebuild`, `--repack` | compile the engine / build the pack again |
 | `--full-build-output` | every line of the compilers on the screen. Without it each compile step shows one progress line and writes the compilers' output to `build-engine.log` / `build-vision.log` in the install folder (its last lines are shown when a step stops). `SAGUARO_BUILD_OUTPUT=full` does the same |
-| `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4 has nothing to tune (its engine places the experts and sizes its drafts itself); then start; with `--no-start` only tune |
+| `--calibrate` | tune the engine for this PC (see [Tuning](SETTINGS.md) and the [tuning guide](TUNING.md)): GLM's CPU lane, DeepSeek's `--tp` and CPU threads, MiniMax's [prefill calibration](SETTINGS.md#minimax-m31-flash) (the chunk and the matrix products' library a prompt is read with); Qwen4's compiled engine is QFN's, so it takes QFN's tuning (the PCIe share, the draft floor, the CPU workers, its MTP drafter measured on and off); then start; with `--no-start` only tune |
 | `--speed-calibration` | measure again whether the drafter (DFlash2, or DeepSeek's or MiniMax's DSpark) decodes faster on this PC ([how](SETTINGS.md#the-speed-calibration); 5-30 minutes, with Saguaro stopped) and keep the faster, then start; with `--no-start` only measure |
 | `--drafting measure\|on\|off` | the drafter without the question: `measure` = the speed calibration (the default with `--yes`), `on` = draft with it, `off` = no drafting - both skip the measuring |
 | `--no-speed-calibration` | the same as `--drafting on` |

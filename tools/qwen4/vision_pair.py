@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""tools/qwen4/vision_pair.py - the same picture rows through two Qwen4 engines, greedy, token by token: path B's
-compiled saguaro-qfn-qwen4 against the runtime driver (saguaro-qfn --native), or any two configs.  vision-qfn encodes
+"""tools/qwen4/vision_pair.py - the same picture rows through two Qwen4 engines, greedy, token by token: two
+configs (e.g. saguaro-qfn from two builds, or two quants of the model).  vision-qfn encodes
 each test picture once (CPU, --no-pad-resize), then each engine (its config's args and cards, one after the other, on
 its line protocol, no server) answers the same GENI prompts; the output says where the two answers part.
 
-    vision_pair.py --a compiled.json --b runtime.json [--n 64] [--work DIR]
+    vision_pair.py --a a.json --b b.json [--n 64] [--work DIR]
 
 Exit 0 when every answer is right on both engines (the "42" picture -> 42, the circle -> red).
 """

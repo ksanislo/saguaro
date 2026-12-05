@@ -1,36 +1,35 @@
-// include/strata/core/compiled_geo.hpp - the one place the compiled engine's sizes are written.
+// include/strata/core/compiled_geo.hpp - the one place the engine's model sizes are written.
 //
-// The default build is Qwen3.8-Flash-Next's shape.  -DSAGUARO_GEO_QWEN4=ON (CMake) compiles the same sources a second
-// time for Qwen4-35B-A3B (saguaro-qfn-qwen4): same graph, smaller widths.  Every per-file constexpr block and derived
-// literal of the compiled path reads these; with the define off each evaluates to the value it had before.
-// Dependency-free on purpose: CUDA, HIP, Metal-host and CPU sources include it.
+// Two shapes: Qwen3.8-Flash-Next's and Qwen4-35B-A3B's (same graph, smaller widths).  One binary runs both on every
+// backend: the sizes are variables set once at load from the model file (select()); the GPU kernels are compiled for
+// each shape and dispatched on kQwen4 (core/kernel_geo.hpp).  Dependency-free on purpose: CUDA, HIP, Metal-host and
+// CPU sources include it.
 #pragma once
 
 namespace strata::geo {
 
-#if defined(SAGUARO_GEO_QWEN4)
-inline constexpr bool kQwen4 = true;
-inline constexpr int kN = 2048;        // n_embd
-inline constexpr int kLayers = 40;     // the trunk (the GGUF's blk.40 is the MTP/NextN block)
-inline constexpr int kNHead = 16;      // query heads
-inline constexpr int kVHeads = 32;     // GDN value heads
-inline constexpr int kLR = 256;        // hc_lr
-inline constexpr int kNE = 256;        // routed experts
-inline constexpr int kTopK = 8;        // experts per token
-inline constexpr int kFF = 512;        // expert and shared expert FF
-inline constexpr int kPleRow = 128;    // embedding_length_per_layer_input
-#else
-inline constexpr bool kQwen4 = false;
-inline constexpr int kN = 2560;
-inline constexpr int kLayers = 48;
-inline constexpr int kNHead = 24;
-inline constexpr int kVHeads = 48;
-inline constexpr int kLR = 320;
-inline constexpr int kNE = 512;
-inline constexpr int kTopK = 10;
-inline constexpr int kFF = 640;
-inline constexpr int kPleRow = 160;
-#endif
+/// A size derived from the shape, computed on each read: the stand-in for a derived constexpr.
+template <class T>
+struct Derived {
+    T (*f)();
+    constexpr Derived(T (*g)()) : f(g) {}
+    operator T() const { return f(); }
+};
+#define SAGUARO_GEO_DERIVED(T, name, expr) inline constexpr ::strata::geo::Derived<T> name{[]() -> T { return (expr); }}
+#define SAGUARO_GEO_ALIAS(name, var) inline int& name = var
+#define SAGUARO_GEO_CONST const          // (a local copy of a size)
+
+// Flash-Next's until select()
+inline bool kQwen4 = false;
+inline int kN = 2560;        // n_embd (Qwen4 2048)
+inline int kLayers = 48;     // the trunk (40; Qwen4's GGUF blk.40 is the MTP/NextN block)
+inline int kNHead = 24;      // query heads (16)
+inline int kVHeads = 48;     // GDN value heads (32)
+inline int kLR = 320;        // hc_lr (256)
+inline int kNE = 512;        // routed experts (256)
+inline int kTopK = 10;       // experts per token (8)
+inline int kFF = 640;        // expert and shared expert FF (512)
+inline int kPleRow = 160;    // embedding_length_per_layer_input (128)
 
 // the same in both shapes
 inline constexpr int kHC = 4;          // hyper-connection streams
@@ -42,40 +41,33 @@ inline constexpr int kHK = 16;         // GDN key heads
 inline constexpr int kConv = 4;        // GDN conv kernel
 inline constexpr int kVocab = 248320;
 
-// derived
-inline constexpr int kG = kNHead / kNKV;          // query heads per KV head: 12 / 8
-inline constexpr int kZV = kS * kVHeads;          // GDN value dim: 6144 / 4096
-inline constexpr int kC = 2 * kS * kHK + kZV;     // GDN conv channels (q|k|v): 10240 / 8192
-inline constexpr int kHCD = kHC * kN;             // hc_dim: 10240 / 8192
-inline constexpr int kQG = 2 * kNHead * kHD;      // attn_q rows (query + output gate): 12288 / 8192
-inline constexpr int kQW = kNHead * kHD;          // the query (and attn_output input) width: 6144 / 4096
-inline constexpr int kQsaLayers = kLayers / 4;    // full-attention layers: 12 / 10
-inline constexpr int kGdnLayers = kLayers - kQsaLayers;   // 36 / 30
+// derived (Flash-Next's to start: constant initialization, no static-init order to mind)
+inline int kG = 12, kZV = 6144, kC = 10240, kHCD = 10240, kQG = 12288, kQW = 6144, kQsaLayers = 12, kGdnLayers = 36;
 
-static_assert(kNHead % kNKV == 0 && kN % 256 == 0 && kFF % 128 == 0 && kLR % 32 == 0 && kPleRow % 32 == 0,
-              "compiled_geo: the kernels tile these in 32s, 128s and 256s");
-#if !defined(SAGUARO_GEO_QWEN4)
-static_assert(kG == 12 && kZV == 6144 && kC == 10240 && kHCD == 10240 && kQG == 12288, "Flash-Next's derived sizes");
-#else
-static_assert(kG == 8 && kZV == 4096 && kC == 8192 && kHCD == 8192 && kQG == 8192, "Qwen4-35B-A3B's derived sizes");
-#endif
+// the larger of the two shapes (Flash-Next's), for what is sized at compile time
+inline constexpr int kMaxN = 2560, kMaxLayers = 48, kMaxNHead = 24, kMaxVHeads = 48, kMaxLR = 320, kMaxNE = 512,
+                     kMaxTopK = 10, kMaxFF = 640, kMaxPleRow = 160;
+
+/// The shape a model file takes; select() is called once at load, before anything reads the sizes.
+inline void select(bool qwen4) {
+    kQwen4 = qwen4;
+    kN = qwen4 ? 2048 : 2560;
+    kLayers = qwen4 ? 40 : 48;
+    kNHead = qwen4 ? 16 : 24;
+    kVHeads = qwen4 ? 32 : 48;
+    kLR = qwen4 ? 256 : 320;
+    kNE = qwen4 ? 256 : 512;
+    kTopK = qwen4 ? 8 : 10;
+    kFF = qwen4 ? 512 : 640;
+    kPleRow = qwen4 ? 128 : 160;
+    kG = kNHead / kNKV;
+    kZV = kS * kVHeads;
+    kC = 2 * kS * kHK + kZV;
+    kHCD = kHC * kN;
+    kQG = 2 * kNHead * kHD;
+    kQW = kNHead * kHD;
+    kQsaLayers = kLayers / 4;
+    kGdnLayers = kLayers - kQsaLayers;
+}
 
 }  // namespace strata::geo
-
-// the kernel-side names path B's QSA / MoE kernels use (qsa_*_attn.cu, qsa_pattn.cu, native_flash_attn.cu, native_moe.cu);
-// plain literals because those files test them in #if.  Checked against kG / kTopK below.
-#if !defined(SAGUARO_QSA_G)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_QSA_G 8
-#else
-#define SAGUARO_QSA_G 12
-#endif
-#endif
-#if !defined(SAGUARO_MOE_K)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_MOE_K 8
-#else
-#define SAGUARO_MOE_K 10
-#endif
-#endif
-static_assert(SAGUARO_QSA_G == strata::geo::kG && SAGUARO_MOE_K == strata::geo::kTopK, "compiled_geo: the kernel macros");

@@ -1,5 +1,6 @@
 // src/prefill/prefill.cpp - see include/strata/prefill/prefill.hpp.
 #include "strata/core/capture_lock.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dmtp.hpp"
@@ -10,6 +11,7 @@
 #endif
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/kv_prefix_keep.hpp"
+#include "strata/prefill/pipe_auto.hpp"
 #include "strata/core/read_backing.hpp"
 #include "strata/program/layer_pause.hpp"
 #include <atomic>
@@ -140,14 +142,25 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-// compiled_geo.hpp: Flash-Next's sizes, or Qwen4-35B-A3B's under SAGUARO_GEO_QWEN4 (N 2048, LR 256, K 8, NE 256, ...)
-constexpr int64_t N = strata::geo::kN, HC = strata::geo::kHC, D = N * HC, LR = strata::geo::kLR, K = strata::geo::kTopK,
-                  NE = strata::geo::kNE;
-constexpr int64_t C = strata::geo::kC, ZV = strata::geo::kZV, HV = strata::geo::kVHeads;
-constexpr int64_t FF = strata::geo::kFF, GUW = 2 * FF;   // an expert's FF (640 / 512) and its gate|up rows (1280 / 1024)
-constexpr int64_t QG = strata::geo::kQG, NQH = strata::geo::kNHead, QW = strata::geo::kQW;   // 12288 / 24 / 6144
-static_assert(QW == ZV, "the attention q / output rows share the ZV-wide buffers (6144 / 4096 in both shapes)");
-constexpr int64_t kConvCh = C;   // (run_impl's C is the chunk)
+// compiled_geo.hpp: Flash-Next's sizes or Qwen4-35B-A3B's (N 2048, LR 256, K 8, NE 256, ...): chosen at load
+SAGUARO_GEO_DERIVED(int64_t, N, strata::geo::kN);
+constexpr int64_t HC = strata::geo::kHC;
+SAGUARO_GEO_DERIVED(int64_t, D, (int64_t) strata::geo::kN * strata::geo::kHC);
+SAGUARO_GEO_DERIVED(int64_t, LR, strata::geo::kLR);
+SAGUARO_GEO_DERIVED(int64_t, K, strata::geo::kTopK);
+SAGUARO_GEO_DERIVED(int64_t, NE, strata::geo::kNE);
+SAGUARO_GEO_DERIVED(int64_t, C, strata::geo::kC);
+SAGUARO_GEO_DERIVED(int64_t, ZV, strata::geo::kZV);
+SAGUARO_GEO_DERIVED(int64_t, HV, strata::geo::kVHeads);
+SAGUARO_GEO_DERIVED(int64_t, FF, strata::geo::kFF);                // an expert's FF (640 / 512)
+SAGUARO_GEO_DERIVED(int64_t, GUW, 2 * (int64_t) strata::geo::kFF);  // its gate|up rows (1280 / 1024)
+SAGUARO_GEO_DERIVED(int64_t, QG, strata::geo::kQG);
+SAGUARO_GEO_DERIVED(int64_t, NQH, strata::geo::kNHead);
+SAGUARO_GEO_DERIVED(int64_t, QW, strata::geo::kQW);              // 12288 / 24 / 6144
+constexpr int64_t NE_CAP = strata::geo::kMaxNE;   // (what is sized at compile time: the larger shape's)
+static_assert(strata::geo::Shape<false>::kQW == strata::geo::Shape<false>::kZV && strata::geo::Shape<true>::kQW == strata::geo::Shape<true>::kZV,
+              "the attention q / output rows share the ZV-wide buffers (6144 / 4096 in both shapes)");
+SAGUARO_GEO_DERIVED(int64_t, kConvCh, strata::geo::kC);   // (run_impl's C is the chunk)
 // one prompt's rows [r0, r0 + n) of a chunk, at positions p0.., read into `ss` (prev: its two tokens before p0)
 struct RunSeg {
     core::SessionState* ss;
@@ -766,7 +779,7 @@ struct PeerPrefill {
     cudaEvent_t ev_done = nullptr;  // on the peer: its rows have landed in the primary's Dm
     // multi-GPU: the result rows go back group by group on a second stream while the next group computes
     cudaStream_t s_out = nullptr;
-    static constexpr int kGrpEv = NE / 16 + 2;
+    static constexpr int kGrpEv = NE_CAP / 16 + 2;
     cudaEvent_t ev_grp[kGrpEv] = {};
     bool out_pending = false;       // s_out may still read Dm (the next layer's products wait for it)
     bool out_pipe = true;
@@ -815,7 +828,7 @@ struct PeerPrefill {
     int32_t* host_src = nullptr;          // the peer's rows' tokens (mapped, portable)
     int32_t* host_bounds = nullptr;       // its group bounds (mapped, portable)
     size_t host_x_cap = 0, host_rows_cap = 0, host_src_cap = 0;   // elements
-    static constexpr size_t kHostBounds = 2 * (NE + NE / 16 + 2) + 64;
+    static constexpr size_t kHostBounds = 2 * (NE_CAP + NE_CAP / 16 + 2) + 64;
     int64_t back_at = 0, back_rows = 0;
     // SUMS (the host route's default, SAGUARO_PF_PEER_SUMS=0: rows): the peer adds its rows into one weighted sum per
     // token (`sum`, from the routing weights `wk` and each row's routed pair `pair`) and sends that back (`host_sum`,
@@ -1511,7 +1524,8 @@ void warm_gemm_libraries(int device) {
     if (cudaGetDevice(&prev) != cudaSuccess) { (void) cudaGetLastError(); return; }
     if (prev != device && cudaSetDevice(device) != cudaSuccess) { (void) cudaGetLastError(); return; }
     const auto t0 = std::chrono::steady_clock::now();
-    constexpr int64_t T = 64, Nn = 64, K = LR;   // the hc up GEMM's K (320 / 256)
+    constexpr int64_t T = 64, Nn = 64;
+    const int64_t K = LR;   // the hc up GEMM's K (320 / 256)
     uint16_t *x = nullptr, *w = nullptr;
     float* y = nullptr;
     cudaStream_t st = nullptr;
@@ -2566,19 +2580,144 @@ int64_t Prefill::stream_all_min_tokens() { return stream_all_min(); }
 // chunk has stream_all_min() tokens or more.  A chunk that size streams every expert its stage does not hold, a shorter
 // one only the experts it routes to: a tail of a few tokens is nearly free, and evening it out would add a full pass
 // (two RTX 4090, a prompt 25 tokens past 8192: 25% slower).  --calibrate tries it like the other values.
+//
+// `--prefill-pipe auto[:SEED]` (since 1.3.2; Ken 12-05, issue #4) lifts that: the engine times the chunks it reads
+// anyway (each stage, from the chunk's start to its hand-off sync - a wait it does regardless) and fits b and a per
+// stage (pipe_auto.hpp: robust, so a chunk slowed by a decode beside it is dropped).  Until the chunks span enough
+// sizes it plans by SEED (default 1: today's chunk count evened out) or by the value an earlier run saved beside the
+// expert profile; then by the fit, with b/a taken at the segment's depth, and a slow EWMA follows drift - the value in
+// force moves only when it is 15 % off, so a prompt's chunks stay the same from read to read.  A chunk size changes
+// the bits as it always has (the same prompt read in other chunks); an explicit number keeps today's fixed plan.
 namespace {
 double g_pipe = -1.0;       // --prefill-pipe; < 0: not given (SAGUARO_PREFILL_PIPE, else 0)
 double g_pipe_req = -1.0;   // the `pipe=` request key; < 0: none
+struct PipeAuto {
+    std::mutex mu;
+    bool on = false;
+    double seed = 1.0;
+    std::string path, key;              // the saved value's file and this run's layout key
+    pipe_auto::Estimator est;
+    std::atomic<bool> settled{false};
+    std::atomic<double> r0{0.0}, eps{0.0};
+};
+PipeAuto& pipe_auto_state() {
+    static PipeAuto* p = new PipeAuto();   // (never destroyed: worker threads may record during exit)
+    return *p;
+}
+bool parse_pipe_auto(const char* v, double& seed) {
+    if (v == nullptr || std::strncmp(v, "auto", 4) != 0 || (v[4] != '\0' && v[4] != ':')) return false;
+    seed = v[4] == ':' ? std::max(0.0, std::atof(v + 5)) : 1.0;
+    return true;
+}
+double env_auto_seed() {   // SAGUARO_PREFILL_PIPE=auto[:SEED]: its seed, else -1
+    static const double v = [] {
+        double seed = 1.0;
+        return parse_pipe_auto(std::getenv("SAGUARO_PREFILL_PIPE"), seed) ? seed : -1.0;
+    }();
+    return v;
+}
+bool pipe_auto_on() { return pipe_auto_state().on || (g_pipe < 0.0 && env_auto_seed() >= 0.0); }
 double pipe_value() {
     if (g_pipe_req >= 0.0) return g_pipe_req;
+    if (pipe_auto_on()) {
+        PipeAuto& pa = pipe_auto_state();
+        if (pa.settled.load(std::memory_order_acquire)) return pa.r0.load(std::memory_order_relaxed);
+        return pa.on ? pa.seed : env_auto_seed();
+    }
     if (g_pipe >= 0.0) return g_pipe;
     static const double env = [] {
         const char* v = std::getenv("SAGUARO_PREFILL_PIPE");
-        return v != nullptr && v[0] != '\0' ? std::max(0.0, std::atof(v)) : 0.0;
+        double seed = 0.0;
+        return v != nullptr && v[0] != '\0' && !parse_pipe_auto(v, seed) ? std::max(0.0, std::atof(v)) : 0.0;
     }();
     return env;
 }
+// the saved values: one line per layout key, "<key>\t<r0>\t<eps>\t<chunks>\t<reads>"
+void pipe_auto_save(const PipeAuto& pa) {
+    if (pa.path.empty()) return;
+    std::vector<std::string> keep;
+    if (std::FILE* f = std::fopen(pa.path.c_str(), "r")) {
+        char line[4096];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            std::string l(line);
+            if (l.compare(0, pa.key.size() + 1, pa.key + "\t") != 0 && !l.empty() && l[0] != '#') keep.push_back(l);
+        }
+        std::fclose(f);
+    }
+    char mine[256];
+    std::snprintf(mine, sizeof mine, "\t%.1f\t%.6g\t%lld\t%lld\n", pa.est.r0(), pa.est.eps(),
+                  (long long) pa.est.observations(), (long long) pa.est.reads());
+    const std::string tmp = pa.path + ".tmp";
+    std::FILE* f = std::fopen(tmp.c_str(), "w");
+    if (f == nullptr) return;
+    std::fputs("# --prefill-pipe auto: a layer split's measured b/a per layout (layout\tb/a\tdepth term\tchunks\treads)\n", f);
+    for (const std::string& l : keep) std::fputs(l.c_str(), f);
+    std::fputs((pa.key + mine).c_str(), f);
+    const bool ok = std::fclose(f) == 0;
+    if (ok) std::rename(tmp.c_str(), pa.path.c_str());
+    else std::remove(tmp.c_str());
+}
+// one stage-chunk's wall time (a layer split's stage, under auto)
+void pipe_auto_record(const void* stage, int64_t tokens, int64_t pos0, double ms) {
+    PipeAuto& pa = pipe_auto_state();
+    std::lock_guard<std::mutex> lk(pa.mu);
+    static std::map<const void*, int> ids;
+    const auto it = ids.emplace(stage, (int) ids.size()).first;
+    const pipe_auto::Estimator::Event ev =
+        pa.est.add(it->second, (double) tokens, ((double) pos0 + 0.5 * (double) tokens) / 1024.0, ms);
+    if (!ev.settled && !ev.moved) return;
+    pa.r0.store(pa.est.r0(), std::memory_order_relaxed);
+    pa.eps.store(pa.est.eps(), std::memory_order_relaxed);
+    pa.settled.store(true, std::memory_order_release);
+    double b = 0, a = 0, r = 0, e = 0;
+    pa.est.combined(r, e, &b, &a);
+    std::fprintf(stderr, "saguaro prefill: prefill-pipe auto: b/a %.0f tokens from %lld reads (%lld stage-chunks; "
+                         "a stage-chunk %.0f ms + %.3f ms a token, the stages summed; %.3g more a token per 1K of depth "
+                         "relative)%s\n",
+                 pa.est.r0(), (long long) pa.est.reads(), (long long) pa.est.observations(), b, a, pa.est.eps(),
+                 ev.moved ? " - moved: the PC's speed drifted" : "");
+    pipe_auto_save(pa);
+}
+void pipe_auto_read_done() {
+    PipeAuto& pa = pipe_auto_state();
+    std::lock_guard<std::mutex> lk(pa.mu);
+    pa.est.read_done();
+}
 }  // namespace
+void Prefill::set_pipe_auto(double seed, const std::string& path, const std::string& key) {
+    PipeAuto& pa = pipe_auto_state();
+    std::lock_guard<std::mutex> lk(pa.mu);
+    pa.on = true;
+    pa.seed = seed;
+    pa.path = path;
+    pa.key = key;
+    if (path.empty()) return;
+    if (std::FILE* f = std::fopen(path.c_str(), "r")) {
+        char line[4096];
+        while (std::fgets(line, sizeof line, f) != nullptr) {
+            const std::string l(line);
+            if (l.compare(0, key.size() + 1, key + "\t") != 0) continue;
+            double r0 = 0, eps = 0;
+            if (std::sscanf(l.c_str() + key.size() + 1, "%lf\t%lf", &r0, &eps) == 2 && r0 > 1.0) {
+                pa.est.load(r0, eps);
+                pa.r0.store(pa.est.r0());
+                pa.eps.store(pa.est.eps());
+                pa.settled.store(true, std::memory_order_release);
+                std::fprintf(stderr, "saguaro prefill: prefill-pipe auto: b/a %.0f tokens, saved by an earlier run "
+                                     "(%s); refined as prompts are read\n", pa.est.r0(), path.c_str());
+            }
+        }
+        std::fclose(f);
+    }
+    if (!pa.settled.load()) {
+        std::fprintf(stderr, "saguaro prefill: prefill-pipe auto: measuring this PC's b/a from the prompts it reads "
+                             "(until then %s)\n",
+                     seed > 1.0 ? ("b/a " + std::to_string((long long) std::llround(seed))).c_str()
+                                : seed > 0.0 ? "today's chunk count, evened out" : "the buffers' chunks");
+    }
+}
+bool Prefill::pipe_auto_parse(const char* value, double& seed) { return parse_pipe_auto(value, seed); }
+bool Prefill::pipe_auto() { return pipe_auto_on(); }
 void Prefill::set_pipe(double value) { g_pipe = value; }
 void Prefill::set_pipe_request(double value) { g_pipe_req = value; }
 double Prefill::pipe_setting() { return pipe_value(); }
@@ -2591,7 +2730,7 @@ int64_t Prefill::pipe_key(double value) { return !(value > 0.0) ? -1 : value <= 
 // other way in another (the same chunks as the double version for every whole r: an exact 97% is not better).
 int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio) {
     if (stages < 2 || n <= 0 || cap <= 0) return cap;
-    const int64_t r = ratio_tokens(ratio), S1 = stages - 1;
+    const int64_t r = ratio_tokens(ratio);
     if (r == 0) {
         // `--prefill-pipe 1`: SAGUARO_PREFILL_EQUAL's rule (#693, generate.cpp equal_chunk) - today's chunk count, evened
         // out on the 256-token grid, only when today's last chunk streams every expert anyway (stream_all_min tokens or
@@ -2602,33 +2741,25 @@ int64_t Prefill::pipeline_chunk(int64_t n, int64_t cap, int stages, double ratio
         const int64_t per = (n + k - 1) / k;
         return std::min(cap, ((per + 255) / 256) * 256);
     }
-    auto cost = [&](int64_t c) {   // chunks of c tokens, the last the rest
-        const int64_t k = (n + c - 1) / c;
-        return k * r + n + S1 * (r + std::min(c, n));
-    };
-    const int64_t today = std::min(n, cap);
-    const int64_t today_cost = cost(today);
-    const int64_t k_min = (n + cap - 1) / cap;
-    const int64_t k_max = ratio > 0.0 ? std::max<int64_t>(k_min, std::min<int64_t>(64, (n + 511) / 512)) : k_min;
-    int64_t best = today;
-    int64_t best_cost = today_cost;
-    for (int64_t k = k_min; k <= k_max; ++k) {
-        const int64_t c = std::min(cap, std::max<int64_t>(512, (((n + k - 1) / k + 255) / 256) * 256));
-        const int64_t v = cost(c);
-        if (v < best_cost) { best_cost = v; best = c; }
-    }
-    return (best < today && 100 * best_cost < 97 * today_cost) ? best : cap;
+    return pipe_auto::chunk_for_ratio(n, cap, stages, r);   // (r > 0 here: the ratio was > 0)
 }
 int Prefill::stage_count() const {
     int stages = 1;
     for (const Prefill* p = next_; p != nullptr; p = p->next_) ++stages;
     return stages;
 }
-int64_t Prefill::plan_chunk(int64_t n) const {
+int64_t Prefill::plan_chunk(int64_t n, int64_t pos0) const {
     const double pipe = pipe_value();
     const int stages = stage_count();
     if (pipe <= 0.0 || hand_in_ != nullptr || stages < 2) return 0;
-    return pipeline_chunk(n, impl_->T, stages, pipe > 1.0 ? pipe : 0.0);
+    double ratio = pipe > 1.0 ? pipe : 0.0;
+    if (g_pipe_req < 0.0 && pipe_auto_on() && pipe_auto_state().settled.load(std::memory_order_acquire)) {
+        // auto: b/a at the segment's middle (attention's per-token cost grows with depth, b does not)
+        const PipeAuto& pa = pipe_auto_state();
+        const double d = ((double) std::max<int64_t>(0, pos0) + 0.5 * (double) n) / 1024.0;
+        ratio = std::max(2.0, pa.r0.load(std::memory_order_relaxed) / (1.0 + pa.eps.load(std::memory_order_relaxed) * d));
+    }
+    return pipeline_chunk(n, impl_->T, stages, ratio);
 }
 void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
     force_chunk_ = chunk;
@@ -2637,9 +2768,11 @@ void Prefill::force_chunk(int64_t chunk, bool single, bool planned) {
 }
 void Prefill::log_plan(int64_t n, int64_t chunk, int stages) {
     const double pipe = pipe_value();
-    std::fprintf(stderr, "saguaro prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s)\n",
-                 (long long) n, (long long) chunk, stages,
-                 pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + ": b/a").c_str()
+    const bool aut = g_pipe_req < 0.0 && pipe_auto_on();
+    const bool measured = aut && pipe_auto_state().settled.load(std::memory_order_acquire);
+    std::fprintf(stderr, "saguaro prefill: %lld tokens in %lld-token chunks over %d stages (--prefill-pipe %s%s)\n",
+                 (long long) n, (long long) chunk, stages, aut ? "auto, " : "",
+                 pipe > 1.0 ? (std::to_string((long long) ratio_tokens(pipe)) + (measured ? ": b/a measured" : ": b/a")).c_str()
                             : "1: today's chunk count, evened out");
 }
 int64_t Prefill::chain_experts_streamed() const {
@@ -3076,7 +3209,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         return false;
     }
     const bool one = bat || (job && job->whole && n <= m.T);   // (a batch: one chunk)
-    const int64_t planned_C = forced > 0 || one ? 0 : plan_chunk(n);
+    const int64_t planned_C = forced > 0 || one ? 0 : plan_chunk(n, pos0);
     const int64_t C = one ? n : forced > 0 ? forced : planned_C > 0 ? planned_C : m.T;
     if (planned_C > 0 && C < std::min(n, m.T)) log_plan(n, C, stage_count());
     const bool single_chunk = hand_in_ == nullptr ? (forced > 0 ? forced_single : n <= C) : single_chunk_;
@@ -3228,6 +3361,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         std::atomic<bool>& b;
         ~BusyOff() { b.store(false, std::memory_order_release); }
     } busy_off{job_busy_};
+    // --prefill-pipe auto: this stage-chunk's wall time (its start to the sync it waits for anyway) is one sample of
+    // b + a C - on a layer split, for a chunk of the usual shape only: not a batch of prompts, not the stage helper's
+    // (another GPU computes a share), not a resumed layer pause, no CPU share, and from 512 tokens (a chunk that
+    // streams only the experts it routes to is cheaper per chunk than the fit's b)
+    const bool pa_rec = (next_ != nullptr || hand_in_ != nullptr) && !bat && !helped && pipe_auto_on();
+    auto pa_sample = [&](int64_t T, int64_t p0, bool resumed, int64_t cpu0, int64_t str0, Clock::time_point t0) {
+        if (!pa_rec || resumed || T < 512 || stats_.experts_cpu != cpu0 ||
+            (stats_.experts_streamed != str0 && T < stream_all_min()))
+            return;
+        pipe_auto_record(this, T, p0, ms_since(t0));
+    };
+    bool pa_sampled = false;
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (job) job_busy_.store(true, std::memory_order_release);
         if (stop_cb && stop_cb()) { err = "cancelled"; return false; }
@@ -3252,6 +3397,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
+        const int64_t pa_cpu0 = stats_.experts_cpu, pa_str0 = stats_.experts_streamed;   // (--prefill-pipe auto)
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
         const cudaMemcpyKind in_kind = hand_in_peer_ ? cudaMemcpyDefault : cudaMemcpyHostToDevice;
@@ -3726,7 +3872,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
                 const strata::kernels::PleWeights& pw = ss.ple.w;
-                constexpr int64_t HD = strata::kernels::NG_HC_DIM;
+                SAGUARO_GEO_CONST int64_t HD = strata::kernels::NG_HC_DIM;
                 const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
                 for (const RunSeg& sg : segv)   // (each segment's history its own)
@@ -5745,6 +5891,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
+            pa_sample(T, p0, lp_resume, pa_cpu0, pa_str0, tsetup);
+            pa_sampled = pa_sampled || pa_rec;
             // Wait only for the DIRECT successor's previous chunk. That successor
             // may already have forwarded its older chunk to later GPUs.
             if (stage_cb && !stage_cb(p0 + T, err)) return false;
@@ -5839,6 +5987,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
             const auto toc2 = Clock::now();
+            pa_sample(T, p0, lp_resume, pa_cpu0, pa_str0, tsetup);   // (the split's last stage)
             if (stage_cb && !stage_cb(p0 + T, err)) return false;
             if (chunk_cb && !chunk_cb(m.R, T, p0, err)) return false;
             if (bat) seg_report(true);
@@ -5940,6 +6089,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                          : (m.keep_active ? " (keep on, no prefix hit yet)" : ""));
     }
     stats_.ms_total += ms_since(t_start);
+    if (pa_sampled && hand_in_ == nullptr) pipe_auto_read_done();   // (one prompt read, for the settle line)
     {
         static const bool f16_range = std::getenv("SAGUARO_F16_RANGE") != nullptr;
         float xm = 0.0f, wy[2] = {0.0f, 0.0f}; unsigned long long xo = 0, wyo[2] = {0, 0};

@@ -100,7 +100,7 @@ class Qwen4LiveReadRate(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_rate_shows_inside_the_first_chunk_and_in_the_log_line(self):
-        body = json.dumps({"model": "m", "max_tokens": 1, "temperature": 0,
+        body = json.dumps({"max_tokens": 1, "temperature": 0,
                            "messages": [{"role": "user", "content": "abcdefgh" * 520}]}).encode()   # ~4.2K tokens: 3 chunks
         out = io.StringIO()
         reply = {}

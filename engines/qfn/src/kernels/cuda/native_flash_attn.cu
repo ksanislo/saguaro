@@ -19,6 +19,7 @@
 // SOFTWARE.
 
 #include "strata/kernels/native_flash_attn.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 #include <cfloat>
@@ -30,15 +31,7 @@
 
 namespace strata::kernels {
 namespace {
-// path B: query heads per KV head, from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; Qwen4-35B-A3B 8
-#if !defined(SAGUARO_QSA_G)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_QSA_G 8
-#else
-#define SAGUARO_QSA_G 12
-#endif
-#endif
-constexpr int kFaG = SAGUARO_QSA_G, kFaHeads = 2 * kFaG;   // two KV heads
+// G: query heads per KV head, the loaded shape's (kernel_geo.hpp kG: Flash-Next 12, Qwen4-35B-A3B 8); two KV heads
 template<int Width> __device__ __forceinline__ float warp_sum(float x) {
 #pragma unroll
     for (int offset = Width / 2; offset; offset >>= 1)
@@ -55,6 +48,7 @@ __device__ __forceinline__ float warp_max(float x) {
 // D=256,ncols=1,F16/F16; 128 threads, nthreads_KQ=nthreads_V=8,
 // four values (float2) per load, four V columns per iteration. Padded length256
 // gives ntiles_KV=ceil(256/D)=1, so the pinned launcher selects grid.y=1.
+template <int kFaG>
 __launch_bounds__(128, 1)
 __global__ void attend(const float* __restrict__ q, const half* __restrict__ k,
                        const half* __restrict__ v, const int32_t* __restrict__ step,
@@ -202,6 +196,7 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
                                   const int32_t* step, int64_t capacity, int max_context,
                                   const QsaShapes& shapes, float* output, int32_t* status,
                                   const uint16_t* mask, void* stream) {
+    const int kFaHeads = 2 * strata::geo::kG;
     if (!stream || shapes.n_head != kFaHeads || shapes.n_head_kv != 2 || shapes.head_dim != 256 ||
         shapes.idx_block != 4 || shapes.idx_top_k < 256 || capacity < 256 ||
         uint64_t(capacity) > std::numeric_limits<std::size_t>::max() / 1024 ||
@@ -209,12 +204,15 @@ void native_flash_attn_short_step(const float* q, const uint16_t* k, const uint1
         throw std::invalid_argument("native FlashAttention supports only Q" + std::to_string(kFaHeads) +
                                     "x256/KV2x256, capacity>=256 and context1..256 on an explicit stream");
     const std::size_t kv_bytes = std::size_t(capacity) * 1024;
-    const Span spans[] = {{q, kFaHeads * 256 * 4, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
-                          {step, kStepCount * 4, 4}, {output, kFaHeads * 256 * 4, 4},
+    const std::size_t q_bytes = std::size_t(kFaHeads) * 256 * 4;
+    const Span spans[] = {{q, q_bytes, 4}, {k, kv_bytes, 2}, {v, kv_bytes, 2},
+                          {step, kStepCount * 4, 4}, {output, q_bytes, 4},
                           {status, 4, 4}, {mask, 256 * 2, 2}};
     validate_spans(spans, mask ? 7 : 6);
-    attend<<<kFaHeads, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
-        reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
+    strata::geo::with_shape([&](auto sh) {
+        attend<decltype(sh)::kG><<<kFaHeads, dim3(32, 4), 0, static_cast<cudaStream_t>(stream)>>>(q, reinterpret_cast<const half*>(k),
+            reinterpret_cast<const half*>(v), step, max_context, 256, 0.0625f, output, status, reinterpret_cast<const half*>(mask));
+    });
     const auto result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("native FlashAttention launch: ") + cudaGetErrorString(result));

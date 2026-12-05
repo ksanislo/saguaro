@@ -763,6 +763,11 @@ class Steps(unittest.TestCase):
         self.assertGreater(maya.ling_parallel(args(parallel=2), [], [24.0], 32768, "f16"), 1)
         self.assertEqual(maya.ling_parallel(args(), [], [24.0], 32768, "f16"), 1)        # (nothing asked: solo)
         self.assertEqual(maya.ling_parallel(args(), ["--parallel", "3"], [24.0], 32768, "f16"), 3)
+        # p2-concurrency-above-8: the engine has no fixed count of its own - past the old menu's 8, what the card
+        # backs is offered (16 at 32K on this card), and one past that is still refused with the fitting number
+        self.assertEqual(maya.ling_parallel(args(parallel=16), [], [24.0], 32768, "f16"), 16)
+        with self.assertRaises(SystemExit):
+            maya.ling_parallel(args(parallel=17), [], [24.0], 32768, "f16")
         with self.assertRaises(SystemExit):                    # (a number the card cannot back beside its experts)
             maya.ling_parallel(args(parallel=99), [], [24.0], 262144, "f16", None, 80.0)
         with self.assertRaises(SystemExit):                    # (two GPUs: the engine refuses --parallel on a split)

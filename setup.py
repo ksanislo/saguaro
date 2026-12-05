@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -641,10 +642,18 @@ def find_vcvars(cuda=True, nvcc=None):
 
 
 # ------------------------------------------------------------------------------------------------ downloads
+DL_STALL_S = 60        # a transfer with no byte for this long (the socket's read timeout): dead, try it again
+DL_STALL_TRIES = 3     # runs in a row that stall without a byte before the download gives up on the address
+DL_RETRY_S = 10        # between two tries of a transfer that was cut or stalled
+
+
 def download(url, dst: Path, what=None, headers=None):
     """Resumable HTTP(S) download with a progress line; `file://` and plain paths are copied (tests, mirrors).
     A finished file gets a <name>.done mark, so a later run skips it without asking the server.  headers: sent to
-    url's host only (a gated repo's token: not to the host it redirects to)."""
+    url's host only (a gated repo's token: not to the host it redirects to).
+    A server's HTTP error (404, 403, 5xx) stops at once, naming the url and `what` - a second try cannot bring a
+    dead address back.  A transfer with no byte for DL_STALL_S seconds is tried DL_STALL_TRIES times, then stops
+    saying so; a connection cut mid-body (bytes had been arriving) resumes where it stopped, up to 30 times."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if dst.exists() and done(dst):
         ok(f"{what or dst.name} already downloaded")
@@ -657,6 +666,12 @@ def download(url, dst: Path, what=None, headers=None):
         mark(dst)
         ok(f"{what or dst.name} copied")
         return
+
+    def refused(code):                                  # (an HTTP error: the address is dead, a retry cannot fix it)
+        fail(f"the server refused the download of {what or dst.name} (HTTP {code}): {url}",
+             "the server will not serve this address - a second try will not change that (the file moved, the "
+             "pin is old, or access is refused)")
+
     part = dst.with_name(dst.name + ".part")
     total = 0
     for attempt in range(5):
@@ -664,8 +679,10 @@ def download(url, dst: Path, what=None, headers=None):
             req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": "saguaro-setup"})
             for k, v in (headers or {}).items():
                 req.add_unredirected_header(k, v)
-            total = int(urllib.request.urlopen(req, timeout=60).headers.get("Content-Length", 0))
+            total = int(urllib.request.urlopen(req, timeout=DL_STALL_S).headers.get("Content-Length", 0))
             break
+        except urllib.error.HTTPError as e:
+            refused(e.code)
         except OSError as e:
             if attempt == 4:
                 fail(f"cannot reach {url.split('/')[2]} ({e})", "check your internet connection and run it again")
@@ -675,14 +692,16 @@ def download(url, dst: Path, what=None, headers=None):
         ok(f"{what or dst.name} already downloaded")
         return
     have = part.stat().st_size if part.exists() else 0
+    stalls = 0
     for attempt in range(30):
         if total and have >= total:                    # killed between the last byte and the rename: no 416 loop
             break
+        got = have
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "saguaro-setup", "Range": f"bytes={have}-"})
             for k, v in (headers or {}).items():
                 req.add_unredirected_header(k, v)
-            with urllib.request.urlopen(req, timeout=60) as r, open(part, "ab" if have else "wb") as f:
+            with urllib.request.urlopen(req, timeout=DL_STALL_S) as r, open(part, "ab" if have else "wb") as f:
                 if have and r.status != 206:                     # the server ignored the range: start over
                     f.seek(0)
                     f.truncate()
@@ -700,15 +719,31 @@ def download(url, dst: Path, what=None, headers=None):
                             else f"{have / 1e6:7.1f} MB"
                         progress(f"{what or dst.name}: {size}", have / total if total else None)
             progress()
+            stalls = 0
             if not total or have >= total:
                 break
+        except urllib.error.HTTPError as e:             # (before OSError, which it is: #4's dead pin stops here)
+            progress()
+            refused(e.code)
+        except TimeoutError:                            # (no byte for DL_STALL_S s: the connection is dead)
+            progress()
+            if have > got:
+                stalls = 0                              # (bytes had arrived before it went quiet: resume on, a bad line)
+            else:
+                stalls += 1
+                if stalls >= DL_STALL_TRIES:
+                    fail(f"the download of {what or dst.name} stalled: {url} sent no byte for {DL_STALL_S} s, "
+                         f"and {DL_STALL_TRIES} tries in a row added nothing",
+                         "check the connection, then run it again: the download resumes where it stopped")
+            warn(f"download stalled (no byte for {DL_STALL_S} s); retrying in {DL_RETRY_S} s ...")
+            time.sleep(DL_RETRY_S)
         except (OSError, http.client.HTTPException) as e:     # IncompleteRead: the connection cut mid-body
             progress()
-            warn(f"download interrupted ({e}); retrying in 10 s ...")
-            time.sleep(10)
+            warn(f"download interrupted ({e}); retrying in {DL_RETRY_S} s ...")
+            time.sleep(DL_RETRY_S)
     if total and part.stat().st_size != total:
         fail(f"could not finish downloading {dst.name}: {part.stat().st_size:,} bytes on disk, the server says {total:,}",
-             "check your internet connection and run it again (the download resumes where it stopped)")
+             f"check your internet connection and run it again (the download resumes where it stopped): {url}")
     part.replace(dst)
     mark(dst)
     ok(f"{what or dst.name} downloaded")
@@ -733,28 +768,6 @@ def check_shards(shards):
         if have < need:
             fail(f"{s.name} is short: {have:,} of {need:,} bytes ({need - have:,} missing)",
                  "delete it and run setup again (or copy the whole file into --gguf-dir)")
-
-
-def get_llama_cpp_at(commit: str, dest: Path) -> Path:
-    """llama.cpp at another commit than the pin (Qwen4 on Metal: a newer graph), as a zip into `dest`: no git."""
-    if (dest / "include" / "llama.h").is_file():
-        return dest
-    z = dest.with_name(dest.name + ".zip")
-    download(f"https://github.com/ggml-org/llama.cpp/archive/{commit}.zip", z, f"llama.cpp {commit[:10]} source")
-    tmp = dest.with_name(dest.name + "._unpack")
-    shutil.rmtree(tmp, ignore_errors=True)
-    try:
-        with zipfile.ZipFile(z) as f:
-            f.extractall(tmp)
-    except zipfile.BadZipFile:
-        z.unlink(missing_ok=True)
-        z.with_name(z.name + ".done").unlink(missing_ok=True)
-        fail(f"{z.name} is damaged (the download was cut short)", "run the setup again: it downloads it anew")
-    shutil.rmtree(dest, ignore_errors=True)
-    shutil.move(str(next(tmp.iterdir())), str(dest))
-    shutil.rmtree(tmp, ignore_errors=True)
-    z.unlink(missing_ok=True)
-    return dest
 
 
 def get_llama_cpp():

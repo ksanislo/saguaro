@@ -160,7 +160,7 @@ class HttpToolCalls(unittest.TestCase):
 
     def test_openai(self):
         tools = [{"type": "function", "function": t} for t in TOOLS]
-        code, b = self.post("/v1/chat/completions", {"model": "m", "tools": tools,
+        code, b = self.post("/v1/chat/completions", {"tools": tools,
                                                       "messages": [{"role": "user", "content": "weather?"}]})
         self.assertEqual(code, 200, b)
         msg = b["choices"][0]["message"]
@@ -170,7 +170,7 @@ class HttpToolCalls(unittest.TestCase):
 
     def test_anthropic(self):
         tools = [{"name": t["name"], "input_schema": t["parameters"]} for t in TOOLS]
-        code, b = self.post("/v1/messages", {"model": "m", "max_tokens": 4000, "tools": tools,
+        code, b = self.post("/v1/messages", {"max_tokens": 4000, "tools": tools,
                                              "messages": [{"role": "user", "content": "weather?"}]})
         self.assertEqual(code, 200, b)
         use = [c for c in b["content"] if c["type"] == "tool_use"]
@@ -201,7 +201,7 @@ class ClientStops(unittest.TestCase):
     def test_openai_stop(self):
         msgs = [{"role": "user", "content": "hi"}]
         for stop in ("END", ["nope", "END"]):
-            code, b = self.post("/v1/chat/completions", {"model": "m", "messages": msgs, "stop": stop})
+            code, b = self.post("/v1/chat/completions", {"messages": msgs, "stop": stop})
             self.assertEqual(code, 200, b)
             self.assertEqual(b["choices"][0]["message"]["content"].strip(), "Hello there")
             self.assertEqual(b["choices"][0]["finish_reason"], "stop")
@@ -209,7 +209,7 @@ class ClientStops(unittest.TestCase):
 
     def test_openai_stop_streamed(self):
         r = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(
-            {"model": "m", "stream": True, "stop": ["END"], "messages": [{"role": "user", "content": "hi"}]}).encode(),
+            {"stream": True, "stop": ["END"], "messages": [{"role": "user", "content": "hi"}]}).encode(),
             headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(r, timeout=30) as resp:
             body = resp.read().decode()
@@ -219,21 +219,21 @@ class ClientStops(unittest.TestCase):
         self.assertNotIn("EN", text.replace("Hello there", ""))
 
     def test_anthropic_stop_sequence(self):
-        code, b = self.post("/v1/messages", {"model": "m", "max_tokens": 200, "stop_sequences": ["END"],
+        code, b = self.post("/v1/messages", {"max_tokens": 200, "stop_sequences": ["END"],
                                              "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(code, 200, b)
         self.assertEqual((b["stop_reason"], b["stop_sequence"]), ("stop_sequence", "END"))
         self.assertEqual("".join(c.get("text", "") for c in b["content"] if c["type"] == "text").strip(), "Hello there")
-        code, b = self.post("/v1/messages", {"model": "m", "max_tokens": 200,
+        code, b = self.post("/v1/messages", {"max_tokens": 200,
                                              "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual((b["stop_reason"], b["stop_sequence"]), ("end_turn", None))
 
     def test_tool_choice_none(self):
         tools = [{"type": "function", "function": TOOLS[0]}]
-        self.post("/v1/chat/completions", {"model": "m", "tools": tools, "tool_choice": "none",
+        self.post("/v1/chat/completions", {"tools": tools, "tool_choice": "none",
                                            "messages": [{"role": "user", "content": "hi"}]})
         self.assertNotIn("get_weather", self.tok.decode(self.engine.last_prompt))
-        self.post("/v1/chat/completions", {"model": "m", "tools": tools, "messages": [{"role": "user", "content": "hi"}]})
+        self.post("/v1/chat/completions", {"tools": tools, "messages": [{"role": "user", "content": "hi"}]})
         self.assertIn("get_weather", self.tok.decode(self.engine.last_prompt))
 
     def test_empty_assistant_turns_are_dropped(self):
@@ -264,7 +264,7 @@ class JsonMode(unittest.TestCase):
         self.addCleanup(httpd.shutdown)
         self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
         code, b = HttpToolCalls.post(self, "/v1/chat/completions", {
-            "model": "m", "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": "json"}]})
+            "response_format": {"type": "json_object"}, "messages": [{"role": "user", "content": "json"}]})
         self.assertEqual(json.loads(b["choices"][0]["message"]["content"]), {"city": "Paris"})
 
     SCHEMA = {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"],
@@ -280,7 +280,7 @@ class JsonMode(unittest.TestCase):
         self.addCleanup(httpd.server_close)
         self.addCleanup(httpd.shutdown)
         self.base = f"http://127.0.0.1:{httpd.server_address[1]}"
-        code, b = HttpToolCalls.post(self, "/v1/chat/completions", {"model": "m", **body})
+        code, b = HttpToolCalls.post(self, "/v1/chat/completions", {**body})
         self.assertEqual(code, 200, b)
         self.assertEqual(json.loads(b["choices"][0]["message"]["content"]), {"city": "Paris"})
         return tok.decode(engine.last_prompt), svc.count_tokens(body)["tokens"], len(engine.last_prompt)
@@ -350,7 +350,7 @@ class ConditionalThinkingTools(unittest.TestCase):
 
     def test_auto_max_opens_thinking_and_parses_tool_call(self):
         engine, tok = self.server("I should use the function.</think>\n\n" + self.CALL)
-        body = self.post({"model": "red-snow", "reasoning_effort": "max", "tools": [
+        body = self.post({"reasoning_effort": "max", "tools": [
             {"type": "function", "function": self.TOOL}], "tool_choice": "auto",
             "messages": [{"role": "user", "content": "Use add_numbers for 137+268."}]})
         prompt = tok.decode(engine.last_prompt)
@@ -362,7 +362,7 @@ class ConditionalThinkingTools(unittest.TestCase):
 
     def test_required_call_keeps_thinking_off(self):
         engine, tok = self.server(self.CALL[len("<tool_call>"):])
-        body = self.post({"model": "red-snow", "reasoning_effort": "max", "tools": [
+        body = self.post({"reasoning_effort": "max", "tools": [
             {"type": "function", "function": self.TOOL}], "tool_choice": "required",
             "messages": [{"role": "user", "content": "Use add_numbers for 137+268."}]})
         prompt = tok.decode(engine.last_prompt)
@@ -394,7 +394,7 @@ class ForcedToolCalls(unittest.TestCase):
     def test_named(self):
         engine, tok = self.server(self.BODY)
         tools = [{"type": "function", "function": TOOLS[0]}]
-        code, b = self.post("/v1/chat/completions", {"model": "m", "tools": tools, "messages": [
+        code, b = self.post("/v1/chat/completions", {"tools": tools, "messages": [
             {"role": "user", "content": "hi"}], "tool_choice": {"type": "function", "function": {"name": "get_weather"}}})
         self.assertEqual(code, 200, b)
         self.assertTrue(tok.decode(engine.last_prompt).endswith("<tool_call>\n<function=get_weather>\n"))
@@ -404,12 +404,12 @@ class ForcedToolCalls(unittest.TestCase):
     def test_required_and_anthropic_any(self):
         engine, tok = self.server("<function=get_weather>\n" + self.BODY)
         tools = [{"type": "function", "function": TOOLS[0]}]
-        code, b = self.post("/v1/chat/completions", {"model": "m", "tools": tools, "tool_choice": "required",
+        code, b = self.post("/v1/chat/completions", {"tools": tools, "tool_choice": "required",
                                                       "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(b["choices"][0]["finish_reason"], "tool_calls", b)
         self.assertTrue(tok.decode(engine.last_prompt).endswith("<tool_call>\n"))
         atools = [{"name": "get_weather", "input_schema": TOOLS[0]["parameters"]}]
-        code, b = self.post("/v1/messages", {"model": "m", "max_tokens": 300, "tools": atools,
+        code, b = self.post("/v1/messages", {"max_tokens": 300, "tools": atools,
                                              "tool_choice": {"type": "any"},
                                              "messages": [{"role": "user", "content": "hi"}]})
         use = [c for c in b["content"] if c["type"] == "tool_use"]
@@ -418,7 +418,7 @@ class ForcedToolCalls(unittest.TestCase):
     def test_auto_adds_nothing(self):
         engine, tok = self.server("</think>\n\nhello")
         tools = [{"type": "function", "function": TOOLS[0]}]
-        self.post("/v1/chat/completions", {"model": "m", "tools": tools, "tool_choice": "auto",
+        self.post("/v1/chat/completions", {"tools": tools, "tool_choice": "auto",
                                            "messages": [{"role": "user", "content": "hi"}]})
         self.assertFalse(tok.decode(engine.last_prompt).rstrip().endswith("<tool_call>"))
 

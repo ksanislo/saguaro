@@ -244,7 +244,7 @@ class Dashboard(unittest.TestCase):
     def test_requests_carry_the_drafts_offered_and_kept(self):
         # the page's last-answer acceptance: the engine's DONE counts reach the request row, None when it reported none
         self.engine.last = None
-        self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         row = json.loads(self.req("GET", "/metrics")[2])["requests"][0]
         self.assertIn("drafts_offered", row)
         self.assertIn("spec_off", row)
@@ -253,14 +253,14 @@ class Dashboard(unittest.TestCase):
     def test_chat_gets_503_while_reloading(self):
         os.environ["SAGUARO_MOCK_RELOAD_S"] = "1.5"
         self.req("POST", "/api/context", {"max_context": 16384})
-        s, h, b = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        s, h, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 503)
         self.assertEqual(h.get("Retry-After"), "30")
         self.assertIn("reloading", json.loads(b)["error"]["message"])
         s, _, b = self.req("GET", "/health")
         self.assertEqual(json.loads(b)["status"], "reloading")
         self.wait_reload()
-        s, _, _ = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        s, _, _ = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
 
     def test_out_of_range_and_foreign_pages_are_refused(self):
@@ -302,7 +302,7 @@ class Dashboard(unittest.TestCase):
         tok = ByteTokenizer()
         s, _, b = self.req("POST", "/tokenize", {"content": "hi<|im_end|>"})
         self.assertEqual((s, json.loads(b)["tokens"]), (200, tok.encode("hi<|im_end|>", parse_special=True)))
-        s, _, b = self.req("POST", "/tokenize", {"model": "m", "prompt": "hi<|im_end|>", "parse_special": False})
+        s, _, b = self.req("POST", "/tokenize", {"prompt": "hi<|im_end|>", "parse_special": False})
         j = json.loads(b)
         self.assertEqual((j["tokens"], j["count"]), (tok.encode("hi<|im_end|>"), len("hi<|im_end|>")))
         self.assertEqual(j["max_model_len"], self.svc.engine.max_context)
@@ -322,59 +322,77 @@ class Dashboard(unittest.TestCase):
             self.assertEqual(s, 400, (path, body))
 
     def test_peak_decode_speed(self):
-        # the Monitor's peak decode: the fastest answer since the server started, of PEAK_MIN_TOKENS tokens or more
-        from serve.server import PEAK_MIN_TOKENS
+        # the Monitor's peak decode: the highest per-second write sample seen (PLAN-f8: no minimum gate -
+        # with correct per-second data the peak comes out right on its own).  The mock engine paces tokens
+        # at tok_s, so an answer paced at 30 tok/s spans ~2 s: polls during it sample the seconds the
+        # tokens finish in, and the highest sample is the peak
+        import threading
         s, _, b = self.req("GET", "/metrics")
         self.assertIsNone(json.loads(b)["totals"]["peak_decode"])
         end = self.engine.script[-1:]                                  # (its end-of-turn token)
         self.engine.script = self.engine.scripts[0] = ByteTokenizer().encode("</think>\n\n" + "a long enough answer " * 3) + end
-        self.engine.tok_s = 4000
-        rows = []
-        for _ in range(3):
-            self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
-            rows.append(json.loads(self.req("GET", "/metrics")[2])["requests"][0])
+        self.engine.tok_s = 30
+        stop = threading.Event()
+
+        def poller():
+            while not stop.is_set():
+                self.req("GET", "/metrics")
+                time.sleep(0.1)
+
+        th = threading.Thread(target=poller, daemon=True)
+        th.start()
+        try:
+            self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
+        finally:
+            stop.set()
+            th.join(5)
         peak = json.loads(self.req("GET", "/metrics")[2])["totals"]["peak_decode"]
-        top = max(rows, key=lambda r: r["decode_tok_s"])
-        self.assertEqual((peak["tok_s"], peak["tokens"], peak["time"]), (top["decode_tok_s"], top["output_tokens"], top["time"]))
-        self.assertGreaterEqual(peak["tokens"], PEAK_MIN_TOKENS)
+        self.assertIsNotNone(peak, "a ~2 s answer paced at 30 tok/s made no peak")
+        self.assertGreaterEqual(peak["tokens"], 20)      # (what finished in the sampled second)
+        self.assertLessEqual(peak["tok_s"], 45.0)        # (the answer's own pace, never a burst over it)
+        self.assertGreaterEqual(peak["tok_s"], 20.0)
         _, _, b = self.req("GET", "/metrics/prometheus")
         self.assertIn(f"maya:decode_peak_tokens_seconds {peak['tok_s']}", b.decode())
-        # a short answer, however fast, is not the peak
+        # a short answer, however fast, is not the peak: its tokens land in a fraction of a second
         self.engine.tok_s = 400000
-        self.req("POST", "/v1/chat/completions", {"model": "m", "max_tokens": 5,
+        self.req("POST", "/v1/chat/completions", {"max_tokens": 5,
                                                   "messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(json.loads(self.req("GET", "/metrics")[2])["totals"]["peak_decode"], peak)
 
     def test_peak_decode_follows_the_live_figure(self):
-        # a live Decode reading above the peak is the peak in the same /metrics answer (the owner's screenshot: 30.0
-        # live, peak 27.8), rounded as shown; a reading before PEAK_MIN_TOKENS tokens is not
-        from serve.server import PEAK_MIN_TOKENS, RequestStat
-        svc, now = self.svc, time.time()
+        # a live Decode reading above the peak is the peak in the same /metrics answer (the owner's
+        # screenshot: 30.0 live, peak 27.8), rounded as shown; PLAN-f8: the live reading is the per-second
+        # write sample - the tokens booked in the sampled second over that second
+        from serve.server import RequestStat
+        svc = self.svc
+        now = time.time()
         svc.totals["peak_decode"] = {"tok_s": 27.8, "tokens": 400, "time": now - 60}
         r = RequestStat()
         r.first_token = now - 10
         with svc.status_lock:
-            svc.status.update(busy=True, generated=PEAK_MIN_TOKENS - 1)
+            svc.status.update(busy=True)
+            svc.running.add(r)
             svc.current_requests.add(r)
             svc.latest_request = r
         try:
-            r.base = (now - 1, 0); r.samples.append((now, PEAK_MIN_TOKENS - 1))   # 31 tok/s, but only 31 tokens
-            m = json.loads(self.req("GET", "/metrics")[2])
-            self.assertEqual(m["totals"]["peak_decode"]["tok_s"], 27.8)
-            for k, n in enumerate((300, 330, 310)):                   # 300, 330, 310 tok/s live, one a reading
-                r.samples.clear(); r.base = (time.time() - 1, 1000 * k); r.samples.append((time.time(), 1000 * k + n))
+            peaks = []
+            for n in (300.0, 250.0):                     # 300 tokens booked in a second: above the peak...
+                svc._note(n, [], r)
+                time.sleep(1.05)                         # ...the next second's sample is that figure...
                 m = json.loads(self.req("GET", "/metrics")[2])
                 self.assertGreaterEqual(m["totals"]["peak_decode"]["tok_s"], m["live"]["tok_s"])
-            self.assertAlmostEqual(m["totals"]["peak_decode"]["tok_s"], 330, delta=2)
-            self.assertEqual(m["totals"]["peak_decode"]["tokens"], 1330)
-            self.assertEqual(round(m["totals"]["peak_decode"]["tok_s"], 1), m["totals"]["peak_decode"]["tok_s"])
+                peaks.append(m["totals"]["peak_decode"]["tok_s"])
+            self.assertAlmostEqual(peaks[0], peaks[1], delta=0.001)   # (the 250 sample did not replace the 300)
+            self.assertGreater(peaks[0], 250.0)                        # (the 300-in-a-second beat the 27.8)
+            self.assertEqual(round(peaks[0], 1), peaks[0])             # (rounded as shown)
         finally:
             with svc.status_lock:
                 svc.status.update(busy=False)
                 svc.current_requests.discard(r)
+                svc.running.discard(r)
 
     def test_requests_record_their_api(self):
-        self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         s, _, b = self.req("GET", "/metrics")
         self.assertEqual(json.loads(b)["requests"][0]["api"], "openai")
 

@@ -33,26 +33,25 @@
 namespace strata::kernels::cpu {
 
 // ---- geometry, all of it fixed by the artifact (tools/verify_q2_0_geometry.py: 202/202 tensors at QK=64) ----
-inline constexpr int H = strata::geo::kN;     // n_embd: 2560 (Qwen4 2048)
-inline constexpr int FF = strata::geo::kFF;   // expert intermediate width: 640 (512)
-inline constexpr int NE = strata::geo::kNE;   // routed experts per layer: 512 (256)
-static_assert(H == strata::core::kCompiledGeometry.n_embd && FF == strata::core::kCompiledGeometry.n_ff,
-              "the CPU expert path is compiled for core/geometry.hpp");
+SAGUARO_GEO_ALIAS(H, strata::geo::kN);     // n_embd: 2560 (Qwen4 2048)
+SAGUARO_GEO_ALIAS(FF, strata::geo::kFF);    // expert intermediate width: 640 (512)
+SAGUARO_GEO_ALIAS(NE, strata::geo::kNE);    // routed experts per layer: 512 (256)
+inline constexpr int H_CAP = strata::geo::kMaxN, FF_CAP = strata::geo::kMaxFF;   // (the arrays below: the larger shape)
 inline constexpr int QK = 64;       // QK2_0: weights per fp16 scale
 inline constexpr int QKA = 32;      // QK8_1/QK8_0: ACTIVATION elements per scale
 inline constexpr int BB = 18;       // bytes per 64-weight Q2_0 block: 2 fp16-scale + 16 codes
-inline constexpr int MAXC = H / QKA;             // 80 activation chunks across the widest reduction
-inline constexpr int ROW_GU = H * 2 / 8;         // 640 B of codes per gate/up row
-inline constexpr int ROW_D = FF * 2 / 8;         // 160 B of codes per down row
-inline constexpr int SC_GU = H / QK;             // 40 weight blocks per gate/up row
-inline constexpr int SC_D = FF / QK;             // 10 weight blocks per down row
-inline constexpr size_t BLOB = 3ull * (H * FF * BB / QK);   // 1,382,400
+inline constexpr int MAXC = H_CAP / QKA;         // 80 activation chunks across the widest reduction
+SAGUARO_GEO_DERIVED(int, ROW_GU, H * 2 / 8);     // 640 B of codes per gate/up row
+SAGUARO_GEO_DERIVED(int, ROW_D, FF * 2 / 8);     // 160 B of codes per down row
+SAGUARO_GEO_DERIVED(int, SC_GU, H / QK);         // 40 weight blocks per gate/up row
+SAGUARO_GEO_DERIVED(int, SC_D, FF / QK);         // 10 weight blocks per down row
+SAGUARO_GEO_DERIVED(size_t, BLOB, 3ull * (H * FF * BB / QK));   // 1,382,400
 
 // ---- the blob's internal layout (one expert) ----
 inline constexpr size_t O_GU_CODES = 0;
-inline constexpr size_t O_D_CODES = 2ull * FF * ROW_GU;
-inline constexpr size_t O_GU_SCALES = O_D_CODES + 1ull * H * ROW_D;
-inline constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
+SAGUARO_GEO_DERIVED(size_t, O_D_CODES, 2ull * FF * (H * 2 / 8));
+SAGUARO_GEO_DERIVED(size_t, O_GU_SCALES, 2ull * FF * (H * 2 / 8) + 1ull * H * (FF * 2 / 8));
+SAGUARO_GEO_DERIVED(size_t, O_D_SCALES, 2ull * FF * (H * 2 / 8) + 1ull * H * (FF * 2 / 8) + 2ull * FF * (H / QK) * 2);
 
 /// One activation in Strata's planar storage: `QKA` elements per chunk.
 /// The default legacy quantizer uses FP32 scales and half-away rounding. It is
@@ -66,7 +65,7 @@ inline constexpr size_t O_D_SCALES = O_GU_SCALES + 2ull * FF * SC_GU * 2;
 /// (`sum (c-1) d_w xhat d_x = d_w (d_x*sum(c*xhat) - d_x*sum(xhat))`), precomputed once per layer rather than
 /// once per row: 640 rows would otherwise recompute it 640 times.
 struct ActQ {
-    alignas(64) int8_t q[H];
+    alignas(64) int8_t q[H_CAP];
     float scale[MAXC];
     int32_t sum[MAXC];
     float hx[MAXC];
@@ -75,9 +74,9 @@ struct ActQ {
     /// `act_quant_q8_1_avx2` with SAGUARO_Q2_BITPLANE=1 and read only by `q2_0_gguf_rows_multi_avx2`.  Per pair p of 64-value blocks:
     /// `qp[128p + 32k + 16h + i] = q[128p + 64h + 4i + k]`, `psum[8p + 4h + m]` = the sum of q[128p + 64h + 16m ..
     /// + 16), `pscale[8p + 2c + e] = scale[4p + c]`.  `bp_pairs` is 0 when the image is absent (n % 128 != 0).
-    alignas(32) int8_t qp[H];
-    alignas(32) int32_t psum[H / 16];
-    alignas(32) float pscale[H / 16];
+    alignas(32) int8_t qp[H_CAP];
+    alignas(32) int32_t psum[H_CAP / 16];
+    alignas(32) float pscale[H_CAP / 16];
     int bp_pairs = 0;
 };
 
@@ -86,7 +85,7 @@ struct ActQ {
 struct ExpertScratch {
     ActQ a1;
     ActQ a2;
-    alignas(64) float ff[FF];
+    alignas(64) float ff[FF_CAP];
 };
 
 /// Runtime CPU feature check.  The kernel uses AVX512-VNNI + AVX512-VBMI + AVX512VL, and code compiled with
@@ -158,7 +157,7 @@ void s2_expert_down_rows_multi(const uint8_t* blob, const ActQ* const* a2, int n
 
 struct ExpertScratchMulti {
     ActQ a2[MAXT];
-    alignas(64) float ff[MAXT][FF];
+    alignas(64) float ff[MAXT][FF_CAP];
     ExpertScratch single;                 // the oracle-contract fallback
 };
 void s2_expert_vnni_multi(const uint8_t* blob, const ActQ* const* a1, int n_tokens, float* const* out,

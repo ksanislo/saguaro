@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_decode_attn.cu - see include/strata/kernels/qsa_decode_attn.hpp.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
@@ -18,20 +20,15 @@
 #include <cstring>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 constexpr int HD = 256;          // head_dim
-// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; 8 for Qwen4-35B-A3B (16 / 2)
-#if !defined(SAGUARO_QSA_G)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_QSA_G 8
-#else
-#define SAGUARO_QSA_G 12
-#endif
-#endif
-constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (24 / 2; Qwen4 16 / 2)
+// G: query heads per KV head, this copy's shape (Flash-Next 12, Qwen4-35B-A3B 8)
+constexpr int G = KG::kG;  // query heads per KV head (24 / 2; Qwen4 16 / 2)
 static_assert(G % 4 == 0 && G <= 16, "the cell-major folds read G / 4 float4; reduce12 holds up to 16 heads");
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_decode_attn is compiled for core/geometry.hpp");
+static_assert(HD == KG::kHD, "the head width");
 constexpr int CHUNK = 64;        // cells per block
 constexpr int THREADS = 256;
 constexpr int WARPS = THREADS / 32;
@@ -460,7 +457,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_q8_v3_kernel(const float* 
         if (srow[c] < 0) continue;   // masked above, weight 0
         const float sc = __half2float(__ushort_as_half(p.v_scale[srow[c] * (HD / KV_Q8_GROUP) + t / KV_Q8_GROUP]));
         const float v = (float) p.v_q[srow[c] * HD + t] * sc;
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
         const float4 p0 = *reinterpret_cast<const float4*>(&spt[c][0]);
         const float4 p1 = *reinterpret_cast<const float4*>(&spt[c][4]);
         const float4 p2 = *reinterpret_cast<const float4*>(&spt[c][8]);
@@ -730,7 +727,7 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel_pre75(const float* 
     for (int h = 0; h < G; ++h) acc[h] = 0.0f;
     // One cell's 12 weights (three broadcast float4 loads) into the 12 accumulators; the cells are folded in
     // ascending order, so the sums are the plain loop's, bit for bit.
-#if SAGUARO_QSA_G == 12
+#if !SAGUARO_KGEO_QWEN4   // (Flash-Next: G 12)
     const auto fold = [&](int c, float v) {
         const float4* w4 = reinterpret_cast<const float4*>(spt[c]);
         const float4 w0 = w4[0], w1 = w4[1], w2 = w4[2];
@@ -1236,7 +1233,7 @@ void qsa_decode_attn_batch_rows(const float* q, const QsaAttnPoolsRows& rows, co
 #endif
     if (per_row) {
         for (int64_t r = 0; r < n_q; ++r)
-            qsa_decode_attn_batch(q + (size_t) r * s.n_head * HD, rows.p[r], ids + (size_t) r * cap,
+            SAGUARO_KGEO_NS::qsa_decode_attn_batch(q + (size_t) r * s.n_head * HD, rows.p[r], ids + (size_t) r * cap,
                                   steps + (size_t) r * kStepCount, cap, s, scratch + (size_t) r * stride,
                                   attn + (size_t) r * s.n_head * HD, 1, stream);
         return;
@@ -1344,4 +1341,15 @@ void qsa_decode_attn_merge_only(const int32_t* steps, int64_t cap, const QsaShap
     }
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_QSA_DECODE_ATTN_API(KGX) \
+    KGX(uint64_t, qsa_decode_attn_scratch_floats, (int64_t cap, const QsaShapes& s), (cap, s)) \
+    KGX(void, qsa_decode_attn_step, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* step, int64_t cap, const QsaShapes& s, float* scratch, float* attn, void* stream), (q, pools, ids, step, cap, s, scratch, attn, stream)) \
+    KGX(void, qsa_decode_attn_batch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, attn, n_q, stream)) \
+    KGX(bool, qsa_decode_attn_slots, (const float* q, const QsaAttnSlotPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, attn, n_q, stream)) \
+    KGX(void, qsa_decode_attn_chunks_only, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, int64_t n_q, int daily_chunk, void* stream), (q, pools, ids, steps, cap, s, scratch, n_q, daily_chunk, stream)) \
+    KGX(void, qsa_decode_attn_merge_only, (const int32_t* steps, int64_t cap, const QsaShapes& s, const float* scratch, float* attn, int64_t n_q, int v2, void* stream), (steps, cap, s, scratch, attn, n_q, v2, stream)) \
+    KGX(void, qsa_decode_attn_batch_rows, (const float* q, const QsaAttnPoolsRows& rows, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, float* attn, int64_t n_q, void* stream), (q, rows, ids, steps, cap, s, scratch, attn, n_q, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_QSA_DECODE_ATTN_API)
 }  // namespace strata::kernels

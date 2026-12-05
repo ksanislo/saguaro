@@ -177,18 +177,18 @@ if(MAYA_ENABLE_SYCL)
   set_target_properties(ik2_kernels_test PROPERTIES CXX_STANDARD 20)
   add_test(NAME ik2_kernels_test COMMAND ik2_kernels_test)
   # (the offload path's exact lane and the GPU fetch, as the NVIDIA build's test below)
-  add_executable(ik2_off_test tests/ik2_off_test.cu src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp
-                              src/ds4/ds4_gguf_cpu.cpp)
-  target_include_directories(ik2_off_test PRIVATE include src/hy4 third_party/ggml)
+  # (the CPU lane: src/hy4/ds4's rows, the copy saguaro-ik2 links - hy4_lane.hpp includes its header)
+  set(_ik2_sycl_lane src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
+  add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_sycl_lane})
+  target_include_directories(ik2_off_test PRIVATE include src/hy4 src/hy4/ds4 src/ds4 third_party/ggml)
   target_link_libraries(ik2_off_test PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads)
   target_compile_definitions(ik2_off_test PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS)
   set_target_properties(ik2_off_test PROPERTIES CXX_STANDARD 20)
   add_test(NAME ik2_off_test COMMAND ik2_off_test)
   # maya-ik2 itself: one Intel GPU and the offload path (the experts in RAM, a tier of them in VRAM).  The BLAS calls
   # are the compat layer's own kernels (include/maya/sycl_compat/cublas_v2.h); no second GPU, no graphs.
-  add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp src/ik2/ik2_lane.cpp
-                          src/hy4/hy4_lane.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
-  target_include_directories(maya-ik2 PRIVATE include src/hy4 src/mm3 third_party/ggml)
+  add_executable(maya-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_sycl_lane})
+  target_include_directories(maya-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml)
   target_link_libraries(maya-ik2 PRIVATE ik2_kernels maya_kernels_cpu Threads::Threads maya_spec)
   if(TARGET maya-onemkl)   # (Linux: the oneMKL library beside the engine is built with it)
     add_dependencies(maya-ik2 maya-onemkl)
@@ -2438,32 +2438,15 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     CMAKE_GENERATOR ${_qfn_gen}
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make_arg}
                -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER} -DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}
-               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=ON
+               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} -DSAGUARO_BUILD_TESTS=ON
                -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
-               -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q8_0"
+               -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q6_k$<SEMICOLON>q8_0"
                ${_qfn_extra}
     BUILD_COMMAND ${_qfn_build}
     INSTALL_COMMAND ""          # (its strata target's OUTPUT_NAME is saguaro-qfn: nothing to copy or rename)
     BUILD_ALWAYS ON
     EXCLUDE_FROM_ALL ON)
   add_custom_target(saguaro-qfn DEPENDS qfn_engine)
-  # path B (1.3.0): the same tree compiled for Qwen4-35B-A3B's sizes (engines/qfn SAGUARO_GEO_QWEN4) in its own folder:
-  # <build>/qfn-qwen4/saguaro-qfn-qwen4 with its own kq libraries; built only when asked for (the setup's compiled path)
-  ExternalProject_Add(qfn_qwen4_engine
-    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn
-    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/qfn-qwen4
-    CMAKE_GENERATOR ${_qfn_gen}
-    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make_arg}
-               -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER} -DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}
-               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=ON
-               -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
-               -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q6_k$<SEMICOLON>q8_0"
-               ${_qfn_extra} -DSAGUARO_GEO_QWEN4=ON
-    BUILD_COMMAND ${_qfn_build}
-    INSTALL_COMMAND ""          # (its strata target's OUTPUT_NAME is saguaro-qfn-qwen4 under SAGUARO_GEO_QWEN4)
-    BUILD_ALWAYS ON
-    EXCLUDE_FROM_ALL ON)
-  add_custom_target(saguaro-qfn-qwen4 DEPENDS qfn_qwen4_engine)
 elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
   # AMD: the same tree through engines/qfn's own HIP backend (Strata's wave32 RDNA path), for this build's HIP
   # architectures, compiler and ROCm, with the same ggml checkout. No kq libraries on HIP: the K-quant MMQ stays in the
@@ -2477,26 +2460,12 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
     CMAKE_GENERATOR Ninja
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
                -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
-               -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
+               -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
                -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON)
   add_custom_target(saguaro-qfn DEPENDS qfn_engine)
-  # path B (1.3.0) on AMD: Qwen4-35B-A3B's sizes in <build>/qfn-qwen4, built only when asked for (as the CUDA one)
-  ExternalProject_Add(qfn_qwen4_engine
-    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn
-    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/qfn-qwen4
-    CMAKE_GENERATOR Ninja
-    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
-               -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
-               -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
-               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_GEO_QWEN4=ON
-    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
-    INSTALL_COMMAND ""
-    BUILD_ALWAYS ON
-    EXCLUDE_FROM_ALL ON)
-  add_custom_target(saguaro-qfn-qwen4 DEPENDS qfn_qwen4_engine)
 endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file

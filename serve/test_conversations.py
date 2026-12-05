@@ -74,7 +74,7 @@ class Turns(unittest.TestCase):
         self.httpd.server_close()
 
     def post(self, messages):
-        body = json.dumps({"model": "m", "messages": messages}).encode()
+        body = json.dumps({"messages": messages}).encode()
         r = urllib.request.Request(self.base + "/v1/chat/completions", data=body,
                                    headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(r, timeout=30) as resp:
@@ -189,6 +189,7 @@ class Rows(unittest.TestCase):
         st.phase, st.prompt_tokens, st.max_tokens, st.generated = "answering", 1000, 100, 40
         st.note(now - 4.0, 0)
         st.note(now - 0.5, 40)
+        st.write_rate_1s = 11.4                 # (f8: the row's rate is the per-second write sample)
         with svc.status_lock:
             st.conv = svc._conv_open(list(range(400)), "openai", "hello there", st)
             svc.running.add(st)

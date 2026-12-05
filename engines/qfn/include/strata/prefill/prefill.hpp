@@ -184,6 +184,14 @@ public:
     /// --prefill-pipe for this run: 0 off (the buffers' chunks), 1 today's chunk count evened out (SAGUARO_PREFILL_EQUAL's
     /// rule), a number > 1 the rig's b/a in tokens (setup's --calibrate measures it). Default: SAGUARO_PREFILL_PIPE, else 0.
     static void set_pipe(double value);
+    /// `--prefill-pipe auto[:SEED]` (pipe_auto.hpp): b/a measured from this run's own prompt reads on a layer split;
+    /// SEED (default 1) plans until then, or the value saved for `key` (the layout) in `path` (beside the expert
+    /// profile; empty: nothing saved or loaded).  Supersedes set_pipe.
+    static void set_pipe_auto(double seed, const std::string& path, const std::string& key);
+    /// "auto" / "auto:SEED" -> true and the seed (1 when none); anything else false.
+    static bool pipe_auto_parse(const char* value, double& seed);
+    /// auto is in force (the flag, or SAGUARO_PREFILL_PIPE=auto without a numeric flag).
+    static bool pipe_auto();
     /// The same for the next prompts only (the `pipe=` request key, setup's calibration); < 0 = the run's own value.
     static void set_pipe_request(double value);
     /// The --prefill-pipe value in force (the request's, else the run's).
@@ -197,7 +205,8 @@ public:
     /// (pipeline_chunk over chunk(), the stage count and pipe_setting()), or 0 when the pipe is off here (one stage,
     /// value 0, or a later stage) and the buffers' chunk applies.  The engine plans a segment once, on its whole
     /// length, and reads every part of it with force_chunk, so its chunks do not depend on how it is cut into runs.
-    int64_t plan_chunk(int64_t n) const;
+    /// `pos0`: the segment's first position (auto takes b/a at the segment's depth; a fixed value ignores it).
+    int64_t plan_chunk(int64_t n, int64_t pos0 = 0) const;
     /// The next run on this (first) stage only: chunks of `chunk` tokens (at most chunk()) instead of a plan, from
     /// its first token; `single`: the segment is one chunk (the stage helper may bind); `planned`: the chunks came
     /// from a --prefill-pipe plan (such a read takes no CPU share: its chunks overlap on the stages by design).

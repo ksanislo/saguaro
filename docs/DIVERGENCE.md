@@ -491,7 +491,8 @@ engines/qfn is our own port of Strata (its own CMake project; `serve/qfn_engine.
    Why: the prompt path gathered every routed expert into group buffers and ran K=640 as 768.
    Where: `direct_mode()` in `engines/qfn/src/prefill/moe_mmq.cu`, `src/prefill/mmq_kq_loader.cpp`,
    `src/prefill/moe_mmq_tab.cuh` (KTAIL). Switch and default: `SAGUARO_MMQ_KQ=1`, `SAGUARO_MMQ_DIRECT=1`,
-   `SAGUARO_MMQ_KTAIL=1`, `SAGUARO_MMQ_SWIGLU_Q8=1`, off by default; live on Q4 (all) and Q8 (with
+   `SAGUARO_MMQ_KTAIL=1`, `SAGUARO_MMQ_SWIGLU_Q8=1`, off by default (`SAGUARO_MMQ_DIRECT` on by default on a
+   compute-7.5 card since K3 - the live T4 configs' env has set it since 11-13); live on Q4 (all) and Q8 (with
    `--vram-reserve-mib 689 / -later 687`). Gain: Q4 all reads +2.63 %, solo 99.98 %, n2 100.00 %
    (ref/PERF-LEDGER.md:583-587); Q8 +1.40 % (ref/PERF-LEDGER.md:756). Exact (KL 0, 0 flips; the tab library is ABI 2,
    binary + `libstrata_kq.so` + `libstrata_kq_tab.so` are one set).

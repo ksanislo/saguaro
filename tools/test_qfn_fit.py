@@ -287,7 +287,7 @@ class FourT4(unittest.TestCase):
         self.assertTrue(p["fits"], p["reason"])
         self.assertEqual(p["layer_split"], "11,24,36")             # (./ref/Qwen3.8-Flash-Next-UD-Q4_K_XL.json)
         self.assertEqual(p["context"], 262144)
-        self.assertEqual(p["args"], ["--trim-stage-weights", "--prefill-pipe", "1536"] + F.GENERIC_ARGS +
+        self.assertEqual(p["args"], ["--trim-stage-weights", "--prefill-pipe", "auto:1536"] + F.GENERIC_ARGS +
                          ["--prompt-cache", "64"])                 # (the conversation cache; live-ud-q4's prompt cache)
         self.assertTrue(p["t4"] and p["measured"])
         self.assertIn("SAGUARO_SM75_PERF", p["env"])
@@ -299,7 +299,7 @@ class FourT4(unittest.TestCase):
     def test_the_live_split_q8_0(self):
         p = F.plan(t4s(4), 220.0, "q8_0")
         self.assertEqual(p["layer_split"], "10,22,35")             # (./ref/Qwen3.8-Flash-Next-Q8_0.json)
-        self.assertEqual(p["args"][:3], ["--trim-stage-weights", "--prefill-pipe", "6144"])
+        self.assertEqual(p["args"][:3], ["--trim-stage-weights", "--prefill-pipe", "auto:6144"])
         self.assertNotIn("--prompt-cache", p["args"])              # (live-q8 runs the default: per quant)
         self.assertTrue(p["measured"])
         self.assertEqual(p["env"]["SAGUARO_BATCH_WRAP_SPILL"], "1")     # (the Q8_0 box's server spill, per quant)
@@ -319,7 +319,7 @@ class FourT4(unittest.TestCase):
     def test_equal_but_not_t4_cards_split_evenly(self):
         p = F.plan([gpu(i, 16.0, "86") for i in range(4)], 128.0)
         self.assertEqual(p["layer_split"], "12,24,36")
-        self.assertEqual(p["args"], ["--trim-stage-weights", "--prefill-pipe", "1"] + F.GENERIC_ARGS)
+        self.assertEqual(p["args"], ["--trim-stage-weights", "--prefill-pipe", "auto"] + F.GENERIC_ARGS)
         self.assertFalse(p["t4"] or p["measured"])
         self.assertEqual(p["env"], {**F.GENERIC_ENV, **F.SPLIT_ENV, **F.SPLIT_ENV_QUANT["ud-q4_k_xl"]})
         # (no T4 keys: the split's, its per-quant part, and the generic)
@@ -383,7 +383,7 @@ class UnequalCards(unittest.TestCase):
         four = [gpu(0, 33.0, "86"), gpu(1, 39.0, "86"), gpu(2, 36.0, "86"), gpu(3, 36.0, "86")]
         p = F.plan(four, 220.0)                                                          # -> bounds "11,24,36"
         self.assertEqual(p["layer_split"], "11,24,36")
-        self.assertEqual(p["args"][p["args"].index("--prefill-pipe") + 1], "1")          # (1536 is the T4 box's)
+        self.assertEqual(p["args"][p["args"].index("--prefill-pipe") + 1], "auto")       # (1536 seeds the T4 box's)
         self.assertFalse(p["measured"])
 
 
@@ -565,6 +565,16 @@ class Cli(unittest.TestCase):
         self.assertIn("does not fit: Qwen3.8-Flash-Next on saguaro-qfn cannot run on this PC's GPU 0: its 4 GB "
                       "cannot hold the 6.0 GB", text)
         self.assertIn("does not fit: Qwen3.8-Flash-Next on saguaro-qfn runs on one GPU, or up to 4 equal ones", text)
+
+
+class PipeArg(unittest.TestCase):
+    def test_auto_and_its_seed_round_trip(self):
+        self.assertEqual(F.pipe_arg("1"), "auto")
+        self.assertEqual(F.pipe_arg("1536"), "auto:1536")
+        self.assertEqual(F.pipe_seed("auto"), (True, 1.0))
+        self.assertEqual(F.pipe_seed("auto:500"), (True, 500.0))
+        self.assertEqual(F.pipe_seed("6144"), (False, 6144.0))
+        self.assertEqual(F.pipe_seed(F.pipe_arg("500")), (True, 500.0))
 
 
 if __name__ == "__main__":

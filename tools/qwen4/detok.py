@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""tools/qwen4/detok.py - token ids (strata-q36's "gen: ..." line, or ids) to text with the GGUF's own byte-level vocab.
+"""tools/qwen4/detok.py - token ids to text with the GGUF's own byte-level vocab (no server, no tokenizer folder).
 
-    strata-q36 ... | python3 tools/qwen4/detok.py --model FIRST_SHARD.gguf
+    python3 tools/qwen4/detok.py --model FIRST_SHARD.gguf 151644 872 ...
 """
 import argparse
 import pathlib
-import re
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "engines" / "qfn" / "tools"))
@@ -26,10 +25,9 @@ def byte_decoder() -> dict:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--model", required=True)
-    ap.add_argument("ids", nargs="*", help="ids (default: the 'gen:' line on stdin)")
+    ap.add_argument("ids", nargs="+", type=int)
     a = ap.parse_args()
-    ids = [int(x) for x in a.ids] if a.ids else [int(x) for line in sys.stdin if line.startswith("gen:")
-                                                     for x in re.findall(r"-?\d+", line)]
+    ids = a.ids
     toks = GGUFFile(pathlib.Path(a.model)).metadata["tokenizer.ggml.tokens"]
     dec = byte_decoder()
     out = bytearray()

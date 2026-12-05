@@ -20,7 +20,7 @@
 // RoPE: cos/sin from a host table [pos][32] (double precision, as build_rope_table).
 
 #ifndef QH
-#define QH 24   // query heads (16 in the Qwen4 build: the window's prelude, compiled_geo)
+#define QH 24   // query heads (16 for Qwen4-35B-A3B: the window's prelude, compiled_geo)
 #endif
 #define QKV 2
 #define QD 256

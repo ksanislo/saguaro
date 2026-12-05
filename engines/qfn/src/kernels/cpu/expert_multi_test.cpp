@@ -57,14 +57,14 @@ int main(int argc, char** argv) {
     for (int e = 0; e < E; ++e) make_blob(&blobs[(size_t) e * c::BLOB], rng);
     std::normal_distribution<float> nd(0.f, 1.f);
     static c::ActQ acts[c::MAXT];
-    static float xs[c::MAXT][c::H];
+    static float xs[c::MAXT][c::H_CAP];
     for (int t = 0; t < c::MAXT; ++t) {
         for (float& v : xs[t]) v = nd(rng);
         c::act_quant_q8_1(xs[t], c::H, acts[t]);
     }
     const c::ActQ* a1[c::MAXT];
     for (int t = 0; t < c::MAXT; ++t) a1[t] = &acts[t];
-    static float out_multi[c::MAXT][c::H], out_single[c::H];
+    static float out_multi[c::MAXT][c::H_CAP], out_single[c::H_CAP];
     float* outs[c::MAXT];
     for (int t = 0; t < c::MAXT; ++t) outs[t] = out_multi[t];
     static c::ExpertScratchMulti wsm;
@@ -83,7 +83,7 @@ int main(int argc, char** argv) {
                         ++fail;
                     }
                 }
-                static float out_rows[c::MAXT][c::H];
+                static float out_rows[c::MAXT][c::H_CAP];
                 float* orow[c::MAXT];
                 for (int t = 0; t < c::MAXT; ++t) orow[t] = out_rows[t];
                 rows_path(blob, a1, n, orow, wsm);

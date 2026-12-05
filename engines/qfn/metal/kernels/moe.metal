@@ -11,7 +11,7 @@
 // The plan is one int buffer (see P_* below).  Expert addressing: MoeArgs (a pack blob or the GGUF tensors):
 // [gate rows | up rows | down rows] in GGUF blocks (tools/iq_pack.py's experts.bin layout).
 
-// the routed experts' count and top-k (the window's prelude sets them for the Qwen4 build: compiled_geo)
+// the routed experts' count and top-k (the window's prelude sets them for Qwen4-35B-A3B: compiled_geo)
 #ifndef MOE_NE
 #define MOE_NE 512
 #endif

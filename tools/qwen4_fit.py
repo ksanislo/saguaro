@@ -48,8 +48,8 @@ HARDWARE = {
     "Tesla P40": {"cards": [24.0], "ram": 32, "backend": "cuda", "arch": "sm_61"},
     "M2 Max 32 GB": {"cards": [24.0], "ram": 32, "backend": "metal", "arch": "apple"},
 }
-NO_METAL = "no Metal engine for Qwen4 yet (engines/qfn/metal runs Qwen3.8-Flash-Next only)"
-# the Mac (Metal): saguaro-qwen4-metal (src/metal/qwen4, libllama from its own llama.cpp build).  "cards" is the Metal
+# the Mac (Metal): the setup reads this fit's "runs" / "where" / "tail_gib" for saguaro-qfn (its figures modelled
+# on llama.cpp's Metal memory plan; streaming and the arena: saguaro.py QWEN4_COMPILED_METAL_*).  "cards" is the Metal
 # working set (metal_gpus: 0.85 of the RAM; MTLDevice.recommendedMaxWorkingSetSize, 25.0 GiB on a 32 GB M2 Max).  On the
 # GPU: the dense weights, the K/V (q8_0, the whole context, every attention layer's K and V and the indexer's f16 key)
 # and METAL_RESERVE_GIB of buffers; the routed experts of as many layers as the rest holds; the other layers' experts
@@ -283,9 +283,7 @@ def runtime(key: str, path: str | None = None) -> bool:
 
 
 def max_cards(key: str, path: str | None = None) -> int:
-    """Every path splits its layers across up to MAX_GROUP cards: the runtime driver with --split-gpus (a dense model
-    over a peer group; a MoE over the cards moe_cards picks, each card's hottest experts in its VRAM, the rest computed
-    on the CPU), the compiled path with its layer split."""
+    """Every path splits its layers across up to MAX_GROUP cards (the compiled path's layer split)."""
     return MAX_GROUP
 
 
@@ -336,52 +334,6 @@ def peer_group(cards: list, numa_of) -> list:
     best = max((v for k, v in groups.items() if k is not None),
                key=lambda v: (len(v), card_rank(best_cards(v)[0])))
     return best_cards(best, len(best))
-
-
-def matching(cards: list) -> bool:
-    """Every card the same model and memory (a box of T4s)."""
-    return len({(str(g.get("name") or ""), round(float(g.get("vram_gb") or 0)), str(g.get("arch") or "")) for g in cards}) == 1
-
-
-def moe_cards(key: str, quant: str, cards: list, numa_of=None, ctx: int = 65536, gguf: Path | None = None,
-              path: str | None = None) -> list:
-    """The cards a runtime MoE runs on.  Matching cards: all of them (up to MAX_GROUP) - measured on 4 T4s with clocks
-    locked, UD-Q4_K_XL: 1 card 33.3 / 54.6 tok/s solo / two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7.  Mixed
-    cards: the fewest that hold every expert in VRAM - the best card alone, then one socket pair (peer_group), then all
-    of them - else the set with the most VRAM (fewer cards on a tie): what VRAM does not hold is computed on the CPU,
-    slower than a layer handed to another card.  Best card first."""
-    if len(cards) > 1 and matching(cards):   # (matching cards: all of them - with clocks locked more cards never lost)
-        return best_cards(cards, len(cards))[:MAX_GROUP]
-    cands = [best_cards(cards, 1)]
-    if numa_of is not None:
-        cands.append(peer_group(cards, numa_of))
-    cands.append(best_cards(cards, len(cards)))
-    seen, uniq = set(), []
-    for c in cands:
-        k = tuple(id(g) for g in c)
-        if c and k not in seen:
-            seen.add(k)
-            uniq.append(c[:MAX_GROUP])
-    uniq.sort(key=len)
-    for c in uniq:
-        f = fit(key, quant, [g.get("vram_gb") or 0 for g in c], 0, ctx=ctx, gguf=gguf, path=path)
-        if f["runs"] and f["where"] == "vram":
-            return c
-    return max(uniq, key=lambda c: (sum(float(g.get("vram_gb") or 0) for g in c), -len(c)))
-
-
-def split_line(key: str, quant: str, cards: list, ctx: int = 65536, gguf: Path | None = None,
-               path: str | None = None) -> str:
-    """What the setup says of a MoE split: "Qwen4-35B-A3B on 2 GPUs: every expert in VRAM" or "... 24 of 36 GB of
-    experts in VRAM, the rest computed on the CPU"."""
-    f = fit(key, quant, [g.get("vram_gb") or 0 for g in cards], 0, ctx=ctx, gguf=gguf, path=path)
-    w = f["weights_gib"]
-    experts = w * (1 - dense_fraction(key))
-    head = f"{model(key)['name']} on {len(cards)} GPUs (layers split, each card its layers' hottest experts)"
-    if f.get("where") == "vram":
-        return f"{head}: every expert in VRAM"
-    held = max(0.0, experts - f.get("spill_gib", experts))
-    return f"{head}: about {held:.0f} of {experts:.0f} GB of experts in VRAM, the rest computed on the CPU"
 
 
 def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda", ctx: int | None = None,
@@ -440,7 +392,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
 
 
 def metal_kv_gib(key: str, ctx: int) -> float:
-    """saguaro-qwen4-metal's K/V for one conversation of `ctx` tokens at q8_0 (K, V and the indexer's key)."""
+    """The Metal fit's K/V for one conversation of `ctx` tokens at q8_0 (K, V and the indexer's key)."""
     g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
     per = kv_layers(key) * (int(g["num_key_value_heads"]) * 2 * int(g["head_dim"]) + METAL_INDEX_KEY) * METAL_KV_ELT
     return int(ctx) * per / GIB
@@ -665,8 +617,7 @@ def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> s
     SSD (the default itself where it does - a larger one only by choice), else the smallest that runs, else None.
     A model with a quant ladder: ladder_default."""
     if model(key).get("ladder"):
-        return ladder_default(key, cards, ram_gb, backend) if fit(key, model(key)["default_quant"], cards, ram_gb,
-                                                                  backend)["why"] != NO_METAL else None
+        return ladder_default(key, cards, ram_gb, backend)
     top = quant_bytes(key, model(key)["default_quant"])
     qs = sorted((q for q in offered(key) if quant_bytes(key, q) <= top), key=lambda q: quant_bytes(key, q),
                 reverse=True)

@@ -16,6 +16,12 @@ the engine's batch slots) - it sends that many different 2K prompts together and
 each answer's own, prompt reading and queueing included; `--bench-parallel off` skips that section of
 saguaro-bench.txt.
 
+For scripts, `--bench` also writes `saguaro-bench.json` beside the text file (schema 1): the full path of the
+config it ran, the build, the medians, and every measured request as a turn record - the same fields as the
+server's `GET /metrics/turns` ([USING.md, Per-turn records](USING.md#per-turn-records)), with `label` naming the
+measurement (`decode 1`, `prompt 8K #2`, `parallel 4 #3`). Read figures from there, not from the text file or
+the engine log's lines, whose wording changes between releases.
+
 | Machine | Model | Decode (writing the answer) | Prefill (2K / 8K prompt) |
 | --- | --- | ---: | ---: |
 | **4x Tesla T4 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2660 v2, 251 GB RAM | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP | **45.4 tokens/s** (44.5-45.7) | 649 / 953 tokens/s |
@@ -29,6 +35,8 @@ saguaro-bench.txt.
 | **2x Tesla T4 16 GB**, ECC on, Xeon Gold 6152, 252 GB RAM (a Reddit user's report, Saguaro 1.2.0) | Qwen3.8-Flash-Next CYBER-FROST-3.8 Q5_K_M, 256K context, MTP | 32.0 tokens/s (26.1-35.4) | 446 / 633 tokens/s |
 | **2x Tesla P40 24 GB** (125 W cap), 2x Xeon E5-2697 v2, 256 GB RAM, Saguaro 1.2.7 ([#1](https://github.com/ksanislo/saguaro/issues/1)) | Qwen3.8-Flash-Next Q4_K_M (bartowski), 256K context, MTP, layer split 24/24 | **30.8 tokens/s** (28.7-31.8) | 244 / 302 tokens/s |
 | **2x Tesla T4 16 GB**, 2x Xeon Gold 6152, 252 GB RAM, Saguaro 1.2.12 ([#2](https://github.com/ksanislo/saguaro/issues/2)) | Qwen4-35B-A3B UD-Q4_K_XL, 1M context, MTP drafting (74 % accepted), layer split 21/20, every expert in VRAM | **77.1 tokens/s** (73.0-80.4) | 1008 / 848 tokens/s |
+| **2x Tesla T4 16 GB**, 2x Xeon Gold 6152, 252 GB RAM, Saguaro 1.3.1 ([#6](https://github.com/ksanislo/saguaro/issues/6)) | Qwen4-35B-A3B UD-Q4_K_XL, 1M context, MTP drafting (90 % accepted), every expert in VRAM | **97.9 tokens/s** (90.9-106.6) | 1020 / 1423 tokens/s; 1 / 2 / 4 at once 57.2 / 58.9 / 68.7 total |
+| **2x Tesla P40 24 GB** (125 W cap), 2x Xeon E5-2697 v2, 200 GB RAM, Saguaro 1.3.1 ([#4](https://github.com/ksanislo/saguaro/issues/4)) | Qwen4-35B-A3B Q8_0, 1M context, MTP drafting (90 % accepted), layer split 22, every expert in VRAM, 8 at once | **55.0 tokens/s** (50.3-58.3) | 656 / 708 tokens/s (`--prefill-pipe 500`: 738 / 984); 8 at once 52.5 total; a 548K prompt read at 637 tokens/s |
 | same | Qwen3.8-Flash-Next Q8_0 (unsloth), 256K context, MTP | **18.1 tokens/s** (17.5-18.3) | 189 / 339 tokens/s |
 | **RX 9070 XT 16 GB** (gfx1201, PCIe 5.0), Ryzen 7 9800X3D, 96 GB RAM | Qwen3.8-Flash-Next Q8_0, 256K context, MTP | 15.0 tokens/s (12.7-16.5) | 113 / 418 tokens/s |
 | same (v1.2.5-dev 33d8e74f5) | DeepSeek-V4.1-Flash-1017 GSQ-RCO IQ2_XS, 64K context, --ssd-cache auto | 14.6 tokens/s (14.2-14.9) | 252 / 729 tokens/s |

@@ -35,11 +35,13 @@ class Naming(unittest.TestCase):
         self.assertEqual(maya_quants.model_defaults(CFG)[1], "high")
         self.assertIn("qfn", server.LOAD_MILESTONES)                   # (its engine's load lines)
 
-    def test_mac_metal_config_takes_the_batch_driver(self):
-        # the Mac's engine speaks q36's batch lines (SAVE / RESTORE, BGEN): its arch, not its exe name, picks the driver
-        mac = {**CFG, "exe": "/s/src/metal/qwen4/build/saguaro-qwen4-metal", "arch": "qwen4exp", "backend": "metal"}
+    def test_qwen4_configs_take_the_batch_driver(self):
+        # saguaro-qfn and a 1.3.x config's saguaro-qfn-qwen4 speak QFN's batch lines (the latter by its arch)
+        mac = {**CFG, "exe": "/s/build-metal/qfn/saguaro-qfn", "arch": "qwen4exp", "backend": "metal"}
         self.assertEqual(server.engine_kind(mac), "batch")
-        self.assertEqual(server.engine_kind({**mac, "arch": "glm5"}), "line")
+        cuda = {**CFG, "exe": "/s/build/qfn-qwen4/saguaro-qfn-qwen4", "arch": "qwen4exp"}
+        self.assertEqual(server.engine_kind(cuda), "batch")
+        self.assertEqual(server.engine_kind({**cuda, "arch": "glm5"}), "line")
         self.assertEqual(server.engine_kind({"exe": "C:/s/saguaro-qfn.exe"}), "batch")
         self.assertIsNone(server.engine_kind({"arch": "qwen4exp"}))
 
@@ -56,15 +58,15 @@ class Naming(unittest.TestCase):
             svc.set_turbo_default({"drop": 2})
         self.assertIn("Qwen4 35B A3B's engine has none", str(e.exception))
         self.assertEqual(server.speculation_modes(svc.engine.info), ["MTP"])
-        src = (server.ROOT / "src/metal/qwen4/q4_metal.cpp").read_text(encoding="utf-8")
-        self.assertIn('"INFO context=%d mtp=0 turbo=0\\n"', src)
 
     def test_keeps_a_cut_read_only_when_the_engine_says_so(self):
         cls = server._qfn_engine_class()
         e = object.__new__(cls)
         e.spawn, e.ready_words = ("/s/saguaro-qfn", []), ("stop",)   # QFN keeps it without the word
         self.assertTrue(e.keeps_stopped_read)
-        e.spawn, e.ready_words = ("/s/saguaro-qwen4-metal", []), ("stop", "pause", "keepread")
+        e.spawn, e.ready_words = ("/s/saguaro-qfn-qwen4", []), ("stop",)   # (a 1.3.x config's name before its start moves it)
+        self.assertTrue(e.keeps_stopped_read)
+        e.spawn, e.ready_words = ("/s/another-engine", []), ("stop", "pause", "keepread")
         self.assertTrue(e.keeps_stopped_read)
         e.ready_words = ("stop",)                                     # another engine that does not say it: the read runs on
         self.assertFalse(e.keeps_stopped_read)

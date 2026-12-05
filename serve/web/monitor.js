@@ -182,9 +182,9 @@ function Throughput({m}) {
   const a = sparkPath(h.tok_s), b = sparkPath(h.prefill_tok_s);
   // (the drafters on, and the share of their drafts the model kept: live from the engine's STAT lines, else the last answer's)
   const spec = speculationView(m);
-  // P124v: the highest ONE ANSWER's / ONE READ's speed since Saguaro started (the server's peak_decode /
-  // peak_prefill: a live reading or a finished answer's own figures, 5 s and PEAK_MIN tokens or more), with the
-  // separate engine-total peaks (peak_decode_engine / peak_prefill_engine: the summed rate over several chats
+  // PLAN-f8: the highest ONE ANSWER's / ONE READ's speed since Saguaro started (the server's peak_decode /
+  // peak_prefill: the highest per-second sample seen - the tokens actually finished in a second, no gating), with
+  // the separate engine-total peaks (peak_decode_engine / peak_prefill_engine: the summed rate over several chats
   // at once) in the tooltip as what they are - a reference, not a second headline.  Ken (11-26): the old figures
   // added several chats up (94.7 tok/s over two answers of ~64) and counted a restored prefix as read
   // (171,860 tok/s for tokens the engine never read).
@@ -192,12 +192,12 @@ function Throughput({m}) {
   const epeak = m.totals && m.totals.peak_decode_engine, eppeak = m.totals && m.totals.peak_prefill_engine;
   const at = (p) => (p ? new Date(p.time * 1000).toLocaleString([], new Date(p.time * 1000).toDateString() === new Date().toDateString()
     ? {hour: "2-digit", minute: "2-digit"} : {weekday: "short", hour: "2-digit", minute: "2-digit"}) : "");
-  const dTitle = (peak ? `The fastest single answer's decode since Saguaro started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)}, ${fmt(peak.tokens)} tokens into the answer - one answer's own speed over a window of 5 s or more, from 32 tokens on.`
-    : "The fastest single answer's decode since Saguaro started: one answer's own speed, from 32 tokens on.")
+  const dTitle = (peak ? `The fastest single answer's decode since Saguaro started: ${fmt(peak.tok_s, 1)} tok/s at ${at(peak)} - the tokens it actually emitted in that second.`
+    : "The fastest single answer's decode since Saguaro started: one answer's own speed, per second.")
     + (epeak && epeak.tok_s > 0 ? ` All chats decoding at once peaked at ${fmt(epeak.tok_s, 1)} tok/s (a sum, not one answer's speed).` : "");
   const pTitle = "Prompt tokens read per second (the prefill), counting only the tokens read - not the ones reused from the conversation cache. "
-    + (ppeak ? `The fastest single prompt read since Saguaro started: ${fmt(ppeak.tok_s, 1)} tok/s at ${at(ppeak)}, a read of ${fmt(ppeak.tokens)} tokens actually READ - never a reused / restored one - measured over 5 s or more, from 512 tokens on.`
-             : "The fastest single prompt read since Saguaro started: the tokens actually read, from 512 tokens on.")
+    + (ppeak ? `The fastest single prompt read since Saguaro started: ${fmt(ppeak.tok_s, 1)} tok/s at ${at(ppeak)} - the tokens that read actually finished in that second, never a reused / restored one.`
+             : "The fastest single prompt read since Saguaro started: the tokens actually read, per second.")
     + (eppeak && eppeak.tok_s > 0 ? ` All reads at once peaked at ${fmt(eppeak.tok_s, 1)} tok/s (a sum, not one read's speed).` : "");
   const writing = gen || many;
   const dSub = writing ? `${fmt(live.writing != null ? live.writing : live.active || 0)} chats` : `last ${speed == null ? "–" : fmt(speed, 1)}`;

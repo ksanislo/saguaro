@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""tools/qwen4/served_smoke.py - Qwen4 through the normal server, end to end: a test config (the shape the setup writes
-for a runtime-path Qwen4: saguaro-qfn --native GGUF, no pack), serve/server.py on a spare port, then OpenAI requests,
-one PASS / FAIL line each:
+"""tools/qwen4/served_smoke.py - Qwen4 through the normal server, end to end: a setup-written config (the compiled
+engine saguaro-qfn with its pack) copied with only its port, log and saved-conversation folder moved,
+serve/server.py on a spare port, then OpenAI requests, one PASS / FAIL line each:
 
   answer      a plain question (thinking off) answers correctly and stops at the end token (finish_reason stop)
   stream      the same streamed: deltas, a stop, [DONE]
@@ -10,14 +10,12 @@ one PASS / FAIL line each:
   parallel    two conversations at once (config "parallel": 2 -> the engine's --batch 2), both right
   drafting    with --mtp SPEC (3: the model file's MTP block; or the MTP GGUF's path): a longer answer, right, and the
               engine's "drafts accepted A of O" line with O > 0 (the acceptance rate printed); it runs alone, after "parallel"
-  saves       saved conversations: covered by tools/qwen4/saves_check.py (save, restart, restore; pause; priority)
+  saves       saved conversations: the QFN engine's own tests (engines/qfn) and vision_smoke.py --saves
 
-    served_smoke.py --root CHECKOUT --gguf SHARD1.gguf [--gpu 0] [--port 8091] [--ctx 16384] [--dry-run]
-                    [--gpu 0,1 --split-gpus 2 --mtp 3]   (drafting across a layer split)
+    served_smoke.py --config CONFIG.json [--port 8091] [--root CHECKOUT] [--dry-run]
 
-CHECKOUT is a tree with the engine branch (saguaro/opus-qwen4-engine) and the front-end branch
-(saguaro/opus-qwen4-frontend) merged and built (its saguaro-qfn at --exe). The tokenizer folder is written from the
-GGUF with the checkout's tools/strata_tokenizer.py (the qwen4 pre-tokenizer) unless --tokenizer names one.
+CONFIG.json is a config ./saguaro.sh --setup wrote for Qwen4 (its "parallel" > 1 adds the parallel item, its --mtp the
+drafting item); --parallel N overrides its "parallel".
 Exit 0 when every item passes.
 """
 from __future__ import annotations
@@ -26,7 +24,6 @@ import argparse
 import json
 import os
 import pathlib
-import shutil
 import signal
 import subprocess
 import sys
@@ -143,50 +140,30 @@ def check_drafting(port: int, logs: list):
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=pathlib.Path, default=pathlib.Path(__file__).resolve().parents[2])
-    ap.add_argument("--gguf", type=pathlib.Path, required=True)
-    ap.add_argument("--exe", type=pathlib.Path, default=None, help="saguaro-qfn (default: ROOT/build-q4-sm75/saguaro-qfn)")
+    ap.add_argument("--config", type=pathlib.Path, required=True, help="a setup-written Qwen4 config")
     ap.add_argument("--python", default=sys.executable, help="the server's Python (the setup's venv)")
-    ap.add_argument("--tokenizer", type=pathlib.Path, default=None)
-    ap.add_argument("--gpu", default="0")
     ap.add_argument("--port", type=int, default=8091)
-    ap.add_argument("--ctx", type=int, default=16384)
-    ap.add_argument("--parallel", type=int, default=2)
-    ap.add_argument("--mtp", default=None, help="drafting: 3 (the model file's MTP block) or the MTP GGUF's path")
-    ap.add_argument("--split-gpus", type=int, default=0, help="N: the layers split over the first N --gpu cards (as the setup)")
-    ap.add_argument("--engine-args", default="", help="more engine args in the config (e.g. --split-layers 18,22)")
+    ap.add_argument("--parallel", type=int, default=None, help="conversations at once (default: the config's)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     root = a.root.resolve()
-    exe = a.exe or root / "build-q4-sm75" / "saguaro-qfn"
     work = a.work or pathlib.Path(tempfile.mkdtemp(prefix="qwen4-served-"))
     work.mkdir(parents=True, exist_ok=True)
-    tok = a.tokenizer or work / "tokenizer"
-    tok_cmd = [a.python, str(root / "tools" / "strata_tokenizer.py"), "--gguf", str(a.gguf), "--out", str(work)]
-    cfg = {"exe": str(exe), "args": ["--native", str(a.gguf), "--max-context", str(a.ctx)],
-           "env": {"SAGUARO_NO_LARGEPAGES": "1"}, "cwd": str(root / "engines" / "qfn"), "tokenizer": str(tok),
-           "model_name": "Qwen4-35B-A3B-smoke", "arch": "qwen4exp", "gpu": [int(x) for x in a.gpu.split(",")],
-           "port": a.port, "log": str(work / "server.log")}
-    if a.split_gpus > 1:   # (a MoE split: the MTP block on its last card)
-        cfg["args"] += ["--split-gpus", str(a.split_gpus)]
-    if a.engine_args:
-        cfg["args"] += a.engine_args.split()
-    if a.mtp:   # (as the setup writes it; with "parallel" > 1 a conversation drafts while it decodes alone)
-        cfg["args"] += ["--mtp", a.mtp]
-    if a.parallel > 1:
+    cfg = json.loads(a.config.read_text(encoding="utf-8"))
+    cfg.update(port=a.port, log=str(work / "server.log"))
+    if "--session-dir" in cfg["args"][:-1]:
+        cfg["args"][cfg["args"].index("--session-dir") + 1] = str(work / "sessions")
+    if a.parallel is not None:
         cfg["parallel"] = a.parallel
+    parallel, mtp = int(cfg.get("parallel") or 1), "--mtp" in cfg["args"]
     cfg_path = work / "qwen4-smoke.json"
     server = [a.python, str(root / "serve" / "server.py"), "--config", str(cfg_path), "--port", str(a.port),
               "--host", "127.0.0.1"]
-    print(f"work {work}\ntokenizer: {' '.join(tok_cmd)}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
+    print(f"work {work}\nconfig: {json.dumps(cfg)}\nserver: {' '.join(server)}")
     if a.dry_run:
         return 0
-    if a.tokenizer is None:
-        subprocess.run(tok_cmd, check=True, cwd=str(root))
-        tpl = root / "tools" / "qwen4" / "chat_template.jinja"   # (the front end's template, when the checkout has it)
-        if tpl.exists():
-            shutil.copy(tpl, tok / "chat_template.jinja")
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     log = open(work / "server.out", "w")
     p = subprocess.Popen(server, cwd=str(root), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -209,9 +186,9 @@ def main() -> int:
             time.sleep(2)
         print(f"PASS load: ready in {time.time() - t0:.0f} s")
         checks = [("answer", check_answer), ("stream", check_stream), ("thinking", check_thinking), ("tool", check_tool)]
-        if a.parallel > 1:
+        if parallel > 1:
             checks.append(("parallel", check_parallel))
-        if a.mtp:
+        if mtp:
             checks.append(("drafting", lambda port: check_drafting(port, [work / "server.out", work / "server.log"])))
         for name, fn in checks:
             try:
@@ -220,7 +197,6 @@ def main() -> int:
                 ok, why = False, f"{type(e).__name__}: {e}"
             results.append(ok)
             print(f"{'PASS' if ok else 'FAIL'} {name}: {why}", flush=True)
-        print("NOTE saves: saved conversations, restore points, pause and priority: tools/qwen4/saves_check.py")
     finally:
         try:
             os.killpg(p.pid, signal.SIGTERM)

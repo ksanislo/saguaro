@@ -4,10 +4,14 @@ the VERSION file's line, never a stale or an upstream string).  Saguaro has no r
 clone is named by its commit; a folder without git by the VERSION line it was built from."""
 from __future__ import annotations
 
+import re
 import subprocess
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+
+RELEASE_TAG = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")   # a release tag's shape: saguaro.py's --update and the
+                                                        #  dashboard's compare both ask here, so neither can drift
 
 
 def installed_version(root: Path | None = None) -> str | None:

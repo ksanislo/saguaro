@@ -13,7 +13,7 @@
 // Per element the arithmetic is gr_norm's (fma(bo, g, R), then (R' * w) * rs); the K order differs (per stream, then
 // the 4 streams in order).
 
-// n_embd and hc_lr (the window's prelude sets them for the Qwen4 build: compiled_geo)
+// n_embd and hc_lr (the window's prelude sets them for Qwen4-35B-A3B: compiled_geo)
 #ifndef GEO_N
 #define GEO_N 2560
 #endif

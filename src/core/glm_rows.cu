@@ -80,6 +80,25 @@ int Glm5Model::split_rows_setting() {
     return v != nullptr ? std::clamp((int) std::atof(v), 0, rows_max()) : 0;
 }
 
+// SAGUARO_GLM_ROWS_ELASTIC=1 (off by default): the batched rows' steps and the MULTI_MTP windows back the elastic
+// contexts under the positions their rows write (seq_grow_rows, maya/core/mtp_rows.hpp's back-until rules) - the
+// rows bind no sequence and run no fast_layers, so on the elastic state they would otherwise write unbacked
+// address space once a conversation passes what its last token-path step stepped ahead to
+bool Glm5Model::rows_elastic_setting() {
+    const char* v = getenv("SAGUARO_GLM_ROWS_ELASTIC");
+    return v != nullptr && std::atoi(v) != 0;
+}
+
+// SAGUARO_GLM_ROWS_ELASTIC_GROW=<positions> (16): the grow window - a rows grow backs this many positions past what
+// its rows write (mtp_rows_grow_back).  seq_grow steps a full 256 positions ahead where the elastic budget has room
+// for the step; where it does not (a budget-tight card - the 12-03 T4 log said "backed 1 more positions" on EVERY
+// batched step) it backs exactly what is asked, so the ask is what decides whether one grow maps a window or one
+// position.  0 = ask exactly what the step writes (the X7.2 behavior).  Read only beside SAGUARO_GLM_ROWS_ELASTIC.
+int Glm5Model::rows_elastic_grow() {
+    const char* v = getenv("SAGUARO_GLM_ROWS_ELASTIC_GROW");
+    return v != nullptr ? std::clamp((int) std::atoi(v), 0, 4096) : 16;
+}
+
 bool Glm5Model::rows_alloc(std::string& err) {
     if (rows_ != nullptr) return true;
     const Glm5Geometry& g = g_;
@@ -208,6 +227,13 @@ void Glm5Model::rows_destroy() {
 }
 
 bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) {
+    // the one line that says the batched rows path ran at all: the steps themselves are quiet (the elastic line
+    // needs a grow, the hc line needs SAGUARO_GLM_ROWS_BATCH, the attention line the load-time buffers), and a
+    // card A/B that sees no rows line then reads this as engaged-vs-not instead of guessing (12-03, the 9070 XT)
+    static std::atomic<bool> engaged{false};
+    if (!engaged.exchange(true))
+        std::fprintf(stderr, "glm rows: CUDA%d the batched rows path engaged: %d conversations in the first "
+                             "batched step (said once)\n", dev_, n);
     const Glm5Geometry& g = g_;
     const int E = g.n_embd;
     for (int i = 0; i < n; ++i) {
@@ -256,6 +282,9 @@ bool Glm5Model::rows_bind(const int* seqs, int n, RowSeq* rw, std::string& err) 
             err = "glm rows: the context of sequence " + std::to_string(sq) + " is full";
             return false;
         }
+        // SAGUARO_GLM_ROWS_ELASTIC: the row writes a token at r.p - on the elastic state its position is backed
+        // first, as fast_layers does for a bound sequence (off: the backing stays exactly as the rows found it)
+        if (rows_elastic_setting() && !seq_grow_rows(sq, mtp_rows_back_tokens(r.p, 1), err)) return false;
         if (r.kv != nullptr && !kv_pin(r.kv, r.p + 1, err)) return false;   // P125g: the row's host pages registered
         // the row writes a token at r.p: its sequence's pooled indexer keys get room for that pool first (no-op on
         // the elastic state), and the row's pool base is read after any growth (a row's pool rows are written by

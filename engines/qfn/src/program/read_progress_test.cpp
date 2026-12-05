@@ -115,6 +115,31 @@ int main() {
         eq(p.done(), 0, "an empty read stays 0");
     }
 
+    {   // f8: with chunk= the chunk's end is known, so a one-chunk read on a split moves layer by layer
+        ReadProgress p;
+        p.reset(0, 400, 8);          // four cards of two layers, ONE chunk of 400
+        p.report(0, 0, 1, 2);        // without chunk: the head card alone gets no credit (as before)
+        eq(p.done(), 0, "no chunk: the head card's chunk has no known end");
+        p.report(0, 0, 1, 2, 400);   // with it: 400 * 1 / 8
+        eq(p.done(), 50, "chunk given: the head card's passed layer counts");
+        p.report(0, 0, 2, 2, 400);
+        p.report(2, 0, 1, 2, 400);   // card 1 follows: (400*2 + 400*1) / 8
+        eq(p.done(), 150, "two cards on the one chunk");
+        p.report(6, 0, 2, 2, 400);
+        p.report(4, 0, 2, 2, 400);
+        p.report(2, 0, 2, 2, 400);
+        eq(p.done(), 400, "every layer of every card: the whole chunk");
+    }
+
+    {   // one card with chunk=: its chunk start plus the passed share of the chunk it is in
+        ReadProgress p;
+        p.reset(0, 1000, 8);
+        p.report(0, 200, 4, 8, 100);   // 200 + 100 * 4/8
+        eq(p.done(), 250, "one card: start + passed share");
+        p.report(0, 900, 4, 8, 300);   // the chunk's end clamps to the read's end: 900 + 100 * 4/8
+        eq(p.done(), 950, "one card: chunk end clamped to new");
+    }
+
     std::printf("%s: %d checks, %d bad\n", bad ? "FAILED" : "ok", checks, bad);
     return bad ? 1 : 0;
 }

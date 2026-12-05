@@ -945,6 +945,162 @@ class ReportHandMadeEngine(unittest.TestCase):
         self.assertNotIn("the build folder here has no stamp", text)
 
 
+class ReportBenchLog(unittest.TestCase):
+    """issues #3/#4: --report right after --bench said "Engine log ... not written yet (start Saguaro once and ask
+    it something)" although --bench ran the engine and wrote its log (saguaro-bench.log).  The report now shows that
+    log too - each bench log said which run it is from (the file's time: it holds the last run's session) - and the
+    config's own log points at it when the server never wrote one."""
+
+    BENCH_LOG = ("VRAM dev=0 pci=0000:c3:00.0 total=51539607552 free=32212254720 weights=20397051904 "
+                 "kv=2147483648 kv_ram=0 act=402653184 drafter=536870912 window=0 pool=10737418240 tail=0 "
+                 "borrow=0 vision=0 slots=4 ctx=1048576 layers=0-61 kv_room=2147483648 kv_ram_room=0 "
+                 "parked=0 parked_n=0 park_budget=0\n"
+                 "llama_model_load: loading model part 1/2\n"
+                 "saguaro serve: session 1: prompt 2048 tokens = 0 reused + 2048 read in 3650 ms (561.1 tok/s), "
+                 "32 generated in 938 ms (34.1 tok/s), drafts accepted 15 of 38 (length)\n")
+    SERVER_LOG = ("saguaro serve: session 0: prompt 40 tokens = 0 reused + 40 read in 306 ms (131.0 tok/s), "
+                  "256 generated in 5185 ms (49.4 tok/s)\n")
+
+    def root_with_config(self, root: Path, with_server_log: bool = False) -> Path:
+        cfg = {"exe": str(root / "build-qfn/saguaro-qfn"), "cwd": str(root),
+               "args": ["--native", str(root / "models/Qwen4-35B-A3B-Q8_0.gguf"), "--max-context", "1048576"],
+               "gpu": [0, 1], "env": {}}
+        cfg_path = root / "saguaro-qwen4-35b-a3b-q8_0.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        if with_server_log:
+            cfg_path.with_suffix(".log").write_text(self.SERVER_LOG, encoding="utf-8")
+        return cfg_path
+
+    def report(self, root: Path, cfg_path: Path) -> str:
+        quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+        for q_ in quiet:
+            q_.start()
+        try:
+            with patch.object(maya, "ROOT", root), \
+                    patch.object(maya.S, "out", return_value=""), \
+                    patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                    patch.object(maya.S, "page_file_gb", return_value=None), \
+                    patch.object(maya.S, "is_wsl", return_value=False), \
+                    patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+        finally:
+            for q_ in quiet:
+                q_.stop()
+        return (root / "saguaro-report.txt").read_text(encoding="utf-8")
+
+    @staticmethod
+    def sections(text: str) -> dict:
+        """the report's "## title" sections: title -> its body lines."""
+        out, title = {}, None
+        for line in text.splitlines():
+            if line.startswith("## "):
+                title = line[3:]
+                out[title] = []
+            elif title is not None:
+                out[title].append(line)
+        return dict((k, "\n".join(v)) for k, v in out.items())
+
+    def test_right_after_bench_the_report_holds_its_engine_log(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertNotIn("not written yet (start Saguaro once and ask it something)", text)
+        self.assertIn("the server has not written it; --bench's engine log is saguaro-bench.log, below", text)
+        secs = self.sections(text)
+        speed = next(v for k, v in secs.items()
+                     if k.startswith("Engine log saguaro-bench.log: the speed and memory lines"))
+        self.assertRegex(next(k for k in secs if k.startswith("Engine log saguaro-bench.log: the speed")),
+                         r"^Engine log saguaro-bench\.log: the speed and memory lines \(from --bench, "
+                         r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}; last 80 of 2\)$")
+        self.assertIn("VRAM dev=0 pci=", speed)
+        self.assertIn("saguaro serve: session 1: prompt 2048 tokens", speed)
+        self.assertNotIn("llama_model_load", speed)          # (not a speed line: only the last-25 section keeps it)
+        last = next(v for k, v in secs.items() if k.startswith("Engine log saguaro-bench.log: the last 25"))
+        self.assertIn("llama_model_load: loading model part 1/2", last)
+
+    def test_the_servers_own_log_stays_beside_the_bench_one(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root, with_server_log=True)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        secs = self.sections(text)
+        server = next(v for k, v in secs.items()
+                      if k.startswith("Engine log saguaro-qwen4-35b-a3b-q8_0.log: the speed and memory lines"))
+        self.assertIn("saguaro serve: session 0: prompt 40 tokens", server)
+        self.assertIn("Engine log saguaro-bench.log: the speed and memory lines", text)
+        self.assertNotIn("not written yet", text)
+        self.assertNotIn("the server has not written it", text)
+
+    def test_a_compare_run_shows_both_sides(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            (root / "saguaro-bench-other.log").write_text(self.SERVER_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertRegex(text, r"Engine log saguaro-bench\.log: the speed and memory lines \(from --bench, ")
+        self.assertRegex(text, r"Engine log saguaro-bench-other\.log: the speed and memory lines "
+                               r"\(from --compare, the other build, ")
+
+    def test_gguf_counted_in_subfolders(self):
+        # issue #4: the quants live in subfolders of the model folder
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            d = root / "models" / "Qwen4-35B-A3B"
+            (d / "Q8_0").mkdir(parents=True)
+            (d / "pack").mkdir()
+            with open(d / "Q8_0" / "q.gguf", "wb") as f:
+                f.truncate(2_000_000_000)
+            with open(d / "mmproj-F16.gguf", "wb") as f:
+                f.truncate(900_000_000)
+            cfg = json.loads(cfg_path.read_text())
+            cfg["args"] += ["--pack", str(d / "pack")]
+            cfg_path.write_text(json.dumps(cfg))
+            text = self.report(root, cfg_path)
+        self.assertIn(f"model folder {d}: 2.9 GB of GGUF (subfolders included)", text)
+
+    def test_bench_heading_names_its_config(self):
+        bench = "Saguaro v1.3.1 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name + ".bench"), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"## Benchmark (saguaro-bench.txt, from --bench on {cfg_path.name}.bench)\n", text)
+            (root / "saguaro-bench.txt").write_text(bench.format("saguaro-qwen4-35b-a3b-q8_0-p6.json.bench"),
+                                                     encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn("from --bench on saguaro-qwen4-35b-a3b-q8_0-p6.json.bench - NOT the config of the Setup "
+                      "section(s) above)", text)
+
+    def test_bench_heading_takes_the_json_config_path(self):
+        bench = "Saguaro v1.3.2 benchmark\nsetup: {}, context 1048576, GPUs [0, 1], drafting: MTP\n"
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.txt").write_text(bench.format(cfg_path.name), encoding="utf-8")
+            (root / "saguaro-bench.json").write_text(json.dumps(
+                {"schema": 1, "config": str(cfg_path.resolve()), "config_name": cfg_path.name}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+            self.assertIn(f"from --bench on {cfg_path.resolve()})\n", text)
+            (root / "saguaro-bench.json").write_text(json.dumps(       # (an older run's json: the text's name stands)
+                {"schema": 1, "config": "/x/other.json", "config_name": "other.json"}), encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertIn(f"from --bench on {cfg_path.name})\n", text)
+
+    def test_without_a_bench_log_the_old_wording_stands(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            text = self.report(root, cfg_path)
+        self.assertIn("not written yet (start Saguaro once and ask it something)", text)
+        self.assertNotIn("saguaro-bench.log", text)
+
+
 class Offered(unittest.TestCase):
     def test_amd_nvidia_and_metal_offer_it(self):
         self.assertIsNone(maya.family_unavailable("qfn", "hip"))
@@ -1422,7 +1578,7 @@ class NvidiaConfig(unittest.TestCase):
             self.assertEqual(a[a.index("--kv-resident") + 1], "32768")
             self.assertNotIn("--resident-budget-gib", a)      # (252 GB: the page cache holds the experts, as live)
             self.assertIn("--trim-stage-weights", a)
-            self.assertEqual(a[a.index("--prefill-pipe") + 1], "1536")
+            self.assertEqual(a[a.index("--prefill-pipe") + 1], "auto:1536")
             self.assertEqual(a[a.index("--pool-workers") + 1], "19")     # (2 x 10 cores minus the host's)
             self.assertEqual(cfg["env"]["SAGUARO_SM75_PERF"], "1")                # (every card is compute cap 7.5)
             self.assertEqual(cfg["env"]["SAGUARO_KQL"], "3")
@@ -1542,9 +1698,12 @@ class LiveT4Parity(unittest.TestCase):
 
         def machine_free(pairs):     # (the paths, --max-context and --vram-reserve-mib are the intended
             return {(f, v) for f, v in pairs                           #  differences, listed above)
-                    if f not in self.PATH_FLAGS and f not in ("--max-context", "--vram-reserve-mib")}
+                    if f not in self.PATH_FLAGS and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
         self.assertEqual(machine_free(self.flag_pairs(cfg["args"])), machine_free(self.flag_pairs(self.LIVE_ARGS)))
         a = cfg["args"]
+        live = self.LIVE_ARGS
+        self.assertEqual(a[a.index("--prefill-pipe") + 1],             # (1.3.2: the engine measures it, the live
+                         "auto:" + live[live.index("--prefill-pipe") + 1])   #  box's rate seeds it)
         self.assertEqual(a[a.index("--max-context") + 1], "262144")    # (the split's recommendation; live: 1M)
         self.assertEqual(a[a.index("--vram-reserve-mib") + 1], "512")  # (the display rule: no display on a T4;
                                                                        #  the live box holds its setup-time 700)
@@ -1562,6 +1721,68 @@ class LiveT4Parity(unittest.TestCase):
         env["SAGUARO_GDN_KEYHEAD"] = "1"                               # ("<removed>" -> the documented 1)
         self.assertEqual(env, self.LIVE_ENV)
         self.assertEqual(live["args"], self.LIVE_ARGS)
+
+
+class EnvDrop(unittest.TestCase):
+    """U2's ALSO item: `--env KEY=` (an empty value) drops KEY - the setup's merge used to have no way to REMOVE a
+    key an old config (or a layout's class table) carries.  The design is QFN's own: serve/qfn_engine.py's
+    configure_batch_telemetry_env pops an explicitly-off key from the inherited environment, and the engine reads an
+    empty value as unset (engines/qfn/src/program/generate.cpp's elastic_slots_mode: v[0] == '\\0' -> off)."""
+
+    def test_parse_env_an_empty_value_is_the_drop(self):
+        self.assertEqual(maya.parse_env(["FOO=1", "BAR="]), {"FOO": "1", "BAR": maya.ENV_DROP})
+        self.assertEqual(maya.parse_env(["FOO=1"]), {"FOO": "1"})      # (a value is never the drop)
+        self.assertEqual(maya.parse_env([]), {})
+
+    def test_merge_env_drops_and_never_leaks_the_sentinel(self):
+        out = maya.merge_env({"A": "1", "B": "2"}, {"B": maya.ENV_DROP, "C": "3"})
+        self.assertEqual(out, {"A": "1", "C": "3"})
+        self.assertEqual(maya.merge_env({"A": maya.ENV_DROP}), {})     # (a drop with nothing before it: nothing)
+        self.assertEqual(maya.merge_env({"A": "1"}, {"A": "2"}), {"A": "2"})   # (later layers win)
+        json.dumps(out)                                                 # (what is written holds no sentinel)
+
+    def test_a_setup_drops_a_key_the_config_before_carries(self):
+        """write_config_qfn: the old config's env AND the layout's class env both answer to `--env KEY=` - the key
+        is gone from what is written, the keys beside it stay."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "vram_gb": 15.9}]}
+            prev = {"installer": {"family": "qfn"},
+                    "env": {"SAGUARO_PARK_FAST": "1", "SAGUARO_OLD_KEY": "yes", "SAGUARO_MMQ_KQ": "1"}}
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(91.7, 80.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="hip", env=["SAGUARO_PARK_FAST=", "SAGUARO_OLD_KEY="]),
+                                          pc, {}, "ud-q4_k_xl", files, d / "pack",
+                                          models / "Qwen3.8-Flash-Next-MTP-Lamina", 65536, models, d, prev)
+            cfg = json.loads(p.read_text())
+            self.assertNotIn("SAGUARO_PARK_FAST", cfg["env"])          # (the layout's GENERIC key: dropped)
+            self.assertNotIn("SAGUARO_OLD_KEY", cfg["env"])            # (the config before's own key: dropped)
+            self.assertEqual(cfg["env"]["SAGUARO_MMQ_KQ"], "1")        # (the keys beside them: kept)
+            self.assertIn("SAGUARO_ELASTIC_SLOTS", cfg["env"])         # (the rest of GENERIC: untouched)
+            for v in cfg["env"].values():
+                self.assertIsNot(v, maya.ENV_DROP)
+
+    def test_without_a_drop_the_env_is_merged_as_before(self):
+        """The same write with no --env: the old config's env stays merged under the layout's (the behaviour the
+        drop extends, unchanged)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / n for n in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            pc = {"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201", "vram_gb": 15.9}]}
+            prev = {"installer": {"family": "qfn"},
+                    "env": {"SAGUARO_PARK_FAST": "1", "SAGUARO_HAND_SET": "7"}}
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(91.7, 80.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None):
+                p = maya.write_config_qfn(args(backend="hip"), pc, {}, "ud-q4_k_xl", files, d / "pack",
+                                          models / "Qwen3.8-Flash-Next-MTP-Lamina", 65536, models, d, prev)
+            cfg = json.loads(p.read_text())
+            self.assertEqual(cfg["env"]["SAGUARO_PARK_FAST"], "1")
+            self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")
 
 
 class Layouts1To4T4(unittest.TestCase):
@@ -1655,7 +1876,7 @@ class Layouts1To4T4(unittest.TestCase):
                 # the pipeline: the split's own keys; the live pipe rate only on the four T4s that were measured
                 self.assertEqual("--trim-stage-weights" in a, n > 1)
                 if n > 1:
-                    pipe = {"ud-q4_k_xl": "1536", "q8_0": "6144"}.get(quant, "1") if n == 4 else "1"
+                    pipe = {"ud-q4_k_xl": "auto:1536", "q8_0": "auto:6144"}.get(quant, "auto") if n == 4 else "auto"
                     self.assertEqual(a[a.index("--prefill-pipe") + 1], pipe)
                 # drafting: the draft layer stays in (off only when the person says so)
                 self.assertIn("--mtp", a)
@@ -1689,14 +1910,14 @@ class Layouts1To4T4(unittest.TestCase):
                                                                             "SAGUARO_PARK_STAGING_MIB")}
         self.assertEqual(cfg["env"], want)
         machine_free = lambda pairs: {(f, v) for f, v in pairs if f not in LiveT4Parity.PATH_FLAGS
-                                      and f not in ("--max-context", "--vram-reserve-mib")}
+                                      and f not in ("--max-context", "--vram-reserve-mib", "--prefill-pipe")}
         self.assertEqual(machine_free(LiveT4Parity.flag_pairs(cfg["args"])),
                          machine_free(LiveT4Parity.flag_pairs(LiveT4Parity.LIVE_ARGS)))
         self.assertEqual(cfg["args"][cfg["args"].index("--vram-reserve-mib") + 1], "512")   # (headless T4s: the
                                                                                             #  display rule; live: 700)
         self.assertNotIn("--resident-budget-gib", cfg["args"])   # (256 GB: the file cache is the tier, as live)
         self.assertEqual(cfg["layer_split"], "11,24,36")
-        self.assertEqual(cfg["args"][cfg["args"].index("--prefill-pipe") + 1], "1536")
+        self.assertEqual(cfg["args"][cfg["args"].index("--prefill-pipe") + 1], "auto:1536")
         self.assertEqual(cfg["parallel"], 2)                     # (fresh: 2; the live box raised it to 8)
 
 
@@ -1934,6 +2155,20 @@ class QfnGpus(unittest.TestCase):
                              [4])                                           # (24 GB alone: no split over the bus)
             self.assertIn("up to 4 GPUs", refusal(lambda: maya.choose_gpus(args(backend="cuda", gpus="0,1,2,3,4"),
                                                                            big, maya.QF.MIN_CC, "qfn")))
+
+    def test_two_p40s_keep_qfn_s_own_fit(self):
+        """issue #4's box, for QFN itself: QFN's fit (best_gpus) takes one card of 20 GB or more alone - no split
+        over the bus - and asks nothing when that is the whole answer.  QFN keeps its own fit (the reference the
+        other families were measured against); Qwen4 no longer borrows the rule - choose_qwen4_gpus splits its own
+        fit's cards (test_setup_qwen4.Qwen4Gpus), which is what issue #4 was about."""
+        p40 = [{"index": i, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61", "driver": "550"} for i in range(2)]
+
+        def asked(*x, **k):
+            raise AssertionError("the picker asked: one big card alone is the whole answer, no question")
+        with patch.object(maya, "choose", asked), patch.object(maya, "mem_gb", return_value=(220.0, 200.0)), \
+                patch.object(maya, "WIN", False):
+            got = maya.choose_gpus(args(backend="cuda"), p40, maya.QF.MIN_CC, "qfn")
+        self.assertEqual([g["index"] for g in got], [0])
 
     def test_cards_below_the_minimum_are_refused_in_one_line(self):
         """v1.2.1-B: only a card that cannot hold the model at all, or RAM under the minimum, stops check_pc -

@@ -27,8 +27,8 @@ bool peer_portable() { return g_peer_portable; }
 
 namespace {
 
-constexpr int64_t H = strata::kernels::cpu::H;
-constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kTopK;   // entries per layer: MAXT tokens x top-K
+SAGUARO_GEO_DERIVED(int64_t, H, strata::kernels::cpu::H);
+constexpr int64_t CAP = strata::kernels::cpu::MAXT * strata::geo::kMaxTopK;   // entries per layer: MAXT tokens x the larger top-K
 
 struct Meta {                           // one block, uploaded with one copy per layer
     unsigned long long ptr[CAP];

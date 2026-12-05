@@ -23,7 +23,9 @@
 namespace strata::metal_engine {
 
 namespace {
-constexpr int NL = strata::geo::kLayers, NE = strata::geo::kNE;   // compiled_geo: 48 x 512, or 40 x 256 (Qwen4)
+int& NL = strata::geo::kLayers;   // the model's shape (compiled_geo, chosen at load): 48 x 512, or 40 x 256 (Qwen4)
+int& NE = strata::geo::kNE;
+constexpr int NE_CAP = strata::geo::kMaxNE;
 constexpr uint64_t PAGE = 16384;
 double now_ms() { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 int env_int(const char* n, int d) {
@@ -628,8 +630,8 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
     const bool prompt = T > 8;   // a prompt chunk (the GEMM path): nearly every expert of the layer is used
     if (l == 0) { if (prompt) ++p_chunks_; else ++windows_; }
     ++stamp_;                    // the slots this layer uses are pinned until the next handshake
-    bool used[NE] = {};
-    int want[NE];
+    bool used[NE_CAP] = {};
+    int want[NE_CAP];
     int nw = 0;
     for (int i = 0; i < T * topk; ++i) {
         const int e = ids[i];
