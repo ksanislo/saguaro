@@ -35,6 +35,7 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #if defined(_WIN32)
 #include <functional>
 #include <windows.h>
@@ -1416,6 +1417,14 @@ static int glm_pack_generate(const Options& o) {
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
     bool snap_in_slot = false;   // the model's snapshot is one of the slots, unchanged since
+    // ---- saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+    // ported): a request waits for its own read, the others go on; the copy into the model stays on this thread.
+    // The reader first waits for the slot's background save (SAGUARO_GLM_SLOT_FAST), as slot_load(path) did.
+    maya::restore::Restores restores;
+    restores.pool.set_reader([](const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+        maya::core::Glm5Model::slot_wait(path);
+        return maya::restore::read_file(path, out, err);
+    });
     const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
     int slot_max = model.fast() && getenv("SAGUARO_GLM_NO_REUSE") == nullptr ? (int) env_num("SAGUARO_GLM_SLOTS", 4) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_GLM_SLOT_MIN", 1024));
@@ -1632,6 +1641,7 @@ static int glm_pack_generate(const Options& o) {
             maya::core::Glm5Model::slot_cancel(slots[i].path);   // (a background write still under way: dropped)
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
+            restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
     };
@@ -1644,6 +1654,42 @@ static int glm_pack_generate(const Options& o) {
                     note("a conversation's background write failed - it is no longer kept");
                     slot_drop(i);
                 }
+    };
+    // (the landed reads, each serve pass: bytes kept by their file slot's path, a failed read's slot dropped)
+    const auto reap_restores = [&] {
+        const auto file_slot = [&](const std::string& path) {
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (!slots[i].data && slots[i].path == path) return i;
+            return SIZE_MAX;
+        };
+        restores.land([&](const std::string& path) { return file_slot(path) != SIZE_MAX; },
+                      [&](const std::string& path) { slot_drop(file_slot(path)); },
+                      [&](const std::string& msg) { note(msg); });
+    };
+    // A file slot into the model from the worker's bytes (the RAM overload).  That overload is exact-split only, so
+    // a slot saved under another layer split falls back to the file overload's ANY_SPLIT remap (re-read here).
+    const auto slot_load_file = [&](const std::string& path, int64_t len, std::string& e) -> bool {
+        std::vector<uint8_t> bytes;
+        if (!restores.take(path, bytes, e)) return false;
+        if (model.slot_load(bytes, len, e)) return true;
+        return model.slot_load(path, len, e);
+    };
+    // (--parallel: the file slot slot_take would take back for this prompt, when its bytes are not landed yet -
+    //  gen_admit posts its read and defers the request; empty: nothing to wait for)
+    const auto restore_defer_bin = [&](const std::vector<int32_t>& prompt) -> std::string {
+        if (slot_max <= 0) return {};
+        size_t best = SIZE_MAX, len = 0;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& t = slots[i].tokens;
+            if (t.size() > len && t.size() < prompt.size() && std::equal(t.begin(), t.end(), prompt.begin()) &&
+                img_hash(t.size()) == slots[i].img) {
+                best = i;
+                len = t.size();
+            }
+        }
+        if (best == SIZE_MAX || slots[best].data || slots[best].path.empty()) return {};
+        if (restores.landed(slots[best].path)) return {};
+        return slots[best].path;
     };
     const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep`
         size_t lru = SIZE_MAX;
@@ -1780,7 +1826,7 @@ static int glm_pack_generate(const Options& o) {
         std::string e;
         const bool back = slots[best].data
                               ? model.slot_load(*slots[best].data, (int64_t) len, e)
-                              : model.slot_load(slots[best].path, (int64_t) len, e);
+                              : slot_load_file(slots[best].path, (int64_t) len, e);
         if (!back) {
             note("taking a conversation back failed (" + e + ") - trying the next slot or checkpoint");
             slot_load_failed = true;
@@ -2967,6 +3013,7 @@ static int glm_pack_generate(const Options& o) {
         int64_t gt = 0;
         double msw = -1.0;   // its miss bar and live Turbo, for the context it gets (PLAN-turbo-live)
         int msf = -1, tdrop = 0, tskip = 0;
+        std::string restore_bin;   // (the file whose read this request waits for; empty: none)
     };
     std::deque<Pending> pending;
     // the room a context must leave for the answer (at most what the request asked for): a long prompt goes to a
@@ -3794,7 +3841,7 @@ static int glm_pack_generate(const Options& o) {
                                const maya::kernels::SamplerParams& rq) {
         if (reader) {   // one prompt read at a time: this one waits for it
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip, {}});
             return;
         }
         if (!multi_drain() || !resolve_ready()) {
@@ -3830,6 +3877,16 @@ static int glm_pack_generate(const Options& o) {
             std::string le;
             g->lp.reset(g->sp.lp = maya::kernels::lp_sink_get(g->sp.lp_k, le));
             if (g->sp.lp == nullptr) std::fprintf(stderr, "glm multi: request %d: %s\n", rid, le.c_str());
+        }
+        // (its kept conversation's file not read yet: the read posted, the request waits in `pending` while the
+        //  others run; admit_pending takes it again once the read has landed.  Speculative - a context snapshot
+        //  covering more may win in the end, then the bytes wait for whoever takes that file.)
+        const std::string rbin = restore_defer_bin(g->prompt);
+        if (!rbin.empty()) {
+            restores.want(rbin);
+            pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
+                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip, rbin});
+            return;
         }
         // the context: an idle one that holds the prompt and the room after it, and whose snapshot - or one of its
         // conversation checkpoints (SAGUARO_GLM_MULTI_CKPTS: an edited last message, a cancelled answer sent again
@@ -3873,7 +3930,7 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip, {}});
             std::fprintf(stderr, "glm multi: request %d waits for a context that holds %lld tokens\n", rid,
                          (long long) want);
             return;
@@ -3885,7 +3942,7 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip, {}});
             std::fprintf(stderr, "glm multi: request %d waits for context memory (%lld tokens)\n", rid, (long long) want);
             return;
         }
@@ -4067,6 +4124,11 @@ static int glm_pack_generate(const Options& o) {
             if (stopped) {
                 std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", w.rid, w.ids.size());
                 pending.erase(pending.begin() + (long) i);
+                continue;
+            }
+            // (still waiting for its conversation's read: skipped, not re-parsed; a STOP for it is taken above)
+            if (!w.restore_bin.empty() && restores.in_flight(w.restore_bin)) {
+                ++i;
                 continue;
             }
             const int64_t want = (int64_t) w.ids.size() + std::min<int64_t>(w.max_new, multi_room) + 8;
@@ -5155,7 +5217,14 @@ static int glm_pack_generate(const Options& o) {
     };
     std::string line;
     bool trimmed = true;
+    // (a pending request still waits for its conversation's read)
+    const auto restore_wait_pending = [&]() {
+        for (const Pending& w : pending)
+            if (!w.restore_bin.empty() && restores.in_flight(w.restore_bin)) return true;
+        return false;
+    };
     for (;;) {
+        reap_restores();
         if (multi && !pending.empty()) admit_pending();
         if (multi && !gens.empty()) trimmed = false;
         else if (multi && !trimmed && model.elastic() && !in_lines_ready()) {
@@ -5171,6 +5240,10 @@ static int glm_pack_generate(const Options& o) {
                 multi_step();
                 continue;
             }
+        } else if (multi && restore_wait_pending() && !in_lines_ready() && !quit_req.load() && !in_eof) {
+            // (only reads to wait for: the next landing, re-polling the input every 25 ms)
+            restores.pool.wait_any(25);
+            continue;
         } else if (!next_line(line)) {
             break;
         }
