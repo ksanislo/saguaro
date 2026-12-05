@@ -38,7 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 import saguaro as SG  # noqa: E402  the setup's own build functions (nothing runs on import)
-from setup import fail, say  # noqa: E402
+from setup import fail, say, get_llama_cpp  # noqa: E402  (the getter fetches llama.cpp at the pin: issue #3)
 
 DEFAULT_ARCH = {"cuda": "75", "hip": "gfx1201", "metal": ""}
 _SRC = None                                                # the engine source hash, once per run (it reads the tree)
@@ -61,7 +61,8 @@ def parse(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(
         prog="tools/build.py",
         description="one build entry point for every backend: the setup's own configure lines into <build dir> "
-                    "(no model, no download, no dashboard - the engine and, with --vision, the picture reader)")
+                    "(no model, no dashboard - the engine and, with --vision, the picture reader; a fresh clone's "
+                    "llama.cpp it fetches at the pin itself, issue #3)")
     ap.add_argument("build_dir", metavar="<build dir>", help="where to build (a dev folder, e.g. scratch/build-t4;"
                     " reconfigured as it is - cmake keeps its cache)")
     ap.add_argument("--backend", choices=("cuda", "hip", "metal"), default="cuda",
@@ -77,7 +78,8 @@ def parse(argv=None) -> argparse.Namespace:
     ap.add_argument("--geo", help="the compiled geometry: qwen4 (Qwen4-35B-A3B's sizes, -DSAGUARO_GEO_QWEN4=ON -"
                     " the setup's compiled path; the engine is saguaro-qfn-qwen4, in <dir>/qfn[-qwen4])")
     ap.add_argument("--rocm", help="the ROCm installation for --backend hip (default $ROCM_PATH or /opt/rocm)")
-    ap.add_argument("--llama-dir", help="the llama.cpp checkout at the pin (default third_party/llama.cpp)")
+    ap.add_argument("--llama-dir", help="the llama.cpp checkout at the pin (default third_party/llama.cpp, "
+                    "fetched at the pin itself when a fresh clone has none)")
     ap.add_argument("--gpu", help="the GPU numbers for the build's environment (CUDA_VISIBLE_DEVICES; default 0)")
     ap.add_argument("--vision", action="store_true",
                     help="also build the picture reader (<dir>-vision/bin/vision-qfn), as the setup's step 7 does")
@@ -116,10 +118,43 @@ def build_dir_of(a) -> Path:
 
 
 def llama_dir(a) -> Path:
-    llama = Path(a.llama_dir) if a.llama_dir else ROOT / "third_party" / "llama.cpp"
-    if not a.show and not (llama / "ggml" / "CMakeLists.txt").exists():
-        fail(f"no llama.cpp checkout at {llama} (--llama-dir, or ./saguaro.sh --setup once: it fetches the pin)")
+    """The llama.cpp checkout the build uses (the pin of both trees): --llama-dir's, or third_party/llama.cpp -
+    which a fresh clone has no yet, so the setup's own getter fetches it at the pinned commit (issue #3: the old
+    build.sh stopped there and named QFN_GGML_DIR instead)."""
+    if a.llama_dir:
+        llama = Path(a.llama_dir)
+        if not a.show and not (llama / "ggml" / "CMakeLists.txt").exists():
+            fail(f"no llama.cpp checkout at {llama} (--llama-dir names a folder with ggml/CMakeLists.txt in it)")
+        return llama
+    llama = ROOT / "third_party" / "llama.cpp"
+    if a.show:
+        return llama                                  # (--print: the lines are all there is, nothing downloads)
+    if not (llama / "ggml" / "CMakeLists.txt").exists():
+        say(f"  no llama.cpp checkout at {llama} - fetching it at the pin (the setup's own getter)")
+        llama = get_llama_cpp()
     return llama
+
+
+def tool(name: str):
+    """A build tool, found as issue #3 asks: this repo's .venv first (the setup's step 3 pip-installs cmake and
+    ninja there - a fresh clone's tester reached for that .venv/bin by hand), then the running Python's own
+    environment (saguaro.venv_tool's, the wrapper's .venv python included), then PATH."""
+    for d in (ROOT / ".venv" / ("Scripts" if os.name == "nt" else "bin"), Path(sys.executable).parent):
+        p = d / (name + (".exe" if os.name == "nt" else ""))
+        if p.exists():
+            return str(p)
+    return shutil.which(name)
+
+
+def check_tools(a) -> None:
+    """cmake and ninja before anything runs: a tool in neither the .venv nor PATH stops the build with the way
+    to get it (the setup's step 3, or a package), instead of a cmake / ninja failure minutes in."""
+    missing = [t for t in ("cmake", "ninja") if tool(t) is None]
+    if missing:
+        fail("no " + " and no ".join(missing) + f" in {ROOT / '.venv' / ('Scripts' if os.name == 'nt' else 'bin')}"
+             " or on PATH: the build needs them",
+             "run ./saguaro.sh --setup once: it pip-installs cmake and ninja into .venv - or install them and "
+             "run again")
 
 
 def gpu_ids(a) -> list:
@@ -207,6 +242,8 @@ def main(argv=None) -> int:
     if a.backend == "cuda" and not a.show:
         a.toolchain = resolve_cuda(a)       # (the toolkit's refusal - CUDA 13 and Pascal / Volta - comes before
                                             #  the llama.cpp guard, as tools/qfn/build.sh's did)
+    if not a.show:
+        check_tools(a)                      # (cmake and ninja, the .venv's first - before anything downloads)
     llama = llama_dir(a)
     if a.show:
         SG.cmake_steps = show_steps          # (the lines, then Printed: nothing runs, no compiler, no GPU)

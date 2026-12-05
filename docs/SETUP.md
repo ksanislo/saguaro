@@ -375,7 +375,11 @@ lines back after it.
   measured T4 pair); `--arch 61` builds Pascal (it refuses a CUDA 13 toolkit for sm_6x/sm_70 up front, with the
   reason and where the 12.x toolkit lives, and takes `--nvcc` / `--host-compiler` / `--isa-floor` like the
   setup); `--backend hip` (`--arch gfx1201`, `--rocm ...`) and `--backend metal` the AMD and Mac paths;
-  `--vision` builds the picture reader too; `--print` shows the lines without running anything.  USERS build
+  `--geo qwen4` builds Qwen4-35B-A3B's sizes (the setup's compiled path: `saguaro-qfn-qwen4`);
+  `--vision` builds the picture reader too; `--print` shows the lines without running anything.  A fresh
+  clone needs nothing by hand: the build fetches `third_party/llama.cpp` itself at the pinned commit (the
+  setup's own getter) and finds `cmake` / `ninja` in `.venv/bin` first (the setup's step 3 pip-installs them
+  there), then on PATH - a tool in neither stops it with the way to get it (issue #3).  USERS build
   with `./saguaro.sh --setup`, which does everything the hand recipes used to ask by hand: on an all-Pascal box
   it picks a CUDA 12.x toolkit, refuses a CUDA 13 one with the reason (CUDA 13 dropped sm_6x and sm_70), passes
   the cards' `sm_NN`, names the CPU's ISA floor on an older CPU (an AVX1-only one: `-DSAGUARO_ISA_FLOOR=avx`),
