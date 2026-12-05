@@ -46,6 +46,7 @@ def writing_stat(i, started, now):
     st.phase, st.prompt_tokens, st.max_tokens, st.generated = "answering", 100, 100, 15
     st.note(started + 0.2, 0)
     st.note(now - 0.1, 15)
+    st.write_rate_1s = 15.0                     # (f8: the row's rate is the per-second write sample)
     st.spec_off = False
     return st
 
