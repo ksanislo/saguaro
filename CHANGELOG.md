@@ -19,6 +19,17 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.2.18 (prerelease rc1, 2026-12-04)
+
+Hotfix: the setup's Qwen4-35B-A3B Q8_0 download failed (404).
+
+- **Qwen4 Q8_0:** ggml-org re-uploaded it on 2026-12-04 as three shards at a new revision, so the setup's single-file entry
+  pointed at a file that no longer exists. The catalog now has the new revision, the three files with their sizes and sha256,
+  and which file holds what (the model, the n-gram table); the fit no longer assumes "file 1 is the model, file 2 the table".
+  The menu row: 51.0 GB with the drafting file. Every other quant is unchanged.
+
+Based on Project Maya v1.1.90 (as 1.2.17).
+
 ### Saguaro 1.2.17 (2026-12-04)
 
 Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any prompt of 64 tokens or more.
