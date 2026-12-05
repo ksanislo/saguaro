@@ -424,6 +424,22 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         iq4nl256_down_rows(blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
+    // Qwen4's i-quant downs (UD-IQ1_S .. UD-IQ3_S): the "x" rows decode a weight block once for the window's tokens and
+    // keep ggml's float order, so every token's dot is ggml-cpu's vec_dot bit for bit at any group size (the AVX2 ones
+    // where ggml-cpu is the AVX2 build, the AVX1 ones on an AVX-only CPU) - an 8 GB card's CPU experts
+    if (::strata::geo::kQwen4 && nt >= 2) {
+        static const bool x256 = cpu_avx2_ok() && !cpu_avx512_ok() && ggml_cpu_has_avx2() && !ggml_cpu_has_avx512() &&
+                                 std::getenv("SAGUARO_NO_IQ256") == nullptr;
+        static const bool x128 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("SAGUARO_NO_IQ128") == nullptr;
+        if (x256 && iq256x_supported(f.d_type)) {
+            iq256x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+        if (x128 && iq128x_supported(f.d_type)) {
+            iq128x_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
+            return;
+        }
+    }
     // the older-CPU tier: IQ4_NL and Q2_0 down rows in 128-bit (ggml-cpu's dots for both are scalar here)
     static const bool avx1 = !cpu_avx2_ok() && cpu_avx1_ok() && std::getenv("SAGUARO_NO_IQ128") == nullptr;
     if (avx1 && iq128_down_supported(f.d_type)) {
