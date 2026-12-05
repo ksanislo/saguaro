@@ -176,6 +176,21 @@ inline std::string model_identity(const std::string& path) {
     return "model=" + (sl == std::string::npos ? path : path.substr(sl + 1)) + t;
 }
 
+/// "mmproj=<name> mmproj_size=<bytes>" for the picture tower file (the model's mmproj); "" when there is none (no
+/// path, or it cannot be sized).  A conversation that HOLDS pictures is bound to it (F4), so after the user swaps
+/// the tower file those conversations are read again instead of continued on the old tower's picture state; a
+/// text-only conversation carries no tower field and stays reusable across the swap, as before.  Name + size only
+/// (no content read): the tower is a separate file the engine does not otherwise open, and a swap changes its name
+/// or its size.
+inline std::string vision_identity(const std::string& path) {
+    if (path.empty()) return "";
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) return "";
+    const size_t sl = path.find_last_of('/');
+    const std::string name = (sl == std::string::npos) ? path : path.substr(sl + 1);
+    return "mmproj=" + name + " mmproj_size=" + std::to_string((long long) st.st_size);
+}
+
 /// The first key=value field two identity texts disagree on, as words ("" when equal).
 inline std::string identity_diff(const std::string& want, const std::string& got) {
     if (want == got) return "";
@@ -218,15 +233,19 @@ template<class T> bool put_v(std::FILE* f, T v) { return put(f, &v, sizeof v); }
 template<class T> bool get_v(std::FILE* f, T& v) { return get(f, &v, sizeof v); }
 }  // namespace detail
 
-/// Write snap to path (via path.tmp, renamed); bytes: the file's size.
+/// Write snap to path (via path.tmp, renamed); bytes: the file's size.  `tower` (the picture tower's name + size,
+/// vision_identity): a conversation that holds pictures is bound to it (F4) - its identity carries the tower, so a
+/// tower swap makes the conversation read again; a text-only conversation (or no tower given) carries none and stays
+/// reusable across the swap.
 inline bool write_file(const std::string& path, const std::string& ident, uint32_t ctx, const Snap& sn, uint64_t& bytes,
-                       std::string& err) {
+                       std::string& err, const std::string& tower = "") {
     using namespace detail;
+    const std::string id = (!sn.pics.empty() && !tower.empty()) ? ident + " " + tower : ident;
     const std::string tmp = path + ".tmp";
     std::FILE* f = std::fopen(tmp.c_str(), "wb");
     if (!f) { err = "cannot write " + tmp + ": " + std::strerror(errno); return false; }
-    bool ok = put(f, kMagic, 8) && put_v(f, sn.pics.empty() ? kVersion : kVersionPics) && put_v(f, (uint32_t) ident.size()) &&
-              put(f, ident.data(), ident.size()) && put_v(f, ctx) && put_v(f, (uint64_t) sn.tokens.size()) &&
+    bool ok = put(f, kMagic, 8) && put_v(f, sn.pics.empty() ? kVersion : kVersionPics) && put_v(f, (uint32_t) id.size()) &&
+              put(f, id.data(), id.size()) && put_v(f, ctx) && put_v(f, (uint64_t) sn.tokens.size()) &&
               put(f, sn.tokens.data(), sn.tokens.size() * 4);
     if (!sn.pics.empty()) {
         ok = ok && put_v(f, (uint32_t) sn.pics.size());
@@ -321,14 +340,26 @@ inline bool read_index(const std::string& path, Head& h, std::string& err) {
     return ok;
 }
 
-/// The whole file, refused when its identity is not `ident` or it holds more than `max_tokens` tokens.
-inline bool read_file(const std::string& path, const std::string& ident, int64_t max_tokens, Snap& sn, std::string& err) {
+/// The whole file, refused when its identity is not `ident` (or, for a picture conversation, not `ident` + this
+/// engine's `tower`), or it holds more than `max_tokens` tokens.  A file whose identity carries no tower field -
+/// text-only, or written before the tower joined the identity - matches `ident` and is reusable as before; a picture
+/// file saved with another tower is refused (its pictures are read again).
+inline bool read_file(const std::string& path, const std::string& ident, int64_t max_tokens, Snap& sn, std::string& err,
+                      const std::string& tower = "") {
     using namespace detail;
     std::FILE* f = std::fopen(path.c_str(), "rb");
     if (!f) { err = "cannot open " + path + ": " + std::strerror(errno); return false; }
     Head h;
     bool ok = read_head(f, path, h, err);
-    if (ok && h.ident != ident) { err = "refused: " + identity_diff(ident, h.ident); ok = false; }
+    const std::string img_ident = tower.empty() ? ident : ident + " " + tower;
+    if (ok && h.ident != ident && h.ident != img_ident) {
+        const bool other_tower = h.ident.size() > ident.size() &&
+                                 std::memcmp(h.ident.data(), ident.data(), ident.size()) == 0 &&
+                                 h.ident[ident.size()] == ' ';
+        err = "refused: " + (other_tower ? "saved with another picture tower (its pictures are read again)"
+                                         : identity_diff(ident, h.ident));
+        ok = false;
+    }
     if (ok && (int64_t) h.tokens.size() > max_tokens) {
         err = "refused: " + std::to_string(h.tokens.size()) + " tokens do not fit this engine's context (" +
               std::to_string(max_tokens) + ")";
@@ -382,6 +413,8 @@ struct Folder {
         double capture_ms = 0;
     };
     std::string dir, ident;
+    std::string tower;   // the picture tower's identity (vision_identity): a saved conversation that holds pictures
+                         // is bound to it (F4), so a tower swap makes those read again; text-only stays reusable
     uint32_t ctx = 0;
     size_t max_files = 64;
     uint64_t max_bytes = 64ull << 30;
@@ -436,7 +469,20 @@ struct Folder {
                 std::remove(path(n).c_str());
                 continue;
             }
-            if (h.ident != ident) continue;   // (another model's or another layout's: left alone)
+            // A file is this engine's when its identity is the engine's base (text-only, or a picture conversation
+            // written before the tower joined the identity) or the base + this engine's tower (a picture conversation
+            // of this tower).  A picture file saved with another tower is left alone (its pictures are read again),
+            // said once; anything else foreign (another model or layout) is left alone too.
+            const std::string img_ident = tower.empty() ? ident : ident + " " + tower;
+            if (h.ident != ident && h.ident != img_ident) {
+                // said once whether this engine has a tower or not (as q36's folder does: the line fires whenever the
+                // kept file carries a tower field, including an engine started without --vision-mmproj - F4 review nit 5)
+                if (!quiet && h.ident.size() > ident.size() &&
+                    std::memcmp(h.ident.data(), ident.data(), ident.size()) == 0 && h.ident[ident.size()] == ' ')
+                    std::fprintf(stderr, "saguaro-qwen4-metal: session dir: %s kept, not reused: saved with another "
+                                         "picture tower (its pictures are read again)\n", n.c_str());
+                continue;
+            }
             idx.push_back({n, std::move(h.tokens), std::move(h.points), h.file_bytes, ++clock, std::move(h.pics)});
             total += h.file_bytes;
         }
@@ -467,7 +513,7 @@ struct Folder {
         // (a write in progress finishes first: the file is renamed into place whole)
         std::unique_lock<std::mutex> lk(mu);
         cv.wait(lk, [&] { return !busy; });
-        const bool ok = read_file(path(name), ident, max_tokens, sn, err);
+        const bool ok = read_file(path(name), ident, max_tokens, sn, err, tower);
         if (ok) touch(name);
         else drop(name, "unreadable");
         return ok;
@@ -549,7 +595,7 @@ private:
             const auto t0 = std::chrono::steady_clock::now();
             uint64_t bytes = 0;
             std::string err;
-            const bool ok = write_file(path(j.name), ident, ctx, j.snap, bytes, err);
+            const bool ok = write_file(path(j.name), ident, ctx, j.snap, bytes, err, tower);
             const double ms = ms_since(t0) + j.capture_ms;
             lk.lock();
             busy = false;

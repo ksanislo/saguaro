@@ -276,6 +276,10 @@ struct Options {
     bool serve = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
+    /// --vision-mmproj: the picture tower file (the model's mmproj).  A saved conversation that holds pictures is
+    /// bound to its name + size (F4), so a tower swap makes those read again instead of continued on the old
+    /// tower's picture state; a text-only slot carries no tower and stays reusable across the swap.  Empty: none.
+    std::string vision_mmproj;
     int adapt_swaps = 96;
     /// --serve: how many conversation checkpoints to keep between requests (0 = every request reads its whole
     /// prompt again, the v0.1.2 behaviour).  One is the GDN recurrence of the 36 layers, the QSA indexer tails and
@@ -1458,6 +1462,22 @@ static int glm_pack_generate(const Options& o) {
         for (const auto& s : shards) id << " " << s;
         return id.str();
     }();
+    // The picture tower a saved conversation that HOLDS pictures is bound to (F4): the mmproj file's name + size,
+    // appended to the slot's identity for a picture slot only.  A text-only slot (kNoImages) carries no tower field
+    // and stays reusable across a tower swap; after the user swaps the tower file, a picture slot's identity no
+    // longer matches and it is read again instead of continued on the old tower's picture state.  Empty: no tower
+    // (--vision-mmproj not given, or it cannot be sized) - picture slots then carry none, as before.
+    const std::string tower_field = [&] {
+        const char* ev = getenv("SAGUARO_GLM_VISION_MMPROJ");   // (the server's way; the flag wins)
+        const std::string mm = !o.vision_mmproj.empty() ? o.vision_mmproj : ev && *ev ? std::string(ev) : std::string();
+        if (mm.empty()) return std::string();
+        std::error_code ec2;
+        const uintmax_t sz = fs::file_size(mm, ec2);
+        if (ec2) return std::string();
+        return " mmproj=" + fs::path(mm).filename().string() + ":" + std::to_string((long long) sz);
+    }();
+    // the identity a picture slot of THIS tower carries (base + tower field); empty when there is no tower
+    const std::string pic_identity = tower_field.empty() ? std::string() : slot_identity + tower_field;
     constexpr uint64_t kMetaMagic = 0x3153534559414d47ull;   // "GMAYESS1"
     const auto meta_of = [](const std::string& bin) { return bin.substr(0, bin.size() - 4) + ".meta"; };
     const auto meta_write = [&](const std::string& path, const std::vector<int32_t>& toks, uint64_t bytes,
@@ -1465,10 +1485,12 @@ static int glm_pack_generate(const Options& o) {
         const std::string tmp = path + ".tmp";
         {
             std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
-            const uint64_t il = slot_identity.size(), nt = toks.size();
+            // a slot that holds pictures is bound to the tower it was computed with (F4); a text-only one is not
+            const std::string id = (img != kNoImages && !pic_identity.empty()) ? pic_identity : slot_identity;
+            const uint64_t il = id.size(), nt = toks.size();
             f.write((const char*) &kMetaMagic, 8);
             f.write((const char*) &il, 8);
-            f.write(slot_identity.data(), (std::streamsize) il);
+            f.write(id.data(), (std::streamsize) il);
             f.write((const char*) &bytes, 8);
             f.write((const char*) &nt, 8);
             f.write((const char*) toks.data(), (std::streamsize) (nt * sizeof(int32_t)));
@@ -1487,15 +1509,28 @@ static int glm_pack_generate(const Options& o) {
         ~SlotFlush() { maya::core::Glm5Model::slot_flush(); }
     } slot_flush_guard;
     // a .meta of this model -> its tokens, the slot's size and its pictures' hash (false: foreign, damaged or not
-    // this model's)
+    // this model's).  `wrong_tower` (when given): the slot is this model's picture conversation saved with another
+    // picture tower (F4) - the caller leaves a young one alone (it is read again, and swapping the tower back reads
+    // it again) and says why once, instead of removing it as a foreign slot; an aged one is removed with the rest.
     const auto meta_read = [&](const std::string& path, std::vector<int32_t>& toks, uint64_t& bytes,
-                               uint64_t& img) -> bool {
+                               uint64_t& img, bool* wrong_tower = nullptr) -> bool {
         std::ifstream f(path, std::ios::binary);
         uint64_t m0 = 0, il = 0, nt = 0, m1 = 0;
-        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8) || il != slot_identity.size())
+        if (!f.read((char*) &m0, 8) || m0 != kMetaMagic || !f.read((char*) &il, 8))
+            return false;
+        // the identity is this model's base (a text-only slot, or a picture slot written before the tower joined the
+        // identity) or the base + this engine's tower (a picture slot of this tower); a picture slot saved with
+        // another tower carries the base + a different tower field, matches neither and is flagged wrong_tower (F4).
+        // `il` is bounded (the base + a name-and-size tower field), so a damaged .meta is refused before any large read.
+        if (il > slot_identity.size() + 512)
             return false;
         std::string id(il, '\0');
-        if (!f.read(id.data(), (std::streamsize) il) || id != slot_identity) return false;
+        if (!f.read(id.data(), (std::streamsize) il)) return false;
+        if (id != slot_identity && (pic_identity.empty() || id != pic_identity)) {
+            const std::string pref = slot_identity + " mmproj=";
+            if (wrong_tower) *wrong_tower = id.size() > pref.size() && id.compare(0, pref.size(), pref) == 0;
+            return false;
+        }
         if (!f.read((char*) &bytes, 8) || !f.read((char*) &nt, 8) || nt == 0 || nt > (uint64_t) o.max_context) return false;
         toks.resize(nt);
         return (bool) f.read((char*) toks.data(), (std::streamsize) (nt * sizeof(int32_t))) && f.read((char*) &img, 8) &&
@@ -1526,7 +1561,7 @@ static int glm_pack_generate(const Options& o) {
         std::filesystem::create_directories(slot_dir, ec);
         struct Found { std::string bin; std::vector<int32_t> toks; uint64_t bytes; fs::file_time_type t; uint64_t img; };
         std::vector<Found> found;
-        size_t refused = 0;
+        size_t refused = 0, tower_refused = 0;
         for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {   // a previous run's slots
             const std::string fn = de.path().filename().string(), p = de.path().string();
             if (fn.rfind("slot-", 0) != 0) continue;
@@ -1540,8 +1575,18 @@ static int glm_pack_generate(const Options& o) {
             const std::string bin = p.substr(0, p.size() - 5) + ".bin";
             Found fd{bin, {}, 0, fs::last_write_time(de.path(), ec), kNoImages};
             const uint64_t have = fs::exists(bin, ec) ? (uint64_t) fs::file_size(bin, ec) : 0;
-            if (meta_read(p, fd.toks, fd.bytes, fd.img) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days) {
+            bool wrong_tower = false;
+            if (meta_read(p, fd.toks, fd.bytes, fd.img, &wrong_tower) && have == fd.bytes && fd.bytes > 0 && slot_age_days(p) <= slot_days) {
                 found.push_back(std::move(fd));
+            } else if (wrong_tower && slot_age_days(p) <= slot_days) {
+                // F4: this model's picture conversation saved with another picture tower.  Left alone, not removed:
+                // the conversation is read again now, and swapping the tower back reads it again.  Said once.  An
+                // aged one goes with the rest (q36's folder drops aged files before its scan), so a tower that never
+                // comes back - or a damaged .meta that happens to start with the tower prefix - does not stay here
+                // forever either.
+                ++tower_refused;
+                note("a saved picture conversation is kept but not reused: it was saved with another picture tower "
+                     "(its pictures are read again)");
             } else {
                 ++refused;
                 std::filesystem::remove(p, ec);
@@ -1570,6 +1615,7 @@ static int glm_pack_generate(const Options& o) {
             m << "folder " << slot_dir.string() << ": " << slots.size() << " conversation(s) kept from earlier runs ("
               << gb(total) << ")";
             if (refused) m << ", " << refused << " not this model's or incomplete - removed";
+            if (tower_refused) m << ", " << tower_refused << " saved with another picture tower - kept, not reused";
             note(m.str());
         }
         if (!std::filesystem::is_directory(slot_dir, ec)) {
@@ -2733,6 +2779,23 @@ static int glm_pack_generate(const Options& o) {
         std::fprintf(stderr, "glm multi mtp: the running requests verify up to %d drafts each in their batched steps "
                              "(%d rows a group)\n", maya::core::Glm5Model::multi_mtp_setting(),
                      maya::core::Glm5Model::rows_max());
+    // (X7B) the other way round too: as soon as two requests run, every step goes through the batched rows -
+    // multi_rows on one GPU, multi_issue_rows on a split with SAGUARO_GLM_SPLIT_ROWS (windows take them when
+    // mtp_rows) - so when the config cannot, say why once here: a card A/B that sees neither the rows_bind
+    // "engaged" line nor any rows traffic reads the reason off the start log instead of wondering
+    // (12-03, the 9070 XT config: no rows line at all, nothing said why)
+    if (o.serve && model.fast() && !mtp_rows) {
+        if (model.seq_count() <= 1)
+            std::fprintf(stderr, "glm rows: the batched decode is off - one sequence state: --parallel 2..8 "
+                                 "(SAGUARO_GLM_SEQS) is what lets the running requests step together\n");
+        else if (!model.rows_ok() && !(maya::core::Glm5Model::split_rows_setting() > 0 && model.split_rows_ok()))
+            std::fprintf(stderr, "glm rows: the batched decode is off - %s\n",
+                         model.split_next_ != nullptr
+                             ? "the layer split runs with SAGUARO_GLM_SPLIT_ROWS=0: the batched rows need "
+                               "SAGUARO_GLM_SPLIT_ROWS=k (the row arenas on every part), else the requests step "
+                               "one conversation at a time"
+                             : "the rows' activation arenas are not set up (a single GPU takes them at the load)");
+    }
     if (multi && model.dflash_ready())
         std::fprintf(stderr, "glm dflash: not used with SAGUARO_GLM_SEQS=%d - the several-conversation scheduler decodes "
                              "without it (and without the MTP block, which --dflash leaves unloaded)\n",
@@ -3715,10 +3778,13 @@ static int glm_pack_generate(const Options& o) {
         }
         model.pool_take_back_all();
     };
-    // elastic: the next position of a running request must fit the budget - idle contexts give way, else it ends here
-    const auto elastic_room = [&](Gen& g) -> bool {
-        if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + 2) ||
-            ctx_reserve(g.ctx, model.seq_pos(g.ctx) + 2 + 4096))
+    // elastic: the positions a running request writes next must fit the budget - idle contexts give way, else it
+    // ends here.  `ahead`: how far past the request's next position its next step can write - 2 for a single token
+    // (with the spec path's draft lookahead it is the step's own fast_layers / fast_mtp that grows), and a whole
+    // round's width for SAGUARO_GLM_MULTI_MTP's windows (mtp_round_back_tokens, SAGUARO_GLM_ROWS_ELASTIC)
+    const auto elastic_room = [&](Gen& g, int64_t ahead) -> bool {
+        if (!model.elastic() || model.seq_can_grow(g.ctx, model.seq_pos(g.ctx) + ahead) ||
+            ctx_reserve(g.ctx, model.seq_pos(g.ctx) + ahead + 4096))
             return true;
         std::fprintf(stderr, "glm elastic: request %d ends - no context memory left\n", g.rid);
         gen_finish(g);
@@ -4183,9 +4249,22 @@ static int glm_pack_generate(const Options& o) {
             }
             const int k = std::max(1, split_rows > 0 ? split_rows : model.seq_count());
             const std::vector<int> sizes = maya::core::split_groups(ready, active, k, even_groups);
+            // SAGUARO_GLM_ROWS_ELASTIC: a window writes its rows and the NextN block's draft chain past the
+            // request's position, and the parts back those positions as they go (glm_mtp_rows.cu's seq_grow_rows)
+            // - so the elastic budget holds a round's writes before the window joins a group.  A round is
+            // mtp_round_back_tokens wide (the parts' W is at most 1 + the setting); mtp_rows_count and the
+            // drafts' clamp near win_take keep the writes inside the context, so the nearer bound prices it
+            const int64_t round_wide = maya::core::mtp_round_back_tokens(
+                0, maya::core::Glm5Model::multi_mtp_setting() + 1);
             std::vector<Gen*> rdy;
-            for (auto& gp : gens)
-                if (!gp->done && !gp->inflight && gp->pending >= 0) rdy.push_back(gp.get());
+            for (auto& gp : gens) {
+                if (gp->done || gp->inflight || gp->pending < 0) continue;
+                const int64_t win_ahead = std::max<int64_t>(
+                    2, std::min<int64_t>(round_wide,
+                                         model.seq_max_ctx(gp->ctx) - 1 - model.seq_pos(gp->ctx)));
+                if (!maya::core::Glm5Model::rows_elastic_setting() || elastic_room(*gp, win_ahead))
+                    rdy.push_back(gp.get());
+            }
             size_t at = 0;
             for (const int gs : sizes) {
                 WinGroup w;
@@ -4238,7 +4317,7 @@ static int glm_pack_generate(const Options& o) {
             std::vector<maya::kernels::SamplerParams> sps;
             for (auto& gp : gens)
                 if (!gp->done && gp->pending >= 0 && (int) rg.size() < maya::core::Glm5Model::rows_max() &&
-                    elastic_room(*gp)) {
+                    elastic_room(*gp, 2)) {
                     rg.push_back(gp.get());
                     seqs.push_back(gp->ctx);
                     toks.push_back(gp->pending);
@@ -4294,7 +4373,7 @@ static int glm_pack_generate(const Options& o) {
             const std::vector<int> sizes = maya::core::split_groups(ready, active, split_rows, even_groups);
             size_t gi = 0;
             for (auto& gp : gens) {
-                if (gp->done || gp->inflight || gp->pending < 0 || !elastic_room(*gp)) continue;
+                if (gp->done || gp->inflight || gp->pending < 0 || !elastic_room(*gp, 2)) continue;
                 split_group.push_back(gp.get());
                 if (gi < sizes.size() && (int) split_group.size() == sizes[gi]) {
                     ++gi;
@@ -4328,7 +4407,7 @@ static int glm_pack_generate(const Options& o) {
         }
         for (auto& gp : gens) {
             Gen& g = *gp;
-            if (g.done || g.inflight || g.pending < 0 || !elastic_room(g)) continue;
+            if (g.done || g.inflight || g.pending < 0 || !elastic_room(g, 2)) continue;
             if (!model.multi_issue(g.ctx, g.pending, g.sp, err)) {
                 multi_fail(err);
                 return;
@@ -5647,6 +5726,7 @@ int main(int argc, char** argv) {
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
         else if (a == "--vision") o.vision = true;
+        else if (a == "--vision-mmproj") o.vision_mmproj = next("--vision-mmproj");   // F4: the tower a picture slot is bound to
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));

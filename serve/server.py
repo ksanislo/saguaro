@@ -3388,6 +3388,12 @@ def child_env(cfg: dict) -> dict:
             ids = ik2_draft_ids(cfg)
             if ids is not None:
                 env["SAGUARO_IK2_DRAFT_IDS"] = str(ids)
+    # F4: GLM's picture tower - a saved conversation that holds pictures is bound to the mmproj file's name + size
+    # (a text-only slot carries none).  An environment key, not a flag: a GLM engine built before F4 ignores it
+    if maya_quants.family_of(cfg) == "glm" and isinstance(cfg.get("vision"), dict):
+        mm = cfg["vision"].get("mmproj")
+        if isinstance(mm, str) and mm and mm != "none":
+            env.setdefault("SAGUARO_GLM_VISION_MMPROJ", mm)
     if models.family(cfg) == "ik2" and cfg.get("backend") == "hip" and "SAGUARO_IK2_LT_STORE" not in env:
         lt = ik2_lt_store(cfg)
         if lt is not None:

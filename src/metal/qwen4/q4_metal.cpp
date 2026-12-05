@@ -877,6 +877,8 @@ struct Serve {
 
     SaveOpts o;
     std::string ident;   // the files' identity: the model file, the K/V type, the vocabulary, the state layout
+    std::string tower;   // the picture tower's identity (vision_identity): a saved conversation that holds pictures
+                         // is bound to it (F4), so a tower swap makes those read again; text-only stays reusable
     struct Parked {
         q4s::Snap snap;
         std::string file;
@@ -890,7 +892,8 @@ struct Serve {
     uint64_t parked_bytes = 0, park_clock = 0, park_evictions = 0;
     std::unique_ptr<q4s::Folder> folder;
 
-    Serve(Engine& e, const SaveOpts& so, std::string id) : E(e), slots((size_t) e.n_sess), o(so), ident(std::move(id)) {
+    Serve(Engine& e, const SaveOpts& so, std::string id, std::string tw = "")
+        : E(e), slots((size_t) e.n_sess), o(so), ident(std::move(id)), tower(std::move(tw)) {
         if (o.cache_mib < 0) {
             const long long fr = host_free_mib();
             o.cache_mib = fr < 0 ? 2048 : std::min<long long>(4096, fr / 2);
@@ -1241,14 +1244,14 @@ struct Serve {
             sn.pics = ss.pics;
             uint64_t bytes = 0;
             std::string err;
-            if (!q4s::write_file(path, ident, (uint32_t) E.n_ctx, sn, bytes, err)) return refuse("io", err);
+            if (!q4s::write_file(path, ident, (uint32_t) E.n_ctx, sn, bytes, err, tower)) return refuse("io", err);
             std::printf("SAVED %zu %llu %.1f\n", sn.tokens.size(), (unsigned long long) bytes, ms_since(t0));
             std::fflush(stdout);
             return;
         }
         q4s::Snap sn;
         std::string err;
-        if (!q4s::read_file(path, ident, E.n_ctx, sn, err)) return refuse("invalid", err);
+        if (!q4s::read_file(path, ident, E.n_ctx, sn, err, tower)) return refuse("invalid", err);
         if (!ss.live.empty()) park(s);
         const size_t n = sn.tokens.size();
         const uint64_t b = sn.bytes();
@@ -1636,6 +1639,7 @@ struct Serve {
             folder = std::make_unique<q4s::Folder>();
             folder->dir = o.dir;
             folder->ident = ident;
+            folder->tower = tower;
             folder->ctx = (uint32_t) E.n_ctx;
             folder->max_files = (size_t) std::max(1, o.dir_files);
             folder->max_bytes = (uint64_t) std::max<int64_t>(1, o.dir_gib) << 30;
@@ -1727,7 +1731,8 @@ int usage() {
                  "         [--conversation-cache-min-tokens N]\n"
                  "         [--turn-token ID] [--no-turn-point]\n"
                  "         [--mtp N|MTP.gguf [--spec N]]   (drafting: N drafts from the model file's MTP block, or the MTP GGUF's)\n"
-                 "         [--vision]   (pictures: GENI requests with vision-qfn's embeddings file)\n");
+                 "         [--vision]   (pictures: GENI requests with vision-qfn's embeddings file)\n"
+                 "         [--vision-mmproj PATH]   (the picture tower a saved picture conversation is bound to: name + size)\n");
     return 2;
 }
 
@@ -1741,6 +1746,7 @@ int main(int argc, char** argv) {
     SaveOpts so;
     int n_draft = 0, spec_n = -1;
     std::string mtp_gguf;
+    std::string mmproj_path;   // --vision-mmproj: the picture tower file a saved picture conversation is bound to (F4)
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -1776,6 +1782,7 @@ int main(int argc, char** argv) {
         }
         else if (a == "--spec") spec_n = std::atoi(next().c_str());   // drafts a step (0: the block loaded, no drafts)
         else if (a == "--vision") vision = true;   // pictures (GENI): vision-qfn's rows with the mmproj (Qwen4-35B-A3B's mmproj-F16)
+        else if (a == "--vision-mmproj") mmproj_path = next();   // F4: the tower file a picture conversation's state is bound to (name + size)
         else if (a == "--verbose") g_log_level = GGML_LOG_LEVEL_DEBUG;
         else if (a == "-h" || a == "--help") return usage();
         else { std::fprintf(stderr, "saguaro-qwen4-metal: unknown argument: %s\n", a.c_str()); return usage(); }
@@ -1904,11 +1911,14 @@ int main(int argc, char** argv) {
     std::snprintf(tail, sizeof tail, " kv=%s vocab=%d state=%d", kv.c_str(), E.n_vocab, LLAMA_STATE_SEQ_VERSION);
     ident += tail;
     if (n_draft > 0) ident += " rs=" + std::to_string(n_draft);   // (the recurrent state's layout keeps n_draft inputs)
+    // the picture tower a saved picture conversation is bound to (F4): its name + size, so a tower swap makes those
+    // conversations read again instead of continuing on the old tower's picture state (a text-only save carries none)
+    const std::string tower = q4s::vision_identity(mmproj_path);
     // a SIGTERM / SIGINT to the whole process group (the server stopping, Ctrl+C) must not end the engine before the
     // server's QUIT: the turns queued for --session-dir are written then (q36's rule; SIGKILL still ends it)
     std::signal(SIGTERM, SIG_IGN);
     std::signal(SIGINT, SIG_IGN);
-    Serve sv(E, so, ident);
+    Serve sv(E, so, ident, tower);
     const int rc = sv.run();
     llama_batch_free(E.batch);
     E.close_contexts();
