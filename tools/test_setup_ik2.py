@@ -480,6 +480,9 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["exe"], str(maya.IK2_EXE))
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "32768", "--gpus", "1", "--chunk", "2048",
                                        "--threads", "8", "--drafting", "off"])
+        slots = Path(cfg["env"].pop("SAGUARO_IK2_SLOT_DIR"))   # (kept conversations: this install's own, A2 item 1)
+        self.assertEqual(slots.parts[-4:-2], ("var", "models"))
+        self.assertTrue(slots.is_dir() and slots.name == "slots")
         self.assertEqual(cfg["env"], {"SAGUARO_IK2_ROOM_MB": "1024", "SAGUARO_IK2_WARM": str(maya.IK2_PROFILE)})
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 1.0, "top_p": 1.0}, "high"))
         self.assertEqual((cfg["model_name"], cfg["gpu"], cfg["tokenizer"]), ("inkling-2-mini", [2], str(tok)))
@@ -524,6 +527,8 @@ class Steps(unittest.TestCase):
         path, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d, v, args(drafting="off"))
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "131072", "--gpus", "2", "--chunk", "8192",
                                        "--threads", "8", "--drafting", "off"])
+        self.assertEqual(Path(cfg["env"].pop("SAGUARO_IK2_SLOT_DIR")).parts[-4:],   # (kept conversations, A2 item 1)
+                         ("var", "models", "Inkling-2-Mini", "slots"))
         self.assertEqual(cfg["env"], {"SAGUARO_IK2_ROOM_MB": "1024", "SAGUARO_IK2_WARM": str(maya.IK2_PROFILE),
                                       "MY_VAR": "1"})
         self.assertEqual((cfg["gpu"], cfg["api_key"], cfg["vision"]), ([2, 3], "k", v))

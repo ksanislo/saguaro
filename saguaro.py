@@ -5152,6 +5152,12 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
            (": " + ", ".join(f"{k}={v}" for k, v in cal["settings"].items()) if cal.get("settings") else ""))
         if cal.get("context"):
             ok(f"(tuned at context {cal['context']}: {ME} --calibrate tunes this context too)")
+    if not metal:   # (kept conversations: the engine's slot folder and its keep switch - without it the folder is emptied
+                    #  at every start, src/program/generate.cpp; Metal's ggml path keeps none)
+        env = dict(cfg.get("env") or {})
+        kept_conversations(a, env, pack.parent, None, "SAGUARO_GLM_SLOT_DIR", keep="SAGUARO_GLM_SLOT_KEEP")
+        if env:
+            cfg["env"] = env
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, port)}")
@@ -9198,6 +9204,8 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    kept_conversations(a, env, d, old, "SAGUARO_MM3_SLOT_DIR",
+                       note="; under --tp or with DSpark drafting the engine keeps none and says so")
     if env:
         cfg["env"] = env
     if a.host:
@@ -9829,6 +9837,40 @@ def qfn_ram_budget(ram: float) -> int:
 
 
 STATE_MOVED = "MOVED.txt"   # (the note left in a model folder's old var/ when an install took its state over)
+
+
+def kept_conversations(a, env: dict, d: Path, old: dict | None, key: str, keep: str | None = None,
+                       note: str = "") -> None:
+    """The engine's saved-conversation folder in its config's env (A2 item 1: a restart keeps every engine's
+    conversations on a stock install): <install>/var/models/<model>/slots, this install's own state as QFN's sessions
+    (install_state), in `key`; `keep` (an engine that also needs its keep switch, GLM's SAGUARO_GLM_SLOT_KEEP) set to 1.
+    A folder the config before or --env names wins; the model folder's shared var/slots of setups before becomes this
+    install's own.  --session-saves off (the QFN setup's issue #6 switch): no folder written and `keep` 0 - nothing
+    saved, a restart reads every conversation again; on: `keep` back to 1."""
+    mode = getattr(a, "session_saves", None)
+    mine = str(install_state(d, old) / "slots")
+    if env.get(key) == str(Path(d) / "var" / "slots"):   # (the shared folder of setups before: this install's own now)
+        env.pop(key)
+    if mode == "off":
+        if env.get(key) == mine:
+            env.pop(key)
+        if keep:
+            env[keep] = "0"
+        ok(f"kept conversations: off (--session-saves off) - {key} not written, a restart reads every conversation "
+           "again from its prompt")
+        return
+    slots = Path(env.get(key) or mine)
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        warn(f"{slots}: {e} - conversations are not kept across a restart")
+        return
+    env.setdefault(key, str(slots))
+    if keep:
+        if mode == "on":
+            env[keep] = "1"
+        env.setdefault(keep, "1")
+    ok(f"kept conversations: {slots} ({key}{note})")
 
 
 def install_state(model_dir: Path, old: dict | None = None) -> Path:
@@ -11665,6 +11707,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    kept_conversations(a, env, d, old, "HY4_SLOT_DIR")
     if env:
         cfg["env"] = env
     if a.host:
@@ -12229,6 +12272,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     for k in IK2F.LAYOUT_ENV - set(lay_env):          # (another layout's settings are not kept: a big card, two cards)
         env.pop(k, None)
     env = merge_env(env, parse_env(a.env))             # (the user's own --env wins; KEY= drops a key)
+    kept_conversations(a, env, d, old, "SAGUARO_IK2_SLOT_DIR")
     if env:
         cfg["env"] = env
     if a.host:
