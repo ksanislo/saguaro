@@ -219,6 +219,72 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(head(inst.root), "v1.0.0")
 
 
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class UpdateWithAPictureReader(unittest.TestCase):
+    """--update for a config that has a picture reader: the reader's build is part of the run - one that does not
+    compile fails it, as the engine's does (docs/SETUP.md promises the exit code, M1) - and a reader that dies
+    mid-build leaves the engine it was built with: engine, stamp and reader stay one consistent state (H2: the old
+    code rolled the engine back under a stamp that said the new source was built, and the install was stale
+    silently, for ever)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        self.vexe = self.inst.root / "build-vision" / "bin" / "vision-glm"
+        self.vexe.parent.mkdir(parents=True)
+        self.vexe.write_text("reader-before")
+        cfg = json.loads(self.inst.configs["glm"].read_text())
+        cfg["vision"] = {"exe": str(self.vexe)}
+        self.inst.configs["glm"].write_text(json.dumps(cfg))
+
+    def test_a_reader_that_dies_mid_build_keeps_the_engine_it_was_built_with(self):
+        built = []
+        with patch.object(SG, "compile_vision", side_effect=KeyError("rocm")):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)                                             # (the run fails: the reader is not current)
+        self.assertEqual(built, ["maya"])                                   # (the engine was built ...)
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   # (... and stays - rolling it back
+        self.assertEqual(self.inst.stamp_meta()["src"], "new")              #  under the new stamp is the stale-for-
+        self.assertEqual(self.vexe.read_text(), "reader-before")            #  ever state H2 was; M2: the reader
+        self.assertFalse(list(self.inst.root.rglob("*.update-prev")))       #  from before is back, no backup left)
+
+    def test_the_update_after_a_failed_reader_build_rebuilds_no_engine(self):
+        built = []
+        with patch.object(SG, "compile_vision", side_effect=KeyError("rocm")):
+            self.inst.run_update(built)
+        built2 = []
+        with patch.object(SG, "compile_vision", return_value=True):
+            rc = self.inst.run_update(built2)
+        self.assertEqual((rc, built2), (0, []))                             # (the engine is current - the stamp says
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   #  so; only the reader retries)
+
+    def test_a_reader_that_does_not_compile_fails_the_run(self):
+        built = []
+        with patch.object(SG, "compile_vision", return_value=False):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)                                             # (M1: a failed build exits non-zero, as
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-maya-after")   #  the engine's does)
+        self.assertEqual(self.inst.stamp_meta()["src"], "new")
+        self.assertEqual(self.vexe.read_text(), "reader-before")
+
+    def test_a_failed_engine_build_puts_the_stamp_back_with_the_engine(self):
+        """(H2's other half: whatever stops the engine build, the stamp goes back with the engine - the install is
+        never left with a stamp that says the new source is built over an engine that is not.)"""
+        def writes_a_stamp_then_dies(*args, **kwargs):
+            self.inst.write_stamp({"src": "new", "archs": ["70"], "nvcc": str(self.inst.nvcc), "gpu_ids": [0],
+                                   "llama": str(self.inst.root / "llama"), "targets": ["maya"]})
+            raise SystemExit(1)
+        built = []
+        with patch.object(SG, "compile_engine", side_effect=writes_a_stamp_then_dies):
+            rc = self.inst.run_update(built)
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.inst.exe["glm"].read_text(), "engine-glm-before")
+        self.assertEqual(self.inst.stamp_meta()["src"], "old")              # (the stamp from before, with the engine)
+        self.assertEqual(self.vexe.read_text(), "reader-before")
+        self.assertFalse(list(self.inst.root.rglob("*.update-prev")))
+
+
 class VisionRefresh(unittest.TestCase):
     """--update's picture-reader half (refresh_vision): the compile it runs gets what that compile asks for - the
     engine stamp's ROCm root and bin on an AMD box, where the vision build's hip_toolchain reads them (without the

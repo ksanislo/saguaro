@@ -3487,24 +3487,26 @@ def latest_release_tag(root: Path) -> str | None:
     return best[1] if best else None
 
 
-def refresh_vision(cfg: dict) -> None:
+def refresh_vision(cfg: dict) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
-    was never built here, is left alone - the setup builds those."""
+    was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
+    build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
+    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled."""
     vis = cfg.get("vision")
     if not isinstance(vis, dict) or not vis.get("exe"):
-        return
+        return True
     vexe = Path(str(vis["exe"]))
     if not vexe.exists():
-        return
+        return True
     meta = read_json(STAMP)
     if not meta:
-        return
+        return True
     llama = Path(meta.get("llama") or ROOT / "third_party" / "llama.cpp")
     if not (llama / "ggml" / "CMakeLists.txt").exists():
         warn(f"the picture reader's llama.cpp source ({llama}) is gone: it is not recompiled - {ME} --setup --rebuild "
              "fetches it and compiles again")
-        return
+        return True
     pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
           "archs": meta.get("archs")}
     if pc["backend"] == "hip":                                # (the engine's stamp names ROCm's root and its bin,
@@ -3515,12 +3517,14 @@ def refresh_vision(cfg: dict) -> None:
     src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
     vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
     if vmeta.get("src") == src:
-        return
+        return True
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
     built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
     if not built:
         warn("the picture reader did not compile (the reason is above): the model reads text only - "
              f"{ME} --setup --rebuild tries again")
+        return False
+    return True
 
 
 def checkout_ref(ref: str | None) -> str:
@@ -3557,9 +3561,11 @@ def checkout_ref(ref: str | None) -> str:
 def do_update(a) -> int:
     """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
-    release tag), then rebuild the engines of EVERY installed config whose source changed - in this install's own
-    build dirs, and never starting a server (the supervisor restarts it).  A build that fails leaves the engine
-    from before in place (its copy is kept beside it and restored) and the exit code says so."""
+    release tag), then rebuild the engines (and the picture readers) of EVERY installed config whose source changed
+    - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
+    fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
+    back with it, so an install is never left with a stamp that says the new source is built over an engine that is
+    not - and the exit code says so."""
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
     paths = []
@@ -3586,36 +3592,66 @@ def do_update(a) -> int:
             warn(f"{p}: cannot be read - skipped")
             failed.append(p)
             continue
-        exe = Path(str(cfg.get("exe") or ""))
-        stamp_before = STAMP.read_bytes() if STAMP.exists() else None
-        exe_before = exe.read_bytes() if exe.is_file() else None
-        backup = None
+        exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
+        stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
+        exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
+        backup = None                                                      #  file the build swaps)
         if exe_before is not None:                            # the engine from before, kept beside it: a failed
-            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule)
+            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule); a
+            backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
             shutil.copy2(exe, backup)
+        vis = cfg.get("vision")
+        vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
+        vbackup = None
+        if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
+            vbackup = vexe.with_name(vexe.name + ".update-prev")   # failed build must leave it in place too)
+            shutil.copy2(vexe, vbackup)
         say(f"{p.name}: checking the engine ...")
+        phase, broken = "engine", False
         try:
             refresh_engine(cfg)
-            refresh_vision(cfg)
-        except (SystemExit, Exception):                       # (refresh_engine's fail(): the build stopped with its
-            if backup is not None:                                #  reason above; the engine from before goes back
-                if exe_before is not None:
-                    os.replace(backup, exe)
-                    warn(f"{p.name}: the engine from before is back in place ({exe})")
-                else:
-                    backup.unlink(missing_ok=True)
-                backup = None
+            phase = "vision"                                  # (the engine is current now - built or was already,
+            if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
+                broken = True                                 #  leaves both as the one consistent state they are)
+        except SystemExit:                                    # (a fail() in the build: its reason is above)
+            broken = True
+        except Exception as e:                                # (a bug is not a build failure: name it, else the
+            warn(f"{p.name}: the update hit a bug ({type(e).__name__}: {e})")   #  operator sees a tidy summary and
+            broken = True                                     #  no trace of the real cause)
+        if broken:
+            if phase == "engine":
+                if backup is not None:
+                    if exe_before is not None:
+                        os.replace(backup, exe)
+                        warn(f"{p.name}: the engine from before is back in place ({exe})")
+                    else:
+                        backup.unlink(missing_ok=True)
+                    backup = None
+                if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
+                    STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
+                elif STAMP.exists():                          #  would call this install up to date forever, and
+                    STAMP.unlink()                            #  both staleness checks compare only the stamp)
+                if vbackup is not None:                       # (the reader was never reached: its copy goes)
+                    vbackup.unlink(missing_ok=True)
+            else:
+                if backup is not None:                        # (the engine was built and stays; only the reader
+                    backup.unlink(missing_ok=True)            #  goes back to the one from before)
+                if vbackup is not None:
+                    os.replace(vbackup, vexe)
+                    warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
+                    vbackup = None
             failed.append(p)
             continue
-        finally:
-            if backup is not None:
-                backup.unlink(missing_ok=True)
+        if backup is not None:
+            backup.unlink(missing_ok=True)
+        if vbackup is not None:
+            vbackup.unlink(missing_ok=True)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
             (exe.is_file() and exe.read_bytes() != exe_before)
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
     say()
-    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs' engines current"
-       + ("; the server is not started - restart it in the supervisor" if not failed else ""))
+    ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed)}/{len(paths)} configs current (engine, and the picture "
+       f"reader where one is installed)" + ("; the server is not started - restart it in the supervisor" if not failed else ""))
     if failed:
         say(f"  [X]  not up to date: {', '.join(str(p) for p in failed)} (the reason is above)")
         return 1
