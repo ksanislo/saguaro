@@ -1123,7 +1123,7 @@ class Metal(unittest.TestCase):
             rec, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm)
             text, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm, no_vision=True)
         ctx = lambda c: c["args"][c["args"].index("--max-context") + 1]
-        self.assertEqual(Path(rec["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertEqual(Path(rec["exe"]).name, "saguaro-qfn")
         self.assertEqual((ctx(rec), rec["args"][-1]), ("1048576", "--vision"))
         self.assertIn("vision", rec)
         self.assertIn("--mtp", rec["args"])
