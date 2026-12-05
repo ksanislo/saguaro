@@ -19,7 +19,9 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.2.18 (prerelease rc1, 2026-12-04)
+### Saguaro 1.2.18 (2026-12-04)
+
+Checked as prerelease v1.2.18-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
 
 Hotfix: the setup's Qwen4-35B-A3B Q8_0 download failed (404).
 
