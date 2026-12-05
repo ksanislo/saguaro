@@ -2480,6 +2480,20 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON)
   add_custom_target(saguaro-qfn DEPENDS qfn_engine)
+  # path B (1.3.0) on AMD: Qwen4-35B-A3B's sizes in <build>/qfn-qwen4, built only when asked for (as the CUDA one)
+  ExternalProject_Add(qfn_qwen4_engine
+    SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn
+    BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/qfn-qwen4
+    CMAKE_GENERATOR Ninja
+    CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
+               -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
+               -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
+               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_GEO_QWEN4=ON
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
+    INSTALL_COMMAND ""
+    BUILD_ALWAYS ON
+    EXCLUDE_FROM_ALL ON)
+  add_custom_target(saguaro-qfn-qwen4 DEPENDS qfn_qwen4_engine)
 endif()
 
 # the glm-dsa (GLM-5.3) sources and tests, kept in their own file

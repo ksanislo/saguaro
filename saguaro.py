@@ -3113,7 +3113,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
-    if target == QFN_TARGET:   # (engines/qfn, built by the top project for these archs: <build>/qfn/saguaro-qfn)
+    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project for these archs: <build>/qfn[-qwen4])
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
@@ -10114,12 +10114,14 @@ QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-
 
 def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
     """SAGUARO_QWEN4_PATH=compiled (opt-in, 1.3.0 path B): Qwen4-35B-A3B on QFN's own engine compiled for its sizes
-    (saguaro-qfn-qwen4), NVIDIA Turing or newer.  AMD, Pascal, the Mac and the other models keep their engine (said so)."""
+    (saguaro-qfn-qwen4), on every card saguaro-qfn runs on (NVIDIA, AMD).  The Mac and the other models keep their engine."""
     if os.environ.get("SAGUARO_QWEN4_PATH", "").strip().lower() != "compiled":
         return False
-    why = ("it is built for NVIDIA cards only for now" if (pc.get("backend") or "cuda") != "cuda" else
+    be = pc.get("backend") or "cuda"
+    why = ("it is built for NVIDIA and AMD cards only for now" if be not in ("cuda", "hip") else
            f"{Q4F.model(m)['name']} has no compiled build" if m not in QWEN4_COMPILED_MODELS else
-           "it needs Turing (sm_75) or newer on every card" if any(QF._cc(g) < 75 for g in pc["gpus"]) else None)
+           f"saguaro-qfn needs sm_{QF.MIN_CC} or newer on every card"
+           if be == "cuda" and any(QF._cc(g) < QF.MIN_CC for g in pc["gpus"]) else None)
     if why:
         warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
         return False

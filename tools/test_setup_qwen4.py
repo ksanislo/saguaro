@@ -698,7 +698,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_compiled_wanted_is_opt_in(self):
-        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on NVIDIA sm_75+ only; unset, AMD, Pascal, 27B: no."""
+        """SAGUARO_QWEN4_PATH=compiled (path B): Qwen4-35B-A3B on every saguaro-qfn card (T4, P40, AMD); unset, 27B, Mac: no."""
         t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
         with contextlib.redirect_stdout(io.StringIO()):
             with mock.patch.dict(os.environ, {}, clear=False):
@@ -709,9 +709,10 @@ class Setup(unittest.TestCase):
             with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled"}):
                 self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
                 self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
-                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
-                                                            "35b-a3b"))
-                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
+                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
+                                                           "35b-a3b"))
+                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
+                self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
 
     def test_compiled_engine_and_target(self):
         exe = maya.exe_for_target(maya.QFN_QWEN4_TARGET)
