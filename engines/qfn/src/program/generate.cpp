@@ -767,6 +767,10 @@ struct Options {
     /// 1 today's chunk count evened out, a number > 1 the rig's b/a in tokens (setup's --calibrate measures it).
     /// < 0: not given - SAGUARO_PREFILL_PIPE, else off.
     double prefill_pipe = -1.0;
+    /// `--prefill-pipe auto[:SEED]`: b/a measured on this PC from the prompts it reads (Prefill::set_pipe_auto; saved
+    /// beside the expert profile); SEED plans until then (default 1)
+    bool prefill_pipe_auto = false;
+    double prefill_pipe_seed = 1.0;
     bool no_split_rows = false;        ///< plan v0.3 P4 A/B: one whole expert per pool thread
     /// Plan v0.3 P5: the prompt path borrows the top expert-cache slots for its buffers and refills them after
     /// the prompt (default); `--no-prefill-borrow` reserves the buffers' VRAM for the whole session instead.
@@ -1140,7 +1144,9 @@ void usage() {
                  "  --prefill-pipe R     opt-in, a layer split: prompt chunks sized so the stages read at once - R is\n"
                  "                       this PC's b/a in tokens (setup's --calibrate measures it); 1 only evens out\n"
                  "                       the buffers' chunk count (SAGUARO_QFN_EVEN_CHUNKS' rule); 0 off (default; or\n"
-                 "                       SAGUARO_PREFILL_PIPE)\n"
+                 "                       SAGUARO_PREFILL_PIPE).  auto[:SEED]: b/a measured from the prompts this run\n"
+                 "                       reads (each stage's chunk times), saved beside --expert-profile; SEED (or\n"
+                 "                       the saved value) until it is (setup's default on a split)\n"
                  "  --no-pool            skip the CPU expert pool (the GPU-only floor)\n"
                  "  --sync-every-layer   debug: synchronise after every layer\n"
                  "  --ple-gguf PATH      the n-gram/PLE shard.  WITHOUT IT LAYER 1's PLE IS SILENTLY SKIPPED,\n"
@@ -3201,7 +3207,11 @@ int main(int argc, char** argv) {
                                  v.c_str(), (long long) strata::platform::host_limits::kWinHipAutoChunkCap);
             }
         }
-        else if (a == "--prefill-pipe") o.prefill_pipe = std::max(0.0, std::atof(next("--prefill-pipe")));
+        else if (a == "--prefill-pipe") {
+            const char* v = next("--prefill-pipe");
+            o.prefill_pipe_auto = strata::prefill::Prefill::pipe_auto_parse(v, o.prefill_pipe_seed);
+            o.prefill_pipe = o.prefill_pipe_auto ? -1.0 : std::max(0.0, std::atof(v));
+        }
         else if (a == "--no-split-rows") o.no_split_rows = true;
         else if (a == "--no-prefill-borrow") o.no_prefill_borrow = true;
         else if (a == "--vram-elastic") o.vram_elastic = true;
@@ -5206,6 +5216,17 @@ int main(int argc, char** argv) {
             : 0;
     if (split_ring_mib > 0) strata::prefill::Prefill::set_ring_override(96);
     if (o.prefill_pipe >= 0.0) strata::prefill::Prefill::set_pipe(o.prefill_pipe);
+    if (o.prefill_pipe_auto && multi_gpu) {
+        // saved beside the expert profile, one line per layout: the pack, the split and its cards set b and a
+        const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
+        const size_t slash = prof.find_last_of("/\\");
+        const std::string path = prof.empty() ? std::string() :
+                                 (slash == std::string::npos ? std::string() : prof.substr(0, slash + 1)) + "prefill-pipe.txt";
+        std::string devs;
+        for (const int d : split_devs) devs += "," + std::to_string(d);
+        strata::prefill::Prefill::set_pipe_auto(o.prefill_pipe_seed, path,
+                                                o.pack + " split " + o.layer_split + " on 0" + devs);
+    }
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
     // ---- WHAT A STAGE RESERVES, AND ON WHICH STAGE.  The flat 1 GiB this used to withhold from EVERY stage
@@ -18445,7 +18466,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // [j.at, z): false on an error; `paused` when it stopped early (j.at is where)
                 auto run = [&](int64_t z) -> bool {
                     if (z <= j.at) return true;
-                    const int64_t a = j.at, c = sp.plan_chunk(z - a);
+                    const int64_t a = j.at, c = sp.plan_chunk(z - a, a);
                     if (c > 0) {
                         const bool chunked = c < std::min(z - a, sp.chunk());
                         if (chunked) strata::prefill::Prefill::log_plan(z - a, c, sp.stage_count());
@@ -22565,7 +22586,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         resume_plan = {};   // the first segment only
                     }
                     if (plan.chunk <= 0) {
-                        const int64_t c = sp.plan_chunk(b0 - a0);
+                        const int64_t c = sp.plan_chunk(b0 - a0, a0);
                         if (c > 0) {
                             plan.chunk = c;
                             plan.from = a0;

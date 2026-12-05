@@ -2569,6 +2569,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(kv_prefix_keep_test src/prefill/kv_prefix_keep_test.cpp)
   target_include_directories(kv_prefix_keep_test PRIVATE include)
   add_test(NAME kv_prefix_keep_test COMMAND kv_prefix_keep_test)
+  # --prefill-pipe auto: the b/a estimator on synthetic stage-chunk timings (P40 pair, 4 x T4 shapes), the chunk rule
+  add_executable(pipe_auto_test src/prefill/pipe_auto_test.cpp)
+  target_include_directories(pipe_auto_test PRIVATE include)
+  target_compile_features(pipe_auto_test PRIVATE cxx_std_17)
+  add_test(NAME pipe_auto_test COMMAND pipe_auto_test)
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)
