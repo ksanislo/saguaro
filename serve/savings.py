@@ -539,7 +539,8 @@ def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
     quant (entry_key; an entry naming no model is the running config's, as fold_renamed's), counts summed per band
     and the earliest `since` kept, the page's prices and a saved live_prices switch taken when the new file has none
     yet - the openrouter-prices.json cached beside an old ledger moves beside the new file (kept as *.migrated
-    when the new file has a cache of its own), and the old file is renamed *.migrated (never folded twice).
+    when the new file has a cache of its own), and the old file is renamed *.migrated - never folded twice, and
+    an archive already there survives (a file reappearing at a migrated path gets a numbered suffix).
     `path` None ("off") migrates nothing.  Returns the old files migrated."""
     if path is None:
         return []
@@ -590,7 +591,7 @@ def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
             else:
                 live_new.parent.mkdir(parents=True, exist_ok=True)
                 os.replace(live_old, live_new)
-        os.replace(old, str(old) + ".migrated")
+        _archive(old)                                       # (kept as *.migrated, never folded twice)
         moved.append(old)
     return moved
 

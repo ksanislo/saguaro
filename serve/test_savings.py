@@ -420,6 +420,25 @@ class OneLedgerPerInstall(unittest.TestCase):
         self.assertEqual((self.root / "var" / "state" / SV.LIVE_FILE).read_text(), '{"new": 1}')   # (untouched)
         self.assertTrue(Path(str(old) + ".migrated").is_file())      # (the ledger itself migrates as always)
 
+    def test_an_existing_archive_survives(self):
+        """NIT 4: a token-savings.json reappearing at a path already migrated (restored from a backup, re-created
+        by an older server): the earlier *.migrated archive survives - the reappearing file's copy is kept under a
+        numbered suffix instead of silently replacing it (the counts were always safe in the state file)."""
+        old = self.old_file(self.root / "configs" / SV.FILE, {
+            "maya-old.json": {"since": 1.0, "model": "glm-5.3-flash", "quant": "Maya-M",
+                              "bands": self.bands(base=(7, 0, 0))}})
+        earlier = Path(str(old) + ".migrated")
+        earlier.write_text('{"earlier": 1}', encoding="utf-8")
+        with mock.patch.object(SV, "ROOT", self.root):
+            moved = SV.migrate(self.state, self.root / "configs" / "saguaro-glm.json", "glm-5.3-flash", "Maya-M")
+        self.assertEqual(moved, [old])
+        self.assertEqual(earlier.read_text(), '{"earlier": 1}')      # (the earlier archive: untouched)
+        numbered = Path(str(old) + ".migrated.1")
+        self.assertTrue(numbered.is_file())                          # (the reappearing ledger: kept beside it)
+        self.assertEqual(json.loads(numbered.read_text())["models"]["maya-old.json"]["bands"]["base"]["input"], 7)
+        key = SV.entry_key("glm-5.3-flash", "Maya-M")                # (and the fold still happened)
+        self.assertEqual(SV.tokens(json.loads(self.state.read_text())["models"][key]["bands"])["input"], 7)
+
     def test_off_migrates_nothing(self):
         old = self.old_file(self.root / SV.FILE, {"maya-x.json": {"since": 1.0, "bands": self.bands(base=(5, 0, 0))}})
         with mock.patch.object(SV, "ROOT", self.root):
