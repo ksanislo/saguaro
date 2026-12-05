@@ -873,7 +873,7 @@ class PackPerQuant(unittest.TestCase):
     def start(self, pack, gguf, backend="cuda"):
         """server_command's file checks for a compiled Qwen4 config: True when they pass (stopped right after)."""
         root = self.d.parent
-        exe = root / "saguaro-qfn-qwen4"
+        exe = root / ("saguaro-qfn" if backend == "metal" else "saguaro-qfn-qwen4")   # (the Mac's: the one saguaro-qfn)
         exe.touch()
         cfg = {"exe": str(exe), "tokenizer": str(pack / "tokenizer"), "gpu": [0], "model_name": "Qwen4-35B-A3B",
                "backend": backend,
@@ -902,7 +902,7 @@ class PackPerQuant(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:         # (UD-Q4_K_XL's config on UD-IQ3_XXS's pack: refused, not loaded)
             self.start(p3, self.files["UD-Q4_K_XL"][0])
         self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
-        with self.assertRaises(SystemExit) as e:         # (the Mac's saguaro-qfn-qwen4 config too)
+        with self.assertRaises(SystemExit) as e:         # (the Mac's saguaro-qfn config too)
             self.start(p3, self.files["UD-Q4_K_XL"][0], backend="metal")
         self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
         self.assertTrue(self.start(p4, self.files["UD-Q4_K_XL"][0], backend="metal"))
@@ -1044,7 +1044,7 @@ class Metal(unittest.TestCase):
             a = cfg["args"]
             self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
             self.assertEqual(builds[0].args[3], maya.QFN_TARGET)
-            self.assertEqual(paths[0].kwargs.get("exe"), maya.qfn_exe())
+            self.assertEqual(paths[0].kwargs["exe"].name, "saguaro-qfn")
             self.assertEqual(packs[0].args[2], [s1, s2])
             self.assertEqual(a[a.index("--pack") + 1], str(t / "pack"))
             self.assertEqual(a[a.index("--native") + 1], str(s1))
@@ -1201,14 +1201,14 @@ class Metal(unittest.TestCase):
             self.assertIn("pictures: off - streaming the experts", out3)
 
     def test_compiled_path_drafts_at_1m(self):
-        """--context 1048576 keeps --mtp as 256K does: saguaro-qwen4-metal's CPU-expert rule is not the compiled
-        engine's; UD-IQ3_XXS at 1M streams into an arena instead (shard 1 and 1M's K/V outgrow 32 GB's Metal share)."""
+        """--context 1048576 keeps --mtp as 256K does (every expert on the GPU, resident or in its arena);
+        UD-IQ3_XXS at 1M streams into an arena instead (shard 1 and 1M's K/V outgrow 32 GB's Metal share)."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             for q, ctx in (("ud-iq3_xxs", 262144), ("ud-iq3_xxs", 1048576), ("ud-q4_k_xl", 1048576)):
                 cfg, out, s1, _ = self.compiled_cfg(t, q, ctx, no_vision=True)
                 a = cfg["args"]
-                self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4", (q, ctx))
+                self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn", (q, ctx))
                 self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
                 self.assertIn("drafting: one MTP draft a step", out)
                 self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if ctx == 262144 and q == "ud-iq3_xxs" else "1")
