@@ -4,6 +4,7 @@
 #include <cstdlib>
 #include "strata/core/weights.hpp"
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
@@ -413,15 +414,21 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     const bool f32_inject = q8_inject && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
                     // Qwen4: the GDN gates' merged ssm_beta_alpha too (gdn_ab_multi_q8 reads its Q8_0 rows; SAGUARO_AB_Q8=0: the pack's BF16)
                     static const bool ab_env = [] { const char* v = std::getenv("SAGUARO_AB_Q8"); return v == nullptr || v[0] != '0'; }();
-                    const bool ab = ::strata::geo::kQwen4 && ab_env && tensor.name.ends_with(".ssm_beta_alpha.weight");
-                    if ((tensor.type != 8 && !f32_inject) || !(hc_q8_name(tensor.name) || ab) || tensor.shape.size() != 2) continue;
+                    const bool ab = ::strata::geo::kQwen4 && ((ab_env && tensor.name.ends_with(".ssm_beta_alpha.weight")) ||
+                                                              tensor.name == "blk.1.ple_value.weight");   // (PleWeights::value_native_data)
+                    // Qwen4's lower quants store hc_*_up as Q4_K / Q6_K (one 256-value block a row): the read takes those rows too
+                    const bool kq_up = ::strata::geo::kQwen4 && (tensor.type == 12 || tensor.type == 14) &&
+                                       tensor.name.ends_with("_up.weight") && hc_q8_name(tensor.name);
+                    if (((tensor.type != 8 || !(hc_q8_name(tensor.name) || ab)) && !f32_inject && !kq_up) ||
+                        tensor.shape.size() != 2) continue;
                     auto found = table.table_.find(tensor.name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
-                    if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % 32 != 0) {
+                    if (tensor.shape[0] != (uint64_t) ref.ne0 || tensor.shape[1] != (uint64_t) ref.ne1 || ref.ne0 % (kq_up ? 256 : 32) != 0) {
                         err = "native dense (SAGUARO_HC_Q8): incompatible matrix " + tensor.name; return false;
                     }
-                    const uint64_t bytes = (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
+                    const uint64_t bytes = kq_up ? (uint64_t) strata::kernels::native_mmvq_weight_bytes((int) tensor.type, (int) ref.ne0, (int) ref.ne1)
+                                                 : (uint64_t) ref.ne0 / 32 * 34 * (uint64_t) ref.ne1;
                     void* p = nullptr;
                     std::vector<uint8_t> q8;
                     if (f32_inject) q8 = q8_0_of((const float*) gguf.tensor_data(tensor), (uint64_t) ref.ne0 * (uint64_t) ref.ne1);
@@ -431,6 +438,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                         err = "native dense (SAGUARO_HC_Q8) upload " + tensor.name; return false;
                     }
                     ref.hc_q8 = p;
+                    ref.hc_q8_type = kq_up ? (int) tensor.type : 8;
                     weights_.push_back(p);
                     hc_q8_bytes += bytes;
                 }
@@ -570,7 +578,8 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, const std::vector<std
         for (const auto& path : shards) {
             strata::GgufFile gguf(path);
             for (const auto& t : gguf.tensors())
-                if (t.type == 8 && hc_q8_name(t.name)) q8.insert(t.name);
+                if (hc_q8_name(t.name) && (t.type == 8 || ((t.type == 12 || t.type == 14) && t.name.ends_with("_up.weight"))))
+                    q8.insert(t.name);
         }
     } catch (const std::exception&) {
         return false;
@@ -591,7 +600,10 @@ const uint16_t* NativeDense::hc_bf16_view(const WeightRef& w, void* stream, int 
     if (buf == nullptr) return nullptr;
     // the prompt path: the scratch may still be read by a GEMM another stream enqueued (batch serving: several slots' prompts)
     if (cls == 0 && g_hc_ev_set[dev][slot]) cudaStreamWaitEvent((cudaStream_t) stream, g_hc_ev[dev][slot], 0);
-    strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
+    if (w.hc_q8_type != 8)   // a Q4_K / Q6_K hc_*_up (Qwen4)
+        strata::kernels::dequant_bf16(w.hc_q8_type, w.hc_q8, 0, w.ne1, w.ne0, (uint16_t*) buf, stream);
+    else
+        strata::kernels::fused_gr_dequant_q8_0((const uint8_t*) w.hc_q8, (uint16_t*) buf, w.elements / 32, stream);
     return (const uint16_t*) buf;
 }
 

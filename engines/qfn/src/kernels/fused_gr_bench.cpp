@@ -268,6 +268,88 @@ int main(int argc, char** argv) {
                         cold_sets, f, T, 1e3 * ms / iters, med(n_), med(d_), med(u_));
         }
     }
+    if (::strata::geo::kQwen4) {
+        // Qwen4's Q4_K / Q6_K hc_*_up rows (up_type 12 / 14): rows whose values are small integers times a power of two, so
+        // the same values are exact in Q8_0 too - the K-quant read must give the Q8_0 read's bits, every output
+        std::mt19937 kr(11);
+        std::uniform_int_distribution<int> u8(0, 255);
+        const int rows = D, nbk = LR / 256;
+        auto h16 = [](int e) { return (uint16_t) ((e + 15) << 10); };   // 2^e as fp16
+        for (const int ut : {12, 14}) {
+            const int bb = ut == 12 ? 144 : 210;
+            std::vector<uint8_t> kq((size_t) rows * nbk * bb), q8((size_t) rows * (LR / 32) * 34);
+            for (int r = 0; r < rows; ++r)
+                for (int b = 0; b < nbk; ++b) {
+                    uint8_t* k = &kq[((size_t) r * nbk + b) * bb];
+                    float v[256];
+                    if (ut == 12) {   // d = dmin = 2^-7; sub-scales 0..3, mins 0..3: d (sc q - m), |sc q - m| <= 45
+                        for (int i = 0; i < bb; ++i) k[i] = (uint8_t) u8(kr);
+                        const uint16_t d = h16(-7);
+                        std::memcpy(k, &d, 2); std::memcpy(k + 2, &d, 2);
+                        uint8_t* sc = k + 4;
+                        for (int i = 0; i < 12; ++i)   // every 6-bit scale and min <= 3 (bytes 8-11: two nibbles)
+                            sc[i] = (uint8_t) (i < 8 ? (u8(kr) & 3) : ((u8(kr) & 3) | ((u8(kr) & 3) << 4)));
+                        for (int j = 0; j < 8; ++j) {
+                            int s_, m_;
+                            if (j < 4) { s_ = sc[j] & 63; m_ = sc[j + 4] & 63; }
+                            else { s_ = (sc[j + 4] & 0xF) | ((sc[j - 4] >> 6) << 4); m_ = (sc[j + 4] >> 4) | ((sc[j] >> 6) << 4); }
+                            for (int l = 0; l < 32; ++l) {
+                                const uint8_t q = k[16 + 32 * (j / 2) + l];
+                                v[32 * j + l] = (float) (s_ * ((j & 1) ? q >> 4 : q & 0xF) - m_) / 128.0f;
+                            }
+                        }
+                    } else {          // d = 2^-7; sub-scales -3..3: d sc q, |sc q| <= 96
+                        for (int i = 0; i < bb; ++i) k[i] = (uint8_t) u8(kr);
+                        const uint16_t d = h16(-7);
+                        std::memcpy(k + 208, &d, 2);
+                        for (int i = 0; i < 16; ++i) k[192 + i] = (uint8_t) (int8_t) ((u8(kr) % 7) - 3);
+                        for (int n = 0; n < 2; ++n)
+                            for (int l = 0; l < 32; ++l)
+                                for (int part = 0; part < 4; ++part) {
+                                    const int lo4 = (part & 1) ? k[64 * n + l + 32] : k[64 * n + l];
+                                    const int q = (((part & 2) ? lo4 >> 4 : lo4 & 0xF) | (((k[128 + 32 * n + l] >> (2 * part)) & 3) << 4)) - 32;
+                                    v[128 * n + 32 * part + l] = (float) ((int8_t) k[192 + 8 * n + l / 16 + 2 * part] * q) / 128.0f;
+                                }
+                    }
+                    for (int g = 0; g < 8; ++g) {   // the same values as Q8_0: d 2^-7, codes the integers
+                        uint8_t* o = &q8[((size_t) r * (LR / 32) + b * 8 + g) * 34];
+                        const uint16_t d = h16(-7);
+                        std::memcpy(o, &d, 2);
+                        for (int i = 0; i < 32; ++i) o[2 + i] = (uint8_t) (int8_t) std::lround(v[32 * g + i] * 128.0f);
+                    }
+                }
+            const std::vector<uint8_t> qd = q8_0_of_bf16(wd, D);
+            uint8_t *dqd, *dku, *dqu;
+            cudaMalloc((void**) &dqd, qd.size()); cudaMemcpy(dqd, qd.data(), qd.size(), cudaMemcpyHostToDevice);
+            cudaMalloc((void**) &dku, kq.size()); cudaMemcpy(dku, kq.data(), kq.size(), cudaMemcpyHostToDevice);
+            cudaMalloc((void**) &dqu, q8.size()); cudaMemcpy(dqu, q8.data(), q8.size(), cudaMemcpyHostToDevice);
+            for (int T = 1; T <= TM; ++T) {
+                std::vector<float> o[2];
+                for (int v = 0; v < 2; ++v) {
+                    K::FusedGrArgs a[TM];
+                    for (int t = 0; t < T; ++t) {
+                        a[t].R = dR + (size_t) t * D; a[t].R_out = dR + (size_t) t * D; a[t].apply = 1;
+                        a[t].bo_prev = dbo + (size_t) t * N; a[t].inj_prev = dinj + (size_t) t * HC;
+                        a[t].w_norm = dwn; a[t].w_down = dwd; a[t].w_up = dwu; a[t].w_inject = dwi;
+                        a[t].q8_down = dqd; a[t].q8_up = v ? dku : dqu; a[t].up_type = v ? ut : 8;
+                        a[t].lo = dlo + (size_t) t * LR; a[t].rs = drs + (size_t) t * HC;
+                        a[t].inject_out = dio + (size_t) t * HC; a[t].mixed = dmix + (size_t) t * N;
+                    }
+                    cudaMemcpy(dR, R.data(), R.size() * 4, cudaMemcpyHostToDevice);
+                    K::fused_gr_read_multi(a, T, dxn, s);
+                    cudaStreamSynchronize(s);
+                    o[v].resize((size_t) T * (D + N));
+                    cudaMemcpy(o[v].data(), dR, (size_t) T * D * 4, cudaMemcpyDeviceToHost);
+                    cudaMemcpy(o[v].data() + (size_t) T * D, dmix, (size_t) T * N * 4, cudaMemcpyDeviceToHost);
+                }
+                const bool same = std::memcmp(o[0].data(), o[1].data(), o[0].size() * 4) == 0;
+                std::printf("%s hc_up vs the same values in Q8_0, T %d: %s\n", ut == 12 ? "Q4_K" : "Q6_K", T,
+                            same ? "bitwise equal" : "DIFFERS");
+                if (!same) ++failures;
+            }
+            cudaFree(dqd); cudaFree(dku); cudaFree(dqu);
+        }
+    }
     std::printf("fused_gr_bench: %d differing\n", failures);
     return failures ? 1 : 0;
 }
