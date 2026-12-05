@@ -140,6 +140,49 @@ class ParallelOptionTests(unittest.TestCase):
                 run.assert_called_once()
 
 
+class EngineCapsTests(unittest.TestCase):
+    """The setup offers no more conversations at once than the engine runs (p2-concurrency-above-8): GLM's,
+    DeepSeek's and MiniMax's engines stop at 8 (their own checks and clamps), Qwen3.8-Flash-Next's setup goes to 32
+    (a layer split runs more than the batch window's 8 rows in pipelined groups), Inkling 2's command line says its
+    engine's true limit (8, where one GPU holds every expert) instead of calling it one-at-a-time, and Hy4's stays
+    the refusal it is (its engine answers one conversation)."""
+
+    def setUp(self):
+        self.args = SimpleNamespace(parallel=None, port=None, host=None, api_key=None, gpus=None, gpu=None)
+        mocked = patch.object(maya, "fail", side_effect=SystemExit)
+        self.fail_mock = mocked.start()
+        self.addCleanup(mocked.stop)
+
+    def refused(self, family, n):
+        self.args.parallel = n
+        with self.assertRaises(SystemExit):
+            maya.check_parallel(self.args, family)
+        return self.fail_mock.call_args[0][0]
+
+    def test_glm_deepseek_minimax_stop_at_their_engines_eight(self):
+        for family in ("glm", "deepseek", "minimax"):
+            self.args.parallel = 8
+            self.assertIsNone(maya.check_parallel(self.args, family))   # (the engine's own cap: taken)
+            said = self.refused(family, 9)
+            self.assertIn("8", said)
+            self.assertIn("engine", said)
+
+    def test_qfn_and_qwen4_go_to_thirty_two(self):
+        for family in ("qfn", "qwen4"):
+            self.args.parallel = 32
+            self.assertIsNone(maya.check_parallel(self.args, family))   # (the layer split's pipelined groups)
+            self.assertIn("8 rows", self.refused(family, 33))
+
+    def test_ik2_refusal_names_its_engine_limit_not_one_at_a_time(self):
+        said = self.refused("ik2", 2)
+        self.assertNotIn("one request at a time", said)
+        self.assertIn("8 conversations at once", said)
+        self.assertIn("Models page", said)
+
+    def test_hy4_still_refused_as_one_at_a_time(self):
+        self.assertIn("Hy4-Flash serves one request at a time", self.refused("hy4", 2))
+
+
 class MinimaxCalibrationTests(unittest.TestCase):
     """maya-mm3 --parallel above 1 decodes without DSpark: the speed calibration has nothing to measure."""
 
