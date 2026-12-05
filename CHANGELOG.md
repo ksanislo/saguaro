@@ -39,6 +39,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   works on a fresh clone (I4).
 - **A failed model download stops the setup at once** with the reason, instead of going on to a build that cannot load (I2).
 - **`tools/release_gate.py`:** the prerelease gate (deploy a tag to every host's beta install with the stock tools, smoke, then release), docs/RELEASE-CHECKS.md (U3).
+- **The old Qwen4 runtime engine's leftovers are gone** (its settings, fit code, card scripts and A/B switches); `--calibrate` now runs for Qwen4 like Flash-Next; a stopped prompt read on Qwen4 is kept (the server had treated it as lost) (C6).
 - **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
 - **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
   out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
