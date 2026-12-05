@@ -283,6 +283,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
     if (shards.empty()) { err = "native dense: at least one GGUF shard is required"; return false; }
     try {
         std::vector<Pending> pending;
+        std::vector<WeightRef*> bf16_refs;   // (Qwen4 BF16 projections: native_type 30, native_data = the arena's bytes)
         std::set<std::string> seen;
         int max_in = 0;
         uint64_t total = 0, hc_q8_bytes = 0, allocated = 0;
@@ -363,6 +364,15 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 }
                 auto& ref = found->second;
                 if (ref.native_data) { err = "native dense: override already attached"; return false; }
+                // Qwen4's UD-Q8_K_XL keeps attention / ssm_out / the shared expert in BF16: those are read in place from
+                // the arena (the pack's bytes are the GGUF's) by the BF16 GEMVs, with float activations
+                if (::strata::geo::kQwen4 && tensor.type == 30 && ref.data != nullptr && tensor.shape.size() == 2 &&
+                    tensor.shape[0] == (uint64_t) ref.ne0 && tensor.shape[1] == (uint64_t) ref.ne1 &&
+                    ref.bytes == (uint64_t) ref.ne0 * (uint64_t) ref.ne1 * 2) {
+                    bf16_refs.push_back(&ref);
+                    max_in = (std::max)(max_in, (int) ref.ne0);
+                    continue;
+                }
                 if (!strata::kernels::native_mmvq_supported(tensor.type)) continue;
                 // #326: the pack keeps an unquantized (--compat-bf16) key, which the PLE reads from the arena
                 if (tensor.name == "blk.1.ple_key.weight" && !ref.quantized()) continue;
@@ -506,7 +516,7 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     }
             }
         }
-        if (pending.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
+        if (pending.empty() && bf16_refs.empty()) { err = "native dense: no supported GDN/QSA matrices in supplied shards"; return false; }
         void* allocation = nullptr;
         const auto status = cudaMalloc(&allocation, strata::kernels::native_q8_1_bytes(max_in));
         DevicePtr scratch(allocation);
@@ -528,6 +538,11 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                 weights_.push_back(item.packed.release());
             }
             weights_.push_back(item.data.release());
+        }
+        for (WeightRef* r : bf16_refs) {
+            r->native_data = r->data;
+            r->native_type = 30;
+            r->native_q8_1 = scratch.get();
         }
         // Qwen4's merged tensors: each view reads its parent's GGUF rows at its first row
         for (const auto& [vn, mv] : table.merged_views()) {

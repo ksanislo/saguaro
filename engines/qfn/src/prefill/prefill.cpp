@@ -2835,6 +2835,9 @@ bool native_proj(Gemm& gm, const core::WeightRef* w, const uint16_t* X, float* Y
                  std::string& err, int64_t ldy = 0, int64_t ldx = 0) {
     if (!w->native_data) { err = "prefill: " + name + " has no native GGUF blocks (run with --native)"; return false; }
     const bool ct = g_cold.begin();
+    if (w->native_type == 30)   // Qwen4 UD-Q8_K_XL's BF16 rows (read in place): the BF16 GEMM, X as the FP16 image
+        gm.bf16(X, (const uint16_t*) w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx, true);
+    else
     gm.native(X, w->native_type, w->native_data, Y, T, w->ne1, w->ne0, ldy, 0.0f, ldx);
     if (ct) g_cold.end("native", name, T, w->ne1, w->ne0);
     return true;
