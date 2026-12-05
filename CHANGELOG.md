@@ -41,6 +41,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **`tools/release_gate.py`:** the prerelease gate (deploy a tag to every host's beta install with the stock tools, smoke, then release), docs/RELEASE-CHECKS.md (U3).
 - **The old Qwen4 runtime engine's leftovers are gone** (its settings, fit code, card scripts and A/B switches); `--calibrate` now runs for Qwen4 like Flash-Next; a stopped prompt read on Qwen4 is kept (the server had treated it as lost) (C6).
 - **The live read speed is live (F8):** the web graph, Monitor and /metrics show a prompt read once a second as it happens (it was 0 until the read ended, then a burst up to 1000x the real rate), short reads show, and the peak is simply the highest second seen. On a layer split the engine now reports each card's progress inside its current chunk.
+- **One savings ledger per install** (the saved-cost total no longer resets across updates or quants); `--setup --env KEY=` with an empty value removes a key (U2). The release gate's smoke loads the web app headless and fails on console errors (T3).
 - **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
 - **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
   out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
