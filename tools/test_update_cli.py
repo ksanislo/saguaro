@@ -507,6 +507,56 @@ class CheckoutRef(unittest.TestCase):
                 SG.checkout_ref(None)
         self.assertIn("changed by hand", f.call_args.args[0])
 
+    def work_and_clone(self):
+        """A clone of a repo whose origin can move ahead of it: work/ is origin, clone/ the install."""
+        work = self.tmp / "work"
+        sh(self.tmp, "init", "work")
+        (work / "VERSION").write_text("1.0.0\n")
+        sh(work, "add", "VERSION")
+        sh(work, "commit", "-m", "1.0.0")
+        sh(self.tmp, "clone", str(work.resolve()), "clone")
+        return work, self.tmp / "clone"
+
+    def test_a_local_branch_moves_to_its_remote_tip(self):
+        """(H2: the normal state of a host that tracks a branch - git fetch updates the remote-tracking ref, never
+        the local branch, so a bare `git checkout <branch>` is a no-op: the run printed a version move and rebuilt
+        engines from the old source, silently.  The branch moves to origin's tip now.)"""
+        work, prod = self.work_and_clone()
+        (work / "VERSION").write_text("1.0.1\n")
+        sh(work, "commit", "-am", "1.0.1")                  # (origin moves ahead of the clone's local main)
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("main")
+        self.assertEqual(ref, "main")
+        tip = subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"],
+                             capture_output=True, text=True).stdout.strip()
+        at = subprocess.run(["git", "-C", str(prod), "rev-parse", "HEAD"],
+                            capture_output=True, text=True).stdout.strip()
+        self.assertEqual(at, tip)                           # (HEAD ends at origin's tip, not where it sat)
+        self.assertEqual((prod / "VERSION").read_text().strip(), "1.0.1")
+
+    def test_a_local_branch_with_commits_of_its_own_is_refused_not_left_silently(self):
+        """(H2's other half: the branch cannot fast-forward - local commits and origin's moved apart.  The old
+        code left HEAD where it was with a success exit; now the run refuses, as the dashboard's Update does.)"""
+        work, prod = self.work_and_clone()
+        (work / "VERSION").write_text("1.0.1\n")
+        sh(work, "commit", "-am", "1.0.1")
+        (prod / "VERSION").write_text("mine\n")
+        sh(prod, "commit", "-am", "mine")
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"), \
+                patch.object(SG, "fail", side_effect=SystemExit) as f:
+            with self.assertRaises(SystemExit):
+                SG.checkout_ref("main")
+        self.assertIn("can't move straight", f.call_args.args[0])
+
+    def test_a_branch_only_here_stays_where_it_is(self):
+        """(A local branch origin does not know has nothing to move to: checked out as before, no refusal.)"""
+        _, prod = self.work_and_clone()
+        sh(prod, "checkout", "-q", "-b", "topic")
+        with patch.object(SG, "ROOT", prod), patch.object(SG, "say"), patch.object(SG, "ok"):
+            ref = SG.checkout_ref("topic")
+        self.assertEqual(ref, "topic")
+        self.assertEqual(head(prod), head(self.tmp / "work"))
+
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
 class LatestReleaseTag(unittest.TestCase):

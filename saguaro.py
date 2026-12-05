@@ -3562,6 +3562,16 @@ def checkout_ref(ref: str | None) -> str:
     if r.returncode:
         fail(f"could not check out {ref}: {_git_last(r.stderr)}", f"check the ref (a tag, branch or commit) and run "
              f"{ME} --update --ref <ref> again")
+    # (H2: fetch moves the remote-tracking refs, never a local branch: a host that tracks the branch checked out
+    #  its own old branch, a no-op, and the run printed a version move and rebuilt engines from the old source,
+    #  silently.  The branch moves to origin's tip now; when it cannot fast-forward the run refuses, as the
+    #  dashboard's Update does (serve/update.py's _update).)
+    if origin and _git(ROOT, "symbolic-ref", "--short", "-q", "HEAD").stdout.strip() == ref:
+        if _git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/remotes/origin/{ref}").returncode == 0:
+            r = _git(ROOT, "merge", "--ff-only", f"refs/remotes/origin/{ref}")
+            if r.returncode:
+                fail(f"this folder can't move straight to {ref}'s tip ({_git_last(r.stderr)}); update it by hand: "
+                     "git pull", f"reconcile the folder with origin/{ref}, then run {ME} --update --ref {ref} again")
     after = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
     ok(f"Saguaro {before} -> {after} ({ref}); VERSION {installed_version(ROOT) or '?'}")
     return ref
