@@ -97,9 +97,10 @@ def arch_list(a) -> list:
 
 def build_dir_of(a) -> Path:
     """<build dir> as given - and never the setup's build/: that one is the setup's, with its stamp and its
-    engine (select_build_backend may have moved BUILD to build-hip; both are out of a dev tool's reach)."""
+    engine (select_build_backend moves BUILD to build-hip / build-metal / build-sycl; all four are out of a dev
+    tool's reach - compared against the folders' names, not BUILD, which this tool itself reassigns)."""
     bdir = Path(a.build_dir)
-    for live in (SG.BUILD, SG.ROOT / "build-hip", SG.ROOT / "build-metal", SG.ROOT / "build-sycl"):
+    for live in (SG.ROOT / "build", SG.ROOT / "build-hip", SG.ROOT / "build-metal", SG.ROOT / "build-sycl"):
         try:
             if bdir.resolve() == live.resolve():
                 fail(f"{bdir} is one of the setup's build folders - the setup owns it (its stamp, its engine); "
@@ -189,10 +190,11 @@ def main(argv=None) -> int:
     if a.backend == "metal" and a.vision:
         say("  --vision: Metal has no picture reader for QFN here - skipped")
         a.vision = False
+    bdir = build_dir_of(a)                  # (never the setup's build folders: first, before anything else)
     if a.backend == "cuda" and not a.show:
-        a.toolchain = resolve_cuda(a)      # (the toolkit's refusal - CUDA 13 and Pascal / Volta - comes before
-                                           #  the llama.cpp guard and any build folder, as build.sh's did)
-    bdir, llama = build_dir_of(a), llama_dir(a)
+        a.toolchain = resolve_cuda(a)       # (the toolkit's refusal - CUDA 13 and Pascal / Volta - comes before
+                                            #  the llama.cpp guard, as tools/qfn/build.sh's did)
+    llama = llama_dir(a)
     if a.show:
         SG.cmake_steps = show_steps          # (the lines, then Printed: nothing runs, no compiler, no GPU)
         SG.pick_cmake = lambda: "cmake"      # (--print on a PC without cmake: the lines are all there is)
