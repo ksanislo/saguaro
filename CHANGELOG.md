@@ -95,6 +95,15 @@ Checked as prerelease v1.2.17-rc1, a stock install on every test host: Mac M2 Ma
 
 Based on Project Maya v1.1.90 (as 1.2.16).
 
+- **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
+  `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
+  model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
+  installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
+  switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
+  installed model has is a 404 naming the loaded model. Every refusal logs one line naming the caller. The run config's
+  `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
+  `/v1/models`; the reply's `"model"` field is always the model that answered.
+
 ### Saguaro 1.2.16 (2026-12-04)
 
 Qwen4 on several GPUs keeps every conversation writing while a long prompt is read, and reads stop stalling under many chats.

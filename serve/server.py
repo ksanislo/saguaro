@@ -1218,7 +1218,11 @@ def load_by_name_setting(cfg: dict | None, env=None) -> bool:
     Models page's Switch and llama.cpp's /models/load do, so a client that sends a model id (opencode, Hermes) gets
     that model, like llama-swap.  OFF unless the run config has "load_by_name": true or SAGUARO_LOAD_BY_NAME says
     1 / on / true / yes (the environment, when set, wins over the config), and it needs model management on
-    (`model_management_setting`): the switch is model management's own."""
+    (`model_management_setting`): the switch is model management's own.  F11: the request's "model" is checked on
+    every answer path whatever this says - a request naming another model is never answered by the loaded one -
+    and this setting is the chat routes' half of it: on, a name for another installed model switches; off, the
+    request is refused with a 409 naming the loaded model (the Ollama /api and /models/load keep switching as
+    they always did)."""
     on = ("1", "on", "true", "yes")
     env = os.environ if env is None else env
     v = env.get("SAGUARO_LOAD_BY_NAME")
@@ -3661,6 +3665,8 @@ class Service:
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
                  fit_max_tokens: bool = False):
         self.engine, self.tok, self.template, self.model, self.vision = engine, tokenizer, template, model_name, vision
+        self.aliases: list[str] = []                  # F11 (QFN #297's, on the one shared server): other names this
+        #                                             #  model answers to (the run config's `aliases`), see set_aliases
         self.fit_max_tokens = fit_max_tokens          # --fit-max-tokens: clamp the output cap instead of 400
         self.sampling_defaults = dict(sampling_defaults or {})   # the run config's `sampling` block
         self.default_effort = None                    # the run config's `reasoning_effort`: a request without one
@@ -4535,6 +4541,26 @@ class Service:
     def models_root(self) -> Path:
         """Where the configs are: beside this server's own (saguaro.py's folder)."""
         return Path(self.config_path).parent if self.config_path else ROOT
+
+    def set_aliases(self, aliases) -> None:
+        """F11 (QFN #297's, on the one shared server): the run config's `aliases` - other names this model answers
+        to (a list of names, or one comma-separated string), like llama-server's --alias.  ValueError for anything
+        else; the model's own name is never among them (it is its served id already)."""
+        if aliases is None:
+            aliases = []
+        if isinstance(aliases, str):
+            aliases = aliases.split(",")
+        if not isinstance(aliases, list) or not all(isinstance(x, str) for x in aliases):
+            raise ValueError(f"aliases={aliases!r}: expected a list of model names")
+        names = []
+        for x in (x.strip() for x in aliases):
+            if x and x != self.model and x not in names:
+                names.append(x)
+        self.aliases = names
+
+    def model_names(self) -> list[str]:
+        """F11: the loaded model's own names - the id /v1/models serves and the config's aliases."""
+        return [self.model, *self.aliases]
 
     def models_info(self) -> dict:
         """The configs the setup wrote, the running one marked, each with its engine settings; whether a switch or a
@@ -8498,17 +8524,18 @@ def make_handler(svc: Service):
             except Exception:  # noqa: BLE001 - no body: the running model
                 body = {}
             name = (body or {}).get("model") or svc.model
-            if name != svc.model:
-                other = model_api.find_config(svc.models_root(), name)
-                run = next((m for m in svc.model_listing() if m["running"]), None)
-                if other is not None and run is not None and other.name == run["file"]:
-                    name = svc.model                      # (the running config by its own name: the model below)
-                elif op == "load" and other is not None:  # another installed model: the swap (a load on request)
-                    self._mapi_target(name, load=True)
-                    return
-                else:
-                    self._json(404, {"error": {"message": "model not found"}})
-                    return
+            # F11: one rule here too - the loaded model's own names (its id, an alias, its config's stem, its
+            # model_name) are the model below; a load naming another installed model is the swap (200 + loading,
+            # or a 409 saying why not); an unload or a load under any other name is a 404
+            kind, _hit, _run = self._model_names_check(str(name or "").strip())
+            if kind == "loaded":
+                name = svc.model                      # (the loaded model by its own name: the model below)
+            elif op == "load":                        # (another installed model: the swap, a load on request)
+                if not self._model_gate({"model": name}, "/models/load", plain=True, load=True):
+                    return                            # (the answer went out: the swap, or a 409 saying why not)
+            else:
+                self._json(404, {"error": {"message": "model not found"}})
+                return
             if op == "unload":
                 state = svc.unload()
                 if state == "busy":
@@ -8666,42 +8693,97 @@ def make_handler(svc: Service):
             self.end_headers()
             self.answer_started = True
 
-        def _mapi_target(self, name, load: bool = False) -> bool:
-            """The model a chat / generate names: True when it is the one running (or none named); otherwise the answer
-            is sent - 404, or the swap to that installed model (Saguaro starts again with it: a 503 + Retry-After says so).
-            `load` (the /models/load swap): the switch is what was asked for, so it answers 200 + loading instead of the
-            503 a chat gets (a chat's request cannot be served by the model that is starting)."""
-            run = next((m for m in svc.model_listing() if m["running"]), None)
-            if not name or run is None:
+        def _refuse_model(self, path, name, code, message, plain=False):
+            """F11: one log line per refusal - the path it came by, the name the request gave, the code and the
+            reason, and who asked (as a switch's line does) - then the refusal itself, in the API's own error
+            shape (the Ollama /api's plain {"error": ...}, the chat routes' {"error": {type, message}}).  False:
+            the answer is sent and the request goes no further - it is never answered by the loaded model."""
+            print(f'[saguaro] model refusal: {path}: "{name}" -> {code} ({self._who()}): {message}', flush=True)
+            self._json(code, {"error": message} if plain
+                       else {"error": {"type": "invalid_request_error", "message": message}})
+            return False
+
+        def _model_names_check(self, name):
+            """F11: a request's model name against the loaded model and the installed models (the configs beside
+            this server): (kind, hit, running) - kind "loaded" when the name is one of the loaded model's own (its
+            served id /v1/models shows, the config's aliases, its config's stem and the model's own name -
+            case-insensitive, with ":latest" / ".json" / the leading family name tolerated, as the listings show
+            them; `hit` then its listing row, None when no config of it is listed), "other" for another installed
+            model (`hit` its row), "unknown" for a name no installed model has.  An empty name is "loaded": no
+            model named, the loaded model answers those."""
+            if not name:
+                return "loaded", None, None
+            if model_api.name_key(name) in {model_api.name_key(n) for n in svc.model_names()}:
+                return "loaded", None, None                    # (the loaded model's served id or an alias)
+            entries = svc.model_listing()
+            run = next((m for m in entries if m["running"]), None)
+            hit = model_api.match_name(name, entries)
+            if hit is not None and run is not None and hit["file"] == run["file"]:
+                return "loaded", hit, run                    # (the loaded model by its config's stem or model_name)
+            return ("other", hit, run) if hit is not None else ("unknown", None, run)
+
+        def _model_gate(self, req, path, plain=False, load=False) -> bool:
+            """F11 - a request naming another model is never answered by the loaded one (the 12-04 fault: an
+            agent's requests for Qwen4-35B-A3B-UD-Q4_K_XL answered by Qwen3.8-Flash-Next for half an hour,
+            silently).  True: the loaded model answers - no model named, or the name is one of its own
+            (_model_names_check).  False: the answer is sent - a name no installed model has: a 404 naming the
+            loaded model; another installed model: the switch (the chat routes under "load_by_name", the Ollama
+            /api and /models/load as ever), or a 409 naming the loaded model when this server may not switch
+            (pinned, under a supervisor that owns switching, load-by-name off, or not started by saguaro.sh).
+            Every refusal logs one line, as a switch does.  `plain`: the Ollama /api's error shapes; `load`
+            (/models/load): the switch is what was asked for, so it answers 200 + loading instead of the 503 a
+            chat gets (a chat's request cannot be served by the model that is starting)."""
+            asked = (req or {}).get("model")
+            name = asked.strip() if isinstance(asked, str) else ""
+            kind, hit, run = self._model_names_check(name)
+            if kind == "loaded":
                 return True
-            p = model_api.find_config(svc.models_root(), name)
-            if p is None:
-                self._json(404, {"error": f"model '{name}' not found, try pulling it first"})
-                return False
-            if p.name == run["file"]:
-                return True
+            if kind == "unknown":
+                return self._refuse_model(
+                    path, name, 404,
+                    (f"model '{name}' not found, try pulling it first - this server runs {svc.model}" if plain else
+                     f"model '{name}' not found: no installed model has that name - this server runs {svc.model} "
+                     f"(loaded) and answers requests for it alone"), plain)
+            # another installed model: the switch, or the 409 that says why this server cannot - every one naming
+            # the loaded model (F11), and every refusal one log line
+            loaded = run["file"] if run else svc.model
             if getattr(svc, "pin_model", False):
-                self._json(409, {"error": f"{p.name} is installed, but this server is pinned to {run['file']}: a "
+                return self._refuse_model(path, name, 409,
+                                          f"{hit['file']} is installed, but this server is pinned to {loaded}: a "
                                           "request cannot switch the model (the Models page's Switch still works; "
-                                          'remove "pin_model": true, or pass no --pin-model, to let requests switch)'})
-                return False
+                                          'remove "pin_model": true, or pass no --pin-model, to let requests '
+                                          "switch)", plain)
+            if svc.supervisor:
+                return self._refuse_model(path, name, 409,
+                                          f"this server runs under {svc.supervisor}, which owns the model "
+                                          f"switches: {hit['file']} is installed, but this server stays on "
+                                          f"{svc.model} (loaded) - ask {svc.supervisor} for {hit['file']}, or "
+                                          "send a request for the loaded model", plain)
+            if not plain and not getattr(svc, "load_by_name", False):
+                return self._refuse_model(path, name, 409,
+                                          f"{hit['file']} is installed, but this server does not switch models by "
+                                          f"request (load-by-name is off): it runs {svc.model} (loaded) and "
+                                          'answers requests for it alone - turn "load_by_name": true on to switch '
+                                          "by name", plain)
             if not self._mapi_gate(manage=True):
                 return False
             if not getattr(svc, "model_restart", None):
                 if not os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
-                    self._json(409, {"error": f"{p.name} is installed, but this server was not started by saguaro.sh or "
-                                              "START-SAGUARO.bat, so it cannot switch models itself: start it with that model"})
-                    return False
+                    return self._refuse_model(path, name, 409,
+                                              f"{hit['file']} is installed, but this server was not started by "
+                                              "saguaro.sh or START-SAGUARO.bat, so it cannot switch models itself "
+                                              f"(it runs {svc.model}): start it with that model", plain)
                 try:
-                    svc.switch_model(p.name)
-                    self._switch_log("Models page" if load else "Ollama /api", name, p.name)
+                    svc.switch_model(hit["file"])
                 except ValueError as e:
-                    self._json(409, {"error": str(e)})
-                    return False
-            loading = model_api.public_name(p) + ":latest"
+                    return self._refuse_model(path, name, 409, str(e), plain)
+                self._switch_log("Models page" if load else ("Ollama /api" if plain else "OpenAI load-by-name"),
+                                 name, hit["file"])
+            loading = model_api.public_name(Path(hit["file"])) + ":latest"
+            shown = model_api.public_name(Path(hit["file"]))
             if load:    # /models/load asked for the swap: the switch started, so answer 200 (no Retry-After)
                 body = json.dumps({"success": True, "loading": True, "model": loading,
-                                   "message": f"loading model {model_api.public_name(p)}: Saguaro starts again "
+                                   "message": f"loading model {shown}: Saguaro starts again "
                                               "with it (a big model takes minutes); GET /api/ps shows when it is "
                                               "loaded"}).encode()
                 self.send_response(200)
@@ -8710,60 +8792,16 @@ def make_handler(svc: Service):
                 self.end_headers()
                 self.wfile.write(body)
                 return False
-            body = json.dumps({"error": f"loading model {model_api.public_name(p)}: Saguaro starts again with it (a big model "
-                                        "takes minutes); retry this request, GET /api/ps shows when it is loaded",
-                               "loading": loading}).encode()
-            self.send_response(503)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Retry-After", "30")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-            return False
-
-        def _load_by_name(self, req) -> bool:
-            """load by name, for the chat routes that otherwise answer with whatever is loaded: True - the loaded
-            model answers (the setting is off, no model named, the loaded model's own name, or a name that is no
-            installed model, as today).  False - the answer is sent: the request named another installed model,
-            the switch started the way /models/load starts it, and the request is held no further - the switch ends
-            this process (saguaro.py starts the named config again on this port), so the connection cannot outlive
-            it: a 503 with Retry-After says to retry once the new model is up.  A request still running on the
-            current model is never cut short: like every restart, the switch waits for the FIFO to empty."""
-            name = str((req or {}).get("model") or "").strip()
-            if not name or not getattr(svc, "load_by_name", False):
-                return True
-            if model_api.name_key(name) == model_api.name_key(svc.model):
-                return True                                # (the loaded model's own /v1/models id)
-            entries = svc.model_listing()
-            hit = model_api.match_name(name, entries)
-            run = next((m for m in entries if m["running"]), None)
-            if hit is None or run is None or hit["file"] == run["file"]:
-                return True                                # (unknown name, or the loaded model by another name)
-            if getattr(svc, "pin_model", False):
-                self._json(409, {"error": {"type": "invalid_request_error", "message":
-                                           f"{hit['file']} is installed, but this server is pinned to {run['file']}: "
-                                           "a request cannot switch the model (the Models page's Switch still works; "
-                                           'remove "pin_model": true, or pass no --pin-model, to let requests switch)'}})
-                return False
-            if not self._mapi_gate(manage=True):
-                return False
-            if not getattr(svc, "model_restart", None):
-                if not os.environ.get("SAGUARO_RESTART_ON_UPDATE"):
-                    self._json(409, {"error": {"type": "invalid_request_error", "message":
-                                               f"{hit['file']} is installed, but this server was not started by "
-                                               "saguaro.sh or START-SAGUARO.bat, so it cannot switch models itself: "
-                                               "start it with that model"}})
-                    return False
-                try:
-                    svc.switch_model(hit["file"])
-                except ValueError as e:
-                    self._json(409, {"error": {"type": "invalid_request_error", "message": str(e)}})
-                    return False
-                self._switch_log("OpenAI load-by-name", name, hit["file"])
-            body = json.dumps({"error": {"type": "overloaded_error", "message":
-                                         f"loading model {model_api.public_name(Path(hit['file']))}: Saguaro starts "
-                                         "again with it (a big model takes minutes); retry this request, GET "
-                                         "/v1/models shows when it is loaded"}}).encode()
+            if plain:
+                body = json.dumps({"error": f"loading model {shown}: Saguaro starts again with it (a big model "
+                                            "takes minutes); retry this request, GET /api/ps shows when it is "
+                                            "loaded",
+                                   "loading": loading}).encode()
+            else:
+                body = json.dumps({"error": {"type": "overloaded_error", "message":
+                                             f"loading model {shown}: Saguaro starts "
+                                             "again with it (a big model takes minutes); retry this request, GET "
+                                             "/v1/models shows when it is loaded"}}).encode()
             self.send_response(503)
             self.send_header("Content-Type", "application/json")
             self.send_header("Retry-After", "30")
@@ -8776,7 +8814,7 @@ def make_handler(svc: Service):
             """/api/chat and /api/generate through the same pipeline as /v1/chat/completions."""
             if not self._mapi_gate():
                 return
-            if not self._mapi_target(req.get("model")):
+            if not self._model_gate(req, f"/api/{kind}", plain=True):   # (F11: the one rule, in the /api's shapes)
                 return
             if kind == "chat":
                 check_messages(req)   # (the wrong shape: a ValueError, do_POST's 400)
@@ -9249,7 +9287,10 @@ def make_handler(svc: Service):
                                               ["text", "image", "video"] if isinstance(svc.vision, Vision) else
                                               ["text", "image"],
                                               "output_modalities": ["text"]}}
-                    self._json(200, {"object": "list", "data": [model] if loaded or svc.unloaded else []})
+                    if svc.aliases:                       # F11 (QFN #297): the aliases, each listed under its own
+                        model["aliases"] = list(svc.aliases)   # id - they are the loaded model's own names
+                    data = [model, *({**model, "id": x, "alias_of": svc.model} for x in svc.aliases)]
+                    self._json(200, {"object": "list", "data": data if loaded or svc.unloaded else []})
             elif path == "/props":
                 if self._authorized():
                     self._props()
@@ -9455,8 +9496,9 @@ def make_handler(svc: Service):
                     self.end_headers()
                     self.wfile.write(body)
                     return
-                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and not self._load_by_name(req):
-                    return                                 # (the answer went out: a switch started, or it said why not)
+                if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages") and not self._model_gate(req, path):
+                    return                                 # (F11: the answer went out - a switch started, or the
+                                                           #  refusal named the loaded model and said why)
                 if path in ("/v1/chat/completions", "/v1/responses", "/v1/messages"):
                     # (a list of messages of the wrong shape: a 400 in plain words before anything reads it)
                     check_messages(req, "input" if path == "/v1/responses" else "messages")
@@ -9491,8 +9533,8 @@ def make_handler(svc: Service):
 
         def _props(self):
             model = parse_qs(urlsplit(self.path).query).get("model", [svc.model])[0]
-            if model != svc.model:
-                self._json(404, {"error": {"message": "model not found"}})
+            if model_api.name_key(model) not in {model_api.name_key(n) for n in svc.model_names()}:
+                self._json(404, {"error": {"message": "model not found"}})   # (F11: the loaded model's own names)
                 return
             if hasattr(svc.engine, "alive") and not svc.engine.alive() and not svc.unloaded:
                 self._json(503, {"error": {"message": "the engine is not running"}})
@@ -11642,6 +11684,12 @@ def main() -> int:
     if svc.pin_model:                                             #  naming another model is refused; the page's Switch)
         print("[saguaro] model pinned: a request naming another installed model is refused (409); the Models page's "
               "Switch still works", flush=True)
+    try:
+        svc.set_aliases(cfg.get("aliases"))               # F11 (QFN #297): other names this model answers to -
+    except ValueError as e:                               #  the loaded model's own names, served by the gate
+        raise SystemExit(f"[saguaro] config: {e}")
+    if svc.aliases:
+        print("[saguaro] model aliases: " + ", ".join(svc.aliases), flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (SAGUARO_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[saguaro] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)
