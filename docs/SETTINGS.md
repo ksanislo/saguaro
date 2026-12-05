@@ -2334,6 +2334,14 @@ described in `docs/DIVERGENCE.md` items 14 and 4.
 | `SAGUARO_ARGMAX_ROWS_SM61` | off | a sm_6x card takes sm_8x's greedy row argmax in `sample_tokens` too (the pick over several blocks of one row, bitwise the one-block kernel's; the twin of `SAGUARO_ARGMAX_ROWS_SM70`, which does this for `major == 7`, and honoured for `major == 6` as that one is for `major == 7`). The token picked is the same, and the engine says `saguaro argmax-rows-sm61:` when it took effect |
 | `SAGUARO_SM61_Q8ROWS1` | off | sm_6x takes sm_86's dense Q8_0 GEMV rule of one row per block at `n_out >= 2048` (the twin of `SAGUARO_SM75_Q8ROWS1`; each row keeps its own partials and reduction, so every output is the same bits). It overlaps `SAGUARO_Q8_SM60=1`, which the setup writes for all-sm_6x PCs and which runs the packed Pascal kernel instead of these kernels: with the packed kernel on, this switch only covers the shapes it declines, so bench the two together. The engine says `saguaro q8rows1 sm61:` when it took effect |
 
+**Qwen engine: exact switches from upstream Strata 0.2.25.** Ported from Strata 0.2.25 (MIT) where upstream measured
+them on other cards; each gives bitwise the same values as the path it replaces, and each is OFF by default here until a
+card A/B on our cards decides (`tools/card_tests/strata0225_ab.sh`).
+
+| Variable | Default | What it does |
+|---|---|---|
+| `SAGUARO_SMALL_UNR` | off | a bit mask: `1` the BF16 router-shaped read (2560 inputs, 256 threads) with constant trip counts, `2` the GatedDeltaNet a/b projection (2560 inputs) with a constant trip count, `3` both - the same FMAs in the same order, so the loads of several passes are in flight together. `SAGUARO_MMVF_CHECK=1` (diagnostic, with the `1` bit set) also runs the plain loop and prints at exit how many accumulators differed (must be 0). Upstream's Volta / gfx11 default |
+
 **Engine arguments.** in the config's `"args"`; the setup writes what fits this PC and a setup again keeps what the
 config already has. A flag the server sets itself (`--serve`, `--gpu`, `--batch` from `"parallel"`, `--layer-split` from
 `"layer_split"`) is named here too, since the config can carry it by hand.

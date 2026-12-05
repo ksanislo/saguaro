@@ -8,7 +8,7 @@ and the memory split (VRAM in use, the engine's RSS, its RAM-tier and GPU-cache 
     tools/qfn/speed.py --config CFG.json --set tools/qfn/kl-set.json --out sweep.json [--depths 1024,8192,32768]
                        [--decode 256] [--repeat 2]
 """
-import argparse, json, os, pathlib, re, subprocess, sys, threading, queue, time
+import argparse, hashlib, json, os, pathlib, re, subprocess, sys, threading, queue, time
 
 IM_START = 248045
 
@@ -95,12 +95,14 @@ def main():
         p.stdin.write(f"GEN {n} " + ",".join(map(str, ids)) + "\n")
         p.stdin.flush()
         first, toks, done = None, 0, None
+        out_ids = []
         while True:
             t, l = line()
             if l is None:
                 raise SystemExit(f"the engine stopped; see {log.name}")
             if l.startswith("T "):
                 toks += 1
+                out_ids.append(l.split()[1] if len(l.split()) > 1 else "")
                 first = first or t
             elif l.startswith(("DONE", "ERR")):
                 done = l.strip()
@@ -109,7 +111,8 @@ def main():
         rb1 = proc_field(p.pid, "io", "read_bytes:")
         f = done.split()
         r = {"prompt": len(ids), "generated": toks, "ttft_s": round((first or te) - ts, 2), "wall_s": round(te - ts, 2),
-             "done": done, "disk_read_mb": round((rb1 - rb0) / 1e6, 1)}
+             "done": done, "disk_read_mb": round((rb1 - rb0) / 1e6, 1),
+             "ids_sha1": hashlib.sha1(",".join(out_ids).encode()).hexdigest()[:12]}   # the greedy answer's identity
         if f[0] == "DONE" and len(f) >= 14:
             pm, dm = float(f[3]), float(f[4])
             r.update(prompt_ms=pm, decode_ms=dm, finish=f[5], drafts=(int(f[6]), int(f[7])), reused=int(f[8]),

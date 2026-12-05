@@ -4,6 +4,7 @@
 #include "strata/kernels/pdl.hpp"
 
 #include <cuda_runtime.h>
+#include <cstdio>
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
@@ -43,9 +44,21 @@ __device__ __forceinline__ float mmvf_warp_sum(float value) {
     return value;
 }
 
+// SAGUARO_MMVF_CHECK=1 (diagnostic, with SAGUARO_SMALL_UNR bit 0): the constant-trip path also runs the plain loop with
+// volatile loads and compares each thread's accumulator bit for bit: g_mmvf_chk[0] checks, [1] differing, [2..6] the first
+// one's block / thread / n_in / both values.  (Strata 0.2.25, MIT, Copyright (c) 2026 Niko1221 and the Strata contributors.)
+__device__ unsigned long long g_mmvf_chk[8];
+__device__ __forceinline__ void mmvf_chk_note(float a, float b, int blk, int t, int n_in) {
+    atomicAdd(&g_mmvf_chk[0], 1ull);
+    if (__float_as_uint(a) != __float_as_uint(b)) {
+        if (atomicAdd(&g_mmvf_chk[1], 1ull) == 0ull) { g_mmvf_chk[2] = (unsigned long long) blk; g_mmvf_chk[3] = (unsigned long long) t; g_mmvf_chk[4] = (unsigned long long) n_in;
+                                                       g_mmvf_chk[5] = __float_as_uint(a); g_mmvf_chk[6] = __float_as_uint(b); }
+    }
+}
+
 template <int BLOCK_SIZE>
 __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w,
-                                    float* __restrict__ y, int n_in) {
+                                    float* __restrict__ y, int n_in, int fast) {
     const int t = threadIdx.x;
     const uint16_t* row = w + (size_t) blockIdx.x * n_in;
     const uint32_t* weights2 = reinterpret_cast<const uint32_t*>(row);
@@ -54,6 +67,31 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
     if (t < 32) partials[t] = 0.0f;
     __syncthreads();
     float acc = 0.0f;
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
+        // SAGUARO_SMALL_UNR bit 0 (Strata 0.2.25's STRATA_SMALL_UNR): the router-shaped read, five passes of one weight
+        // pair each (all in range) with a constant trip count, so the five passes' loads are in flight together.
+        // The same FMAs in the same order: bitwise the loop below.
+        uint32_t wv[5];
+        float2 xv[5];
+#pragma unroll
+        for (int qq = 0; qq < 5; ++qq) { wv[qq] = weights2[t + qq * BLOCK_SIZE]; xv[qq] = inputs2[t + qq * BLOCK_SIZE]; }
+#pragma unroll
+        for (int qq = 0; qq < 5; ++qq) {
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) wv[qq]), xv[qq].x, acc);
+            acc = __fmaf_rn(f32_from_bf16((uint16_t) (wv[qq] >> 16)), xv[qq].y, acc);
+        }
+        if (fast == 2) {
+            float acc2 = 0.0f;
+            for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+                const uint32_t weight = *(const volatile uint32_t*) (weights2 + pair);
+                const volatile float* ip = reinterpret_cast<const volatile float*>(inputs2 + pair);
+                const float2 input = make_float2(ip[0], ip[1]);
+                acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
+                acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
+            }
+            mmvf_chk_note(acc, acc2, (int) blockIdx.x, t, n_in);
+        }
+    } else
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
         const uint32_t weight = weights2[pair];
         const float2 input = inputs2[pair];
@@ -76,7 +114,7 @@ __global__ void bf16_f32_mmvf_kernel(const float* __restrict__ x, const uint16_t
 // and block reductions), so each output is bit-identical to a bf16_f32_mmvf_kernel launch of its own.
 template <int BLOCK_SIZE, int NT, bool EXACT_T = true>
 __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const uint16_t* __restrict__ w,
-                                          float* y_, int64_t ldy, int n_in, int n_tok) {
+                                          float* y_, int64_t ldy, int n_in, int n_tok, int fast) {
     const float* STRATA_PDL_RESTRICT x = x_;   // __restrict__ below sm_70 only (pdl.hpp, #1469)
     float* STRATA_PDL_RESTRICT y = y_;
     const int t = threadIdx.x;
@@ -100,6 +138,47 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
         wpre[q] = pair < n_in / 2 ? __ldg(weights2 + pair) : 0u;
     }
     pdl_wait();
+    if (BLOCK_SIZE == 256 && fast != 0 && n_in == 2560) {
+        // SAGUARO_SMALL_UNR bit 0: the router-shaped read (2560 inputs, 256 threads: five passes of one weight pair each,
+        // all in range) with constant trip counts, so every pass's activation loads are in flight together.  The same
+        // FMAs in the same order (pass ascending, w0 then w1): bitwise the loop below.
+        float2 xin[NT][5];
+#pragma unroll
+        for (int qq = 0; qq < 5; ++qq)
+#pragma unroll
+            for (int k = 0; k < NT; ++k)
+                if (EXACT_T || k < n_tok) xin[k][qq] = __ldg(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + (t + qq * BLOCK_SIZE));
+#pragma unroll
+        for (int qq = 0; qq < 5; ++qq) {
+            uint32_t weight;
+            if constexpr (PRE >= 5) weight = wpre[qq];
+            else weight = __ldg(weights2 + t + qq * BLOCK_SIZE);
+            const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    acc[k] = __fmaf_rn(w0, xin[k][qq].x, acc[k]);
+                    acc[k] = __fmaf_rn(w1, xin[k][qq].y, acc[k]);
+                }
+            }
+        }
+        if (fast == 2) {
+#pragma unroll
+            for (int k = 0; k < NT; ++k) {
+                if (EXACT_T || k < n_tok) {
+                    float acc2 = 0.0f;
+                    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+                        const uint32_t weight = *(const volatile uint32_t*) (weights2 + pair);
+                        const volatile float* ip = reinterpret_cast<const volatile float*>(reinterpret_cast<const float2*>(x + (size_t) k * ldx) + pair);
+                        const float2 input = make_float2(ip[0], ip[1]);
+                        acc2 = __fmaf_rn(f32_from_bf16((uint16_t) weight), input.x, acc2);
+                        acc2 = __fmaf_rn(f32_from_bf16((uint16_t) (weight >> 16)), input.y, acc2);
+                    }
+                    mmvf_chk_note(acc[k], acc2, (int) blockIdx.x, t, n_in);
+                }
+            }
+        }
+    } else {
     int q = 0;
     for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE, ++q) {
         const uint32_t weight = q < PRE ? wpre[q] : __ldg(weights2 + pair);
@@ -112,6 +191,7 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* x_, int64_t ldx, const u
                 acc[k] = __fmaf_rn(w1, input.y, acc[k]);
             }
         }
+    }
     }
 #pragma unroll
     for (int k = 0; k < NT; ++k)
@@ -251,6 +331,25 @@ void launch_rows(const float* x, int64_t ldx, const uint16_t* w, float* y, int64
     else bf16_f32_mmvf_rows_kernel<B, 8, RPB><<<nb, B, 0, st>>>(x, ldx, w, y, ldy, n_in, n_out, n_tok);
 }
 
+void mmvf_chk_report() {
+    unsigned long long h[8] = {};
+    if (cudaMemcpyFromSymbol(h, g_mmvf_chk, sizeof(h)) != cudaSuccess) return;
+    std::fprintf(stderr, "saguaro mmvf check: %llu accumulators compared, %llu differ; first: block %llu thread %llu n_in %llu fast %08llx plain %08llx\n",
+                 h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+}
+// SAGUARO_SMALL_UNR (bit 0 here, bit 1 the GDN a/b projection in verify_kernels.cu): off unless set; 2 = check mode
+// under SAGUARO_MMVF_CHECK=1
+int mmvf_fast() {
+    static const int f = [] {
+        const char* e = std::getenv("SAGUARO_SMALL_UNR");
+        const int b = e != nullptr ? (std::atoi(e) & 1) : 0;
+        if (b == 0) return 0;
+        const char* c = std::getenv("SAGUARO_MMVF_CHECK");
+        if (c != nullptr && c[0] == '1') { std::atexit(mmvf_chk_report); return 2; }
+        return 1;
+    }();
+    return f;
+}
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
     int64_t best_iterations = (n_in + 63) / 64;
@@ -319,13 +418,13 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
     }
 #define STRATA_MMVF_M(N) case N: \
     switch (n_tok) { \
-        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
-        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok); break; \
+        case 1: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 1, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 2: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 2, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 3: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 3, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 4: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 4, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 5: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 5, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        case 6: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 6, true>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
+        default: launch_pdl(bf16_f32_mmvf_multi_kernel<N, 8, false>, dim3((unsigned) n_out), dim3(N), 0, st, x, ldx, w, y, ldy, (int) n_in, n_tok, mmvf_fast()); break; \
     } break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
@@ -349,7 +448,7 @@ void bf16_gemv_fp32_mmvf(const float* x, const uint16_t* w, float* y,
         throw std::invalid_argument("bf16_gemv_fp32_mmvf: null or misaligned pointer");
     const cudaStream_t st = (cudaStream_t) stream;
 #define STRATA_MMVF_CASE(N) case N: \
-    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in); break
+    bf16_f32_mmvf_kernel<N><<<(unsigned) n_out, N, 0, st>>>(x, w, y, (int) n_in, mmvf_fast()); break
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_CASE(32);
         STRATA_MMVF_CASE(64);

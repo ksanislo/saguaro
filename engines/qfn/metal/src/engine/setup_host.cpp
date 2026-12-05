@@ -157,4 +157,6 @@ void native_q6_k_unpack(const void*) {}   // nothing packed on Metal
 namespace strata::prefill {
 Gemm::~Gemm() {}   // nothing created on Metal (no prompt GEMMs yet)
 bool prompt_f16() { return false; }   // the CUDA/HIP prompt path's FP16 image mode: not used on Metal
+bool gemm_dequant_side() { return false; }   // SAGUARO_DEQUANT_SIDE is CUDA only: the serial form, no second scratch
+bool Gemm::set_dequant_side(uint16_t* scratch2, std::string&) { return scratch2 == nullptr; }
 }  // namespace strata::prefill
