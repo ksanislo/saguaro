@@ -38,8 +38,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
   installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
   switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
-  installed model has is a 404 naming the loaded model (under llama-swap it is llama-swap's own id or alias for this model,
-  and answered). Every refusal logs one line naming the caller. The run config's
+  installed model has is answered by the loaded model, supervised or not - Claude Code, OpenAI SDK tools and agents send
+  their own names (`claude-...`, `gpt-4o`, `default`; under llama-swap, its own id or alias), so they work with any model
+  name - and logs one line per distinct name (`model 'X' is not installed here: answered by <loaded>`); `/models/load` of
+  such a name is a 404. Every refusal logs one line naming the caller. The run config's
   `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
   `/v1/models`; the reply's `"model"` field is always the model that answered.
 - **Returning conversations restore together (F10):** several conversations coming back at once are read from the session

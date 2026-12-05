@@ -3823,6 +3823,7 @@ class Service:
         self.model_quant = None                          #   ("Qwen3.8 Flash Next") and its files' name as named
         #                                                  ("Q8_0"); None: this server does not say (the page's old text)
         self.supervisor = None                           # (llama-swap: it owns starts, stops, switches and configs)
+        self.unknown_names = set()                       # (F11: model names no installed model has, logged once each)
         self.engine_stale = None                         # (a git pull since the build: the engine does not match
                                                          #  this version's source - /health and About say so; a
                                                          #  supervised start never compiles, it only warns)
@@ -8780,10 +8781,12 @@ def make_handler(svc: Service):
             """F11 - a request naming another model is never answered by the loaded one (the 12-04 fault: an
             agent's requests for Qwen4-35B-A3B-UD-Q4_K_XL answered by Qwen3.8-Flash-Next for half an hour,
             silently).  True: the loaded model answers - no model named, or the name is one of its own
-            (_model_names_check).  False: the answer is sent - a name no installed model has: a 404 naming the
-            loaded model; another installed model: the switch (the chat routes under "load_by_name", the Ollama
-            /api and /models/load as ever), or a 409 naming the loaded model when this server may not switch
-            (pinned, under a supervisor that owns switching, load-by-name off, or not started by saguaro.sh).
+            (_model_names_check), or a name no installed model has (a client's own name: "claude-...", "gpt-4o";
+            logged once per distinct name).  False: the answer is sent - /models/load of a name no installed model
+            has: a 404 naming the loaded model; another installed model: the switch (the chat routes under
+            "load_by_name", the Ollama /api and /models/load as ever), or a 409 naming the loaded model when this
+            server may not switch (pinned, under a supervisor that owns switching, load-by-name off, or not started
+            by saguaro.sh).
             Every refusal logs one line, as a switch does.  `plain`: the Ollama /api's error shapes; `load`
             (/models/load): the switch is what was asked for, so it answers 200 + loading instead of the 503 a
             chat gets (a chat's request cannot be served by the model that is starting)."""
@@ -8792,17 +8795,24 @@ def make_handler(svc: Service):
             kind, hit, run = self._model_names_check(name)
             if kind == "loaded":
                 return True
-            if kind == "unknown" and svc.supervisor and not load:
-                # under a supervisor (llama-swap) the request was routed here by the supervisor's own id or alias
-                # for this model ("qwen4-35b-a3b", "qwen4:35b" - names no config here has): the loaded model is
-                # the one it asked for
+            if kind == "unknown" and not load:
+                # a name no installed model has is answered by the loaded model, supervised or not: clients send
+                # their own names (Claude Code "claude-...", OpenAI tools "gpt-4o", "default"), and under llama-swap
+                # it is llama-swap's own id or alias for this model.  One log line per distinct name.
+                key = model_api.name_key(name)
+                with svc.status_lock:
+                    first = key not in svc.unknown_names and len(svc.unknown_names) < 1024   # (bounded: no log flood)
+                    if first:
+                        svc.unknown_names.add(key)
+                if first:
+                    print(f"[saguaro] model '{name}' is not installed here: answered by {svc.model} "
+                          f"({path}, {self._who()})", flush=True)
                 return True
-            if kind == "unknown":
+            if kind == "unknown":                       # (/models/load: nothing installed to load by that name)
                 return self._refuse_model(
                     path, name, 404,
-                    (f"model '{name}' not found, try pulling it first - this server runs {svc.model}" if plain else
-                     f"model '{name}' not found: no installed model has that name - this server runs {svc.model} "
-                     f"(loaded) and answers requests for it alone"), plain, llamacpp=load)
+                    f"model '{name}' not found: no installed model has that name - this server runs {svc.model} "
+                    f"(loaded)", plain, llamacpp=True)
             # another installed model: the switch, or the 409 that says why this server cannot - every one naming
             # the loaded model (F11), and every refusal one log line
             loaded = run["file"] if run else svc.model

@@ -16,7 +16,8 @@ Back to the [README](../README.md).
   OpenRouter's public list - that sends nothing about you - or set any price of your own
   ([SETTINGS.md](SETTINGS.md#live-api-prices-live_prices-saguaro_live_prices---off-by-default)).
 - **Your apps and coding agents:** an OpenAI-compatible API at `http://127.0.0.1:8080/v1`, and Anthropic's at
-  `http://127.0.0.1:8080/v1/messages` (Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`). Tool calls are
+  `http://127.0.0.1:8080/v1/messages` (Claude Code: `ANTHROPIC_BASE_URL=http://127.0.0.1:8080`; any model name a client sends that no installed model
+  has - `claude-...`, `gpt-4o` - is answered by the loaded model). Tool calls are
   streamed as the model writes them, and a long prompt's reading progress too when a request asks for it
   (`"return_progress": true`). A web page served from another address can call it too once you allow its address
   (`"cors_origins"`, [SETUP.md](SETUP.md#web-pages-on-another-address)). Every route, field and answer code:
@@ -78,8 +79,11 @@ are stored only when the request says `"store": true`.
 and the Ollama `/api/chat` / `/api/generate`: the loaded model's own names are answered - its `/v1/models` id, its
 config's stem, the model's name, an `"aliases"` one; a name for another installed model switches the server with
 `load_by_name` on and is a 409 naming the loaded model with it off, pinned, or under a supervisor that owns the
-switches; a name no installed model has is a 404 naming the loaded model (under a supervisor such as llama-swap it
-is the supervisor's own id or alias for this model, and answered) - a request is never answered by the wrong model, and every refusal logs one line naming the caller), `messages`
+switches; a name no installed model has is answered by the loaded model, supervised or not - so Claude Code, the
+OpenAI SDKs and other tools can point at this server with whatever model name they send (`claude-...`, `gpt-4o`,
+`default`; under llama-swap, its own id or alias for this model), each such name logged once (`[saguaro] model 'X' is
+not installed here: answered by <loaded>`); the reply's `"model"` is always the model that answered - an installed
+model is never answered by another, and every refusal logs one line naming the caller), `messages`
 (`system` / `developer` / `user` / `assistant` / `tool`; content a string or parts - text plus `image_url`,
 `input_image` or `video_url` ones; past `tool_calls`; a past `reasoning_content`), `tools` and `tool_choice`
 (`"none"`, `"required"`, or a named function - the answer then starts with the call), `response_format`
