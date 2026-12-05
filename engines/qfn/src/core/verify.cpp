@@ -2041,7 +2041,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         trv.stats = hits_.turbo_stats;
         trv.layer = (int32_t) l;
         trv.n_expert = (int32_t) g.n_expert;
-        const bool nat = native_router_enabled() && NE == 512 && K == 10;
+        const bool nat = native_router_enabled() && native_router_geo_fits(NE, K);
         if (dec_batch && n > 1 && w_router != nullptr && nat) {
             try {
                 if (w_sgi != nullptr)
@@ -2051,7 +2051,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (!sg_ready)
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
-                native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
+                native_router_geo_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs, &trv);
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
 #if defined(SAGUARO_HIP_GFX906)
         } else if (dec_batch) {
