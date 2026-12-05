@@ -150,6 +150,63 @@ __global__ void __launch_bounds__(64) gdn_ab_multi_kernel(const float* __restric
     gdn_ab_body<MAX_T, EXACT_T>(blockIdx.x, x, wa, wb, dt, ssm_a, gate, beta, n, h_v, T);
 }
 
+// The same a/b gates from Q8_0 rows (Qwen4's ssm_beta_alpha as the GGUF stores it, every unsloth quant): a lane's 8 values
+// are a quarter of a block, w = d * q exactly in fp32 (fp16 d times an int8), then gdn_ab_body's FMAs in its order
+template <int MAX_T = kVerifyMaxT, bool EXACT_T = false>
+__global__ void __launch_bounds__(64) gdn_ab_multi_q8_kernel(const float* __restrict__ x, const uint8_t* __restrict__ wa,
+                                                             const uint8_t* __restrict__ wb, const float* __restrict__ dt,
+                                                             const float* __restrict__ ssm_a, float* __restrict__ gate,
+                                                             float* __restrict__ beta, int n, int h_v, int T) {
+    const int row = blockIdx.x * 2 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint8_t* wr = (is_beta ? wb : wa) + (size_t) r * (n / 32) * 34;
+    float acc[MAX_T];
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) acc[t] = 0.0f;
+    for (int j = lane; j < n / 8; j += 32) {
+        const uint8_t* blk = wr + (j >> 2) * 34;
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(blk + 2 + 8 * (j & 3));   // 2-byte aligned (34-byte blocks)
+        const float d = __half2float(__ushort_as_half(__ldg(reinterpret_cast<const unsigned short*>(blk))));
+        float w[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned short v = __ldg(reinterpret_cast<const unsigned short*>(q16 + i));
+            w[2 * i] = d * (float) (int8_t) (v & 0xff);
+            w[2 * i + 1] = d * (float) (int8_t) (v >> 8);
+        }
+#pragma unroll
+        for (int t = 0; t < MAX_T; ++t) {
+            if (!EXACT_T && t >= T) break;
+            const float* xt = x + (size_t) t * n;
+            const float4 xa = __ldg(reinterpret_cast<const float4*>(xt + j * 8));
+            const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + j * 8 + 4));
+            float a = acc[t];
+            a = fmaf(w[0], xa.x, a); a = fmaf(w[1], xa.y, a);
+            a = fmaf(w[2], xa.z, a); a = fmaf(w[3], xa.w, a);
+            a = fmaf(w[4], xb.x, a); a = fmaf(w[5], xb.y, a);
+            a = fmaf(w[6], xb.z, a); a = fmaf(w[7], xb.w, a);
+            acc[t] = a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < MAX_T; ++t) {
+        if (!EXACT_T && t >= T) break;
+        float a = acc[t];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane != 0) continue;
+        if (is_beta) {
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+        } else {
+            const float v = a + dt[r];
+            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+        }
+    }
+}
+
 // 143-amdk (SAGUARO_FUSE_CONVAB): the conv + L2 norm and the a/b projections in ONE launch.  They read different inputs (the qkv
 // projection and the layer input) and write different outputs, so they only share a node: blocks [0, conv) run the conv body,
 // the following blocks (token row 0 only) the a/b body, each exactly as its own kernel.
@@ -1119,6 +1176,26 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
         default: gdn_ab_multi_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, w_alpha, w_beta, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
     }
     check("gdn_ab_multi");
+}
+
+void gdn_ab_multi_q8(const float* x, const void* w_alpha, const void* w_beta, const float* dt, const float* ssm_a,
+                     float* gate, float* beta, int n_embd, int h_v, int n_tok, void* stream) {
+    if (n_embd % 32 != 0 || n_tok < 1 || n_tok > kVerifyMaxT) {
+        std::fprintf(stderr, "gdn_ab_multi_q8: invalid arguments\n");
+        std::exit(1);
+    }
+    const unsigned blocks = (unsigned) ((2 * h_v + 1) / 2);
+    cudaStream_t st = (cudaStream_t) stream;
+    const auto* wa = (const uint8_t*) w_alpha;
+    const auto* wb = (const uint8_t*) w_beta;
+    switch (n_tok) {
+        case 1: gdn_ab_multi_q8_kernel<1, true><<<blocks, 64, 0, st>>>(x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 2: gdn_ab_multi_q8_kernel<2, true><<<blocks, 64, 0, st>>>(x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 3: gdn_ab_multi_q8_kernel<3, true><<<blocks, 64, 0, st>>>(x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        case 4: gdn_ab_multi_q8_kernel<4, true><<<blocks, 64, 0, st>>>(x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+        default: gdn_ab_multi_q8_kernel<kVerifyMaxT, false><<<blocks, 64, 0, st>>>(x, wa, wb, dt, ssm_a, gate, beta, n_embd, h_v, n_tok); break;
+    }
+    check("gdn_ab_multi_q8");
 }
 
 void gdn_step_norm_groups(const GdnGroups& groups, const float* h, int conv_channels, const float* gate, const float* beta,

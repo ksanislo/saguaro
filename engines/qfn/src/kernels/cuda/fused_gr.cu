@@ -1724,7 +1724,43 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
     }
 }
 
-template <int T>
+// Qwen4's K-quant hc_*_up rows (UD-IQ1_S .. UD-IQ4_XS: an LR-value row is LR / 256 whole blocks): values v .. v + 3
+// as ggml's dequantize_row_q4_K / _q6_K compute them in fp32 (d * sc times the code, less dmin * m)
+template <int UT> constexpr int kUpRowBytes = UT == 8 ? (LR / 32) * Q8B : UT == 12 ? (LR / 256) * 144 : (LR / 256) * 210;
+template <int UT>
+__device__ __forceinline__ float4 kq_up_four(const uint8_t* __restrict__ row, int v) {
+    const uint8_t* b = row + (v >> 8) * (UT == 12 ? 144 : 210);
+    const int x = v & 255;
+    float o[4];
+    if constexpr (UT == 12) {   // half d, half dmin, scales[12], qs[128]
+        const float d = q8_half(q8_ld16(b)), dmin = q8_half(q8_ld16(b + 2));
+        const uint8_t* sc = b + 4;
+        const int j = x >> 6, hi = (x >> 5) & 1, is = 2 * j + hi;
+        int s, mn;
+        if (is < 4) { s = sc[is] & 63; mn = sc[is + 4] & 63; }
+        else { s = (sc[is + 4] & 0xF) | ((sc[is - 4] >> 6) << 4); mn = (sc[is + 4] >> 4) | ((sc[is] >> 6) << 4); }
+        const float d1 = d * (float) s, m1 = dmin * (float) mn;
+        const uint8_t* q = b + 16 + 32 * j + (x & 31);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) o[i] = d1 * (float) (hi ? (q[i] >> 4) : (q[i] & 0xF)) - m1;
+    } else {                    // ql[128], qh[64], scales[16] (int8), half d
+        const float d = q8_half(q8_ld16(b + 208));
+        const int n = x >> 7, y = x & 127, part = y >> 5, l0 = y & 31;
+        const uint8_t* ql = b + 64 * n;
+        const uint8_t* qh = b + 128 + 32 * n;
+        const int8_t* sc = (const int8_t*) (b + 192 + 8 * n);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int l = l0 + i;
+            const int lo4 = (part & 1) ? ql[l + 32] : ql[l];
+            const int q = (((part & 2) ? (lo4 >> 4) : (lo4 & 0xF)) | (((qh[l] >> (2 * part)) & 3) << 4)) - 32;
+            o[i] = d * (float) sc[l / 16 + 2 * part] * (float) q;
+        }
+    }
+    return make_float4(o[0], o[1], o[2], o[3]);
+}
+
+template <int T, int UT = 8>
 __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const float* __restrict__ part,
                                                            const float* __restrict__ ssg) {
     __shared__ __align__(16) float lo[T][LR];
@@ -1766,14 +1802,18 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
     for (int qq = 0; qq < RPW8; ++qq) {
         const int r = warp + qq * WARPS;
         const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
-        const uint8_t* row = m.a[0].q8_up + (size_t) i * (LR / 32) * Q8B;
+        const uint8_t* row = m.a[0].q8_up + (size_t) i * kUpRowBytes<UT>;
         float4 w[3];
 #pragma unroll
         for (int s = 0; s < 3; ++s) {   // lane: values 4 lane + 128 s (the third step: lanes 0-15)
             const int v = 4 * lane + 128 * s;
             if (v < LR) {
-                const uint8_t* blk = row + (v >> 5) * Q8B;
-                w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                if constexpr (UT == 8) {
+                    const uint8_t* blk = row + (v >> 5) * Q8B;
+                    w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
+                } else {
+                    w[s] = kq_up_four<UT>(row, v);
+                }
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2173,6 +2213,10 @@ template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cud
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     else gr_down_q8_kernel<T><<<dim3(Q8_RG + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, (void*) st);
+    if constexpr (::strata::geo::kQwen4) {   // K-quant hc_*_up rows: the plain up kernel at their type
+        if (m.a[0].up_type == 12) { gr_up_q8_kernel<T, 12><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return; }
+        if (m.a[0].up_type == 14) { gr_up_q8_kernel<T, 14><<<UPM_BLOCKS, THREADS, 0, st>>>(m, part, ssg); return; }
+    }
 #if !STRATA_GR_FAST_BUILD
     if (m.a[0].q8_mixed != nullptr && qfuse_hc_local()) {   // HIP (not gfx906): the block owns a q8_1 group
         gr_up_q8_q32_kernel<T><<<Q32_BLOCKS, Q32_THREADS, 0, st>>>(m, part, ssg);

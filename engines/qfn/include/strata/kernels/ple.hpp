@@ -76,6 +76,10 @@ struct PleWeights {
     /// running its own GEMVs
     const float* pre_key = nullptr;
     const float* pre_value = nullptr;
+    /// Qwen4 (ggml-org's Q8_0): the GGUF's own Q8_0 value projection, read through native_mmvq from the native key's
+    /// q8_1 image of the same embedding (so it needs the native key); null: value_bf16 as before
+    const void* value_native_data = nullptr;
+    int value_native_type = -1;
 };
 
 /// Everything the block produces, in the order `ple_layer_xcheck`'s oracle writes it.  Any pointer may be

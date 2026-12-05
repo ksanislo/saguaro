@@ -324,6 +324,9 @@ void ple_block(const float* emb, const float* hidden, const float* hist_rows, co
     // The value projection's independent option leaves the nonlinear PLE operations unchanged.
     if (w.pre_value != nullptr) {
         cudaMemcpyAsync(d_value, w.pre_value, (size_t) n_embd * sizeof(float), cudaMemcpyDeviceToDevice, st);
+    } else if (w.value_native_data != nullptr && native_key && w.pre_key == nullptr && w.key_bf16 == nullptr) {
+        // the key's q8_1 image of emb (quantized just above) is the value's input too
+        native_mmvq(w.value_native_type, w.value_native_data, w.key_native_q8_1, d_value, n_embd, n_embd, 1, stream);
     } else if (native_bf16) {
         bf16_gemv_fp32_mmvf(emb, w.value_bf16, d_value, n_embd, n_embd, stream);
     } else {

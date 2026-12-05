@@ -4497,7 +4497,8 @@ int main(int argc, char** argv) {
         // SAGUARO_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded
         if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
-            strata::core::NativeDense::add_hc_skip(o.pack, skip);
+            (void) (::strata::geo::kQwen4 ? strata::core::NativeDense::add_hc_skip(o.pack, o.native_dense_gguf, skip)
+                                          : strata::core::NativeDense::add_hc_skip(o.pack, skip));
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
     // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the
@@ -4856,6 +4857,10 @@ int main(int argc, char** argv) {
             ss.ple.w.key_native_q8_1 = wk->native_q8_1;
         }
         ss.ple.w.value_bf16 = (const uint16_t*) wv->data;
+        if (::strata::geo::kQwen4 && wv->hc_q8 != nullptr && o.native_ple_key && wk->quantized() && wk->native_data != nullptr) {
+            ss.ple.w.value_native_data = wv->hc_q8;   // the GGUF's Q8_0 value rows (NativeDense), exact
+            ss.ple.w.value_native_type = 8;
+        }
         ss.ple.w.norm_key = (const float*) wnk->data;
         ss.ple.w.norm_query = (const float*) wnq->data;
         ss.ple.w.norm_conv = (const float*) wnc->data;

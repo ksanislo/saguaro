@@ -93,6 +93,7 @@ struct WeightRef {
     /// S23 experiment (SAGUARO_HC_Q8=1): a hyper-connection projection's Q8_0 bytes as the GGUF stores them, owned by
     /// NativeDense, for the verify window's read (every other path keeps the pack's BF16 `data`)
     const void* hc_q8 = nullptr;
+    int hc_q8_type = 8;   ///< hc_q8's ggml type: Q8_0, or (Qwen4's lower quants) a Q4_K / Q6_K hc_*_up as the GGUF stores it
     /// Plan v0.3 P1: false when the loader SKIPPED this tensor's canonical bytes because another form serves it
     /// (native GGUF projections, the native head).  The metadata above stays valid; `data` is null.
     bool resident = true;

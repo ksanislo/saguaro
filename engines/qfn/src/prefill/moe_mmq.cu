@@ -411,6 +411,12 @@ bool supported(int t) {
         case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ2_S:
         case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ4_NL: case GGML_TYPE_IQ4_XS:
         case GGML_TYPE_Q8_0:   // the draft layer's dense matrices (E-9)
+#if defined(SAGUARO_MMQ_IQ1M) || defined(SAGUARO_MMQ_IQ1S)   // (the overlay's IQ1_S instance, or llama.cpp's without it)
+        case GGML_TYPE_IQ1_S:  // Qwen4's UD-IQ1_S gate/up
+#endif
+#if defined(SAGUARO_MMQ_IQ1M)
+        case GGML_TYPE_IQ1_M:  // Qwen4's UD-IQ1_S / UD-IQ1_M gate/up (the overlay's loader)
+#endif
 #ifdef SAGUARO_MMQ_TQ
         case GGML_TYPE_TQ2_T: case GGML_TYPE_TQK6: case GGML_TYPE_TQK7:   // APR experts (agention fork's MMQ)
 #endif
@@ -595,6 +601,12 @@ void Context::run(const Product& p, void* stream) {
         case GGML_TYPE_IQ4_NL: mul_mat_q_case<GGML_TYPE_IQ4_NL>(ctx, a, s); break;
         case GGML_TYPE_IQ4_XS: mul_mat_q_case<GGML_TYPE_IQ4_XS>(ctx, a, s); break;
         case GGML_TYPE_Q8_0: mul_mat_q_case<GGML_TYPE_Q8_0>(ctx, a, s); break;
+#if defined(SAGUARO_MMQ_IQ1M) || defined(SAGUARO_MMQ_IQ1S)   // (the overlay's IQ1_S instance, or llama.cpp's without it)
+        case GGML_TYPE_IQ1_S: mul_mat_q_case<GGML_TYPE_IQ1_S>(ctx, a, s); break;
+#endif
+#if defined(SAGUARO_MMQ_IQ1M)
+        case GGML_TYPE_IQ1_M: mul_mat_q_case<GGML_TYPE_IQ1_M>(ctx, a, s); break;
+#endif
 #ifdef SAGUARO_MMQ_TQ
         case GGML_TYPE_TQ2_T: mul_mat_q_case<GGML_TYPE_TQ2_T>(ctx, a, s); break;
         case GGML_TYPE_TQK6: mul_mat_q_case<GGML_TYPE_TQK6>(ctx, a, s); break;

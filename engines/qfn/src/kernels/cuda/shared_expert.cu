@@ -220,6 +220,17 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+    if (nw.gate_type == 30 || nw.up_type == 30 || nw.down_type == 30) {
+        // Qwen4 UD-Q8_K_XL: a BF16 shared expert - the BF16 GEMVs on the float rows (gate / up from x, down from the
+        // SwiGLU in `gate`), the gate scale as below
+        if (nw.gate_type != 30 || nw.up_type != 30 || nw.down_type != 30)
+            throw std::invalid_argument("shared_expert_multi: a BF16 shared expert needs gate, up and down in BF16");
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, (const uint16_t*) nw.gate_data, gate, n_ff, n_embd, n_ff, n_tok, stream);
+        bf16_gemv_fp32_mmvf_multi(x, n_embd, (const uint16_t*) nw.up_data, up, n_ff, n_embd, n_ff, n_tok, stream);
+        const int nn = (int) (n_ff * n_tok);
+        native_swiglu_kernel<<<(unsigned) ((nn + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, nn);
+        bf16_gemv_fp32_mmvf_multi(gate, n_ff, (const uint16_t*) nw.down_data, out, n_embd, n_ff, n_embd, n_tok, stream);
+    } else {
     // the activation's q8_1: the caller's (SAGUARO_VERIFY_QDEDUP, x_q8_1_ready) or the descriptor's, else quantized here
     const void* x_q8_1 = x_q8_1_ready ? x_q8_1_ready : nw.x_q8_1;
     if (!x_q8_1) {
@@ -240,6 +251,7 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
         native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
     }
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    }
     if (gate_deferred) {   // the caller computed g (raw) with the router and scales `out` in the combine
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
@@ -284,6 +296,13 @@ void shared_expert(const uint8_t* x_q8_0, const uint8_t* x_q8k, const uint16_t* 
                    int64_t n_embd, int64_t n_ff, int tpr, void* stream, const float* x_f32,
                    const NativeSharedWeights* native) {
     if (n_embd <= 0 || n_ff <= 0) return;
+    if (native && native->gate_type == 30 && x_f32 != nullptr) {   // Qwen4 UD-Q8_K_XL's BF16 shared expert: the multi form at 1 row
+        const uint64_t a = (((uint64_t) n_ff * 4 + 15) & ~15ull) / 4;
+        const uint64_t g_at = shared_expert_scratch_bytes(n_ff) / 4 - 8;   // (the trailing 32 bytes)
+        shared_expert_multi(1, x_f32, x_bf16, *native, gate_inp_bf16, scratch, scratch + a, scratch + g_at, out, n_embd, n_ff,
+                            stream, nullptr, 0);
+        return;
+    }
     const bool use_native = native_bf16;
     const bool native_gate = native && native->gate_data && native_mmvq_supported(native->gate_type);
     const bool native_up = native && native->up_data && native_mmvq_supported(native->up_type);
