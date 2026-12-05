@@ -947,7 +947,7 @@ class Setup(unittest.TestCase):
 
 class PackPerQuant(unittest.TestCase):
     """Two quants of Qwen4-35B-A3B in one model folder (UD-IQ3_XXS and UD-Q4_K_XL): each its own pack-<quant>, the
-    shared pack of an earlier setup moved only into the quant it indexes."""
+    shared pack of an earlier setup moved only into the quant it indexes, and a start refuses a pack of another quant."""
 
     QUANTS = ("UD-IQ3_XXS", "UD-Q4_K_XL")
 
@@ -1015,6 +1015,42 @@ class PackPerQuant(unittest.TestCase):
             self.assertEqual(maya.qwen4_pack_dir(self.d, self.files["UD-IQ3_XXS"], "UD-IQ3_XXS"),
                              self.d / "pack-ud-iq3_xxs")
         self.assertTrue((self.d / "pack" / "native_experts.txt").is_file())   # (left as it is)
+
+    def start(self, pack, gguf):
+        """server_command's file checks for a compiled Qwen4 config: True when they pass (stopped right after)."""
+        root = self.d.parent
+        exe = root / "saguaro-qfn-qwen4"
+        exe.touch()
+        cfg = {"exe": str(exe), "tokenizer": str(pack / "tokenizer"), "gpu": [0], "model_name": "Qwen4-35B-A3B",
+               "installer": {"family": "qfn", "qwen4_key": "35b-a3b"},
+               "args": ["--pack", str(pack), "--native", str(gguf), "--max-context", "65536"]}
+        path = root / "saguaro-qwen4-35b-a3b.json"
+        path.write_text(json.dumps(cfg), encoding="utf-8")
+        a = SimpleNamespace(parallel=None, port=None, host=None, api_key=None, gpus=None, gpu=None, yes=True)
+
+        class Passed(Exception):
+            pass
+        with mock.patch.object(maya, "rename_programs"), mock.patch.object(maya, "select_build_backend"), \
+                mock.patch.object(maya, "add_profile", side_effect=Passed), \
+                mock.patch.object(maya, "fail", side_effect=lambda what, how="": (_ for _ in ()).throw(SystemExit(what))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            try:
+                maya.server_command(path, a)
+            except Passed:
+                return True
+        return False
+
+    def test_a_start_of_each_quant(self):
+        p3, p4 = self.pack("UD-IQ3_XXS"), self.pack("UD-Q4_K_XL")
+        self.assertTrue(self.start(p3, self.files["UD-IQ3_XXS"][0]))
+        self.assertTrue(self.start(p4, self.files["UD-Q4_K_XL"][0]))
+        with self.assertRaises(SystemExit) as e:         # (UD-Q4_K_XL's config on UD-IQ3_XXS's pack: refused, not loaded)
+            self.start(p3, self.files["UD-Q4_K_XL"][0])
+        self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
+        self.files["UD-Q4_K_XL"][1].write_bytes(b"changed")   # (its own files checked now, beside --native)
+        with self.assertRaises(SystemExit) as e:
+            self.start(p4, self.files["UD-Q4_K_XL"][0])
+        self.assertIn("changed after the pack was built", str(e.exception))
 
 
 class Metal(unittest.TestCase):

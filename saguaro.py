@@ -5688,13 +5688,18 @@ def server_command(cfg_path: Path, a) -> tuple:
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
     src = None if metal else pack_source(pack)
-    if src is not None and src != EXL3_GGUF and all(s.exists() for s in shard_set(pack.parent / src)):
-        why = pack_stale(pack, shard_set(pack.parent / src))
+    gguf = None if native or src is None else flag_value(args, "--native")   # (QFN / Qwen4: the GGUF it reads)
+    if gguf is not None and src != Path(gguf).name:   # (Qwen4 UD-Q4_K_XL's config on UD-IQ3_XXS's shared pack)
+        fail(f"{cfg_path.name}: its pack ({pack}) indexes {src}, not the model file it starts ({Path(gguf).name})",
+             f"run {ME} --setup for this model again: each quant gets its own pack")
+    shards = [] if src is None else shard_set((Path(gguf).parent if gguf else pack.parent) / src)
+    if src is not None and src != EXL3_GGUF and all(s.exists() for s in shards):
+        why = pack_stale(pack, shards)
         if why is not None:
             fail(f"{cfg_path.name}: {why}, so its index of where the tensors sit is wrong",
                  f"run {ME} --setup --repack to build it again (a few minutes)")
         if not (pack / PACK_SOURCES).exists():
-            stamp_pack(pack, shard_set(pack.parent / src))
+            stamp_pack(pack, shards)
     if add_profile(cfg):                               # a config written before the expert profile (an update)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     stale = stale_tuning(cfg)                          # tuned before a driver / P2P change: measured again (#419)
