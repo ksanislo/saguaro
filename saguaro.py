@@ -10387,7 +10387,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
        (f" (q8_0 K/V made as a conversation grows: {Q4F.metal_kv_gib(m, first):.1f} GB up to {context_label(first)}, "
         f"{Q4F.metal_kv_gib(m, ctx):.1f} GB at the full context)" if first < ctx else
         f" (q8_0 K/V, {Q4F.metal_kv_gib(m, ctx):.1f} GB)"))
-    if f.get("full_spill_gib", 0.0) > f.get("spill_gib", 0.0) + 0.25:
+    if f.get("full_spill_gib", 0.0) > f.get("spill_gib", 0.0) + 0.25 and not compiled:   # (saguaro-qwen4-metal's)
         say(f"  A conversation past {context_label(first)} moves some experts to the CPU as its K/V grows (the engine "
             "loads the model again from memory, a few seconds); shorter ones get them back")
     if f.get("tail_gib", 0.0) > 0:
