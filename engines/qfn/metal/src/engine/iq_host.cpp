@@ -31,6 +31,7 @@ int gu_qk(int t) {
 int d_qk(int t) {
     switch (t) {
         case 23: return 256;
+        case 21: case 12: return 256;   // IQ3_S / Q4_K down: whole blocks need FF % 256 (Qwen4's 512, not Flash-Next's 640)
         case 42: return 64;
         case 144: case 146: return 128;   // TQ2_T / TQK7 down
         case 20: case 7: case 6: case 2: case 3: case 8: return 32;
