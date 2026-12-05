@@ -188,6 +188,15 @@ size_t vmm_granule(int dev) {
     hipGetLastError();
     return step;
 }
+// (k4) SAGUARO_GLM_VMM_DEBUG: say every reservation's base and size as it is taken.  A dmesg amdgpu page
+// fault names the address it faulted on; with the reservation lines an address maps onto the reservation
+// that owns it (and onto the granule the engine log's refusal lines name by offset) - which is what the
+// 12-05 start's "hipMemMap refused: hip 700" needed to be pinned to a caller.  The WIP 68e076fc6 probe
+// printed this line to answer exactly that; it ships as the permanent diagnostic.
+bool vmm_debug() {
+    static const bool on = getenv("SAGUARO_GLM_VMM_DEBUG") != nullptr;
+    return on;
+}
 // the primitives the shared bodies call - ROCm's.  A reservation at alignment 0 (ik2's card row: a
 // recommended-aligned reservation lands its offset-0 step and nothing past it; QFN has always asked 0); one
 // allocation per grow mapped whole at its own offset; the grant prefix-first from the reservation's base when
@@ -197,7 +206,6 @@ size_t vmm_granule(int dev) {
 // the give-back (QFN's proven pairing for run/span grants on this card - hy4's refused 12-02 grant abutted a
 // mapping whose handle it had already released).
 uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
-    (void) dev;    // (HIP binds the device at hipMemCreate; the range itself is deviceless)
     (void) gran;   // (alignment 0: the proven shape, whatever the granule)
     hipDeviceptr_t p = 0;
     const int rc = hipMemAddressReserve(&p, va, 0, 0, 0);
@@ -206,6 +214,9 @@ uintptr_t vmm_reserve(int dev, size_t va, size_t gran, std::string& why) {
         hipGetLastError();
         return 0;
     }
+    if (vmm_debug())
+        std::fprintf(stderr, "glm elastic: HIP%d: reservation of %llu MiB at %p (SAGUARO_GLM_VMM_DEBUG)\n", dev,
+                     (unsigned long long) (va >> 20), (void*) p);
     return (uintptr_t) p;
 }
 void vmm_addr_free(uintptr_t p, size_t va) {
@@ -311,6 +322,21 @@ bool vmm_back(int dev, uintptr_t base, size_t off, size_t bytes, size_t gran,
     const int ms = hipMemset((char*) base + off, 0, bytes);
     if (ms != hipSuccess) {
         hip_why(why, "hipMemset after the map", ms, bytes, off);
+        hipGetLastError();
+        roll_back();
+        return false;
+    }
+    // (k4) the fill is this granule's last device op and the next vmm_back call's first VMM call sits right
+    // behind it: a fill whose page fault the driver processes late poisons the context and surfaces as a
+    // hip 700 at a LATER call's hipMemMap - the 12-05 start's "hipMemMap refused: hip 700" in the expert
+    // pool, with the amdgpu fault in dmesg and nothing between the two naming a caller.  Wait the fill out
+    // HERE, so a failure - if it has one - is this granule's own refusal, named at its own offset and rolled
+    // back, and the grow stops where the fault is; where hipMemset already blocks this is a no-op wait on an
+    // idle device (one per granule, the same order as the grant and the memset around it).  The WIP 68e076fc6
+    // probe synced here to catch exactly this; it ships as the guard.
+    const int sy = hipDeviceSynchronize();
+    if (sy != hipSuccess) {
+        hip_why(why, "hipDeviceSynchronize after the zeroing fill", sy, bytes, off);
         hipGetLastError();
         roll_back();
         return false;
