@@ -728,6 +728,18 @@ class Setup(unittest.TestCase):
                 self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
                 self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
 
+    def test_compiled_profile(self):
+        """Path B: a layer split needs --expert-profile - the pack's own shape (shipped, else a fill-only ranking)."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            pack, var = Path(t) / "pack", Path(t) / "var"
+            pack.mkdir(); var.mkdir()
+            rows = "".join(f"blk.{i}.attn_norm.weight 0 0 0 0 0 0 0 2048\n" for i in range(41))
+            (pack / "index.txt").write_text(rows + "blk.0.ffn_gate_inp.weight 0 0 0 0 0 0 0 256\n")
+            with mock.patch.object(maya, "QWEN4_PROFILE", Path(t) / "none.bin"):
+                got = maya.qwen4_compiled_profile(pack, var)
+            self.assertEqual(maya.qfn_profile_shape(got), (41, 256))
+            self.assertEqual(maya.qwen4_compiled_profile(pack, var), got)        # (kept: the engine's learned one)
+
     def test_compiled_engine_and_target(self):
         exe = maya.exe_for_target(maya.QFN_QWEN4_TARGET)
         self.assertEqual((exe.parent.name, exe.name.split(".")[0]), ("qfn-qwen4", "saguaro-qfn-qwen4"))

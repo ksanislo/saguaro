@@ -768,6 +768,7 @@ QFN_PACK_TOOLS = ("engines/qfn/tools/iq_pack.py", "engines/qfn/tools/strata_toke
                   "engines/qfn/tools/gguf_reader.py")
 QFN_DRAFTER_TOOLS = ("tools/mtp_from_gguf.py", "tools/mtp_rt.py")   # (CYBER-FROST's drafter: from its own NextN block)
 QFN_PROFILE = ROOT / "data" / "expert-profile-qfn.bin"   # (the experts QFN routes most: which start in VRAM and RAM)
+QWEN4_PROFILE = ROOT / "data" / "expert-profile-qwen4.bin"   # (path B: Qwen4-35B-A3B's ranking, as QFN_PROFILE)
 QFN_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]   # (C18: past 256K the elastic YaRN offers 512K
                                                                  #  and 1M; --context takes any 64K step up to
                                                                  #  QF.CONTEXT_MAX, qfn_fit.YARN_ORIG_CTX)
@@ -9971,6 +9972,27 @@ def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
     return line
 
 
+def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
+    """Path B's --expert-profile, as write_config_qfn's: var/expert-profile.bin of the pack's own shape - the shipped
+    QWEN4_PROFILE when it matches, else a fill-only ranking (tools/make_profile.py --no-base: every pair, layers
+    interleaved), which a layer split needs to start; the engine learns this PC's routing into it."""
+    profile, shape = var / "expert-profile.bin", qfn_expert_shape(pack)
+    if shape is None:
+        return profile if profile.exists() else None
+    if qfn_profile_shape(profile) == shape:
+        return profile
+    if QWEN4_PROFILE.is_file() and qfn_profile_shape(QWEN4_PROFILE) == shape:
+        shutil.copyfile(QWEN4_PROFILE, profile)
+        return profile
+    sys.path.insert(0, str(ROOT / "tools"))
+    import make_profile as MP
+    ranked, _ = MP.rank_profile([], {}, shape[1], no_base=True, n_layer=shape[0])
+    MP.write_profile(str(profile), ranked, shape[1], shape[0])
+    ok(f"expert profile: a fill-only {shape[0]} x {shape[1]} ranking in {profile} (no shipped one of this shape); "
+       "the engine learns this PC's routing into it")
+    return profile
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
                        mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None) -> Path:
@@ -10066,6 +10088,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
                  "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
                  "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+        profile = qwen4_compiled_profile(pack, var)
+        if profile is not None:
+            args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
         env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
                **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
                **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
