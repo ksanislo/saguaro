@@ -302,11 +302,16 @@ class VisionRefresh(unittest.TestCase):
         self.vexe.parent.mkdir(parents=True)
         self.vexe.write_text("reader-before")
 
-    def refresh(self, cfg, meta):
-        """refresh_vision with nothing built and the compile's pc captured."""
+    def refresh(self, cfg, meta, vmeta=None):
+        """refresh_vision with nothing built and the compile's pc captured (vmeta: the reader's own stamp, if any)."""
         import contextlib
         captured = []
         fakeS = SimpleNamespace(source_hash=lambda *_: "new")
+        qfn = Path(str(cfg["vision"]["exe"])).name.startswith("vision-qfn")
+        vstamp = self.tmp / ("build-vision-qfn" if qfn else "build-vision") / "MAYA-BUILD.json"
+        if vmeta is not None:
+            vstamp.parent.mkdir(parents=True, exist_ok=True)
+            vstamp.write_text(json.dumps(vmeta), encoding="utf-8")
         with contextlib.ExitStack() as stack:
             for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
                       patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
@@ -352,6 +357,35 @@ class VisionRefresh(unittest.TestCase):
                                  "llama": str(self.tmp / "llama")})
         self.assertEqual(len(captured), 1)
         self.assertNotIn("rocm", captured[0])
+
+    def test_a_reader_whose_stamp_misses_the_current_archs_is_compiled_again(self):
+        """(L3: --update's currency rule is the start's one now - a stamp from this source but for other archs is
+        stale, as vision_encoder_ready / qfn_vision_reader have always read it.)"""
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx1030"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "archs": ["gfx906"]})
+        self.assertEqual(len(captured), 1)
+
+    def test_a_qfn_reader_whose_stamp_names_another_backend_is_compiled_again(self):
+        qfn = self.tmp / "build-vision-qfn" / "bin" / "vision-qfn"
+        qfn.parent.mkdir(parents=True)
+        qfn.write_text("reader-before")
+        captured = self.refresh({"exe": str(self.build / "saguaro-qfn"), "backend": "hip",
+                                 "vision": {"exe": str(qfn)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "backend": "cuda", "archs": ["gfx906"]})
+        self.assertEqual(len(captured), 1)
+
+    def test_a_current_reader_is_left_alone(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")},
+                                vmeta={"src": "new", "archs": ["gfx906", "gfx1030"]})
+        self.assertEqual(captured, [])
 
 
 def head(root: Path) -> str:

@@ -3487,6 +3487,16 @@ def latest_release_tag(root: Path) -> str | None:
     return best[1] if best else None
 
 
+def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool = False) -> bool:
+    """The picture reader's build stamp is this PC's own: compiled from this source, for at least these archs - and,
+    for QFN's reader, on this backend.  The setup's readers and --update's ask here, in one place, so the copies
+    cannot drift (L3: --update compared only the source, so an update that changed the arch list left the reader
+    silently stale, where a start's check would have recompiled it)."""
+    return vmeta.get("src") == src \
+        and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or []) \
+        and (not qfn or vmeta.get("backend") == pc.get("backend"))
+
+
 def refresh_vision(cfg: dict) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
@@ -3516,7 +3526,7 @@ def refresh_vision(cfg: dict) -> bool:
     qfn = vexe.name.startswith("vision-qfn")
     src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
     vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)
-    if vmeta.get("src") == src:
+    if vision_stamp_current(vmeta, src, meta, pc, qfn=qfn):
         return True
     say("  The picture reader's source changed since it was compiled (an update): compiling what changed ...")
     built = compile_vision_qfn(pc, meta, llama, src) if qfn else compile_vision(pc, meta, llama, src)
@@ -4778,8 +4788,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
             ok(f"{p.name} downloaded")
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if not (VEXE.exists() and not a.rebuild and vmeta.get("src") == src
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", []))):
+    if not (VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc)):
         if not compile_vision(pc, meta, llama, src):
             warn("the vision encoder did not compile (the reason is above): the model reads text only - "
                  f"{ME} --setup --rebuild tries again")
@@ -9123,8 +9132,7 @@ def vision_encoder_ready(a, pc: dict, meta: dict, llama: Path) -> bool:
     """build-vision's vision-glm for this PC's GPUs, compiled when it is not there or its source changed."""
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
-    if VEXE.exists() and not a.rebuild and vmeta.get("src") == src \
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs", [])):
+    if VEXE.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc):
         return True
     if compile_vision(pc, meta, llama, src):
         return True
@@ -9550,12 +9558,12 @@ def qfn_vision_reader(a, pc: dict, meta: dict, llama: Path) -> Path | None:
     vexe = qfn_vision_exe(pc.get("backend") == "hip")
     src = S.source_hash(QFN_VISION_SRC)
     vmeta = read_json(QFN_VSTAMP)
-    if not (vexe.exists() and not a.rebuild and vmeta.get("src") == src and vmeta.get("backend") == pc.get("backend")
-            and set(meta.get("archs") or pc.get("archs") or []) <= set(vmeta.get("archs") or [])):
-        if not compile_vision_qfn(pc, meta, llama, src):
-            warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
-                 f"{ME} --setup --rebuild tries again")
-            return None
+    if vexe.exists() and not a.rebuild and vision_stamp_current(vmeta, src, meta, pc, qfn=True):
+        return vexe
+    if not compile_vision_qfn(pc, meta, llama, src):
+        warn("QFN's picture reader did not compile (the reason is above): the model reads text only - "
+             f"{ME} --setup --rebuild tries again")
+        return None
     return vexe
 
 
