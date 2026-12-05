@@ -76,5 +76,19 @@ class Close(unittest.TestCase):
         self.assertLess(took, 6.0)
 
 
+class EveryEngine(unittest.TestCase):
+    """Each GEN/STOP engine says its exit save's estimate through the one helper (include/maya/program/exit_save.hpp)
+    and notes its writes into the rate the estimate uses."""
+
+    def test_each_engine_uses_the_helper(self):
+        root = Path(__file__).resolve().parents[1]
+        for src in ("src/program/generate.cpp", "src/mm3/mm3_main.cpp", "src/hy4/hy4_main.cpp", "src/ik2/ik2_main.cu",
+                    "src/ling/ling_main.cu"):
+            text = (root / src).read_text(encoding="utf-8")
+            self.assertIn('#include "maya/program/exit_save.hpp"', text, src)
+            self.assertIn("maya::exit_save::Exit ex(", text, src)
+            self.assertTrue("exit_save::Timed" in text or "exit_save::rate().note(" in text, src)
+
+
 if __name__ == "__main__":
     unittest.main()

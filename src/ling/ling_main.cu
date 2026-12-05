@@ -23,6 +23,7 @@
 #include "ds4_watchdog.hpp"
 
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -1129,6 +1130,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     if (!rdir.empty()) {
         std::vector<ling::Model::KdaSnapshot> disk_snaps;
         std::vector<std::string> skipped;
+        if (const size_t nt = maya::exit_save::remove_stale_tmp(rdir))   // (an interrupted save's .tmp: A2)
+            std::fprintf(stderr, "ling restore: %zu unfinished file(s) of an interrupted save removed\n", nt);
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
@@ -1143,6 +1146,47 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
     // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
 
+    // (A2: the engine's end - every conversation's newest restore point that lives only in RAM (an answer's end is
+    //  kept there, push_snap(..., false)) written to the restore folder, so a restart continues it; the estimate said
+    //  to the server first (include/maya/program/exit_save.hpp), which waits that long instead of its fixed 50 s)
+    auto exit_save_snaps = [&]() {
+        if (rdir.empty() || snaps.empty()) return;
+        std::vector<const ling::Model::KdaSnapshot*> todo;
+        uint64_t est = 0;
+        for (size_t i = 0; i < snaps.size(); ++i) {
+            const auto& sp = snaps[i];
+            if (sp.mla_lat.empty() || sp.tokens.size() < 8) continue;
+            bool extended = false;   // (a longer point of the same conversation stands: that one is its end)
+            for (size_t j = 0; j < snaps.size() && !extended; ++j)
+                extended = j != i && snaps[j].tokens.size() > sp.tokens.size() &&
+                           std::equal(sp.tokens.begin(), sp.tokens.end(), snaps[j].tokens.begin());
+            if (extended) continue;
+            char fname[64];
+            std::snprintf(fname, sizeof fname, "%016llx.lingrp",
+                          (unsigned long long) ling::sys::restore_snapshot_hash(sp, model.restore_expect().key));
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(rdir) / fname, ec)) continue;   // (on disk already)
+            todo.push_back(&sp);
+            est += ling::sys::restore_snapshot_ram_bytes(sp);
+        }
+        if (todo.empty()) return;
+        maya::exit_save::Exit ex("ling restore", est, todo.size());
+        size_t n = 0;
+        for (const auto* sp : todo) {
+            if (!ex.time_left()) {
+                ex.skipped();
+                continue;
+            }
+            std::string serr;
+            const maya::exit_save::Timed timed;
+            if (model.save_restore_disk(*sp, rdir, serr)) {
+                timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
+                ++n;
+            } else if (!serr.empty())
+                std::fprintf(stderr, "ling restore: exit save skipped: %s\n", serr.c_str());
+        }
+        ex.finish(n);
+    };
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
         if (max_snaps == 0 || toks.size() < 8) return;
@@ -1946,6 +1990,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (hr == 3) { rc = 3; break; }
         }
         g_wd_busy.store(false);
+        exit_save_snaps();
         return rc;
     }
 
@@ -2502,6 +2547,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          produced, live_tokens.size());
         g_wd_busy.store(false);
     }
+    exit_save_snaps();
     return 0;
 }
 
