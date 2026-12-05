@@ -257,6 +257,23 @@ int main() {
                "and the freed figure is the tail unmap's, whichever slots gave way");
     }
 
+    {   // ik3: a K / V grow keeps the prompt pass's lazy work free (hipBLASLt's workspace, the BLAS fallback, AMD rows)
+        const size_t MiB = (size_t) 1 << 20;
+        expect(ik2plan::kv_grow_floor(0, 0, 0) == 128 * MiB, "nothing pending: the room plus the BLAS fallback's slack");
+        expect(ik2plan::kv_grow_floor(64 * MiB, 0, 0) == 192 * MiB, "a workspace not yet reserved is kept free");
+        const size_t r = ik2plan::rdna_moe_bytes(8192, 128, 2304, 1024);
+        expect(r == 8192ull * 2304 * 2 + 8192ull * 1024 * 2 + 8192ull * 2304 * 4 + (8192 / 32 + 129) * 16 + 128 * sizeof(void*),
+               "the AMD grouped rows' bytes");
+        expect(ik2plan::kv_grow_floor(0, r, 0) == 128 * MiB + r, "rows not yet grown are kept free");
+        expect(ik2plan::kv_grow_floor(0, r, r) == 128 * MiB, "rows already grown cost the grow nothing");
+        expect(ik2plan::kv_grow_floor(0, r, 2 * r) == 128 * MiB, "larger rows than the chunk needs: nothing kept");
+        expect(ik2plan::rdna_moe_bytes(0, 128, 2304, 1024) == 0, "no rows, no bytes");
+        // (the card's 64K run 12-05: 1.10 GiB free after the tier gave way, 0.97 GiB of chunks committed, ~0.1 GiB
+        //  left - below this floor at a 1024 chunk, so the grow now asks the tier for that much more first)
+        expect(ik2plan::kv_grow_floor(64 * MiB, ik2plan::rdna_moe_bytes(8192, 128, 2304, 1024), 0) > (size_t) 103 * MiB,
+               "the 64K card row's floor is above what it left free");
+    }
+
     std::printf("ik2_plan_test: %s\n", fails ? "FAILED" : "ok");
     return fails ? 1 : 0;
 }
