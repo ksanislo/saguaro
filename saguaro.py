@@ -3385,9 +3385,15 @@ def refresh_engine(cfg: dict) -> None:
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
            qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
-    target = own.get(exe, "maya")
-    if not meta or exe not in own:
+    if not meta:
         return
+    if exe not in own:
+        # (M1: an engine built elsewhere - a custom path, or a target this saguaro version does not know - cannot
+        #  be checked or rebuilt here: the run says so instead of "up to date" in silence)
+        warn(f"this config's engine ({exe}) is not one of this version's builds: it is left as it is, neither "
+             f"checked nor rebuilt - {ME} --setup --rebuild builds it here")
+        return
+    target = own[exe]
     src = S.source_hash(S.ENGINE_SOURCES)
     if cfg.get("backend") == "metal" and target == "maya":
         target = "maya-metal"                          # (the Metal stamp names GLM's target so)

@@ -273,6 +273,29 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertFalse(list(hip.glob("*.update-prev")))
         self.assertFalse(list(inst.build.glob("*.update-prev")))
 
+    def test_a_config_whose_engine_is_not_one_of_this_versions_says_so(self):
+        """(M1: a config naming an engine built elsewhere - a custom path, or a target this saguaro version does
+        not know - cannot be checked or rebuilt here: the run says so instead of "already up to date" in silence.)"""
+        import contextlib
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        other = self.tmp / "elsewhere" / "saguaro-glm"
+        other.parent.mkdir()
+        other.write_text("engine-before")
+        cfg = json.loads(inst.configs["glm"].read_text())
+        cfg["exe"] = str(other)
+        inst.configs["glm"].write_text(json.dumps(cfg))
+        warns = []
+        with contextlib.ExitStack() as stack:
+            for p in inst.patches([]):
+                stack.enter_context(p)
+            stack.enter_context(patch.object(SG, "say"))
+            stack.enter_context(patch.object(SG, "ok"))
+            stack.enter_context(patch.object(SG, "warn", side_effect=warns.append))
+            rc = SG.do_update(inst.args())
+        self.assertEqual(rc, 0)
+        self.assertEqual(other.read_text(), "engine-before")   # (untouched: there is nothing here to check or rebuild)
+        self.assertTrue(any("elsewhere" in w for w in warns), warns)
+
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
 class UpdateWithAPictureReader(unittest.TestCase):
