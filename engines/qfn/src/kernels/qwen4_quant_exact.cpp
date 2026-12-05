@@ -39,6 +39,7 @@ namespace {
 
 constexpr int64_t H = ::strata::geo::kN, FF = ::strata::geo::kFF;
 int g_fail = 0;
+bool g_fused = false;   // a fused gate/up + SwiGLU layout ran (its gate / up are checked through h)
 
 void ck(cudaError_t e, const char* what) {
     if (e != cudaSuccess) { std::fprintf(stderr, "CUDA error in %s: %s\n", what, cudaGetErrorString(e)); std::exit(2); }
@@ -228,7 +229,7 @@ int check_gpu(int gu, int dt, std::mt19937& rng, cudaStream_t s, double& worst_g
         std::vector<float> gate((size_t) n * FF), up((size_t) n * FF);
         for (int old = 0; old < 2; ++old) {
             k::iq_set_old_kernels(old == 1);
-            ck(cudaMemset(scr, 0, scr_bytes), "scr");
+            ck(cudaMemset(scr, 0xFF, scr_bytes), "scr");   // (NaN bits: a layout that fuses SwiGLU leaves gate / up so)
             ck(cudaMemset(out, 0xFF, (size_t) cap * H * 4), "out");
             k::native_expert_grouped(L, ptr, start, ng, dst, tok, NB, cap, xq, scr, out, s);
             ck(cudaStreamSynchronize(s), "run");
@@ -247,18 +248,37 @@ int check_gpu(int gu, int dt, std::mt19937& rng, cudaStream_t s, double& worst_g
             ++bad;
         }
         Worst wg, wd;
+        // the fused layouts (mode 8: Pascal / Volta; SAGUARO_GU_SWIGLU) write no gate / up floats - then the q8_1 h they
+        // wrote is checked against the reference SwiGLU instead: every code within 1 of round(h / d), d the kernel's
+        uint32_t gbits0;
+        std::memcpy(&gbits0, gate.data(), 4);
+        const bool floats = gbits0 != 0xFFFFFFFFu;
+        size_t codes = 0, off1 = 0, off2 = 0;
         for (int b = 0; b < NB; ++b)
             for (int j = 0; j < per; ++j) {
                 const int e = b * per + j, t = tk[(size_t) e];
                 const Q81* a = &xa[(size_t) t * (H / 32)];
+                std::vector<double> href((size_t) FF);
                 for (int64_t r = 0; r < FF; ++r) {
                     const auto [g, gm] = ref_dot_t(gu, blob[b].data() + r * L.gu_row, H, a);
                     const auto [u, um] = ref_dot_t(gu, blob[b].data() + L.up_off + r * L.gu_row, H, a);
-                    wg.add(std::fabs(gate[(size_t) e * FF + r] - g), gm);
-                    wg.add(std::fabs(up[(size_t) e * FF + r] - u), um);
+                    if (floats) {
+                        wg.add(std::fabs(gate[(size_t) e * FF + r] - g), gm);
+                        wg.add(std::fabs(up[(size_t) e * FF + r] - u), um);
+                    }
+                    href[(size_t) r] = g / (1.0 + std::exp(-g)) * u;
                 }
                 std::vector<Q81> h((size_t) FF / 32);
-                for (size_t i = 0; i < h.size(); ++i) h[i] = read_q81(hq.data() + ((size_t) e * (FF / 32) + i) * 36);
+                for (size_t i = 0; i < h.size(); ++i) {
+                    h[i] = read_q81(hq.data() + ((size_t) e * (FF / 32) + i) * 36);
+                    for (int j = 0; j < 32; ++j) {
+                        const double want = h[i].d != 0 ? std::nearbyint(href[i * 32 + j] / h[i].d) : 0.0;
+                        const double dq = std::fabs(want - h[i].q[j]);
+                        ++codes;
+                        off1 += dq >= 1.0;
+                        off2 += dq > 1.0;
+                    }
+                }
                 for (int64_t r = 0; r < H; ++r) {
                     const auto [y, ym] = ref_dot_t(dt, blob[b].data() + L.down_off + r * L.d_row, FF, h.data());
                     wd.add(std::fabs(o[0][(size_t) ds[(size_t) e] * H + r] - y), ym);
@@ -266,10 +286,12 @@ int check_gpu(int gu, int dt, std::mt19937& rng, cudaStream_t s, double& worst_g
             }
         worst_gu = std::max(worst_gu, wg.r);
         worst_dn = std::max(worst_dn, wd.r);
-        if (wg.r > 2e-6 || wd.r > 2e-6 || !std::isfinite(wg.r) || !std::isfinite(wd.r)) {
-            std::printf("  %s/%s %d a group: gate/up err %.3g, down err %.3g of sum|w x|  FAIL\n", tn(gu), tn(dt), per, wg.r, wd.r);
+        if (wg.r > 2e-6 || wd.r > 2e-6 || !std::isfinite(wg.r) || !std::isfinite(wd.r) || off2 || off1 * 100 > codes) {
+            std::printf("  %s/%s %d a group: gate/up err %.3g%s, down err %.3g of sum|w x|; h codes off by 1: %zu, by more: %zu "
+                        "of %zu  FAIL\n", tn(gu), tn(dt), per, wg.r, floats ? "" : " (fused: not written)", wd.r, off1, off2, codes);
             ++bad;
         }
+        if (!floats) g_fused = true;
     }
     cudaFree(blobs); cudaFree(dx); cudaFree(xq); cudaFree(scr); cudaFree(out);
     cudaFree(ptr); cudaFree(start); cudaFree(ng); cudaFree(dst); cudaFree(tok);
@@ -377,6 +399,8 @@ int main(int argc, char** argv) {
                     "CPU: 1 token == ggml's dot, 2-8 within %.1e: %s\n", tn(gu), tn(dt), wg, wd, wc, bad + cbad ? "FAIL" : "ok");
         g_fail += bad + cbad;
     }
+    if (g_fused) std::printf("(this card's layout fuses gate / up with SwiGLU for some types: those are checked through the q8_1 h "
+                             "they write, every code within 1 of round(silu(g) u / d) from the reference sums)\n");
     std::printf("qwen4_quant_exact: %d failures\n", g_fail);
     return g_fail ? 1 : 0;
 }
