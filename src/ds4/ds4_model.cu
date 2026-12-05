@@ -26113,7 +26113,7 @@ bool Model::marks_inside(int n, const std::vector<int64_t>& rel) const {
     if (p.chunk <= 0 || rel.empty() || rel.size() + 1 > (size_t) kSnapN || rel.front() <= 0 || rel.back() >= n - 1)
         return false;
     static const bool on = [] {
-        const char* v = Impl::saguaro_env("DS4_MARKS_INSIDE");
+        const char* v = saguaro_env("DS4_MARKS_INSIDE");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on && p.inner_cost(n, rel) <= p.chunk;
