@@ -5687,7 +5687,7 @@ def server_command(cfg_path: Path, a) -> tuple:
         for s in shard_set(pack):
             if not s.exists():
                 fail(f"{cfg_path.name}: the model's file {s.name} is missing ({s.parent})", f"run {ME} --setup to repair it")
-    src = None if metal else pack_source(pack)
+    src = pack_source(pack)                            # (None for a GGUF: GLM on Metal, Qwen4 runtime path)
     gguf = None if native or src is None else flag_value(args, "--native")   # (QFN / Qwen4: the GGUF it reads)
     if gguf is not None and src != Path(gguf).name:   # (Qwen4 UD-Q4_K_XL's config on UD-IQ3_XXS's shared pack)
         fail(f"{cfg_path.name}: its pack ({pack}) indexes {src}, not the model file it starts ({Path(gguf).name})",

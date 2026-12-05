@@ -1016,12 +1016,13 @@ class PackPerQuant(unittest.TestCase):
                              self.d / "pack-ud-iq3_xxs")
         self.assertTrue((self.d / "pack" / "native_experts.txt").is_file())   # (left as it is)
 
-    def start(self, pack, gguf):
+    def start(self, pack, gguf, backend="cuda"):
         """server_command's file checks for a compiled Qwen4 config: True when they pass (stopped right after)."""
         root = self.d.parent
         exe = root / "saguaro-qfn-qwen4"
         exe.touch()
         cfg = {"exe": str(exe), "tokenizer": str(pack / "tokenizer"), "gpu": [0], "model_name": "Qwen4-35B-A3B",
+               "backend": backend,
                "installer": {"family": "qfn", "qwen4_key": "35b-a3b"},
                "args": ["--pack", str(pack), "--native", str(gguf), "--max-context", "65536"]}
         path = root / "saguaro-qwen4-35b-a3b.json"
@@ -1047,6 +1048,10 @@ class PackPerQuant(unittest.TestCase):
         with self.assertRaises(SystemExit) as e:         # (UD-Q4_K_XL's config on UD-IQ3_XXS's pack: refused, not loaded)
             self.start(p3, self.files["UD-Q4_K_XL"][0])
         self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
+        with self.assertRaises(SystemExit) as e:         # (the Mac's saguaro-qfn-qwen4 config too)
+            self.start(p3, self.files["UD-Q4_K_XL"][0], backend="metal")
+        self.assertIn("indexes Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", str(e.exception))
+        self.assertTrue(self.start(p4, self.files["UD-Q4_K_XL"][0], backend="metal"))
         self.files["UD-Q4_K_XL"][1].write_bytes(b"changed")   # (its own files checked now, beside --native)
         with self.assertRaises(SystemExit) as e:
             self.start(p4, self.files["UD-Q4_K_XL"][0])
