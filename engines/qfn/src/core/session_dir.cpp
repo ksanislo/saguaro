@@ -1010,7 +1010,9 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
         cv_.notify_all();
         if (ok) {
             char b[160];
-            std::snprintf(b, sizeof b, "read %zu tokens for this request in %.1f s", image.live.ids.size(), s);
+            std::snprintf(b, sizeof b, std::strcmp(why, "prefetch") == 0 ? "pre-read %zu tokens on the reader pool in %.1f s"
+                                                                         : "read %zu tokens for this request in %.1f s",
+                          image.live.ids.size(), s);
             say(b);
             {   // (the folder's lock is held again here)
                 uint64_t sz = 0;
