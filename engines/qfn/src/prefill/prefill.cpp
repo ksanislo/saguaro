@@ -3243,19 +3243,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
         }
     } help_scope{m, helped};
-    // SAGUARO_PREFILL_HELP_MULTI (opt-in, default off until the manager's card test): a MULTI-chunk read on a layer
-    // split lends its idle neighbour a share of the experts - but only on the window where that neighbour genuinely
-    // has nothing of its own.  On the strict pipeline (stage s reads chunk c while s+1 reads c-1) the only such
-    // window is the FIRST stage's fill chunk: its next stage is not handed a chunk until the first stage finishes and
-    // hands off chunk 0, so while the first stage reads chunk 0 the next card is idle - exactly the one-chunk help's
-    // situation, now reached one chunk into a long read.  Reuses the one-chunk peer path per chunk, gated and counted;
-    // the steady-state busy-card share (DS4's full -11.7 %) needs a scratch of the helper's own and is left as future
-    // work, the ordering guard (strata/prefill/prefill_help.hpp, DS4 8d73f40) wired for it.  OFF: multi_help_env() is a
-    // static false, the whole block is skipped, the read is byte-identical.
+    // SAGUARO_PREFILL_HELP_MULTI (opt-in, default off until the manager's card test): a read on a layer split lends its
+    // idle neighbour a share of the chunk's streamed experts - the shipped one-chunk prompt's peer path, one chunk at a
+    // time - wherever that neighbour genuinely has nothing of its own.  For a read `run` does itself the pipeline says
+    // which chunk that is from the prompt alone (the fill chunk: its next stage is handed chunk 0 only after this one
+    // hands it off).  The live config reads EVERY prompt through the prompt queue instead (SAGUARO_BATCH_READS=1 with
+    // SAGUARO_SLOT_ADMIT_MULTI): the queue's worker runs the chunk loop below with a job, a long prompt is sliced
+    // across its chunks, its pieces still flow stage to stage, and the neighbour is usually mid-chunk of the read
+    // BEFORE - so there the window is a per-chunk fact, decided by neighbour_idle_to_lend
+    // (strata/prefill/prefill_help.hpp): lend only once the hand-off of the chunk before this one has RETURNED (the
+    // neighbour's run_impl ends with its card synced and its prompt buffers released, and this stage's hand-offs are
+    // the only thing that ever queues work on that card) and its watermark reached k-1 (DS4 8d73f40 / f548a05, the
+    // other side of the same ordering guard).  The steady-state BUSY-card share (DS4's full -11.7 %) still needs a
+    // scratch of the helper's own and stays future work.  OFF (the default): both switches unset, so the block below
+    // reads two static env flags, computes arithmetic and prints nothing - the read's bits are untouched.
     bool multi_help = false;
-    if (multi_help_env()) {
+    const char* mh_reason = "not asked (SAGUARO_PREFILL_HELP_MULTI=1)";
+    if (multi_help_env() || split_help_env()) {
         strata::prefill::help::MultiHelpSetup mh_set;
-        mh_set.asked = true;
+        mh_set.asked = multi_help_env();
         mh_set.split_help = split_help_env();
         mh_set.multi_gpu = next_ != nullptr;
         mh_set.stages = stage_count();
@@ -3265,9 +3271,33 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         mh_set.fused_ring = fused_ring();
         mh_set.single_chunk = single_chunk;
         mh_set.queued = job != nullptr;
-        multi_help = strata::prefill::help::multi_help_off(mh_set) == nullptr && hand_in_ == nullptr;
+        mh_reason = strata::prefill::help::multi_help_off(mh_set);
+        multi_help = mh_reason == nullptr && hand_in_ == nullptr;
+        // One INFO line at the read's start naming whether the help runs and, if it does not, the first reason (the
+        // card test's first question; the gate's off-reason used to be computed and thrown away).  Only when help was
+        // asked for at all, only on a layer split's head stage, and only when the answer CHANGED: a batched / queued
+        // read reaches this point once per chunk the queue cut it into, and the same line every 1024 tokens is noise.
+        if (next_ != nullptr && hand_in_ == nullptr) {
+            char mh_line[320];
+            if (multi_help)
+                std::snprintf(mh_line, sizeof mh_line,
+                              "saguaro prefill: prompt help (SAGUARO_PREFILL_HELP_MULTI): ON - %s read on %d "
+                              "stages, lends the idle neighbour its share of every chunk it is done with (the "
+                              "chunk before this one: %s)",
+                              job ? (bat ? "batched" : "queued") : "its own", mh_set.stages,
+                              (!next_run_.valid() ||
+                               next_run_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                                  ? "done, its card idles now" : "still reading - no lend on this chunk");
+            else
+                std::snprintf(mh_line, sizeof mh_line,
+                              "saguaro prefill: prompt help (SAGUARO_PREFILL_HELP_MULTI): off - %s", mh_reason);
+            if (mh_logged_ != mh_line) {
+                mh_logged_ = mh_line;
+                std::fprintf(stderr, "%s\n", mh_line);
+                std::fflush(stderr);
+            }
+        }
     }
-    if (multi_help) chunk_put_.store(-1, std::memory_order_release);   // this run's watermark starts empty
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -3393,9 +3423,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         pipe_auto_record(this, T, p0, ms_since(t0));
     };
     bool pa_sampled = false;
-    // SAGUARO_PREFILL_HELP_MULTI: binds the idle neighbour's peer for ONE chunk of a multi-chunk read and settles its
-    // streams back at the chunk's end (even on an early return), mirroring HelpScope one chunk at a time.  Declared
-    // inside the loop so it unwinds on every exit of an iteration.
+    // SAGUARO_PREFILL_HELP_MULTI: binds the idle neighbour's peer for ONE chunk of a read (a pipelined read of its own,
+    // a batched / queued chunk of the prompt queue) and settles its streams back at the chunk's end (even on an early
+    // return), mirroring HelpScope one chunk at a time.  Declared inside the loop so it unwinds on every exit of an
+    // iteration; the hand-off settles it earlier, before the neighbour is launched for its own chunk.
     struct ChunkHelp {
         Impl& m;
         bool on = false;
@@ -3420,15 +3451,25 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
-        // SAGUARO_PREFILL_HELP_MULTI: on the fill chunk of a multi-chunk read the next stage has nothing of its own yet
-        // (it is handed chunk 0 only after this stage hands off, so its card idles) - lend it a share of this chunk's
-        // streamed experts, the one-chunk help's mechanism one chunk into a long read.  The guard is the dual of the
-        // DS4 8d73f40 rule: never lend the neighbour a chunk it could already be past.  The neighbour's watermark is
-        // empty (-1) for a fresh read, so the fill chunk is always allowed; the check is wired so widening the window
-        // to steady state cannot lend a chunk the helper has run ahead of.
+        // this stage's chunk number, the sequence its watermark (chunk_put_) is published in and the guard below reads.
+        // Counted per stage, ever upward: a later stage that cuts a handed-off chunk into smaller ones of its own counts
+        // faster than its owner, which only ever over-satisfies the one-ahead rule it is used for.
+        const int64_t k = chunk_seq_++;
+        // SAGUARO_PREFILL_HELP_MULTI: lend the neighbour's idle card a share of THIS chunk, the one-chunk help's
+        // mechanism per chunk.  The window (neighbour_idle_to_lend, strata/prefill/prefill_help.hpp): the neighbour has
+        // finished everything handed to it so far - this stage's previous hand-off RETURNED (its run_impl ends with the
+        // neighbour's stream synced and its prompt buffers released, and no one but this hand-off ever queues work on
+        // that card: a decode turn waits until every stage cleared its chunk, and this chunk holds this stage's from
+        // its top, `job_busy_`, until the settle below) - and the neighbour's watermark reached k-1, so it is never lent
+        // a chunk it is already past.  For a read `run` does itself this is the fill window the prompt itself implies
+        // (nothing was handed on yet: the first chunk) and stays that; on the batched / queued read it opens again at
+        // every chunk whose predecessor the neighbour caught up with (the queue's bursts, a neighbour that fell behind).
         ChunkHelp ch{m};
-        if (multi_help && c0 == 0 &&
-            strata::prefill::help::helper_within_one_ahead(helper_->chunk_put_.load(std::memory_order_acquire), c0 / C) &&
+        if (multi_help &&
+            strata::prefill::help::neighbour_idle_to_lend(
+                !next_run_.valid() ||
+                    next_run_.wait_for(std::chrono::seconds(0)) == std::future_status::ready,
+                helper_->chunk_put_.load(std::memory_order_acquire), k) &&
             bind_stage_helper(T, multi_help_frac(T))) {
             std::swap(m.pp, m.help_pp);
             ch.on = true;
@@ -5896,7 +5937,10 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
             ch.on = false;
         }
-        if (multi_help) chunk_put_.store(c0 / std::max<int64_t>(C, 1), std::memory_order_release);   // this stage's chunk watermark
+        // this stage's chunk watermark, published by EVERY stage on EVERY chunk (DS4's PUT: all of chunk k's layers are
+        // on its streams at this point), so the neighbour's lend window (neighbour_idle_to_lend) and a helper's own
+        // guard read a real number whatever path the chunk came down - a read of its own, a queue's or a hand-off's.
+        chunk_put_.store(k, std::memory_order_release);
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             const bool peer = m.hand_peer[hand_buf_] != nullptr;
