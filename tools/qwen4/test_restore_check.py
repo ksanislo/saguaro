@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
-"""tools/qwen4/test_restore_check.py - the QFN-protocol restore check against a fake engine (CPU only, no GPU, no
-model): the fake speaks the compiled engine's --serve batch protocol with the real engine's line formats - INFO/READY,
+"""tools/qwen4/test_restore_check.py - the QFN-protocol restore check against a fake engine (CPU only, no GPU; the
+model is a metadata-only synthetic GGUF carrying the chat template's token ids where Qwen4's vocab has them, so the
+tool's own tokenizer read - rc.Chat, the ids from the model's GGUF, none hard-coded - runs for real): the fake speaks
+the compiled engine's --serve batch protocol with the real engine's line formats - INFO/READY,
 BGEN -> sess_event=read / sess_event=restored / ctx_source= / BADM, BT, BDONE, BSTOP - the turn saves behind the
 engine's back (sess_event=turn_saved), the parks (sess_event=parked) and direct writes (sess_event=wrote) of a
 displaced conversation, and the session folder in a state file that survives a restart, so a fresh engine reads a
@@ -9,7 +11,8 @@ deeper than the slot's hold, the RAM cache and any resume; the RAM cache wins wh
 to the one already in hand.  So the tool's whole flow runs here - beside, ram (its own folder), alone (the throwaway
 seed), many (the seeds, the unbroken answers, the restart, the sends at once, the recall), beside-then-ram (the RAM
 restore still observable after a beside run), --compare - plus the engine's exact line formats pinned against the
-regexes, the q36 protocol gone from the source, and max_gap.  The fake's flags the real engine does not have:
+regexes, the q36 protocol and the deleted saves_check gone from the source, the chat-template ids following the model
+file, and max_gap.  The fake's flags the real engine does not have:
 --fake-read-ms (the disk read's milliseconds), --fake-serialized (the reads one at a time under a lock - the old
 build's stall: the window grows to the total read time), --fake-corrupt-restored (a disk restore's answer differs at
 token 0 - the recall check fails).  nvidia-smi is never invoked (the idle metric is n/a on a CPU box): subprocess.run
@@ -24,7 +27,9 @@ import json
 import pathlib
 import re
 import shutil
+import struct
 import sys
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -247,6 +252,29 @@ def write_fake(work: pathlib.Path) -> pathlib.Path:
     return p
 
 
+def write_model(path: pathlib.Path, moves: dict | None = None) -> pathlib.Path:
+    """A metadata-only GGUF v3 carrying the chat template's token ids where Qwen4's vocab has them (moves:
+    {text: id} overrides) - the tool reads its ids from the model's own tokenizer (rc.Chat, detok.py's byte map),
+    so the whole flow runs here without the 35 GB model."""
+    specials = {"\n": 198, "\n\n": 271, "assistant": 74455, "<|endoftext|>": 248044, "<|im_start|>": 248045,
+                "<|im_end|>": 248046, "<think>": 248068, "</think>": 248069}
+    specials.update(moves or {})
+    toks = [""] * (max(specials.values()) + 1)
+    for text, i in specials.items():
+        toks[i] = rc.stored(text)
+
+    def s(v: str) -> bytes:
+        b = v.encode("utf-8")
+        return struct.pack("<Q", len(b)) + b
+
+    kv = [s("tokenizer.ggml.model") + struct.pack("<I", 8) + s("gpt2"),
+          s("tokenizer.ggml.tokens") + struct.pack("<II", 9, 8) + struct.pack("<Q", len(toks))
+          + b"".join(s(t) for t in toks),
+          s("tokenizer.ggml.eos_token_id") + struct.pack("<I", 4) + struct.pack("<I", specials["<|endoftext|>"])]
+    path.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, len(kv)) + b"".join(kv))
+    return path
+
+
 def run_tool(work: pathlib.Path, exe: pathlib.Path, *args: str) -> tuple:
     """One tool run against the fake engine; (return code, stdout).  nvidia-smi never runs (the rule: no GPU
     tooling), so the idle metric is n/a; the fake engine is launched with Popen, which the patch leaves alone."""
@@ -273,6 +301,7 @@ class RestoreCheckFlow(unittest.TestCase):
             shutil.rmtree(self.work)
         self.work.mkdir(parents=True)
         self.exe = write_fake(self.work)
+        write_model(self.work / "model.gguf")
 
     def tearDown(self):
         shutil.rmtree(self.work, ignore_errors=True)
@@ -375,11 +404,27 @@ class RestoreCheckPins(unittest.TestCase):
     def test_port_pins(self):
         src = (HERE / "restore_check.py").read_text()
         for gone in ("SAGUARO_Q36", "--split-gpus", "--mtp 3", "read a saved conversation back",
-                     "read back a saved conversation", "SAGUARO_Q36_RESTORE_BESIDE"):
+                     "read back a saved conversation", "SAGUARO_Q36_RESTORE_BESIDE", "saves_check"):
             self.assertNotIn(gone, src)
         for here in ("SAGUARO_NO_LARGEPAGES", "--layer-split auto", "sess_event=", "ctx_source=",
-                     "sessions-ram", "--save-timeout"):
+                     "sessions-ram", "--save-timeout", "tokenizer.ggml.tokens"):
             self.assertIn(here, src)
+
+    def test_chat_ids_from_the_model(self):
+        # the ids are read from the model's own GGUF tokenizer, not hard-coded: they follow the file
+        with tempfile.TemporaryDirectory() as d:
+            chat = rc.Chat(write_model(pathlib.Path(d) / "model.gguf"))
+            self.assertEqual((chat.im_start, chat.im_end, chat.assistant), (248045, 248046, 74455))
+            self.assertEqual((chat.nl, chat.nlnl), (198, 271))
+            self.assertEqual((chat.think, chat.unthink), (248068, 248069))
+            self.assertEqual(chat.eos, {248046, 248044})
+            other = rc.Chat(write_model(pathlib.Path(d) / "other.gguf",
+                                        moves={"<|im_end|>": 123456, "\n": 77}))
+            self.assertEqual((other.im_end, other.nl), (123456, 77))
+            bad = pathlib.Path(d) / "bad.gguf"
+            bad.write_bytes(b"GGUF" + struct.pack("<IQQ", 3, 0, 0))
+            with self.assertRaises(SystemExit):
+                rc.Chat(bad)
 
     def test_engine_line_regexes(self):
         # the engine's exact lines (engines/qfn/src: generate.cpp, session_dir.cpp)

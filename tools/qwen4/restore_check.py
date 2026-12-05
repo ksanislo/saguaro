@@ -2,9 +2,10 @@
 """tools/qwen4/restore_check.py - displaced conversations on the compiled QFN engine (engines/qfn's saguaro-qfn, the
 batch protocol serve/qfn_engine.py drives), on the cards: a restore from disk must not stop the other conversations, a
 displaced one comes back from RAM or from the session folder, the text is the same.  Greedy, the engine's own --serve
-line protocol straight (READY / BGEN / BADM / BT / BDONE / BSTOP, the INFO lines' ctx_source= and sess_event= fields -
-the way qfn_engine.py starts and talks to it; serve/server.py drives the same engine over HTTP when it is wanted
-served), sessions in --session-dir.
+line protocol straight through the tool's own small driver (READY / BGEN / BADM / BT / BDONE / BSTOP, the INFO lines'
+ctx_source= and sess_event= fields - the way serve/qfn_engine.py starts and talks to it), sessions in --session-dir.
+The chat-template token ids are read from the model's own GGUF tokenizer (detok.py reads the same metadata), none
+hard-coded.
 
 Items (one PASS / FAIL line each; the answers into <work>/answers.json for --compare):
   beside  --conversation-cache-mib 0 (displacement = disk only): long conversations A and B read into slots 0 / 1,
@@ -47,6 +48,7 @@ import argparse
 import json
 import os
 import pathlib
+import queue
 import re
 import subprocess
 import sys
@@ -54,9 +56,131 @@ import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-import saves_check as SC   # noqa: E402  (Engine, turn_prompts, first_diff, ok)
+import detok   # noqa: E402  (the GGUF's own byte-level vocab: byte_decoder, and its GGUF reader)
 
-IM_END, NL = SC.IM_END, SC.NL
+PROMPTS = pathlib.Path(__file__).with_name("mtp_check_prompts.json")
+
+# The GGUF stores byte-level tokens through GPT-2's byte map (detok.py decodes them back), so "\n" is stored as its
+# mapped character and the specials literally.
+B2U = {b: c for c, b in detok.byte_decoder().items()}
+
+
+def stored(text: str) -> str:
+    """A string in the form the GGUF's token table stores it: each byte through the byte map."""
+    return "".join(B2U[b] for b in text.encode())
+
+
+class Chat:
+    """The chat-template token ids the prompts are built from, read from the model's own GGUF tokenizer (the
+    metadata detok.py decodes with): no id is hard-coded, so the ids follow the model file."""
+
+    NEED = ("<|im_start|>", "<|im_end|>", "assistant", "\n", "\n\n", "<think>", "</think>")
+
+    def __init__(self, model: pathlib.Path):
+        meta = detok.GGUFFile(model).metadata
+        toks = meta.get("tokenizer.ggml.tokens")
+        if not toks:
+            raise SystemExit(f"{model}: no tokenizer.ggml.tokens in its metadata - not a GGUF with a tokenizer?")
+        where = {t: i for i, t in enumerate(toks)}
+        got = {}
+        for s in self.NEED:
+            if stored(s) not in where:
+                raise SystemExit(f"{model}: the model's tokenizer has no {s!r} - not a Qwen4 chat-template model?")
+            got[s] = where[stored(s)]
+        self.im_start, self.im_end = got["<|im_start|>"], got["<|im_end|>"]
+        self.assistant, self.nl, self.nlnl = got["assistant"], got["\n"], got["\n\n"]
+        self.think, self.unthink = got["<think>"], got["</think>"]
+        eos = meta.get("tokenizer.ggml.eos_token_id")
+        self.eos = {self.im_end, int(eos)} if isinstance(eos, int) else {self.im_end}
+
+
+class Engine:
+    """One compiled-engine process on its own --serve line protocol - the batch protocol serve/qfn_engine.py drives
+    (INFO facts and READY at the start, then a BGEN per slot answered with BADM / BT / BDONE, BSTOP to cut a slot
+    mid-answer, STOP + QUIT to end): the tool's small driver of it - the process, the READY wait, the INFO lines and
+    the line queue."""
+
+    def __init__(self, exe: str, args: list, env: dict, log: pathlib.Path, timeout: float):
+        self.log = open(log, "a")
+        self.p = subprocess.Popen([exe, "--serve", *args], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=self.log, text=True, bufsize=1, env=env)
+        self.q: queue.Queue = queue.Queue()
+        self.info: list = []
+        threading.Thread(target=self._pump, daemon=True).start()
+        end = time.time() + timeout
+        while True:
+            line = self.get(max(1.0, end - time.time()))
+            if line is None:
+                raise SystemExit(f"the engine ended before READY (see {log})")
+            if line.startswith("READY"):
+                self.ready = line.split()
+                break
+
+    def _pump(self):
+        for line in self.p.stdout:
+            line = line.rstrip("\n")
+            if line.startswith("INFO "):
+                self.info.append(line)
+                continue
+            self.q.put(line)
+        self.q.put(None)
+
+    def get(self, timeout: float = 900.0):
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            raise SystemExit("the engine said nothing for %.0f s" % timeout)
+
+    def send(self, line: str):
+        self.p.stdin.write(line + "\n")
+        self.p.stdin.flush()
+
+    def quit(self, timeout: float = 120.0):
+        # (qfn_engine.py's close(): STOP + QUIT - the engine saves its conversations and frees its memory itself)
+        try:
+            self.send("STOP")
+            self.send("QUIT")
+            self.p.wait(timeout=timeout)
+        except Exception:   # noqa: BLE001
+            self.p.kill()
+            self.p.wait()
+        self.log.close()
+
+
+def turn_prompts(chat: Chat) -> tuple:
+    """Three user turns (chat-template ids, thinking off) from mtp_check's prompts: ~2.6K tokens of docs, prose, code."""
+    d = json.loads(PROMPTS.read_text())
+
+    def user(ids):   # [<|im_start|> user \n ... <|im_end|> \n]
+        end = ids.index(chat.im_end)
+        return ids[:end + 2]
+    head = [chat.im_start, chat.assistant, chat.nl, chat.think, chat.nlnl, chat.unthink, chat.nlnl]
+    return user(d["long"]), user(d["prose"]), user(d["code"]), head
+
+
+def history(chat: Chat, users: list, answers: list, head: list) -> list:
+    """The prompt of turn len(answers) + 1 as a chat template renders it: past replies WITHOUT their <think></think>
+    (the reply the engine wrote held them: the next turn diverges at the reply's start - a restore point's case)."""
+    ids = []
+    for i, u in enumerate(users[:len(answers) + 1]):
+        ids += u
+        if i < len(answers):
+            body = [t for t in answers[i] if t not in chat.eos]
+            ids += [chat.im_start, chat.assistant, chat.nl] + body + [chat.im_end, chat.nl]
+    return ids + head
+
+
+def ok(name: str, good: bool, why: str, results: list):
+    results.append(good)
+    print(f"{'PASS' if good else 'FAIL'} {name}: {why}", flush=True)
+
+
+def first_diff(a: list, b: list) -> int:
+    for i, (x, y) in enumerate(zip(a, b)):
+        if x != y:
+            return i
+    return -1 if len(a) == len(b) else min(len(a), len(b))
+
 
 # The engine's session-folder and context lines (INFO on stdout): sess_event=read|restored|parked|wrote|turn_saved
 # and the per-request ctx_source= line.  sess_tokens is the file's (or the restored image's) token count, sess_ms the
@@ -71,11 +195,11 @@ BUDGET_LINE = re.compile(r"conversation cache: (?:one pool with the live K/V \([
                          r" (\d+) parked conversations")
 
 
-def long_prompt(start: list, body: list, n: int, head: list) -> list:
+def long_prompt(chat: Chat, start: list, body: list, n: int, head: list) -> list:
     ids = list(start)
     while len(ids) < n:
         ids += body
-    return ids[:n] + [IM_END, NL] + head
+    return ids[:n] + [chat.im_end, chat.nl] + head
 
 
 def wait_saved(r, tokens: int, timeout: float, tol: int = 8):
@@ -95,7 +219,7 @@ def wait_saved(r, tokens: int, timeout: float, tol: int = 8):
 
 
 class Run:
-    def __init__(self, eng: SC.Engine, log: pathlib.Path):
+    def __init__(self, eng: Engine, log: pathlib.Path):
         self.e, self.log = eng, log
         self.bt: dict = {}         # slot -> [times]
         self.out: dict = {}        # slot -> tokens
@@ -246,12 +370,13 @@ def main() -> int:
             if k not in x or k not in y:
                 print(f"SKIP {k}: only in one file")
                 continue
-            d = SC.first_diff(x[k], y[k])
+            d = first_diff(x[k], y[k])
             print(f"{'PASS' if d < 0 else 'FAIL'} {k}: " + ("identical" if d < 0 else f"first difference at token {d}"))
             good = good and d < 0
         return 0 if good else 1
     if not a.model or not a.exe:
         ap.error("--model and --exe (or --compare)")
+    chat = Chat(a.model)
     work = a.work or pathlib.Path(f"/data/llm/logs/restore-check-{time.strftime('%Y%m%d-%H%M%S')}")
     work.mkdir(parents=True, exist_ok=True)
     sess = work / "sessions"
@@ -259,23 +384,23 @@ def main() -> int:
     env = dict(os.environ, SAGUARO_NO_LARGEPAGES="1")
     env["CUDA_VISIBLE_DEVICES"] = env["HIP_VISIBLE_DEVICES"] = a.gpu
     items = set(a.items.split(","))
-    u_long, u_prose, u_code, head = SC.turn_prompts()
+    u_long, u_prose, u_code, head = turn_prompts(chat)
     body = u_long[3:-2]
-    A = long_prompt(u_long[:-2], body, a.long, head)
-    B = long_prompt(u_code[:-2], body, a.long, head)
-    shorts = [u_prose + head, u_code + head, SC.history([u_prose, u_code], [[NL]], head), u_long + head,
-              SC.history([u_code, u_prose], [[NL]], head), SC.history([u_long, u_prose], [[NL]], head)]
+    A = long_prompt(chat, u_long[:-2], body, a.long, head)
+    B = long_prompt(chat, u_code[:-2], body, a.long, head)
+    shorts = [u_prose + head, u_code + head, history(chat, [u_prose, u_code], [[chat.nl]], head), u_long + head,
+              history(chat, [u_code, u_prose], [[chat.nl]], head), history(chat, [u_long, u_prose], [[chat.nl]], head)]
     answers, results = {}, []
     log = work / "engine.log"
     base = ["--native", str(a.model), "--max-context", str(a.ctx), "--batch", str(a.parallel), "--session-dir", str(sess),
             "--conversation-cache-min-tokens", "1024"] + a.engine_args.split()
 
     def nxt(prompt: list, ans: list) -> list:   # the conversation's next turn
-        return prompt + [t for t in ans if t not in SC.EOS] + [IM_END, NL] + u_prose + head
+        return prompt + [t for t in ans if t not in chat.eos] + [chat.im_end, chat.nl] + u_prose + head
 
     a_ans = None
     if items & {"beside", "ram"}:
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
+        eng = Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
         r = Run(eng, log)
         print(f"reading A and B ({a.long} tokens each) ...", flush=True)
         r.admit(0, A, a.n)
@@ -311,7 +436,7 @@ def main() -> int:
         worst = max(gaps.values()) if gaps else float("inf")
         if not live:
             print("NOTE beside: no short slot was decoding when the restore came (raise --short-n)")
-        SC.ok("beside", ra["src"] == "disk" and worst < a.max_gap,
+        ok("beside", ra["src"] == "disk" and worst < a.max_gap,
               f"ctx_source={ra['src']} reused={ra['reused']}; the restore took {took:.1f} s to its context line"
               f" ({m.group(0) if m else 'no restore line'}); the short slots"
               f" wrote {toks} tokens meanwhile, longest silence {worst:.2f} s (max {a.max_gap}; per slot"
@@ -331,7 +456,7 @@ def main() -> int:
         ram_sess.mkdir(exist_ok=True)
         ram_base = [str(ram_sess) if x == str(sess) else x for x in base]
         mark0 = log.stat().st_size if log.exists() else 0
-        eng = SC.Engine(str(a.exe), ram_base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
+        eng = Engine(str(a.exe), ram_base + ["--conversation-cache-mib", "auto"], env, log, a.load_timeout)
         r = Run(eng, log)
         r.admit(0, A, a.n)
         r.until_done({0})
@@ -350,7 +475,7 @@ def main() -> int:
         lg = r.log_since(mark)
         m = RESTORED_LINE.search(lg)
         ms = float(m.group(2)) if m else float("inf")
-        SC.ok("ram", rb["src"] == "ram" and ms < a.ram_ms,
+        ok("ram", rb["src"] == "ram" and ms < a.ram_ms,
               f"ctx_source={rb['src']} reused={rb['reused']}; {m.group(0) if m else 'no restore line'}"
               f" (max {a.ram_ms:.0f} ms); {parked.group(0) if parked else 'no park line'};"
               f" {budget.group(0) if budget else 'no budget line'}", results)
@@ -359,7 +484,7 @@ def main() -> int:
     if "alone" in items:
         if a_ans is None:
             # (no item ran before: seed A on its own engine, wait for the folder, then the fresh engine reads it back)
-            eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
+            eng = Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
             r = Run(eng, log)
             r.admit(0, A, a.n)
             r.until_done({0})
@@ -368,12 +493,12 @@ def main() -> int:
             if wait_saved(r, len(A) + len(a_ans), a.save_timeout) is None:
                 print(f"NOTE alone: A's turn never reached the session folder (see {log})", flush=True)
             eng.quit()
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
+        eng = Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log, a.load_timeout)
         r = Run(eng, log)
         ra = r.admit(0, nxt(A, a_ans), a.n)
         r.until_done({0})
         answers["A_next_disk_alone"] = list(r.out[0])
-        SC.ok("alone", ra["src"] == "disk", f"ctx_source={ra['src']} reused={ra['reused']}", results)
+        ok("alone", ra["src"] == "disk", f"ctx_source={ra['src']} reused={ra['reused']}", results)
         eng.quit()
     if "many" in items:
         # F10: --many conversations seeded one at a time (every turn saved to --session-dir behind the engine's
@@ -393,12 +518,12 @@ def main() -> int:
         # (one start per conversation, rotated by k: rot(starts, k) handed long_prompt the whole list of starts and
         # nested three lists into the ids - a BGEN line of "[248045,..."; each conversation's start must be a flat
         # list of tokens, and the rotation keeps every conversation's prompt diverging from the others' early)
-        many_ids = [long_prompt(rot(starts[k % len(starts)], k), rot(body, k * 1013), a.long - k * 997, head)
+        many_ids = [long_prompt(chat, rot(starts[k % len(starts)], k), rot(body, k * 1013), a.long - k * 997, head)
                     for k in range(a.many)]
         slot_of = {k: k % a.parallel for k in range(a.many)}
         log1 = work / "engine-many-save.log"
         print(f"many: seeding {a.many} conversations ...", flush=True)
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log1, a.load_timeout)
+        eng = Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log1, a.load_timeout)
         r = Run(eng, log1)
         ans: dict = {}
         for k in range(a.many):
@@ -427,7 +552,7 @@ def main() -> int:
         eng.quit()
         # the restart: every conversation comes back from the folder, nothing is held in RAM
         log2 = work / "engine-many-reload.log"
-        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log2, a.load_timeout)
+        eng = Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log2, a.load_timeout)
         r = Run(eng, log2)
         gpu = GpuIdle(a.gpu)
         gpu.start()
@@ -498,12 +623,12 @@ def main() -> int:
             ttft = "?" if not ts else "%.1fs" % (ts[0] - v["t0"])
             rd_s = "-" if v["read"] is None else "%.1fs %s" % (v["read"]["ms"] / 1000.0, v["read"]["why"])
             rs = "-" if v["restore_ms"] is None else "%.0f ms" % v["restore_ms"]
-            d = SC.first_diff(list(r.out.get(s, [])), ref[v["k"]])
+            d = first_diff(list(r.out.get(s, [])), ref[v["k"]])
             recalled += d < 0
             parts.append("M%d slot %d: src=%s reused=%s to-ctx=%s ttft=%s read=%s restore=%s recall=%s"
                          % (v["k"], s, v["src"], v["reused"], to_ctx, ttft, rd_s, rs,
                             "identical" if d < 0 else f"differs at token {d}"))
-        SC.ok("many", disk == a.many and ratio < a.many_ratio and recalled == a.many,
+        ok("many", disk == a.many and ratio < a.many_ratio and recalled == a.many,
               "%d/%d resumed from disk (ctx_source=disk lines: %d); the %d sent at once: first send to last context"
               " line %.1f s over %.1f s of reads (ratio %.2f, passes under %.2f; serialized reads give ~1.00); %d of"
               " %d read(s) on the pool; cards all under 10 %% for %s; %d/%d answers identical to the unbroken run's;"
@@ -517,7 +642,7 @@ def main() -> int:
         eng.quit()
     for k in ("A_next_disk_beside", "A_next_ram"):
         if k in answers and "A_next_disk_alone" in answers:
-            d = SC.first_diff(answers[k], answers["A_next_disk_alone"])
+            d = first_diff(answers[k], answers["A_next_disk_alone"])
             print(f"{'SAME' if d < 0 else 'DIFF'} {k} vs A_next_disk_alone: "
                   + ("identical" if d < 0 else f"first difference at token {d} (batch shape: other slots decoding)"))
     (work / "answers.json").write_text(json.dumps(answers))
