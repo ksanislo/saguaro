@@ -6,12 +6,14 @@
 > ported onto Saguaro's shared runtime. The history stays; the rename layer below retires with the 1.4 naming pass.
 
 
-Goal: Saguaro stays upstream Project Maya + our changes on top, with our own names (SAGUARO_*, saguaro-*, Saguaro
-branding). Every upstream release is taken in full. Intakes must stay routine: a few hours, not a rewrite.
+Goal (until the fork above): Saguaro stayed upstream Project Maya + our changes on top, with our own names (SAGUARO_*,
+saguaro-*, Saguaro branding), each upstream release taken in full (the last: v1.1.90). From the fork on, sections 2
+and 5 apply to the parts a triage takes, not to whole releases.
 
 ## 1. Branches
 - `upstream/main` + upstream tags: a read-only mirror (git remote `origin` = mw00/project-maya).
-- `saguaro/qfn-vram` = our main (GitHub ksanislo/saguaro main). Releases are tags on it (v1.2.0, ...).
+- `main` on GitHub ksanislo/saguaro (the git remote `saguaro` in a working clone) is our main. Releases are tags on
+  it (v1.3.1, ...); prereleases are `vX.Y.Z-rcN` tags ([RELEASE-CHECKS.md](RELEASE-CHECKS.md)).
 - Our work: one topic branch per change, merged into main (fork-branch-layout rule). The integration branch for a
   release (today saguaro/dev) collects them before main.
 
@@ -58,7 +60,8 @@ branding). Every upstream release is taken in full. Intakes must stay routine: a
 - Changes upstream might want stay as clean topic branches (PR-ready by construction), even though we don't send PRs.
 
 ## 5. Cadence
-- Each upstream release: intake within a day or two (rename run -> merge -> gates below -> into the next Saguaro release).
+- Each upstream release: a triage within a day or two (take / port / skip, per the policy at the top); what is taken
+  passes the gates below and ships in the next Saguaro release.
 - Open upstream PRs: a triage pass about weekly (take anything supportable for ANY hardware; inexact ones opt-in or
   KL-checked). Each pass resumes from the last one recorded here: new PRs above its newest number, plus older open
   PRs updated since its snapshot.
