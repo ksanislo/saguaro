@@ -5227,6 +5227,18 @@ class Service:
         new = hb.get("new") or 0
         if chunk > 0 and pr and pr[1] > 0 and hb.get("stage") != "stage" and new > n and pos0 is not None \
                 and pos0 - (hb.get("reused") or 0) == n:
+            # (leftover t5 - what the RHB line's pass= means: pr[0] is the 0-based, card-relative index of the
+            #  layer that has JUST finished this unit's chunk, not how many layers are done.  The engine's host
+            #  point fires after layer l saying `the layers up through l have read this chunk and layer l + 1
+            #  has not` (prefill.cpp, P125j) and sends pass = l - LB, so a card that has finished k layers
+            #  reports k - 1; read_progress.hpp's report() words it "finished `pass` of its `passes` layers",
+            #  one short of the value sent.  The engine's own part-credit (refresh_: the in-flight chunk's
+            #  tokens x pass) and the share booked here take that figure as it comes, so frac lags the unit's
+            #  true completion by one layer by design - the layer-by-layer read the engine itself reports, the
+            #  P124v2 refinement that keeps a read's rate off 0.0 mid-chunk, not the final count (done= comes
+            #  from the chunk boundaries and report_full, never from this share).  Kept as the engine's figure
+            #  rather than bumped to (pass + 1) / passes: that would lead the engine's own and move the pinned
+            #  read-rate figures.)
             frac = min(1.0, max(0.0, pr[0] / pr[1]))
             # P124v2 (review round 5, P2): on a layer split this guard holds for EVERY card beating the
             # unit in flight (read_progress.hpp:89-101: no part credit while no boundary above the
