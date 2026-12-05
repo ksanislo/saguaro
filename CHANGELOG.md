@@ -42,6 +42,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **The old Qwen4 runtime engine's leftovers are gone** (its settings, fit code, card scripts and A/B switches); `--calibrate` now runs for Qwen4 like Flash-Next; a stopped prompt read on Qwen4 is kept (the server had treated it as lost) (C6).
 - **The live read speed is live (F8):** the web graph, Monitor and /metrics show a prompt read once a second as it happens (it was 0 until the read ended, then a burst up to 1000x the real rate), short reads show, and the peak is simply the highest second seen. On a layer split the engine now reports each card's progress inside its current chunk.
 - **One savings ledger per install** (the saved-cost total no longer resets across updates or quants); `--setup --env KEY=` with an empty value removes a key (U2). The release gate's smoke loads the web app headless and fails on console errors (T3).
+- **GLM: a saved picture conversation is tied to its picture reader:** with another reader it is kept but read again, never reused wrongly (F4); the GLM engine's batched CPU rows grow with the context (X7/X7B, `SAGUARO_GLM_ROWS_ELASTIC`, off by default).
+- **A stable per-turn record:** `GET /metrics/turns` (schema 1: prompt, reused, read, queue, restore, first token, generated, write time, drafts, finish) for every engine, an optional JSONL file (`"turn_log": true`), and `--bench` writes `saguaro-bench.json` with every measured turn and the config it ran. Engine log lines are not an interface; these are.
 - **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
 - **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
   out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
@@ -49,6 +51,11 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   from before in place and exits non-zero. A supervised start says in one loud line when the engine is stale (it never
   compiles: that would time out the supervisor's health check), the dashboard's About shows the same, and it names the
   channel (release / beta <branch> / commit).  docs/SETUP.md: "Running under llama-swap / systemd".
+- **GLM batched rows (X7/X7B, off unless `SAGUARO_GLM_ROWS_ELASTIC=1`):** the batched decode rows back the elastic contexts they
+  write, in windows of `SAGUARO_GLM_ROWS_ELASTIC_GROW` (16) positions; the log says once whether the rows path engaged or why it
+  is off; with `--kv-streaming` the ring's clock is copied to the cards only when it moved (no change to answers).
+- **A saved picture conversation is bound to its picture reader (F4):** on GLM and the Mac's Qwen4 a conversation that holds
+  pictures is not continued after the mmproj file changes (it is read again, one log line says why); text-only ones stay reusable.
 
 ### Saguaro 1.3.1 (2026-12-05)
 

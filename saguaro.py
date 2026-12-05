@@ -6976,6 +6976,8 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     if records:
         with open(ROOT / MB.RESULTS_FILE, "a", encoding="utf-8") as f:
             f.write("\n".join(records) + "\n")
+    bench_json(ROOT / "saguaro-bench.json", cfg_path, cfg, base, version, runs, None if compare else res,
+               compare=compare, smoke=smoke)
     say()
     for x in lines + [""] + records:
         say("  " + x)
@@ -6985,6 +6987,34 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     ok(f"written: {out} (the result line also in {MB.RESULTS_FILE}) - attach it (with {ME} --report) to a speed "
        "report")
     return 0
+
+
+def bench_json(path: Path, cfg_path, cfg, base: dict, version, runs: dict, res: dict | None, compare=None,
+               smoke=False) -> None:
+    """saguaro-bench.json: the machine-readable --bench (schema 1): the config file it ran (its full path - the one
+    the measured engine started from), the build, and every measured request as a turn record - the same fields
+    as the server's GET /metrics/turns (serve/turn_record.py, docs/USING.md "Per-turn records").  --compare: this
+    build's turns under "turns", the other's under "other_turns".  The text file stays for people; this is for
+    scripts."""
+    conf = str(Path(cfg_path).resolve())
+    model = base.get("model")
+
+    def turns(side):
+        return [dict(t, config=conf, model=model) for r in runs.get(side, []) for t in r.get("turns", [])]
+    out = {"schema": 1, "kind": "saguaro-bench", "version": version, "commit": MB.commit_of(ROOT),
+           "config": conf, "config_name": Path(cfg_path).name, "machine": base.get("machine"),
+           "gpus": base.get("gpus"), "driver": base.get("driver"), "model": model, "date": base.get("date"),
+           "time": round(time.time(), 3), "smoke": bool(smoke), "compare": compare or None,
+           "turns": turns("this")}
+    if compare:
+        out["other_turns"] = turns("other")
+    if res is not None:                            # (the medians the text file prints, [median, min, max])
+        out["results"] = {"decode_tok_s": list(res["decode"]),
+                          "prompt_tok_s": {str(n): list(v) for n, v in sorted(res["prompt"].items())}}
+    try:
+        path.write_text(json.dumps(out, indent=1) + "\n", encoding="utf-8")
+    except OSError as e:                           # (the text file and the result line are already written)
+        warn(f"{path.name} could not be written: {e}")
 
 
 def bench_text(version, cfg_path, cfg, ctx, gpu_text, res, drafting, runs, t_quiet, t_all) -> list:

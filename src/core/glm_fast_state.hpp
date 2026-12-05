@@ -1066,6 +1066,11 @@ struct Glm5Model::KvStream {
     // what the arena holds pinned NOW (the granules written so far), or the whole cache on the eager fallback -
     // the figure the INFO kv_ram_bytes, the VRAM lines and the Context card carry
     uint64_t pinned_now() const { return arena.empty() ? host_bytes : arena.pinned_bytes(); }
+    // (G21, X7B) the slot count kv_ctl_ring last wrote to ctl[kKvCtlBacked] of these maps (-1: never).  The only
+    // writer of that cell is kv_ctl_ring, and the reset kernel leaves it (kv_stream.cu), so a grow whose backed
+    // count did not move needs no copy - which is what keeps a budget-tight streamed rows run from running one
+    // synchronous host-to-device copy a map on every grow (the maps of every DSA layer, per step)
+    int32_t ctl_ring = -1;
 };
 
 // KV streaming's two hooks for a DSA attention at decode (the token path, the verify window, the rows of several

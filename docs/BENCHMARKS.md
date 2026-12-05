@@ -16,6 +16,12 @@ the engine's batch slots) - it sends that many different 2K prompts together and
 each answer's own, prompt reading and queueing included; `--bench-parallel off` skips that section of
 saguaro-bench.txt.
 
+For scripts, `--bench` also writes `saguaro-bench.json` beside the text file (schema 1): the full path of the
+config it ran, the build, the medians, and every measured request as a turn record - the same fields as the
+server's `GET /metrics/turns` ([USING.md, Per-turn records](USING.md#per-turn-records)), with `label` naming the
+measurement (`decode 1`, `prompt 8K #2`, `parallel 4 #3`). Read figures from there, not from the text file or
+the engine log's lines, whose wording changes between releases.
+
 | Machine | Model | Decode (writing the answer) | Prefill (2K / 8K prompt) |
 | --- | --- | ---: | ---: |
 | **4x Tesla T4 16 GB** (PCIe 3.0 x16), 2x Xeon E5-2660 v2, 251 GB RAM | Qwen3.8-Flash-Next UD-Q4_K_XL, 1M context, MTP | **45.4 tokens/s** (44.5-45.7) | 649 / 953 tokens/s |

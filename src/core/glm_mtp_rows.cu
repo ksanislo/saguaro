@@ -296,6 +296,14 @@ bool Glm5Model::rows_bind_win(const int* seqs, const int* counts, int n, RowSeq*
             err = "glm multi mtp: the context of sequence " + std::to_string(seqs[c]) + " is full";
             return false;
         }
+        // SAGUARO_GLM_ROWS_ELASTIC: the window writes trunk rows at base[c].p .. + k - 1 - on the elastic state the
+        // whole span is backed first (rows_bind's own grow stopped at the first row), and --kv-streaming's host
+        // copy gets its rows to p + k - 1 registered before dsa_prep writes them (P125g, as rows_bind's pin)
+        if (rows_elastic_setting()) {
+            const int64_t back = mtp_rows_back_tokens(base[c].p, k);
+            if (!seq_grow_rows(seqs[c], back, err)) return false;
+            if (base[c].kv != nullptr && !kv_pin(base[c].kv, back, err)) return false;
+        }
         for (int t = 0; t < k; ++t, ++row) {
             RowSeq& r = rw[row];
             r = base[c];
@@ -1023,6 +1031,18 @@ bool Glm5Model::mtpw_draft_queue(const int* seqs, const int* keep, int n, const 
         if (!L->pool_reserve_seq(sq, (p0 + k + M->W + std::max(1, g_.idx_kpool) - 1) / std::max(1, g_.idx_kpool),
                                  err, s))
             return false;
+        const int d = std::max(0, std::min(drafts[c], M->W - 1));
+        // SAGUARO_GLM_ROWS_ELASTIC: the block's cache rows (p0 .. p0 + k - 2) and the draft chain (d steps of the
+        // block's own caches from p0 + k - 1, on this last part) write the conversation's reservation here -
+        // back through their last position first (mtp_drafts_back_tokens), and with --kv-streaming register their
+        // host rows too: each fast_mtp step pins its own position when SAGUARO_GLM_MULTI_MTP_DRAFT_ROWS=0,
+        // while the draft rows never pinned past the cache rows
+        if (rows_elastic_setting()) {
+            const int64_t back = mtp_drafts_back_tokens(p0, k, d);
+            if (!L->seq_grow_rows(sq, back, err)) return false;
+            const KvStream* K = sq == L->cur_seq_ ? L->kv_ : L->seq_[(size_t) sq].kv;
+            if (K != nullptr && !kv_pin(K, back, err)) return false;
+        }
         if (draft_rows) {
             L->mtpw_bind(sq, base[c]);
             if (k > 1 && !L->mtpw_cache_rows(base[c], p0, k - 1, M->hx[(size_t) sq], written + at,
@@ -1034,7 +1054,6 @@ bool Glm5Model::mtpw_draft_queue(const int* seqs, const int* keep, int n, const 
                                             M->cemb_h[(size_t) sq]))
                 return false;
         }
-        const int d = std::max(0, std::min(drafts[c], M->W - 1));
         M->d_n[(size_t) c] = d;
         M->d_p[(size_t) c] = p0 + k - 1;
         M->d_tok[(size_t) c] = last[c];

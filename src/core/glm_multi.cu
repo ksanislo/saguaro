@@ -13,6 +13,8 @@
 // for the oldest sequence's token (multi_take), and issues that sequence's next one right away.
 #include "glm_fast_state.hpp"
 
+#include "maya/core/mtp_rows.hpp"
+
 #if !defined(MAYA_USE_HIP)
 #include <cuda.h>
 #endif
@@ -908,10 +910,19 @@ void Glm5Model::kv_ctl_ring(int s) {
     if (s == cur_seq_) K = kv_;
     if (K == nullptr) return;
     const int32_t v = (int32_t) slots;
+    // (X7B) the maps' clock is said only when it moved: kv_ctl_ring is what writes ctl[kKvCtlBacked] (the reset
+    // kernel leaves it alone), so ctl_ring - what these maps were last given - says whether the copy has anything
+    // to bring.  Without it every grow of the ring regions copied 4 bytes to every DSA layer's map over the null
+    // stream (a device-wide sync): once per grow, and a budget-tight card with the rows' grow window off grew on
+    // every batched step - exactly the stall the 12-03 streamed rows A/B paid per step
+    if (K->ctl_ring == v) return;
     cudaSetDevice(dev_);
+    bool said = true;
     for (auto& m : K->map)
         if (m.ctl != nullptr && m.n_slots > 0)
-            cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice);
+            said = cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice)
+                       == cudaSuccess && said;
+    K->ctl_ring = said ? v : -1;   // (a failed copy is said again on the next grow, as before the skip)
 #endif
 }
 
@@ -919,6 +930,42 @@ bool Glm5Model::seq_grow_all(int s, int64_t tokens, std::string& err) {
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
         if (!m->seq_grow(s, tokens, err)) return false;
     cudaSetDevice(dev_);
+    return true;
+}
+
+// SAGUARO_GLM_ROWS_ELASTIC (X7, the batched decode on the split): the rows' paths bind no sequence and run no
+// fast_layers, so nothing grows the elastic reservation under the positions their rows write (glm_rows.cu's
+// rows_bind / rows_bind_win, glm_mtp_rows.cu's mtpw_draft_queue; the back-until rules are maya/core/mtp_rows.hpp).
+// seq_grow with the counters and the line that prove the rows backed the contexts as they went - the line is per
+// part (the counters are), once on a part's first grow and every 64th after it: in a run with room to spare a grow
+// only happens at the 256-position step boundaries (el_step_positions), so the line is rare where the feature is
+// merely standing by.  Where the budget has no room for that step seq_grow backs exactly what is asked, so the ask
+// carries the grow window: SAGUARO_GLM_ROWS_ELASTIC_GROW positions past what the step writes (12-03 T4 log: one
+// position per batched step, one VMM map a step through the whole conversation)
+bool Glm5Model::seq_grow_rows(int s, int64_t tokens, std::string& err) {
+    if (el_.empty()) return true;   // (the static carve: nothing to back)
+    const int64_t had = seq_backed(s);
+    // the grow window (mtp_rows_grow_back, SAGUARO_GLM_ROWS_ELASTIC_GROW), taken only where the budget pays for it
+    // NOW (seq_can_grow, the same byte math as seq_grow's fallback): the wide ask must never turn a step the exact
+    // ask could back into a refused one
+    int64_t ask = tokens;
+    if (const int grow = rows_elastic_grow(); grow > 0 && tokens < seq_max_ctx(s)) {
+        const int64_t wide = mtp_rows_grow_back(tokens, grow, seq_max_ctx(s));
+        if (wide > tokens && seq_can_grow(s, wide)) ask = wide;
+    }
+    if (!seq_grow(s, ask, err)) {
+        if (ask == tokens) return false;   // (the step's own positions do not fit either: the refusal it always was)
+        err.clear();   // (the window lost the budget race after the check - ask exactly, as before the window)
+        if (!seq_grow(s, tokens, err)) return false;
+    }
+    const int64_t now = seq_backed(s);
+    if (now <= had) return true;
+    ++rows_el_grows_;
+    rows_el_positions_ += (uint64_t) (now - had);
+    if (rows_el_grows_ == 1 || rows_el_grows_ % 64 == 0)
+        std::fprintf(stderr, "glm rows elastic: CUDA%d the batched rows backed %lld more positions of sequence %d "
+                             "(%llu grows, %llu positions in all)\n", dev_, (long long) (now - had), s,
+                     (unsigned long long) rows_el_grows_, (unsigned long long) rows_el_positions_);
     return true;
 }
 
