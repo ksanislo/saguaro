@@ -17051,7 +17051,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 {
                     std::lock_guard<std::mutex> lk(in_mu);
                     in_shared->sdir = sdir;
-                    in_shared->prefetch.store(true, std::memory_order_relaxed);
+                    // (--prompt-cache 0: the fetch site never takes a job, so nothing is pre-read)
+                    in_shared->prefetch.store(o.prompt_cache > 0, std::memory_order_relaxed);
                 }
             } else {
                 std::fprintf(stderr, "saguaro serve: --session-dir off: %s\n", why.c_str());

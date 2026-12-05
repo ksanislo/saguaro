@@ -934,6 +934,7 @@ int main() {
             auto jb = sd.submit_fetch(ids_b, false);
             for (int i = 0; i < 5000 && !reading.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
             check(reading.load(), "the reader took the blocker job");
+            check(sd.take_fetch_job(blocker, false) == jx, "a job a pool thread is reading is claimed by its request");
             auto tb = sd.take_fetch_job(ids_b, false);
             check(tb == jb, "take_fetch_job returns the matching job");
             check(sd.take_fetch_job(ids_a, false) == nullptr, "the older unclaimed job was dropped");
@@ -941,8 +942,34 @@ int main() {
             tb->wait();
             check(tb->image && tb->image->live.ids == ids_b, "the claimed job read its conversation");
             check(jx->ready(), "the blocker job settled");
+            jx->wait();
+            check(jx->image && jx->image->live.ids == blocker, "the in-flight claimed job carries its read");
         }
         fs::remove_all(d7);
+
+        // a pre-read never takes a conversation back from the writer (only the writer holds it): the job settles
+        // empty and the request's inline fetch takes it back, so a request that never arrives loses nothing
+        const fs::path d9 = fs::temp_directory_path() / ("strata-sessiondir-f10-noback-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d9);
+        {
+            SessionDir::Options o = opts(d9, id);
+            o.fetch_threads = 1;
+            o.write_delay = std::chrono::milliseconds(600000);
+            SessionDir sd(o);
+            sd.open();
+            const auto e = tokens(900000, 500);
+            sd.write(std::make_shared<SavedConversation>(conv(e, 4)));   // queued, the cache let go of it
+            auto j = sd.submit_fetch(e, false);
+            j->wait();
+            check(!j->image, "prefetch: an image only the writer holds is not taken back");
+            check(sd.best_tokens(e, {}, false) == (int64_t) e.size(), "prefetch: the queued write is still there");
+            int64_t t = 0;
+            bool ram = false;
+            auto got = sd.fetch(e, {}, false, 0, t, &ram);
+            check(got && got->live.ids == e && ram, "the request's inline fetch takes it back");
+        }
+        fs::remove_all(d9);
 
         // a job a pool thread settled before its request came is kept for that request (take_fetch_job finds it)
         const fs::path d8 = fs::temp_directory_path() / ("strata-sessiondir-f10-ready-" + std::to_string(

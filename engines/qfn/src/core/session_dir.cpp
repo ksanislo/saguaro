@@ -762,7 +762,12 @@ FetchJobPtr SessionDir::take_fetch_job(const std::vector<int32_t>& ids, bool cve
     //    queued before it are dropped - their requests have gone by (refused, or read beside the slots); a claimed
     //    one stays, its request still waiting on it.
     auto match_it = std::find_if(fetch_jobs_.begin(), fetch_jobs_.end(), matches);
-    if (match_it == fetch_jobs_.end()) return nullptr;
+    if (match_it == fetch_jobs_.end()) {
+        // 3. a job a pool thread is reading right now: claim it and wait on its read rather than read the file again
+        for (auto& j : fetch_inflight_)
+            if (matches(j) && !j->claimed.load()) { j->claimed.store(true); return j; }
+        return nullptr;
+    }
     FetchJobPtr job = *match_it;
     std::deque<FetchJobPtr> kept;
     bool seen_match = false;
@@ -791,16 +796,19 @@ void SessionDir::fetch_loop() {
             if (fetch_jobs_.empty()) continue;
             job = fetch_jobs_.front();
             fetch_jobs_.pop_front();
+            fetch_inflight_.push_back(job);   // a request arriving mid-read claims it here (take_fetch_job)
         }
         // the read runs off the folder's lock (fetch_run takes it again for the match and the entry states); the
         // request waiting on job->wait() is let go only once the result is in
         SavedConversation out;
         int64_t tokens = 0;
         bool in_ram = false;
-        const bool ok = fetch_run(job->ids, {}, job->cvec, job->beat, out, tokens, in_ram, "prefetch");
-        job->settle(std::move(out), ok ? tokens : 0, in_ram);
+        const bool ok = fetch_run(job->ids, {}, job->cvec, job->beat, out, tokens, in_ram, "prefetch", false);
         {
             std::lock_guard<std::mutex> lk(mu_);
+            // settled under the lock, so a take sees the job either in flight (claims it, waits) or settled below
+            job->settle(ok ? std::optional<SavedConversation>(std::move(out)) : std::nullopt, ok ? tokens : 0, in_ram);
+            fetch_inflight_.erase(std::remove(fetch_inflight_.begin(), fetch_inflight_.end(), job), fetch_inflight_.end());
             // no request has claimed this one: keep the result so a request for these ids that comes later does
             // not read the file again.  Bounded - the oldest settled job goes.  A claimed job's request holds it
             // (settle() let it go); the pool thread drops its reference.
@@ -889,7 +897,8 @@ std::optional<SavedConversation> SessionDir::fetch(const std::vector<int32_t>& i
 // caller in the log line and the server's note; everything else - the match, the entry states, the wait for a
 // preload or a running write, the RAM deferral - is exactly what the inline read did.
 bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                           int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why) {
+                           int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why,
+                           bool take_back) {
     in_ram = false;
     std::unique_lock<std::mutex> lk(mu_);
     for (;;) {
@@ -916,6 +925,7 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
             // (the writer's job + writing_img_)
             if (t > mem_t && writing_img_.use_count() == 2) { mem = writing_img_; mem_t = t; mem_running = true; }
         }
+        if (mem && !take_back) return false;   // the writer's only copy: the request's inline fetch takes it back
         if (mem) {
             const auto t0 = std::chrono::steady_clock::now();
             if (mem_running) {

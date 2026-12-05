@@ -262,9 +262,12 @@ private:
     // fetch()'s body, for both callers: fetch() (the serve thread, as before) and fetch_loop (a pool thread,
     // F10).  `why` names the caller in the log's and the server's note (request / prefetch).  True when an
     // image came back; false when nothing matched, the read was deferred (RAM) or failed - the file kept or
-    // dropped exactly as fetch() always did.
+    // dropped exactly as fetch() always did.  `take_back` false (a pool pre-read): a conversation only the writer
+    // holds is never taken back from it - the run comes back empty and the request's inline fetch takes it, so an
+    // image whose request never arrives is never lost (its write goes on).
     bool fetch_run(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec,
-                   int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why);
+                   int64_t beat, SavedConversation& out, int64_t& tokens, bool& in_ram, const char* why,
+                   bool take_back = true);
     // `transient`: the read failed for a reason that is not the file's (not enough RAM right now): keep the file
     bool read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient = nullptr) const;
     void drop_entry_locked(size_t i, const char* why);
@@ -316,6 +319,7 @@ private:
     // F10: the pending restores' queue and its readers (submit_fetch / take_fetch_job / fetch_loop)
     std::deque<FetchJobPtr> fetch_jobs_;                 // submitted, not yet read by a pool thread
     std::deque<FetchJobPtr> fetch_ready_;                // read, settled, waiting for their request to take them
+    std::vector<FetchJobPtr> fetch_inflight_;            // popped by a pool thread, being read (a take claims it)
     std::condition_variable fetch_cv_;
     uint64_t fetch_seq_ = 0;
     std::vector<std::thread> fetchers_;
