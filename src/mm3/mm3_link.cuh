@@ -31,11 +31,8 @@ namespace gpulink {
 enum Kind : uint8_t { kUnused = 0, kDriver = 1, kPeer = 2, kHost = 3 };
 
 // A setting of this header (the link shared by maya-mm3's layer split and maya-ik2's two-GPU split):
-// SAGUARO_<name> (our prefix) first, else MAYA_<name> (upstream's name, kept as an alias) - mm3_env.hpp's rule.
-inline const char* env(const char* name) {
-    if (const char* v = std::getenv((std::string("SAGUARO_") + name).c_str())) return v;
-    return std::getenv((std::string("MAYA_") + name).c_str());
-}
+// SAGUARO_<name>, the only name read - mm3_env.hpp's rule.
+inline const char* env(const char* name) { return std::getenv((std::string("SAGUARO_") + name).c_str()); }
 
 // Whether the IOMMU translates a GPU's DMA (Linux: its PCI device's IOMMU group of type DMA / DMA-FQ - not identity,
 // the passthrough, and no group at all with the IOMMU off).  A group whose type cannot be read counts as translated.
