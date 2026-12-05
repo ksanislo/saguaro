@@ -85,6 +85,24 @@ def ask(svc, user: str, max_new: int, out: dict, prio: int | None = None, cancel
     out[user] = (text, time.monotonic())
 
 
+def wait_while(cond, what: str, timeout: float = 60.0):
+    """Run a poll loop bounded in time: wait `while cond()` (a zero-arg callable - the loop's own condition,
+    unchanged), sleeping between polls, and fail the test after `timeout` seconds if it never ends.
+
+    Every race/wait loop in this module polls service state a request thread produces - a request registering, a
+    prompt read reaching a chunk, an answer being cut for a higher priority.  If that thread dies first (an
+    exception in prepare/run, or a place an earlier test leaked never given back) the condition never ends, and
+    an unbounded `while ... time.sleep(...)` spins for ever: the whole `discover` run hangs there (the futex hang
+    PLAN-t5 chased, inside test_priority - it passes alone because alone no thread dies).  A deadline turns that
+    into a failure naming the wait, so the run completes instead of hanging."""
+    end = time.monotonic() + timeout
+    while cond():
+        if time.monotonic() >= end:
+            raise AssertionError(f"test_priority: timed out after {timeout:g}s waiting for {what} - the request "
+                                 f"thread behind it died, or an earlier test leaked its state")
+        time.sleep(0.005)
+
+
 class Env(unittest.TestCase):
     NAMES = ("SAGUARO_FAIR_SLICE_S", "SAGUARO_FAIR_READ_S", "SAGUARO_PRIORITY_AGE_S", "SAGUARO_PRIORITY_IDLE_S")
 
@@ -438,8 +456,7 @@ class FairLockPriority(Env):
                                                            lock.release()))
             th.start()
             threads.append(th)
-            while lock.waiting() < i + 1:               # the next one asks only once this one is in line
-                time.sleep(0.001)
+            wait_while(lambda: lock.waiting() < i + 1, "the next one to join the line")
         lock.release()
         for th in threads:
             th.join(5)
@@ -607,8 +624,8 @@ class ServicePreempts(Env):
         out = {}
         a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, low_prio))
         a.start()
-        while self.svc.latest_request not in self.svc.current_requests:
-            time.sleep(0.001)
+        wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                   "the request to register")
         time.sleep(0.05)                                # the answer is past its first tokens
         b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, high_prio))
         b.start()
@@ -727,12 +744,12 @@ class ServicePreempts(Env):
             a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW),
                                  kwargs={"cancel": cancel})
             a.start()
-            while self.svc.latest_request not in self.svc.current_requests:
-                time.sleep(0.001)
+            wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                       "the request to register")
             b = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_HIGH))
             b.start()
-            while not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)):
-                time.sleep(0.005)                       # it is cut, and waits in the line with keep-alives
+            wait_while(lambda: not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)),
+                       "the answer to be cut for priority")   # it is cut, and waits in the line with keep-alives
             self.assertIn(self.svc.fifo.waiting(), (1, 2))         # (1 once the high one took the free place)
             self.assertTrue(self.svc.fifo.locked())
             cancel.set()                                # its client goes away while it waits
@@ -751,12 +768,12 @@ class ServicePreempts(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW))
             a.start()
-            while self.svc.latest_request not in self.svc.current_requests:
-                time.sleep(0.001)
+            wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                       "the request to register")
             b = threading.Thread(target=ask, args=(self.svc, "other one", 4096, out, PRIORITY_HIGH))
             b.start()
-            while not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)):
-                time.sleep(0.005)
+            wait_while(lambda: not any(getattr(s, "paused_for_priority", False) for s in list(self.svc.running)),
+                       "the answer to be cut for priority")
             self.assertEqual([s.priority for s in self.svc.running if getattr(s, "paused_for_priority", False)],
                              [PRIORITY_NAMES[PRIORITY_LOW]])   # it waits: still a low request
             clock = [time.monotonic()]
@@ -790,8 +807,7 @@ class ServicePreempts(Env):
             th = threading.Thread(target=ask, args=(self.svc, user, 4096, out, PRIORITY_LOW))
             th.start()
             threads.append(th)
-        while len(self.svc.current_requests) < 2:
-            time.sleep(0.001)
+        wait_while(lambda: len(self.svc.current_requests) < 2, "both places to be taken")
         time.sleep(0.05)                                # both answers are under way
         with contextlib.redirect_stdout(log):
             hi = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_HIGH))
@@ -821,8 +837,8 @@ class ServicePreempts(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_NORMAL))
             a.start()
-            while self.svc.latest_request not in self.svc.current_requests:
-                time.sleep(0.001)
+            wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                       "the request to register")
             time.sleep(0.05)                            # the normal answer is under way
             ask(self.svc, "short one", 4096, out, PRIORITY_HIGH)    # a place is free: it just takes it
             a.join(30)
@@ -841,8 +857,8 @@ class ServicePreempts(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW))
             a.start()
-            while self.svc.latest_request not in self.svc.current_requests:
-                time.sleep(0.001)
+            wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                       "the request to register")
             time.sleep(0.05)                            # the low answer is past its first tokens
             ask(self.svc, "short one", 4096, out, PRIORITY_NORMAL)  # the free place does not shield it
             a.join(30)
@@ -875,12 +891,10 @@ class ServicePreempts(Env):
         started = lambda key: any(key in self.engine.tok.decode(b) for b in self.engine.bases)
         a = threading.Thread(target=ask, args=(self.svc, "long A one", 4096, out, PRIORITY_NORMAL))
         a.start()
-        while not started("long A"):
-            time.sleep(0.001)                           # A has its turn: the FIFO's first normal grant
+        wait_while(lambda: not started("long A"), "A to start")
         b = threading.Thread(target=ask, args=(self.svc, "long B one", 4096, out, PRIORITY_NORMAL))
         b.start()
-        while not started("long B"):
-            time.sleep(0.001)                           # B started LAST: B is the one meant to step aside
+        wait_while(lambda: not started("long B"), "B to start")
         time.sleep(0.05)                                # both answers are past their first tokens
         with contextlib.redirect_stdout(log):
             hi = threading.Thread(target=ask, args=(self.svc, "short one", 4096, out, PRIORITY_HIGH))
@@ -938,8 +952,7 @@ class ReadsPreempt(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=ask, args=(svc, "long one", 4096, out, PRIORITY_LOW))
             a.start()
-            while sum(engine.ticks.values()) < 2:
-                time.sleep(0.001)                       # it is in the middle of reading its prompt
+            wait_while(lambda: sum(engine.ticks.values()) < 2, "the read to reach its second chunk")
             b = threading.Thread(target=ask, args=(svc, "short one", 4096, out, second))
             b.start()
             a.join(30)
@@ -1852,8 +1865,7 @@ class AcrossThePause(Env):
 
         a = threading.Thread(target=low)
         a.start()
-        while not svc.current_requests:
-            time.sleep(0.001)
+        wait_while(lambda: not svc.current_requests, "the request to register")
         hi = threading.Thread(target=ask, args=(svc, "short one", 4096, out, PRIORITY_HIGH))
         hi.start()                                     # the person asks while the answer is still thinking
         a.join(30)
@@ -1882,8 +1894,7 @@ class AcrossThePause(Env):
                 if interrupted:
                     a = threading.Thread(target=ask, args=(svc, "long one", 4096, out, PRIORITY_LOW))
                     a.start()
-                    while svc.latest_request not in svc.current_requests:
-                        time.sleep(0.001)
+                    wait_while(lambda: svc.latest_request not in svc.current_requests, "the request to register")
                     time.sleep(0.05)
                     b = threading.Thread(target=ask, args=(svc, "short one", 4096, out, PRIORITY_HIGH))
                     b.start()
@@ -1947,8 +1958,7 @@ class WaitKeepAlive(Env):
                              args=("/v1/chat/completions", {"stream": False,
                                                             "messages": [{"role": "user", "content": "block one"}]}))
         a.start()
-        while not self.svc.current_requests:
-            time.sleep(0.001)
+        wait_while(lambda: not self.svc.current_requests, "the request to register")
         time.sleep(0.1)
         try:
             return make()
@@ -2074,8 +2084,7 @@ class WaitKeepAlive(Env):
         with contextlib.redirect_stdout(log):
             a = threading.Thread(target=lambda: box.update(long=self.post("/v1/chat/completions", body)))
             a.start()
-            while not self.svc.current_requests:
-                time.sleep(0.001)
+            wait_while(lambda: not self.svc.current_requests, "the request to register")
             hi = self.post("/v1/chat/completions", {"stream": False, "priority": "high",
                                                     "messages": [{"role": "user", "content": "wait one"}]})
             a.join(60)
@@ -2322,8 +2331,8 @@ class ConversationPriority(Env):
         out, log = {}, io.StringIO()
         a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_HIGH))
         a.start()
-        while self.svc.latest_request not in self.svc.current_requests:
-            time.sleep(0.001)
+        wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                   "the request to register")
         cid = self.svc.latest_request.conv.id
         time.sleep(0.05)                                # the answer is past its first tokens
         self.svc.set_conv_priority(cid, "low")          # the control, mid-answer
@@ -2354,8 +2363,8 @@ class ConversationPriority(Env):
         out, log = {}, io.StringIO()
         a = threading.Thread(target=ask, args=(self.svc, "long one", 4096, out, PRIORITY_LOW))
         a.start()
-        while self.svc.latest_request not in self.svc.current_requests:
-            time.sleep(0.001)
+        wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                   "the request to register")
         cid = self.svc.latest_request.conv.id
         time.sleep(0.05)
         self.svc.set_conv_priority(cid, "high")
@@ -2385,15 +2394,14 @@ class ConversationPriority(Env):
         out, log = {}, io.StringIO()
         blocker = threading.Thread(target=ask, args=(self.svc, "other chat", 4096, out, PRIORITY_NORMAL))
         blocker.start()
-        while self.svc.latest_request not in self.svc.current_requests:
-            time.sleep(0.001)                             # the engine is taken: the row's turns will queue
+        wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                   "the request to register")                             # the engine is taken: the row's turns will queue
         msgs = [{"role": "user", "content": "one row"}, {"role": "assistant", "content": "ok"},
                 {"role": "user", "content": "and on"}]
         a = threading.Thread(target=ask, args=(self.svc, "and on", 4096, out, PRIORITY_NORMAL),
                              kwargs={"msgs": msgs})
         a.start()
-        while not self._row_turns(cid):                   # the older turn waits ...
-            time.sleep(0.001)
+        wait_while(lambda: not self._row_turns(cid), "the older turn to queue")
         b = threading.Thread(target=ask,
                              args=(self.svc, "then more", 4096, out, PRIORITY_NORMAL),
                              kwargs={"msgs": msgs + [{"role": "assistant", "content": "ok"},
@@ -2449,8 +2457,8 @@ class ConversationPriority(Env):
         out, threads = {}, []
         blocker = threading.Thread(target=ask, args=(self.svc, "the blocker", 4096, out, PRIORITY_NORMAL))
         blocker.start()
-        while self.svc.latest_request not in self.svc.current_requests:
-            time.sleep(0.001)                             # the engine is taken: the chats will queue
+        wait_while(lambda: self.svc.latest_request not in self.svc.current_requests,
+                   "the request to register")                             # the engine is taken: the chats will queue
         for name in chats:
             t = threading.Thread(target=ask, args=(self.svc, name, 4096, out, PRIORITY_NORMAL))
             t.start()

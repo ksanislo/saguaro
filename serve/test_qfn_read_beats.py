@@ -1,4 +1,4 @@
-"""Qwen4: the live prompt-read rate while a read runs.  A chunk is 4096 tokens on a split (seconds of work):
+"""serve/test_qfn_read_beats.py - Qwen4: the live prompt-read rate while a read runs.  A chunk is 4096 tokens on a split (seconds of work):
 the engine reports the read between its PP lines with RHB beats (`RHB rid=0 stage=read done= new= reused= pass=i/n
 ms= stage_ms=0 pos0= chunk=`, QFN's heartbeat format), so the Monitor's row, /metrics' live.prefill_tok_s and the
 server's "reading the prompt" log line carry a rate during the read - not 0 / nothing until the first chunk ends.
