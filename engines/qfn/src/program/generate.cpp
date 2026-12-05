@@ -24591,7 +24591,11 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_HAVE_DFLASH2)
                 if (use_dm && !first_window) {   // DMTP: the whole proposal, or (--draft-conf P) cut where the chance every draft holds falls below P
                     T = S_mtp;
-                    if (o.draft_conf > 0.0) {
+                    if (spec_cost) {   // SAGUARO_SPEC_COST: QFN's rule - the window of the best expected tokens per ms
+                        strata::spec::DraftPolicy::ChainState cs;
+                        for (int idx = 0; idx < S_mtp - 1 && policy.keep_draft(cs, idx, dprob[(size_t) idx], S_mtp); ++idx) {}
+                        T = std::clamp(cs.best_rows, 1, S_mtp);
+                    } else if (o.draft_conf > 0.0) {
                         T = 1;
                         double chain = 1.0;
                         while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
@@ -26655,7 +26659,11 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_HAVE_DFLASH2)
             if (use_dm) {   // DMTP: the whole proposal, or (--draft-conf P) cut where the chance that every draft holds falls below P
                 T = S_mtp;
-                if (o.draft_conf > 0.0) {
+                if (spec_cost && !first_window) {   // SAGUARO_SPEC_COST: QFN's rule - the window of the best expected tokens per ms
+                    strata::spec::DraftPolicy::ChainState cs;
+                    for (int idx = 0; idx < S_mtp - 1 && policy.keep_draft(cs, idx, dprob[(size_t) idx], S_mtp); ++idx) {}
+                    T = std::clamp(cs.best_rows, 1, S_mtp);
+                } else if (o.draft_conf > 0.0) {
                     T = 1;
                     double chain = 1.0;
                     while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;

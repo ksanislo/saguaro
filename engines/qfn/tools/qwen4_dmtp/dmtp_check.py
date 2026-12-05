@@ -57,6 +57,7 @@ def main():
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--no-emulate", action="store_true")
     ap.add_argument("--verbose", action="store_true")
+    ap.add_argument("--cpu-dump", help="a dump_dmtp_taps.cpp file of the same prompt: the engine's taps and h_MTP against llama.cpp's, per position")
     a = ap.parse_args()
     embed, head = R.target()
     D = R.DMTP(a.ddir, embed, head, emulate=not a.no_emulate, full_window=a.full_window)
@@ -67,18 +68,38 @@ def main():
     prev = None   # (round's n_new list for acceptance)
     accepted = []
     embed_maxdiff = 0.0
+    cpu = R.read_dump(a.cpu_dump) if a.cpu_dump else None
+    tap_cos = [[] for _ in range(NTAP)]
+    hm_cos = []
+
+    def cmp_taps(pos0, taps):
+        if cpu is None:
+            return
+        ctaps = cpu[2]
+        for i in range(taps.shape[0]):
+            p = pos0 + i
+            if p >= ctaps.shape[0]:
+                return
+            for t in range(NTAP):
+                x, y = taps[i, t * N:(t + 1) * N], ctaps[p, t * N:(t + 1) * N]
+                tap_cos[t].append(float(np.dot(x, y) / (np.linalg.norm(x) * np.linalg.norm(y) + 1e-30)))
     for rec in records(a.trace):
         if rec[0] == "C":
             _, pos0, n, taps = rec
             if hi != pos0:
                 lo = pos0
             D.push_context(pos0, taps)
+            cmp_taps(pos0, taps)
             hi = pos0 + n
             continue
         _, pos0, n_new, anchor, t1, taps, hm, emb, dd, pp, rows = rec
         if hi != pos0:
             lo = pos0
         D.push_context(pos0, taps)
+        cmp_taps(pos0, taps)
+        if cpu is not None and cpu[3] is not None and pos0 + n_new < cpu[3].shape[0] and int(cpu[1][pos0 + n_new]) == anchor:
+            y = cpu[3][pos0 + n_new]
+            hm_cos.append(float(np.dot(hm, y) / (np.linalg.norm(hm) * np.linalg.norm(y) + 1e-30)))
         s = pos0 + n_new
         hi = s
         if prev is not None:
@@ -108,6 +129,10 @@ def main():
     if len(acc):
         print("acceptance in the run: %.2f tokens per verify step (%d steps), histogram of accepted drafts %s" % (
             1.0 + acc.mean(), len(acc), np.bincount(acc, minlength=8).tolist()))
+    if cpu is not None:
+        print("engine taps vs llama.cpp's (cosine per tap, median / min over %d positions): %s; h_MTP: median %.5f min %.5f (%d rounds)" % (
+            len(tap_cos[0]), ", ".join("%.5f / %.5f" % (np.median(c), np.min(c)) for c in tap_cos if c),
+            float(np.median(hm_cos)) if hm_cos else 0, float(np.min(hm_cos)) if hm_cos else 0, len(hm_cos)))
     if first_diff:
         print("first differing draft positions: %s" % np.bincount(first_diff, minlength=TAIL).tolist())
 
