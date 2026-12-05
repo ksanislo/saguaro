@@ -917,10 +917,12 @@ void Glm5Model::kv_ctl_ring(int s) {
     // every batched step - exactly the stall the 12-03 streamed rows A/B paid per step
     if (K->ctl_ring == v) return;
     cudaSetDevice(dev_);
+    bool said = true;
     for (auto& m : K->map)
         if (m.ctl != nullptr && m.n_slots > 0)
-            cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice);
-    K->ctl_ring = v;   // (stats-like bookkeeping of our own last write; the writers here all run on the host)
+            said = cudaMemcpy((char*) m.ctl + maya::kernels::kKvCtlBacked * 4, &v, 4, cudaMemcpyHostToDevice)
+                       == cudaSuccess && said;
+    K->ctl_ring = said ? v : -1;   // (a failed copy is said again on the next grow, as before the skip)
 #endif
 }
 
