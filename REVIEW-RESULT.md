@@ -1,159 +1,159 @@
-# D6 review result - docs/FEATURES.md feature matrix (read-only review)
+# D6 review result (round 2) - docs/FEATURES.md feature matrix, after the fix round
 
-Verdict: **FIX-FIRST**
+Verdict: **MERGE-WITH-NITS**
 
-Range reviewed: `git diff 5f32e93156617b6f1f344b53d47a4d98c3a885b2..HEAD` (5 commits, `576f1cf21`..`07d36bdaa`,
-4 files, +756, docs only: `docs/FEATURES.md` new 667 lines, `docs/NEW-MODEL-CHECKLIST.md` +4, `README.md` +1,
-`REPORT-d6-feature-matrix.md` +84). Against `PLAN-d6-feature-matrix.md` and `REPORT-d6-feature-matrix.md`.
+Range reviewed: `git diff 5f32e93156617b6f1f344b53d47a4d98c3a885b2..HEAD` (HEAD `bc41a5caa`), against
+`PLAN-d6-feature-matrix.md`, `REPORT-d6-feature-matrix.md` and `FIX-REPORT.md`. This is the re-review after the fix
+round that answered the first REVIEW-RESULT (verdict FIX-FIRST, `9c9192e63`). The branch carries the original five D6
+commits (`576f1cf21`..`07d36bdaa`), that review, the three fix-round commits (`28b64d9c6` the a4 fold-in, `7bacf9770`
+the give-way split, `e3ad05493` the hashes + path) and the fix report (`bc41a5caa`). Docs-only end to end: +1113/-0
+across `docs/FEATURES.md` (now 731 lines, was 667), `docs/NEW-MODEL-CHECKLIST.md` (+4), `README.md` (+1) and the three
+report/review artifacts. No code, no generated file.
 
-The diff itself is clean (docs-only: no code, no generated file, no locks/threads/stdout, feature-OFF behaviour
-trivially byte-identical, `serve/qfn_engine.py` and `engines/qfn/serve/server.py` untouched so no re-extraction
-owed). FIX-FIRST because the plan's explicit a4 fold-in step (PLAN-d6-feature-matrix.md:42-44) was skipped on a
-premise this repo's own reflog disproves, and the skipped report - already reviewed (MERGE-WITH-NITS, `7ff1ba8d3`)
-- contradicts two `yes` cells in the matrix and answers ~20 `?` cells. The document's whole purpose is to be the
-parity reference and the work queue; it must not overclaim where a code audit says no.
+MERGE-WITH-NITS, not MERGE, for exactly one cosmetic citation below; not FIX-FIRST because every substantive finding
+of the first review is genuinely fixed and I re-verified each against the code and against a4's own report. The
+document is now an accurate parity reference and a sound work queue.
 
-## Findings
+## The first review's findings, re-checked - all eight addressed
 
-### HIGH 1 - the a4 fold-in was skipped on a false premise; the report was in this repo the whole time
+### HIGH 1 - the a4 fold-in (was skipped on a false premise) - FIXED, verified
 
-- PLAN-d6-feature-matrix.md:42-44 orders it twice: "read its REPORT-a4.md when it lands and fold it in", and
-  "a4's audit report ... passed review: read it at /data/llm/logs/... (**also on branch saguaro/q1-a4-checklist-audit**)
-  and fold it in". The in-repo route needs no path outside the worktree.
-- REPORT-d6-feature-matrix.md:58-59 and docs/FEATURES.md:584-585 claim the report "had not landed (not in the
-  worktree, not in `git log --all`)". False for this repo: `git reflog show saguaro/q1-a4-checklist-audit` shows
-  the branch created here 2026-12-04 12:57:08, the report committed (`2ac594512`, `REPORT-a4-checklist-audit.md`,
-  430 lines) 16:19:21, the review (`7ff1ba8d3`) 16:29:37, pushed 16:35:14 - all **before** the first D6 commit
-  `576f1cf21` at 17:31:17. `git log --all` from 16:19 onward lists it. It is readable in-worktree with
-  `git show saguaro/q1-a4-checklist-audit:REPORT-a4-checklist-audit.md` (I did exactly that; a copy is at
-  scratch/a4-report.md for whoever fixes this).
-- Consequence, not pedantry: a4's code-level answers are missing from the matrix (finding 2-4 are the sharp ones;
-  the rest fill `?` cells - several reads in flight GLM/MM3/Inkling a4-report.md:92-102; give-way GLM/IK2/MM3
-  :117-126; restores QFN yes / GLM/DS4/IK2 no :139-154; RAM parking GLM/DS4/IK2 partial :156-169; folder caps
-  all five no :171-181; pictures-in-saves MM3 no / IK2 partial :199-216; chunk sizing MM3 no :54-57), and the
-  `?` list at docs/FEATURES.md:536-578 would shrink to a fraction of its size.
-- Fix: fold a4 in (cells + the Dropped work ranking + the `?` list), and correct the two "had not landed"
-  sentences (docs/FEATURES.md:584-585, REPORT-d6-feature-matrix.md:58-59) to say what actually happened.
+- The two "had not landed" sentences are corrected. `docs/FEATURES.md`'s Dropped-work intro (now :590-592) names the
+  report, its commit `2ac594512` and the branch, and says its ranked gaps are items 2-9; `REPORT-d6-feature-matrix.md`
+  :58-64 is rewritten as a correction citing the reflog timeline and the `git show` route. No "not in `git log --all`"
+  claim survives anywhere in the tree (grepped).
+- The fold-in premise is true for this repo: `git reflog show saguaro/q1-a4-checklist-audit` shows the branch created
+  here 12:57:08, the report committed `2ac594512` at 16:19:21 and reviewed `7ff1ba8d3` at 16:29:37 - all before the
+  first D6 commit `576f1cf21` at 17:31:17 - and `git show saguaro/q1-a4-checklist-audit:REPORT-a4-checklist-audit.md`
+  reads in-worktree (a copy sits at `scratch/a4-report.md`, gitignored).
+- The cells a4 answers are folded in with a4's file:lines, and I re-read the code at the cited lines: the QFN restore
+  thread (`engines/qfn/src/program/generate.cpp:19123-19172` - `jp->setup = std::thread(...)`, "a restore waits for
+  the devices"), the session preloader (`SessionDir::preload_loop`, `session_dir.cpp:531-563`), MM3's no-give-way
+  serve loop (`src/mm3/mm3_main.cpp:1854-1868` - `admit` only from `while (!waiting.empty() && idle_seq())`), DS4's
+  `Model::set_yield` (`src/ds4/ds4_main.cpp:2283-2286` comment, `:2617-2624` the call, `ds4_model.cu:1263-1273` the
+  engine side), ParkPool as staging RAM (`src/mm3/mm3_main.cpp:560-577` - `want = kv_host_bytes/4`, clamped to
+  `ram_avail()/2`), MM3's default chunk 1024 (`src/mm3/mm3_model.hpp:29-30`), IK2's `--chunk auto`
+  (`src/ik2/ik2_main.cu:11327`), the per-layer syncs (`src/mm3/mm3_model.cu:4355-4357` routing read-back,
+  `src/core/glm_prefill.cu:2985` route/count sync) and GLM's `--parallel` 1-8 cap (`src/program/generate.cpp:5514-5517`).
+- Cross-checked against a4's report text: the several-reads-in-flight cells (GLM `generate.cpp:2863-2868`/`:3727-3731`,
+  DS4 `ds4_main.cpp:2279-2286`, MM3 `mm3_main.cpp:1628-1720`/`:1854-1868`, IK2 `ik2_main.cu:15068-15070`), the
+  read-beside-decode cells (GLM `:1257-1264`/`:2863+`, MM3 `:1321-1323`/`:1752`/`:1769-1787`, IK2 `:15068-15070`) and
+  the give-way answers (a4-report.md:94-126) transcribe faithfully. The QFN reference section gained the restore-thread
+  bullet (:201-205); the `?` list shrank and now opens with a note naming the audit (:544-547); Dropped work gained
+  a4's ranked gaps as items 2-9 plus item 24 (IK2 `check_parallel`), the old items renumbered 10-26, and the
+  cross-references updated (item 16 now "as 15"; the Qwen4-vs-QFN summary's refs are (11)/(12)/(14)/(16)/(20)/(21-23),
+  all landing on the right items).
+- The "latent hy4 copy stays behind `MAYA_DS4_IQ_ONLY`" phrasing in the MMQ row's MiniMax cell (:430) is a4's own
+  wording (a4-report.md:263), not a coder error - faithful fold-in.
 
-### HIGH 2 - the "Give-way / fair pause" row overclaims MiniMax: it cites a PAUSE-wire commit for a BYIELD answer
+### HIGH 2 - the give-way row overclaimed MiniMax - FIXED, verified
 
-- docs/FEATURES.md:420, row "**[contract]** Give-way / fair pause of a read", MiniMax cell "yes fair slices cut
-  with PAUSE `8a9667adf`".
-- `8a9667adf` (2026-12-02, "M1 mm3 pause") is the PAUSE control-word commit - "fair slices cut with PAUSE, not a
-  bare STOP" - i.e. pause handling, not give-way. a4's S2.6 (a4-report.md:117-126) audited the code and found
-  **MM3 no**: "A GEN that arrives during a long read waits for the current `admit` to finish its whole read
-  (mm3_main.cpp:1854-1868); no give-way"; GLM no, IK2 no too.
-- Same conflation in the row's other cells: DS4 "yes the announced pause is real `7dc8bf368`" is also the PAUSE
-  wire (a4's DS4 yes comes from a different mechanism, `Model::set_yield`, ds4_main.cpp:2283-2286,
-  a4-report.md:120-121); Ling "yes the announced pause is real `6d8409024`" is Ling's PAUSE wire (L2 step 1).
-  The row label promises give-way; the cells answer "is there a fair pause". For a parity reference that decides
-  what to port, MM3's cell must read partial/no with the two features separated (QFN's cell is the only one
-  citing the real give-way: `SAGUARO_READ_YIELD` + layer pause).
+- The row is split as ordered: "Give-way of a read - a short request overtakes a long one (BYIELD)" (:425) and
+  "Fair pause of a read (PAUSE)" (:426). MiniMax's give-way cell now reads **no** ("a GEN that arrives during a long
+  read waits for the current `admit` ... no give-way", a4 S2.6, `mm3_main.cpp:1854-1868`); the PAUSE-wire commit
+  `8a9667adf` moved to the PAUSE row where it belongs. DS4's give-way yes now cites `Model::set_yield`, not the PAUSE
+  wire; QFN's BYIELD cites the real mechanism (`SAGUARO_READ_YIELD` + engine-side `BYIELD <slot>`,
+  `generate.cpp:14202` "a prompt read that gave way ... (BYIELD)", `:17570-17577`, driver cuts
+  `serve/qfn_engine.py:2021`/`:2100`/`:2232`). GLM/IK2 give-way no; Hy4/Ling `?`.
+- The `?` list follows the split and is internally consistent: give-way is answered (not `?`) for GLM/MM3/IK2, and
+  "fair pause" is the new `?` for GLM/Qwen4/Hy4/Inkling; Ling's fair pause stays yes (`6d8409024`) so it is not in
+  Ling's `?` line (:571 lists give-way but not fair pause). I traced every engine's `?` line against its two cells.
 
-### MEDIUM 3 - the "Park in RAM" row overclaims MiniMax against the code audit
+### MEDIUM 3 - Park-in-RAM overclaimed MiniMax - FIXED, verified
 
-- docs/FEATURES.md:460, MiniMax cell "yes ParkPool `de65fc09e`, parks off the serve thread `02a9bf7d3`".
-- a4's S3.2 (a4-report.md:156-169): **MM3 no** - "There is no RAM-resident conversation tier: conversations go to
-  the folder, and the park pool is staging RAM for the file writes only ... Nothing that could be kept in RAM is
-  kept." `de65fc09e`'s own message agrees: ParkPool is "the parked conversations' **staging** RAM ... reused park
-  after park" - a write buffer, not residency. The cell answers "is there parking machinery" where the row asks
-  "displaced conversations park in RAM, budget from free RAM".
-- Same row, softer: GLM `?` and DS4 `?` are partial per a4 (fixed env caps, off by default,
-  a4-report.md:158-161); Inkling "yes up to four in RAM" is partial (on by default but a fixed `SAGUARO_IK2_KEEP_GB`
-  budget, not free RAM, a4-report.md:165-166). QFN's yes is confirmed by a4 (generate.cpp:864, :11130-11170).
+- MM3's cell (:466) is now **no** with a4 S3.2's citation (`mm3_main.cpp:560-577`, ParkPool = staging RAM for the file
+  writes, budget `min(kv_host_bytes/4, ram_avail()/2)` - the code matches). GLM and DS4 `?` -> partial (fixed env caps,
+  off by default: `SAGUARO_GLM_SLOT_RAM_GB`/`SAGUARO_DS4_SLOT_RAM_GB`), Inkling yes -> partial (fixed
+  `SAGUARO_IK2_KEEP_GB`, not free RAM). QFN's yes stands.
 
-### MEDIUM 4 - the "Restores never stall the others" row: a4 has answers, and the MM3 cell needs its nuance
+### MEDIUM 4 - the Restores row - FIXED, verified
 
-- docs/FEATURES.md:461. a4's S3.1 (a4-report.md:139-154): QFN **yes** with file:line (admission restore on a
-  dedicated thread, generate.cpp:19123-19172, plus the session preloader) - the matrix's QFN cell is `?` and the
-  QFN reference section (docs/FEATURES.md:24-401) never mentions the restore thread at all; GLM/DS4/IK2 **no**
-  (synchronous `slot_load`); MM3 "no for the restore" - the matrix's "yes parks off the serve thread `02a9bf7d3`"
-  is true of the *park* side only (`slots.load` is synchronous inside `admit`, mm3_main.cpp:1707), so the cell as
-  written answers the wrong half of the row.
+- QFN `?` -> **yes** (dedicated restore thread `generate.cpp:19123-19172` + the session preloader, a4 S3.1) and the
+  QFN reference section gained the matching bullet (:201-205). GLM/DS4/IK2 `?` -> **no** (synchronous `slot_load` /
+  unpark, a4 S3.1's file:lines). MM3's "yes parks off the serve thread" -> **no**: the cell now says `slots.load` is
+  synchronous inside `admit` (`mm3_main.cpp:1707`, the code shows the synchronous `slots.load(m, r.ids, bfrom, got)`)
+  and separates the off-thread park side (`02a9bf7d3`, `mm3_park.hpp`) - it answers the half the row asks.
 
-### LOW 5 - four cited hashes have the wrong last character (all four commits exist)
+### LOW 5 - four cited hashes with the wrong last character - FIXED, verified
 
-Each fails `git cat-file -e` as written; the intended commit is obvious from the subject, but the doc's rule is
-"every `yes` must be backed by a commit ... you cite", and a cited hash that does not resolve sends the parity
-checker on a wild goose chase:
+- `abdf593ba`->`abdf593b2`, `38d3cb931`->`38d3cb932`, `6250d9160`->`6250d916a`, `0322d362c`->`0322d362e`. All four
+  corrected hashes resolve with `git cat-file -e` and their subjects match the cells (GLM unpinned CPU-lane pool, IK2
+  GENI image rows, Qwen4 `--bench-batch`, Ling on AMD under Linux); all four typos no longer resolve and no longer
+  appear in `docs/FEATURES.md`; each corrected hash appears exactly once.
 
-- docs/FEATURES.md:422 `abdf593ba` -> `abdf593b2` ("GLM: the shared CPU-lane pool is left unpinned ...")
-- docs/FEATURES.md:481 `38d3cb931` -> `38d3cb932` ("maya-ik2: pictures - the image encoder rows ... (GENI)")
-- docs/FEATURES.md:496 `6250d9160` -> `6250d916a` ("Qwen4 MoE split: --bench-batch N ...")
-- docs/FEATURES.md:516 `0322d362c` -> `0322d362e` ("Ling-3.2-air runs on AMD under Linux ...")
+### LOW 6 - Dropped-work item 12's prefill_plan path - FIXED, verified
 
-### LOW 6 - Dropped work item 12 cites a path that does not exist
+- Now item 20 after renumbering, citing `engines/qfn/include/strata/program/prefill_plan.hpp` +
+  `engines/qfn/tests/program/prefill_plan_test.cpp`; both files exist. The bare-filename cite at :48 was left, as the
+  review allowed.
 
-- docs/FEATURES.md:634: "*Reference:* `3be55513a` (`engines/qfn/src/program/prefill_plan.hpp` + `prefill_plan_test`)".
-  The header is at `engines/qfn/include/strata/program/prefill_plan.hpp`; the test at
-  `engines/qfn/tests/program/prefill_plan_test.cpp`. (docs/FEATURES.md:48 cites the bare filename - fine; this is
-  the same engines/qfn-layout trap the a4 review hit, `7ff1ba8d3`.)
+### NIT 7 - the MiniMax chunk-sizing cell - FIXED, verified
 
-### NIT 7 - the MiniMax chunk-sizing cell answers a narrower question than its row
+- MM3 `yes` -> **partial** (:420): default 1024 (`mm3_model.hpp:29-30`), `plan_memory` never sizes the chunk, no
+  load-time free-VRAM scan (a4 S2.1). The Inkling cell on the same row got the same treatment (**partial**:
+  `--chunk auto` exists but the default is a fixed 2048, `ik2_main.cu:11327`/`:12023-12050`).
 
-- docs/FEATURES.md:415, row "Chunked reads, **auto chunk sizing**", MiniMax cell "yes `--chunk` + prefill
-  calibration, SETTINGS". a4's S2.1 (a4-report.md:54-57): MM3 **no** on the auto half - default chunk 1024
-  (mm3_model.hpp:29-30), `plan_memory` "never sizes the chunk", "No load-time free-VRAM chunk scan". Partial at
-  best; the calibration tunes, it does not size against free VRAM.
+### NIT 8 - "one per plan step" vs "per section" - NOTED, convention kept
 
-### NIT 8 - REPORT's "five commits, one per plan step" vs the plan's "commit per section"
+- The fix round keeps one convention (one commit per fix section: `28b64d9c6`, `7bacf9770`, `e3ad05493`, then the
+  report), as `FIX-REPORT.md:85-89` states. The old report's wording is left as the historical record, which the first
+  review explicitly allowed.
 
-- PLAN-d6-feature-matrix.md:21 says "Commit per section"; the report (REPORT-d6-feature-matrix.md:3-4) says
-  "five commits, one per plan step". The plan has three content sections + links + report, so both readings hold;
-  noted only so the fold-in round keeps one convention.
+## Findings this round
 
-## Verified clean (the brief's checklist)
+### NIT 1 (new, cosmetic) - `session_dir.cpp:127` is cited for the preloader but is the writer thread's line
 
-- **Correctness of the diff itself**: docs-only, +756/-0 across 4 files; no code path touched. Feature-OFF
-  byte-identity, locks, nested acquires, threads, stdout interleaving: vacuously satisfied. `serve/qfn_engine.py`
-  not in the diff (generated file unchanged; `engines/qfn/serve/server.py` unchanged too, so the generator owes
-  nothing) - confirmed by `git diff --stat`.
-- **Citations**: ~250 commit hashes across docs/FEATURES.md walked with `git cat-file -e`; all exist except the
-  four typos in finding 5. `59b716523` (docs/FEATURES.md:526) is the external llama.cpp pin, not a repo commit -
-  correct as written, confirmed at docs/METAL.md:24 ("third_party/llama.cpp-59b716523"). Spot-checked commit
-  subjects match their cells (`8a9667adf`, `7dc8bf368`, `6d8409024`, `de65fc09e`, `02a9bf7d3`, `70668444f`,
-  `abdf593b2`, `6250d916a`, `0322d362e`, `38d3cb932`).
-- **file:line citations re-read**: `tools/qfn_fit.py:85-134` (T4_ENV at :85, TOPOLOGY_ENV at :134 - the env
-  classes the sources note leans on), `tools/qfn_fit.py:279` (`t4_env`), `saguaro.py:9313`
-  (`write_config_qfn`), `serve/qfn_engine.py:1-4` (the header the two driver claims cite), docs/METAL.md:24.
-  All land.
-- **Referenced files exist**: tools/make_profile.py, tools/mtp_from_gguf.py, tools/qfn/download.json,
-  serve/gpu_map.py, tools/card_tests/p40_sweep.sh, engines/qfn/serve/server.py,
-  tools/saguaro/extract_qfn_engine.py, tools/qwen4/split_check.py, engines/qfn's prefill_plan.hpp /
-  read_progress.hpp / layer_pause_test.cpp (under include/strata and tests/, see finding 6), docs/SPEEDS.md,
-  LING.md (§8 "Not there yet", §9 "Benchmark" - the §-cites match), HY4-FLASH.md, INKLING2.md, INKLING2-MINI.md,
-  AMD_SAGUARO.md, METAL.md. docs/PERF-LEDGER.md genuinely absent - docs/FEATURES.md:12's note is true.
-  SETTINGS.md anchor `#qwen38-flash-next-saguaro-qfn` matches the heading at docs/SETTINGS.md:2188.
-- **Links**: README.md:73 (docs nav) and docs/NEW-MODEL-CHECKLIST.md:11-14 (top paragraph, "the feature list to
-  compare against") - both exactly as the plan's last line orders.
-- **No secrets, no outside paths acted on**: the /opt/llm live-config path appears only as prose declaring it was
-  not read (docs/FEATURES.md:34-39, REPORT-d6-feature-matrix.md:52-57); the in-tree mirror claimed there is real
-  (the six env classes at tools/qfn_fit.py:85-134 + `write_config_qfn`). The deviation is stated in the doc, as
-  the operator's rules require.
-- **Tests**: the plan names one module - `python -m unittest tools.test_readme_models` - re-run here at HEAD:
-  **OK (1 test)**. Docs-only task; no other module is named or owed.
-- **Commits**: 5, each adding only its named files (no `git add -A` shapes visible in the stats), no
-  Co-Authored-By / Claude-Session / Assisted-by trailers (grepped the range's bodies); the report was added with
-  `-f` past the shared exclude, the house way (REVIEW-RESULT.md itself is excluded at the shared
-  .git/info/exclude:42 - this review is committed the same way).
+- `docs/FEATURES.md:204` locates the background preloader at "`engines/qfn/src/core/session_dir.cpp:127`,
+  `:531-563`". At this tree (and at a4's base `179000b4d` - the file is unchanged between them, `git diff --stat`
+  empty) line 127 is `writer_ = std::thread([this] { writer_loop(); });`; the preloader thread starts at `:132`
+  (`preloader_ = std::thread([this] { preload_loop(); });`, in `start_preload` at :130). a4's own report cited
+  `:127`, `:132`, `:531-563` (a4-report.md:147) - it carried the correct `:132`; the fold-in kept `:127` and dropped
+  `:132`.
+- Impact is nil-to-tiny: the substantive locator `:531-563` (`SessionDir::preload_loop`) is correct and fully supports
+  the claim, so a parity checker lands on the right code via that cite; only the secondary `:127` points at the
+  adjacent writer thread. One-character fix (`:127` -> `:132`) if the next round touches the file; not worth a round
+  of its own. This is the only reason the verdict is not a clean MERGE.
+
+## Verified clean (the brief's checklist, re-run at HEAD)
+
+- **Correctness of the diff**: docs-only, +1113/-0 across 6 files (`docs/FEATURES.md`, `docs/NEW-MODEL-CHECKLIST.md`,
+  `README.md`, `REPORT-d6-feature-matrix.md`, `FIX-REPORT.md`, `REVIEW-RESULT.md`); no code path touched. Feature-OFF
+  byte-identity, locks, nested acquires, threads, stdout interleaving: vacuously satisfied.
+- **Generated file**: `serve/qfn_engine.py` is not in the diff, and neither is its source `engines/qfn/serve/server.py`
+  nor the generator `tools/saguaro/extract_qfn_engine.py` (`git diff --name-only` over all three is empty) - no
+  re-extraction owed.
+- **Citations**: the ~40 a4-derived file:lines folded in this round were spot-checked at the code (restore thread,
+  preloader, BYIELD, `set_yield`, ParkPool, chunk defaults, per-layer syncs, `--parallel` cap, `slots.load`) and
+  cross-read against `scratch/a4-report.md`; all land. The four corrected hashes resolve; the typos are gone. a4's own
+  citations were already confirmed by its review (`7ff1ba8d3`, MERGE-WITH-NITS).
+- **Links**: `README.md:73` (docs nav "Features" -> `docs/FEATURES.md`) and `docs/NEW-MODEL-CHECKLIST.md:11` ("The
+  feature list to compare against is [FEATURES.md]") - both as the plan's last line orders.
+- **No secrets, no outside paths acted on**: the `/opt/llm` live-config path appears only as prose declaring it was not
+  read (`docs/FEATURES.md:34-39`, `REPORT-d6-feature-matrix.md:52-57`); no other absolute `/data`, `/tmp` or `/opt`
+  path is used as a source. The only secret-shaped strings in the added text are the config-key *name* `api_key`
+  (`docs/FEATURES.md:306`, server-schema documentation, added in the original commit) and the hyphenated word
+  "disk-following" - neither is a credential; a high-entropy assignment scan over all added lines is empty.
+- **Tests**: the plan names one module - `python -m unittest tools.test_readme_models` - re-run here at HEAD: **OK
+  (1 test)** (`test_every_family_has_a_row`). Docs-only task; no other module is named or owed, and `FEATURES.md`
+  itself is not test-exercised (docs are not), which is expected.
+- **Commits**: the three fix-round commits each add only their named files (no `git add -A` shapes in the stats), and
+  none carries a Co-Authored-By / Claude-Session / Assisted-by / Generated-with trailer (grepped the four bodies). The
+  report and this review are force-added past the shared `REVIEW-RESULT.md` / `FIX-REPORT.md` excludes, the house way.
 
 ## GPU / manager
 
 - No GPU work was done in this review and none is owed by the diff (docs-only, one CPU test module re-run). No
-  CUDA/HIP binaries, no engine, no nvidia-smi, nothing outside the worktree read (the a4 report came from this
+  CUDA/HIP binaries, no engine, no `nvidia-smi`, nothing outside the worktree read (the a4 report came from this
   repo's own git history, as the plan's branch note allows).
-- The card-side items stay the report's list (REPORT-d6-feature-matrix.md:73-75, Dropped work item 17 at
-  docs/FEATURES.md:651-656): Ling past 262144, MiniMax past 256K end to end, Hy4 pictures on T4s, Volta sm_70
-  confirmation, the Pascal twins via tools/card_tests/p40_sweep.sh. a4's own nine card tests (its report's tail)
-  are unaffected by this diff and stay with the manager.
+- The card-side items are unchanged from the fix report: Dropped work item 26 (Ling past the trained 262144, MiniMax
+  past 256K end to end, Hy4 pictures on Tesla T4s, the Volta sm_70 confirmation, the Pascal twins via
+  `tools/card_tests/p40_sweep.sh`) plus a4's own nine card tests. They stay with the manager; this diff owes no card
+  run.
 
-## What the fix round owes (bounded)
+## Bottom line
 
-1. Fold a4 in: the cells listed in findings 1-4 and 7 (matrix + `?` list + Dropped work ranking where a4's gaps
-   land), citing a4's file:lines; correct docs/FEATURES.md:584-585 and REPORT-d6-feature-matrix.md:58-59.
-2. Split the give-way row's two features (finding 2) and fix the MM3/Ling/DS4 cells to say which is present.
-3. The four hash fixes (finding 5) and the prefill_plan.hpp path (finding 6).
-4. Re-run `python -m unittest tools.test_readme_models`; commit per section as before.
-
-No GPU, worktree only, scratch/ for temp (the a4 copy sits at scratch/a4-report.md, gitignored). REVIEW-RESULT.md
-written only, force-added past the shared exclude, the house way.
+The fix round did what the first review ordered: a4 is folded in (cells, the QFN restore bullet, the shrunken `?`
+list, the renumbered Dropped work with updated cross-references), the give-way row is split so MiniMax no longer
+overclaims, the Park-in-RAM and Restores cells match the code audit, the four hashes and the prefill_plan path are
+corrected, and the chunk-sizing cells are honest partials. The one residual is a cosmetic locator (`:127` for the
+writer where `:132` is the preloader) whose substance is already carried by the correct `:531-563` cite. MERGE-WITH-NITS.
