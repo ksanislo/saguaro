@@ -219,9 +219,12 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
     same = answer(chat(a.port, pic_conv(digits_png(), first), max_tokens=32, **THINK_OFF))
     same_s = time.time() - t1
     # (the restarted server may begin its log again: from its read-back line on)
-    r1, mark2 = reads_after(log, "read back a saved conversation")
+    # (saguaro-qwen4-metal's read-back line, or QFN's - saguaro-qfn-qwen4 on path B: "... conversation back from disk")
     text = log_since(log, 0)
-    at = text.rfind("read back a saved conversation")
+    anchor = "read back a saved conversation" if "read back a saved conversation" in text else "conversation back from disk"
+    r1, mark2 = reads_after(log, anchor)
+    text = log_since(log, 0)
+    at = text.rfind(anchor)
     back = [text[at:].splitlines()[0].strip()] if at >= 0 else []
     t2 = time.time()
     other = answer(chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF))
