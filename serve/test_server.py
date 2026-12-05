@@ -3651,6 +3651,17 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("the engine ends (exit 3)", n)
         self.assertNotIn("RAM", n)
 
+    def test_an_engine_that_stops_itself_names_why_not_ram(self):
+        # upstream #1306: saguaro-ik2's own stop (exit 1) was read as a lack of RAM
+        n = self.note("[saguaro] done: 47 tokens in 4 s (19.8 tok/s)\nsaguaro ik2: expert cache: no slot free\n",
+                      returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn("Its log line: saguaro ik2: expert cache: no slot free", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("stopped itself", self.note("saguaro-ik2: no device memory left\n", returncode=1))
+        self.assertIn("out of RAM", self.note("[saguaro] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
+        self.assertIn("out of RAM", self.note("saguaro ik2: expert cache: no slot free\n", returncode=-9))
+
     def test_a_gpu_out_of_memory_in_a_request_is_said_as_such(self):
         """saguaro-ik2 (the 9070 XT box, 2026-11-22): a cudaMalloc out of memory in a 10K prompt ends the request with
         an ERR

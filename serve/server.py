@@ -2022,6 +2022,14 @@ class StrataEngine:
         if getattr(getattr(self, "proc", None), "returncode", None) in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
                     "of RAM.")
+        if getattr(getattr(self, "proc", None), "returncode", None) == 1:
+            # (upstream #1306: an engine that stops itself names why in its last line, "saguaro ik2: ..." - exit 1 is
+            # never the out-of-memory killer, which ends it with SIGKILL)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"saguaro[ -][\w.-]+(?: [\w.-]+)?: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/ksanislo/saguaro/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
