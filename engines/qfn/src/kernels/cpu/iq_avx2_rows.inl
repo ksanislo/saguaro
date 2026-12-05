@@ -298,10 +298,65 @@ inline void row_dot_iq1m(const uint8_t* row, int nblocks, const block_q8_K* cons
     for (int t = 0; t < NT; ++t) res[t] = ggml_hsum8(acc1[t]) + 0.125f * ggml_hsum8(acc2[t]);
 }
 
+// ---- IQ1_S (19): 50-byte blocks (f16 d, qs[32], qh[8]: per 32 values the 3 index bits of four groups, the 3-bit scale
+// and the delta sign), ggml's ggml_vec_dot_iq1_s_q8_K (AVX2): s = hsum(sum d*sumi) + IQ1S_DELTA * (sum d*sumi1), sumi the
+// grid dot (lane for lane as ggml's), sumi1 the delta dot from the activation's bsums (integers).  The grid indices are
+// read without _pdep_u64 (ggml's BMI2 form, microcoded on AMD Zen 1/2): the same indices, so the same bits.  A block's
+// grid words are decoded once for all the tokens.
+template <int NT> STRATA_ROWS_FN
+inline void row_dot_iq1s(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res) {
+    const int pf = prefetch_distance();
+    __m256 acc[NT];
+    float acc1[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); acc1[t] = 0.0f; }
+    for (int i = 0; i < nblocks; ++i) {
+        const uint8_t* blk = row + (size_t) i * 50;
+        rows_ahead(blk, pf);
+        const uint8_t* qs = blk + 2;
+        const uint8_t* qhb = blk + 34;
+        struct Dec { __m256i a1, g1, a2, g2; int16_t ls1, ls2; int sg1, sg2; };
+        Dec dec[4];
+        for (int it = 0; it < 4; ++it) {
+            const uint16_t h0 = u16(qhb + 4 * it), h1 = u16(qhb + 4 * it + 2);
+            const uint8_t* q = qs + 8 * it;
+            const __m256i g1 = _mm256_set_epi64x((long long) iq1s_grid[q[3] | ((h0 >> 1) & 0x700)], (long long) iq1s_grid[q[2] | ((h0 << 2) & 0x700)],
+                                                 (long long) iq1s_grid[q[1] | ((h0 << 5) & 0x700)], (long long) iq1s_grid[q[0] | ((h0 << 8) & 0x700)]);
+            const __m256i g2 = _mm256_set_epi64x((long long) iq1s_grid[q[7] | ((h1 >> 1) & 0x700)], (long long) iq1s_grid[q[6] | ((h1 << 2) & 0x700)],
+                                                 (long long) iq1s_grid[q[5] | ((h1 << 5) & 0x700)], (long long) iq1s_grid[q[4] | ((h1 << 8) & 0x700)]);
+            dec[it] = Dec{_mm256_sign_epi8(g1, g1), g1, _mm256_sign_epi8(g2, g2), g2,
+                          (int16_t) (2 * ((h0 >> 12) & 7) + 1), (int16_t) (2 * ((h1 >> 12) & 7) + 1),
+                          (h0 & 0x8000) ? -1 : 1, (h1 & 0x8000) ? -1 : 1};
+        }
+        const float dx = h2f(u16(blk));
+        for (int t = 0; t < NT; ++t) {
+            __m256i sumi = _mm256_setzero_si256();
+            int sumi1 = 0;
+            for (int it = 0; it < 4; ++it) {
+                const Dec& dc = dec[it];
+                const int ib = 2 * it;
+                const __m256i q8a = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * it));
+                const __m256i q8b = _mm256_loadu_si256((const __m256i*) (y[t][i].qs + 64 * it + 32));
+                const __m256i dot1 = _mm256_maddubs_epi16(dc.a1, _mm256_sign_epi8(q8a, dc.g1));
+                const __m256i dot2 = _mm256_maddubs_epi16(dc.a2, _mm256_sign_epi8(q8b, dc.g2));
+                const __m256i p1 = _mm256_madd_epi16(dot1, _mm256_set1_epi16(dc.ls1));
+                const __m256i p2 = _mm256_madd_epi16(dot2, _mm256_set1_epi16(dc.ls2));
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p1, p2));
+                const int16_t* bs = y[t][i].bsums;
+                sumi1 += (bs[2 * ib + 0] + bs[2 * ib + 1]) * dc.sg1 * dc.ls1 + (bs[2 * ib + 2] + bs[2 * ib + 3]) * dc.sg2 * dc.ls2;
+            }
+            const float d = y[t][i].d * dx;
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
+            acc1[t] = std::fma(d, (float) sumi1, acc1[t]);   // ggml's accum1 += d * sumi1, contracted as ggml's C build does
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = ggml_hsum8(acc[t]) + 0.125f * acc1[t];
+}
+
 template <int TY, int NT, bool EX = false> STRATA_ROWS_FN
 inline void row_dot_any(const uint8_t* row, int nblocks, const block_q8_K* const* y, float* res,
                         const int16_t* const* aux = nullptr) {
     if constexpr (TY == 29) row_dot_iq1m<NT>(row, nblocks, y, aux, res);
+    else if constexpr (TY == 19) row_dot_iq1s<NT>(row, nblocks, y, res);
     else if constexpr (TY == 17) row_dot_iq2xs<NT, EX>(row, nblocks, y, res);
     else                    row_dot<TY, NT, EX>(row, nblocks, y, res);
 }
@@ -551,9 +606,9 @@ template <int TY, bool EX> STRATA_ROWS_FN
 void dot_rows_nt(int nt, const uint8_t* w, size_t row_bytes, int n, const void* const* act, float* const* out, int r0,
                  int r1) {
     if constexpr (EX) {
-        if (nt >= 7) {   // (a prompt chunk's tokens: one decode of a block for all of them)
+        if (nt >= 7 && TY != 19) {   // (a prompt chunk's tokens: one decode of a block for all of them; IQ1_S: no wide form)
             if constexpr (TY == 29) dot_rows_wide_iq1m(w, row_bytes, n, act, nt, out, r0, r1);
-            else dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1);
+            else if constexpr (TY != 19) dot_rows_wide<TY>(w, row_bytes, n, act, nt, out, r0, r1);
             return;
         }
     }
@@ -585,6 +640,7 @@ void gu_type(int type, int nt, const uint8_t* blob, size_t gu_row, size_t up_off
         case 22: gu_rows_nt<G ? 122 : 22, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 23: gu_rows_nt<23, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         case 29: gu_rows_nt<29, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
+        case 19: gu_rows_nt<19, EX>(nt, blob, gu_row, up_off, n, act, ff, r0, r1); break;
         default: break;
     }
 }
@@ -600,6 +656,7 @@ void dot_type(int type, int nt, const uint8_t* w, size_t row_bytes, int n, const
         case 22: dot_rows_nt<G ? 122 : 22, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 23: dot_rows_nt<23, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         case 29: dot_rows_nt<29, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
+        case 19: dot_rows_nt<19, EX>(nt, w, row_bytes, n, act, out, r0, r1); break;
         default: break;
     }
 }

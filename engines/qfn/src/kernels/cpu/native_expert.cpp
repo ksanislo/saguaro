@@ -2,6 +2,7 @@
 // See the header.  Nothing here is Strata arithmetic: the activation quantizers and the row dot products are
 // ggml-cpu's, so an IQ expert computes what llama.cpp's CPU backend computes for it.
 #include "strata/kernels/cpu/native_expert.hpp"
+#include "strata/core/compiled_geo.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
 #include "strata/kernels/cpu/iq_avx2.hpp"
@@ -58,7 +59,10 @@ bool iq512_supported(int type) noexcept {
 }
 
 bool iq256_supported(int type) noexcept {
-    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23;
+    // IQ1_S / IQ1_M (Qwen4's UD-IQ1_S / UD-IQ1_M gate/up): ggml's AVX2 dots bit for bit, without its _pdep_u64 (microcoded
+    // on AMD Zen 1/2: an 8 GB card's CPU experts ran at a fraction of the bandwidth there)
+    return type == 16 || type == 17 || type == 18 || type == 21 || type == 22 || type == 23 ||
+           (::strata::geo::kQwen4 && (type == 19 || type == 29));
 }
 
 bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
@@ -274,6 +278,11 @@ int native_gu_mt_min(int gu_type) {
     // Opt-in (SAGUARO_IQ3S_MT1=1): it changes a lone token's IQ3_S rounding on those CPUs, so the default stays 0.1.39's.
     static const bool iq3s_one = env == nullptr && std::getenv("SAGUARO_IQ3S_MT1") != nullptr && cpu_avx2_ok() && std::getenv("SAGUARO_NO_IQ256") == nullptr &&
                                  !cpu_avx512_ok() && iq256_gather_setting() != 0 && cpu_gather_fast();
+    // IQ1_S / IQ1_M: the AVX-2 rows are ggml's own dot bit for bit at any token count (no #152 rounding question), and ggml's
+    // one-token dot is the _pdep_u64 one on a BMI2 build - so the rows from one token on, where they run (AVX2, not AVX-512)
+    if (::strata::geo::kQwen4 && (gu_type == 19 || gu_type == 29) && env == nullptr && cpu_avx2_ok() && !cpu_avx512_ok() && ggml_cpu_has_avx2() &&
+        !ggml_cpu_has_avx512())
+        return 1;
     return iq3s_one && gu_type == 21 ? 1 : mt_min;
 }
 
