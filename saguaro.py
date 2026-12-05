@@ -10726,6 +10726,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
     t4 = QF.sm75_only(cards)
     cpu = qfn_cpu_info()
+    if dmtp is not None and split:                 # (DMTP runs on one card: a split drafts with the MTP alone)
+        warn("the DMTP drafter runs on one card; this layer split drafts with the MTP alone")
+        dmtp = None
     args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.7"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
@@ -10801,6 +10804,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
                         **({"drafter": str(drafter)} if drafter is not None else {}),
+                        **({"dmtp": str(dmtp)} if dmtp is not None and drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
