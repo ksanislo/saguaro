@@ -271,7 +271,7 @@ class Fit(unittest.TestCase):
 
     def test_layer_split(self):
         self.assertIsNone(F.layer_split("35b-a3b", [{"vram_gb": 15}]))
-        self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 4), "10,20,30")
+        self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 4), "11,22,33")   # (the head on the last card)
         self.assertEqual(F.layer_split("27b", [{"vram_gb": 15}] * 2), "32")
         # (the first later card starts at layer 2 or later: layers 0-1, the PLE layer, stay on the first card)
         self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 1}, {"vram_gb": 100}]), "2")
@@ -821,7 +821,9 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
         _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
         if cfg4.get("layer_split"):
-            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1")
+            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1536")   # (4 T4: the measured pipe)
+            self.assertEqual(cfg4["parallel"], 8 if maya.mem_gb()[0] >= 192 else cfg4["parallel"])
+            self.assertEqual(cfg4["env"]["SAGUARO_BF16_TC_SKIP"], "none")                     # (QF's T4 class keys)
         self.assertNotIn("--mtp", a)
         self.assertNotIn("--vision", a)
         self.assertEqual(cfg["arch"], "qwen4exp")
@@ -832,7 +834,7 @@ class Setup(unittest.TestCase):
                          Q.model_defaults({"installer": {"family": "qfn", "qwen4_model": "35b-a3b",
                                                          "qwen4_quant": "ud-q4_k_xl"}}))
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
-        self.assertEqual(cfg["layer_split"], "10,20,30")
+        self.assertEqual(cfg["layer_split"], "11,22,33")                 # (the head's work on the last card)
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="runtime")
         self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))           # (the default: unchanged)
         self.assertNotIn("qwen4_engine", cfg["installer"])

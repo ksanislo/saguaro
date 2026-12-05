@@ -572,6 +572,10 @@ def layers(key: str) -> int:
     return int((model(key).get("geometry") or {}).get("num_hidden_layers", QF.LAYERS))
 
 
+HEAD_LAYERS = 4.5                                     # (the Q6_K head's decode time in layers, a T4 nsys profile)
+HEAD_MEASURED = ("35b-a3b",)                          # (the models it was measured on)
+
+
 def layer_split(key: str, cards: list) -> str | None:
     """The config's "layer_split" (the first layer of each later card) over this model's layers, in proportion to
     each card's VRAM; None for one card."""
@@ -581,10 +585,13 @@ def layer_split(key: str, cards: list) -> str | None:
     vram = [float(g.get("vram_gb") or 0) for g in cards]
     if any(v <= 0 for v in vram):
         vram = [1.0] * n
+    # a MoE's output head (248320 rows, Q6_K) runs on the last card: about HEAD_LAYERS layers of decode work there, so
+    # the earlier cards take that much more (4 T4: 11,22,33 - 8 chats +12 %, 4 chats +14 % over 10,20,30)
+    head = HEAD_LAYERS if key in HEAD_MEASURED else 0.0
     out, cum = [], 0.0
     for i, v in enumerate(vram[:-1]):
         cum += v
-        b = round(total * cum / sum(vram))
+        b = round((total + head) * cum / sum(vram))
         # (the first later card starts at layer 2 or later: the engine keeps layers 0-1, the PLE layer, on the first)
         out.append(min(max(b, (out[-1] if out else 1) + 1), total - (n - 1 - i)))
     return ",".join(str(b) for b in out)

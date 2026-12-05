@@ -10155,20 +10155,34 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         if not dense:
             args += ["--expert-cache", "auto"]
         # (a native pack needs --spec T >= 2 and a prefill chunk, as Qwen3.8-Flash-Next's config; a split also its
-        #  pipelined reads - QF.plan's split args)
+        #  pipelined reads - QF.plan's split args).  The tuning is Qwen3.8-Flash-Next's live T4 config by class
+        #  (QF.layout_env: generic, split, T4, multi-socket; its --pool-workers and --prompt-cache) - measured on Qwen4
+        #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
+        t4 = QF.sm75_only(cards)
+        cpu = qfn_cpu_info()
         args += ["--spec", "3", "--spec-min-p", "0.7"]
         if split:
-            args += ["--trim-stage-weights", "--prefill-pipe", "1"]
+            args += ["--trim-stage-weights", "--prefill-pipe",
+                     QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1"]
         args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
                  "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
                  "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+        if t4:
+            args += QF.QUANT_ARGS.get(q, [])
+        workers = QF.pool_workers(cpu)
+        if workers:
+            args += ["--pool-workers", str(workers)]
         profile = qwen4_compiled_profile(pack, var)
         if profile is not None:
             args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
-        env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1", **QF.GENERIC_ENV,
-               **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
-               **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
-        par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
+        env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1",
+               **QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
+               **(old.get("env") or {}), **parse_env(a.env)}
+        par = getattr(a, "parallel", None) or old.get("parallel")
+        if not par:   # (every expert in VRAM batches well: the runtime path's rule, Q4F.default_parallel)
+            where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
+                            backend=pc.get("backend") or "cuda", ctx=ctx, path=path).get("where")
+            par = Q4F.default_parallel(where, mem_gb()[0], dense) if len(cards) > 1 else 1
         # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
         # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
         if vexe is not None and mmproj is not None:
