@@ -408,13 +408,12 @@ the 35B splits its layers across the cards when one card does not hold its exper
   (`saguaro-qfn --print-path <file>`: one JSON line - compiled or refused, with the reason) and stops if it says
   anything else. It takes its pack - one a quant, in `<model folder>/pack-<quant>` (`Qwen4-35B-A3B/pack-ud-iq3_xxs`,
   `pack-ud-q4_k_xl`) - and runs several conversations at once (`"parallel"`, the engine's `--batch`). The setup puts it
-  on every card of a box of matching cards (4 T4s with clocks locked, UD-Q4_K_XL: 1 card 33.3 / 54.6 tokens/s alone /
-  two chats, 2 cards 46.1 / 81.0, 4 cards 47.8 / 83.7 - more cards never lost); on mixed cards on the fewest that hold
-  its experts - the best card alone, then one socket pair, then all of them - split by layers (`--split-gpus N`;
-  matching cards evenly, mixed cards by their timed speed and free VRAM, `--split-layers` forces the counts; each card
+  on every card of a box of matching cards (4 T4s with clocks locked, UD-Q4_K_XL, 1.3.0: one chat 92 tokens/s with
+  drafting, a 64K-token prompt read in 17.6 s - CHANGELOG 1.3.0); on mixed cards on the fewest that hold
+  its experts - the best card alone, then one socket pair, then all of them - split by layers (the config's
+  `"layer_split"`: in proportion to each card's VRAM, the last card - which runs the output head - taking fewer; each card
   keeps its layers' hottest experts and its layers' K/V, what VRAM does not hold is computed on the CPU from RAM;
-  several conversations at once across the split, pipelined through the cards; a split drafts for one conversation
-  alone (below)). What to set and what to expect: [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock
+  several conversations at once across the split, pipelined through the cards). What to set and what to expect: [TUNING.md](TUNING.md#qwen4-35b-a3b-on-several-gpus). Tesla T4s: lock
   their clocks for any layer split (`sudo nvidia-smi -lgc 1590,1590`, undo `-rgc`) - the setup says so. The engine is
   built for this model's sizes alone: a dense Qwen4 or a Flash-Next-sized one is refused.
 - **What it needs:** its context menu: 32768 to 1048576 tokens (its native 1M). The K/V is int8 (about 10 KB a
@@ -440,17 +439,14 @@ the 35B splits its layers across the cards when one card does not hold its exper
   tokenizer is tiktoken's (`ignore_merges`: the `qwen4` pre-tokenizer). Sampling: Qwen's thinking set (temperature
   1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
   those in the chat settings, the server does not switch sampling by thinking mode.
-- **Drafting and pictures:** the engine drafts with the MTP block inside every unsloth quant (blk.40, `--mtp 3`);
-  ggml-org's Q8_0 has none, so for it the setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`,
-  2 GB, `--mtp FILE`). Up to 4 conversations decoding together draft in one verify window (each keeps its own
-  accepted drafts; drafts per window by the measured cost, `SAGUARO_Q36_MTP_BATCH_MAX`); the answer is the one
-  without drafts. Off on AMD for now (it still hangs on gfx1201); on a layer split it drafts for one conversation
-  alone (1.2.11: 4 T4s 1.28-1.31x, the same text; since 1.2.13 1.42x over no drafting - the draft head reads only the
-  first 65536 token ids, `--draft-vocab`, and the chain stays on the GPU), while several together broke even there, so
-  the setup writes `SAGUARO_Q36_MTP_BATCH_MAX=0` for a MoE split. `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower
-  (`mmproj-F16.gguf`, 0.9 GB) and the picture reader (vision-qfn) reads it resident - on a spare NVIDIA card when there
-  is one, else on the CPU (up to 576 picture tokens; a few seconds a picture), since the runtime driver lends no VRAM;
-  `--no-vision` leaves them off.
+- **Drafting and pictures:** the engine drafts with QFN's MTP drafter, built at load from the MTP block inside every
+  unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.7`); ggml-org's Q8_0 has none, so for it the
+  setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB, `--mtp FILE`). Every backend drafts.
+  `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower (`mmproj-F16.gguf`, 0.9 GB) and
+  builds the picture reader (vision-qfn) as for Qwen3.8-Flash-Next; the engine lends it room from its batch slots
+  (`"parallel"` 2 or more) or, on one NVIDIA card answering one request at a time, from a `--vram-elastic` expert
+  cache. A layout with neither (one AMD GPU or a split at `--parallel 1`) reads text only and the setup says so
+  (`--parallel 2` brings the pictures back); `--no-vision` leaves them off.
 
 ## ERNIE-5.5-Flash
 
