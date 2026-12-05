@@ -4051,7 +4051,8 @@ def drafter_step(models: Path) -> Path:
         dst.unlink()
     say(f"  the DFlash2 drafter: {DFLASH['bytes'] / 1e9:.1f} GB from Hugging Face ({DFLASH['repo']}; license "
         f"{DFLASH['license']}: non-commercial use only)")
-    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"])
+    fetch(hf_url(DFLASH["repo"], DFLASH["revision"], "", DFLASH["file"]), dst, DFLASH["sha256"],
+          what="the DFlash2 drafter")
     ok(f"the DFlash2 drafter: {dst}")
     return dst
 
@@ -4338,15 +4339,20 @@ def exl3_pack_step(a, d: Path) -> Path:
 
 
 # ------------------------------------------------------------------------------------------------ 7. images
-def fetch(url: str, dst: Path, want: str | None) -> None:
-    """One file, resumable (curl -C -, else Python), then its sha256 when one is published."""
+def fetch(url: str, dst: Path, want: str | None, what: str | None = None) -> None:
+    """One file, resumable (curl -C -, else Python), then its sha256 when one is published.  `what`: the catalog
+    entry's name, for the stop's message.  A server's HTTP error (curl --fail, exit 22) stops at once; the stall
+    guard (CURL_RESUME's --speed-time) keeps a connection that sends nothing from hanging the setup."""
     dst.parent.mkdir(parents=True, exist_ok=True)
     if shutil.which("curl"):
-        if run(["curl", "-L", "--fail", "--retry", "5", "-C", "-", "-o", str(dst), url], check=False).returncode != 0:
-            fail(f"the download of {dst.name} stopped (the reason is above)", f"run {ME} --setup again: it "
-                                                                              "continues where it stopped")
+        rc = run(["curl", "-L", "--fail", "--retry", "5"] + CURL_RESUME + ["-o", str(dst), url],
+                 check=False).returncode
+        if rc != 0:
+            why = "the server refused it - an HTTP error" if rc == 22 else "the reason is above"
+            fail(f"the download of {what or dst.name} stopped ({why}): {url}",
+                 f"run {ME} --setup again: it continues where it stopped")
     else:
-        S.download(url, dst)
+        S.download(url, dst, what=what)
     if want and not sha256_ok(dst, want):
         dst.unlink(missing_ok=True)
         fail(f"{dst.name}: the sha256 does not match the published one (the file was removed)",
@@ -4474,7 +4480,7 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
                  "them, --vision-dir <folder> takes them from a folder of yours)")
             return None
         for p in missing:
-            fetch(src_url[p], p, m["sha256"].get(p.name))
+            fetch(src_url[p], p, m["sha256"].get(p.name), what="the vision encoder")
             ok(f"{p.name} downloaded")
     src = S.source_hash(("tools/vision",))
     vmeta = read_json(VSTAMP)
