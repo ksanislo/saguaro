@@ -10,6 +10,7 @@ CPU only: python -m unittest tools.test_engine_env_names -v
 import re
 import sys
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +70,20 @@ class Migration(unittest.TestCase):
         cfg = {"env": {"DS4_READ_HELP": "bare", "SAGUARO_DS4_READ_HELP": "prefixed"}}
         self.assertTrue(maya.migrate_engine_env_names(cfg))
         self.assertEqual(cfg["env"], {"SAGUARO_DS4_READ_HELP": "prefixed"})
+
+    def test_setup_again_keeps_one_key(self):
+        # (a setup again: the layout's SAGUARO_ name, then the old config's bare one - one key, the config's value)
+        env = maya.merge_env({"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_Q4X": "1"}, {"HY4_Q4X": "0", "HY4_SLOT_GB": "16"})
+        self.assertEqual(env, {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_Q4X": "0", "SAGUARO_HY4_SLOT_GB": "16"})
+        # (--env DS4_X= drops the renamed key too)
+        with mock.patch.object(maya, "warn"):
+            drop = maya.parse_env(["DS4_BORROW="])
+        self.assertEqual(maya.merge_env({"DS4_BORROW": "1"}, drop), {})
+
+    def test_engine_env_flag_renames_and_warns(self):
+        with mock.patch.object(maya, "warn") as w:
+            self.assertEqual(maya.parse_env(["DS4_READER=1"]), {"SAGUARO_DS4_READER": "1"})
+        self.assertTrue(w.called)
 
     def test_nothing_to_do(self):
         for cfg in ({}, {"env": None}, {"env": {"SAGUARO_GLM_SPLIT": "1", "MM3_X": "1"}}):

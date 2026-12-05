@@ -4929,8 +4929,14 @@ def parse_env(items) -> dict:
         k, sep, v = it.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             fail(f"--env takes KEY=VALUE, e.g. --env SAGUARO_GLM_RAM_HEADROOM_GB=4, not {it!r}")
+        if BARE_ENGINE_ENV.fullmatch(k):              # (DeepSeek's / Hy4's names before 1.3.x: the engines read
+            warn(f"--env {k}: renamed SAGUARO_{k} - the engine reads only that name now")   #  only SAGUARO_*)
+            k = "SAGUARO_" + k
         env[k] = v if v else ENV_DROP                 # (one setting, one name; an empty value drops the key)
     return env
+
+
+BARE_ENGINE_ENV = re.compile(r"(?:DS4|HY4)_[A-Z0-9_]+")   # (renamed SAGUARO_DS4_* / SAGUARO_HY4_* in 1.3.x)
 
 
 def merge_env(*layers) -> dict:
@@ -4940,6 +4946,8 @@ def merge_env(*layers) -> dict:
     out = {}
     for layer in layers:
         for k, v in (layer or {}).items():
+            if BARE_ENGINE_ENV.fullmatch(str(k)):      # (an old config's bare DS4_X / HY4_X: its SAGUARO_ name, so a
+                k = "SAGUARO_" + str(k)                #  setup again keeps one key, not a dead twin)
             if v is ENV_DROP:
                 out.pop(k, None)
             else:
@@ -13155,7 +13163,7 @@ def migrate_engine_env_names(cfg: dict) -> bool:
     e = cfg.get("env")
     if not isinstance(e, dict):
         return False
-    bare = re.compile(r"(?:DS4|HY4)_[A-Z0-9_]+")
+    bare = BARE_ENGINE_ENV
     if not any(bare.fullmatch(str(k)) for k in e):
         return False
     out = {}

@@ -3363,6 +3363,11 @@ def child_env(cfg: dict) -> dict:
     # engine settings the config carries (AMD: the GEMM tuning table): each setting has one name (issue #686)
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
+    # DeepSeek's / Hy4's bare DS4_X / HY4_X (before 1.3.x): the engines read only SAGUARO_DS4_X / SAGUARO_HY4_X now -
+    # say so instead of dropping them silently (saguaro.py's start rewrites a config's; this catches the shell's too)
+    for k in [k for k in env if re.fullmatch(r"(?:DS4|HY4)_[A-Z0-9_]+", k)]:
+        print(f"[saguaro] NOTE: {k} is not read any more: the engine reads SAGUARO_{k}"
+              + (" (set too, that value is used)" if "SAGUARO_" + k in env else ""), file=sys.stderr, flush=True)
     # Hy4-flash: what its engine measures once on this PC (the CPU lane's 4-bit copies, the prompt route's rates,
     # --drafting auto's choice) and SAGUARO_HY4_HOT's scores are kept in files - the config's env names them, else the data
     # folder's; the prompt route is measured before READY on this install's docs (SAGUARO_HY4_MEASURE_IDS)
