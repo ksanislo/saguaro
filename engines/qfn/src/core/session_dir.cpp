@@ -111,7 +111,7 @@ SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t fre
     return c;
 }
 
-SessionDir::SessionDir(Options o) : o_(std::move(o)) {}
+SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) { preload_limits_.admit_mapped = nullptr; }
 
 SessionDir::~SessionDir() {
     {
@@ -658,7 +658,7 @@ void SessionDir::preload_loop() {
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
         bool transient = false;
-        const bool ok = read_file(path, image, err, &transient);
+        const bool ok = read_file(path, image, err, false, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         lk.lock();
         for (size_t i = 0; i < entries_.size(); ++i) {
@@ -912,10 +912,12 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
                            bool take_back) {
     in_ram = false;
     std::unique_lock<std::mutex> lk(mu_);
+    std::vector<std::string> refused;   // files this request's RAM admission turned down (kept, not taken again)
     for (;;) {
         size_t best = entries_.size();
         int64_t best_t = beat;
         for (size_t i = 0; i < entries_.size(); ++i) {
+            if (std::find(refused.begin(), refused.end(), entries_[i].path) != refused.end()) continue;
             const int64_t t = match(entries_[i], ids, imgs, cvec);
             if (t > best_t) { best = i; best_t = t; }
         }
@@ -994,7 +996,7 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
         std::string err;
         const auto t0 = std::chrono::steady_clock::now();
         bool transient = false;
-        const bool ok = read_file(path, image, err, &transient);
+        const bool ok = read_file(path, image, err, true, &transient);
         const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
         if (o_.read_block) o_.read_block(path, false);
         lk.lock();
@@ -1008,10 +1010,9 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
                 entries_[i].state = State::idle;
                 say("read deferred: " + err + " (the file is kept)");
                 cv_.notify_all();
-                // the request must NOT loop back up: the kept entry would re-match unchanged, be taken again,
-                // and be refused again forever.  false (tokens left at 0) sends this request down the plain
-                // prompt path; a later turn with more RAM re-reads the kept file.
-                return false;
+                // the next match may fit: Qwen4-35B-A3B's older 11,933-token log wanted 290 MiB, while the same
+                // conversation written straight from the GPU minutes later reads mapped (measured 12-04, F5)
+                refused.push_back(path);
             } else {
                 say("read failed: " + err);
                 drop_entry_locked(i, "unreadable");
@@ -1038,7 +1039,8 @@ bool SessionDir::fetch_run(const std::vector<int32_t>& ids, const std::vector<Co
     }
 }
 
-bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error, bool* transient) const {
+bool SessionDir::read_file(const std::string& path, SavedConversation& image, std::string& error, bool request,
+                           bool* transient) const {
     size_t bytes = 0;
     SessionStatus st;
     if (transient) *transient = false;
@@ -1046,7 +1048,7 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
     auto read = [&](const SessionFileIdentity& id) {
         // (v1/v2: K/V as views into the mapping, no RAM copy; an appending file's chunks are read into owned buffers)
         return log ? session_log_read(path, id, image, bytes, error, o_.limits, &st, o_.log_format)
-                   : session_file_map(path, id, image, bytes, error, o_.limits, &st);
+                   : session_file_map(path, id, image, bytes, error, request ? o_.limits : preload_limits_, &st);
     };
     if (read(o_.id)) return true;
     if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later
