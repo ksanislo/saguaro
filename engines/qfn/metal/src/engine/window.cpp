@@ -2417,11 +2417,12 @@ bool Window::prompt_gemm_init(std::string& err) {
     // Streaming: every chunk makes one pass over the layer's experts that are not in the arena, so a longer chunk
     // streams each expert fewer times. M5 Max, UD-Q5, warm: 1024 -> 700 tok/s at 4K, 2048 -> 920, 4096 -> 1,100 (32K the
     // same). The longer chunk's buffers (4.3 GB) come out of the arena only while a prompt runs, so it is the default on a
-    // big Mac; a small one keeps 1024 (the buffers would cost it cache).
+    // big Mac; a small one keeps 1024 (the buffers would cost it cache) - but Qwen4-35B-A3B's are half Flash-Next's:
+    // 2048 (2.2 GB) on an M2 Max 32 GB, UD-Q4_K_XL: a 7.3K read 13.5 s against 22.8, 16K beside a decode 42 against 49
     uint64_t phys = 0;
     size_t plen = sizeof phys;
     sysctlbyname("hw.memsize", &phys, &plen, nullptr, 0);
-    const int stream_chunk = phys >= (96ull << 30) ? 4096 : 1024;
+    const int stream_chunk = phys >= (96ull << 30) ? 4096 : (geo::kQwen4 ? 2048 : 1024);
     const int C = std::max(64, ec ? std::atoi(ec) : (stream_ ? stream_chunk : 2048)) / 64 * 64;
     auto pg = std::make_unique<PromptGemm>();
     PromptGemm& p = *pg;
