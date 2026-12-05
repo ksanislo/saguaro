@@ -9,7 +9,7 @@ Share yours: `--bench`, then `--report`, in a [GitHub issue](https://github.com/
 
 ## Measured on Saguaro
 
-Our own machines on Saguaro 1.2.1 (2026-11-25; the row that says so is a user's), with `./saguaro.sh --bench`: decode = three greedy 256-token answers, the median
+Our own machines on Saguaro 1.2.1 (2026-11-25) unless the row names another version (the v1.3.2-rc1 rows are 2026-12-05; the rows that say so are users'), with `./saguaro.sh --bench`: decode = three greedy 256-token answers, the median
 (range); prefill = a 2K / 8K-token prompt.  `--bench` now measures the several-at-once figures too (the
 several-chats table's method): for 1, 2 and 4 answers - as many as the config's places allow (`parallel`,
 the engine's batch slots) - it sends that many different 2K prompts together and prints the total tok/s and
@@ -43,6 +43,8 @@ the engine log's lines, whose wording changes between releases.
 | same (v1.2.5-dev 33d8e74f5) | MiniMax-M3.1-Flash Maya-S, 16K context | 5.0 tokens/s (4.6-6.2) | 123 / 113 tokens/s |
 | same | Inkling 2 Mini, the one-T4 quant (every expert in VRAM), 32K context | **75.7 tokens/s** (75.3-78.2) | 1181 / 1129 tokens/s |
 | same | Hy4-Flash Maya-S IQ2_S (Saguaro 1.2.5), one GPU, the engine's own card split | 17.3 tokens/s | 445 tokens/s reading a 20K and a 78K-token prompt |
+| **RX 9070 XT 16 GB** (gfx1201), Ryzen 7 9800X3D, 92 GB RAM, Saguaro v1.3.2-rc1 | Qwen4-35B-A3B UD-Q4_K_XL, 1M context, int8 K/V, MTP drafting (Lamina, 89 % accepted), one GPU | **108.6 tokens/s** (105.8-122.4) | 2273 / 4438 tokens/s; 1 / 2 at once 75.3 / 78.0 total |
+| **Tesla P40 24 GB** (Pascal), Ryzen 5 3600, 31 GB RAM, Saguaro v1.3.2-rc1 | Qwen4-35B-A3B UD-Q4_K_XL, 1M context, int8 K/V, MTP drafting (Lamina, 88 % accepted), one GPU | **70.0 tokens/s** (63.4-75.8) | 857 / 990 tokens/s; 1 at once 42.8 |
 | **Tesla P40 24 GB** (Pascal, PCIe 3.0), 32 GB RAM | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, MTP | 17.8 tokens/s (14.1-20.4) | 228 / 411 tokens/s |
 | **Apple M2 Max, 32 GB unified memory** (Metal), Saguaro 1.2.4 | Qwen3.8-Flash-Next GSQ-RCO IQ3_S, 256K context, no drafting | 10.5 tokens/s (9.5-10.9) | 162 / 169 tokens/s |
 
