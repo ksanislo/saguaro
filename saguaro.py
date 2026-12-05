@@ -9948,17 +9948,14 @@ def qwen4_vision_block(vexe: Path, mmproj: Path, files: list, pc: dict, cards: l
 
 def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None, path: str) -> Path | None:
     """Step 8: the picture reader for a Qwen4 whose mmproj is here (the setup downloads it only while pictures are on):
-    vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, the compiled path
-    (no picture rows there yet), or a reader that did not compile."""
+    vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, or a reader that
+    did not compile."""
     step(8, "images (the picture reader)")
     if getattr(a, "no_vision", False):
         ok("skipped (--no-vision): the model reads text only")
         return None
     if mmproj is None:
         warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
-        return None
-    if path != "runtime":
-        warn("pictures run on the engine's runtime path only: the model reads text only")
         return None
     return qfn_vision_reader(a, pc, meta, llama)
 
@@ -10028,6 +10025,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if len(cards) > 1:
         t4_clock_note(cards)
     split_gpus = len(cards) if rt and len(cards) > 1 else 0
+    cvision, cvram_elastic = None, False               # (the compiled path's pictures, below)
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
@@ -10072,6 +10070,20 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
                **(QF.SPLIT_ENV if split else {}), **(QF.t4_env("") if QF.sm75_only(cards) else {}),
                **(QF.PASCAL_ENV if QF.pascal_only(cards) else {}), **(old.get("env") or {}), **parse_env(a.env)}
         par = getattr(a, "parallel", None) or old.get("parallel") or (2 if len(cards) > 1 else 1)
+        # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
+        # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
+        if vexe is not None and mmproj is not None:
+            cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION}
+            if par < 2 and (hip or len(cards) > 1):
+                warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
+                     "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
+                     "one has neither: the model reads text only (--parallel 2 brings the pictures back)")
+                cvision = None
+            elif par < 2:
+                cvram_elastic = True
+                cvision["elastic_mib"] = QFN_VISION["elastic_mib"] + max(512, min(reserve, 1024))
+            if cvision is not None:
+                args.append("--vision")
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10090,6 +10102,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
+    if cvision is not None:
+        cfg["vision"] = cvision
+        if cvram_elastic:
+            cfg["vram_elastic"] = True
+        ok(f"pictures: ON - {Path(cvision['exe']).name} with {mmproj.name}; it starts when the first picture arrives, "
+           f"on {cvision['elastic_mib']} MiB the engine lends it" + (" (--vram-elastic)" if cvram_elastic else ""))
     if rt and vexe is not None and mmproj is not None:
         cfg["vision"] = qwen4_vision_block(vexe, mmproj, files, pc, cards)
         v = cfg["vision"]
@@ -10125,7 +10143,7 @@ def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
     if why:
         warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
         return False
-    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; no drafting, no pictures yet)")
+    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; no drafting yet)")
     return True
 
 

@@ -661,8 +661,21 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertNotIn("vision", cfg)
         self.assertNotIn("--vision", cfg["args"])
+
+    def test_pictures_compiled(self):
+        """Path B: pictures as Qwen3.8-Flash-Next's - the elastic reader lent room by the batch slots (several cards,
+        parallel 2), by --vram-elastic on one NVIDIA card at parallel 1, and off on one AMD card at parallel 1."""
         _, cfg, _ = self.write("flash", "q4_k_m", 4, path="compiled", pictures=True)
-        self.assertNotIn("vision", cfg)                                 # (the compiled path: no picture rows yet)
+        self.assertTrue(cfg["vision"]["elastic"] and cfg["vision"]["gpu"])
+        self.assertIn("--vision", cfg["args"])
+        self.assertNotIn("vram_elastic", cfg)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True)
+        self.assertTrue(cfg.get("vram_elastic"))
+        self.assertGreater(cfg["vision"]["elastic_mib"], maya.QFN_VISION["elastic_mib"])
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True,
+                               backend="hip")
+        self.assertNotIn("vision", cfg)
+        self.assertNotIn("--vision", cfg["args"])
 
     def test_vision_step(self):
         with mock.patch.object(maya, "qfn_vision_reader", lambda *x: Path("/r/vision-qfn")), \
@@ -671,7 +684,8 @@ class Setup(unittest.TestCase):
                              Path("/r/vision-qfn"))
             self.assertIsNone(maya.qwen4_vision_step(args(no_vision=True), {}, {}, Path("."), Path("m.gguf"), "runtime"))
             self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None, "runtime"))
-            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"))
+            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"),
+                             Path("/r/vision-qfn"))
 
     def test_no_drafting_on_amd(self):
         """1.2.9: Qwen4 MTP drafting hangs on HIP, so an AMD config gets no --mtp (pictures and text as usual)."""
