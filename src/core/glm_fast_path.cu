@@ -10649,6 +10649,8 @@ bool Glm5Model::slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::
         err = "not a slot of this model";
         return false;
     }
+    for (Glm5Model* m : halves)   // elastic: the slot's positions backed first (as the file overload)
+        if (!m->seq_grow(m->seq_index(), n, err)) return false;
     for (Glm5Model* m : halves) {
         if (m->fast_ == nullptr) {
             err = "no fast path";
