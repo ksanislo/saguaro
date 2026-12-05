@@ -1,167 +1,158 @@
-# U2 review result - setup parity for mangonel's models + the env drop + the one-ledger move
+# U2 review result (round 2) - setup parity for mangonel's models + the env drop + the one-ledger move
 
-Verdict: **FIX-FIRST** - one bounded fix (MEDIUM 1 below: a writer the env-drop sweep missed, which crashes on the
-new `--env KEY=` syntax on Mac's primary Qwen4 path); everything else in the diff is mergeable and verified.
+Verdict: **MERGE-WITH-NITS** - the diff implements every clause the plan names, the previous round's four findings
+(MEDIUM 1, LOW 2, NIT 3, NIT 4) are each fixed and pinned by a test, and everything below was verified by reading the
+code, spot-checking the generated configs in `scratch/u2-generated/` and running the plan-named test modules (no GPU).
+One robustness NIT remains (a hand-corrupted old ledger can crash a start instead of being skipped); nothing blocks.
 
-Range reviewed: `git diff 308e333caa4199ce67945f00088e8877fac02c47..HEAD` (HEAD `85a5fa6b3`), against
-`PLAN-u2-setup-parity-mangonel.md` and `REPORT-u2-setup-parity-mangonel.md`. Three commits of product change plus the
-report: `4f6b7fa99` (`--env KEY=` drops the key), `b1f3206a0` (one ledger per install, `var/state/token-savings.json`,
-entries keyed by model + quant, start's migration), `85a5fa6b3` (the report). +593/-47 across 9 files. No GPU was run
-in this review (no CUDA/HIP binaries, no engine, no `nvidia-smi`); nothing outside the worktree was read, written or
-listed; every test ran with `TMPDIR=scratch/tmp`.
+Range reviewed: `git diff 308e333caa4199ce67945f00088e8877fac02c47..HEAD` (HEAD `509789673`), against
+`PLAN-u2-setup-parity-mangonel.md` and `REPORT-u2-setup-parity-mangonel.md`. Nine commits: the two product commits
+(`4f6b7fa99` `--env KEY=` drops the key, `b1f3206a0` one ledger per install), the report (`85a5fa6b3`), round 1's
+review (`13daa146d`), the four fixes (`01b1293d4` MEDIUM 1, `9d3a9f3b1` LOW 2, `8cf40bf5b` NIT 3, `87936e899` NIT 4)
+and the fix-report (`509789673`). This result replaces round 1's `REVIEW-RESULT.md` at the same path (the house
+convention; round 1 remains in history at `13daa146d`).
 
-## Findings by severity
+## Findings
 
-### MEDIUM 1 - the env-drop sweep missed `set_up_qwen4_compiled_metal`: `--env KEY=` crashes the setup there
+### NIT 1 - `migrate` trusts the old ledger's shape beyond `models`; a corrupted one crashes the start
 
-`saguaro.py:10791-10793` (in `set_up_qwen4_compiled_metal`, `saguaro.py:10738`) still merges its env layers with a
-plain dict unpack - `**keep, **parse_env(a.env)` - the one `parse_env` consumer the commit did not convert to
-`merge_env` (grepped: every other `parse_env` call site goes through `merge_env`; the only other `env.update` sites,
-`saguaro.py:4677/4680` and `:12820`, build literals or merge a config's own env and take no `--env`).
+`serve/savings.py:574` - `for mk, pv in (d.get("prices") or {}).items():` raises `AttributeError` when an old
+`token-savings.json` carries `"prices"` as a list or string (the `or {}` guard only catches None/empty);
+`serve/savings.py:578` - `d["since"] < doc["since"]` raises `TypeError` on a mixed str/float `since`. `open_ledger`
+runs in `main()` before the server binds (`serve/server.py:11686`), so either aborts the start with a traceback
+instead of folding what it can and skipping the rest. Reachable only from a hand-edited or truncated old ledger (the
+tool always writes a dict and float `since`; `fold_renamed`'s own `since` comparison, `serve/savings.py:483`, has the
+same pre-existing pattern), and the counts are never lost - the old file is kept as `*.migrated` only after the fold
+succeeds, so a crash leaves the file untouched and the start retryable. A one-line `isinstance(d.get("prices"), dict)`
+guard (and the same for `since`) would make the migration total-safe; not blocking.
 
-`parse_env` now returns the `ENV_DROP` sentinel (`saguaro.py:4515`, `:4520-4527`) for an empty value, so the dict
-unpack puts the sentinel into `env`, and `json.dumps(cfg, ...)` at `saguaro.py:10823` raises
-`TypeError: Object of type object is not JSON serializable` - the setup dies with a raw traceback. Reproduced with
-the code's exact shape (a throwaway script under `scratch/`, since removed): `parse_env(["SAGUARO_METAL_STREAM="])`
-yields the sentinel, the merge keeps it, `json.dumps` raises. **Any** `--env KEY=` on this path crashes - even one
-dropping a key that exists nowhere - and a drop aimed at a `keep` (config-before) key would not work here anyway.
+### Observation (not a finding against the diff) - the two pre-existing test-failure sets, re-verified
 
-Reachability is not exotic: this is Mac's primary Qwen4 path. `set_up_qwen4_metal` (`saguaro.py:10538`) requires the
-compiled build (`fail(...)` at `saguaro.py:10557-10558` when `qwen4_compiled_wanted` is false) and dispatches here at
-`saguaro.py:10626-10629`; only the too-small-arena case (`saguaro.py:10607-10613`) falls through to the converted
-legacy metal writer (`saguaro.py:10649`). At base `--env KEY=` on this path wrote `KEY: ""` (the engine reads an empty
-value as unset - harmless), so this is also a regression against base for that flag value on that path.
+- `tools.test_setup_ling` `Steps.test_model_step_checks_the_sha256` (tools/test_setup_ling.py:308): fails on this box
+  as documented (the `.maya-verified.json` size+mtime cache vs ZFS's coarse mtime ticks). My own A/B of the single
+  test in a throwaway `scratch/basewt` worktree (removed after): base `308e333ca` 7/10 failures, HEAD 9/10 - both
+  fail, the diff touches neither `sha256_checked` (saguaro.py:3552) nor the model step; `REPORT-u5b` already records
+  it as timing-sensitive.
+- `tools.test_setup_dash`: 45 ran, 4 failed - the three `GraphModes` braille goldens and
+  `Start.test_only_maya_s_tabs_and_starting_maya_before_it_runs`. All four fail identically at base `308e333ca` in the
+  same throwaway worktree: pre-existing, as the report and `REPORT-u5b` document.
 
-The report's "every env merge converted" (`REPORT-u2-setup-parity-mangonel.md:92-94`) and commit `4f6b7fa99`'s "every
-write_config_* ... answers to it" miss this writer: it is not among the listed GLM/ds4/ernie/mm3/qfn/qwen4/hy4/ik2/
-ling/"three metal writers" - it is the fourth metal-family writer. No test covers it: `EnvDrop`
-(`tools/test_setup_qfn.py:1567`) exercises only `write_config_qfn`, and `tools/test_setup_qwen4.py`'s compiled-metal
-tests (`:1105-1147`, `:1236`) pass no `--env`.
+## Verified clean (with file:line)
 
-Fix (bounded): convert `saguaro.py:10791-10793` to
-`env = merge_env({"SAGUARO_METAL_STREAM": ...}, {...arena...}, keep, parse_env(a.env))` - check the `ok()` line at
-`saguaro.py:10794-10796`, which reads `env['SAGUARO_METAL_ARENA_GB']` (a dropped arena key would there format the
-sentinel into the log line instead of crashing later) - and add an `EnvDrop`-style drop test for this writer in
-`tools/test_setup_qwen4.py`. Correct the report's completeness sentence with the fix.
+**Env drop (`4f6b7fa99` + `01b1293d4`).** The sentinel `ENV_DROP` (saguaro.py:4515) is marked by `parse_env` on an
+empty value (saguaro.py:4526) and never escapes: `merge_env` (saguaro.py:4530-4540) resolves drops left to right and
+returns a plain dict. All 15 `parse_env` sites go through `merge_env` or resolve immediately - write_config's own
+layer (saguaro.py:4651, resolved at :4695), its calibration path (:4767), ds4 (:7839), ernie (:8189), mm3 (:8728),
+qfn (:9669), qwen4 compiled (:10266), qwen4 metal (:10649), qwen4 compiled-metal (:10794 - round 1's MEDIUM 1, now
+converted, layers in the same order, and the `ok()` line reads `env.get('SAGUARO_METAL_ARENA_GB')` at :10797 like the
+sibling metal writer), qfn metal (:10989), hy4 (:11357), ik2 (:11923), ik2 metal (:12170), ling (:12467).
+Feature-OFF byte-identity: `merge_env` preserves layer order and insertion order exactly as the dict unpacks it
+replaces, so the written config is unchanged when no empty value is given; pinned by `EnvDrop`'s no-drop test
+(tools/test_setup_qfn.py) and `test_compiled_path_env_drop`'s second half (tools/test_setup_qwen4.py:1206-1211). The
+GLM calibration rewrite (old `tuned.update(env)` -> `merge_env(tuned, parse_env(a.env))`, saguaro.py:4767) is
+equivalent: `CAL.apply`'s KEYS (tools/calibrate_glm.py:85 - `SAGUARO_GLM_PCIE_SHARE`, `SAGUARO_GLM_CPU_LANE`,
+`SAGUARO_GLM_READ_CHUNKS`) are disjoint from the hip_env keys the old line re-applied (`SAGUARO_GLM_RESERVE_MB`,
+`SAGUARO_GLM_RAM_HEADROOM_GB`, `SAGUARO_VRAM_RESERVE_SETUP_MB` (saguaro.py:1272), `SAGUARO_GLM_SPLIT`,
+`SAGUARO_GLM_PARALLEL_LOAD`, `SAGUARO_GLM_PREFILL_SUB`/`_MB`, `SAGUARO_HIPBLASLT_TUNING`), so the re-application was
+a no-op on the overlap and a pure `--env` application on the rest. The QFN design citations check out:
+`configure_batch_telemetry_env` pops an explicitly-off key (serve/qfn_engine.py:685-691) and the engine reads an
+empty value as unset (`elastic_slots_mode`, engines/qfn/src/program/generate.cpp:234-237: `v[0] == '\0'` -> off).
+`--help` (saguaro.py:13013-13016) and docs/SETUP.md:319 say the drop, as the plan requires.
 
-### LOW 2 - the start's wiring (`serve/server.py:11682-11689`) is exercised by no test; the report overclaims coverage
+**One ledger per install (`b1f3206a0` + `9d3a9f3b1` + `8cf40bf5b` + `87936e899`).** Every clause of the plan's
+SUPERSEDES step is implemented: ONE fixed state file per install at `<install>/var/state/token-savings.json`
+(`state_path`/`STATE_DIR`, serve/savings.py:50-58 - the install's own `var/` layout, `install_state`'s docstring
+(saguaro.py:9362-9366) confirming per-install separation, so production and its beta keep their own); entries keyed
+by model + quant (`entry_key`, serve/savings.py:72-79 - `quant_label`'s figures carry no `|`, serve/models.py:1010-1021);
+`ledger_path` answers the state file with `SAGUARO_SAVINGS_PATH` and `"off"` as before (serve/savings.py:61-69);
+`migrate` (serve/savings.py:536-594) folds every old place (`old_places`: beside the running config, `configs/`, the
+install root, the state file itself and repeats excluded, :508-522) with `fold_renamed`'s own rule via the extracted
+`_fold_into` (:480-489, `fold_renamed` now shares it at :502), re-keys entries by `entry_key` (an entry naming no
+model is the running config's, as `fold_renamed` does, :567-568), takes the page's prices and a saved `live_prices`
+switch when the new file has none (:573-577), moves the `openrouter-prices.json` cache beside the new file and keeps
+a colliding one as `*.migrated` (:578-585 + `_archive`, :524-533 - NIT 3), renames each old ledger through `_archive`
+so an existing archive survives with a numbered suffix (:586 - NIT 4), and never folds twice (the rename removes the
+source). `"off"` migrates nothing (:545-546). The start's wiring is now `savings.open_ledger`
+(serve/savings.py:599-609 - `ledger_path` -> `migrate` -> `Ledger(entry_key(...))` with `live_enabled(cfg_value,
+saved=saved_live(led))`, migrate before the Ledger and before `saved_live` so the moved cache and switch are what the
+start reads), called from `serve/server.py:11682-11687` before the `finish_delete` thread starts (:11689), and pinned
+by `OneLedgerPerInstall.test_the_starts_wiring_migrates_then_reads` (round 1's LOW 2). The plan's four named tests all
+exist and pass (`OneLedgerPerInstall`: renamed config keeps its totals; two configs share one ledger; migration from
+both old places with the same model summing and another keeping its key; a second install keeps its own), plus the
+off/cache-move/collision/archive-survives extras. `_save` makes the state folder at the first save
+(serve/savings.py:774), and the failed-save fixture is a file now so the test still fails.
 
-The production call site - `ledger_path` -> `migrate` -> `Ledger(..., entry_key(...), ...)` in the server's `main()` -
-runs in no test. `serve/test_server.py` constructs `Service(...)` directly and builds `Ledger` objects itself with the
-old file-name keys (`serve/test_server.py:2076`, `:2108`); grepping every test module, `migrate` is called only from
-`serve/test_savings.py:299-382` (unit) and `serve/server.py:11684`. `REPORT-u2-setup-parity-mangonel.md:142`'s "serve.
-test_server: 222 OK (covers the start's wiring: migrate + entry_key where the Ledger is built)" is therefore not
-accurate. The wiring reads correct (argument order matches `migrate(path, config, model, quant)`,
-`serve/savings.py:524`; `migrate` runs before the `Ledger` and before `saved_live(led)`, so the moved cache and switch
-are what the start reads), and `migrate`/`entry_key` are well unit-tested - but the one place the feature ships is
-unpinned. A test that drives the server's savings block (or extracts it into a helper) would close this; at minimum
-the report line should be corrected.
+**Locks, threads, stdout.** The Ledger's one non-reentrant lock (serve/savings.py:646): `add` (:762), `set_price`
+(:692), `set_live` (:716), `summary` (:787), `report` (:798) and `reset` (:830) each acquire it once and call the
+lock-free `_save` (:770) - no nested acquire anywhere. `PriceBook` has its own lock (serve/savings.py:356) and
+`report` calls `book.refresh()` outside the Ledger's lock (:797); PriceBook never takes the Ledger's lock, so no
+cross-nesting (pre-existing pattern, unchanged). `migrate` runs on the main thread inside `open_ledger` before the
+Ledger exists and before any server thread, and its prints carry `flush=True` (serve/savings.py:584, :671) - no
+interleaving with the server's own stdout.
 
-### NIT 3 - `migrate` leaves the old live-prices cache behind when the new location already has one
+**Generated files.** `serve/qfn_engine.py`, `engines/qfn/serve/server.py` and `tools/saguaro/extract_qfn_engine.py`
+are absent from the diff - nothing to re-extract: `engines/qfn/serve/server.py` carries no savings/Ledger code
+(grepped), the generator extracts `serve/qfn_engine.py` FROM it (tools/saguaro/extract_qfn_engine.py:9), and the
+ledger wiring lives only in the main server's own source (`serve/server.py`, which is not generated).
 
-`serve/savings.py:572-577`: `os.replace(live_old, live_new)` runs only `if not live_new.exists()`; otherwise the old
-`openrouter-prices.json` stays beside the migrated ledger - neither moved nor renamed `*.migrated`. Harmless (a cache,
-refetched at the next aged start; the ledger itself still migrates), but the plan's "live-prices files ... move the
-same way" holds only on the no-collision path.
+**Tests really exercise the change.** `EnvDrop` drives `write_config_qfn` with real drops (the layout's GENERIC key
+and the config-before's own key) and asserts no sentinel in the written env; `test_compiled_path_env_drop` drives
+`set_up_qwen4_metal`'s compiled dispatch with `cli_env` (the arena key the setup's own layer carries, a keep key, a
+nowhere key) and checks both the drop and the no-drop merge; `OneLedgerPerInstall` drives `migrate`/`open_ledger`/
+`Ledger` against real files in temp dirs, including the start's wiring itself. `serve/test_server`'s two direct
+Ledger constructions (serve/test_server.py:2076, :2108) are unchanged and still pass - they do not cover the wiring,
+and the report now says so (REPORT:145-147).
 
-### NIT 4 - a ledger file reappearing at a migrated path silently replaces the earlier `.migrated`
+**No paths outside the repo, no secrets.** The product diff contains no absolute path outside the install (the
+`/opt/llm/saguaro/configs` mentions are the report's prose declaring it unread, and the plan's own header) and no
+key-like strings (grepped). The throwaway A/B worktree was `scratch/basewt`, created and removed inside this
+worktree (`git worktree remove`).
 
-`serve/savings.py:578`: `os.replace(old, str(old) + ".migrated")` overwrites an existing target. If a
-`token-savings.json` reappears at a path already migrated (restored from backup, re-created by an older server), the
-previous `.migrated` record is replaced - counts are safe (they live in the state file), only the archive copy is
-lost. Rare; noting it because the plan's "keep the old file as .migrated" implies an archive that survives.
+**Commit hygiene.** No Co-Authored-By / Claude-Session / Assisted-by / Signed-off lines in any of the nine commits
+(grepped); each commit stages only its own named files (per-commit `--stat` checked).
 
-## The brief's checklist, verified at HEAD
+**The report's data claims, spot-checked against `scratch/u2-generated/`.** Qwen4 UD-Q4: 46 env keys, `--pool-workers
+19`, `--max-context 262144`, `--vram-reserve-mib 512`, no `--resident-budget-gib`. Q8_0: 45 env keys, `--prefill-pipe
+6144`, no `--prompt-cache`. DeepSeek: `--tp 2`, `--max-context 262144`, `--vision off`, `--reserve-mib 512`, env only
+`SAGUARO_DS4_SLOT_DIR`. MiniMax Maya-S: `--max-context 262144`, `--kv-streaming on`, `--dspark off`, `--vision on`,
+`--reserve-gb 0.5`, no `--tp`. Inkling: BOTH pairs write the same `saguaro-inkling-2-mini.json` with `--gpus 2
+--chunk 8192 --threads 8 --max-context 131072 --drafting auto`, `SAGUARO_IK2_ROOM_MB=1024`, `SAGUARO_IK2_WARM`,
+`installer.measured` true. GLM Maya-L: `--max-context 32768`, no `env`, gpu [0,1,2,3]. Section 4's `--model` ids all
+resolve via `maya_quants.resolve` (`qwen3.8-flash-next` -> ud-q4_k_xl, `Qwen3.8-Flash-Next-Q8_0` -> q8_0, `glm-maya-l`
+-> Maya-L, `MiniMax-M3.1-Flash-Maya-S` -> gguf-s, `Inkling-2-Mini-UD-Q4_K_XL` -> ud-q4_k_xl) and `--ds4-quant`
+accepts `gguf-iq2_xxs` (in `saguaro.DS4_QUANTS`, saguaro.py:12938-12939); the table's "no GSQ-RCO quant" claim holds
+(DS4_QUANTS carries no GSQ entry).
 
-- **Correctness of the diff** (apart from MEDIUM 1): the conversion to `merge_env` is mechanical and order-preserving
-  at every converted site (`saguaro.py:4530-4541` - same insertion order as the `{**a, **b}` dicts it replaces, so the
-  written JSON is byte-identical when no empty value is given); `migrate` folds per band, keeps the earliest `since`
-  via the extracted `_fold_into` (`serve/savings.py:480-489` - `fold_renamed`'s own rule, now shared,
-  `serve/savings.py:502`), re-keys by `entry_key` with the no-model entry belonging to the running config
-  (`serve/savings.py:553`, as `fold_renamed`'s `:499`), takes prices/`live_prices` only when the new file has none,
-  dedupes the old places against the state file itself (`serve/savings.py:508-521`), and `path` None ("off") migrates
-  nothing (`serve/savings.py:531-532`). `_save` makes the state folder (`serve/savings.py:745`).
-- **Feature-OFF unchanged**: with no `--env KEY=` the merged env is exactly the old dict merge (the `EnvDrop` no-drop
-  test pins `write_config_qfn`'s, `tools/test_setup_qfn.py:1604-1625`); the GLM calibration path is equivalent because
-  `CAL.apply`'s KEYS (`tools/calibrate_glm.py:85`: PCIE_SHARE/CPU_LANE/READ_CHUNKS) are disjoint from the `hip_env`
-  keys, so old `tuned.update(env)` and new `merge_env(tuned, parse_env(a.env))` (`saguaro.py:4767`) agree layer by
-  layer; savings' `SAGUARO_SAVINGS_PATH` and `"off"` handling is untouched (`serve/savings.py:66-70`) - the default
-  location moving to `var/state/token-savings.json` is the feature itself, as the plan directs, and the chosen location
-  follows the install's existing `var/` layout (`install_state`'s, per install - the plan's saguaro-beta test needs
-  exactly that, `serve/test_savings.py:339-357`).
-- **Locks / threads / stdout**: the `Ledger` has one non-reentrant lock (`serve/savings.py:617`); `add`, `set_price`
-  and `set_live` acquire it and then call `_save`, which takes no lock - no nested acquire. `migrate` runs at the
-  start, main thread, before any `Ledger` exists and before the `finish_delete` thread starts
-  (`serve/server.py:11684` vs `:11690`); its one log line is `flush=True` (`serve/savings.py:566-567`), so no
-  interleaving with the background price fetch (which `PriceBook` starts later, `serve/savings.py:356`'s own lock).
-- **Generated file**: `serve/qfn_engine.py`, its source `engines/qfn/serve/server.py` and the generator
-  `tools/saguaro/extract_qfn_engine.py` are all absent from the diff (`git diff` over the three is empty) - nothing
-  owed to the extractor. The `serve/server.py` change is the main server's own source, not the generated file.
-- **QFN reference (the plan's port requirement)**: both cited designs are real - `configure_batch_telemetry_env` pops
-  an explicitly-off key from the inherited env (`serve/qfn_engine.py:685-691`) and the engine reads an empty value as
-  unset (`engines/qfn/src/program/generate.cpp:234-237`, `v[0] == '\0'` -> mode 0). The report quotes both
-  (`REPORT-u2-setup-parity-mangonel.md:98-100`), and says plainly that QFN has no state-file counterpart so the
-  ledger layout is invented following the install's `var/` (`:114-117`) - as the plan's allowance requires.
-- **Tests that really exercise the change**: `EnvDrop` (`tools/test_setup_qfn.py:1567-1625`: the `parse_env`/
-  `merge_env` units, a `write_config_qfn` drop of a layout GENERIC key and a config-before key with the neighbours
-  kept, the no-drop merge unchanged) and `OneLedgerPerInstall` (`serve/test_savings.py:265-383`) cover the plan's four
-  named ledger scenarios plus the live-prices cache/switch move and the `"off"` no-op; `LedgerPath`'s default-path and
-  `entry_key` tests replaced/added. The gaps are MEDIUM 1 (no test for the missed writer - which is why it was missed)
-  and LOW 2 (the server call site).
-- **No paths outside the repo, no secrets**: the only absolute paths in the added lines are the off-limits
-  `/opt/llm/saguaro/configs/*` in the report's prose declaring it unread (`REPORT-u2-setup-parity-mangonel.md:12`,
-  `:193`) and the sanctioned venv interpreter (`:16`); zero `api_key`-shaped strings in the added lines; tests use
-  `tempfile` (run under `TMPDIR=scratch/tmp`).
-- **Commits**: no Co-Authored-By / Assisted-by / Claude-Session / Generated-with trailers (all three bodies scanned);
-  each commit stages only its named files (`4f6b7fa99`: saguaro.py, docs/SETUP.md, tools/test_setup_qfn.py;
-  `b1f3206a0`: serve/savings.py, serve/server.py, serve/test_savings.py, docs/USING.md, docs/SETTINGS.md;
-  `85a5fa6b3`: the report alone).
-- **The report's data claims, spot-verified**: the generated configs under `scratch/u2-generated/` match the report's
-  table - QFN UD-Q4: 46 env keys, `--pool-workers 19`, `--max-context 262144`, `--vram-reserve-mib 512`, no
-  `--resident-budget-gib`; Q8_0: 45 env keys, `--prefill-pipe 6144`, no `--prompt-cache` (UD-Q4 has it at 64); DS4:
-  `--tp 2`, ctx 262144, `--vision off`, env only `SAGUARO_DS4_SLOT_DIR`; MM3: ctx 262144, `--kv-streaming on`,
-  `--dspark off`, no `--tp`, `--reserve-gb 0.5`; IK2: both card pairs write the same `saguaro-inkling-2-mini.json`
-  name with `SAGUARO_IK2_ROOM_MB=1024`, `--chunk 8192 --threads 8 --max-context 131072 --drafting auto`,
-  `installer.measured: true`, and the committed sample's hand extras (`CUDA_DEVICE_ORDER`, `SAGUARO_IK2_STATS`,
-  `SAGUARO_IK2_SLOT_DIR`) absent as claimed; GLM Maya-L: ctx 32768, no env. Section 4's `--model` ids all resolve
-  (`maya_quants.resolve`: qfn/ud-q4_k_xl, qfn/q8_0, glm/Maya-L, deepseek/None, minimax/gguf-s,
-  ik2/ud-q4_k_xl) and `--ds4-quant gguf-iq2_xxs` is accepted (`saguaro.py:614`, `:12938`).
+## Tests run (one module at a time, `TMPDIR=scratch/tmp`, no GPU)
 
-## Tests run (the plan's modules, one at a time, no GPU)
+- `serve.test_savings`: 52 OK. `serve.test_server`: 222 OK.
+- `tools.test_setup_qfn`: 173 OK (1 skip - the `ref/live-ud-q4.json` check, `ref/` not in the repo).
+  `tools.test_setup_qwen4`: 87 OK. `tools.test_setup_ds4`: 83 OK. `tools.test_setup_ik2`: 69 OK.
+  `tools.test_setup_mm3`: 31 OK. `tools.test_setup_hy4`: 35 OK. `tools.test_setup_amd`: 37 OK.
+  `tools.test_setup_server_settings`: 11 OK. `tools.test_setup_tui` / `intel` / `vswhere` / `memlock` / `buildlog` /
+  `download` / `data_folder`: all OK.
+- `tools.test_setup_ling`: 37, 1 failure - the pre-existing sha256/ZFS flake (see Observation; A/B'd at base).
+- `tools.test_setup_dash`: 45, 4 failures - all four verified pre-existing at base `308e333ca` (see Observation).
 
-| module | result | report's claim |
-|---|---|---|
-| `serve.test_savings` | 49 OK | 49 OK - matches |
-| `serve.test_server` | 222 OK | 222 OK - matches (but see LOW 2: it does not cover the wiring) |
-| `tools.test_setup_qfn` | 173 OK, 1 skip | 173 + 1 skip - matches; the skip is the `ref/live-ud-q4.json` check (`ref/` has no such file here) |
-| `tools.test_setup_qwen4` | 86 OK | 86 - matches |
-| `tools.test_setup_ds4` | 83 OK | 83 - matches |
-| `tools.test_setup_ik2` | 69 OK | 69 - matches |
-| `tools.test_setup_mm3` | 31 OK | 31 - matches |
-| `tools.test_setup_hy4` | 35 OK | 35 - matches |
-| `tools.test_setup_ling` | 37 OK | 37 with the sha256 flake - the flake did not reproduce this run (the report's own A/B, 10/20 vs 13/20, documents it as timing) |
-| `tools.test_setup_amd` | 37 OK | 37 - matches |
-| `tools.test_setup_server_settings` | 11 OK | 11 - matches |
-| `tools.test_setup_tui` / `intel` / `vswhere` / `memlock` / `buildlog` / `download` / `data_folder` | 25 / 14 / 10 / 9 / 6 / 2 / 14, all OK | all OK - matches |
-| `tools.test_setup_dash` | 45 run, 3 FAILED | report says 4; the 3 are the `GraphModes` braille goldens - **verified pre-existing**: the same 3 fail at base `308e333ca` in a throwaway worktree under `scratch/` (removed after); the report's fourth (the maya-tabs `Start` test) passed at both HEAD and base this run - consistent with its documented flakiness |
+Every count matches the report's section 3 (savings 52 after the three fix commits, server 222, qfn 173+1 skip,
+qwen4 87 after MEDIUM 1's test, ds4 83, ik2 69, mm3 31, hy4 35, amd 37, server_settings 11, ling 37+1 flake,
+dash 45+4).
 
-## GPU / manager
+## GPU tests owed (none were run here, by constraint; this diff touches no GPU code path)
 
-- No GPU work here and none owed by the diff's code paths (the ledger is server-start logic; the generated configs are
-  data; no engine code changed). The manager's list stands as the report's section 5: one start + short prompt + stop
-  per generated config on the T4 box, and the ledger migration's real-data rehearsal (the `[saguaro] savings: ...
-  folded into ...` line, the `*.migrated` renames, the Saved total surviving the move).
-- The report's five open questions are honest and correctly scoped (the live diff needs access; DeepSeek's GSQ-RCO
-  pins; the Inkling two-config naming; the ledger location - `var/` per install, flagged for the manager's call; the
-  GLM Maya-L context default). None blocks the merge beyond MEDIUM 1.
+The manager's card list stands as the report's section 5, unchanged:
 
-## Bottom line
+- one start + a short prompt + a stop per generated config (the seven under `scratch/u2-generated/`), each against
+  its real engine on the T4 box;
+- the ledger migration rehearsal: a start on an install that still has a beside-the-config `token-savings.json`,
+  checking the one `[saguaro] savings: ... folded into ...` log line, the `*.migrated` renames, and the Saved line's
+  total surviving the move.
 
-Both plan deliverables are real and mostly land cleanly: the ledger move implements every clause the plan names (one
-state file per install in the install's own `var/`, model+quant keys, the start's migration from all three old places
-with `fold_renamed`'s rule, the `*.migrated` keeps, the live-prices cache and switch, all four named tests), and the
-env drop works across every converted writer with its QFN design citation verified. FIX-FIRST for one thing: the
-compiled Mac Qwen4 writer (`saguaro.py:10791-10793`) was missed by the sweep and crashes the setup on the new
-`--env KEY=` syntax on Mac's primary Qwen4 path - a one-line conversion plus one test, and the report's "every env
-merge converted" sentence corrected with it. LOW 2 (the untested server call site and the report line that claims
-otherwise) and the two nits should ride along; nothing else in the diff needs another look.
+No engine build, no CUDA/HIP binary and no `nvidia-smi` load were run here.
+
+## Open questions
+
+The report's five (section 6) stand as the manager's calls - the live diff's access, DeepSeek's GSQ pins, Inkling's
+two-config split, the ledger's state-file location (`var/` per install vs a shared data folder), GLM Maya-L's context
+default. None blocks the merge; NIT 1 above is the only new item and it is a hardening suggestion, not a defect in
+the paths the tool writes.
