@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include <cstdint>
 
 namespace strata::kernels {
 
@@ -120,6 +121,16 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 /// native_q8_0_sm60_pack makes. Either way native_q8_0_sm60_release must run before the caller frees the matrix.
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
+/// SAGUARO_Q8_SM60=1, one copy (on by default; SAGUARO_Q8_ONE_COPY=0 keeps both): the dense loader uploads only the
+/// packed planes of an eligible Q8_0 matrix and registers them under their own pointer, which becomes the matrix's
+/// native_data. Every reader of such a key takes the planes: native_q8_0_mmvq (the Pascal kernel, or where it declines
+/// a shape the exact packed kernel, bitwise the GGUF-layout kernels it replaces) and the prompt path's dequant_*
+/// (dequant_bf16.cu). false where a reader could still need the GGUF blocks (HIP, SAGUARO_B6_MMVQ_ROWS).
+bool native_q8_0_one_copy();
+void native_q8_0_planes_register(const void* planes, int n_in, int n_out);
+struct Q8Planes { const int8_t* qs; const void* d; int n_in, n_out; };   // d: n_out x n_in / 32 fp16
+/// the planes of a key native_q8_0_planes_register made (no GGUF blocks behind it); false for any other pointer
+bool native_q8_0_planes_of(const void* key, Q8Planes& out);
 /// SAGUARO_SM75_Q8G=1 (opt-in, Turing): Q8_0 calls of 2-8 columns with n_out >= SAGUARO_SM75_Q8G_MIN_OUT (2048) run a
 /// warp-per-row kernel on the GGUF layout, activations staged in shared memory; bitwise the default kernel's outputs.
 /// Tests and benchmarks: force -1 = the env switch, 0 off, 1 on (any CUDA card); rows a warp 0 = SAGUARO_SM75_Q8G_ROWS

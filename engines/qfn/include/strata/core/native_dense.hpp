@@ -58,11 +58,12 @@ public:
     uint64_t weight_bytes() const { return bytes_; }
     /// What the device lost to `load`: each matrix rounded up to the granule `cudaMalloc` backs it with.
     uint64_t allocated_bytes() const { return allocated_; }
-    size_t tensor_count() const { return weights_.size() - packed_keys_.size(); }
+    size_t tensor_count() const { return weights_.size() - packed_copies_; }
 
 private:
     std::vector<void*> weights_;
-    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with SAGUARO_Q8_PACKED=1
+    std::vector<const void*> packed_keys_;   // GGUF-layout pointers registered with SAGUARO_Q8_PACKED=1 (or one-copy planes)
+    size_t packed_copies_ = 0;   // second (packed) allocations in weights_
     void* scratch_ = nullptr;
     uint64_t bytes_ = 0;
     uint64_t allocated_ = 0;
