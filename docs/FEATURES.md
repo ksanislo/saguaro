@@ -250,7 +250,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   node and its own Drive; with pipelined groups one pinned thread per stage serves its doorbells (`split`: the
   earlier always-own-pool form) — SETTINGS.md; `SPLIT_ENV` in `tools/qfn_fit.py`.
 - **Prefill pipe** — `--prefill-pipe R`: size the prompt chunks so the stages read at once — R is this PC's b/a in
-  tokens (`--calibrate` measures it); `1` only evens out the buffers' chunk count — SETTINGS.md.
+  tokens; `auto[:SEED]` (the setup's default on a split since 1.3.2) measures it from the engine's own prompt reads
+  and saves it beside the expert profile; `1` only evens out the buffers' chunk count — SETTINGS.md.
 - **Peer device** — `--peer-device N`: a second GPU as an adaptive expert-cache tier over P2P (it also computes its
   experts' prompt rows); not with `--layer-split` — SETTINGS.md.
 - **Replicas** — `"replicas"`: N data-parallel replicas, one engine per card group, each with its own log and CPU
