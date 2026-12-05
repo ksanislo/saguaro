@@ -51,6 +51,8 @@ the only Qwen4 engine.
 - Fixed in rc6: the saved-conversation folder holds its size cap on what it really takes on disk (every file in it,
   room made before each write, least recently used first, never a conversation in use), keeps 16 GB of the disk free
   (--session-dir-no-reserve for a dedicated drive), and deletes the removed 1.2.x Qwen4 engine's saves it finds there.
+- Fixed in rc7: pictures on one card whose conversations' memory follows use without elastic slots (an RX 9070 XT at
+  1M context): the engine now answers the picture reader's VRAM requests there too.
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
 **Data folder**
