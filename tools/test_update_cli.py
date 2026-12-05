@@ -453,6 +453,36 @@ class CheckoutRef(unittest.TestCase):
         self.assertIn("changed by hand", f.call_args.args[0])
 
 
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
+class LatestReleaseTag(unittest.TestCase):
+    """latest_release_tag compares by numbers, not text (L10): v1.10.0 is newer than v1.9.3 (text would pick
+    v1.9.3, and a v1.9.10 would sort under v1.9.3), and a tag that is not a version is ignored."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        repo = self.tmp / "repo"
+        repo.mkdir()
+        sh(repo, "init")
+        (repo / "VERSION").write_text("1.0.0\n")
+        sh(repo, "add", "VERSION")
+        sh(repo, "commit", "-m", "1.0.0")
+        for t in ("v1.9.3", "v1.9.10", "v1.10.0", "v1.2.0", "not-a-version"):
+            sh(repo, "tag", "-a", t, "-m", t)
+        self.repo = repo
+
+    def test_the_highest_version_wins_not_the_last_in_text(self):
+        self.assertEqual(SG.latest_release_tag(self.repo), "v1.10.0")
+
+    def test_a_repository_without_a_release_tag_has_none(self):
+        (self.tmp / "bare").mkdir()
+        sh(self.tmp / "bare", "init")
+        (self.tmp / "bare" / "VERSION").write_text("1.0.0\n")
+        sh(self.tmp / "bare", "add", "VERSION")
+        sh(self.tmp / "bare", "commit", "-m", "1.0.0")
+        self.assertIsNone(SG.latest_release_tag(self.tmp / "bare"))
+
+
 class ServerStaleWarning(unittest.TestCase):
     """U1 step 2: the warning a supervised start prints (and the dashboard's About shows) is engine_stale_note's -
     the config's engine's build stamp against the folder's source - and serve/server.py wires it into the start and
