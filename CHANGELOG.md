@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.3 (unreleased)
 
+- **Fixed: Inkling 2 Mini crashed at 64K context on a 16 GB AMD card** after its K/V grew (the BLAS workspace and AMD expert rows were not reserved); it now keeps room for them, or fails the request with a message instead of crashing (IK3).
 ### Saguaro 1.3.2 (2026-12-05)
 
 - **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes
