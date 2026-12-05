@@ -56,7 +56,7 @@ Each host, in order:
    (`tools/qwen4/saves_check.py --items disk --served`),
 7. for the engines that changed, a short load run (`tools/parity_load.py --steady-s 120`).
 
-Only when all four pass: tag, release, then update production with the same commands.
+Only when every available host passes (Away hosts, below): tag, release, then update production with the same commands.
 
 Which incidents it would have caught: **1.2.15** (the CUDA 12 build that broke every Pascal box - the gate builds
 on the P40 before the release), **1.2.14's missing CLI on mangonel** (the `monitor --once` line), and **mortar's
