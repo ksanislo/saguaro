@@ -593,6 +593,8 @@ ik2plan::KvFreeChunks g_kvc;   // chunks in the ceiling's range (n_total) and ho
 int g_kv_given = 0;            // chunks given back since the load (a4, for the stats)
 int g_kv_taken_experts = 0;    // experts demoted to host RAM since the load (b4, for the stats)
 
+int g_work_rows = 0;           // (ik3: a prompt chunk's expert rows, chunk x K - the lazy work kv_grow keeps free)
+size_t kv_lazy_work_have(const Model& M);   // (ik3: the AMD grouped rows already grown - beside rdna_moe below)
 cudaError_t mem_info(size_t* fr, size_t* tot);             // (the device section below: the free figures, APU cap included)
 bool kv_take(Model& M, size_t bytes, std::string& err, bool note = false,   // (b4: the experts give way - defined
              size_t* gave_b = nullptr);                                     //  beside kv_give_back; the merge
@@ -626,7 +628,20 @@ bool kv_grow(Model& M, int n, std::string& err, bool note = false) {
     was.reserve(g_kvvma.size());
     for (auto& r : g_kvvma) was.push_back({r.k.mapped, r.v.mapped});
     const size_t need_b = (bytes - old) * (g_kvvma.size() * 2);   // (K and V, every full visit)
-    const size_t floor_b = (size_t) 64 << 20;                     // (room kept between the tier's reach and zero)
+    // (ik3, the 64K card row 12-05: the grow used to keep 64 MiB, and the prompt pass's first-use allocations -
+    //  hipBLASLt's handle and workspace, then its hipBLAS fallback's, the AMD grouped experts' rows - found 0.1 GiB
+    //  and died in cudaMalloc.  The BLAS workspace is reserved here, before the free figure is read, and the floor
+    //  keeps the fallback's slack and the chunk's rows not yet grown free beside the room)
+#ifdef MAYA_USE_HIP
+    if (maya::ds4::lt::available()) (void) maya::ds4::lt::prepare();   // (idempotent; its own line if refused)
+    bool rdna = false;   // (any layer's experts on the grouped AMD path - the prompt passes take it layer by layer)
+    for (const Layer& Ly : M.L) rdna = rdna || k::experts_rdna_available(Ly.ty[0], Ly.ty[1], Ly.ty[2], M.c.C, M.c.F);
+    const size_t work_need =
+        g_work_rows > 0 && rdna ? ik2plan::rdna_moe_bytes((size_t) g_work_rows, M.c.E, M.c.C, M.c.F) : 0;
+#else
+    const size_t work_need = 0;
+#endif
+    const size_t floor_b = ik2plan::kv_grow_floor(0, work_need, kv_lazy_work_have(M));
     auto commit_all = [&]() {
         for (auto& r : g_kvvma)
             if (!r.k.commit(bytes, err) || !r.v.commit(bytes, err)) return false;
@@ -3146,8 +3161,9 @@ struct RdnaMoe {
     int* tiles_h[2] = {};
     const uint8_t** eptr_h[2] = {};
 };
+RdnaMoe g_rdna;   // (global, not a static: kv_grow keeps its growth to the chunk free - ik2plan::kv_grow_floor)
 RdnaMoe& rdna_moe(int S, int E, int C, int F) {
-    static RdnaMoe R;
+    RdnaMoe& R = g_rdna;
     if ((size_t) S > R.rows || E > R.E) {
         CU(cudaDeviceSynchronize());   // (only when a larger chunk comes: the old buffers may still be read)
         if (R.rows) {
@@ -3173,6 +3189,9 @@ RdnaMoe& rdna_moe(int S, int E, int C, int F) {
     }
     return R;
 }
+size_t kv_lazy_work_have(const Model& M) { return ik2plan::rdna_moe_bytes(g_rdna.rows, g_rdna.E, M.c.C, M.c.F); }
+#else
+size_t kv_lazy_work_have(const Model&) { return 0; }
 #endif
 
 // The grouped batch experts' weight types (row_dot_multi's switch) - anything else stays on decode_f16 + cuBLAS.
@@ -12941,6 +12960,7 @@ int main(int argc, char** argv) {
     W.Tm = std::max(chunk, 1);
     W.ctx = ctx;
     W.nk_max = std::min(ctx, ctx);
+    if (d == 0) g_work_rows = W.Tm * M.c.K;   // (ik3: a chunk's expert rows - kv_grow keeps their first growth free)
     // Tokens a layer-major prefill pass (every expert not in VRAM streams in once a pass): 16384 when there is room
     // (a pass's scratch is ~280 KB a token: 4.6 GB, taken from the expert cache), else 4096.
     // (a looped model's prompts go through forward(): forward_prefill_sup has no loop yet)

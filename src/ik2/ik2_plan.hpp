@@ -73,6 +73,26 @@ inline int kv_chunks_for(int n_positions, int rows_per_chunk) {
     return n_positions <= 0 ? 0 : (n_positions + rows_per_chunk - 1) / rows_per_chunk;
 }
 
+// ---- ik3: the room a K / V grow leaves free.  A grow used to keep only kKvGrowRoom, so on a 16 GB card the first
+// prompt after a 64K grow had ~0.1 GiB for what the prompt pass allocates on first use - hipBLASLt's handle and
+// workspace (the hipBLAS / cuBLAS fallback's own workspace where it is refused) and the AMD grouped experts' rows -
+// and died in cudaMalloc.  The grow now keeps that lazy work's bytes beside the room: the BLAS workspace not yet
+// allocated (blas_pending: 0 once reserved) plus the BLAS fallback's slack, and the prompt work buffers not yet
+// grown to the chunk (work_need - work_have).  What cannot be kept free stops the grow with a message, never a crash.
+constexpr size_t kKvGrowRoom = (size_t) 64 << 20;    // (room kept between the tier's reach and zero)
+constexpr size_t kBlasFallbackSlack = (size_t) 128 << 20;   // (hipBLAS / rocBLAS / cuBLAS workspaces and the
+                                                            //  attention's first-use buffers: ~85 MiB on gfx1201)
+inline size_t kv_grow_floor(size_t blas_pending, size_t work_need, size_t work_have) {
+    return kKvGrowRoom + kBlasFallbackSlack + blas_pending + (work_need > work_have ? work_need - work_have : 0);
+}
+// The AMD grouped prompt experts' buffers for `rows` rows (rdna_moe in ik2_main.cu): FP16 inputs [rows][C], FP16 hidden
+// [rows][F], FP32 outputs [rows][C], the tiles (rows / 32 + E + 1, four ints each) and E expert pointers.
+inline size_t rdna_moe_bytes(size_t rows, int E, int C, int F) {
+    if (rows == 0) return 0;
+    const size_t nt = rows / 32 + (size_t) E + 1;
+    return rows * (size_t) C * 2 + rows * (size_t) F * 2 + rows * (size_t) C * 4 + nt * 16 + (size_t) E * sizeof(void*);
+}
+
 // ---- P125u (a4): the give-back.  A conversation that grew the commit past the start step and is over - session
 // end, reset(), a snapshot rewind - leaves chunks mapped under rows nothing reads any more: attention reads
 // [0, pos), a kept conversation holds its rows in host RAM and a snapshot its rewound state there (the report's
