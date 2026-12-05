@@ -400,7 +400,7 @@ __global__ void ple_iq4nl_dequant_kernel(const uint8_t* __restrict__ raw, int64_
     const int64_t r = i / PLE_HEAD_DIM;
     const int e = (int) (i - r * PLE_HEAD_DIM), b = e >> 5, j = e & 31;
     const uint8_t* blk = raw + r * PLE_ROW_BYTES + b * 18;
-    const float d = __half2float(__ushort_as_half((unsigned short) (blk[0] | (blk[1] << 8))));
+    const float d = f32_from_f16((uint16_t) (blk[0] | (blk[1] << 8)));   // the host decode's conversion
     const uint8_t q = blk[2 + (j & 15)];
     out[i] = d * (float) kPleIq4Nl[j < 16 ? (q & 15) : (q >> 4)];
 }
