@@ -17,6 +17,7 @@
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/env_report.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
@@ -1691,10 +1692,14 @@ static int glm_pack_generate(const Options& o) {
         if (restores.landed(slots[best].path)) return {};
         return slots[best].path;
     };
-    const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep`
+    // (A2: the engine's end saves every context's conversation; those saves must not evict each other through the
+    //  slot count / size cap - a slot used after slot_exit_clock is one of them and never the LRU victim)
+    uint64_t slot_exit_clock = UINT64_MAX;
+    const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep` (SIZE_MAX: none)
         size_t lru = SIZE_MAX;
         for (size_t i = 0; i < slots.size(); ++i)
-            if (i != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
+            if (i != keep && slots[i].used <= slot_exit_clock && (lru == SIZE_MAX || slots[i].used < slots[lru].used))
+                lru = i;
         return lru;
     };
     // the conversation in the model (its snapshot, snap_tokens) into a slot.  `detaches`: the caller releases this
@@ -1714,7 +1719,11 @@ static int glm_pack_generate(const Options& o) {
                 slots[i].tokens.size() <= snap_tokens.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                 slot_drop(i);
-        while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+        while (!slots.empty() && slots.size() >= (size_t) slot_max) {
+            const size_t i = slot_lru(SIZE_MAX);
+            if (i == SIZE_MAX) break;   // (only this shutdown's saves left)
+            slot_drop(i);
+        }
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
             std::string e;
@@ -1737,6 +1746,7 @@ static int glm_pack_generate(const Options& o) {
             size_t evicted = 0;
             while (slots.size() > 1 && total > slot_cap) {
                 const size_t i = slot_lru(slots.size() - 1);
+                if (i == SIZE_MAX) break;
                 total -= slots[i].bytes;
                 slot_drop(i);
                 ++evicted;
@@ -1773,7 +1783,9 @@ static int glm_pack_generate(const Options& o) {
                 return meta_write(mp, toks, b, img);
             }, e);
         } else {
+            const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
             bytes = model.slot_save(path + ".tmp", e);
+            timed.done(bytes);
         }
         if (bytes == 0 || (!bg && ((std::filesystem::rename(path + ".tmp", path, ec), ec) ||
                                    !meta_write(meta_of(path), snap_tokens, bytes, snap_img_hash)))) {
@@ -1793,6 +1805,7 @@ static int glm_pack_generate(const Options& o) {
         size_t evicted = 0;
         while (slots.size() > 1 && total > slot_cap) {
             const size_t i = slot_lru(slots.size() - 1);
+            if (i == SIZE_MAX) break;
             total -= slots[i].bytes;
             slot_drop(i);
             ++evicted;
@@ -5578,14 +5591,47 @@ static int glm_pack_generate(const Options& o) {
                 gen_finish(*gp);
             }
         gen_sweep();
-        if (slot_keep && !slot_ram)
+        if (slot_keep && !slot_ram && slot_max > 0) {
+            // (A2 item 2: the exit's estimate said to the server, which waits that long instead of its fixed 50 s;
+            //  past it no context's save starts.  This shutdown's saves are kept whole: they do not evict each other)
+            std::vector<int> todo;
+            uint64_t est = 0;
             for (int c = 0; c < (int) ctxs.size(); ++c) {
-                bind_ctx(c);
-                slot_put(" on shutdown", true);   // the engine ends: every parked copy can go back
+                const std::vector<int32_t>& t = c == cur_ctx ? snap_tokens : ctxs[(size_t) c].snap_tokens;
+                const bool in_slot = c == cur_ctx ? snap_in_slot : ctxs[(size_t) c].snap_in_slot;
+                if (in_slot || t.size() < slot_min) continue;
+                todo.push_back(c);
+                est += (uint64_t) t.size() * model.kv_bytes_token() + (256ull << 20);
             }
+            if (!todo.empty()) {
+                maya::exit_save::Exit ex("glm slots", est, todo.size(), o.serve ? stdout : nullptr);
+                slot_exit_clock = slot_clock;
+                slot_max = std::max(slot_max, (int) (slots.size() + todo.size()));
+                size_t n = 0;
+                for (int c : todo) {
+                    if (!ex.time_left()) {
+                        ex.skipped();
+                        continue;
+                    }
+                    bind_ctx(c);
+                    slot_put(" on shutdown", true);   // the engine ends: every parked copy can go back
+                    ++n;
+                }
+                maya::core::Glm5Model::slot_flush();   // (SLOT_FAST: the background writes on disk before the estimate's end)
+                ex.finish(n);
+            }
+        }
+        save_profile("quit");   // #477 (the multi exit returned before it: A2)
+        maya::core::Glm5Model::set_routing_dump("", err);
         return 0;
     }
-    if (slot_keep && !slot_ram) slot_put(" on shutdown", true);   // the engine ends: the parked copy can go back
+    if (slot_keep && !slot_ram && slot_max > 0 && !snap_in_slot && snap_tokens.size() >= slot_min) {
+        maya::exit_save::Exit ex("glm slots", (uint64_t) snap_tokens.size() * model.kv_bytes_token() + (256ull << 20), 1,
+                                 o.serve ? stdout : nullptr);
+        slot_put(" on shutdown", true);   // the engine ends: the parked copy can go back
+        maya::core::Glm5Model::slot_flush();
+        ex.finish(1);
+    }
     save_profile("quit");   // #477
     maya::core::Glm5Model::set_routing_dump("", err);   // --dump-routing: the trace closed whole
     return 0;

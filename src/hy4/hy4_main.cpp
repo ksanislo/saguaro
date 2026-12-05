@@ -117,6 +117,7 @@
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
 
 namespace {
 
@@ -875,10 +876,16 @@ struct SlotStore {
         return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
     }
     // the conversation in the cache (state, n tokens) to the folder
-    void save(hy4::Model& m, const std::vector<int>& state) {
-        if (!on || state.size() < min_tokens) return;
+    /// save() would write `state` (on, long enough, not already there)
+    bool would_save(const std::vector<int>& state) const {
+        if (!on || state.size() < min_tokens) return false;
         for (const Slot& x : slots)
-            if (prefix_of(state, x.toks)) return;   // (already there, or a longer save of it)
+            if (prefix_of(state, x.toks)) return false;   // (already there, or a longer save of it)
+        return true;
+    }
+    void save(hy4::Model& m, const std::vector<int>& state) {
+        if (!would_save(state)) return;
+        const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
         const double t0 = now();
         char nm[64];
         std::snprintf(nm, sizeof nm, "conv-%016llx", (unsigned long long) fnv(state));
@@ -914,6 +921,7 @@ struct SlotStore {
         sl.bin = bin;
         sl.toks = state;
         sl.bytes = (uint64_t) std::filesystem::file_size(bin, ec);
+        timed.done(sl.bytes);
         slots.push_back(std::move(sl));
         trim(bin);
         char msg[160];
@@ -1027,7 +1035,13 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     };
     while (in.next(line)) {
         if (line == "QUIT") {
-            if (slots.on && held.empty()) slots.save(m, state);   // (the next start reads on)
+            if (slots.on && held.empty() && slots.would_save(state)) {   // (the next start reads on)
+                // (A2 item 2: the exit's estimate - the rows by position plus a margin for the drafter's and the
+                //  file's own - said to the server, which waits that long instead of its fixed 50 s)
+                maya::exit_save::Exit ex("hy4 sessions", (uint64_t) state.size() * m.kv_bytes_token() + (64ull << 20), 1);
+                slots.save(m, state);
+                ex.finish(1);
+            }
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {

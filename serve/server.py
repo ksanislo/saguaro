@@ -2781,8 +2781,9 @@ class StrataEngine:
                 pass
 
     def close(self):
-        """QUIT, then wait for the engine to end: with kept conversations (SAGUARO_GLM_SLOT_KEEP) it first writes the
-        one it holds, so it gets SAGUARO_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
+        """QUIT, then wait for the engine to end: SAGUARO_ENGINE_QUIT_S seconds (50) - or, once the engine says what its
+        exit save holds (`INFO exit_save_s=<s> exit_save_bytes=<n>`, include/maya/program/exit_save.hpp; QFN's design),
+        that budget plus the time to free the memory it holds (serve/qfn_engine.py release_budget_s, QFN's rule)."""
         wait = float(os.environ.get("SAGUARO_ENGINE_QUIT_S", "50") or 50)
         try:
             if self.can_stop:                           # a request in flight ends at its next step first: QUIT
@@ -2804,6 +2805,13 @@ class StrataEngine:
                     break
                 if line.startswith("NOTE "):
                     print("[saguaro] " + line[5:].strip(), flush=True)
+                note = exit_save_note(line)
+                if note is not None:
+                    end = max(end, time.monotonic() + note["s"] + exit_release_s(self.proc.pid))
+                    print(f"[saguaro] stopping: the engine saves its conversations - about {note['bytes'] / 1e9:.1f} "
+                          f"GB, waiting up to {end - time.monotonic():.0f} s (its save and freeing its memory)",
+                          flush=True)
+            wait = max(wait, end - time.monotonic())
             self.proc.wait(timeout=max(0.1, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             print(f"[saguaro] the engine did not end within {wait:.0f} s: stopped", flush=True)
@@ -2812,6 +2820,24 @@ class StrataEngine:
             if self.proc.poll() is None:
                 print(f"[saguaro] the engine could not be told to stop ({type(e).__name__}): stopped", flush=True)
                 self.proc.kill()
+
+
+def exit_save_note(line) -> dict | None:
+    """An engine's `INFO exit_save_s=<s> exit_save_bytes=<n>` (its exit save's budget) as {"s", "bytes"}; else None."""
+    if not isinstance(line, str) or not line.startswith("INFO exit_save_s="):
+        return None
+    f = dict(kv.partition("=")[::2] for kv in line[5:].split())
+    try:
+        s, n = float(f.get("exit_save_s") or 0), int(f.get("exit_save_bytes") or 0)
+    except ValueError:
+        return None
+    return {"s": s, "bytes": n} if s > 0 and math.isfinite(s) else None
+
+
+def exit_release_s(pid: int) -> float:
+    """The time the engine takes to free its memory after the save - QFN's rule (serve/qfn_engine.py)."""
+    from serve import qfn_engine as QE
+    return QE.release_budget_s(QE.process_rss_bytes(pid))
 
 
 PICTURE_DIR_PREFIXES = ("saguaro-vision-", "saguaro-ds4-pictures-", "saguaro-hy4-pictures-", "saguaro-mm3-pictures-")

@@ -72,6 +72,7 @@
 #include "mm3_vision.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/restore.hpp"
+#include "maya/program/exit_save.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -633,6 +634,7 @@ struct SlotStore {
         sl.bin = bin;
         sl.toks = std::move(toks);
         sl.bytes = bytes != 0 ? bytes : (uint64_t) std::filesystem::file_size(bin, ec);
+        maya::exit_save::rate().note(sl.bytes, secs);   // (this run's write rate: the exit's estimate)
         slots.push_back(std::move(sl));
         trim(bin);
         char msg[160];
@@ -696,6 +698,19 @@ struct SlotStore {
     /// the conversation in the cache (state, n tokens) to the folder - copied into a pooled block and written by the
     /// park worker while the serve loop goes on with the other conversations, or (no pool, no room in it, or the park
     /// would not start) inline on this thread as before.
+    /// save() would write `state` (on, long enough, not already saved or parking)
+    bool would_save(const std::vector<int>& state) {
+        if (!on || state.size() < min_tokens) return false;
+        reap();
+        for (const Slot& x : slots)
+            if (prefix_of(state, x.toks)) return false;
+        for (const auto& kv : parks) {
+            const Park& pr = *kv.second;
+            const int* t = pr.toks(pool);
+            if (t != nullptr && state.size() <= pr.n && std::equal(state.begin(), state.end(), t)) return false;
+        }
+        return true;
+    }
     void save(mm3::Model& m, const std::vector<int>& state, long long cache = 0) {
         if (!on || state.size() < min_tokens) return;
         reap();
@@ -920,7 +935,13 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     std::string line, err;
     while (in.next(line)) {
         if (line == "QUIT") {
-            if (held.empty()) slots.save(m, state);   // (the conversation in the cache: the next start reads on)
+            if (held.empty() && slots.would_save(state)) {   // (the conversation in the cache: the next start reads on)
+                // (A2 item 2: the exit's estimate said to the server, which waits that long instead of its fixed 50 s)
+                maya::exit_save::Exit ex("mm3 sessions", m.park_bytes((int) state.size()) + (64ull << 20), 1);
+                slots.save(m, state);
+                slots.finish();
+                ex.finish(1);
+            }
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
@@ -1926,13 +1947,38 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         else if (run.empty() && (!waiting.empty() || !deferred.empty()))
             slots.restores.pool.wait_any(25);   // (only reads to wait for: the next landing, input re-polled)
     }
+    // (A2: QUIT with requests still running - the server sends STOP first - ends them at their next step as a STOP
+    //  does, each keeping the tokens it wrote, so their conversations are saved below too; before, QUIT left the
+    //  loop at once and every busy conversation was lost)
+    if (quit && !run.empty()) {
+        in.stop.store(true);
+        for (int k = 0; k < 256 && !run.empty(); ++k) stages > 1 ? pipe_step() : step();
+    }
     if (slots.on) {   // (the engine ends - the server's unload: each idle conversation's cache saved for the next start)
         if (stages > 1) drain();
+        std::vector<int> todo;
+        uint64_t est = 0;
         for (int s = 0; s < N; ++s)
-            if (!seqs[(size_t) s].busy && seqs[(size_t) s].held.empty() && !seqs[(size_t) s].abl) {
+            if (!seqs[(size_t) s].busy && seqs[(size_t) s].held.empty() && !seqs[(size_t) s].abl &&
+                slots.would_save(seqs[(size_t) s].state)) {
+                todo.push_back(s);
+                est += m.park_bytes((int) seqs[(size_t) s].state.size()) + (64ull << 20);
+            }
+        if (!todo.empty()) {   // (A2 item 2: the exit's estimate, the server waits that long; past it none starts)
+            maya::exit_save::Exit ex("mm3 sessions", est, todo.size());
+            size_t n = 0;
+            for (int s : todo) {
+                if (!ex.time_left()) {
+                    ex.skipped();
+                    continue;
+                }
                 m.bind(s);
                 slots.save(m, seqs[(size_t) s].state, s);   // (S7: parked, and the parks of the sequences land one
-            }                                               //  after the other off this thread)
+                ++n;                                        //  after the other off this thread)
+            }
+            slots.finish();
+            ex.finish(n);
+        }
     }
     slots.finish();   // (... and all of them are on disk before the engine goes)
     return 0;
