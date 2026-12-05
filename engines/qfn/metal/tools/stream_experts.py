@@ -5,7 +5,8 @@ SSD: 2.97 GB/s for one 1.75 MB read per expert against 2.30 GB/s for three 0.58 
 
     python3 metal/tools/stream_experts.py --gguf <model shard 1 or the repacked -metal.gguf> [--out <gguf>.experts] [--verify]
 
-The file: a 64-byte header ("STRX", version 1, 48 layers, 512 experts, the source GGUF's size), then per layer its
+The file: a 64-byte header ("STRX", version 1, the layers and experts - 48 x 512 Flash-Next, 40 x 256 Qwen4-35B-A3B -,
+the source GGUF's size), then per layer its
 offset in this file and the three slice sizes (4 x u64 each), then the experts, layer by layer, expert by expert:
 gate slice, up slice, down slice - each byte for byte the GGUF's.  --verify compares every expert with the GGUF.
 The engine (metal/src/engine/stream.cpp) uses it when it sits beside the GGUF as <gguf>.experts and its header
@@ -23,8 +24,20 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import metal_repack as R  # noqa: E402
 
-NL, NE = 48, 512
 ALIGN = 16384
+
+
+def shape(rd) -> tuple:
+    """(layers, experts) of the trunk: the layers with routed experts less the NextN (MTP) blocks, and blk.0's experts."""
+    tab = {t["name"]: t for t in rd.tensors}
+    nextn = 0
+    for key, raw in rd.kv:
+        if key.endswith(".nextn_predict_layers") and len(raw) >= 4:
+            nextn = struct.unpack("<I", raw[-4:])[0]
+    nl = 0
+    while f"blk.{nl}.ffn_gate_exps.weight" in tab:
+        nl += 1
+    return nl - nextn, int(tab["blk.0.ffn_gate_exps.weight"]["dims"][-1])
 
 
 def plan(gguf: Path):
@@ -32,6 +45,7 @@ def plan(gguf: Path):
     first data offset."""
     rd = R.Reader(gguf)
     tab = {t["name"]: t for t in rd.tensors}
+    NL, NE = shape(rd)
     lay = []
     for l in range(NL):
         g, u, d = (tab[f"blk.{l}.ffn_{k}_exps.weight"] for k in ("gate", "up", "down"))
@@ -61,6 +75,7 @@ def main() -> int:
     a = ap.parse_args()
     out = a.out or a.gguf.with_name(a.gguf.name + ".experts")
     rd, lay, offs, at, data0 = plan(a.gguf)
+    NL, NE = shape(rd)
     head = struct.pack("<4sIIIQ", b"STRX", 1, NL, NE, os.path.getsize(a.gguf)).ljust(64, b"\0")
     for (g, u, d, gs, us, ds), o in zip(lay, offs):
         head += struct.pack("<QQQQ", o, gs, us, ds)
