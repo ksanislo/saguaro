@@ -22,6 +22,18 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.3.3 (unreleased)
 
 - **Fixed: Inkling 2 Mini crashed at 64K context on a 16 GB AMD card** after its K/V grew (the BLAS workspace and AMD expert rows were not reserved); it now keeps room for them, or fails the request with a message instead of crashing (IK3).
+- **Qwen3.8: a batched read stuck at "finishing the chunk" now names the wait it is parked on, and the one wait
+  of that path that never had a wake-up got one (the 12-02 23:47 stall, 4x T4, eight conversations):** the
+  `SAGUARO_BATCH_READS_DECODE_WINDOWS` gate between a stage's chunks was a poll - 500 us sleeps around a flag
+  only the pumping thread could flip, and its parked-stage counter (`br_holds`) had lost both its decrement and
+  its reader - while every other wait of the chunk finish (the previous chunk on the next card, the hand-off
+  download, the issuer join, the queue's drain, the GPU syncs) was invisible to issue #29's report. The gate is
+  now a condition-variable wait that every turn change signals (`strata/program/br_gate.hpp`, CPU-tested by
+  `br_gate_test`), `br_holds` counts parked stages for real, a queued urgent read that a batch already sliced
+  skips the gate the way `plan_batch` already fast-lists it, and the stall line ends with
+  `waiting on <the primitive> for <N> ms`. The card that stalled at 427 MiB free still points at its parked GPU
+  waits (#2065/#267) - the named waits are what says so next time.
+
 ### Saguaro 1.3.2 (2026-12-05)
 
 - **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes

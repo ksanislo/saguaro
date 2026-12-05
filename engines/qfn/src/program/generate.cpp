@@ -132,6 +132,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
 #include "strata/program/admit_reuse.hpp"
+#include "strata/program/br_gate.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -1839,6 +1840,12 @@ std::string stage_text() {
     const strata::core::Progress& p = strata::core::progress();
     std::string s = std::string(p.where.load()) + " " + std::to_string((long long) p.detail.load());
     if (const int64_t c = p.chunk.load(); c >= 0) s += " of the prompt chunk from token " + std::to_string((long long) c);
+    // B1: which wait the thread stopped at, and for how long - the batched chunk's finish crosses several waits
+    // that look identical from the outside (a successor stage's future, a hand-off event, the decode-turn gate,
+    // the queue's drain); the one being parked in now is the one to name.
+    if (const char* w = p.waiting.load(); w != nullptr)
+        s += std::string(" - waiting on ") + w + " for " +
+             std::to_string((long long) (strata::core::progress_now_ms() - p.waiting_since_ms.load())) + " ms";
     return s;
 }
 
@@ -13906,6 +13913,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (a >= io_last + 16) io_active_at = now;   // 16 = faults + MiB read in a second: busy
                             io_last = a;
                         }
+                        // B1: a read parked in one of the named waits of the batched chunk finish says its name at
+                        // half the limit - #2065's paging card legitimately drains a stream slowly and gets its full
+                        // 60 s either way; a lost wake-up is identified by name while it is still just a warning.
+                        if (limit >= 4 && p.waiting.load() != nullptr &&
+                            now - since >= std::chrono::seconds(limit / 2) &&
+                            !p.waiting_said.exchange(true, std::memory_order_relaxed)) {
+                            std::fprintf(stderr, "saguaro serve: no step finished for %lld s, waiting on %s (for "
+                                                 "%lld ms) - if it outlives %d s the engine stops (%s, issue #29)\n",
+                                         (long long) std::chrono::duration_cast<std::chrono::seconds>(now - since)
+                                             .count(),
+                                         p.waiting.load(),
+                                         (long long) (strata::core::progress_now_ms() - p.waiting_since_ms.load()),
+                                         limit, stage_text().c_str());
+                            std::fflush(stderr);
+                        }
                         if (now - since < std::chrono::seconds(limit)) continue;
                         if (io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
                             // a thrashing host has seconds with almost no reads (one thread waiting on one page while
@@ -18823,9 +18845,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         static const double br_dec_share = std::min(0.9, br_env_ms("SAGUARO_BATCH_READS_DECODE_SHARE", 0.3));
         static const double br_dec_max_ms = br_env_ms("SAGUARO_BATCH_READS_DECODE_MAX_MS", 4000.0);
         static const double br_dec_drain_ms = br_env_ms("SAGUARO_BATCH_READS_DECODE_DRAIN_MS", 10000.0);
-        static std::atomic<bool> br_gate_live{false};
-        static std::atomic<int> br_turn{0};   // 0 reads, 1 the stages finish their chunks, 2 the slots decode alone
-        static std::atomic<int64_t> br_holds{0};
+        static strata::program::BrGate br_gate;   // live/turn/holds, parked-stage count; signalled, not polled (B1)
         // SAGUARO_FAST_LANE: a BGEN read beside the slots (its mark taken off) with at most SAGUARO_FAST_LANE_MAX tokens to
         // read goes through its group's windows (fast_lane.hpp).  Set up here, on this thread, with nothing waited for but
         // what writes this idle slot: no drain, no queued read (slot_fit's room-making falls back instead), no device sync
@@ -19016,16 +19036,24 @@ vs.d_skip_usage = gs.d_skip_usage;
             } drain{sp};
             // SAGUARO_BATCH_READS_DECODE_WINDOWS: the queue's gate (set once, while the queue is idle) and what it reads;
             // off again before the drain above (destroyed first), so a drain never waits on a gate
+            //
+            // B1 (the 12-02 23:47 stall, batched read parked 60 s at "finishing the chunk from token"): the waits of a
+            // batched chunk's FINISH, in order - this gate, and after it, on the stage's own thread,
+            // cudaEventSynchronize(hand_done) / cudaStreamSynchronize of the hand-off (prefill.cpp), the stage's
+            // checkpoint callbacks (stage_cb / seg_report), the successor future's next_run_.get(), the successor task's
+            // between_chunks (THIS gate again, on the submitting hand-worker), the last stage's drain and the queue's
+            // drain_jobs. Only this gate had no wake-up: it polled br_turn every 500 us and its hold counter
+            // (br_holds) had lost both its decrement and its reader, so the pump could not see a parked stage either -
+            // a wait whose signal was never wired. It is now a condition-variable wait signalled by every br_turn
+            // change (the br_gate static above), with br_holds counting parked stages for real; every other wait in the list is
+            // named for the stall report (strata::core::progress_wait).
             if (br_dec_windows > 0 && !sp.between_chunks)
                 for (int k = 0; k < n_pipe; ++k)   // every stage, between its chunks: wait out a decode turn (bounded)
                     stage_prefill((size_t) k).between_chunks = [](double) {
-                        if (br_turn.load(std::memory_order_acquire) == 0) return;
-                        const auto t0 = Clock::now();
-                        const auto cap = std::chrono::milliseconds((int64_t) (br_dec_drain_ms + br_dec_max_ms + 2000.0));
-                        br_holds.fetch_add(1);
-                        while (br_gate_live.load(std::memory_order_acquire) && br_turn.load(std::memory_order_acquire) != 0 &&
-                               Clock::now() - t0 < cap)
-                            std::this_thread::sleep_for(std::chrono::microseconds(500));
+                        if (strata::program::BrGate::open(br_gate.live.load(std::memory_order_acquire),
+                                                          br_gate.turn.load(std::memory_order_acquire))) return;
+                        const strata::core::ProgressWait pw("the decode-turn gate (SAGUARO_BATCH_READS_DECODE_WINDOWS)");
+                        br_gate.wait_open(br_dec_drain_ms + br_dec_max_ms + 2000.0);
                     };
             // the turns (and the short reads not fed yet, SAGUARO_BATCH_READS_FAST_SHRINK), from this, the pumping thread
             struct TurnState {
@@ -19055,7 +19083,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (br_dec_windows <= 0) return;
                 const auto now = Clock::now();
                 auto ms = [](Clock::time_point a, Clock::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
-                const int st = br_turn.load();
+                const int st = br_gate.turn.load();
                 if (st == 0) {
                     const bool newcomer = active > ts.active;   // a slot started decoding: its first token comes first
                     ts.active = std::min(ts.active, active);
@@ -19067,7 +19095,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ts.t_req = now;
                         ts.reads_ms = reads;
                         ts.active = active;
-                        br_turn.store(1, std::memory_order_release);
+                        br_gate.set_turn(1);
                     }
                 } else if (st == 1) {
                     bool reading = false;
@@ -19076,12 +19104,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ts.t_dec = now;
                         ts.w0 = wins_done;
                         ts.groups = std::max(1, groups);
-                        br_turn.store(2, std::memory_order_release);
+                        br_gate.set_turn(2);
                     } else if (ms(ts.t_req, now) >= br_dec_drain_ms) {
                         std::fprintf(stderr, "saguaro batch: SAGUARO_BATCH_READS_DECODE_WINDOWS: a decode turn did not start: "
                                              "a stage still read after %.0f ms\n", ms(ts.t_req, now));
                         ts.t_reads = now;
-                        br_turn.store(0, std::memory_order_release);
+                        br_gate.set_turn(0);
                     }
                 } else {
                     const double el = ms(ts.t_dec, now);
@@ -19099,19 +19127,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                                              "completed for %d groups (%d decoding now), after %.0f ms of reads%s\n",
                                      ts.turns, ms(ts.t_req, ts.t_dec), el, (long long) done, ts.groups, groups, ts.reads_ms,
                                      el >= br_dec_max_ms ? " (capped)" : "");
-                        br_turn.store(0, std::memory_order_release);
+                        br_gate.set_turn(0);
                     }
                 }
             };
             struct GateOff {
                 strata::prefill::Prefill& p;
                 ~GateOff() {
-                    br_gate_live.store(false, std::memory_order_release);
-                    br_turn.store(0, std::memory_order_release);
+                    br_gate.set_live(false);
+                    br_gate.set_turn(0);
                     p.set_urgent_wait(false);
                 }
             } gate_off{sp};
-            br_gate_live.store(br_dec_windows > 0, std::memory_order_release);
+            br_gate.set_live(br_dec_windows > 0);
             br_tick_fn = br_tick;
             // the loan: lent once for every piece of this run (a relayout waits for no queued read), refilled at the end
             const int64_t piece = std::max<int64_t>(1, adm_loan(o.prefill_chunk));
@@ -19762,7 +19790,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 for (auto& j : live)
                     if (!j->queued && j->set_up.load(std::memory_order_acquire)) {
-                        if (j->setup.joinable()) j->setup.join();
+                        if (j->setup.joinable()) {   // B1: name the wait (its set-up thread may park on the devices)
+                                const strata::core::ProgressWait pw("the admission's set-up thread (restore / drafter idle)");
+                                j->setup.join(); }
                         if (cy_on) {   // (fed a piece at a time by cy_feed)
                             j->queued = true;
                             if (j->parts.empty()) {
@@ -19793,7 +19823,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (auto it = live.begin(); it != live.end();) {
                     AdmJob& j = **it;
                     if (j.queued && j.inflight.load() == 0 && (!cy_on || cy_done(j))) {
-                        if (j.setup.joinable()) j.setup.join();
+                        if (j.setup.joinable()) {   // B1: this pump waits for the set-up thread's device work - name it
+                            const strata::core::ProgressWait pw("the admission's set-up thread (restore / drafter idle)");
+                            j.setup.join(); }
                         if (!finish(j)) return false;
                         it = live.erase(it);
                     } else {
@@ -19806,7 +19838,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                         quiet = quiet && j->inflight.load() == 0 && j->set_up.load(std::memory_order_acquire);
                     if (quiet) {
                         for (auto& j : live) {
-                            if (j->setup.joinable()) j->setup.join();
+                            if (j->setup.joinable()) {   // B1: name the wait (its set-up thread may park on the devices)
+                                const strata::core::ProgressWait pw("the admission's set-up thread (restore / drafter idle)");
+                                j->setup.join(); }
                             if (cy_done(*j)) {   // (its last piece landed meanwhile)
                                 if (!finish(*j)) return false;
                             } else {

@@ -11,6 +11,7 @@
 #include "strata/prefill/pipe_auto.hpp"
 #include "strata/core/read_backing.hpp"
 #include "strata/program/layer_pause.hpp"
+#include "strata/program/br_gate.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -5797,7 +5798,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         }
+        // B1: the chunk's layers are all queued; the read still waits for the expert stream's ISSUER to run out
+        // of copies (it can park on a ring slot whose `used` event the GPU never records - the same family the
+        // P125x fix caught one layer earlier), and for the PLE gather ahead of a resumed chunk. Name both.
         if (issuer.joinable()) {
+            const strata::core::ProgressWait pw("the chunk's expert stream to finish issuing (issuer)");
             issuer.join();
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
@@ -5824,14 +5829,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                              out_kind, m.cs) == cudaSuccess;
                     ok = ok && cudaEventRecord(m.hand_ev[hand_buf_][i], m.cs) == cudaSuccess;
                 }
-                if (!ok || cudaEventSynchronize(m.hand_done[hand_buf_]) != cudaSuccess) {
+                // B1: the hand-off's downloads ride this stage's compute stream: if the card stops draining it,
+                // this is where the read parks - name the wait (its waker is the GPU) for the stall report.
+                if (ok) {
+                    const strata::core::ProgressWait pw("the chunk's hand-off download on this card (GPU stream)");
+                    ok = cudaEventSynchronize(m.hand_done[hand_buf_]) == cudaSuccess;
+                }
+                if (!ok) {
                     err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-            } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, out_kind, m.cs) != cudaSuccess ||
-                       cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, out_kind, m.cs) != cudaSuccess) {
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
+            } else {
+                // B1 (the 12-02 form): without SAGUARO_HANDOFF_PIPE the whole chunk's rows download here and the
+                // host waits for them - the wait the 23:47:11 line found the reader in, on the hand-off's own
+                // stream sync. Named now, like its pipelined sibling above.
+                const strata::core::ProgressWait pw("the chunk's hand-off download on this card (GPU stream)");
+                if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                    err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             pa_sample(T, p0, lp_resume, pa_cpu0, pa_str0, tsetup);
             pa_sampled = pa_sampled || pa_rec;
@@ -5840,7 +5859,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (stage_cb && !stage_cb(p0 + T, err)) return false;
             if (bat) seg_report(false);
             job_busy_.store(false, std::memory_order_release);   // (this card's part of the chunk is done)
-            if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+            if (next_run_.valid()) {
+                // B1: the successor's PREVIOUS chunk must land before this one is handed on - its task (the next
+                // card's run_impl, on this stage's hand-off worker or a std::async thread) is parked on its own
+                // waits (the decode-turn gate, its GPU syncs, and one level deeper the same). The only unbounded
+                // host-side wait of the chunk finish: name it, so a "finishing the chunk" stall says whose chunk
+                // is the missing one.
+                const strata::core::ProgressWait pw("the previous chunk on the next card (hand-off chain)");
+                if (!next_run_.get()) { err = next_err_; return false; }
+            }
             next_err_.clear();
             next_->hand_in_ = h;
             next_->hand_in_peer_ = peer;
@@ -5924,7 +5951,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         if (chunk_cb || stage_cb || (job && job_last && c0 + T >= n)) {   // (a queued prompt's state is final at on_done)
             const auto toc = Clock::now();
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            // B1: this stage's last sync before the chunk's callbacks (the drafter's prefill, the checkpoints):
+            // a card that stops draining its compute stream parks the read here - name it for the stall report.
+            cudaError_t fin_rc;
+            {
+                const strata::core::ProgressWait pw("the chunk's GPU work on this stage (finish sync)");
+                fin_rc = cudaStreamSynchronize(m.cs);
+            }
+            if (fin_rc != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -5972,9 +6006,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bad(ss.gdn_state, 64 * 1024);
         std::fprintf(stderr, "\n");
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    {   // B1: the run's last word to this card's stream (the queued read ends behind it): name the wait.
+        const strata::core::ProgressWait pw("the read's last chunk on this card (end sync)");
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
@@ -6117,6 +6154,8 @@ bool Prefill::drain_pipeline(std::string& err) {
     bool ok = true;
 
     if (next_run_.valid()) {
+        // B1: same wait as the chunk loop's, at the run's end: name it for the stall report.
+        const strata::core::ProgressWait pw("the previous chunk on the next card (hand-off chain)");
         if (!next_run_.get()) {
             err = next_err_;
             ok = false;
@@ -6169,7 +6208,14 @@ void Prefill::enqueue(std::vector<std::shared_ptr<PromptJob>> jobs, bool front) 
                         std::unique_lock<std::mutex> lk(jq.mu);
                         jq.cv.wait(lk, [&] { return jq.stop || !jq.q.empty(); });
                         if (jq.q.empty()) return;
-                        for (const auto& x : jq.q) urgent = urgent || (x->urgent && x->taken == 0);
+                        // B1: the gate also skips its wait for a queued urgent read that plan_batch would still
+                        // put in the next chunk's FAST list - never started, or already sliced with at most the
+                        // FAST share left. The old `taken == 0` test missed the sliced one: a short read whose
+                        // first tokens had gone into a long shared chunk waited a whole decode turn for its REST.
+                        const int64_t fast = batch_fast().tokens;
+                        for (const auto& x : jq.q)
+                            urgent = urgent || strata::program::br_urgent_queued(x->urgent, x->taken,
+                                                                                 (int64_t) x->tokens.size(), fast);
                     }
                     if (!urgent) between_chunks(last_ms);
                     last_ms = -1.0;
@@ -6420,6 +6466,10 @@ void Prefill::drain_jobs() {
     if (!jobs_) return;
     {
         std::unique_lock<std::mutex> lk(jobs_->mu);
+        // B1: the admission run's scope exit parks here until the queue's worker has run every piece. If the
+        // worker itself is parked in one of the named waits above, the pump's stall line says THIS wait and the
+        // worker's own last beat says the rest; both named, the two lines together locate the hold-up.
+        const strata::core::ProgressWait pw("the prompt queue to drain (drain_jobs)");
         jobs_->idle.wait(lk, [&] { return jobs_->q.empty() && !jobs_->busy; });
     }
     std::string e;   // (a job's error went to its on_done)
