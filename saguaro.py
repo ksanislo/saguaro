@@ -3507,6 +3507,10 @@ def refresh_vision(cfg: dict) -> None:
         return
     pc = {"backend": cfg.get("backend") or meta.get("backend"), "nvcc": meta.get("nvcc"),
           "archs": meta.get("archs")}
+    if pc["backend"] == "hip":                                # (the engine's stamp names ROCm's root and its bin,
+        pc["rocm"] = meta.get("rocm") or "/opt/rocm"          #  as the engine's HIP rebuild passes it: on Windows
+        if WIN and meta.get("lib_dirs"):                      #  compile_vision's HIP path asks hip_toolchain, which
+            pc["rocm_bin"] = meta["lib_dirs"][0]              #  reads pc["rocm"] - without it, a KeyError (#345))
     qfn = vexe.name.startswith("vision-qfn")
     src = S.source_hash(QFN_VISION_SRC if qfn else ("tools/vision",))
     vmeta = read_json(QFN_VSTAMP if qfn else VSTAMP)

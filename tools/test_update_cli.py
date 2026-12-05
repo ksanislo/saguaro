@@ -219,6 +219,75 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertEqual(head(inst.root), "v1.0.0")
 
 
+class VisionRefresh(unittest.TestCase):
+    """--update's picture-reader half (refresh_vision): the compile it runs gets what that compile asks for - the
+    engine stamp's ROCm root and bin on an AMD box, where the vision build's hip_toolchain reads them (without the
+    root in pc, a Windows HIP install died with a KeyError on every --update that had a picture reader, #345)."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
+        self.build = self.tmp / "build"
+        self.build.mkdir()
+        (self.tmp / "llama" / "ggml").mkdir(parents=True)
+        (self.tmp / "llama" / "ggml" / "CMakeLists.txt").touch()
+        (self.tmp / "rocm" / "llvm" / "bin").mkdir(parents=True)
+        self.vexe = self.tmp / "build-vision" / "bin" / "vision-glm"
+        self.vexe.parent.mkdir(parents=True)
+        self.vexe.write_text("reader-before")
+
+    def refresh(self, cfg, meta):
+        """refresh_vision with nothing built and the compile's pc captured."""
+        import contextlib
+        captured = []
+        fakeS = SimpleNamespace(source_hash=lambda *_: "new")
+        with contextlib.ExitStack() as stack:
+            for p in (patch.object(SG, "ROOT", self.tmp), patch.object(SG, "BUILD", self.build),
+                      patch.object(SG, "STAMP", self.build / "MAYA-BUILD.json"),
+                      patch.object(SG, "VBUILD", self.tmp / "build-vision"),
+                      patch.object(SG, "VSTAMP", self.tmp / "build-vision" / "MAYA-BUILD.json"),
+                      patch.object(SG, "QFN_VBUILD", self.tmp / "build-vision-qfn"),
+                      patch.object(SG, "QFN_VSTAMP", self.tmp / "build-vision-qfn" / "MAYA-BUILD.json"),
+                      patch.object(SG, "S", fakeS),
+                      patch.object(SG, "compile_vision",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "compile_vision_qfn",
+                                   side_effect=lambda pc, meta_, llama, src: captured.append(pc) or True),
+                      patch.object(SG, "say"), patch.object(SG, "warn")):
+                stack.enter_context(p)
+            self.build.joinpath("MAYA-BUILD.json").write_text(json.dumps(meta), encoding="utf-8")
+            SG.refresh_vision(cfg)
+        return captured
+
+    def test_a_hip_config_gives_the_vision_build_the_roots_from_the_engine_stamp(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "hip",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)                        # (the stale reader was compiled ...)
+        self.assertEqual(captured[0]["backend"], "hip")
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))   #  ... with what its HIP build asks for
+
+    def test_a_qfn_reader_gets_the_same(self):
+        qfn = self.tmp / "build-vision-qfn" / "bin" / "vision-qfn"
+        qfn.parent.mkdir(parents=True)
+        qfn.write_text("reader-before")
+        captured = self.refresh({"exe": str(self.build / "saguaro-qfn"), "backend": "hip",
+                                 "vision": {"exe": str(qfn)}},
+                                {"backend": "hip", "rocm": str(self.tmp / "rocm"), "archs": ["gfx906"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0]["rocm"], str(self.tmp / "rocm"))
+
+    def test_a_cuda_config_needs_no_rocm(self):
+        captured = self.refresh({"exe": str(self.build / "saguaro-glm"), "backend": "cuda",
+                                 "vision": {"exe": str(self.vexe)}},
+                                {"backend": "cuda", "nvcc": "/usr/local/cuda/bin/nvcc", "archs": ["75"],
+                                 "llama": str(self.tmp / "llama")})
+        self.assertEqual(len(captured), 1)
+        self.assertNotIn("rocm", captured[0])
+
+
 def head(root: Path) -> str:
     """What the checkout is at, by tag when it names one (v1.0.1), else the short sha."""
     r = subprocess.run(["git", "-C", str(root), "describe", "--tags", "--exact-match", "HEAD"],
