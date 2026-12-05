@@ -174,7 +174,7 @@ public:
     // the elastic K/V (QFN's kvg_ensure / kvg_trim): how far a request may grow it now; a much shorter one gives the
     // rest back at its first window - Qwen4-35B-A3B to 1M on a 32 GB Mac
     bool kv_room(int64_t want, int64_t* room, std::string& why);
-    void kv_fit(int64_t cells);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
+    void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
@@ -2920,8 +2920,8 @@ void Window::kv_resize(int64_t cap) {
                  now_ms() - t0);
 }
 
-void Window::kv_fit(int64_t cells) {
-    if (kv_shrink_to_ >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
+void Window::kv_fit(int64_t cells, bool trim) {
+    if (trim && kv_shrink_to_ >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
         const int64_t to = std::min<int64_t>(max_cells_, (std::max(kv_shrink_to_, cells) + kKvStep - 1) / kKvStep * kKvStep);
         kv_shrink_to_ = -1;
         if (to < cap_cells_) kv_resize(std::max<int64_t>(to, std::min<int64_t>(max_cells_, kKvFirst)));
@@ -3030,7 +3030,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why) {
     return g_the_window->kv_room(want, room, why);
 }
 void window_kv_reserve(int64_t cells) {   // (a snapshot restore writes `cells` cells straight into the K/V)
-    if (g_the_window != nullptr && g_the_window->ready()) g_the_window->kv_fit(cells);
+    if (g_the_window != nullptr && g_the_window->ready()) g_the_window->kv_fit(cells, false);   // (no trim: a save checks it too)
 }
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
