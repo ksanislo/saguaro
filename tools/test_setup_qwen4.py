@@ -823,7 +823,18 @@ class Setup(unittest.TestCase):
         if cfg4.get("layer_split"):
             self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1536")   # (4 T4: the measured pipe)
             self.assertEqual(cfg4["parallel"], 8 if maya.mem_gb()[0] >= 192 else cfg4["parallel"])
-            self.assertEqual(cfg4["env"]["SAGUARO_BF16_TC_SKIP"], "none")                     # (QF's T4 class keys)
+            e4, a4 = cfg4["env"], cfg4["args"]
+            # (the measured pb1 arm: QF's T4 / split / quant keys, --prompt-cache 64, the multi-socket pool + NUMA keys)
+            for k, v in (("SAGUARO_BF16_TC_SKIP", "none"), ("SAGUARO_SELECT_SM75", "1"), ("SAGUARO_GDN_KEYHEAD", "1"),
+                         ("SAGUARO_ARGMAX_ROWS_SM70", "1"), ("SAGUARO_PARALLEL_LOAD_REGISTER", "overlap"),
+                         ("SAGUARO_STAGE_SERVE", "1"), ("SAGUARO_BATCH_READS", "1"), ("SAGUARO_MMQ_KQ", "1")):
+                self.assertEqual(e4[k], v, k)
+            self.assertEqual(a4[a4.index("--prompt-cache") + 1], "64")
+            cpu = maya.qfn_cpu_info()
+            if maya.QF.multi_socket(cpu):
+                self.assertEqual(a4[a4.index("--pool-workers") + 1], str(maya.QF.pool_workers(cpu)))
+                self.assertEqual((e4["SAGUARO_NUMA_PLACE"], e4["SAGUARO_NUMA_POOL"]), ("1", "0"))
+            self.assertNotIn("SAGUARO_PREFILL_CPU_SHARE", e4)                                 # (a test-only key)
         self.assertNotIn("--mtp", a)
         self.assertNotIn("--vision", a)
         self.assertEqual(cfg["arch"], "qwen4exp")
