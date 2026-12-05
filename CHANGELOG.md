@@ -21,6 +21,23 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.2 (unreleased)
 
+- **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
+  `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
+  model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
+  installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
+  switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
+  installed model has is a 404 naming the loaded model (under llama-swap it is llama-swap's own id or alias for this model,
+  and answered). Every refusal logs one line naming the caller. The run config's
+  `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
+  `/v1/models`; the reply's `"model"` field is always the model that answered.
+- **Returning conversations restore together (F10):** several conversations coming back at once are read from the session
+  folder by a reader pool, beside each other, instead of one after another.
+- **A crash prints a stack trace and the dashboard shows the crash page on every engine (P4).**
+- **Pictures on Qwen4:** the picture reader no longer prints a false "unknown pre-tokenizer qwen4" error (I6).
+- **More than 8 conversations** where the engine supports it; the setup says the true limit where it does not (P2).
+- **`--setup --yes` takes every suitable GPU** (I3); **`--report` includes the engine log `--bench` wrote** (I7); `build.sh`
+  works on a fresh clone (I4).
+- **Fixed: after `--setup --parallel N` a QFN-engine config would not start** (the engine was given a flag it does not have).
 - **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
   out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
   readers of every installed config whose source changed - never starting a server; a failed build leaves the engine
