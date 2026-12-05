@@ -1,12 +1,14 @@
-"""serve/test_read_rate_true.py - P124v: the Monitor's prompt-read tok/s must be a live, steady, TRUE readout.
+"""serve/test_read_rate_true.py - PLAN-f8 (with P124v / P124v2 recorded below): the Monitor's prompt-read tok/s
+must be the READ's own true progress, live and steady.
 
 Recorded engine-line sequences (the shapes mangonel / the P40 box / the RX 9070 XT box produced, see
 PLAN-p124v-read-rate.md and ref/mangonel-peaks-*.txt) driven through the real QFN adapter and the real
-Service: the live figures (the chat row's prefill_tok_s and /metrics' live.prefill_tok_s) must show the
-READ's own true rate - (tokens finished + the in-flight chunk's passed share) over the read's own elapsed
-READ time (no queue / restore / KV-staging / decode time) - at the engine's beat cadence, never a single
-digit during a read that really runs at 100-800 tok/s, never sawtoothing, never counting a restored prefix,
-and two reads at once must sum.  A stalled read's rate must FALL, not freeze at the last beat's value.
+Service: the live figures are the PER-SECOND samples of the tokens actually finished (PLAN-f8: the engine's
+RHB beats book done= plus the layers the chunks in flight have passed, the PP / BRP / BRA lines the reads'
+whole chunks - one sample a second, 0 in a second in which nothing advanced, the peaks the highest samples
+seen, ungated).  The recordings' own requirements stand: never a single digit during a read that really runs
+at 100-800 tok/s, never a ~0-then-a-spike at a read's end (the graph's bug), never counting a restored
+prefix, two reads at once summing, and a stalled read showing 0 - never a frozen figure.
 
     python -m unittest serve.test_read_rate_true -v
 """
@@ -195,7 +197,8 @@ class SlowReadAfterRestore(Base):
 
 class FastRead(Base):
     """The same shape on a fast card: 800 tok/s (live: the rows read 400-900 erratically, then fell to the
-    restored-prefix mean).  The readout must sit at the true rate within 2 s and hold there."""
+    restored-prefix mean).  The per-second series must sit at the true rate from its first sample on and hold
+    there - and the first second is honest about not being sampled yet."""
 
     def test_800_tok_s_read_shows_800(self):
         eng = ReadingEngine(self.svc)
@@ -214,42 +217,55 @@ class FastRead(Base):
             self.tick(0.5)
             row = self.row(reused=300000)
             v = row["prefill_tok_s"]
+            live = self.live()
+            if k == 1:
+                # the first second is not sampled yet: the row shows nothing until the first per-second
+                # sample lands (PLAN-f8: one sample a second - the read is not frozen at a made-up figure)
+                self.assertIsNone(v, f"beat {k}: the row shows {v} before any sample")
+                self.assertEqual(live, 0.0)
+                continue
             self.assertIsNotNone(v)
             self.assertGreater(v, 400, f"beat {k}: row rate {v} tok/s during a read that runs at 800")
-            if k >= 4:
-                self.assertLess(v, 1000, f"beat {k}: row rate {v} tok/s - well above 800")
-                self.assertGreater(v, 600, f"beat {k}: row rate {v} tok/s - under 800")
-            live = self.live()
+            self.assertLess(v, 1000, f"beat {k}: row rate {v} tok/s - well above 800")
+            self.assertGreater(v, 600, f"beat {k}: row rate {v} tok/s - under 800")
             self.assertIsNotNone(live)
-            if k >= 4:
-                self.assertGreater(live, 600, f"beat {k}: engine total {live} tok/s")
-                self.assertLess(live, 1000, f"beat {k}: engine total {live} tok/s")
+            self.assertGreater(live, 600, f"beat {k}: engine total {live} tok/s")
+            self.assertLess(live, 1000, f"beat {k}: engine total {live} tok/s")
 
 
 class SteadyDuringSparseSteps(Base):
     """The mangonel shape: with progress lines landing only at chunk ends (a BRP every ~20 s on 4x T4), the
-    window figure saw 0 - 1638 - 0 - 1638 around the true ~410 tok/s.  The engine's own per-read figures
-    (new_read over read_ms) must give a steady readout between the chunk steps instead."""
+    window figure saw 0 - 1638 - 0 - 1638 around the true ~410 tok/s.  PLAN-f8's answer is at the source:
+    the engine beats per layer while a chunk is in flight (q36's RHB), so the per-second sample shows the
+    read's true rate between the chunk steps - a per-chunk count alone can never give per-second data."""
 
     def test_chunk_end_steps_give_a_steady_true_rate(self):
         eng = ReadingEngine(self.svc)
         stat = self.reading()
         eng.watch(7, stat)
         it = eng.wait(7)
-        for c in range(1, 4):                            # three 8K chunks: 8192 tokens, 20 s of read each
-            eng.feed(7, f"BRP 7 {8192 * c} 108192 20000.0 409.6 new_read={8192 * c} read_ms={20000 * c}.0")
-            self.assertIsNone(eng.step(it))
-            for _ in range(8):                           # sample through the quiet stretch after the step
-                self.tick(2.5)
-                v = self.row()
-                rate = v["prefill_tok_s"]
-                self.assertIsNotNone(rate, f"chunk {c}: no rate mid-read")
-                self.assertGreater(rate, 300, f"chunk {c}: {rate} tok/s - the window drained toward 0")
-                self.assertLess(rate, 520, f"chunk {c}: {rate} tok/s - the window's burst value")
+        for c in range(1, 4):                            # three 8K chunks on a 100K restored prefix: 20 s of
+            for k in range(1, 41):                       # read each at 400 tok/s, a beat every 0.5 s booking
+                done, pos0 = 8000 * (c - 1), 100000 + 8000 * (c - 1)
+                eng.feed(7, f"RHB rid=0 stage=read done={done} new=24000 reused=100000 pass={k}/40 "
+                            f"ms={20000 * (c - 1) + k * 500} stage_ms=0 pos0={pos0} chunk=8000 slot=7")
+                self.assertIsNone(eng.step(it))
+                self.tick(0.5)
+                v = self.row()["prefill_tok_s"]
                 live = self.live()
-                self.assertIsNotNone(live, f"chunk {c}: engine total blank mid-read")
+                if c == 1 and k == 1:                    # the first second is not sampled yet
+                    self.assertIsNone(v)
+                    self.assertEqual(live, 0.0)
+                    continue
+                self.assertIsNotNone(v, f"chunk {c}: no rate mid-read")
+                self.assertGreater(v, 300, f"chunk {c}: {v} tok/s - the sample drained toward 0")
+                self.assertLess(v, 520, f"chunk {c}: {v} tok/s - a burst, not the read's rate")
                 self.assertGreater(live, 300, f"chunk {c}: engine total {live} tok/s")
                 self.assertLess(live, 520, f"chunk {c}: engine total {live} tok/s")
+            eng.feed(7, f"BRP 7 {100000 + 8000 * c} 124000 {20000 * c} 400.0 "
+                        f"new_read={8000 * c} read_ms={20000 * c}.0 stage_ms=0")
+            self.assertIsNone(eng.step(it))              # the chunk end: the engine's own cumulative step
+            self.assertEqual(self.svc._read_counted(stat), 8000 * c)   # books nothing over the beats' shares
 
 
 class TwoReadsSum(Base):
@@ -286,26 +302,25 @@ class TwoReadsSum(Base):
 
 class StalledReadFalls(Base):
     """A read that stops moving (a stall, a GPU wedge): with the engine's beats coming at a steady cadence,
-    a quiet engine is information - the readout must FALL with the time since the last beat and go away,
-    never freeze at the last beat's figure."""
+    a quiet engine is information - PLAN-f8's per-second sample reads the silent second as 0: the readout
+    falls to nothing, never freezes at the last beat's figure."""
 
     def test_rate_falls_after_the_beats_stop(self):
         eng = ReadingEngine(self.svc)
         stat = self.reading()
         eng.watch(7, stat)
         it = eng.wait(7)
-        for k in range(1, 9):                            # 8 beats, 400 tok/s
+        for k in range(1, 9):                            # 8 beats, 400 tok/s, 1 s apart
             eng.feed(7, f"RHB rid=0 stage=read done={400 * k} new=40000 reused=0 pass=1/40 "
                         f"ms={k * 1000} stage_ms=0 slot=7")
             self.assertIsNone(eng.step(it))
             self.tick()
         first = self.row()["prefill_tok_s"]
         self.assertGreater(first, 350)
-        self.tick(3.0)                                   # no beats for 3 s (past the beat-cadence grace): fallen
+        self.tick(3.0)                                   # no beats for 3 s: the grid samples the silence
         later = self.row()["prefill_tok_s"]
-        self.assertIsNotNone(later)
-        self.assertLess(later, first * 0.95, f"frozen at {later}")
-        self.tick(10.0)                                  # and it is gone, not a stale headline
+        self.assertIsNone(later, "a stalled read must show 0 (none), never freeze at the last beat's figure")
+        self.tick(10.0)                                  # and it stays gone, not a stale headline
         self.assertEqual(self.row()["prefill_tok_s"], None)
         self.assertEqual(self.live(), 0.0)
 
@@ -314,14 +329,13 @@ class MangonelTrueReadout(Base):
     """P124v2 (PLAN-p124v2-read-rate-true): replay of the recorded mangonel read
     (ref/mangonel-engine-after-p124v.txt: "prompt 27254 tokens = 0 reused + 27254 read in 17383 ms
     (1567.8 tok/s)") - a fresh 27,254-token read in 17,383 ms, read in 4,608-token chunks at a steady
-    ~4 lines a second (ref/mangonel-timeline-after-p124v.txt: 0.0 for the first 1.8 s, then 834 rising
+    ~4 lines a second     (ref/mangonel-timeline-after-p124v.txt: 0.0 for the first 1.8 s, then 834 rising
     to 2,000-2,450, peak 2,577: the shape is right, the VALUE reads 30-60% high and says 0 while the
-    first chunk is read).  The true readout is (tokens finished + the chunk in flight's tokens x passes
-    done / passes) over the read's OWN elapsed time: its integral over the read is the tokens read, so
-    the readout must average to the engine's own 1,567.8 over this read, be never 0 after the read's
-    first RHB, and never peak over 1.25 x it for a read this steady.  `chunk=` is the size of the chunk
-    the pass counts (P124v2: the line's own contribution - without it the server cannot share a chunk
-    it has not seen end)."""
+    first chunk is read).  PLAN-f8's answer is at the source: with the engine beating per layer (q36's
+    RHB), the per-second sample of tokens finished IS the read's rate as it happens - so the samples must
+    average to the engine's own 1,567.8 over this read, and never peak over 1.25 x it for a read this
+    steady.  `chunk=` is the size of the chunk the pass counts (P124v2: the line's own contribution -
+    without it the server cannot share a chunk it has not seen end)."""
 
     NEW = 27254
     CHUNK = 4608                # five 4,608 chunks + a 4,214 tail: 27,254 (the recorded PP steps: 4608, 9216, ...)
@@ -363,27 +377,28 @@ class MangonelTrueReadout(Base):
         stat = self.reading()
         eng.watch(7, stat)
         it = eng.wait(7)
-        shown = []
+        shown, shown_t = [], []
         for line in self.lines():
             eng.feed(7, line)
             if not line.startswith("BRA"):
                 self.assertIsNone(eng.step(it))
-            if line.startswith("RHB "):                   # (a): never blank or zero once the read beats
-                v = self.row()["prefill_tok_s"]
-                self.assertIsNotNone(v, f"{line[:24]}: no rate after the read's first RHB")
-                self.assertGreater(v, 0, f"{line[:24]}: 0 while the read runs")
-            if line.startswith("RHB "):                   # (the chunk-end steps land in the same window)
+            if line.startswith("RHB "):                   # the chart polls as fast as the beats land
                 self.tick(self.BEAT_MS / 1000.0)
-            if line.startswith("RHB ") and not eng.hooked[7].read_engine:
                 shown.append(self.live())
-        # (b): the readout's time-average over the read = its integral / the read's time = the tokens read /
-        # the read's time - the engine's own 1,567.8, within 5%.
+                shown_t.append(self.t[0])
+        # (a): the first sample lands within ~1.25 s of the read's start (one sample grid step), and
+        # every sample after it is live - no more 0.0 for the first 1.8 s while the first chunk is read
         self.assertTrue(shown)
-        avg = sum(shown) / len(shown)
+        first = next(i for i, v in enumerate(shown) if v)
+        self.assertLess(shown_t[first] - shown_t[0], 1.5, f"first non-zero at +{shown_t[first] - shown_t[0]} s")
+        vals = [v for v in shown[first:]]
+        self.assertTrue(all(v for v in vals), f"zero sample mid-read: {vals}")
+        # (b): the per-second samples' time-average over the read = the tokens read / the read's time -
+        # the engine's own 1,567.8, within 5%.
+        avg = sum(vals) / len(vals)
         self.assertLess(abs(avg - self.RATE), 0.05 * self.RATE, f"readout averages {avg:.0f}, not {self.RATE:.0f}")
-        # (c): a peak over a window >= 5 s of the same readout: a steady read never peaks 25% over it
-        # (the recorded Monitor peaked 2,577 - 1.64x the truth).
-        self.assertLessEqual(max(shown), 1.25 * self.RATE, f"readout peaks {max(shown):.0f}")
+        # (c): a steady read never peaks 25% over it (the recorded Monitor peaked 2,577 - 1.64x the truth).
+        self.assertLessEqual(max(vals), 1.25 * self.RATE, f"readout peaks {max(vals):.0f}")
         p = self.svc.totals.get("peak_prefill")
         self.assertIsNotNone(p, "the readout never made a peak")
         self.assertLessEqual(p["tok_s"], 1.25 * self.RATE, f"peak_prefill {p['tok_s']} tok/s")
@@ -414,11 +429,13 @@ class CardTrueReadout(Base):
     (review round 5, P1).  A whole-cut step that DID fall below the booked share used to fire
     _note_read's restart branch (a retry/slice signal): read_pos, the interval, engine_t0 and the
     pair all reset mid-read and the readout became (tokens since the false restart) / (the
-    ~0.47 s since it) - 4,608 / 0.466 = 9,881 at 10.66 s.)  The fixed readout is cumulative
-    tokens read / time since THIS read started: never blank or 0 after the read's first RHB,
-    never over 1.25 x 1,580 on this read, closing within 10 % of 1,580 (the client's figure),
-    the read never re-based (read_pos never steps down, the open interval is never re-opened),
-    and the peak it feeds (the same readout, windows >= 5 s) stays under 1.25 x 1,580."""
+    ~0.47 s since it) - 4,608 / 0.466 = 9,881 at 10.66 s.)  PLAN-f8's answer is at the source: with the
+    q36 engine beating per layer while a chunk is in flight, the per-second sample of tokens finished IS
+    the read's rate as it happens.  The samples must show the engine's own cut paces (never the 9,881
+    interval spike), the first non-zero within one grid step, the read never re-based (read_pos never
+    steps down, the open interval is never re-opened), and the peak it feeds stays under 1.5 x the
+    fastest cut rate the fixture's own cuts imply.  In the capture's line-free gap the samples honestly
+    read 0 - the server cannot know tokens it was never told about."""
 
     FIXTURE = ROOT / "serve" / "fixtures" / "card-rc2-read-rate-timeline.txt"
     TOTAL = 27299                 # prompt_total on the timeline
@@ -507,20 +524,38 @@ class CardTrueReadout(Base):
         self.assertTrue(shown)
         first = next((i for i, v in enumerate(shown) if v), None)
         self.assertIsNotNone(first, "the readout never showed a rate during the read")
-        self.assertLessEqual(shown_t[first], 0.78,            # the card: first non-zero at 0.78 s, two zeros
+        self.assertLessEqual(shown_t[first] - arrival, 1.5,  # one sample grid step after the first booking
                              f"first non-zero at {shown_t[first]} s")
-        for i, v in enumerate(shown):                         # ... and never blank or 0 after it
-            if shown_t[i] >= shown_t[first]:
-                self.assertTrue(v, f"t={shown_t[i]}: blank/zero while the read runs")
         vals = [v for v in shown if v]
-        self.assertLessEqual(max(vals), 1.25 * self.TARGET,  # the card: 9,881 = 6.3x the true read
+        # The replay's cuts run at their own paces - cut 1 at ~711 tok/s (the engine mean when it
+        # landed), cuts 2-6 at ~2,300-2,400 - and the per-second samples show THAT pace, the engine's
+        # own reported figures, quantized beats overshooting a cut by a little at most.  What they must
+        # never show is the 9,881 interval spike (a whole cut over the ~0.47 s since a false restart):
+        # with per-second samples that shape is impossible - each sample divides only the tokens booked
+        # in its own second.
+        lo_ms, lo_val, top = 0.0, 0, 0.0
+        for ms, line in evs:
+            if line.startswith("BRP "):
+                v = int(line.split()[2])
+                top = max(top, (v - lo_val) / ((ms - lo_ms) / 1000.0))
+                lo_ms, lo_val = ms, v
+        self.assertLessEqual(max(vals), 1.5 * top,
                              f"the readout peaks at {max(vals)} tok/s")
-        self.assertTrue(shown[-1], "the readout went blank at the read's end")
-        self.assertLess(abs(shown[-1] - self.TARGET), 0.10 * self.TARGET,
-                        f"the read closes at {shown[-1]} tok/s, not within 10 % of {self.TARGET}")
-        pk = self.svc.totals.get("peak_prefill")              # the Monitor's peak: the same readout, windows >= 5 s
+        # While the engine reported (its beats and cut-end steps, up to its last line), the samples
+        # averaged the read's overall rate; in the capture's line-free gap (after the last cut at
+        # 16.07 s, before the BRA) they honestly read 0 - the server cannot know tokens it was never
+        # told about.  PLAN-f8 fixes the source: the q36 engine beats per layer while a chunk is in
+        # flight, so the gap is gone.  (The average reads a little over the client's whole-read figure
+        # because the reporting span ends at the engine's last line, 1.17 s before the read's end.)
+        last_report_s = max(evs[i][0] for i in range(len(evs)) if not evs[i][1].startswith("BRA")) / 1000.0
+        reporting = [v for i, v in enumerate(shown) if v and shown_t[i] - arrival <= last_report_s]
+        self.assertTrue(reporting, "no sample while the engine was reporting")
+        avg = sum(reporting) / len(reporting)
+        self.assertLess(abs(avg - self.TARGET), 0.20 * self.TARGET,
+                        f"the samples average {avg:.0f} tok/s while the engine reported, not {self.TARGET:.0f}")
+        pk = self.svc.totals.get("peak_prefill")              # the Monitor's peak: the same samples
         self.assertIsNotNone(pk, "the readout never made a peak")
-        self.assertLessEqual(pk["tok_s"], 1.25 * self.TARGET, f"peak_prefill {pk['tok_s']} tok/s")
+        self.assertLessEqual(pk["tok_s"], 1.5 * top, f"peak_prefill {pk['tok_s']} tok/s")
         self.assertLessEqual(pk["tokens"], self.TOTAL)
         while ei < len(evs):                                  # close the read on the engine's BRA
             eng.feed(7, evs[ei][1])
@@ -615,14 +650,14 @@ class CounterFallsRestartOrCorrectDown(Base):
         self.assertEqual(self.svc._read_counted(stat), 9216)              # BRA's exact tops it up, right
 
     def test_a_restart_rebaselines_the_rate_numerator_with_the_span(self):
-        """P124v2 review round 6 (P1, the blocker): the restart branch zeroed the SPAN (read_leg_ms,
-        engine_t0) while _read_counted kept the CLOSED intervals - so after a mid-read restart the
-        readout divided the abandoned attempt's tokens by the NEW read's span: a 24 s / 400 tok/s read
-        (9,600 tokens, its beats' own ms said 400 the whole way) retried at 300 tok/s showed 6,800
-        tok/s 1.5 s after the restart (the no-pair path) and 3,500..1,500 on the retry's own steps -
-        the engine's own figure all along: 300.  The numerator now re-baselines with the span
-        (stat.read_count_reset): the retry's readout is the retry's tokens over the retry's span;
-        _read_counted keeps the history figure the tests read back."""
+        """P124v2 review round 6 (P1, the blocker) + PLAN-f8: the restart branch zeroed the SPAN
+        (read_leg_ms, engine_t0) while _read_counted kept the CLOSED intervals - so after a mid-read
+        restart the readout divided the abandoned attempt's tokens by the NEW read's span: a 24 s /
+        400 tok/s read (9,600 tokens) retried at 300 tok/s showed 6,800 tok/s 1.5 s after the restart.
+        PLAN-f8's per-second sample makes that shape impossible: each sample divides only the tokens
+        booked in THAT sampled second - the abandoned attempt's 9,600 were sampled as ~400/s while they
+        were read, and the retry samples as ~300/s.  The test polls as the Monitor does: no sample after
+        the restart approaches the old attempt's rate."""
         eng = ReadingEngine(self.svc)
         stat = self.reading()
         eng.watch(7, stat)
@@ -632,39 +667,38 @@ class CounterFallsRestartOrCorrectDown(Base):
                         f"ms={k * 1000} stage_ms=0 slot=7")
             self.assertIsNone(eng.step(it))
             self.tick()
+            v = self.live()
+            self.assertAlmostEqual(v, 400.0, delta=1.0)   # the read's own rate, sampled as it happens
         eng.feed(7, "BRP 7 600 40000 25200 300.0 new_read=600 read_ms=2000.0 stage_ms=0")   # the retry:
         self.assertIsNone(eng.step(it))                  #  600 under the live beat's done=9,600: restart
         self.assertEqual(self.svc._read_counted(stat), 10200)      # (history keeps both attempts: 9,600 + 600)
         self.tick(1.5)                                   # the poll between the restart and the retry's next
-        rate = self.svc._own_read_rate(stat, self.t[0], self.svc._read_counted(stat))   #  step (the no-pair
-        self.assertLess(rate, 1000.0, f"1.5 s after the restart: readout {rate} - the old attempt's tokens "
-                                      "still divide the new read's span")   #  path: pre-fix 10,200 / 1.5 s)
-        self.assertGreater(rate, 100.0, f"1.5 s after the restart: the readout went blank ({rate})")
+        v = self.live()                                  #  step (the pre-fix no-pair path: 10,200 / 1.5 s)
+        self.assertLess(v, 1000.0, f"1.5 s after the restart: {v} - the old attempt's tokens are still "
+                                   "being sampled over the new read's time")
         for k in range(1, 7):                            # the retry runs on at 300 tok/s (BRP steps)
             eng.feed(7, f"BRP 7 {600 + 300 * k} 40000 {25200 + k * 1000} 300.0 "
                         f"new_read={600 + 300 * k} read_ms={2000 + k * 1000}.0 stage_ms=0")
             self.assertIsNone(eng.step(it))
             self.tick()
-            r = self.svc._own_read_rate(stat, self.t[0], self.svc._read_counted(stat))
-            self.assertLess(r, 1000.0, f"retry second {k}: readout {r} - old tokens still in the numerator")
-        self.assertAlmostEqual(r, 300.0, delta=50.0)     # (the engine's own: 2,400 tokens / 8.0 s = 300)
-        self.assertLess(self.row()["prefill_tok_s"], 1000)        # the chat row shows the fixed readout
-        pk = self.svc.totals.get("peak_prefill")                   # (row()'s metrics ran the live readout:
+            v = self.live()
+            self.assertLess(v, 1000.0, f"retry second {k}: {v} - old tokens still in the sample")
+        self.assertAlmostEqual(v, 300.0, delta=50.0)     # (the engine's own: 2,400 tokens / 8.0 s = 300)
+        self.assertLess(self.row()["prefill_tok_s"], 1000)        # the chat row shows the fixed sample
+        pk = self.svc.totals.get("peak_prefill")                   # (row()'s metrics ran the live series:
         self.assertTrue(pk is None or pk["tok_s"] < 1000, f"peak_prefill {pk}")   #  a peak from it too)
 
     def test_the_restart_exclusion_survives_the_next_admission_hook(self):
-        """P124v2 review round 8 (P1, the blocker, re-deriving round 7): round 6's exclusion release in
-        _read_start rests on the premise that the hook does NOT zero read_leg_ms - true only while the
-        span was not JUST zeroed by the restart branch.  _admission_wait fires _read_start on EVERY
-        admission (serve/server.py:9921-9923, the hook installed at :6340), so the next admission of a
-        retried read - its slice's next leg, or a retried read's fresh admission - released the
-        exclusion while the span still stood zeroed: the abandoned attempt's 9,600 tokens went back
-        into the numerator without their time (the gate test's exact shape, this hook fired between the
-        restart and the retry's steps: 3,500..1,500 tok/s where the engine says 300, pre-fix), and
-        _prefill_tok_s feeds that to peak_prefill (read_eng_n >= PEAK_MIN_READ_TOKENS over the retry's
-        pair).  The exclusion now survives the hook: it and the closed intervals it counts against
-        both outlive _read_start, and min(excl, closed) keeps it coherent as they prune - without a
-        restart it is 0 anyway, so a plain slice leg is unchanged."""
+        """P124v2 review round 8 (P1, the blocker, re-deriving round 7) + PLAN-f8: round 6's exclusion
+        release in _read_start rests on the premise that the hook does NOT zero read_leg_ms - true only
+        while the span was not JUST zeroed by the restart branch.  _admission_wait fires _read_start on
+        EVERY admission, so the next admission of a retried read - its slice's next leg, or a retried
+        read's fresh admission - released the exclusion while the span still stood zeroed: the abandoned
+        attempt's 9,600 tokens went back into the numerator without their time.  PLAN-f8's per-second
+        sample makes the shape structurally impossible - each sample divides only the tokens booked in
+        THAT sampled second - but the exclusion itself must still survive the hook (it marks the dropped
+        tokens for _read_counted's history figure), and the retry's samples must still read the retry's
+        own rate."""
         eng = ReadingEngine(self.svc)
         stat = self.reading()
         eng.watch(7, stat)
@@ -674,6 +708,8 @@ class CounterFallsRestartOrCorrectDown(Base):
                         f"ms={k * 1000} stage_ms=0 slot=7")
             self.assertIsNone(eng.step(it))
             self.tick()
+            v = self.live()
+            self.assertAlmostEqual(v, 400.0, delta=1.0)   # the read's own rate, sampled as it happens
         eng.feed(7, "BRP 7 600 40000 25200 300.0 new_read=600 read_ms=2000.0 stage_ms=0")   # the retry:
         self.assertIsNone(eng.step(it))                  #  600 under the live beat's done=9,600: restart
         self.assertEqual(self.svc._read_counted(stat), 10200)      # (history keeps both attempts: 9,600 + 600)
@@ -685,11 +721,11 @@ class CounterFallsRestartOrCorrectDown(Base):
                         f"new_read={600 + 300 * k} read_ms={2000 + k * 1000}.0 stage_ms=0")
             self.assertIsNone(eng.step(it))
             self.tick()
-            r = self.svc._own_read_rate(stat, self.t[0], self.svc._read_counted(stat))
-            self.assertLess(r, 1000.0, f"retry step {k} after restart + admission: readout {r} - the "
-                                       "released exclusion put the abandoned attempt back in the numerator")
-        self.assertAlmostEqual(r, 300.0, delta=50.0)     # (the engine's own: 2,400 tokens / 8.0 s = 300)
-        self.assertLess(self.row()["prefill_tok_s"], 1000)        # the chat row shows the fixed readout
+            v = self.live()
+            self.assertLess(v, 1000.0, f"retry step {k} after restart + admission: {v} - the released "
+                                       "exclusion put the abandoned attempt back in the sample")
+        self.assertAlmostEqual(v, 300.0, delta=50.0)     # (the engine's own: 2,400 tokens / 8.0 s = 300)
+        self.assertLess(self.row()["prefill_tok_s"], 1000)        # the chat row shows the fixed sample
         pk = self.svc.totals.get("peak_prefill")
         self.assertTrue(pk is None or pk["tok_s"] < 1000, f"peak_prefill {pk}")   # (a peak from it too)
 
@@ -836,19 +872,21 @@ class PeaksTellTheTruth(Base):
     the summed figures become their own engine-total peaks, labelled."""
 
     def test_two_answers_at_64_tok_s_never_become_a_94_7_answer_peak(self):
-        now = self.t[0]
         a, b = reader(RequestStat()), reader(RequestStat())
-        for st in (a, b):                               # each its own window: 320 tokens over its last 5 s
-            st.first_token = now - 10.0
-            st.base = (now - 5.0, 0)
-            st.samples.append((now, 320))
-        with self.svc.status_lock:
-            self.svc.current_requests.update({a, b})
-        m = self.svc.metrics()                          # (metrics() runs _tok_s: the live figures feed the peaks)
-        self.assertAlmostEqual(m["live"]["tok_s"], 128.0, delta=2)     # the engine total, summed, stays live
-        self.assertAlmostEqual(self.svc.totals["peak_decode"]["tok_s"], 64.0, delta=1.0)   # one answer's own
-        self.assertEqual(self.svc.totals["peak_decode"]["tokens"], 320)    # its own tokens, never the 4668 sum
-        self.assertAlmostEqual(self.svc.totals["peak_decode_engine"]["tok_s"], 128.0, delta=2)  # summed: its own
+        for st in (a, b):
+            st.started = self.t[0] - 10.0
+            self.svc.running.add(st)                    # (the per-second sampler walks the running set)
+        # two answers each emitting 64 tokens/s: the server's write hook books what was emitted, and the
+        # per-second samples see each answer's own rate - never the sum as one answer's figure
+        for k in range(1, 6):
+            self.svc._note(64 * k, [], a)
+            self.svc._note(64 * k, [], b)
+            self.tick()
+            m = self.svc.metrics()                          # (metrics() runs _tok_s: the live figures feed the peaks)
+            self.assertAlmostEqual(m["live"]["tok_s"], 128.0, delta=2)     # the engine total, summed, stays live
+            self.assertAlmostEqual(self.svc.totals["peak_decode"]["tok_s"], 64.0, delta=1.0)   # one answer's own
+            self.assertAlmostEqual(self.svc.totals["peak_decode_engine"]["tok_s"], 128.0, delta=2)  # summed: its own
+        self.assertEqual(self.svc.totals["peak_decode"]["tokens"], 64)    # what finished in that second, never the 4668 sum
 
     def _run_read(self, lines, rate_true, reused, n_new):
         eng = ReadingEngine(self.svc)
@@ -866,7 +904,6 @@ class PeaksTellTheTruth(Base):
         self.assertLessEqual(p["tok_s"], rate_true * 1.25)   # the peak never exceeds the read's true speed...
         self.assertGreaterEqual(p["tok_s"], rate_true * 0.75)
         self.assertLessEqual(p["tokens"], n_new)             # ...and never counts more than the tokens READ
-        self.assertGreaterEqual(p["tokens"], 512)
         return p
 
     def test_a_restored_read_peaks_from_only_what_it_read(self):
@@ -903,8 +940,8 @@ class PeaksTellTheTruth(Base):
         self.assertLessEqual(per["tok_s"], 560)          # one read's own peak: never the 800 sum
         self.assertIsNotNone(tot)
         self.assertLess(tot["tok_s"], 900)               # the summed figure is real (~800) - and it is the
-        self.assertEqual(tot["tokens"], 1500 + 2500)     #  engine total's own, labelled, peak (recorded as the
-        #  reads first pass the 5 s window, k=5: the equal-rate beats after it never top their own sum)
+        self.assertEqual(tot["tokens"], 800)             #  engine total's own, labelled, peak: what the two
+        #  reads finished together in one sampled second (300 + 500)
 
 
 if __name__ == "__main__":

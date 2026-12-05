@@ -1310,40 +1310,74 @@ class PromptProgressStream(unittest.TestCase):
 
 
 class LiveRateBursts(unittest.TestCase):
-    """With drafting the tokens come in bursts (a step's accepted drafts at once, 1 to 4 of them): the live rate must
-    cover its whole RATE_WINDOW_S, not the last few bursts, or it swings far around the true rate (a CLI dashboard
-    read 30-80 tok/s while the engine decoded a steady ~40)."""
+    """With drafting the tokens come in bursts (a step's accepted drafts at once, 1 to 4 of them).  PLAN-f8: the live
+    rate is a per-second sample of the tokens actually emitted (the telemetry polls once a second) - near the true
+    rate on a steady answer, 0 in a second with none, and a burst counts in the second it came."""
+
+    def run_tokens(self, svc, events, until, poll=1.0, t0=1000.0):
+        """Feed (time, stat, n) token counts through Service._note on a mocked clock, polling _tok_s every `poll`
+        seconds as the telemetry does; returns [(time, rate)]."""
+        import serve.server as srv
+        orig, out, now = srv.time.time, [], [t0]
+        srv.time.time = lambda: now[0]
+        try:
+            t_poll, i = t0 + poll, 0
+            while t_poll <= until + 1e-9:
+                while i < len(events) and events[i][0] <= t_poll:
+                    now[0] = events[i][0]
+                    svc._note(events[i][2], [], events[i][1])
+                    i += 1
+                now[0] = t_poll
+                out.append((t_poll, svc._tok_s()))
+                t_poll += poll
+        finally:
+            srv.time.time = orig
+        return out
+
+    def svc(self):
+        tok = ByteTokenizer()
+        s = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        s.status.update(busy=True)
+        return s
 
     def test_bursty_tokens_read_near_the_true_rate(self):
         import random
-        import serve.server as srv
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc, st = self.svc(), RequestStat()
         rnd = random.Random(7)
-        t, n, samples = 1000.0, 0, []
+        t, n, ev = 1000.0, 0, []
         while t < 1012.0:                           # 12 s of steps 50-100 ms apart, 1-4 tokens each: ~40 tok/s
             t += rnd.uniform(0.05, 0.10)
-            for _ in range(rnd.choice((1, 2, 3, 4))):
-                n += 1
-                samples.append((t, n))
-        true_rate = n / (t - 1000.0)
-        reads = []
-        for now in (1004.0, 1006.0, 1008.0, 1010.0, 1012.0):
-            svc.status.update(busy=True, generated=n)
-            st = RequestStat()
-            for t, k in samples:
-                if t <= now:
-                    st.note(t, k)
-            svc.current_requests = {st}
-            orig = srv.time.time
-            srv.time.time = lambda: now
-            try:
-                reads.append(svc._tok_s())
-            finally:
-                srv.time.time = orig
-        for r in reads:
-            self.assertLess(abs(r - true_rate) / true_rate, 0.15, (reads, true_rate))
+            n += rnd.choice((1, 2, 3, 4))
+            ev.append((t, st, n))
+        for tt, r in self.run_tokens(svc, ev, 1012.0)[2:]:   # each second (past the anchoring one): its own tokens
+            want = max([k for te, _s, k in ev if te <= tt] or [0]) - max([k for te, _s, k in ev if te <= tt - 1] or [0])
+            self.assertAlmostEqual(r, want, delta=0.01, msg=f"{tt}: {r} vs {want}")
 
+    def test_concurrent_requests_do_not_mix_their_counts(self):
+        """Two answers decoding at once, each at 40 tok/s, one 800 tokens in and one just started: the live rate is
+        their sum (~80), not the difference of their counts over a fraction of a second (~1600)."""
+        svc, a, b = self.svc(), RequestStat(), RequestStat()
+        ev = []
+        for i in range(400):                        # 10 s, the two requests' tokens interleaved
+            t = 1000.0 + i * 0.025
+            ev.append((t, a, 800 + i))
+            if t >= 1008.0:                         # the second one starts 8 s in
+                ev.append((t, b, 1 + int((t - 1008.0) * 40)))
+        out = dict(self.run_tokens(svc, ev, 1010.0))
+        self.assertLess(abs(out[1010.0] - 80.0), 8.0, out)
+        self.assertLess(abs(out[1005.0] - 40.0), 4.0, out)
+
+    def test_a_burst_after_a_quiet_stretch_is_not_read_as_its_size_over_an_instant(self):
+        """40 tok/s for 3 s, 10 s of nothing, 300 tokens at once: the quiet seconds sample 0 (never a frozen 40),
+        and the burst counts as what it is - 300 tokens in its second, never 300 / 0.3 s = 1000."""
+        svc, st = self.svc(), RequestStat()
+        ev = [(1000.0 + i * 0.025, st, i + 1) for i in range(120)]
+        ev += [(1013.0, st, 420), (1013.3, st, 421)]
+        out = dict(self.run_tokens(svc, ev, 1014.0))
+        self.assertAlmostEqual(out[1002.0], 40.0, delta=2.0)
+        for k in range(1005, 1013):
+            self.assertEqual(out[float(k)], 0.0, out)
+        self.assertEqual((out[1013.0], out[1014.0]), (300.0, 1.0), out)
 
     def read_at(self, svc, now):
         import serve.server as srv
@@ -1353,42 +1387,6 @@ class LiveRateBursts(unittest.TestCase):
             return svc._tok_s()
         finally:
             srv.time.time = orig
-
-    def test_concurrent_requests_do_not_mix_their_counts(self):
-        """Two answers decoding at once (READY multi=<n>), each at 40 tok/s, one 800 tokens in and one just started:
-        the live rate is their sum (~80), not the difference of their counts over a fraction of a second (~1600)."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.status.update(busy=True)
-        import serve.server as srv
-        orig, a, b = srv.time.time, RequestStat(), RequestStat()
-        try:
-            for i in range(400):                    # 10 s, the two requests' tokens interleaved
-                t = 1000.0 + i * 0.025
-                srv.time.time = lambda t=t: t
-                svc._note(800 + i, [], a)
-                if t >= 1008.0:                     # the second one starts 8 s in
-                    svc._note(1 + int((t - 1008.0) * 40), [], b)
-        finally:
-            srv.time.time = orig
-        r = self.read_at(svc, 1010.0)
-        self.assertLess(abs(r - 80.0), 8.0, r)
-
-    def test_a_burst_after_a_quiet_stretch_is_not_read_as_its_size_over_an_instant(self):
-        """40 tok/s for 3 s, 10 s of nothing, 300 tokens at once, one more 0.3 s later: ~29 tok/s over the 10.3 s the
-        301 tokens took, not 300 / 0.3 s = 1000."""
-        tok = ByteTokenizer()
-        svc = Service(MockEngine(tok, "x", max_context=CTX), tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
-        svc.status.update(busy=True)
-        samples = [(1000.0 + i * 0.025, i + 1) for i in range(120)]
-        samples += [(1013.0, 121 + i) for i in range(300)] + [(1013.3, 421)]
-        st = RequestStat()
-        for t, k in samples:
-            st.note(t, k)
-        svc.current_requests = {st}
-        r = self.read_at(svc, 1013.3)
-        self.assertLess(r, 40.0, r)
-        self.assertGreater(r, 20.0, r)
 
     def test_writing_counts_only_the_requests_past_their_prompt(self):
         """live.writing: of the active requests, those writing (the ones the decode total adds up), not one still
@@ -1415,13 +1413,13 @@ class ConversationView(unittest.TestCase):
         import serve.server as srv
         r = srv.RequestStat()
         self.assertEqual(r.view(100.0)["state"], "waiting")
-        r.started, r.prompt_tokens, r.progress, r.prefill_tok_s = 90.0, 5000, (2048, 5000, 0, 1.0), 400.0
+        r.started, r.prompt_tokens, r.progress = 90.0, 5000, (2048, 5000, 0, 1.0)
+        r.read_rate_1s = 400.0                          # (PLAN-f8: the row's read figure is the per-second sample)
         v = r.view(100.0)
         self.assertEqual((v["state"], v["prompt_read"], v["prompt_total"], v["prefill_tok_s"], v["elapsed_s"]),
                          ("reading", 2048, 5000, 400.0, 10.0))
         r.first_token, r.generated = 101.0, 30
-        r.note(101.0, 0)
-        r.note(103.0, 30)
+        r.write_rate_1s = 30.0
         v = r.view(103.0)
         self.assertEqual((v["state"], v["generated"], v["prefill_tok_s"]), ("writing", 30, None))
         self.assertGreater(v["tok_s"], 0)
@@ -1695,7 +1693,11 @@ class MayaOwnReadFields(unittest.TestCase):
             self.assertEqual(stat.read_pos, 3154)                         # only the read's own tokens
             self.assertEqual(svc._read_counted(stat), 3154)
             self.assertEqual((stat.read_eng_n, stat.read_eng_ms), (3154, 7900.0))   # its own pair
-            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154 / 7.9)
+            # PLAN-f8: the live rate is the per-second sample of the tokens that landed - the engine pair is
+            # the row's figure when the read closes, not the live one
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 3154.0)
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 3154), 3154.0)
 
     def test_maya_ling_prints_the_pair_on_every_pp_line(self):
         """L9 (the parity item, as i3 pinned Inkling): maya-ling appends new_read=/read_ms= to both PP shapes -
