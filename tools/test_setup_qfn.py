@@ -1794,7 +1794,7 @@ class SessionSaves(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             cfg = written_cfg(Path(t), args(session_saves="evict"))
             self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "0")
-            self.assertNotIn("--session-dir-gib", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
 
     def test_off_writes_the_engine_s_off(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1802,6 +1802,7 @@ class SessionSaves(unittest.TestCase):
             a = cfg["args"]
             self.assertIn("--session-dir-gib", a)
             self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+            self.assertEqual(a.count("--session-dir-gib"), 1)   # (no auto beside it: flag_value reads the first)
             self.assertIn("--session-dir", a)             # (the folder stays named; the engine does not open it)
             self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
 
@@ -1811,13 +1812,13 @@ class SessionSaves(unittest.TestCase):
             cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
             self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
             self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")
-            self.assertNotIn("--session-dir-gib", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
 
     def test_without_the_flag_nothing_of_it_is_written(self):
         with tempfile.TemporaryDirectory() as t:
             cfg = written_cfg(Path(t), args())
             self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
-            self.assertNotIn("--session-dir-gib", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
 
     def test_off_stays_off_on_a_re_setup_without_the_flag(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1825,8 +1826,9 @@ class SessionSaves(unittest.TestCase):
             cfg = written_cfg(Path(t), args(), old=prev)
             a = cfg["args"]
             self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+            self.assertEqual(a.count("--session-dir-gib"), 1)   # (no auto beside it: flag_value reads the first)
             cfg = written_cfg(Path(t), args(session_saves="on"), old=prev)
-            self.assertNotIn("--session-dir-gib", cfg["args"])
+            self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
 
     def test_the_command_line_env_still_wins(self):
         with tempfile.TemporaryDirectory() as t:

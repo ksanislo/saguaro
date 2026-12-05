@@ -5257,6 +5257,18 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
     return kept
 
 
+def drop_flag(args: list, flag: str) -> list:
+    """`args` without every `flag` and the value after it."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
+
+
 def flag_value(args: list, flag: str):
     """The value after `flag` in an argument list, or None."""
     return args[args.index(flag) + 1] if flag in args[:-1] else None
@@ -10236,8 +10248,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
-    if saves == "off":
-        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
+        args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
@@ -10857,8 +10869,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
     saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
-    if saves == "off":
-        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
+        args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),

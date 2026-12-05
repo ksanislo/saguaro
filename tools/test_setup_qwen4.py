@@ -764,15 +764,16 @@ class Setup(unittest.TestCase):
         off as --session-dir-gib 0 in the args beside --session-dir, and neither of them without the flag."""
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, session_saves="evict")
         self.assertEqual(cfg["env"]["SAGUARO_TURN_SAVE"], "0")
-        self.assertNotIn("--session-dir-gib", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, session_saves="off")
         a = cfg["args"]
         self.assertIn("--session-dir", a)                                 # (the folder stays named; the engine does not open it)
         self.assertEqual(a[a.index("--session-dir-gib") + 1], "0")
+        self.assertEqual(a.count("--session-dir-gib"), 1)   # (no auto beside it: flag_value reads the first)
         self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
-        self.assertNotIn("--session-dir-gib", cfg["args"])
+        self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
 
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
