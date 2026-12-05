@@ -99,6 +99,7 @@ SessionDir::Options opts(const fs::path& d, const SessionFileIdentity& id, int s
     o.id = id;
     o.write_delay = std::chrono::milliseconds(0);
     o.min_free_bytes = 0;
+    o.keep_free_bytes = 0;   // (the scenarios hold on any test box's disk; the reserve has its own below)
     o.append = false;   // (these scenarios are about the folder, on v1/v2 files; the appending files have their own below)
     if (std::getenv("SESSION_DIR_TEST_LOG")) o.log = [](const std::string& m) { std::fprintf(stderr, "  [dir] %s\n", m.c_str()); };
     for (int k = 0; k < stages; ++k) o.limits.stages.emplace_back();
@@ -731,6 +732,93 @@ int main() {
             check(folder_bytes(d6) <= capped.max_bytes, "live: the cap holds");
         }
         fs::remove_all(d6);
+    }
+    // the free-disk floor: the cap is held under the folder + the disk's free space less 16 GB kept free
+    {
+        const uint64_t G = 1000000000ull, GiB = 1ull << 30;
+        // live 12-04: 1.9 TB disk, 4 GB free, 127 GB in the folder - the set 64 GiB cap is the smaller
+        const SessionDirCap live = session_dir_cap(64 * GiB, true, 4 * G, 1900 * G, 127 * G);
+        check(live.keep == 16 * G && live.bytes == 64 * GiB, "floor: the set cap while the disk allows it");
+        const SessionDirCap tight = session_dir_cap(64 * GiB, true, 4 * G, 1900 * G, 40 * G);
+        check(tight.bytes == 4 * G + 40 * G - 16 * G && tight.why().find("under --session-dir-gib") != std::string::npos,
+              "floor: a full disk shrinks the cap to folder + free - 16 GB");
+        const SessionDirCap aut = session_dir_cap(0, true, 185 * G, 1900 * G, 75 * G);
+        check(aut.bytes == 185 * G + 75 * G - 16 * G, "floor: auto is the disk's");
+        const SessionDirCap nr = session_dir_cap(64 * GiB, true, 4 * G, 1900 * G, 40 * G, 0);
+        check(nr.keep == 0 && nr.bytes == 44 * G, "floor: --session-dir-no-reserve keeps nothing free");
+        const SessionDirCap nr2 = session_dir_cap(64 * GiB, true, 500 * G, 1900 * G, 40 * G, 0);
+        check(nr2.bytes == 64 * GiB, "floor: --session-dir-no-reserve still holds the set cap");
+        const SessionDirCap full = session_dir_cap(64 * GiB, true, 2 * G, 100 * G, 10 * G);
+        check(full.bytes == 0, "floor: a disk under the reserve keeps nothing in the folder");
+        const SessionDirCap nd = session_dir_cap(0, false, 0, 0, 0);
+        check(nd.bytes == 64 * GiB && !nd.why().empty(), "floor: without the disk's figures, 64 GiB");
+        check(aut.why().find("free on disk") != std::string::npos, "floor: the log says what it came from");
+
+        // through the folder: the disk fills up beside it, the cap shrinks and the least recently used go
+        const fs::path d7 = fs::temp_directory_path() / ("strata-sessiondir-floor-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d7);
+        // the disk as the folder sees it: `room` bytes for the folder and what is free beside it (the folder's writes
+        // take from the free space, its deletions give back)
+        std::atomic<uint64_t> room{1000 * G};
+        std::vector<std::string> said;
+        std::mutex said_mu;
+        SessionDir::Options fo = opts(d7, id);
+        fo.disk_space = [&](uint64_t& f, uint64_t& t) {
+            const uint64_t in = folder_bytes(d7);
+            f = room.load() > in ? room.load() - in : 0;
+            t = 2000 * G;
+            return true;
+        };
+        fo.keep_free_bytes = 0;   // (the scenario in plain bytes; the 16 GB rule itself is above)
+        fo.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
+        auto heard = [&](const char* w) {
+            std::lock_guard<std::mutex> g(said_mu);
+            for (const auto& m : said) if (m.find(w) != std::string::npos) return true;
+            return false;
+        };
+        {
+            SessionDir sd(fo);
+            sd.open();
+            check(heard("cap 68.7 GB = --session-dir-gib"), "floor: the effective cap is said at the start");
+            for (int k = 0; k < 4; ++k) {
+                sd.write(std::make_shared<SavedConversation>(conv(tokens(800000 + 10000 * k, 3000), uint8_t(30 + k))));
+                sd.flush();
+            }
+            check(sd.files() == 4 && sd.cap_bytes() == 64 * GiB, "floor: four files, the set cap");
+            const uint64_t four = folder_bytes(d7);
+            // the disk fills: what is left beside the folder is under one file's worth
+            room = four + four / 8;
+            sd.write(std::make_shared<SavedConversation>(conv(tokens(900000, 3000), 40)));
+            sd.flush();
+            check(sd.cap_bytes() == four + four / 8 && folder_bytes(d7) <= sd.cap_bytes() && sd.files() == 4,
+                  "floor: a full disk shrinks the cap; the least recently used goes for the new file");
+            check(heard("(under --session-dir-gib)"), "floor: the moved cap is said");
+        }
+        {   // the 16 GB reserve: the disk has 2 GB free beside the folder - the saves give way to it
+            SessionDir::Options keep = fo;
+            keep.keep_free_bytes = kDirKeepFree;
+            room = folder_bytes(d7) + 2 * G;
+            SessionDir sd(keep);
+            sd.open();
+            check(sd.cap_bytes() == 0 && sd.files() == 0, "floor: under the reserve, the folder empties");
+            sd.write(std::make_shared<SavedConversation>(conv(tokens(910000, 3000), 41)));
+            sd.flush();
+            check(sd.files() == 0, "floor: and a write is skipped");
+            room = 17 * G;   // space freed elsewhere: re-read at the next write
+            sd.write(std::make_shared<SavedConversation>(conv(tokens(910000, 3000), 41)));
+            sd.flush();
+            check(sd.files() == 1 && sd.cap_bytes() == 1 * G, "floor: freed space is used again");
+        }
+        {   // --session-dir-no-reserve: the same disk, the whole of it for the saves
+            SessionDir::Options nr = fo;
+            nr.keep_free_bytes = 0;
+            room = 2 * G;
+            SessionDir sd(nr);
+            sd.open();
+            check(sd.cap_bytes() == 2 * G && sd.files() == 1, "floor: --session-dir-no-reserve keeps the files");
+        }
+        fs::remove_all(d7);
     }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);

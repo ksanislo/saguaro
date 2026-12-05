@@ -40,6 +40,18 @@ struct SessionTurnJob {
     std::string label;                      // "main", "slot 3"
 };
 
+// The folder's size cap as it stands now: the cap set (--session-dir-gib; 0: none) held under what the disk can give -
+// the folder's own bytes plus the disk's free space, less `keep` bytes kept free (kDirKeepFree; --session-dir-no-reserve:
+// 0): a disk with less free than that keeps nothing in the folder.  Without the disk's figures: the cap set, or 64 GiB.
+struct SessionDirCap {
+    uint64_t bytes = 0, fixed = 0, free = 0, total = 0, folder = 0, keep = 0;
+    bool disk = false;
+    std::string why() const;   // the log's "cap" line
+};
+constexpr uint64_t kDirKeepFree = 16000000000ull;   // what the disk keeps free by default (16 GB)
+SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes,
+                              uint64_t folder_bytes, uint64_t keep_bytes = kDirKeepFree);
+
 class SessionDir {
 public:
     struct Options {
@@ -48,13 +60,17 @@ public:
         // SAGUARO_YARN_ELASTIC: the identity of a conversation at the YaRN level (config 0: none); its files read as such
         SessionFileIdentity id_yarn;
         SessionReadLimits limits;              // this runtime's bounds (its stages included); admit = RAM preflight
-        // the least recently used files go first when the folder is over max_bytes (or, a safety net, max_files) - and
+        // the least recently used files go first when the folder is over its cap (or, a safety net, max_files) - and
         // before a write that would cross it; a file not written or resumed for max_age goes in any case.  The cap is
-        // on the folder's real size on disk (every file in it, allocated blocks).  Never a file being read or written,
-        // nor one a live conversation's turn saves go to (a SessionTurnTrack still held): a write that would not fit
-        // without them is refused.
+        // on the folder's real size on disk (every file in it, allocated blocks): session_dir_cap(max_bytes, the disk's
+        // free space, keep_free_bytes), re-read at each write.  Never a file being read or written, nor one a live
+        // conversation's turn saves go to (a SessionTurnTrack still held): a write that would not fit without them
+        // is refused.
         size_t max_files = 64;
-        uint64_t max_bytes = 64ull << 30;
+        uint64_t max_bytes = 64ull << 30;      // 0: the disk alone decides
+        uint64_t keep_free_bytes = kDirKeepFree;
+        // the disk's free and total bytes (tests); unset: the folder's file system
+        std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
         std::chrono::hours max_age{24 * 7};
         uint64_t preload_bytes = 0;            // the background preload stops before this many bytes (0: no preload)
         size_t preload_files = 0;

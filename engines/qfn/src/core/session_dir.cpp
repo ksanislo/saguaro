@@ -75,6 +75,40 @@ std::string random_name(const char* ext = ".session") {
 
 } // namespace
 
+std::string SessionDirCap::why() const {
+    char b[360];
+    const double G = 1e9;
+    if (!disk)
+        std::snprintf(b, sizeof b, "%.1f GB (%s; the disk's free space unknown)", (double) bytes / G,
+                      fixed ? "--session-dir-gib" : "the default");
+    else
+        std::snprintf(b, sizeof b, "%.1f GB = %s%.1f GB free on disk + %.1f GB in the folder - %.1f GB kept free "
+                      "(%s; %.1f GB disk)%s", (double) bytes / G, fixed && bytes == fixed ? "--session-dir-gib; disk: " : "",
+                      (double) free / G, (double) folder / G, (double) keep / G,
+                      keep ? "the reserve" : "--session-dir-no-reserve", (double) total / G,
+                      fixed && bytes < fixed ? " (under --session-dir-gib)" : "");
+    return b;
+}
+
+SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t free_bytes, uint64_t total_bytes,
+                              uint64_t folder_bytes, uint64_t keep_bytes) {
+    SessionDirCap c;
+    c.fixed = fixed_bytes;
+    c.disk = have_disk;
+    c.free = free_bytes;
+    c.total = total_bytes;
+    c.folder = folder_bytes;
+    if (!have_disk) {
+        c.bytes = fixed_bytes ? fixed_bytes : 64ull << 30;
+        return c;
+    }
+    c.keep = keep_bytes;
+    const uint64_t room = free_bytes + folder_bytes;
+    const uint64_t disk = room > c.keep ? room - c.keep : 0;   // (keep 0: the whole disk may fill)
+    c.bytes = fixed_bytes ? std::min(fixed_bytes, disk) : disk;
+    return c;
+}
+
 SessionDir::SessionDir(Options o) : o_(std::move(o)) {}
 
 SessionDir::~SessionDir() {
@@ -889,8 +923,25 @@ SessionDir::Usage SessionDir::usage_locked() const {
     return u;
 }
 
-uint64_t SessionDir::cap_locked(uint64_t) {
-    cap_bytes_ = o_.max_bytes;
+uint64_t SessionDir::cap_locked(uint64_t folder) {
+    uint64_t free = 0, total = 0;
+    bool have = false;
+    if (o_.disk_space) {
+        have = o_.disk_space(free, total);
+    } else {
+        std::error_code ec;
+        const fs::space_info si = fs::space(o_.dir, ec);
+        have = !ec && si.capacity != (uintmax_t) -1 && si.available != (uintmax_t) -1;
+        free = (uint64_t) si.available;
+        total = (uint64_t) si.capacity;
+    }
+    const SessionDirCap c = session_dir_cap(o_.max_bytes, have, free, total, folder, o_.keep_free_bytes);
+    // said at the start, and when it moves by more than 1 GB
+    if (!cap_said_ || (cap_bytes_ > c.bytes ? cap_bytes_ - c.bytes : c.bytes - cap_bytes_) > 1000000000ull) {
+        say("cap " + c.why());
+        cap_said_ = true;
+    }
+    cap_bytes_ = c.bytes;
     return cap_bytes_;
 }
 

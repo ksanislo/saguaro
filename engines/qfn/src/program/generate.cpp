@@ -861,7 +861,8 @@ struct Options {
     int prompt_cache = 6;
     int64_t conversation_cache_mib = -1; // host RAM for independent conversations; -1: not given, --serve sizes it from the free RAM (#3493), 0: off
     std::string session_dir;            // --session-dir: parked conversations persisted, one file each (session_dir.hpp)
-    int64_t session_dir_files = 64, session_dir_gib = 64, session_dir_days = 7;
+    int64_t session_dir_files = 64, session_dir_gib = 64, session_dir_days = 7;   // session_dir_gib 0: auto (the disk decides)
+    bool session_dir_no_reserve = false;   // --session-dir-no-reserve: the cap keeps nothing free on the disk (16 GB by default)
     double session_dir_delay_s = -1.0;   // not given: 2 s with appending session files, else 30
     double session_dir_exit_s = 10.0;    // --session-dir-exit-s: the whole exit-time save gets this long (P125d);
                                          // past it the rest is skipped: the conversations stay saved from their last turn
@@ -1053,8 +1054,14 @@ void usage() {
                  "                       back when a request continues one (only the headers and token ids are read\n"
                  "                       at the start); --session-dir-preload MIB also reads files in the background\n"
                  "                       after the start, newest first, up to MIB (default 0 = lazy only).\n"
-                 "                       The least recently used files (written or resumed) go first when the folder\n"
-                 "                       is over --session-dir-gib G (64) or --session-dir-files N (64); a file unused\n"
+                 "                       The least recently used files (written or resumed) go first - before a write\n"
+                 "                       that would cross it - when the folder (its size on disk, every file in it) is\n"
+                 "                       over its cap: --session-dir-gib G (64; auto: no set size), held under the\n"
+                 "                       folder + the disk's free space less 16 GB kept free (--session-dir-no-reserve:\n"
+                 "                       none, for a disk given over to saves), re-read at each write; or over\n"
+                 "                       --session-dir-files N (64).  A conversation being read or written, or one a\n"
+                 "                       place still holds, never goes: a write that does not fit without it is skipped.\n"
+                 "                       A file unused\n"
                   "                       for --session-dir-days D (7) goes in any case.  The exit-time save gets\n"
                   "                       --session-dir-exit-s S (10): past it the rest is skipped and the queued\n"
                   "                       writes dropped - what is on disk stays what the last turn left, and the\n"
@@ -3264,7 +3271,11 @@ int main(int argc, char** argv) {
         else if (a == "--prompt-cache-spread") o.prompt_cache_spread = true;
         else if (a == "--session-dir") o.session_dir = next("--session-dir");
         else if (a == "--session-dir-files") o.session_dir_files = std::max(1LL, std::atoll(next("--session-dir-files")));
-        else if (a == "--session-dir-gib") o.session_dir_gib = std::max(1LL, std::atoll(next("--session-dir-gib")));
+        else if (a == "--session-dir-gib") {
+            const std::string v = next("--session-dir-gib");
+            o.session_dir_gib = v == "auto" ? 0 : std::max(1LL, std::atoll(v.c_str()));
+        }
+        else if (a == "--session-dir-no-reserve") o.session_dir_no_reserve = true;
         else if (a == "--session-dir-days") o.session_dir_days = std::max(1LL, std::atoll(next("--session-dir-days")));
         else if (a == "--session-dir-delay") o.session_dir_delay_s = std::max(0.0, std::atof(next("--session-dir-delay")));
         else if (a == "--session-dir-exit-s") o.session_dir_exit_s = std::max(0.0, std::atof(next("--session-dir-exit-s")));
@@ -16982,7 +16993,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 };
                 so.dir = o.session_dir;
                 so.max_files = (size_t) o.session_dir_files;
-                so.max_bytes = (uint64_t) o.session_dir_gib << 30;
+                so.max_bytes = (uint64_t) o.session_dir_gib << 30;   // (0: auto) - held under the disk's free space less
+                so.keep_free_bytes = o.session_dir_no_reserve ? 0 : strata::core::kDirKeepFree;   // 16 GB kept free
                 so.max_age = std::chrono::hours(24 * o.session_dir_days);
                 // the background preload (opt-in): never more than the cache's budget
                 so.preload_bytes = (uint64_t) std::min(o.session_dir_preload_mib, o.conversation_cache_mib) << 20;

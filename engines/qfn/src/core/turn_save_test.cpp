@@ -103,6 +103,7 @@ int main() {
     so.dir = dir.string();
     so.id = id;
     so.min_free_bytes = 0;
+    so.keep_free_bytes = 0;   // (any test box's disk)
     so.write_delay = std::chrono::milliseconds(600000);
     so.log_format.chunk_bytes = 4096;
     so.log = [&](const std::string& m) { std::lock_guard<std::mutex> g(said_mu); said.push_back(m); };
