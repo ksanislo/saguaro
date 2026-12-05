@@ -42,7 +42,8 @@ setup leaves it out.
 
 A config from before 1.3.0 that runs the earlier Mac engine (`saguaro-qwen4-metal`) is set up again on
 `saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 beta config that names
-`build-metal/qfn-qwen4/saguaro-qfn-qwen4` is pointed at `build-metal/qfn/saguaro-qfn`.
+`build-metal/qfn-qwen4/saguaro-qfn-qwen4` is pointed at `build-metal/qfn/saguaro-qfn` (on NVIDIA and AMD likewise:
+`build/qfn-qwen4` and `build-hip/qfn-qwen4` become `build/qfn` and `build-hip/qfn`).
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the

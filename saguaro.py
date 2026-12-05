@@ -761,10 +761,7 @@ MM3_GGUF_MIN_CC = 70                               # (maya-mm3's own gate: Volta
 # as "qfn" too).
 QFN = Q.QFN_SHOWN                                  # "Qwen3.8-Flash-Next" (its id for --model; the model folder's prefix)
 QFN_SHOWN = f"{Q.QFN_SHOWN} ({Q.QFN_ENGINE})"
-QFN_TARGET = "saguaro-qfn"
-# path B on NVIDIA and AMD: the same engine compiled for Qwen4-35B-A3B's sizes (-DSAGUARO_GEO_QWEN4=ON), <build>/qfn-qwen4
-# (the Mac's saguaro-qfn reads the sizes from the GGUF and runs both models)
-QFN_QWEN4_TARGET = "saguaro-qfn-qwen4"
+QFN_TARGET = "saguaro-qfn"   # (Qwen3.8-Flash-Next and Qwen4-35B-A3B on every backend: it reads the sizes from the GGUF)
 QFN_MANIFEST = ROOT / "tools" / "qfn" / "download.json"
 QFN_PACK_TOOLS = ("engines/qfn/tools/iq_pack.py", "engines/qfn/tools/strata_tokenizer.py",
                   "engines/qfn/tools/gguf_reader.py")
@@ -881,7 +878,7 @@ def exe_for_target(target: str) -> Path:
     backend (cuda/hip) is known: HIP's engines live in build-hip, so this is what makes the build's "engine compiled"
     line and a config's "exe" name the file the compiler really wrote."""
     return {"maya": EXE, "maya-ds4": DS4_EXE, "maya-mm3": MM3_EXE, HY4_TARGET: HY4_EXE, IK2_TARGET: IK2_EXE,
-            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe(), QFN_QWEN4_TARGET: qfn_qwen4_exe()}[target]
+            LING_TARGET: LING_EXE, QFN_TARGET: qfn_exe()}[target]
 
 
 def family_target(family: str) -> str:
@@ -896,9 +893,6 @@ def qfn_exe() -> Path:
     return BUILD / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn")
 
 
-def qfn_qwen4_exe() -> Path:
-    """saguaro-qfn-qwen4: QFN's engine compiled for Qwen4-35B-A3B (path B), in its own folder beside <build>/qfn."""
-    return BUILD / "qfn-qwen4" / ("saguaro-qfn-qwen4.exe" if WIN else "saguaro-qfn-qwen4")
 GLM_ARCHS = ("glm5-next", "glm5next")             # llama.cpp's spelling and unsloth's
 # the expert profile setup passes to every GLM config (tools/make_profile.py --glm):
 # its ranking of every (layer, expert) pair decides each layer's VRAM slots and which experts start there
@@ -2859,7 +2853,7 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
              "-DMAYA_ENABLE_CUDA=ON", f"-DCMAKE_CUDA_ARCHITECTURES={cuda_archs}",
              "-DMAYA_NATIVE_EXPERTS=ON", "-DMAYA_BUILD_TESTS=OFF",
              f"-DCMAKE_CUDA_COMPILER={nvcc}", *toolkit_root_defs(nvcc), f"-DMAYA_GGML_DIR={llama}"]
-    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project: <build>/qfn[-qwen4])
+    if target == QFN_TARGET:                       # (engines/qfn by the top project: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
         floor = qfn_isa_floor(archs, isa_floor)
         if floor:                                    # (issue #1: an older CPU names its floor; CMakeLists passes
@@ -3148,7 +3142,7 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
              f"-DCMAKE_HIP_ARCHITECTURES={';'.join(pc['archs'])}",
              f"-DCMAKE_HIP_COMPILER={clang.as_posix()}", f"-DCMAKE_PREFIX_PATH={root.as_posix()}",
              f"-DMAYA_GGML_DIR={llama.as_posix()}"]
-    if target in (QFN_TARGET, QFN_QWEN4_TARGET):   # (engines/qfn by the top project for these archs: <build>/qfn[-qwen4])
+    if target == QFN_TARGET:                       # (engines/qfn by the top project for these archs: <build>/qfn)
         conf += ["-DSAGUARO_QFN=ON", f"-DSAGUARO_QFN_GGML_DIR={llama.as_posix()}"]
     if not WIN and root == Path("/usr"):   # a distribution's ROCm: CMake's HIP check looks for hip-lang under this root
         conf.append(f"-DCMAKE_HIP_COMPILER_ROCM_ROOT={root.as_posix()}")
@@ -3337,7 +3331,7 @@ def refresh_engine(cfg: dict) -> None:
     meta = read_json(STAMP)
     own = {DS4_EXE.resolve(): "maya-ds4", MM3_EXE.resolve(): "maya-mm3", HY4_EXE.resolve(): HY4_TARGET,
            IK2_EXE.resolve(): IK2_TARGET, LING_EXE.resolve(): LING_TARGET, qfn_exe().resolve(): QFN_TARGET,
-           qfn_qwen4_exe().resolve(): QFN_QWEN4_TARGET, EXE.resolve(): "maya"}
+           EXE.resolve(): "maya"}
     target = own.get(exe, "maya")
     if not meta or exe not in own:
         return
@@ -5664,7 +5658,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     cyber = migrate_cyber_frost(cfg)                   # (CYBER-FROST moved to saguaro-qfn: its old-engine config)
     moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
     reader = migrate_qwen4_mac_vision(cfg)             # (the Mac's vision-qfn moved to build-vision-qfn)
-    one = migrate_qwen4_mac_engine(cfg)                # (Qwen4 on a Mac: saguaro-qfn-qwen4 became saguaro-qfn)
+    one = migrate_qwen4_engine(cfg)                    # (Qwen4: saguaro-qfn-qwen4 became saguaro-qfn)
     if renamed or old_env or cyber or moved or reader or one:
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     if moved:
@@ -10140,9 +10134,9 @@ def pci_numa(g: dict) -> int | None:
 
 
 def qwen4_engine_path(m: str, files: list, exe: Path | None = None) -> dict:
-    """exe --print-path of the GGUF (default saguaro-qfn-qwen4; on a Mac saguaro-qfn): the engine's own word on its
-    path, which must be "compiled"; else the setup stops with its reason."""
-    exe = exe or qfn_qwen4_exe()
+    """exe --print-path of the GGUF (default saguaro-qfn): the engine's own word on its path, which must be
+    "compiled"; else the setup stops with its reason."""
+    exe = exe or qfn_exe()
     info = Q4F.print_path(exe, files[0])
     if info.get("path") != "compiled":
         fail(f"{exe.name} does not run {files[0].name} on its compiled path: "
@@ -10193,13 +10187,13 @@ def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, mmproj: Path | None = None, vexe: Path | None = None,
                        exe: Path | None = None, drafter: Path | None = None) -> Path:
-    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script: QFN's engine compiled for the model's sizes
-    (saguaro-qfn-qwen4) - QFN's pack, args and tuning keys, a layer split.  Pictures (vexe: the reader, mmproj here):
+    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script: QFN's engine (saguaro-qfn, which reads the
+    model's sizes from the GGUF) - QFN's pack, args and tuning keys, a layer split.  Pictures (vexe: the reader, mmproj here):
     the elastic reader, as Qwen3.8-Flash-Next's.
     drafter: the MTP source, --mtp <GGUF> (the file holding blk.40; QFN's drafter is built from it at load,
     its draft head over the first 65536 token ids)."""
     step(9, "the configuration and the start script")
-    exe = exe or qfn_qwen4_exe()
+    exe = exe or qfn_exe()
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
@@ -10305,7 +10299,6 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
            f"on {cvision['elastic_mib']} MiB the engine lends it" + (" (--vram-elastic)" if cvram_elastic else ""))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
-                        **({"qwen4_engine": QFN_QWEN4_TARGET} if exe == qfn_qwen4_exe() else {}),
                         **({"drafter": str(drafter)} if drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
@@ -10316,12 +10309,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     return cfg_path
 
 
-QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-qfn-qwen4 is compiled for)
+QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the Qwen4 sizes saguaro-qfn's kernels are compiled for)
 
 
 def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
-    """Qwen4-35B-A3B runs on QFN's own engine compiled for its sizes (saguaro-qfn-qwen4) on every card saguaro-qfn runs
-    on (NVIDIA, AMD) and on a Mac (QFN's Metal engine built the same way).  False (said why): the setup stops - no
+    """Qwen4-35B-A3B runs on QFN's own engine (saguaro-qfn, its kernels compiled for these sizes too) on every card
+    saguaro-qfn runs on (NVIDIA, AMD) and on a Mac.  False (said why): the setup stops - no
     other engine runs Qwen4 since 1.3.0."""
     be = pc.get("backend") or "cuda"
     why = ("it is built for NVIDIA, AMD and the Mac only" if be not in ("cuda", "hip", "metal") else
@@ -10331,7 +10324,7 @@ def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
     if why:
         say(f"QFN's compiled Qwen4 engine: {why}")
         return False
-    ok("QFN's compiled engine for Qwen4 (" + ("saguaro-qfn" if be == "metal" else "saguaro-qfn-qwen4") + ")")
+    ok("QFN's compiled engine for Qwen4 (saguaro-qfn)")
     return True
 
 
@@ -10367,7 +10360,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
     if not qwen4_compiled_wanted(pc, m):
-        fail(f"{Q4F.model(m)['name']} has no compiled build for this PC's cards (saguaro-qfn-qwen4)",
+        fail(f"{Q4F.model(m)['name']} has no compiled build for this PC's cards (saguaro-qfn)",
              "Qwen4-35B-A3B on NVIDIA (Pascal or newer), AMD or a Mac")
     ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], Q4F.max_cards(m))]
     rec = Q4F.default_context(m, ctx_cards, path="compiled", quant=q, ram_gb=ram)
@@ -10377,8 +10370,8 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     d = models / e["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
-    meta = build_step(a, pc, llama, QFN_QWEN4_TARGET)  # 4
-    exe = exe_for_target(QFN_QWEN4_TARGET)
+    meta = build_step(a, pc, llama, QFN_TARGET)        # 4
+    exe = exe_for_target(QFN_TARGET)
     if not exe.exists():
         fail(f"the engine was not built ({exe})", "the reason is in the build's messages above")
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
@@ -12608,11 +12601,11 @@ def migrate_qwen4_mac_vision(cfg: dict) -> bool:
     return changed
 
 
-def migrate_qwen4_mac_engine(cfg: dict) -> bool:
-    """A Mac config of Qwen4 on build-metal/qfn-qwen4/saguaro-qfn-qwen4 (1.3.0 betas): build-metal/qfn/saguaro-qfn,
-    which reads Qwen4-35B-A3B's sizes from the GGUF (compiled at the start when its stamp does not name it)."""
+def migrate_qwen4_engine(cfg: dict) -> bool:
+    """A config of Qwen4 on <build>/qfn-qwen4/saguaro-qfn-qwen4 (1.3.x, every backend): <build>/qfn/saguaro-qfn, which
+    reads Qwen4-35B-A3B's sizes from the GGUF (compiled at the start when its stamp does not name it)."""
     exe = Path(str(cfg.get("exe", "")))
-    if cfg.get("backend") != "metal" or exe.stem != "saguaro-qfn-qwen4":
+    if exe.stem != "saguaro-qfn-qwen4":
         return False
     cfg["exe"] = str(exe.parent.parent / "qfn" / ("saguaro-qfn" + exe.suffix))
     (cfg.get("installer") or {}).pop("qwen4_engine", None)

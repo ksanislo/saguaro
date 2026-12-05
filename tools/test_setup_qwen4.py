@@ -498,7 +498,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(maya.FAMILIES.index("qwen4"), maya.FAMILIES.index("qfn") + 1)
         self.assertEqual(maya.family_target("qwen4"), maya.QFN_TARGET)
         self.assertIn("qwen4", maya.PARALLEL_FAMILIES)
-        self.assertIsNone(maya.family_unavailable("qwen4", "metal"))   # (saguaro-qfn-qwen4)
+        self.assertIsNone(maya.family_unavailable("qwen4", "metal"))   # (saguaro-qfn)
         self.assertIsNotNone(maya.family_unavailable("hy4", "metal"))
         self.assertIsNone(maya.family_unavailable("qwen4", "cuda"))
         self.assertIn("pictures", maya.qwen4_about())
@@ -690,16 +690,17 @@ class Setup(unittest.TestCase):
             self.assertEqual(maya.qwen4_compiled_profile(pack, var), got)        # (kept: the engine's learned one)
 
     def test_compiled_engine_and_target(self):
-        exe = maya.exe_for_target(maya.QFN_QWEN4_TARGET)
-        self.assertEqual((exe.parent.name, exe.name.split(".")[0]), ("qfn-qwen4", "saguaro-qfn-qwen4"))
-        self.assertNotEqual(exe, maya.qfn_exe())
+        """One engine: Qwen4 builds and runs saguaro-qfn, the target and binary Qwen3.8-Flash-Next has."""
+        self.assertEqual(maya.family_target("qwen4"), maya.family_target("qfn"))
+        self.assertEqual(maya.exe_for_target(maya.family_target("qwen4")), maya.qfn_exe())
+        self.assertFalse(hasattr(maya, "QFN_QWEN4_TARGET") or hasattr(maya, "qfn_qwen4_exe"))
 
     def test_write_config_compiled_qwen4(self):
-        """Path B: Qwen4-35B-A3B on saguaro-qfn-qwen4 - QFN's compiled flags (pack + --native, expert cache, prompt
+        """Path B: Qwen4-35B-A3B on saguaro-qfn - QFN's compiled flags (pack + --native, expert cache, prompt
         path, int8 K/V), the Qwen4 sampling and arch, no drafter even with its file, no pictures."""
         _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1)
         a = cfg["args"]
-        self.assertTrue(cfg["exe"].endswith("saguaro-qfn-qwen4"))
+        self.assertEqual(Path(cfg["exe"]), maya.qfn_exe())
         self.assertEqual(a[a.index("--native") + 1], str(gguf))
         self.assertTrue(a[a.index("--pack") + 1].endswith("pack"))
         for flag in ("--expert-cache", "--prefill", "--kv-resident", "--session-dir", "--conversation-cache-mib"):
@@ -727,7 +728,7 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--vision", a)
         self.assertEqual(cfg["arch"], "qwen4exp")
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
-        self.assertEqual(cfg["installer"]["qwen4_engine"], maya.QFN_QWEN4_TARGET)
+        self.assertNotIn("qwen4_engine", cfg["installer"])
         self.assertEqual(cfg["installer"]["qwen4_model"], "35b-a3b")
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]),
                          Q.model_defaults({"installer": {"family": "qfn", "qwen4_model": "35b-a3b",
@@ -749,8 +750,8 @@ class Setup(unittest.TestCase):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
             maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])
-        self.assertEqual(pp.call_args[0][0], maya.qfn_qwen4_exe())
-        self.assertIn("saguaro-qfn-qwen4 does not run x.gguf", f.call_args[0][0])
+        self.assertEqual(pp.call_args[0][0], maya.qfn_exe())
+        self.assertIn("saguaro-qfn does not run x.gguf", f.call_args[0][0])
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "qwen4-35b-a3b"}), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])["path"], "compiled")
@@ -873,7 +874,7 @@ class PackPerQuant(unittest.TestCase):
     def start(self, pack, gguf, backend="cuda"):
         """server_command's file checks for a compiled Qwen4 config: True when they pass (stopped right after)."""
         root = self.d.parent
-        exe = root / ("saguaro-qfn" if backend == "metal" else "saguaro-qfn-qwen4")   # (the Mac's: the one saguaro-qfn)
+        exe = root / "saguaro-qfn"                    # (one engine for both models, every backend)
         exe.touch()
         cfg = {"exe": str(exe), "tokenizer": str(pack / "tokenizer"), "gpu": [0], "model_name": "Qwen4-35B-A3B",
                "backend": backend,
@@ -1217,7 +1218,7 @@ class Metal(unittest.TestCase):
             self.assertNotIn("--mtp", cfg["args"])
 
     def test_compiled_path_state_is_the_installs(self):
-        """Two installs on one models folder (production and its beta): saguaro-qfn-qwen4's sessions and expert profile
+        """Two installs on one models folder (production and its beta): Qwen4's sessions and expert profile
         go in each install's var/models/Qwen4-35B-A3B; the install whose config named <model>/var takes it over by a
         rename, the other starts empty - they never share a path."""
         with tempfile.TemporaryDirectory() as t:
@@ -1273,16 +1274,17 @@ class Metal(unittest.TestCase):
         self.assertEqual(conf[conf.index("-B") + 1], str(maya.BUILD / "qfn"))
         self.assertEqual(meta["targets"], [maya.QFN_TARGET])
 
-    def test_beta_engine_config_is_moved(self):
-        """A 1.3.0 beta Mac config on build-metal/qfn-qwen4/saguaro-qfn-qwen4: build-metal/qfn/saguaro-qfn after the
-        start's migration, the unread qwen4_engine key dropped; NVIDIA's saguaro-qfn-qwen4 stays."""
-        old = {"exe": "/i/build-metal/qfn-qwen4/saguaro-qfn-qwen4", "backend": "metal",
-               "installer": {"qwen4_engine": "saguaro-qfn-qwen4", "qwen4_quant": "ud-iq3_xxs"}}
-        self.assertTrue(maya.migrate_qwen4_mac_engine(old))
-        self.assertEqual(old["exe"], "/i/build-metal/qfn/saguaro-qfn")
-        self.assertNotIn("qwen4_engine", old["installer"])
-        self.assertFalse(maya.migrate_qwen4_mac_engine(old))
-        self.assertFalse(maya.migrate_qwen4_mac_engine({"exe": "/i/build/qfn-qwen4/saguaro-qfn-qwen4", "backend": "cuda"}))
+    def test_engine_config_is_moved(self):
+        """A 1.3.x config of Qwen4 on <build>/qfn-qwen4/saguaro-qfn-qwen4 (every backend): <build>/qfn/saguaro-qfn after
+        the start's migration, the unread qwen4_engine key dropped; once moved, nothing more to do."""
+        for build, be in (("build-metal", "metal"), ("build", "cuda"), ("build-hip", "hip")):
+            old = {"exe": f"/i/{build}/qfn-qwen4/saguaro-qfn-qwen4", "backend": be,
+                   "installer": {"qwen4_engine": "saguaro-qfn-qwen4", "qwen4_quant": "ud-iq3_xxs"}}
+            self.assertTrue(maya.migrate_qwen4_engine(old))
+            self.assertEqual(old["exe"], f"/i/{build}/qfn/saguaro-qfn")
+            self.assertNotIn("qwen4_engine", old["installer"])
+            self.assertFalse(maya.migrate_qwen4_engine(old))
+        self.assertFalse(maya.migrate_qwen4_engine({"exe": "/i/build/qfn/saguaro-qfn", "backend": "cuda"}))
 
 
 class DayOne(unittest.TestCase):

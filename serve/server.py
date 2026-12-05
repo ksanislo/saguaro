@@ -31,7 +31,7 @@ def engine_kind(cfg: dict) -> str | None:
     and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
     request at a time); None with no config.  The signal is the engine binary (only the batch driver's name ends
     in qfn), or the model: a Qwen4 config ("arch": "qwen4exp") speaks the batch protocol whatever its engine is called
-    (saguaro-qfn-qwen4 on NVIDIA and AMD)."""
+    (a 1.3.x config's saguaro-qfn-qwen4, before the start moves it to saguaro-qfn)."""
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]

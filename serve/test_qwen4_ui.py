@@ -36,7 +36,7 @@ class Naming(unittest.TestCase):
         self.assertIn("qfn", server.LOAD_MILESTONES)                   # (its engine's load lines)
 
     def test_qwen4_configs_take_the_batch_driver(self):
-        # the Mac's saguaro-qfn and NVIDIA's saguaro-qfn-qwen4 speak QFN's batch lines (the latter by its arch)
+        # saguaro-qfn and a 1.3.x config's saguaro-qfn-qwen4 speak QFN's batch lines (the latter by its arch)
         mac = {**CFG, "exe": "/s/build-metal/qfn/saguaro-qfn", "arch": "qwen4exp", "backend": "metal"}
         self.assertEqual(server.engine_kind(mac), "batch")
         cuda = {**CFG, "exe": "/s/build/qfn-qwen4/saguaro-qfn-qwen4", "arch": "qwen4exp"}
