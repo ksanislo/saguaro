@@ -5674,13 +5674,14 @@ def server_command(cfg_path: Path, a) -> tuple:
     if qwen4_mac_retired(cfg):                          # (1.3.0: Qwen4 on a Mac runs on saguaro-qfn-qwen4 only)
         say(f"  {cfg_path.name}: {RETIRED_QWEN4_MAC} is gone in this version - setting the model up again on "
             f"saguaro-qfn-qwen4, its context, port and model files kept (once, several minutes) ...")
+        quant = (cfg.get("installer") or {}).get("qwen4_quant") or "ud-iq3_xxs"   # (--qwen4-quant names the model too)
         r = subprocess.run([sys.executable, str(HERE / "saguaro.py"), "--setup", "--yes", "--plain", "--no-start",
-                            "--config", str(cfg_path), *(["--port", str(cfg["port"])] if cfg.get("port") else [])],
-                           stdin=subprocess.DEVNULL)
+                            "--config", str(cfg_path), "--qwen4-quant", quant,
+                            *(["--port", str(cfg["port"])] if cfg.get("port") else [])], stdin=subprocess.DEVNULL)
         cfg = read_json(cfg_path)
         if r.returncode != 0 or qwen4_mac_retired(cfg):
             fail(f"{cfg_path.name}: it runs {RETIRED_QWEN4_MAC}, which this version no longer has",
-                 f"run {ME} --setup --config {cfg_path.name} to set it up on saguaro-qfn-qwen4")
+                 f"run {ME} --setup --qwen4-quant {quant} to set it up on saguaro-qfn-qwen4")
     if old_env:
         ok(f"{cfg_path.name}: its settings use the SAGUARO_* names now")
     if renamed:

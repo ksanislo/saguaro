@@ -969,7 +969,7 @@ class Metal(unittest.TestCase):
         """A config that runs saguaro-qwen4-metal (production's before 1.3.0): a start runs the setup on it unattended
         (its port kept); when that leaves it on the old engine the start stops with the repair line."""
         old = {"exe": "/i/build-metal/qwen4/" + maya.RETIRED_QWEN4_MAC, "backend": "metal", "arch": "qwen4exp",
-               "port": 8080, "installer": {"family": "qfn", "engine": maya.RETIRED_QWEN4_MAC}}
+               "port": 8080, "installer": {"family": "qfn", "engine": maya.RETIRED_QWEN4_MAC, "qwen4_quant": "ud-iq3_xxs"}}
         self.assertTrue(maya.qwen4_mac_retired(old))
         self.assertTrue(maya.qwen4_mac_retired({"installer": {"engine": maya.RETIRED_QWEN4_MAC}}))
         self.assertFalse(maya.qwen4_mac_retired({"exe": str(maya.qfn_qwen4_exe())}))
@@ -992,6 +992,7 @@ class Metal(unittest.TestCase):
             self.assertIn("--setup", runs[0])
             self.assertEqual(runs[0][runs[0].index("--config") + 1], str(p))
             self.assertEqual(runs[0][runs[0].index("--port") + 1], "8080")
+            self.assertEqual(runs[0][runs[0].index("--qwen4-quant") + 1], "ud-iq3_xxs")
             p.write_text(json.dumps(old))
             with mock.patch.object(maya.subprocess, "run", return_value=mock.Mock(returncode=1)), \
                     mock.patch.object(maya, "check_parallel"), mock.patch.object(maya, "rename_programs"), \
