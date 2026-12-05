@@ -1062,8 +1062,9 @@ class Metal(unittest.TestCase):
                 self.assertFalse(maya.qwen4_metal_current())
 
     def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
-                     ram: float = 32.0, **kw) -> tuple:
-        """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked."""
+                     ram: float = 32.0, cli_env: list | None = None, **kw) -> tuple:
+        """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked.
+        `env` sets the process environment; `cli_env` is the setup's own --env (a KEY=VALUE list)."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * ram}]}
@@ -1084,7 +1085,8 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
+            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context,
+                                             env=cli_env or [], **kw),
                                         {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
         self.reader_builds = mbuild.call_args_list
@@ -1247,6 +1249,35 @@ class Metal(unittest.TestCase):
             small, out2, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
         self.assertEqual(Path(small["exe"]).name, "saguaro-qwen4-metal")
         self.assertIn("the usual Qwen4 engine runs", out2)
+
+    def test_compiled_path_env_drop(self):
+        """U2's `--env KEY=` on the compiled Mac path (the review's MEDIUM 1 - the sweep's fourth metal-family
+        writer): the sentinel never reaches the written config.  The arena key the setup's own layer carries, a key
+        the config before keeps and a key that exists nowhere all drop cleanly (a plain dict unpack used to put
+        parse_env's ENV_DROP into the env and json.dumps raised); with no --env the merge is the old dict merge."""
+        stem = maya.Q.config_stem("qwen4", "35b-a3b-ud-q4_k_xl")
+        old = json.dumps({"exe": "old", "env": {"SAGUARO_HAND_SET": "7", "SAGUARO_OLD_KEY": "yes"}})
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / f"{stem}-metal.json").write_text(old, encoding="utf-8")
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072,
+                                               cli_env=["SAGUARO_METAL_ARENA_GB=", "SAGUARO_HAND_SET=",
+                                                        "SAGUARO_NOWHERE="])
+            self.assertNotIn("SAGUARO_METAL_ARENA_GB", cfg["env"])      # (the arena key dropped: no sentinel, no crash)
+            self.assertNotIn("SAGUARO_HAND_SET", cfg["env"])            # (a key the config before kept: dropped)
+            self.assertEqual(cfg["env"]["SAGUARO_OLD_KEY"], "yes")      # (the keys beside them: kept)
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertIn("SAGUARO_METAL_EXPERT_PROFILE_SAVE", cfg["env"])
+            for v in cfg["env"].values():
+                self.assertIsNot(v, maya.ENV_DROP)
+            self.assertIn("experts: streamed from the SSD", out)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            (t / f"{stem}-metal.json").write_text(old, encoding="utf-8")
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
+            self.assertEqual(cfg["env"]["SAGUARO_HAND_SET"], "7")       # (no --env: the config before's env merges as before)
+            self.assertEqual(cfg["env"]["SAGUARO_OLD_KEY"], "yes")
+            self.assertIn("SAGUARO_METAL_ARENA_GB", cfg["env"])
 
     def test_compiled_path_drafts_at_1m(self):
         """--context 1048576 keeps --mtp as 256K does: saguaro-qwen4-metal's CPU-expert rule is not the compiled
