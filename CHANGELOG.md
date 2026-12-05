@@ -19,6 +19,18 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.2 (in progress)
+
+- **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
+  `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
+  model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
+  installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
+  switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
+  installed model has is a 404 naming the loaded model (under llama-swap it is llama-swap's own id or alias for this model,
+  and answered). Every refusal logs one line naming the caller. The run config's
+  `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
+  `/v1/models`; the reply's `"model"` field is always the model that answered.
+
 ### Saguaro 1.3.0 (2026-12-04)
 
 Checked as prerelease v1.3.0-rc3, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar
@@ -94,15 +106,6 @@ Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any pro
 Checked as prerelease v1.2.17-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
 
 Based on Project Maya v1.1.90 (as 1.2.16).
-
-- **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
-  `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
-  model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
-  installed model switches as `load_by_name` says, or is refused with a 409 naming the loaded model when the server may not
-  switch (pinned, under llama-swap which owns the switches, load-by-name off, or not started by saguaro.sh); a name no
-  installed model has is a 404 naming the loaded model. Every refusal logs one line naming the caller. The run config's
-  `"aliases"` (QFN's #297, here for every engine) are the loaded model's other names, each listed under its own id in
-  `/v1/models`; the reply's `"model"` field is always the model that answered.
 
 ### Saguaro 1.2.16 (2026-12-04)
 
