@@ -23,7 +23,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
 the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is the
-setup's default; `SAGUARO_QWEN4_PATH=runtime` keeps the earlier Qwen4 engine.
+setup's Qwen4 engine; the earlier one (the runtime driver) stays only for models without a compiled build.
 
 - **Faster where it counts (4x Tesla T4, UD-Q4_K_XL, clocks locked):** one chat 92 tok/s with drafting (the earlier
   engine ~82), 4 chats +30 %, 8 chats +64 %, a 64K-token prompt read 2.4x faster (17.6 s vs 41 s), an 8K read 1.5x.
@@ -66,12 +66,6 @@ Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any pro
 Checked as prerelease v1.2.17-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
 
 Based on Project Maya v1.1.90 (as 1.2.16).
-**Qwen4-35B-A3B on the compiled engine (`SAGUARO_QWEN4_PATH=compiled`)**
-- **Drafting with Qwen4's own MTP block, exactly:** QFN's drafter, built at load from `blk.40` of the model file (`--mtp <GGUF>`,
-  about 5 s), drafts as it does for Qwen3.8-Flash-Next; the answers are the same with drafting on or off (4 T4s: the same
-  tokens; one T4 with experts on the CPU: every logit bitwise at `--pcie-frac 0` - at the default PCIe share the GPU takes
-  some missed experts by window shape and rounds them its own way, as without drafting).
-  4 T4s: 59 -> 92 tok/s answering one chat (89 % of drafts kept; the runtime driver's drafting 82); one T4: 37 -> 50 tok/s.
 
 ### Saguaro 1.2.16 (2026-12-04)
 

@@ -141,9 +141,6 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/family_layout.hpp"
 #include "strata/core/geometry_table.hpp"
-#if defined(SAGUARO_HAVE_QWEN35)
-#include "strata/qwen35/engine.hpp"
-#endif
 #if defined(_WIN32)
 #include <windows.h>
 #include <psapi.h>
@@ -2951,11 +2948,7 @@ int main(int argc, char** argv) {
         }
         // `strata --families`: the GGUF architectures this build runs (setup asks before it installs one)
         if (std::strcmp(argv[i], "--families") == 0) {
-#if defined(SAGUARO_HAVE_QWEN35)
-            std::printf("qwen4exp qwen35moe\n");
-#else
             std::printf("qwen4exp\n");
-#endif
             return 0;
         }
     }
@@ -3008,39 +3001,8 @@ int main(int argc, char** argv) {
     // `--print-path GGUF`: which engine path runs the file (compiled / runtime / refused + why), headers only
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--print-path") == 0) {
-#if defined(SAGUARO_HAVE_QWEN35)
-            return strata::core::print_geometry_path(argv[i + 1], true, stdout);
-#else
             return strata::core::print_geometry_path(argv[i + 1], false, stdout);
-#endif
         }
-#if defined(SAGUARO_HAVE_QWEN35)
-    // **THE FAMILY SWITCH.**  A Qwen3.6-35B-A3B file (GGUF architecture qwen35moe) runs on its own engine path
-    // (src/qwen35), decided here from the file's header before any of this engine's state exists; every other file
-    // goes on below exactly as before.  Only the architecture string is read (the header of --native's shard).
-    for (int i = 1; i + 1 < argc; ++i) {
-        if (std::strcmp(argv[i], "--native") != 0 && std::strcmp(argv[i], "--model") != 0) continue;
-        bool qwen35 = false;
-        try {
-            const strata::GgufFile meta(strata::gguf_split_paths(argv[i + 1]).front());
-            qwen35 = strata::model_family(meta) == strata::ModelFamily::Qwen35Moe;
-            if (strata::model_family(meta) == strata::ModelFamily::Qwen4Exp) {
-                // Qwen4 at a size the compiled kernels are not built for runs on the runtime driver (geometry_table.hpp)
-                strata::core::ModelGeometry g4;
-                int64_t k4 = 0;
-                const strata::core::GeometryChoice c = strata::core::choose_geometry_for(meta, g4, k4);
-                qwen35 = c.path == strata::core::GeometryPath::Runtime;
-                if (c.path != strata::core::GeometryPath::Compiled || !c.why.empty())
-                    std::fprintf(stderr, "saguaro: %s -> %s%s%s\n", strata::core::describe_geometry(g4, k4).c_str(),
-                                 strata::core::geometry_path_name(c.path), c.why.empty() ? "" : ": ", c.why.c_str());
-            }
-        } catch (const std::exception&) {
-            // not readable here: the normal path below reports it
-        }
-        if (qwen35) return strata::qwen35::run(argc, argv);
-        break;
-    }
-#endif
 #if defined(SAGUARO_USE_HIP) && !defined(SAGUARO_HIP_GFX906)
     prime_hw_queues();
 #endif

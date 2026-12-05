@@ -752,24 +752,18 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_compiled_wanted_is_opt_in(self):
-        """Since 1.3.0 the compiled engine is Qwen4-35B-A3B's default on every saguaro-qfn card (T4, P40, AMD) and a Mac;
-        SAGUARO_QWEN4_PATH=runtime keeps the runtime driver; 27B: no compiled build."""
+        """Qwen4-35B-A3B takes the compiled engine on every saguaro-qfn card (T4, P40, AMD) and a Mac; 27B (no compiled
+        build) keeps the runtime driver."""
         t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
+        mac = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 27.2}]}
         with contextlib.redirect_stdout(io.StringIO()):
-            with mock.patch.dict(os.environ, {}, clear=False):
-                os.environ.pop("SAGUARO_QWEN4_PATH", None)
-                self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
-            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}):
-                self.assertFalse(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
-            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "compiled"}):
-                self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
-                self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
-                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
-                                                           "35b-a3b"))
-                self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
-                mac = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 27.2}]}
-                self.assertTrue(maya.qwen4_compiled_wanted(mac, "35b-a3b"))
-                self.assertFalse(maya.qwen4_compiled_wanted(mac, "27b"))
+            self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
+            self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
+            self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
+                                                       "35b-a3b"))
+            self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
+            self.assertTrue(maya.qwen4_compiled_wanted(mac, "35b-a3b"))
+            self.assertFalse(maya.qwen4_compiled_wanted(mac, "27b"))
 
     def test_two_installs_share_no_state(self):
         """Production and its beta on one --models-dir: each install's own state (<install>/var/models/<model>).  The
@@ -956,7 +950,7 @@ class Metal(unittest.TestCase):
 
     def setup_cfg(self, t: Path, shard: Path, mmproj: Path | None = None, **kw) -> tuple:
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
-        with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}), \
+        with mock.patch.object(maya, "qwen4_compiled_wanted", return_value=False), \
                 mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
                 mock.patch.object(maya, "tools_step", return_value=t), \
                 mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
@@ -969,45 +963,6 @@ class Metal(unittest.TestCase):
             p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), **kw), {}, pc)
         self.downloads = dl.call_args_list
         return json.loads(Path(p).read_text()), out.getvalue()
-
-    def test_drafting(self):
-        """Every expert on the GPU (UD-IQ3_XXS at 256K on 32 GB): one MTP draft a step from the model file's block;
-        --drafting off leaves it out, and so does a fit with experts on the CPU (UD-Q4_K_XL at 128K)."""
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            shard = t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
-            cfg, out = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144)
-            off, _ = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144, drafting="off")
-            ram, _ = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
-                                    context=131072)
-        self.assertEqual(cfg["args"][-2:], ["--mtp", "1"])
-        self.assertEqual(maya.QWEN4_METAL_DRAFTS, 1)
-        self.assertIn("drafting: one MTP draft a step", out)
-        self.assertNotIn("--mtp", off["args"])
-        self.assertNotIn("--mtp", ram["args"])
-
-    def test_growing_kv(self):
-        """Growing K/V (the engine's default): the context line says what a conversation starts with and what the full
-        context takes; UD-Q4_K_XL at 256K warns that past 128K macOS pages, and does not draft (experts leave the GPU as
-        it grows); UD-IQ3_XXS at 256K keeps every expert on the GPU at every step: drafting, no warning."""
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            q4, out = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
-                                     context=262144)
-            q4m, out_m = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", qwen4_quant="ud-q4_k_xl",
-                                        context=131072)
-            iq3, out3 = self.setup_cfg(t, t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf", qwen4_quant="ud-iq3_xxs",
-                                       context=262144)
-        self.assertIn("q8_0 K/V made as a conversation grows: 0.4 GB up to 32K", out)
-        self.assertIn("moves some experts to the CPU", out)
-        self.assertIn("outgrows the memory", out)
-        self.assertNotIn("--mtp", q4["args"])
-        self.assertNotIn("--no-kv-grow", q4["args"])
-        self.assertIn("(recommended)", out_m)
-        self.assertNotIn("outgrows the memory", out_m)
-        self.assertEqual(iq3["args"][-2:], ["--mtp", "1"])
-        self.assertNotIn("outgrows the memory", out3)
-        self.assertNotIn("moves some experts", out3)
 
     def test_start_rebuilds_a_stale_engine(self):
         """A start after an update (About > Updates, a git pull): refresh_engine compiles saguaro-qwen4-metal and
@@ -1067,89 +1022,6 @@ class Metal(unittest.TestCase):
                 self.assertTrue(maya.qwen4_metal_current())
                 (t / "saguaro-qwen4-metal.json").write_text(json.dumps({**maya.qwen4_metal_want(), "src": "old"}))
                 self.assertFalse(maya.qwen4_metal_current())
-
-    def test_swapping_context_offered(self):
-        """UD-Q4_K_XL at 256K on a 32 GB Mac is offered, labelled with what it does past ~110K; picking it from the
-        menu asks once more ("n": back to the recommended 128K), --context 262144 takes it with the warning."""
-        q4 = "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-        seen = {}
-        def menu(title, intro, items, default, yes):
-            seen["items"] = items
-            return 0                                   # (METAL_CONTEXTS[0]: 256K)
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            with mock.patch.object(maya, "choose", side_effect=menu), mock.patch.object(maya, "ask", return_value="n"):
-                no, _ = self.setup_cfg(t, t / q4, qwen4_quant="ud-q4_k_xl", context=None)
-            with mock.patch.object(maya, "choose", side_effect=menu), mock.patch.object(maya, "ask", return_value="y"):
-                yes, out = self.setup_cfg(t, t / q4, qwen4_quant="ud-q4_k_xl", context=None)
-        labels = {lab: note for lab, note, _ in seen["items"]}
-        self.assertEqual(labels[f"{maya.context_label(262144)} tokens"], maya.Q4F.METAL_SWAP_NOTE)
-        self.assertEqual(labels[f"{maya.context_label(131072)} tokens"], "recommended")
-        self.assertEqual(no["args"][no["args"].index("--max-context") + 1], "131072")
-        self.assertEqual(yes["args"][yes["args"].index("--max-context") + 1], "262144")
-        self.assertIn("swaps and slows a lot", out)
-
-    def test_vision(self):
-        """The mmproj here and vision-qfn built beside the engine: --vision with the reader's room in --beside-gib, a
-        resident GPU "vision" entry; no mmproj (not downloaded), no reader, or --no-vision: text only, no --vision."""
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            shard = t / "Qwen4-35B-A3B-UD-IQ3_XXS-00001-of-00002.gguf"
-            mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
-            (t / "vision-qfn").write_text("")
-            cfg, out = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144)
-            ent = self.downloads[0].args[2]
-            none, out2 = self.setup_cfg(t, shard, qwen4_quant="ud-iq3_xxs", context=262144)
-            off, out3 = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144, no_vision=True)
-            off_dl = self.downloads
-            (t / "vision-qfn").unlink()
-            nobuild, out4 = self.setup_cfg(t, shard, mmproj=mm, qwen4_quant="ud-iq3_xxs", context=262144)
-        self.assertEqual(set(ent["files"]), {"mmproj-F16.gguf"})
-        self.assertEqual(ent["sha256"]["mmproj-F16.gguf"], "3805de49141d2695d7d399ec67766b9f9d9b5f7b00050c1f3e78b3793be77ac6")
-        i = cfg["args"].index("--vision")
-        self.assertEqual(cfg["args"][i:i + 3], ["--vision", "--beside-gib", "1.2"])
-        self.assertEqual(cfg["args"][-5:-3], ["--mtp", "1"])   # (IQ3_XXS at 256K still drafts: every expert on the GPU)
-        self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(shard), "gpu": True,
-                                         "max_tokens": 1024, "no_pad_resize": True})
-        self.assertEqual(cfg["installer"]["mmproj"], str(mm))
-        self.assertIn("pictures: ON - vision-qfn", out)
-        for c, o in ((none, out2), (off, out3), (nobuild, out4)):
-            self.assertNotIn("--vision", c["args"])
-            self.assertNotIn("vision", c)
-        self.assertIn("mmproj-F16.gguf) is not here", out2)
-        self.assertEqual(off_dl, [])                           # (--no-vision: nothing downloaded)
-        self.assertIn("pictures: off (--no-vision)", out3)
-        self.assertIn("did not compile", out4)
-
-    def test_config(self):
-        with tempfile.TemporaryDirectory() as t:
-            t = Path(t)
-            shard = t / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
-            pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * 32}]}
-            with mock.patch.dict(os.environ, {"SAGUARO_QWEN4_PATH": "runtime"}), \
-                    mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)), \
-                    mock.patch.object(maya, "tools_step", return_value=t), \
-                    mock.patch.object(maya, "qwen4_metal_build_step", return_value=t / "saguaro-qwen4-metal"), \
-                    mock.patch.object(maya, "qwen4_download", return_value=None), \
-                    mock.patch.object(maya, "qwen4_files_step", return_value=[shard, t / "b.gguf"]), \
-                    mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
-                    mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
-                    mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
-                    mock.patch.object(maya, "install_state", lambda d, old=None: t / "state" / Path(d).name), \
-                    contextlib.redirect_stdout(io.StringIO()):
-                p = maya.set_up_qwen4_metal(args(backend="metal", qwen4_quant="ud-q4_k_xl", models_dir=str(t),
-                                                 context=262144, parallel=2), {}, pc)
-            cfg = json.loads(Path(p).read_text())
-        self.assertTrue(p.name.endswith("-metal.json"))
-        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
-        self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0", "--session-dir",
-                                       str(t / "state" / "Qwen4-35B-A3B" / "sessions"), "--conversation-cache-mib", "auto",
-                                       "--conversation-cache-min-tokens", "1024"])
-        self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
-        self.assertEqual(cfg["installer"]["qwen4_path"], "metal")
-        self.assertEqual(cfg["installer"]["llama"], maya.QWEN4_METAL_LLAMA)
-        self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
-
 
     def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
                      ram: float = 32.0, **kw) -> tuple:
