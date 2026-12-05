@@ -945,6 +945,112 @@ class ReportHandMadeEngine(unittest.TestCase):
         self.assertNotIn("the build folder here has no stamp", text)
 
 
+class ReportBenchLog(unittest.TestCase):
+    """issues #3/#4: --report right after --bench said "Engine log ... not written yet (start Saguaro once and ask
+    it something)" although --bench ran the engine and wrote its log (saguaro-bench.log).  The report now shows that
+    log too - each bench log said which run it is from (the file's time: it holds the last run's session) - and the
+    config's own log points at it when the server never wrote one."""
+
+    BENCH_LOG = ("saguaro q36: context 1048576 cells, prompt chunk 2048, MTP block loaded, 16.59 GiB of VRAM free\n"
+                 "llama_model_load: loading model part 1/2\n"
+                 "saguaro serve: session 1: prompt 2048 tokens = 0 reused + 2048 read in 3650 ms (561.1 tok/s), "
+                 "32 generated in 938 ms (34.1 tok/s), drafts accepted 15 of 38 (length)\n")
+    SERVER_LOG = ("saguaro serve: session 0: prompt 40 tokens = 0 reused + 40 read in 306 ms (131.0 tok/s), "
+                  "256 generated in 5185 ms (49.4 tok/s)\n")
+
+    def root_with_config(self, root: Path, with_server_log: bool = False) -> Path:
+        cfg = {"exe": str(root / "build-qfn/saguaro-qfn"), "cwd": str(root),
+               "args": ["--native", str(root / "models/Qwen4-35B-A3B-Q8_0.gguf"), "--max-context", "1048576"],
+               "gpu": [0, 1], "env": {}}
+        cfg_path = root / "saguaro-qwen4-35b-a3b-q8_0.json"
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        if with_server_log:
+            cfg_path.with_suffix(".log").write_text(self.SERVER_LOG, encoding="utf-8")
+        return cfg_path
+
+    def report(self, root: Path, cfg_path: Path) -> str:
+        quiet = [patch.object(maya, n, lambda *x, **k: None) for n in ("say", "ok")]
+        for q_ in quiet:
+            q_.start()
+        try:
+            with patch.object(maya, "ROOT", root), \
+                    patch.object(maya.S, "out", return_value=""), \
+                    patch.object(maya.S, "cpu_info", lambda: ("Intel Xeon E5-2697 v2", False, False)), \
+                    patch.object(maya.S, "page_file_gb", return_value=None), \
+                    patch.object(maya.S, "is_wsl", return_value=False), \
+                    patch.object(maya, "mem_gb", return_value=(256.0, 200.0)):
+                self.assertEqual(maya.report("test", "cuda", cfg_path), 0)
+        finally:
+            for q_ in quiet:
+                q_.stop()
+        return (root / "saguaro-report.txt").read_text(encoding="utf-8")
+
+    @staticmethod
+    def sections(text: str) -> dict:
+        """the report's "## title" sections: title -> its body lines."""
+        out, title = {}, None
+        for line in text.splitlines():
+            if line.startswith("## "):
+                title = line[3:]
+                out[title] = []
+            elif title is not None:
+                out[title].append(line)
+        return dict((k, "\n".join(v)) for k, v in out.items())
+
+    def test_right_after_bench_the_report_holds_its_engine_log(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertNotIn("not written yet (start Saguaro once and ask it something)", text)
+        self.assertIn("the server has not written it; --bench's engine log is saguaro-bench.log, below", text)
+        secs = self.sections(text)
+        speed = next(v for k, v in secs.items()
+                     if k.startswith("Engine log saguaro-bench.log: the speed and memory lines"))
+        self.assertRegex(next(k for k in secs if k.startswith("Engine log saguaro-bench.log: the speed")),
+                         r"^Engine log saguaro-bench\.log: the speed and memory lines \(from --bench, "
+                         r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}; last 80 of 2\)$")
+        self.assertIn("saguaro q36: context 1048576 cells", speed)
+        self.assertIn("saguaro serve: session 1: prompt 2048 tokens", speed)
+        self.assertNotIn("llama_model_load", speed)          # (not a speed line: only the last-25 section keeps it)
+        last = next(v for k, v in secs.items() if k.startswith("Engine log saguaro-bench.log: the last 25"))
+        self.assertIn("llama_model_load: loading model part 1/2", last)
+
+    def test_the_servers_own_log_stays_beside_the_bench_one(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root, with_server_log=True)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        secs = self.sections(text)
+        server = next(v for k, v in secs.items()
+                      if k.startswith("Engine log saguaro-qwen4-35b-a3b-q8_0.log: the speed and memory lines"))
+        self.assertIn("saguaro serve: session 0: prompt 40 tokens", server)
+        self.assertIn("Engine log saguaro-bench.log: the speed and memory lines", text)
+        self.assertNotIn("not written yet", text)
+        self.assertNotIn("the server has not written it", text)
+
+    def test_a_compare_run_shows_both_sides(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            (root / "saguaro-bench.log").write_text(self.BENCH_LOG, encoding="utf-8")
+            (root / "saguaro-bench-other.log").write_text(self.SERVER_LOG, encoding="utf-8")
+            text = self.report(root, cfg_path)
+        self.assertRegex(text, r"Engine log saguaro-bench\.log: the speed and memory lines \(from --bench, ")
+        self.assertRegex(text, r"Engine log saguaro-bench-other\.log: the speed and memory lines "
+                               r"\(from --compare, the other build, ")
+
+    def test_without_a_bench_log_the_old_wording_stands(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            cfg_path = self.root_with_config(root)
+            text = self.report(root, cfg_path)
+        self.assertIn("not written yet (start Saguaro once and ask it something)", text)
+        self.assertNotIn("saguaro-bench.log", text)
+
+
 class Offered(unittest.TestCase):
     def test_amd_nvidia_and_metal_offer_it(self):
         self.assertIsNone(maya.family_unavailable("qfn", "hip"))

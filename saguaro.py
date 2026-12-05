@@ -6296,7 +6296,22 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             add(f"Engine log {log.name}: the speed and memory lines (last 80 of {len(picked)})", "\n".join(picked[-80:]))
             add(f"Engine log {log.name}: the last 25 lines", "\n".join(text[-25:]))
         else:
-            add(f"Engine log {log.name}", "not written yet (start Saguaro once and ask it something)")
+            bench_log = ROOT / "saguaro-bench.log"
+            add(f"Engine log {log.name}",
+                f"the server has not written it; --bench's engine log is {bench_log.name}, below"
+                if bench_log.exists() else "not written yet (start Saguaro once and ask it something)")
+    # issues #3/#4: --report right after --bench had no engine log to show ("not written yet") although --bench ran
+    # the engine - its log (saguaro-bench.log, and --compare's other side's) is shown here too, each said which run
+    # it is from (the file's time: the log holds the last run's session, overwritten each --bench)
+    for bench_log, said in ((ROOT / "saguaro-bench.log", "--bench"),
+                            (ROOT / "saguaro-bench-other.log", "--compare, the other build")):
+        if bench_log.exists():
+            text = bench_log.read_text(encoding="utf-8", errors="replace").splitlines()
+            picked = speed_lines(text)
+            when = time.strftime("%Y-%m-%d %H:%M", time.localtime(bench_log.stat().st_mtime))
+            add(f"Engine log {bench_log.name}: the speed and memory lines (from {said}, {when}; "
+                f"last 80 of {len(picked)})", "\n".join(picked[-80:]))
+            add(f"Engine log {bench_log.name}: the last 25 lines (from {said}, {when})", "\n".join(text[-25:]))
     bench_txt = ROOT / "saguaro-bench.txt"
     if bench_txt.exists():
         add("Benchmark (saguaro-bench.txt, from --bench)", bench_txt.read_text(encoding="utf-8", errors="replace"))
