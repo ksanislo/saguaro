@@ -413,18 +413,18 @@ class Bench(unittest.TestCase):
                  "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
         self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2]])
 
-    def test_calibrate_has_nothing_to_tune(self):
-        # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
+    def test_calibrate_routes_to_qfns_own(self):
+        # the compiled engine is QFN's: --calibrate runs QFN's hardware tuning and its drafter's on/off check, and
+        # --speed-calibration the drafter check - as for a Flash-Next config (the runtime path's skip is gone)
         with tempfile.TemporaryDirectory() as t:
             p = Path(t) / "saguaro-qwen4.json"
             p.write_text(json.dumps(self.CFG), encoding="utf-8")
-            with mock.patch.object(maya, "qfn_calibrate_config", side_effect=AssertionError("QFN's tuning")), \
-                 mock.patch.object(maya, "qfn_draft_calibration", side_effect=AssertionError("Lamina")), \
-                 mock.patch.object(maya, "ok") as said, mock.patch.object(maya, "warn") as warned:
-                self.assertFalse(maya.calibrate_config(p))
-                self.assertFalse(maya.speed_calibration(p))
-        self.assertIn("nothing to tune", said.call_args[0][0])
-        self.assertIn("no speed calibration", warned.call_args[0][0])
+            with mock.patch.object(maya, "qfn_calibrate_config", return_value=True) as qfn, \
+                 mock.patch.object(maya, "qfn_draft_calibration", return_value=True) as draft:
+                self.assertTrue(maya.calibrate_config(p))
+                self.assertTrue(maya.speed_calibration(p))
+        self.assertTrue(qfn.called)
+        self.assertTrue(draft.called)
 
 
 class Context(unittest.TestCase):
