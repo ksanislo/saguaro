@@ -1,5 +1,6 @@
 // src/prefill/gemm.cu - see include/strata/prefill/gemm.hpp.
 #include "strata/prefill/gemm.hpp"
+#include "strata/prefill/gemm_autotune.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/compiled_geo.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
@@ -34,6 +35,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
 #include "hipblaslt_tuning.hpp"
@@ -207,6 +209,130 @@ void absorb_hipblas_sticky(const char* what) {
 void note(cublasStatus_t s, const char* what) {
     if (s != CUBLAS_STATUS_SUCCESS) std::fprintf(stderr, "prefill gemm: %s: cuBLAS status %d (continuing)\n", what, (int) s);
 }
+
+// ---- SAGUARO_GEMM_AUTOTUNE: the first-start GEMM autotune (k5 survey idea 4; the table's format and rules are
+// gemm_autotune.hpp).  At first start - no table, or one measured on another card / driver / build - this card's
+// GEMM variants are measured per shape (autotune_sweep) and the winners written to a table beside the expert
+// profile; later starts load it (fingerprint-gated) and the dispatch runs the measured winner.  OFF by default:
+// the sweep changes which kernel answers a shape (across machines the answers can differ at near-ties - the
+// reason the shipped hipBLASLt table was held back), so it waits on the manager's card A/B; see
+// REPORT-qe3-gemm-autotune.md.
+namespace {
+
+struct AutotuneState {
+    std::mutex mu;
+    std::string path;                   // the table file; "" (the default): no persistent home, the switch stays off
+    gemm_autotune::Table table;         // read-only once loaded (the sweep finishes before any request is served)
+    gemm_autotune::Fingerprint fp;
+    std::atomic<int> mode{0};           // 0 off, 1 a table is loaded (winners in force), 2 first start (sweep due)
+    std::vector<std::string> devs;      // the cards this process initialized (one table cannot key two)
+};
+
+AutotuneState& autotune_state() {
+    static AutotuneState* s = new AutotuneState();   // (never destroyed: workers may read during exit)
+    return *s;
+}
+
+bool autotune_switch() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_GEMM_AUTOTUNE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
+
+std::string at_token(std::string s) {   // the fingerprint's fields are one whitespace-free token each
+    for (char& c : s)
+        if ((unsigned char) c <= 0x20) c = '_';
+    return s;
+}
+
+/// The winner for a call's shape, or nullptr (the switch off, no table loaded, or no row for the shape - the
+/// caller runs its default).  The table is read-only once mode is 1, so the load needs no lock.
+const gemm_autotune::Row* autotune_winner(const std::string& dtype, int64_t n, int64_t k, int64_t ldy, int64_t t) {
+    AutotuneState& st = autotune_state();
+    if (st.mode.load(std::memory_order_acquire) != 1) return nullptr;
+    return st.table.winner(dtype, n, k, ldy, t);
+}
+
+/// This card's fingerprint: the card (name + architecture), the driver, and the build (the engine version plus
+/// the GEMM library the winners belong to - a solution id belongs to its hipBLASLt / cuBLAS build exactly as the
+/// shipped table's header gate scopes it).  false when the device or driver cannot be read (the switch stays off).
+bool autotune_fingerprint(void* cublas_handle, std::string& gpu, std::string& driver, std::string& build) {
+#if defined(__HIPCC__)
+    int dev = 0;
+    if (hipGetDevice(&dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    hipDeviceProp_t prop{};
+    if (hipGetDeviceProperties(&prop, dev) != hipSuccess) { (void) hipGetLastError(); return false; }
+    std::string arch(prop.gcnArchName);
+    if (const auto colon = arch.find(':'); colon != std::string::npos) arch.resize(colon);
+    gpu = at_token(std::string(prop.name) + " " + arch);
+    int drv = 0;
+    if (hipDriverGetVersion(&drv) != hipSuccess) { (void) hipGetLastError(); return false; }
+    driver = "drv" + std::to_string(drv);
+    int lib = 0;
+    if (hipRuntimeGetVersion(&lib) != hipSuccess) { (void) hipGetLastError(); return false; }
+    build = std::string(STRATA_VERSION) + "+hiprt" + std::to_string(lib);
+    return true;
+#else
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    cudaDeviceProp prop{};
+    if (cudaGetDeviceProperties(&prop, dev) != cudaSuccess) { cudaGetLastError(); return false; }
+    gpu = at_token(std::string(prop.name) + " sm_" + std::to_string(prop.major) + std::to_string(prop.minor));
+    int drv = 0;
+    if (cudaDriverGetVersion(&drv) != cudaSuccess) { cudaGetLastError(); return false; }
+    driver = "drv" + std::to_string(drv);
+    int lib = 0;
+    if (cublas_handle == nullptr ||
+        cublasGetVersion((cublasHandle_t) cublas_handle, &lib) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    build = std::string(STRATA_VERSION) + "+cublas" + std::to_string(lib);
+    return true;
+#endif
+}
+
+/// At Gemm::init (once per process): the card's fingerprint, the table loaded when it is this machine's, else
+/// first start marked.  A second, different card in the process refuses the table (one file cannot key two).
+void autotune_init(void* cublas_handle) {
+    if (!autotune_switch()) return;
+    AutotuneState& st = autotune_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    if (st.mode.load(std::memory_order_relaxed) != 0) return;
+    std::string gpu, driver, build;
+    if (!autotune_fingerprint(cublas_handle, gpu, driver, build)) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: this card's fingerprint could not be read (device / "
+                             "driver query failed); staying off\n");
+        return;
+    }
+    if (!st.devs.empty() && st.devs.front() != gpu) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: this process has two different cards (%s and %s); one "
+                             "table cannot key both - staying off\n",
+                     st.devs.front().c_str(), gpu.c_str());
+        return;
+    }
+    if (st.devs.empty()) st.devs.push_back(gpu);
+    st.fp = gemm_autotune::Fingerprint{gpu, driver, build};
+    if (st.path.empty()) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: no table home (no expert profile to sit beside); "
+                             "staying off (give the engine an --expert-profile-save or a profile)\n");
+        return;
+    }
+    std::string err;
+    if (st.table.load(st.path, st.fp, err)) {
+        st.mode.store(1, std::memory_order_release);
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: %zu winners for %s, driver %s, build %s (%s); the "
+                             "measured GEMMs run\n",
+                     st.table.size(), gpu.c_str(), driver.c_str(), build.c_str(), st.path.c_str());
+    } else {
+        st.mode.store(2, std::memory_order_release);
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: %s; first start on this card - no winners yet, the "
+                             "default GEMMs run\n",
+                     err.c_str());
+    }
+}
+
+}  // namespace
 
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
 struct HipLtCallKey {
@@ -613,6 +739,12 @@ bool try_rocblas_f16o(void* opaque_state, const uint16_t* X, const uint16_t* W, 
 
 }  // namespace
 
+void gemm_autotune_set_table_path(const std::string& path) {
+    AutotuneState& st = autotune_state();
+    std::lock_guard<std::mutex> lk(st.mu);
+    st.path = path;
+}
+
 bool prompt_f16() {
 #if defined(__HIPCC__)
     constexpr int kMaxDev = 64;
@@ -705,6 +837,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
 #if defined(__HIPCC__) && defined(SAGUARO_ROCBLAS_AVAILABLE)
     rocblas_state_ = create_rocblas_state(stream).release();
 #endif
+    autotune_init(handle_);
     return true;
 }
 
@@ -754,6 +887,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         }
     }
     scratch_elems_ = scratch_elems;
+    autotune_init(handle_);
     return true;
 }
 

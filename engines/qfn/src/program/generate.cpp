@@ -99,6 +99,8 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/gemm.hpp"
+#include "strata/prefill/gemm_autotune.hpp"
 #if defined(SAGUARO_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -5238,6 +5240,13 @@ int main(int argc, char** argv) {
         for (const int d : split_devs) devs += "," + std::to_string(d);
         strata::prefill::Prefill::set_pipe_auto(o.prefill_pipe_seed, path,
                                                 o.pack + " split " + o.layer_split + " on 0" + devs);
+    }
+    // SAGUARO_GEMM_AUTOTUNE: the autotune table's home is the same - beside the expert profile (gemm.cu loads
+    // it at the prefill's init, fingerprint-gated, and a first start measures this card's GEMM winners into it)
+    if (const char* autotune = std::getenv("SAGUARO_GEMM_AUTOTUNE"); autotune != nullptr && autotune[0] == '1') {
+        const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
+        strata::prefill::gemm_autotune_set_table_path(
+            strata::prefill::gemm_autotune::beside_profile(prof, "gemm-autotune.txt"));
     }
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;
