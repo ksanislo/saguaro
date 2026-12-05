@@ -51,6 +51,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
 #include "strata/core/resident_policy.hpp"
 #include "strata/core/vram_policy.hpp"
+#include "strata/core/vram_giveway.hpp"   // qe4: the VRAM give-way when another process takes the card
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -15099,6 +15100,51 @@ vs.d_skip_usage = gs.d_skip_usage;
         const int64_t vram_floor_mib = env_mib("SAGUARO_VRAM_FLOOR_MIB", o.batch > 0 ? 160 : 0);
         const int64_t floor_graph_mib = env_mib("SAGUARO_BATCH_GRAPH_MIB", 16);
         const int64_t floor_max_mib = env_mib("SAGUARO_VRAM_FLOOR_MAX_MIB", 1024);
+        // ---- PLAN-qe4-vram-giveway (idea 5 of the k5 survey): THE VRAM GIVE-WAY.  Mortar is a gaming PC and the
+        // owner's rule is that the engine gives way to other apps: free VRAM under SAGUARO_VRAM_GIVEWAY_MIB (the
+        // trigger; the #2065 paging line by default - vram::safe_floor_mib()) means another process has the card,
+        // and the expert cache gives the driver chunks in steps of at most SAGUARO_VRAM_GIVEWAY_STEP_MIB a round
+        // (QEngine bounds its per-step host time the same way) until the card is at the top of the band
+        // (trigger + SAGUARO_VRAM_GIVEWAY_BAND_MIB) or the cache is at its floor; free VRAM back ABOVE the band
+        // top means the card is free again and the cache maps its chunks back, refilled hottest-first.  The band
+        // is the hysteresis (vram_giveway.hpp): the resting place between trigger and band top moves nothing, so
+        // a give-way and a growth back cannot chase each other across one line.  SAGUARO_VRAM_GIVEWAY=1 (default
+        // off until the manager's card A/B says otherwise - docs/SETTINGS.md).  The round runs in giveway_step
+        // below, on the same quiet settles as vram_floor; while a card sits under its trigger with its cache at
+        // its floor (gw_press), SAGUARO_ELASTIC_IDLE's bar drops to SAGUARO_VRAM_GIVEWAY_PARK_S seconds - the
+        // conversations' slot VRAM is the last thing to give, and it gives through the same budget -> driver path.
+        const bool gw_on = [] {
+            const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
+        strata::core::vram_giveway::Limits gw_lim;
+        if (gw_on) {
+            gw_lim.below_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_MIB", strata::core::vram::safe_floor_mib()) << 20;
+            gw_lim.band_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_BAND_MIB", 512) << 20;
+            gw_lim.step_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_STEP_MIB", 256) << 20;
+        }
+        const double gw_park_s = [] {
+            const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY_PARK_S");
+            const double s = v != nullptr ? std::atof(v) : 0.0;
+            return s > 0.0 ? s : 0.0;
+        }();
+        std::vector<Clock::time_point> gw_seen(gv.size());
+        std::vector<uint64_t> gw_free_last(gv.size(), UINT64_MAX);   // (unknown until the first round: never "under")
+        std::vector<uint64_t> gw_claimed(gv.size(), 0), gw_free_before(gv.size(), 0);
+        std::vector<int> gw_fake(gv.size(), 0);
+        bool gw_press = false;   // (eidle_tick reads it: a card under its trigger with its cache at its floor)
+        if (gw_on) {
+            if (!give_on)
+                std::fprintf(stderr, "saguaro batch: SAGUARO_VRAM_GIVEWAY is off: %s\n",
+                             give_off_why.empty() ? "no expert cache that gives" : give_off_why.c_str());
+            else
+                std::fprintf(stderr, "saguaro batch: SAGUARO_VRAM_GIVEWAY: free VRAM under %lld MiB (the #2065 paging "
+                                     "line by default) means another process has the card: the expert cache gives the driver "
+                                     "at most %lld MiB a round toward %lld MiB free, maps them back above it, and idle slots "
+                                     "park sooner while a cache is at its floor (%.0f s)\n",
+                             (long long) (gw_lim.below_bytes >> 20), (long long) (gw_lim.step_bytes >> 20),
+                             (long long) (strata::core::vram_giveway::band_top(gw_lim) >> 20), gw_park_s);
+        }
         // VLEND (PLAN-qfn-vision-lend): what CUDA0 keeps free for the picture encoder on top of its normal floor;
         // VRECLAIM drops it again.  The once-a-second floor check gives it back / the cache takes it back.
         // Review 4: the target is the shared atomic the stdin reader thread writes the instant it reads the command.
@@ -15193,6 +15239,95 @@ vs.d_skip_usage = gs.d_skip_usage;
                              (double) vk.batch_graph_bytes() / 1048576.0, (long long) (got * (int64_t) G >> 20));
             }
             floor_said[k] = 1;
+        };
+        // PLAN-qe4-vram-giveway: one round of the give-way on card k, on the same quiet settles as vram_floor
+        // (about once a second, never while a read or a loan holds the card - elastic_idle's may_give gate).
+        // Under the trigger: free_to_driver's order (the budget's spare above the decoding slots' need first, then
+        // the cache from below its prompt loan - give()'s own floor and loan guard), at most the step a round.
+        // Above the band top: the driver's free pool makes the chunks whole again (qsa_slot_budget_add - it succeeds
+        // only while the card really is free) and take_back maps the cache's holes back, refilled hottest-first.
+        // The answered check (vram_giveway.hpp, giveback's rule on the card) stops a give-way whose bytes another
+        // hand takes straight back: two rounds unclaimed and the card is not asked again until the pressure clears.
+        auto giveway_step = [&](size_t k) {
+            if (!gw_on || k >= gv.size()) return;
+            const auto now = Clock::now();
+            if (now - gw_seen[k] < std::chrono::seconds(1)) return;
+            gw_seen[k] = now;
+            const int dev = eslot_dev(k);
+            const strata::core::OnDevice on(dev);
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            const uint64_t G = strata::core::vmm_granularity(dev);
+            if (G == 0) return;
+            gw_free_last[k] = fb;
+            Give& v = gv[k];
+            if (gw_claimed[k] > 0) {
+                if (strata::core::vram_giveway::give_was_answered(gw_claimed[k], gw_free_before[k], fb))
+                    gw_fake[k] = 0;
+                else if (++gw_fake[k] == 2)
+                    std::fprintf(stderr, "saguaro serve: WARNING: the VRAM give-way handed CUDA%d %lld MiB back and the "
+                                         "free VRAM did not come up (%.0f MiB now): another process takes what the card gives - "
+                                         "CUDA%d's cache is not asked again while this lasts\n",
+                                 dev, (long long) (gw_claimed[k] >> 20), (double) (fb >> 20), dev);
+                gw_claimed[k] = 0;
+            }
+            namespace vg = strata::core::vram_giveway;
+            if (fb >= gw_lim.below_bytes) {
+                gw_fake[k] = 0;   // (out of the trigger: the next storm may be answered differently)
+                // the growth back: only above the band top (the hysteresis), only the excess, only the holes
+                const int64_t c0 = (int64_t) (v.cache->slot_offset(v.lo) / G), c1 = (int64_t) (v.cache->slot_offset(v.top) / G);
+                int64_t holes = 0;
+                for (int64_t c = c0; c < c1; ++c) holes += v.cache->vmm_range()->mapped(c) ? 0 : 1;
+                const uint64_t ask = vg::grow_ask(fb, gw_lim, (uint64_t) holes * G);
+                if (ask > 0) {
+                    const int64_t want = (int64_t) ((ask + (int64_t) G - 1) / (int64_t) G);
+                    int64_t fr = 0, made = 0;
+                    strata::core::qsa_slot_budget_chunks(dev, &fr, &made);
+                    if (fr < want) {
+                        const uint64_t add_made = strata::core::qsa_slot_budget_add(dev, (uint64_t) (want - fr) * G);
+                        if (add_made == 0 && fr == 0) return;   // (the driver has nothing free: the card is not free yet)
+                        strata::core::qsa_slot_budget_chunks(dev, &fr, &made);
+                    }
+                    const int64_t mc0 = v.cache->vmm_range()->mapped_count();
+                    const bool ok = take_back(k, want);
+                    const int64_t mapped_mib = ok ? ((v.cache->vmm_range()->mapped_count() - mc0) * (int64_t) G) >> 20 : 0;
+                    if (mapped_mib > 0)
+                        std::fprintf(stderr, "saguaro batch: VRAM giveway: CUDA%d: %zu MiB of VRAM free, over its %lld MiB "
+                                             "line + %lld MiB band: the expert cache maps %lld MiB back and refills "
+                                             "(SAGUARO_VRAM_GIVEWAY)\n",
+                                     dev, fb >> 20, (long long) (gw_lim.below_bytes >> 20),
+                                     (long long) (gw_lim.band_bytes >> 20), (long long) mapped_mib);
+                }
+            } else if (gw_fake[k] < 2) {
+                // the give-way: the ask capped by what the card can give this round (the budget's spare, then the
+                // cache above its floor - free_to_driver's own order and caps)
+                int64_t fr = 0, made = 0;
+                strata::core::qsa_slot_budget_chunks(dev, &fr, &made);
+                const int64_t spare = std::max<int64_t>(fr - slots_low_water(k), 0);
+                const int64_t giv = v.lo > give_floor ? v.cache->bytes_of(v.lo) - v.cache->bytes_of(give_floor) : 0;
+                const uint64_t ask = vg::shrink_ask(fb, gw_lim, (uint64_t) (spare + giv / (int64_t) G) * G);
+                if (ask > 0) {
+                    const int64_t got = free_to_driver(k, (ask + (int64_t) G - 1) / (int64_t) G, true);
+                    if (got > 0) {
+                        gw_claimed[k] = (uint64_t) got * G;
+                        gw_free_before[k] = fb;
+                        std::fprintf(stderr, "saguaro batch: VRAM giveway: CUDA%d: %zu MiB of VRAM free, under its %lld MiB "
+                                             "line (another process has the card): %lld MiB of expert cache / slot budget given "
+                                             "back to the driver (SAGUARO_VRAM_GIVEWAY, %lld MiB a round at most); the cache "
+                                             "maps %lld of %lld MiB, %lld of %lld slots\n",
+                                     dev, fb >> 20, (long long) (gw_lim.below_bytes >> 20),
+                                     (long long) (got * (int64_t) G >> 20), (long long) (gw_lim.step_bytes >> 20),
+                                     (long long) (v.cache->vmm_range()->mapped_count() * (int64_t) G >> 20),
+                                     (long long) (v.cache->full_bytes() >> 20),
+                                     (long long) (v.lo + (v.cache->slots() - v.top)), (long long) v.cache->slots());
+                    }
+                }
+            }
+            // the park lever's pressure (eidle_tick reads it): a card under its trigger whose cache has given all
+            // it can - the conversations' slot VRAM is what is left to give
+            gw_press = false;
+            for (size_t q = 0; q < gv.size(); ++q)
+                if (gw_free_last[q] < gw_lim.below_bytes && gv[q].lo <= give_floor) gw_press = true;
         };
         // VLEND / VRECLAIM pending work (PLAN-qfn-vision-lend review 1): the commands only set this state and go back
         // to the command loop; every settle of card 0 (and the idle tick) runs one step toward it on a quiet CUDA0,
@@ -15299,6 +15434,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const int64_t low = slots_low_water(k);
             if (!may_give) return;
             vram_floor(k);   // (first: the budget it leaves is what is settled below)
+            giveway_step(k);   // (qe4: the card is being taken - the cache gives the driver in steps, maps back when free)
             if (k == 0) vlen_tick();   // (VLEND / VRECLAIM step toward their target on this quiet settle)
             strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, &made);
             if (fr < low && gv[k].lo > give_floor) {
@@ -20365,12 +20501,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (now - eidle_last < std::chrono::milliseconds(500)) return true;
             eidle_last = now;
             std::vector<int> due;
+            // qe4: while the VRAM give-way is pressed (a card under its trigger with its cache at its floor - every
+            // byte the cache can give is given), the park bar drops from eidle_s to gw_park_s: a kept slot idle this
+            // long parks its conversation and its slot VRAM goes to the budget, where the next giveway round gives it
+            // to the driver.  0 s parks any kept slot on the first tick under pressure (SAGUARO_VRAM_GIVEWAY_PARK_S).
+            const double bar = gw_press ? gw_park_s : eidle_s;
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 const bool kept = !sl.active && !sl.reading && !sl.partial && sl.cached && (int) b != admit_slot &&
                                   !adm_queued[b] && !adm_paused[b] && adm_reading != (int) b && adm_stop_of[b] == nullptr;
                 if (!eidle_seen[b].see(now, kept, sl.t0, sl.ids.size()) ||
-                    std::chrono::duration<double>(now - eidle_seen[b].since).count() < eidle_s)
+                    std::chrono::duration<double>(now - eidle_seen[b].since).count() < bar)
                     continue;
                 bool big = false;
                 for (const auto& v : bslot_ss) big = big || v[b]->slot_cells > 1;
