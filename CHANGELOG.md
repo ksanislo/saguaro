@@ -45,6 +45,9 @@ the only Qwen4 engine.
 - Fixed in rc4 (found by production use of rc3): the setup recommends the context the RAM serves (1M) on the compiled
   path, not 64K; up to 32 conversations at once on a layer split; one GPU with --vram-elastic (a Tesla P40) sizes its
   expert cache from the VRAM really free (it lost ~4 GB of experts to a retry).
+- Fixed in rc5: two quants of one model each get their own pack folder; on the Mac, beta and production keep
+  separate state and drafting stays on at 1M; setup flags --allow and --idle-unload; a stop the server began answers
+  waiting requests with a clean 503 (no crash message); new installs keep their data in saguaro-data/.
 - Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
 
 **Data folder**
