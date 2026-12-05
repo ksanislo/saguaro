@@ -69,6 +69,7 @@
 #include "mm3_serve_wire.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "maya/program/prompt_chunks.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
@@ -981,6 +982,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         //  groups - and reports each chunk done; else calls of `chunk` tokens)
         const bool whole = m.pipelined();
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);   // (the model's: prefill-tune.txt applies there)
+        // (PF1: equal chunks of the read, a light tail kept - maya/program/prompt_chunks.hpp)
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (r.ids.size() - from), C));
         auto pp_line = [&](size_t done) {
             const double ms = now() * 1e3 - t0;
             // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused base
@@ -991,7 +994,7 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             std::fflush(stdout);
         };
         for (size_t a = from; a < r.ids.size();) {
-            const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) C, r.ids.size() - a));
+            const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) W, r.ids.size() - a));
             const bool last = a + (size_t) T == r.ids.size();
             if (last) use_c = !full_env && cands_for(r, r.ids, {}, cd);   // (the first token's history: the prompt)
             if (whole)
@@ -1753,10 +1756,11 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         m.bind(best);
         m.set_images(std::move(rows));
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (ids.size() - bfrom2), C));   // (PF1)
         const auto s_pre = m.stats();   // (the read's routing base: a cancelled read reports it, as finish() the decode's)
         bool ok = true, cancel = false;
         for (size_t a = bfrom2; a < ids.size();) {
-            const int T = (int) std::min<size_t>((size_t) C, ids.size() - a);
+            const int T = (int) std::min<size_t>((size_t) W, ids.size() - a);
             const bool last = a + (size_t) T == ids.size();
             if (last) g.use_c = !full_env && cands_for(g.r, ids, {}, g.cd);   // (the first token's history: the prompt)
             m.bind(best);
