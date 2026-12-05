@@ -208,7 +208,7 @@ seconds (`time`, `end`) or milliseconds (`*_ms`).
 | `first_token_ms` | arrival to the first answer token |
 | `generated_tokens` | the tokens the turn wrote, its end-of-turn token included (the usage's `completion_tokens`) |
 | `write_ms` | first token to the end of the turn (the server's clock: `generated_tokens / write_ms` is the turn's writing speed) |
-| `engine_generated` / `engine_write_ms` | the engine's own count and decode clock from its last DONE / BDONE: for a turn moved between the solo path and a batch slot they can cover only the last leg - use the two above |
+| `engine_generated` / `engine_write_ms` | the engine's own count and decode clock from its last DONE / BDONE: for a turn moved between the solo path and a batch slot they can cover only the last leg - use the two above (the engine log's `saguaro serve:` line of such a QFN turn says `1 generated in ... (the first token only: batch slot N writes the rest)`; its record has the whole answer) |
 | `drafts_offered` / `drafts_accepted` / `draft_acceptance` | drafting: tokens guessed, kept, and the share kept; `null` when the engine reported none |
 | `finish` | `stop`, `length`, `cancel`, `disconnect` or `error` |
 | `error` | what ended the turn when `finish` is `error` (also a turn that failed before reaching the engine) |

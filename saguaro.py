@@ -5897,7 +5897,8 @@ def speed_calibration_ds4(cfg_path: Path, cfg: dict, why: str = "") -> bool:
 # (the Lamina layer, or CYBER-FROST's built drafter in <pack>/mtp), and its engine takes its own hardware settings
 # through a request's strata_tune (the PCIe share, the draft floor, the CPU worker count) - so its
 # --calibrate / --speed-calibration run QFN's own harnesses through that driver.  The engine
-# reads a --prefill-pipe / --pcie-frac too; both are measured here, and no separate PCIe-chunk calibration exists.
+# reads a --prefill-pipe / --pcie-frac too; both are measured here (the pipe on a layer split, by read speed), and no
+# separate PCIe-chunk calibration exists.
 
 
 def qfn_calibrate_config(cfg_path: Path) -> bool:
@@ -6551,6 +6552,35 @@ def hand_made_model_said(cfg: dict) -> str:
     return f"{name or '?'} ({quant or '?'}){where}"
 
 
+def gguf_bytes(d: Path) -> int:
+    """The *.gguf bytes in `d` and its subfolders (symlinked folders not followed)."""
+    total = 0
+    for root, _dirs, files in os.walk(d):
+        for f in files:
+            if f.endswith(".gguf"):
+                try:
+                    total += (Path(root) / f).stat().st_size
+                except OSError:
+                    pass
+    return total
+
+
+def bench_heading(text: str, configs: list, bench_json: dict | None = None) -> str:
+    """--report's benchmark heading, naming the config --bench ran and saying so when that is none of the Setup
+    sections' configs (issue #4: a hand-made variant's run beside the configured file's setup).  saguaro-bench.json's
+    "config" (the full path) when it is the same run as the text file, else the text's `setup:` line."""
+    m = re.search(r"^setup: (.+?), context ", text, re.M)
+    name = m.group(1) if m else None
+    if bench_json and bench_json.get("config") and (name is None or bench_json.get("config_name") == name):
+        name = str(bench_json["config"]).replace(str(Path.home()), "~")
+    if not name:
+        return "Benchmark (saguaro-bench.txt, from --bench)"
+    base = Path(name).name
+    base = base[:-len(".bench")] if base.endswith(".bench") else base
+    other = "" if base in configs else " - NOT the config of the Setup section(s) above"
+    return f"Benchmark (saguaro-bench.txt, from --bench on {name}{other})"
+
+
 def report(version: str, backend: str | None = None, cfg_path: Path | None = None) -> int:
     """--report: saguaro-report.txt in the Saguaro folder - this PC, the installed setup and the engine log's speed lines,
     for a bug or speed report.  Nothing is sent anywhere; the home folder is written as ~ and API keys are left out."""
@@ -6624,8 +6654,9 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             images = "on" if cfg.get("vision") else "off"
         where = ""
         if d is not None and d.exists():
-            gb = sum(p.stat().st_size for p in d.glob("*.gguf")) / 1e9
-            where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF, {shutil.disk_usage(d).free / 1e9:.0f} GB free, "
+            gb = gguf_bytes(d) / 1e9                   # (issue #4: the quants live in subfolders)
+            where = (f"\nmodel folder {d}: {gb:.1f} GB of GGUF (subfolders included), "
+                     f"{shutil.disk_usage(d).free / 1e9:.0f} GB free, "
                      f"{'a spinning hard disk' if rotational(d) else 'not a hard disk'}")
         label = Q.config_label(cfg)
         model = f"{label} ({Q.config_key(cfg) or '?'})" if label else hand_made_model_said(cfg)
@@ -6657,7 +6688,12 @@ def report(version: str, backend: str | None = None, cfg_path: Path | None = Non
             add(f"Engine log {bench_log.name}: the last 25 lines (from {said}, {when})", "\n".join(text[-25:]))
     bench_txt = ROOT / "saguaro-bench.txt"
     if bench_txt.exists():
-        add("Benchmark (saguaro-bench.txt, from --bench)", bench_txt.read_text(encoding="utf-8", errors="replace"))
+        text = bench_txt.read_text(encoding="utf-8", errors="replace")
+        try:
+            bj = json.loads((ROOT / "saguaro-bench.json").read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            bj = None
+        add(bench_heading(text, [c.name for c in have], bj if isinstance(bj, dict) else None), text)
     out = ROOT / "saguaro-report.txt"
     out.write_text("\n".join(lines) + "\n", encoding="utf-8")
     say()
@@ -10624,6 +10660,14 @@ def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
     return profile
 
 
+# --prefill-pipe for a layer split with every expert in VRAM (not 4 x T4, which has its measured pipe): the rig's b/a in
+# tokens, a chunk's fixed cost (the per-chunk expert gather, ~150 ms a card on a P40) over one token's (~0.3 ms).
+# Issue #4, 2 x P40, Qwen4 Q8_0: 300 / 500 / 700 / 1000 all within 3 % (8K read 678 -> 984 tok/s at 500, 2K +13 %);
+# a faster card's token is cheaper and its b/a larger, where 500 still splits an 8K read in four.  --calibrate
+# measures this PC's own (tools/calibrate.py's pipe sweep).
+RESIDENT_PREFILL_PIPE = "500"
+
+
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, mmproj: Path | None = None, vexe: Path | None = None,
                        exe: Path | None = None, drafter: Path | None = None) -> Path:
@@ -10675,11 +10719,15 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     args += ["--spec", "3", "--spec-min-p", "0.7"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
+    fitted = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
+                     backend=pc.get("backend") or "cuda", ctx=ctx, path=path)
     if split:
         # auto (1.3.2): the engine measures this PC's b/a from its own prompt reads (saved beside the expert profile);
-        # 4 x T4's measured rate seeds it, any other split starts from today's chunks evened out (issue #4)
-        args += ["--trim-stage-weights", "--prefill-pipe",
-                 QF.pipe_arg(QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1")]
+        # its seed: 4 x T4's measured rate; any other split with every expert in VRAM RESIDENT_PREFILL_PIPE (measured on
+        # 2 x P40, issue #4); experts outside VRAM: today's chunks evened out
+        seed = (QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4
+                else RESIDENT_PREFILL_PIPE if fitted.get("where") == "vram" else "1")
+        args += ["--trim-stage-weights", "--prefill-pipe", QF.pipe_arg(seed)]
     args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
              "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
              "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
@@ -10696,9 +10744,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
                     old.get("env"), parse_env(a.env))   # (--env KEY= drops a key any layer before it carries)
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
-        where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
-                        backend=pc.get("backend") or "cuda", ctx=ctx, path=path).get("where")
-        par = Q4F.default_parallel(where, mem_gb()[0], dense) if len(cards) > 1 else 1
+        par = Q4F.default_parallel(fitted.get("where"), mem_gb()[0], dense) if len(cards) > 1 else 1
     # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
     # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
     if vexe is not None and mmproj is not None:

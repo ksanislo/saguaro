@@ -64,17 +64,19 @@ std::vector<std::pair<std::string, std::string>> nv_default_env(int major, int m
             {"SAGUARO_B6_MMVQ_ROWS", "1"},        // -1.3
             {"SAGUARO_FUSE_DECODE", "1"},         // -1.3
             {"SAGUARO_GR_UP75", "1"},             // -1.2
+            {"SAGUARO_PATTN_SM60", "1"},          // the prompt attention's sm_6x kernels: bit for bit the decode path's
         };
     } else if (mj == 6 && mn == 1) {
-        // Pascal GP102 (Tesla P40 / P4, GTX 10): the key is here, the table is EMPTY - nothing has been measured on a
-        // P40 yet (ref/REPORT-a2-p40-qfn-audit.md item 1: the sm_60 stack above never fires on 6.1).  The sweep
-        // tools/card_tests/p40_sweep.sh measures the candidates (the sm_60 stack's seven: SAGUARO_ADAPT_NOWAIT, ADAPT_LAG,
-        // SIDE_MIXER, FUSE_WAIT, B6_MMVQ_ROWS, FUSE_DECODE, GR_UP75, plus QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61,
-        // SM61_Q8ROWS1, PATTN_SM60 and GDN_CHUNK), interleaved on/off with a noise arm; a switch joins this table only
-        // when it is faster there AND its greedy tokens equal the default's (PATTN_SM60 by qsa_pattn_parity; GDN_CHUNK
-        // changes bits and needs tools/qfn/kl.py, so it never joins an exact table).  A member is dropped with NAME=0.
+        // Pascal GP102 (Tesla P40 / P4, GTX 10): the sm_60 stack above never fires on 6.1.  tools/card_tests/p40_sweep.sh
+        // measures the other candidates (the sm_60 stack's seven, QSA_ROWS, ATTN_V3, ARGMAX_ROWS_SM61, SM61_Q8ROWS1,
+        // GDN_CHUNK); a switch joins only when it is faster on a P40 AND its greedy tokens equal the default's (GDN_CHUNK
+        // changes bits, so never).  A member is dropped with NAME=0.
         if (off("SAGUARO_SM61_DEFAULTS")) return t;   // =0 turns the table off, as the other tables' switches do
-        t = {};   // EMPTY until the P40 sweep fills it
+        t = {
+            // issue #4, 2 x P40, Qwen4 Q8_0: reads +4.4 .. +5.8 % (2K - 41K), writing unchanged; bit for bit the
+            // decode kernels' attention (qsa_pattn_parity), so the tokens are the same
+            {"SAGUARO_PATTN_SM60", "1"},
+        };
     }
     return t;
 }

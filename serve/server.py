@@ -11932,7 +11932,10 @@ def main() -> int:
                 with svc.fifo:
                     pass
         if hasattr(engine, "close"):
-            engine.close()
+            try:
+                engine.close()
+            except Exception as e:                     # noqa: BLE001 - issue #4: said in one line, never a traceback
+                print(f"[saguaro] stopping: the engine did not end cleanly ({type(e).__name__}: {e})", flush=True)
         if vision:
             vision.close()
         if hub is not None:

@@ -868,8 +868,10 @@ struct Options {
     int64_t session_dir_files = 64, session_dir_gib = 64, session_dir_days = 7;   // session_dir_gib 0: auto (the disk decides)
     bool session_dir_no_reserve = false;   // --session-dir-no-reserve: the cap keeps nothing free on the disk (16 GB by default)
     double session_dir_delay_s = -1.0;   // not given: 2 s with appending session files, else 30
-    double session_dir_exit_s = 10.0;    // --session-dir-exit-s: the whole exit-time save gets this long (P125d);
-                                         // past it the rest is skipped: the conversations stay saved from their last turn
+    double session_dir_exit_s = -1.0;    // --session-dir-exit-s: the whole exit-time save gets this long (P125d);
+                                         // past it the rest is skipped: the conversations stay saved from their last turn.
+                                         // < 0 (auto, the default): what is left to write over the folder's measured
+                                         // rate (session_dir.hpp exit_save_budget_s)
     bool conversation_cache_pool = false;   // --conversation-cache-mib auto / SAGUARO_PARK_MIB=auto: the shared pool
     int64_t session_dir_preload_mib = 0;   // 0: lazy - a file is read only when a request continues it
     int conversation_cache_slots = 4;
@@ -1067,7 +1069,8 @@ void usage() {
                  "                       place still holds, never goes: a write that does not fit without it is skipped.\n"
                  "                       A file unused\n"
                   "                       for --session-dir-days D (7) goes in any case.  The exit-time save gets\n"
-                  "                       --session-dir-exit-s S (10): past it the rest is skipped and the queued\n"
+                  "                       --session-dir-exit-s S (auto: what is left to write over this folder's\n"
+                  "                       measured write rate, 10-600 s): past it the rest is skipped and the queued\n"
                   "                       writes dropped - what is on disk stays what the last turn left, and the\n"
                   "                       exit is never blocked by the save.\n"
                  "  --conversation-cache-slots N  --serve: at most N parked conversations (default 4)\n"
@@ -3288,7 +3291,10 @@ int main(int argc, char** argv) {
         else if (a == "--session-dir-no-reserve") o.session_dir_no_reserve = true;
         else if (a == "--session-dir-days") o.session_dir_days = std::max(1LL, std::atoll(next("--session-dir-days")));
         else if (a == "--session-dir-delay") o.session_dir_delay_s = std::max(0.0, std::atof(next("--session-dir-delay")));
-        else if (a == "--session-dir-exit-s") o.session_dir_exit_s = std::max(0.0, std::atof(next("--session-dir-exit-s")));
+        else if (a == "--session-dir-exit-s") {
+            const std::string v = next("--session-dir-exit-s");
+            o.session_dir_exit_s = v == "auto" ? -1.0 : std::max(0.0, std::atof(v.c_str()));
+        }
         else if (a == "--session-dir-preload") o.session_dir_preload_mib = std::max(0LL, std::atoll(next("--session-dir-preload")));
         else if (a == "--prompt-cache-every") o.prompt_cache_every = std::max(0LL, std::atoll(next("--prompt-cache-every")));
         else if (a == "--prompt-cache-root") o.prompt_cache_root = std::max(0LL, std::atoll(next("--prompt-cache-root")));
@@ -25277,6 +25283,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         (long long) req_offload, chain_txt, (long long) req_chunk,
                         (long long) (sp.chain_experts_streamed() - streamed0), lp_note.c_str());
             std::fflush(stdout);
+            int moved_to = -1;   // the batch slot that writes the rest of this answer (the serve line says so)
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -25447,6 +25454,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 }
                 std::printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0, adm_ram ? " ram" : "");
+                if (cont) moved_to = admit_slot;
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
                     rows_wait_t = Clock::now();
@@ -25509,11 +25517,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::snprintf(read_txt, sizeof(read_txt), "%lld of %lld", (long long) read_n, (long long) fresh);
             else
                 std::snprintf(read_txt, sizeof(read_txt), "%lld", (long long) fresh);
+            // a turn moved into a batch slot wrote only its first token here: the line says where the rest goes
+            char moved_txt[96] = "";
+            if (moved_to >= 0)
+                std::snprintf(moved_txt, sizeof(moved_txt), " (the first token only: batch slot %d writes the rest)",
+                              moved_to);
             std::fprintf(stderr, "saguaro serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), "
-                                 "%lld generated in %.0f ms (%.1f tok/s), drafts accepted %lld of %lld, %zu checkpoints%s\n",
+                                 "%lld generated in %.0f ms (%.1f tok/s)%s, drafts accepted %lld of %lld, %zu checkpoints%s\n",
                          (long long) n, (long long) resume, read_txt, prompt_ms,
                          prompt_ms > 0 ? 1000.0 * read_n / prompt_ms : 0.0, (long long) produced_n, decode_ms,
-                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, (long long) draft_accepted,
+                          decode_ms > 0 ? 1000.0 * produced_n / decode_ms : 0.0, moved_txt, (long long) draft_accepted,
                           (long long) draft_offered, checks.size(), cancelled ? " (cancelled)" : "");
             if (solo_drop != 0 || solo_skip != 0) {   // PLAN-turbo-live: the request's own counters, one line
                 unsigned long long c3[3];
@@ -25723,30 +25736,80 @@ vs.d_skip_usage = gs.d_skip_usage;
                 in_shared->prefetch.store(false, std::memory_order_relaxed);
                 in_shared->sdir.reset();
             }
-            // P125d: a GiB conversation parked into swapped-out RAM copies at well under 1 MiB/s (#2049/#2065/#1971) -
-            // the whole exit save gets --session-dir-exit-s (10 s).  Past it the rest is skipped: what is on disk
-            // stays what the last turn left, and the exit is never blocked by the save (the P125a box spent minutes here)
+            // P125d + issue #4 (a 548K conversation parked in RAM at exit, then its write blew the 15 s the server
+            // gave): the exit writes straight to disk, nothing is parked.  A conversation its turn save already put on
+            // disk (or has queued) needs nothing more; one with a file to extend appends its new tokens (a delta turn
+            // capture); any other is written from the session directly (the low-RAM spill).  The whole save gets
+            // --session-dir-exit-s, by default what is left to write over this folder's measured rate (+50 %, +5 s,
+            // 10-600 s); the server reads the INFO exit_save_s line and waits that long for QUIT.  Past the deadline
+            // every write stops at its next block: what is on disk stays what the last turn left.
             const auto t_save = std::chrono::steady_clock::now();
-            const auto exit_deadline = t_save + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
-                std::chrono::duration<double>(o.session_dir_exit_s));
-            std::fprintf(stderr, "saguaro serve: session dir: saving the live conversation and %zu slot(s) at exit "
-                                 "(up to %.0f s)\n", bs.size(), o.session_dir_exit_s);
             sdir->begin_exit();
-            bool out_of_time = false;
-            park_current(0);
-            for (int b = 0; b < (int) bs.size() && !out_of_time; ++b) {
-                if (std::chrono::steady_clock::now() >= exit_deadline) out_of_time = true;   // no slot save started after it
-                else persist_slot(b, false, {}, true, "the engine ends");   // after it: they supersede it
+            live_from_checks();
+            const uint64_t kv_token = strata::core::qsa_kv_bytes_per_cell(g) * (uint64_t) std::max<int64_t>(0, g.n_qsa_layers());
+            constexpr uint64_t kStateBytes = 256ull << 20;   // the running state and checkpoints' share (a guess)
+            auto on_disk = [](const TurnHold& h, const std::vector<int32_t>& ids) {
+                return h.track && !h.track->broken.load() && h.tokens == (int64_t) ids.size() && h.dirty == INT64_MAX &&
+                       h.ids == ids;
+            };
+            auto delta_ok = [](const TurnHold& h) {
+                return h.track && !h.track->broken.load() && h.tokens >= 0 && h.dirty != INT64_MAX;
+            };
+            auto to_write = [&](const TurnHold& h, const std::vector<int32_t>& ids) -> uint64_t {
+                const int64_t from = delta_ok(h) ? std::min<int64_t>(h.tokens, h.dirty) : 0;
+                return (uint64_t) std::max<int64_t>(0, (int64_t) ids.size() - from) * kv_token + kStateBytes;
+            };
+            // the live conversation: 0 nothing, 1 on disk already, 2 append, 3 straight to disk
+            const bool live_saveable = live_ok && !live.empty() && !spill_skip_rewind && read_pause.pos < 0;
+            const int live_how = !live_saveable ? 0 : on_disk(turn_main, live) ? 1 : delta_ok(turn_main) ? 2 : 3;
+            std::vector<int> slot_save;
+            size_t slots_on_disk = 0;
+            uint64_t est_bytes = sdir->pending_bytes() + (live_how >= 2 ? to_write(turn_main, live) : 0);
+            for (int b = 0; b < (int) bs.size(); ++b) {
+                const BSlot& sl = bs[(size_t) b];
+                if (!sl.cached || sl.active || sl.ids.empty() || sl.tainted || sl.img) continue;
+                if (live_saveable && sl.ids == live) continue;   // (the same conversation as the live one)
+                if (on_disk(turn_slot[(size_t) b], sl.ids)) { ++slots_on_disk; continue; }
+                slot_save.push_back(b);
+                est_bytes += to_write(turn_slot[(size_t) b], sl.ids);
             }
-            if (!out_of_time && !sdir->flush_until(exit_deadline, "exit")) out_of_time = true;
-            if (out_of_time) {   // queued writes stop at their next block; the exit waits for none of them
+            const double rate = sdir->write_rate();
+            const bool auto_budget = o.session_dir_exit_s < 0.0;
+            const double budget = auto_budget ? strata::core::exit_save_budget_s(est_bytes, rate) : o.session_dir_exit_s;
+            const auto exit_deadline = t_save + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                std::chrono::duration<double>(budget));
+            sdir->set_exit_deadline(exit_deadline);
+            std::printf("INFO exit_save_s=%.1f exit_save_bytes=%llu\n", budget, (unsigned long long) est_bytes);
+            std::fflush(stdout);
+            static const char* const kLiveHow[] = {"none", "on disk from its turn save", "its new tokens appended to its file",
+                                                   "written straight to disk"};
+            std::fprintf(stderr, "saguaro serve: session dir: exit save: the live conversation (%zu tokens) %s; %zu batch "
+                                 "slot(s) to write, %zu on disk already; about %llu MiB to write at %.0f MB/s (%s) = "
+                                 "%.0f s (%s)\n",
+                         live_saveable ? live.size() : (size_t) 0, kLiveHow[live_how], slot_save.size(), slots_on_disk,
+                         (unsigned long long) (est_bytes >> 20),
+                         (rate > 0.0 ? rate : strata::core::kExitSaveAssumedRate) / 1e6,
+                         rate > 0.0 ? "measured this run" : "assumed: nothing written yet", budget,
+                         auto_budget ? "auto" : "--session-dir-exit-s");
+            if (live_how == 2 && !turn_capture(ParkFrom{live, live_imgs, checks, cvec_cached, -1}, turn_main, "exit"))
+                spill_current();                                   // (the capture refused: the whole file, directly)
+            else if (live_how == 3)
+                spill_current();
+            for (int b : slot_save)
+                if (std::chrono::steady_clock::now() < exit_deadline)
+                    persist_slot(b, false, {}, true, "the engine ends", false, false, /*turn=*/true);
+            const bool done = std::chrono::steady_clock::now() < exit_deadline && sdir->flush_until(exit_deadline, "exit");
+            const double took = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save).count();
+            if (!done) {   // queued writes stop at their next block; the exit waits for none of them
                 sdir->drop_queued();
-                std::fprintf(stderr, "saguaro serve: session save skipped at exit after %.1f s "
-                                     "(--session-dir-exit-s): the conversations stay saved from their last turn\n",
-                             std::chrono::duration<double>(std::chrono::steady_clock::now() - t_save).count());
+                std::fprintf(stderr, "saguaro serve: session save stopped at exit after %.1f s (the budget, %s, for "
+                                     "about %llu MiB): the conversations stay saved from their last turn\n",
+                             took, auto_budget ? "auto" : "--session-dir-exit-s", (unsigned long long) (est_bytes >> 20));
             } else
-                std::fprintf(stderr, "saguaro serve: session dir: %zu file(s), %llu MiB on disk at exit\n",
-                             sdir->files(), (unsigned long long) (sdir->bytes() >> 20));
+                std::fprintf(stderr, "saguaro serve: session dir: exit save done in %.1f s (estimate %.0f s for about "
+                                     "%llu MiB); %zu file(s), %llu MiB on disk\n",
+                             took, budget, (unsigned long long) (est_bytes >> 20), sdir->files(),
+                             (unsigned long long) (sdir->bytes() >> 20));
         }
         save_profile("exit");   // #477: QUIT, or the server closed stdin
 #if defined(SAGUARO_GPU_METAL)
