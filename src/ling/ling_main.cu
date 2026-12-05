@@ -1133,8 +1133,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
         for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
-        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
-                     rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
+        const uint64_t cap_b = model.restore_dir_cap_bytes();
+        const std::string cap_s = cap_b == ling::sys::kRestoreCapNone ? std::string("0: none written")
+                                  : cap_b == 0 ? std::string("auto: the disk decides")
+                                               : std::to_string(cap_b >> 20) + " MiB";
+        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %s under the disk's floor, loaded %zu)\n",
+                     rdir.c_str(), cap_s.c_str(), snaps.size());
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
@@ -2647,7 +2651,10 @@ int main(int argc, char** argv) {
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
         else if (a == "--restore-dir") { opt.restore_dir = val("--restore-dir"); restore_dir_named = true; }
-        else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
+        else if (a == "--restore-dir-max-mb") {
+            const std::string v = val("--restore-dir-max-mb");
+            opt.restore_dir_max_mb = v == "auto" ? -2 : std::max<int64_t>(0, std::atoll(v.c_str()));
+        }
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
             opt.lookahead = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);

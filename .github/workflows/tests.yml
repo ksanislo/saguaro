@@ -63,7 +63,7 @@ jobs:
           "$RUNNER_TEMP/ds4_cpu_prepare_stub_test"
       - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
         run: |
-          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
           "$RUNNER_TEMP/ling_unit_test"
       - name: Saved-conversation folder cap, one policy for every engine (CPU only)
         run: |
