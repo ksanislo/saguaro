@@ -33,6 +33,7 @@ RESTART_EXIT = 76                   # ... the dashboard saved a new port: start 
 SUPERVISED = "SAGUARO_RESTART_ON_UPDATE"   # set by saguaro.py for the server it starts: it starts it again after an update
 CHECK_EVERY = 6 * 3600
 RETRY_AFTER = 10 * 60               # GitHub not reached: ask again after this
+BRANCH_WAIT = 8                     # a beta check waits this long for its git fetch (the release path's urlopen cap)
 
 
 def vtuple(v):
@@ -138,6 +139,7 @@ class Updater:
         self.no_releases = False           # the repository answers 404: no release has been published yet
         self.state = None                  # {"state": "updating" | "failed", "to", "started", "error"}
         self.thread = None
+        self.fetcher = None                # a beta check's git fetch (its own thread: a slow origin holds no request)
         self.held = {}                     # tag -> this checkout already holds that release (asked of git once)
         try:
             self.channel = channel(root)   # release / beta <branch> / commit: the About says it, and a beta
@@ -150,10 +152,24 @@ class Updater:
 
     def check(self, force: bool = False) -> dict:
         if self.enabled() and (force or time.time() >= self.next_check):
+            if (self.channel or {}).get("channel") == "beta":
+                self._check_branch(force)
+                return self.info()
             with self.lock:
                 if force or time.time() >= self.next_check:
                     self._fetch_latest()
         return self.info()
+
+    def _check_branch(self, force: bool):
+        """A beta check's git fetch (up to 600 s) runs on its own thread, outside self.lock: the request waits at most
+        BRANCH_WAIT and answers with what is known, the fetch fills it in when done (one at a time)."""
+        with self.lock:
+            t = self.fetcher
+            if (t is None or not t.is_alive()) and (force or time.time() >= self.next_check):
+                t = self.fetcher = threading.Thread(target=self._fetch_latest, daemon=True)
+                t.start()
+        if t is not None:
+            t.join(BRANCH_WAIT)
 
     def _fetch_latest(self):
         repo = origin_repo(self.root) if (self.root / ".git").exists() else REPO

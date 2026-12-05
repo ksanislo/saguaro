@@ -332,6 +332,29 @@ class BetaChannel(unittest.TestCase):
         u = U.Updater("1.0.0-dev", root=self.clone)
         self.assertFalse(u.check(force=True)["newer"])
 
+    def test_a_slow_origin_holds_neither_the_request_nor_the_lock(self):
+        """The beta check's git fetch (up to 600 s) runs on its own thread: the request answers after BRANCH_WAIT
+        with what is known, an Update click's lock is free meanwhile, a second check starts no second fetch, and the
+        fetch fills the answer in when done."""
+        go, fetches, real = threading.Event(), [], U.git
+
+        def slow(root, *args, **kw):
+            if args[:1] == ("fetch",):
+                fetches.append(args)
+                go.wait(30)
+            return real(root, *args, **kw)
+        u = U.Updater("1.0.0-dev", root=self.clone)
+        with mock.patch.object(U, "git", slow), mock.patch.object(U, "BRANCH_WAIT", 0.2):
+            self.assertFalse(u.check(force=True)["newer"])            # (answered before the fetch is done)
+            self.assertTrue(u.lock.acquire(blocking=False))
+            u.lock.release()
+            u.check(force=True)
+            self.assertEqual(len(fetches), 1)                           # (one fetch at a time)
+            go.set()
+            u.fetcher.join(30)
+        self.assertTrue(u.check()["newer"])                             # (filled in; within six hours: not asked again)
+        self.assertEqual(len(fetches), 1)
+
 
 class EngineStale(unittest.TestCase):
     """U1 step 2: the engine's stamp vs the folder's source - the one line a supervised start prints and the
