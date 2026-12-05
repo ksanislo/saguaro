@@ -12194,16 +12194,33 @@ def ik2_draft_forget() -> None:
 IK2_USER_FLAGS = ("--chunk", "--threads", "--drafting", "--parallel")   # (what the Models page or a hand may set)
 
 
-def ik2_config_path(gguf: Path) -> Path:
-    """Each Inkling 2 Mini file its own config, so the Models page switches between them each with its own layout:
-    saguaro-inkling-2-mini.json for unsloth's UD-Q4_K_XL, saguaro-inkling-2-mini-<the rest of its name>.json for
-    another (our one-T4 quant: saguaro-inkling-2-mini-t4-nvfp4-iq3_xxs.json); an install from before 1.2.2 keeps
-    its maya- name until a start renames it, and it is found under either name."""
+def ik2_config_path(gguf: Path, cards: list | None = None) -> Path:
+    """Each Inkling 2 Mini file on each card selection its own config, so the Models page switches between them each
+    with its own layout (U2b step 3: a PC that runs two pairs - the live 4 x T4 box's - keeps one config per pair,
+    saguaro-inkling-2-mini-gpu01.json and -gpu23.json, instead of both pairs overwriting one file): unsloth's
+    UD-Q4_K_XL is saguaro-inkling-2-mini.json with `cards` None (the name the page has always shown) and
+    saguaro-inkling-2-mini-gpu<the indices, sorted and joined>.json with them, another file its own
+    saguaro-inkling-2-mini-<the rest of its name>.json (our one-T4 quant: saguaro-inkling-2-mini-t4-nvfp4-iq3_xxs.json,
+    on these cards ...-t4-nvfp4-iq3_xxs-gpu<the indices>.json); an install from before 1.2.2 keeps its maya- name
+    until a start renames it, and it is found under either name.  The suffixed file's own where one is there (the
+    live box's hand-named -gpu01 / -gpu23 are found as they are); else a base-named config whose "gpu" is exactly
+    these cards is kept in place (the one file a setup before U2b wrote for the pair that ran last is adopted by
+    that pair, its env, host and key with it); else the suffixed path is what a setup writes."""
     stem = Q.config_stem("ik2", Q.IK2_QUANT)
-    if gguf.name == ik2_entry()["gguf"]:
-        return CN.locate(ROOT, stem)
-    rest = re.sub(r"[^a-z0-9_.]+", "-", re.sub(r"^inkling-2-mini-?", "", gguf.stem.lower())).strip("-.") or "own"
-    return CN.locate(ROOT, f"{stem}-{rest}")
+    if gguf.name != ik2_entry()["gguf"]:
+        rest = re.sub(r"[^a-z0-9_.]+", "-", re.sub(r"^inkling-2-mini-?", "", gguf.stem.lower())).strip("-.") or "own"
+        stem = f"{stem}-{rest}"
+    base = CN.locate(ROOT, stem)
+    if cards is None:
+        return base
+    idx = "".join(str(int(i)) for i in sorted(int(i) for i in cards))
+    own = CN.locate(ROOT, f"{stem}-gpu{idx}")
+    if own.is_file():
+        return own
+    old = read_json(base)
+    if old and [int(i) for i in old.get("gpu") or []] == [int(i) for i in cards]:
+        return base
+    return own
 
 
 def ik2_user_flags(old: dict) -> tuple:
@@ -12252,7 +12269,8 @@ def ik2_fit_user_flags(a, args: list, lay: dict, ctx: int) -> list:
 def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path, lay: dict,
                      vision: dict | None = None, drafter: Path | None = None, prev: dict | None = None,
                      quant: str = Q.IK2_QUANT) -> Path:
-    """saguaro-inkling-2-mini[-<file>].json (each file its own: ik2_config_path) and its start script: the layout's flags
+    """saguaro-inkling-2-mini[-<file>][-gpu<the cards>].json (each file on each card selection its own:
+    ik2_config_path) and its start script: the layout's flags
     for one card or two (ik2_fit.layout; AMD: ik2_fit.amd_layout), drafting (ik2_fit.default_drafting: on or auto;
     off where it does not run).  A setup again keeps the config before's env, where the server listens and its key (another
     Inkling config's where this file has none yet); of the flags, only those the user set on the same file and cards
@@ -12260,7 +12278,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     (installer.setup_args).  saguaro-ik2 stops at a flag it does not know: only its own are written."""
     step(8, "the configuration and the start script")
     port = a.port or 8080
-    cfg_path = ik2_config_path(gguf)
+    cfg_path = ik2_config_path(gguf, [g["index"] for g in pc["gpus"]])
     old = read_json(cfg_path)
     base = old or (prev if config_family(prev or {}) == "ik2" else {}) or {}
     how = ik2_drafting(a, ik2_default_drafting(pc, lay))

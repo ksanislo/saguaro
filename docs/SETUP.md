@@ -106,8 +106,10 @@ It first asks which model to set up:
   sha256-checked,
   `tools/ik2/download.json`), or takes the files you have (`--model-dir`, also a quant of your own such as the one-T4
   quant), writes the tokenizer folder with the model's own chat template and the config for the layout (one 16 GB card:
-  32K context; two: 131K; the menu offers 32768 to 1048576). Each GGUF gets its own config (`saguaro-inkling-2-mini.json`, a file of your own
-  `saguaro-inkling-2-mini-<its name>.json`), so the Models page switches between them each with its own layout; a setup run
+  32K context; two: 131K; the menu offers 32768 to 1048576). Each GGUF on each card selection gets its own config
+  (`saguaro-inkling-2-mini-gpu01.json` / `-gpu23.json` - a PC that runs two pairs keeps one per pair; a base-named
+  config a setup before this wrote is kept in place by the pair whose cards it holds; a file of your own
+  `saguaro-inkling-2-mini-<its name>-gpu<the cards>.json`), so the Models page switches between them each with its own layout; a setup run
   again works out what the setup chose (`--chunk`, drafting) for the file and cards, and keeps what you set yourself (on
   the Models page or by hand) - a Prompt chunk that does not fit the card is said, and the fitting one offered. It is the model the setup recommends on a PC with one or two NVIDIA cards under
   24 GB or one 16-23 GB AMD RDNA 3 / 4 GPU, where no Qwen3.8-Flash-Next quant runs there. Speeds:
