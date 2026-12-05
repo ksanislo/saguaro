@@ -966,6 +966,7 @@ experts left in the files); all 101 GB of copies pinned in 3.3 s.
 | `DS4_STREAM_ZC_NOWAIT` | off (0) | with `DS4_STREAM_ZC_ALL` active: an ordinary one-token layer whose every possible non-VRAM expert has a pinned copy skips the empty CPU response and its wait. Partial layer coverage, the whole-step CPU A/B arm, forced routes, helpers, tensor-parallel/drafter layers, skip policies, and DSpark windows keep the original behavior; without active ZC-all this setting is inert |
 | `DS4_STREAM_WIN` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: verify windows do not stream (a single token's experts only, as before) |
 | `DS4_STREAM_SLOTS` | 16 | a verify window's streamed experts at most, a layer (1-16) |
+| `SAGUARO_DS4_STREAM_SHARED` | off (0) | opt-in until the cards measure it: a verify window streams the experts its tokens *share* in place of the split its cost model picks - the experts `N` or more of the window's tokens route to go to the GPU (most-shared first, `DS4_STREAM_SLOTS` at most), the single-use ones stay on the CPU lane. `1`: the rule at `N=2`; 2-16 set `N`. `DS4_STREAM_SHARED=1` works too. The engine logs the rule's counters, with the windows' tokens-per-expert histogram (`DS4_STREAM_SHARED ... verify windows: windows=.. streamed=.. tokens 1:.. 2:..`) |
 | `DS4_LAND` | on with one NVIDIA GPU (Linux or Windows) where experts stream | `0`: a streamed expert does not stay in VRAM, and a GGUF gets no recent slots |
 | `DS4_RECENT` | 32 (a GGUF: with `DS4_LAND`) | the recent slots a layer (VRAM slots taken from the profile's coldest experts) |
 | `DS4_ERNIE_CHUNKS` | on (1) | ERNIE-5.5-Flash ([ERNIE55.md](ERNIE55.md)): `0` reads prompts in windows of 16 instead of the chunked prompt path (much slower; for comparisons) |
@@ -1039,6 +1040,12 @@ below that prompts run in windows of 16. The log says which.
 | `SAGUARO_DS4_PROMPT_WARM` | on | `0`: the first chunked prompt pays the GEMM library's start, as before |
 | `DS4_RING_MB` | by the link | the prompt path's staging ring a GPU (MB). Unset: sized at load from the GPU's measured host link - batches (a quarter of the ring each) of about 10 ms of it - one expert where the link takes 1 ms or more for one - at least one expert, at most the 400 MB it was before and 1/16 of the GPU's VRAM room for experts, so a slow link (PCIe Gen2) waits less for each batch and a fast one keeps 400 MB (the log's `prompt ring` line); `auto`: from each GPU's VRAM room for experts at load, 64 MB a GB of it, 400-1200 MB - more of a prompt's likely experts queued early where the GPUs cannot hold them, for that much VRAM less for experts (opt-in until measured) |
 | `SAGUARO_DS4_SETTLE_MS` | 0 (off) | after a chunked prompt, the expert cache learns from the prompt's picks (as it does from windows) and moves the hottest of them into VRAM in rounds of its usual swap rule, for at most this many ms, so the decode that follows finds them on the card; the first answer token comes that much later. Placement only, as the cache's own moves (opt-in until measured) |
+
+## DeepSeek: trying the 4.3 GB drafter (setup, opt-in)
+
+| Setting | Default | Meaning |
+|---|---|---|
+| `SAGUARO_DS4_DRAFTER` | unset | `xs2`: the setup takes the DSpark drafter with its routed experts in 2 bits (4.3 GB, the one Maya-XS ships with) instead of the shared 8 GB one, for any Maya quant, and builds the pack's `mtp.*` blocks from it - nothing downloads unless the setup is told to; a complete `dspark/dspark-xs2.bin` + `.json` beside the quants is taken as it is. Unset: every quant keeps the drafter it ships with. The cards measure its acceptance and speed against the 8 GB drafter before anything defaults to it |
 
 ## DeepSeek: choosing the drafter GPU group
 

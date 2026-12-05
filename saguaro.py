@@ -7635,11 +7635,40 @@ def ds4_quant_drafter(quant: str) -> dict | None:
             "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
 
 
+def ds4_alt_drafter() -> dict | None:
+    """The alternative DSpark drafter this setup is told to draft with (download_gguf.json's maya / drafters / <name>,
+    e.g. "xs2": the 4.3 GB drafter with its experts in 2 bits, Maya-XS's own) as offer_download's form plus "json", or
+    None when SAGUARO_DS4_DRAFTER is not set: every quant keeps the drafter it ships with.  Set (the cards' drafter
+    comparison): it wins over a quant's own and over the shared 8 GB one, and an unknown name stops the setup rather
+    than quietly drafting with the wrong file."""
+    name = (os.environ.get("SAGUARO_DS4_DRAFTER") or "").strip().lower()
+    if not name:
+        return None
+    my = read_json(DS4_GGUF_MANIFEST).get("maya") or {}
+    dr = (my.get("drafters") or {}).get(name) or {}
+    if not dr.get("files") or not dr.get("json") or not my.get("revision"):
+        have = ", ".join(sorted(k for k in (my.get("drafters") or {}) if not k.startswith("_"))) or "none pinned"
+        fail(f"SAGUARO_DS4_DRAFTER={name}: no such drafter in {DS4_GGUF_MANIFEST.name} (pinned: {have})")
+    files = {Path(k).name: v for k, v in dr["files"].items()}
+    return {"about": f"the {name} DSpark drafter ({dr.get('about', 'its own formats')})",
+            "format": "ds4-drafter", "repo": my["repo"], "revision": my["revision"], "folder": "dspark",
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
+
+
 def ds4_drafter_step(a, d: Path, quant: str | None = None) -> bool:
     """The DSpark drafter in d (beside the GGUFs' folders, shared by both): downloaded when it is not there, then made
     the GGUF path's formats (tools/ds4/drafter_pack.py: dspark.bin) - its three shards are removed after that.  A quant
-    with its own drafter (ds4_quant_drafter) gets that one instead.  False: not there (not downloaded): the model runs
-    without it."""
+    with its own drafter (ds4_quant_drafter) gets that one instead, and SAGUARO_DS4_DRAFTER=<name> (ds4_alt_drafter)
+    wins over both while the cards compare drafters.  False: not there (not downloaded): the model runs without it."""
+    alt = ds4_alt_drafter()
+    if alt is not None:
+        want = [d / n for n in alt["files"]]
+        if any(file_incomplete(alt, f) for f in want) and not offer_download(a, "the DSpark drafter", d, want, alt):
+            warn("the DSpark drafter was not downloaded: the model runs without it")
+            return False
+        ok(f"the DSpark drafter: {d / alt['json']} (SAGUARO_DS4_DRAFTER)")
+        return True
     own = ds4_quant_drafter(quant) if quant else None
     if own is not None:
         want = [d / n for n in own["files"]]
@@ -8465,7 +8494,9 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if shared:
         engram, without = ds4_share_step(shared), shared["without"]
     drafter = gguf and ds4_drafter_step(a, d.parent / "dspark", quant)   # (the EXL3 quant has its own)
-    own = ds4_quant_drafter(quant) if gguf else None   # (Maya-XS: its own drafter beside the shared one)
+    # the drafter the pack is built with: SAGUARO_DS4_DRAFTER's one when set, else the quant's own (Maya-XS: its
+    # 2-bit one beside the shared 8 GB), else the shared one (dj None: the pack takes dspark/dspark.json)
+    own = (ds4_alt_drafter() or ds4_quant_drafter(quant)) if gguf else None
     dj = d.parent / "dspark" / own["json"] if own is not None and drafter else None
     pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without)   # 6
     if gguf:                                           # 7 (DeepSeek's checkpoint's tower, added to the pack)

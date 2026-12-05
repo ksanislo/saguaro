@@ -9,6 +9,7 @@ from pathlib import Path
 import hashlib
 import http.server
 import json
+import os
 import re
 import shutil
 import sys
@@ -1386,6 +1387,35 @@ class MayaQuants(unittest.TestCase):
                     patch.object(maya, "run", side_effect=AssertionError("converted")):
                 self.assertTrue(maya.ds4_drafter_step(args(), d))
             self.assertEqual(dl.call_count, 1)
+
+    def test_alt_drafter_xs2_for_the_card_test(self):
+        """SAGUARO_DS4_DRAFTER=xs2 (download_gguf.json's maya / drafters): the 4.3 GB DSpark drafter with its experts
+        in IQ2_XXS - Maya-XS's own - set beside any maya quant while the cards measure its acceptance and speed
+        against the shared 8 GB one.  Unset: every quant keeps what it ships with; set: a complete local pair is taken
+        as it is (nothing downloads on its own), a missing one is asked for, an unknown name stops the setup."""
+        self.assertIsNone(maya.ds4_alt_drafter())        # (the setting is opt-in: nothing changes without it)
+        with patch.dict(os.environ, {"SAGUARO_DS4_DRAFTER": "xs2"}):
+            m = maya.ds4_alt_drafter()
+            self.assertEqual(sorted(m["files"]), ["dspark-xs2.bin", "dspark-xs2.json"])
+            self.assertEqual(m["json"], "dspark-xs2.json")
+            self.assertEqual(m["files"]["dspark-xs2.bin"], 4_251_725_568)   # (4.3 GB, beside the 8 GB dspark.bin)
+            self.assertRegex(m["sha256"]["dspark-xs2.bin"], r"^[0-9a-f]{64}$")
+            self.assertAlmostEqual(m["download_gb"], 4.25, delta=0.01)
+            self.assertEqual(m["folder"], "dspark")
+            d = self.tmp / "dspark"
+            d.mkdir()
+            for n, size in m["files"].items():           # (whole files, sparse: the step only weighs them)
+                with (d / n).open("wb") as f:
+                    f.truncate(size)
+            with patch.object(maya, "offer_download", side_effect=AssertionError("downloaded on its own")):
+                self.assertTrue(maya.ds4_drafter_step(args(), d, "maya-s"))   # (even Maya-S drafts with it)
+            (d / "dspark-xs2.bin").unlink()              # (a half drafter: the setup asks, and obeys a no)
+            with patch.object(maya, "offer_download", return_value=False), \
+                    patch.object(maya, "warn"):
+                self.assertFalse(maya.ds4_drafter_step(args(), d, "maya-s"))
+        with patch.dict(os.environ, {"SAGUARO_DS4_DRAFTER": "xs3"}):
+            with self.assertRaises(SystemExit):
+                maya.ds4_alt_drafter()                   # (a typo must not quietly draft with the 8 GB one)
 
     def test_maya_s_one_split(self):
         """Maya-S is one GGUF split of 6 shards with its Engram tables (Q6_K, shards 5 and 6), from Maya's repo."""

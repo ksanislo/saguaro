@@ -369,6 +369,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
+  # a verify window's shared-expert stream rule (DS4_STREAM_SHARED, off by default): tokens per expert, the threshold
+  # prefix and its slot cap, the counter's histogram - the header lane_take_win uses, no GPU, no engine
+  add_executable(ds4_win_shared_test tests/ds4_win_shared_test.cpp)
+  add_test(NAME ds4_win_shared_test COMMAND ds4_win_shared_test)
   add_executable(ds4_prefill_stats_test tests/ds4_prefill_stats_test.cpp)
   add_test(NAME ds4_prefill_stats_test COMMAND ds4_prefill_stats_test)
   add_executable(ds4_pcie_test tests/ds4_pcie_test.cpp)

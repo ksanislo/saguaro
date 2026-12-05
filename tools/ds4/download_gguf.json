@@ -438,6 +438,23 @@
   "_": "Saguaro's quants of DeepSeek-V4.1-Flash-1017 (tools/maya_quant: per-expert statistics from the model itself, error-feedback rounding of the experts), each one GGUF split with everything in it - the Engram tables too, in Q6_K (made from DeepSeek's released weights). The files are listed here once they are uploaded, with the commit they were uploaded at. \"memory_gb\": the VRAM + RAM that hold a quant - its files but the Engram tables, which stay on the SSD, and its drafter - by which the setup recommends the context.",
   "repo": "peasantsmith/DeepSeek-V4.1-Flash-1017-Maya-GGUF",
   "revision": "c33d87b8c7a3b7d55e71324dc82395587a870b0b",
+  "drafters": {
+   "_": "alternative DSpark drafters any maya quant can be told to draft with (saguaro.py's SAGUARO_DS4_DRAFTER=<name>): the cards' comparison against the shared 8 GB one above (\"drafter\").  Pinned at the same revision; nothing downloads unless the setup is told to.",
+   "xs2": {
+    "about": "DeepSeek's drafter, its experts in IQ2_XXS, its dense weights Q8_0",
+    "json": "dspark-xs2.json",
+    "files": {
+     "dspark/dspark-xs2.bin": [
+      4251725568,
+      "8dfe21082a6cb320f334fddb454630c241c6d44e0463eef4f8b0b07334511779"
+     ],
+     "dspark/dspark-xs2.json": [
+      99146,
+      "56d47ad12d6548a8d3d50a79be96451411f18d5b77064de7b8544bb2da22988f"
+     ]
+    }
+   }
+  },
   "quants": {
    "Maya-S": {
     "about": "experts IQ2_XXS / IQ3_XXS, the first and last four layers IQ2_S / IQ3_S, dense weights Q8_0, the Engram tables Q6_K",

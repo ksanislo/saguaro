@@ -17,6 +17,7 @@
 #include "ds4_ablate.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
+#include "ds4_win_shared.hpp"
 #include "ds4_elastic.hpp"
 
 #include "ds4_gguf.cuh"
@@ -2210,6 +2211,20 @@ struct Model::Impl {
     int ln_win_max = std::getenv("DS4_STREAM_SLOTS") != nullptr
                          ? std::max(0, std::min(pcie::kSlots, std::atoi(std::getenv("DS4_STREAM_SLOTS"))))
                          : pcie::kSlots;
+    // DS4_STREAM_SHARED / SAGUARO_DS4_STREAM_SHARED (off by default until the manager's card test): a verify window
+    // streams the experts its tokens SHARE - the ones N or more of the window's tokens route to, most-shared first,
+    // the slots' number - instead of the split its cost model picks, and single-use ones stay on the CPU lane
+    // (ds4_win_shared.hpp, lane_take_win).  1: the rule at N = 2; above kWin: kWin; 0 / unset: today's cost model,
+    // byte for byte.  The rule's own tokens-per-expert counter rides along (the INFO line proves it ran)
+    const int ln_win_shared = win_shared_n();
+    WinSharedHist wsh;   // the service thread's counter of the windows the rule chose in (its only caller)
+    static int win_shared_n() {   // (1: on at the default threshold; a huge N asks for kWin)
+        const char* v = std::getenv("SAGUARO_DS4_STREAM_SHARED");
+        if (v == nullptr) v = std::getenv("DS4_STREAM_SHARED");
+        if (v == nullptr || std::atoi(v) <= 0) return 0;
+        const int n = std::atoi(v);
+        return std::min(n <= 1 ? 2 : n, kWin);
+    }
     size_t flow_part[3] = {0, 0, 0};   // the flow's staging room for each part: its largest over the trunk's layers
     std::vector<int> ram_free;
     std::deque<RamSwap> ram_queue;
@@ -18412,6 +18427,10 @@ struct Model::Impl {
     // 32 GB card's experts).  Not where every expert of its layers fits in VRAM (no CPU lane), nor where the times file
     // says this GPU's split never streams (its start costs no VRAM then).
     bool lane_alloc(std::string& err) {
+        if (ln_win_shared > 0 && pk.gguf)   // (the switch, at load: whether the lane can take it follows below)
+            std::fprintf(stderr, "saguaro ds4: DS4_STREAM_SHARED=%d: a verify window streams the experts %d or more of "
+                                 "its tokens share, the single-use ones stay on the CPU lane (opt-in: the window "
+                                 "split's cost model aside, ds4_win_shared.hpp)\n", ln_win_shared, ln_win_shared);
         if (!pk.gguf || lane_env_off() || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
         if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
@@ -18720,7 +18739,14 @@ struct Model::Impl {
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
         int n_u = 0, n_cold = 0;
-        {
+        if (ln_win_shared > 0) {   // (DS4_STREAM_SHARED: the rule counts TOKENS - a token routing through one expert
+                                   //  with two of its picks counts once (ds4_win_shared.hpp); from here on, as below)
+            for (const auto& p : win_shared_experts(picks)) {
+                ++n_u;
+                if (lane_warm(l, p.second)) ex.push_back(p);
+                else ++n_cold;
+            }
+        } else {
             std::vector<std::pair<int, int>> sp = picks;
             std::sort(sp.begin(), sp.end());
             for (size_t a = 0; a < sp.size();) {
@@ -18739,7 +18765,22 @@ struct Model::Impl {
         // (tok_ab_off is the whole-step check's turn of a token's step - set by step(), so a window would keep the
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
-        if (k.ok() && !off && ln_force.empty()) {
+        if (ln_win_shared > 0) {
+            // (DS4_STREAM_SHARED: the shared experts stream and nothing else - the threshold prefix of the list, most-
+            //  shared first, at most the slots; the single-use ones and everything past the threshold stay on the CPU
+            //  lane.  The cost model is aside: the A/B check measured THAT split, so its verdict does not gate this
+            //  one; the whole-step check's turn and DS4_STREAM_FORCE's test mode still stream nothing, and an
+            //  untimed class (k.ok()) takes the lane off either way)
+            if (k.ok() && ln_force.empty() && (ln_zc || tok_ab.verdict >= 0)) {
+                ns = win_shared_count(ex, ln_win_shared, std::min(D.slots, ln_win_max));
+                if (!ex.empty()) {   // (the tokens-per-expert counter: the INFO line proves the rule chose in)
+                    wsh.add(ex, ln_win_shared, ns);
+                    if (wsh.wins == 1 || (wsh.wins & 1023) == 0)
+                        std::fprintf(stderr, "saguaro ds4: PCIe lane: DS4_STREAM_SHARED=%d, verify windows: %s\n",
+                                     ln_win_shared, wsh.text().c_str());
+                }
+            }
+        } else if (k.ok() && !off && ln_force.empty()) {
             double bt = 1e30;
             const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
             for (int s_ = 0; s_ <= top; ++s_) {

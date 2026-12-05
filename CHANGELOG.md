@@ -68,6 +68,23 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   59.7/60.1 s on 4x T4 against 59.6-60.7 s off - a layout where layer-major, and with it the grouping, cannot
   engage at all - and 26.4/25.3 s on the RX 9070 XT against 25.0-26.6 s off. The first read of a process now
   prints one plain INFO line saying on/off and the first reason why not, with the gate's numbers.
+- **The setup can draft with the 4.3 GB drafter (opt-in, for the card test):** `SAGUARO_DS4_DRAFTER=xs2` points any
+  Maya quant's setup at the 2-bit DSpark drafter - DeepSeek's drafter with its routed experts in IQ2_XXS, Maya-XS's
+  own, pinned in `tools/ds4/download_gguf.json` (`maya / drafters` at the repo's pinned commit) - instead of the
+  shared 8 GB one, and the pack's `mtp.*` blocks are built from it. A complete pair beside the quants is taken as it
+  is; nothing downloads on its own, and an unknown name stops the setup rather than quietly drafting with the wrong
+  file. Unset, every quant keeps what it ships with; the acceptance and speed comparison against the 8 GB drafter
+  (`SAGUARO_DS4_DRAFT_COST=1`) is the manager's card test before anything defaults to it.
+- **A verify window can stream the experts its tokens share (opt-in, off):** `SAGUARO_DS4_STREAM_SHARED=N`
+  (`DS4_STREAM_SHARED`, off by default until the cards measure it) picks a DSpark verify window's PCIe-lane split by
+  what the window's tokens have in common instead of by the cost model: the experts `N` or more of its tokens route
+  to stream to the GPU (their bytes cross the link once, the device computes them once for all their tokens; most-
+  shared first, `DS4_STREAM_SLOTS` at most), and the single-use ones stay on the CPU lane, where a whole matrix
+  never crosses the link for one row. `1` is the rule at `N=2`. The engine logs the rule's counters with the
+  windows' tokens-per-expert histogram (`DS4_STREAM_SHARED ... verify windows: ...`), so the card test reads the
+  sharing off the log; the split's A/B checks, `DS4_STREAM_FORCE` and the slot rules stay as they are, and off the
+  switch the split is today's, byte for byte. The rule is `src/ds4/ds4_win_shared.hpp`, checked on the CPU by
+  `tests/ds4_win_shared_test.cpp` (token grouping, threshold prefix, cap, histogram).
 
 ### Saguaro 1.3.2 (2026-12-05)
 
