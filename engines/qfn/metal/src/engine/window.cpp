@@ -337,6 +337,7 @@ public:
     void stream_report(FILE* f) const {
         if (!st_) return;
         st_->report(f);
+        st_->save_profile("at exit");
         for (int t = 1; t <= MAXT; ++t)
             if (win_n_[t])
                 std::fprintf(f, "stream windows T=%d     %d (%s): %.2f ms each (GPU incl. the host's turns %.2f ms)\n", t, win_n_[t],

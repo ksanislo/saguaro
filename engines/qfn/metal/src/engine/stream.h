@@ -71,6 +71,9 @@ public:
     void hold_region(bool hold);
     void report(FILE* f) const;
     void reset_stats();
+    // the decode windows' routing ranked into a profile at SAGUARO_METAL_EXPERT_PROFILE_SAVE (every
+    // SAGUARO_METAL_PROFILE_SAVE_WINDOWS windows and at exit): the next start's arena fills from it
+    void save_profile(const char* why);
 
 private:
     uint64_t shrink_to_ = 0;
@@ -129,6 +132,11 @@ private:
     std::atomic<uint64_t> bytes_read_{0}, reads_{0};
     double wait_ms_ = 0, host_ms_ = 0, fill_s_ = 0;
     uint64_t fill_bytes_ = 0;
+    // the learned profile: decode lookups per (layer, expert), the profile the arena was filled from
+    std::vector<uint32_t> use_;
+    std::vector<std::pair<int, int>> prior_;
+    std::string save_path_;
+    uint64_t save_every_ = 4096, saved_at_ = 0;
 };
 
 }  // namespace strata::metal_engine
