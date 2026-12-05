@@ -8523,11 +8523,14 @@ def make_handler(svc: Service):
                 body = json.loads(self._body().decode() or "{}")
             except Exception:  # noqa: BLE001 - no body: the running model
                 body = {}
-            name = (body or {}).get("model") or svc.model
+            asked = (body or {}).get("model")
+            # F11's one rule for a "model" that is no string - the gate's, on every path: it reads as no model
+            # named, so these two ops load and unload the loaded model (as an empty body does), not a name to match
+            name = (asked.strip() if isinstance(asked, str) else "") or svc.model
             # F11: one rule here too - the loaded model's own names (its id, an alias, its config's stem, its
             # model_name) are the model below; a load naming another installed model is the swap (200 + loading,
             # or a 409 saying why not); an unload or a load under any other name is a 404
-            kind, _hit, _run = self._model_names_check(str(name or "").strip())
+            kind, _hit, _run = self._model_names_check(name)
             if kind == "loaded":
                 name = svc.model                      # (the loaded model by its own name: the model below)
             elif op == "load":                        # (another installed model: the swap, a load on request)

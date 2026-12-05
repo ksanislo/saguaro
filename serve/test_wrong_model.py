@@ -143,10 +143,23 @@ class Gate(Served):
                 self.refusal_lines(log)
 
     def test_a_bad_model_field_is_not_a_refusal(self):
-        """A "model" that is no string is no name: the gate says nothing about it (the route's own validation
-        answers - a 400 on /v1/responses, as it always did)."""
-        s, b = self.req("POST", "/v1/responses", {"model": {}, "input": "hi"})
-        self.assertEqual((s, b["error"]["type"]), (400, "invalid_request_error"))
+        """A "model" that is no string is no name: one rule reads it as no model named, on every path - the loaded
+        model answers the chat routes (/v1/responses alone has a model-type validation of its own, which answers
+        those first with a 400, as it always did), and the two /models ops load and unload the loaded model (as an
+        empty body does) - not a 404 on one op and an answer on the other."""
+        for value in ({}, 5):
+            with self.subTest(value=value):
+                s, b = self.req("POST", "/v1/responses", {"model": value, "input": "hi"})
+                self.assertEqual((s, b["error"]["type"]), (400, "invalid_request_error"))
+        for path, body in ALL:
+            if path == "/v1/responses":
+                continue                                            # (its own validation answers, asserted above)
+            with self.subTest(path=path):
+                self.answered_model(path, {**body, "model": 5})
+        s, b = self.req("POST", "/models/load", {"model": 5})
+        self.assertEqual((s, b["status"]["value"], b["model"]), (200, "loaded", self.svc.model))
+        s, b = self.req("POST", "/models/unload", {"model": 5})     # (the mock engine cannot unload: the op reached
+        self.assertEqual((s, b["error"]["message"]), (400, "this engine cannot unload"))   #  the loaded model, not a 404)
 
     def test_models_load_and_unload_follow_the_same_names(self):
         s, b = self.req("POST", "/models/load", {"model": self.svc.model})
