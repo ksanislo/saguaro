@@ -1,5 +1,5 @@
-// src/kernels/qwen4_quant_exact.cpp - every routed-expert type of the Qwen4 quant ladder at the compiled shape
-// (geo::kN x geo::kFF: 2048 x 512 in the Qwen4 build), GPU and CPU, against the format's reference dot.
+// src/kernels/qwen4_quant_exact.cpp - every routed-expert type of the Qwen4 quant ladder at Qwen4-35B-A3B's shape
+// (2048 x 512), GPU and CPU, against the format's reference dot.
 //
 //     build/qwen4_quant_exact                 every gate/up x down pair unsloth's Qwen4 files use, then the CPU rows
 //     build/qwen4_quant_exact GU/DN ...       the named pairs (ggml type names, e.g. iq1_s/iq2_xxs)
@@ -13,7 +13,7 @@
 // (float32 accumulation; a weight rounded to BF16 - what --compat-bf16 did to the hc projections - is ~4e-3).  The
 // decode-once kernels must also be bitwise equal to the per-entry ones (SAGUARO_OLD_IQ_MMVQ's).
 // CPU (native_gu_rows / native_down_rows at 1..8 tokens): bitwise equal to ggml-cpu's own vec_dot (the reference).
-#include "strata/core/compiled_geo.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -37,7 +37,7 @@ namespace cpu = strata::kernels::cpu;
 
 namespace {
 
-constexpr int64_t H = ::strata::geo::kN, FF = ::strata::geo::kFF;
+constexpr int64_t H = ::strata::geo::Qwen4Shape::kN, FF = ::strata::geo::Qwen4Shape::kFF;   // (main selects the shape)
 int g_fail = 0;
 bool g_fused = false;   // a fused gate/up + SwiGLU layout ran (its gate / up are checked through h)
 
@@ -364,6 +364,7 @@ int check_cpu(int gu, int dt, std::mt19937& rng, double& cpu_worst) {
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    ::strata::core::select_geometry(true);   // Qwen4-35B-A3B: the kernels and CPU rows run its shape
     // the gate / up floats are read from the scratch: the split launches write them (the fused SwiGLU does not)
     setenv("SAGUARO_GU_SWIGLU", "0", 1);
     ggml_cpu_init();

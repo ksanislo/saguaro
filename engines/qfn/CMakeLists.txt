@@ -138,12 +138,6 @@ option(SAGUARO_WERROR "Treat compiler warnings as errors" OFF)
 # #2027: defined here, before the GPU section reads it to register the native-expert tests (it was defined at the
 # native-experts section far below, so a first configure registered four tests fewer than the second)
 option(SAGUARO_NATIVE_EXPERTS "Native (IQ) expert support through ggml-cpu" ON)
-# Path B (1.3.0): the same sources compiled a second time for Qwen4-35B-A3B's sizes (include/strata/core/compiled_geo.hpp).
-# Use its own build folder: the engine is saguaro-qfn-qwen4 there; OFF builds exactly the Flash-Next engine as before.
-option(SAGUARO_GEO_QWEN4 "Build the QFN engine for Qwen4-35B-A3B's geometry (saguaro-qfn-qwen4)" OFF)
-if(SAGUARO_GEO_QWEN4)
-  add_compile_definitions(SAGUARO_GEO_QWEN4=1)
-endif()
 
 if(SAGUARO_BUILD_CONVERSATION_TESTS)
   enable_testing()
@@ -495,7 +489,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/rope.cu
                           src/kernels/cuda/sampler.cu
                           src/kernels/cuda/s2_gemv_q8.cu
-    src/kernels/cuda/s2_expert_grouped.cu
+    src/kernels/cuda/s2_expert_grouped.cu src/kernels/cuda/s2_expert_grouped_qwen4.cu
                           src/kernels/cuda/shared_expert.cu
                           src/kernels/cuda/gr.cu
                           src/kernels/cuda/gdn.cu
@@ -513,7 +507,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/native_gdn_preprocess.cu
                           src/kernels/cuda/native_qsa.cu
                           src/kernels/cuda/native_rope.cu
-                          src/kernels/cuda/native_ple_postops.cu
+                          src/kernels/cuda/native_ple_postops.cu src/kernels/cuda/native_ple_postops_qwen4.cu
                           src/kernels/cuda/native_flash_attn.cu
                           src/kernels/cuda/native_qsa_indexer.cu
                           src/kernels/cuda/native_qsa_score.cu
@@ -522,17 +516,17 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/yarn_step.cu
                           src/kernels/cuda/kv_stream.cu
                           src/kernels/cuda/kv_q4.cu
-                          src/kernels/cuda/fused_gr.cu
+                          src/kernels/cuda/fused_gr.cu src/kernels/cuda/fused_gr_qwen4.cu
                           src/kernels/cuda/cvec.cu
-                          src/kernels/cuda/qsa_decode_attn.cu
-                          src/kernels/cuda/qsa_prompt_attn.cu
+                          src/kernels/cuda/qsa_decode_attn.cu src/kernels/cuda/qsa_decode_attn_qwen4.cu
+                          src/kernels/cuda/qsa_prompt_attn.cu src/kernels/cuda/qsa_prompt_attn_qwen4.cu
                           src/kernels/cuda/fused_gdn.cu
                           src/kernels/cuda/dequant_bf16.cu
                           src/kernels/cuda/qsa_select.cu
-                          src/kernels/cuda/qsa_pattn.cu
+                          src/kernels/cuda/qsa_pattn.cu src/kernels/cuda/qsa_pattn_qwen4.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
-                          src/kernels/cuda/iq_kernels.cu
+                          src/kernels/cuda/iq_kernels.cu src/kernels/cuda/iq_kernels_qwen4.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
@@ -657,7 +651,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       src/kernels/cuda/native_gdn_preprocess.cu
       src/kernels/cuda/native_qsa.cu
       src/kernels/cuda/native_rope.cu
-      src/kernels/cuda/native_ple_postops.cu
+      src/kernels/cuda/native_ple_postops.cu src/kernels/cuda/native_ple_postops_qwen4.cu
       src/kernels/cuda/native_flash_attn.cu
       src/kernels/cuda/native_qsa_indexer.cu
       src/kernels/cuda/native_qsa_score.cu
@@ -827,7 +821,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.
   # plan v0.3 P5: batched prompt processing (tensor-core GEMMs through cuBLAS).
-  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/prefill.cpp)
+  add_library(strata_prefill STATIC src/prefill/gemm.cu src/prefill/kernels.cu src/prefill/kernels_qwen4.cu src/prefill/prefill.cpp)
   if(SAGUARO_ENABLE_HIP)
     # #313: the RDNA3 WMMA GEMMs include hip_runtime.h: AMD builds only (a CUDA build never sees this file)
     target_sources(strata_prefill PRIVATE src/prefill/wmma_gemm.cu)
@@ -837,7 +831,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   if(SAGUARO_ENABLE_CUDA)
     # v100/gdn-chunk: the chunked Volta GDN prompt recurrence.  The dispatch (src/prefill/kernels.cu) is
     # Volta-only (cc 7.0) and only in a pre-sm_75 build (SAGUARO_PRE75_BUILD); the path itself stays opt-in (SAGUARO_GDN_CHUNK).
-    target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu)
+    target_sources(strata_prefill PRIVATE src/prefill/gdn_chunk.cu src/prefill/gdn_chunk_qwen4.cu)
   endif()
   if(SAGUARO_ENABLE_HIP AND SAGUARO_HIPBLASLT_AVAILABLE)
     target_compile_definitions(strata_prefill PRIVATE SAGUARO_HIPBLASLT_AVAILABLE=1)
@@ -871,11 +865,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   target_link_libraries(dflash2_attn_bench PRIVATE strata_kernels ${_strata_gpu_runtime_target})
 
   add_executable(strata src/program/generate.cpp)
-  if(SAGUARO_GEO_QWEN4)
-    set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn-qwen4)   # the Qwen4-35B-A3B build of the same sources
-  else()
-    set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
-  endif()
+  set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # the program's name (the target keeps its old one)
   strata_utf8_manifest(strata)
   target_include_directories(strata PRIVATE ${_strata_gpu_include_directories})
   target_link_libraries(strata PRIVATE strata_engine strata_prefill strata_spec ${_strata_gpu_runtime_target})
@@ -979,8 +969,9 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     add_executable(hip_prefill_hcd_exact_parity tests/hip/prefill_hcd_exact_parity.cpp)
     target_link_libraries(hip_prefill_hcd_exact_parity PRIVATE strata_prefill strata_hip_runtime)
     add_test(NAME hip_prefill_hcd_exact_parity COMMAND hip_prefill_hcd_exact_parity)
-    set_tests_properties(hip_prefill_hcd_exact_parity PROPERTIES SKIP_RETURN_CODE 77)
-    list(APPEND _strata_hip_tests hip_prefill_hcd_exact_parity)
+    add_test(NAME hip_prefill_hcd_exact_parity_qwen4 COMMAND hip_prefill_hcd_exact_parity --qwen4)
+    set_tests_properties(hip_prefill_hcd_exact_parity hip_prefill_hcd_exact_parity_qwen4 PROPERTIES SKIP_RETURN_CODE 77)
+    list(APPEND _strata_hip_tests hip_prefill_hcd_exact_parity hip_prefill_hcd_exact_parity_qwen4)
     # the HC write-back kernel timed at the prompt path's shapes with an output checksum (not a ctest; SAGUARO_GRW_V picks a variant)
     add_executable(hip_prefill_gr_write_bench tests/hip/prefill_gr_write_bench.cpp)
     target_link_libraries(hip_prefill_gr_write_bench PRIVATE strata_prefill strata_hip_runtime)
@@ -1890,7 +1881,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     add_test(NAME q8k_quant_parity_avx COMMAND ${CMAKE_COMMAND} -E env SAGUARO_FORCE_ISA=avx $<TARGET_FILE:q8k_quant_parity>)
   endif()
   set(_strata_mmq_types q2_0 iq2_xxs iq2_xs iq2_s iq3_xxs iq3_s iq4_nl iq4_xs q8_0)
-  if(SAGUARO_GEO_QWEN4 AND NOT SAGUARO_MMQ_TQ_OVERLAY)
+  if(NOT SAGUARO_MMQ_TQ_OVERLAY)
     list(APPEND _strata_mmq_types iq1_s)   # Qwen4's UD-IQ1_S gate/up (with the overlay: its own IQ1_S / IQ1_M instances)
     add_compile_definitions(SAGUARO_MMQ_IQ1S=1)
   endif()
@@ -1909,11 +1900,8 @@ if(SAGUARO_NATIVE_EXPERTS)
     endif()
     include(${CMAKE_CURRENT_SOURCE_DIR}/cmake/strata_ggml_tq_overlay.cmake)
     set(_strata_tq_overlay_dir "${CMAKE_BINARY_DIR}/ggml-tq-overlay")
-    if(SAGUARO_GEO_QWEN4)   # + IQ1_M's MMQ (Qwen4's UD-IQ1_S / UD-IQ1_M gate/up prompts)
-      strata_ggml_tq_overlay("${_strata_tq_llama}" "${_strata_tq_overlay_dir}" IQ1M)
-    else()
-      strata_ggml_tq_overlay("${_strata_tq_llama}" "${_strata_tq_overlay_dir}")
-    endif()
+    # + IQ1_M's MMQ (Qwen4's UD-IQ1_S / UD-IQ1_M gate/up prompts)
+    strata_ggml_tq_overlay("${_strata_tq_llama}" "${_strata_tq_overlay_dir}" IQ1M)
     if(SAGUARO_TQ_OVERLAY_OK)
       configure_file(third_party/ggml/ggml-common-tq.h "${_strata_tq_overlay_dir}/ggml-common-tq.h" COPYONLY)
       configure_file(src/kernels/cuda/tq_lut_i8.cuh "${_strata_tq_overlay_dir}/tq_lut_i8.cuh" COPYONLY)
@@ -1947,6 +1935,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     # #136: the Q2_0 pack's prompt experts on Strata's own int8 kernels (moe_fused.cu, opt-in SAGUARO_PF_FUSED=1; CUDA
     # only: the HIP branch below keeps MMQ, and an sm_75 device or an sm_75-only build reports them unavailable)
     add_library(strata_mmq STATIC src/prefill/moe_mmq.cu src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu
+                src/prefill/moe_fused_iq_qwen4.cu
                 src/prefill/mmq_nvfp4_w4a8.cu
                 src/prefill/ggml_cuda_host.cu ${_strata_quantize_cu})
     # q8_0: the drafter's matrices (E-9); SAGUARO_ORCA_Q4KS_MMQ adds q5_0 (#296, in _strata_mmq_types), and
@@ -1970,11 +1959,9 @@ if(SAGUARO_NATIVE_EXPERTS)
       foreach(_t tq2_t tqk6 tqk7)
         target_sources(strata_mmq PRIVATE ${_strata_tq_overlay_dir}/template-instances/mmq-instance-${_t}.cu)
       endforeach()
-      if(SAGUARO_GEO_QWEN4)
-        target_sources(strata_mmq PRIVATE ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu
-                                          ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu)
-        target_compile_definitions(strata_mmq PRIVATE SAGUARO_MMQ_IQ1M=1)
-      endif()
+      target_sources(strata_mmq PRIVATE ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu
+                                        ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu)
+      target_compile_definitions(strata_mmq PRIVATE SAGUARO_MMQ_IQ1M=1)
       # first on the include path: the patched mmq.cuh / ggml.h shadow the pinned ones for this target only
       target_include_directories(strata_mmq BEFORE PRIVATE ${_strata_tq_overlay_dir} ${_strata_tq_overlay_dir}/include)
     endif()
@@ -2166,12 +2153,11 @@ if(SAGUARO_NATIVE_EXPERTS)
       set_tests_properties(prefill_mmq_kquant_test PROPERTIES TIMEOUT 120 ENVIRONMENT SAGUARO_MMQ_KQ=1)
     endif()
     # the NVFP4 expert products (w4a8 / w4a4, SAGUARO_PREFILL_NVFP4) against a double-precision reference
-    if(SAGUARO_GEO_QWEN4)   # IQ1_S / IQ1_M (the overlay's loader) prompt MMQ at Qwen4's gate/up shape, exact activations
-      add_executable(mmq_qwen4_parity src/prefill/mmq_qwen4_parity.cpp)
-      target_link_libraries(mmq_qwen4_parity PRIVATE strata_mmq ggml-base CUDA::cudart)
-      if(SAGUARO_BUILD_TESTS)
-        add_test(NAME mmq_qwen4_parity COMMAND mmq_qwen4_parity)
-      endif()
+    # IQ1_S / IQ1_M (the overlay's loader) prompt MMQ at Qwen4's gate/up shape, exact activations
+    add_executable(mmq_qwen4_parity src/prefill/mmq_qwen4_parity.cpp)
+    target_link_libraries(mmq_qwen4_parity PRIVATE strata_mmq ggml-base CUDA::cudart)
+    if(SAGUARO_BUILD_TESTS)
+      add_test(NAME mmq_qwen4_parity COMMAND mmq_qwen4_parity)
     endif()
     add_executable(mmq_nvfp4_parity src/prefill/mmq_nvfp4_parity.cpp)
     target_link_libraries(mmq_nvfp4_parity PRIVATE strata_mmq ggml-base CUDA::cudart)
@@ -2202,7 +2188,9 @@ if(SAGUARO_NATIVE_EXPERTS)
       src/prefill/moe_mmq.cu
       src/prefill/moe_fused.cu
       src/prefill/moe_fused_iq.cu
+      src/prefill/moe_fused_iq_qwen4.cu
       src/prefill/moe_f16_kq.cu
+      src/prefill/moe_f16_kq_qwen4.cu
       src/prefill/ggml_cuda_host.cu
       "${_strata_quantize_cu}")
     if(SAGUARO_MMQ_KQUANTS)
@@ -2217,14 +2205,13 @@ if(SAGUARO_NATIVE_EXPERTS)
       foreach(_t tq2_t tqk6 tqk7)
         list(APPEND _strata_mmq_sources "${_strata_tq_overlay_dir}/template-instances/mmq-instance-${_t}.cu")
       endforeach()
-      if(SAGUARO_GEO_QWEN4)
-        list(APPEND _strata_mmq_sources "${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu"
-                                        "${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu")
-      endif()
+      list(APPEND _strata_mmq_sources "${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu"
+                                      "${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu")
     endif()
     set_source_files_properties(${_strata_mmq_sources} PROPERTIES LANGUAGE HIP)
     # moe_fused.cu is Strata's own CUDA-shaped source: it takes the HIP compat headers, ggml's MMQ sources do not
     set_source_files_properties(src/prefill/moe_fused.cu src/prefill/moe_fused_iq.cu src/prefill/moe_f16_kq.cu
+                                src/prefill/moe_fused_iq_qwen4.cu src/prefill/moe_f16_kq_qwen4.cu
                                 PROPERTIES INCLUDE_DIRECTORIES "${SAGUARO_HIP_COMPAT_INCLUDE_DIR}")
     add_library(strata_mmq STATIC ${_strata_mmq_sources})
     target_include_directories(strata_mmq
@@ -2243,7 +2230,7 @@ if(SAGUARO_NATIVE_EXPERTS)
     if(_strata_mmq_tq)
       target_compile_definitions(strata_mmq PRIVATE SAGUARO_MMQ_TQ=1)
     endif()
-    if(_strata_mmq_tq_overlay AND SAGUARO_GEO_QWEN4)
+    if(_strata_mmq_tq_overlay)
       target_compile_definitions(strata_mmq PRIVATE SAGUARO_MMQ_IQ1M=1)
     endif()
     target_link_libraries(strata_mmq PUBLIC ggml-base hip::host roc::hipblas)
@@ -2297,16 +2284,14 @@ if(SAGUARO_NATIVE_EXPERTS)
     target_include_directories(native_expert_parity PRIVATE ${_strata_gpu_include_directories})
     # strata_engine: the --load-check mode runs the engine's start-up checks (NativeDense, check_experts_gguf)
     target_link_libraries(native_expert_parity PRIVATE strata_engine strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
-    if(SAGUARO_GEO_QWEN4)
-      # every routed-expert type of the Qwen4 quant ladder at 2048 x 512: GPU decode / multi-entry kernels against the
-      # format's dot, CPU rows against ggml's vec_dot (bitwise)
-      add_executable(qwen4_quant_exact src/kernels/qwen4_quant_exact.cpp)
-      target_include_directories(qwen4_quant_exact PRIVATE ${_strata_gpu_include_directories})
-      target_link_libraries(qwen4_quant_exact PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
-      if(SAGUARO_BUILD_TESTS)
-        add_test(NAME qwen4_quant_exact COMMAND qwen4_quant_exact)
-        set_tests_properties(qwen4_quant_exact PROPERTIES TIMEOUT 900)
-      endif()
+    # every routed-expert type of the Qwen4 quant ladder at 2048 x 512: GPU decode / multi-entry kernels against the
+    # format's dot, CPU rows against ggml's vec_dot (bitwise)
+    add_executable(qwen4_quant_exact src/kernels/qwen4_quant_exact.cpp)
+    target_include_directories(qwen4_quant_exact PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(qwen4_quant_exact PRIVATE strata_kernels strata_kernels_cpu strata_artifact ${_strata_gpu_runtime_target})
+    if(SAGUARO_BUILD_TESTS)
+      add_test(NAME qwen4_quant_exact COMMAND qwen4_quant_exact)
+      set_tests_properties(qwen4_quant_exact PROPERTIES TIMEOUT 900)
     endif()
     # --mtp <GGUF>: the drafter built in memory from a NextN block, against tools/mtp_from_gguf.py's folder (CPU only)
     add_executable(mtp_gguf_check src/core/mtp_gguf_check.cpp)
@@ -2548,13 +2533,12 @@ if(SAGUARO_HIP_GFX906)
       foreach(_t tq2_t tqk6 tqk7)
         list(APPEND _strata_tq_hip ${_strata_tq_overlay_dir}/template-instances/mmq-instance-${_t}.cu)
       endforeach()
-      if(SAGUARO_GEO_QWEN4)
-        list(APPEND _strata_tq_hip ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu
-                                   ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu)
-      endif()
+      list(APPEND _strata_tq_hip ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_m.cu
+                                 ${_strata_tq_overlay_dir}/template-instances/mmq-instance-iq1_s.cu)
       list(APPEND _strata_cu ${_strata_tq_hip})
     endif()
-    target_sources(strata_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_f16_kq.cu)
+    target_sources(strata_mmq PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_f16_kq.cu
+                                      ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_f16_kq_qwen4.cu)
   endif()
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
 endif()

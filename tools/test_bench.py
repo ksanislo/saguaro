@@ -380,16 +380,14 @@ class BenchStandard(unittest.TestCase):
 
     def test_drafting_choice_qwen4_is_not_the_lamina_layer(self):
         # (Qwen4 on saguaro-qfn reads its GGUF in place (--native, no --pack) and drafts with the model file's own
-        #  MTP block (--mtp N, and --mtp 1 on the Mac) or the MTP GGUF beside it (its Q8_0: --mtp FILE.gguf) -
+        #  MTP block (--mtp N) or the MTP GGUF beside it (its Q8_0: --mtp FILE.gguf) -
         #  the report must never name Lamina, which is Qwen3.8-Flash-Next's trained draft layer)
         rt = ["--native", "/m/Qwen4-35B-A3B/UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL.gguf", "--mtp", "3"]
-        mac = ["--native", "/m/Qwen4-35B-A3B/UD-IQ3_XXS/Qwen4-35B-A3B-UD-IQ3_XXS.gguf", "--mtp", "1"]
         q8 = ["--native", "/m/Qwen4-35B-A3B/Q8_0/Qwen4-35B-A3B-Q8_0.gguf",
               "--mtp", "/m/Qwen4-35B-A3B/MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf"]
         info = "INFO context=32768 kv=q8_0 kv_resident=32768 kv_bytes_token=1024 mtp=1 turbo=0 engine=q36"
         self.assertEqual(MB.drafting_choice(rt, {}, [], [], "qfn"), "MTP (the model's own block)")
         self.assertEqual(MB.drafting_choice(rt, {}, [info], [], "qfn"), "MTP (the model's own block)")
-        self.assertEqual(MB.drafting_choice(mac, {}, [info], [], "qfn"), "MTP (the model's own block)")
         self.assertEqual(MB.drafting_choice(q8, {}, [info], [], "qfn"), "MTP (the model's own MTP file)")
         self.assertEqual(MB.drafting_choice(q8, {}, [], [], "qfn"), "MTP (the model's own MTP file)")
         # (drafting off: no --mtp in the config, the engine's INFO says mtp=0)

@@ -18,6 +18,8 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/native_ple_postops.hpp"
 #include "strata/core/geometry.hpp"
 #include "strata/kernels/native_gr_norm.hpp"
@@ -32,9 +34,10 @@
 #include <string>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
-constexpr int N = strata::geo::kN, H = strata::geo::kHC, D = N * H, HISTORY = 9;   // N 2560 (Qwen4 2048)
-static_assert(N == strata::core::kCompiledGeometry.n_embd && H == strata::core::kCompiledGeometry.hc, "native_ple_postops is compiled for core/geometry.hpp");
+constexpr int N = KG::kN, H = KG::kHC, D = N * H, HISTORY = 9;   // N 2560 (Qwen4 2048)
 __device__ float warp_sum(float x) {
     for (int offset = 16; offset; offset >>= 1) x += __shfl_xor_sync(0xffffffffu, x, offset);
     return x;
@@ -43,8 +46,8 @@ __global__ void gate_kernel(const float* key, const float* query, float* gate, f
     // SUM_ROWS selects 512 threads for four rows on the target GPU. Preserve
     // its eight partial lanes and materialized MUL rounding (never a dot FMA).
     // Qwen4 (N 2048 = 4 x 512): only the four slots that hold columns load; slots 4..7 stay the 0 they add
-    constexpr int JN = strata::geo::kQwen4 ? N / 512 : 8;
-    static_assert(N <= 8 * 512 && (!strata::geo::kQwen4 || N % 512 == 0), "gate_kernel: eight 512-column slots");
+    constexpr int JN = KG::kQwen4 ? N / 512 : 8;
+    static_assert(N <= 8 * 512 && (!KG::kQwen4 || N % 512 == 0), "gate_kernel: eight 512-column slots");
     float sums[8] = {};
 #pragma unroll
     for (int j = 0; j < JN; ++j) {
@@ -291,4 +294,11 @@ void native_ple_postops_batch_snap(float* key, float* hidden, const float* value
     history_batch_snap_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T, snap);
     launch_check();
 }
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_PLE_POSTOPS_API(KGX) \
+    KGX(void, native_ple_postops, (const float* projected_key, const float* hidden, const float* value, const float* history, const PleWeights& weights, const NativePlePostopsBuffers& buffers, void* stream), (projected_key, hidden, value, history, weights, buffers, stream)) \
+    KGX(void, native_ple_postops_batch, (float* key, float* hidden, const float* value, float* history, const PleWeights& w, float* query_norm, float* gated, float* gate, int T, void* stream), (key, hidden, value, history, w, query_norm, gated, gate, T, stream)) \
+    KGX(void, native_ple_postops_batch_snap, (float* key, float* hidden, const float* value, float* history, const PleWeights& w, float* query_norm, float* gated, float* gate, int T, float* snap, void* stream), (key, hidden, value, history, w, query_norm, gated, gate, T, snap, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_PLE_POSTOPS_API)
 } // namespace strata::kernels

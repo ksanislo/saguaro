@@ -1,4 +1,6 @@
 // src/kernels/cuda/qsa_prompt_attn.cu - see include/strata/kernels/qsa_prompt_attn.hpp.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/core/emulate.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/geometry.hpp"
@@ -22,25 +24,20 @@
 #include <type_traits>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 constexpr int HD = 256;           // head_dim
-// path B: G from agent 1's compiled_geo.hpp (strata::geo::kG) once merged; the mma tiles pad the heads to 16 rows
-#if !defined(SAGUARO_QSA_G)
-#if defined(SAGUARO_GEO_QWEN4)
-#define SAGUARO_QSA_G 8
-#else
-#define SAGUARO_QSA_G 12
-#endif
-#endif
-constexpr int G = SAGUARO_QSA_G;  // query heads per KV head (Qwen4: 8, rows 8..15 of each tile are zero pad)
+// G: query heads per KV head, this copy's shape (Flash-Next 12, Qwen4-35B-A3B 8)
+constexpr int G = KG::kG;  // query heads per KV head (Qwen4: 8, rows 8..15 of each tile are zero pad)
 static_assert(G >= 1 && G <= 16, "the prompt kernels hold the heads in two 8-row mma blocks");
 // G = 8 (Qwen4): an m16 tile holds the 8 heads' FP16 hi halves in rows 0..7 and their lo halves in rows 8..15, so a
 // q.k / p.v step is one MMA instead of two (INT8 v3: two instead of three); QR the head rows kept in shared memory
 constexpr bool kHL = G == 8;
 constexpr int QR = kHL ? 8 : 16;
 static_assert(G == 8 || G == 12, "the prompt kernels are written for 12 heads (two padded 8-row blocks) or 8 (hi/lo tile)");
-static_assert(HD == strata::core::kCompiledGeometry.head_dim && G == strata::core::kCompiledGeometry.n_head / strata::core::kCompiledGeometry.n_head_kv, "qsa_prompt_attn is compiled for core/geometry.hpp");
+static_assert(HD == KG::kHD, "the head width");
 #ifndef D1_CH
 #define D1_CH 32
 #endif
@@ -2550,4 +2547,13 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_QSA_PROMPT_ATTN_API(KGX) \
+    KGX(bool, qsa_prompt_attn_batch, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, attn, n_q, stream)) \
+    KGX(bool, qsa_hip_wmma_active, (), ()) \
+    KGX(bool, qsa_decode_attn_split, (const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap, const QsaShapes& s, float* scratch, uint64_t scratch_floats, float* attn, int64_t n_q, void* stream), (q, pools, ids, steps, cap, s, scratch, scratch_floats, attn, n_q, stream)) \
+    KGX(void, qsa_prompt_attn_set_imma, (int on), (on)) \
+    KGX(bool, qsa_prompt_attn_matrix_cores_requested, (), ())
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_QSA_PROMPT_ATTN_API)
 }  // namespace strata::kernels

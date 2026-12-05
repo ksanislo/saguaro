@@ -1,7 +1,7 @@
 // src/kernels/fused_gr_bench.cpp - fused_gr_read_multi: the AMD fast kernels (SAGUARO_GR_FAST) against the old
 // ones, bit for bit on every output (lo, rs, inject, mixed, the in-place R), and each one's time.
 //
-//     build/fused_gr_bench [iters] [T min] [T max] [cold sets]
+//     build/fused_gr_bench [--qwen4] [iters] [T min] [T max] [cold sets]
 // With "cold sets" > 1 it also times the read with the weights rotating over that many copies (a layer's weights are
 // cold in the engine) and prints the per-stage split (norm / down / up) from the GPU stamps.
 #include "strata/core/compiled_geo.hpp"
@@ -16,6 +16,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <random>
 #include <vector>
 
@@ -57,10 +58,14 @@ static std::vector<uint8_t> q8_0_of_bf16(const std::vector<uint16_t>& w, size_t 
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    // --qwen4 first: Qwen4-35B-A3B's shape (else Qwen3.8-Flash-Next's); one binary runs both
+    const bool qwen4 = argc > 1 && std::string(argv[1]) == "--qwen4";
+    if (qwen4) { --argc; ++argv; }
+    ::strata::geo::select(qwen4);
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
-    const int N = ::strata::geo::kN, HC = 4, D = N * HC, LR = ::strata::geo::kLR, TM = K::kFusedGrMaxT;   // the build's shape
+    const int N = ::strata::geo::kN, HC = 4, D = N * HC, LR = ::strata::geo::kLR, TM = K::kFusedGrMaxT;   // the selected shape
     std::mt19937 rng(7);
     std::normal_distribution<float> nd(0.f, 1.f);
     auto fill = [&](std::vector<float>& v, float sc) { for (auto& x : v) x = sc * nd(rng); };

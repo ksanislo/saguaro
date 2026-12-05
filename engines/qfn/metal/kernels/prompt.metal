@@ -9,7 +9,7 @@
 //   swiglu_h       h = half(silu(g) * u)
 //   moe_out        bo = y_routed + sigmoid(sg) * y_shared
 
-// the routed experts' count and top-k (the window's prelude sets them for the Qwen4 build: compiled_geo)
+// the routed experts' count and top-k (the window's prelude sets them for Qwen4-35B-A3B: compiled_geo)
 #ifndef MOE_NE
 #define MOE_NE 512
 #endif

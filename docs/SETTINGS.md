@@ -264,7 +264,7 @@ These settings change what the engine chooses (put them in the config with `--en
 | `SAGUARO_PULL_COMMAND` | unset | the server: a JSON list naming the command that downloads a model, `{model}` replaced by the repo id - it replaces Saguaro's own download in the Models page's download slot |
 | `SAGUARO_RESTART_ON_UPDATE` | unset | the server: set by `saguaro.py` when it starts the server (so it can start it again): a saved port then applies at once - the server ends and starts again on the new port - instead of only at the next start by hand |
 | `SAGUARO_METAL_ARENA_GB` | the setup sizes it | the Qwen engine on Apple Silicon (maya-metal): the streamed expert arena's size in GB of unified memory for the most-used experts; more is faster while macOS does not swap. The setup sizes it from the machine's RAM and keeps a value set by hand |
-| `SAGUARO_METAL_EXPERT_PROFILE_SAVE` | the compiled Qwen4 setup sets it when streaming | the Qwen engines on Apple Silicon (saguaro-qfn, saguaro-qfn-qwen4) streaming their experts: where the arena writes the routing it saw (an expert profile, most-routed first) every 4096 decode windows and at exit; the next start fills the arena from it (`--expert-profile`) |
+| `SAGUARO_METAL_EXPERT_PROFILE_SAVE` | the compiled Qwen4 setup sets it when streaming | saguaro-qfn on Apple Silicon (Qwen3.8-Flash-Next, Qwen4-35B-A3B) streaming their experts: where the arena writes the routing it saw (an expert profile, most-routed first) every 4096 decode windows and at exit; the next start fills the arena from it (`--expert-profile`) |
 | `SAGUARO_IK2_KV` | `f16` | Inkling 2's KV cache format: `f16` or `fp8` (half the cache; a few top-1 tokens can differ) - see [INKLING2.md](INKLING2.md) |
 | `SAGUARO_IK2_VRAM_TRACE` | off | `1`: every VRAM allocation of 1 MiB or more with its source line and the card's free memory after it, as the load makes them; `2`: every allocation (tests) |
 | `SAGUARO_IK2_RECENT` | off (off until the fleet's cards A/B it - the engine switches it on by itself in the bus-fetch decode mode of a looped model from the second start of a Linux + NVIDIA PC there; not yet here, and not on Windows until those cards answer) | `0`: off, `1`: on wherever it can run. The recent experts (one GPU's offload path, the decode mode that fetches every missing expert over the bus; not on a split, not with the dynamic GPU cache, no KV streaming or drafting on the offload path): a part of the VRAM tier's room becomes staging slots that keep the last tokens' fetched experts, so a token finds there what the tokens before it fetched; a prompt reads a kept expert in place, as it reads the tier's. The same answers; nothing where every expert is in VRAM; decode clearly faster on an 8 / 10 GB card in that mode. Windows (compiled, not run on a PC of ours): the kept experts leave more of the model pinned in RAM, and a refused staging allocation ends the keeping for the run in one line, the load going on (`1` on there without the budget check). `N` (2 or more): N staging slots in all (tests) |
@@ -2491,42 +2491,32 @@ for `saguaro-qfn` once, by the setup or the next start, keeping its context, por
   reads it, on every quant of this family.
 * **Defaults from the model card**: temperature 1.0, top-p 0.95, top-k 20 (the GGUF's `general.sampling`).
 
-## Qwen4-35B-A3B (saguaro-qfn-qwen4)
+## Qwen4-35B-A3B (saguaro-qfn)
 
-`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on QFN's own engine compiled for its sizes:
-`saguaro-qfn-qwen4` - the `engines/qfn` tree compiled a second time for Qwen4-35B-A3B's geometry
-(`SAGUARO_GEO_QWEN4=ON`, in its own build folder `<build>/qfn-qwen4`). It is Qwen3.8-Flash-Next's engine: the
-same pack, the same command-line options, the same `SAGUARO_*` tuning keys - every row of the
+`./saguaro.sh --setup --model qwen4-35b-a3b` runs Qwen4-35B-A3B on `saguaro-qfn`, the same binary as
+Qwen3.8-Flash-Next: its kernels are compiled for both models' sizes and the engine picks the one in the GGUF at load
+(there is no build switch and no second engine). It is Qwen3.8-Flash-Next's engine: the same pack, the same
+command-line options, the same `SAGUARO_*` tuning keys - every row of the
 [Qwen3.8-Flash-Next](#qwen38-flash-next-saguaro-qfn) section above applies as it is, and the setup writes QFN's
 args and layout tuning into the config's `"args"` / `"env"`. The model, the quant ladder and where each one fits
-are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same compiled engine runs - QFN's Metal engine
-built for Qwen4's sizes (`build-metal/qfn-qwen4`); where its experts do not fit, the setup falls back to the
-older libllama-based Mac engine (`saguaro-qwen4-metal`, the last table of this section;
-[METAL.md](METAL.md#qwen4)).
+are in [MODELS.md](MODELS.md#qwen4-saguaro-qfn). On a Mac the same model runs on QFN's Metal engine, also
+`saguaro-qfn` ([METAL.md](METAL.md#qwen4)).
 
 The runtime path is gone: the q36 driver (`engines/qfn/src/qwen35`, built as `strata-q36`) was removed in 1.3.0,
 and with it every `SAGUARO_Q36_*` switch and the `SAGUARO_QWEN4_PATH` / `SAGUARO_QWEN4_GDN_GATE` settings - they
-no longer select anything (the engine refuses the runtime path); an old config's `"env"` can drop them. A Qwen4
-file runs on the compiled path or not at all: the setup asks the engine
-(`saguaro-qfn-qwen4 --print-path <GGUF>`) and stops with its reason when the file's dims do not match the
-compiled geometry.
-
-**Build switch** (CMake, not an environment setting).
-
-| Switch | Default | What it does |
-|---|---|---|
-| `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's engine for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the setup builds it for `--model qwen4-35b-a3b`. OFF builds `saguaro-qfn` exactly as before. The Mac's engine (`engines/qfn/metal`) takes the same switch: the kernels get Qwen4's sizes as defines (`build-metal/qfn-qwen4`) |
+no longer select anything; an old config's `"env"` can drop them. The setup asks the engine
+(`saguaro-qfn --print-path <GGUF>`) and stops with its reason when the file's dims match neither model.
 
 **Hyper-connection weights** (environment).
 
 | Setting | Default | What it does |
 |---|---|---|
-| `SAGUARO_HC_Q8` | auto | In `saguaro-qfn` (Flash-Next): `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch in `saguaro-qfn-qwen4`: it always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
+| `SAGUARO_HC_Q8` | auto | On a Flash-Next GGUF: `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch on a Qwen4 GGUF: the engine always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
 
 **Drafting.** The compiled engine drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard
 holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over
 the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `--mtp DIR` reads
-`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused in this build.
+`tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused for Qwen4.
 `--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
 **What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
@@ -2544,22 +2534,6 @@ read-beside family, the NUMA keys, ...) plus the two below.
 | `SAGUARO_NO_LARGEPAGES` | 1 (the setup writes it) | the Flash-Next section's row: the resident pool takes 4 KB pages instead of the large-page attempt |
 | `SAGUARO_MMQ_KQ` | 1 (the setup writes it) | the K-quant MMQ prompt kernels - the Flash-Next section's row |
 | `SAGUARO_Q8_PACKED` | 1 (the engine's default) | the packed Q8_0 decode copy; `0`: decode reads the GGUF layout (a little slower, the same tokens) |
-
-**The Mac's engine (`saguaro-qwen4-metal`).** The same model through libllama from its own llama.cpp build
-(`src/metal/qwen4`), speaking the same `--serve` lines; the setup writes its config (see [METAL.md](METAL.md#qwen4)).
-Its options, with their defaults: `--native FILE` (required), `--max-context N` (32768; the K/V grows by steps -
-32K, 64K, ... - as conversations fill), `--batch N`, `--gpu-expert-layers N|auto` (how many layers' experts the
-Metal working set holds), `--reserve-gib G` (3.0), `--beside-gib G` (the picture reader's GPU memory), `--no-kv-grow`
-(the whole context's K/V at load), `--threads N` (8), `--kv f16|q8_0` (f16), `--chunk N` (512), the
-`--session-dir` / `--conversation-cache-*` family above (the folder here is bounded by size and count;
-`--session-dir-days` is accepted and ignored), `--turn-token ID`, `--no-turn-point`, `--mtp N|MTP.gguf`,
-`--spec N`, `--vision`, `--verbose`. Its environment:
-
-| Variable | Default | What it does |
-|---|---|---|
-| `SAGUARO_Q4M_GPU_EXPERT_LAYERS` | auto | the environment form of `--gpu-expert-layers` |
-| `SAGUARO_Q4M_KV_GROW` | on | the environment form of `--no-kv-grow` (`0`: the whole context's K/V at load) |
-| `SAGUARO_Q4M_MTP_TIMES` | off | the answer's drafting-step and verify timings on stderr |
 
 ## Ling-3.2-air (saguaro-ling)
 

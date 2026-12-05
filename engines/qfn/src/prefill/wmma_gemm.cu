@@ -24,7 +24,7 @@
 
 #include <cstdlib>
 #include "strata/kernels/gfx_arch.hpp"
-#include "strata/core/compiled_geo.hpp"
+#include "strata/core/kernel_geo.hpp"
 
 #include <atomic>
 #include <cstring>
@@ -583,23 +583,25 @@ __global__ void __launch_bounds__(256) kernel_hcdown(const uint16_t* __restrict_
 // 5.2 M outputs differ at T 16384).  96 x 160 blocks (two per token tile), 6 waves of 32 x 80.
 typedef uint32_t hx_u4 __attribute__((ext_vector_type(4)));
 // Qwen4 (256 x 8192): 96 x 128 blocks, waves of 32 x 64 (TN 4), 6 B loads per slab; the same k order.
-constexpr int HX_N = strata::geo::kLR, HX_BN = HX_N / 2, HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192,
-              HX_K = strata::geo::kHCD, HX_TN = HX_BN / 32, HX_NB = (HX_BN * 8 + HX_NT - 1) / HX_NT;
-static_assert(HX_N % 32 == 0 && HX_K % HX_BK == 0 && HX_BM * 8 == 4 * HX_NT, "kernel_hcd_exact: the tile split");
-#if defined(SAGUARO_GEO_QWEN4)
-static_assert(HX_N == 256 && HX_TN == 4 && HX_NB == 6, "kernel_hcd_exact: the Qwen4 load / fragment lists");
-#else
-static_assert(HX_N == 320 && HX_TN == 5 && HX_NB == 7, "kernel_hcd_exact: the Flash-Next load / fragment lists");
-#endif
+constexpr int HX_BM = 96, HX_BK = 64, HX_LDK = HX_BK + 8, HX_NT = 192;
+template <class G>
+struct Hx {
+    static constexpr int N = G::kLR, BN = N / 2, K = G::kHCD, TN = BN / 32, NB = (BN * 8 + HX_NT - 1) / HX_NT;
+    static_assert(N % 32 == 0 && K % HX_BK == 0 && HX_BM * 8 == 4 * HX_NT, "kernel_hcd_exact: the tile split");
+    static_assert(G::kQwen4 ? (N == 256 && TN == 4 && NB == 6) : (N == 320 && TN == 5 && NB == 7),
+                  "kernel_hcd_exact: the load / fragment lists");
+};
 __device__ __forceinline__ hb16 hx_frag(const uint16_t* p) {
     const hx_u4 a = *reinterpret_cast<const hx_u4*>(p), b = *reinterpret_cast<const hx_u4*>(p + 8);
     const uint32_t w[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
     return __builtin_bit_cast(hb16, w);
 }
+template <class G>
 __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __restrict__ X, int ldx,
                                                           const uint16_t* __restrict__ W, float* __restrict__ Y, int M) {
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
-    constexpr int K = HX_K, BN = HX_BN, BMT = HX_BM, BK = HX_BK, NT = HX_NT;
+    constexpr int HX_N = Hx<G>::N, HX_BN = Hx<G>::BN, HX_TN = Hx<G>::TN;
+    constexpr int K = Hx<G>::K, BN = HX_BN, BMT = HX_BM, BK = HX_BK, NT = HX_NT;
     __shared__ __align__(16) uint16_t sA[BMT][HX_LDK];
     __shared__ __align__(16) uint16_t sB[BN][HX_LDK];
     const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5, l16 = lane & 15, hi = lane >> 4;
@@ -607,22 +609,13 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
     const int tt = blockIdx.x >> 1, m0 = tt * BMT;
     constexpr int nslab = K / BK;
     const int rot = (2 * (tt & 31)) % nslab;   // 4 k tiles of 32 = 2 slabs of 64
-#if defined(SAGUARO_GEO_QWEN4)
-    hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5;
-#else
-    hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6;
-#endif
+    hx_u4 ra0, ra1, ra2, ra3, rb0, rb1, rb2, rb3, rb4, rb5, rb6;   // (rb6: Flash-Next's seventh B load)
 #define HX_LDA(v, i) { const int idx = tid + NT * (i), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(X + (size_t) min(m0 + r, M - 1) * ldx + k0 + 8 * q); }
 #define HX_LDB(v, i) { const int idx = min(tid + NT * (i), BN * 8 - 1), r = idx >> 3, q = idx & 7; v = *reinterpret_cast<const hx_u4*>(W + (size_t) (nbase + r) * K + k0 + 8 * q); }
 #define HX_STA(v, i) { const int idx = tid + NT * (i); *reinterpret_cast<hx_u4*>(&sA[idx >> 3][8 * (idx & 7)]) = v; }
 #define HX_STB(v, i) { const int idx = tid + NT * (i); if (idx < BN * 8) *reinterpret_cast<hx_u4*>(&sB[idx >> 3][8 * (idx & 7)]) = v; }
-#if defined(SAGUARO_GEO_QWEN4)
-#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) }
-#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) }
-#else
-#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) HX_LDB(rb6, 6) }
-#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) HX_STB(rb6, 6) }
-#endif
+#define HX_LOAD(k0v) { const int k0 = (k0v); HX_LDA(ra0, 0) HX_LDA(ra1, 1) HX_LDA(ra2, 2) HX_LDA(ra3, 3) HX_LDB(rb0, 0) HX_LDB(rb1, 1) HX_LDB(rb2, 2) HX_LDB(rb3, 3) HX_LDB(rb4, 4) HX_LDB(rb5, 5) if constexpr (Hx<G>::NB == 7) HX_LDB(rb6, 6) }
+#define HX_STORE() { HX_STA(ra0, 0) HX_STA(ra1, 1) HX_STA(ra2, 2) HX_STA(ra3, 3) HX_STB(rb0, 0) HX_STB(rb1, 1) HX_STB(rb2, 2) HX_STB(rb3, 3) HX_STB(rb4, 4) HX_STB(rb5, 5) if constexpr (Hx<G>::NB == 7) HX_STB(rb6, 6) }
     f8 acc[2][HX_TN];
 #pragma unroll
     for (int i = 0; i < 2; ++i)
@@ -638,17 +631,14 @@ __global__ void __launch_bounds__(HX_NT) kernel_hcd_exact(const uint16_t* __rest
 #pragma unroll
         for (int ks = 0; ks < BK; ks += 16) {
             const hb16 a0 = hx_frag(&sA[ar][ks]), a1 = hx_frag(&sA[ar + 16][ks]);
-#if defined(SAGUARO_GEO_QWEN4)
             const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
                        b3 = hx_frag(&sB[br + 48][ks]);
 #define HX_W2(j, bj) acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]); acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
             HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3)
-#else
-            const hb16 b0 = hx_frag(&sB[br][ks]), b1 = hx_frag(&sB[br + 16][ks]), b2 = hx_frag(&sB[br + 32][ks]),
-                       b3 = hx_frag(&sB[br + 48][ks]), b4 = hx_frag(&sB[br + 64][ks]);
-#define HX_W2(j, bj) acc[0][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a0, bj, acc[0][j]); acc[1][j] = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32(a1, bj, acc[1][j]);
-            HX_W2(0, b0) HX_W2(1, b1) HX_W2(2, b2) HX_W2(3, b3) HX_W2(4, b4)
-#endif
+            if constexpr (HX_TN == 5) {   // Flash-Next's fifth column tile
+                const hb16 b4 = hx_frag(&sB[br + 64][ks]);
+                HX_W2(4, b4)
+            }
 #undef HX_W2
         }
         if (more) {
@@ -692,12 +682,14 @@ bool strata_pf_hcdown_bf16(const uint16_t* X, int64_t ldx, const uint16_t* Wd, c
 
 bool strata_pf_hcdown_exact_bf16(const uint16_t* X, int64_t ldx, const uint16_t* W, float* Y, int64_t T, int64_t N,
                                  int64_t K, void* stream) {
-    if (!X || !W || !Y || T < 1 || N != pfg::HX_N || K != pfg::HX_K || ldx < K || ldx % 8 != 0 || ldx > (1LL << 30) ||
-        T > (1LL << 30))
+    if (!X || !W || !Y || T < 1 || N != strata::geo::kLR || K != strata::geo::kHCD || ldx < K || ldx % 8 != 0 ||
+        ldx > (1LL << 30) || T > (1LL << 30))
         return false;
     if (!strata_wmma_gfx11_device()) return false;
     const unsigned grid = (unsigned) (2 * ((T + pfg::HX_BM - 1) / pfg::HX_BM));
-    pfg::kernel_hcd_exact<<<grid, pfg::HX_NT, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, W, Y, (int) T);
+    strata::geo::with_shape([&](auto sh) {
+        pfg::kernel_hcd_exact<decltype(sh)><<<grid, pfg::HX_NT, 0, static_cast<hipStream_t>(stream)>>>(X, (int) ldx, W, Y, (int) T);
+    });
     return hipGetLastError() == hipSuccess;
 }
 

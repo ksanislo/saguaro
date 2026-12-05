@@ -190,7 +190,7 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 
 ## 4. Per engine: the keys that matter first
 
-- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn-qwen4), the
+- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn), the
   [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above): the config's `"layer_split"` (the layer split), QFN's
   split tuning keys (several chats on a split - the Flash-Next section's rows), `--mtp` (drafting with the
   model's own MTP block), `--kv-resident` (the RAM spill), `"parallel"` (conversations at once).

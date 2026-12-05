@@ -105,21 +105,13 @@ constexpr ModelGeometry qwen4_35b_a3b() {
     return g;
 }
 
-/// The shape the kernels are compiled for.  A kernel that fixes a dimension at compile time asserts it here.
-#if defined(SAGUARO_GEO_QWEN4)
-inline constexpr ModelGeometry kCompiledGeometry = qwen4_35b_a3b();
-#else
-inline constexpr ModelGeometry kCompiledGeometry{};
-#endif
-static_assert(kCompiledGeometry.n_embd == geo::kN && kCompiledGeometry.n_layers == geo::kLayers &&
-                  kCompiledGeometry.n_head == geo::kNHead && kCompiledGeometry.n_head_kv == geo::kNKV &&
-                  kCompiledGeometry.ssm_v_heads == geo::kVHeads && kCompiledGeometry.ssm_value_dim == geo::kZV &&
-                  kCompiledGeometry.ssm_conv_channels == geo::kC && kCompiledGeometry.hc_lr == geo::kLR &&
-                  kCompiledGeometry.hc == geo::kHC && kCompiledGeometry.n_ff == geo::kFF &&
-                  kCompiledGeometry.n_expert == geo::kNE && kCompiledGeometry.n_expert_used == geo::kTopK &&
-                  kCompiledGeometry.ple_dim == geo::kPleRow && kCompiledGeometry.head_dim == geo::kHD &&
-                  kCompiledGeometry.ssm_state_size == geo::kS && kCompiledGeometry.ssm_k_heads == geo::kHK,
-              "core/geometry.hpp and core/compiled_geo.hpp disagree");
+/// The loaded model's shape (Qwen3.8-Flash-Next's until select_geometry(): one binary runs both, the GPU kernels
+/// compiled for each - core/kernel_geo.hpp).  select_geometry() sets it at load from the model file.
+inline ModelGeometry kCompiledGeometry{};
+inline void select_geometry(bool qwen4) {
+    geo::select(qwen4);
+    kCompiledGeometry = qwen4 ? qwen4_35b_a3b() : ModelGeometry{};
+}
 
 /// The indexer shapes the compiled kernels take: Flash-Next's 128 x 4, and the wide scorer's 256 x {4, 8, 16} and
 /// 128 x {8, 16} (kernels/cuda/qsa_select.cu scores_wide, native_qsa_indexer's D = 128 | 256).

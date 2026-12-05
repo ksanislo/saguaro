@@ -31,7 +31,7 @@ def engine_kind(cfg: dict) -> str | None:
     and saguaro-ling among them: Ling-3.2-air's engine speaks the same GEN/DONE line protocol and answers one
     request at a time); None with no config.  The signal is the engine binary (only the batch driver's name ends
     in qfn), or the model: a Qwen4 config ("arch": "qwen4exp") speaks the batch protocol whatever its engine is called
-    (the Mac's saguaro-qwen4-metal)."""
+    (a 1.3.x config's saguaro-qfn-qwen4, before the start moves it to saguaro-qfn)."""
     exe = str(cfg.get("exe") or "").replace("\\", "/").rsplit("/", 1)[-1].lower()
     if exe.endswith(".exe"):
         exe = exe[:-4]
@@ -11140,8 +11140,8 @@ def _qfn_engine_class():
 
         @property
         def keeps_stopped_read(self) -> bool:
-            """QFN's engines (*qfn - saguaro-qfn and its Qwen4 build saguaro-qfn-qwen4) keep a cut read (below);
-            another batch-protocol engine (the Mac's saguaro-qwen4-metal) only when its READY says `keepread`."""
+            """QFN's engine (*qfn) keeps a cut read (below); another batch-protocol engine only when its READY says
+            `keepread`."""
             exe = Path(str(self.spawn[0])).name.lower().removesuffix(".exe")
             return exe.endswith(("qfn", "qfn-qwen4")) or "keepread" in (getattr(self, "ready_words", None) or ())
         # R122: a stopped (cut) request keeps its conversation LIVE at the token it

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """tools/qwen4/vision_smoke.py - Qwen4 pictures through the normal server, end to end: a setup-written config with
-its vision entry (the compiled engine saguaro-qfn-qwen4 with vision-qfn and the mmproj, or the Mac's engine) on a
+its vision entry (saguaro-qfn with vision-qfn and the mmproj, on any backend) on a
 spare port, its log and saved conversations moved to the work folder, then OpenAI requests with synthetic PNGs made
 here, one PASS / FAIL line each:
 
@@ -15,9 +15,6 @@ and, with --saves (a config with --session-dir), a picture conversation saved an
   disk        a long picture conversation ("42" after a filler system message), the server restarted, the follow-up
               ("add 8"): the log's read-back from disk, nearly all of it reused, 50; the same follow-up with another
               picture ("24") reuses nothing past the picture's start
-  save        the engine's own SAVE / RESTORE on its line protocol (vision-qfn's rows, the tokenizer's ids): the
-              conversation SAVEd, a new engine RESTOREs it - another picture reuses nothing past it, the same one
-              nearly all, and the answer stays right
 
     vision_smoke.py --config CONFIG.json [--port 8092] [--saves] [--dry-run]
     vision_smoke.py --write-pngs DIR      (the two test pictures, nothing else)
@@ -225,131 +222,6 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
                 f"{other!r} ({other_s:.1f} s)")
 
 
-class LineEngine:
-    """saguaro-qwen4-metal on its line protocol: GENI, SAVE / RESTORE, QUIT."""
-
-    def __init__(self, cfg: dict, log: pathlib.Path, timeout: float):
-        args, env = list(cfg["args"]), dict(os.environ, **(cfg.get("env") or {}))
-        if len(cfg.get("gpu") or []) > 1:   # (a layer split: the server's own args and cards, e.g. the compiled path's)
-            sys.path.insert(0, str(ROOT))
-            from serve import qfn_engine as QE
-            args, env = QE.engine_args(cfg), QE.child_env(cfg)
-        if "--session-dir" in args[:-1]:   # (SAVE / RESTORE alone: no folder)
-            i = args.index("--session-dir")
-            del args[i:i + 2]
-        self.log = open(log, "a")
-        self.p = subprocess.Popen([cfg["exe"], "--serve", *args], cwd=cfg.get("cwd") or None, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1, env=env)
-        end = time.time() + timeout
-        while time.time() < end:
-            line = self.p.stdout.readline()
-            if not line:
-                raise RuntimeError(f"the engine ended before READY (see {log})")
-            if line.startswith("READY"):
-                return
-        raise RuntimeError("no READY in time")
-
-    def cmd(self, line: str, want: tuple) -> list:
-        self.p.stdin.write(line + "\n")
-        self.p.stdin.flush()
-        out = []
-        while True:
-            x = self.p.stdout.readline()
-            if not x:
-                raise RuntimeError("the engine ended")
-            out.append(x.rstrip("\n"))
-            if x.startswith(want) or x.startswith(("ERR", "SERR")):
-                return out
-
-    def geni(self, sve: pathlib.Path, ids: list, n: int = 24) -> tuple:
-        out = self.cmd(f"GENI {n} {sve} " + ",".join(map(str, ids)), ("DONE",))
-        if not out[-1].startswith("DONE"):
-            raise RuntimeError(out[-1])
-        toks = [int(x.split()[1]) for x in out if x.startswith("T ")]
-        return toks, int(out[-1].split()[8])
-
-    def quit(self):
-        try:
-            self.p.stdin.write("QUIT\n")
-            self.p.stdin.flush()
-            self.p.wait(timeout=120)
-        except Exception:   # noqa: BLE001
-            self.p.kill()
-            self.p.wait()
-        self.log.close()
-
-
-def check_save(a, cfg: dict, work: pathlib.Path) -> tuple:
-    """SAVE in one engine, RESTORE in the next: the pictures decide what is reused."""
-    tok = tokenizer(cfg)
-    v = cfg["vision"]
-    vargs = [v["exe"], "--mmproj", v["mmproj"], "--model", v["model"]] + (["--gpu"] if v.get("gpu") else []) + \
-        ["--max-tokens", str(v.get("max_tokens", 1024))] + (["--no-pad-resize"] if v.get("no_pad_resize") else [])
-    sves = {}
-    with open(work / "vision.log", "a") as vlog:
-        vp = subprocess.Popen(vargs, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=vlog, text=True, bufsize=1)
-        try:
-            while not (vp.stdout.readline() or "READY").startswith("READY"):
-                pass
-            for name in ("42", "24"):
-                png_path, sve = work / f"digits-{name}.png", work / f"digits-{name}.sve"
-                png_path.write_bytes(digits_png(name))
-                vp.stdin.write(f"ENC {png_path} {sve}\n")
-                vp.stdin.flush()
-                r = vp.stdout.readline().split()
-                if not r or r[0] != "OK":
-                    raise RuntimeError(f"vision-qfn: {' '.join(r)}")
-                sves[name] = (sve, int(r[1]))
-        finally:
-            vp.stdin.write("QUIT\n")
-            vp.stdin.flush()
-            vp.wait(timeout=60)
-
-    def prompt(n_pad: int, first: str | None = None) -> list:
-        pic = "<|vision_start|>" + "<|image_pad|>" * n_pad + "<|vision_end|>"
-        t = f"<|im_start|>system\n{FILLER}<|im_end|>\n<|im_start|>user\n{pic}{ASK_NUM}<|im_end|>\n"
-        if first is not None:
-            t += f"<|im_start|>assistant\n{first}<|im_end|>\n<|im_start|>user\n{ASK_ADD}<|im_end|>\n"
-        return tok.encode(t + "<|im_start|>assistant\n<think>\n\n</think>\n\n", parse_special=True)
-
-    sve42, n42 = sves["42"]
-    sve24, n24 = sves["24"]
-    if n42 != n24:
-        raise RuntimeError(f"the two pictures differ in size ({n42} vs {n24} rows)")
-    p1 = prompt(n42)
-    pad = tok.encode("<|image_pad|>", parse_special=True)[0]
-    pic_at = p1.index(pad)
-    path = work / "pic-conv.q4mconv"
-    log = work / "engine.log"
-    e = LineEngine(cfg, log, a.load_timeout)
-    try:
-        t1, _ = e.geni(sve42, p1)
-        first = tok.decode([t for t in t1 if t not in (248046, 248044)]).strip()
-        t0 = time.time()
-        saved = e.cmd(f"SAVE {path}", ("SAVED",))[-1]
-        save_s = time.time() - t0
-    finally:
-        e.quit()
-    e = LineEngine(cfg, log, a.load_timeout)
-    try:
-        p2 = prompt(n42, first)
-        restored = e.cmd(f"RESTORE {path}", ("RESTORED",))[-1]
-        _, reuse_other = e.geni(sve24, p2)
-        restored2 = e.cmd(f"RESTORE {path}", ("RESTORED",))[-1]
-        t0 = time.time()
-        t2, reuse_same = e.geni(sve42, p2)
-        same_s = time.time() - t0
-        second = tok.decode([t for t in t2 if t not in (248046, 248044)]).strip()
-    finally:
-        e.quit()
-    held = int(saved.split()[1]) if saved.startswith("SAVED") else -1
-    ok = (saved.startswith("SAVED") and restored.startswith("RESTORED") and restored2.startswith("RESTORED") and
-          "42" in first and reuse_other <= pic_at and reuse_same >= max(pic_at + n42, len(p2) - 64) and "50" in second)
-    return ok, (f"turn 1 {first!r}, {saved} ({save_s:.1f} s); new engine: {restored}; another picture reused "
-                f"{reuse_other} (picture at {pic_at}); {restored2}; same picture reused {reuse_same} of {len(p2)} "
-                f"(held {held}), {second!r} ({same_s:.1f} s)")
-
-
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--root", type=pathlib.Path, default=ROOT)
@@ -360,7 +232,7 @@ def main() -> int:
     ap.add_argument("--load-timeout", type=float, default=900.0)
     ap.add_argument("--write-pngs", type=pathlib.Path, default=None, help="write the test pictures there and stop")
     ap.add_argument("--saves", action="store_true",
-                    help="also the saved picture conversation items (disk, save): a --config with --session-dir")
+                    help="also the saved picture conversation item (disk): a --config with --session-dir")
     ap.add_argument("--dry-run", action="store_true")
     a = ap.parse_args()
     if a.config is None and not a.write_pngs:
@@ -434,8 +306,7 @@ def main() -> int:
         items = [("digits", check_digits), ("shape", check_shape), ("describe", check_describe),
                  ("followup", check_followup), ("text", check_text)]
         if a.saves:
-            items += [("disk", lambda port, c: check_disk(a, cfg, start, stop, work / "server.log")),
-                      ("save", lambda port, c: (stop(), check_save(a, cfg, work))[1])]
+            items += [("disk", lambda port, c: check_disk(a, cfg, start, stop, work / "server.log"))]
         for name, fn in items:
             t1 = time.time()
             try:
