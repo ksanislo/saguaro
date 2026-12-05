@@ -222,9 +222,9 @@ def check_disk(a, cfg: dict, start, stop, log: pathlib.Path) -> tuple:
     # (the read-back line: the runtime driver's, or QFN's compiled engine's "... conversation back from disk")
     text = log_since(log, 0)
     anchor = max(("read back a saved conversation", "conversation back from disk"), key=text.rfind)
-    r1, mark2 = reads_after(log, anchor)
+    at = text.rfind(anchor)   # (the last one: an earlier item's conversation may have come back from disk too)
+    r1, mark2 = reads_after(log, anchor, max(at, 0))
     text = log_since(log, 0)
-    at = text.rfind(anchor)
     back = [text[at:].splitlines()[0].strip()] if at >= 0 else []
     t2 = time.time()
     other = answer(chat(a.port, pic_conv(digits_png("24"), first), max_tokens=32, **THINK_OFF))
