@@ -12,9 +12,19 @@ Items (one PASS / FAIL line each; the answers into <work>/answers.json for --com
           A's next turn on slot 6: ctx_source=ram and the engine's "restored ... in X ms" under --ram-ms
   alone   a fresh engine, A's next turn with nothing else running (read back from disk in line): its answer, and the
           other items' answers to the same prompt, recorded
+  many    F10: --many conversations (default 6) saved - built one at a time with the cache off, so each displaced
+          one goes straight to --session-dir - then the engine is RESTARTED and all of their next turns are sent at
+          once: their files read together on the folder's reader pool while the serve loop is elsewhere.  Reported
+          per conversation: ctx source, time to its context line, first token, its read's time (prefetch or inline),
+          and the cards' idle seconds (every card under 10 %).  PASS: all resumed from disk and the window from the
+          first send to the last context line under --many-ratio of the total read time - serialized reads give
+          ~1.0, reads together well under it (the reference box, six serialized: first tokens 26 -> 288 s, the cards
+          under 10 % for 249 of 368 s).  The six answers go into answers.json as M<k>_next_disk_many, for --compare
+          against the old build's run
 
     restore_check.py --model SHARD1.gguf --exe build-q36r/saguaro-qfn [--gpu 0,1,2,3] [--parallel 8] [--long 110000]
-                     [--engine-args '--split-gpus 4 --kv-resident 32768 --mtp 3'] [--items beside,ram,alone] [--work DIR]
+                     [--engine-args '--split-gpus 4 --kv-resident 32768 --mtp 3'] [--items beside,ram,alone,many]
+                     [--work DIR] [--many 6] [--many-ratio 0.75]
     restore_check.py --compare OLD/answers.json NEW/answers.json     (identical text: every answer, first difference)
 
 SAGUARO_Q36_RESTORE_BESIDE=0 in the environment runs the old in-line read on the new build (the stall, for contrast).
@@ -27,7 +37,9 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
+import threading
 import time
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
@@ -113,6 +125,58 @@ def max_gap(times: list, a: float, b: float) -> float:
     return max(y - x for x, y in zip(pts, pts[1:]))
 
 
+class GpuIdle:
+    """nvidia-smi utilization of the cards, one sample per second, for the idle-seconds metric (F10's "many":
+    the cards must not sit idle while the restores read).  Without nvidia-smi the metric is None (n/a)."""
+
+    def __init__(self, gpus: str, below: int = 10):
+        self.ids = [g.strip() for g in gpus.split(",") if g.strip()]
+        self.below = below
+        self.samples: list = []        # (t, every card under `below`)
+        self.ok = bool(self.ids)
+        self._stop = threading.Event()
+        self.th = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        q = f"--query-gpu=utilization.gpu --format=csv,noheader,nounits -i {','.join(self.ids)}"
+        while not self._stop.is_set():
+            try:
+                out = subprocess.run(["nvidia-smi", q], capture_output=True, text=True, timeout=10).stdout
+            except Exception:                                    # (no nvidia-smi on this box: the metric is n/a)
+                self.ok = False
+                return
+            try:
+                us = [int(x.strip()) for x in out.strip().split("\n") if x.strip()]
+            except ValueError:
+                us = []
+            if len(us) == len(self.ids):
+                self.samples.append((time.time(), all(u < self.below for u in us)))
+            self._stop.wait(1.0)
+
+    def start(self):
+        if self.ok:
+            self.th.start()
+
+    def stop(self):
+        self._stop.set()
+        if self.ok:
+            self.th.join(timeout=15)
+
+    def idle_s(self, a: float, b: float):
+        """Seconds within [a, b] when every card was under the threshold (1 s samples; None without samples)."""
+        s = [x for x in self.samples if a <= x[0] <= b]
+        if len(s) < 2:
+            return None
+        tot = 0.0
+        for (t0, low), (t1, _) in zip(s, s[1:]):
+            if low:
+                tot += min(t1, b) - max(t0, a)
+        t_last, low_last = s[-1]
+        if low_last and b > t_last:
+            tot += b - t_last
+        return tot
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", type=pathlib.Path)
@@ -127,6 +191,9 @@ def main() -> int:
     ap.add_argument("--items", default="beside,ram,alone")
     ap.add_argument("--max-gap", type=float, default=2.0)
     ap.add_argument("--ram-ms", type=float, default=1000.0)
+    ap.add_argument("--many", type=int, default=6, help="conversations the 'many' item saves and resumes at once")
+    ap.add_argument("--many-ratio", type=float, default=0.75,
+                    help="'many' passes under this share of the total read time as its window (serialized: ~1.0)")
     ap.add_argument("--work", type=pathlib.Path, default=None)
     ap.add_argument("--load-timeout", type=float, default=1200.0)
     ap.add_argument("--compare", nargs=2, type=pathlib.Path)
@@ -250,6 +317,105 @@ def main() -> int:
         r.until_done({0})
         answers["A_next_disk_alone"] = list(r.out[0])
         SC.ok("alone", ra["src"] == "disk", f"ctx_source={ra['src']} reused={ra['reused']}", results)
+        eng.quit()
+    if "many" in items:
+        # F10: --many conversations saved (built one at a time, cache off: a displaced one goes straight to disk),
+        # the engine restarted, and all of their next turns sent at once - their files read together on the
+        # folder's reader pool.  Every conversation has its own prompt length (ctx_prompt) and its own saved token
+        # count (sess_tokens), so each context line and each read is attributed to its conversation.
+        if a.parallel < a.many:
+            raise SystemExit(f"many: --parallel {a.parallel} < --many {a.many}: each conversation needs its own slot")
+
+        def rot(lst: list, k: int) -> list:
+            k %= len(lst)
+            return lst[k:] + lst[:k]
+
+        starts = [u_long[:-2], u_code[:-2], u_prose[:-2]]
+        many_ids = [long_prompt(rot(starts, k), rot(body, k * 1013), a.long - k * 997, head) for k in range(a.many)]
+        slot_of = {k: k % a.parallel for k in range(a.many)}
+        log1 = work / "engine-many-save.log"
+        print(f"many: saving {a.many} conversations ...", flush=True)
+        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log1, a.load_timeout)
+        r = Run(eng, log1)
+        ans: dict = {}
+        for k in range(a.many):
+            s = slot_of[k]
+            r.admit(s, many_ids[k], a.n)
+            r.until_done({s})
+            ans[k] = list(r.out[s])
+            r.admit(s, shorts[k % len(shorts)], 4)   # displaced: with the cache off, straight to disk
+            r.until_done({s})
+            time.sleep(5.0)                          # (the writer: the folder holds it)
+        eng.quit()
+        # the restart: every conversation comes back from the folder, nothing is held in RAM
+        log2 = work / "engine-many-reload.log"
+        eng = SC.Engine(str(a.exe), base + ["--conversation-cache-mib", "0"], env, log2, a.load_timeout)
+        r = Run(eng, log2)
+        gpu = GpuIdle(a.gpu)
+        gpu.start()
+        n_info = len(eng.info)
+        res: dict = {}
+        for k in range(a.many):
+            s = slot_of[k]
+            r.done.discard(s)
+            r.out[s] = []
+            res[s] = {"k": k, "t0": time.time(), "src": None, "reused": None, "t_ctx": None}
+            eng.send(f"BGEN {s} {a.n} " + ",".join(map(str, nxt(many_ids[k], ans[k]))))
+        t_first = min(v["t0"] for v in res.values())
+        exp_prompt = {slot_of[k]: len(nxt(many_ids[k], ans[k])) for k in range(a.many)}
+        ctx_disk = 0
+        while not set(slot_of.values()) <= r.done:
+            ln, f = r.line()
+            for i in eng.info[n_info:]:
+                m = re.search(r"ctx_source=(\S+) ctx_reused=(\d+) ctx_prompt=(\d+)", i)
+                if m:
+                    if m.group(1) == "disk":
+                        ctx_disk += 1
+                    pr = int(m.group(3))
+                    open_s = [s for s in res if res[s]["t_ctx"] is None]
+                    hit = min(open_s, key=lambda s: abs(exp_prompt[s] - pr), default=None)
+                    if hit is not None and abs(exp_prompt[hit] - pr) <= 64:   # (the six differ by >= 997)
+                        res[hit]["src"], res[hit]["reused"], res[hit]["t_ctx"] = m.group(1), int(m.group(2)), time.time()
+            n_info = len(eng.info)
+            if f and f[0] == "BADM" and len(f) > 2 and int(f[1]) in res and f[2] != "1":
+                r.done.add(int(f[1]))   # refused: it re-reads from 0, not a restore - the item fails on src below
+        gpu.stop()
+        t_ctxs = [v["t_ctx"] for v in res.values() if v["t_ctx"] is not None]
+        span = (max(t_ctxs) - t_first) if t_ctxs else float("inf")
+        t_win = max(t_ctxs) if t_ctxs else t_first
+        # the folder's read events, attributed by the saved token count
+        reads = []
+        for i in eng.info:
+            m = re.search(r"sess_event=read sess_tokens=(\d+) sess_bytes=(\d+) sess_ms=(\d+) sess_why=(\w+)", i)
+            if m:
+                reads.append({"tokens": int(m.group(1)), "ms": int(m.group(3)), "why": m.group(4), "conv": None})
+        exp_tokens = {len(many_ids[k]) + len(ans[k]): k for k in range(a.many)}
+        for rd in reads:
+            ks = [k for t, k in exp_tokens.items() if abs(t - rd["tokens"]) <= 300]
+            if len(ks) == 1:
+                rd["conv"] = ks[0]
+        read_secs = sum(rd["ms"] for rd in reads) / 1000.0
+        pre = sum(1 for rd in reads if rd["why"] == "prefetch")
+        ratio = span / read_secs if read_secs > 0 else float("inf")
+        idle = gpu.idle_s(t_first, t_win)
+        disk = sum(1 for v in res.values() if v["src"] == "disk")
+        parts = []
+        for v in sorted(res.values(), key=lambda v: v["k"]):
+            rd = next((x for x in reads if x["conv"] == v["k"]), None)
+            ts = r.bt.get(slot_of[v["k"]])
+            to_ctx = "?" if v["t_ctx"] is None else "%.1fs" % (v["t_ctx"] - v["t0"])
+            ttft = "?" if not ts else "%.1fs" % (ts[0] - v["t0"])
+            rd_s = "-" if rd is None else "%.1fs %s" % (rd["ms"] / 1000.0, rd["why"])
+            parts.append("M%d slot %d: src=%s reused=%s to-ctx=%s ttft=%s read=%s"
+                         % (v["k"], slot_of[v["k"]], v["src"], v["reused"], to_ctx, ttft, rd_s))
+        SC.ok("many", disk == a.many and ratio < a.many_ratio,
+              "%d/%d resumed from disk (ctx_source=disk lines: %d); the %d sent at once: first send to last context"
+              " line %.1f s over %.1f s of reads (ratio %.2f, passes under %.2f; serialized reads give ~1.00); %d of"
+              " %d read(s) on the pool; cards all under 10 %% for %s; %s"
+              % (disk, a.many, ctx_disk, a.many, span, read_secs, ratio, a.many_ratio, pre, len(reads),
+                 "n/a" if idle is None else "%.0f of %.0f s" % (idle, t_win - t_first), "; ".join(parts)), results)
+        for k in range(a.many):
+            answers["M%d_next_disk_many" % k] = list(r.out.get(slot_of[k], []))
         eng.quit()
     for k in ("A_next_disk_beside", "A_next_ram"):
         if k in answers and "A_next_disk_alone" in answers:
