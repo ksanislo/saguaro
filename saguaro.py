@@ -10172,7 +10172,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
         # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
         if vexe is not None and mmproj is not None:
-            cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION}
+            # (no_pad_resize: Qwen4's pictures stretched to the smart_resize size, as the runtime path's reader)
+            cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION,
+                       "no_pad_resize": True}
             if par < 2 and (hip or len(cards) > 1):
                 warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
                      "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "

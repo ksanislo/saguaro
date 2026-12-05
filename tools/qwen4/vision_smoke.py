@@ -240,14 +240,17 @@ class LineEngine:
     """saguaro-qwen4-metal on its line protocol: GENI, SAVE / RESTORE, QUIT."""
 
     def __init__(self, cfg: dict, log: pathlib.Path, timeout: float):
-        args = list(cfg["args"])
+        args, env = list(cfg["args"]), dict(os.environ, **(cfg.get("env") or {}))
+        if len(cfg.get("gpu") or []) > 1:   # (a layer split: the server's own args and cards, e.g. the compiled path's)
+            sys.path.insert(0, str(ROOT))
+            from serve import qfn_engine as QE
+            args, env = QE.engine_args(cfg), QE.child_env(cfg)
         if "--session-dir" in args[:-1]:   # (SAVE / RESTORE alone: no folder)
             i = args.index("--session-dir")
             del args[i:i + 2]
         self.log = open(log, "a")
         self.p = subprocess.Popen([cfg["exe"], "--serve", *args], cwd=cfg.get("cwd") or None, stdin=subprocess.PIPE,
-                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1,
-                                  env=dict(os.environ, **(cfg.get("env") or {})))
+                                  stdout=subprocess.PIPE, stderr=self.log, text=True, bufsize=1, env=env)
         end = time.time() + timeout
         while time.time() < end:
             line = self.p.stdout.readline()

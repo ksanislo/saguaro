@@ -682,6 +682,7 @@ class Setup(unittest.TestCase):
         self.assertTrue(cfg["vision"]["elastic"] and cfg["vision"]["gpu"])
         self.assertIn("--vision", cfg["args"])
         self.assertNotIn("vram_elastic", cfg)
+        self.assertTrue(cfg["vision"]["no_pad_resize"])                  # (every Qwen4: --no-pad-resize, as the runtime path)
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True)
         self.assertTrue(cfg.get("vram_elastic"))
         self.assertGreater(cfg["vision"]["elastic_mib"], maya.QFN_VISION["elastic_mib"])
