@@ -8,8 +8,10 @@ measured on (a Ryzen 5 7600 + RTX 5070 on PCIe 5):
                   per extra window row (more experts per window), so it wants a higher floor.
   --pool-workers  the CPU threads that compute experts.  Every physical core is not always best: on hybrid CPUs the
                   efficiency cores can make the whole window wait for them.
-The first two are measured through one engine (per-request `strata_tune` keys); the worker count needs a restart
-per value.  Decode speed only: the prompt path streams every expert whatever these settings say.
+  --prefill-pipe  a layer split's prompt chunks (this PC's b/a in tokens: a chunk's fixed cost over a token's), so
+                  the cards read different chunks at once; measured as the read rate of an ~8K-token prompt.
+The PCIe share, the draft floor and the pipe are measured through one engine (per-request `strata_tune` keys); the
+worker count needs a restart per value.  The first two and the workers by decode speed; the pipe by read speed.
 
 A setting is kept only when it beats the default by more than MIN_GAIN in an interleaved re-measurement - the
 adaptive expert tier and the OS make single measurements noisy by a few percent.
@@ -33,6 +35,8 @@ MIN_GAIN = 0.03                    # a setting must beat the default by this muc
 PCIE_FRACS = (0.0, 0.2, 0.35, 0.55, 0.75)
 SPEC_MIN_PS = (0.3, 0.5, 0.7)
 MAX_NEW = 128
+PIPES = (1.0, 300.0, 500.0, 1000.0, 1536.0)   # --prefill-pipe candidates (1: today's chunks evened out)
+PIPE_TOKENS = 8192                             # the read the pipe is measured on: several chunks at any candidate
 PROMPTS = (
     "Write a Python function that merges two sorted lists into one sorted list, with a docstring and two tests.",
     "Explain in two paragraphs how a refrigerator moves heat from inside to outside.",
@@ -97,6 +101,15 @@ class Session:
                 rates.append(n / (ms / 1000.0))
         return statistics.median(rates) if rates else 0.0
 
+    def read_rate(self, ids, tune: dict) -> float:
+        """Prompt read tok/s of `ids` (read fresh: they start with a nonce) under `tune`; 0.0 when it did not read."""
+        sampling = {"temperature": 0, "strata_tune": tune, "strata_checkpoint": False}
+        for _ in self.engine.generate(ids, 1, sampling, threading.Event()):
+            pass
+        last = self.engine.last or {}
+        n, ms = last.get("prompt_read") or last.get("prompt_tokens") or 0, last.get("prompt_ms") or 0.0
+        return n / (ms / 1000.0) if n > 0 and ms > 0 else 0.0
+
     def warm_up(self, rounds: int = 2):
         for _ in range(rounds):
             self.rate()
@@ -120,12 +133,52 @@ def run(cfg: dict, say=print, start_engine=None) -> dict:
                        json.loads((tpath / "token_type.json").read_text()))
     ids_list = [chat_ids(tok, p) for p in PROMPTS]
     args = list(cfg["args"])
-    if isinstance(cfg.get("gpu"), list) and "--layer-split" not in args:   # several cards: measured as it runs
+    split = isinstance(cfg.get("gpu"), list) and len(cfg["gpu"]) > 1
+    if split and "--layer-split" not in args:   # several cards: measured as it runs
         args += ["--layer-split", str(cfg.get("layer_split") or "auto")]
-    return measure(args, ids_list, start_engine, say)
+    long_ids = (lambda nonce: long_prompt(tok, nonce)) if split and "--prefill-pipe" in args else None
+    return measure(args, ids_list, start_engine, say, long_ids=long_ids)
 
 
-def measure(base_args: list[str], ids_list, start_engine, say=print) -> dict:
+def pipe_number(v: str | None) -> float | None:
+    """A config's --prefill-pipe as a number; None for `auto[:SEED]` (the engine measures its own, so --calibrate
+    leaves it) and anything unreadable."""
+    try:
+        return float(v) if v is not None else None
+    except ValueError:
+        return None
+
+
+def long_prompt(tok, nonce: int, n: int = PIPE_TOKENS) -> list[int]:
+    """~n tokens of numbered sentences, led by `nonce` so no conversation cache holds a prefix of it."""
+    head = f"Request {nonce}. Summarize the following notes in one line.\n"
+    lines, i = [], 0
+    while True:
+        lines.append(f"Note {i}: " + PROMPTS[i % len(PROMPTS)])
+        i += 1
+        if i % 64 == 0 and len(chat_ids(tok, head + "\n".join(lines))) >= n:
+            return chat_ids(tok, head + "\n".join(lines))
+
+
+def pipe_sweep(s: "Session", long_ids, d_pipe: float, say=print) -> tuple[float, dict, dict]:
+    """--prefill-pipe on a layer split: each candidate's ~8K read once, then the best against the config's own
+    (`d_pipe`) interleaved, three times each.  Returns (chosen, sweep, confirm)."""
+    nonce = iter(range(1, 1_000_000))
+    s.read_rate(long_ids(next(nonce)), {"prefill_pipe": d_pipe})   # (the first read pays the buffers' set-up)
+    by_pipe = {}
+    for r in sorted(set(PIPES) | {d_pipe}):
+        by_pipe[r] = [s.read_rate(long_ids(next(nonce)), {"prefill_pipe": r})]
+        say(f"    prompt pipe {r:g}: {by_pipe[r][0]:.0f} tok/s read")
+    best = max(by_pipe, key=lambda k: by_pipe[k][0])
+    confirm = {d_pipe: [], best: []}
+    if best != d_pipe:
+        for _ in range(3):
+            for k in (d_pipe, best):
+                confirm[k].append(s.read_rate(long_ids(next(nonce)), {"prefill_pipe": k}))
+    return (pick(confirm, d_pipe) if best != d_pipe else d_pipe), by_pipe, confirm
+
+
+def measure(base_args: list[str], ids_list, start_engine, say=print, long_ids=None) -> dict:
     t0 = time.time()
     report: dict = {}
     say("  Loading the model for the measurements ...")
@@ -158,6 +211,15 @@ def measure(base_args: list[str], ids_list, start_engine, say=print) -> dict:
                 for k in (dflt, cand):
                     confirm[k].append(s.rate({"pcie_frac": k[0], "spec_min_p": k[1]}))
         chosen = pick(confirm, dflt) if cand != dflt else dflt
+        pipe = None
+        d_pipe = pipe_number(arg_value(base_args, "--prefill-pipe"))
+        if long_ids is not None and d_pipe is None and arg_value(base_args, "--prefill-pipe") is not None:
+            say("    prompt pipe: --prefill-pipe auto - the engine measures it itself, not swept here")
+        if long_ids is not None and d_pipe is not None:
+            pipe, by_pipe, pconf = pipe_sweep(s, long_ids, d_pipe, say)
+            report.update(pipe_sweep={f"{k:g}": v for k, v in by_pipe.items()},
+                          pipe_confirm={f"{k:g}": v for k, v in pconf.items()})
+            pipe = None if pipe == d_pipe else pipe
         report.update(default={"pcie_frac": dflt[0], "spec_min_p": dflt[1], "pool_workers": d_workers},
                       pcie_sweep={str(k): v for k, v in by_pcie.items()},
                       min_p_sweep={str(k): v for k, v in by_minp.items()},
@@ -165,6 +227,8 @@ def measure(base_args: list[str], ids_list, start_engine, say=print) -> dict:
     finally:
         close(eng)
     settings = {}
+    if pipe is not None:                               # (kept in the config's args: not a DEFAULTS reset)
+        settings["--prefill-pipe"] = f"{pipe:g}"
     if chosen != dflt:
         settings["--pcie-frac"] = f"{chosen[0]:.2f}"
         settings["--spec-min-p"] = f"{chosen[1]:.2f}"
@@ -218,6 +282,9 @@ def apply(args: list[str], settings: dict) -> list[str]:
     out = list(args)
     for flag, default in DEFAULTS.items():
         out = with_arg(out, flag, settings.get(flag, default))
+    for flag, value in settings.items():               # (--prefill-pipe: a measured value replaces the setup's)
+        if flag not in DEFAULTS:
+            out = with_arg(out, flag, value)
     return out
 
 

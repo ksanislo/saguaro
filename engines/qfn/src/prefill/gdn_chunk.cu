@@ -9,8 +9,9 @@
 // Per CTA: one (v head, 32-column slice) of the state, all chunks in order (the state slice lives in
 // registers - the chunk-serial scan of the reference's fwd kernel).  The per-chunk 64x64 matrices A and P are
 // computed once per (chunk, head) by the kkt kernel and read by the four column slices.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
-#include "strata/core/compiled_geo.hpp"
 
 #include <cuda_runtime.h>
 #if !defined(__HIPCC__)
@@ -24,13 +25,15 @@
 #include <mutex>
 
 namespace strata::prefill {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 // S / CH / NS are the header's (kGdnChunkS / kGdnChunkCH / kGdnChunkNS) so the gate that decides whether a
 // device can launch these tiles reads the very sizes the tiles are made of: the geometry of src/prefill/
 // kernels.cu
-constexpr int S = kGdnChunkS, HK = strata::geo::kHK, HV = strata::geo::kVHeads, C = strata::geo::kC;   // HV 48 (Qwen4 32), C 10240 (8192)
-static_assert(S == strata::geo::kS, "gdn_chunk: the GDN state width");
+constexpr int S = kGdnChunkS, HK = KG::kHK, HV = KG::kVHeads, C = KG::kC;   // HV 48 (Qwen4 32), C 10240 (8192)
+static_assert(S == KG::kS, "gdn_chunk: the GDN state width");
 constexpr int CH = kGdnChunkCH;                      // tokens per chunk (the reference's chunk)
 constexpr int NS = kGdnChunkNS;                      // value columns per fwd CTA
 constexpr int NSE = S / NS;                          // 4 slices per head
@@ -692,4 +695,12 @@ void gdn_chunk_recurrence(float* state, const float* h, const float* gate, const
 #endif
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_GDN_CHUNK_API(KGX) \
+    KGX(bool, gdn_chunk_available, (), ()) \
+    KGX(int, gdn_chunk_path, (), ()) \
+    KGX(int, gdn_chunk_cc, (), ()) \
+    KGX(void, gdn_chunk_recurrence, (float* state, const float* h, const float* gate, const float* beta, float* oc, int64_t T, void* stream), (state, h, gate, beta, oc, T, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_GDN_CHUNK_API)
 }  // namespace strata::prefill

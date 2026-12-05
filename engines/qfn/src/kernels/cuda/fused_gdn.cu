@@ -1,6 +1,6 @@
 // src/kernels/cuda/fused_gdn.cu - see include/strata/kernels/fused_gdn.hpp.
 #include "strata/kernels/fused_gdn.hpp"
-#include "strata/core/geometry.hpp"
+#include "strata/core/kernel_geo.hpp"
 
 #include <cuda_runtime.h>
 
@@ -11,7 +11,7 @@ namespace strata::kernels {
 namespace {
 
 constexpr int S = 128;          // state size (rows = cols = 128)
-static_assert(S == strata::core::kCompiledGeometry.ssm_state_size, "fused_gdn is compiled for core/geometry.hpp");
+static_assert(S == strata::geo::shared_size(&strata::core::ModelGeometry::ssm_state_size), "fused_gdn is compiled for core/geometry.hpp");
 constexpr int RG = 4;           // row groups
 constexpr int RPG = S / RG;     // 32 rows per thread
 

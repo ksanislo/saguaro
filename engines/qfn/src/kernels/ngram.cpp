@@ -179,44 +179,49 @@ void dequant_fp8(const uint8_t* row, float scale, float* out160) { fp8_e4m3_dequ
 void dequant_bf16(const uint8_t* row, float, float* out160) { bf16_dequant_row(row, out160); }
 void dequant_nvfp4(const uint8_t* row, float scale, float* out160) { nvfp4_row_dequant(row, scale, out160); }
 
-const PleFormatInfo kPleFormats[] = {
-    {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", PLE_ROW_BYTES, false, dequant_iq4_nl},
-    {PleFormat::Q5_0, "Q5_0", "Q5_0", (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
-    {PleFormat::F8_E4M3, "F8_E4M3", "I8", PLE_ROW_BYTES_FP8, true, dequant_fp8},
+// (built on first use: the row sizes follow the model's shape, chosen at load in the one-binary Metal build)
+const PleFormatInfo* ple_table() {
+    static const PleFormatInfo t[] = {
+    {PleFormat::IQ4_NL, "IQ4_NL", "IQ4_NL", (uint32_t) PLE_ROW_BYTES, false, dequant_iq4_nl},
+    {PleFormat::Q5_0, "Q5_0", "Q5_0", (uint32_t) (PLE_HEAD_DIM / 32) * 22, false, dequant_blocks<strata::dequantize_q5_0, 22>},
+    {PleFormat::F8_E4M3, "F8_E4M3", "I8", (uint32_t) PLE_ROW_BYTES_FP8, true, dequant_fp8},
     // Ordinary GGUFs ship the table in other types: Unsloth's UD-Q6_K_XL and Swift-1.5 Q4_K_L as Q8_0, a Q5_K_M finetune as Q5_1
-    {PleFormat::Q5_1, "Q5_1", "Q5_1", PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
-    {PleFormat::Q8_0, "Q8_0", "Q8_0", PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
+    {PleFormat::Q5_1, "Q5_1", "Q5_1", (uint32_t) PLE_ROW_BYTES_Q5_1, false, dequant_blocks<strata::dequantize_q5_1, 24>},
+    {PleFormat::Q8_0, "Q8_0", "Q8_0", (uint32_t) PLE_ROW_BYTES_Q8_0, false, dequant_blocks<strata::dequantize_q8_0, 34>},
     // Q4_0 (plain llama-quantize Q4_0 files, #599): 90-byte rows like IQ4_NL (18-byte blocks), a linear 4-bit grid
-    {PleFormat::Q4_0, "Q4_0", "Q4_0", PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
+    {PleFormat::Q4_0, "Q4_0", "Q4_0", (uint32_t) PLE_ROW_BYTES, false, dequant_blocks<strata::dequantize_q4_0, 18>},
     // BF16 (#586): the checkpoint's own table at full precision, 320-byte rows; self-describing, so no scale and no
     // metadata to trust (tools/ple_fp8_pack.py writes the FP8 form of the same table)
-    {PleFormat::BF16, "BF16", "BF16", PLE_ROW_BYTES_BF16, false, dequant_bf16},
+    {PleFormat::BF16, "BF16", "BF16", (uint32_t) PLE_ROW_BYTES_BF16, false, dequant_bf16},
     // NVFP4 x16 (NVIDIA's Qwen3.8-Flash-Next-FP4-Local, tools/nvfp4_local_pack.py ple): 90-byte rows, I8 bytes marked
     // strata.ple.format = nvfp4x16 with strata.ple.scale. The tensor is [90, rows]: ne0 is the row's byte count.
-    {PleFormat::NVFP4, "NVFP4", "I8", PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
-};
-constexpr int kPleFormatCount = (int) (sizeof kPleFormats / sizeof kPleFormats[0]);
+    {PleFormat::NVFP4, "NVFP4", "I8", (uint32_t) PLE_ROW_BYTES_NVFP4, true, dequant_nvfp4},
+    };
+    return t;
+}
+constexpr int kPleFormatCount = 8;   // (the entries of ple_table)
 }  // namespace
 
-const PleFormatInfo* ple_formats() { return kPleFormats; }
+const PleFormatInfo* ple_formats() { return ple_table(); }
 int ple_format_count() { return kPleFormatCount; }
-const PleFormatInfo& ple_format_info(PleFormat f) { return kPleFormats[(int) f]; }
+const PleFormatInfo& ple_format_info(PleFormat f) { return ple_table()[(int) f]; }
 const PleFormatInfo* ple_format_for_type(const char* gguf_type_name) {
-    for (const PleFormatInfo& f : kPleFormats)
+    for (int fi = 0; fi < kPleFormatCount; ++fi) {
+        const PleFormatInfo& f = ple_table()[fi];
         if (std::strcmp(f.gguf_type, gguf_type_name) == 0) return &f;
+    }
     return nullptr;
 }
 std::string ple_format_list() {
     std::string out;
     for (int i = 0; i < kPleFormatCount; ++i) {
-        const PleFormatInfo& f = kPleFormats[i];
+        const PleFormatInfo& f = ple_table()[i];
         if (i > 0) out += i + 1 == kPleFormatCount ? " or " : ", ";
         out += std::strcmp(f.gguf_type, "I8") == 0 ? (f.id == PleFormat::NVFP4 ? "NVFP4 (I8)" : "FP8 (I8)") : f.name;
     }
     return out;
 }
 
-static_assert(PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES && PLE_ROW_BYTES_MAX >= PLE_ROW_BYTES_FP8, "row buffers too small");
 
 struct PleTable::Impl {
     GgufFile* file = nullptr;

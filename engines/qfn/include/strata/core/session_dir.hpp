@@ -97,6 +97,15 @@ private:
 };
 using FetchJobPtr = std::shared_ptr<FetchJob>;
 
+// The exit save's time budget for `bytes` at `rate` bytes/s (0: none measured - kExitSaveAssumedRate, a slow SATA
+// disk's): half again the plain write time plus 5 s, in [kExitSaveMinS, kExitSaveMaxS].
+constexpr double kExitSaveAssumedRate = 100e6, kExitSaveMinS = 10.0, kExitSaveMaxS = 600.0;
+inline double exit_save_budget_s(uint64_t bytes, double rate) {
+    const double r = rate > 0.0 ? rate : kExitSaveAssumedRate;
+    const double s = (double) bytes / r * 1.5 + 5.0;
+    return s < kExitSaveMinS ? kExitSaveMinS : s > kExitSaveMaxS ? kExitSaveMaxS : s;
+}
+
 class SessionDir {
 public:
     struct Options {
@@ -221,6 +230,14 @@ public:
     // The save ran out of time: forget the queued writes and cancel the running one (it stops at its next block).
     // What is on disk stays what the last turn left; the next turn save of a dropped one is written whole.
     void drop_queued();
+    // The exit save's deadline: every write running or started from here on stops at its next block once it has
+    // passed (a cancelled write leaves its file as its last commit, a new file not at all).
+    void set_exit_deadline(std::chrono::steady_clock::time_point deadline);
+    // The bytes still to write: the queued images and turns and the running write's whole image (an upper bound).
+    uint64_t pending_bytes() const;
+    // This folder's measured write rate (bytes/s, over the writes of this run that moved 64 MiB or more in all);
+    // 0: nothing measured yet.
+    double write_rate() const;
     size_t files() const;
     uint64_t bytes() const;                    // the folder's size on disk, every file in it
     uint64_t cap_bytes() const;                // its cap as last evaluated
@@ -310,6 +327,12 @@ private:
     uint64_t cap_bytes_ = 0;
     bool cap_said_ = false;
     bool turn_busy_ = false;
+    uint64_t turn_writing_bytes_ = 0;           // the running turn save's capture (pending_bytes)
+    uint64_t rate_bytes_ = 0;                   // write_rate: bytes written and seconds spent by this run's writes
+    double rate_s_ = 0.0;
+    std::atomic<int64_t> exit_deadline_{0};     // set_exit_deadline (steady ticks; 0: none)
+    bool past_exit_deadline() const;
+    void note_rate_locked(uint64_t bytes, double s);
     void turn_write(std::unique_lock<std::mutex>& lk);
     std::vector<Ready> ready_;
     const SavedConversation* writing_ = nullptr;

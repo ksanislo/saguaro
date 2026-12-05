@@ -111,6 +111,16 @@ SessionDir::Options opts(const fs::path& d, const SessionFileIdentity& id, int s
 } // namespace
 
 int main() {
+    {   // issue #4: the exit save's budget (session_dir.hpp exit_save_budget_s)
+        check(exit_save_budget_s(0, 0.0) == kExitSaveMinS, "nothing to write: the floor");
+        // 7.57 GB (the 548K conversation) at an NVMe's 1.5 GB/s: 7.6 s + 5 = 12.6 s
+        const double nvme = exit_save_budget_s(7570000000ull, 1.5e9);
+        check(nvme > 12.0 && nvme < 13.0, "7.57 GB at 1.5 GB/s: ~12.6 s");
+        // nothing measured yet: the assumed 100 MB/s, 7.57 GB -> 118.6 s
+        const double assumed = exit_save_budget_s(7570000000ull, 0.0);
+        check(assumed > 118.0 && assumed < 119.0, "7.57 GB at the assumed rate: ~118.6 s");
+        check(exit_save_budget_s(1ull << 40, 0.0) == kExitSaveMaxS, "a terabyte: the ceiling");
+    }
 #ifdef _WIN32
     _putenv_s("SAGUARO_CKPT_SPREAD", "0");
 #else
@@ -139,6 +149,9 @@ int main() {
         sd.write(std::make_shared<SavedConversation>(conv(b, 3)));
         sd.flush();
         check(sd.files() == 2, "another conversation gets its own file");
+        // issue #4: the exit save's budget - the folder's rate (none measured below 64 MiB), what is left to write
+        check(sd.pending_bytes() == 0, "nothing pending after a flush");
+        check(sd.write_rate() == 0.0, "no rate from a few small writes");
 
         auto prompt = a2v; prompt.push_back(77);
         int64_t t = 0;

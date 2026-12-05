@@ -21,7 +21,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 #include "strata/kernels/native_router.hpp"
-#include "strata/core/compiled_geo.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
 #include <cfloat>
@@ -304,35 +304,39 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
-// the compiled shape's router (compiled_geo kNE / kTopK): Flash-Next's calls above; Qwen4 the same kernels at <256, 8>
+// the loaded shape's router (compiled_geo kNE / kTopK): Flash-Next's calls above; Qwen4 the same kernels at <256, 8>
 bool native_router_geo_fits(int64_t n_expert, int64_t k) { return n_expert == ::strata::geo::kNE && k == ::strata::geo::kTopK; }
 void native_router_geo(const float* logits, int32_t* ids, float* weights, void* stream, const TurboRoute* tr) {
-    constexpr int NE = ::strata::geo::kNE, K = ::strata::geo::kTopK;
-    if constexpr (NE == 512 && K == 10) {
-        native_router_top10(logits, ids, weights, stream, tr);
-    } else {
-        if (!stream || !valid(logits, NE * 4) || !valid(ids, K * 4) || !valid(weights, K * 4)
-            || overlap(logits, NE * 4, ids, K * 4) || overlap(logits, NE * 4, weights, K * 4)
-            || overlap(ids, K * 4, weights, K * 4))
-            throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-        route<NE, K><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, tr != nullptr ? *tr : TurboRoute{});
-        const auto error = cudaGetLastError();
-        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-    }
+    ::strata::geo::with_shape([&](auto sh) {
+        constexpr int NE = decltype(sh)::kNE, K = decltype(sh)::kTopK;
+        if constexpr (NE == 512 && K == 10) {
+            native_router_top10(logits, ids, weights, stream, tr);
+        } else {
+            if (!stream || !valid(logits, NE * 4) || !valid(ids, K * 4) || !valid(weights, K * 4)
+                || overlap(logits, NE * 4, ids, K * 4) || overlap(logits, NE * 4, weights, K * 4)
+                || overlap(ids, K * 4, weights, K * 4))
+                throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
+            route<NE, K><<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, tr != nullptr ? *tr : TurboRoute{});
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        }
+    });
 }
 void native_router_geo_multi(const float* logits, int32_t* ids, float* weights, int n_tok, void* stream, const TurboRoute* tr) {
-    constexpr int NE = ::strata::geo::kNE, K = ::strata::geo::kTopK;
-    if constexpr (NE == 512 && K == 10) {
-        native_router_top10_multi(logits, ids, weights, n_tok, stream, tr);
-    } else {
-        if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * NE * 4) || !valid(ids, (size_t) n_tok * K * 4) ||
-            !valid(weights, (size_t) n_tok * K * 4))
-            throw std::invalid_argument("native router (multi) requires a stream and aligned [n,NE]/[n,K] buffers");
-        route_multi<NE, K><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
-            logits, ids, weights, n_tok, tr != nullptr ? *tr : TurboRoute{});
-        const auto error = cudaGetLastError();
-        if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
-    }
+    ::strata::geo::with_shape([&](auto sh) {
+        constexpr int NE = decltype(sh)::kNE, K = decltype(sh)::kTopK;
+        if constexpr (NE == 512 && K == 10) {
+            native_router_top10_multi(logits, ids, weights, n_tok, stream, tr);
+        } else {
+            if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * NE * 4) || !valid(ids, (size_t) n_tok * K * 4) ||
+                !valid(weights, (size_t) n_tok * K * 4))
+                throw std::invalid_argument("native router (multi) requires a stream and aligned [n,NE]/[n,K] buffers");
+            route_multi<NE, K><<<(unsigned) ((n_tok + 7) / 8), dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(
+                logits, ids, weights, n_tok, tr != nullptr ? *tr : TurboRoute{});
+            const auto error = cudaGetLastError();
+            if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+        }
+    });
 }
 namespace {
 // the drop and the skip after any other top-k.  A pick the row does not run (dropped, or left out by its skip

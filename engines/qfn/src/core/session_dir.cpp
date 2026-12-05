@@ -351,6 +351,9 @@ void SessionDir::drop_queued() {
     for (SessionTurnJob& j : turn_jobs_) j.track->broken = true;   // its turn did not land: the next one goes whole
     turn_jobs_.clear();
     if (writing_ != nullptr) write_cancel_.store(writing_, std::memory_order_relaxed);   // stops at its next block
+    // (a running turn save, too: the deadline its cancel test reads is now)
+    exit_deadline_.store(std::max<int64_t>(1, std::chrono::steady_clock::now().time_since_epoch().count()),
+                         std::memory_order_relaxed);
     cv_.notify_all();
     say("dropped " + std::to_string(n) + " queued write(s) at exit: what is on disk is what the last turn left");
 }
@@ -435,7 +438,7 @@ void SessionDir::writer_loop() {
             write_moved_.fetch_add(1, std::memory_order_relaxed);
         };
         const SavedConversation* const img = job.image.get();
-        wo.cancelled = [this, img] { return write_cancel_.load(std::memory_order_relaxed) == img; };
+        wo.cancelled = [this, img] { return write_cancel_.load(std::memory_order_relaxed) == img || past_exit_deadline(); };
         size_t written = 0;
         std::string err;
         SessionStatus st;
@@ -452,6 +455,7 @@ void SessionDir::writer_loop() {
             for (Entry& e : entries_)
                 if (e.path == path && e.state == State::writing) e.state = State::idle;
         if (ok) {
+            note_rate_locked(use_log ? ls.written_bytes : (uint64_t) written, s);
             add_written_locked(path, *job.image, use_log ? (size_t) ls.file_bytes : written, s, "wrote", nullptr,
                                job.image, use_log ? &ls : nullptr);
         } else if (write_cancel_.load(std::memory_order_relaxed) == job.image.get()) {
@@ -519,10 +523,12 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     const bool extend = !path.empty();
     if (!extend) path = (fs::path(o_.dir) / random_name(kSessionLogExt)).string();
     turn_busy_ = true;
+    turn_writing_bytes_ = j.turn->bytes();
     lk.unlock();
     SessionWriteOptions wo = write_options();
     wo.deepest_checkpoint_only = true;
     wo.progress = [this](uint64_t, uint64_t) { if (o_.write_block) o_.write_block(); };
+    wo.cancelled = [this] { return past_exit_deadline(); };   // (drop_queued at exit: it stops at its next block)
     SessionLogStats ls;
     std::string err;
     SessionStatus st;
@@ -531,7 +537,9 @@ void SessionDir::turn_write(std::unique_lock<std::mutex>& lk) {
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     lk.lock();
     turn_busy_ = false;
+    turn_writing_bytes_ = 0;
     if (ok) {
+        note_rate_locked(ls.written_bytes, ms / 1000.0);
         j.track->path = path;   // (first: the caps that run as it is indexed keep a live conversation's file)
         add_written_locked(path, meta, (size_t) ls.file_bytes, ms / 1000.0, nullptr, nullptr, nullptr, &ls);
         j.track->commit = ls.commit;
@@ -616,6 +624,7 @@ bool SessionDir::write_now(const SavedConversation& meta, const std::vector<Sess
     SessionWriteOptions wo = write_options();
     SessionStatus st;
     const auto t0 = std::chrono::steady_clock::now();
+    wo.cancelled = [this] { return past_exit_deadline(); };
     const bool ok = meta.stage_images.empty() ? session_file_write(path, meta, kv, id_of(meta), bytes, error, wo, &st)
                                               : session_file_write(path, meta, kv, stage_kv, id_of(meta), bytes, error, wo, &st);
     const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
@@ -625,7 +634,9 @@ bool SessionDir::write_now(const SavedConversation& meta, const std::vector<Sess
         note_locked("write_failed", meta.live.ids.size(), 0, s * 1000.0, "error");
         return false;
     }
-    add_written_locked(path, meta, bytes, s, "wrote (directly, low RAM)", chain);
+    note_rate_locked(bytes, s);
+    add_written_locked(path, meta, bytes, s, exiting_ ? "wrote (straight to disk, at exit)" : "wrote (directly, low RAM)",
+                       chain);
     return true;
 }
 
@@ -1101,6 +1112,35 @@ void SessionDir::state_locked() {
     }
     j += "]}";
     o_.event(j);
+}
+
+void SessionDir::set_exit_deadline(std::chrono::steady_clock::time_point deadline) {
+    exit_deadline_.store(std::max<int64_t>(1, deadline.time_since_epoch().count()), std::memory_order_relaxed);
+}
+
+bool SessionDir::past_exit_deadline() const {
+    const int64_t d = exit_deadline_.load(std::memory_order_relaxed);
+    return d != 0 && std::chrono::steady_clock::now().time_since_epoch().count() >= d;
+}
+
+uint64_t SessionDir::pending_bytes() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    uint64_t n = turn_writing_bytes_;
+    for (const Job& j : jobs_) n += j.image->bytes();
+    for (const SessionTurnJob& j : turn_jobs_) n += j.turn->bytes();
+    if (writing_img_) n += writing_img_->bytes();
+    return n;
+}
+
+void SessionDir::note_rate_locked(uint64_t bytes, double s) {
+    if (bytes == 0 || !(s > 0.0)) return;
+    rate_bytes_ += bytes;
+    rate_s_ += s;
+}
+
+double SessionDir::write_rate() const {
+    std::lock_guard<std::mutex> lk(mu_);
+    return rate_bytes_ >= (64ull << 20) && rate_s_ > 0.0 ? (double) rate_bytes_ / rate_s_ : 0.0;
 }
 
 void SessionDir::begin_exit() {

@@ -14,6 +14,7 @@
 // (d) the GPU dequantizers of the prompt path and the embedding against `to_float` (Q8_0: bit for bit).
 // The synthetic mode and (d) follow eddoursul/Strata 8029fa9.
 #include "strata/artifact/gguf_reader.hpp"
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/cpu/native_expert.hpp"
 #include "strata/kernels/cpu/expert.hpp"
 #include "strata/kernels/cpu/iq_avx512.hpp"
@@ -59,7 +60,7 @@ static double rel(const std::vector<float>& a, const std::vector<float>& b) {
 
 namespace {
 constexpr int NT = 3, E = 7;
-constexpr int64_t H = strata::geo::kN, FF = strata::geo::kFF;   // the build's geometry (Flash-Next 2560 x 640, Qwen4 2048 x 512)
+constexpr int64_t H = strata::geo::FlashNextShape::kN, FF = strata::geo::FlashNextShape::kFF;   // Flash-Next 2560 x 640 (Qwen4: qwen4_quant_exact)
 
 // The three ways and the dequantizers for one expert blob; returns the number of failed checks.
 int check_blob(const cpu::NativeFmt& f, const std::vector<uint8_t>& blob, int seed, const std::string& label,

@@ -19,6 +19,8 @@
 // to 8 KB, IQ2_S).  The activations arrive by cp.async, four stages deep, as in moe_fused.cu; the fragments come by
 // ldmatrix.  The products are mma.sync m16n8k32 (m16n8k16 for the formats with a scale per 16 values); the epilogues
 // (SwiGLU, H to int8 per 32 features; down into the per-slot rows) are moe_fused.cu's.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/prefill/moe_fused_iq.hpp"
 #include "strata/core/compiled_geo.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -47,6 +49,8 @@
 #include <mutex>
 
 namespace strata::prefill::fused {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 void ck(cudaError_t e, const char* what) {
@@ -75,7 +79,7 @@ constexpr bool T75_DEV = true;    // the Q2_0 stage epilogue in native_kernel: f
 constexpr int ASTAGES_DEV = ASTAGES;
 constexpr bool T75_DEV = false;
 #endif
-constexpr int GU_ROWS_K = ::strata::geo::kN, D_ROWS_K = ::strata::geo::kFF;   // K of gate/up (n_embd) and of down (n_ff)
+constexpr int GU_ROWS_K = KG::kN, D_ROWS_K = KG::kFF;   // K of gate/up (n_embd) and of down (n_ff)
 constexpr int GU_OUT = 2 * D_ROWS_K, D_OUT = GU_ROWS_K, H_BLK = D_ROWS_K / 64;   // gate/up rows, down rows, H blocks a row
 static_assert(GU_ROWS_K % 256 == 0 && D_ROWS_K % 64 == 0 && GU_OUT % 256 == 0 && D_OUT % 256 == 0,
               "native prompt experts: 256-value gate/up blocks, 64-value stages, whole 256-row items");
@@ -1545,4 +1549,11 @@ void experts_native(const Batch& b, const NativeGeom& g, int n_expert, int64_t n
     ck(cudaGetLastError(), "experts_native");
 }
 
+}  // namespace SAGUARO_KGEO_NS
+
+#define STRATA_MOE_FUSED_IQ_API(KGX) \
+    KGX(bool, native_supported, (int gu_type, int d_type), (gu_type, d_type)) \
+    KGX(void, quantize_act_native, (const float* x, int64_t rows, int64_t cols, void* xa, void* stream), (x, rows, cols, xa, stream)) \
+    KGX(void, experts_native, (const Batch& b, const NativeGeom& g, int n_expert, int64_t n, const void* scratch, const void* xa, const int32_t* src, void* ha, float* dm, void* stream), (b, g, n_expert, n, scratch, xa, src, ha, dm, stream))
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_MOE_FUSED_IQ_API)
 }  // namespace strata::prefill::fused

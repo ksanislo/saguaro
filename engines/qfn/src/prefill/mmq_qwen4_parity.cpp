@@ -2,7 +2,7 @@
 // cover in our build (IQ1_S; IQ1_M through the overlay's loader, cmake/strata_ggml_tq_overlay.cmake) and two it did, at
 // the compiled shape: [2 * FF, N] against T prompt rows.
 //
-//     build/mmq_qwen4_parity            (Qwen4 build; a GPU)
+//     build/mmq_qwen4_parity            (a GPU)
 //
 // The activations are exact in q8_1 (x = q * 2^-6, a +-127 in every 32 values, |sum q| <= 2048), so the reference - the
 // float64 sum of ggml's to_float(weights) times x - is the product the format's integer dot computes; the bound is 1e-6
@@ -104,6 +104,7 @@ int product(int type, int64_t rows, int64_t cols, int T, std::mt19937& rng) {
 }  // namespace
 
 int main() {
+    ::strata::geo::select(true);   // Qwen4-35B-A3B's gate/up shape
     std::mt19937 rng(19);
     const int64_t rows = 2 * ::strata::geo::kFF, cols = ::strata::geo::kN;
     int fail = 0;

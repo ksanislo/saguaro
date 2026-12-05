@@ -54,13 +54,14 @@ namespace strata::metal_engine {
 namespace {
 
 namespace geo = strata::geo;
-// the compiled shape (compiled_geo.hpp): Flash-Next's 2560 / 48 layers / 512 x 10, or the Qwen4 build's
-constexpr int N = geo::kN, HC = geo::kHC, LR = geo::kLR, NFF = geo::kFF, TOPK = geo::kTopK, NEXP = geo::kNE, MAXT = 8,
-              NVOCAB_MAX = geo::kVocab;
-constexpr int NL = geo::kLayers, NGDN = geo::kGdnLayers, HV = geo::kVHeads, ZV = geo::kZV, CCH = geo::kC, HCD = geo::kHCD,
-              QG = geo::kQG, QW = geo::kQW, NQH = geo::kNHead;
-constexpr int QPREP = NQH + 2 * geo::kNKV + 4 + 1;   // qsa_prep's grid: the head rows (q, k, v, 4 indexer q) + the key group
-// the kernels' sizes for this build: nothing for Flash-Next (the .metal sources as they are), the Qwen4 build's defines
+// the model's shape (compiled_geo.hpp), chosen at load: Flash-Next's 2560 / 48 layers / 512 x 10, or Qwen4-35B-A3B's
+constexpr int HC = geo::kHC, MAXT = 8, NVOCAB_MAX = geo::kVocab;
+int &N = geo::kN, &LR = geo::kLR, &NFF = geo::kFF, &TOPK = geo::kTopK, &NEXP = geo::kNE;
+int &NL = geo::kLayers, &NGDN = geo::kGdnLayers, &HV = geo::kVHeads, &ZV = geo::kZV, &CCH = geo::kC, &HCD = geo::kHCD,
+    &QG = geo::kQG, &QW = geo::kQW, &NQH = geo::kNHead;
+constexpr int TOPK_CAP = geo::kMaxTopK, NEXP_CAP = geo::kMaxNE, NL_CAP = geo::kMaxLayers, N_CAP = geo::kMaxN;
+int qprep() { return NQH + 2 * geo::kNKV + 4 + 1; }   // qsa_prep's grid: the head rows (q, k, v, 4 indexer q) + the key group
+// the kernels' sizes: nothing for Flash-Next (the .metal sources as they are), Qwen4-35B-A3B's as defines
 std::string geo_msl() {
     if (!geo::kQwen4) return "";
     return "#define QH " + std::to_string(NQH) + "\n#define MOE_NE " + std::to_string(NEXP) + "\n#define MOE_K " +
@@ -928,7 +929,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
                   mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                   mtl::Arg::B(tail_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]),
                   mtl::Arg::V(a), mtl::Arg::B(mrope_)};
-        d.grid[0] = QPREP;
+        d.grid[0] = qprep();
         d.grid[1] = ntok;
         d.tg[0] = 256;
         push(ds, d);
@@ -2117,7 +2118,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
                   mtl::Arg::B(cs_), mtl::Arg::B(qcur_), mtl::Arg::B(qidx_), mtl::Arg::B(mkq_[0]), mtl::Arg::B(mvq_[0]),
                   mtl::Arg::B(mksc_[0]), mtl::Arg::B(mvsc_[0]), mtl::Arg::B(mtail_[0]), mtl::Arg::B(mdead_[0]),
                   mtl::Arg::B(mpooled_[0]), mtl::Arg::V(qa), mtl::Arg::B(mrope_)};
-        d.grid[0] = QPREP; d.grid[1] = n; d.tg[0] = 256;
+        d.grid[0] = qprep(); d.grid[1] = n; d.tg[0] = 256;
         push(ds, d);
     }
     if (!full) return;
@@ -2652,7 +2653,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                mtl::Arg::B(W_, TN(b + "indexer.q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "indexer.k_norm.weight").offset),
                mtl::Arg::B(cs_), mtl::Arg::B(p.qcur), mtl::Arg::B(p.qidx), mtl::Arg::B(kq_[(size_t) qi]), mtl::Arg::B(vq_[(size_t) qi]),
                mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]), mtl::Arg::B(tail_[(size_t) qi]),
-               mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)}, QPREP, T, 256);
+               mtl::Arg::B(dead_[(size_t) qi]), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::V(a), mtl::Arg::B(mrope_)}, qprep(), T, 256);
             if (pos0 + T > 2051)
                 D(PP(p.lqsa, "qsa_score_mm"), {mtl::Arg::B(p.qidx), mtl::Arg::B(pooled_[(size_t) qi]), mtl::Arg::B(dead_[(size_t) qi]),
                                                mtl::Arg::B(p.scores), mtl::Arg::V(a)},

@@ -48,8 +48,8 @@ HARDWARE = {
     "Tesla P40": {"cards": [24.0], "ram": 32, "backend": "cuda", "arch": "sm_61"},
     "M2 Max 32 GB": {"cards": [24.0], "ram": 32, "backend": "metal", "arch": "apple"},
 }
-NO_METAL = "no Metal engine for Qwen4 yet (engines/qfn/metal runs Qwen3.8-Flash-Next only)"
-# the Mac (Metal): saguaro-qwen4-metal (src/metal/qwen4, libllama from its own llama.cpp build).  "cards" is the Metal
+# the Mac (Metal): the setup reads this fit's "runs" / "where" / "tail_gib" for saguaro-qfn (its figures modelled
+# on llama.cpp's Metal memory plan; streaming and the arena: saguaro.py QWEN4_COMPILED_METAL_*).  "cards" is the Metal
 # working set (metal_gpus: 0.85 of the RAM; MTLDevice.recommendedMaxWorkingSetSize, 25.0 GiB on a 32 GB M2 Max).  On the
 # GPU: the dense weights, the K/V (q8_0, the whole context, every attention layer's K and V and the indexer's f16 key)
 # and METAL_RESERVE_GIB of buffers; the routed experts of as many layers as the rest holds; the other layers' experts
@@ -392,7 +392,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
 
 
 def metal_kv_gib(key: str, ctx: int) -> float:
-    """saguaro-qwen4-metal's K/V for one conversation of `ctx` tokens at q8_0 (K, V and the indexer's key)."""
+    """The Metal fit's K/V for one conversation of `ctx` tokens at q8_0 (K, V and the indexer's key)."""
     g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
     per = kv_layers(key) * (int(g["num_key_value_heads"]) * 2 * int(g["head_dim"]) + METAL_INDEX_KEY) * METAL_KV_ELT
     return int(ctx) * per / GIB
@@ -617,8 +617,7 @@ def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> s
     SSD (the default itself where it does - a larger one only by choice), else the smallest that runs, else None.
     A model with a quant ladder: ladder_default."""
     if model(key).get("ladder"):
-        return ladder_default(key, cards, ram_gb, backend) if fit(key, model(key)["default_quant"], cards, ram_gb,
-                                                                  backend)["why"] != NO_METAL else None
+        return ladder_default(key, cards, ram_gb, backend)
     top = quant_bytes(key, model(key)["default_quant"])
     qs = sorted((q for q in offered(key) if quant_bytes(key, q) <= top), key=lambda q: quant_bytes(key, q),
                 reverse=True)

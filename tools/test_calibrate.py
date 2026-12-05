@@ -27,6 +27,7 @@ class FakeEngine:
         self.workers = int(w) if w else info_workers
         self.info = {"pool_workers": info_workers, "pcie_frac": 0.55, "spec_min_p": float(CAL.arg_value(args, "--spec-min-p") or 0)}
         self.speed = speed
+        self.read, self.reads = None, []
         self.last = {}
         self.proc = None
         if starts is not None:
@@ -38,6 +39,9 @@ class FakeEngine:
         for _ in range(max_new):
             yield 1
         self.last = {"generated": max_new, "decode_ms": max_new / rate * 1000.0}
+        if "prefill_pipe" in tune and self.read is not None:
+            self.reads.append(tune["prefill_pipe"])
+            self.last.update(prompt_tokens=len(ids), prompt_ms=len(ids) / self.read(tune["prefill_pipe"]) * 1000.0)
 
 
 BASE = ["--pack", "p", "--spec", "4", "--spec-min-p", "0.5", "--max-context", "8192"]
@@ -80,6 +84,34 @@ class Calibrate(unittest.TestCase):
         self.assertIsNone(CAL.arg_value(starts[0], "--pcie-frac"))
         self.assertIsNone(CAL.arg_value(starts[0], "--pool-workers"))
         self.assertEqual(CAL.arg_value(starts[0], "--spec-min-p"), "0.5")
+
+    def run_split(self, read, pipe="1"):
+        engines = []
+
+        def start(a):
+            e = FakeEngine(a, lambda f, p, w: 50.0, 6)
+            e.read = read
+            engines.append(e)
+            return e
+        base = BASE + ["--prefill-pipe", pipe]
+        res = CAL.measure(base, [[1, 2, 3]] * 3, start, say=lambda *_: None, long_ids=lambda n: [n] * 8192)
+        return res, engines[0]
+
+    def test_pipe_sweep_keeps_a_faster_pipe(self):
+        # issue #4's 2 x P40: 500 reads an 8K prompt ~45 % faster than 1
+        res, eng = self.run_split(lambda r: 980.0 if r == 500.0 else 680.0)
+        self.assertEqual(res["settings"].get("--prefill-pipe"), "500")
+        self.assertEqual(sorted(set(eng.reads)), sorted(set(CAL.PIPES)))
+        self.assertEqual(CAL.arg_value(CAL.apply(BASE + ["--prefill-pipe", "1"], res["settings"]), "--prefill-pipe"), "500")
+
+    def test_pipe_sweep_flat_keeps_the_configs(self):
+        res, _ = self.run_split(lambda r: 700.0 + (10.0 if r == 300.0 else 0.0), pipe="500")
+        self.assertNotIn("--prefill-pipe", res["settings"])
+
+    def test_no_pipe_sweep_without_a_split(self):
+        res2 = CAL.measure(BASE, [[1, 2, 3]] * 3, lambda a: FakeEngine(a, lambda f, p, w: 50.0, 6),
+                           say=lambda *_: None)
+        self.assertNotIn("pipe_sweep", res2["report"])
 
     def test_apply(self):
         a = CAL.apply(BASE, {"--pcie-frac": "0.35", "--pool-workers": "4"})
@@ -151,6 +183,14 @@ class SetupIntegration(unittest.TestCase):
         self.assertFalse(self.S.calibrate_config(cfg_path))
         self.assertEqual(json.loads(cfg_path.read_text())["args"], BASE)
         self.assertIsNone(self.S.saved_calibration({"args": BASE, "model_name": "m"}))
+
+
+class PipeNumber(unittest.TestCase):
+    def test_auto_is_left_to_the_engine(self):
+        self.assertEqual(CAL.pipe_number("500"), 500.0)
+        self.assertIsNone(CAL.pipe_number("auto"))
+        self.assertIsNone(CAL.pipe_number("auto:500"))
+        self.assertIsNone(CAL.pipe_number(None))
 
 
 if __name__ == "__main__":

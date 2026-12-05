@@ -4,8 +4,9 @@
 // (ggml/src/ggml-cuda/vecdotq.cuh, dequantize.cuh, quantize.cu at the commit in third_party/ggml/VERSION.txt;
 // MIT license, third_party/ggml/LICENSE).  The block structs and codebook grids come from its ggml-common.h,
 // included unchanged.
+#define SAGUARO_KGEO_TU 1   // compiled once per shape: see core/kernel_geo.hpp
+#include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/iq_kernels.hpp"
-#include "strata/core/compiled_geo.hpp"
 #include "strata/core/sm75_series.hpp"
 #include "strata/core/sm120_series.hpp"
 #include "strata/kernels/gfx_arch.hpp"
@@ -34,6 +35,8 @@
 #include <type_traits>
 
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 
 void check(const char* what) {
@@ -791,7 +794,7 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 
 // The formats of each role, one list each so a type cannot be in one switch and missing from another.  Every
 // entry is a kernel template for each CUDA architecture of the build, hence two lists rather than one.
-#if defined(SAGUARO_GEO_QWEN4)
+#if SAGUARO_KGEO_QWEN4
 // Qwen4 (H 2048, FF 512: every 256-value type tiles a down row): every expert type unsloth's quant ladder uses, gate/up
 // and down - IQ1_S gate/up (UD-IQ1_S), the i-quant and Q4_K downs (UD-IQ1_S .. UD-IQ4_NL) - beside the Flash-Next ones
 #define STRATA_GU_FMTS(X) X(16) X(17) X(18) X(19) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(14) X(6) X(2) X(3) X(8) X(40) X(144) X(145)
@@ -809,7 +812,7 @@ template<> struct Fmt<146> { static constexpr int qk = 128, ipb = 8, step = 4;
 #define STRATA_D_FMTS(X) X(20) X(23) X(42) X(7) X(6) X(2) X(3) X(8) X(13) X(40) X(144) X(146)
 #endif
 #endif
-#if defined(SAGUARO_GEO_QWEN4)
+#if SAGUARO_KGEO_QWEN4
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(19) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
 #else
 #define STRATA_MMVQ_FMTS(X) X(16) X(17) X(18) X(20) X(21) X(22) X(23) X(29) X(42) X(12) X(13) X(7) X(6) X(2) X(3) X(8) X(40) X(144) X(145) X(146)
@@ -1451,8 +1454,8 @@ template<> inline constexpr bool kSplit<8> = true;
 template<> struct Split<12> : SplitK<12> {};
 template<> struct Split<13> : SplitK<13> {};
 template<> struct Split<8> : SplitK<8> {};
-// Q6_K: only the Qwen4 build (its 16-lane down rows); Flash-Next keeps the per-column dot for UD-Q6_K_XL gate/up
-template<> inline constexpr bool kSplit<14> = ::strata::geo::kQwen4;
+// Q6_K: only Qwen4's copy (its 16-lane down rows); Flash-Next keeps the per-column dot for UD-Q6_K_XL gate/up
+template<> inline constexpr bool kSplit<14> = KG::kQwen4;
 template<> struct Split<14> : SplitK<14> {};
 template<> inline constexpr bool kSplit<40> = true;
 template<> struct Split<40> {   // NVFP4: vec_dot_nvfp4_q8_1's two 16-value sub-blocks, weights decoded once per call
@@ -1830,17 +1833,17 @@ __device__ __forceinline__ void row_dot_subw(const uint8_t* row, const block_q8_
 
 // ---- the compiled shape's expert rows (compiled_geo).  Flash-Next keeps the hand-written trees above; another shape
 // takes row_dot_subw at its own K, the same tree as the full-warp kernel (bitwise).
-constexpr int kGeoN = ::strata::geo::kN, kGeoFF = ::strata::geo::kFF;
+constexpr int kGeoN = KG::kN, kGeoFF = KG::kFF;
 constexpr int kGeoXB = kGeoN / 32, kGeoHB = kGeoFF / 32;   // q8_1 blocks of a gate/up input row / a down input row: 80 / 64, 20 / 16
 constexpr int kGuSub16 = kGeoN / 256 * 8;                  // dots of a 16-lane gate/up row (qk 256, ipb 8): 80 / 64
 constexpr int kGuTq8 = kGeoN / 128 * 8;                    // dots of an 8-lane trellis gate/up row (qk 128, ipb 8): 160 / 128
 static_assert(kGeoN % 256 == 0 && kGeoFF % 32 == 0 && kGuSub16 % 16 == 0 && kGuTq8 % 32 == 0, "compiled_geo: expert row tiles");
-static_assert(::strata::geo::kQwen4 || (kGeoXB == 80 && kGeoHB == 20 && kGuSub16 == 80 && kGuTq8 == 160), "Flash-Next's rows");
+static_assert(KG::kQwen4 || (kGeoXB == 80 && kGeoHB == 20 && kGuSub16 == 80 && kGuTq8 == 160), "Flash-Next's rows");
 template<int TY> inline constexpr int kDnDots = kGeoFF / Fmt<TY>::qk * Fmt<TY>::ipb;
 // lanes of a down row in native_down_multi_kernel's sub-warp branch (0: the full warp).  Flash-Next: IQ4_NL / NVFP4 8,
 // Q2_0 16, as before; Qwen4 (FF 512): every split type whose blocks tile the row, 8 lanes up to 32 dots, 16 at 64.
 template<int TD> inline constexpr int kDnLanes =
-    !::strata::geo::kQwen4 ? ((TD == 20 || TD == 40) ? 8 : TD == 42 ? 16 : 0)
+    !KG::kQwen4 ? ((TD == 20 || TD == 40) ? 8 : TD == 42 ? 16 : 0)
     : (kTqType<TD> || kGeoFF % Fmt<TD>::qk != 0) ? 0 : TD == 42 ? 16 : kDnDots<TD> <= 32 ? 8 : kDnDots<TD> == 64 ? 16 : 0;
 
 // the 16-lane gate/up row (kGuSub16 dots), one row or a gate row and its up row
@@ -1872,7 +1875,7 @@ __device__ __forceinline__ void row_dot_tq8(const uint8_t* row, const block_q8_1
 template<int TD, int NC, bool EXACT_N = false>
 __device__ __forceinline__ void row_dot_dn16(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n, int t,
                                              float (&s)[NC]) {
-    if constexpr (!::strata::geo::kQwen4) row_dot_20_sub16<TD, NC, EXACT_N>(row, x, off, n, t, s);
+    if constexpr (!KG::kQwen4) row_dot_20_sub16<TD, NC, EXACT_N>(row, x, off, n, t, s);
     else row_dot_subw<TD, 16, kDnDots<TD>, NC, EXACT_N>(row, x, off, n, t, s);
 }
 
@@ -2320,7 +2323,7 @@ __global__ void __launch_bounds__(256) native_down_kernel(const unsigned long lo
 template<int TD, int NC, bool EXACT_N = false, bool STAGE_GRID = false>
 __device__ __forceinline__ void row_dot_sub8(const uint8_t* row, const block_q8_1* x, const int (&off)[NC], int n, int t,
                                              float (&s)[NC], const uint32_t* __restrict__ s_grid = nullptr) {
-    if constexpr (::strata::geo::kQwen4) row_dot_subw<TD, 8, kDnDots<TD>, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
+    if constexpr (KG::kQwen4) row_dot_subw<TD, 8, kDnDots<TD>, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
     else if constexpr (TD == 40) row_dot_20_sub8<TD, NC, EXACT_N>(row, x, off, n, t, s);
     else row_dot_40_sub8<TD, NC, EXACT_N, STAGE_GRID>(row, x, off, n, t, s, s_grid);
 }
@@ -3453,7 +3456,7 @@ __global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const v
 // the types dq_dispatch dequantizes
 bool is_iq(int t) {
     return t == 16 || t == 17 || t == 18 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11 ||
-           (::strata::geo::kQwen4 && t == 19) ||
+           (KG::kQwen4 && t == 19) ||
 #ifdef SAGUARO_Q6K_EXPERTS
            t == 12 || t == 13 || t == 14 || t == 7 || t == 6 || t == 2 || t == 3 || t == 8 || t == 40 || t == 144 || t == 145 || t == 146;
 #else
@@ -4192,7 +4195,7 @@ bool expdec_gu_ok(const NativeExpertLayout& L) {
     return fmt && L.n_embd == 32 * ED_XB && L.n_ff % 64 == 0 && L.n_ff > 0;
 }
 bool expdec_down_ok(const NativeExpertLayout& L) {
-    return !::strata::geo::kQwen4 && g_expdec_down && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42) && L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 &&
+    return !KG::kQwen4 && g_expdec_down && ((L.d_type == 20 && g_expdec_d20) || L.d_type == 42) && L.n_ff == 32 * ED_HB && L.n_embd % 128 == 0 &&
            L.n_embd > 0;
 }
 // rows per block: `knob` rounded up to the rows per pass, or (0) doubled from one pass while ceil(nrow / rb) x
@@ -4523,7 +4526,7 @@ bool kql_gu_fits(const NativeExpertLayout& L) {
 }
 bool kql_down_fits(const NativeExpertLayout& L) {
     return (kql_bits() & 2) && !g_old_kernels && L.n_embd == kGeoN && L.n_ff == kGeoFF && L.tail_off == 0 && L.had_block == 0 &&
-           (L.d_type == 7 || L.d_type == 8 || (::strata::geo::kQwen4 && L.d_type == 13));
+           (L.d_type == 7 || L.d_type == 8 || (KG::kQwen4 && L.d_type == 13));
 }
 template<int TG, int P>
 void kql_gu_p(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups,
@@ -4558,7 +4561,7 @@ void kql_down(int64_t gy, cudaStream_t s, const unsigned long long* grp_ptr, con
                                              else if (p == 2) kql_down_p<T, 2>(gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); \
                                              else kql_down_p<T, 4>(gy, s, grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); }
     STRATA_KQL_D(7) else STRATA_KQL_D(8)
-#if defined(SAGUARO_GEO_QWEN4)
+#if SAGUARO_KGEO_QWEN4
     else STRATA_KQL_D(13)
 #endif
 #undef STRATA_KQL_D
@@ -4570,7 +4573,7 @@ void launch_gu(dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, con
                float* gate, float* up) {
     // the sub-16 rows (row_dot_80_sub16) assume 80 dots per row: (n_embd / qk) * ipb == 80. The APR trellis types
     // (qk 128, ipb 8: 160 dots at n_embd 2560) take the full-warp multi kernel, as before the sub-16 kernels.
-    const bool g_no_sub16_gu = ::strata::kernels::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != kGuSub16;
+    const bool g_no_sub16_gu = ::strata::kernels::SAGUARO_KGEO_NS::g_no_sub16_gu || (L.n_embd / Fmt<TG>::qk) * Fmt<TG>::ipb != kGuSub16;
     if constexpr (!kSplit<TG>) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if (g_old_kernels || split_off<TG>()) native_gu_kernel<TG><<<grid, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
     else if constexpr (kStageIqGrid<TG>) {
@@ -6152,6 +6155,7 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     check("native_expert_grouped/down");
 }
 
+}  // namespace SAGUARO_KGEO_NS
 }  // namespace strata::kernels
 
 // ---- Volta prompt experts (SAGUARO_PF_WMMA): a group's experts as one launch of FP16 tensor-core tiles, the weights
@@ -6160,6 +6164,8 @@ void native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
 #if !defined(__HIPCC__)
 #include <mma.h>
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 namespace {
 constexpr int WG_BM = 64, WG_BN = 128, WG_THREADS = 256, WG_XK = 128, WG_MT = 4;
 // A block: BN = 128 weight rows of one expert x up to WG_MT * BM = 256 of its token rows (blockIdx.y walks an expert's
@@ -6557,11 +6563,46 @@ bool gemm_iq_f16_grouped(int ty, const void* W, size_t expert_bytes, int n_out, 
                                                                                   (const __half*) X, ldx, bounds, mt, Y, ldy);
     return cudaGetLastError() == cudaSuccess;
 }
+}  // namespace SAGUARO_KGEO_NS
 }  // namespace strata::kernels
 #else
 namespace strata::kernels {
+namespace SAGUARO_KGEO_NS {
+using KG = ::strata::geo::Shape<SAGUARO_KGEO_QWEN4>;   // this copy's shape (core/kernel_geo.hpp)
 bool gemm_iq_f16_grouped(int, const void*, size_t, int, int, const void*, int, const int32_t*, int, int, float*, int, void*) {
     return false;
 }
+}  // namespace SAGUARO_KGEO_NS
 }  // namespace strata::kernels
 #endif
+
+namespace strata::kernels {
+#define STRATA_IQ_KERNELS_API(KGX) \
+    KGX(bool, iq_supported, (int ggml_type) noexcept, (ggml_type)) \
+    KGX(bool, embed_type_supported, (int ggml_type) noexcept, (ggml_type)) \
+    KGX(size_t, iq_row_bytes, (int ggml_type, int64_t n) noexcept, (ggml_type, n)) \
+    KGX(void, quantize_q8_1_rows, (const float* x, int64_t n_rows, int64_t n_cols, void* y, void* stream), (x, n_rows, n_cols, y, stream)) \
+    KGX(void, iq_mmvq, (int ggml_type, const void* w, const void* x_q8_1, float* y, int n_in, int n_out, int ncols, void* stream), (ggml_type, w, x_q8_1, y, n_in, n_out, ncols, stream)) \
+    KGX(void, iq_dequant_f16, (int ggml_type, const void* src, int64_t n, uint16_t* dst, void* stream, const float* scale), (ggml_type, src, n, dst, stream, scale)) \
+    KGX(void, iq_dequant_f32, (int ggml_type, const void* src, int64_t n, float* dst, void* stream), (ggml_type, src, n, dst, stream)) \
+    KGX(void, iq_embed_rows, (int ggml_type, const void* table, size_t row_bytes, const int32_t* tokens, int64_t n_tok, int64_t n_embd, float* out, void* stream), (ggml_type, table, row_bytes, tokens, n_tok, n_embd, out, stream)) \
+    KGX(void, iq_dequant_gu_f16, (int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream, const float* tail), (ggml_type, gate, up, n_ff, n_embd, dst, stream, tail)) \
+    KGX(NativeExpertLayout, native_expert_layout, (int gu_type, int d_type, int64_t n_embd, int64_t n_ff), (gu_type, d_type, n_embd, n_ff)) \
+    KGX(bool, native_expert_supported, (int gu_type, int d_type, int64_t n_embd, int64_t n_ff) noexcept, (gu_type, d_type, n_embd, n_ff)) \
+    KGX(size_t, native_expert_scratch_bytes, (int64_t cap_entries, int64_t n_ff), (cap_entries, n_ff)) \
+    KGX(void, native_expert_grouped, (const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start, const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups, int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream, int64_t grid_groups), (L, grp_ptr, grp_start, n_groups, ent_dst, ent_tok, cap_groups, cap_entries, x_q8_1, scratch, out, stream, grid_groups)) \
+    KGX(void, native_grouped_set_v1, (bool v1), (v1)) \
+    KGX(void, native_expert_set_mode, (int mode, int phase), (mode, phase)) \
+    KGX(void, hadamard_rows, (const float* x, float* y, int64_t rows, int64_t width, int block, const float* signs, void* stream), (x, y, rows, width, block, signs, stream)) \
+    KGX(void, hadamard_rows_f16, (uint16_t* x, int64_t rows, int64_t width, int block, const float* signs, void* stream), (x, rows, width, block, signs, stream)) \
+    KGX(const float*, hadamard_device_signs, (const float* host, int width), (host, width)) \
+    KGX(void, native_expert_set_expdec, (int on), (on)) \
+    KGX(int, native_expert_expdec, (), ()) \
+    KGX(void, native_expert_set_expdec_params, (const NativeExpertExpdecParams& p), (p)) \
+    KGX(NativeExpertExpdecParams, native_expert_expdec_params, (), ()) \
+    KGX(bool, native_expert_expdec_takes, (const NativeExpertLayout& L, bool& gu, bool& down), (L, gu, down)) \
+    KGX(bool, gemm_iq_f16_grouped, (int ty, const void* W, size_t expert_bytes, int n_out, int K, const void* X, int ldx, const int32_t* bounds, int n_experts, int max_rows, float* Y, int ldy, void* stream), (ty, W, expert_bytes, n_out, K, X, ldx, bounds, n_experts, max_rows, Y, ldy, stream)) \
+    KGX(void, iq_set_old_kernels, (bool old), (old)) \
+    KGX(bool, iq_old_kernels, (), ())
+SAGUARO_KGEO_ENTRY_POINTS(STRATA_IQ_KERNELS_API)
+}  // namespace strata::kernels

@@ -2,7 +2,7 @@
 setup's own (it calls saguaro.py's compile_engine / compile_engine_hip / compile_engine_metal_qfn /
 compile_vision_qfn with the build dir patched in), and the refusals come before anything runs.  i4 (issue #3):
 a fresh clone's missing third_party/llama.cpp is fetched through the setup's own getter (patched here - no
-network), --geo qwen4 reaches the setup's compiled target, and cmake / ninja are found in the repo's .venv/bin
+network), and cmake / ninja are found in the repo's .venv/bin
 before PATH, with a clear stop naming the setup when one is in neither.  Driven with cmake_steps and pick_cmake
 patched: no compiler runs, no GPU, no network - the lines are read, not built.
 
@@ -12,7 +12,7 @@ import io
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
@@ -164,22 +164,11 @@ class CudaLines(FakeBuildBase):
                 BD.main([str(self.bdir), "--llama-dir", str(self.root / "nowhere")])
         self.assertIn("no llama.cpp checkout", self.quiet.getvalue())
 
-    def test_geo_qwen4_builds_the_compiled_target(self):
-        """--geo qwen4 (1.3.0's, kept over the wrapper): the setup's own compiled path - the top CMake's
-        qfn_qwen4_engine branch (Qwen4's sizes, its q6_k downs, -DSAGUARO_GEO_QWEN4=ON), target saguaro-qfn-qwen4,
-        the binary main checks for."""
-        q4 = self.root / "saguaro-qfn-qwen4"
-        q4.touch()
-        self.enter(*self.common(), patch.object(SG, "qfn_qwen4_exe", lambda: q4))
-        self.assertEqual(self.run_main(self.bdir, "--geo", "qwen4"), 0)
-        self.assertEqual(self.cap.build[0][self.cap.build[0].index("--target") + 1], "saguaro-qfn-qwen4")
-        self.assertIn("-DSAGUARO_QFN=ON", self.cap.conf[0])
-
-    def test_a_bad_geo_says_so(self):
+    def test_geo_is_gone(self):
+        """One saguaro-qfn for Flash-Next and Qwen4 (the shape is read from the GGUF): no --geo switch."""
         with self.assertRaises(SystemExit):
-            with redirect_stdout(self.quiet):
-                BD.main([str(self.bdir), "--geo", "banana", "--llama-dir", str(self.llama)])
-        self.assertIn("not a compiled geometry (qwen4)", self.quiet.getvalue())
+            with redirect_stderr(self.quiet):
+                BD.main([str(self.bdir), "--geo", "qwen4", "--llama-dir", str(self.llama)])
 
 
 class FreshCloneAndTools(FakeBuildBase):

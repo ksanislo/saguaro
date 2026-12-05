@@ -32,9 +32,12 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
 
 ### Several cards (a layer split)
 
-- **`--prefill-pipe`, calibrated.** A split reads a prompt through its stages at once; `--prefill-pipe R` sizes the
-  chunks to this PC's b/a in tokens, which `--calibrate` measures. Our 4x Tesla T4 box (2x Xeon E5-2660 v2) runs
-  1536 for UD-Q4_K_XL and 6144 for Q8_0; an unmeasured PC gets `1`. On other multi-card boxes: try and `--bench`.
+- **`--prefill-pipe auto`, measured by the engine.** A split reads a prompt through its stages at once; the chunks are
+  sized by this PC's b/a in tokens (a chunk's fixed cost - the expert gather or stream - over a token's). Since 1.3.2
+  the setup writes `--prefill-pipe auto`: each stage times the chunks it reads anyway, the engine fits b and a, logs
+  `prefill-pipe auto: b/a N tokens from M reads` once and saves it beside the expert profile (`prefill-pipe.txt`) for
+  the next start. Our 4x Tesla T4 box seeds it with its measured 1536 (UD-Q4_K_XL) / 6144 (Q8_0) (`auto:1536`); a
+  2x P40 box settles near 500 (issue #4). A number (`--prefill-pipe 500`) still fixes it.
 - **Balance the split by FREE VRAM per card, not by layer count.** The engine's `auto` split already prices each
   card's room for experts after its layers' weights and state; a hand-written split should leave the cards' free
   VRAM even, and the card that hosts the picture encoder (and the embeddings) takes fewer layers - it needs the
@@ -187,7 +190,7 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 
 ## 4. Per engine: the keys that matter first
 
-- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn-qwen4), the
+- **Qwen4-35B-A3B** ([SETTINGS.md](SETTINGS.md#qwen4-35b-a3b-saguaro-qfn), the
   [Qwen4 section](#qwen4-35b-a3b-on-several-gpus) above): the config's `"layer_split"` (the layer split), QFN's
   split tuning keys (several chats on a split - the Flash-Next section's rows), `--mtp` (drafting with the
   model's own MTP block), `--kv-resident` (the RAM spill), `"parallel"` (conversations at once).

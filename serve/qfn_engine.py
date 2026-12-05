@@ -80,6 +80,100 @@ def shutdown_budget_s() -> float:
     except ValueError:
         return 15.0
 
+# issue #4: the exit save's budget, the engine's rule (session_dir.hpp exit_save_budget_s) - what is left to write over the
+# session folder's rate (100 MB/s, a slow SATA disk's, when nothing is measured), +50 %, +5 s, in 10-600 s.  The engine
+# says its own figure at QUIT (INFO exit_save_s=...); this one sizes the start's check of the supervisor's stop timeout.
+EXIT_SAVE_ASSUMED_RATE, EXIT_SAVE_MIN_S, EXIT_SAVE_MAX_S = 100e6, 10.0, 600.0
+# freeing the engine's memory after the save (unpinning host memory is the slow part: issue #4's ~15 GB outlived a 20 s
+# wait after SIGKILL): a second per GiB it holds, +10 s, at most 600 s
+RELEASE_S_PER_GIB, RELEASE_BASE_S, RELEASE_MAX_S = 1.0, 10.0, 600.0
+def exit_save_budget_s(nbytes: float, rate: float = 0.0) -> float:
+    r = rate if rate > 0 else EXIT_SAVE_ASSUMED_RATE
+    return min(EXIT_SAVE_MAX_S, max(EXIT_SAVE_MIN_S, float(nbytes) / r * 1.5 + 5.0))
+
+def release_budget_s(nbytes: float) -> float:
+    return min(RELEASE_MAX_S, RELEASE_BASE_S + max(0.0, float(nbytes)) / (1 << 30) * RELEASE_S_PER_GIB)
+
+def process_rss_bytes(pid: int) -> int:
+    """Linux: the process's resident memory (/proc/<pid>/status VmRSS, pinned memory included); 0 elsewhere."""
+    try:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return 0
+
+def exit_save_timeout_arg(cfg: dict) -> list:
+    """The config's "exit_save_timeout_s" ("auto", the default: the engine's own estimate; or seconds) as the engine's
+    --session-dir-exit-s, unless the args carry one."""
+    v = cfg.get("exit_save_timeout_s")
+    if v is None or "--session-dir-exit-s" in (cfg.get("args") or []):
+        return []
+    if isinstance(v, str) and v.strip().lower() == "auto":
+        return []
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        print(f'[saguaro] "exit_save_timeout_s": {v!r} is neither "auto" nor seconds: auto', flush=True)
+        return []
+    return ["--session-dir-exit-s", f"{max(0.0, x):g}"]
+
+def parse_systemd_span(text: str) -> float | None:
+    """systemd's time span ("2min", "1min 30s", "600ms", "infinity", "90") in seconds; None: unreadable."""
+    t = (text or "").strip()
+    if not t:
+        return None
+    if t == "infinity":
+        return float("inf")
+    units = {"us": 1e-6, "ms": 1e-3, "s": 1.0, "sec": 1.0, "min": 60.0, "m": 60.0, "h": 3600.0, "hr": 3600.0,
+             "d": 86400.0}
+    total = 0.0
+    for num, unit in re.findall(r"([\d.]+)\s*([a-z]*)", t):
+        if unit and unit not in units:
+            return None
+        total += float(num) * units.get(unit or "s", 1.0)
+    return total
+
+def systemd_stop_timeout() -> tuple[str, float] | None:
+    """(unit, TimeoutStopSec in seconds) of the systemd service this server runs in (directly, or under llama-swap's
+    unit: its stop timeout covers this process too); None when not under systemd or unreadable."""
+    if not os.environ.get("INVOCATION_ID") or not sys.platform.startswith("linux"):
+        return None
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as f:
+            units = [seg for line in f for seg in line.strip().split("/") if seg.endswith(".service")]
+        if not units:
+            return None
+        unit = units[-1]
+        out = subprocess.run(["systemctl", "show", "-p", "TimeoutStopUSec", "--value", unit], capture_output=True,
+                             text=True, timeout=5)
+        span = parse_systemd_span(out.stdout)
+        return (unit, span) if span is not None else None
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+
+def stop_time_note(info: dict, rss: int, found=None) -> str | None:
+    """issue #4: the stop a full context needs (its K/V written at the assumed rate, then the memory freed) against the
+    supervisor's stop timeout - a warning line when systemd's is shorter, None when it is long enough or unknown."""
+    try:
+        full = int(info.get("kv_bytes_token") or 0) * int(info.get("context") or 0)
+    except (TypeError, ValueError):
+        return None
+    if full <= 0:
+        return None
+    need = exit_save_budget_s(full) + release_budget_s(rss)
+    found = systemd_stop_timeout() if found is None else found
+    if not found or found[1] >= need:
+        return None
+    unit, have = found
+    return (f"WARNING: {unit}'s stop timeout (TimeoutStopSec, {have:.0f} s) is shorter than a stop with a full context "
+            f"can take here (~{need:.0f} s: its {full / 1e9:.1f} GB saved at an assumed {EXIT_SAVE_ASSUMED_RATE / 1e6:.0f} "
+            f"MB/s, then {rss / 2**30:.0f} GiB of memory freed) - systemd would kill the engine mid-save. Raise it "
+            f"(TimeoutStopSec={max(120, int(need // 60 + 1) * 60)} in the unit or a drop-in), or set "
+            f'"exit_save_timeout_s" in the config to a budget that fits')
+
 def rttime_limit_note() -> str:
     """#3238: Linux only. A hard RLIMIT_RTTIME that is not unlimited (PipeWire's client module sets it to 0 when rtkit is
     missing; every program started from that desktop inherits it) makes the kernel SIGKILL a process as soon as it
@@ -323,7 +417,9 @@ ENGINE_REQUEST = re.compile(
     # "+ 12288 of 98179 read": a request cancelled while its prompt was read (#471)
     r"prompt (?P<prompt>\d+) tokens = (?P<reused>\d+) reused \+ \d+(?: of \d+)? read in (?P<read>[\d.]+) ms "
     r"\((?P<pp>[\d.]+) tok/s\), "
-    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)")
+    r"(?P<gen>\d+) generated in (?P<gen_ms>[\d.]+) ms \((?P<tg>[\d.]+) tok/s\)"
+    r"(?: \(the first token only: batch slot (?P<moved>\d+) writes the rest\))?")
+_stop_note_said = False         # stop_time_note: said once a server
 _echoing: set[str] = set()      # the logs echo_requests already follows (restart() runs StrataEngine.__init__ again)
 DRAFT_HEAD_FAIL = "the draft head does not fit"
 DRAFT_HEAD_HINT = ("a smaller draft vocabulary needs less VRAM: --draft-vocab cyrillic (English, code and the Cyrillic "
@@ -520,7 +616,9 @@ def echo_requests(log_path: str, offset: int) -> None:
                 read_ms, gen_ms = float(m["read"]), float(m["gen_ms"])
                 print("[saguaro] request prompt %s cached %s output %s prompt_read %.0f ms total %.0f ms prefill %s "
                       "tok/s decode %s tok/s" % (m["prompt"], m["reused"], m["gen"], read_ms, read_ms + gen_ms, m["pp"],
-                                                 m["tg"]), flush=True)
+                                                 m["tg"]) +
+                      (" (first token only: batch slot %s writes the rest)" % m["moved"] if m["moved"] else ""),
+                      flush=True)
 
 def experts_loading_words(args: list, size: str) -> str:
     """#505: what the start does with the experts, by the engine's flags (generate.cpp's option parsing): a RAM budget
@@ -976,6 +1074,15 @@ class StrataEngine:
         except Exception:                               # noqa: BLE001 - a note must never stop a start
             pass
         self.ended = False                              # READY: alive from here (restart() set it True, #344)
+        global _stop_note_said
+        if not _stop_note_said:                         # issue #4: once a server, the supervisor's stop timeout checked
+            _stop_note_said = True
+            try:
+                note = stop_time_note(self.info, process_rss_bytes(self.proc.pid))
+                if note:
+                    print(f"[saguaro] {note}", flush=True)
+            except Exception:                           # noqa: BLE001 - a note must never stop a start
+                pass
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         # --batch: concurrent requests in the engine's batch slots (see generate_batched).  The engine says how many
@@ -1181,6 +1288,16 @@ class StrataEngine:
                 if isinstance(self.sessions, dict):
                     self.info["sessions"] = {k: int(self.sessions.get(k) or 0) for k in ("files", "bytes", "max_bytes")}
             except (ValueError, TypeError, AttributeError):
+                pass
+            return True
+        if body.startswith("exit_save_s="):            # issue #4: QUIT's save, its budget (close() waits that long)
+            f = dict(kv.partition("=")[::2] for kv in body.split())
+            try:
+                self.exit_save = {"s": float(f.get("exit_save_s") or 0), "bytes": int(f.get("exit_save_bytes") or 0),
+                                  "at": time.monotonic()}
+                print(f"[saguaro] stopping: the engine saves its conversations - about "
+                      f"{self.exit_save['bytes'] / 1e9:.1f} GB, up to {self.exit_save['s']:.0f} s", flush=True)
+            except ValueError:
                 pass
             return True
         if not body.startswith(("sess_event=", "ctx_source=")):
@@ -2975,44 +3092,69 @@ class StrataEngine:
             raise out_of_step(line)
 
     def close(self):
-        """End the engine process: STOP + QUIT first (the engine frees its memory itself - unpinning tens of GB can
-        take a while), waited for up to SAGUARO_SHUTDOWN_S (15 s, P125d) and no more than ENGINE_QUIT_WAIT_S; when
-        that runs out, SIGKILL, waited for up to ENGINE_KILL_WAIT_S.  No terminate step: the engine ignores SIGTERM
-        under --serve by design, so it was a wait that could not succeed.  Raises EngineStuck when it still runs
-        after the kill.  Each wait prints one line when it starts and one when the engine ended or the wait ran out:
-        a slow exit says where it was (P125a's 6-minute shutdown was silent)."""
+        """End the engine process: STOP + QUIT first (the engine saves its conversations and frees its memory itself),
+        waited for SAGUARO_SHUTDOWN_S (15 s, P125d) - and, once the engine says what its exit save holds (INFO
+        exit_save_s=, issue #4), for that budget plus the time to free the memory it holds (release_budget_s of its
+        RSS), however long that is.  When the wait runs out, SIGKILL, waited for at least ENGINE_KILL_WAIT_S and as
+        long as freeing its memory takes, with a line every 10 s.  No terminate step: the engine ignores SIGTERM under
+        --serve by design.  Raises EngineStuck (one plain line, the caller decides) when it still runs after that."""
         if self.proc is None:
             return
         t0 = time.monotonic()
         grace = min(float(ENGINE_QUIT_WAIT_S), shutdown_budget_s())
+        pid = self.proc.pid
         try:
             if self.proc.poll() is None:
                 try:
                     # STOP first: a request still running ends at its next step instead of being waited for (the
                     # engine reads stdin on its own thread; QUIT behind a long answer would sit in its queue)
                     print(f"[saguaro] stopping the engine: STOP + QUIT, {grace:.0f} s of grace "
-                          f"(SAGUARO_SHUTDOWN_S)", flush=True)
+                          f"(SAGUARO_SHUTDOWN_S; longer when it says it is saving)", flush=True)
                     self.proc.stdin.write("STOP\nQUIT\n")
                     self.proc.stdin.flush()
                     self.proc.stdin.close()  # Windows' detached stdin reader must see EOF before shutdown
-                    self.proc.wait(timeout=grace)
+                    deadline, said = t0 + grace, None
+                    while True:
+                        note = self.__dict__.get("exit_save")
+                        if grace > 0 and note and note["at"] >= t0 and said is not note:
+                            said = note
+                            release = release_budget_s(process_rss_bytes(pid))
+                            deadline = max(deadline, note["at"] + note["s"] + release)
+                            print(f"[saguaro] waiting up to {deadline - time.monotonic():.0f} s for the engine: its "
+                                  f"save ({note['s']:.0f} s) and freeing its memory (~{release:.0f} s)", flush=True)
+                        left = deadline - time.monotonic()
+                        if left <= 0:
+                            raise subprocess.TimeoutExpired("QUIT", grace)
+                        try:
+                            self.proc.wait(timeout=min(left, 1.0))
+                            break
+                        except subprocess.TimeoutExpired:
+                            continue
                     print(f"[saguaro] the engine ended on QUIT after {time.monotonic() - t0:.1f} s", flush=True)
                 except (OSError, ValueError, subprocess.TimeoutExpired):
                     # terminate would be a no-op (the engine SIG_IGNs SIGTERM in --serve, engine_args) - go straight
-                    # to what works
-                    print(f"[saguaro] QUIT did not end the engine after {time.monotonic() - t0:.1f} s; it ignores "
-                          f"SIGTERM: killing, waiting up to {ENGINE_KILL_WAIT_S:.0f} s for it to be reaped",
-                          flush=True)
+                    # to what works; the kernel then frees its memory, unpinning what was pinned (seconds a GiB)
+                    rss = process_rss_bytes(pid)
+                    kill_wait = max(float(ENGINE_KILL_WAIT_S), release_budget_s(rss))
+                    print(f"[saguaro] QUIT did not end the engine after {time.monotonic() - t0:.1f} s: killing it, "
+                          f"then up to {kill_wait:.0f} s while the system frees its {rss / 2**30:.1f} GiB", flush=True)
                     self.proc.kill()
-                    try:
-                        self.proc.wait(timeout=ENGINE_KILL_WAIT_S)
-                        print(f"[saguaro] the engine was killed and reaped after {time.monotonic() - t0:.1f} s",
-                              flush=True)
-                    except subprocess.TimeoutExpired:
-                        print(f"[saguaro] the engine still runs {ENGINE_KILL_WAIT_S:.0f} s after SIGKILL: it is still "
-                              f"releasing GPU/RAM (EngineStuck)", flush=True)
-                        raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it exits") \
-                            from None
+                    t_kill = time.monotonic()
+                    while True:
+                        try:
+                            self.proc.wait(timeout=min(10.0, max(0.1, t_kill + kill_wait - time.monotonic())))
+                            print(f"[saguaro] the engine was killed and reaped after {time.monotonic() - t0:.1f} s",
+                                  flush=True)
+                            break
+                        except subprocess.TimeoutExpired:
+                            if time.monotonic() >= t_kill + kill_wait:
+                                print(f"[saguaro] the engine still runs {time.monotonic() - t_kill:.0f} s after SIGKILL: "
+                                      f"the system is still freeing its memory ({process_rss_bytes(pid) / 2**30:.1f} "
+                                      "GiB left); it ends by itself", flush=True)
+                                raise EngineStuck("Strata is still releasing GPU/RAM; retry unloading after it "
+                                                  "exits") from None
+                            print(f"[saguaro] killed {time.monotonic() - t_kill:.0f} s ago; the system is freeing its "
+                                  f"memory ({process_rss_bytes(pid) / 2**30:.1f} GiB left)", flush=True)
         except OSError:
             pass
         finally:
@@ -3658,6 +3800,8 @@ def engine_args(cfg: dict) -> list[str]:
               "--vision to write them)", flush=True)
     if layer_split_of(cfg) and "--layer-split" not in args:
         args += ["--layer-split", layer_split_value(cfg)]
+    if "--session-dir-exit-s" not in args:              # issue #4: the config's exit save budget
+        args += exit_save_timeout_arg(cfg)
     # opt-in: an auto split runs on the first card alone when it holds every profiled expert and the KV
     if layer_split_of(cfg) and cfg.get("split_skip_if_fits") and "--split-skip-if-fits" not in args:
         args.append("--split-skip-if-fits")
