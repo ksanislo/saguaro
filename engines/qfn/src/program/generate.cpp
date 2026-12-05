@@ -110,6 +110,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/logits_selection.hpp"
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/slot_idle.hpp"
+#include "strata/program/idle_reclaim.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/vram_live.hpp"
 #include "strata/prefill/share_rules.hpp"
@@ -259,7 +260,10 @@ int64_t elastic_slots_env(const char* name, int64_t dflt) {
 }
 // SAGUARO_ELASTIC_IDLE=1 (with SAGUARO_ELASTIC_SLOTS=1 and _GIVE=1): the slot budget made at load is only each slot's first
 // cell plus SAGUARO_ELASTIC_IDLE_SPARE_MIB (default 64); the rest comes from the expert cache as the slots grow, and a slot
-// idle for SAGUARO_ELASTIC_IDLE_S seconds (default 120) parks its conversation and gives its VRAM back to the expert cache
+// idle for SAGUARO_ELASTIC_IDLE_S seconds (default 120) parks its conversation and gives its VRAM back to the expert cache.
+// qe1 (the k5 survey's idea 1): with SAGUARO_ELASTIC_IDLE_FAST_S (default 2, 0: off) the wait follows the pressure - while
+// another conversation decodes and the expert cache holds under 90% of its slots, an idle slot gives way after that many
+// seconds instead of the timer (idle_reclaim.hpp); the moving conversation never gives way
 bool elastic_idle_env() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ELASTIC_IDLE");
@@ -271,6 +275,13 @@ double elastic_idle_seconds() {
     const char* v = std::getenv("SAGUARO_ELASTIC_IDLE_S");
     const double s = v != nullptr ? std::atof(v) : 0.0;
     return s > 0.0 ? s : 120.0;
+}
+// qe1: the fast wait under expert-cache pressure (SAGUARO_ELASTIC_IDLE_FAST_S); 0 or below: off, the timer alone
+double elastic_idle_fast_seconds() {
+    const char* v = std::getenv("SAGUARO_ELASTIC_IDLE_FAST_S");
+    if (v == nullptr) return 2.0;
+    const double s = std::atof(v);
+    return s > 0.0 ? s : 0.0;
 }
 
 // SAGUARO_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
@@ -20042,14 +20053,25 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // SAGUARO_ELASTIC_IDLE: a slot that has kept the same conversation for SAGUARO_ELASTIC_IDLE_S parks it (RAM, then
         // --session-dir) and gives its VRAM back to the expert caches.  Never a slot a read, an admission or a window holds;
-        // the groups in flight drain first (the park's device syncs).  false: the engine cannot go on
+        // the groups in flight drain first (the park's device syncs).  false: the engine cannot go on.
+        // qe1: under pressure - another conversation decoding and the expert cache short of slots - the wait is
+        // SAGUARO_ELASTIC_IDLE_FAST_S instead of the timer (strata::program::idle_reclaim)
         std::vector<strata::program::SlotIdleSeen<Clock::time_point>> eidle_seen(bs.size());
         Clock::time_point eidle_last{};
         const double eidle_s = elastic_idle_seconds();
-        if (eidle_on)
-            std::fprintf(stderr, "saguaro batch: SAGUARO_ELASTIC_IDLE: a slot idle for %.0f s parks its conversation (%s) and "
-                                 "gives its VRAM back to the expert cache\n", eidle_s,
+        const double eidle_fast_s = elastic_idle_fast_seconds();
+        if (eidle_on) {
+            char fx[32];
+            std::snprintf(fx, sizeof fx, "%.3g", eidle_fast_s);
+            const std::string fast_note = eidle_fast_s > 0.0
+                                              ? std::string("; while another conversation decodes and the expert cache holds "
+                                                            "under 90% of its slots, after ") + fx + " s" +
+                                                    " (SAGUARO_ELASTIC_IDLE_FAST_S)"
+                                              : "";
+            std::fprintf(stderr, "saguaro batch: SAGUARO_ELASTIC_IDLE: a slot idle for %.0f s%s parks its conversation (%s) and "
+                                 "gives its VRAM back to the expert cache\n", eidle_s, fast_note.c_str(),
                          sdir ? "RAM, --session-dir" : conversations.enabled() ? "RAM only" : "nowhere: it is dropped");
+        }
         // PLAN-qfn-park-budget: the parked conversations give RAM back (park_policy.hpp: live context > weights in
         // RAM > parked).  On the serve thread, about once a second - idle, between batch windows, between solo
         // windows - and never while a request is choosing or restoring a parked conversation (park_busy).
@@ -20365,16 +20387,30 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (now - eidle_last < std::chrono::milliseconds(500)) return true;
             eidle_last = now;
             std::vector<int> due;
+            std::vector<char> fast_flag(bs.size(), 0);
+            // qe1: the pressure input - while another conversation decodes and some card's expert cache holds under
+            // 90% of its slots, an idle slot gives way after the fast wait instead of the timer (idle_reclaim.hpp)
+            const bool decoding_elsewhere = batch_on();
+            bool short_cache = false;
+            if (eidle_fast_s > 0.0 && decoding_elsewhere)
+                for (const Give& v : gv) {
+                    const int64_t held = v.lo + (v.cache->slots() - v.top);
+                    if (strata::program::cache_short(held, v.cache->slots())) { short_cache = true; break; }
+                }
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];
                 const bool kept = !sl.active && !sl.reading && !sl.partial && sl.cached && (int) b != admit_slot &&
                                   !adm_queued[b] && !adm_paused[b] && adm_reading != (int) b && adm_stop_of[b] == nullptr;
-                if (!eidle_seen[b].see(now, kept, sl.t0, sl.ids.size()) ||
-                    std::chrono::duration<double>(now - eidle_seen[b].since).count() < eidle_s)
-                    continue;
+                const bool cont = eidle_seen[b].see(now, kept, sl.t0, sl.ids.size());
+                const double idle_s = cont ? std::chrono::duration<double>(now - eidle_seen[b].since).count() : 0.0;
                 bool big = false;
                 for (const auto& v : bslot_ss) big = big || v[b]->slot_cells > 1;
-                if (big) due.push_back((int) b);
+                if (!big) continue;
+                const auto verdict = strata::program::idle_reclaim(idle_s, !kept, decoding_elsewhere, short_cache,
+                                                                   eidle_fast_s, eidle_s);
+                if (verdict == strata::program::IdleVerdict::None) continue;
+                due.push_back((int) b);
+                if (verdict == strata::program::IdleVerdict::Fast) fast_flag[(size_t) b] = 1;
             }
             if (conc_serving || in_prompt_read || share_live || cy_held_n > 0 || adm_active) return true;
             if ((vlen_pending || vlen_reclaim_pending) && !pipe_inflight() && !batch_on())
@@ -20421,10 +20457,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (ckpt_pool.on())
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl.checks.clear();
-                std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s: its %zu tokens parked in %.0f ms "
+                std::fprintf(stderr, "saguaro batch: elastic idle: slot %d idle %.0f s (%s): its %zu tokens parked in %.0f ms "
                                      "(drain %.0f ms); freed %s\n", b,
-                             std::chrono::duration<double>(now - eidle_seen[(size_t) b].since).count(), sl.ids.size(),
-                             park_ms, drain_ms, note.c_str());
+                             std::chrono::duration<double>(now - eidle_seen[(size_t) b].since).count(),
+                             fast_flag[(size_t) b] ? "SAGUARO_ELASTIC_IDLE_FAST_S: another conversation decodes and the "
+                                                     "expert cache is short of slots"
+                                                   : "SAGUARO_ELASTIC_IDLE_S",
+                             sl.ids.size(), park_ms, drain_ms, note.c_str());
                 std::printf("BIDLE %d\n", b);   // (the server: the slot holds nothing now)
                 std::fflush(stdout);
             }
