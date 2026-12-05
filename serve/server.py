@@ -904,6 +904,12 @@ class EngineDied(RuntimeError):
     """The engine process ended in the middle of a request (issue #27: on Linux, the out-of-memory killer)."""
 
 
+class EngineStopped(EngineDied):
+    """The server itself ended the engine - it is shutting down (SIGTERM from llama-swap or systemd, Ctrl+C), starting
+    again (a model switch, a new port), or the model was unloaded: a request it cut, or one still waiting, gets a 503
+    that says so, never the crash words (exit code, the out-of-memory hint) of an engine that died."""
+
+
 class EngineFault(EngineDied):
     """The engine ended an answer itself because of an error - a GPU's fault, a failed decode step, numbers gone
     non-finite - with nothing asking it to stop (#827: the server called that "length", as if max_tokens had been
@@ -3667,6 +3673,7 @@ class Service:
         self.turbo_path = None                        # its sidecar file (the engine config is never touched)
         self.fifo = FairLock()
         self.stopping = False            # the server is ending: a request still queued is refused, not started
+        self.stop_why = None             # why the server itself ended the engine (EngineStopped): set before it does
         self.embeddings = threading.local()           # the current request's image embeddings file (GENI)
         self.api_key = ""                              # when set, /v1/* needs it (Bearer or x-api-key)
         self.response_limits = limits_from_env()
@@ -3997,8 +4004,9 @@ class Service:
                     req["output_config"] = {"effort": effort}
         return req
 
-    def close_for_restart(self):
+    def close_for_restart(self, why: str = "Saguaro is starting again"):
         """Before the server ends for an update: the engine, the pictures encoder and the MCP servers stop first."""
+        self.stopping, self.stop_why = True, why
         for part in (self.response_jobs, self.engine, self.vision, self.mcp):
             try:
                 if part is not None and hasattr(part, "close"):
@@ -4037,6 +4045,7 @@ class Service:
                                                          #  that left the request with an empty body (P40, 12-04)
             self._start_failure = None
             self.unloaded = False
+            self.stop_why = None                         # (running again: a death from here on is the engine's own)
             # the FIFO's places are the conversations the restarted engine reports: a start that came back with other
             # numbers (a different --parallel, no multi= at all) queued or over-admitted every request from here on
             places = max(1, int(getattr(self.engine, "multi", 0) or 1))
@@ -4224,6 +4233,7 @@ class Service:
                 return "busy"
             # QUIT (close: with SAGUARO_GLM_SLOT_KEEP the engine first writes the conversation it holds), then the GPU has
             # its memory back.  (StrataEngine.stop is the request's STOP, not the engine's end.)
+            self.stop_why = "the model was unloaded"
             self.engine.close()
             self.engine.ended = True
             pid = getattr(getattr(self.engine, "proc", None), "pid", None)
@@ -4759,7 +4769,8 @@ class Service:
         with self.fifo:                                  # the request in flight finishes first
             print(f"[saguaro] starting again with {name} ..." if why == "switch" else
                   f"[saguaro] starting again with {name}'s new engine settings ...", flush=True)
-            self.close_for_restart()
+            self.close_for_restart(f"the server switches to {name}" if why == "switch" else
+                                   "Saguaro is starting again with new engine settings")
             os._exit(RESTART_EXIT)
 
     def storage(self) -> dict | None:
@@ -7077,7 +7088,7 @@ class Service:
                     yield "done", {"finish": "cancel", "completion_tokens": 0}
                     return
                 if self.stopping:
-                    raise ValueError("the server is stopping: send the request again once the model is back")
+                    raise EngineStopped(f"stopped: {self.stop_why or 'the server is shutting down'}")
                 if self.vision is not None and getattr(self.vision, "owed", False):   # memory an encode borrowed, not back yet
                     self.vision.settle()
                 self.ensure_engine()   # after an idle unload, or issue #27: it died in an earlier request
@@ -7483,6 +7494,11 @@ class Service:
                         finish = "cancel"
                 except EngineDied as e:
                     finish = "error"
+                    if isinstance(e, EngineStopped) or self.stop_why:   # (the server ended it: no crash words)
+                        print(f"[saguaro] a request ended: {self.stop_why or e}", flush=True)
+                        if isinstance(e, EngineStopped):
+                            raise
+                        raise EngineStopped(f"stopped: {self.stop_why}") from e
                     note = self.engine.death_note() if hasattr(self.engine, "death_note") else ""
                     print(f"[saguaro] {e}. {note} The next request starts the engine again."
                           f"{' Its log: ' + self.engine.log_path if getattr(self.engine, 'log_path', None) else ''}",
@@ -11763,6 +11779,7 @@ def main() -> int:
         # SAGUARO_ENGINE_WRAP_S seconds (40), so the client still gets an answer and the turn ends; past that it is cut.
         # Requests still queued are refused. Then the engine ends (and keeps its conversation).
         svc.stopping = True
+        svc.stop_why = svc.stop_why or "the server is shutting down"
         wrap_s = float(os.environ.get("SAGUARO_ENGINE_WRAP_S", "40") or 0)
         if wrap_s > 0 and hasattr(engine, "wrap") and svc.status.get("busy"):
             print(f"[saguaro] stopping: the request in progress closes its thinking and answers (up to {wrap_s:.0f} s)",
