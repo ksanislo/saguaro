@@ -10130,7 +10130,8 @@ def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
     if why:
         warn(f"SAGUARO_QWEN4_PATH=compiled: {why} - the usual Qwen4 engine runs")
         return False
-    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; no drafting, no pictures yet)")
+    ok("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4; " +
+       ("MTP drafting where every expert is on the GPU" if backend == "metal" else "no drafting") + ", no pictures yet)")
     return True
 
 
@@ -10384,7 +10385,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     d = models / e["name"]
     ok(f"model folder: {d}")
     if compiled:
-        return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d)
+        return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d, draft=draft)
     tools_step(a)                                      # 3 (the Python packages: the tokenizer step reads the GGUF)
     exe = qwen4_metal_build_step(a)                    # 4
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
@@ -10461,10 +10462,12 @@ def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64
 QWEN4_COMPILED_METAL_GEO = (40, 256)             # (saguaro-qfn-qwen4's layers and experts: compiled_geo.hpp)
 
 
-def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path) -> Path | None:
+def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,
+                                draft: bool = False) -> Path | None:
     """SAGUARO_QWEN4_PATH=compiled on a Mac, steps 3-9: QFN's Metal engine built for Qwen4-35B-A3B's sizes
     (build-metal/qfn-qwen4/saguaro-qfn-qwen4), the files, QFN's pack of shard 1 (iq_pack --compat-bf16), the config:
-    QFN's Metal arguments with every expert resident (SAGUARO_METAL_STREAM=0), no drafting, no pictures yet."""
+    QFN's Metal arguments with every expert resident (SAGUARO_METAL_STREAM=0), drafting with the model file's MTP block
+    when `draft` (set_up_qwen4_metal's rule), no pictures yet."""
     e = Q4F.model(m)
     llama = tools_step(a)                              # 3
     build_step(a, pc, llama, QFN_QWEN4_TARGET)         # 4
@@ -10489,6 +10492,12 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     args = ["--pack", str(pack), "--native", str(files[0]), "--ple-gguf", str(files[-1]),
             "--expert-profile", str(profile), "--expert-cache", "64", "--prefill", "auto", "--spec", "2",
             "--max-context", str(ctx), "--mmap-experts", "--session-dir", str(d / "var" / "sessions")]
+    # drafting: --mtp <shard 1> = its blk.40 NextN block, one draft a step in --spec 2's window (M2 Max 32 GB, UD-IQ3_XXS:
+    # 54.5-62.4 tok/s on prose, code and thinking against 54.6 undrafted; 2 drafts lose, as on saguaro-qwen4-metal)
+    if draft:
+        args += ["--mtp", str(files[0])]
+    ok("drafting: " + ("one MTP draft a step (the model file's block)" if draft else "off") + "; pictures: not on this "
+       "engine yet")
     env = {"SAGUARO_METAL_STREAM": "0", **(old.get("env") or {}), **parse_env(a.env)}
     if int(platform_mac_major() or 26) < 26:           # (MetalPerformancePrimitives: macOS 26, as QFN's Mac config)
         for k, v in (("SAGUARO_METAL_PROMPT", "window"), ("SAGUARO_METAL_PROMPT_GEMM", "0"), ("COOP_K4", "0")):

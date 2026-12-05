@@ -977,7 +977,7 @@ class Metal(unittest.TestCase):
         self.assertTrue(cfg["tokenizer"].endswith("qwen4/tokenizer"))
 
 
-    def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None) -> tuple:
+    def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, **kw) -> tuple:
         """set_up_qwen4_metal with SAGUARO_QWEN4_PATH=compiled: the engine build, pack and --print-path mocked."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
@@ -999,15 +999,16 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
-            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context),
+            p = maya.set_up_qwen4_metal(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context, **kw),
                                         {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
         return json.loads(Path(p).read_text()), out.getvalue(), shard1, shard2
 
     def test_compiled_path_config(self):
         """SAGUARO_QWEN4_PATH=compiled on a Mac: saguaro-qfn-qwen4 (built as QFN_QWEN4_TARGET), QFN's pack of shard 1
-        and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), no
-        drafting, no pictures; the installer record names the path and the engine."""
+        and its Metal arguments (the PLE shard, an expert profile for the --spec window, every expert resident), drafting
+        with shard 1's MTP block (--mtp <shard 1>, one draft in --spec 2's window), no pictures; the installer record
+        names the path and the engine."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             cfg, out, s1, s2 = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
@@ -1026,7 +1027,9 @@ class Metal(unittest.TestCase):
             self.assertEqual(prof.read_bytes()[:4], b"STRP")
             import struct
             self.assertEqual(struct.unpack("<5I", prof.read_bytes()[4:24])[:3], (1, 40, 256))
-            for flag in ("--mtp", "--vision", "--kv"):
+            self.assertEqual(a[a.index("--mtp") + 1], str(s1))
+            self.assertIn("drafting: one MTP draft a step", out)
+            for flag in ("--vision", "--kv", "--mtp-max-t"):
                 self.assertNotIn(flag, a)
             self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0")
             self.assertEqual((cfg["arch"], cfg["backend"]), ("qwen4exp", "metal"))
@@ -1035,6 +1038,18 @@ class Metal(unittest.TestCase):
             self.assertTrue(cfg["tokenizer"].endswith("pack/tokenizer"))
             self.assertNotIn("vision", cfg)
             self.assertIn("SAGUARO_QWEN4_PATH=compiled: QFN's compiled engine", out)
+
+    def test_compiled_path_drafting_off(self):
+        """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, drafting="off")
+            with mock.patch.object(maya, "qwen4_mtp_separate", return_value=True):
+                cfg2, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+        self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
+        self.assertNotIn("--mtp", cfg["args"])
+        self.assertNotIn("--mtp", cfg2["args"])
+        self.assertIn("drafting: off", out)
 
     def test_compiled_path_needs_every_expert_resident(self):
         """A quant and context that leave experts on the CPU (UD-Q4_K_XL at 128K on 32 GB): the usual engine runs."""
