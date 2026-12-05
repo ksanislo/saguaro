@@ -422,7 +422,8 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 | **[contract]** Live read rate (RHB/PP lines) | yes `8477e8189` + `a07c6ed53` + `2982523b4` | yes "the read rate shows live" (1.2.14) | yes PP `new_read=`/`read_ms=` lines (a4 S2.7: `src/program/generate.cpp:3547-3554`) | yes PP `new_read=`/`read_ms=` `4e1014576` | yes `fc002158f` | yes `0825e2e63` | yes PP lines with the live bar `8fa8a1cb0` | ? |
 | **[contract]** Several reads in flight | yes `SAGUARO_SLOT_ADMIT_MULTI`, SETTINGS | yes decode twins read beside `SAGUARO_Q36_READ_BESIDE` (1.2.16) | no — one Reader; the others wait in `pending` (a4 S2.4: `src/program/generate.cpp:2863-2868`, `:3727-3731`) | yes `READ_ORDER=arrival` keeps writing while a prompt reads (v1.1.48); the readers take turns on a `read_line` deque (a4 S2.4: `src/ds4/ds4_main.cpp:2279-2286`) | no — `admit` reads the whole prompt inline on the serve loop; one read progresses at a time (a4 S2.4: `src/mm3/mm3_main.cpp:1628-1720`, `:1854-1868`) | no — one conversation at a time (HY4-FLASH.md Limits) | partial — one read pass per turn, FIFO among readers (a4 S2.4: `src/ik2/ik2_main.cu:15068-15070`) | partial — `--parallel` interleaves one conversation at a time (LING.md §8) |
 | **[contract]** Read beside decode | yes slot admit `SAGUARO_SLOT_ADMIT`, SETTINGS | yes decode twins, 1.2.16 (`SAGUARO_Q36_READ_BESIDE`) | yes — the Reader thread plus `SAGUARO_GLM_PREFILL_INTERLEAVE` (a4 S2.5: `src/program/generate.cpp:1257-1264`, `:2863+`) | partial — `READ_ORDER=arrival` (v1.1.48) | yes (nuance) — decode steps interleave between the read's chunks (`gap_ms`); picture prompts are not interleaved (a4 S2.5: `src/mm3/mm3_main.cpp:1321-1323`, `:1752`, `:1769-1787`) | no — one conversation (Limits) | yes — each turn runs one read pass and every writing conversation's token in one step (a4 S2.5: `src/ik2/ik2_main.cu:15068-15070`) | partial — one GPU only, interleaved (LING.md §8) |
-| **[contract]** Give-way / fair pause of a read | yes layer pause `56755db44` + read yield, SETTINGS | yes a read that gave way leaves no second copy `e4ba02106`; `BESIDE_SHARE` limits the twins (1.2.16) | ? | yes the announced pause is real `7dc8bf368` | yes fair slices cut with PAUSE `8a9667adf` | ? | ? | yes the announced pause is real `6d8409024` (L2) |
+| **[contract]** Give-way of a read — a short request overtakes a long one (BYIELD) | yes — read yield `SAGUARO_READ_YIELD` (`_CHUNK` pieces, least-left first, starve guard `_STARVE_S`; SETTINGS) + engine-side `BYIELD <slot>` (`engines/qfn/src/program/generate.cpp:14202`, `:17570-17577`; the driver cuts at `serve/qfn_engine.py:2021`, `:2100`, `:2232`; a4 S2.6) | yes — a read that gave way leaves no second copy `e4ba02106`; `BESIDE_SHARE` limits the twins (1.2.16) | no — no BYIELD or give-way equivalent found (a4 S2.6) | yes — "a prompt whole in one piece goes ahead of the longer reads", `Model::set_yield` (a4 S2.6: `src/ds4/ds4_main.cpp:2283-2286`, `:2617-2624`; `src/ds4/ds4_model.cu:1263-1273`) | no — a GEN that arrives during a long read waits for the current `admit` to finish its whole read; no give-way (a4 S2.6: `src/mm3/mm3_main.cpp:1854-1868`) | ? | no — no BYIELD found (a4 S2.6) | ? |
+| **[contract]** Fair pause of a read (PAUSE) | yes — layer pause `56755db44` (P125j): a cut read finishes its current layer, keeps the chunk's residual rows, resumes at the saved layer | ? | ? | yes — the announced pause is real `7dc8bf368` | yes — fair slices cut with PAUSE, not a bare STOP `8a9667adf` | ? | ? | yes — the announced pause is real `6d8409024` (L2) |
 | **[contract]** A stopped read keeps what it read | yes G10 `b6c8946d1` + P125x `a6dd3a7ec` | ? | ? | yes deepest stored state stays live `70464b721`, `2879c3ef6` | yes `READY` announces keepread `87b7f2fce` | yes `87b7f2fce` | yes `87b7f2fce` | ? |
 | **[contract]** CPU lane / RAM tier | yes `--pcie-frac`, pool workers, SETTINGS | yes `--cpu-threads`/`--pool-workers`, SETTINGS | yes shared CPU-lane pool left unpinned when tight `abdf593ba` | yes smaller CPU-lane jobs `a86309ca7`, ordered affinity `38b94bde8` | yes `--cpu-threads`, SETTINGS | yes CPU lane (HY4_SUM_PER, SETTINGS-adjacent docs) | yes AVX-only CPU rows (v1.1.74 section) | yes CPU lane `0962546bb` |
 | **[model]** Tensor-core prompt attention | yes `SAGUARO_ATTN_V3`, `SAGUARO_BF16_TC`, SETTINGS | ? | yes wmma2 MLA prompt attention, MFMA wave64 twin on CDNA `d4b8712b5` | yes RDNA2 FP16-in/out prompts `eb46e8987` | yes `SAGUARO_MM3_ATTN_WIDE`/`_MSA_WIDE`, SETTINGS | yes 3D matrix heads in one GEMV on AMD `e7d2a4d03` | yes fused attention on Turing (one-tile form, CHANGELOG 2026-11-23) | ? |
@@ -545,7 +546,7 @@ From [METAL.md](METAL.md) and the release notes (1.2.13, 1.2.14):
 > answers is folded into the cells above and its entry is gone from this list. What remains is unsure against
 > anything this repo cites.
 
-GLM: give-way; stopped-read keep; DS4-style DSpark; expert-parallel n/a check; VRAM line; fatal trace; crash
+GLM: fair pause; stopped-read keep; DS4-style DSpark; expert-parallel n/a check; VRAM line; fatal trace; crash
 page; turn saves; parallel default; calibration details; Turbo per-request shape; AVX2 floor; Pascal; Windows
 details; Metal context/drafting/conversation details.
 
@@ -553,27 +554,27 @@ DeepSeek: lanes; CUDA graphs; DFlash2; Turbo per-request shape; KV streaming for
 saves; parallel default; calibration; VRAM line; crash page; Monitor read_states; P2P beyond the cited commits;
 NUMA details; AVX2 floor; Pascal; Qwen4 HIP.
 
-MiniMax: give-way beyond PAUSE; stopped-read keep beyond `87b7f2fce`; MTP; DFlash2; Turbo per-request shape; KV
+MiniMax: stopped-read keep beyond `87b7f2fce`; MTP; DFlash2; Turbo per-request shape; KV
 streaming form; elastic context details; turn saves; restore points; parallel default; VRAM line; crash page;
 NUMA; AVX2 floor; Pascal; Turing kernel specifics.
 
-Hy4: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way; stopped-read keep
+Hy4: live read rate beyond the PP pair; several reads in flight; read beside decode; give-way; fair pause; stopped-read keep
 beyond `87b7f2fce`; MTP install status; DSpark form; prompt lookup; Turbo (no, by design); KV streaming form;
 elastic context details; turn saves; restore points; park in RAM details; restores-beside; folder cap; pictures-in-
 saves (no, by design); parallel default (no, by design); calibration details; VRAM line; fatal trace; crash page;
 Monitor read_states; P2P; NUMA; AVX2 floor (yes, by design); Pascal; Windows details.
 
-Inkling: stopped-read keep beyond `87b7f2fce`; MTP; DSpark on CUDA; DFlash2; Turbo (no, by design); KV streaming
+Inkling: fair pause; stopped-read keep beyond `87b7f2fce`; MTP; DSpark on CUDA; DFlash2; Turbo (no, by design); KV streaming
 form; turn saves; restore points; parallel default; calibration details; VRAM line; fatal trace; crash page;
 Monitor read_states; Pascal; Windows details; Metal context/pictures/conversations.
 
-Ling: live read rate; several reads in flight; read beside decode; give-way beyond the pause; stopped-read keep;
+Ling: live read rate; several reads in flight; read beside decode; give-way; stopped-read keep;
 DSpark; DFlash2; prompt lookup; Turbo; KV streaming form; KV quant; elastic context details (1.2.8 rows); turn
 saves; park in RAM; restores-beside; folder cap; pictures-in-saves; parallel default (no, by design); calibration
 details; VRAM line; crash page; Monitor read_states; AVX2 floor; Pascal beyond L5; Metal.
 
 Qwen4: live read rate mechanism (the 1.2.14 line says it shows live — the RHB/PP form ?); several reads in flight
-beyond the twins; give-way beyond `e4ba02106`; stopped-read keep; MTP under batch (yes `eadbc7d7e` — the gate
+beyond the twins; give-way beyond `e4ba02106`; fair pause; stopped-read keep; MTP under batch (yes `eadbc7d7e` — the gate
 ?); DSpark; DFlash2; prompt lookup; Turbo; KV streaming form; elastic context beyond VMM backing; turn saves
 beyond the segment log; restore points beyond `85c27adee`; park in RAM details; restores-beside (yes 1.2.14);
 folder cap (yes 1.2.14); pictures-in-saves (yes on the Mac, 1.2.13); parallel default (yes 1.2.14); calibration;
