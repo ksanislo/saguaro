@@ -161,4 +161,32 @@ inline float ref_gate(float a, float dt, float ssm_a) {
     return sp * ssm_a;
 }
 
+// ---- the kernels (src/kernels/cuda/splitk.cu) ----
+//
+// Each takes the partials buffer the caller carves (splitk_scratch_floats below: kMaxSplits * rows * kPartK
+// floats, [split][row][slot]) and throws std::invalid_argument / std::runtime_error on bad arguments or a
+// failed launch.  `splits` is clamped by splits_for: anything but 2 or 4 is refused (the caller checks the
+// setting before calling - the split path exists to be A/B'd, not to silently fall back).
+
+/// The router projection's split: `bf16_gemv_fp32_mmvf` / `_multi` restricted to split ranges, NT rows, the
+/// partials combined in split order into y[k * ldy + o].  The bits at splits = 1 are the multi kernel's;
+/// above it the combine reorders (see the header's note).
+void bf16_gemv_fp32_mmvf_splitk(const float* x, int64_t ldx, const uint16_t* w, float* y, int64_t ldy, int64_t n_in,
+                                int64_t n_out, int n_tok, int splits, float* partials, void* stream);
+
+/// The a/b gates' split (the BF16 rows): `gdn_ab_multi` restricted to split ranges, the partials combined
+/// and the body's epilogue applied in the reduce.  Rows are 2 * h_v (alpha's then beta's), n_tok tokens.
+void gdn_ab_splitk(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
+                   const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_tok, int splits,
+                   float* partials, void* stream);
+
+/// The same from Q8_0 rows (Qwen4's ssm_beta_alpha): `gdn_ab_multi_q8` restricted to split ranges.
+void gdn_ab_splitk_q8(const float* x, const void* w_alpha, const void* w_beta, const float* dt, const float* ssm_a,
+                      float* gate, float* beta, int n_embd, int h_v, int n_tok, int splits, float* partials,
+                      void* stream);
+
+/// The partials buffer's floats for `rows` output rows (the router's are n_expert, a/b's are 2 * h_v); one
+/// buffer of the larger serves both.
+inline int64_t splitk_scratch_floats(int64_t rows) { return (int64_t) kMaxSplits * rows * kPartK; }
+
 }  // namespace strata::kernels::splitk
