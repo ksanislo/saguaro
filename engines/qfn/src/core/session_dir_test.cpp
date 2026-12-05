@@ -69,6 +69,21 @@ SavedConversation conv(const std::vector<int32_t>& ids, uint8_t seed, int stages
     return c;
 }
 
+// an image's K/V as the streamed sources write_now takes (the engine reads them off the GPU)
+std::vector<SessionKvSource> sources_of(const SavedConversation& full) {
+    std::vector<SessionKvSource> src;
+    for (const auto& k : full.kv) {
+        SessionKvSource x;
+        x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim;
+        x.page_size = k.page_size; x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
+        const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+        for (size_t i = 0; i < 5; ++i) x.sizes[i] = parts[i]->size();
+        x.read = [parts](size_t part, size_t at, void* dst, size_t n) { return parts[part]->read(dst, at, n); };
+        src.push_back(std::move(x));
+    }
+    return src;
+}
+
 size_t session_files(const fs::path& d) {
     size_t n = 0;
     for (const auto& e : fs::directory_iterator(d)) n += e.path().extension() == ".session";
@@ -257,16 +272,7 @@ int main() {
         SavedConversation meta = full;
         meta.kv.clear();
         meta.checkpoints = {full.checkpoints[1]};   // the engine passes the deepest only
-        std::vector<SessionKvSource> src;
-        for (const auto& k : full.kv) {
-            SessionKvSource x;
-            x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim;
-            x.page_size = k.page_size; x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
-            const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
-            for (size_t i = 0; i < 5; ++i) x.sizes[i] = parts[i]->size();
-            x.read = [parts](size_t part, size_t at, void* dst, size_t n) { return parts[part]->read(dst, at, n); };
-            src.push_back(std::move(x));
-        }
+        const std::vector<SessionKvSource> src = sources_of(full);
         size_t b = 0;
         std::string err;
         const size_t before = sd.files();
@@ -312,6 +318,55 @@ int main() {
         got = sd.fetch(rp, {}, false, 0, t);
         check(got && got->live.ids == r && t == (int64_t) r.size(), "kept for a later turn: the open admission reads it back");
         fs::remove_all(d5);
+    }
+    // F5 (Qwen4-35B-A3B on an M2 Max, 12-04): saved straight from the GPU, the same conversation + 1 turn reads it
+    // back from disk, though an older, longer log of it matches first and is refused for RAM (the whole log, 290 MiB)
+    {
+        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-direct-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d6);
+        auto count = [&](const char* ext) {
+            size_t n = 0;
+            for (const auto& e : fs::directory_iterator(d6)) n += e.path().extension() == ext;
+            return n;
+        };
+        const auto q = tokens(600000, 4000);                      // the long text, "Reply OK", its answer
+        auto turn = q; for (int32_t x : tokens(610000, 300)) turn.push_back(x);   // + the next question
+        auto older_ids = turn; older_ids.push_back(7); older_ids.push_back(8);     // + its answer, a round before
+        auto with_kv = [](SavedConversation c) { c.kv[0].k.resize(256 << 10, 3); return c; };
+        SessionDir::Options o = opts(d6, id);
+        o.append = true;
+        o.log_format.chunk_bytes = 4096;
+        std::atomic<bool> short_ram{false};
+        o.limits.admit = [&](uint64_t need, std::string& why) {   // room for a mapped file's copies, not a whole log
+            if (short_ram && need > (64u << 10)) { why = "no RAM to spare (test)"; return false; }
+            return true;
+        };
+        SessionDir sd(o);
+        sd.open();
+        SavedConversation older = with_kv(conv(older_ids, 31));
+        older.checkpoints = {head({turn.begin(), turn.end() - 5}, 32)};   // the previous round's checkpoint
+        sd.write(std::make_shared<SavedConversation>(std::move(older)));
+        sd.flush();
+        check(count(kSessionLogExt) == 1, "direct: the previous round's longer copy is a log");
+        short_ram = true;
+        const SavedConversation full = with_kv(conv(q, 33));
+        SavedConversation meta = full;
+        meta.kv.clear();
+        meta.checkpoints = {full.checkpoints[1]};
+        size_t b = 0;
+        std::string err;
+        check(sd.write_now(meta, sources_of(full), {}, b, err) && count(".session") == 1 && sd.files() == 2,
+              "direct: written straight from the GPU beside the older log");
+        int64_t t = 0;
+        auto got = sd.fetch(turn, {}, false, 0, t);
+        check(got && got->live.ids == q && t == (int64_t) q.size() && got->kv[0].k.external(),
+              "direct: the next turn reads the copy written straight from the GPU, mapped");
+        check(sd.files() == 2 && count(kSessionLogExt) == 1, "direct: the refused log is kept for a later turn");
+        short_ram = false;
+        got = sd.fetch(turn, {}, false, 0, t);
+        check(got && t == (int64_t) turn.size() - 5, "direct: with RAM back, the log's deeper checkpoint wins");
+        fs::remove_all(d6);
     }
     // age: a file not written or resumed for max_age is deleted at open
     {
