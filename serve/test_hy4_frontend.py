@@ -241,7 +241,7 @@ class Requests(unittest.TestCase):
     def test_model_api(self):
         from serve import model_api
         for think, want in ((False, "no_think"), (True, "high"), (None, "high")):
-            req = {"model": "hy4-flash", "messages": ASK, **({} if think is None else {"think": think})}
+            req = {"messages": ASK, **({} if think is None else {"think": think})}
             kw = openai_to_messages(model_api.chat_to_openai(req))[2]
             self.assertEqual(self.rendered(kw), want, think)
 
@@ -471,10 +471,10 @@ class Http(unittest.TestCase):
         self.assertEqual((msg.get("reasoning_content"), msg["content"]), ("Thinking.", "Hello."))
 
     def test_messages_and_responses(self):
-        code, out = self.call("/v1/messages", {"model": "hy4-flash", "max_tokens": 200, "messages": ASK,
+        code, out = self.call("/v1/messages", {"max_tokens": 200, "messages": ASK,
                                                "thinking": {"type": "enabled", "budget_tokens": 1024}})
         self.assertEqual(code, 200, out)
-        code, out = self.call("/v1/responses", {"model": "hy4-flash", "input": "Hi", "reasoning": {"effort": "low"}})
+        code, out = self.call("/v1/responses", {"input": "Hi", "reasoning": {"effort": "low"}})
         self.assertEqual(code, 200, out)
 
     def test_a_picture_is_a_400(self):

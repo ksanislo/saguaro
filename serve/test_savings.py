@@ -282,7 +282,7 @@ class Page(unittest.TestCase):
                 return e.code, json.loads(e.read())
 
     def test_a_request_is_counted(self):
-        s, b = self.req("POST", "/v1/chat/completions", {"model": "m", "messages": [{"role": "user", "content": "hi"}]})
+        s, b = self.req("POST", "/v1/chat/completions", {"messages": [{"role": "user", "content": "hi"}]})
         self.assertEqual(s, 200)
         s, r = self.req("GET", "/api/savings")
         t = r["models"][0]["tokens"]

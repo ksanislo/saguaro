@@ -2602,17 +2602,54 @@ def setup_family(cfg: dict) -> str:
 # conversations decode together)
 PARALLEL_FAMILIES = ("glm", "deepseek", "minimax", "ling", "qfn", "qwen4")
 
+# The engine's own cap on conversations at once - the setup offers no more than its engine runs
+# (p2-concurrency-above-8): GLM's engine takes --parallel 1..8 (src/program/generate.cpp) and its state arenas
+# stop at 8 (src/core/glm_multi.cu clamps SAGUARO_GLM_SEQS to it); DeepSeek's takes a whole number from 1 to 8
+# (src/ds4/ds4_main.cpp); MiniMax's clamps its sequences to 8 (src/mm3/mm3_model.cu); Qwen3.8-Flash-Next's batch
+# window holds 8 rows but a layer split runs more in pipelined groups, so the setup offers up to 32 and the engine
+# says how many it uses (0545c2899).  Ling-3.2-air has no fixed count of its own - its engine answers as many
+# conversations as the card's memory backs (tools/ling_fit.py's max_parallel says how many, the engine refuses what
+# it cannot back) - so its cap is the card's, not a number here.
+PARALLEL_ENGINE_MAX = {
+    "glm": (8, "GLM-5.3-Flash's engine takes --parallel 1..8 and its state arenas stop at 8"),
+    "deepseek": (8, "DeepSeek-V4.1-Flash's engine needs a whole number from 1 to 8 for --parallel"),
+    "minimax": (8, "MiniMax-M3.1-Flash's engine clamps --parallel to 8"),
+    "qfn": (32, "Qwen3.8-Flash-Next's batch window holds 8 rows; a layer split runs more in pipelined groups and "
+                "the engine says how many it uses"),
+    "qwen4": (32, "Qwen3.8-Flash-Next's batch window holds 8 rows; a layer split runs more in pipelined groups and "
+                  "the engine says how many it uses"),
+}
+
 
 def check_parallel(a, family: str, cfg: dict | None = None) -> None:
     """--parallel on a model that serves one request at a time: refused, naming the model (Inkling 2's size from the
-    installed config when there is one, else from the setup's options)."""
-    if getattr(a, "parallel", None) is not None and family not in PARALLEL_FAMILIES:
+    installed config when there is one, else from the setup's options).  On a model whose engine answers several:
+    above its engine's own cap, refused with the cap said (the engine runs no more, so the setup offers no more)."""
+    n = getattr(a, "parallel", None)
+    if n is None:
+        return
+    if family not in PARALLEL_FAMILIES:
         ik2 = ik2_cfg_shown(cfg) if cfg is not None else (IK2_SMALL_SHOWN if ik2_small(a) else IK2_SHOWN)
         model = {"deepseek": DS4, "minimax": MM3, "hy4": HY4_SHOWN, "ik2": ik2, "qfn": QFN_SHOWN,
                  "ernie": ERNIE}.get(family, Q.SHOWN.get(family, family))
+        if family == "ik2":
+            # (its engine does answer several at once - up to 8, where one GPU holds every expert (kParMax in
+            #  src/ik2/ik2_main.cu) - but the setup's command line does not take --parallel for it: the Models
+            #  page's Answers at once or the config's own --parallel sets them, and a setup again keeps or drops
+            #  them by the layout's fit)
+            fail(f"--parallel is not a setup flag for {model}: its engine answers up to 8 conversations at once "
+                 "where one GPU holds every expert - set Answers at once on the Models page, or the config's own "
+                 "--parallel",
+                 "remove --parallel from this command; saved conversations do not enable simultaneous decoding")
         fail(f"--parallel is supported by GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Ling-3.2-air and "
              f"Qwen3.8-Flash-Next; {model} serves one request at a time",
              "remove --parallel; saved conversations do not enable simultaneous decoding")
+    top = PARALLEL_ENGINE_MAX.get(family)
+    if top is not None and int(n) > top[0]:
+        model = {"deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN,
+                 "glm": Q.SHOWN.get("glm", "GLM-5.3-Flash")}.get(family, Q.SHOWN.get(family, family))
+        fail(f"--parallel {n} on {model}: {top[1]}",
+             f"pass --parallel {top[0]} or fewer - the engine runs no more than that")
 
 
 def choose_family(a, prev: dict) -> str:
@@ -6016,7 +6053,10 @@ def server_command(cfg_path: Path, a) -> tuple:
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
     if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
-        set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)     #  config (Metal: one conversation, MP2)
+        if is_qfn_config(cfg):                                            #  config (Metal: one conversation, MP2)
+            cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
+        else:
+            set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
         warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")
@@ -6122,7 +6162,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     say("  " + "-" * 100)
     say(f"  Starting {info['label'] or cfg.get('model_name', MODEL_NAME)} ({cfg_path.name}).")
     say(f"  Dashboard:        http://{here}:{port}/")
-    say(f"  API (OpenAI):     http://{here}:{port}/v1        (any model name; the API key: "
+    say(f"  API (OpenAI):     http://{here}:{port}/v1        (model: its name, or none; the API key: "
         + ("the one you set)" if key else "any)"))
     say(f"  API (Anthropic):  http://{here}:{port}/v1/messages")
     if host not in ("127.0.0.1", "localhost", "::1"):
@@ -13310,10 +13350,13 @@ def main() -> int:
                                    "0,1,2,3")
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT})")
     ap.add_argument("--parallel", type=int, choices=range(1, 33), metavar="N",
-                    help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Qwen3.8-Flash-Next: answer up to "
-                         "N requests at once (1-32, default 1; above 8 a layer split runs them in pipelined groups, the engine says what it uses), kept in the config: they are decoded together, more "
-                         "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
-                         "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1)")
+                    help="answer up to N requests at once (default 1, kept in the config): they are decoded together, "
+                         "more tokens per second in all; each extra conversation keeps its own context in VRAM, which "
+                         "the expert cache gives up.  GLM-5.3-Flash, DeepSeek-V4.1-Flash and MiniMax-M3.1-Flash: at "
+                         "most 8 - their engines' own cap (MiniMax: no KV streaming and no DSpark while N is above "
+                         "1).  Qwen3.8-Flash-Next: up to 32 - a layer split runs more than the batch window's 8 rows "
+                         "in pipelined groups, the engine says what it uses.  Ling-3.2-air: as many as the card's "
+                         "memory backs (the setup refuses a number it does not back; one GPU for now)")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",
                     help="VRAM in MiB the expert pool leaves free on each GPU for the driver, the desktop and other "
                          "programs (default 700), kept in the config")

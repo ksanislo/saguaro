@@ -73,8 +73,12 @@ starting, every route but the page's files and `/health` answers 503 `the model 
 A stored response belongs to the key that created it (without a key: one shared `public` owner), and responses
 are stored only when the request says `"store": true`.
 
-**`/v1/chat/completions` reads:** `model` (only to name the model - the loaded one answers; with `load_by_name`
-it can switch to another installed model, and the request then gets a 503 + `Retry-After` to retry), `messages`
+**`/v1/chat/completions` reads:** `model` (checked on every answer path - `/v1/responses` and `/v1/messages` too,
+and the Ollama `/api/chat` / `/api/generate`: the loaded model's own names are answered - its `/v1/models` id, its
+config's stem, the model's name, an `"aliases"` one; a name for another installed model switches the server with
+`load_by_name` on and is a 409 naming the loaded model with it off, pinned, or under a supervisor that owns the
+switches; a name no installed model has is a 404 naming the loaded model (under a supervisor such as llama-swap it
+is the supervisor's own id or alias for this model, and answered) - a request is never answered by the wrong model, and every refusal logs one line naming the caller), `messages`
 (`system` / `developer` / `user` / `assistant` / `tool`; content a string or parts - text plus `image_url`,
 `input_image` or `video_url` ones; past `tool_calls`; a past `reasoning_content`), `tools` and `tool_choice`
 (`"none"`, `"required"`, or a named function - the answer then starts with the call), `response_format`

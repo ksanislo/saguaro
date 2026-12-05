@@ -1,0 +1,201 @@
+"""tools/test_crash_trace_page_parity.py - FEATURES.md work-queue items 21 + 22 pinned per engine (no GPU, no build).
+
+Item 21 - a fatal signal prints the engine's stack to its log: QFN's own handler (3b94f71dc,
+engines/qfn/src/program/generate.cpp) and the shared maya::platform::install_fatal_trace()
+(include/maya/platform/fatal_trace.hpp) installed at the top of every engine main - GLM (3b1eea285),
+DS4 (f2bed8f91, ERNIE-5.5 rides the same engine), MM3 (3c6bd2002), Hy4 (c8ba315f6), IK2 (d5289f86a),
+Ling (8dc04ed26); the compiled Qwen4 runs on the QFN engine.  Linux only, as QFN's is (the header's
+non-Linux install is the documented no-op; the Metal engines are out of scope by that design).
+
+Item 22 - the crash page on a failed load (b99538ed5, P125m phase 2) is engine-agnostic: every engine
+config routes through serve/server.py's engine_kind to one of two drivers, and both carry the engine's
+exit code and last log lines on the start-failure exception - the line driver's EngineStartFailed
+(serve/server.py, every non-QFN engine) and the batch driver's EngineDied (serve/qfn_engine.py, extracted
+from engines/qfn/serve/server.py, QFN and the compiled Qwen4) - so LoadState.fail, /health's crashed/
+exit_code/exit/lines/again, POST /api/load-again and web/starting.js' crash view draw the same page for
+every engine.  The end-to-end page tests (a real process dying through StrataEngine, the health and the
+page over HTTP, load-again, the crash view on Node) are serve/test_load_crash.py; this module pins the
+per-engine parity those rest on.
+
+    python -m unittest tools.test_crash_trace_page_parity -v
+"""
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+HEADER = "include/maya/platform/fatal_trace.hpp"
+QFN_MAIN = "engines/qfn/src/program/generate.cpp"
+
+# Every engine binary and the main that builds it (CMakeLists.txt: maya/saguaro-glm :884, maya-ds4 :901,
+# maya-mm3 :1052, maya-hy4 :1072, saguaro-ik2/maya-ik2 :1336/:189, saguaro-ling :1489, saguaro-qfn in
+# engines/qfn).  ERNIE-5.5-Flash runs on maya-ds4's engine; the compiled Qwen4 runs on saguaro-qfn's.
+LINE_ENGINES = {
+    "saguaro-glm": "src/program/generate.cpp",
+    "maya-ds4": "src/ds4/ds4_main.cpp",
+    "maya-mm3": "src/mm3/mm3_main.cpp",
+    "maya-hy4": "src/hy4/hy4_main.cpp",
+    "saguaro-ik2": "src/ik2/ik2_main.cu",
+    "saguaro-ling": "src/ling/ling_main.cu",
+}
+BATCH_ENGINES = {"saguaro-qfn": QFN_MAIN}
+FATAL_SIGNALS = ("SIGSEGV", "SIGBUS", "SIGABRT", "SIGFPE", "SIGILL")
+
+
+def text(rel: str) -> str:
+    return (ROOT / rel).read_text(encoding="utf-8")
+
+
+def main_head(rel: str, limit: int = 12) -> list[str]:
+    """The first lines of the file's main() - where the trace install must stand, before the model loads."""
+    src = text(rel)
+    i = src.index("int main(")
+    return src[i:].splitlines()[:limit]
+
+
+class SharedHeader(unittest.TestCase):
+    def test_the_header_is_the_qfn_handler_and_installs_the_five_signals(self):
+        h = text(HEADER)
+        self.assertIn("namespace maya::platform", h)
+        self.assertIn("inline void saguaro_fatal_trace(int sig)", h)
+        self.assertIn("inline void install_fatal_trace()", h)
+        for sig in FATAL_SIGNALS:
+            self.assertIn(sig, h, f"the handler must cover {sig}")
+        # the QFN handler's body: backtrace to stderr, the default action retaken so the exit code stands
+        self.assertIn("backtrace(f, 64)", h)
+        self.assertIn("backtrace_symbols_fd(f, n, 2)", h)
+        self.assertIn('saguaro: FATAL signal %d - stack', h)
+        self.assertIn("std::signal(sig, SIG_DFL);", h)
+        self.assertIn("std::raise(sig);", h)
+        # Linux only, as QFN's is; everywhere else the install is the documented no-op
+        self.assertIn("#if defined(__linux__)", h)
+        self.assertIn("inline void install_fatal_trace() {}", h)
+
+    def test_the_header_prints_a_stack_and_dies_by_the_signal(self):
+        """The handler proved on a host binary (the smoke Ling's install landed with, 8dc04ed26): a raised
+        SIGSEGV prints the FATAL line to stderr and the process dies by the signal - no GPU, no engine build."""
+        compiler = shutil.which("c++") or shutil.which("g++")
+        if compiler is None:
+            self.skipTest("a host C++ compiler is needed")
+        fixture = r"""
+#include "maya/platform/fatal_trace.hpp"
+#include <csignal>
+#include <cstdio>
+int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    maya::platform::install_fatal_trace();
+    std::raise(SIGSEGV);
+    std::printf("REACHED-AFTER-RAISE\n");
+    return 0;
+}
+"""
+        scratch = ROOT / "scratch"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            src = Path(d) / "fatal_smoke.cpp"
+            exe = Path(d) / "fatal_smoke"
+            src.write_text(fixture, encoding="utf-8")
+            build = subprocess.run([compiler, "-std=c++17", "-I", str(ROOT / "include"), "-o", str(exe), str(src)],
+                                   capture_output=True, text=True)
+            self.assertEqual(build.returncode, 0, build.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True)
+        self.assertIn("saguaro: FATAL signal 11 - stack", run.stderr)
+        self.assertNotIn("REACHED-AFTER-RAISE", run.stdout)
+        self.assertEqual(run.returncode, -11, "the default action must take the signal after the print")
+
+
+class LineEngines(unittest.TestCase):
+    def test_every_engine_main_installs_the_trace_at_the_top_of_main(self):
+        for exe, rel in LINE_ENGINES.items():
+            with self.subTest(engine=exe):
+                src = text(rel)
+                self.assertIn('#include "maya/platform/fatal_trace.hpp"', src,
+                              f"{rel} must include the shared header")
+                head = "\n".join(main_head(rel))
+                self.assertIn("maya::platform::install_fatal_trace();", head,
+                              f"{rel} must install the trace at the top of main, before the model loads")
+
+    def test_qfn_keeps_its_own_copy_of_the_handler(self):
+        src = text(QFN_MAIN)
+        self.assertIn("static void saguaro_fatal_trace(int sig)", src)
+        self.assertIn("backtrace_symbols_fd(f, n, 2)", src)
+        self.assertIn("std::signal(sig, SIG_DFL);", src)
+        install = [ln for ln in src.splitlines() if "std::signal(sig, saguaro_fatal_trace)" in ln]
+        self.assertEqual(len(install), 1, "QFN's main installs the handler for its signal list")
+        for sig in FATAL_SIGNALS:
+            self.assertIn(sig, install[0], f"QFN's install must cover {sig}")
+        # the install stands in main (after it), under the Linux guard
+        self.assertLess(src.index("int main("), src.index("std::signal(sig, saguaro_fatal_trace)"))
+
+
+class CrashPageRouting(unittest.TestCase):
+    """Item 22: every engine config routes to a driver whose start failure carries the exit code and the
+    engine's last lines, so the shared standing page draws the crash page for every engine."""
+
+    def engine_kind(self):
+        try:
+            sys.path.insert(0, str(ROOT))
+            from serve.server import engine_kind
+        except ImportError as e:                     # (the driver's own deps: the house venv has them)
+            self.skipTest(f"serve.server is not importable here: {e}")
+        return engine_kind
+
+    def test_every_engine_binary_routes_to_a_driver_that_carries_the_crash(self):
+        kind = self.engine_kind()
+        for exe in LINE_ENGINES:
+            with self.subTest(engine=exe):
+                self.assertEqual(kind({"exe": f"build/{exe}"}), "line",
+                                 f"{exe} is a line engine: its load failure must reach EngineStartFailed")
+        self.assertEqual(kind({"exe": "build/saguaro-qfn"}), "batch")
+        self.assertEqual(kind({"exe": "build/saguaro-qfn.exe"}), "batch")
+        # the model decides too: a Qwen4 config speaks the batch protocol whatever its engine is called
+        # (the Mac's saguaro-qwen4-metal, engine_kind's docstring)
+        self.assertEqual(kind({"exe": "build/saguaro-qwen4-metal", "arch": "qwen4exp"}), "batch")
+
+    def test_the_line_driver_raises_the_start_failure_with_the_fields(self):
+        s = text("serve/server.py")
+        self.assertIn("class EngineStartFailed(RuntimeError):", s)
+        self.assertIn("self.exit_code = exit_code", s)
+        self.assertIn("self.lines = list(lines or [])", s)
+        # StrataEngine's before-READY death: the process's exit code and the log's last lines go on the exception
+        self.assertIn("raise EngineStartFailed(", s)
+        self.assertIn("exit_code=code, lines=lines", s)
+        self.assertIn("def engine_log_tail(", s)
+
+    def test_the_batch_driver_attaches_the_fields_to_engine_died(self):
+        # the extracted driver the shared server runs (serve/qfn_engine.py) and its generator source
+        for rel in ("serve/qfn_engine.py", "engines/qfn/serve/server.py"):
+            with self.subTest(driver=rel):
+                s = text(rel)
+                self.assertIn("def start_log_tail_lines(", s)
+                self.assertIn("err.exit_code = self.proc.returncode", s)
+                self.assertIn("err.lines = start_log_tail_lines(log, log_start)", s)
+
+    def test_the_standing_page_reads_the_fields_and_draws_the_crash(self):
+        s = text("serve/server.py")
+        # LoadState.fail reads them off the exception (either driver's)
+        self.assertIn('getattr(error, "exit_code", None)', s)
+        self.assertIn('getattr(error, "lines", None)', s)
+        # /health of a failed load: the crash, the code in words, the lines, and the way out
+        self.assertIn('out["crashed"] = True', s)
+        self.assertIn('out["exit_code"] = self.exit_code', s)
+        self.assertIn("engine_exit_words(self.exit_code)", s)
+        self.assertIn('out["lines"] = self.crash_lines', s)
+        self.assertIn('out["again"] = Path(self.config_path).name', s)
+        self.assertIn('path == "/api/load-again"', s)
+        # and the page's crash view: the code, the scrollable lines, the two buttons
+        js = text("serve/web/starting.js")
+        self.assertIn("h.crashed", js)
+        self.assertIn("h.exit_code", js)
+        self.assertIn("h.lines", js)
+        self.assertIn("h.again", js)
+        self.assertIn("api/load-again", js)
+
+
+if __name__ == "__main__":
+    unittest.main()

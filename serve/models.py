@@ -724,8 +724,11 @@ def apply(cfg: dict, settings: dict) -> dict:
             args = set_flag(args, name, v) if v is not None else drop_flag(args, name)
         # (L9 --parallel: n conversations at once on the elastic context cache, where one GPU holds every
         #  conversation's span - the engine refuses it over a layer split or --tp, so more than one needs a
-        #  single-GPU config; the memory the caches take is what tools/ling_fit.py's max_parallel bounds)
-        par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
+        #  single-GPU config; the engine has no fixed conversation count of its own (no kParMax: its conversations
+        #  are a vector sized by --parallel) - the card's memory is the limit, and what this card backs is what
+        #  tools/ling_fit.py's max_parallel says and the setup refuses above (p2-concurrency-above-8); the menu's
+        #  ceiling is the command line's, 32)
+        par = _num(s, "parallel", 1, 32, "Answers at once", none_ok=False)
         if par > 1 and len(set(gpus)) > 1:
             raise ValueError("Answers at once: Ling-3.2-air runs --parallel on one GPU for now (the layer split "
                              "is not bound per conversation) - pick one GPU or keep it at 1")
@@ -769,7 +772,8 @@ def apply(cfg: dict, settings: dict) -> dict:
         if s["draft"] != ik2_draft_of(args):
             args = set_flag(args, "--drafting", {"auto": "auto", "dspark": "on"}.get(s["draft"], "off"))
         # (--parallel: n conversations at once where one GPU holds every expert - elsewhere the engine says so and
-        #  answers one at a time; drafting is off while it is above 1)
+        #  answers one at a time; drafting is off while it is above 1; 8 is the engine's own cap - kParMax in
+        #  src/ik2/ik2_main.cu, its step buffers sized to it - so the menu stops there: p2-concurrency-above-8)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
     elif fam == "qfn":
@@ -818,7 +822,9 @@ def apply(cfg: dict, settings: dict) -> dict:
             drop_flag(args, "--resident-budget-gib")
     elif fam == "minimax":
         # (maya-mm3 --parallel: n conversations at once - each its own KV cache in VRAM, so no KV streaming and no DSpark
-        #  while it is above 1; those two settings stay as chosen for the day it is 1 again; written where it changes)
+        #  while it is above 1; those two settings stay as chosen for the day it is 1 again; written where it changes;
+        #  8 is the engine's own cap - mm3_model.cu clamps its sequences to it - so the menu stops there:
+        #  p2-concurrency-above-8)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
@@ -855,7 +861,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         ch = _num(s, "prefill_chunk", 16, 65536, "Prompt chunk")
         args = set_flag(args, "--chunk", ch) if ch is not None else drop_flag(args, "--chunk")
     elif ds4:
-        # (maya-ds4 --parallel: n conversations at once - each its own context's caches in VRAM; written where it changes)
+        # (maya-ds4 --parallel: n conversations at once - each its own context's caches in VRAM; written where it
+        #  changes; 8 is the engine's own cap - ds4_main.cpp takes --parallel 1..8 - so the menu stops there:
+        #  p2-concurrency-above-8)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:
@@ -891,6 +899,9 @@ def apply(cfg: dict, settings: dict) -> dict:
         conf = _dec(s, "dspark_conf", 0, 1, "Draft confidence")
         args = set_flag(args, "--dspark-conf", f"{conf:g}") if conf is not None else drop_flag(args, "--dspark-conf")
     else:
+        # (GLM --parallel: n conversations at once (SAGUARO_GLM_SEQS); 8 is the engine's own cap -
+        #  src/program/generate.cpp takes 1..8 and glm_multi.cu's arenas stop at 8 - so the menu stops there:
+        #  p2-concurrency-above-8)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         args = set_flag(args, "--parallel", par) if par > 1 or "--parallel" in args else args
         if s.get("draft") not in can["draft"]:

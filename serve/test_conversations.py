@@ -74,7 +74,7 @@ class Turns(unittest.TestCase):
         self.httpd.server_close()
 
     def post(self, messages):
-        body = json.dumps({"model": "m", "messages": messages}).encode()
+        body = json.dumps({"messages": messages}).encode()
         r = urllib.request.Request(self.base + "/v1/chat/completions", data=body,
                                    headers={"Content-Type": "application/json"})
         with urllib.request.urlopen(r, timeout=30) as resp:

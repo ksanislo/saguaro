@@ -162,8 +162,9 @@ and, after an answer, how many picks it fetched; the closer the tier is to all o
 ## Limits
 
 - **One conversation at a time** on one or two 16 GB cards with UD-Q4_K_XL: a second request waits for the first.
-  Answers at once (`--parallel N`) run only where one GPU holds every expert (a 24 GB card, the one-T4 quant on one
-  T4).
+  Answers at once (`--parallel N`, up to 8 - the engine's own cap, its step buffers sized to it) run only where one
+  GPU holds every expert (a 24 GB card, the one-T4 quant on one T4); the Models page or the config's own
+  `--parallel` sets them (the setup's command line does not take the flag for Inkling 2).
 - **Conversations kept:** up to four are set aside in RAM and come back without their prompt read again. They are
   saved across a restart only when the config's env names a folder (`SAGUARO_IK2_SLOT_DIR`); the setup sets none yet.
 - **Drafting** is on where it was measured to pay (the layouts above: `--drafting on`; off on two cards, an AMD card's

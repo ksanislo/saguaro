@@ -67,7 +67,7 @@ def post(base, body, timeout=60):
         return None, f"{type(e).__name__}: {e}"
 
 
-BODY = {"model": "m", "messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
+BODY = {"messages": [{"role": "user", "content": "hi"}], "max_tokens": 8}
 
 
 def _kill_and_wait(eng):
