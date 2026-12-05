@@ -11227,7 +11227,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             o.prompt_cache > 0 ? (size_t) o.conversation_cache_mib * 1024 * 1024 : 0,
             (size_t) o.conversation_cache_slots, o.conversation_cache_min_tokens);
         // --session-dir: the parked conversations on disk as well (destroyed before the cache: it writes what is queued)
-        std::unique_ptr<strata::core::SessionDir> sdir;
+        // F10: a shared_ptr, not unique - the stdin reader (detached, may outlive main) hands itself a copy to
+        // submit_fetch on, so the folder lives as long as the reader can still reach it (shutdown clears the reader's
+        // copy first; then this is the only owner and the pool is joined here, on the serve thread)
+        std::shared_ptr<strata::core::SessionDir> sdir;
         // Disk sessions: what a session file is bound to.  The model fingerprint samples every model input this
         // engine loaded, by role (conversation_file.hpp), once; the config fingerprint covers the RESOLVED settings
         // that change what the saved bytes mean - the rope (K is cached post-RoPE), the loaded control vector, the
@@ -13423,6 +13426,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             // both (vlen_consume) and the step answers from wherever it runs.
             std::atomic<int> vlen_cmd{0};
             std::atomic<int64_t> vlen_extra_b{0};
+            // F10: the folder whose files the reader pre-reads for a returning request, and the switch for it.  The
+            // serve loop sets both once the folder exists - under mu, so the reader never sees prefetch on with sdir
+            // null.  The reader copies sdir under mu and submits off that copy (never main's locals: see above).
+            // Shutdown clears them first: the serve loop is then done, this thread is the folder's only owner, and
+            // the folder's reader pool is joined here rather than on the reader thread past main.
+            std::shared_ptr<strata::core::SessionDir> sdir;
+            std::atomic<bool> prefetch{false};
         };
         const auto in_shared = std::make_shared<StdinShared>();
         std::atomic<bool>& stop_req = in_shared->stop_req;
@@ -13482,9 +13492,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                     { std::lock_guard<std::mutex> lk(st->mu); st->cv.notify_all(); }   // (wake an idle serve loop)
                     continue;
                 }
-                std::lock_guard<std::mutex> lk(st->mu);
-                st->lines.push_back(l);
-                st->cv.notify_one();
+                // F10: a text request's file is queued on the folder's reader pool here, so several returning
+                // conversations' files read together while the serve loop is still on another request.  The parse and
+                // the submit run off st->mu (submit_fetch takes the folder's own lock, and the reader must not hold
+                // two locks at once); a picture request (GENI / BGENI) or a malformed line does not parse, so it is
+                // not pre-read and the serve loop reads it inline as before.  sdir is copied under mu and kept alive
+                // across the submit - the reader never touches main's locals (see the struct above).
+                std::vector<int32_t> pf_ids;
+                int pf_cvec = 1;
+                std::shared_ptr<strata::core::SessionDir> pf_sdir;
+                {
+                    std::lock_guard<std::mutex> lk(st->mu);
+                    if (st->prefetch.load(std::memory_order_relaxed)) pf_sdir = st->sdir;
+                    st->lines.push_back(l);
+                    st->cv.notify_one();
+                }
+                if (pf_sdir && strata::core::SessionDir::prefetch_ids(l, pf_ids, pf_cvec))
+                    pf_sdir->submit_fetch(pf_ids, pf_cvec != 0);
             }
             std::lock_guard<std::mutex> lk(st->mu);
             st->eof = true;
@@ -17014,9 +17038,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                 so.log = [](const std::string& m) { std::fprintf(stderr, "saguaro serve: session dir: %s\n", m.c_str()); };
                 // the server's notes (any thread; one whole line per call, so stdout never interleaves inside one)
                 so.event = [](const std::string& m) { std::printf("INFO %s\n", m.c_str()); std::fflush(stdout); };
-                sdir = std::make_unique<strata::core::SessionDir>(std::move(so));
+                // F10: reader threads for the pending restores - min(4, the batch's slots), so several returning
+                // conversations' files read together on the NVMe while the serve loop is elsewhere.  Batch mode caps
+                // by the slots (a request per slot); with --batch off, queued single requests still read ahead, so 4.
+                so.fetch_threads = o.batch > 0 ? (size_t) std::min(4, o.batch) : (size_t) 4;
+                sdir = std::make_shared<strata::core::SessionDir>(std::move(so));
                 sdir->open();
                 sdir->start_preload();
+                // F10: hand the folder to the stdin reader under mu (the reader reads sdir + prefetch under that same
+                // lock, so it never sees prefetch on with sdir null).  From the next text line on, that request's
+                // file is pre-read on the pool.  Shutdown clears these first, so the serve thread stays the only owner.
+                {
+                    std::lock_guard<std::mutex> lk(in_mu);
+                    in_shared->sdir = sdir;
+                    in_shared->prefetch.store(true, std::memory_order_relaxed);
+                }
             } else {
                 std::fprintf(stderr, "saguaro serve: --session-dir off: %s\n", why.c_str());
             }
@@ -21513,8 +21549,28 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (auto& im : sdir->take_preloaded()) conversations.put(std::move(im), 0, park_clock(), true);
                 const auto held_best = conversations.best(ids, req_imgs, want_cvec, yarn_plain);
                 const std::vector<int32_t> ids32(ids.begin(), ids.end());   // the files hold 32-bit token ids
-                fetched = sdir->fetch(ids32, req_imgs, want_cvec, std::max({resume, slot_tokens, held_best.tokens}),
-                                      from_disk, &fetched_ram);
+                // F10: if the stdin reader queued this text request's file on the folder's reader pool, take that job
+                // and wait for its read - the bytes are what fetch() below would return for these ids (the same
+                // read_file, the same match).  A picture request (req_imgs not empty) is never pre-read; a request
+                // whose ids match no queued job, or a job settled with no image (dropped before a reader reached it,
+                // or its read deferred for RAM), reads inline exactly as before.  Whether the job's file is deep
+                // enough to use is the check below (a file beating nothing already held is not taken, as fetch() at
+                // this beat would not return it); an image taken back from the writer and not used goes to the cache.
+                strata::core::FetchJobPtr job;
+                if (req_imgs.empty()) job = sdir->take_fetch_job(ids32, want_cvec);
+                bool read_inline = true;
+                if (job) {
+                    job->wait();
+                    if (job->image) {
+                        fetched = std::move(job->image);
+                        from_disk = job->tokens;
+                        fetched_ram = job->in_ram;
+                        read_inline = false;
+                    }
+                }
+                if (read_inline)
+                    fetched = sdir->fetch(ids32, req_imgs, want_cvec, std::max({resume, slot_tokens, held_best.tokens}),
+                                          from_disk, &fetched_ram);
             }
             const auto parked = conversations.best(ids, req_imgs, want_cvec, yarn_plain);
             // Q11: the deepest conversation this prompt is being matched against - the live one, the main chain's,
@@ -25637,6 +25693,14 @@ vs.d_skip_usage = gs.d_skip_usage;
         // 1.2.4-pre: the VramLive beat reads the caches / arena / slot pools the teardown below frees - stop it first.
         strata::program::VramLive::stop();
         if (sdir) {   // --session-dir: the active conversation too, then everything queued, before the engine ends
+            // F10: first, the stdin reader stops queueing prefetches and lets go of its copy of the folder - the
+            // serve loop is done with requests.  This thread is then the folder's only owner: its reader pool is
+            // joined by the destructor below, here on the serve thread, never on the detached reader past main.
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                in_shared->prefetch.store(false, std::memory_order_relaxed);
+                in_shared->sdir.reset();
+            }
             // P125d: a GiB conversation parked into swapped-out RAM copies at well under 1 MiB/s (#2049/#2065/#1971) -
             // the whole exit save gets --session-dir-exit-s (10 s).  Past it the rest is skipped: what is on disk
             // stays what the last turn left, and the exit is never blocked by the save (the P125a box spent minutes here)
