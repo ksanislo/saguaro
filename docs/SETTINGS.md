@@ -2508,8 +2508,12 @@ compiled geometry.
 | Switch | Default | What it does |
 |---|---|---|
 | `SAGUARO_GEO_QWEN4` | OFF | `ON` compiles QFN's engine for Qwen4-35B-A3B's sizes (`engines/qfn/include/strata/core/compiled_geo.hpp`) as `saguaro-qfn-qwen4`, in its own build folder (`tools/qfn/build.sh DIR --geo qwen4`); the setup builds it for `--model qwen4-35b-a3b`. OFF builds `saguaro-qfn` exactly as before. The Mac's engine (`engines/qfn/metal`) takes the same switch: the kernels get Qwen4's sizes as defines (`build-metal/qfn-qwen4`) |
-| `SAGUARO_HC_Q8` (in `saguaro-qfn-qwen4`) | on | The compiled Qwen4 engine decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) instead of the pack's BF16 copy, which rounds them; `0` keeps the BF16 read (answers differ by that rounding, inside the engine's run-to-run spread). Quants whose `hc_*_up` is Q4_K / Q6_K keep the BF16 read for that layer pair |
-| `SAGUARO_AB_Q8` (in `saguaro-qfn-qwen4`) | on | The GDN gates (`ssm_beta_alpha`) from the GGUF's own Q8_0 rows, dequantized exactly; `0` keeps the pack's BF16 copy |
+
+**Hyper-connection weights** (environment).
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SAGUARO_HC_Q8` | auto | In `saguaro-qfn` (Flash-Next): `1` reads the hyper-connection projections as a Q8_0 copy made at load, `0` keeps the BF16 read; unset = on for gfx12 (RDNA4) and gfx1151 (Strix Halo), off elsewhere. Not a switch in `saguaro-qfn-qwen4`: it always decodes the GGUF's own Q8_0 hyper-connection projections (`hc_*_up`, `hc_*_down_inject`, `output_hc_*`) and GDN gates (`ssm_beta_alpha`) - the model's actual weights, which the pack's BF16 copy rounds; quants whose `hc_*_up` is Q4_K / Q6_K decode those rows from the GGUF too |
 
 **Drafting.** The compiled engine drafts with Qwen4's own MTP block on QFN's drafter: `--mtp <GGUF>` (the shard
 holding `blk.40`, or the quant's MTP GGUF) builds the drafter at load (its experts as Q2_0, its draft head over
