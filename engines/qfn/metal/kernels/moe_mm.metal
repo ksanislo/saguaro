@@ -45,6 +45,7 @@ kernel void mm_hist(device const int* ids [[buffer(0)]], device uint* bcnt [[buf
 // eoff[e] = expert e's first padded row; tiles[i] = (expert, row0); meta[0] = n_tiles, meta[1] = padded rows;
 // indirect grids: meta[2..4] = (gx_gu, n_tiles, 1) for the gate/up GEMM, meta[5..7] = (gx_down, n_tiles, 1) for the
 // down GEMM (gx_gu in meta[2], gx_down in meta[5] written by the host once), meta[8..10] = (rows, 1, 1) for mm_gather.
+// meta[11..13] = (NFF / 16, n_tiles, 1): the gate/up grid of the v2 K-quant tiles (16 rows a threadgroup).
 kernel void mm_scan(device const uint* bcnt [[buffer(0)]], device uint* boff [[buffer(1)]],
                     device uint* eoff [[buffer(2)]], device int2* tiles [[buffer(3)]], device uint* meta [[buffer(4)]],
                     constant MmPlanArgs& a [[buffer(5)]],
@@ -86,6 +87,8 @@ kernel void mm_scan(device const uint* bcnt [[buffer(0)]], device uint* boff [[b
         meta[8] = all_rows;    // of the gather: (rows, 1, 1)
         meta[9] = 1;
         meta[10] = 1;
+        meta[12] = all_tiles;  // of the v2 K-quant gate/up (16-row tiles): (meta[11] given, tiles, 1)
+        meta[13] = 1;
     }
 }
 

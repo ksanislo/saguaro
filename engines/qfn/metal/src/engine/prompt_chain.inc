@@ -96,6 +96,7 @@ bool Window::pc_setup(int C) {
     b.gu3[0] = 16; b.gu3[1] = 32; b.gu3[2] = 32; b.gu3[3] = 4;
     b.dn3[0] = 16; b.dn3[1] = 64; b.dn3[2] = 32; b.dn3[3] = 2;
     b.meta.as<uint32_t>()[2] = b.v3e ? NFF / (b.gu3[1] * b.gu3[3]) : NFF / 64;
+    b.meta.as<uint32_t>()[11] = NFF / 16;   // (the v2 K-quant gate/up tile: 16 rows, its own indirect grid)
     b.meta.as<uint32_t>()[5] = b.v3e ? N / (b.dn3[1] * b.dn3[3]) : N / 64;
     std::fprintf(stderr, "strata metal: prompt kernels (mac-kern's prompt chain) for chunks of %d rows, %s, ready in %.0f ms\n",
                  C, b.k4 ? "matrix-unit register operands (COOP_K4)" : "the older expert / attention kernels (no M5 layout)",
@@ -313,7 +314,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
         gu.args = {mtl::Arg::B(W_, ebase), mtl::Arg::B(b.XS), mtl::Arg::B(b.HS), mtl::Arg::B(b.tiles), mtl::Arg::V(ma)};
         gu.tg[0] = b.v3e ? 32 * b.gu3[3] : 64;
         gu.indirect = &b.meta;
-        gu.ind_off = 2 * 4;
+        gu.ind_off = (!b.v3e && gu2_tn(eg.type) == 16 ? 11 : 2) * 4;
         ds.push_back(gu);
         if (hd) had_rows_ind(ds, b.lib, "pc:", b.HS, b.meta);
         mtl::Dispatch dn;
