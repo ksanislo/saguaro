@@ -422,13 +422,11 @@ class Bench(unittest.TestCase):
 
 
     def test_report_takes_its_speed_lines(self):
-        lines = ["saguaro q36: split GPU 0 (Tesla T4, 14.2 GiB free): layers 0 .. 20 (20), about 0.2 ms a layer",
-                 "saguaro q36: KV CHECK state 3",
-                 "saguaro serve: session 0: prompt 9000 tokens = 2000 reused + 7000 read in 3500 ms (2000.0 tok/s), "
+        lines = ["saguaro serve: session 0: prompt 9000 tokens = 2000 reused + 7000 read in 3500 ms (2000.0 tok/s), "
                  "120 generated in 2400 ms (50.0 tok/s) (stop)",
                  "saguaro serve: session dir: 3 files",
                  "saguaro-qwen4-metal: Metal working set 21.3 GiB: the other weights 9.1 GiB, reserve 1.0 GiB"]
-        self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2], lines[4]])
+        self.assertEqual(maya.speed_lines(lines), [lines[0], lines[2]])
 
     def test_calibrate_has_nothing_to_tune(self):
         # QFN's tuning (PCIe share, draft floor, Lamina drafter) is not this engine's: said, and nothing measured
@@ -461,12 +459,6 @@ class Context(unittest.TestCase):
         self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=32), 262144)   # (RAM short)
         self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=16), 32768)    # (no spill room)
 
-    def test_setup_line(self):
-        self.assertEqual(maya.qwen4_context_line(262144, 262144, True),
-                         "context: 256K (recommended) (int8 K/V, grown as a conversation fills; the newest 32K in VRAM, "
-                         "the older in RAM)")
-        self.assertEqual(maya.qwen4_context_line(32768, 262144, True), "context: 32K (int8 K/V, grown as a conversation fills)")
-        self.assertEqual(maya.qwen4_context_line(65536, 262144, False), "context: 64K")
 
 class Names(unittest.TestCase):
     CFG = {"exe": "/b/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL",
@@ -540,29 +532,23 @@ class Setup(unittest.TestCase):
         self.assertEqual(rows[seen[1][2]][1], "recommended")
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
 
-    def write(self, model, quant, n_cards, path=None, numa=None, info=None, mtp_path=False, gpus=None, out=None,
-              pictures=False, backend="cuda", exe=None, drafter=False, **kw):
+    def write(self, model, quant, n_cards, gpus=None, out=None, pictures=False, backend="cuda", drafter=False, **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
             d = t / "models" / name
             gguf = d / F.file_name(model, quant)
-            pack = d / ("saguaro-qwen4" if F.runtime(model, path) else "pack")
+            pack = d / "pack"
             (pack / "tokenizer").mkdir(parents=True)
             gguf.write_bytes(b"")
             pc = {"backend": backend, "gpus": gpus or [{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
                                                        for i in range(n_cards)]}
-            info = info or ({"path": path} if path else None)
             with mock.patch.object(maya, "ROOT", t), mock.patch.object(maya, "write_run_script", lambda p, port: p), \
-                    mock.patch.object(maya, "pci_numa", numa or (lambda g: g["index"] // 2)), \
                     contextlib.redirect_stdout(out if out is not None else io.StringIO()):
-                mtp = d / "MTP" / "mtp-Qwen4-35B-A3B-Q8_0.gguf" if mtp_path else None
                 mmproj = d / "mmproj-F16.gguf" if pictures else None
                 vexe = t / "build-vision-qfn" / "bin" / "vision-qfn" if pictures else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
-                                              d, {}, info, mtp=mtp, mmproj=mmproj, vexe=vexe,
-                                              exe=exe() if callable(exe) else exe,
-                                              drafter=gguf if drafter else None)
+                                              d, {}, mmproj=mmproj, vexe=vexe, drafter=gguf if drafter else None)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
 
     RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
@@ -570,31 +556,11 @@ class Setup(unittest.TestCase):
     T4_P40 = [{"index": 0, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"},
               {"index": 1, "vram_gb": 24.0, "arch": "61", "name": "Tesla P40"}]
 
-    def test_one_gpu_takes_the_best_card(self):
-        """A runtime MoE the best card holds whole runs there - most VRAM, then compute capability, then bandwidth -
-        not on the first; and the setup says which."""
-        said = io.StringIO()
-        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, gpus=self.T4_P40, out=said)
-        self.assertEqual(cfg["gpu"], [1])                               # (the P40's 24 GB)
-        self.assertNotIn("--split-gpus", cfg["args"])
-        self.assertIn("runs on one GPU: the Tesla P40 (24 GB, GPU 1) - the best of them; the other card stays free",
-                      said.getvalue())
-
     def test_parallel_default_from_ram(self):
         """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
         with mock.patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
             _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2)
         self.assertEqual(cfg["parallel"], 8)
-
-    def test_moe_split_best_card_first(self):
-        """A runtime MoE no one card holds: split (--split-gpus), the best card first, conversations kept."""
-        said = io.StringIO()
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 2, gpus=self.RTX, out=said, parallel=2)
-        self.assertEqual(cfg["gpu"], [1, 0])
-        self.assertEqual(cfg["args"][-4:], ["--split-gpus", "2", "--mtp", "3"])   # (the drafter on the last card)
-        self.assertEqual(cfg["env"].get("SAGUARO_Q36_MTP_BATCH_MAX"), "0")   # (a split drafts alone only, 1.2.11)
-        self.assertEqual(cfg["parallel"], 2)
-        self.assertIn("Qwen4-35B-A3B on 2 GPUs", said.getvalue())
 
     def test_named_gpu_wins(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, gpus=self.RTX[:1], gpu=0)
@@ -607,94 +573,10 @@ class Setup(unittest.TestCase):
         self.assertEqual(F.best_cards([a, b])[0]["index"], 1)           # (bandwidth breaks the tie)
         self.assertEqual(F.best_cards([a, b, c])[0]["index"], 2)        # (compute capability before bandwidth)
 
-    def test_split_pair_of_one_socket_best_first(self):
-        """The dense split: the largest group of one socket; of two equal groups the one with the better card."""
-        cards = [{"index": 0, "vram_gb": 15.0, "arch": "75"}, {"index": 1, "vram_gb": 15.0, "arch": "75"},
-                 {"index": 2, "vram_gb": 24.0, "arch": "61"}, {"index": 3, "vram_gb": 12.0, "arch": "86"}]
-        got = F.peer_group(cards, lambda g: g["index"] // 2)
-        self.assertEqual([g["index"] for g in got], [2, 3])
-        _, cfg, _ = self.write("27b", "q4_k_m", 4, gpus=cards)
-        self.assertEqual(cfg["gpu"], [2, 3])
-        self.assertIn("--split-gpus", cfg["args"])
-
-    def test_write_config_runtime_dense_split(self):
-        """Qwen4-27B: the runtime path - its GGUF, no pack, split across one socket pair (--split-gpus), one
-        conversation while split, the driver's own flags."""
-        path, cfg, gguf = self.write("27b", "q4_k_m", 4, parallel=4)
-        self.assertEqual(path.name, "saguaro-qwen4-27b-q4_k_m.json")
-        self.assertEqual(cfg["model_name"], "Qwen4-27B-Q4_K_M")
-        self.assertEqual(cfg["arch"], "qwen4exp")
-        self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--kv-resident", "32768", "--split-gpus", "2"])
-        self.assertEqual(cfg["gpu"], [0, 1])                            # (one socket pair: 0+1, not 0..3)
-        self.assertNotIn("layer_split", cfg)
-        self.assertNotIn("parallel", cfg)
-        self.assertEqual(cfg["installer"]["qwen4_path"], "runtime")
-        self.assertTrue(cfg["tokenizer"].endswith("saguaro-qwen4/tokenizer"))
-        self.assertEqual(Q.display_names(cfg), ("Qwen4 27B", "Q4_K_M"))
-        self.assertEqual(maya.setup_family(cfg), "qwen4")
-        from serve import models as M
-        self.assertTrue(M.native_only(cfg))
-        self.assertEqual(M.model_file_of(cfg), gguf)
-
-    def test_write_config_dense_one_card_or_ple(self):
-        _, cfg, gguf = self.write("27b", "q6_k", 1, parallel=2)
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--kv-resident", "32768"])
-        self.assertEqual(cfg["parallel"], 2)                            # (one card: several conversations)
-        _, cfg, _ = self.write("27b", "q4_k_m", 2, info={"path": "runtime", "dims": {"ple_layers": [3]}})
-        self.assertEqual(cfg["gpu"], [0])                               # (a dense file with PLE: no split)
-        self.assertNotIn("--split-gpus", cfg["args"])
-
-    def test_write_config_runtime_moe_one_gpu(self):
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, parallel=3)
-        self.assertEqual(cfg["gpu"], [0])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg), "--kv-resident", "32768", "--mtp", "3"])   # (blk.40 in the file)
-        self.assertEqual(cfg["parallel"], 3)
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 2, parallel=3)   # (2 T4s: both, layers split)
-        self.assertEqual(cfg["gpu"], [0, 1])
-        self.assertEqual(cfg["args"], ["--native", str(gguf), "--max-context", "65536", *saves_args(cfg),
-                                       "--kv-resident", "32768", "--split-gpus", "2", "--mtp", "3"])   # (drafts on the last card)
-        self.assertEqual(cfg["parallel"], 3)
-        self.assertEqual(gguf.name, "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf")   # (shard 1: the engine finds 2)
-        self.assertEqual(cfg["model_name"], "Qwen4-35B-A3B-UD-Q4_K_XL")
-        _, cfg, _ = self.write("35b-a3b", "q8_0", 4)                        # (Q8_0: all four)
-        self.assertEqual(cfg["gpu"], [0, 1, 2, 3])
-        self.assertIn("--split-gpus", cfg["args"])
-
     def test_mtp_q8_0_needs_the_file(self):
-        """ggml-org's Q8_0 has no MTP block: the drafter's own GGUF, downloaded; without it no --mtp."""
+        """ggml-org's Q8_0 has no MTP block: the drafter's own GGUF is downloaded."""
         self.assertTrue(maya.qwen4_mtp_separate("35b-a3b", "q8_0"))
         self.assertFalse(maya.qwen4_mtp_separate("35b-a3b", "ud-q4_k_xl"))
-        _, cfg, _ = self.write("35b-a3b", "q8_0", 1, mtp_path=True)
-        self.assertTrue(cfg["args"][cfg["args"].index("--mtp") + 1].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
-        _, cfg, _ = self.write("35b-a3b", "q8_0", 1)
-        self.assertNotIn("--mtp", cfg["args"])
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, drafting="off")
-        self.assertNotIn("--mtp", cfg["args"])
-
-    def test_pictures_cpu_reader_on_one_card(self):
-        """Pictures on the runtime path: --vision and a resident CPU reader (the driver lends no VRAM, the engine's card
-        keeps its experts), the model's mmproj and first shard."""
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True)
-        self.assertEqual(cfg["args"][:4], ["--native", str(gguf), "--max-context", "65536"])
-        self.assertEqual(cfg["args"][-1], "--vision")
-        v = cfg["vision"]
-        self.assertFalse(v["gpu"])
-        self.assertNotIn("elastic", v)
-        self.assertNotIn("cuda_device", v)
-        self.assertEqual(v["max_tokens"], maya.QWEN4_VISION_CPU_TOKENS)
-        self.assertTrue(v["mmproj"].endswith("mmproj-F16.gguf"))
-        self.assertEqual(v["model"], str(gguf))
-        self.assertTrue(v["exe"].endswith("vision-qfn"))
-        self.assertTrue(v["no_pad_resize"])                              # (Qwen4 only: --no-pad-resize)
-
-    def test_pictures_spare_card_reader(self):
-        """A second NVIDIA card the MoE does not use holds the GPU reader (cuda_device), the engine keeps its own."""
-        _, cfg, _ = self.write("35b-a3b", "ud-iq2_xxs", 2, pictures=True, gpus=self.T4_P40)   # (the P40 holds it: the T4 is spare)
-        self.assertEqual(cfg["gpu"], [1])
-        self.assertEqual((cfg["vision"]["gpu"], cfg["vision"]["cuda_device"]), (True, 0))
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True, backend="hip")
-        self.assertFalse(cfg["vision"]["gpu"])                          # (AMD: one GPU, the CPU reader)
 
     def test_pictures_off(self):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
@@ -704,15 +586,15 @@ class Setup(unittest.TestCase):
     def test_pictures_compiled(self):
         """Path B: pictures as Qwen3.8-Flash-Next's - the elastic reader lent room by the batch slots (several cards,
         parallel 2), by --vram-elastic on one NVIDIA card at parallel 1, and off on one AMD card at parallel 1."""
-        _, cfg, _ = self.write("flash", "q4_k_m", 4, path="compiled", pictures=True)
+        _, cfg, _ = self.write("flash", "q4_k_m", 4, pictures=True)
         self.assertTrue(cfg["vision"]["elastic"] and cfg["vision"]["gpu"])
         self.assertIn("--vision", cfg["args"])
         self.assertNotIn("vram_elastic", cfg)
-        self.assertTrue(cfg["vision"]["no_pad_resize"])                  # (every Qwen4: --no-pad-resize, as the runtime path)
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True)
+        self.assertTrue(cfg["vision"]["no_pad_resize"])                  # (every Qwen4: --no-pad-resize)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True)
         self.assertTrue(cfg.get("vram_elastic"))
         self.assertGreater(cfg["vision"]["elastic_mib"], maya.QFN_VISION["elastic_mib"])
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe, pictures=True,
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True,
                                backend="hip")
         self.assertNotIn("vision", cfg)
         self.assertNotIn("--vision", cfg["args"])
@@ -720,28 +602,13 @@ class Setup(unittest.TestCase):
     def test_vision_step(self):
         with mock.patch.object(maya, "qfn_vision_reader", lambda *x: Path("/r/vision-qfn")), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "runtime"),
-                             Path("/r/vision-qfn"))
-            self.assertIsNone(maya.qwen4_vision_step(args(no_vision=True), {}, {}, Path("."), Path("m.gguf"), "runtime"))
-            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None, "runtime"))
-            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf"), "compiled"),
-                             Path("/r/vision-qfn"))
-
-    def test_no_drafting_on_amd(self):
-        """1.2.9: Qwen4 MTP drafting hangs on HIP, so an AMD config gets no --mtp (pictures and text as usual)."""
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, backend="hip")
-        self.assertNotIn("--mtp", cfg["args"])
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
-        self.assertIn("--mtp", cfg["args"])
-
-    def test_mtp_file_drafts(self):
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, mtp_path=True)
-        self.assertTrue(cfg["args"][cfg["args"].index("--mtp") + 1].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
-        self.assertTrue(cfg["installer"]["mtp_file"].endswith("mtp-Qwen4-35B-A3B-Q8_0.gguf"))
+            self.assertEqual(maya.qwen4_vision_step(args(), {}, {}, Path("."), Path("m.gguf")), Path("/r/vision-qfn"))
+            self.assertIsNone(maya.qwen4_vision_step(args(no_vision=True), {}, {}, Path("."), Path("m.gguf")))
+            self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None))
 
     def test_write_config_compiled(self):
         """The Flash-sized Qwen4: QFN's own path - its pack, the layer split, two answers at once, the tuning keys."""
-        _, cfg, _ = self.write("flash", "q4_k_m", 4, path="compiled")
+        _, cfg, _ = self.write("flash", "q4_k_m", 4)
         self.assertIn("--pack", cfg["args"])
         self.assertIn("--expert-cache", cfg["args"])
         self.assertEqual(cfg["layer_split"], "12,24,36")
@@ -832,8 +699,7 @@ class Setup(unittest.TestCase):
     def test_write_config_compiled_qwen4(self):
         """Path B: Qwen4-35B-A3B on saguaro-qfn-qwen4 - QFN's compiled flags (pack + --native, expert cache, prompt
         path, int8 K/V), the Qwen4 sampling and arch, no drafter even with its file, no pictures."""
-        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, path="compiled", exe=maya.qfn_qwen4_exe,
-                                  mtp_path=True)
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1)
         a = cfg["args"]
         self.assertTrue(cfg["exe"].endswith("saguaro-qfn-qwen4"))
         self.assertEqual(a[a.index("--native") + 1], str(gguf))
@@ -843,7 +709,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(a[a.index("--kv") + 1], "int8")
         self.assertEqual(a[a.index("--spec") + 1], "3")                 # (a native pack needs --spec T >= 2)
         self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
-        _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         if cfg4.get("layer_split"):
             self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1536")   # (4 T4: the measured pipe)
             self.assertEqual(cfg4["parallel"], 8 if maya.mem_gb()[0] >= 192 else cfg4["parallel"])
@@ -868,32 +734,28 @@ class Setup(unittest.TestCase):
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]),
                          Q.model_defaults({"installer": {"family": "qfn", "qwen4_model": "35b-a3b",
                                                          "qwen4_quant": "ud-q4_k_xl"}}))
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, path="compiled", exe=maya.qfn_qwen4_exe)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         self.assertEqual(cfg["layer_split"], "11,22,33")                 # (the head's work on the last card)
-        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, path="runtime")
-        self.assertTrue(cfg["exe"].endswith("saguaro-qfn"))           # (the default: unchanged)
-        self.assertNotIn("qwen4_engine", cfg["installer"])
 
     def test_write_config_compiled_drafter(self):
         """Path B drafts as Qwen3.8-Flash-Next: QFN's MTP drafter, built at load from Qwen4's blk.40 (--mtp <GGUF>), with
-        --spec 3 --spec-min-p 0.7, on one card and on the layer split; no drafter: no --mtp."""
-        for n in (1, 4):
-            _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", n, path="compiled", exe=maya.qfn_qwen4_exe, drafter=True)
+        --spec 3 --spec-min-p 0.7, on one card, on the layer split and on AMD; no drafter: no --mtp."""
+        for n, be in ((1, "cuda"), (4, "cuda"), (1, "hip")):
+            _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", n, backend=be, drafter=True)
             a = cfg["args"]
             self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
             self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.7"])
             self.assertEqual(cfg["installer"]["drafter"], str(gguf))
-            self.assertNotIn("SAGUARO_Q36_MTP_BATCH_MAX", cfg["env"])   # (the q36 driver's key: not this engine's)
 
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
-            maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)
+            maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])
         self.assertEqual(pp.call_args[0][0], maya.qfn_qwen4_exe())
         self.assertIn("saguaro-qfn-qwen4 does not run x.gguf", f.call_args[0][0])
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "qwen4-35b-a3b"}), \
                 contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")], compiled=True)["path"], "compiled")
+            self.assertEqual(maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])["path"], "compiled")
 
     def test_published_files_in_place_and_entry(self):
         ent = maya.qwen4_entry("35b-a3b", "quant", "ud-iq2_xxs")
@@ -921,14 +783,8 @@ class Setup(unittest.TestCase):
     def test_engine_path_from_the_file(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "refused", "reason": "dims"}), \
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
-            maya.qwen4_engine_path("flash", [Path("x.gguf")])
-        self.assertIn("refuses x.gguf: dims", f.call_args[0][0])
-        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "compiled", "row": "flash-next"}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(maya.qwen4_engine_path("flash", [Path("x.gguf")])["path"], "compiled")
-        with mock.patch.object(maya.Q4F, "print_path", return_value={"path": None, "reason": "no flag"}), \
-                contextlib.redirect_stdout(io.StringIO()):
-            self.assertEqual(maya.qwen4_engine_path("27b", [Path("x.gguf")])["path"], "runtime")
+            maya.qwen4_engine_path("35b-a3b", [Path("x.gguf")])
+        self.assertIn("does not run x.gguf on its compiled path: dims", f.call_args[0][0])
 
     def test_pack_gets_the_template(self):
         with tempfile.TemporaryDirectory() as t:
@@ -1177,7 +1033,6 @@ class Metal(unittest.TestCase):
             a = cfg["args"]
             self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn-qwen4")
             self.assertEqual(builds[0].args[3], maya.QFN_QWEN4_TARGET)
-            self.assertTrue(paths[0].kwargs.get("compiled"))
             self.assertEqual(packs[0].args[2], [s1, s2])
             self.assertEqual(a[a.index("--pack") + 1], str(t / "pack"))
             self.assertEqual(a[a.index("--native") + 1], str(s1))

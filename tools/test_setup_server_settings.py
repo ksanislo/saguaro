@@ -21,7 +21,7 @@ class InheritServerSettings(unittest.TestCase):
         for ctx in (patch.object(maya, "ROOT", self.root), patch.object(maya, "ok")):
             ctx.start()
             self.addCleanup(ctx.stop)
-        self.a = SimpleNamespace(port=None, host=None, api_key=None)
+        self.a = SimpleNamespace(port=None, host=None, api_key=None, allow=None, idle_unload=None)
 
     def put(self, name, cfg, age=0):
         p = self.root / name
@@ -78,6 +78,48 @@ class InheritServerSettings(unittest.TestCase):
     def test_first_install_changes_nothing(self):
         cfg = self.setup_writes("saguaro-new.json", {"port": 8080, "reasoning_effort": "high"})
         self.assertEqual(cfg, {"port": 8080, "reasoning_effort": "high"})
+
+    def test_allow_and_idle_unload_flags_are_written_and_kept(self):
+        """--allow / --idle-unload: written into the config, kept by a setup again without them."""
+        self.a.allow, self.a.idle_unload = "192.168.40.0/22, 10.8.0.0/24", 600.0
+        cfg = self.setup_writes("saguaro-q.json", {"port": 8080})
+        self.assertEqual((cfg["allow"], cfg["idle_unload_s"]), (["192.168.40.0/22", "10.8.0.0/24"], 600))
+        self.a.allow = self.a.idle_unload = None
+        cfg = self.setup_writes("saguaro-q.json", {"port": 8080})       # (a setup again, no flags: kept)
+        self.assertEqual((cfg["allow"], cfg["idle_unload_s"]), (["192.168.40.0/22", "10.8.0.0/24"], 600))
+        self.a.allow, self.a.idle_unload = "", 0.0                        # (every client again; never unload)
+        cfg = self.setup_writes("saguaro-q.json", {"port": 8080})
+        self.assertNotIn("allow", cfg)
+        self.assertEqual(cfg["idle_unload_s"], 0)
+
+    def test_flags_win_over_the_kept_settings(self):
+        self.put("saguaro-q.json", {"allow": ["10.0.0.0/8"], "idle_unload_s": 300}, 100)
+        self.a.idle_unload = 1.5
+        cfg = self.setup_writes("saguaro-q.json", {"port": 8080})
+        self.assertEqual((cfg["allow"], cfg["idle_unload_s"]), (["10.0.0.0/8"], 1.5))
+
+    def test_a_start_writes_them_too(self):
+        p = self.put("saguaro-q.json", {"port": 8080, "idle_unload_s": 300})
+        self.a.allow, self.a.idle_unload = "192.168.40.7", None
+        self.assertEqual(maya.apply_server_flags(self.a, p), ["allow"])
+        self.assertEqual(maya.read_json(p), {"port": 8080, "idle_unload_s": 300, "allow": ["192.168.40.7"]})
+        self.assertEqual(maya.apply_server_flags(self.a, p), [])           # (the same again: nothing to write)
+
+    def test_bad_values_stop_with_the_reason(self):
+        p = self.put("saguaro-q.json", {"port": 8080})
+        for allow, idle, said in (("192.168.40.0/33", None, "is not a network"), (None, -1.0, "below 0")):
+            self.a.allow, self.a.idle_unload = allow, idle
+            with patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
+                maya.apply_server_flags(self.a, p)
+            self.assertIn(said, f.call_args[0][0])
+        self.assertEqual(maya.read_json(p), {"port": 8080})
+
+    def test_the_options_are_in_the_help(self):
+        import subprocess
+        r = subprocess.run([sys.executable, str(Path(maya.__file__)), "--help"], capture_output=True, text=True,
+                           timeout=120, env={**os.environ, "CUDA_VISIBLE_DEVICES": ""})
+        self.assertIn("--allow CIDR[,CIDR]", r.stdout)
+        self.assertIn("--idle-unload SECONDS", r.stdout)
 
     def test_a_failed_setup_returns_none(self):
         with patch.object(maya, "_set_up", return_value=None):

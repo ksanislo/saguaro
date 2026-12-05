@@ -5837,7 +5837,9 @@ def server_command(cfg_path: Path, a) -> tuple:
 
 def start(cfg_path: Path, a) -> int:
     """Saguaro's server for an installed config: on a screen of its own in a terminal (tools/setup_tui.py: its
-    dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints."""
+    dashboard - the Monitor's numbers from the engine - and its log), else in the terminal as it prints.  --allow /
+    --idle-unload given with a start are written into the config first (kept, as a setup keeps them)."""
+    apply_server_flags(a, cfg_path)
     if setup_screen(a, asks=False):
         import setup_tui
         rc = setup_tui.run(lambda: serve_on_screen(cfg_path, a), maya_version(), None, ME, steps=False)
@@ -5984,8 +5986,8 @@ REPORT_LINES = re.compile(r"glm fast:|glm prefill: (?:CUDA|HIP)|glm split|glm st
                           # line (the only place its sustained tok/s appears) and the serve/batch prompt lines
                           r"^PP \d+ \d+ .*\bnew_read=|^RDONE rid=|^VRAM dev=|"
                           r"^STAT tok_s=|^saguaro serve: prompt chunk|^saguaro batch: |"
-                          # Qwen4's (q36 and the Mac engine): where the model went, and each turn's read / write speeds
-                          r"^saguaro q36: (?!KV CHECK)|^saguaro-qwen4-metal: Metal working set|"
+                          # Qwen4's Mac engine: where the model went, and each turn's read / write speeds
+                          r"^saguaro-qwen4-metal: Metal working set|"
                           r"^saguaro serve: session \d+: (?:prompt \d+ tokens = |answer paused|prompt read paused)",
                           re.I)
 STAT_DECODE = re.compile(r"glm stat: decode ([\d.]+) ms/tok")
@@ -6727,12 +6729,60 @@ def inherit_server_settings(a, cfg_path: Path, before: dict) -> list:
     return took
 
 
+def server_flag_settings(a) -> dict:
+    """--allow / --idle-unload as the config's "allow" / "idle_unload_s" ({key: value}; None = remove the key).  A
+    network that is not one stops here with the reason (serve/server.py's parse_allow reads the key the same way)."""
+    out = {}
+    allow = getattr(a, "allow", None)
+    if allow is not None:
+        import ipaddress
+        nets = [s.strip() for s in allow.split(",") if s.strip()]
+        for n in nets:
+            try:
+                ipaddress.ip_network(n, strict=False)
+            except ValueError:
+                fail(f"--allow: {n!r} is not a network like 192.168.40.0/22 or an address", "--allow CIDR[,CIDR]")
+        out["allow"] = nets or None
+    idle = getattr(a, "idle_unload", None)
+    if idle is not None:
+        if idle < 0:
+            fail(f"--idle-unload: {idle:g} is below 0", "seconds without a request, 0 = never")
+        out["idle_unload_s"] = int(idle) if float(idle).is_integer() else idle
+    return out
+
+
+def apply_server_flags(a, cfg_path: Path) -> list:
+    """--allow / --idle-unload written into the config (a setup again keeps them: SERVER_KEYS).  -> the keys changed."""
+    want = server_flag_settings(a)
+    cfg = read_json(cfg_path) if want else None
+    if not cfg:
+        return []
+    changed = [k for k, v in want.items() if cfg.get(k) != v]
+    if not changed:
+        return []
+    for k in changed:
+        if want[k] is None:
+            cfg.pop(k, None)
+        else:
+            cfg[k] = want[k]
+    cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    for k in changed:
+        v = want[k]
+        ok(("client networks: every client" if v is None else "client networks: " + ", ".join(v)) + " (--allow)"
+           if k == "allow" else
+           ("idle unload: never" if not v else f"idle unload: the model unloads after {v:g} s without a request") +
+           " (--idle-unload)")
+    return changed
+
+
 def set_up(a, prev: dict) -> Path | None:
-    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings)."""
+    """The setup (_set_up), then the install's server settings onto the config it wrote (inherit_server_settings) and
+    the ones given now (apply_server_flags)."""
     before = {str(p): read_json(p) for p in configs()}
     cfg_path = _set_up(a, prev)
     if cfg_path is not None:
         inherit_server_settings(a, cfg_path, before)
+        apply_server_flags(a, cfg_path)
     return cfg_path
 
 
@@ -10076,45 +10126,22 @@ def pci_numa(g: dict) -> int | None:
     return n if n >= 0 else None
 
 
-def qwen4_engine_path(m: str, files: list, compiled: bool = False) -> dict:
-    """saguaro-qfn --print-path of the GGUF: the engine's own word on its path (compiled / runtime); a file it refuses
-    stops the setup with its reason; an engine that cannot say falls back to the catalog's path.  compiled
-    (path B): saguaro-qfn-qwen4's word, which must be "compiled"."""
-    info = Q4F.print_path(qfn_qwen4_exe() if compiled else qfn_exe(), files[0])
-    if compiled and info.get("path") != "compiled":
+def qwen4_engine_path(m: str, files: list) -> dict:
+    """saguaro-qfn-qwen4 --print-path of the GGUF: the engine's own word on its path, which must be "compiled"; else
+    the setup stops with its reason."""
+    info = Q4F.print_path(qfn_qwen4_exe(), files[0])
+    if info.get("path") != "compiled":
         fail(f"saguaro-qfn-qwen4 does not run {files[0].name} on its compiled path: "
              f"{info.get('reason') or info.get('path') or 'no reason given'}",
              "tell us the file's dims (--print-path prints them)")
-    if info.get("path") == "refused":
-        fail(f"saguaro-qfn refuses {files[0].name}: {info.get('reason') or 'no reason given'}",
-             "another quant or model - or tell us the file's dims (saguaro-qfn --print-path prints them)")
-    if info.get("path") not in ("compiled", "runtime"):
-        info = {**info, "path": Q4F.path_of(m)}
-        warn(f"{info.get('reason') or 'the engine did not name its path'} - the catalog's: {info['path']}")
-    ok(f"engine path: {info['path']}" + (f" ({info['row']})" if info.get("row") else ""))
+    ok("engine path: compiled" + (f" ({info['row']})" if info.get("row") else ""))
     return info
 
 
-QWEN4_VISION_CPU_TOKENS = 576                     # (a picture on the CPU reader: at most 24 x 24 cells, mmproj's 768 px)
 QWEN4_VISION_GPU_TOKENS = 1024
 
 
-def qwen4_vision_block(vexe: Path, mmproj: Path, files: list, pc: dict, cards: list) -> dict:
-    """The config's "vision" entry for a runtime-path Qwen4: the picture reader (vision-qfn) with the model's mmproj and
-    its first shard (vocabulary only).  The runtime driver lends no VRAM (no VLEND / --vram-elastic), so the reader is
-    resident: on a spare NVIDIA card the engine does not use ("cuda_device", the GPU reader), else on the CPU - the
-    engine's card keeps every byte for experts."""
-    used = {g["index"] for g in cards}
-    spare = [g for g in pc.get("gpus") or [] if g["index"] not in used]
-    # "no_pad_resize": the reader's --no-pad-resize - pictures stretched to the smart_resize size as the HF processor does
-    if pc.get("backend") != "hip" and spare:
-        return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
-                "cuda_device": spare[0]["index"], "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True}
-    return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": False,
-            "max_tokens": QWEN4_VISION_CPU_TOKENS, "no_pad_resize": True}
-
-
-def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None, path: str) -> Path | None:
+def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None) -> Path | None:
     """Step 8: the picture reader for a Qwen4 whose mmproj is here (the setup downloads it only while pictures are on):
     vision-qfn, built like QFN's; None (said why) when pictures stay off - --no-vision, no mmproj, or a reader that
     did not compile."""
@@ -10126,17 +10153,6 @@ def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None,
         warn("the picture tower (mmproj-F16.gguf) is not here: the model reads text only")
         return None
     return qfn_vision_reader(a, pc, meta, llama)
-
-
-def qwen4_context_line(ctx: int, rec: int, runtime: bool) -> str:
-    """The setup's context line: the size and, on the runtime path, how its K/V is kept - int8, grown as a
-    conversation fills, past RUNTIME_KV_RESIDENT cells the older ones in pinned RAM."""
-    line = f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else "")
-    if runtime:
-        line += (" (int8 K/V, grown as a conversation fills" +
-                 (f"; the newest {context_label(Q4F.RUNTIME_KV_RESIDENT)} in VRAM, the older in RAM)" if Q4F.spills(ctx)
-                  else ")"))
-    return line
 
 
 def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
@@ -10161,26 +10177,20 @@ def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
 
 
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
-                       d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
-                       mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None,
-                       drafter: Path | None = None) -> Path:
-    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
-    compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
-    GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
-    best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
-    computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
-    Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).
-    exe: the engine (default saguaro-qfn; saguaro-qfn-qwen4 for a model with a compiled build).
-    drafter: the compiled path's MTP source, --mtp <GGUF> (the file holding blk.40; QFN's drafter is built from it at load,
+                       d: Path, prev: dict, mmproj: Path | None = None, vexe: Path | None = None,
+                       exe: Path | None = None, drafter: Path | None = None) -> Path:
+    """saguaro-qwen4-<model>-<quant>[-hip].json and its start script: QFN's engine compiled for the model's sizes
+    (saguaro-qfn-qwen4) - QFN's pack, args and tuning keys, a layer split.  Pictures (vexe: the reader, mmproj here):
+    the elastic reader, as Qwen3.8-Flash-Next's.
+    drafter: the MTP source, --mtp <GGUF> (the file holding blk.40; QFN's drafter is built from it at load,
     its draft head over the first 65536 token ids)."""
     step(9, "the configuration and the start script")
-    exe = exe or qfn_exe()
+    exe = exe or qfn_qwen4_exe()
     port = a.port or 8080
     hip = pc.get("backend") == "hip"
     e = Q4F.model(m)
     dense = e["kind"] != "moe"
-    path = (info or {}).get("path") or Q4F.path_of(m)
-    rt = path == "runtime"
+    path = "compiled"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     var = install_state(d, old)
@@ -10189,119 +10199,72 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     one = Q4F.max_cards(m, path) == 1
     cards = pc["gpus"][:1] if one and named else Q4F.best_cards(pc["gpus"], 1) if one else \
         pc["gpus"][:Q4F.max_cards(m, path)]
-    if rt and dense and len(cards) > 1:
-        peers = Q4F.peer_group(cards, pci_numa)        # (one socket pair: the split's peer copies work there)
-        if Q4F.has_ple(info or {}):                    # (the engine refuses a dense file with PLE under a split)
-            peers = peers[:1]
-        cards = peers
-    elif rt and not dense and len(cards) > 1:
-        # (--gpus as given; else the fewest cards that hold every expert, the best card first: it embeds)
-        cards = Q4F.best_cards(cards, len(cards)) if named else \
-            Q4F.moe_cards(m, q, cards, pci_numa, ctx, path=path)
     if len(cards) < len(pc["gpus"]):
         if len(cards) == 1:
             g = cards[0]
             ok(f"{e['name']} runs on one GPU: the {g.get('name') or 'GPU'} ({g.get('vram_gb', 0):.0f} GB, GPU "
                f"{g['index']})" + (" - as --gpu named" if named else " - the best of them") +
                f"; the other card{'s stay' if len(pc['gpus']) > 2 else ' stays'} free")
-        elif rt and not dense:
-            ok(Q4F.split_line(m, q, cards, ctx, path=path) + ": " +
-               " + ".join(f"GPU {g['index']}" for g in cards))
         else:
             ok(f"{e['name']} splits across " + " + ".join(f"GPU {g['index']}" for g in cards) +
                " (one peer group: the split's copies go card to card)")
-    elif rt and not dense and len(cards) > 1:
-        ok(Q4F.split_line(m, q, cards, ctx, path=path) + ": " +
-           " + ".join(f"GPU {g['index']}" for g in cards))
-    split = None if rt else Q4F.layer_split(m, cards)
+    split = Q4F.layer_split(m, cards)
     if len(cards) > 1:
         t4_clock_note(cards)
-    split_gpus = len(cards) if rt and len(cards) > 1 else 0
-    cvision, cvram_elastic = None, False               # (the compiled path's pictures, below)
+    cvision, cvram_elastic = None, False
     reserve = getattr(a, "vram_reserve_mib", None)
     if reserve is None:
         reserve = gpu_reserve_mib(cards)
-    if rt:                                             # (the q36 driver: its own flags only)
-        # saved conversations: every turn on disk (var/sessions), a displaced conversation parked in RAM (QFN's names)
-        args = ["--native", str(files[0]), "--max-context", str(ctx), "--session-dir", str(var / "sessions"),
-                "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
-        if Q4F.spills(ctx):   # (the older K/V in pinned RAM, as Qwen3.8-Flash-Next's --kv-resident)
-            args += ["--kv-resident", str(Q4F.RUNTIME_KV_RESIDENT)]
-        if split_gpus:
-            args += ["--split-gpus", str(split_gpus)]
-        amd = pc.get("backend") == "hip"     # 1.2.9: Qwen4 MTP drafting hangs on HIP (gfx1201) - off on AMD until fixed
-        # (a MoE split drafts too: the MTP block on its last card, beside the head; a dense split does not)
-        if e.get("drafting") and getattr(a, "drafting", None) != "off" and not (split_gpus and dense) and not amd:
-            # the MTP drafter's own GGUF (a quant without the block), else the block inside the model file (blk.40)
-            if mtp is not None:
-                args += ["--mtp", str(mtp)]
-            elif not qwen4_mtp_separate(m, q):
-                args += ["--mtp", "3"]
-        if vexe is not None and mmproj is not None:    # (pictures: GENI requests let through)
+    args = ["--pack", str(pack), "--native", str(files[0])]
+    if not dense:
+        args += ["--expert-cache", "auto"]
+    # (a native pack needs --spec T >= 2 and a prefill chunk, as Qwen3.8-Flash-Next's config; a split also its
+    #  pipelined reads - QF.plan's split args).  The tuning is Qwen3.8-Flash-Next's live T4 config by class
+    #  (QF.layout_env: generic, split, T4, multi-socket; its --pool-workers and --prompt-cache) - measured on Qwen4
+    #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
+    t4 = QF.sm75_only(cards)
+    cpu = qfn_cpu_info()
+    args += ["--spec", "3", "--spec-min-p", "0.7"]
+    if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
+        args += ["--mtp", str(drafter)]
+    if split:
+        args += ["--trim-stage-weights", "--prefill-pipe",
+                 QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1"]
+    args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
+             "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
+             "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+    if t4:
+        args += QF.QUANT_ARGS.get(q, [])
+    workers = QF.pool_workers(cpu)
+    if workers:
+        args += ["--pool-workers", str(workers)]
+    profile = qwen4_compiled_profile(pack, var)
+    if profile is not None:
+        args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
+    env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1",
+           **QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
+           **(old.get("env") or {}), **parse_env(a.env)}
+    par = getattr(a, "parallel", None) or old.get("parallel")
+    if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
+        where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
+                        backend=pc.get("backend") or "cuda", ctx=ctx, path=path).get("where")
+        par = Q4F.default_parallel(where, mem_gb()[0], dense) if len(cards) > 1 else 1
+    # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
+    # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
+    if vexe is not None and mmproj is not None:
+        # (no_pad_resize: Qwen4's pictures stretched to the smart_resize size, as the HF processor does)
+        cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION,
+                   "no_pad_resize": True}
+        if par < 2 and (hip or len(cards) > 1):
+            warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
+                 "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
+                 "one has neither: the model reads text only (--parallel 2 brings the pictures back)")
+            cvision = None
+        elif par < 2:
+            cvram_elastic = True
+            cvision["elastic_mib"] = QFN_VISION["elastic_mib"] + max(512, min(reserve, 1024))
+        if cvision is not None:
             args.append("--vision")
-        env = {"SAGUARO_NO_LARGEPAGES": "1", **(old.get("env") or {}), **parse_env(a.env)}
-        if split_gpus and "--mtp" in args and "SAGUARO_Q36_MTP_BATCH_MAX" not in parse_env(a.env):
-            env["SAGUARO_Q36_MTP_BATCH_MAX"] = "0"   # (split: drafting alone only - in a batch it breaks even on 4 T4, 1.2.11)
-        par = getattr(a, "parallel", None) or old.get("parallel")
-        if not par:   # (not told: by where the experts sit and the RAM - Q4F.default_parallel)
-            ram_total = mem_gb()[0]
-            where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], ram_total, backend=pc.get("backend") or "cuda",
-                            ctx=ctx, path="runtime").get("where")
-            par = Q4F.default_parallel(where, ram_total, dense)
-        if split_gpus and dense and par > 1:
-            warn(f"answers at once: 1 - a dense split across {split_gpus} GPUs runs one conversation at a time")
-            par = 1
-    else:
-        args = ["--pack", str(pack), "--native", str(files[0])]
-        if not dense:
-            args += ["--expert-cache", "auto"]
-        # (a native pack needs --spec T >= 2 and a prefill chunk, as Qwen3.8-Flash-Next's config; a split also its
-        #  pipelined reads - QF.plan's split args).  The tuning is Qwen3.8-Flash-Next's live T4 config by class
-        #  (QF.layout_env: generic, split, T4, multi-socket; its --pool-workers and --prompt-cache) - measured on Qwen4
-        #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
-        t4 = QF.sm75_only(cards)
-        cpu = qfn_cpu_info()
-        args += ["--spec", "3", "--spec-min-p", "0.7"]
-        if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
-            args += ["--mtp", str(drafter)]
-        if split:
-            args += ["--trim-stage-weights", "--prefill-pipe",
-                     QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1"]
-        args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
-                 "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
-                 "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
-        if t4:
-            args += QF.QUANT_ARGS.get(q, [])
-        workers = QF.pool_workers(cpu)
-        if workers:
-            args += ["--pool-workers", str(workers)]
-        profile = qwen4_compiled_profile(pack, var)
-        if profile is not None:
-            args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
-        env = {"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1",
-               **QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
-               **(old.get("env") or {}), **parse_env(a.env)}
-        par = getattr(a, "parallel", None) or old.get("parallel")
-        if not par:   # (every expert in VRAM batches well: the runtime path's rule, Q4F.default_parallel)
-            where = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
-                            backend=pc.get("backend") or "cuda", ctx=ctx, path=path).get("where")
-            par = Q4F.default_parallel(where, mem_gb()[0], dense) if len(cards) > 1 else 1
-        # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
-        # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
-        if vexe is not None and mmproj is not None:
-            # (no_pad_resize: Qwen4's pictures stretched to the smart_resize size, as the runtime path's reader)
-            cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION,
-                       "no_pad_resize": True}
-            if par < 2 and (hip or len(cards) > 1):
-                warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
-                     "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
-                     "one has neither: the model reads text only (--parallel 2 brings the pictures back)")
-                cvision = None
-            elif par < 2:
-                cvram_elastic = True
-                cvision["elastic_mib"] = QFN_VISION["elastic_mib"] + max(512, min(reserve, 1024))
-            if cvision is not None:
-                args.append("--vision")
     inst = {"family": "qfn", "engine": Q.QFN_ENGINE, "qwen4_model": m, "qwen4_quant": q}
     sampling, effort = Q.model_defaults({"installer": inst})
     cfg = {"exe": str(exe), "args": args, "env": env, "cwd": str(ROOT / "engines" / "qfn"),
@@ -10326,16 +10289,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
             cfg["vram_elastic"] = True
         ok(f"pictures: ON - {Path(cvision['exe']).name} with {mmproj.name}; it starts when the first picture arrives, "
            f"on {cvision['elastic_mib']} MiB the engine lends it" + (" (--vram-elastic)" if cvram_elastic else ""))
-    if rt and vexe is not None and mmproj is not None:
-        cfg["vision"] = qwen4_vision_block(vexe, mmproj, files, pc, cards)
-        v = cfg["vision"]
-        ok(f"pictures: ON - {Path(v['exe']).name} with {mmproj.name}, resident " +
-           (f"on GPU {v['cuda_device']} (the engine's card keeps its VRAM)" if v.get("gpu") else
-            f"on the CPU (up to {v['max_tokens']} picture tokens; the engine's card keeps its VRAM)"))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
                         **({"qwen4_engine": QFN_QWEN4_TARGET} if exe == qfn_qwen4_exe() else {}),
-                        **({"mtp_file": str(mtp)} if mtp is not None else {}),
                         **({"drafter": str(drafter)} if drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
@@ -10351,15 +10307,15 @@ QWEN4_COMPILED_MODELS = ("35b-a3b",)              # (path B: the models saguaro-
 
 def qwen4_compiled_wanted(pc: dict, m: str) -> bool:
     """Qwen4-35B-A3B runs on QFN's own engine compiled for its sizes (saguaro-qfn-qwen4) on every card saguaro-qfn runs
-    on (NVIDIA, AMD) and on a Mac (QFN's Metal engine built the same way).  A model without a compiled build keeps the
-    runtime driver."""
+    on (NVIDIA, AMD) and on a Mac (QFN's Metal engine built the same way).  False (said why): the setup stops - no
+    other engine runs Qwen4 since 1.3.0."""
     be = pc.get("backend") or "cuda"
     why = ("it is built for NVIDIA, AMD and the Mac only" if be not in ("cuda", "hip", "metal") else
            f"{Q4F.model(m)['name']} has no compiled build" if m not in QWEN4_COMPILED_MODELS else
            f"saguaro-qfn needs sm_{QF.MIN_CC} or newer on every card"
            if be == "cuda" and any(QF._cc(g) < QF.MIN_CC for g in pc["gpus"]) else None)
     if why:
-        say(f"QFN's compiled Qwen4 engine: {why} - the runtime driver runs it")
+        say(f"QFN's compiled Qwen4 engine: {why}")
         return False
     ok("QFN's compiled engine for Qwen4 (saguaro-qfn-qwen4)")
     return True
@@ -10392,63 +10348,47 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok("pictures: " + ("off (--no-vision)" if getattr(a, "no_vision", False) else
                        "on (the picture tower, mmproj-F16, is downloaded with the model)" if e.get("pictures") else
                        "not for this model yet") +
-       ("; drafting: off on AMD for now (it comes in the next release)" if pc.get("backend") == "hip" else
-        "; drafting with the MTP block" if e.get("drafting") and getattr(a, "drafting", None) != "off" else ""))
+       ("; drafting with the MTP block" if e.get("drafting") and getattr(a, "drafting", None) != "off" else ""))
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     cat = Q4F.catalog()
-    # (the runtime driver: the largest of 262144 / 524288 / 1048576 whose int8 K/V the best card and the RAM serve - the
-    # newest 32768 cells in VRAM, the rest spilled to pinned RAM - grown as a conversation fills; judged on the best card
-    # alone, before the MoE's cards are picked for that context)
-    compiled = qwen4_compiled_wanted(pc, m)            # (the compiled path's context)
-    if not compiled:
+    if not qwen4_compiled_wanted(pc, m):
         fail(f"{Q4F.model(m)['name']} has no compiled build for this PC's cards (saguaro-qfn-qwen4)",
              "Qwen4-35B-A3B on NVIDIA (Pascal or newer), AMD or a Mac")
-    rt_path = Q4F.runtime(m, "compiled" if compiled else None)
-    ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], 1 if rt_path and e.get("kind") == "moe" else Q4F.max_cards(m))]
-    rec = Q4F.default_context(m, ctx_cards, path="compiled" if compiled else None, quant=q, ram_gb=ram)
+    ctx_cards = [g["vram_gb"] for g in Q4F.best_cards(pc["gpus"], Q4F.max_cards(m))]
+    rec = Q4F.default_context(m, ctx_cards, path="compiled", quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
-    ok(qwen4_context_line(ctx, rec, rt_path))
+    ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
     models = models_folder(a, inst)
     d = models / e["name"]
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
-    target = QFN_QWEN4_TARGET if compiled else QFN_TARGET
-    meta = build_step(a, pc, llama, target)            # 4
-    if not exe_for_target(target).exists():
-        fail(f"the engine was not built ({exe_for_target(target)})", "the reason is in the build's messages above" +
-             "")
+    meta = build_step(a, pc, llama, QFN_QWEN4_TARGET)  # 4
+    exe = exe_for_target(QFN_QWEN4_TARGET)
+    if not exe.exists():
+        fail(f"the engine was not built ({exe})", "the reason is in the build's messages above")
     step(5, f"the model ({Q.shown('qwen4', f'{m}-{q}')})")   # 5
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    mtp = mmproj = None
-    if Q4F.published(m) and qwen4_mtp_separate(m, q) and getattr(a, "drafting", None) != "off" and not compiled:   # 7
-        step(7, "the MTP drafter")
-        got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
-                             need=False)
-        mtp = got[0] if got else None
+    mmproj = None
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
         got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
-    info = qwen4_engine_path(m, files, compiled)       # (the engine's word: pack or no pack)
-    if info["path"] == "runtime":
-        ok("the engine's runtime path (the q36 driver): no pack to build" +
-           (", one GPU (its other experts on the CPU)" if e["kind"] == "moe" else ""))
-    pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
-            qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q))   # 6
-    vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
+    qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
+    pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
+    vexe = qwen4_vision_step(a, pc, meta, llama, mmproj) if e.get("pictures") else None   # 8
     drafter = None
-    if info["path"] == "compiled" and e.get("drafting") and getattr(a, "drafting", None) != "off":
-        # (path B: QFN's drafter from the model's own MTP block, built at load - --mtp <GGUF>: the shard holding blk.40,
-        #  or the MTP GGUF of a quant without the block)
+    if e.get("drafting") and getattr(a, "drafting", None) != "off":
+        # (QFN's drafter from the model's own MTP block, built at load - --mtp <GGUF>: the shard holding blk.40, or the
+        #  MTP GGUF of a quant without the block; every backend drafts)
         drafter = files[0]
         if qwen4_mtp_separate(m, q):
             got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                                  need=False)
             drafter = got[0] if got else None
-    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
-                              mmproj=mmproj, vexe=vexe, exe=exe_for_target(target), drafter=drafter)   # 9
+    return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
+                              exe=exe, drafter=drafter)   # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on a Mac
@@ -10794,7 +10734,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    qwen4_engine_path(m, files, compiled=True)         # (the engine's own word: "compiled", or the setup stops)
+    qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
@@ -13042,6 +12982,13 @@ def main() -> int:
     ap.add_argument("--host", help="where the server listens: 127.0.0.1 = this machine only (default), 0.0.0.0 = also "
                                    "other devices on your network (set --api-key too)")
     ap.add_argument("--api-key", help="require this key from API clients and the dashboard")
+    ap.add_argument("--allow", metavar="CIDR[,CIDR]",
+                    help="answer only clients in these networks, e.g. 192.168.40.0/22 (this PC is always let in); "
+                         "kept in the config (\"allow\"), a setup again keeps it; --allow '' answers every client again")
+    ap.add_argument("--idle-unload", type=float, metavar="SECONDS",
+                    help="unload the model after this many seconds without a request, giving its GPU memory back "
+                         "(e.g. 600 on a gaming PC; the next request loads it again; 0 = never, the default); kept in "
+                         "the config (\"idle_unload_s\"), a setup again keeps it")
     ap.add_argument("--env", action="append", default=[], metavar="KEY=VALUE",
                     help="an engine setting kept in the config, e.g. SAGUARO_GLM_RAM_HEADROOM_GB=4 (docs/SETTINGS.md)")
     ap.add_argument("--nvcc", help="the CUDA toolkit's nvcc to build with (default: the newest that fits your GPUs)")
