@@ -21,6 +21,7 @@
 #include "glm_fast_state.hpp"
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 
@@ -2017,21 +2018,15 @@ bool Glm5Model::decode_dflash(maya::kernels::SamplerParams& sp, int64_t max_new,
         ++rounds;
         drafted += T - 1;
         accepted += acc;
-        bool more = true;
-        int kept = 0;   // drafts emitted
-        for (; kept < acc; ++kept) {
-            sp.counter += 1;
-            ++produced;
-            // (the kept draft, through forced() as every emitted token: --spec-follow's continuation moves on and
-            //  counts the model's own pick here)
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
-                ++kept;
-                break;
-            }
-        }
-        const int keep = 1 + kept;
-        const int y2 = forced(out[(size_t) keep - 1]);
+        // (each kept draft goes through forced() as every emitted token: --spec-follow's continuation moves on and
+        //  counts the model's own pick here; upstream #1475: a stop, pause or max_new inside the window commits only
+        //  the rows up to the last emitted token, so the saved state stays the decoded one)
+        const auto vc = commit_verify_window_tokens(
+            acc, out.data(), max_new, sp.counter, produced, last_tok_, force_tok_,
+            [this](int32_t s) { return forced(s); }, emit);
+        const bool more = vc.more;
+        const int keep = vc.keep;
+        const int y2 = vc.y2;
         if (pipe && more && ahead_on) {   // the next round's injection and draft (see ahead)
             const int64_t N2 = N + keep;
             const int room2 = (int) std::min<int64_t>(n_max, max_ctx_ - N2 - 1);
