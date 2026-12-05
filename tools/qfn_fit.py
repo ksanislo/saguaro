@@ -71,9 +71,16 @@ T4_LOW_GB, T4_HIGH_GB = 14.0, 17.0                    # a "16 GB" card as the dr
 SM75 = 75                                             # compute capability 7.5 (Tesla T4, Quadro RTX 3000)
 # the live 4x Tesla T4 configs' splits (./ref/Qwen3.8-Flash-Next-*.json): first layer of GPU 2, 3 and 4
 MEASURED_SPLITS = {"ud-q4_k_xl": "11,24,36", "q8_0": "10,22,35"}
-# ... and their pipeline rates (--prefill-pipe: this PC's b/a in tokens, its --calibrate measures it; 1 only evens
-# out the stages' chunk counts, which is what an unmeasured PC gets)
+# ... and their pipeline rates (--prefill-pipe: this PC's b/a in tokens; since 1.3.2 the setup writes `auto:<rate>` -
+# the engine measures its own and this only seeds it; an unmeasured PC gets plain `auto`, seeded by 1)
 MEASURED_PREFILL_PIPE = {"ud-q4_k_xl": "1536", "q8_0": "6144"}
+
+
+def pipe_arg(seed: str = "1") -> str:
+    """--prefill-pipe for a layer split: `auto` - the engine measures this PC's b/a from the prompts it reads (each
+    stage's chunk times) and saves it beside the expert profile; `seed` (a measured rate, else 1: today's chunks
+    evened out) plans until it has."""
+    return "auto" if seed in ("", "1") else f"auto:{seed}"
 # the live configs' T4 tuning env (SAGUARO_SM75_*, KQL, BF16_TC*, MMQ_*): write it only where every chosen card is
 # compute capability 7.5 - it is what makes a 4 x T4 box's cards fast, and untested elsewhere.  Since K1 the exact
 # members (SM75_PERF, SM75_STACK, SM75_Q8G, KQL, ARGMAX_ROWS_SM70, GDN_KEYHEAD) are also the ENGINE's own sm_75
@@ -495,7 +502,7 @@ def plan(cards: list, ram_gb: float, quant: str = "ud-q4_k_xl", cpu: dict | None
     # belongs to THAT layout (a computed split that happened to hit the same bounds on other cards gets "1")
     live = bool(split) and n == 4 and t4 and split in set(MEASURED_SPLITS.values())
     args = ([] if n <= 1 else
-            ["--trim-stage-weights", "--prefill-pipe", MEASURED_PREFILL_PIPE.get(quant, "1") if live else "1"])
+            ["--trim-stage-weights", "--prefill-pipe", pipe_arg(MEASURED_PREFILL_PIPE.get(quant, "1") if live else "1")])
     if why is None:
         args += GENERIC_ARGS
         if t4:                                         # (the per-quant args come from the live T4 boxes too)

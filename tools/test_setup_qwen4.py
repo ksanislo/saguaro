@@ -558,7 +558,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["layer_split"], "22")                      # (2 x 24 GB: layers 0-21 on GPU 0)
         self.assertEqual(cfg["layer_split"], F.layer_split("35b-a3b", cards))
         self.assertIn("--trim-stage-weights", a)
-        self.assertEqual(a[a.index("--prefill-pipe") + 1], "1")         # (the measured pipe is 4 T4's only)
+        self.assertEqual(a[a.index("--prefill-pipe") + 1], "auto")      # (measured by the engine; 4 T4 seed theirs)
         for k, v in {**maya.QF.SPLIT_ENV, **maya.QF.PASCAL_ENV}.items():
             self.assertEqual(env.get(k), v, k)
 
@@ -717,7 +717,7 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
         _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         if cfg4.get("layer_split"):
-            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "1536")   # (4 T4: the measured pipe)
+            self.assertEqual(cfg4["args"][cfg4["args"].index("--prefill-pipe") + 1], "auto:1536")   # (4 T4: the measured pipe seeds auto)
             self.assertEqual(cfg4["parallel"], 8 if maya.mem_gb()[0] >= 192 else cfg4["parallel"])
             e4, a4 = cfg4["env"], cfg4["args"]
             # (the measured pb1 arm: QF's T4 / split / quant keys, --prompt-cache 64, the multi-socket pool + NUMA keys)
