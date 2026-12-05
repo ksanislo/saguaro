@@ -33,6 +33,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   skips the gate the way `plan_batch` already fast-lists it, and the stall line ends with
   `waiting on <the primitive> for <N> ms`. The card that stalled at 427 MiB free still points at its parked GPU
   waits (#2065/#267) - the named waits are what says so next time.
+- **Qwen3.8: decode copies the next layers' likely experts over the idle link (opt-in, off by default):**
+  `SAGUARO_QFN_PREFETCH=1` (engine; needs an `--expert-profile` start for the heat part - without one the guesses
+  ride on the conversation's own recent picks). While the host plans a window's layer L, the conversation's recent
+  picks and the profile's heat name each next layer's experts no cache holds, and the Foresight ring's copy stream
+  moves them to VRAM beside the CPU's work - the layer's own plan still decides who computes each expert, so the
+  token stream is exact with the switch on and off, and a guess that misses just leaves the CPU lane as before.
+  Ring `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1);
+  the INFO line and the engine log's counter rows (guesses, hits, MiB copied/served) prove the run used it. The
+  card test (4x T4, solo / 2 chats / a long read, on vs off) is with the manager; Metal ignores the switch.
 
 ### Saguaro 1.3.2 (2026-12-05)
 

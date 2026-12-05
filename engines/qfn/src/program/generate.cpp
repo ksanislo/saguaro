@@ -54,6 +54,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
+#include "strata/core/qfn_prefetch.hpp"
 #include "strata/core/pinned.hpp"
 #include "strata/platform/numa.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -12461,6 +12462,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         drive.d.plan = ver.plan_sink();
         // Foresight swap space (SAGUARO_FS_SLOTS; unset = null and nothing changes)
         std::unique_ptr<strata::core::ForesightSwap> fs_swap;
+        // X2 (SAGUARO_QFN_PREFETCH=1): the decode-side guess, riding the swap space as its ring.  Declared with the
+        // ring and destroyed before it; only the dispatch thread reads it, and the serve loops have ended by then.
+        std::unique_ptr<strata::core::QfnPrefetch> pf;
         {
             int main_dev = 0;
             cudaGetDevice(&main_dev);
@@ -12469,6 +12473,33 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::vector<int> card((size_t) g.n_layers, 0);
             for (int64_t l = 0; l < g.n_layers; ++l) card[(size_t) l] = multi_gpu ? stage_of(l) : 0;
             fs_swap.reset(strata::core::foresight_swap_from_env(g.n_layers, g.n_expert, card, devs));
+#ifndef SAGUARO_GPU_METAL   // Metal is untouched: the switch stays unread there, as if the feature did not exist
+            const char* x2e = std::getenv("SAGUARO_QFN_PREFETCH");
+            if (x2e != nullptr && std::atoi(x2e) != 0) {
+                // no SAGUARO_FS_SLOTS ring asked for: the guess brings its own, small (SAGUARO_QFN_PF_RING).  A ring
+                // that was asked for and failed to fit already said so; the guess does not hand the card the same bill twice.
+                const char* fs_slots_e = std::getenv("SAGUARO_FS_SLOTS");
+                if (fs_swap == nullptr && (fs_slots_e == nullptr || std::atoi(fs_slots_e) <= 0))
+                    fs_swap.reset(strata::core::foresight_swap_for_prefetch(g.n_layers, g.n_expert, card, devs));
+                if (fs_swap != nullptr) {
+                    pf = std::make_unique<strata::core::QfnPrefetch>(g.n_layers, g.n_expert);
+                    auto env_i = [](const char* name, int def, int lo, int hi) {
+                        const char* e = std::getenv(name);
+                        return e == nullptr ? def : std::clamp(std::atoi(e), lo, hi);
+                    };
+                    pf->ahead = env_i("SAGUARO_QFN_PF_AHEAD", 1, 1, 4);
+                    pf->max_ask = env_i("SAGUARO_QFN_PF_MAX", 2, 1, 16);
+                    pf->rank = env_i("SAGUARO_QFN_PF_RANK", 6, 1, 64);
+                    pf->recent_win = env_i("SAGUARO_QFN_PF_RECENT", 8, 1, 100000);
+                    pf->log_windows = (uint64_t) env_i("SAGUARO_QFN_PF_LOG", 256, 0, 1 << 28);
+                    pf->set_profile(profile);   // heat; empty without --expert-profile: the guesses ride on recents alone
+                    drive.d.pf = pf.get();
+                    std::printf("INFO qfn_prefetch=1 pf_ring=%d pf_ahead=%d pf_max=%d pf_rank=%d pf_recent=%d\n",
+                                fs_swap->slots, pf->ahead, pf->max_ask, pf->rank, pf->recent_win);
+                    std::fflush(stdout);
+                }
+            }
+#endif
             drive.d.fs = fs_swap.get();
             if (fs_swap && drive.d.lookahead != nullptr) lookahead.set_foresight(fs_swap.get());
             src.set_foresight_swap(fs_swap.get());   // #2134: the exchanges hold the experts whose bytes they move
@@ -25102,6 +25133,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
             }
             if (drive.d.fs) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.fs->report().c_str());
+            if (drive.d.pf != nullptr) std::fprintf(stderr, "saguaro serve: %s\n", drive.d.pf->report().c_str());
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from
                 // (the checkpoints taken while reading it are still good)

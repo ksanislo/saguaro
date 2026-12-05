@@ -425,6 +425,17 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
   add_test(NAME vram_policy_test COMMAND vram_policy_test)
+
+  # X2 (SAGUARO_QFN_PREFETCH): the guess rule (recents, heat, caps, dedup, skip) and the ring's slot-reuse rule
+  # (ring_pick_slot) - host bookkeeping only, no GPU and no CUDA.  std::mutex: the thread library on the strict
+  # toolchains where it still lives outside libc (host_ring_test's lesson; this block runs without a GPU toolkit,
+  # so it finds Threads itself).
+  find_package(Threads REQUIRED)
+  add_executable(qfn_prefetch_test tests/core/qfn_prefetch_test.cpp src/core/qfn_prefetch.cpp)
+  target_include_directories(qfn_prefetch_test PRIVATE include)
+  target_link_libraries(qfn_prefetch_test PRIVATE Threads::Threads)
+  add_test(NAME qfn_prefetch_test COMMAND qfn_prefetch_test)
+  set_tests_properties(qfn_prefetch_test PROPERTIES TIMEOUT 30)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -678,6 +689,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+    src/core/qfn_prefetch.cpp   # X2 (SAGUARO_QFN_PREFETCH): the decode-side guess - host bookkeeping, no device calls
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/mtp_gguf.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
