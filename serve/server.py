@@ -80,7 +80,7 @@ from urllib.parse import parse_qs, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, hy4_vision, logctx, loop_guard, mm3_vision, model_api, model_pull, models, savings, turbo_live  # noqa: E402
+from serve import ds4_vision, gpu_map, hy4_vision, logctx, loop_guard, mm3_vision, model_api, model_pull, models, savings, turbo_live, turn_record  # noqa: E402
 
 ENGINE_VISION = (ds4_vision.Vision, mm3_vision.Vision)   # the engines that run their vision tower themselves
 #                                                          (hy4_vision.Vision is an mm3_vision.Vision)
@@ -3581,6 +3581,18 @@ class RateSampler:
         return d
 
 
+def turn_fact(stat, slot=None, restore_ms=None) -> None:
+    """(a driver's hook) a fact for this request's turn record (serve/turn_record.py): the batch slot it was admitted
+    to, an engine-said K/V staging time (the longest kept).  Bookkeeping only - never fails the request."""
+    try:
+        if slot is not None:
+            stat.slot = int(slot)
+        if restore_ms is not None and float(restore_ms) > (stat.restore_ms or 0):
+            stat.restore_ms = float(restore_ms)
+    except (TypeError, ValueError):
+        pass
+
+
 class RequestStat:
     """One request's live figures: when its first answer token came (None while it reads the prompt) and its
     (time, generated) samples over RATE_WINDOW_S for the live decode rate."""
@@ -3638,6 +3650,9 @@ class RequestStat:
         self.read_cur = None        # its read interval in Service.reads while one runs (closed when the answer starts)
         self.at_engine = False                            # it holds an engine place now (a fair slice lets it go)
         self.engine_t0 = None                             # when the engine took it (the real read time starts here)
+        self.engine_first = None                          # (the turn record's queue_ms: when the engine FIRST took it)
+        self.slot = None                                  # (the turn record: the batch slot it was admitted to, if any)
+        self.restore_ms = None                            # (the turn record: the engine's K/V staging time, if said)
         # who this request is in the Monitor's "Now": a stable id, the client it came from and when it queued
         self.id, self.api, self.queued_at = None, None, None
         self.conv = None                                # the Conversation its opening names (its row in the card)
@@ -3764,6 +3779,8 @@ class Service:
         self._conv_ids = itertools.count(1)
         self.conv_max, self.conv_idle_s = CONV_MAX, CONV_IDLE_S
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
+        self.turns = turn_record.TurnLog()              # the per-turn records, schema 1 (GET /metrics/turns; the
+        #  config's "turn_log" adds the JSONL file) - the interface for a turn's figures, never the log's prose
         # since the server started (the Monitor's totals, issue #35)
         self.totals = {"since": time.time(), "requests": 0, "prompt_tokens": 0, "reused": 0, "output_tokens": 0,
                        "prompt_ms": 0.0, "decode_ms": 0.0,
@@ -5173,6 +5190,8 @@ class Service:
         with self.status_lock:
             self._read_close(stat, now)
             stat.engine_t0 = now
+            if stat.engine_first is None:
+                stat.engine_first = now
             stat.read_book_leg = True                   # (f8: the booking's high-water mark checks the leg's start)
             stat.read_hb = None                         # (round 3 nit, round 4 commit: the previous read's last
             #  beat is not this read's - _read_span_s subtracts read_hb's stage_ms from the span and the
@@ -5194,6 +5213,43 @@ class Service:
             if type(e).__name__ not in getattr(self, "_note_read_errs", set()):
                 self._note_read_errs = getattr(self, "_note_read_errs", set()) | {type(e).__name__}
                 print(f"[saguaro] read-rate bookkeeping failed ({type(e).__name__}: {e}); the request goes on", flush=True)
+
+    def _turn_record(self, stat, ids, n, finish, err, last, read_n, eng_read, end) -> None:
+        """(status_lock held) this turn's record into self.turns (serve/turn_record.py, schema 1): the server's own
+        clocks for the queue, first token and writing; the engine's own figures (its DONE / BDONE / BRA / RDONE) for
+        what it reused, read and drafted.  Bookkeeping only: a fault here is said once and never fails the turn."""
+        try:
+            arrived = stat.queued_at
+            took = stat.engine_first or stat.started
+            first = stat.first_token
+            if eng_read and eng_read[1] > 0:
+                read_ms = eng_read[1]                   # (the engine's own time for this request's read)
+            elif last.get("prompt_ms") is not None:
+                read_ms = last.get("prompt_ms")
+            else:
+                read_ms = turn_record.ms_between(took, first)
+            reused = last.get("reused")
+            if reused is not None:
+                reused = min(max(0, int(reused)), len(ids))
+            if err is not None and finish not in ("error", "cancel", "disconnect"):
+                finish = "error"
+            conv = getattr(stat, "conv", None)
+            self.turns.add(turn_record.record(
+                time=arrived, end=end, source="server", model=self.model,
+                config=str(self.config_path) if getattr(self, "config_path", None) else None,
+                request=stat.id, conversation=getattr(conv, "id", None), slot=stat.slot, api=stat.api,
+                prompt_tokens=len(ids), reused_tokens=reused, read_tokens=read_n, read_ms=read_ms,
+                queue_ms=turn_record.ms_between(arrived, took), restore_ms=stat.restore_ms,
+                first_token_ms=turn_record.ms_between(arrived, first),
+                generated_tokens=n, write_ms=turn_record.ms_between(first, end) if n else None,
+                engine_generated=last.get("generated"), engine_write_ms=last.get("decode_ms"),
+                drafts_offered=last.get("drafts_offered"), drafts_accepted=last.get("drafts_accepted"),
+                finish=finish, error=err))
+        except Exception as e:                          # (never the request's problem)
+            if not getattr(self, "_turn_record_err", False):
+                self._turn_record_err = True
+                print(f"[saguaro] a turn record could not be made ({type(e).__name__}: {e}); the answer goes on",
+                      flush=True)
 
     def _note_hb_safe(self, *a):
         """_note_hb for the drivers' heartbeat hook: a Monitor figure must never fail the request it watches."""
@@ -5217,6 +5273,9 @@ class Service:
         candidate: only the readout itself feeds the peaks.  Nothing counts while it stages (the share is of a
         chunk being READ); while a chunk is being read its passed share counts (P124v2, below)."""
         stat.read_hb = dict(hb, at=time.time())
+        sm = hb.get("stage_ms")
+        if isinstance(sm, (int, float)) and sm > 0 and sm > (stat.restore_ms or 0):
+            stat.restore_ms = float(sm)                 # (the turn record's restore_ms: the longest staging said)
         n = hb.get("done") or 0
         # P124v2 (PLAN-p124v2-read-rate-true): done= counts WHOLE units (chunks - or pieces, when the
         # read pipelines) and never the unit in flight; the line's pass=<i>/<n> counts that unit's layer
@@ -7059,6 +7118,7 @@ class Service:
         # disconnected must not have the PREVIOUS request's decode figures recorded as its own.
         engine_last0 = getattr(self.engine, "last", None)
         counted, my_started, my_first, queued = False, time.time(), None, False
+        turn_err = None                                 # (the turn record's error: what ended the turn, if anything)
         stat = RequestStat()                            # this request's live figures
         stat.spec_off = request_spec_off(sampling)
         stat.turbo = turbo_live.turbo_of(sampling)      # (the Monitor's Turbo badge shows its options)
@@ -7122,6 +7182,7 @@ class Service:
                             self._note_read_safe(st, n, ts, ex, prov, rms)
                         tls.on_read_start = lambda st=stat: self._read_start(st)
                         tls.on_hb = lambda d, st=stat: self._note_hb_safe(st, d)   # (U5 read heartbeat, RHB lines)
+                        tls.on_turn = lambda st=stat, **kw: turn_fact(st, **kw)   # (the turn record: slot, staging)
                         tls.read_leg_base = 0                  # (this request's read counting starts from nothing)
                     self.running.add(stat)
                     self.active += 1
@@ -7551,6 +7612,9 @@ class Service:
         except GeneratorExit:                           # the client disconnected mid-stream
             finish = "disconnect"
             raise
+        except Exception as e:                          # (only noted for the turn record; it propagates unchanged)
+            turn_err = f"{type(e).__name__}: {e}"
+            raise
         finally:
             if emb:
                 Path(emb).unlink(missing_ok=True)
@@ -7612,6 +7676,7 @@ class Service:
                         "turbo": dict(stat.turbo) if stat.turbo else None,
                         "loop_guard": guards[0].summary() if guards and guards[0].events else None}
                     self.history.append(row)
+                    self._turn_record(stat, ids, n, finish, turn_err, last, read_n, eng_read, time.time())
                     t = self.totals
                     # (PLAN-f8: no peak is recorded here - the peaks are the highest per-second samples seen,
                     #  recorded by _sample_rates while the request runs)
@@ -7647,6 +7712,8 @@ class Service:
                                         #  its prompt recorded as the key the next turn continues)
                 elif stat.conv is not None and stat.conv.stat is stat:
                     stat.conv.stat, stat.conv.last_active = None, time.time()   # (it died: free the row, keep its turns)
+                if not counted and turn_err is not None:   # (an error before the engine took it: a record too)
+                    self._turn_record(stat, ids, 0, "error", turn_err, {}, None, None, time.time())
                 if queued:                              # never started (a cancel, an error while waiting): not waiting now
                     self.status["queued"] -= 1
                 if hold[1]:
@@ -9146,6 +9213,12 @@ def make_handler(svc: Service):
                         print("[saguaro] /metrics failed:\n" + traceback.format_exc(), flush=True)
                         raise
                     self._json(200, m)
+                return
+            if path == "/metrics/turns":
+                if self._authorized():
+                    # the per-turn records (serve/turn_record.py, schema 1): ?since=<unix seconds>&limit=<n>
+                    code, body = turn_record.answer(svc.turns, parse_qs(urlsplit(self.path).query))
+                    self._json(code, body)
                 return
             if path == "/metrics/prometheus":
                 if self._authorized():
@@ -11298,6 +11371,9 @@ def _qfn_engine_class():
             start = getattr(self._tls, "on_read_start", None)
             if start is not None:
                 start()                                  # (its BGEN is out: the engine's read starts now, not the slot wait)
+            fact = getattr(self._tls, "on_turn", None)
+            if fact is not None:
+                fact(slot=slot)                          # (the turn record's slot)
             cb = getattr(self._tls, "on_read", None)
             if cb is None:
                 return (yield from super()._admission_wait(slot, cancel, live))
@@ -11367,6 +11443,9 @@ def _qfn_engine_class():
                                 ms = max(0.0, float(kv.get("read_ms") or 0)   # P124v: the read's own READ time:
                                               - float(kv.get("stage_ms") or 0))   #  the staging part is left out
                                 tls.read_leg_base = base + new   # (a later leg of the same request counts from here)
+                                fact = getattr(tls, "on_turn", None)
+                                if fact is not None and kv.get("stage_ms"):
+                                    fact(restore_ms=float(kv["stage_ms"]))   # (the turn record's restore_ms)
                                 cb(base + new, new / (ms / 1000) if ms > 0 and new else None, True, False,
                                    ms if ms > 0 else None)     # (the engine's own read_ms rides along: its clock)
                         except (KeyError, ValueError, IndexError):
@@ -11683,6 +11762,11 @@ def main() -> int:
         raise SystemExit(f"[saguaro] config: {e}")
     if svc.aliases:
         print("[saguaro] model aliases: " + ", ".join(svc.aliases), flush=True)
+    tpath_turns = turn_record.turns_file_path(cfg)      # ("turn_log": true / a path: every turn record appended
+    if tpath_turns is not None:                         #  as one JSON line too; off by default)
+        svc.turns = turn_record.TurnLog(path=tpath_turns)
+        print(f"[saguaro] turn records: also appended to {tpath_turns} (one JSON line a turn, schema "
+              f"{turn_record.SCHEMA})", flush=True)
     svc.loop_guard = loop_guard_setting(cfg)            # (SAGUARO_LOOP_GUARD=0 or "loop_guard": false: off)
     if not svc.loop_guard:
         print("[saguaro] loop guard: off (a request's \"loop_guard\": true turns it on for that request)", flush=True)

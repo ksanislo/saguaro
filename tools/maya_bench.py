@@ -96,6 +96,14 @@ def token_of(line: str, multi: bool):
         return None
 
 
+def _isnum(x) -> bool:
+    try:
+        float(x)
+        return True
+    except ValueError:
+        return False
+
+
 def parse_done(f) -> dict:
     """DONE <produced> <prompt> <prompt ms> <decode ms> <finish> <drafts accepted> <drafted> <reused> ... (every
     engine's serve contract); missing trailing fields read as 0."""
@@ -688,7 +696,10 @@ class Session:
         self.load_s = time.time() - self.t0
 
     def gen(self, ids, n_new):
-        """(DONE fields as a dict, the answer's tokens); raises on ERR."""
+        """(DONE fields as a dict, the answer's tokens); raises on ERR.  self.timing: this request's (sent, first
+        token, DONE) clocks - its turn record's times (bench_turn)."""
+        t_sent = time.time()
+        self.timing = (t_sent, None, None)
         self.p.stdin.write(gen_line(n_new, ids, self.multi))
         self.p.stdin.flush()
         toks = []
@@ -698,6 +709,8 @@ class Session:
                 raise RuntimeError(f"the engine stopped during the benchmark (its log: {self.log_path})")
             t = token_of(line, self.multi)
             if t is not None:
+                if not toks:
+                    self.timing = (t_sent, time.time(), None)
                 toks.append(t)
                 continue
             f = reply_fields(line, self.multi)
@@ -706,6 +719,7 @@ class Session:
                 continue                           #  saguaro-qfn, its STAT speed lines - they go to its stdout)
             if f[0] == "ERR":
                 raise RuntimeError("the engine refused a benchmark request: " + " ".join(f[1:]))
+            self.timing = (t_sent, self.timing[1], time.time())
             return parse_done(f), toks
 
     def close(self) -> float:
@@ -780,6 +794,7 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
     Returns the samples, the greedy tokens of every request (exactness), the several-at-once figures (or None)
     and the wall time of each phase."""
     ph = {}
+    turns = []                                           # (every measured request's turn record: saguaro-bench.json)
     s = Session(*start)
     ph["load"] = s.load_s
     say(f"  {label}loaded in {s.load_s:.0f} s")
@@ -794,6 +809,7 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
             d, tk = s.gen(ids, decode_tokens)
             answers.append(d)
             toks[f"decode {i + 1}"] = tk
+            turns.append(bench_turn(f"decode {i + 1}", d, s.timing, len(tk)))
             say(f"  {label}decode  {decode_speed(d):6.1f} tokens/s  ({d['produced']} tokens)")
         ph["decode"] = time.time() - t
         t = time.time()
@@ -804,18 +820,47 @@ def run_session(start, chats, prompts, warm, label, say, decode_tokens: int = DE
                 reads[n].append(prompt_speed(d))
                 reused += d["reused"]
                 toks[f"prompt {n // 1024}K #{k + 1}"] = tk
+                turns.append(bench_turn(f"prompt {n // 1024}K #{k + 1}", d, s.timing, len(tk)))
                 say(f"  {label}prompt  {reads[n][-1]:6.0f} tokens/s  ({n} tokens)")
         ph["prompts"] = time.time() - t
         if par is not None:
             t = time.time()
-            par_runs = run_parallel(s, par, decode_tokens, cfg_places, say, label)
+            par_runs = run_parallel(s, par, decode_tokens, cfg_places, say, label, turns=turns)
             ph["several"] = time.time() - t
         lines = s.lines
     finally:
         ph["stop"] = s.close()
     lines = lines + s.log_path.read_text(encoding="utf-8", errors="replace").splitlines()
     return {"answers": answers, "reads": reads, "tokens": toks, "phases": ph, "engine_lines": lines,
-            "reused": reused, "parallel": par_runs}
+            "reused": reused, "parallel": par_runs, "turns": turns}
+
+
+def _turn_record():
+    """serve/turn_record.py (the one turn-record schema the server's GET /metrics/turns uses too)."""
+    try:
+        from serve import turn_record
+    except ImportError:
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from serve import turn_record
+    return turn_record
+
+
+def bench_turn(label: str, d: dict, timing, n_tokens: int | None = None, **kw) -> dict:
+    """One measured request as a turn record (schema 1, source "bench"): the engine's DONE figures (parse_done's
+    dict) and the bench's own clocks - timing = (sent, first token, DONE), time.time() seconds, None: not seen."""
+    TR = _turn_record()
+    sent, first, end = (tuple(timing or ()) + (None, None, None))[:3]
+    produced = d.get("produced")
+    offered = d.get("d_off")
+    return TR.record(source="bench", label=label, time=sent, end=end,
+                     prompt_tokens=d.get("prompt"), reused_tokens=d.get("reused"),
+                     read_tokens=max(0, (d.get("prompt") or 0) - (d.get("reused") or 0)) if d.get("prompt") else None,
+                     read_ms=d.get("prompt_ms"), first_token_ms=TR.ms_between(sent, first),
+                     generated_tokens=n_tokens if n_tokens is not None else produced,
+                     write_ms=TR.ms_between(first, end) if first else None,
+                     engine_generated=produced, engine_write_ms=d.get("decode_ms"),
+                     drafts_offered=offered, drafts_accepted=d.get("d_acc") if offered is not None else None,
+                     finish=kw.pop("finish", None) or d.get("finish") or None, **kw)
 
 
 # ------------------------------------------------------------------------------------------------ several at once
@@ -856,7 +901,7 @@ def _par_line(s) -> tuple:
     return line, f
 
 
-def parallel_phase(s, slices, n_new: int) -> tuple:
+def parallel_phase(s, slices, n_new: int, turns: list | None = None) -> tuple:
     """ref/parallel.py's method on the engine's own lines: every request written before the first answer is read
     (all sent together), then read until every one of them has ended: its DONE / BDONE, an answer ending at its
     admission (BADM <slot> 0), or a slot the engine says died (BRE <slot> <why> - "no RAM is left" - the
@@ -867,7 +912,8 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
     waiting included, or its "failed:" line).  The two several-conversation protocols: rid (READY multi=<n>:
     GEN rid=<id> in, T / DONE <rid> out) and QFN's slots (INFO batch_slots=<n>: BGEN <slot> in, BT / BDONE
     <slot> out, the answer that ends at its admission named by that admission's control DONE and BADM
-    <slot> 0).  One request alone goes on the plain GEN line every engine knows."""
+    <slot> 0).  One request alone goes on the plain GEN line every engine knows.  `turns`: a list each request's
+    turn record (bench_turn, label "parallel <n> #<i>") is appended to."""
     n = len(slices)
     ids_of = lambda ids: ",".join(map(str, ids))                        # noqa: E731
     slots = bool(s.batch) and n > 1                                     # QFN: one request per batch slot
@@ -883,18 +929,51 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
         s.p.stdin.write(rq + "\n")
     s.p.stdin.flush()
     got, waiting = {}, set(range(n))
+    first, done_of, prompt_of = {}, {}, {}        # (the turn records: each request's first token, its end figures,
+    adm_done, ntok, pend = {}, {}, None           #  a slot admission's read figures, the tokens seen)
     failed = {}                                   # (BRE <slot> <why>: the engine's own end of a slot that died;
     admitted = 0                                  #  its reason goes to the table in place of that answer's tok/s)
     while waiting:                                # (QFN: BADM slot 0 means the answer ends at its admission and
         line, f = _par_line(s)                    #  no BDONE will come for it)
         i = None
+        if f and len(f) > 1 and f[1].isdigit() and ((slots and f[0] == "BT") or (s.multi and not slots and f[0] == "T")):
+            first.setdefault(int(f[1]), time.time())           # (a slot's / a rid's own token)
+            ntok[int(f[1])] = ntok.get(int(f[1]), 0) + 1
+        elif f and f[0] == "T" and slots:                      # (an admission's tokens on the control lines: the
+            pend = pend or [time.time(), 0]                    #  slot it belongs to says BADM next)
+            pend[1] += 1
+        elif not slots and not s.multi and f and f[0] == "T" and waiting:
+            first.setdefault(min(waiting), time.time())
+            ntok[min(waiting)] = ntok.get(min(waiting), 0) + 1
+        if slots and f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit() and pend:
+            first.setdefault(int(f[1]), pend[0])
+            ntok[int(f[1])] = ntok.get(int(f[1]), 0) + pend[1]
+            pend = None
         if slots:
             if f and f[0] == "BDONE" and len(f) > 2 and f[1].isdigit():
                 i, produced = int(f[1]), (int(f[2]) if f[2].isdigit() else 0)
+                done_of[i] = {"produced": produced, "finish": f[3] if len(f) > 3 else "",
+                              "decode_ms": float(f[4]) if len(f) > 4 and _isnum(f[4]) else None,
+                              **({"d_acc": int(f[7]), "d_off": int(f[8])} if len(f) > 8 and f[7].isdigit()
+                                 and f[8].isdigit() else {})}
             elif f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit() and f[2] == "0":
                 i, produced = int(f[1]), admitted
+                done_of[i] = adm_done
+            elif f and f[0] == "BADM" and len(f) > 2 and f[1].isdigit():
+                prompt_of[int(f[1])] = adm_done   # (the admission's read: the prompt figures of that slot's turn)
+                continue
             elif f and f[0] == "DONE" and len(f) > 1 and f[1].isdigit():
                 admitted = int(f[1])              # (an admission's first token: its slot says BADM next)
+                adm_done = parse_done(f)
+                continue
+            elif f and f[0] == "BRA" and len(f) > 2 and f[1].isdigit() and f[2] == "1":
+                kv = dict(x.partition("=")[::2] for x in f[3:] if "=" in x)
+                if _isnum(kv.get("prompt", "x")):     # (a slot admission read beside: its own figures)
+                    prompt_of[int(f[1])] = {"prompt": int(float(kv["prompt"])),
+                                            "reused": int(float(kv.get("reused") or 0)),
+                                            "prompt_ms": float(kv["read_ms"]) if _isnum(kv.get("read_ms", "x"))
+                                            else None}
+                s.lines.append(line.rstrip())     # (kept with the engine's other lines, as before)
                 continue
             elif f and f[0] == "BRE" and len(f) > 1 and f[1].isdigit():
                 j = int(f[1])
@@ -908,6 +987,7 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
         elif s.multi:                             # rid-tagged lines, rids 0 .. n-1
             if f and f[0] == "DONE" and len(f) > 1 and f[1].isdigit():
                 i, produced = int(f[1]), parse_done(f[:1] + f[2:])["produced"]
+                done_of[i] = parse_done(f[:1] + f[2:])
             elif not (f and f[0] in ("T", "PP", "PAUSE", "LP")):
                 s.lines.append(line.rstrip())
                 continue
@@ -920,16 +1000,24 @@ def parallel_phase(s, slices, n_new: int) -> tuple:
                 s.lines.append(line.rstrip())
                 continue
             i, produced = min(waiting), parse_done(fields)["produced"]
+            done_of[i] = parse_done(fields)
         if i is not None and i in waiting:
             waiting.discard(i)
             got[i] = (produced, time.time() - t_w[i])
     wall = time.time() - t0
+    if turns is not None:
+        for i in range(n):
+            d = dict(prompt_of.get(i) or {}, **{k: v for k, v in (done_of.get(i) or {}).items() if v is not None})
+            d.setdefault("prompt", len(slices[i]))
+            end = t_w[i] + got[i][1] if i in got else None
+            turns.append(bench_turn(f"parallel {n} #{i + 1}", d, (t_w[i], first.get(i), end), ntok.get(i),
+                                    finish="error" if i in failed else None, error=failed.get(i)))
     total = sum(p for p, _ in got.values()) / wall if wall > 0 else 0.0   # (a failed slot's tokens: unknown, 0)
     return total, ["failed: " + failed[i] if i in failed else (got[i][0] / got[i][1] if got[i][1] > 0 else 0.0)
                    for i in range(n)]
 
 
-def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "") -> dict:
+def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "", turns: list | None = None) -> dict:
     """The several-at-once part of one session: N different 2K prompts sent together for N in 1 / 2 / 4 within
     the engine's places (the config's "parallel" / --parallel / --batch, or what the engine itself said at its
     start), each answer `n_new` greedy tokens; the skipped Ns named for the table."""
@@ -941,7 +1029,7 @@ def run_parallel(s, plan, n_new: int, cfg_places: int, say, label: str = "") -> 
         return out
     run_ns, out["skipped"] = parallel_ns(places)
     for n in run_ns:
-        total, each = parallel_phase(s, plan[size][:n], n_new)
+        total, each = parallel_phase(s, plan[size][:n], n_new, turns=turns)
         say(f"  {label}{n} at once: total {total:6.1f} tok/s, each "
             + ", ".join(x if isinstance(x, str) else f"{x:.1f}" for x in each))
         out["runs"].append((n, total, each))

@@ -146,6 +146,7 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | GET | `/health` | open: the model, its window, the chat defaults, capabilities - `updating` / `reloading` / `ok`; while the engine loads it answers 503 with the load's progress |
 | GET | `/status` | the live request state and the log's tail |
 | GET | `/metrics` | the last 12 requests (`?requests=all`: every kept one) |
+| GET | `/metrics/turns` | the per-turn records, JSON, schema 1: `?since=<unix seconds>&limit=<n>` - see [Per-turn records](#per-turn-records) |
 | GET | `/metrics/prometheus` | the same in Prometheus text |
 | GET | `/v1/status` | what this server is and does, in llama.cpp's names (model, window, dialects, activity, the last request's timings) |
 | GET | `/models` | the loaded model as OpenAI's list: id, `context_length`, modalities |
@@ -160,6 +161,61 @@ curl -s localhost:8080/v1/responses -H "Authorization: Bearer $KEY" \
 | POST | `/api/tokens` | the context meter: a chat request's prompt size, nothing run |
 | GET | `/v1/strata/stream` | the web app's answer it reconnects to: `?id=`, `?from=` (chunk index) |
 | POST | `/v1/strata/cancel` | **own page** stops such a running answer: `{"id": ...}` |
+
+### Per-turn records
+
+**The engine log's lines are not an interface.** Lines like `prompt N tokens = R reused + X read in T ms ...` are
+prose for people; their wording changes between releases and some figures in them are the engine's view of one
+leg of a turn (a turn moved into a batch slot reported only that slot's last leg). A script that wants a turn's
+figures reads them here, from `GET /metrics/turns` (or the JSONL file below, or `saguaro-bench.json` for
+`--bench`): one record per turn, the same fields for every model and engine.
+
+`GET /metrics/turns` takes the key like `/metrics`. `?since=<unix seconds>` returns the records whose `time` is
+after it (poll with the last `time` you saw), `&limit=<n>` the newest n of those (default 100). The server keeps the
+last 1000 turns in memory (oldest dropped first); a restart starts empty. The answer:
+
+```json
+{"schema": 1, "now": 1796484042.5, "kept": 1000, "count": 1, "file": null,
+ "turns": [{"schema": 1, "time": 1796484040.166, "end": 1796484042.170, "source": "server",
+            "model": "qwen4-35b-a3b", "config": "/opt/llm/saguaro/configs/qwen4.json", "label": null,
+            "request": 17, "conversation": 4, "slot": 1, "api": "openai",
+            "prompt_tokens": 8192, "reused_tokens": 2048, "read_tokens": 6144, "read_ms": 6012.4,
+            "queue_ms": 2.3, "restore_ms": 150.0, "first_token_ms": 6170.9,
+            "generated_tokens": 256, "write_ms": 4650.2, "engine_generated": 256, "engine_write_ms": 4641.0,
+            "drafts_offered": 300, "drafts_accepted": 270, "draft_acceptance": 0.9,
+            "finish": "length", "error": null}]}
+```
+
+Every record carries every field; a figure the engine did not report is `null`, never a guess. Times are unix
+seconds (`time`, `end`) or milliseconds (`*_ms`).
+
+| Field | What it is |
+|---|---|
+| `schema` | 1. Fields may be added within a schema number; a renamed or re-meant field bumps it |
+| `time` / `end` | when the request arrived at the server / when its turn ended |
+| `source` | `server` (a served turn) or `bench` (a `--bench` measurement) |
+| `model` / `config` | the model's API name and the config file the server (or `--bench`) ran |
+| `label` | `--bench` only: which measurement (`decode 1`, `prompt 8K #2`, `parallel 2 #1` ...) |
+| `request` / `conversation` | the server's request number and the Monitor's conversation id |
+| `slot` | the batch slot the turn was admitted to (Qwen3.8-Flash-Next / Qwen4 `parallel`); `null`: none |
+| `api` | the request's dialect as the server marks it: `openai` (the `/v1` routes and the Ollama `/api` chat), `anthropic` (`/v1/messages`) or `web` (the app's own page); `null` when none was marked |
+| `prompt_tokens` | the prompt's tokens |
+| `reused_tokens` | the part the engine already held (the conversation cache, a saved conversation) |
+| `read_tokens` | the tokens actually read for this turn (prompt less reused, or the engine's own count) |
+| `read_ms` | the engine's own time for that read, staging left out; else its DONE's prompt time; else the server's clock from the engine taking the turn to the first token |
+| `queue_ms` | arrival to the engine taking the turn (the server's queue, a slot's admission wait) |
+| `restore_ms` | the engine's K/V staging time (a reused prefix copied in from RAM), when it reported one |
+| `first_token_ms` | arrival to the first answer token |
+| `generated_tokens` | the tokens the turn wrote, its end-of-turn token included (the usage's `completion_tokens`) |
+| `write_ms` | first token to the end of the turn (the server's clock: `generated_tokens / write_ms` is the turn's writing speed) |
+| `engine_generated` / `engine_write_ms` | the engine's own count and decode clock from its last DONE / BDONE: for a turn moved between the solo path and a batch slot they can cover only the last leg - use the two above |
+| `drafts_offered` / `drafts_accepted` / `draft_acceptance` | drafting: tokens guessed, kept, and the share kept; `null` when the engine reported none |
+| `finish` | `stop`, `length`, `cancel`, `disconnect` or `error` |
+| `error` | what ended the turn when `finish` is `error` (also a turn that failed before reaching the engine) |
+
+**As a file:** `"turn_log": true` in the run config appends every record as one JSON line to
+`<the engine log's name>-turns.jsonl` beside the engine log (`"turn_log": "/some/path.jsonl"`: there instead). Off
+by default; the file only grows - rotate or delete it yourself.
 
 ### Ollama-shaped model API (on while `model_management` is on; 404 off, except `POST /api/show`, which answers either way)
 
