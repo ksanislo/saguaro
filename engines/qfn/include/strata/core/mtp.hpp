@@ -268,6 +268,11 @@ private:
     int dhead_type_ = -1;                    ///< the draft head subset's ggml type (the main head's, or Q4_0)
     std::string dvocab_path_;
     std::string vocab_file() const { return dvocab_path_.empty() ? rt_dir_ + "/draft_vocab.bin" : dvocab_path_; }
+    /// --mtp <GGUF> (core/mtp_gguf.hpp: the drafter built at load from the file's NextN block): no folder, so the draft
+    /// head is the first kGgufDraftVocab token ids unless --mtp-draft-vocab names a subset
+    bool gguf_src_ = false;
+    static constexpr int64_t kGgufDraftVocab = 65536;
+    bool draft_vocab_raw(std::vector<uint8_t>& raw, int64_t n_vocab) const;
     /// a projection's weights for the draft layer's own pass: the Q4_0 copy under --mtp-q4, else the Q8_0 original
     const void* wq(const char* name, int& type) const;
     bool make_q4_dense(const std::vector<uint8_t>& blob, std::string& err);

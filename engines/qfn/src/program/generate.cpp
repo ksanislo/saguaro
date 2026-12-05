@@ -927,7 +927,7 @@ struct Options {
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
     /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
     /// its own (llama.cpp's qwen4exp MTP graph) instead of one RMS over all four (the default, tools/mtp_probe.py).
-    bool mtp_hnorm_stream = false;
+    bool mtp_hnorm_stream = false;   ///< (Qwen4 too: pooled accepts more - 0.70 / 0.61 / 0.50 vs 0.66 / 0.59 / 0.48)
     /// --mtp-q4 (opt-in): the draft layer's projections and draft head from 4-bit copies (fewer bytes per draft step)
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
@@ -3438,17 +3438,11 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's);
-    // on Metal --mtp <GGUF> drafts with the file's NextN block (Qwen4-35B-A3B's blk.40: metal/src/engine/window.cpp)
-#if defined(SAGUARO_GPU_METAL)
-    constexpr bool qwen4_mtp = true;
-#else
-    constexpr bool qwen4_mtp = false;
-#endif
-    if (strata::geo::kQwen4 && ((!qwen4_mtp && !o.mtp.empty()) || o.draft == "dflash2")) {
-        std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
-                             "yet: decoding without drafting\n");
-        o.mtp.clear();
+    // path B (SAGUARO_GEO_QWEN4): the MTP drafter is Qwen4's own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder);
+    // DFlash2 is Flash-Next's
+    if (strata::geo::kQwen4 && o.draft == "dflash2") {
+        std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available in the Qwen4 build (saguaro-qfn-qwen4): "
+                             "the MTP drafts\n");
         o.draft.clear();
     }
 #if defined(SAGUARO_USE_HIP)
@@ -6381,7 +6375,7 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;   // (Flash-Next: the default)
     draft_geometry.idx_key_dim = g.idx_key_dim;   // the trunk's indexer (Qwen4: 256 wide); the rest canonical
     draft_geometry.idx_q_heads = g.idx_q_heads;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;

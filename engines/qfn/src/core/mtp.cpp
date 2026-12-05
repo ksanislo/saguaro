@@ -2,6 +2,7 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/devnotes.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_gguf.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
 #include "strata/core/coupled_draft.hpp"
@@ -45,6 +46,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <vector>
@@ -271,6 +273,14 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 #endif
 }
 
+bool MtpDrafter::draft_vocab_raw(std::vector<uint8_t>& raw, int64_t n_vocab) const {
+    if (!gguf_src_ || !dvocab_path_.empty()) return read_file(vocab_file(), raw);
+    const int64_t nv = std::min<int64_t>(kGgufDraftVocab, n_vocab);
+    raw.resize((size_t) nv * 4);
+    for (int32_t i = 0; i < (int32_t) nv; ++i) std::memcpy(raw.data() + (size_t) i * 4, &i, 4);
+    return true;
+}
+
 bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, SessionState& ss, int max_t, std::string& err,
                       int64_t window, const MtpDrafter* shared) {
 #if defined(SAGUARO_GPU_METAL)
@@ -301,12 +311,37 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         tensors_ = shared->tensors_;
         owns_weights_ = false;
         owns_draft_head_ = false;
+        hnorm_stream_ = shared->hnorm_stream_;   // (a --batch slot's drafter: the solo drafter's --mtp-hnorm)
     }
     // Loader fix (0.1.15+loaderfix.2): the two reads below are the whole “drafter files” cost; reporting
     // them apart from the rest of the stage is what makes the next regression visible.
     const auto t_files = std::chrono::steady_clock::now();
+    // --mtp <GGUF>: the runtime files built here from the file's NextN block (core/mtp_gguf.hpp), not read from a folder
+    std::error_code fs_ec;
+    gguf_src_ = shared != nullptr ? shared->gguf_src_ : std::filesystem::is_regular_file(rt_dir, fs_ec);
+    MtpGgufRt grt;
+#if !defined(SAGUARO_GPU_METAL)   // (Metal's drafter reads the GGUF itself: metal/src/engine/window.cpp)
+    if (gguf_src_ && shared == nullptr) {
+        const auto t_build = std::chrono::steady_clock::now();
+        if (!mtp_rt_from_gguf(rt_dir, {g.n_embd, g.n_ff, g.n_expert, g.hc, g.hc_lr}, grt, err)) return false;
+        std::fprintf(stderr, "saguaro mtp: draft layer built from blk.%d of %s in %.1f s (its experts as Q2_0)\n", grt.block,
+                     rt_dir.c_str(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t_build).count());
+    }
+#endif
     // ---- the index and the dense weights
-    if (shared == nullptr) {
+    if (shared == nullptr && gguf_src_) {
+        for (const auto& e : grt.index) tensors_.push_back({e.name, e.kind, e.rows, e.cols, e.off, e.bytes});
+        cudaError_t alloc;
+        {
+            const strata::core::DeviceNote dense_note("the MTP drafter's dense weights (from the GGUF)", (uint64_t) grt.dense.size());
+            alloc = cudaMalloc((void**) &dense_, grt.dense.size());
+        }
+        if (alloc != cudaSuccess) { err = "mtp: dense weights allocation failed (" + std::string(cudaGetErrorString(alloc)) + ")"; return false; }
+        cudaMemcpy(dense_, grt.dense.data(), grt.dense.size(), cudaMemcpyHostToDevice);
+        vram_ += grt.dense.size();
+        if (q4_ && !make_q4_dense(grt.dense, err)) return false;
+        grt.dense = {};
+    } else if (shared == nullptr) {
         std::ifstream idx(rt_dir + "/dense.txt");
         if (!idx) { err = "mtp: cannot open " + rt_dir + "/dense.txt (run tools/mtp_rt.py)"; return false; }
         std::string line;
@@ -318,6 +353,13 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             if (!is) { err = "mtp: malformed dense.txt line: " + line; return false; }
             tensors_.push_back(t);
         }
+        // a drafter of another shape (Flash-Next's 2560 wide in the Qwen4 build, or the reverse) is refused here
+        for (const auto& t : tensors_)
+            if (t.name == "fc_embedding.weight" && (t.rows != g.n_embd || t.cols != g.n_embd)) {
+                err = "mtp: " + rt_dir + " is a drafter " + std::to_string(t.cols) + " wide, this engine's model is " +
+                      std::to_string(g.n_embd) + " (a drafter of another model)";
+                return false;
+            }
         std::vector<uint8_t> blob;
         if (!read_file(rt_dir + "/dense.bin", blob)) { err = "mtp: cannot read dense.bin"; return false; }
         // P124e (round 5, manager card): the drafter's VRAM is accounted by name too (the load's table).
@@ -339,7 +381,18 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         if (q4_ && !make_q4_dense(blob, err)) return false;
     }
     // ---- the 512 routed experts, one blob each
-    if (shared == nullptr) {
+    if (shared == nullptr && gguf_src_) {
+        const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
+        if (grt.experts.size() != bytes) { err = "mtp: the GGUF block's experts are not this engine's shape"; return false; }
+        cudaError_t experts_alloc;
+        {
+            const strata::core::DeviceNote experts_note("the MTP drafter's expert blobs (from the GGUF)", bytes);
+            experts_alloc = cudaMalloc((void**) &experts_, bytes);
+        }
+        if (experts_alloc != cudaSuccess) { err = "mtp: the drafter's experts do not fit in VRAM"; return false; }
+        cudaMemcpy(experts_, grt.experts.data(), bytes, cudaMemcpyHostToDevice);
+        vram_ += bytes;
+    } else if (shared == nullptr) {
         const uint64_t bytes = (uint64_t) g.n_expert * strata::kernels::cpu::BLOB;
         // Loader fix (0.1.15+loaderfix.2): each 64 MiB read below reached the disk as ~16k 4095-byte reads under
         // MSVC's `basic_filebuf::xsgetn`, which is what made 675 MiB of drafter experts take minutes.
@@ -349,6 +402,11 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
             FILE* f;
             ~Closer() { if (f != nullptr) std::fclose(f); }
         } closer{f};
+        if (STRATA_FILE_SEEK64(f, 0, SEEK_END) != 0 || (uint64_t) STRATA_FILE_TELL64(f) != bytes ||
+            STRATA_FILE_SEEK64(f, 0, SEEK_SET) != 0) {
+            err = "mtp: experts.bin is not " + std::to_string(g.n_expert) + " experts of this engine's shape";
+            return false;
+        }
         cudaError_t experts_alloc;
         {   // P124e (round 5, manager card): accounted by name
             const strata::core::DeviceNote experts_note("the MTP drafter's 512 expert blobs (experts.bin)", bytes);
@@ -618,7 +676,10 @@ void MtpDrafter::record_top2(int j) {
 uint64_t MtpDrafter::bind_bytes(uint64_t head_row_bytes, int64_t n_vocab) const {
     uint64_t bytes = head_logits_ ? 0 : (uint64_t) max_t_ * (uint64_t) n_vocab * sizeof(float);
     if (dhead_ == nullptr && owns_draft_head_ && !full_head_env()) {
-        if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
+        if (gguf_src_ && dvocab_path_.empty()) {
+            const uint64_t nv = (uint64_t) std::min<int64_t>(kGgufDraftVocab, n_vocab);
+            bytes += nv * head_row_bytes + nv * 4;
+        } else if (FILE* f = std::fopen(vocab_file().c_str(), "rb")) {
             std::fseek(f, 0, SEEK_END);
             const long size = std::ftell(f);
             std::fclose(f);
@@ -769,7 +830,7 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     // the draft head's token subset, when tools/draft_vocab.py wrote one
     if (dhead_ == nullptr && shared == nullptr && !full_head_env()) {
         std::vector<uint8_t> raw;
-        if (read_file(vocab_file(), raw) && raw.size() >= 4 && raw.size() % 4 == 0) {
+        if (draft_vocab_raw(raw, n_vocab_) && raw.size() >= 4 && raw.size() % 4 == 0) {
             n_dvocab_ = (int64_t) (raw.size() / 4);
             const int64_t row_bytes = (int64_t) head->row_bytes();   // a vocabulary row of the native head
             if (cudaMalloc((void**) &dvocab_, raw.size()) != cudaSuccess ||

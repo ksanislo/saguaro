@@ -10084,14 +10084,17 @@ def qwen4_compiled_profile(pack: Path, var: Path) -> Path | None:
 
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, info: dict | None = None, mtp: Path | None = None,
-                       mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None) -> Path:
+                       mmproj: Path | None = None, vexe: Path | None = None, exe: Path | None = None,
+                       drafter: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script, by the engine's path (info: --print-path's):
     compiled (Flash-Next's shape) - QFN's pack, args and tuning keys, a layer split; runtime (the q36 driver) - the
     GGUF alone: a MoE on every card of matching ones, else the fewest that hold its experts in VRAM (Q4F.moe_cards: the
     best one, one socket pair, all; split with --split-gpus N, "parallel" conversations kept, the drafter on the last card; what VRAM does not hold
     computed on the CPU), a dense model split across one peer group with --split-gpus N (one conversation then).
     Pictures (runtime path, vexe: the reader, mmproj here): --vision and the "vision" entry (qwen4_vision_block).
-    exe: the engine (default saguaro-qfn; SAGUARO_QWEN4_PATH=compiled: saguaro-qfn-qwen4 on the compiled branch)."""
+    exe: the engine (default saguaro-qfn; SAGUARO_QWEN4_PATH=compiled: saguaro-qfn-qwen4 on the compiled branch).
+    drafter: the compiled path's MTP source, --mtp <GGUF> (the file holding blk.40; QFN's drafter is built from it at load,
+    its draft head over the first 65536 token ids)."""
     step(9, "the configuration and the start script")
     exe = exe or qfn_exe()
     port = a.port or 8080
@@ -10181,6 +10184,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         t4 = QF.sm75_only(cards)
         cpu = qfn_cpu_info()
         args += ["--spec", "3", "--spec-min-p", "0.7"]
+        if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
+            args += ["--mtp", str(drafter)]
         if split:
             args += ["--trim-stage-weights", "--prefill-pipe",
                      QF.MEASURED_PREFILL_PIPE.get(q, "1") if t4 and len(cards) == 4 else "1"]
@@ -10253,6 +10258,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": path,
                         **({"qwen4_engine": QFN_QWEN4_TARGET} if exe == qfn_qwen4_exe() else {}),
                         **({"mtp_file": str(mtp)} if mtp is not None else {}),
+                        **({"drafter": str(drafter)} if drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
@@ -10354,8 +10360,17 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     pack = (qwen4_tokenizer_step(a, d, files) if info["path"] == "runtime" else
             qwen4_pack_step(a, d, files, llama, e["kind"] != "moe"))   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj, info["path"]) if e.get("pictures") else None   # 8
+    drafter = None
+    if info["path"] == "compiled" and e.get("drafting") and getattr(a, "drafting", None) != "off":
+        # (path B: QFN's drafter from the model's own MTP block, built at load - --mtp <GGUF>: the shard holding blk.40,
+        #  or the MTP GGUF of a quant without the block)
+        drafter = files[0]
+        if qwen4_mtp_separate(m, q):
+            got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
+                                 need=False)
+            drafter = got[0] if got else None
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, info, mtp=mtp,
-                              mmproj=mmproj, vexe=vexe, exe=exe_for_target(target))       # 9
+                              mmproj=mmproj, vexe=vexe, exe=exe_for_target(target), drafter=drafter)   # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on a Mac
