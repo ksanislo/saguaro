@@ -14,7 +14,7 @@ ROCM=${ROCM:-${ROCM_PATH:-/opt/rocm}}
 [ -e $B ] && { echo "$B exists - never rebuild into a dir something may load from; pick a new one"; exit 1; }
 cmake -S $S -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_HIP_COMPILER=$ROCM/llvm/bin/clang++ \
   -DCMAKE_PREFIX_PATH=$ROCM -DCMAKE_HIP_ARCHITECTURES="${HIP_ARCHS:-gfx1201}" -DSAGUARO_ENABLE_HIP=ON \
-  -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_DSV41=ON -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_GGML_DIR=$GGML > $B.cmake.log 2>&1 \
+  -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_GGML_DIR=$GGML > $B.cmake.log 2>&1 \
   || { tail -30 $B.cmake.log; exit 1; }
 T=strata; [ "${TESTS:-1}" = 1 ] && T=all
 nice -n 5 ninja -C $B $T > $B.build.log 2>&1 || { grep -E "error:|FAILED:" $B.build.log | head -30; exit 1; }
