@@ -1,3 +1,4 @@
+#include "strata/core/compiled_geo.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/native_dense.hpp"
 #include <cstdlib>
@@ -52,6 +53,9 @@ bool hc_q8_env() {
         const char* v = std::getenv("SAGUARO_HC_Q8");
         if (v != nullptr && v[0] == '1') return true;
         if (v != nullptr && v[0] != '\0' && std::strcmp(v, "auto") != 0) return false;
+        // Qwen4 (every card): the GGUF's Q8_0 hyper-connection projections ARE the model's weights - the pack's BF16 copy
+        // rounds them (max |err| 0.0078 on UD-Q4_K_XL), so the decode reads the Q8_0 rows (dequantized exactly in fp32)
+        if (::strata::geo::kQwen4) return true;
 #if defined(SAGUARO_USE_HIP)
         {   // Strix Halo (gfx1151): on by default (decode +9.5%, json/code/tool/chat/agent +7.9..+10.7%); the answers differ in
             // near-tie tokens by about the size of the engine's own CPU-vs-GPU expert rounding (docs/AMD_HIP.md);
@@ -87,7 +91,9 @@ bool hc_q8_name(const std::string& name) {
     if (name == "output_hc_down.weight" || name == "output_hc_up.weight") return true;   // S25: the final mixer too
     if (name.rfind("blk.", 0) != 0) return false;
     static const char* suffixes[] = {".hc_attn_down.weight", ".hc_attn_up.weight", ".hc_attn_inject.weight",
-                                     ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight"};
+                                     ".hc_ffn_down.weight", ".hc_ffn_up.weight", ".hc_ffn_inject.weight",
+                                     // Qwen4's merged down + inject rows (WeightTable's row views; the views take the rows)
+                                     ".hc_attn_down_inject.weight", ".hc_ffn_down_inject.weight"};
     for (const char* suffix : suffixes) if (name.ends_with(suffix)) return true;
     return false;
 }
@@ -405,7 +411,10 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     // SAGUARO_HC_Q8_INJECT=1 asks for a Q8_0 copy
                     static const bool q8_inject = [] { const char* v = std::getenv("SAGUARO_HC_Q8_INJECT"); return v && v[0] == '1'; }();
                     const bool f32_inject = q8_inject && tensor.type == 0 && tensor.name.ends_with("_inject.weight");
-                    if ((tensor.type != 8 && !f32_inject) || !hc_q8_name(tensor.name) || tensor.shape.size() != 2) continue;
+                    // Qwen4: the GDN gates' merged ssm_beta_alpha too (gdn_ab_multi_q8 reads its Q8_0 rows; SAGUARO_AB_Q8=0: the pack's BF16)
+                    static const bool ab_env = [] { const char* v = std::getenv("SAGUARO_AB_Q8"); return v == nullptr || v[0] != '0'; }();
+                    const bool ab = ::strata::geo::kQwen4 && ab_env && tensor.name.ends_with(".ssm_beta_alpha.weight");
+                    if ((tensor.type != 8 && !f32_inject) || !(hc_q8_name(tensor.name) || ab) || tensor.shape.size() != 2) continue;
                     auto found = table.table_.find(tensor.name);
                     if (found == table.table_.end() || found->second.hc_q8 != nullptr) continue;
                     auto& ref = found->second;
@@ -426,6 +435,13 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     hc_q8_bytes += bytes;
                 }
         }
+        if (hc_q8_env())   // Qwen4's merged hc_*_down_inject: the down and inject views read the parent's GGUF Q8_0 rows
+            for (const auto& [vn, mv] : table.merged_views()) {
+                const auto pa = table.table_.find(mv.parent);
+                const auto vi = table.table_.find(vn);
+                if (pa == table.table_.end() || vi == table.table_.end() || pa->second.hc_q8 == nullptr || vi->second.hc_q8) continue;
+                vi->second.hc_q8 = (const uint8_t*) pa->second.hc_q8 + (uint64_t) mv.first_row * (uint64_t) (pa->second.ne0 / 32) * 34;
+            }
         if (hc_q8_env()) {
             // a bf16 pack stores no Q8_0 copy: quantize the layers' down / up projections. A row the arena kept
             // (--keep-canonical, a layer split) is quantized on the GPU from the arena's bf16; a skipped row (the
@@ -543,6 +559,24 @@ bool NativeDense::add_hc_skip(const std::string& pack_dir, std::set<std::string>
         if (n.rfind("blk.", 0) == 0 && hc_q8_name(n) && (n.ends_with("_down.weight") || n.ends_with("_up.weight"))) skip.insert(n);
     }
     std::fclose(f);
+    return true;
+}
+
+bool NativeDense::add_hc_skip(const std::string& pack_dir, const std::vector<std::string>& shards, std::set<std::string>& skip) {
+    std::set<std::string> all;
+    if (!add_hc_skip(pack_dir, all)) return false;
+    std::set<std::string> q8;
+    try {
+        for (const auto& path : shards) {
+            strata::GgufFile gguf(path);
+            for (const auto& t : gguf.tensors())
+                if (t.type == 8 && hc_q8_name(t.name)) q8.insert(t.name);
+        }
+    } catch (const std::exception&) {
+        return false;
+    }
+    for (const auto& n : all)
+        if (q8.count(n)) skip.insert(n);
     return true;
 }
 

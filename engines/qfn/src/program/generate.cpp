@@ -4490,7 +4490,8 @@ int main(int argc, char** argv) {
         // SAGUARO_HC_Q8=1 (single GPU): the layers' hyper-connection down / up projections live only as Q8_0 (NativeDense
         // quantizes them from the pack file), so their bf16 copy is not loaded
         if (!o.native_dense_gguf.empty() && !multi_gpu && strata::core::NativeDense::hc_q8_requested())
-            strata::core::NativeDense::add_hc_skip(o.pack, skip);
+            (void) (::strata::geo::kQwen4 ? strata::core::NativeDense::add_hc_skip(o.pack, o.native_dense_gguf, skip)
+                                          : strata::core::NativeDense::add_hc_skip(o.pack, skip));
     }
     // Layer split: every GPU holds only the dense weights of ITS layers (the PLE tensors stay everywhere).
     // Without this each card keeps a full copy (~3.4 GB for the Coder) that its stage never reads - VRAM the

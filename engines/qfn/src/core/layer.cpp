@@ -1,5 +1,6 @@
 
 // src/core/layer.cpp - the GDN layer, composed.  See the header for the operation order and its traps.
+#include "strata/kernels/verify_kernels.hpp"
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/conversation_memory.hpp"
 #include "strata/core/devnotes.hpp"
@@ -334,7 +335,11 @@ st_end(layer, 11, stream);
 //         alone.  Measured 0.1072 ms each, against 0.0277 for the split - and there are two of them, in all
 //         36 GDN layers.
 st_begin(layer, 12, stream);
-    if (fused_pre) {
+    const bool ab_q8 = w_alpha->hc_q8 != nullptr && w_beta->hc_q8 != nullptr;   // Qwen4: the GGUF's Q8_0 rows (exact)
+    if (ab_q8) {
+        strata::kernels::gdn_ab_multi_q8(mixed, w_alpha->hc_q8, w_beta->hc_q8, dt, ssm_a, b.gate, b.beta, (int) g.n_embd,
+                                         (int) g.ssm_v_heads, 1, stream);
+    } else if (fused_pre) {
         fused_gdn_ab(mixed, (const uint16_t*) w_alpha->data, (const uint16_t*) w_beta->data, dt, ssm_a, b.gate, b.beta,
                      (int) g.n_embd, (int) g.ssm_v_heads, stream);
     } else {
@@ -350,7 +355,7 @@ st_begin(layer, 12, stream);
     project_bf16(mixed, b.x_bf16, (const uint16_t*) w_beta->data, b.beta, g.n_embd, g.ssm_v_heads, true, stream);
     }
     }
-    if (!fused_pre) try {
+    if (!fused_pre && !ab_q8) try {
         if (native_gdn_enabled()) {
             native_gdn_beta_gate(b.beta, g.ssm_v_heads, stream);
             native_gdn_gate(b.alpha, dt, ssm_a, b.gate, g.ssm_v_heads, stream);

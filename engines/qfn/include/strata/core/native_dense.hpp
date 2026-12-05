@@ -44,6 +44,9 @@ public:
     /// loaded: `add_hc_skip` puts their rows in the arena's skip set, `load` quantizes them from the pack file).
     static bool hc_q8_requested();
     static bool add_hc_skip(const std::string& pack_dir, std::set<std::string>& skip);
+    /// The same, skipping only the projections the GGUF shards hold as Q8_0 (Qwen4's lower quants keep a Q4_K / Q6_K
+    /// hc_*_up: its bf16 copy stays, rather than an int8 requantization of the pack's rounding).
+    static bool add_hc_skip(const std::string& pack_dir, const std::vector<std::string>& shards, std::set<std::string>& skip);
     /// A projection's bf16 values for a path that has no Q8 kernel (the prompt path's GEMMs, the single-token read): the
     /// resident copy, or - when the row was skipped - the Q8_0 copy dequantized into a per-stream scratch (`slot` 0 / 1:
     /// two matrices alive at once).  nullptr if there is neither.
