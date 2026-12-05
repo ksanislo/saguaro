@@ -7148,6 +7148,9 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False)   # (#1412: glm_dsa is not a Saguaro template, the effort flag is)
+        # (#1392's THINK_CLOSED items: only run()'s DeepSeek wrapper takes them out - on any other template one would
+        #  reach the streams as an unknown item, and token_only_end (P124q) is set for QFN/GLM/MiniMax/Hy4 too)
+        reclose = getattr(self.template, "deepseek", False) and self.think_end_id is not None
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
@@ -7494,7 +7497,7 @@ class Service:
                             # it itself, so no THINK_CLOSED for it)
                             late = parser.late_close and not end_think and parser.state == "content"
                             text = THINK_END if late else ""
-                            if thinking and not late and (end_think or parser.state == "content"):
+                            if reclose and thinking and not late and (end_think or parser.state == "content"):
                                 yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
@@ -7523,7 +7526,7 @@ class Service:
                                 for ev in parser.close_reasoning():
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
-                                if thinks and parser.token_only_end:
+                                if reclose and thinks and parser.token_only_end:
                                     yield THINK_CLOSED, n  # (closed for the model: the same as its own close)
                                 if thinks and self.think_end_id is not None:
                                     ids_k = [*ids_k, self.think_end_id]
@@ -8349,6 +8352,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     continue
                 if ev.kind == "tool_call" and ev.call.id in streamed:
                     continue
+                if ev.kind == "late_close":
+                    continue                            # (#1286: the text before it already went out as text)
                 want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
                 if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                     continue

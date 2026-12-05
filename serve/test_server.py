@@ -4434,7 +4434,7 @@ class GlmLateClose(unittest.TestCase):
         self.assertEqual(msg["content"], "answer")
         self.assertEqual(msg["reasoning_content"], "rlate work ")
 
-    def run_service(self, answer, budget=100, env=None):
+    def run_service(self, answer, budget=100, env=None, anthropic=False, glm=True, chunks=False):
         """Our GLM closes its thinking with a TOKEN (token_only_end): the budget's close and the model's own second
         </think> both arrive as that id, end to end through Service.run and the whole Chat Completions reply."""
         tok = ThinkTok()
@@ -4449,10 +4449,38 @@ class GlmLateClose(unittest.TestCase):
         from serve.server import openai_chunks, openai_collect
         msgs, schemas, kw = openai_to_messages(body)
         ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 8192)
-        svc.template.glm_effort = True   # (the GLM template's flag; the Qwen file renders the test's prompt)
+        svc.template.glm_effort = glm   # (the GLM template's flag; the Qwen file renders the test's prompt)
+        if not glm:
+            svc.engine_kind = "qfn"
         with unittest.mock.patch.dict(os.environ, env or {}):
+            if anthropic:
+                from serve.server import anthropic_collect, anthropic_events
+                return anthropic_collect(anthropic_events(svc, body, ids, thinking, schemas, max_new,
+                                                          threading.Event()))
+            if chunks:
+                return list(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
             out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
         return out["choices"][0]["message"]
+
+    def test_anthropic_stream_takes_the_late_close(self):
+        # (int-133 review: anthropic_events had no block kind for the late_close event - a KeyError on /v1/messages)
+        msg = self.run_service("late work 1+2=3\n</think>Done.", anthropic=True)
+        text = "".join(b.get("text", "") for b in msg["content"] if b["type"] == "text")
+        self.assertTrue(text.endswith("Done."))
+        self.assertNotIn("</think>", text)
+
+    def test_close_tokens_stream_on_qfn_and_glm(self):
+        # (int-133 review: #1392's THINK_CLOSED items left _answer on every token_only_end template, not only
+        #  DeepSeek's, and broke the OpenAI and Anthropic streams of every thinking reply)
+        for glm in (True, False):
+            for answer in ("Done.", "more</think>Done."):
+                with self.subTest(glm=glm, answer=answer):
+                    msg = self.run_service(answer, glm=glm)
+                    self.assertTrue((msg.get("content") or "").endswith("Done."))
+                    items = self.run_service(answer, glm=glm, chunks=True)
+                    self.assertTrue(items)
+                    out = self.run_service(answer, glm=glm, anthropic=True)
+                    self.assertTrue(any(b["type"] == "text" for b in out["content"]))
 
     def test_the_second_close_token_after_a_budget(self):
         msg = self.run_service("late work 1+2=3\n</think>Done.")
