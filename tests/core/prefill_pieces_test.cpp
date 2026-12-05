@@ -233,11 +233,13 @@ int main() {
                "3,1024");
         expect(prefill_min_chunks_parse("40,10").n == 8 && prefill_min_chunks_parse("40,10").min_tokens == 256,
                "min chunks: 8 at most, 256 tokens at least");
-        // off: what prefill() took before (one GPU: full chunks; a split: equal ones, prefill_min_chunks of 256+)
+        // off: what prefill() took before (one GPU: full chunks, equal ones past a light tail (PF1); a split: equal
+        // ones, prefill_min_chunks of 256+)
         const auto before = [](int64_t nn, int tmax, bool split, int call_min) {
             const int64_t k = std::max<int64_t>((nn + tmax - 1) / tmax,
                                                 split ? std::min<int64_t>(call_min, nn / 256) : 1);
-            return !split ? (int) std::min<int64_t>(tmax, (nn + 63) / 64 * 64)
+            return !split ? (int) (nn > tmax ? maya::program::even_chunk(nn, tmax)
+                                             : std::min<int64_t>(tmax, (nn + 63) / 64 * 64))
                           : (int) std::min<int64_t>(tmax, ((nn + k - 1) / k + 63) / 64 * 64);
         };
         bool same = true, exact = true, sane = true;

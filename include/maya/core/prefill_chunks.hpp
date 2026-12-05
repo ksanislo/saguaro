@@ -12,6 +12,8 @@
 #include <cstdint>
 #include <cstdio>
 
+#include "maya/program/prompt_chunks.hpp"
+
 namespace maya::core {
 
 // The largest chunk on Auto's 256-token grid whose buffers fit. The test must be monotonic on [first, last].
@@ -90,14 +92,15 @@ inline int64_t prefill_floor_chunks(int64_t nn, int want, int min_tokens) {
 }
 
 /// The chunk length a call of nn tokens takes when the largest chunk every part holds is tmax: one GPU (split false)
-/// takes full chunks with the remainder last (no pipeline to balance; every chunk stages nearly every expert); a split
+/// takes full chunks, equal when the last would be 1024 tokens or more (PF1, maya/program/prompt_chunks.hpp: every
+/// such chunk stages nearly every expert, a shorter tail only its own; no pipeline to balance); a split
 /// cuts it into EQUAL chunks - as many as tmax needs, and at least `floor_chunks` (prefill_floor_chunks) - each rounded
 /// up to 64 tokens.  The call then reads ceil(nn / length) chunks (Glm5Model::prefill_run), the last one shorter -
 /// exactly that floor for up to 4 chunks of 256 tokens or more; with more, shorter ones the rounding can leave one less.
 inline int prefill_chunk_len(int64_t nn, int tmax, bool split, int64_t floor_chunks) {
     if (nn <= 0 || tmax <= 0) return 0;
     const auto up64 = [](int64_t x) { return (x + 63) / 64 * 64; };
-    if (!split) return (int) (up64(nn) < tmax ? up64(nn) : tmax);
+    if (!split) return (int) (nn > tmax ? maya::program::even_chunk(nn, tmax) : std::min<int64_t>(up64(nn), tmax));
     int64_t k = (nn + tmax - 1) / tmax;
     if (floor_chunks > k) k = floor_chunks;
     const int64_t len = up64((nn + k - 1) / k);
