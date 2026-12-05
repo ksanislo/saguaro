@@ -1821,7 +1821,10 @@ static int glm_pack_generate(const Options& o) {
             const std::string mp = meta_of(path);
             const std::vector<int32_t> toks = snap_tokens;
             const uint64_t img = snap_img_hash;
-            bytes = model.slot_save_bg(path + ".tmp", path, [&meta_write, mp, toks, img](uint64_t b) {
+            const auto w0 = std::chrono::steady_clock::now();   // (the write's rate, the exit's estimate: when whole)
+            bytes = model.slot_save_bg(path + ".tmp", path, [&meta_write, mp, toks, img, w0](uint64_t b) {
+                maya::exit_save::rate().note(
+                    b, std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count());
                 return meta_write(mp, toks, b, img);
             }, e);
         } else {
