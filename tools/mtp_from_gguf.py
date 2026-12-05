@@ -14,6 +14,12 @@ The block's tensors are dequantized (gguf-py) and written as the drafter reads t
 The GGUF holds the trunk's norms with the Gemma "+1" already applied (llama.cpp's converter); the NextN block's two
 input norms (enorm, hnorm) are taken as stored too (--input-norms-plus-one adds it, for a file that kept the raw
 gammas).  eh_proj is [embedding | hidden] along its input (--eh-order hidden-first for the other order).
+
+Qwen4-35B-A3B (2048 / 512 / 256 experts, hc_lr 256): the dims come from the file, its hyper-connections' merged
+hc_*_down_inject rows are split into down (hc_lr rows) and inject (hc rows), and the drafter runs with one hnorm RMS
+per stream (saguaro-qfn-qwen4's default).  Its own MTP GGUF (Unsloth's mtp-*.gguf, Q8_0) is a better source than a
+4-bit model file's Q5_K block.  --draft-vocab-first N writes draft_vocab.bin = token ids 0 .. N-1 (the q36 driver's
+--draft-vocab; 0 = no file, the whole head).
 """
 from __future__ import annotations
 
@@ -30,9 +36,10 @@ add_gguf_py()
 import gguf  # noqa: E402
 from gguf.quants import dequantize  # noqa: E402
 
+import mtp_rt  # noqa: E402
 from mtp_rt import blob_of, q8_0  # noqa: E402  (the runtime layout, ggml's Q8_0 rounding)
 
-H, FF, NE, HC = 2560, 640, 512, 4
+H, FF, NE, HC, LR = 2560, 640, 512, 4, 320
 
 
 def q2_0(w: np.ndarray) -> np.ndarray:
@@ -74,6 +81,8 @@ def main() -> int:
     ap.add_argument("--out", required=True)
     ap.add_argument("--eh-order", choices=("emb-first", "hidden-first"), default="emb-first")
     ap.add_argument("--input-norms-plus-one", action="store_true")
+    ap.add_argument("--draft-vocab-first", type=int, default=0, metavar="N",
+                    help="also write draft_vocab.bin: the draft head over token ids 0 .. N-1 (0: none, the whole head)")
     a = ap.parse_args()
     t0 = time.time()
     r = gguf.GGUFReader(a.gguf)
@@ -86,22 +95,32 @@ def main() -> int:
     b = blocks - nextn
     tens = {t.name: t for t in r.tensors}
     # the dims from the file (Flash-Next's are the defaults; a Qwen4 file says its own - the drafter loader checks them)
-    global H, FF, NE, HC
+    global H, FF, NE, HC, LR
     H = kv("embedding_length") or H
     FF = kv("expert_feed_forward_length") or FF
     NE = kv("expert_count") or NE
     HC = kv("hyper_connection.count") or HC
-    if NE != 512 or H != 2560 or FF != 640 or HC != 4:
-        print(f"note: {a.gguf}: drafter dims hidden {H}, FF {FF}, {NE} experts, hc {HC} (saguaro-qfn's drafter is built "
-              "for Flash-Next's 2560 / 640 / 512 / 4)")
-    if f"blk.{b}.nextn.hnorm.weight" in tens and int(np.prod(tens[f"blk.{b}.nextn.hnorm.weight"].shape)) == H * HC:
-        print("note: nextn.hnorm has one gamma per hyper-connection stream (Qwen4 / llama.cpp's qwen4exp MTP graph): "
-              "run the engine with --mtp-hnorm stream")
-
+    LR = kv("hyper_connection.low_rank") or LR
+    mtp_rt.H, mtp_rt.FF, mtp_rt.NE = H, FF, NE          # (blob_of's layout at this file's sizes)
+    mtp_rt.BLOB = 3 * (H * FF * 18 // 64)
+    if (H, FF, NE, HC) == (2048, 512, 256, 4):
+        print(f"note: {a.gguf}: Qwen4-35B-A3B's drafter (2048 / 512 / 256 / 4): saguaro-qfn-qwen4 runs it, with one "
+              "hnorm RMS per hyper-connection stream")
+    elif (H, FF, NE, HC) != (2560, 640, 512, 4):
+        print(f"note: {a.gguf}: drafter dims hidden {H}, FF {FF}, {NE} experts, hc {HC} (saguaro-qfn's drafters are built "
+              "for Flash-Next's 2560 / 640 / 512 / 4 and Qwen4-35B-A3B's 2048 / 512 / 256 / 4)")
     def f32(name: str) -> np.ndarray:
         t = tens[f"blk.{b}.{name}"]
         return np.asarray(dequantize(np.asarray(t.data), t.tensor_type), dtype=np.float32).reshape(
             [int(x) for x in reversed(t.shape)])
+
+    def down_inject(kind: str) -> tuple[np.ndarray, np.ndarray]:
+        """hc_<kind>_down / _inject, or the merged hc_<kind>_down_inject (Qwen4: the hc_lr down rows, then hc inject rows)"""
+        if f"blk.{b}.hc_{kind}_down_inject.weight" in tens:
+            m = f32(f"hc_{kind}_down_inject.weight")
+            assert m.shape[0] == LR + HC, (kind, m.shape)
+            return m[:LR], m[LR:]
+        return f32(f"hc_{kind}_down.weight"), f32(f"hc_{kind}_inject.weight")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -123,6 +142,7 @@ def main() -> int:
     eh = f32("nextn.eh_proj.weight")                     # (H, 2H): rows out, columns in
     emb, hid = (eh[:, :H], eh[:, H:]) if a.eh_order == "emb-first" else (eh[:, H:], eh[:, :H])
     plus = 1.0 if a.input_norms_plus_one else 0.0
+    attn_di, ffn_di = down_inject("attn"), down_inject("ffn")
     dense = [
         ("fc_embedding.weight", "q8_0", emb), ("fc_hidden.weight", "q8_0", hid),
         ("pre_fc_norm_embedding.weight", "f32", f32("nextn.enorm.weight") + plus),
@@ -134,13 +154,13 @@ def main() -> int:
         ("self_attn.q_norm.weight", "f32", f32("attn_q_norm.weight")),
         ("self_attn.k_norm.weight", "f32", f32("attn_k_norm.weight")),
         ("attn_hyper_connection.hc_norm.weight", "f32", f32("hc_attn_norm.weight")),
-        ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_attn_down.weight")),
+        ("attn_hyper_connection.input_mix_weight_down.weight", "bf16", attn_di[0]),
         ("attn_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_attn_up.weight")),
-        ("attn_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_attn_inject.weight")),
+        ("attn_hyper_connection.block_inject_weight.weight", "bf16", attn_di[1]),
         ("mlp_hyper_connection.hc_norm.weight", "f32", f32("hc_ffn_norm.weight")),
-        ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", f32("hc_ffn_down.weight")),
+        ("mlp_hyper_connection.input_mix_weight_down.weight", "bf16", ffn_di[0]),
         ("mlp_hyper_connection.input_mix_weight_up.weight", "bf16", f32("hc_ffn_up.weight")),
-        ("mlp_hyper_connection.block_inject_weight.weight", "bf16", f32("hc_ffn_inject.weight")),
+        ("mlp_hyper_connection.block_inject_weight.weight", "bf16", ffn_di[1]),
         ("hyper_connection_mixer.hc_norm.weight", "f32", f32("nextn.hc_head_norm.weight")),
         ("hyper_connection_mixer.input_mix_weight_down.weight", "bf16", f32("nextn.hc_head_down.weight")),
         ("hyper_connection_mixer.input_mix_weight_up.weight", "bf16", f32("nextn.hc_head_up.weight")),
@@ -166,6 +186,9 @@ def main() -> int:
             lines.append(f"{name} {kind} {rows} {cols} {off} {len(raw_b)}")
             off += len(raw_b)
     (out / "dense.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    if a.draft_vocab_first > 0:
+        n_vocab = int(tens["token_embd.weight"].shape[-1]) if "token_embd.weight" in tens else a.draft_vocab_first
+        np.arange(min(a.draft_vocab_first, n_vocab), dtype=np.int32).tofile(out / "draft_vocab.bin")
     print(f"MTP draft layer from blk.{b} of {Path(a.gguf).name}: experts.bin {(out / 'experts.bin').stat().st_size} B, "
           f"dense.bin {off} B, {len(lines)} tensors -> {out} ({time.time() - t0:.0f} s)")
     return 0

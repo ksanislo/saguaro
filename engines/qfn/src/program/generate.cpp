@@ -926,7 +926,7 @@ struct Options {
     int lookup_chain_min = 3;   ///< --lookup-chain-min M: the shortest match (in tokens, drafts included) it extends on
     /// --mtp-hnorm stream (opt-in): the draft layer's pre_fc_norm_hidden normalizes each hyper-connection stream on
     /// its own (llama.cpp's qwen4exp MTP graph) instead of one RMS over all four (the default, tools/mtp_probe.py).
-    bool mtp_hnorm_stream = false;
+    bool mtp_hnorm_stream = strata::geo::kQwen4;   ///< (the Qwen4 build: per stream, as Qwen4's MTP block was trained)
     /// --mtp-q4 (opt-in): the draft layer's projections and draft head from 4-bit copies (fewer bytes per draft step)
     std::string mtp_q4;   ///< "" (off), all, proj (the projections only) or head (the draft head only)
     /// --mtp-draft-vocab FILE (opt-in): the draft head's token subset from FILE instead of <mtp>/draft_vocab.bin
@@ -1113,7 +1113,7 @@ void usage() {
                  "                       them (the window grows to at most 8; default 0 = off)\n"
                  "  --lookup-chain-min M  the shortest context match --lookup-chain extends on (default 3)\n"
                  "  --mtp-hnorm pooled|stream  the draft layer's hidden-input norm: one RMS over all four streams\n"
-                 "                       (default) or one per stream (llama.cpp's MTP graph)\n"
+                 "                       (default; the Qwen4 build: stream) or one per stream (llama.cpp's MTP graph)\n"
                  "  --mtp-q4 all|proj|head  opt-in: the draft layer's projections and/or draft head as 4-bit copies\n"
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
@@ -3437,11 +3437,11 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // path B (SAGUARO_GEO_QWEN4): no drafter for Qwen4 on this engine yet (the MTP and DFlash2 drafters are Flash-Next's)
-    if (strata::geo::kQwen4 && (!o.mtp.empty() || o.draft == "dflash2")) {
-        std::fprintf(stderr, "saguaro generate: --mtp / --draft dflash2 are not available in the Qwen4 build (saguaro-qfn-qwen4) "
-                             "yet: decoding without drafting\n");
-        o.mtp.clear();
+    // path B (SAGUARO_GEO_QWEN4): the MTP drafter is Qwen4's own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder);
+    // DFlash2 is Flash-Next's
+    if (strata::geo::kQwen4 && o.draft == "dflash2") {
+        std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available in the Qwen4 build (saguaro-qfn-qwen4): "
+                             "the MTP drafts\n");
         o.draft.clear();
     }
 #if defined(SAGUARO_USE_HIP)
@@ -6361,7 +6361,7 @@ int main(int argc, char** argv) {
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
-    static strata::core::ModelGeometry draft_geometry{};
+    static strata::core::ModelGeometry draft_geometry = strata::core::kCompiledGeometry;   // (Flash-Next: the default)
     draft_geometry.idx_key_dim = g.idx_key_dim;   // the trunk's indexer (Qwen4: 256 wide); the rest canonical
     draft_geometry.idx_q_heads = g.idx_q_heads;
     std::vector<std::unique_ptr<strata::core::MtpDrafter>> slot_mtp;
@@ -11243,7 +11243,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 in.embedding = o.embd_gguf;
                 in.ple = o.ple_gguf;
                 in.pack = o.pack;
-                in.mtp = o.mtp.empty() ? std::string() : o.mtp + "/dense.bin";
+                std::error_code mtp_ec;   // --mtp <GGUF> (Qwen4 on Metal: its NextN block) is the one file
+                const bool mtp_file = !o.mtp.empty() && std::filesystem::is_regular_file(o.mtp, mtp_ec);
+                in.mtp = o.mtp.empty() ? std::string() : mtp_file ? o.mtp : o.mtp + "/dense.bin";
                 if (srcp != nullptr) in.experts = srcp->model_inputs();
                 std::vector<strata::core::SessionModelFile> files = strata::core::session_model_inputs(in);
                 // the pack's other files the loader reads (weights.cpp, expert_layout.cpp)
@@ -11253,7 +11255,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         files.push_back({std::string("pack ") + n, o.pack + "/" + n, true});
                     if (srcp == nullptr) files.push_back({"pack experts.bin", o.pack + "/experts.bin", true});
                 }
-                if (!o.mtp.empty()) {
+                if (!o.mtp.empty() && !mtp_file) {
                     for (const char* n : {"dense.txt", "experts.bin"}) files.push_back({std::string("mtp ") + n, o.mtp + "/" + n});
                     files.push_back({"mtp draft_vocab.bin", o.mtp + "/draft_vocab.bin", true});
                 }
