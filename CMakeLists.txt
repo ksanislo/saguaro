@@ -393,6 +393,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
   target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
+  # PF1: the equal prompt chunks every engine reads in, against QFN's own rule (include/maya/program/prompt_chunks.hpp)
+  add_executable(prompt_chunks_test tests/prompt_chunks_test.cpp)
+  target_include_directories(prompt_chunks_test PRIVATE include engines/qfn/include)
+  target_link_libraries(prompt_chunks_test PRIVATE maya_warnings)
+  add_test(NAME prompt_chunks_test COMMAND prompt_chunks_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
