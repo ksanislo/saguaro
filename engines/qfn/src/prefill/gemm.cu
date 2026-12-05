@@ -217,14 +217,13 @@ void note(cublasStatus_t s, const char* what) {
 // the sweep changes which kernel answers a shape (across machines the answers can differ at near-ties - the
 // reason the shipped hipBLASLt table was held back), so it waits on the manager's card A/B; see
 // REPORT-qe3-gemm-autotune.md.
-namespace {
 
 struct AutotuneState {
     std::mutex mu;
     std::string path;                   // the table file; "" (the default): no persistent home, the switch stays off
     gemm_autotune::Table table;         // read-only once loaded (the sweep finishes before any request is served)
     gemm_autotune::Fingerprint fp;
-    std::atomic<int> mode{0};           // 0 off, 1 a table is loaded (winners in force), 2 first start (sweep due)
+    std::atomic<int> mode{0};           // 0 off (or the sweep failed), 1 a table is loaded (winners in force)
     std::vector<std::string> devs;      // the cards this process initialized (one table cannot key two)
 };
 
@@ -292,9 +291,15 @@ bool autotune_fingerprint(void* cublas_handle, std::string& gpu, std::string& dr
 #endif
 }
 
+/// The first-start sweep (defined at the foot of this file: it needs the conversion kernels and the hipBLASLt
+/// descriptors below): measures this card's GEMM variants per shape, writes the winners, returns how many were
+/// added (-1 when the sweep could not run at all).
+int autotune_sweep(void* cublas_handle, void* stream);
+
 /// At Gemm::init (once per process): the card's fingerprint, the table loaded when it is this machine's, else
-/// first start marked.  A second, different card in the process refuses the table (one file cannot key two).
-void autotune_init(void* cublas_handle) {
+/// the first-start sweep runs and its winners go in.  A second, different card in the process refuses the
+/// table (one file cannot key two).
+void autotune_init(void* cublas_handle, void* stream) {
     if (!autotune_switch()) return;
     AutotuneState& st = autotune_state();
     std::lock_guard<std::mutex> lk(st.mu);
@@ -324,15 +329,21 @@ void autotune_init(void* cublas_handle) {
         std::fprintf(stderr, "saguaro prefill: gemm autotune: %zu winners for %s, driver %s, build %s (%s); the "
                              "measured GEMMs run\n",
                      st.table.size(), gpu.c_str(), driver.c_str(), build.c_str(), st.path.c_str());
-    } else {
-        st.mode.store(2, std::memory_order_release);
-        std::fprintf(stderr, "saguaro prefill: gemm autotune: %s; first start on this card - no winners yet, the "
-                             "default GEMMs run\n",
-                     err.c_str());
+        return;
     }
+    std::fprintf(stderr, "saguaro prefill: gemm autotune: %s; first start on this card - measuring this card's "
+                         "GEMM variants now (the table is written once; later starts reuse it)\n",
+                 err.c_str());
+    const int measured = autotune_sweep(cublas_handle, stream);
+    if (measured < 0) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: the sweep could not run; the default GEMMs run\n");
+        st.mode.store(0, std::memory_order_relaxed);
+        return;
+    }
+    st.mode.store(1, std::memory_order_release);
+    std::fprintf(stderr, "saguaro prefill: gemm autotune: %d winners measured on this card, saved to %s\n",
+                 measured, st.path.c_str());
 }
-
-}  // namespace
 
 #if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
 struct HipLtCallKey {
@@ -462,22 +473,37 @@ std::unique_ptr<HipLtState> create_hipblaslt_state(void* workspace, size_t works
     const auto suffix = arch.find(':');
     if (suffix != std::string::npos) arch.resize(suffix);
 
+    // SAGUARO_GEMM_AUTOTUNE: with the switch on, the state runs even with no packaged table (or one that does
+    // not load): the sweep's measured winners are solution ids this state resolves, per shape.  Without the
+    // switch, every case below stays the plain hipBLAS answer it was.
+    const bool lt_autotune = autotune_switch();
     if (from_package) {
         const std::string dir = own_tuning_dir();
-        if (dir.empty()) return nullptr;
-        path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
-        std::FILE* f = std::fopen(path_own.c_str(), "rb");
-        if (f == nullptr) return nullptr;       // no table for this card and hipBLASLt version beside the engine: plain hipBLAS as before
-        std::fclose(f);
-        path = path_own.c_str();
+        if (!dir.empty()) {
+            path_own = dir + arch + "-hipblaslt-" + std::to_string(version) + ".txt";
+            std::FILE* f = std::fopen(path_own.c_str(), "rb");
+            if (f != nullptr) {
+                std::fclose(f);
+                path = path_own.c_str();
+            }
+        }
+        // no table for this card and hipBLASLt version beside the engine: plain hipBLAS as before
+        if ((path == nullptr || !*path) && !lt_autotune) return nullptr;
     }
     std::string error;
-    if (!state->table.load(path, arch, version, error)) {
-        std::fprintf(stderr, "prefill gemm: %s; using hipBLASEx\n", error.c_str());
-        return nullptr;
+    if (path != nullptr && !state->table.load(path, arch, version, error)) {
+        std::fprintf(stderr, "prefill gemm: %s; %s\n", error.c_str(),
+                     lt_autotune ? "SAGUARO_GEMM_AUTOTUNE's measured winners drive hipBLASLt instead"
+                                 : "using hipBLASEx");
+        if (!lt_autotune) return nullptr;
     }
-    std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
-                 state->table.rows().size(), arch.c_str(), version);
+    if (path != nullptr)
+        std::fprintf(stderr, "prefill gemm: hipBLASLt tuning enabled (%zu rows, %s, version %d)\n",
+                     state->table.rows().size(), arch.c_str(), version);
+    else if (lt_autotune)
+        std::fprintf(stderr, "prefill gemm: no hipBLASLt table beside the engine; SAGUARO_GEMM_AUTOTUNE's "
+                             "measured winners drive hipBLASLt (%s, version %d)\n",
+                     arch.c_str(), version);
     return state;
 }
 
@@ -492,8 +518,32 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
 
     HipLtCachedAlgo resolved;
     const bool verbose = std::getenv("SAGUARO_HIPBLASLT_VERBOSE") != nullptr;
-    const auto* row = state.table.closest(type, n, k, ldy, t);
-    if (!row) {
+    // SAGUARO_GEMM_AUTOTUNE: this machine's measured winner first (the nearest token bucket answers):
+    // "default" refuses hipBLASLt for the shape, "lt<id>" is the solution to run.  Without a table (or with the
+    // switch off) the packaged table's row answers as before.  Either way the per-solution gate below stands.
+    int64_t solution_id = -1;
+    if (const auto* r = autotune_winner(type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", n, k,
+                                        ldy, t)) {
+        if (r->variant != "default" && !gemm_autotune::parse_lt_variant(r->variant, solution_id)) {
+            if (verbose) {
+                std::fprintf(stderr, "prefill gemm: Lt fallback; autotune winner '%s' is not a solution for "
+                                     "dtype=%s T=%d N=%d K=%d ldy=%d\n",
+                             r->variant.c_str(), type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16",
+                             t, n, k, ldy);
+            }
+            return state.cache.emplace(key, resolved).first->second;
+        }
+        if (solution_id < 0) {   // the measured winner is the plain hipBLAS call
+            if (verbose) {
+                std::fprintf(stderr, "prefill gemm: Lt fallback; autotune measured hipBLAS faster for dtype=%s "
+                                     "T=%d N=%d K=%d ldy=%d\n",
+                             type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
+            }
+            return state.cache.emplace(key, resolved).first->second;
+        }
+    } else if (const auto* row = state.table.closest(type, n, k, ldy, t)) {
+        solution_id = row->solution_id;
+    } else {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; no calibration for dtype=%s T=%d N=%d K=%d ldy=%d\n",
                          type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n, k, ldy);
@@ -507,14 +557,14 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
         return state.cache.emplace(key, resolved).first->second;
     }
 
-    std::vector<int> solution_ids{row->solution_id};
+    std::vector<int> solution_ids{(int) solution_id};
     std::vector<hipblasLtMatmulHeuristicResult_t> candidates;
     if (hipblaslt_ext::getAlgosFromIndex(state.handle, solution_ids, candidates) != HIPBLAS_STATUS_SUCCESS ||
         candidates.empty() || candidates.front().state != HIPBLAS_STATUS_SUCCESS ||
-        hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != row->solution_id) {
+        hipblaslt_ext::getIndexFromAlgo(candidates.front().algo) != solution_id) {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d unavailable for T=%d N=%d K=%d ldy=%d\n",
-                         row->solution_id, t, n, k, ldy);
+                         (int) solution_id, t, n, k, ldy);
         }
         return state.cache.emplace(key, resolved).first->second;
     }
@@ -526,7 +576,7 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
                                              algo, required_workspace) != HIPBLAS_STATUS_SUCCESS) {
         if (verbose) {
             std::fprintf(stderr, "prefill gemm: Lt fallback; solution %d rejects actual T=%d N=%d K=%d ldy=%d beta=%.9g\n",
-                         row->solution_id, t, n, k, ldy, beta);
+                         (int) solution_id, t, n, k, ldy, beta);
         }
         return state.cache.emplace(key, resolved).first->second;
     }
@@ -537,7 +587,7 @@ HipLtCachedAlgo resolve_hipblaslt_algo(HipLtState& state, strata::prefill::hipbl
     if (verbose) {
         std::fprintf(stderr,
                      "prefill gemm: Lt solution=%d dtype=%s T=%d N=%d K=%d ldy=%d beta=%.9g workspace=%zu\n",
-                     row->solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
+                     (int) solution_id, type == strata::prefill::hipblaslt::InputType::bf16 ? "bf16" : "f16", t, n,
                      k, ldy, beta, required_workspace);
     }
     return state.cache.emplace(key, resolved).first->second;
@@ -837,7 +887,7 @@ bool Gemm::init_external(void* stream, uint16_t* scratch, int64_t scratch_elems,
 #if defined(__HIPCC__) && defined(SAGUARO_ROCBLAS_AVAILABLE)
     rocblas_state_ = create_rocblas_state(stream).release();
 #endif
-    autotune_init(handle_);
+    autotune_init(handle_, stream_);
     return true;
 }
 
@@ -887,7 +937,7 @@ bool Gemm::init(void* stream, int64_t scratch_elems, std::string& err) {
         }
     }
     scratch_elems_ = scratch_elems;
-    autotune_init(handle_);
+    autotune_init(handle_, stream_);
     return true;
 }
 
@@ -1218,8 +1268,21 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #else
     constexpr bool kPascalPath = false;
 #endif
-    if (const int path = K > 0 ? (tc_hold_ && bf16_path() == 1 ? 0 : bf16_path()) : 0;
-        (path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
+    int path = K > 0 ? (tc_hold_ && bf16_path() == 1 ? 0 : bf16_path()) : 0;
+    // SAGUARO_GEMM_AUTOTUNE: this machine's measured winner for the shape (a table loaded at init; the nearest
+    // token bucket answers).  The gates stay - fp16tc needs more than one row to add and no accumulating beta,
+    // and tc_hold_ (SAGUARO_BF16_TC_SKIP) stands - so a winner only ever moves a shape onto a route this build
+    // runs.  The sweep only measures BF16 on 7.0-7.4 (the one card range with a choice: cuBLAS's BF16 call
+    // against the FP16 tensor-core route), so the gates below match that range.
+    if (const auto* r = autotune_winner("bf16", N, K, ldy, T)) {
+        const int cc = current_cc();
+        if (r->variant == "fp16tc" && !tc_hold_ && N > 1 && beta == 0.0f && cc >= 70 && cc < 75) {
+            path = 1;
+        } else if (r->variant == "cublas" && cc >= 70 && cc < 75) {
+            path = 0;
+        }
+    }
+    if ((path == 1 && N > 1 && beta == 0.0f) || (path == 2 && kPascalPath)) {
         // FP16 (path 1) or FP32 (path 2, Pascal) copies of the weight and of X, converted in tiles.  Issue #1757: when
         // the buffers did not fit in the VRAM that was left (a stage of a layer split keeps ~100 MiB), this fell through
         // to the raw BF16 cuBLAS call, which a Pascal card answers with CUBLAS_STATUS_INTERNAL_ERROR (14).  Now the
@@ -1328,7 +1391,16 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
 #endif
 #if !defined(__HIPCC__) && defined(SAGUARO_PRE75_BUILD)
     // Pascal, SAGUARO_DENSE_F32=1: cublasSgemm on FP32 copies (dense_f32_on above: where it is bitwise the FP16 call)
-    if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0; min_t > 0 && T >= min_t && dense_f32_on()) {
+    // SAGUARO_GEMM_AUTOTUNE: a loaded table's winner for the shape decides too - "fp32" takes the route without
+    // SAGUARO_DENSE_F32 (the bitwise gate min_t stays: below it the two kernels' sums differ and the FP16 call
+    // runs whatever was measured), "fp16" keeps the FP16 call whatever the route measured
+    bool at_f32 = false, at_no_f32 = false;
+    if (const auto* r = autotune_winner("f16", N, K, ldy, T)) {
+        at_f32 = r->variant == "fp32";
+        at_no_f32 = r->variant == "fp16";
+    }
+    if (const int64_t min_t = beta == 0.0f ? dense_f32_min_t(N, K) : 0;
+        min_t > 0 && T >= min_t && !at_no_f32 && (dense_f32_on() || at_f32)) {
         const int64_t n_sl = (T * K + kXSliceElems - 1) / kXSliceElems;   // even slices of at most 64 MiB as fp32
         const int64_t x_rows = (T + n_sl - 1) / n_sl;
         // grow() frees a buffer an earlier GEMM on this stream may still read
@@ -1547,5 +1619,361 @@ void Gemm::native(const uint16_t* X, int ggml_type, const void* W_blocks, float*
     strata::kernels::dequant_f16(ggml_type, W_blocks, 0, N, K, scratch_, stream_);
     f16(X, scratch_, Y, T, N, K, ldy, beta);
 }
+
+// ---- SAGUARO_GEMM_AUTOTUNE's first-start sweep (autotune_sweep is forward-declared above; this block needs the
+// autotune state, the conversion kernels, current_cc and the hipBLASLt descriptors, all above it).  The caller
+// (autotune_init) holds autotune_state's mutex while the sweep runs: it touches the state's table without
+// locking - the sweep runs at Gemm::init before any request is served, and mode stays 0 until it is over, so no
+// reader can race it.
+
+namespace {
+
+constexpr int kSweepWarmups = 2;
+constexpr int kSweepReps = 3;
+
+// The sweep buffers' deterministic pattern (non-zero, non-denormal, in range for both formats): a fixed pattern
+// makes two runs of the sweep comparable, which a random fill would not.
+uint16_t sweep_pattern_bits(float f, bool bf16) {
+    if (bf16) {
+        uint32_t bits = 0;
+        std::memcpy(&bits, &f, sizeof(bits));
+        return (uint16_t) (bits >> 16);   // BF16 is the float's upper half on both backends
+    }
+    const __half h = __float2half_rn(f);
+    uint16_t bits = 0;
+    std::memcpy(&bits, &h, sizeof(bits));
+    return bits;
+}
+
+// One variant's timing: kSweepWarmups warmup runs (cuBLAS / hipBLASLt load kernels lazily), then kSweepReps
+// event-timed reps, the mean in ms; -1 when a run failed (failed) or the stream died.  The conversions a variant
+// needs are inside the timed region: the production call pays them, so the measurement must too.
+template <class Run>
+double sweep_time_ms(cudaStream_t stream, cudaEvent_t ev0, cudaEvent_t ev1, bool& failed, Run&& run) {
+    failed = false;
+    for (int i = 0; i < kSweepWarmups; ++i) {
+        run();
+        if (failed) return -1;
+    }
+    if (cudaStreamSynchronize(stream) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+    double sum = 0;
+    for (int i = 0; i < kSweepReps; ++i) {
+        if (cudaEventRecord(ev0, stream) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+        run();
+        if (failed) return -1;
+        if (cudaEventRecord(ev1, stream) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+        if (cudaEventSynchronize(ev1) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, ev0, ev1) != cudaSuccess) { (void) cudaGetLastError(); return -1; }
+        sum += ms;
+    }
+    return sum / kSweepReps;
+}
+
+// The sweep's per-shape buffers (freed per shape: the sweep runs once at start and VRAM is not its to hold).
+struct SweepBuffers {
+    uint16_t *x = nullptr, *w = nullptr;       // the operands (t x k and n x k, 2 bytes each)
+    float* y = nullptr;                        // the output (ldy x t, fp32)
+    uint16_t *x16 = nullptr, *w16 = nullptr;   // the BF16 route's FP16 conversion targets
+    float* x32 = nullptr;                      // the FP32 route's conversion targets
+    float* w32 = nullptr;
+    ~SweepBuffers() {
+        if (x) cudaFree(x);
+        if (w) cudaFree(w);
+        if (y) cudaFree(y);
+        if (x16) cudaFree(x16);
+        if (w16) cudaFree(w16);
+        if (x32) cudaFree(x32);
+        if (w32) cudaFree(w32);
+    }
+};
+
+// A sample of y (the last rep's product): finite or the variant is rejected - a kernel that ran but produced
+// garbage must not win.  ev1 is synchronized by the caller, so y's writes are visible to the host copy.
+bool sweep_output_finite(const float* y, int64_t elems) {
+    float sample[256];
+    const size_t take = (size_t) std::min<int64_t>(256, elems);
+    if (cudaMemcpy(sample, y, take * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void) cudaGetLastError();
+        return false;
+    }
+    for (size_t i = 0; i < take; ++i)
+        if (!std::isfinite(sample[i])) return false;
+    return true;
+}
+
+#if defined(__HIPCC__) && defined(SAGUARO_HIPBLASLT_AVAILABLE)
+// The AMD sweep: every shape's choice is hipBLASLt's solution against the plain hipBLAS call (the engine's
+// fallback when no solution resolves).  Up to 16 heuristic solutions per shape behind the tuner's gates (state,
+// workspace) and a finiteness sample; the winner is "default" or "lt<id>" - the tokens resolve_hipblaslt_algo
+// reads.
+int autotune_sweep_hip(void* handle_v, void* stream_v) {
+    auto stream = (cudaStream_t) stream_v;
+    AutotuneState& st = autotune_state();
+    hipblasLtHandle_t lt = nullptr;
+    if (hipblasLtCreate(&lt) != HIPBLAS_STATUS_SUCCESS) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: hipBLASLt handle creation failed; nothing to measure\n");
+        return -1;
+    }
+    hipblasLtMatmulPreference_t pref = nullptr;
+    void* ws = nullptr;
+    const size_t ws_bytes = (size_t) 32 << 20;
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    const bool ok = hipblasLtMatmulPreferenceCreate(&pref) == HIPBLAS_STATUS_SUCCESS &&
+                    hipblasLtMatmulPreferenceSetAttribute(pref, HIPBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws_bytes,
+                                                          sizeof(ws_bytes)) == HIPBLAS_STATUS_SUCCESS &&
+                    hipMalloc(&ws, ws_bytes) == hipSuccess && hipEventCreate(&ev0) == hipSuccess &&
+                    hipEventCreate(&ev1) == hipSuccess;
+    if (!ok) {
+        (void) hipGetLastError();
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: the sweep's preference / workspace / events could not "
+                             "be created; nothing measured\n");
+        if (pref) hipblasLtMatmulPreferenceDestroy(pref);
+        if (ws) hipFree(ws);
+        if (ev0) hipEventDestroy(ev0);
+        if (ev1) hipEventDestroy(ev1);
+        hipblasLtDestroy(lt);
+        return -1;
+    }
+    int measured = 0;
+    bool saved = false;
+    const float alpha = 1.0f, beta = 0.0f;
+    for (const auto& sh : gemm_autotune::sweep_shapes(strata::geo::kQwen4)) {
+        const bool bf16 = std::string(sh.dtype) == "bf16";
+        const int64_t n = sh.n, k = sh.k, t = sh.t, ldy = n;
+        SweepBuffers bufs;
+        std::vector<uint16_t> hx((size_t) t * k), hw((size_t) n * k);
+        for (size_t i = 0; i < hx.size(); ++i)
+            hx[i] = sweep_pattern_bits((float) ((int) (i % 17) - 8) * 0.125f, bf16);
+        for (size_t i = 0; i < hw.size(); ++i)
+            hw[i] = sweep_pattern_bits((float) ((int) (i % 13) - 6) * 0.0625f, bf16);
+        if (hipMalloc((void**) &bufs.x, (size_t) t * k * 2) != hipSuccess ||
+            hipMalloc((void**) &bufs.w, (size_t) n * k * 2) != hipSuccess ||
+            hipMalloc((void**) &bufs.y, (size_t) ldy * t * 4) != hipSuccess) {
+            (void) hipGetLastError();
+            std::fprintf(stderr, "saguaro prefill: gemm autotune: no GPU memory for the sweep's %lld x %lld at T "
+                                 "%lld; shape skipped\n",
+                         (long long) n, (long long) k, (long long) t);
+            continue;
+        }
+        hipMemcpy(bufs.x, hx.data(), hx.size() * 2, hipMemcpyHostToDevice);
+        hipMemcpy(bufs.w, hw.data(), hw.size() * 2, hipMemcpyHostToDevice);
+        const hipDataType itype = bf16 ? HIP_R_16BF : HIP_R_16F;
+        double best_ms = -1;
+        std::string best;
+        // the plain hipBLAS call: the engine's fallback, and the baseline every solution must beat
+        {
+            bool failed = false;
+            const double ms = sweep_time_ms(stream, ev0, ev1, failed, [&] {
+                const hipblasStatus_t s = hipblasGemmEx((hipblasHandle_t) handle_v, HIPBLAS_OP_T, HIPBLAS_OP_N,
+                                                        (int) n, (int) t, (int) k, &alpha, bufs.w, itype, (int) k,
+                                                        bufs.x, itype, (int) k, &beta, bufs.y, HIP_R_32F, (int) ldy,
+                                                        HIPBLAS_COMPUTE_32F, HIPBLAS_GEMM_DEFAULT);
+                if (s != HIPBLAS_STATUS_SUCCESS) failed = true;
+            });
+            if (ms > 0 && sweep_output_finite(bufs.y, ldy * t)) { best_ms = ms; best = "default"; }
+        }
+        // hipBLASLt's heuristic solutions, the tuner's gates
+        HipLtDescriptors desc;
+        if (desc.init(itype, (int) t, (int) n, (int) k, (int) ldy)) {
+            hipblasLtMatmulHeuristicResult_t hs[16]{};
+            int count = 0;
+            if (hipblasLtMatmulAlgoGetHeuristic(lt, desc.op, desc.a, desc.b, desc.c, desc.c, pref, 16, hs,
+                                                &count) == HIPBLAS_STATUS_SUCCESS) {
+                for (int h = 0; h < count; ++h) {
+                    if (hs[h].state != HIPBLAS_STATUS_SUCCESS || hs[h].workspaceSize > ws_bytes) continue;
+                    const auto algo = hs[h].algo;
+                    const int64_t id = hipblaslt_ext::getIndexFromAlgo(algo);
+                    if (id <= 0) continue;
+                    bool failed = false;
+                    const double ms = sweep_time_ms(stream, ev0, ev1, failed, [&] {
+                        const hipblasStatus_t s = hipblasLtMatmul(lt, desc.op, &alpha, bufs.w, desc.a, bufs.x,
+                                                                  desc.b, &beta, bufs.y, desc.c, bufs.y, desc.c,
+                                                                  &algo, ws, ws_bytes, stream);
+                        if (s != HIPBLAS_STATUS_SUCCESS) failed = true;
+                    });
+                    if (ms <= 0 || !sweep_output_finite(bufs.y, ldy * t)) continue;
+                    if (best.empty() || ms < best_ms) { best_ms = ms; best = "lt" + std::to_string(id); }
+                }
+            }
+        }
+        if (!best.empty()) {
+            const gemm_autotune::Row r{sh.phase, sh.dtype, n, k, ldy, t, best, best_ms};
+            if (st.table.add_if_absent(r)) {
+                ++measured;
+                std::string serr;
+                saved = st.table.save(st.path, st.fp, serr);
+                if (!saved)
+                    std::fprintf(stderr, "saguaro prefill: gemm autotune: could not save %s (%s)\n",
+                                 st.path.c_str(), serr.c_str());
+            }
+        }
+    }
+    if (!saved) {   // nothing on disk yet (no shape had a choice, or every save failed): persist the (possibly
+                    // empty) table so later starts load it instead of measuring again
+        std::string serr;
+        saved = st.table.save(st.path, st.fp, serr);
+        if (!saved)
+            std::fprintf(stderr, "saguaro prefill: gemm autotune: could not save %s (%s)\n", st.path.c_str(),
+                         serr.c_str());
+    }
+    hipEventDestroy(ev0);
+    hipEventDestroy(ev1);
+    hipFree(ws);
+    hipblasLtMatmulPreferenceDestroy(pref);
+    hipblasLtDestroy(lt);
+    return measured;
+}
+#endif
+
+#if !defined(__HIPCC__)
+// The CUDA sweep: the variants a card's default policy leaves a choice between - BF16 on 7.0-7.4 (cuBLAS's BF16
+// call against the FP16 tensor-core route, bf16_path()'s own choice) and FP16 on a pre-sm_75 build's Pascal (the
+// FP16 call against the FP32 route, where dense_f32_min_t says the two agree bitwise).  Every other card / dtype
+// has one route per shape: no row, and the table stays honest about what was measured.
+int autotune_sweep_cuda(void* handle_v, void* stream_v) {
+    auto handle = (cublasHandle_t) handle_v;
+    auto stream = (cudaStream_t) stream_v;
+    AutotuneState& st = autotune_state();
+    const int cc = current_cc();
+    if (cc <= 0) {
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: this card's compute capability could not be read; "
+                             "nothing to measure\n");
+        return -1;
+    }
+    cudaEvent_t ev0 = nullptr, ev1 = nullptr;
+    if (cudaEventCreate(&ev0) != cudaSuccess || cudaEventCreate(&ev1) != cudaSuccess) {
+        (void) cudaGetLastError();
+        std::fprintf(stderr, "saguaro prefill: gemm autotune: the sweep's timing events could not be created; "
+                             "nothing measured\n");
+        return -1;
+    }
+    int measured = 0;
+    bool saved = false;
+    const float alpha = 1.0f, beta = 0.0f;
+    for (const auto& sh : gemm_autotune::sweep_shapes(strata::geo::kQwen4)) {
+        const bool bf16 = std::string(sh.dtype) == "bf16";
+        const int64_t n = sh.n, k = sh.k, t = sh.t, ldy = n;
+        std::vector<std::string> variants;
+        if (bf16) {
+            if (cc >= 70 && cc < 75) variants = {"cublas", "fp16tc"};   // bf16_path()'s 7.0-7.4 choice
+        }
+#if defined(SAGUARO_PRE75_BUILD)
+        else if (cc >= 60 && cc < 70 && dense_f32_min_t(n, k) > 0 && t >= dense_f32_min_t(n, k)) {
+            variants = {"fp16", "fp32"};   // the dense_f32 route's bitwise gate (min_t) holds
+        }
+#endif
+        if (variants.empty()) continue;   // one route on this card for this shape: nothing to measure
+        const bool need16 = std::find(variants.begin(), variants.end(), "fp16tc") != variants.end();
+        const bool need32 = std::find(variants.begin(), variants.end(), "fp32") != variants.end();
+        SweepBuffers bufs;
+        std::vector<uint16_t> hx((size_t) t * k), hw((size_t) n * k);
+        for (size_t i = 0; i < hx.size(); ++i)
+            hx[i] = sweep_pattern_bits((float) ((int) (i % 17) - 8) * 0.125f, bf16);
+        for (size_t i = 0; i < hw.size(); ++i)
+            hw[i] = sweep_pattern_bits((float) ((int) (i % 13) - 6) * 0.0625f, bf16);
+        bool oom = cudaMalloc((void**) &bufs.x, (size_t) t * k * 2) != cudaSuccess ||
+                   cudaMalloc((void**) &bufs.w, (size_t) n * k * 2) != cudaSuccess ||
+                   cudaMalloc((void**) &bufs.y, (size_t) ldy * t * 4) != cudaSuccess;
+        if (!oom && need16 && (cudaMalloc((void**) &bufs.w16, (size_t) n * k * 2) != cudaSuccess ||
+                               cudaMalloc((void**) &bufs.x16, (size_t) t * k * 2) != cudaSuccess))
+            oom = true;
+        if (!oom && need32 && (cudaMalloc((void**) &bufs.w32, (size_t) n * k * 4) != cudaSuccess ||
+                               cudaMalloc((void**) &bufs.x32, (size_t) t * k * 4) != cudaSuccess))
+            oom = true;
+        if (oom) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "saguaro prefill: gemm autotune: no GPU memory for the sweep's %lld x %lld at T "
+                                 "%lld; shape skipped\n",
+                         (long long) n, (long long) k, (long long) t);
+            continue;
+        }
+        cudaMemcpy(bufs.x, hx.data(), hx.size() * 2, cudaMemcpyHostToDevice);
+        cudaMemcpy(bufs.w, hw.data(), hw.size() * 2, cudaMemcpyHostToDevice);
+        double best_ms = -1;
+        std::string best;
+        for (const std::string& variant : variants) {
+            bool failed = false;
+            double ms = -1;
+            if (variant == "cublas" || variant == "fp16") {
+                const cudaDataType_t dt = variant == "cublas" ? CUDA_R_16BF : CUDA_R_16F;
+                ms = sweep_time_ms(stream, ev0, ev1, failed, [&] {
+                    const cublasStatus_t s = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) t,
+                                                          (int) k, &alpha, bufs.w, dt, (int) k, bufs.x, dt, (int) k,
+                                                          &beta, bufs.y, CUDA_R_32F, (int) ldy, CUBLAS_COMPUTE_32F,
+                                                          CUBLAS_GEMM_DEFAULT);
+                    if (s != CUBLAS_STATUS_SUCCESS) failed = true;
+                });
+            } else if (variant == "fp16tc") {
+                ms = sweep_time_ms(stream, ev0, ev1, failed, [&] {
+                    bf16_to_f16(bufs.w, bufs.w16, n * k, stream);
+                    bf16_to_f16(bufs.x, bufs.x16, t * k, stream, 1);
+                    const cublasStatus_t s = cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) t,
+                                                          (int) k, &alpha, bufs.w16, CUDA_R_16F, (int) k, bufs.x16,
+                                                          CUDA_R_16F, (int) k, &beta, bufs.y, CUDA_R_32F, (int) ldy,
+                                                          CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+                    if (s != CUBLAS_STATUS_SUCCESS) failed = true;
+                });
+            }
+#if defined(SAGUARO_PRE75_BUILD)
+            else if (variant == "fp32") {
+                ms = sweep_time_ms(stream, ev0, ev1, failed, [&] {
+                    f16_to_f32(bufs.w, bufs.w32, n * k, stream);
+                    f16_to_f32(bufs.x, bufs.x32, t * k, stream);
+                    const cublasStatus_t s = cublasSgemm(handle, CUBLAS_OP_T, CUBLAS_OP_N, (int) n, (int) t, (int) k,
+                                                         &alpha, bufs.w32, (int) k, bufs.x32, (int) k, &beta, bufs.y,
+                                                         (int) ldy);
+                    if (s != CUBLAS_STATUS_SUCCESS) failed = true;
+                });
+            }
+#endif
+            if (failed || ms <= 0) continue;
+            if (!sweep_output_finite(bufs.y, ldy * t)) continue;
+            if (best.empty() || ms < best_ms) { best_ms = ms; best = variant; }
+        }
+        if (!best.empty()) {
+            const gemm_autotune::Row r{sh.phase, sh.dtype, n, k, ldy, t, best, best_ms};
+            if (st.table.add_if_absent(r)) {
+                ++measured;
+                std::string serr;
+                saved = st.table.save(st.path, st.fp, serr);
+                if (!saved)
+                    std::fprintf(stderr, "saguaro prefill: gemm autotune: could not save %s (%s)\n",
+                                 st.path.c_str(), serr.c_str());
+            }
+        }
+    }
+    if (!saved) {   // nothing on disk yet (no shape had a choice, or every save failed): persist the (possibly
+                    // empty) table so later starts load it instead of measuring again
+        std::string serr;
+        saved = st.table.save(st.path, st.fp, serr);
+        if (!saved)
+            std::fprintf(stderr, "saguaro prefill: gemm autotune: could not save %s (%s)\n", st.path.c_str(),
+                         serr.c_str());
+    }
+    cudaEventDestroy(ev0);
+    cudaEventDestroy(ev1);
+    return measured;
+}
+#endif
+
+int autotune_sweep(void* cublas_handle, void* stream) {
+#if defined(__HIPCC__) && !defined(SAGUARO_HIPBLASLT_AVAILABLE)
+    // No hipBLASLt in this build: the plain hipBLAS call is the only route, so there is no per-shape choice to
+    // measure.  An empty table (right fingerprint) is written so later starts load it instead of re-measuring.
+    AutotuneState& st = autotune_state();
+    std::string serr;
+    st.table.save(st.path, st.fp, serr);
+    std::fprintf(stderr, "saguaro prefill: gemm autotune: this build has no hipBLASLt; no per-shape choice to "
+                         "measure (an empty table is written)\n");
+    return 0;
+#elif defined(__HIPCC__)
+    return autotune_sweep_hip(cublas_handle, stream);
+#else
+    return autotune_sweep_cuda(cublas_handle, stream);
+#endif
+}
+
+}  // namespace
 
 }  // namespace strata::prefill
