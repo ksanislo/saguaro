@@ -158,6 +158,10 @@ public:
     }
     // the K/V of the session's QSA state `st` (its ordinal in ss_->qsa_states): [kq, vq, ksc, vsc, pooled]
     bool kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& p) const {
+        if (st != nullptr && st == mtp_kv_ && mtp_on_) {   // the drafter's (same int8 layout as a QSA layer's)
+            p = {mkq_[0].ptr, mvq_[0].ptr, mksc_[0].ptr, mvsc_[0].ptr, mpooled_[0].ptr};
+            return true;
+        }
         if (ss_ == nullptr || ss_->qsa_states == nullptr || st == nullptr) return false;
         const std::ptrdiff_t j = st - ss_->qsa_states;
         if (j < 0 || (size_t) j >= kq_.size()) return false;
@@ -172,6 +176,7 @@ public:
     bool mtp_draft(int T, const int32_t* tokens, int64_t p, int a, int max_steps, int32_t* drafts, float* probs,
                    float min_p, int* n_drafts, std::string& err);
     bool mtp_loaded() const { return mtp_on_; }
+    const strata::core::QsaState* mtp_kv_ = nullptr;   // the host drafter's K/V state (MtpDrafter::kv_state)
     // the prompt through mac-kern's prompt kernels (prompt_chain.inc)
     bool prompt(const int64_t* tokens, int64_t n, int64_t pos0,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
@@ -2938,7 +2943,10 @@ bool mtp_load(const std::string& rt_dir, int max_t, std::string& err) {
     g_mtp_max_t = max_t;
     return true;
 }
+const strata::core::QsaState* g_mtp_kv = nullptr;
+void mtp_kv_register(const strata::core::QsaState* st) { g_mtp_kv = st; }
 bool mtp_load_pending(Window* w, std::string& err) {
+    w->mtp_kv_ = g_mtp_kv;
     return g_mtp_path.empty() || w->mtp_load(g_mtp_path, g_mtp_max_t, err);
 }
 // Prefill::run's Metal side: the prompt read through the window, MAXT rows at a time (no head), each window
