@@ -1,4 +1,4 @@
-"""dumpscan.py DUMP_L [--pos P] [--dim 5120] [--hc 4] - one run's DS4_DUMP_L records: each layer's residual stream at
+"""dumpscan.py DUMP_L [--pos P] [--dim 5120] [--hc 4] - one run's SAGUARO_DS4_DUMP_L records: each layer's residual stream at
 position P against the other positions (its norm over the median norm, its largest |value| and where, non-finite
 values) - where a position's stream blows up or goes non-finite."""
 import argparse

@@ -112,7 +112,7 @@ class Arguments(unittest.TestCase):
         cfg = {"exe": "bin/saguaro-hy4", "args": []}
         slot = cardrun.ensure_slot_dir(cfg, Path("scratch/out"))
         self.assertEqual(slot, "scratch/out/sessions")
-        self.assertEqual(cfg["env"]["HY4_SLOT_DIR"], slot)
+        self.assertEqual(cfg["env"]["SAGUARO_HY4_SLOT_DIR"], slot)
         q = {"exe": "bin/saguaro-qfn", "args": []}
         self.assertEqual(cardrun.ensure_slot_dir(q, Path("scratch/out")), "scratch/out/sessions")
         self.assertIn("--session-dir", q["args"])
@@ -290,10 +290,10 @@ class SaveRestoreParsing(unittest.TestCase):
         self.assertIn("read it back", line)
 
     def test_a_save_gate_is_named_not_just_missed(self):
-        # hy4 with --kv-streaming on ignores HY4_SLOT_DIR (src/hy4/hy4_main.cpp:983) and says so at the
+        # hy4 with --kv-streaming on ignores SAGUARO_HY4_SLOT_DIR (src/hy4/hy4_main.cpp:983) and says so at the
         # load - the FAIL must name those words, not blame the restart
         gate = ("saguaro hy4 sessions: conversations are not saved with KV streaming or a drafter "
-                "loaded (HY4_SLOT_DIR ignored)\n")
+                "loaded (SAGUARO_HY4_SLOT_DIR ignored)\n")
         ev = save_restore.readback_evidence(gate, "")
         self.assertIn("SLOT_DIR ignored", ev["gate_line"])
         self.assertIsNone(ev["read_line"])
@@ -303,7 +303,7 @@ class SaveRestoreParsing(unittest.TestCase):
         ok, line = save_restore.save_verdict(res)
         self.assertFalse(ok)
         self.assertIn("saves no conversations", line)
-        self.assertIn("HY4_SLOT_DIR ignored", line)
+        self.assertIn("SAGUARO_HY4_SLOT_DIR ignored", line)
 
     def test_cached_tokens_zero_fails_even_with_the_line(self):
         res = {"turn1_answered": True, "turn2_answered": True, "turn1_tokens": 3012, "turn1_tail": "a",

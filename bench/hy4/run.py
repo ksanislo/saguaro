@@ -61,7 +61,7 @@ def main():
     ap.add_argument("--clock", choices=("lock", "unlock"), help="SAGUARO_CLOCK_CMD (default: sudo -n llm-gpu-clocks) lock or unlock, once the cards are claimed")
     ap.add_argument("rest", nargs="*")
     a = ap.parse_args()
-    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", HY4_Q4X="0", HY4_MEASURE="0")
+    env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", SAGUARO_HY4_Q4X="0", SAGUARO_HY4_MEASURE="0")
     for kv in a.env:
         k, _, v = kv.partition("=")
         env[k] = v

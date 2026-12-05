@@ -131,58 +131,57 @@ Biggest first.
 
 ## DS4
 
-The DeepSeek-V4.1-Flash engine (saguaro-ds4). Its switches are named bare below (`DS4_*`): the engine reads
-`SAGUARO_DS4_*` first only where it goes through `ds4_env` (`src/ds4/ds4_model.cu:15715-15718`), and the live configs
-write the bare form. Biggest first.
+The DeepSeek-V4.1-Flash engine (saguaro-ds4). Its switches are `SAGUARO_DS4_*` only (1.3.x: the bare `DS4_*` names
+upstream reads are renamed in the engine; a config's bare keys are rewritten at start). Biggest first.
 
 1. **The read helper: the idle card on the other NUMA node stages and computes a share of a prompt's streamed
    experts, with the prompt buffers lent to the expert VRAM between prompts.** Why: with 10x4 even layers two cards
    sit idle during a long read, and the read's buffers crowd the experts out of VRAM.
    Where: `read_help_pairs_env()` / `read_help_setup()` in `src/ds4/ds4_model.cu`, `read_help_borrow_env()` and
-   `alloc_chunks()` (the borrow), `src/ds4/ds4_borrow.hpp`. Switch and default: `DS4_READ_HELP=0:2,1:3` with
-   `DS4_READ_HELP_SHARE=0.5`, `DS4_BORROW=1`, `DS4_FAT_LENT=1`, `DS4_READ_HELP_RING` (all off by default; live since
+   `alloc_chunks()` (the borrow), `src/ds4/ds4_borrow.hpp`. Switch and default: `SAGUARO_DS4_READ_HELP=0:2,1:3` with
+   `SAGUARO_DS4_READ_HELP_SHARE=0.5`, `SAGUARO_DS4_BORROW=1`, `SAGUARO_DS4_FAT_LENT=1`, `SAGUARO_DS4_READ_HELP_RING` (all off by default; live since
    11-10). Gain: read -11.7 %, decode +3..11 % vs live, 7.2 GB more experts in VRAM from BORROW alone
    (ref/PERF-LEDGER.md:249, 208). Output shift of the config class (KL 0.0115 vs the all-FP16 reference, live's own
    0.0126; a routine `--parallel 5` shift is 0.022).
 2. **The background prompt reader: a long prompt read on its own threads and streams beside running answers.**
    Why: before it, a chat beside a 61K read got 0.14 tok/s. Where: `reader_env()` and the reader in
-   `src/ds4/ds4_model.cu`, `DS4_READER_MIN` / `DS4_READER_PIECE_TOKENS` in `src/ds4/ds4_main.cpp:2176`.
-   Switch and default: `DS4_READER=1` (off by default, live since 11-13). Gain: the other chat during a 61K read
+   `src/ds4/ds4_model.cu`, `SAGUARO_DS4_READER_MIN` / `SAGUARO_DS4_READER_PIECE_TOKENS` in `src/ds4/ds4_main.cpp:2176`.
+   Switch and default: `SAGUARO_DS4_READER=1` (off by default, live since 11-13). Gain: the other chat during a 61K read
    9.9-10.5 tok/s (41-49 % of solo, was 0.15), that read's first token +23 %, arrivals during a 61K read 39-46 s vs
    74-83 s (ref/PERF-LEDGER.md:556-562). Exact with no concurrency; reads are not bit-repeatable even alone (KV hash).
 3. **Elastic conversations, and idle conversation memory taken back by the experts on demand.**
    Where: `alloc_seqs()` and the elastic block in `src/ds4/ds4_model.cu` (`el_take_env()` at :10384, `el_take()` at
-    :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `DS4_ELASTIC_CONV` (off before 1.2.5, on by default since:
+    :10630), `src/ds4/ds4_elastic.hpp`. Switch and default: `SAGUARO_DS4_ELASTIC_CONV` (off before 1.2.5, on by default since:
     every conversation on a layout whose cards can back it past the pool; `=1` forces, `=0` off; the pool sizes by
-    `DS4_ELASTIC_BUDGET_MB`, `DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `DS4_ELASTIC_TAKE`
+    `SAGUARO_DS4_ELASTIC_BUDGET_MB`, `SAGUARO_DS4_ELASTIC_CONV_TOKENS` (1048576 positions) or `_MB` overruling it), `SAGUARO_DS4_ELASTIC_TAKE`
     on unless `=0` (256 MiB a card); shipped by the 11-11 / 11-12 installs (ref/ROLLBACK.md:258-259). Gain: n2 +4.6 % vs the elastic live build,
    +10.9 % vs pre-elastic, reads +0.4 %, experts 4.30 -> 4.93 GB (ref/PERF-LEDGER.md:45). Exact (a memory-layout
    change).
 4. **NUMA staging: every card's pinned hand-off and staging buffers on its own NUMA node.**
-   Where: `numa_stage()` in `src/ds4/ds4_model.cu`. Switch and default: `DS4_NUMA_STAGE=1` (off by default, live
+   Where: `numa_stage()` in `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_NUMA_STAGE=1` (off by default, live
    since 11-15; 56-60 pinned buffers, 18.1 GB with the reader and shadows). Gain: solo +4.4 %, n2 +6.3 %, reads
    +1.5 %, beside +5.8 %, reader TTFT x0.997 (ref/PERF-LEDGER.md:722-723).
    KL 0.0078 vs the live-x-live floor 0.0064 (bar 1.5x).
 5. **Idle-link expert prefetch: the next layer's guessed CPU-lane experts staged during the current token.**
-   Where: `xp_alloc()` and the prefetch ring in `src/ds4/ds4_model.cu`. Switch and default: `DS4_PREFETCH=1`, ring
-   `DS4_PREFETCH_SLOTS=16`, `DS4_PREFETCH_MAX=2`, `DS4_PREFETCH_RANK=6` (defaults kept: 24 slots or rank 4/8 are
+   Where: `xp_alloc()` and the prefetch ring in `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_PREFETCH=1`, ring
+   `SAGUARO_DS4_PREFETCH_SLOTS=16`, `SAGUARO_DS4_PREFETCH_MAX=2`, `SAGUARO_DS4_PREFETCH_RANK=6` (defaults kept: 24 slots or rank 4/8 are
    inside the default's spread, ref/PERF-LEDGER.md:594-596). Gain: solo +3.1 %, n2 +1.1 %, reads flat, decode KL
    0.0082 vs the 0.0074 floor, ~25-28 % of CPU-lane misses served (ref/PERF-LEDGER.md:574-582). Answer-changing at
    near-tie splits (a shared greedy prefix ran 102 vs 196 tokens; waived by Ken).
-6. **`DS4_PICK_MAX=128`: prompts under the cap take the flow path, not a verify window.**
-   Where: `pick_path()` and the load-time read in `src/ds4/ds4_model.cu`. Switch and default: `DS4_PICK_MAX` (unset = auto, 2048;
+6. **`SAGUARO_DS4_PICK_MAX=128`: prompts under the cap take the flow path, not a verify window.**
+   Where: `pick_path()` and the load-time read in `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_PICK_MAX` (unset = auto, 2048;
    a literal 0 is clamped to 1: every prompt takes the flow path), live 128. Gain: short-prompt TTFT total -23.7 % (128-512 tokens 2-6 s faster), solo +6.9 %, n2 +6.0 %,
    57K read -0.6 %; the known cost is 32-96-token prompts warm +0.3-1.3 s (ref/PERF-LEDGER.md:552-555).
    Answer-changing at near-ties (KL <= 0.020 on 6/6).
 7. **The indexer's scores and the router on int8 tensor cores at sm_75.** Why: the FP32 thread kernel is the prompt
    path's scorer. Where: `index_score()` in `src/ds4/ds4_kernels.cu` (and `src/ds4/ds4_kernels.cuh`).
-   Switch and default: `DS4_INDEX_TC_SM75=1` (prompt slabs; `=2` adds the decode windows), `DS4_INDEX_TC=0` off;
-   on by default on RDNA3, `DS4_INDEX_TC_GFX12=1` opts in RDNA4. Gain: shipped 11-11 with the router; cards -6.1 % /
+   Switch and default: `SAGUARO_DS4_INDEX_TC_SM75=1` (prompt slabs; `=2` adds the decode windows), `SAGUARO_DS4_INDEX_TC=0` off;
+   on by default on RDNA3, `SAGUARO_DS4_INDEX_TC_GFX12=1` opts in RDNA4. Gain: shipped 11-11 with the router; cards -6.1 % /
    host -6.7 % energy per read (ref/PERF-LEDGER.md:35, 495). Answer-changing: KL 0.0151 accepted against the par5
    calibrator's 0.0258 (ref/PERF-LEDGER.md:30).
 8. **Our AVX1 CPU-lane rows (and the PR #1204 scale table we took instead of its rows).** Where: `own()` in
    `src/ds4/ds4_iq_cpu.cpp` with the shared kernels in `include/maya/kernels/cpu/iq_avx1_kern.inc`
-   (`OddScales` / `k_odd()`). Switch and default: on for AVX1-only hosts; `DS4_IQ_OWN=0` gives the rows back to
+   (`OddScales` / `k_odd()`). Switch and default: on for AVX1-only hosts; `SAGUARO_DS4_IQ_OWN=0` gives the rows back to
    ggml's / the GLM lane's (`src/ds4/ds4_iq_cpu.cpp:916`). Gain: live GSQ decode +2.5 % code and prose, n2 flat, from
    the scale table alone
    (ref/reports/REPORT-ds4-avx1-pr1204.md:101); our rows beat upstream PR #1204's by up to 30 % on IQ3_S at 20 threads
@@ -191,12 +190,12 @@ write the bare form. Biggest first.
 9. **The T4 sparse-attention kernel (`sparse_attn_v7t4_kernel`).** Why: prompt attention ran on the FP32 fallback and
    was 36 % of a chunk's time; the v7 kernel needs 93 KB of shared memory, which a T4's 64 KB cannot hold.
    Where: `sparse_attn_v7_kernel` and `sparse_attn_v7t4_kernel` in `src/ds4/ds4_kernels.cu` (the v7 kernel serves
-   compute capability 7.x generally, `DS4_ATTN_V7=0` off).
-   Switch and default: `DS4_ATTN_V7_T4=1` (opt-in, for the 7.x cards where v7 does not fit - the T4s).
+   compute capability 7.x generally, `SAGUARO_DS4_ATTN_V7=0` off).
+   Switch and default: `SAGUARO_DS4_ATTN_V7_T4=1` (opt-in, for the 7.x cards where v7 does not fit - the T4s).
    Gain: shipped 11-03; the ledger records the share it removed, not a single A/B figure
    (ref/PERF-LEDGER.md:230). Same fetches, scalings and MMAs in the same order and the same one-pass FP32 softmax.
 10. **Hand-back from a pinned RAM copy, and pinning beside the copy.** Where: `lend_shadow()` and `pin_overlap()` in
-    `src/ds4/ds4_model.cu`. Switch and default: `DS4_LEND_SHADOW=1`, `DS4_PIN_OVERLAP=1`, `DS4_PIN_THREADS=16`
+    `src/ds4/ds4_model.cu`. Switch and default: `SAGUARO_DS4_LEND_SHADOW=1`, `SAGUARO_DS4_PIN_OVERLAP=1`, `SAGUARO_DS4_PIN_THREADS=16`
     (off by default; live since 11-10). Gain: reads -3.4 % (73.1 -> 70.65 s), a hand-back 4 s -> 0.38 s, load
     96.5 -> 79 s (ref/PERF-LEDGER.md:253). It does not shrink the CPU lane's RAM copies - host headroom only.
 11. **The read-help ordering guard (a latent hang).** Why: a helper could be inside chunk k while the owner issued
@@ -206,7 +205,7 @@ write the bare form. Biggest first.
     (ref/PERF-LEDGER.md:606-609, ref/live-stack-notes.md:71). Exact.
 12. **Restore points at message starts, and a rewind that reuses them.** Where: `snap_into()` in
     `src/ds4/ds4_model.cu`, the cap in `src/ds4/ds4_marks.hpp:19`, the request path in `src/ds4/ds4_main.cpp:1531`.
-    Switch and default: `SAGUARO_DS4_RESTORE_POINTS=16` (engine default 4) and `DS4_REWIND=1` (live since 11-09/11-10,
+    Switch and default: `SAGUARO_DS4_RESTORE_POINTS=16` (engine default 4) and `SAGUARO_DS4_REWIND=1` (live since 11-09/11-10,
     ref/ROLLBACK.md:14-18, 48). Gain: not measured as a speed number (an edited message re-reads from a point instead
     of the whole conversation). Exact.
 13. **Conversations kept across requests and across runs.** Where: the slot store read in
@@ -237,7 +236,7 @@ write the bare form. Biggest first.
     them; the arms ran on experiment branches, so most of them are not in this tree (noted where it is not the one
     that shipped). The 7,7,13,13 layer split (reads -4.2 % but solo
     -3.4 % / n2 -5.1 %, and it deadlocked the read helper before the guard - keep 10x4,
-    ref/PERF-LEDGER.md:614-616, 802-805); uneven TP2 (`DS4_TP_GGUF_UNEVEN`, worse everywhere,
+    ref/PERF-LEDGER.md:614-616, 802-805); uneven TP2 (`SAGUARO_DS4_TP_GGUF_UNEVEN`, worse everywhere,
     ref/PERF-LEDGER.md:603-605); the Engram decode partition (`DS4_ENGRAM_DECODE_KEEP`, rejected,
     ref/PERF-LEDGER.md:563-568); the read share (`SAGUARO_DS4_READ_SHARE`, which *is* in the tree at
     `src/ds4/ds4_main.cpp:2166`, none of its arms met the 25 %-of-solo bar, ref/PERF-LEDGER.md:506-510);
@@ -245,7 +244,7 @@ write the bare form. Biggest first.
     ref/PERF-LEDGER.md:732-737); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
     (slower on x86, ref/PERF-LEDGER.md:693-697); `DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
     ref/PERF-LEDGER.md:588-593); `DS4_SETTLE_FEED` (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
-    RAM (`DS4_COPY_LOCAL=1`, decode -3..-4 %, ref/PERF-LEDGER.md:238).
+    RAM (`SAGUARO_DS4_COPY_LOCAL=1`, decode -3..-4 %, ref/PERF-LEDGER.md:238).
 
 ## MM3
 
@@ -361,12 +360,12 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
 
 1. **Tensor parallel across a group of cards.** Where: `src/hy4/hy4_tp.cpp` / `hy4_tp.hpp` (the host's side,
    `Options::tp`), the planning and the sums in `Model::Impl::plan()` in `src/hy4/hy4_model.cu`.
-   Switches and defaults: `--tp N`; the knobs are bare `HY4_TP_*` - `HY4_TP_F32` (default: F16 partial sums,
-   `hy4_model.cu:741`), `HY4_TP_ONE_BLOCK` (:743), `HY4_TP_EXPERTS` (:786), `HY4_TP_LANE` (the group takes the CPU lane
-   only with `=1`, :2163), `HY4_TP_DOWN` (:2092), `HY4_TP_HELPER` (:2558), `HY4_TP_MIXED` (:2505),
-   `HY4_TP_PART_NODES=1` (each member's slice of the partials on its own GPU's NUMA node, :664),
-   `HY4_TP_DRAFT_HEAD` (:1797). Gain: not measured for Hy4 (the live four-T4 pair profile is Inkling's, not Hy4's).
-   Exact within a group (the same terms; `HY4_TP_F32=1` asks for F32 accumulation).
+   Switches and defaults: `--tp N`; the knobs are `SAGUARO_HY4_TP_*` - `SAGUARO_HY4_TP_F32` (default: F16 partial sums,
+   `hy4_model.cu:741`), `SAGUARO_HY4_TP_ONE_BLOCK` (:743), `SAGUARO_HY4_TP_EXPERTS` (:786), `SAGUARO_HY4_TP_LANE` (the group takes the CPU lane
+   only with `=1`, :2163), `SAGUARO_HY4_TP_DOWN` (:2092), `SAGUARO_HY4_TP_HELPER` (:2558), `SAGUARO_HY4_TP_MIXED` (:2505),
+   `SAGUARO_HY4_TP_PART_NODES=1` (each member's slice of the partials on its own GPU's NUMA node, :664),
+   `SAGUARO_HY4_TP_DRAFT_HEAD` (:1797). Gain: not measured for Hy4 (the live four-T4 pair profile is Inkling's, not Hy4's).
+   Exact within a group (the same terms; `SAGUARO_HY4_TP_F32=1` asks for F32 accumulation).
 2. **KV spill: the indexed layers' rows past what RAM holds go to a file beside the pack.** Where:
    `src/hy4/hy4_spill.hpp`, `Options::kv_spill` (`src/hy4/hy4_model.hpp:61`), `kv_spill_on_plan()`
    (`src/hy4/hy4_model.cu:1374`) and the auto rule inside `spill_layer()` (`:1458`). Switch and default:
@@ -375,23 +374,23 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
 3. **The Engram n-gram table read from the pack and looked up on a side stream.** Where: the table's own format
    (`engram.bin`, `Engram::engram()` in `src/hy4/hy4_pack.hpp:192`), the kernels `engram_rows()` / `engram_mix()` in
    `src/hy4/hy4_kernels.cu:3004`/`:3011`, and the gather behind the previous layer's FFN partial
-   (`src/hy4/hy4_model.cu:444`). Switches and defaults: the model's geometry decides; `HY4_ENGRAM_EPS` and `hy4.txt`'s
-   `engram_scales` (`src/hy4/hy4_model.cu:969-976`), `HY4_EG_DUMP=<file>` in tests. Gain: not measured.
+   (`src/hy4/hy4_model.cu:444`). Switches and defaults: the model's geometry decides; `SAGUARO_HY4_ENGRAM_EPS` and `hy4.txt`'s
+   `engram_scales` (`src/hy4/hy4_model.cu:969-976`), `SAGUARO_HY4_EG_DUMP=<file>` in tests. Gain: not measured.
    Exact - with no eps set the norms take the type's machine epsilon, as the release's graph does.
 4. **`SAGUARO_PCIE_SAFE=1`: a host-safety switch.** Why: some PCs reset when all cards stream weights from host memory
    at once. Where: `tp_share_on` in `src/hy4/hy4_model.cu:1678`. Switch and default: `=1` turns the TP share (and the
    lane's use of it, `:7065`) off; unset means the fast behaviour. It is in the Hy4 smoke line
    (`tp4, 131K, SAGUARO_PCIE_SAFE=1`, ref/reports/REPORT-upstream-v1.1.75.md:162). Gain: not measured. Exact.
 5. **Upstream's HOT_SEED taken, our copy shipped.** Where: `hot_init()` (`src/hy4/hy4_model.cu:6558`, the
-   `HY4_HOT_SEED` read at `:6596`) and the seed files `data/hy4-hot-seed/hy4-expert-hot-*.bin`.
-   Switch and default: `HY4_HOT_SEED` names the file; without one for this PC the engine learns its own.
+   `SAGUARO_HY4_HOT_SEED` read at `:6596`) and the seed files `data/hy4-hot-seed/hy4-expert-hot-*.bin`.
+   Switch and default: `SAGUARO_HY4_HOT_SEED` names the file; without one for this PC the engine learns its own.
    Taken from upstream (1823471fb engine part, the seed files via up75-setup,
    ref/reports/REPORT-upstream-v1.1.75.md:81-82) - kept here because it is a per-PC file we ship. Exact.
 7. **Elastic K/V: host and VRAM rows grow with what a conversation writes (G3).** Host: the KV-streaming rows live
    in a granule arena per indexed layer (`kv_host_rows()` / `kv_host_grow()` / `kv_host_give_back()` in
    `src/hy4/hy4_model.cu`, `include/maya/core/granule_arena.hpp` - GLM's P125g arena), a granule registered when a
    conversation's rows first land in it; the step is QFN's host-growth rule (`src/hy4/hy4_elastic.hpp`,
-   `HY4_KV_HOST_STEP` cells). The gate is `maya::core::lazy_wanted` since P125w: the CUDA promise
+   `SAGUARO_HY4_KV_HOST_STEP` cells). The gate is `maya::core::lazy_wanted` since P125w: the CUDA promise
    (`CanUseHostPointerForRegisteredMem`) or a probe proving a registered page keeps its host address - which is how
    HIP opens it, ROCm refusing the attribute while its flat VA keeps the address (G12, GLM's P125w precedent). VRAM:
    the off-streaming branch of `caches()` reserves each indexed layer's whole-context rows as a virtual range -
@@ -402,7 +401,7 @@ The Hy4-Flash engine (saguaro-hy4). Installed in the live stack since 11-23 with
    plan, so the layout, the VRAM lines and the room report do not move). Switch and default: both on (`=0` pins /
    allocates the whole context as before; a device that cannot register granules, or has no virtual memory
    management - a ROCm without `hipMemCreate`, or a GPU refusing it - falls back by itself and says so once).
-   `HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
+   `SAGUARO_HY4_KV_HOST_STEP` (32768 cells) sizes a pin step. Gain: not measured (card test:
    `tools/mem_vs_ctx.py <config> --contexts 32768,131072`). Exact - the same rows and the same kernels; only where
    and when the memory is pinned and mapped moves.
 8. **On AMD since G11, not on Pascal, and one gap the Monitor shows.** The setup offers saguaro-hy4 for HIP since G11
@@ -783,10 +782,10 @@ so a new upstream setting is caught automatically; a missed name is a tool bug, 
   `SAGUARO_IK2_{RECENT,RECENT_PCT,WLEND,WLEND_CHECK,HEADROOM_MB,HOT_POOL,KEEP_EST,VRAM_TRACE,HFETCH}` - their
   `docs/SETTINGS.md` rows already say so; and the SYCL build's three environment names are `SAGUARO_SYCL_{PROF,
   GEMM,EVENTS}` (the rename tool's settings pattern caught them by itself).
-- **Bare per-engine families stay bare, with the prefix accepted**: the DS4 engine reads each switch as `SAGUARO_DS4_*`
-  first and the plain `DS4_*` second (`ds4_env`, `src/ds4/ds4_model.cu:15715-15718`), so its entries above name the
-  `DS4_*` form the configs write; the HY4 engine reads `HY4_*` directly (e.g. `HY4_HOT_SEED`,
-  `src/hy4/hy4_model.cu:6596`), like the other HY4_* settings.
+- **Bare per-engine families renamed (1.3.x)**: upstream's DeepSeek and Hy4 engines read bare `DS4_*` / `HY4_*`;
+  here every read goes through `maya::platform::saguaro_env` (include/maya/platform/saguaro_env.hpp) or names the
+  `SAGUARO_*` form directly, with no bare fallback (tools/test_engine_env_names.py guards it). saguaro.py rewrites a
+  config's bare keys at start (`migrate_engine_env_names`). An upstream merge that brings a bare read must rename it.
 - **Program and log names**: the engine programs are `saguaro-glm`, `saguaro-ds4`, `saguaro-mm3`, `saguaro-hy4`,
   `saguaro-ik2`, `saguaro-qfn` (upstream: `maya`, `maya-ds4`, ...), and the log lines start `saguaro <part>:`
   (`tools/saguaro/rename_log_prefixes.py`). Outside the repo, log parsers must match both old prefixes: the live stack

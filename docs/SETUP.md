@@ -92,7 +92,7 @@ It first asks which model to set up:
   downloads the size's trunk, the n-gram table every size shares (63 GB, linked from another size's folder when one has
   it) and the vision tower - pinned and sha256-checked, `tools/hy4/download.json` - builds the pack
   (`tools/hy4/pack_gguf.py`) and writes the config for the cards chosen: four equal 16 GB cards get the layout measured
-  on 4x Tesla T4 (`--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K context, `HY4_HOT=1`), any other set the engine's own
+  on 4x Tesla T4 (`--tp 4 --chunk 2048 --reserve-gb 0.5`, a 131K context, `SAGUARO_HY4_HOT=1`), any other set the engine's own
   choices at 32K. [HY4-FLASH.md](HY4-FLASH.md).
 - **Inkling 2 Mini** (`--model inkling-2-mini`) - unsloth's UD-Q4_K_XL GGUF, or one of Strata's packs of the same model
   (SQ-20 the original weights for a 24 GB card, SQ-15 for a 16 GB card, SQ-10 for a 12 GB card: `--ik2-quant

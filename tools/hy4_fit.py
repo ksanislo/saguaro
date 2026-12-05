@@ -5,12 +5,12 @@ saguaro-hy4 keeps everything that is not a routed expert in VRAM (no RAM fallbac
 tools/hy4/download.json says how much, by context), fills the rest with experts and computes the others on the CPU.
 The one layout measured on Tesla T4s (bench/hy4/RESULTS.md) is the setup's for four equal 16 GB NVIDIA cards:
 
-  four cards  --tp 4 --chunk 2048 --reserve-gb 0.5, HY4_HOT=1 (the experts placed by the learned scores),
-              HY4_VISION_F16=1 (the vision tower's GEMMs on FP16 tensor cores: sm_75 has no BF16 ones), context 131072
+  four cards  --tp 4 --chunk 2048 --reserve-gb 0.5, SAGUARO_HY4_HOT=1 (the experts placed by the learned scores),
+              SAGUARO_HY4_VISION_F16=1 (the vision tower's GEMMs on FP16 tensor cores: sm_75 has no BF16 ones), context 131072
 
 Any other set of cards gets the engine's own choices (--tp auto, --chunk auto) at a 32K context: it runs, nothing of it
 was measured here.  AMD cards (the HIP build's entries: arch "gfx...") are offered (G11) and always get that plain
-layout - the measured one is the T4s', and its HY4_VISION_F16 is the CUDA cards' switch; the engine picks the vision
+layout - the measured one is the T4s', and its SAGUARO_HY4_VISION_F16 is the CUDA cards' switch; the engine picks the vision
 tower's FP16 fallback itself per AMD card (upstream #1153).  Nothing in this file touches a GPU."""
 from __future__ import annotations
 
@@ -25,13 +25,13 @@ def is_amd(card: dict) -> bool:
 
 T4_GROUP = 4
 T4_ARGS = ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"]
-T4_ENV = {"HY4_HOT": "1", "HY4_VISION_F16": "1"}
+T4_ENV = {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_VISION_F16": "1"}
 T4_CONTEXT = 131072
 PLAIN_CONTEXT = 32768                               # (the largest context each size's plan lists)
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]   # (1M: the model's own trained context - the GGUF's
                                                                    #  context_length; G4 offers it, the elastic K/V
                                                                    #  of G3 keeps it free until a conversation writes)
-# the elastic start step (src/hy4/hy4_elastic.hpp's host step, HY4_KV_HOST_STEP): the positions whose rows and
+# the elastic start step (src/hy4/hy4_elastic.hpp's host step, SAGUARO_HY4_KV_HOST_STEP): the positions whose rows and
 # indexer pools a start charges; deeper contexts cost what a conversation writes, step by step (G3/G4)
 START_STEP = 32768
 MARGIN_GIB = 0.5

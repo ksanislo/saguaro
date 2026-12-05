@@ -70,7 +70,7 @@ class RecordedLogs(unittest.TestCase):
     def test_ds4_through_maya(self):
         lines, t = self.common("deepseek", "load-ds4.log")
         at = {ln: t[i] for i, ln in enumerate(lines)}
-        self.assertEqual(at["saguaro ds4: RAM margin 8.0 GiB (DS4_RAM_MARGIN_GB)"], (None, ""))
+        self.assertEqual(at["saguaro ds4: RAM margin 8.0 GiB (SAGUARO_DS4_RAM_MARGIN_GB)"], (None, ""))
         self.assertEqual(at["saguaro ds4: loading 61440 experts (regions up to 78.4 MB, blobs up to 61.2 MB)"],
                          (5, "reading the pack's expert list"))
         self.assertEqual(at["saguaro ds4: experts 4096 / 61440 (8.4 GB, 2.45 GB/s)"], (11, "copying the experts into RAM"))

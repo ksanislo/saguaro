@@ -291,8 +291,8 @@ class Config(unittest.TestCase):
     def test_again_keeps_what_it_does_not_ask(self):
         old = {"args": ["--pack", "/old/maya-ds4", "--max-context", "262144", "--tp", "1", "--prefill-chunk", "4096"],
                "gpu": [0, 1, 2], "reasoning_effort": "max", "sampling": {"temperature": 0.6}, "host": "0.0.0.0", "api_key": "k",
-               "env": {"DS4_RING_MB": "800"}}
-        _, c = self.write(args(no_vision=True, vram_reserve_mib=900, env=["DS4_CHUNK_MIN=256"]), old)
+               "env": {"SAGUARO_DS4_RING_MB": "800"}}
+        _, c = self.write(args(no_vision=True, vram_reserve_mib=900, env=["SAGUARO_DS4_CHUNK_MIN=256"]), old)
         a = c["args"]
         self.assertEqual(a[a.index("--max-context") + 1], "131072")    # (asked now)
         self.assertEqual(a[a.index("--tp") + 1], "1")
@@ -303,7 +303,7 @@ class Config(unittest.TestCase):
         #  page's, per browser)
         self.assertEqual((c["reasoning_effort"], c["sampling"], c["host"], c["api_key"]),
                          (maya.DS4_EFFORT, maya.DS4_SAMPLING, "0.0.0.0", "k"))
-        self.assertEqual(c["env"], {"DS4_RING_MB": "800", "DS4_CHUNK_MIN": "256",   # (+ this install's own slot folder)
+        self.assertEqual(c["env"], {"SAGUARO_DS4_RING_MB": "800", "SAGUARO_DS4_CHUNK_MIN": "256",   # (+ this install's own slot folder)
                                     "SAGUARO_DS4_SLOT_DIR": str(self.root / "var" / "models" / "DS" / "slots")})
 
     def tuned(self, tp=8, threads=33):
@@ -1675,7 +1675,7 @@ class StartingProfile(unittest.TestCase):
         (self.pack / "ds4.txt").write_text("num_hidden_layers 2\nn_routed_experts 4\nnum_experts_per_tok 2\n")
         self.shipped = self.root / "expert-profile-ds4.bin"
         self.shipped.write_bytes(bytes(range(32)))
-        self.p = patch.object(maya, "DS4_PROFILE", self.shipped)
+        self.p = patch.object(maya, "SAGUARO_DS4_PROFILE", self.shipped)
         self.p.start()
 
     def tearDown(self):

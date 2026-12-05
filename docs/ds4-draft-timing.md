@@ -10,4 +10,4 @@ With serial serving, values cover the current request's decode, excluding its pr
 
 These reuse existing timers without adding device synchronization. They measure the regions already timed by the engine: they are not GPU-only timings, and `draft_ms + verify_ms` is not a complete decode wall-time breakdown. For example, verification's accept/reject sampling is outside its forward timer. Use output tokens and decode wall time for throughput, and these measurements to help interpret drafter cost versus verification work.
 
-The fields do not change proposal selection, sampling, or model arithmetic. Sampled proposals remain controlled by the existing `DS4_DSPARK_SAMPLE=1` setting.
+The fields do not change proposal selection, sampling, or model arithmetic. Sampled proposals remain controlled by the existing `SAGUARO_DS4_DSPARK_SAMPLE=1` setting.

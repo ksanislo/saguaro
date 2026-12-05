@@ -109,7 +109,7 @@ IK2_DRAFT_QS = ("Explain in a few paragraphs how a refrigerator moves heat out o
 
 
 def hy4_hot_file(cfg: dict) -> Path:
-    """saguaro-hy4's HY4_HOT scores for this config's model (each layer's experts a start places in VRAM): a file a
+    """saguaro-hy4's SAGUARO_HY4_HOT scores for this config's model (each layer's experts a start places in VRAM): a file a
     model in the data folder, named by the model's folder."""
     args = cfg.get("args") or []
     pack = Path(args[args.index("--pack") + 1]) if "--pack" in args[:-1] else None
@@ -123,7 +123,7 @@ HY4_HOT_SEEDS = ROOT / "data" / "hy4-hot-seed"            # (the scores shipped,
 
 
 def hy4_hot_seed(cfg: dict) -> Path | None:
-    """The HY4_HOT scores shipped for this config's model - data/hy4-hot-seed/hy4-expert-hot-<folder>.bin, the folder's
+    """The SAGUARO_HY4_HOT scores shipped for this config's model - data/hy4-hot-seed/hy4-expert-hot-<folder>.bin, the folder's
     name as hy4_hot_file has it (a layout's folder, Hy4-Flash-Maya-XS-8GB, takes its size's) - for a PC that has no
     file of its own yet: its first start then places the experts as every start after it.  None: no such set."""
     name = hy4_hot_file(cfg).name
@@ -137,7 +137,7 @@ def hy4_hot_seed(cfg: dict) -> Path | None:
 
 
 def hy4_measure_ids(cfg: dict) -> Path | None:
-    """The text saguaro-hy4 measures this PC's prompt route on at its first start here (HY4_MEASURE_IDS), before it
+    """The text saguaro-hy4 measures this PC's prompt route on at its first start here (SAGUARO_HY4_MEASURE_IDS), before it
     says READY: this install's docs in the model's tokens, written once into the data folder.  None: no tokenizer,
     or the file cannot be written - the engine then measures while it answers."""
     tdir = Path(cfg.get("tokenizer") or "")
@@ -1401,7 +1401,7 @@ REQUEST_QUIET_S = _quiet_seconds()
 
 # P124z: how often a request whose PROMPT READ is still unfinished wakes on its own while the engine says
 # nothing of it.  The read preemption of R122 decides on the request loop's ticks, and a quiet reader says
-# nothing for as long as it waits (saguaro-ds4's DS4_READER hands its cards to a running answer between the
+# nothing for as long as it waits (saguaro-ds4's SAGUARO_DS4_READER hands its cards to a running answer between the
 # read's pieces, src/ds4/ds4_main.cpp:2149): a normal request that fits a free place and is gone inside one
 # silence was never seen by the low read beside it - the card's DS4 run logged no priority line at all
 # (ref/rc2-ds4-engine.txt).  0.25 s: QFN's own read heartbeat's cadence (an RHB line every ~0.23 s), and a
@@ -2340,7 +2340,7 @@ class StrataEngine:
         """The wait for the engine's next line in a request loop: `otherwise`, shortened to READ_TICK_S while
         THIS thread's prompt read is unfinished (P124z).  That is what hands a quiet reader its ticks: the
         read preemption of R122 (Service._sliced, `prio < PRIORITY_HIGH and t0 is None ...`) decides on the
-        None ticks this wait yields, and an engine that says nothing of its read for seconds (DS4_READER
+        None ticks this wait yields, and an engine that says nothing of its read for seconds (SAGUARO_DS4_READER
         waiting on the cards, a chunk of a long context) must not put that decision to sleep beside a
         normal request that runs and finishes inside the silence.  The position it reads is exactly what
         Service._read_position looks at (its own lines: _tls.pp on the multi path, _tls.own_pp on the solo
@@ -3364,22 +3364,22 @@ def child_env(cfg: dict) -> dict:
     for k, v in (cfg.get("env") or {}).items():
         env[str(k)] = str(v)
     # Hy4-flash: what its engine measures once on this PC (the CPU lane's 4-bit copies, the prompt route's rates,
-    # --drafting auto's choice) and HY4_HOT's scores are kept in files - the config's env names them, else the data
-    # folder's; the prompt route is measured before READY on this install's docs (HY4_MEASURE_IDS)
+    # --drafting auto's choice) and SAGUARO_HY4_HOT's scores are kept in files - the config's env names them, else the data
+    # folder's; the prompt route is measured before READY on this install's docs (SAGUARO_HY4_MEASURE_IDS)
     if models.family(cfg) == "hy4":
-        env.setdefault("HY4_Q4X_FILE", str(HY4_LANE_FILE))
-        env.setdefault("HY4_ROUTE_FILE", str(HY4_ROUTE_FILE))
-        env.setdefault("HY4_DRAFT_FILE", str(HY4_DRAFT_FILE))
-        env.setdefault("HY4_HOT_FILE", str(hy4_hot_file(cfg)))
+        env.setdefault("SAGUARO_HY4_Q4X_FILE", str(HY4_LANE_FILE))
+        env.setdefault("SAGUARO_HY4_ROUTE_FILE", str(HY4_ROUTE_FILE))
+        env.setdefault("SAGUARO_HY4_DRAFT_FILE", str(HY4_DRAFT_FILE))
+        env.setdefault("SAGUARO_HY4_HOT_FILE", str(hy4_hot_file(cfg)))
         # (... and, where this PC has no such file yet, the scores shipped for the model - a first start places the
         #  experts as every start after it; a file of its own wins)
         seed = hy4_hot_seed(cfg)
         if seed is not None:
-            env.setdefault("HY4_HOT_SEED", str(seed))
-        if "HY4_MEASURE_IDS" not in env:
+            env.setdefault("SAGUARO_HY4_HOT_SEED", str(seed))
+        if "SAGUARO_HY4_MEASURE_IDS" not in env:
             ids = hy4_measure_ids(cfg)
             if ids is not None:
-                env["HY4_MEASURE_IDS"] = str(ids)
+                env["SAGUARO_HY4_MEASURE_IDS"] = str(ids)
     # Inkling 2 (--drafting auto): which of no drafting, the prompt lookup and the drafter decodes fastest - measured
     # once on this PC at the first start, remembered in the data folder (off on Volta / Turing: the engine says so)
     if models.family(cfg) == "ik2" and "--drafting" in (cfg.get("args") or []):
@@ -10163,18 +10163,18 @@ def apply_server_env(cfg: dict) -> None:
 
 
 def ds4_one_gpu_switch_note(cfg: dict, env: dict) -> str | None:
-    """DS4_STREAM_WIN / DS4_LAND are the one-GPU decode path's switches, and that path is NVIDIA's (v1.1.27's stays on
+    """SAGUARO_DS4_STREAM_WIN / SAGUARO_DS4_LAND are the one-GPU decode path's switches, and that path is NVIDIA's (v1.1.27's stays on
     other cards).  Set by hand for DeepSeek on one AMD GPU they forced it on a card the path was not made for: decode 19
     -> 2 tok/s and a stalled answer (#1120).  The text to print at start for that case, else None.  Message only."""
     if models.family(cfg) != "deepseek" or cfg.get("backend") != "hip" or len(gpu_list(cfg)) > 1:
         return None
-    on = [k for k in ("DS4_STREAM_WIN", "DS4_LAND") if str(env.get(k) or "").strip() not in ("", "0")]
+    on = [k for k in ("SAGUARO_DS4_STREAM_WIN", "SAGUARO_DS4_LAND") if str(env.get(k) or "").strip() not in ("", "0")]
     if not on:
         return None
     return ("[saguaro] NOTE: " + " and ".join(on) + (" is" if len(on) == 1 else " are") + " set, but the one-GPU decode "
             "path they belong to is NVIDIA's: it does not apply to one AMD GPU, where the default is the earlier "
             "decode path (the engine's line says so).  Forced on, they made decode much slower and stalled answers "
-            "(#1120).  Remove them (and DS4_STREAM_ZC) from the environment or the config's env to run as designed.")
+            "(#1120).  Remove them (and SAGUARO_DS4_STREAM_ZC) from the environment or the config's env to run as designed.")
 
 
 def warn_tight_ram(arena_mib) -> None:

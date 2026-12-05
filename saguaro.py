@@ -644,7 +644,7 @@ ERNIE_QUANTS = Q.ERNIE_QUANTS                          # ernie-xs / ernie-s / er
 ERNIE_ALIAS = "ernie"
 ERNIE_MEMORY_GB = {"ernie-xs": 65.0, "ernie-s": 81.0, "ernie-m": 127.0}   # VRAM + RAM holding each (docs/ERNIE55.md)
 # elastic conversation caches since 1.2.6 (E2): at load the K/V costs the same pool whatever --max-context says,
-# a conversation takes expert room as it grows past it (DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
+# a conversation takes expert room as it grows past it (SAGUARO_DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
 # layers run the pack's YaRN, the six MLA layers plain RoPE measured to 128K - sizes past the model's trained
 # reach are extrapolation, said plainly in docs/ERNIE55.md
 ERNIE_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]
@@ -8629,7 +8629,7 @@ def ernie_kv_gb(ctx: int) -> float:
 def ernie_recommended_context(vram: float, ram: float, need: float, parallel: int = 1) -> int:
     """The context the setup recommends for ERNIE on this PC: the largest of those offered whose worst-case
     caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  The caches are elastic
-    (DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
+    (SAGUARO_DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
     context this long can cost when it is full, not what its start costs.  parallel: --parallel's conversations,
     each its own (the ERNIE path takes one - the argument keeps the shape of DeepSeek's)."""
     total = vram + ram
@@ -8744,8 +8744,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
     step(7, "images (the vision tower)")                   # 7
     ok("skipped: ERNIE-5.5-Flash-Preview reads text only (no vision tower in its GGUFs)")
     cfg_path = write_config_ernie(a, pc, meta, pack, ctx, models, d, quant)   # 8
-    ok(f"the DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
-       f"({ME} --engine-env DS4_ERNIE_RX=1 DS4_ERNIE_RX_DEVICE=<index>)")
+    ok(f"the SAGUARO_DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
+       f"({ME} --engine-env SAGUARO_DS4_ERNIE_RX=1 SAGUARO_DS4_ERNIE_RX_DEVICE=<index>)")
     return cfg_path
 
 
@@ -11730,7 +11730,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
             kept.append(k)
     env = merge_env(lay["env"], old.get("env"))
     if not S.cpu_info()[1]:                            # (the CPU lane's 4-bit expert copies need AVX2)
-        env.setdefault("HY4_Q4X", "0")
+        env.setdefault("SAGUARO_HY4_Q4X", "0")
     env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
@@ -13420,7 +13420,7 @@ def main() -> int:
                          "programs (default 700), kept in the config")
     ap.add_argument("--mmap-experts", choices=["auto", "on", "off"],
                     help="DeepSeek: the experts VRAM does not hold - read in place from the files (auto, the default), "
-                         "or off: copied into RAM (with DS4_REQUIRE_ALL_RAM=1 all of them); kept in the config")
+                         "or off: copied into RAM (with SAGUARO_DS4_REQUIRE_ALL_RAM=1 all of them); kept in the config")
     ap.add_argument("--port", type=int, help="the dashboard's and the API's port (default 8080)")
     ap.add_argument("--host", help="where the server listens: 127.0.0.1 = this machine only (default), 0.0.0.0 = also "
                                    "other devices on your network (set --api-key too)")

@@ -174,8 +174,8 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
   `--calibrate` measures it), `--cpu-threads`, `--mmap-experts`, `SAGUARO_DS4_CPU_LANE`.
 - **MiniMax-M3.1-Flash** ([SETTINGS.md](SETTINGS.md#minimax-m31-flash)): `--chunk` and `--prefill-gemm` (the
   prefill calibration's two), `--tp`, `--parallel`, `--kv-cache`.
-- **Hy4-Flash** ([HY4-FLASH.md](HY4-FLASH.md)): `--tp`, `--chunk`, `--reserve-gb`, `HY4_HOT` (the measured 4x T4
-  config is `--tp 4 --chunk 2048 --reserve-gb 0.5` with `HY4_HOT=1`).
+- **Hy4-Flash** ([HY4-FLASH.md](HY4-FLASH.md)): `--tp`, `--chunk`, `--reserve-gb`, `SAGUARO_HY4_HOT` (the measured 4x T4
+  config is `--tp 4 --chunk 2048 --reserve-gb 0.5` with `SAGUARO_HY4_HOT=1`).
 - **Ling-3.2-air** ([SETTINGS.md](SETTINGS.md#ling-32-air-saguaro-ling)): `SAGUARO_LING_ELASTIC_KV`,
   `SAGUARO_LING_YARN_ELASTIC`.
 - **Inkling 2 Mini** ([INKLING2.md](INKLING2.md)): `SAGUARO_IK2_KV` (f16 / fp8), `SAGUARO_IK2_TIER_CACHE_MIN`
