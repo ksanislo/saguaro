@@ -22,7 +22,7 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, MockEngine, PEAK_MIN_READ_TOKENS, RATE_WINDOW_S,  # noqa: E402
+from serve.server import (ByteTokenizer, MockEngine, RATE_WINDOW_S,  # noqa: E402
                           RequestStat, Service, StrataEngine, _qfn_engine_class, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,8 +41,8 @@ def reader(stat):
 
 
 class ReadWindowSums(unittest.TestCase):
-    """_prefill_tok_s(): the tokens REALLY read in one window (RATE_WINDOW_S) over that window's real span -
-    every chat's read steps add into the one count - and 0.0 while nothing reads."""
+    """_prefill_tok_s(): the engine-total READ rate - PLAN-f8's per-second sample of the tokens actually
+    finished (every chat's read steps add into the one count) - and 0.0 while nothing reads."""
 
     def setUp(self):
         self.svc = make_svc()
@@ -113,42 +113,45 @@ class ReadWindowSums(unittest.TestCase):
         self.assertEqual(svc._read_counted(a), 1000)  # (the old read closed with its 800, the retry adds its 200)
 
     def test_a_read_stalled_past_the_window_gives_no_rate(self):
-        # a read that pauses (for another chat, slow media) and lands no token inside RATE_WINDOW_S: the window
-        # drains empty - no rate, and the empty window must not raise (its every-second poll is /metrics itself)
+        # a read that pauses (for another chat, slow media) and lands no token afterwards: the per-second
+        # grid samples the silent second as 0 - no rate, and the empty grid must not raise (its every-second
+        # poll is /metrics itself)
         svc = self.svc
         a = reader(RequestStat())
         svc.running.add(a)
         svc.status.update(busy=True)
         self.start_marker(a)
         svc._note_read(a, 500)
-        self.t[0] += RATE_WINDOW_S + 1.0
-        self.assertEqual(svc._prefill_tok_s(), 0.0)
+        self.t[0] += 1.0
+        self.assertGreater(svc._prefill_tok_s(), 0.0)      # the 500 tokens booked, sampled as they finished
+        for _ in range(int(RATE_WINDOW_S) + 1):            # then the read stalls: each second samples 0
+            self.t[0] += 1.0
+            self.assertEqual(svc._prefill_tok_s(), 0.0)
         self.assertEqual(svc.metrics()["live"]["prefill_tok_s"], 0.0)
 
 
 class PeakPrefill(unittest.TestCase):
-    """totals.peak_prefill - P124v: one read's OWN true readout over a minimum window (PEAK_MIN_SPAN_S and
-    PEAK_MIN_READ_TOKENS); the summed engine-total figure lands on peak_prefill_engine, never on this one."""
+    """totals.peak_prefill - PLAN-f8: the highest per-second READ sample seen, ungated (no minimum window, no
+    minimum tokens - with correct per-second data the peak comes out right on its own); one read's own sample
+    lands on peak_prefill, the summed engine-total sample on peak_prefill_engine, never the reverse."""
 
     def test_kept_and_smaller_rates_do_not_replace_it(self):
         svc = make_svc()
-        svc._note_peak_read(800.0, 8000, 100.0)                  # 800 tok/s over a 10 s window: recorded
+        svc._note_peak_read(800.0, 8000, 100.0)                  # a per-second sample of 800 tok/s: recorded
         first = svc.totals["peak_prefill"]
         self.assertEqual(first, {"tok_s": 800.0, "tokens": 8000, "time": 100.0})
-        svc._note_peak_read(900.0, 400, 150.0)                    # under the token minimum: no record
-        svc._note_peak_read(900.0, 2700, 200.0)                  # 3 s window: a burst, not a speed: no record
-        svc._note_peak_read(500.0, 10000, 300.0)                 # a slower read: the peak stands
+        svc._note_peak_read(500.0, 10000, 300.0)                 # a slower sample: the peak stands
         self.assertEqual(svc.totals["peak_prefill"], first)
-        svc._note_peak_read(1200.0, 12000, 400.0)                # a faster one beats it
+        svc._note_peak_read(1200.0, 12000, 400.0)                # a faster one beats it - no minimum gate
         self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 1200.0)
         svc._note_peak_read(900.0, 9000, 500.0, engine=True)     # the engine total is a separate, labelled figure
         self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 1200.0)
         self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 900.0)
 
-    def test_live_window_records_the_engine_peak_only_over_min_tokens(self):
-        # a live peak needs the window's REAL span past PEAK_MIN_SPAN_S (5 s now: at 2 s a burst read as a rate
-        # made mangonel's impossible headline) and enough tokens really read in it; the summed-window figure is
-        # an ENGINE TOTAL (peak_prefill_engine) - one read's peak comes from the per-read readout or its DONE row
+    def test_live_samples_record_the_engine_peak(self):
+        # the live peak is the highest per-second sample of the engine total - a stalled read's seconds sample
+        # 0 and never touch it; the summed figure is an ENGINE TOTAL (peak_prefill_engine), one read's own
+        # sample its peak (peak_prefill)
         svc = make_svc()
         svc.status.update(busy=True)
         t = [1000.0]
@@ -157,35 +160,30 @@ class PeakPrefill(unittest.TestCase):
             svc.running.add(a)
             svc._read_start(a)                        # (the read's interval starts where the engine took it)
             svc._note_read(a, 100)
-            t[0] += 2.0
-            svc._note_read(a, 200)                           # 200 tokens over the 2 s span: under both minimums
-            self.assertAlmostEqual(svc._prefill_tok_s(), 100.0)
-            self.assertIsNone(svc.totals["peak_prefill"])
-            self.assertIsNone(svc.totals["peak_prefill_engine"])
-            svc._note_read(a, 1000)                          # the read goes on: 1000 tokens counted by now
-            t[0] += 2.0
-            self.assertAlmostEqual(svc._prefill_tok_s(), 250.0)   # 1000 over the window's 4 s span
-            self.assertIsNone(svc.totals["peak_prefill_engine"])   # (4 s: still under the 5 s peak window)
-            t[0] += 2.0                                      # 1000 counted, but the straddling 100-token step
-            self.assertAlmostEqual(svc._prefill_tok_s(), 170.0)   #  counts half: 850 over the window's 5 s
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 100.0)   # the first second's sample
+            self.assertAlmostEqual(svc.totals["peak_prefill_engine"]["tok_s"], 100.0)
+            self.assertAlmostEqual(svc.totals["peak_prefill"]["tok_s"], 100.0)   # the read's own sample
+            svc._note_read(a, 500)                    # the read speeds up: 400 more in the next second
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 400.0)
             peak = svc.totals["peak_prefill_engine"]
-            self.assertEqual((peak["tok_s"], peak["tokens"]), (170.0, 850))
-            self.assertIsNone(svc.totals["peak_prefill"])    # (the summed window never poses as one read's peak)
-            t[0] += 6.0                                      # nothing read since: the window drains empty
+            self.assertEqual((peak["tok_s"], peak["tokens"]), (400.0, 400))
+            self.assertEqual(svc.totals["peak_prefill"]["tokens"], 400)
+            t[0] += 6.0                               # nothing read since: the grid samples 0
             self.assertEqual(svc._prefill_tok_s(), 0.0)
-            self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 170.0)   # the peak keeps it
+            self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 400.0)   # the peak keeps it
 
     def test_a_finished_read_records_it(self):
-        # the done path records the rate the row shows: 400 tokens under the minimum leaves no peak, and
-        # neither does a fast rate over a window shorter than PEAK_MIN_SPAN_S; a read of 12000 tokens at
-        # 2000 tok/s (6 s) does (the row's own figures go through _note_peak_read there)
+        # the done path records the rate the row shows: a read's own per-second samples go through
+        # _note_peak_read - the highest one is the peak, no minimum gate (PLAN-f8)
         svc = make_svc()
-        svc._note_peak_read(2000.0, 400, 100.0)
-        self.assertIsNone(svc.totals["peak_prefill"])
-        svc._note_peak_read(2000.0, 1000, 100.0)            # 1000 tokens over 0.5 s: the window says no
-        self.assertIsNone(svc.totals["peak_prefill"])
-        svc._note_peak_read(2000.0, 12000, 100.0)
-        self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 2000.0)
+        svc._note_peak_read(400.0, 400, 100.0)
+        self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 400.0)   # even a small second counts
+        svc._note_peak_read(2000.0, 1000, 100.5)
+        self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 2000.0)  # a faster sample beats it
+        svc._note_peak_read(900.0, 900, 101.0)
+        self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 2000.0)  # a slower one doesn't replace it
 
 
 class WallTimeTotals(unittest.TestCase):
@@ -271,23 +269,25 @@ class StrataEngineReadHook(unittest.TestCase):
             svc.running.add(stat)
             svc.status.update(busy=True)
             eng._tls.on_read = lambda n, ts=None: svc._note_read(stat, n, ts)   # (no start hook: the first PP
-            # step opens the read's interval - the window spreads this exact read's count over the time it took)
+            # step opens the read's interval - the per-second grid samples this read's bookings as they land)
             self.run_lines(eng, ["PP 4000 6000 2000.0 2000.0 2000", "PP 6000 6000 2500.0 2400.0 2000",
                                  "DONE 1 6000 100 10 stop 0 0 2000"])
             self.assertEqual(stat.read_pos, 4000)            # 6000 read, 2000 reused
             self.assertIsNotNone(stat.read_t0)
             t[0] += 2.0
-            self.assertEqual(svc._prefill_tok_s(), 4000 / 2.0)   # 4000 really read over the window's 2 s span
-            # P124v: a peak comes only from the true readout over a window of PEAK_MIN_SPAN_S or more, and a
-            # summed window figure is always an ENGINE TOTAL (this old line format carries no per-read clock)
-            self.assertIsNone(svc.totals["peak_prefill"])         # 2 s window: a burst, not a peak
-            self.assertIsNone(svc.totals["peak_prefill_engine"])
+            self.assertEqual(svc._prefill_tok_s(), 4000 / 2.0)   # 4000 really read over the 2 s span
+            # PLAN-f8: the peak is the highest per-second sample - no minimum window, no minimum tokens:
+            # this read's own sample (2000 tok/s) is already the peak, and the engine total's sample lands
+            # on peak_prefill_engine alongside it (this old line format carries no per-read clock)
+            self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 2000.0)
+            self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 2000.0)
             t[0] += 2.5                                           # steps keep landing as the read goes on
             eng._tls.on_read(5000, 2200.0)                        # (a mid-progress step at 1004.5)
-            t[0] += 1.5                                           # now the window spans 5 s+
-            self.assertGreater(svc._prefill_tok_s(), 0.0)         # (the window's straddling-step spread)
-            self.assertIsNone(svc.totals["peak_prefill"])         # still no PER-READ peak from a summed window
-            self.assertIsNotNone(svc.totals["peak_prefill_engine"])   # but the engine-total peak records it
+            t[0] += 1.5                                           # 1000 more booked, the quiet gap re-anchored
+            self.assertAlmostEqual(svc._prefill_tok_s(), 1000 / 1.5)   # (1000 over the 1.5 s since the step -
+            #  the 2.5 s of nothing before it dilute nothing)
+            self.assertEqual(svc.totals["peak_prefill"]["tok_s"], 2000.0)   # the slower sample doesn't replace it
+            self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 2000.0)
 
 
     def test_multi_pp_line_counts_too(self):
@@ -375,11 +375,10 @@ class QfnAdmissionReads(unittest.TestCase):
             self.assertEqual(stat.read_pos, 438)              # prompt - reused, exactly
             self.assertEqual(svc._read_counted(stat), 438)    # the engine-total window saw the same
             t[0] += 2.0
-            # P124v: the live figure is the read's own true readout - 438 tokens over the 9897 ms of READ time
-            # the engine reported for them (aged by the 0.5 s past the beat grace since the read ended) - not
-            # the window's 438 / 2 s, which read a 9.9 s read as if it took the window's span
-            self.assertAlmostEqual(svc._prefill_tok_s(), 438 / 10.397, places=3)
-            self.assertIsNone(svc.totals["peak_prefill"])      # 438 < PEAK_MIN_READ_TOKENS: no peak from a short read
+            # PLAN-f8: the live figure is the per-second sample of the tokens that landed - 438 over the
+            # 2 s since the steps booked - and that sample is the peak (no minimum gate any more)
+            self.assertAlmostEqual(svc._prefill_tok_s(), 438 / 2.0, places=3)
+            self.assertAlmostEqual(svc.totals["peak_prefill"]["tok_s"], 438 / 2.0)
 
     def test_provisional_steps_never_count_as_reads_they_may_be_positions(self):
         # a BRP line is the read's start (its position may count from the prompt's start): a delta of 0 leaves
@@ -406,10 +405,10 @@ class QfnAdmissionReads(unittest.TestCase):
             self.drain(eng)
             self.assertEqual((stat.read_pos, svc._read_counted(stat)), (431, 431))
             t[0] += 1.0
-            # P124v: its own true readout - 431 tokens over the 33 ms of READ time the engine says they took,
-            # held through the beat grace (431 < the peak's token minimum, so it makes no peak) - not the
-            # window's 431 / 1 s, a figure that was neither this read's rate nor its span
-            self.assertAlmostEqual(svc._prefill_tok_s(), 431 / 0.033, places=0)
+            # PLAN-f8: the per-second sample of the tokens that landed - 431 over the second since the BRA
+            # (the read's own 33 ms ride in the engine pair for the DONE row's figure, not in the live sample)
+            self.assertAlmostEqual(svc._prefill_tok_s(), 431.0, places=0)
+            self.assertAlmostEqual(svc.totals["peak_prefill"]["tok_s"], 431.0)
 
     def test_legs_of_one_request_add_up(self):
         # after a fair slice the same request is admitted again (the held prefix reused): the legs' reads add up
@@ -471,7 +470,8 @@ class ReadsSpreadOverTheirTime(unittest.TestCase):
     """Live 08:58:34 (11-20): three QFN admissions ended within 1 s - 10624 new tokens in 26.9 s, 10608 in 27.1 s,
     524 in 21.5 s: about 810 tok/s of real reading together.  BRP progress was sparse, so most tokens arrived in
     the BRA top-ups at the END, and the 5 s window read them all in one second: 11518 tokens -> peak 1536.7, twice
-    too high.  Each read is now an interval whose exact count the window spreads over its own span."""
+    too high.  PLAN-f8: the per-second grid samples each read's bookings over the span they actually cover - the
+    summed figure is the engine total's own sample, each read's its own."""
 
     def test_three_reads_ending_in_one_second_read_at_their_true_speed(self):
         svc = make_svc()
@@ -489,17 +489,19 @@ class ReadsSpreadOverTheirTime(unittest.TestCase):
                 svc._note_read(st, n_read, None, True)    #  those land within 0.2 s of each other)
                 stats.append(st)
             svc.status.update(busy=True)
-            t[0] = 1027.4                                 # (the window ends 0.3 s after the last top-up)
+            t[0] = 1027.4                                 # (the grid samples 0.3 s after the last top-up)
             rate = svc._prefill_tok_s()
             self.assertGreater(rate, 500.0)               # (their true shared ~810...)
             self.assertLess(rate, 1100.0)                 # (...never the 11518 -> 1536.7 of before)
-            # P124v: this summed-window figure is an ENGINE TOTAL - it lands on peak_prefill_engine, labelled,
-            # and never poses as one read's peak (peak_prefill only ever takes a single read's own readout)
+            # PLAN-f8: the summed figure is the engine TOTAL's sample over the span it covers (21,756 tokens
+            # over the 26.4 s since the first step landed) - it lands on peak_prefill_engine, labelled, and
+            # never poses as one read's peak; each read's own sample (~402 tok/s over its own ~26 s span) is
+            # peak_prefill - both far under the 11,518 -> 1536.7 of the old window
             epeak = svc.totals["peak_prefill_engine"]
             self.assertIsNotNone(epeak)
             self.assertLess(epeak["tok_s"], 1536.0)
             self.assertGreater(epeak["tok_s"], 500.0)
-            self.assertIsNone(svc.totals["peak_prefill"])
+            self.assertLess(svc.totals["peak_prefill"]["tok_s"], 500.0)
             self.assertEqual(svc._read_counted(stats[0]), 10624)   # (the exact counts stand, per read)
 
 
@@ -721,9 +723,12 @@ class PerRequestEngineStats(unittest.TestCase):
             [x for x in eng.generate(list(range(203675)), 1, {}, threading.Event()) if x is not None]
             self.assertEqual(stat.read_pos, 3155)                        # only the read's own tokens
             self.assertEqual(svc._read_counted(stat), 3155)
-            self.assertEqual(stat.read_engine, (3155, 7950.0))           # the exact pair: its row and its peak
-            # the chat's live rate is the engine's: new_read / read_ms - not the wall clock of the turn
-            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 0), 3155 / 7.95)
+            self.assertEqual(stat.read_engine, (3155, 7950.0))           # the exact pair: the DONE row's figure
+            # PLAN-f8: the live rate is the per-second sample of the tokens that landed - not the wall clock
+            # of the turn, and not the engine pair (that is the row's figure when the read closes)
+            t[0] += 1.0
+            self.assertAlmostEqual(svc._prefill_tok_s(), 3155.0)         # 3155 booked in that second
+            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 0), 3155.0)
 
     def test_qwen4_runtime_lines_count_their_read(self):
         # QFN's compiled engine / the Mac's Qwen4 engine: PP <done> <fresh> counts this request's own tokens, new_read= / read_ms= the
@@ -795,13 +800,13 @@ class PerRequestEngineStats(unittest.TestCase):
             for th in ths:
                 th.join(10)
             self.assertEqual((svc._read_counted(a), svc._read_counted(b)), (438, 10000))
-            self.assertAlmostEqual(svc._own_read_rate(a, t[0], 0), 438 / 0.9)     # ITS read: ~487 tok/s
-            self.assertAlmostEqual(svc._own_read_rate(b, t[0], 0), 10000 / 2.0)   # ITS read: 5000 tok/s
-            self.assertNotEqual(a.read_eng_ms, b.read_eng_ms)                     # (never one shared number)
             t[0] += 1.0
-            total = svc._prefill_tok_s()   # P124v: the live total is the sum of each read's OWN true readout
-            self.assertAlmostEqual(total, 438 / 0.9 + 10000 / 2.0)                # (its own tokens over its own
-            #  read time, aged by the silence since - never one shared window dividing the summed tokens by 1 s)
+            total = svc._prefill_tok_s()   # PLAN-f8: the poll runs the per-second samples for every read
+            self.assertAlmostEqual(total, 10438.0)                            # the engine total: the SUM of
+            #  the two reads' tokens, each sampled over the second it landed in - never one shared number
+            self.assertAlmostEqual(svc._own_read_rate(a, t[0], 0), 438.0)     # ITS read's own sample
+            self.assertAlmostEqual(svc._own_read_rate(b, t[0], 0), 10000.0)   # (438 and 10000, not shared)
+            self.assertNotEqual(a.read_eng_ms, b.read_eng_ms)
 
     def test_convs_list_computes_the_reading_rows_own_rate(self):
         # the review finding (11-21): _convs_list must compute every live row's own read rate - with the
@@ -822,10 +827,11 @@ class PerRequestEngineStats(unittest.TestCase):
                 w.conv = svc._conv_open(list(range(700)), "openai", "write me", w)   # (LRU: w's row first)
             svc._read_start(r)                             # (each takes the status_lock itself)
             svc._note_read(r, 1000, 500.0, False, False, 2000.0)
+            t[0] += 1.0                                    # (the Monitor's poll runs the per-second samples)
             rows = {e["id"]: e for e in svc.metrics()["live"]["conversations"]}
             er, ew = rows[r.conv.id], rows[w.conv.id]
             self.assertEqual(er["state"], "reading")
-            self.assertEqual(er["turn"]["prefill_tok_s"], 500.0)   # ITS new_read / read_ms, not a stale row
+            self.assertEqual(er["turn"]["prefill_tok_s"], 1000.0)   # ITS own per-second sample, not a stale row
             self.assertEqual(ew["state"], "writing")
             self.assertIsNone(ew["turn"]["prefill_tok_s"])         # (its answer is written: no read rate)
 
@@ -863,4 +869,7 @@ class PerRequestEngineStats(unittest.TestCase):
             drain()
             self.assertEqual(svc._read_counted(stat), 8000)     # its tokens: 5000 + 3000
             self.assertEqual(stat.read_engine, (8000, 1400.0))  # its own time: 1000 + 400 ms, not the held minute
-            self.assertAlmostEqual(svc._own_read_rate(stat, t[0], 0), 8000 / 1.4)
+            # PLAN-f8: the live figure is the per-second sample of the tokens that landed - 8000 over the 4 s
+            #  the grid spans (the held seconds are in that span: a read that is not running shows that,
+            #  never the engine clock's 8000 / 1.4 - which is the DONE row's figure, from read_engine)
+            self.assertAlmostEqual(svc._prefill_tok_s(), 8000 / 4.0)
