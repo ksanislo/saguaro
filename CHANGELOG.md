@@ -23,6 +23,32 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 Qwen4 on QFN's engine: one engine for Qwen4 and Qwen3.8-Flash-Next, with QFN's whole serving stack (in progress).
 
+### Saguaro 1.2.18 (2026-12-04)
+
+Checked as prerelease v1.2.18-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
+
+Hotfix: the setup's Qwen4-35B-A3B Q8_0 download failed (404).
+
+- **Qwen4 Q8_0:** ggml-org re-uploaded it on 2026-12-04 as three shards at a new revision, so the setup's single-file entry
+  pointed at a file that no longer exists. The catalog now has the new revision, the three files with their sizes and sha256,
+  and which file holds what (the model, the n-gram table); the fit no longer assumes "file 1 is the model, file 2 the table".
+  The menu row: 51.0 GB with the drafting file. Every other quant is unchanged.
+
+Based on Project Maya v1.1.90 (as 1.2.17).
+
+### Saguaro 1.2.17 (2026-12-04)
+
+Hotfix: on Macs with M1-M4 chips, Qwen3.8-Flash-Next answered garbage to any prompt of 64 tokens or more.
+
+- **Mac (Metal), M1 to M4:** the prompt path's K-quant gate/up kernel (16-row tiles) was launched with the grid of 64-row tiles,
+  so it computed a quarter of the rows - every prompt of 64+ tokens through it went wrong (UD-Q4_K_XL and other K-quant files).
+  It gets its own grid now. M2 Max, a 120-token prompt: the 16 greedy tokens now match the window path exactly (they were
+  garbage). M5 (its own layout) and every NVIDIA / AMD build are unchanged.
+
+Checked as prerelease v1.2.17-rc1, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar RX 9070 XT (HIP), Paul's Tesla P40 (CUDA 12) - all PASS.
+
+Based on Project Maya v1.1.90 (as 1.2.16).
+
 ### Saguaro 1.2.16 (2026-12-04)
 
 Qwen4 on several GPUs keeps every conversation writing while a long prompt is read, and reads stop stalling under many chats.

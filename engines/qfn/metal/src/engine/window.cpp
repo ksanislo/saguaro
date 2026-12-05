@@ -2145,6 +2145,8 @@ struct PgPlan { uint32_t n_ent, topk, n_expert, tm, n_blocks; };
 struct PgMm { uint64_t gate_off, up_off, down_off, gu_stride, d_stride; uint32_t gu_row, d_row, n_embd, n_ff; };
 int pg_unit(int t) { return t == ref::Q2_0 || t == ref::IQ3_S || t == ref::BF16 || t == ref::F32 ? 16 : 32; }
 // the v2 (M4) expert tiles: the K-quants need TK 128, Q8_0 / IQ4_XS TK 32 (their 32-value units), the rest TK 16
+// rows of FF a gate/up threadgroup covers (gu2_tile's TN): the indirect grid's x is NFF / this (meta[2] or meta[11])
+int gu2_tn(int t) { return t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K ? 16 : 64; }
 std::string gu2_tile(int t) {
     if (t == ref::Q4_K || t == ref::Q5_K || t == ref::Q6_K) return "_16_16_128_2";   // the M4's best (513fc615)
     if (t == ref::Q8_0 || t == ref::IQ4_XS) return "_16_64_32_2";
@@ -2272,6 +2274,7 @@ bool Window::prompt_gemm_init(std::string& err) {
 bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::string& err) {
     PromptGemm& p = *pg_;
     p.meta.as<uint32_t>()[2] = p.gu_v3 ? NFF / (32 * 4) : NFF / 64;
+    p.meta.as<uint32_t>()[11] = NFF / 16;   // (the v2 K-quant gate/up tile: 16 rows, its own indirect grid)
     p.meta.as<uint32_t>()[5] = p.dn_v3 ? N / (64 * 2) : N / 64;
     auto TN = [this](const std::string& n) -> const gguf::Tensor& { return this->T(n); };
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
@@ -2515,7 +2518,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         gu.args = {mtl::Arg::B(EW, ebase), mtl::Arg::B(p.XS), mtl::Arg::B(p.HS), mtl::Arg::B(p.tiles), mtl::Arg::V(ma)};
         arena_args(gu);
         gu.indirect = &p.meta;
-        gu.ind_off = 2 * 4;
+        gu.ind_off = (!p.gu_v3 && gu2_tn(eg.type) == 16 ? 11 : 2) * 4;
         if (stream_) cuts.push_back((int) ds.size());   // the host's turn: this layer's experts put in place
         push(ds, gu);
         if (hd) had_rows_ind(ds, p.lib, "pg:", p.HS, p.meta);
