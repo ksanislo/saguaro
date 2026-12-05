@@ -12007,7 +12007,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             long long chunk) {
             if (pp_rid == 0 || pp_total <= pp_from) return;   // nothing of this request is being read (a warm run)
             pp_host_point(stage[0] == 's');   // P124v: this pass's time into the read's staging / read clocks
-            solo_prog.report(card, pos0, pass_i, pass_n);     // this card's host point, into the read's figure
+            solo_prog.report(card, pos0, pass_i, pass_n, chunk);   // this card's host point, into the read's figure
             rhb_print(pp_rid, stage, (long long) solo_prog.done(),
                       (long long) (pp_total - pp_from), (long long) pp_from, pass_i, pass_n, pp_running_ms(),
                       pp_stage_ms(), pos0, chunk);
@@ -17761,7 +17761,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto rhb_slot = [&](AdmJob& j, int b, int64_t n, Clock::time_point t_read, int64_t card, int64_t pos0,
                             long long pass_i, long long pass_n, bool staged, int64_t chunk) {
             adm_host_point(j, staged);   // P124v: this pass's time into the read's staging / read clocks
-            j.prog.report(card, pos0, pass_i, pass_n);   // this card's host point, into the read's figure
+            j.prog.report(card, pos0, pass_i, pass_n, chunk);   // this card's host point, into the read's figure
             std::lock_guard<std::mutex> lk(rhb_mu);   // (every stage's thread reports: two pieces of one read at a time)
             const auto now = Clock::now();
             if (j.rhb_t != Clock::time_point{} &&
