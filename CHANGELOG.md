@@ -19,9 +19,27 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.0 (unreleased)
+### Saguaro 1.3.0 (prerelease rc1, 2026-12-04)
 
-Qwen4 on QFN's engine: one engine for Qwen4 and Qwen3.8-Flash-Next, with QFN's whole serving stack (in progress).
+The real Qwen4 engine: Qwen4-35B-A3B now runs on QFN's own engine, compiled for Qwen4's sizes (`saguaro-qfn-qwen4`) -
+the same engine and serving stack as Qwen3.8-Flash-Next - on NVIDIA (Pascal and newer), AMD and the Mac. It is the
+setup's default; `SAGUARO_QWEN4_PATH=runtime` keeps the earlier Qwen4 engine.
+
+- **Faster where it counts (4x Tesla T4, UD-Q4_K_XL, clocks locked):** one chat 92 tok/s with drafting (the earlier
+  engine ~82), 4 chats +30 %, 8 chats +64 %, a 64K-token prompt read 2.4x faster (17.6 s vs 41 s), an 8K read 1.5x.
+- **Drafting with Qwen4's own MTP block** (`--mtp <the model file>`, the drafter built at load in ~5 s): ~89 % of the
+  drafts accepted; drafting never changes the answer.
+- **Pictures**, saved conversations (also after a restart) and the elastic context as on Flash-Next.
+- **Every offered quant runs natively** on T4, P40/GTX 1080-class (sm_61) cards: GPU expert kernels for all 22 Qwen4
+  quants (12 were refused before), IQ1_S/IQ1_M prompt kernels, exact Q8_0 hyper-connection and GDN gate weights,
+  BF16 attention for UD-Q8_K_XL, faster CPU rows for the low quants (8 GB cards).
+- **Setup:** the compiled config carries Flash-Next's measured T4 tuning (layer split 11,22,33 on 4 cards, prefill
+  pipe, pool workers, NUMA), up to 8 conversations where every expert fits.
+- **Mac (Metal):** the compiled engine streams experts through an arena when the model does not fit (UD-Q4_K_XL on a
+  32 GB Mac), drafting and pictures included.
+- Also: Qwen4 Q8_0 catalog fix (1.2.18), Mac K-quant fix (1.2.17).
+
+Based on Project Maya v1.1.90.
 
 ### Saguaro 1.2.18 (2026-12-04)
 
