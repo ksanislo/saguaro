@@ -12,8 +12,10 @@ class QfnSubBuild(unittest.TestCase):
         self.assertNotIn("-DCMAKE_MAKE_PROGRAM=${CMAKE_MAKE_PROGRAM}", text)       # (make's path when this build is make's)
         self.assertIn("find_program(SAGUARO_QFN_NINJA NAMES ninja ninja-build", text)
         self.assertIn('if(CMAKE_GENERATOR MATCHES "Ninja")', text)                 # (its own ninja: the setup's, off the PATH)
-        self.assertEqual(text.count("${_qfn_make_arg}"), 1)                        # (CUDA) ...
-        self.assertEqual(text.count("CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER"), 1)   # (HIP)
+        self.assertEqual(text.count("${_qfn_make_arg}"), 2)                        # (CUDA: saguaro-qfn and, since
+                                                                                   #  1.3.0, saguaro-qfn-qwen4) ...
+        self.assertEqual(text.count("CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER"), 2)   # (HIP:
+                                                                                                                                 # saguaro-qfn and its qwen4 one)
 
     def test_the_host_compiler_goes_to_the_sub_build_on_every_arch_list(self):
         """U4: the outer build's pinned host compiler (--host-compiler, or the setup's pick) reaches engines/qfn's
