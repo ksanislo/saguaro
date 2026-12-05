@@ -285,7 +285,7 @@ def qwen4_setup_id(model: str, quant: str | None = None) -> str:
 
 
 def qwen4_resolve(low: str) -> tuple | None:
-    """("qwen4", key or None) for a Qwen4 name: qwen4 (asked), qwen4-27b, qwen4-35b-a3b-q8_0, Qwen4-35B-A3B,
+    """("qwen4", key or None) for a Qwen4 name: qwen4 (asked), qwen4-35b-a3b-q8_0, Qwen4-35B-A3B,
     Qwen4-35B-A3B-Q8_0 (any case); None otherwise."""
     if low in QWEN4_IDS:
         return "qwen4", None
