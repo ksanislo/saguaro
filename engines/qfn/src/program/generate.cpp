@@ -3005,6 +3005,14 @@ int main(int argc, char** argv) {
 #endif
         break;
     }
+#if defined(SAGUARO_GEO_RUNTIME)
+    // one binary for Qwen3.8-Flash-Next and Qwen4-35B-A3B: the model file's shape picks the sizes, before anything reads them
+    for (int i = 1; i + 1 < argc; ++i)
+        if (std::strcmp(argv[i], "--native") == 0 || std::strcmp(argv[i], "--print-path") == 0) {
+            strata::core::select_geometry_for_file(argv[i + 1]);
+            break;
+        }
+#endif
     // `--print-path GGUF`: which engine path runs the file (compiled / runtime / refused + why), headers only
     for (int i = 1; i + 1 < argc; ++i)
         if (std::strcmp(argv[i], "--print-path") == 0) {
@@ -3411,10 +3419,10 @@ int main(int argc, char** argv) {
         }
         }
     }
-    // path B (SAGUARO_GEO_QWEN4): the MTP drafter is Qwen4's own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder);
+    // Qwen4-35B-A3B: the MTP drafter is its own block (--mtp <GGUF>, or tools/mtp_from_gguf.py's folder);
     // DFlash2 is Flash-Next's
     if (strata::geo::kQwen4 && o.draft == "dflash2") {
-        std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available in the Qwen4 build (saguaro-qfn-qwen4): "
+        std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available for Qwen4-35B-A3B: "
                              "the MTP drafts\n");
         o.draft.clear();
     }

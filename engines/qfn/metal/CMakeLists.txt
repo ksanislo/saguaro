@@ -72,11 +72,8 @@ add_test(NAME runtime_hello COMMAND runtime_hello)
 # The engine: ggml (the native expert formats' type traits and ggml-cpu) from a llama.cpp checkout at the commit the
 # PC build pins (CMakeLists.txt: 3cf03257).
 option(SAGUARO_METAL_ENGINE "Build the engine (strata) for Metal" ON)
-# path B: the same sources for Qwen4-35B-A3B's sizes (compiled_geo.hpp; the kernels get them as defines), own build folder
-option(SAGUARO_GEO_QWEN4 "Build the Metal engine for Qwen4-35B-A3B's geometry (saguaro-qfn-qwen4)" OFF)
-if(SAGUARO_GEO_QWEN4)
-  add_compile_definitions(SAGUARO_GEO_QWEN4=1)
-endif()
+# one engine for Qwen3.8-Flash-Next and Qwen4-35B-A3B: the sizes are picked at load from the model file (compiled_geo.hpp)
+add_compile_definitions(SAGUARO_GEO_RUNTIME=1)
 set(SAGUARO_GGML_DIR "" CACHE PATH "llama.cpp checkout at the pinned commit")
 if(NOT SAGUARO_METAL_ENGINE)
   return()
@@ -127,13 +124,11 @@ target_compile_definitions(strata_metal_kernels PRIVATE
   SAGUARO_GGML_COMMON_DEFAULT="${GGML_COMMON}" SAGUARO_METAL_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/kernels"
   SAGUARO_METAL_ENGINE_KERNELS_DEFAULT="${CMAKE_CURRENT_SOURCE_DIR}/src/engine/msl"
   SAGUARO_METAL_DATA_DEFAULT="${SAGUARO_ROOT}/data")
+# the kernels' argument structs are braced from the model's sizes, variables since one binary runs both shapes
+target_compile_options(strata_metal_kernels PRIVATE -Wno-c++11-narrowing)
 target_link_libraries(strata_metal_kernels PUBLIC strata_metal_host mtl_rt)
 
 add_executable(strata ${S}/program/generate.cpp)
 target_link_libraries(strata PRIVATE strata_metal_kernels strata_metal_host strata_metal_kernels)
-if(SAGUARO_GEO_QWEN4)
-  set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn-qwen4)
-else()
-  set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # Saguaro: the program's name, as the CUDA / HIP
-                                                                  # build's (the target keeps Strata's)
-endif()
+set_target_properties(strata PROPERTIES OUTPUT_NAME saguaro-qfn)   # Saguaro: the program's name, as the CUDA / HIP
+                                                                # build's (the target keeps Strata's)

@@ -137,14 +137,28 @@ namespace {
 
 using Clock = std::chrono::steady_clock;
 constexpr float EPS = 1e-6f;
-// compiled_geo.hpp: Flash-Next's sizes, or Qwen4-35B-A3B's under SAGUARO_GEO_QWEN4 (N 2048, LR 256, K 8, NE 256, ...)
-constexpr int64_t N = strata::geo::kN, HC = strata::geo::kHC, D = N * HC, LR = strata::geo::kLR, K = strata::geo::kTopK,
-                  NE = strata::geo::kNE;
-constexpr int64_t C = strata::geo::kC, ZV = strata::geo::kZV, HV = strata::geo::kVHeads;
-constexpr int64_t FF = strata::geo::kFF, GUW = 2 * FF;   // an expert's FF (640 / 512) and its gate|up rows (1280 / 1024)
-constexpr int64_t QG = strata::geo::kQG, NQH = strata::geo::kNHead, QW = strata::geo::kQW;   // 12288 / 24 / 6144
+// compiled_geo.hpp: Flash-Next's sizes or Qwen4-35B-A3B's (N 2048, LR 256, K 8, NE 256, ...): chosen at load on Metal
+SAGUARO_GEO_DERIVED(int64_t, N, strata::geo::kN);
+constexpr int64_t HC = strata::geo::kHC;
+SAGUARO_GEO_DERIVED(int64_t, D, (int64_t) strata::geo::kN * strata::geo::kHC);
+SAGUARO_GEO_DERIVED(int64_t, LR, strata::geo::kLR);
+SAGUARO_GEO_DERIVED(int64_t, K, strata::geo::kTopK);
+SAGUARO_GEO_DERIVED(int64_t, NE, strata::geo::kNE);
+SAGUARO_GEO_DERIVED(int64_t, C, strata::geo::kC);
+SAGUARO_GEO_DERIVED(int64_t, ZV, strata::geo::kZV);
+SAGUARO_GEO_DERIVED(int64_t, HV, strata::geo::kVHeads);
+SAGUARO_GEO_DERIVED(int64_t, FF, strata::geo::kFF);                // an expert's FF (640 / 512)
+SAGUARO_GEO_DERIVED(int64_t, GUW, 2 * (int64_t) strata::geo::kFF);  // its gate|up rows (1280 / 1024)
+SAGUARO_GEO_DERIVED(int64_t, QG, strata::geo::kQG);
+SAGUARO_GEO_DERIVED(int64_t, NQH, strata::geo::kNHead);
+SAGUARO_GEO_DERIVED(int64_t, QW, strata::geo::kQW);              // 12288 / 24 / 6144
+#if defined(SAGUARO_GEO_RUNTIME)
+constexpr int64_t NE_CAP = strata::geo::kMaxNE;   // (what is sized at compile time: the larger shape's)
+#else
 static_assert(QW == ZV, "the attention q / output rows share the ZV-wide buffers (6144 / 4096 in both shapes)");
-constexpr int64_t kConvCh = C;   // (run_impl's C is the chunk)
+constexpr int64_t NE_CAP = NE;
+#endif
+SAGUARO_GEO_DERIVED(int64_t, kConvCh, strata::geo::kC);   // (run_impl's C is the chunk)
 // one prompt's rows [r0, r0 + n) of a chunk, at positions p0.., read into `ss` (prev: its two tokens before p0)
 struct RunSeg {
     core::SessionState* ss;
@@ -763,7 +777,7 @@ struct PeerPrefill {
     cudaEvent_t ev_done = nullptr;  // on the peer: its rows have landed in the primary's Dm
     // multi-GPU: the result rows go back group by group on a second stream while the next group computes
     cudaStream_t s_out = nullptr;
-    static constexpr int kGrpEv = NE / 16 + 2;
+    static constexpr int kGrpEv = NE_CAP / 16 + 2;
     cudaEvent_t ev_grp[kGrpEv] = {};
     bool out_pending = false;       // s_out may still read Dm (the next layer's products wait for it)
     bool out_pipe = true;
@@ -812,7 +826,7 @@ struct PeerPrefill {
     int32_t* host_src = nullptr;          // the peer's rows' tokens (mapped, portable)
     int32_t* host_bounds = nullptr;       // its group bounds (mapped, portable)
     size_t host_x_cap = 0, host_rows_cap = 0, host_src_cap = 0;   // elements
-    static constexpr size_t kHostBounds = 2 * (NE + NE / 16 + 2) + 64;
+    static constexpr size_t kHostBounds = 2 * (NE_CAP + NE_CAP / 16 + 2) + 64;
     int64_t back_at = 0, back_rows = 0;
     // SUMS (the host route's default, SAGUARO_PF_PEER_SUMS=0: rows): the peer adds its rows into one weighted sum per
     // token (`sum`, from the routing weights `wk` and each row's routed pair `pair`) and sends that back (`host_sum`,
@@ -3701,7 +3715,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 pt.mark(kPfPle, cs);
                 const auto tp = Clock::now();
                 const strata::kernels::PleWeights& pw = ss.ple.w;
-                constexpr int64_t HD = strata::kernels::NG_HC_DIM;
+                SAGUARO_GEO_CONST int64_t HD = strata::kernels::NG_HC_DIM;
                 const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * (bf16x2(m.f16_io) ? 4 : 2) + 4096;
                 const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
                 for (const RunSeg& sg : segv)   // (each segment's history its own)
