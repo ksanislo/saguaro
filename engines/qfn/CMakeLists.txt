@@ -1159,6 +1159,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     # adds timings).  Not a ctest: whether the two agree is a property of the cuBLAS build, which this checks.
     add_executable(gemm_f32_parity src/prefill/gemm_f32_parity.cu)
     target_link_libraries(gemm_f32_parity PRIVATE strata_prefill )
+    # Tesla P100, SAGUARO_HGEMM_SM60: Gemm::f16 on HFMA2 (FP16 sums over K chunks, added in FP32) against the
+    # FP32-accumulate call and FP64 (GPU, synthetic, no model; --bench adds timings; forced on a card that is not a P100)
+    add_executable(gemm_h16_parity src/prefill/gemm_h16_parity.cu)
+    target_link_libraries(gemm_h16_parity PRIVATE strata_prefill )
     # the hyper-connection read's fused up projection + mix (gr_upmix, SAGUARO_HC_UPMIX) against cuBLAS + gr_mix_r,
     # bitwise where cuBLAS sums K in the same order, else within FP32 rounding and as close to FP64 (GPU, synthetic,
     # no model; --bench adds timings)

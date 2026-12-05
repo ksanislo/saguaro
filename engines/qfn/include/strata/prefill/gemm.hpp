@@ -113,6 +113,11 @@ private:
     const uint16_t* unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx);
     uint16_t* unpadded_x_ = nullptr;
     int64_t unpadded_x_elems_ = 0;
+    /// Tesla P100 (SAGUARO_HGEMM_SM60): the FP16 partial sums of f16()'s K chunks (gemm.cu, hgemm_sm60)
+    uint16_t* h16_part_ = nullptr;
+    int64_t h16_part_elems_ = 0;
+    bool hgemm_sm60(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy,
+                    float beta);
     void* mmq_ctx_ = nullptr;
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
@@ -125,6 +130,18 @@ private:
 /// (SAGUARO_DENSE_F32=1 on compute capability 6.x, else off).  For gemm_f32_parity; a no-op outside the experimental
 /// CUDA 12 build.
 void gemm_set_dense_f32(int mode);
+
+/// Tesla P100 (compute capability 6.0, HFMA2 at twice the FP32 rate): Gemm::f16 as cuBLAS FP16-compute GEMMs over K
+/// chunks of SAGUARO_HGEMM_SM60_KC (512) values, each chunk's FP16 sums added in FP32 (a chunk whose FP16 sum did not
+/// stay finite is recomputed in FP32).  Not bitwise the FP32-accumulate call.  SAGUARO_HGEMM_SM60: unset / 1 = on for
+/// cards of compute capability 6.0, 0 = off, force = on any CUDA card (a correctness test on a P40; slow there).
+/// gemm_set_hgemm_sm60: the same as a test override (-1 = the setting).  No-op outside a pre-sm_75 CUDA build.
+void gemm_set_hgemm_sm60(int mode);
+/// true when the current device runs Gemm::f16 through the HFMA2 route (the setting and its compute capability)
+bool gemm_hgemm_sm60_on();
+/// true when EVERY visible CUDA device would (the prompt path's expert products then take the FP16 route by default
+/// instead of MMQ, whose int8 dot products have no dp4a on sm_60: SAGUARO_PREFILL_MMQ=1 keeps MMQ)
+bool gemm_hgemm_sm60_all_devices();
 
 /// HIP on gfx103x (RDNA2), for the current device: rocBLAS's tuned GEMMs there are FP16 in -> FP16 out only (FP16 or
 /// BF16 in -> FP32 out runs ~6x slower), so the prompt path's 16-bit GEMMs run in FP16 (Gemm::set_f16_io,

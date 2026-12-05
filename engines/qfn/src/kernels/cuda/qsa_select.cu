@@ -910,6 +910,132 @@ __global__ void __launch_bounds__(256, 1) block_scores_simt2_kernel(const float*
     }
 }
 
+#if !defined(__HIPCC__)
+// ---- Tesla P100 (sm_60): the block scores on HFMA2 (SAGUARO_SELECT_SM60, on by default on compute capability 6.0) ----
+// block_scores_simt2_kernel's tiling (32 queries x 128 blocks a CTA, 8 x 8 scores a thread, K in chunks of 32) with the
+// products as packed half2 FMAs, GP100's double-rate path.  Each query row and key row is first scaled by a power of
+// two that puts its largest |value| in [0.5, 1) (so neither FP16's range nor its subnormal band decides a score); the
+// FP16 sums run over S60_FLUSH products and are then added in FP32; the scales are undone exactly at the end.  Not the
+// warp kernel's bits: qsa_select_bench --parity measures the selections against FP64 (docs/P100-TESTING.md).
+// The idea is the P100 community's half2 QSA scorer; this is our own kernel on simt2's tiling.
+constexpr int S60_QT = 32, S60_NB = 128, S60_KC = 32, S60_FLUSH = 16;
+__global__ void __launch_bounds__(256, 1) block_scores_sm60_kernel(const float* __restrict__ pooled,
+                                                                   const float* __restrict__ q_idx,
+                                                                   const int32_t* __restrict__ steps, int64_t nq,
+                                                                   int64_t max_blocks, int64_t reach,
+                                                                   float* __restrict__ out) {
+    constexpr int ROWS = S60_QT * IDX_HEADS, RI = ROWS / 16, CJ = S60_NB / 16, QS = ROWS + 8, KS = S60_NB + 8;
+    constexpr int QL = ROWS * S60_KC / 4 / 256, KL = S60_NB * S60_KC / 4 / 256;
+    static_assert(RI == 8 && CJ == 8 && QL >= 1 && KL >= 1 && S60_KC % S60_FLUSH == 0, "tile");
+    __shared__ __align__(16) __half Qs[S60_KC][QS];
+    __shared__ __align__(16) __half Ks[S60_KC][KS];
+    __shared__ float sq[ROWS], sk[S60_NB];
+    const int64_t q0 = (int64_t) blockIdx.y * S60_QT, b0 = (int64_t) blockIdx.x * S60_NB;
+    const int64_t qlast = (q0 + S60_QT < nq ? q0 + S60_QT : nq) - 1;
+    if (b0 >= steps[qlast * kStepCount + kStepNBid]) return;   // n_bid rises with the position
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5, tx = tid & 15, ty = tid >> 4;
+    // the rows' power-of-two scales: a warp per row, a lane per float4 of its 128 values
+    for (int r = warp; r < ROWS + S60_NB; r += 8) {
+        float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+        if (r < ROWS) {
+            if (q0 + (r >> 2) < nq) v = *reinterpret_cast<const float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + lane * 4);
+        } else if (b0 + (r - ROWS) < reach) {
+            v = *reinterpret_cast<const float4*>(pooled + (b0 + (r - ROWS)) * IDX_DIM + lane * 4);
+        }
+        float m = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, o));
+        if (lane == 0) {
+            int e = 0;
+            if (m > 0.0f && m <= FLT_MAX) (void) frexpf(m, &e);
+            (r < ROWS ? sq[r] : sk[r - ROWS]) = ldexpf(1.0f, e);
+        }
+    }
+    __syncthreads();
+    float acc[RI][CJ];
+#pragma unroll
+    for (int i = 0; i < RI; ++i)
+#pragma unroll
+        for (int j = 0; j < CJ; ++j) acc[i][j] = 0.0f;
+#pragma unroll 1
+    for (int kc = 0; kc < IDX_DIM; kc += S60_KC) {
+#pragma unroll
+        for (int i = 0; i < QL; ++i) {
+            const int idx = tid + i * 256, r = idx >> 3, k4 = idx & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (q0 + (r >> 2) < nq) v = *reinterpret_cast<const float4*>(q_idx + (q0 * IDX_HEADS + r) * IDX_DIM + kc + k4 * 4);
+            const float inv = 1.0f / sq[r];   // (a power of two: exact)
+            Qs[k4 * 4 + 0][r] = __float2half_rn(v.x * inv); Qs[k4 * 4 + 1][r] = __float2half_rn(v.y * inv);
+            Qs[k4 * 4 + 2][r] = __float2half_rn(v.z * inv); Qs[k4 * 4 + 3][r] = __float2half_rn(v.w * inv);
+        }
+#pragma unroll
+        for (int i = 0; i < KL; ++i) {
+            const int idx = tid + i * 256, c = idx >> 3, k4 = idx & 7;
+            float4 v = make_float4(0.f, 0.f, 0.f, 0.f);
+            if (b0 + c < reach) v = *reinterpret_cast<const float4*>(pooled + (b0 + c) * IDX_DIM + kc + k4 * 4);
+            const float inv = 1.0f / sk[c];
+            Ks[k4 * 4 + 0][c] = __float2half_rn(v.x * inv); Ks[k4 * 4 + 1][c] = __float2half_rn(v.y * inv);
+            Ks[k4 * 4 + 2][c] = __float2half_rn(v.z * inv); Ks[k4 * 4 + 3][c] = __float2half_rn(v.w * inv);
+        }
+        __syncthreads();
+#pragma unroll 1
+        for (int k0 = 0; k0 < S60_KC; k0 += S60_FLUSH) {
+            __half2 h[RI][CJ / 2];
+#pragma unroll
+            for (int i = 0; i < RI; ++i)
+#pragma unroll
+                for (int j = 0; j < CJ / 2; ++j) h[i][j] = __float2half2_rn(0.0f);
+#pragma unroll 4
+            for (int k = k0; k < k0 + S60_FLUSH; ++k) {
+                const uint4 qa = *reinterpret_cast<const uint4*>(&Qs[k][ty * RI]);
+                const __half* qh = reinterpret_cast<const __half*>(&qa);
+                __half2 kr[CJ / 2];
+#pragma unroll
+                for (int g = 0; g < CJ / 4; ++g) {
+                    const uint2 b = *reinterpret_cast<const uint2*>(&Ks[k][g * 64 + tx * 4]);
+                    kr[2 * g] = *reinterpret_cast<const __half2*>(&b.x);
+                    kr[2 * g + 1] = *reinterpret_cast<const __half2*>(&b.y);
+                }
+#pragma unroll
+                for (int i = 0; i < RI; ++i) {
+                    const __half2 qq = __half2half2(qh[i]);
+#pragma unroll
+                    for (int j = 0; j < CJ / 2; ++j) h[i][j] = __hfma2(qq, kr[j], h[i][j]);
+                }
+            }
+#pragma unroll
+            for (int i = 0; i < RI; ++i)
+#pragma unroll
+                for (int j = 0; j < CJ / 2; ++j) {
+                    const float2 f = __half22float2(h[i][j]);
+                    acc[i][2 * j] += f.x;
+                    acc[i][2 * j + 1] += f.y;
+                }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int qi = 0; qi < RI / 4; ++qi) {
+        const int64_t q = q0 + ty * (RI / 4) + qi;
+        if (q >= nq) continue;
+        const int64_t n_bid = steps[q * kStepCount + kStepNBid];
+#pragma unroll
+        for (int j = 0; j < CJ; ++j) {
+            const int col = (j >> 2) * 64 + tx * 4 + (j & 3);
+            const int64_t b = b0 + col;
+            if (b >= n_bid || b >= max_blocks) continue;
+            float sc = 0.0f;
+#pragma unroll
+            for (int hh = 0; hh < IDX_HEADS; ++hh) {
+                const float d = acc[qi * 4 + hh][j] * sq[ty * RI + qi * 4 + hh] * sk[col];
+                sc += d > 0.0f ? d : 0.0f;
+            }
+            out[q * max_blocks + b] = sc;
+        }
+    }
+}
+#endif
+
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -2079,6 +2205,46 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 }
 
 #if !defined(__HIPCC__)
+// SAGUARO_SELECT_SM60: block_scores_sm60_kernel - unset or 1: on a card of compute capability 6.0 (Tesla P100), 0: off,
+// force: on any CUDA card (a correctness test on a P40, where FP16 runs at 1/64 rate).  False (the caller's kernels)
+// when off or on another card.
+static bool block_scores_sm60(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                              int64_t max_blocks, float* scores, cudaStream_t stream, int64_t active_blocks) {
+    static const int mode = [] {   // 0 off, 1 cc 6.0, 2 any card
+        const char* v = std::getenv("SAGUARO_SELECT_SM60");
+        if (v == nullptr || v[0] == '\0') return 1;
+        if (std::strcmp(v, "force") == 0) return 2;
+        return std::atoi(v) != 0 ? 1 : 0;
+    }();
+    if (mode == 0) return false;
+    static int cc[64] = {};   // per device: 10 major + minor, -1 unknown
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) { cudaGetLastError(); return false; }
+    if (cc[dev] == 0) {
+        int major = 0, minor = 0;
+        if (cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            cudaDeviceGetAttribute(&minor, cudaDevAttrComputeCapabilityMinor, dev) != cudaSuccess) {
+            cudaGetLastError();
+            cc[dev] = -1;
+        } else {
+            cc[dev] = 10 * major + minor;
+        }
+    }
+    if (!(mode == 2 ? cc[dev] > 0 : cc[dev] == 60)) return false;
+    const int64_t reach = active_blocks > 0 && active_blocks < max_blocks ? active_blocks : max_blocks;
+    const dim3 grid((unsigned) ((reach + S60_NB - 1) / S60_NB), (unsigned) ((nq + S60_QT - 1) / S60_QT));
+    if (grid.y > 65535) return false;
+    static std::atomic<bool> said{false};
+    if (!said.exchange(true))
+        std::fprintf(stderr, "qsa select: HFMA2 scorer on CUDA%d (SAGUARO_SELECT_SM60%s; =0 off)\n", dev,
+                     mode == 2 ? "=force" : ", on by default on compute capability 6.0");
+    block_scores_sm60_kernel<<<grid, 256, 0, stream>>>(pooled, q_idx, steps, nq, max_blocks, reach, scores);
+    block_scores_tail_kernel<<<(unsigned) nq, 32, 0, stream>>>(dead, q_idx, steps, max_blocks, scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores (sm60): %s\n", cudaGetErrorString(e)); std::exit(1); }
+    return true;
+}
+
 // SAGUARO_SELECT_SM75=1: block_scores_sm75_kernel on a card of compute capability 7.5 or newer (opt-in: not the warp
 // kernel's bits, see the kernel).  SAGUARO_SELECT_SM75_TPC=n fixes the key tiles per CTA (default: enough CTAs for
 // eight per SM, 1..16 tiles).  False (the caller's kernels) when off or on an older card.
@@ -2190,6 +2356,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
             cc_major[dev] = w && (!std::strcmp(w, "1") || !std::strcmp(w, "select")) ? 7 : strata::cc_major_of(major);
         }
         if (cc_major[dev] < 8 && block_scores_sm75(pooled, dead, q_idx, steps, nq, max_blocks, scores,
+                                                   (cudaStream_t) stream, active_blocks))
+            return true;
+        if (cc_major[dev] < 8 && block_scores_sm60(pooled, dead, q_idx, steps, nq, max_blocks, scores,
                                                    (cudaStream_t) stream, active_blocks))
             return true;
         if (cc_major[dev] < 8) {
