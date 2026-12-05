@@ -535,8 +535,13 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     Switch and default: `SAGUARO_BF16_TC=1` with `SAGUARO_BF16_TC_SKIP=indexer,router,ssm` (live).
     Gain: the skip list is the cost side - router alone on TC gives top-1 96.91 %, all three 96.58 % (the ledger's bar, 96.24 %, is a floor: both
     pass it); its recorded verdict is FAIL on the quality gate, so the skip list stays (ref/PERF-LEDGER.md:28, 451-452). Answer-changing.
-11. **GDN chunked recurrence ported to Turing - correct, parked by the 70 W cap.** Where: `gdn_conv()` in
-    `engines/qfn/src/prefill/kernels.cu`. Switch and default: `SAGUARO_GDN_CHUNKED_SM75=1`, off.
+11. **GDN chunked recurrence ported to Turing - correct, parked by the 70 W cap.** Where: the dispatch and the
+    ran/refused counters `gdn_rec_chunked_sm75_logged()` in `engines/qfn/src/prefill/kernels.cu`, the kernels in
+    `engines/qfn/src/prefill/gdn_chunk_sm75.cuh`, the host rules (the cc gate, the token floor) in
+    `engines/qfn/include/strata/prefill/gdn_chunk_sm75.hpp` with its CPU test
+    `engines/qfn/tests/prefill/gdn_chunk_sm75_gate_test.cpp` (X6), the card test `gdn_rec_parity` (1e-4 against
+    the scan, T = 1..32768, `--bench`). Switch and default: `SAGUARO_GDN_CHUNKED_SM75=1`, off; a forced switch
+    on a pre-Turing card (the P40 first class) refuses once and the default scan answers.
     Gain: the kernel 1.74-2.0x and its own phase 13.8 -> 8.3 s per 77K read, the read flat (+0.7 %; 2K +0.61 %,
     8K +1.2 %) because long reads are power-capped, and short/medium means are under the +2 % bar
     (ref/PERF-LEDGER.md:283-287, 456-465, 610-613). Answer-changing (FP16 hi/lo, KL 0.0061, top-1 96.78 %).

@@ -439,6 +439,13 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(gdn_chunk_arch_gate_test PRIVATE include)
   add_test(NAME gdn_chunk_arch_gate_test COMMAND gdn_chunk_arch_gate_test)
 
+  # X6: the SAGUARO_GDN_CHUNKED_SM75 host rules (gdn_chunk_sm75.hpp) - the cc gate (mma.m16n8k8 and ldmatrix
+  # are Turing 7.5 instructions: 7.5+ pass, Pascal/Volta/Xavier and a failed query refuse, the occupancy half
+  # of the gate stays card-side) and the token floor both chunked forces dispatch on: header-only, no GPU
+  add_executable(gdn_chunk_sm75_gate_test tests/prefill/gdn_chunk_sm75_gate_test.cpp)
+  target_include_directories(gdn_chunk_sm75_gate_test PRIVATE include)
+  add_test(NAME gdn_chunk_sm75_gate_test COMMAND gdn_chunk_sm75_gate_test)
+
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
   target_include_directories(host_limits_test PRIVATE include)
@@ -1189,6 +1196,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       set_tests_properties(dma_batch_registered_parity PROPERTIES TIMEOUT 120)
     endif()
     add_executable(gdn_rec_parity src/prefill/gdn_rec_parity.cu)
+    # gdn_rec_parity.cu includes gdn_chunk_sm75.cuh, which includes the host-rules header
+    # strata/prefill/gdn_chunk_sm75.hpp from include/ - this target links only the CUDA runtime, so like
+    # dma_batch_parity above it needs the include dir itself (strata_prefill's PUBLIC dir is not in its path)
+    target_include_directories(gdn_rec_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(gdn_rec_parity PRIVATE ${_strata_gpu_runtime_target})
     add_test(NAME gdn_rec_parity COMMAND gdn_rec_parity)
     # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the

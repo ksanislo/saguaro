@@ -3,6 +3,7 @@
 #include "strata/core/kernel_geo.hpp"
 #include "strata/prefill/kernels.hpp"
 #include "strata/prefill/gdn_chunk.hpp"
+#include "strata/prefill/gdn_chunk_sm75.hpp"
 #include "strata/kernels/mrope.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -895,10 +896,9 @@ bool gdn_keyhead_ok() {
 // super-block at once (a block per chunk and key head: its three value heads share k and q); gdn_chunk_scan_kernel then
 // walks the super-block's chunks per (value head, 16 columns): the state slice in registers, the products as small
 // register-tiled matmuls from shared memory.  Every exponent is <= 0 (gates are negative), so nothing overflows.
-// SAGUARO_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more: on an RTX 5090 the two launches cost more
-// than they save below ~100 tokens (gdn_rec_parity --bench: 32 tokens 0.58x gdn_rec_kh_kernel, 96 1.03x, 128 1.20x,
-// 512 1.67x, 2048+ 1.81x)
-constexpr int64_t kGdnChunkedMin = 128;
+// SAGUARO_GDN_CHUNKED=1 takes prompt chunks of this many tokens and more: kGdnChunkedMin moved to
+// strata/prefill/gdn_chunk_sm75.hpp unchanged (name, value 128, the RTX 5090 bench behind it) so the CPU gate
+// test tests/prefill/gdn_chunk_sm75_gate_test.cpp reads the one definition both chunked forces dispatch on.
 constexpr int GCH = 32;            // tokens per chunk (the prep's solve is a lane per token)
 constexpr int GSB = 2048;          // tokens per super-block: the prep's scratch is GSB / GCH chunks of T, P and gamma
 constexpr int GDV = 16;            // value columns per scan block
@@ -2777,8 +2777,8 @@ void gdn_recurrence_variant(int variant, float* state, const float* h, const flo
         static const bool chunked = [] { const char* v = std::getenv("SAGUARO_GDN_CHUNKED"); return v != nullptr && std::atoi(v) != 0; }();
         // SAGUARO_GDN_CHUNKED_SM75=1 (opt-in): the same on FP16 tensor cores with hi/lo splits (sm_75+, other bits)
         static const bool chunked75 = [] { const char* v = std::getenv("SAGUARO_GDN_CHUNKED_SM75"); return v != nullptr && std::atoi(v) != 0; }();
-        if (chunked && T >= kGdnChunkedMin && gdn_rec_chunked(state, h, gate, beta, y, T, (cudaStream_t) stream) == cudaSuccess) {
-        } else if (chunked75 && T >= kGdnChunkedMin && gdn_rec_chunked_sm75_logged(state, h, gate, beta, y, T, stream)) {
+        if (gdn_chunked_take(chunked, T) && gdn_rec_chunked(state, h, gate, beta, y, T, (cudaStream_t) stream) == cudaSuccess) {
+        } else if (gdn_chunked_take(chunked75, T) && gdn_rec_chunked_sm75_logged(state, h, gate, beta, y, T, stream)) {
         } else if (pipe && gdn_keyhead_ok())   // the value heads of a key head in one thread (same bits)
             gdn_rec_kh_kernel<<<HK * NCB, dim3(CB, RG), 0, (cudaStream_t) stream>>>(state, h, gate, beta, y, T);
         else
