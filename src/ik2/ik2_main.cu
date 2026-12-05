@@ -42,6 +42,7 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -14345,6 +14346,7 @@ int main(int argc, char** argv) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "conv-%016llx.ik2c", (unsigned long long) hsh);
             const std::string path = (fs::path(slot_dir) / nm).string(), tmp = path + ".tmp";
+            const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
             FILE* f = std::fopen(tmp.c_str(), "wb");
             if (!f) return false;
             bool ok = true;
@@ -14378,6 +14380,7 @@ int main(int argc, char** argv) {
             }
             fs::rename(tmp, path, ec);
             if (ec) return false;
+            timed.done(cv.bytes());
             if (!cv.file.empty() && cv.file != path) fs::remove(cv.file, ec);   // (its shorter self)
             cv.file = path, cv.dirty = false;
             return true;
@@ -16156,9 +16159,25 @@ int main(int argc, char** argv) {
         }
         if (slot_on) {   // the engine ends: the conversations worth it go to the folder
             park_active();
-            int n = 0;
+            // (A2 item 2: the exit's estimate - what is left to write over this run's write rate - said to the
+            //  server, which waits that long instead of its fixed 50 s; past it no new file is started)
+            std::vector<Conv*> todo;
+            uint64_t est = 0;
             for (auto& cv : parked)
-                if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min && conv_write(cv)) ++n;
+                if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min) {
+                    todo.push_back(&cv);
+                    est += cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8;
+                }
+            maya::exit_save::Exit ex("saguaro ik2 sessions", est, todo.size(), serve_maya ? stdout : nullptr);
+            int n = 0;
+            for (Conv* cv : todo) {
+                if (!ex.time_left()) {
+                    ex.skipped();
+                    continue;
+                }
+                if (conv_write(*cv)) ++n;
+            }
+            ex.finish((size_t) n);
             folder_trim();
             say(std::to_string(n) + " conversation(s) saved");
         }
