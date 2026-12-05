@@ -18,6 +18,7 @@
 #include "mmq_resident_sort.hpp"
 #include "wmma_gemm.h"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_prefill_elision.hpp"
 #include "strata/core/pinned_ring.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/on_device.hpp"
@@ -2078,7 +2079,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
                   (wemb->code_bits != 2 && wemb->code_bits != 4 && wemb->code_bits != 8)))
         return decline("the token embedding is not gatherable on this path");
     // the cells the drafter's window can still reach
-    const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
+    const int64_t r0 = core::mtp_elision::kv_first_row(mtp.first_needed(), cell0);
     if (r0 >= n) return true;
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
