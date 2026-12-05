@@ -24,6 +24,19 @@ import qwen4_fit as F  # noqa: E402
 import qwen4_dayone as D  # noqa: E402
 
 
+# (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
+_real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+
+
+def _scratch_state(model_dir):
+    if maya.ROOT == ROOT:
+        return Path(_scratch) / Path(model_dir).name
+    return _real_state(model_dir)
+
+
+maya.install_state = _scratch_state
+
+
 def released(*keys):
     """The catalog with these models released (repo kept, or a stand-in for the placeholder)."""
     cat = F.catalog()
@@ -44,10 +57,10 @@ def args(**kw):
 
 
 def saves_args(cfg: dict) -> list:
-    """The runtime path's saved-conversation flags (var/sessions of the model folder, the RAM cache): after --max-context."""
+    """The runtime path's saved-conversation flags (this install's var/models/<model>/sessions, the RAM cache)."""
     a = cfg["args"]
     i = a.index("--session-dir")
-    assert a[i + 1].endswith("var/sessions"), a[i + 1]
+    assert "/var/models/" in a[i + 1] and a[i + 1].endswith("/sessions"), a[i + 1]
     return ["--session-dir", a[i + 1], "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
 
 class Catalog(unittest.TestCase):
@@ -728,6 +741,28 @@ class Setup(unittest.TestCase):
                 self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
                 self.assertFalse(maya.qwen4_compiled_wanted({"backend": "metal", "gpus": []}, "35b-a3b"))
 
+    def test_two_installs_share_no_state(self):
+        """Production and its beta on one --models-dir: each install's own sessions and profile (<install>/var/models/
+        <model>); a model folder's old var/ is copied into each once, never moved, and neither sees the other's writes."""
+        with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
+            t = Path(t)
+            d = t / "models" / "Qwen4-35B-A3B"
+            (d / "var" / "sessions").mkdir(parents=True)
+            (d / "var" / "sessions" / "old.bin").write_text("prod")
+            got = {}
+            for inst in ("prod", "beta"):
+                with mock.patch.object(maya, "ROOT", t / inst):
+                    got[inst] = _real_state(d)
+            self.assertNotEqual(got["prod"], got["beta"])
+            for inst in ("prod", "beta"):
+                self.assertEqual((got[inst] / "sessions" / "old.bin").read_text(), "prod")   # (copied in once)
+            self.assertTrue((d / "var" / "sessions" / "old.bin").is_file())                  # (not moved)
+            (got["beta"] / "sessions" / "new.bin").write_text("beta")
+            self.assertFalse((got["prod"] / "sessions" / "new.bin").exists())
+            (d / "var" / "sessions" / "later.bin").write_text("x")                           # (a second setup:
+            with mock.patch.object(maya, "ROOT", t / "prod"):                                #  no copy again)
+                self.assertFalse((_real_state(d) / "sessions" / "later.bin").exists())
+
     def test_compiled_profile(self):
         """Path B: a layer split needs --expert-profile - the pack's own shape (shipped, else a fill-only ranking)."""
         with tempfile.TemporaryDirectory() as t, contextlib.redirect_stdout(io.StringIO()):
@@ -986,6 +1021,7 @@ class Metal(unittest.TestCase):
                     mock.patch.object(maya, "qwen4_tokenizer_step", return_value=t / "qwen4"), \
                     mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                     mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    mock.patch.object(maya, "install_state", lambda d: t / "state" / Path(d).name), \
                     contextlib.redirect_stdout(io.StringIO()):
                 p = maya.set_up_qwen4_metal(args(backend="metal", qwen4_quant="ud-q4_k_xl", models_dir=str(t),
                                                  context=262144, parallel=2), {}, pc)
@@ -993,7 +1029,7 @@ class Metal(unittest.TestCase):
         self.assertTrue(p.name.endswith("-metal.json"))
         self.assertEqual(Path(cfg["exe"]).name, "saguaro-qwen4-metal")
         self.assertEqual(cfg["args"], ["--native", str(shard), "--max-context", "262144", "--kv", "q8_0", "--session-dir",
-                                       str(t.resolve() / "Qwen4-35B-A3B" / "var" / "sessions"), "--conversation-cache-mib", "auto",
+                                       str(t / "state" / "Qwen4-35B-A3B" / "sessions"), "--conversation-cache-mib", "auto",
                                        "--conversation-cache-min-tokens", "1024"])
         self.assertEqual((cfg["arch"], cfg["backend"], cfg["parallel"]), ("qwen4exp", "metal", 2))
         self.assertEqual(cfg["installer"]["qwen4_path"], "metal")

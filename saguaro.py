@@ -7704,7 +7704,9 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
     # (SAGUARO_DS4_SLOT_KEEP=0 turns that off).  The folder is the model's var/slots, like the QFN configs'
     # --session-dir, so a repack does not drop what earlier runs kept; a folder the config before names wins.
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
+        env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -8051,7 +8053,9 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
     # engine, one rule; the folder is the model's var/slots, a folder the config before names wins
-    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or d / "var" / "slots")
+    if env.get("SAGUARO_DS4_SLOT_DIR") == str(d / "var" / "slots"):   # (the shared folder of setups before: this
+        env.pop("SAGUARO_DS4_SLOT_DIR")                                 #  install's own state now)
+    slots = Path(env.get("SAGUARO_DS4_SLOT_DIR") or install_state(d) / "slots")
     try:
         slots.mkdir(parents=True, exist_ok=True)
         env.setdefault("SAGUARO_DS4_SLOT_DIR", str(slots))
@@ -9217,6 +9221,21 @@ def qfn_ram_budget(ram: float) -> int:
     return max(8, int(ram - QFN_RAM_SPARE_GB))
 
 
+def install_state(model_dir: Path) -> Path:
+    """This install's state for a model (sessions, kept slots, the learned expert profile): <install>/var/models/<name>.
+    The model folder is shared by every install on one --models-dir (production and its beta), its state is not; a
+    state folder the model folder still holds (setups before) is copied in once - copied, as another install may use it."""
+    new = ROOT / "var" / "models" / Path(model_dir).name
+    old = Path(model_dir) / "var"
+    if not new.exists() and old.is_dir() and any(old.iterdir()):
+        new.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(old, new, symlinks=True)
+        ok(f"this install's state for {Path(model_dir).name}: {new} (copied from {old}, which stays for any other "
+           "install on this models folder)")
+    new.mkdir(parents=True, exist_ok=True)
+    return new
+
+
 def qfn_profile_shape(path: Path):
     """An expert profile's (layers, experts a layer) from its header - "STRP", u32 version, u32 layers, u32 experts
     (engines/qfn/src/core/expert_cache.cpp refuses anything that is not this shape with "a profile for a different
@@ -9337,7 +9356,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
     name = qfn_entry(quant)["name"]
-    var = models / name / "var"
+    var = install_state(models / name)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     ram = mem_gb()[0]
@@ -10013,7 +10032,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     rt = path == "runtime"
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
-    var = d / "var"
+    var = install_state(d)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     named = bool(getattr(a, "gpu", None) is not None or getattr(a, "gpus", None))   # (--gpu / --gpus: as given)
     one = Q4F.max_cards(m, path) == 1
@@ -10438,7 +10457,7 @@ def set_up_qwen4_metal(a, prev: dict, pc: dict) -> Path | None:
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
     # saved conversations as the q36 driver's: every turn on disk (var/sessions), a displaced conversation parked in RAM
-    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(d / "var" / "sessions"),
+    args = ["--native", str(files[0]), "--max-context", str(ctx), "--kv", "q8_0", "--session-dir", str(install_state(d) / "sessions"),
             "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
     if draft:
         args += ["--mtp", str(QWEN4_METAL_DRAFTS)]
@@ -10620,7 +10639,7 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     port = a.port or 8080
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
     old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
-    var = d / "var"
+    var = install_state(d)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
     if not profile.exists() and QFN_PROFILE.is_file():
@@ -12467,7 +12486,7 @@ def migrate_cyber_frost(cfg: dict) -> bool:
             "--rope-scaling", "yarn", "--rope-scale", QF.yarn_scale_text(int(ctx)),   # (C18: the factor follows
             "--yarn-orig-ctx", str(QF.YARN_ORIG_CTX)]                                 #  the context it keeps)
     if inst.get("model_dir"):
-        new += ["--session-dir", str(Path(inst["model_dir"]) / "var" / "sessions")]
+        new += ["--session-dir", str(install_state(Path(inst["model_dir"])) / "sessions")]
     cfg["args"] = new
     build = ROOT / {"hip": "build-hip", "metal": "build-metal"}.get(cfg.get("backend"), "build")
     cfg["exe"] = str(build / "qfn" / ("saguaro-qfn.exe" if WIN else "saguaro-qfn"))

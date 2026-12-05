@@ -300,7 +300,8 @@ class Config(unittest.TestCase):
         #  page's, per browser)
         self.assertEqual((c["reasoning_effort"], c["sampling"], c["host"], c["api_key"]),
                          (maya.DS4_EFFORT, maya.DS4_SAMPLING, "0.0.0.0", "k"))
-        self.assertEqual(c["env"], {"DS4_RING_MB": "800", "DS4_CHUNK_MIN": "256"})
+        self.assertEqual(c["env"], {"DS4_RING_MB": "800", "DS4_CHUNK_MIN": "256",   # (+ this install's own slot folder)
+                                    "SAGUARO_DS4_SLOT_DIR": str(self.root / "var" / "models" / "DS" / "slots")})
 
     def tuned(self, tp=8, threads=33):
         key = maya.hardware_key({"gpu": [0, 1, 2], "args": ["--max-context", "131072"], "installer": {"quant": maya.DS4, "ds4_quant": "exl3"}})

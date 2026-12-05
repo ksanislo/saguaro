@@ -31,6 +31,19 @@ import saguaro as maya  # noqa: E402
 import maya_quants as Q  # noqa: E402
 
 
+# (a test that leaves ROOT as the checkout keeps the model state it writes in a scratch folder, not <checkout>/var)
+_real_state, _scratch = maya.install_state, tempfile.mkdtemp()
+
+
+def _scratch_state(model_dir):
+    if maya.ROOT == ROOT:
+        return Path(_scratch) / Path(model_dir).name
+    return _real_state(model_dir)
+
+
+maya.install_state = _scratch_state
+
+
 def args(**kw):
     base = dict(model=maya.QFN, qfn_quant=None, hy4_quant=None, mm3_quant=None, ds4_quant=None, ik2_quant=None,
                 model_dir=None, models_dir=None, gguf_dir=None, draft=None, backend="hip", yes=True, check=False,
@@ -270,7 +283,7 @@ class ExpertProfileShapes(unittest.TestCase):
             p = maya.write_config_qfn(args(backend="cuda"), {"backend": "cuda", "gpus": [
                 {"index": 0, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"}]}, {}, quant, files,
                 d / "pack", None, 65536, models, d, old or {})
-        return json.loads(p.read_text()), d / "var" / "expert-profile.bin"
+        return json.loads(p.read_text()), t / "var" / "models" / d.name / "expert-profile.bin"   # (this install's state)
 
     def stopped(self, t: Path, **kw) -> str:               # (the setup's plain line when it refuses to write)
         out = io.StringIO()
@@ -341,7 +354,7 @@ class ExpertProfileShapes(unittest.TestCase):
                     {"index": 0, "name": "RTX A5000", "vram_gb": 24.0, "arch": "86"}]}, {}, "ud-q4_k_xl", files,
                     d / "pack", None, 65536, models, d, {})       # (no pack at all: the pre-(f) copy and wiring)
             cfg = json.loads(p.read_text())
-            self.assertTrue((d / "var" / "expert-profile.bin").is_file())
+            self.assertTrue((t / "var" / "models" / d.name / "expert-profile.bin").is_file())
             self.assertIn("--expert-profile", cfg["args"])
 
 
