@@ -244,7 +244,8 @@ __device__ __forceinline__ void attn_chunk_body(const float* __restrict__ q, Qsa
             if (lane < G) sp[lane][c] = -FLT_MAX;
             continue;
         }
-        if constexpr (REDUCE12) {
+        // G = 8: every kernel takes the reduce-scatter (9 exchanges for 8 warp_sums' 40, the same bits)
+        if constexpr (REDUCE12 || G == 8) {
         float k8[8];
         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
         float part[16];
