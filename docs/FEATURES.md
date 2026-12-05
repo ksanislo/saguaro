@@ -577,4 +577,91 @@ VRAM line; fatal trace; crash page; Monitor read_states; HIP; Pascal; Windows; M
 QFN (the few not cited above): the `"drafting": dflash2` option's engine-side implementation; `--suffix-draft`'s
 commit; the Strata-era origins of the imported features (they ride in at `4f780fe71`).
 
-<!-- SECTIONS -->
+## Dropped work
+
+The contract rows ([contract] above) that engines lack or have partially, ranked so the worst user-visible gaps come
+first — this is the work queue. Each item: what is missing, the reference implementation to port from (engine +
+commit + file), a size estimate in hours, and the user impact. The a4-checklist-audit's REPORT-a4.md had not landed
+in this tree when this was written; fold its code-level findings in when it does.
+
+### Ranked
+
+1. **Hy4 — one conversation at a time.** A second request waits for the first (HY4-FLASH.md Limits). *Reference:*
+   QFN's batch slots (`engines/qfn/src/program/generate.cpp`, `serve/qfn_engine.py` slot admission;
+   `b6c8946d1` for the kept-read machinery) or DS4's `--parallel` (`src/ds4`, `df2d53a4d`). Hy4's tensor-parallel
+   layout makes this the hard kind. *Estimate:* 40-80 h. *Impact:* high — every multi-user Hy4 box serialises.
+2. **Ling — `--parallel` on one GPU only, interleaved rather than batched.** It refuses the layer split and `--tp`
+   with it, and its steps interleave one conversation at a time instead of one batched kernel a round (LING.md §8).
+   *Reference:* DS4's batched `--parallel` (`src/ds4`, `df2d53a4d` — "the one-conversation loop backs the answer's
+   next round too, as --parallel's does"). *Estimate:* 24-40 h. *Impact:* high — Ling scales to one chat.
+3. **Qwen4 — no layer pause (mid-chunk cut + resume).** Qwen4 has give-way (`e4ba02106`) and beside-share limits
+   (1.2.16), but a cut read does not finish its current layer and resume at the saved layer the way QFN's does.
+   *Reference:* QFN P125j (`56755db44`, `engines/qfn/src/program/layer_pause*`, `layer_pause_test.cpp`; batch cover
+   `b1eb4ed3f`, resume `3e9d81676`). *Estimate:* 16-24 h. *Impact:* medium-high — a cancelled/priority-cut Qwen4
+   read re-reads more than it must (the live comparison owners care about).
+4. **Qwen4 — no checkpoint spread.** Its saves have restore points (`85c27adee`) but not QFN's spread set (newest
+   two message starts + one every N tokens back to the start), so a prompt that diverges deep in a long conversation
+   re-reads further back than it must. *Reference:* QFN Q11 (`23b686bb4`, `engines/qfn` conv_cache `spread_keep`;
+   writers `b7815aa55`, session file `1449ebea9`). *Estimate:* 8-16 h. *Impact:* medium.
+5. **Hy4 — saved conversations off unless a folder is named.** A restart or a model switch re-reads the conversation
+   (HY4-FLASH.md Limits). *Reference:* Ling's default-on keeps (`daae526cc`, `src/ling` restore dir) and DS4's
+   default-on kept conversations (`c099a8a6b`, `src/ds4`). Hy4 already has the save machinery (`7fdefa501`,
+   `src/hy4/hy4_conv.hpp`) — this is the default + the folder discovery. *Estimate:* 4-8 h. *Impact:* medium-high —
+   cheap fix, visible loss on every restart.
+6. **Qwen4 — no vision lend (VLEND/VRECLAIM).** The elastic picture encoder's VRAM lending is QFN-engine-side;
+   Qwen4's pictures ride vision-qfn without the lend path on multi-card small-VRAM boxes. *Reference:* QFN
+   (`0f75be496`, `c38fc4e80`, `engines/qfn` VLEND handling; `serve/qfn_engine.py` elastic-encoder scheduling).
+   *Estimate:* 16-24 h. *Impact:* medium — pictures + several chats on T4-class cards.
+7. **Hy4 / Inkling — no Turbo (no expert skipping).** The Turbo button and per-chat bolt are hidden for both
+   (CHANGELOG 2026-11-21); their engines have no skip mechanism at all. *Reference:* QFN's router drop + skip tiers
+   (`08d672eda`, `34bea2c04`, `99cbd9f79`, `engines/qfn` router) — the mechanism, not just the button.
+   *Estimate:* 16-32 h each. *Impact:* medium — the quality/speed knob is missing on two of eight engines.
+8. **Qwen4 — no Turbo.** Same as 7 for the live-comparison engine. *Reference:* as 7. *Estimate:* 16-32 h.
+   *Impact:* medium.
+9. **GLM — no tensor parallel, no "same answers on every start".** Both explicitly not taken from upstream
+   (CHANGELOG v1.1.75 section). GLM's multi-GPU is the layer split with prestaged parts (`65f07af63` → opt-in
+   `d9182006c`). *Reference:* DS4's `--tp` (`src/ds4`, `aff8816a2` peer-VRAM all-reduce; `4df276854` peer access
+   per allocation). *Estimate:* 40+ h for TP; the same-answers property needs upstream features the GLM tree does
+   not carry. *Impact:* medium — GLM is the Mac's main engine and a large-VRAM CUDA model; TP is the only way past
+   layer-split bandwidth limits on small cards.
+10. **Hy4 — pictures are not saved with a conversation.** (HY4-FLASH.md Limits.) *Reference:* Qwen4's Mac picture
+    conversations (1.2.13: saved after the turn and by SAVE, versioned file, reuse only with the same pictures in
+    the same places) and QFN's parked-images-carry-checkpoints (`23b686bb4`). *Estimate:* 8-16 h. *Impact:* medium.
+11. **Give-way to other apps (VRAM lend) is QFN-only.** `POST /v1/vram` + the segmented expert cache exist nowhere
+    else. *Reference:* QFN `--vram-elastic` (`engines/qfn` vram_policy; `b17004235` live beat). *Estimate:* 16-24 h
+    per engine. *Impact:* medium — desktop sharing is a product-contract behaviour (the plan's row list names it).
+12. **Equal chunks (PF1) is QFN-only.** Every other engine still reads a short last chunk (the RX 9070 XT's ~3 s at
+    half power on a 2,662-token tail, SETTINGS). *Reference:* `3be55513a` (`engines/qfn/src/program/prefill_plan.hpp`
+    + `prefill_plan_test`). *Estimate:* 4-8 h per engine. *Impact:* low-medium.
+13. **Fatal-signal stack trace parity.** QFN (`3b94f71dc`), DS4 (`f2bed8f91`), MM3 (`3c6bd2002`) and Ling
+    (`ed010710e`) have it; GLM, Hy4, Inkling, Qwen4 are unverified/missing. *Reference:* the DS4 port pattern
+    (`maya::platform::install_fatal_trace()` at the top of main, `f2bed8f91`). *Estimate:* 2-4 h each. *Impact:*
+    low-medium — debuggability of field crashes.
+14. **Crash page on a failed load is QFN-only.** *Reference:* `b99538ed5` (P125m part 3: exit code + last ~20 log
+    lines, load-again / last-good). *Estimate:* 4-8 h per engine. *Impact:* low-medium — a first-run failure today
+    is a dead terminal.
+15. **VRAM-line-per-card parity.** QFN (`b5f4c45f7`) and GLM/DS4/MM3 (`eb091d70c`) print it; Hy4 prints its budget
+    line on HIP only (`ea6921dea`); Inkling, Ling, Qwen4 unverified. *Reference:* `b5f4c45f7` + `serve/gpu_map.py`.
+    *Estimate:* 4-8 h each. *Impact:* low — the Monitor's card panel.
+16. **Metal coverage: DeepSeek, MiniMax, Hy4, Ling have no Mac build** — declared out of scope "for now"
+    (METAL.md), and the setup stops with that reason. *Reference:* the four existing Metal engines
+    (`engines/qfn/metal`, `src/metal/qwen4`, `src/metal`, `saguaro-ik2-metal`). *Estimate:* 40+ h each — this is a
+    per-engine port, not a feature. *Impact:* scope decision, not a defect; listed so it is a decision, not an
+    accident.
+17. **Verification debt (no code known to be missing, no card run owed):** Ling past the trained 262144 — offered
+    since 1.2.8 but no conversation that long has run on a card (LING.md §8); MiniMax past 256K — "the engine has
+    not been run end to end yet" (SETTINGS); Hy4 pictures on Tesla T4s — not measured (CHANGELOG 2026-11-21);
+    Volta sm_70 series — "awaiting the manager's card confirmation" (SETTINGS); Pascal twins — unmeasured until
+    `tools/card_tests/p40_sweep.sh` runs (SETTINGS). *Estimate:* card time, not dev time. *Impact:* the answers
+    past those points are extrapolation until run.
+
+### Qwen4 vs QFN — the live comparison, summarised
+
+Qwen4 (the q36 runtime driver) already has, against the QFN reference: batch decode + drafting in batch
+(`eadbc7d7e`), pipelined reads across cards (1.2.14), decode twins reading beside (1.2.16), live read rate
+(1.2.14), restores beside decode (1.2.14), RAM parking with a budget (1.2.14), folder caps (1.2.14), int8 K/V
+backed on demand (1.2.5-era `4732bd812`), native 1M context, pictures (`b30e06970`, `2455c3849`), MoE split across
+cards (`ebb62c0f0`), head split (1.2.13), give-way without a second copy (`e4ba02106`). What it still lacks against
+QFN: the layer pause (3), the checkpoint spread (4), the vision lend (6), Turbo (8), equal chunks (12), the fatal
+trace / crash page / VRAM line (13-15, unverified), and the slot-keep/solo routing family (QFN `aaf1b50fd`,
+`ef7cfddb1` — Qwen4's session routing is its own; verify equivalence).
