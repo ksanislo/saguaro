@@ -304,6 +304,28 @@ class UpdateOnAFakeInstall(unittest.TestCase):
         self.assertFalse(any("already up to date" in x for x in oks), oks)
         self.assertTrue(any("engine not checked (no build stamp" in w for w in warns), warns)
 
+    def test_a_qwen4_config_on_the_old_engine_is_moved_before_the_check(self):
+        """(1.3.2: an install whose configs are all Qwen4 on 1.3.1's saguaro-qfn-qwen4 - --update moves each to
+        saguaro-qfn as the start does, then checks and rebuilds THAT engine; before, it said "not one of this
+        version's builds" and rebuilt nothing, and a supervised start never compiles.)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",))
+        old = inst.build / "qfn-qwen4" / "saguaro-qfn-qwen4"
+        old.parent.mkdir()
+        old.write_text("engine-qwen4-before")
+        inst.configs["glm"].write_text(json.dumps({"exe": str(old), "gpu": [0], "model_name": "qwen4",
+                                                   "installer": {"family": "qfn", "qwen4_engine": "saguaro-qfn-qwen4"}}))
+        checked = []
+        new = inst.build / "qfn" / "saguaro-qfn"
+        with patch.object(SG, "refresh_engine", side_effect=lambda c: checked.append(c["exe"])), \
+                patch.object(SG, "refresh_vision", return_value=True):
+            rc, warns, oks = self.update_said(inst)
+        self.assertEqual(rc, 0)
+        self.assertEqual(checked, [str(new)])                        # (the engine checked is the new one)
+        cfg = json.loads(inst.configs["glm"].read_text())
+        self.assertEqual(cfg["exe"], str(new))                       # (and the config says so on disk)
+        self.assertNotIn("qwen4_engine", cfg["installer"])
+        self.assertTrue(any("Qwen4 runs on saguaro-qfn now" in x for x in oks), oks)
+
     @staticmethod
     def update_said(inst):
         import contextlib

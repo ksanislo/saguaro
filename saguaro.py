@@ -3646,6 +3646,16 @@ def do_update(a) -> int:
             warn(f"{p}: cannot be read - skipped")
             failed.append(p)
             continue
+        # the start's engine moves, before deciding what to rebuild: a Qwen4 config still on 1.3.1's saguaro-qfn-qwen4
+        # is checked and rebuilt as saguaro-qfn (else an all-Qwen4 install rebuilt nothing, and a supervised start
+        # never compiles)
+        reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
+        if reader or one:
+            p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            if one:
+                ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
+            if reader:
+                ok(f"{p.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
         select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
                                                                         #  stamp and the engines live in that
                                                                         #  backend's build folder: every snapshot,

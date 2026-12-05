@@ -41,6 +41,8 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   its kernels are compiled for both models' sizes and the one in the GGUF is picked at load. `saguaro-qfn-qwen4` (and
   the Mac's `saguaro-qwen4-metal`) are gone; a start moves an existing Qwen4 config to `saguaro-qfn` and compiles it when
   needed. The same tokens as the two engines before, bit for bit.
+  `./saguaro.sh --update` moves such a config the same way before it checks the engine, so it compiles `saguaro-qfn`
+  there too (rc1 skipped an install whose configs were all Qwen4: "not one of this version's builds").
 - **A request naming another model is never answered by the loaded one (F11):** every answer path (`/v1/chat/completions`,
   `/v1/responses`, `/v1/messages`, the Ollama `/api/chat` and `/api/generate`) checks the request's `"model"`: the loaded
   model's own names - its `/v1/models` id, its config's stem, the model's name, an `"aliases"` one - are answered; another
