@@ -3,6 +3,7 @@
 #include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/prefill_help.hpp"   // SAGUARO_PREFILL_HELP_MULTI: the idle card past a one-chunk prompt (header-only rule)
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
@@ -2242,6 +2243,24 @@ double split_help_frac(int64_t T) {
     const double f = std::min(0.45, 0.5 - (double) T / 16384.0);
     return f >= 0.3 ? f : 0.0;
 }
+// SAGUARO_PREFILL_HELP_MULTI=1 (opt-in, default off until the manager's card test): lend the idle stage's GPU a share
+// of a MULTI-chunk read's experts on the window where its neighbour genuinely idles (the fill chunk of the first
+// stage), reusing the one-chunk help's peer path per chunk with the DS4 8d73f40 ordering guard.  Off: the read is
+// byte-identical (nothing here runs).  Unset or 0: false, computed once.
+bool multi_help_env() {
+    static const bool v = [] { const char* e = std::getenv("SAGUARO_PREFILL_HELP_MULTI"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+// The share of a chunk's streamed experts the idle neighbour takes on a multi-chunk read.  SAGUARO_PREFILL_HELP_MULTI_FRAC
+// sets it; else the one-chunk help's size-based split_help_frac for the chunk (so the same measured rule applies).
+double multi_help_frac(int64_t T) {
+    static const double fixed = [] {
+        const char* e = std::getenv("SAGUARO_PREFILL_HELP_MULTI_FRAC");
+        return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+    }();
+    if (fixed >= 0.0) return fixed;
+    return split_help_frac(T);
+}
 }  // namespace
 
 namespace {
@@ -2301,10 +2320,10 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
 
 // A one-chunk prompt of T tokens on a layer split: binds the stream-only peer to the helper stage's prompt buffers
 // (that stage idles until this one hands its rows over).  False when it cannot help this prompt.
-bool Prefill::bind_stage_helper(int64_t T) {
+bool Prefill::bind_stage_helper(int64_t T, double frac_override) {
     Impl& m = *impl_;
     if (!m.help_pp || helper_ == nullptr || m.pp) return false;
-    const double frac = split_help_frac(T);
+    const double frac = frac_override >= 0.0 ? frac_override : split_help_frac(T);
     if (frac <= 0.0 || T < stream_all_min() || m.src == nullptr || m.ring <= STAGE || fused_ring()) return false;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
@@ -3224,6 +3243,31 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
         }
     } help_scope{m, helped};
+    // SAGUARO_PREFILL_HELP_MULTI (opt-in, default off until the manager's card test): a MULTI-chunk read on a layer
+    // split lends its idle neighbour a share of the experts - but only on the window where that neighbour genuinely
+    // has nothing of its own.  On the strict pipeline (stage s reads chunk c while s+1 reads c-1) the only such
+    // window is the FIRST stage's fill chunk: its next stage is not handed a chunk until the first stage finishes and
+    // hands off chunk 0, so while the first stage reads chunk 0 the next card is idle - exactly the one-chunk help's
+    // situation, now reached one chunk into a long read.  Reuses the one-chunk peer path per chunk, gated and counted;
+    // the steady-state busy-card share (DS4's full -11.7 %) needs a scratch of the helper's own and is left as future
+    // work, the ordering guard (strata/prefill/prefill_help.hpp, DS4 8d73f40) wired for it.  OFF: multi_help_env() is a
+    // static false, the whole block is skipped, the read is byte-identical.
+    bool multi_help = false;
+    if (multi_help_env()) {
+        strata::prefill::help::MultiHelpSetup mh_set;
+        mh_set.asked = true;
+        mh_set.split_help = split_help_env();
+        mh_set.multi_gpu = next_ != nullptr;
+        mh_set.stages = stage_count();
+        mh_set.mmq = mmq_plan().any;
+        mh_set.peer = m.pp != nullptr;   // a real --peer-device peer (the help peer is m.help_pp, and helped is off here)
+        mh_set.helper = helper_ != nullptr && helper_->stage_lb_ > stage_lb_;   // a LATER stage's card (DS4-safe direction)
+        mh_set.fused_ring = fused_ring();
+        mh_set.single_chunk = single_chunk;
+        mh_set.queued = job != nullptr;
+        multi_help = strata::prefill::help::multi_help_off(mh_set) == nullptr && hand_in_ == nullptr;
+    }
+    if (multi_help) chunk_put_.store(-1, std::memory_order_release);   // this run's watermark starts empty
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -3349,6 +3393,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         pipe_auto_record(this, T, p0, ms_since(t0));
     };
     bool pa_sampled = false;
+    // SAGUARO_PREFILL_HELP_MULTI: binds the idle neighbour's peer for ONE chunk of a multi-chunk read and settles its
+    // streams back at the chunk's end (even on an early return), mirroring HelpScope one chunk at a time.  Declared
+    // inside the loop so it unwinds on every exit of an iteration.
+    struct ChunkHelp {
+        Impl& m;
+        bool on = false;
+        ~ChunkHelp() {
+            if (!on) return;
+            const core::OnDevice d(m.pp->dev);
+            cudaStreamSynchronize(m.pp->s_cp);
+            cudaStreamSynchronize(m.pp->s_out);
+            cudaStreamSynchronize(m.pp->s);
+            std::swap(m.pp, m.help_pp);
+        }
+    };
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (job) job_busy_.store(true, std::memory_order_release);
         if (stop_cb && stop_cb()) { err = "cancelled"; return false; }
@@ -3361,6 +3420,20 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        // SAGUARO_PREFILL_HELP_MULTI: on the fill chunk of a multi-chunk read the next stage has nothing of its own yet
+        // (it is handed chunk 0 only after this stage hands off, so its card idles) - lend it a share of this chunk's
+        // streamed experts, the one-chunk help's mechanism one chunk into a long read.  The guard is the dual of the
+        // DS4 8d73f40 rule: never lend the neighbour a chunk it could already be past.  The neighbour's watermark is
+        // empty (-1) for a fresh read, so the fill chunk is always allowed; the check is wired so widening the window
+        // to steady state cannot lend a chunk the helper has run ahead of.
+        ChunkHelp ch{m};
+        if (multi_help && c0 == 0 &&
+            strata::prefill::help::helper_within_one_ahead(helper_->chunk_put_.load(std::memory_order_acquire), c0 / C) &&
+            bind_stage_helper(T, multi_help_frac(T))) {
+            std::swap(m.pp, m.help_pp);
+            ch.on = true;
+            ++stats_.help_chunks; stats_.help_tokens += T;
+        }
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(SAGUARO_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
@@ -5811,6 +5884,19 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         stats_.tokens += T;
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
+        // SAGUARO_PREFILL_HELP_MULTI: settle the neighbour's peer before handing this chunk on, so the next stage
+        // (whose prompt buffers the peer borrowed for its share) starts its own chunk only once the peer has finished
+        // writing them - the settle the one-chunk HelpScope does at run end, taken one chunk earlier here.  The
+        // ChunkHelp destructor then finds nothing bound (early returns inside the loop still settle through it).
+        if (ch.on) {
+            const core::OnDevice d(m.pp->dev);
+            cudaStreamSynchronize(m.pp->s_cp);
+            cudaStreamSynchronize(m.pp->s_out);
+            cudaStreamSynchronize(m.pp->s);
+            std::swap(m.pp, m.help_pp);
+            ch.on = false;
+        }
+        if (multi_help) chunk_put_.store(c0 / std::max<int64_t>(C, 1), std::memory_order_release);   // this stage's chunk watermark
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             const bool peer = m.hand_peer[hand_buf_] != nullptr;

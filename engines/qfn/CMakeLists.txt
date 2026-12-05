@@ -420,6 +420,12 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
+  # SAGUARO_PREFILL_HELP_MULTI: the idle card on a multi-chunk read - the schedule, the (layer, expert) share and the
+  # DS4 help-guard 8d73f40 ordering rule: header-only, no GPU
+  add_executable(prefill_help_test tests/prefill/prefill_help_test.cpp)
+  target_include_directories(prefill_help_test PRIVATE include)
+  add_test(NAME prefill_help_test COMMAND prefill_help_test)
+
   # G14: the SAGUARO_GDN_CHUNK arch gate (gdn_chunk_path_of) - the launch bytes tested against the card's
   # own opt-in ceiling (cudaDevAttrMaxSharedMemoryPerBlockOptin, 49152 on sm_6x): both the 66048 B kkt tile
   # and the 86016 B wmma tile are past it, so Pascal and every non-Volta cc refuse the switch):

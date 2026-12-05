@@ -21523,6 +21523,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             const Clock::time_point r0 = Clock::now();
             const int64_t streamed0 = sp.chain_experts_streamed();   // the DONE line's experts_streamed= is the difference
             const int64_t cpu0 = sp.chain_experts_cpu();
+            const int64_t help0 = sp.stats().help_chunks;   // SAGUARO_PREFILL_HELP_MULTI: the delta names the helped chunks
             if (!lazy_land(true, err)) {
                 std::printf("ERR %s\n", err.c_str());
                 return 1;
@@ -25469,6 +25470,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         (long long) (sp.chain_experts_streamed() - streamed0), lp_note.c_str());
             std::fflush(stdout);
             int moved_to = -1;   // the batch slot that writes the rest of this answer (the serve line says so)
+            if (sp.stats().help_chunks > help0)   // SAGUARO_PREFILL_HELP_MULTI ran on this read: the idle card helped
+                std::fprintf(stderr, "saguaro serve: the idle stage's GPU streamed + computed a share of %lld "
+                                     "multi-chunk read chunk(s) over its own link (SAGUARO_PREFILL_HELP_MULTI)\n",
+                             (long long) (sp.stats().help_chunks - help0));
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
@@ -26178,6 +26183,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (ps.experts_direct > 0)
             std::fprintf(stderr, "saguaro generate: prompt MMQ read %lld of the %lld resident experts in their slots "
                                  "(SAGUARO_MMQ_DIRECT)\n", (long long) ps.experts_direct, (long long) ps.experts_resident);
+        if (ps.help_chunks > 0)   // SAGUARO_PREFILL_HELP_MULTI ran: the idle stage's card helped on a multi-chunk read
+            std::fprintf(stderr, "saguaro generate: the idle stage's GPU streamed + computed a share of %lld "
+                                 "multi-chunk read chunk(s) (%lld tokens) over its own link (SAGUARO_PREFILL_HELP_MULTI)\n",
+                         (long long) ps.help_chunks, (long long) ps.help_tokens);
     }
 
     if (!kvg_started) {   // the elastic K/V of a prompt that was not read in batches
