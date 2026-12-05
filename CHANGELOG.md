@@ -19,6 +19,15 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.1 (unreleased)
+
+- **`./saguaro.sh --update` - the stock update path for a supervised install** (llama-swap, systemd): fetch and check
+  out a ref (default: the latest release tag; `--ref <tag|branch|commit>`), then rebuild the engines and the picture
+  readers of every installed config whose source changed - never starting a server; a failed build leaves the engine
+  from before in place and exits non-zero. A supervised start says in one loud line when the engine is stale (it never
+  compiles: that would time out the supervisor's health check), the dashboard's About shows the same, and it names the
+  channel (release / beta <branch> / commit).  docs/SETUP.md: "Running under llama-swap / systemd".
+
 ### Saguaro 1.3.0 (2026-12-04)
 
 Checked as prerelease v1.3.0-rc3, a stock install on every test host: Mac M2 Max (Metal), mangonel 4x T4 (CUDA 13), mortar
