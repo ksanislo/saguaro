@@ -375,7 +375,7 @@ public:
     ~Window();
     void prof_add(bool draft, double ms) { Prof& x = draft ? dprof_ : cprof_; ++x.n; x.all += ms; }
 private:
-    // the Q8_0 copies of the hyper-connection matrices (the default; SAGUARO_HC_Q8=0: the BF16 originals)
+    // the Q8_0 copies of a BF16 file's hyper-connection matrices (the default; SAGUARO_HC_Q8=0: the BF16 originals)
     // Gyro (agentionai's Hadamard-folded trellis experts, native_experts.txt v5 + hadamard.txt): the gate/up input is
     // H (s * x) and the down input H h, per block of 128; XR_ holds the rotated rows, hsx_/hsh_ the +/-1 signs
     bool had_on_ = false;
@@ -665,8 +665,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             pooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128));
         }
     }
-    // ---- the HC read in Q8_0 (the owner's default on Metal, as SAGUARO_HC_Q8 on gfx12): the BF16 down / up / inject
-    // matrices quantized once at load (ggml's q8_0 rule, ref_quant), read by gr_down_q8 / gr_up_q8
+    // ---- the HC read in Q8_0 (the owner's default on Metal, as SAGUARO_HC_Q8 on gfx12): a file's BF16 down / up / inject
+    // matrices (Qwen3.8-Flash-Next's) quantized once at load (ggml's q8_0 rule); Qwen4-35B-A3B's are Q8_0 in the file, read as they are
     {
         const char* e = std::getenv("SAGUARO_HC_Q8");
         hc_q8_ = !(e && std::string(e) == "0");

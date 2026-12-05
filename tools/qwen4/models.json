@@ -1,5 +1,5 @@
 {
- "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph). A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files, the model and its n-gram (engram) table; a quant whose files are not that pair says what each file is in \"roles\" (\"header\": metadata only, \"model\": weights, \"table\": the n-gram table alone, \"model+table\": weights and the table, whose bytes are \"engram_bytes\") - ggml-org's Q8_0 since its 2026-12-04 re-upload: a header shard, then the table and part of the weights, then the rest, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn on the runtime path); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them). \"path\": the engine's path for the file (saguaro-qfn --print-path decides; \"auto\": the file says). SAGUARO_QWEN4_PATH=runtime forces a PLE-less Flash-Next-sized file onto the runtime driver. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the compiled path's (and the quant menu's basis); the runtime driver's context default is tools/qwen4_fit.py default_context() - the largest of 262144 / 524288 / 1048576 whose int8 K/V fits - in VRAM the newest 32768 cells (--kv-resident), every cell's pooled key and a slot pool, within 35% of the card; the older records in pinned RAM beside the CPU's experts - grown as a conversation fills.",
+ "_": "The Qwen4 family on saguaro-qfn (the qwen4exp graph), on QFN's engine compiled for the model's sizes: the compiled path is the only one (the q36 runtime driver is gone), and that engine is built for Qwen4-35B-A3B's sizes alone - a dense model or a Flash-Next-sized one is refused by it, so the catalog names no such model. A model is offered once \"released\" is true and \"repo\" names its weights. Qwen4-35B-A3B is released (2026-12-03): unsloth's GGUFs (\"gguf\": repo + revision pinned) - each unsloth quant a folder of two files, the model and its n-gram (engram) table; a quant whose files are not that pair says what each file is in \"roles\" (\"header\": metadata only, \"model\": weights, \"table\": the n-gram table alone, \"model+table\": weights and the table, whose bytes are \"engram_bytes\") - ggml-org's Q8_0 since its 2026-12-04 re-upload: a header shard, then the table and part of the weights, then the rest, the table read on demand from RAM / the page cache, never VRAM; \"engram\": the same table at other precisions, optional swaps (unsloth's engram/README.md: a quant needs none of them); \"mtp\": the MTP drafter, a file of its own (\"drafting\": false until the engine drafts with it); \"mmproj\": the picture tower, downloaded while \"pictures\" is true (read by vision-qfn); sizes and sha256 from the Hugging Face tree at the pinned revision. Unreleased models (\"released\": false) are made by tools/qwen4_dayone.py (convert at llama.cpp PR 33626, quantize: \"bpw\" sizes them) - added here only when the compiled engine can run their sizes. \"ladder\": the setup's quant menu, one pick per card size, checked against the fit by tools/test_setup_qwen4.py; \"aliases\": short names for --qwen4-quant. \"default_context\": the quant menu's basis; the setup's context default is tools/qwen4_fit.py default_context() - the largest of \"contexts\" the quant runs at (its weights and the resident K/V window, --kv-resident's newest 32768 cells, on the cards) and a full conversation's int8 K/V (the QSA layers x 1,056 B a token, ~10.3 GiB at 1M) pinned in the RAM the CPU-side experts, the n-gram table and 8 GB leave.",
  "llama_cpp": {
   "pr": 33626,
   "repo": "https://github.com/ggml-org/llama.cpp",
@@ -37,7 +37,6 @@
    "released": true,
    "license": "apache-2.0",
    "kind": "moe",
-   "path": "runtime",
    "architectures": [
     "Qwen4MoeForConditionalGeneration",
     "Qwen4MoeForCausalLM"
@@ -467,70 +466,6 @@
    },
    "drafting": true,
    "pictures": true
-  },
-  "27b": {
-   "name": "Qwen4-27B",
-   "repo": "Qwen/Qwen4-27B",
-   "released": false,
-   "kind": "dense",
-   "path": "runtime",
-   "architectures": [
-    "Qwen4ForConditionalGeneration",
-    "Qwen4ForCausalLM"
-   ],
-   "params_b": 27,
-   "active_b": 27,
-   "geometry": {
-    "intermediate_size": 12288,
-    "full_attention_interval": 4,
-    "num_hidden_layers": 64
-   },
-   "quants": {
-    "q4_k_m": {
-     "type": "Q4_K_M",
-     "bpw": 4.9
-    },
-    "q6_k": {
-     "type": "Q6_K",
-     "bpw": 6.6
-    },
-    "q8_0": {
-     "type": "Q8_0",
-     "bpw": 8.5
-    }
-   },
-   "default_quant": "q4_k_m"
-  },
-  "flash": {
-   "name": "Qwen4-Flash",
-   "repo": null,
-   "released": false,
-   "kind": "moe",
-   "path": "auto",
-   "architectures": [
-    "Qwen4MoeForConditionalGeneration",
-    "Qwen4MoeForCausalLM"
-   ],
-   "params_b": 125,
-   "active_b": 10,
-   "geometry": {
-    "hidden_size": 2560,
-    "num_hidden_layers": 48,
-    "num_experts": 512,
-    "num_experts_per_tok": 10,
-    "full_attention_interval": 4
-   },
-   "quants": {
-    "q4_k_m": {
-     "type": "Q4_K_M",
-     "bpw": 4.9
-    },
-    "q8_0": {
-     "type": "Q8_0",
-     "bpw": 8.5
-    }
-   },
-   "default_quant": "q4_k_m"
   }
  }
 }

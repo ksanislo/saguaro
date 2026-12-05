@@ -55,18 +55,28 @@ def args(**kw):
     return SimpleNamespace(**base)
 
 
+@contextlib.contextmanager
+def next_model():
+    """The catalog with a synthetic unreleased dense model ("next", the old 27b's shape): the compiled engine is built
+    for Qwen4-35B-A3B's sizes alone and the catalog names no other, so the day-one, "not released" and dense-fit paths
+    need one - both catalog readers patched (qwen4_fit's and maya_quants's)."""
+    cat = F.catalog()
+    cat["models"]["next"] = {
+        "name": "Qwen4-Next", "repo": "Qwen/Qwen4-Next", "released": False, "kind": "dense",
+        "architectures": ["Qwen4ForConditionalGeneration", "Qwen4ForCausalLM"],
+        "params_b": 27, "active_b": 27,
+        "geometry": {"intermediate_size": 12288, "full_attention_interval": 4, "num_hidden_layers": 64},
+        "quants": {"q4_k_m": {"type": "Q4_K_M", "bpw": 4.9}, "q6_k": {"type": "Q6_K", "bpw": 6.6},
+                   "q8_0": {"type": "Q8_0", "bpw": 8.5}},
+        "default_quant": "q4_k_m"}
+    with mock.patch.object(F, "catalog", lambda: cat), mock.patch.object(Q, "qwen4_catalog", lambda: cat):
+        yield cat
 
-def saves_args(cfg: dict) -> list:
-    """The runtime path's saved-conversation flags (this install's var/models/<model>/sessions, the RAM cache)."""
-    a = cfg["args"]
-    i = a.index("--session-dir")
-    assert "/var/models/" in a[i + 1] and a[i + 1].endswith("/sessions"), a[i + 1]
-    return ["--session-dir", a[i + 1], "--conversation-cache-mib", "auto", "--conversation-cache-min-tokens", "1024"]
 
 class Catalog(unittest.TestCase):
     def test_entries(self):
         cat = F.catalog()
-        self.assertEqual(set(cat["models"]), {"35b-a3b", "27b", "flash"})
+        self.assertEqual(set(cat["models"]), {"35b-a3b"})          # (the compiled engine's sizes alone)
         for k, m in cat["models"].items():
             self.assertIn(m["default_quant"], m["quants"], k)
             self.assertIn(m["kind"], ("moe", "dense"), k)
@@ -84,15 +94,14 @@ class Catalog(unittest.TestCase):
                 else:
                     self.assertGreater(e["bpw"], 1)
             self.assertFalse(m["released"] and not m["repo"], f"{k}: released needs a repo")
-        self.assertIsNone(cat["models"]["flash"]["repo"])            # (the placeholder: filled on release day)
-        self.assertEqual(cat["models"]["27b"]["kind"], "dense")
+            self.assertNotIn("path", m, k)                           # (the compiled engine is the only path)
         self.assertEqual(len(cat["llama_cpp"]["commit"]), 40)
         self.assertEqual(cat["contexts"][-1], 1048576)                # (its native 1M)
 
     def test_released(self):
         self.assertEqual(F.released(), ["35b-a3b"])
-        with released("27b"):
-            self.assertEqual(F.released(), ["35b-a3b", "27b"])
+        with next_model(), released("next"):
+            self.assertEqual(F.released(), ["35b-a3b", "next"])
 
     def test_the_real_35b(self):
         """Qwen/Qwen4-35B-A3B as released: unsloth's GGUFs pinned, UD-Q4_K_XL the default, every quant's n-gram table
@@ -125,7 +134,7 @@ class Catalog(unittest.TestCase):
 
 
 class Fit(unittest.TestCase):
-    def test_runtime_moe_one_card_or_split(self):
+    def test_moe_one_card_or_split(self):
         f = F.fit("35b-a3b", "ud-q4_k_xl", [15.0], 64)
         self.assertTrue(f["runs"])
         self.assertEqual(f["where"], "ram")
@@ -144,34 +153,27 @@ class Fit(unittest.TestCase):
         self.assertIn("read from the SSD on demand", small["why"])
 
     def test_dense_splits_vram_only(self):
-        """A dense model: all of it in VRAM, split across cards (--split-gpus) - RAM does not help it."""
-        self.assertFalse(F.fit("27b", "q4_k_m", [15.0], 251)["runs"])
-        self.assertTrue(F.fit("27b", "q4_k_m", [15.0] * 2, 64)["runs"])
-        self.assertTrue(F.fit("27b", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
-        self.assertFalse(F.fit("27b", "q8_0", [15.0] * 2, 64)["runs"])
-        self.assertEqual(F.max_cards("27b"), F.MAX_GROUP)
-        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)          # (a runtime MoE splits too)
-        self.assertEqual(F.max_cards("35b-a3b", "compiled"), F.MAX_GROUP)
-
-    def test_paths(self):
-        self.assertTrue(F.runtime("35b-a3b") and F.runtime("27b"))
-        self.assertEqual(F.model("flash")["path"], "auto")                # (the file decides: --print-path)
-        self.assertTrue(F.runtime("flash"))                              # (until then the more limited one)
-        self.assertFalse(F.runtime("flash", "compiled"))
+        """A dense model: all of it in VRAM, split across cards (--split-gpus) - RAM does not help it.  (Synthetic:
+        the compiled engine is built for Qwen4-35B-A3B's sizes alone; the catalog names no dense model.)"""
+        with next_model():
+            self.assertFalse(F.fit("next", "q4_k_m", [15.0], 251)["runs"])
+            self.assertTrue(F.fit("next", "q4_k_m", [15.0] * 2, 64)["runs"])
+            self.assertTrue(F.fit("next", "q6_k", [24.0], 32)["runs"])       # (a Tesla P40)
+            self.assertFalse(F.fit("next", "q8_0", [15.0] * 2, 64)["runs"])
+            self.assertEqual(F.max_cards("next"), F.MAX_GROUP)
+        self.assertEqual(F.max_cards("35b-a3b"), F.MAX_GROUP)          # (the compiled MoE splits too)
 
     def test_print_path(self):
         with tempfile.TemporaryDirectory() as t:
-            exe = Path(t) / "saguaro-qfn"
+            exe = Path(t) / "saguaro-qfn-qwen4"
             exe.write_text("#!/bin/sh\necho 'loading'\n"
-                           "echo '{\"path\": \"runtime\", \"row\": \"qwen4-35b\", \"dims\": {\"ple_layers\": 0}}'\n")
+                           "echo '{\"path\": \"compiled\", \"row\": \"qwen4-35b-a3b\", \"dims\": {\"n_expert\": 256}}'\n")
             exe.chmod(0o755)
             got = F.print_path(exe, "x.gguf")
-            self.assertEqual((got["path"], got["row"]), ("runtime", "qwen4-35b"))
-            self.assertFalse(F.has_ple(got))
+            self.assertEqual((got["path"], got["row"]), ("compiled", "qwen4-35b-a3b"))
             exe.write_text("#!/bin/sh\necho '{\"path\": \"refused\", \"reason\": \"dims\"}'\nexit 1\n")
             self.assertEqual(F.print_path(exe, "x.gguf")["path"], "refused")
             self.assertIsNone(F.print_path(Path(t) / "none", "x.gguf")["path"])
-        self.assertTrue(F.has_ple({"dims": {"ple_layers": [1, 2]}}))
 
     def test_peer_group(self):
         cards = [{"index": i} for i in range(4)]
@@ -245,25 +247,22 @@ class Fit(unittest.TestCase):
         self.assertEqual(F.metal_context("35b-a3b", "ud-q4_k_xl", ws, 32, vision=True), 131072)
 
     def test_ssd_and_too_little_ram(self):
-        self.assertEqual(F.fit("flash", "q8_0", [16.0], 96)["where"], "ssd")
-        self.assertFalse(F.fit("flash", "q4_k_m", [16.0], 4)["runs"])
+        self.assertEqual(F.fit("35b-a3b", "q8_0", [16.0], 32)["where"], "ssd")
+        self.assertFalse(F.fit("35b-a3b", "ud-q4_k_xl", [16.0], 4)["runs"])
 
     def test_real_file_size_wins(self):
         with tempfile.NamedTemporaryFile() as t:
             t.truncate(1 << 30)
-            self.assertAlmostEqual(F.weights_gib("27b", "q4_k_m", Path(t.name)), 1.0)
+            self.assertAlmostEqual(F.weights_gib("35b-a3b", "ud-q4_k_xl", Path(t.name)), 1.0)
 
     def test_best_quant(self):
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 96), "ud-q4_k_xl")   # (the default: larger only by choice)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")   # (16 GB of RAM: all on the card)
-        self.assertEqual(F.best_quant("27b", [15.0] * 2, 64), "q4_k_m")
-        self.assertEqual(F.best_quant("27b", [24.0], 32), "q4_k_m")   # (its default; Q6_K by choice)
-        self.assertIsNone(F.best_quant("27b", [8.0], 32))
 
     def test_layer_split(self):
         self.assertIsNone(F.layer_split("35b-a3b", [{"vram_gb": 15}]))
         self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 4), "11,22,33")   # (the head on the last card)
-        self.assertEqual(F.layer_split("27b", [{"vram_gb": 15}] * 2), "32")
+        self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 15}] * 2), "22")
         # (the first later card starts at layer 2 or later: layers 0-1, the PLE layer, stay on the first card)
         self.assertEqual(F.layer_split("35b-a3b", [{"vram_gb": 1}, {"vram_gb": 100}]), "2")
 
@@ -271,7 +270,7 @@ class Fit(unittest.TestCase):
         t = F.table()
         for h in F.HARDWARE:
             self.assertIn(h, t.splitlines()[0])
-        self.assertIn("Qwen4-27B Q8_0", t)
+        self.assertIn("Qwen4-35B-A3B Q8_0", t)
 
 
 class Ladder(unittest.TestCase):
@@ -293,7 +292,7 @@ class Ladder(unittest.TestCase):
                 self.assertTrue(F.fit("35b-a3b", bigger, [self.CARDS[card]], 96)["spill_gib"] > 0, (q, bigger))
 
     def test_nearly_whole_on_the_card_where_the_ladder_says(self):
-        """At 64K the fp32 K/V (2.8 GiB) beside it: at most about a GB of experts on the CPU."""
+        """At the catalog's 64K the resident K/V window (0.3 GiB) beside it: at most about a GB of experts on the CPU."""
         for q, card in (("ud-iq3_xxs", 20), ("ud-q6_k", 32)):
             self.assertLessEqual(F.fit("35b-a3b", q, [self.CARDS[card]], 96)["spill_gib"], 1.5, q)
 
@@ -306,7 +305,8 @@ class Ladder(unittest.TestCase):
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 64), "ud-q4_k_xl")        # (a Tesla T4)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 48), "ud-q4_k_xl")        # (at 256K: 21 + 10.7 + 8 GiB)
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-iq3_xxs")        # (RAM short at 256K: smaller)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-q4_k_xl")        # (RAM short of 1M's pinned K/V:
+                                                                                     #  the default still holds at 256K)
         self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (whole on the card: int8 K/V)
         self.assertEqual(F.best_quant("35b-a3b", [0.85 * 32], 32, "metal"), "ud-iq3_xxs")   # (a 32 GB M2 Max: all on the GPU)
@@ -386,11 +386,11 @@ class Ladder(unittest.TestCase):
 
 class Bench(unittest.TestCase):
     """./saguaro.sh --bench on a Qwen4 config: its prompt in Qwen4's own form (thinking off), the engine command the
-    server would start (the runtime path's args), its name line."""
+    server would start (the compiled engine's args), its name line."""
     CFG = {"exe": "/s/build/qfn/saguaro-qfn", "model_name": "Qwen4-35B-A3B-UD-Q4_K_XL", "gpu": [0],
            "args": ["--native", "/m/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "--max-context", "65536"],
            "installer": {"family": "qfn", "engine": "saguaro-qfn", "qwen4_model": "35b-a3b",
-                         "qwen4_quant": "ud-q4_k_xl", "quant": "UD-Q4_K_XL", "qwen4_path": "runtime"}}
+                         "qwen4_quant": "ud-q4_k_xl", "quant": "UD-Q4_K_XL", "qwen4_path": "compiled"}}
 
     def test_prompt(self):
         with tempfile.TemporaryDirectory() as t:
@@ -426,21 +426,23 @@ class Bench(unittest.TestCase):
 
 
 class Context(unittest.TestCase):
-    """The runtime path's int8 K/V is backed as a conversation fills; the load keeps VRAM for the context up to 35 % of
-    the card, past RUNTIME_KV_RESIDENT cells only the newest in VRAM (the rest in pinned RAM): the default context is
-    the largest of 1M / 512K / 256K the best card and the RAM serve."""
+    """The compiled engine's K/V (--kv int8) sits pinned in RAM as a conversation fills - the newest KV_RESIDENT cells
+    of each layer on the cards (--kv-resident): the default context is the largest of the catalog's the quant runs at
+    (its weights, that window and the buffers on the smallest card) and a full conversation's pinned K/V fits in the
+    RAM the experts on the CPU leave."""
 
-    def test_cell_bytes(self):
-        self.assertEqual(F.runtime_cell_bytes("35b-a3b"), 14960)        # (10 attention layers + the MTP block)
-        self.assertLess(F.runtime_kv_gib("35b-a3b", 1048576), 2.5)       # (the spill: the window + every pooled key)
-        self.assertTrue(F.spills(65536))
-        self.assertFalse(F.spills(32768))
+    def test_kv_bytes(self):
+        self.assertEqual(F.kv_layers("35b-a3b"), 10)                          # (40 layers, every 4th full attention)
+        self.assertAlmostEqual(F.kv_gib("35b-a3b", 32768), 0.32, places=2)    # (the resident window)
+        self.assertAlmostEqual(F.kv_pinned_gib("35b-a3b", 262144), 2.58, places=2)
+        self.assertAlmostEqual(F.kv_pinned_gib("35b-a3b", 1048576), 10.31, places=2)
+        self.assertAlmostEqual(F.kv_pinned_gib("35b-a3b", 262144, 8), 8 * 2.58, places=1)
 
     def test_default_per_card(self):
         for vram in (7.6, 11.6, 15.0, 23.6, 47.6):
             self.assertEqual(F.default_context("35b-a3b", [vram], quant="ud-q4_k_xl", ram_gb=128), 1048576, vram)
-        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=32), 262144)   # (RAM short)
-        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=16), 32768)    # (no spill room)
+        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=32), 524288)   # (RAM short)
+        self.assertEqual(F.default_context("35b-a3b", [15.0], quant="ud-q4_k_xl", ram_gb=16), 32768)    # (no room)
 
 
 class Names(unittest.TestCase):
@@ -457,18 +459,18 @@ class Names(unittest.TestCase):
         self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 1.0, "top_p": 0.95, "top_k": 20}, "high"))
 
     def test_hand_made_config(self):
-        self.assertEqual(Q.display_names({"model_name": "Qwen4-27B-Q6_K"}), ("Qwen4 27B", "Q6_K"))
+        self.assertEqual(Q.display_names({"model_name": "Qwen4-35B-A3B-Q6_K"}), ("Qwen4 35B A3B", "Q6_K"))
 
     def test_ids(self):
-        for name, want in (("qwen4", ("qwen4", None)), ("qwen4-27b", ("qwen4", "27b-q4_k_m")),
+        for name, want in (("qwen4", ("qwen4", None)), ("qwen4-35b-a3b", ("qwen4", "35b-a3b-ud-q4_k_xl")),
                            ("Qwen4-35B-A3B-UD-Q8_K_XL", ("qwen4", "35b-a3b-ud-q8_k_xl")),
-                           ("qwen4-35b-a3b", ("qwen4", "35b-a3b-ud-q4_k_xl")), ("qwen4-27b-q6_k", ("qwen4", "27b-q6_k")),
-                           ("qwen4-flash", ("qwen4", "flash-q4_k_m")), ("qwen4-27b-q9", None)):
+                           ("qwen4-35b-a3b-ud-q6_k", ("qwen4", "35b-a3b-ud-q6_k")),
+                           ("qwen4-35b-a3b-q9", None), ("qwen4-27b", None), ("qwen4-flash", None)):
             self.assertEqual(Q.resolve(name), want, name)
         self.assertEqual(Q.resolve("qwen3.8-flash-next"), ("qfn", "ud-q4_k_xl"))   # (QFN's untouched)
-        self.assertEqual(Q.config_stem("qwen4", "27b-q6_k"), "maya-qwen4-27b-q6_k")
-        self.assertEqual(Q.qwen4_setup_id("27b"), "qwen4-27b")
-        self.assertEqual(Q.qwen4_setup_id("27b", "q8_0"), "qwen4-27b-q8_0")
+        self.assertEqual(Q.config_stem("qwen4", "35b-a3b-ud-q6_k"), "maya-qwen4-35b-a3b-ud-q6_k")
+        self.assertEqual(Q.qwen4_setup_id("35b-a3b"), "qwen4-35b-a3b")
+        self.assertEqual(Q.qwen4_setup_id("35b-a3b", "q8_0"), "qwen4-35b-a3b-q8_0")
 
     def test_model_option(self):
         a = args(model="qwen4-35b-a3b-ud-iq2_xxs")
@@ -493,13 +495,15 @@ class Setup(unittest.TestCase):
                 mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
             maya.qwen4_choice(args(), {}, [{"vram_gb": 15}], 64, "cuda")
         self.assertIn("no Qwen4 model is released yet", f.call_args[0][0])
-        with mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
-            maya.qwen4_choice(args(qwen4_key="27b-q4_k_m"), {}, [{"vram_gb": 15}], 64, "cuda")
+        with next_model(), mock.patch.object(maya, "fail", side_effect=SystemExit) as f, \
+                self.assertRaises(SystemExit):
+            maya.qwen4_choice(args(qwen4_key="next-q4_k_m"), {}, [{"vram_gb": 15}], 64, "cuda")
         self.assertIn("not released yet", f.call_args[0][0])
 
     def test_own_gguf_needs_no_release(self):
-        self.assertEqual(maya.qwen4_choice(args(qwen4_key="27b-q6_k", gguf_dir="/x"), {}, [], 0, "cuda"),
-                         ("27b", "q6_k"))
+        with next_model():
+            self.assertEqual(maya.qwen4_choice(args(qwen4_key="next-q6_k", gguf_dir="/x"), {}, [], 0, "cuda"),
+                             ("next", "q6_k"))
 
     def test_choice_asks_released_models_and_fitting_quant(self):
         seen = []
@@ -507,10 +511,10 @@ class Setup(unittest.TestCase):
         def choose(title, intro, rows, default, yes):
             seen.append((title, rows, default))
             return default
-        with released("27b"), mock.patch.object(maya, "choose", choose):
+        with next_model(), released("next"), mock.patch.object(maya, "choose", choose):
             got = maya.qwen4_choice(args(), {}, [{"vram_gb": 15}], 64, "cuda")
         self.assertEqual(got, ("35b-a3b", "ud-q4_k_xl"))                # (RAM holds the rest: the default)
-        self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-27B"])
+        self.assertEqual([r[0] for r in seen[0][1]], ["Qwen4-35B-A3B", "Qwen4-Next"])
         rows = seen[1][1]
         self.assertEqual(rows[seen[1][2]][1], "recommended")
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
@@ -588,9 +592,9 @@ class Setup(unittest.TestCase):
         self.assertNotIn("--vision", cfg["args"])
 
     def test_pictures_compiled(self):
-        """Path B: pictures as Qwen3.8-Flash-Next's - the elastic reader lent room by the batch slots (several cards,
+        """Pictures as Qwen3.8-Flash-Next's - the elastic reader lent room by the batch slots (several cards,
         parallel 2), by --vram-elastic on one NVIDIA card at parallel 1, and off on one AMD card at parallel 1."""
-        _, cfg, _ = self.write("flash", "q4_k_m", 4, pictures=True)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4, pictures=True)
         self.assertTrue(cfg["vision"]["elastic"] and cfg["vision"]["gpu"])
         self.assertIn("--vision", cfg["args"])
         self.assertNotIn("vram_elastic", cfg)
@@ -611,11 +615,13 @@ class Setup(unittest.TestCase):
             self.assertIsNone(maya.qwen4_vision_step(args(), {}, {}, Path("."), None))
 
     def test_write_config_compiled(self):
-        """The Flash-sized Qwen4: QFN's own path - its pack, the layer split, two answers at once, the tuning keys."""
-        _, cfg, _ = self.write("flash", "q4_k_m", 4)
+        """Qwen4-35B-A3B on QFN's compiled engine: its pack, the layer split, the tuning keys, two answers at once on
+        32 GB of RAM."""
+        with mock.patch.object(maya, "mem_gb", return_value=(32.0, 30.0)):
+            _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         self.assertIn("--pack", cfg["args"])
         self.assertIn("--expert-cache", cfg["args"])
-        self.assertEqual(cfg["layer_split"], "12,24,36")
+        self.assertEqual(cfg["layer_split"], "11,22,33")
         self.assertEqual(cfg["parallel"], 2)
         self.assertEqual(cfg["env"].get("SAGUARO_SM75_PERF"), "1")
         self.assertNotIn("--mtp", cfg["args"])
@@ -623,18 +629,19 @@ class Setup(unittest.TestCase):
         self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
 
     def test_compiled_wanted_is_opt_in(self):
-        """Qwen4-35B-A3B takes the compiled engine on every saguaro-qfn card (T4, P40, AMD) and a Mac; 27B (no compiled
-        build) keeps the runtime driver."""
+        """Qwen4-35B-A3B takes the compiled engine on every saguaro-qfn card (T4, P40, AMD) and a Mac; a model the
+        engine was not built for (the synthetic catalog's) stops the setup - the compiled path is the only one."""
         t4 = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 15.0, "arch": "75"}]}
         mac = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 27.2}]}
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(maya.qwen4_compiled_wanted(t4, "35b-a3b"))
-            self.assertFalse(maya.qwen4_compiled_wanted(t4, "27b"))
             self.assertTrue(maya.qwen4_compiled_wanted({"backend": "hip", "gpus": [{"index": 0, "arch": "gfx1201"}]},
                                                        "35b-a3b"))
             self.assertTrue(maya.qwen4_compiled_wanted({"backend": "cuda", "gpus": self.T4_P40}, "35b-a3b"))
             self.assertTrue(maya.qwen4_compiled_wanted(mac, "35b-a3b"))
-            self.assertFalse(maya.qwen4_compiled_wanted(mac, "27b"))
+            with next_model():
+                self.assertFalse(maya.qwen4_compiled_wanted(t4, "next"))
+                self.assertFalse(maya.qwen4_compiled_wanted(mac, "next"))
 
     def test_two_installs_share_no_state(self):
         """Production and its beta on one --models-dir: each install's own state (<install>/var/models/<model>).  The
@@ -1395,7 +1402,7 @@ class DayOne(unittest.TestCase):
         return out.getvalue()
 
     def test_local_folder(self):
-        with tempfile.TemporaryDirectory() as t:
+        with tempfile.TemporaryDirectory() as t, next_model():
             src, out = Path(t) / "src", Path(t) / "out"
             (src / "tokenizer-compat").mkdir(parents=True)
             (src / "config.json").write_text(json.dumps({
@@ -1403,7 +1410,7 @@ class DayOne(unittest.TestCase):
                 "text_config": {"hidden_size": 2048, "num_hidden_layers": 40, "num_experts": 512},
                 "vision_config": {"depth": 27}}))
             (src / "tokenizer-compat" / "tokenizer.json").write_text(json.dumps({"model": {"ignore_merges": True}}))
-            text = self.run_dry([str(src), "--out", str(out), "--model", "27b", "--quants", "q4_k_m"])
+            text = self.run_dry([str(src), "--out", str(out), "--model", "next", "--quants", "q4_k_m"])
             pub = self.run_dry([str(src), "--out", str(out)])
             self.assertFalse(out.exists())                             # (a dry run writes nothing)
         self.assertIn("Qwen4-35B-A3B (moe, 35b-a3b)", pub)              # (found from config.json)
@@ -1411,11 +1418,11 @@ class DayOne(unittest.TestCase):
         self.assertIn("tokenizer-compat/tokenizer.json (pre-tokenizer qwen4", pub)
         self.assertIn("vision tower: present - not converted", pub)
         self.assertIn("num_experts is 512 (the catalog says 256", pub)
-        self.assertIn("Qwen4-27B (dense, 27b)", text)
+        self.assertIn("Qwen4-Next (dense, next)", text)
         self.assertIn("convert_hf_to_gguf.py", text)
         self.assertIn("--outtype bf16", text)
-        self.assertIn("Qwen4-27B-Q4_K_M.gguf Q4_K_M", text)
-        self.assertIn("--model qwen4-27b-q4_k_m", text)
+        self.assertIn("Qwen4-Next-Q4_K_M.gguf Q4_K_M", text)
+        self.assertIn("--model qwen4-next-q4_k_m", text)
 
     def test_published_model_is_not_converted(self):
         with self.assertRaises(SystemExit) as e, contextlib.redirect_stdout(io.StringIO()):
@@ -1423,17 +1430,18 @@ class DayOne(unittest.TestCase):
         self.assertIn("nothing to convert", str(e.exception))
 
     def test_repo_token_never_shown(self):
-        text = self.run_dry(["Qwen/Qwen4-27B"], {"HF_TOKEN": "hf_secret_value"})
+        with next_model():
+            text = self.run_dry(["Qwen/Qwen4-Next"], {"HF_TOKEN": "hf_secret_value"})
         self.assertNotIn("hf_secret_value", text)
         self.assertIn("HF_TOKEN from the environment (not shown)", text)
-        self.assertIn("Qwen4-27B (dense, 27b)", text)
+        self.assertIn("Qwen4-Next (dense, next)", text)
         self.assertIn("--config -", text)                              # (curl reads the header from its stdin)
 
     def test_curl_gets_the_token_on_stdin(self):
         plan = D.Plan(dry=False)
         with mock.patch.dict(os.environ, {"HF_TOKEN": "hf_secret_value"}), \
                 mock.patch.object(D.subprocess, "run") as run, contextlib.redirect_stdout(io.StringIO()) as out:
-            D.download(plan, "Qwen/Qwen4-27B", "main", Path("/tmp/x"), [("config.json", 5), ("README.md", 1)])
+            D.download(plan, "Qwen/Qwen4-Next", "main", Path("/tmp/x"), [("config.json", 5), ("README.md", 1)])
         cmd, kw = run.call_args[0][0], run.call_args[1]
         self.assertEqual(run.call_count, 1)                            # (README.md is not wanted)
         self.assertNotIn("hf_secret_value", " ".join(cmd) + out.getvalue())
@@ -1452,7 +1460,8 @@ class DayOne(unittest.TestCase):
 
     def test_model_by_repo_or_name(self):
         self.assertEqual(D.model_key(None, "Qwen/Qwen4-35B-A3B", None), "35b-a3b")
-        self.assertEqual(D.model_key(None, "someone/Qwen4-27B-Instruct", None), "27b")
+        with next_model():
+            self.assertEqual(D.model_key(None, "someone/Qwen4-Next-Instruct", None), "next")
         with self.assertRaises(SystemExit):
             D.model_key(None, "someone/other", None)
 
