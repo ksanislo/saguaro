@@ -116,6 +116,9 @@ public:
         uint64_t keep_free_bytes = kDirKeepFree;
         // the disk's free and total bytes (tests); unset: the folder's file system
         std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
+        // one file's on-disk bytes (tests); unset: the file's stat (its allocated blocks).  The cap counts real disk
+        // use; a file system whose block report lags or compresses (ZFS) is measured through this seam instead
+        std::function<uint64_t(const std::string&)> stat_bytes;
         std::chrono::hours max_age{24 * 7};
         uint64_t preload_bytes = 0;            // the background preload stops before this many bytes (0: no preload)
         size_t preload_files = 0;
@@ -280,6 +283,7 @@ private:
         std::vector<uint64_t> entry;           // entries_[i]'s file
     };
     Usage usage_locked() const;
+    uint64_t disk_bytes_of(const std::string& path) const;   // one file's on-disk bytes: the stat seam when set, else its stat
     uint64_t cap_locked(uint64_t folder);
     bool evictable_locked(size_t i) const;
     // evict the least recently used files until the folder plus `need` bytes fits its cap: false when it does not

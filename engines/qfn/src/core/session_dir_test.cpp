@@ -17,10 +17,6 @@
 #include <thread>
 #include <vector>
 
-#ifndef _WIN32
-#include <sys/stat.h>
-#endif
-
 using namespace strata::core;
 namespace fs = std::filesystem;
 
@@ -79,16 +75,16 @@ size_t session_files(const fs::path& d) {
     return n;
 }
 
-// what the folder takes on the disk: every file's allocated blocks (as the folder's cap counts it)
+// what the folder counts toward its cap: every file's size as the folder's stat seam measures it.  opts() sets the
+// seam to the file's size as written: a file system's own block report (st_blocks) lags the write and compresses on
+// some of them (ZFS), which the cap checks below must not depend on - the product still counts real disk use
 uint64_t folder_bytes(const fs::path& d) {
     uint64_t n = 0;
     for (const auto& e : fs::directory_iterator(d)) {
         if (!e.is_regular_file()) continue;
-#ifndef _WIN32
-        struct stat st {};
-        if (::stat(e.path().c_str(), &st) == 0) { n += (uint64_t) st.st_blocks * 512u; continue; }
-#endif
-        n += (uint64_t) e.file_size();
+        std::error_code ec;
+        const uint64_t s = fs::file_size(e.path(), ec);
+        n += ec ? 0 : s;
     }
     return n;
 }
@@ -101,6 +97,13 @@ SessionDir::Options opts(const fs::path& d, const SessionFileIdentity& id, int s
     o.min_free_bytes = 0;
     o.keep_free_bytes = 0;   // (the scenarios hold on any test box's disk; the reserve has its own below)
     o.append = false;   // (these scenarios are about the folder, on v1/v2 files; the appending files have their own below)
+    // the cap checks measure through this seam (folder_bytes() reads the same source): a file system's block report
+    // can lag the write or shrink it (ZFS: st_blocks arrives seconds after the write, lz4 compresses it away)
+    o.stat_bytes = [](const std::string& p) {
+        std::error_code ec;
+        const uint64_t n = (uint64_t) fs::file_size(p, ec);
+        return ec ? 0 : n;
+    };
     if (std::getenv("SESSION_DIR_TEST_LOG")) o.log = [](const std::string& m) { std::fprintf(stderr, "  [dir] %s\n", m.c_str()); };
     for (int k = 0; k < stages; ++k) o.limits.stages.emplace_back();
     return o;

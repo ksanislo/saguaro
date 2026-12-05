@@ -155,7 +155,7 @@ void SessionDir::open() {
     std::vector<std::pair<fs::file_time_type, Entry>> found;
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         if (de.is_regular_file() && de.path().extension() == kQ36LogExt) {
-            const uint64_t sz = on_disk_bytes(de.path());
+            const uint64_t sz = disk_bytes_of(de.path().string());
             std::error_code rc;
             fs::remove(de.path(), rc);
             say("drop " + de.path().string() + " (a save of the removed q36 runtime: nothing reads it)");
@@ -1115,6 +1115,10 @@ void SessionDir::touch_locked(Entry& e) {
     fs::last_write_time(e.path, fs::file_time_type::clock::now(), ec);   // recency survives a restart
 }
 
+uint64_t SessionDir::disk_bytes_of(const std::string& path) const {
+    return o_.stat_bytes ? o_.stat_bytes(path) : on_disk_bytes(path);
+}
+
 SessionDir::Usage SessionDir::usage_locked() const {
     Usage u;
     std::unordered_map<std::string, uint64_t> by_name;
@@ -1122,7 +1126,7 @@ SessionDir::Usage SessionDir::usage_locked() const {
     for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
         std::error_code fc;
         if (!de.is_regular_file(fc)) continue;
-        const uint64_t n = on_disk_bytes(de.path());
+        const uint64_t n = disk_bytes_of(de.path().string());
         u.total += n;
         by_name[de.path().filename().string()] = n;
     }
