@@ -384,7 +384,7 @@ tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold:
 | UD-IQ3_XXS | 28.7 GB | 20 GB cards, whole | ~3.9 bits |
 | **UD-Q4_K_XL** | 36.2 GB | 24 GB cards (P40), the default | ~5.7 bits |
 | UD-Q6_K | 50.9 GB | 32 GB cards, whole | ~6.7 bits |
-| Q8_0 ([ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), one file) | 59.4 GB | the most accurate; experts beside the card in RAM | KLD 0.036, 94.0 % same top token (ggml-org) |
+| Q8_0 ([ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF), three files) | 49.0 GB | the most accurate; experts beside the card in RAM | KLD 0.036, 94.0 % same top token (ggml-org) |
 
 Every other quant of unsloth's repo is taken by its name too (`--qwen4-quant UD-Q5_K_XL`).
 
@@ -400,7 +400,7 @@ the 35B splits its layers across the cards when one card does not hold its exper
 | Qwen4-35B-A3B UD-IQ3_XXS (17.2 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM | no engine |
 | Qwen4-35B-A3B UD-Q4_K_XL (24.7 + 11.5 GB) | VRAM + RAM | VRAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
 | Qwen4-35B-A3B UD-Q6_K (29.2 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | VRAM + RAM | no engine |
-| Qwen4-35B-A3B Q8_0 (37.6 + 21.8 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
+| Qwen4-35B-A3B Q8_0 (37.5 + 11.5 GB) | VRAM + RAM | VRAM + RAM | VRAM | VRAM + RAM | slow (SSD) | no engine |
 | Qwen4-27B Q4_K_M (~15 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q6_K (~21 GB) | - | VRAM | VRAM | - | VRAM | no engine |
 | Qwen4-27B Q8_0 (~27 GB) | - | - | - | - | - | no engine |

@@ -103,8 +103,25 @@ def published(key: str) -> bool:
 
 
 def files(key: str, quant: str) -> list:
-    """A published quant's files [(name, size, sha256)] in order: the model, then its n-gram (engram) table."""
+    """A published quant's files [(name, size, sha256)] in order (shard 1 first)."""
     return [(n, v[0], v[1]) for n, v in (model(key)["quants"][quant].get("files") or {}).items()]
+
+
+ROLES = ("header", "model", "table", "model+table")
+
+
+def roles(key: str, quant: str) -> dict:
+    """What each of a published quant's files holds: the catalog's "roles" ("header": metadata only, "model": weights,
+    "table": the n-gram table alone, "model+table": weights and the table - "engram_bytes" of it), else unsloth's pair:
+    the model, then its n-gram table."""
+    q = model(key)["quants"][quant]
+    names = list(q.get("files") or {})
+    given = q.get("roles")
+    if given:
+        if set(given) != set(names) or any(r not in ROLES for r in given.values()):
+            raise ValueError(f"{quant}: \"roles\" must name each of its files once, as one of {', '.join(ROLES)}")
+        return dict(given)
+    return {n: "model" if i == 0 else "table" for i, n in enumerate(names)}
 
 
 def offered(key: str) -> list:
@@ -130,23 +147,29 @@ def resolve_quant(key: str, name: str) -> str | None:
 
 
 def file_name(key: str, quant: str) -> str:
-    """The quant's model GGUF: a published one's first shard, else <Name>-<TYPE>.gguf (tools/qwen4_dayone.py's)."""
+    """The quant's model GGUF: a published one's first shard (the engine finds the others by their -0000N-of- names,
+    whatever each holds), else <Name>-<TYPE>.gguf (tools/qwen4_dayone.py's)."""
     fs = files(key, quant)
     return fs[0][0] if fs else f"{model(key)['name']}-{quant_type(key, quant)}.gguf"
 
 
 def engram_gib(key: str, quant: str) -> float:
-    """The quant's n-gram (engram) table: its shard 2 (or "engram_bytes" of a one-file quant), read on demand from
-    RAM / the page cache, never VRAM."""
-    inside = model(key)["quants"][quant].get("engram_bytes")
-    return (inside if inside else sum(f[1] for f in files(key, quant)[1:])) / GIB
+    """The quant's n-gram (engram) table, read on demand from RAM / the page cache, never VRAM: its "table" files, and
+    the "engram_bytes" a "model+table" file holds of it."""
+    r = roles(key, quant)
+    alone = sum(f[1] for f in files(key, quant) if r[f[0]] == "table")
+    inside = (model(key)["quants"][quant].get("engram_bytes") or 0) if "model+table" in r.values() else 0
+    return (alone + inside) / GIB
 
 
 def quant_bytes(key: str, quant: str) -> float:
     """What a quant is ordered by: its model file's size, else its nominal bits."""
     fs = files(key, quant)
-    return fs[0][1] - (model(key)["quants"][quant].get("engram_bytes") or 0) if fs else \
-        model(key)["quants"][quant]["bpw"] * 1e9
+    if not fs:
+        return model(key)["quants"][quant]["bpw"] * 1e9
+    r = roles(key, quant)
+    inside = (model(key)["quants"][quant].get("engram_bytes") or 0) if "model+table" in r.values() else 0
+    return sum(f[1] for f in fs if r[f[0]] != "table") - inside
 
 
 def weights_gib(key: str, quant: str, gguf: Path | None = None) -> float:

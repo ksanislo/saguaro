@@ -73,8 +73,13 @@ class Catalog(unittest.TestCase):
             self.assertTrue(m["name"].startswith("Qwen4"), k)
             for q, e in m["quants"].items():
                 self.assertEqual(q, e["type"].lower(), k)
-                if F.published(k):                                   # (the model, then its n-gram table)
-                    self.assertEqual(len(e["files"]), 1 if e.get("engram_bytes") else 2, q)
+                if F.published(k):   # (the model, then its n-gram table - or "roles" saying what each file holds)
+                    r = F.roles(k, q)
+                    self.assertEqual(set(r), set(e["files"]), q)
+                    self.assertIn("model", " ".join(r.values()), q)
+                    self.assertEqual(bool(e.get("engram_bytes")), "model+table" in r.values(), q)
+                    if not e.get("roles"):
+                        self.assertEqual(len(e["files"]), 2, q)
                     self.assertTrue(all(len(v[1]) == 64 for v in e["files"].values()), q)
                 else:
                     self.assertGreater(e["bpw"], 1)
@@ -101,9 +106,11 @@ class Catalog(unittest.TestCase):
         self.assertEqual(F.files("35b-a3b", "ud-q6_k_xl")[1][1], 21760487616)   # (its Q8_0 table)
         self.assertEqual(F.offered("35b-a3b"), ["ud-iq1_m", "ud-iq2_xxs", "ud-iq2_m", "ud-iq3_xxs", "ud-q4_k_xl",
                                                 "ud-q6_k", "q8_0"])
-        q8 = m["quants"]["q8_0"]                                         # (ggml-org's one file, its table inside)
-        self.assertEqual((q8["repo"], list(q8["files"])), ("ggml-org/Qwen4-35B-A3B-GGUF", ["Qwen4-35B-A3B-Q8_0.gguf"]))
-        self.assertEqual(q8["files"]["Qwen4-35B-A3B-Q8_0.gguf"][0], 59402710432)
+        q8 = m["quants"]["q8_0"]   # (ggml-org's re-upload of 12-04: a header shard, the table + weights, the rest)
+        self.assertEqual((q8["repo"], list(q8["files"])), ("ggml-org/Qwen4-35B-A3B-GGUF",
+                         [f"Qwen4-35B-A3B-Q8_0-0000{i}-of-00003.gguf" for i in (1, 2, 3)]))
+        self.assertEqual([v[0] for v in q8["files"].values()], [10948032, 42619392576, 6373625248])
+        self.assertEqual(list(F.roles("35b-a3b", "q8_0").values()), ["header", "model+table", "model"])
         self.assertEqual((m["geometry"]["num_experts"], m["geometry"]["num_experts_per_tok"]), (256, 8))
         self.assertTrue(m["drafting"] and m["pictures"])           # (the runtime driver drafts and reads pictures)
         self.assertIn("mtp-Qwen4-35B-A3B-Q8_0.gguf", m["mtp"]["files"])
@@ -326,11 +333,27 @@ class Ladder(unittest.TestCase):
         f = F.fit("35b-a3b", q, [15.0], 32, ctx=F.default_context("35b-a3b", [15.0], quant=q))
         self.assertGreaterEqual(32, f["spill_gib"] + F.engram_gib("35b-a3b", q) + F.RAM_HEADROOM_GIB)
 
-    def test_q8_0_one_file_table_inside(self):
+    def test_q8_0_three_shards_table_inside(self):
+        """ggml-org's Q8_0: shard 1 a header (11 MB), shard 2 the IQ4_NL n-gram table (11520258048 B) and weights, shard
+        3 the rest - the weights are every byte but the table, wherever it sits (not "shard 1 = model")."""
         f = F.fit("35b-a3b", "q8_0", [23.6], 96)
-        self.assertAlmostEqual(f["engram_gib"], 21760487616 / F.GIB, places=1)
-        self.assertAlmostEqual(f["weights_gib"], (59402710432 - 21760487616) / F.GIB, places=1)
+        self.assertAlmostEqual(F.engram_gib("35b-a3b", "q8_0"), 11520258048 / F.GIB, places=6)
+        self.assertAlmostEqual(F.weights_gib("35b-a3b", "q8_0"), (10948032 + 42619392576 + 6373625248 - 11520258048) / F.GIB,
+                               places=6)
         self.assertEqual(f["where"], "ram")
+        self.assertEqual(F.file_name("35b-a3b", "q8_0"), "Qwen4-35B-A3B-Q8_0-00001-of-00003.gguf")
+        self.assertGreater(F.quant_bytes("35b-a3b", "q8_0"), F.quant_bytes("35b-a3b", "ud-q6_k_xl"))   # (still the top row)
+
+    def test_roles(self):
+        """unsloth's pair without "roles": the model, then the table; a bad "roles" is refused, not guessed."""
+        self.assertEqual(list(F.roles("35b-a3b", "ud-q4_k_xl").values()), ["model", "table"])
+        self.assertAlmostEqual(F.engram_gib("35b-a3b", "ud-q4_k_xl"), 11520258240 / F.GIB, places=6)
+        self.assertEqual(F.quant_bytes("35b-a3b", "ud-q4_k_xl"), 24719106144)
+        cat = F.catalog()
+        q8 = cat["models"]["35b-a3b"]["quants"]["q8_0"]
+        q8["roles"] = dict(q8["roles"], **{"Qwen4-35B-A3B-Q8_0-00003-of-00003.gguf": "weights"})
+        with mock.patch.object(F, "catalog", lambda: cat), self.assertRaises(ValueError):
+            F.roles("35b-a3b", "q8_0")
 
     def test_aliases(self):
         for name, q in (("q4", "ud-q4_k_xl"), ("Q8", "q8_0"), ("UD-IQ2_M", "ud-iq2_m"), ("ud-q6_k", "ud-q6_k"),
@@ -352,7 +375,7 @@ class Ladder(unittest.TestCase):
         self.assertEqual(rows[default][1], "recommended")
         labels = [r[0] for r in rows]
         self.assertEqual(labels[4], "UD-Q4_K_XL - 36.2 GB download, for 24 GB cards (~5.7 bits a weight)")   # (its own MTP block)
-        self.assertEqual(labels[6], "Q8_0 - 61.4 GB download, the most accurate, experts beside the card in RAM "
+        self.assertEqual(labels[6], "Q8_0 - 51.0 GB download, the most accurate, experts beside the card in RAM "
                                     "(KLD 0.036 (94.0 % same top token, ggml-org's README))")
         self.assertIn("for 8 GB cards", labels[0])
         self.assertEqual(rows[0][1], "all of it on this card")                    # (UD-IQ1_M on 16 GB)
@@ -367,9 +390,11 @@ class Ladder(unittest.TestCase):
     def test_q8_downloads_from_ggml_org(self):
         ent = maya.qwen4_entry("35b-a3b", "quant", "q8_0")
         self.assertEqual((ent["repo"], ent["folder"], ent["revision"]),
-                         ("ggml-org/Qwen4-35B-A3B-GGUF", "", "139730111990ae9f6dee8c4660d15a3b7a127c95"))
-        self.assertIn("ggml-org/Qwen4-35B-A3B-GGUF/resolve/139730111990ae9f6dee8c4660d15a3b7a127c95/"
-                      "Qwen4-35B-A3B-Q8_0.gguf", maya.file_url(ent, "Qwen4-35B-A3B-Q8_0.gguf"))
+                         ("ggml-org/Qwen4-35B-A3B-GGUF", "", "06c1bf24df22f0045948928730f4ac8169a81f30"))
+        self.assertEqual(list(ent["files"]), [f"Qwen4-35B-A3B-Q8_0-0000{i}-of-00003.gguf" for i in (1, 2, 3)])
+        self.assertAlmostEqual(ent["download_gb"], (10948032 + 42619392576 + 6373625248) / 1e9, places=6)
+        self.assertIn("ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/"
+                      "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", maya.file_url(ent, "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf"))
         self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-Q4_K_XL/",
                       maya.file_url(maya.qwen4_entry("35b-a3b", "quant", "ud-q4_k_xl"),
                                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
