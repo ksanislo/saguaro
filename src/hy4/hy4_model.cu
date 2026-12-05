@@ -27,6 +27,7 @@
 #include "ds4/ds4_lt.hpp"
 #include "../ds4/ds4_pcie.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "maya/program/prompt_chunks.hpp"   // (PF1: a forward's equal chunks)
 #include "maya/core/granule_arena.hpp"   // (G3: the streamed host rows' granule arena, the GLM P125g pattern)
 #include "hy4_elastic.hpp"               // (G3: the elastic K/V's byte spans and backing regions)
 #include "hy4_conv.hpp"                  // (H5: the saved conversations' file arithmetic, no GPU)
@@ -10617,10 +10618,13 @@ struct Model::Impl {
         pp.cv.notify_all();
         if (th.joinable()) th.join();
     }
-    // (HY4_PP) Model::forward's chunks of n tokens, as its loop makes them: the last the last min(n, Tc) tokens, the
-    // ones before it Tc each - the one before the last maybe short (n = 4097: 1 then 4096)
+    // (HY4_PP) Model::forward's chunks of n tokens, as its loop makes them: the last the last min(n, E) tokens, the
+    // ones before it E each - the one before the last maybe short (n = 4097: 1 then 4096).  E: PF1's equal chunk of at
+    // most Tc (maya/program/prompt_chunks.hpp; a short one under 1024 tokens kept, else every chunk equal)
+    static int fwd_chunk(int n, int Tc) { return (int) std::max<int64_t>(1, maya::program::even_chunk(n, Tc)); }
     static void pp_chunks(int n, int Tc, std::vector<int>& cT) {
         cT.clear();
+        Tc = fwd_chunk(n, Tc);
         const int last = std::min(n, Tc), head = n - last;
         for (int done = 0; done < n;) {
             const int T = done < head ? std::min(Tc, head - done) : last;
@@ -12965,8 +12969,9 @@ bool Model::forward(const int* ids, int n, int64_t pos0, int want, float* logits
     m->mtp_apos = -1;
     m->tokens.insert(m->tokens.end(), ids, ids + n);
     m->end = pos0;
-    // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc
-    const int Tc = m->Tc, last = std::min(n, Tc), head = n - last;
+    // the last chunk takes the last min(n, Tc) tokens (the wanted rows among them), the ones before it chunks of Tc -
+    // PF1's equal chunk of at most the engine's (pp_chunks makes the same ones)
+    const int Tc = Impl::fwd_chunk(n, m->Tc), last = std::min(n, Tc), head = n - last;
     int done = 0;
     if (m->pp_go(n)) {   // (HY4_PP=1 - the chunks pipelined over the two GPUs, end and st.tokens with them)
         if (!m->pp_forward(ids, n, pos0, want, logits_out, err)) {

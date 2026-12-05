@@ -116,6 +116,7 @@
 #include "hy4_conv.hpp"
 #include "mm3_os.hpp"
 #include "mm3_sample.hpp"
+#include "maya/program/prompt_chunks.hpp"
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
@@ -1177,9 +1178,11 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  a pipelined body is not stopped part way.  Unset, or not pipelined: a chunk a call as before)
         const bool pp_body = body > from && body - from > (size_t) C && m.pipelines((int) (body - from));
         if (pp_body && in.stop.load()) cancel = true;
+        // (PF1: a chunked body in equal chunks, a tail under 1024 tokens kept - maya/program/prompt_chunks.hpp)
+        const size_t W = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (body - from), C));
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
-                                               : (int) std::min<size_t>((size_t) C, (a < body ? body : r.ids.size()) - a);
+                                               : (int) std::min<size_t>(W, (a < body ? body : r.ids.size()) - a);
             const bool last = a + (size_t) T == r.ids.size();
             if (!m.forward(r.ids.data() + a, T, (int64_t) a, last ? 1 : 0, last ? lg.data() : nullptr, err)) {
                 ok = false;

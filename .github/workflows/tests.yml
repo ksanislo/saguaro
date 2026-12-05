@@ -77,6 +77,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/session_cap_test.cpp -o "$RUNNER_TEMP/session_cap_test"
           TMPDIR="$RUNNER_TEMP" "$RUNNER_TEMP/session_cap_test"
+      - name: Equal prompt chunks, every engine's read loop (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude -Iengines/qfn/include tests/prompt_chunks_test.cpp -o "$RUNNER_TEMP/prompt_chunks_test"
+          "$RUNNER_TEMP/prompt_chunks_test"
       - name: Hy4 tensor-parallel Summer startup race (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"

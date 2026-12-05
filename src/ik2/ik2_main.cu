@@ -32,6 +32,7 @@
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
 #include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
+#include "maya/program/prompt_chunks.hpp"   // (PF1: a read's equal chunks)
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #include "sf_codecs.h"
@@ -15437,7 +15438,10 @@ int main(int argc, char** argv) {
                 for (auto& r : act) {
                     if (r.phase != 1) continue;
                     bind_slot(M, r.slot);
-                    const int n = (int) std::min<size_t>(chunk, r.ids.size() - r.p0);
+                    // (PF1: equal passes of the read [cached, end), a light tail kept)
+                    const size_t W = (size_t) std::max<int64_t>(
+                        1, maya::program::even_chunk((int64_t) (r.ids.size() - (size_t) r.cached), chunk));
+                    const int n = (int) std::min<size_t>(W, r.ids.size() - r.p0);
                     const bool last_c = r.p0 + n == r.ids.size();
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");
@@ -15842,7 +15846,9 @@ int main(int argc, char** argv) {
                     const size_t s1 = p_ms > s0 ? p_ms : ids.size();
                     if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (s1 - s0) > 64) {
                         BigScratch bs;
-                        const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (s1 - s0), (int) s1, bs);
+                        // (PF1: equal passes of the segment, a light tail kept - maya/program/prompt_chunks.hpp)
+                        const int T_pass = (int) std::max<int64_t>(1, maya::program::even_chunk(
+                            (int64_t) (s1 - s0), big_begin(M, g_dev[0].W, dev_cache(0), (int) (s1 - s0), (int) s1, bs)));
                         for (size_t p0 = s0; p0 < s1; p0 += T_pass) {
                             beat("a prompt pass (the layer-major path)");
                             if (g_cancel) {   // (a prompt half run: the passes so far are kept, P125l)
@@ -15869,13 +15875,14 @@ int main(int argc, char** argv) {
                         }
                         big_end(g_dev[0].W, dev_cache(0), bs);
                     } else {
-                        for (size_t p0 = s0; p0 < s1; p0 += chunk) {
+                        const size_t W = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (s1 - s0), chunk));
+                        for (size_t p0 = s0; p0 < s1; p0 += W) {
                             beat("a prompt pass");
                             if (g_cancel) {
                                 cancelled = true, read_pos = (int) p0;
                                 break;
                             }
-                            const int n = (int) std::min<size_t>(chunk, s1 - p0);
+                            const int n = (int) std::min<size_t>(W, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
                             const double f0 = now();   // (read_ms=: this pass alone)
@@ -16290,8 +16297,9 @@ int main(int argc, char** argv) {
     g_lend.want = g_depth + (int) prompt.size();   // (KV lending: at the answer's first token)
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
         BigScratch bs;
-        const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
-        if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
+        const int T_big = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
+        const int T_pass = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) prompt.size(), T_big));   // (PF1)
+        if (T_big != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
@@ -16303,8 +16311,9 @@ int main(int argc, char** argv) {
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
     } else {
-        for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
-            const int n = std::min(chunk, (int) prompt.size() - p0);
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) prompt.size(), chunk));   // (PF1)
+        for (int p0 = 0; p0 < (int) prompt.size(); p0 += W) {
+            const int n = std::min(W, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
             const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;

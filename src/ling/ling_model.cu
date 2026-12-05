@@ -12,6 +12,7 @@
 #include "ling_vmm.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
+#include "maya/program/prompt_chunks.hpp"
 #include "maya/kernels/glm_batch.hpp"
 #include "maya/kernels/glmd_batch.hpp"
 #include "maya/kernels/glmd_dec.hpp"
@@ -4860,6 +4861,9 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
         }
     }
 
+    // PF1: equal macro-blocks, a tail under 1024 tokens kept (maya/program/prompt_chunks.hpp) - the same block count,
+    // never above the B_max the buffers above are carved for, and the stage pipeline's last turn not a stub
+    B_max = (int) std::max<int64_t>(1, maya::program::even_chunk(n, B_max));
     const int n_blocks = (n + B_max - 1) / B_max;
     const bool use_stage_pipe = (ngpu >= 2 && n_blocks >= 2 && has_pipe_x && all_logits_host == nullptr && !o_.ep_prefill);
 
