@@ -17,6 +17,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 using namespace strata::core;
 namespace fs = std::filesystem;
 
@@ -72,6 +76,20 @@ SavedConversation conv(const std::vector<int32_t>& ids, uint8_t seed, int stages
 size_t session_files(const fs::path& d) {
     size_t n = 0;
     for (const auto& e : fs::directory_iterator(d)) n += e.path().extension() == ".session";
+    return n;
+}
+
+// what the folder takes on the disk: every file's allocated blocks (as the folder's cap counts it)
+uint64_t folder_bytes(const fs::path& d) {
+    uint64_t n = 0;
+    for (const auto& e : fs::directory_iterator(d)) {
+        if (!e.is_regular_file()) continue;
+#ifndef _WIN32
+        struct stat st {};
+        if (::stat(e.path().c_str(), &st) == 0) { n += (uint64_t) st.st_blocks * 512u; continue; }
+#endif
+        n += (uint64_t) e.file_size();
+    }
     return n;
 }
 
@@ -587,6 +605,132 @@ int main() {
             check(session_files(d4) == 0, "a dropped exit save leaves no partial files behind");
         }
         fs::remove_all(d4);
+    }
+    // the folder's cap holds on what the folder really takes on the disk: appending files that grow, files that are
+    // not conversations (another engine's, a killed write's temporary one) - the least recently used conversations
+    // go BEFORE a write that would cross it; a live conversation's file and one being written never go
+    {
+        const fs::path d6 = fs::temp_directory_path() / ("strata-sessiondir-cap-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(d6);
+        auto grown = [&](const std::vector<int32_t>& ids, uint8_t seed) {
+            SavedConversation c = conv(ids, seed);
+            c.kv[0].k.resize(ids.size() * 64);
+            c.kv[0].k.visit(0, c.kv[0].k.size(), [&](uint8_t* p, size_t n, size_t at) {
+                for (size_t i = 0; i < n; ++i) p[i] = uint8_t((at + i) * 131u >> 5 ^ seed);
+                return true;
+            });
+            return c;
+        };
+        auto file_of = [&](const std::vector<int32_t>& ids) {
+            for (const auto& e : fs::directory_iterator(d6)) {
+                SessionPeek pk; std::string err;
+                if (e.path().extension() == kSessionLogExt && session_log_peek(e.path().string(), id, pk, err) &&
+                    pk.live.ids.size() >= ids.size() && std::equal(ids.begin(), ids.end(), pk.live.ids.begin()))
+                    return e.path();
+            }
+            return fs::path();
+        };
+        SessionDir::Options lo = opts(d6, id);
+        lo.append = true;
+        lo.log_format.chunk_bytes = 4096;
+        const auto c1 = tokens(600000, 4000), c2 = tokens(610000, 4000), c3 = tokens(620000, 4000);
+        auto c3b = c3; for (int32_t t : tokens(630000, 4000)) c3b.push_back(t);   // c3 two turns on
+        uint64_t one = 0;
+        {   // three conversations, no cap to speak of
+            SessionDir sd(lo);
+            sd.open();
+            for (const auto* c : {&c1, &c2, &c3}) {
+                sd.write(std::make_shared<SavedConversation>(grown(*c, uint8_t(c->front() & 0x7f))));
+                sd.flush();
+            }
+            check(sd.files() == 3 && sd.bytes() == folder_bytes(d6), "cap: bytes() is the folder on disk");
+            one = folder_bytes(d6) / 3;
+        }
+        // another engine's leftovers: the removed q36 runtime's saves go at open; any other file counts toward the cap
+        { std::ofstream q(d6 / "q36-0123456789abcdef.q36log", std::ios::binary); q << std::string(100000, 'q'); }
+        { std::ofstream o(d6 / ".deadbeef.sessionlog.0123.tmp", std::ios::binary); o << std::string(one / 2, 't'); }
+        {
+            SessionDir::Options capped = lo;
+            // room for the three files and the stray one, and half a file more
+            capped.max_bytes = folder_bytes(d6) - 100000 + one / 2;
+            uint64_t peak = 0;
+            std::atomic<bool> watch{true};
+            capped.write_block = [&] { if (watch) peak = std::max(peak, folder_bytes(d6)); };
+            SessionDir sd(capped);
+            sd.open();
+            check(!fs::exists(d6 / "q36-0123456789abcdef.q36log"), "cap: a q36 save is deleted at open");
+            check(sd.files() == 3, "cap: the folder fits, nothing evicted at open");
+            // c3 grows by a whole file's worth: c1 (least recently used) goes before the append is written
+            sd.write(std::make_shared<SavedConversation>(grown(c3b, uint8_t(c3.front() & 0x7f))));
+            sd.flush();
+            check(sd.files() == 2 && file_of(c1).empty() && !file_of(c2).empty() && !file_of(c3b).empty(),
+                  "cap: an append crossing the cap evicts the least recently used conversation");
+            check(folder_bytes(d6) <= capped.max_bytes, "cap: the folder on disk (stray file included) stays under it");
+            check(peak <= capped.max_bytes, "cap: evicted before the write, never over the cap while writing");
+            check(fs::exists(d6 / ".deadbeef.sessionlog.0123.tmp"), "cap: a file that is not a conversation is never deleted");
+            // a conversation bigger than the whole cap is refused, and evicts nothing for it
+            std::vector<int32_t> huge = tokens(700000, 40000);
+            sd.write(std::make_shared<SavedConversation>(grown(huge, 9)));
+            sd.flush();
+            check(sd.files() == 2 && file_of(huge).empty(), "cap: a write that cannot fit is refused, nothing evicted for it");
+            watch = false;
+        }
+        fs::remove(d6 / ".deadbeef.sessionlog.0123.tmp");
+        // a live conversation's file (its turn saves' track still held) is never evicted; once its place lets go, it can be
+        {
+            SessionDir::Options capped = lo;
+            capped.max_bytes = folder_bytes(d6) + one / 2;   // (c2 and c3b: room for half a file more)
+            SessionDir sd(capped);
+            sd.open();
+            check(sd.files() == 2, "live: two files");
+            // c2 (the older) is the conversation a slot holds: its turn save extends its file
+            SavedConversation full = grown(c2, uint8_t(c2.front() & 0x7f));
+            SavedConversation meta = full;
+            meta.kv.clear();
+            std::vector<SessionKvSource> src;
+            for (const auto& k : full.kv) {
+                SessionKvSource x;
+                x.format = k.format; x.cells = k.cells; x.heads = k.heads; x.head_dim = k.head_dim;
+                x.page_size = k.page_size; x.pooled_rows = k.pooled_rows; x.idx_dim = k.idx_dim;
+                const std::array<const ConversationBuffer*, 5> parts = {&k.k, &k.v, &k.k_scale, &k.v_scale, &k.pooled};
+                for (size_t i = 0; i < 5; ++i) x.sizes[i] = parts[i]->size();
+                x.read = [parts](size_t part, size_t at, void* dst, size_t n) { return parts[part]->read(dst, at, n); };
+                src.push_back(std::move(x));
+            }
+            auto turn = std::make_shared<SessionLogTurn>();
+            turn->chunk_bytes = 4096;
+            std::string err;
+            check(session_log_capture(*turn, std::move(meta), src, {}, nullptr, false, err), "live: captured");
+            auto track = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob job;
+            job.turn = turn; job.track = track; job.seq = 1; job.base_seq = 0; job.label = "slot 0";
+            sd.write_turn(std::move(job));
+            sd.flush();
+            const fs::path live_file = file_of(c2);
+            check(!track->broken.load() && track->path == live_file.string() && sd.files() == 2, "live: its turn is saved");
+            // c3b is touched last (resumed): c2's file is now the least recently used - but live
+            int64_t t = 0;
+            auto p3 = c3b; p3.push_back(1);
+            check(sd.fetch(p3, {}, false, 0, t).has_value(), "live: c3b resumed");
+            sd.write(std::make_shared<SavedConversation>(grown(tokens(640000, 4000), 11)));
+            sd.flush();
+            check(fs::exists(live_file) && file_of(c3b).empty() && sd.files() == 2,
+                  "live: the cap passes over the live conversation's file and evicts the next least recently used");
+            check(folder_bytes(d6) <= capped.max_bytes, "live: and holds");
+            // a write that fits the cap only without the live file is refused - and evicts nothing for it
+            const auto big = tokens(650000, 11000);   // (2.75 files: 3.5 with the live one, over the cap)
+            sd.write(std::make_shared<SavedConversation>(grown(big, 12)));
+            sd.flush();
+            check(fs::exists(live_file) && file_of(big).empty() && !file_of(tokens(640000, 4000)).empty() && sd.files() == 2,
+                  "live: never evicted for a write; the write is refused instead, the other file kept");
+            track.reset();   // the slot moved on to another conversation
+            sd.write(std::make_shared<SavedConversation>(grown(big, 12)));
+            sd.flush();
+            check(!fs::exists(live_file) && !file_of(big).empty(), "live: once let go, it is evicted like any other");
+            check(folder_bytes(d6) <= capped.max_bytes, "live: the cap holds");
+        }
+        fs::remove_all(d6);
     }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);
