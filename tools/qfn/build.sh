@@ -37,7 +37,7 @@ done
 B=${B:?build dir}
 case "$GEO" in
   '') EXE=saguaro-qfn; GEOFLAG= ;;
-  qwen4) EXE=saguaro-qfn-qwen4; GEOFLAG=-DSAGUARO_GEO_QWEN4=ON ;;
+  qwen4) EXE=saguaro-qfn-qwen4; GEOFLAG=-DSAGUARO_GEO_QWEN4=ON ;;   # (+ q6_k in strata_kq_tab: Qwen4's Q6_K downs, layers 16-39)
   *) echo "--geo: '$GEO' is not a compiled geometry (qwen4)"; exit 1 ;;
 esac
 ARCH=${ARCH// /}   # (the setup's --cuda-arch accepts "61, 70"; a space here would split the unquoted $ARCHS in the cmake lines below into a malformed -D and a stray argument)
@@ -91,7 +91,7 @@ fi
 cmake -S $S -B $B -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_COMPILER=$NVCC \
   -DCMAKE_CUDA_ARCHITECTURES=$ARCHS -DSAGUARO_ENABLE_CUDA=ON -DSAGUARO_ISA_FLOOR=avx -DSAGUARO_BUILD_DSV41=ON \
   -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=$GGML \
-  -DSAGUARO_MMQ_TAB=ON -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k;q5_k;q5_1;q8_0" \
+  -DSAGUARO_MMQ_TAB=ON -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k;q5_k;q5_1;${GEOFLAG:+q6_k;}q8_0" \
   ${HC:+-DCMAKE_CUDA_HOST_COMPILER=$HC} $GEOFLAG > $B.cmake.log 2>&1
 nice -n 5 ninja -C $B ${QFN_TARGETS:-strata strata_kq strata_kq_tab} > $B.build.log 2>&1 || { tail -30 $B.build.log; exit 1; }
 [ -e $B/$EXE ] || { echo "ninja left no $B/$EXE"; exit 1; }
