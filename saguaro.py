@@ -12950,9 +12950,9 @@ def main() -> int:
     ap.add_argument("--gpus", help=f"split the model's layers across these GPUs (up to {MAX_GPUS}), e.g. 0,1 or "
                                    "0,1,2,3")
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT})")
-    ap.add_argument("--parallel", type=int, choices=range(1, 9), metavar="N",
+    ap.add_argument("--parallel", type=int, choices=range(1, 33), metavar="N",
                     help="GLM-5.3-Flash, DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Qwen3.8-Flash-Next: answer up to "
-                         "N requests at once (1-8, default 1), kept in the config: they are decoded together, more "
+                         "N requests at once (1-32, default 1; above 8 a layer split runs them in pipelined groups, the engine says what it uses), kept in the config: they are decoded together, more "
                          "tokens per second in all; each extra conversation keeps its own context in VRAM, which the "
                          "expert cache gives up (MiniMax: no KV streaming and no DSpark while N is above 1)")
     ap.add_argument("--vram-reserve-mib", type=int, metavar="N",

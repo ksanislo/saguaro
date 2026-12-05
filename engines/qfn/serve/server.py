@@ -4183,8 +4183,8 @@ def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     if n <= 1:
         return []
     if n > PARALLEL_MAX and "--batch-mtp" not in args and os.environ.get("SAGUARO_BATCH_MTP", "0") in ("", "0"):
-        print(f'[strata] "parallel": {n} - the engine runs at most {PARALLEL_MAX} requests together; it will use '
-              f"{PARALLEL_MAX}", flush=True)
+        print(f'[strata] "parallel": {n} - a batch window holds {PARALLEL_MAX} rows: on a layer split the engine runs '
+              f"more in pipelined groups (it says how many it uses), on one GPU at most {PARALLEL_MAX}", flush=True)
     return ["--batch", str(n)]
 
 
