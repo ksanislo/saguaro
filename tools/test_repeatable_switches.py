@@ -47,6 +47,7 @@ REVIEW: dict[str, str] = {
     "SAGUARO_BATCH_READS_DECODE_WINDOWS": 'inert: there are no slots decoding beside the reads',
     "SAGUARO_BATCH_READS_MAX": 'inert: br_max is forced 0',
     "SAGUARO_ELASTIC_IDLE": 'forced off: an idle slot never parks its conversation or gives VRAM back (elastic_idle_env)',
+    "SAGUARO_ELASTIC_IDLE_FAST_S": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
     "SAGUARO_ELASTIC_IDLE_S": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
     "SAGUARO_ELASTIC_IDLE_SPARE_MIB": 'inert: SAGUARO_ELASTIC_IDLE is forced off',
     "SAGUARO_ELASTIC_SLOTS": 'inert: no batch slots exist to give the budget to',
@@ -73,6 +74,20 @@ REVIEW: dict[str, str] = {
 # is in neither list fails test_every_switch_read_is_classified; a switch this list still names but the tree no longer
 # reads fails test_neutral_has_nothing_stale (rename or delete it here in the same change).
 NEUTRAL: frozenset[str] = frozenset({
+    "SAGUARO_DF2_HEAD_Q4",
+    "SAGUARO_DMTP_FULL_WINDOW",
+    "SAGUARO_DMTP_NOGRAPH",
+    "SAGUARO_DMTP_TIMING",
+    "SAGUARO_DMTP_TRACE",
+    "SAGUARO_GDNAB_SPLITK",
+    "SAGUARO_GEMM_AUTOTUNE",
+    "SAGUARO_HC_Q8_COALESCED",
+    "SAGUARO_Q8_ONE_COPY",
+    "SAGUARO_RAM_PRESSURE",
+    "SAGUARO_READ_GAP_LOG",
+    "SAGUARO_ROUTER_SPLITK",
+    "SAGUARO_VRAM_GIVEWAY",
+    "SAGUARO_VRAM_GIVEWAY_PARK_S",
        "SAGUARO_ACT_DUMP",
     "SAGUARO_ACT_DUMP_COV",
     "SAGUARO_ACT_DUMP_LAYERS",

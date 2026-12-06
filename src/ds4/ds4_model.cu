@@ -5765,7 +5765,7 @@ struct Model::Impl {
                         const int gn = dev_numa_node(devs[di].id);
                         reader_cpus = reader_node_cpus(core_threads, gn);
                         if (!reader_cpus.empty())
-                            std::fprintf(stderr, "ds4 readers: CUDA%d pinned to node %d (%zu cores)\n", devs[di].id, gn,
+                            std::fprintf(stderr, "saguaro ds4 readers: CUDA%d pinned to node %d (%zu cores)\n", devs[di].id, gn,
                                          reader_cpus.size());
                     }
                     cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
