@@ -26571,7 +26571,7 @@ struct Model::Impl {
 
     static bool pipe_setting() {
         static const bool on = [] {
-            const char* v = ds4_env("DS4_PIPE");
+            const char* v = std::getenv("SAGUARO_DS4_PIPE");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
         return on;

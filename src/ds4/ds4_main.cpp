@@ -3070,7 +3070,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
         const int pipe_min = [] {
-            const char* v = ds4_env("DS4_PIPE_MIN");
+            const char* v = std::getenv("SAGUARO_DS4_PIPE_MIN");
             const int x = v != nullptr ? std::atoi(v) : 0;
             return std::max(2, x > 0 ? x : 4);
         }();
