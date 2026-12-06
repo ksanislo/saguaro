@@ -16,6 +16,11 @@ p40_sweep.sh imports sample()/state_sig()/run_sig()/fmt_state() from here, so a 
 one place.  A field this card generation does not answer for (the clocks_throttle_reasons.* query is Volta+; the
 performance state is asked by its query name, the older tool spells it pstate) is left out of the sample and named
 in "_unsupported": the sweep is never killed over bookkeeping, and the signature is built from what did answer.
+
+A SPLIT config (a layer split over several cards, e.g. issue #4's 2x P40) is sampled per card: its state is a dict
+of one sample per nvidia-smi index ({"0": {...}, "1": {...}}), and every function here reads both shapes - a split
+sample's signature is the AND of its cards' signatures (a pair counts only when EVERY card of both runs shares its
+state), its fmt_state one line per card, and max_clocks_by_card() the maximum clocks per card for the lock hint.
 """
 import json
 import subprocess
@@ -115,8 +120,25 @@ def throttle_state(st):
     return "mask=" + mask + (" reasons=" + ",".join(on) if on else "")
 
 
+def is_split(st):
+    """a sample of a split config: a dict of one sample per card, keyed by nvidia-smi index.  A one-card sample is a
+    flat dict of strings, so "every value is a dict" tells the two apart without a marker field."""
+    return (isinstance(st, dict) and st and "error" not in st
+            and all(isinstance(v, dict) for v in st.values()))
+
+
 def state_sig(st):
-    """the clock state a sample describes, as the string two runs are compared by, or None for nothing usable."""
+    """the clock state a sample describes, as the string two runs are compared by, or None for nothing usable.
+    A split sample: one signature per card joined with " & " - a pair is comparable only when EVERY card of both
+    runs shares its state, so one card drifting is a pair the table must drop."""
+    if is_split(st):
+        sigs = []
+        for k in sorted(st):
+            s = state_sig(st[k])
+            if s is None:
+                return None
+            sigs.append("card%s[%s]" % (k, s))
+        return " & ".join(sigs)
     if not isinstance(st, dict) or not st or st.get("error"):
         return None
     body = " ".join("%s=%s" % (short(k), val(st, k)) for k in SIG_KEYS)
@@ -147,12 +169,23 @@ def max_clocks(st):
     return val(st, "clocks.max.sm"), val(st, "clocks.max.mem")
 
 
+def max_clocks_by_card(st):
+    """{card index: (sm, mem)} of every card a sample recorded - {"": ...} for a one-card sample, one entry per
+    card for a split's - so the sweep's lock hint names each card of the split with its own maximum clocks."""
+    if is_split(st):
+        return {k: max_clocks(v) for k, v in sorted(st.items())}
+    return {"": max_clocks(st)}
+
+
 def fmt_state(st):
-    """one sample on one readable line (what the sweep echoes per run and the table prints per run)."""
+    """one sample on one readable line (what the sweep echoes per run and the table prints per run); a split
+    sample's line names every card."""
     if not isinstance(st, dict) or not st:
         return "-"
     if st.get("error"):
         return "nvidia-smi: " + str(st["error"])
+    if is_split(st):
+        return " | ".join("card %s: %s" % (k, fmt_state(v)) for k, v in sorted(st.items()))
     line = " ".join("%s=%s" % (short(k), val(st, k))
                     for k in ("clocks.sm", "clocks.mem", "performance_state",
                               "power.limit", "power.draw", "temperature.gpu"))
