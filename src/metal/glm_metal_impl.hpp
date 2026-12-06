@@ -125,6 +125,11 @@ struct GlmMetal::Impl {
     int64_t n_ctx = 0;
     int64_t pos = 0;
     int64_t snap_pos = -1;
+    // shared-machine mode: under macOS's memory pressure the streamed pool gives back (1.5 GB a warn, half at a critical,
+    // at most every 2 s, as QFN's Metal arena); grow_pool takes it back once the pressure has been normal 10 s
+    void pressure_tick();
+    double press_t = 0;   // (the last give-back or the pressure's return to normal, ms)
+    int press_was = 0;    // (the level last acted on: 0 normal, 1 warn, 2 critical)
 
     ~Impl();
     bool open_files(const std::string& path, std::string& err);

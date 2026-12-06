@@ -79,6 +79,22 @@ class MetalSetupTests(unittest.TestCase):
             self.assertEqual(maya.main(), 0)
         self.assertEqual(check.call_args.args[0].backend, "metal")
 
+    def test_a_small_mac_is_asked_the_model_and_offered_qwen4(self):
+        # a Mac of 64 GB or less (the RAM question's): the menu says how each model runs beside other apps
+        seen = {}
+
+        def pick(q, intro, rows, idx, yes, *x):
+            seen.update(rows=rows, idx=idx)
+            return idx
+        a = SimpleNamespace(**{**vars(self.a), "model": None, "qwen4_quant": None, "draft": None, "model_dir": None})
+        with patch.object(maya, "choose", side_effect=pick), patch.object(maya, "setup_cards", return_value=[]):
+            fam = maya.choose_family(a, {})
+        self.assertEqual(fam, "qwen4")
+        tags = {maya.FAMILIES[i]: r[1] for i, r in enumerate(seen["rows"])}
+        self.assertEqual(tags["qwen4"], maya.MAC_SHARED_NOTE["qwen4"])
+        self.assertIn("best on a Mac left to it", tags["glm"])
+        self.assertEqual(tags["deepseek"], "not on this PC's GPU yet")
+
     def write(self, **kw):
         gguf = self.root / "models" / "GLM-5.3-Flash-Maya-S-v2-IQ2_XXS-00001-of-00003.gguf"
         pc = maya.check_pc(self.a)
@@ -116,6 +132,21 @@ class MetalSetupTests(unittest.TestCase):
         self.assertEqual(cfg["tokenizer"], str(self.root / "models" / "metal" / "tokenizer"))
         self.assertNotIn("--glm-pack", cfg["args"])
         self.assertEqual(cfg["installer"]["draft"], "mtp")
+
+    def test_the_ram_answer_is_the_expert_pool(self):
+        # "How much RAM can Saguaro use?" (glm_metal_budget): the pool what the answer leaves, in GB (--expert-gb)
+        self.a.ram_budget_gib = 16
+        rb = maya.glm_metal_budget(self.a, "Maya-S-v2-IQ2_XXS", 16384, 32.0, {})
+        self.assertEqual(rb[0], 16)
+        p, _ = self.write(rb=rb)
+        cfg = maya.read_json(p)
+        self.assertEqual(cfg["args"][-2:], ["--expert-gb", f"{(16 - rb[2]) * 2 ** 30 / 1e9:.1f}"])
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 16)
+        self.assertEqual(cfg["installer"]["ram_budget_menu"]["recipe"]["flag"], "--expert-gb")
+        c = maya.RB.apply_to(cfg, cfg["installer"]["ram_budget_menu"]["top"])   # (the page's top: the engine's sizing)
+        self.assertNotIn("--expert-gb", c["args"])
+        self.a.ram_budget_gib = None
+        self.assertEqual(maya.glm_metal_budget(self.a, "Maya-S-v2-IQ2_XXS", 32768, 256.0, {})[:2], (None, None))
 
     def test_config_carries_the_shipped_expert_profile_and_env(self):
         maya.PROFILE.write_bytes(b"STRP")

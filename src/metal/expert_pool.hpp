@@ -63,6 +63,9 @@ public:
 
     // take up to `bytes` more of the mapped slots into use (each group by its share); returns the bytes taken
     size_t grow(size_t bytes);
+    // give back about `bytes` of the slots in use (each group by its share, never under the slots one ubatch needs):
+    // their experts leave, their memory goes back to macOS; between graphs only. Returns the bytes given back.
+    size_t shrink(size_t bytes);
     size_t bytes_in_use() const;
     size_t bytes_cap() const;
 
@@ -110,6 +113,7 @@ private:
         int base = 0;                    // all resident: the layer's first slot
     };
     void pin_slots(Group& g, int from, int to);
+    void unpin_slots(Group& g, int from, int to);   // (and their pages handed back: MADV_FREE_REUSABLE)
     std::vector<Group> groups_;
     std::vector<Layer> layers_;
     ggml_context* ctx_ = nullptr;
@@ -118,6 +122,8 @@ private:
     ParallelReader* reader_ = nullptr;
     int n_expert_ = 0;
     int n_pairs_ = 0;                    // (layer, expert) pairs with routed experts
+    size_t cap_bytes_ = 0;               // the most grow() takes the slots in use to (init's cap: the slots round it up)
+    int min_slots_ = 0;                  // a group's least slots in use (one ubatch may touch every expert of a layer)
     std::vector<uint32_t> usage_;
     uint64_t tick_ = 0;
     uint32_t call_ = 0;

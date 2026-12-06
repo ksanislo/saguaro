@@ -468,6 +468,8 @@ bool GlmMetal::Impl::init_experts(std::string& err) {
                    o.io_threads,
                    err))
         return false;
+    if (o.expert_budget > 0 && pool.bytes_in_use() > budget)   // (--expert-gb: the slots rounded up, per group, to their
+        pool.shrink(pool.bytes_in_use() - budget);              //  least - back down to it where the groups allow)
     // the learned profile when there is one, else the shipped one: the pool starts with their first experts
     for (const std::string& path : {o.expert_profile_save, o.expert_profile}) {
         if (path.empty() || !ranked.empty()) continue;

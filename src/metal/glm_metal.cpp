@@ -12,6 +12,8 @@
 
 #include "ggml-alloc.h"
 
+#include <sys/sysctl.h>
+
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -592,6 +594,7 @@ size_t GlmMetal::Impl::graph_size(int T) const {
 }
 
 bool GlmMetal::Impl::run_slice(const int32_t* tok, int T, std::vector<float>& logits, std::string& err, bool window) {
+    pressure_tick();   // (between graphs: no slot is being read)
     std::vector<float> emb;
     if (!embed(tok, T, emb, err)) return false;
     const size_t nodes = graph_size(T);
@@ -951,9 +954,48 @@ bool GlmMetal::snapshot_restore() {
 
 int64_t GlmMetal::snapshot_position() const { return p_->snap_pos; }
 
+namespace {
+double now_ms() {
+    return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+
+// macOS's memory pressure (kern.memorystatus_vm_pressure_level 1 / 2 / 4) as 0 normal, 1 warn, 2 critical, polled at
+// most every 500 ms; SAGUARO_METAL_PRESSURE=0 turns it off (QFN's Metal engine reads it the same way: window.cpp)
+int mem_pressure_level() {
+    static double t = -1e9;
+    static int lv = 0;
+    static const bool off = [] { const char* e = std::getenv("SAGUARO_METAL_PRESSURE"); return e && std::atoi(e) == 0; }();
+    if (off) return 0;
+    const double n = now_ms();
+    if (n - t < 500) return lv;
+    t = n;
+    int v = 1;
+    size_t len = sizeof v;
+    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &v, &len, nullptr, 0) != 0) v = 1;
+    lv = v >= 4 ? 2 : v >= 2 ? 1 : 0;
+    return lv;
+}
+}  // namespace
+
+void GlmMetal::Impl::pressure_tick() {
+    if (pool.all_resident() || o.pool_slots > 0) return;
+    const int lv = mem_pressure_level();
+    const double t = now_ms();
+    if (lv == 0 && press_was != 0) press_was = 0, press_t = t;   // (back to normal: grow_pool's 10 s start now)
+    if (lv == 0 || (t - press_t < 2000 && press_was == lv)) return;
+    const size_t got = pool.shrink(lv == 2 ? pool.bytes_in_use() / 2 : (size_t) 1.5e9);
+    press_t = t, press_was = lv;
+    st.pool_slots = pool.slots_total();
+    st.pool_bytes = pool.bytes();
+    if (got)
+        std::fprintf(stderr, "saguaro metal: macOS's memory pressure is %s - the expert pool gave back %.1f GB; it is "
+                             "%.1f GB now\n", lv == 2 ? "critical" : "warn", got / 1e9, pool.bytes() / 1e9);
+}
+
 size_t GlmMetal::grow_pool() {
     Impl& m = *p_;
     if (m.pool.all_resident() || m.o.pool_slots > 0) return 0;
+    if (m.press_was != 0 || (m.press_t > 0 && now_ms() - m.press_t < 10000)) return 0;   // (pressure: not yet)
     const char* hv = std::getenv("SAGUARO_GLM_RAM_HEADROOM_GB");
     const double head_gb = hv && *hv ? std::atof(hv) : 6.0;
     const size_t avail = free_memory(), head = (size_t) (head_gb * (double) (1ull << 30));

@@ -61,6 +61,8 @@ class Menu(unittest.TestCase):
         self.assertNotIn("ram_budget_gib", c["installer"])
         c = RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4}, resident_top=False), 19.3)
         self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")                          # (a model that must stream)
+        c = RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4, "learn": False}), 12)
+        self.assertNotIn("SAGUARO_METAL_EXPERT_PROFILE_SAVE", c["env"])                  # (Flash-Next: its shipped profile)
 
     def test_arg_env(self):
         c = RB.apply_to(self.cfg({"kind": "arg", "flag": "--resident-budget-gib", "held": 4}), 12)
@@ -69,6 +71,8 @@ class Menu(unittest.TestCase):
         self.assertNotIn("--resident-budget-gib", c["args"])
         c = RB.apply_to(self.cfg({"kind": "env", "name": "SAGUARO_GLM_RAM_GB", "held": 2}), 16)
         self.assertEqual(c["env"]["SAGUARO_GLM_RAM_GB"], "14")
+        c = RB.apply_to(self.cfg({"kind": "arg", "flag": "--expert-gb", "held": 4, "gb": True}), 12)
+        self.assertEqual(c["args"][-2:], ["--expert-gb", f"{8 * 2 ** 30 / 1e9:.1f}"])          # (GLM: GB)
 
     def test_refused(self):
         with self.assertRaises(ValueError):

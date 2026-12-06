@@ -146,6 +146,14 @@ PY_PACKAGES = list(S.PY_PACKAGES)                  # (pillow: pictures in format
 # menu keeps the sizes before
 CONTEXTS = [8192, 32768, 65536, 131072, 262144, 524288, 1048576]
 GLM_METAL_CONTEXTS = [8192, 32768, 65536, 131072]
+# "How much RAM can Saguaro use?" for GLM-5.3-Flash on a Mac: the streamed expert pool (--expert-gb, GB) = the answer less
+# what the process holds beside it - the dense weights (Maya-S v2 on an M2 Max 32 GB: 7.29 GB), the state (1.96 GB at
+# 32K) and about 1 GB of graphs; the most is the engine's own sizing (Metal's share less those and 6 GB)
+GLM_METAL_DENSE_GB = {"Maya-S24": 5.8}             # (other quants: Q6_K attention and shared experts, as Maya-S v2)
+GLM_METAL_DENSE_DEFAULT_GB = 7.3
+GLM_METAL_STATE_GB_32K = 1.96
+GLM_METAL_POOL_FLOOR_GB = 6.9   # (the least slots a ubatch needs: every expert of a layer group - Maya-S v2: 880 slots)
+GLM_METAL_SPEED = ((1.9, 0.0), (5.6, 0.0), (9.8, 0.0))   # (pool GiB, decode tok/s): Maya-S v2, M2 Max 32 GB, 32K
 DEFAULT_CONTEXT = 32768
 # KV streaming, on in every config (--kv-streaming on): the attention layers' latent cache lives in RAM and 32768
 # positions of each layer in VRAM (--kv-resident N, beside it, sets another window) - from a context above that (a
@@ -854,6 +862,12 @@ QWEN4_SHOWN = f"{QWEN4} ({Q.QFN_ENGINE})"
 QWEN4_TEMPLATE = ROOT / "tools" / "qwen4" / "chat_template.jinja"
 # (the setup's model question; "qfn" is a family of its own: maya_quants.family_of reads its configs by it)
 FAMILIES = ("glm", "deepseek", "minimax", "qfn", "qwen4", "hy4", "ling", "ik2", "ernie")
+# the model menu on a Mac of 64 GB or less (where the RAM question is asked): how each runs beside other apps, measured
+# on an M2 Max 32 GB beside an 8-12 GB app (GLM Maya-S v2 at its pool's floor, Flash-Next IQ3_S at 12 GB, Qwen4 UD-IQ3_XXS)
+MAC_SHARED_NOTE = {"qwen4": "runs well beside your apps: about 38 tokens/s in 12 GB",
+                   "ik2": "runs well beside your apps",
+                   "qfn": "slow beside other apps (about 8 tokens/s in 12 GB) - best on a Mac left to it",
+                   "glm": "slow beside other apps (about 2 tokens/s) - best on a Mac left to it"}
 FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": QFN_SHOWN, "qwen4": QWEN4_SHOWN,
                 "hy4": HY4_SHOWN,
                 "ling": LING_SHOWN,
@@ -1165,6 +1179,31 @@ def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_o
                                        "what does not fit is read from the SSD, a little slower. ./saguaro.sh --setup "
                                        "asks again."], opts, cs.index(dflt), a.yes)
     return cs[pick]
+
+
+def glm_metal_budget(a, quant: str, ctx: int, ram: float, old: dict):
+    """"How much RAM can Saguaro use?" for GLM-5.3-Flash on a Mac (ram_budget_step): (budget GiB or None at the top, the
+    menu kept in the config or None, the GiB held beside the pool)."""
+    dense = GLM_METAL_DENSE_GB.get(quant, GLM_METAL_DENSE_DEFAULT_GB)
+    state = GLM_METAL_STATE_GB_32K * ctx / 32768
+    held = (dense + state + 1.0) / 1.073741824
+    experts = max(MODELS.get(quant, {}).get("download_gb", 96.5) - dense, 0.0)
+    pool = min(experts, ram * 1.073741824 * QFN_METAL_SHARE - dense - state - 6.0)
+    top = held + max(pool, GLM_METAL_POOL_FLOOR_GB) / 1.073741824
+    floor = held + GLM_METAL_POOL_FLOOR_GB / 1.073741824
+    pts = GLM_METAL_SPEED
+
+    def speed(g):
+        if pool >= experts and g >= top - 0.05:
+            return "every expert in memory"
+        x = min(max(g - held, pts[0][0]), pts[-1][0])
+        for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+            if x <= x1:
+                return f"about {y0 + (y1 - y0) * (x - x0) / (x1 - x0):.0f} tokens/s, the rest read from the SSD"
+    budget = ram_budget_step(a, ram, floor, top, speed, Q.shown("glm", quant), old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--expert-gb", "held": round(held, 2), "gb": True}) \
+        if RB.asked(ram, top) or budget is not None else None
+    return (budget if budget is not None and budget < top - 0.05 else None), menu, held
 
 
 def ram_budget_fixed(a, ram_gib: float, need_gib: float, what: str, why: str) -> None:
@@ -2720,7 +2759,7 @@ def choose_family(a, prev: dict) -> str:
     metal = getattr(a, "backend", None) == "metal"
     if a.gguf_dir and prev and setup_family(prev) not in ("glm", None, ""):   # (a setup again of a QFN / other config:
         return setup_family(prev)                      #  --gguf-dir names that model's files, not GLM's)
-    if a.gguf_dir or a.draft or (metal and not a.model_dir):     # (Metal runs GLM only: no question)
+    if a.gguf_dir or a.draft:
         return "glm"
     if a.model_dir:                                    # (an EXL3 folder of GLM or MiniMax; else DeepSeek's files)
         return exl3_folder_family(a.model_dir) or "deepseek"
@@ -2730,7 +2769,9 @@ def choose_family(a, prev: dict) -> str:
         have = vram_and_ram(cards)
     except Exception:  # noqa: BLE001 - no GPU tools: no figure for this PC
         cards, have = [], None
-    fit = family_fit(cards, mem_gb()[0] if cards else 0.0, backend) if not metal else None
+    # (a Mac: no fit rule; one of 64 GB or less - the RAM question's - is offered Qwen4, which runs beside other apps)
+    fit = family_fit(cards, mem_gb()[0] if cards else 0.0, backend) if not metal else \
+        "qwen4" if mem_gb()[0] <= RB.ASK_RAM_MAX_GIB and Q4F.released() else None
     # P124o: the QFN row's reason line names the quant of it this PC would get (its largest that runs).
     qfn_q = qfn_recommended_quant(cards, mem_gb()[0], backend) if fit == "qfn" else None
     default = setup_family(prev) if prev else fit or "glm"
@@ -2776,6 +2817,8 @@ def choose_family(a, prev: dict) -> str:
         why = family_unavailable(f, backend)
         if why:
             rows[i] = (rows[i][0], "not on this PC's GPU yet", why + ". " + rows[i][2])
+        elif backend == "metal" and f in MAC_SHARED_NOTE and mem_gb()[0] <= RB.ASK_RAM_MAX_GIB:
+            rows[i] = (rows[i][0], MAC_SHARED_NOTE[f], rows[i][2])   # (a Mac the RAM question is asked on: beside apps)
     pick = choose("Model?", ["Which model to set up:"], rows, FAMILIES.index(default), a.yes)
     why = family_unavailable(FAMILIES[pick], backend)
     if why:
@@ -5089,7 +5132,8 @@ def glm_sampling(choice: tuple | None, quant: str) -> dict:
 
 
 def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vision: dict | None,
-                 choice: tuple | None = None, dflash: Path | None = None, gguf: Path | None = None) -> Path:
+                 choice: tuple | None = None, dflash: Path | None = None, gguf: Path | None = None,
+                 rb: tuple | None = None) -> Path:
     step(8, "the configuration and the start script")
     port = a.port or 8080
     metal = pc.get("backend") == "metal"
@@ -5112,6 +5156,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         cfg["args"] = ["--gguf", str(gguf), "--max-context", str(ctx),
                        "--expert-profile-save", str(pack / "expert-profile.bin")]
         cfg["backend"] = "metal"
+        if rb and rb[0] is not None:   # (glm_metal_budget: the pool what the RAM answer leaves)
+            cfg["args"] += ["--expert-gb", f"{(rb[0] - rb[2]) * 2 ** 30 / 1e9:.1f}"]
     if dflash is not None:                         # DFlash2 drafts instead of the MTP block (the engine loads no MTP)
         cfg["args"] += ["--dflash", str(dflash)]
     env = parse_env(a.env)
@@ -5218,6 +5264,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
     cfg["installer"] = {"models_dir": str(models), "quant": quant, "gguf": str(local) if local else None,
                         "gguf_dir": str(gguf_dir) if gguf_dir else None, "draft": "dflash2" if dflash else "mtp",
                         **({"model_dir": str(choice[1])} if choice and choice[0] == "exl3" else {}),
+                        **({"ram_budget_gib": rb[0]} if rb and rb[0] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb and rb[1] else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     if cfg_path.exists():                              # a setup again: the budget the user set stays (GLM's 8192 else)
         before = read_json(cfg_path)
@@ -7421,6 +7469,9 @@ def _set_up(a, prev: dict) -> Path | None:
     ctx = choose_context(a, prev_ctx, GLM_METAL_CONTEXTS if metal else CONTEXTS,
                          recommended=recommended_context(choice, pc))
     ok(f"context: {ctx} tokens")
+    rb = None
+    if metal and choice[0] == "download":   # (the pool streams from the SSD: what the answer leaves it, --expert-gb)
+        rb = glm_metal_budget(a, choice[1], ctx, mem_gb()[0], prev if prev.get("backend") == "metal" and inst.get("quant") == choice[1] else {})
     draft = choose_draft(a, pc, inst)
     ok("drafting: " + draft_note(a, pc, draft))
     llama = tools_step(a)                              # 3
@@ -7432,7 +7483,8 @@ def _set_up(a, prev: dict) -> Path | None:
     dflash = drafter_step(models) if draft == "dflash2" else None
     pack = metal_tokenizer_step(a, d, shards, quant) if metal else pack_step(a, d, shards, llama, quant)       # 6
     vision = vision_step(a, pc, meta, llama, d, quant, models)  # 7
-    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None)   # 8
+    cfg_path = write_config(a, pc, meta, pack, quant, ctx, models, vision, choice, dflash, shards[0] if metal else None,
+                            rb)   # 8
     if dflash is not None and metal:                   # (the speed calibration is CUDA's: on a Mac the choice is yours)
         ok("DFlash2 drafts on this Mac, not measured against the MTP block (both are exact): "
            f"{ME} --setup --draft mtp goes back")
@@ -11412,6 +11464,37 @@ def qfn_metal_streams(quant: str, ram_gb: float) -> bool:
     return QFN_METAL_GPU_FILE_GB[quant] + QFN_METAL_OVERHEAD_GB > ram_gb * QFN_METAL_SHARE
 
 
+# The RAM question's lines for Qwen3.8-Flash-Next on a Mac: (arena GiB, decode tok/s) measured on an M2 Max 32 GB, GSQ-RCO
+# IQ3_S at 32K beside an 8 GB app (12 / 16 / 18.4 GB budgets), between the points; a Mac that holds it all: not measured
+QFN_METAL_SPEED = ((5.5, 8.0), (9.5, 11.0), (11.9, 12.5))
+QFN_METAL_ARENA_FLOOR_GB = 4.0                     # (as qfn_metal_arena_gb: under it the engine sizes its own)
+
+
+def qfn_metal_speed(arena_gib: float, resident: bool) -> str:
+    """The RAM menu's words for a Flash-Next Mac budget: the measured speed at that arena, or resident."""
+    if resident:
+        return "the whole model in memory"
+    pts = QFN_METAL_SPEED
+    x = min(max(arena_gib, pts[0][0]), pts[-1][0])
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            return f"about {y0 + (y1 - y0) * (x - x0) / (x1 - x0):.0f} tokens/s, the rest read from the SSD"
+
+
+def qfn_metal_budget(a, quant: str, ram: float, stream: bool, old: dict):
+    """"How much RAM can Saguaro use?" for Flash-Next on a Mac (ram_budget_step): (budget GiB or None at the top, the
+    menu kept in the config or None). Less than all it holds streams the experts into an arena of the rest."""
+    held = QFN_METAL_HELD_GB[quant] / 1.073741824
+    top = held + (qfn_metal_arena_gb(quant, ram) or QFN_METAL_ARENA_FLOOR_GB) / 1.073741824 if stream else \
+        (QFN_METAL_GPU_FILE_GB[quant] + QFN_METAL_OVERHEAD_GB) / 1.073741824
+    floor = held + QFN_METAL_ARENA_FLOOR_GB / 1.073741824
+    speed = lambda g: qfn_metal_speed(g - held, g >= top - 0.05 and not stream)   # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, Q.QFN_QUANTS[quant], old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "metal_arena", "held": round(held, 2), "learn": False},
+                   resident_top=not stream) if RB.asked(ram, top) or budget is not None else None
+    return (budget if budget is not None and budget < top - 0.05 else None), menu
+
+
 def qfn_metal_ple_shard(files: list) -> Path:
     """The shard that holds the n-gram table (per_layer_token_embd)."""
     sys.path.insert(0, str(ROOT / "engines" / "qfn" / "metal" / "tools"))
@@ -11449,9 +11532,16 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     quant = want
     m = qfn_entry(quant)
     stream = qfn_metal_streams(quant, ram)
+    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
+    old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
+    budget, rb_menu = qfn_metal_budget(a, quant, ram, stream, old)
+    stream = stream or budget is not None
     ok(f"model: {Q.shown('qfn', quant, m['download_gb'])} - Qwen's Qwen3.8-Flash-Next (Qwen Community License 1.0: "
        "LICENSE.qwen-community-1.0) on saguaro-qfn (Metal)")
-    if stream:
+    if budget is not None:
+        ok(f"memory: {RB.shown(budget)} for Saguaro - the experts stream from the SSD (the most-used stay in an arena); "
+           "the model's files must be on the internal SSD")
+    elif stream:
         ok(f"the GPU's file ({QFN_METAL_GPU_FILE_GB[quant]:.0f} GB) and {QFN_METAL_OVERHEAD_GB:.0f} GB beside it do "
            f"not fit Metal's share of this Mac's {ram:.0f} GB: the experts stream from the SSD (the most-used stay in "
            "an arena); the model's files must be on the internal SSD")
@@ -11511,8 +11601,6 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
                 ok(f"the experts' streaming copy: {out.name}")
     step(7, "the configuration and the start script")   # 7
     port = a.port or 8080
-    cfg_path = CN.locate(ROOT, f"{Q.config_stem('qfn', quant)}-metal")
-    old = read_json(cfg_path) or (prev if is_qfn_config(prev or {}) else {})
     var = install_state(d, old)
     (var / "sessions").mkdir(parents=True, exist_ok=True)
     profile = var / "expert-profile.bin"
@@ -11528,10 +11616,16 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
         args += ["--suffix-draft", "0"]
     args += ["--max-context", str(ctx), "--mmap-experts", "--session-dir", str(var / "sessions")]
     arena = qfn_metal_arena_gb(quant, ram) if stream else None
+    old_env = dict(old.get("env") or {})
+    if budget is not None or (old.get("installer") or {}).get("ram_budget_gib") is not None:
+        for k in ("SAGUARO_METAL_STREAM", "SAGUARO_METAL_ARENA_GB"):   # (the RAM answer sets these, not the old env)
+            old_env.pop(k, None)
+    if budget is not None:
+        arena = round((budget - rb_menu["recipe"]["held"]) * 1.073741824, 1)
     env = merge_env({"SAGUARO_METAL_STREAM": "1" if stream else "0"},
                     {"SAGUARO_METAL_ARENA_GB": str(arena)} if arena else {},
-                    old.get("env"), parse_env(a.env))    # (a setup again keeps the env before - an arena set by hand
-                                                         #  too; --env KEY= drops a key from it)
+                    old_env, parse_env(a.env))    # (a setup again keeps the env before - an arena set by hand
+                                                  #  too; --env KEY= drops a key from it)
     if arena:
         ok(f"expert arena: {env.get('SAGUARO_METAL_ARENA_GB')} GB of the unified memory for the most-used experts "
            f"(SAGUARO_METAL_ARENA_GB in the config's env; more is faster while macOS does not swap)")
@@ -11551,7 +11645,10 @@ def set_up_qfn_metal(a, prev: dict, pc: dict) -> Path | None:
     if a.api_key:
         cfg["api_key"] = a.api_key
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst2, "quant": Q.QFN_QUANTS[quant], "models_dir": str(models), "model_dir": str(d),
+    cfg["installer"] = {**inst2, "quant": Q.QFN_QUANTS[quant],
+                        **({"ram_budget_gib": budget} if budget is not None else {}),
+                        **({"ram_budget_menu": rb_menu} if rb_menu else {}),
+                        "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")

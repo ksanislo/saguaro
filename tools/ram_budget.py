@@ -57,8 +57,10 @@ def label(gib: float, speed: str, rec: bool, top: bool, least: bool) -> str:
 # same lines and applies a pick with the recipe, at the model's next load. The recipe, one of:
 #   {"kind": "metal_arena", "held": GiB}   Qwen4 on a Mac: below the top the experts stream, the arena = the pick less
 #                                          `held` (SAGUARO_METAL_STREAM=1, SAGUARO_METAL_ARENA_GB in GB); the top
-#                                          resident ("resident_top") or the largest arena
-#   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top)
+#                                          resident ("resident_top") or the largest arena; "learn": False keeps
+#                                          the expert profile as it is (Flash-Next: its shipped one)
+#   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top);
+#                                             "gb": True writes it in GB (GLM on a Mac: --expert-gb)
 #   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top)
 def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False) -> dict:
     """What installer["ram_budget_menu"] keeps: the amounts, their lines (as the setup showed them), the recommended
@@ -93,7 +95,7 @@ def apply_to(cfg: dict, gib: float) -> dict:
         else:   # (streamed: the arena learns this Mac's routing into the config's expert profile, as the setup writes it)
             env["SAGUARO_METAL_STREAM"] = "1"
             env["SAGUARO_METAL_ARENA_GB"] = f"{(pick - held) * 2 ** 30 / 1e9:.1f}"
-            if "--expert-profile" in args[:-1]:
+            if r.get("learn", True) and "--expert-profile" in args[:-1]:
                 env["SAGUARO_METAL_EXPERT_PROFILE_SAVE"] = args[args.index("--expert-profile") + 1]
     elif r["kind"] == "arg":
         f = r["flag"]
@@ -101,7 +103,7 @@ def apply_to(cfg: dict, gib: float) -> dict:
             i = args.index(f)
             del args[i:i + 2]
         if not top:
-            args += [f, f"{pick - held:g}"]
+            args += [f, f"{(pick - held) * 2 ** 30 / 1e9:.1f}" if r.get("gb") else f"{pick - held:g}"]
         cfg["args"] = args
     elif r["kind"] == "env":
         if top:

@@ -2850,7 +2850,8 @@ class MacContextG13(unittest.TestCase):
         seen = []
 
         def pick(q, intro, opts, idx, yes, *x):
-            seen.extend(opts)
+            if q == "Context?":                             # (not the RAM question a 32 GB Mac is asked too)
+                seen.extend(opts)
             return idx
         with patch.object(maya, "choose", side_effect=pick):
             with tempfile.TemporaryDirectory() as t:
@@ -2874,6 +2875,40 @@ class MacContextG13(unittest.TestCase):
         else:
             self.assertNotIn("--rope-scaling", a)    # (today: within the trained context - plain rotation, all
         self.assertNotIn("SAGUARO_YARN_ELASTIC", cfg["env"])   #  the Metal window reads; the re-rotation exits 86)
+
+
+class MacRamBudget(MacContextG13):
+    """"How much RAM can Saguaro use?" for Flash-Next on a Mac (qfn_metal_budget): the answer is the streamed arena
+    plus what the process holds beside it, kept in the config with the menu the web page offers."""
+
+    def test_a_32gb_mac_asked(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), ram_budget_gib=12)
+        inst = cfg["installer"]
+        self.assertEqual(inst["ram_budget_gib"], 12)
+        held = inst["ram_budget_menu"]["recipe"]["held"]
+        self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+        self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], str(round((12 - held) * 1.073741824, 1)))
+        self.assertEqual(inst["ram_budget_menu"]["choices"][-1], inst["ram_budget_menu"]["top"])
+        self.assertFalse(inst["ram_budget_menu"]["resident_top"])        # (it streams at every amount here)
+        self.assertFalse(inst["ram_budget_menu"]["recipe"]["learn"])     # (its shipped expert profile stays)
+
+    def test_the_top_is_the_old_arena(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t))                                    # (yes: the recommended 12 GB)
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 12)
+        with tempfile.TemporaryDirectory() as t:
+            top = maya.QFN_METAL_HELD_GB["gsq-iq3_s"] / 1.073741824 + maya.qfn_metal_arena_gb("gsq-iq3_s", 32.0) / 1.073741824
+            cfg = self.setup(Path(t), ram_budget_gib=40)                 # (lowered to the top: the arena as before)
+        self.assertNotIn("ram_budget_gib", cfg["installer"])
+        self.assertAlmostEqual(cfg["installer"]["ram_budget_menu"]["top"], top, places=6)
+        self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], str(maya.qfn_metal_arena_gb("gsq-iq3_s", 32.0)))
+
+    def test_a_big_mac_not_asked(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), _mem=(192.0, 180.0))
+        self.assertNotIn("ram_budget_menu", cfg["installer"])
+        self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0")
 
 
 class AnswersAtOnceC18(SetupFlow):

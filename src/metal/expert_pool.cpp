@@ -165,8 +165,45 @@ void ExpertPool::pin_slots(Group& g, int from, int to) {
         const uintptr_t a = (uintptr_t) g.t[w]->data + (size_t) from * g.ebytes[w];
         const uintptr_t b = (uintptr_t) g.t[w]->data + (size_t) to * g.ebytes[w];
         const uintptr_t a0 = a / pg * pg, b1 = (b + pg - 1) / pg * pg;
+        madvise((void*) a0, b1 - a0, MADV_FREE_REUSE);   // (slots shrink() gave back: their pages in use again)
         host_pin((void*) a0, b1 - a0);
     }
+}
+
+void ExpertPool::unpin_slots(Group& g, int from, int to) {
+    for (int w = 0; w < 3 && to > from; ++w) {   // the whole pages inside the slots' bytes (a shared edge page stays)
+        const size_t pg = (size_t) getpagesize();
+        const uintptr_t a = (uintptr_t) g.t[w]->data + (size_t) from * g.ebytes[w];
+        const uintptr_t b = (uintptr_t) g.t[w]->data + (size_t) to * g.ebytes[w];
+        const uintptr_t a1 = (a + pg - 1) / pg * pg, b0 = b / pg * pg;
+        if (b0 <= a1) continue;
+        munlock((void*) a1, b0 - a1);
+        madvise((void*) a1, b0 - a1, MADV_FREE_REUSABLE);
+    }
+}
+
+size_t ExpertPool::shrink(size_t bytes) {
+    size_t above = 0;   // the bytes in use over each group's floor
+    for (const auto& g : groups_)
+        above += (size_t) std::max(0, g.active - min_slots_) * (g.ebytes[0] + g.ebytes[1] + g.ebytes[2]);
+    if (all_resident_ || above == 0 || bytes == 0) return 0;   // (all resident: every expert's slot is fixed)
+    const double f = std::min(1.0, (double) bytes / (double) above);
+    size_t given = 0;
+    for (auto& g : groups_) {
+        const int drop = (int) (f * std::max(0, g.active - min_slots_) + 0.5);
+        if (drop <= 0) continue;
+        const int to = g.active - drop;
+        for (int s = to; s < g.active; ++s)
+            if (const int o = g.owner[(size_t) s]; o >= 0) {
+                layers_[(size_t) (o / n_expert_)].slot_of[(size_t) (o % n_expert_)] = -1;
+                g.owner[(size_t) s] = -1;
+            }
+        unpin_slots(g, to, g.active);
+        g.active = to;
+        given += (size_t) drop * (g.ebytes[0] + g.ebytes[1] + g.ebytes[2]);
+    }
+    bytes_ = bytes_in_use();
+    return given;
 }
 
 size_t ExpertPool::bytes_in_use() const {
@@ -182,12 +219,13 @@ size_t ExpertPool::bytes_cap() const {
 }
 
 size_t ExpertPool::grow(size_t bytes) {
-    const size_t room = bytes_cap() - bytes_in_use();
+    const size_t top = std::min(bytes_cap(), cap_bytes_), used = bytes_in_use();
+    const size_t room = top > used ? top - used : 0;
     if (room == 0 || bytes == 0) return 0;
     const double f = std::min(1.0, (double) bytes / (double) room);   // every group the same share of its room
     size_t taken = 0;
     for (auto& g : groups_) {
-        const int add = (int) (f * (g.n_slots - g.active));
+        const int add = (int) (f * (g.n_slots - g.active) * (double) room / (double) (bytes_cap() - used));
         pin_slots(g, g.active, g.active + add);
         g.active += add;
         taken += (size_t) add * (g.ebytes[0] + g.ebytes[1] + g.ebytes[2]);
@@ -206,6 +244,8 @@ bool ExpertPool::init(const std::vector<std::vector<ExpertMatrix>>& layers, int 
                       std::string& err) {
     cap = std::max(cap, budget);
     n_expert_ = n_expert;
+    min_slots_ = min_slots;
+    cap_bytes_ = cap;
     usage_.assign(layers.size() * (size_t) n_expert, 0);
     layers_.assign(layers.size(), Layer{});
     std::vector<int> group_layers;   // layers per group
