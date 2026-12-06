@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.4 (unreleased)
 
+- **Inkling 2: a RAM cap (`SAGUARO_IK2_RAM_GB`, off by default).** The experts no GPU holds stay in RAM up to the cap (the hottest first); the rest are read from the model files when a token picks them. The setup's RAM question sets it on NVIDIA Linux when more than 8 GB of experts sit outside VRAM.
 - **"How much RAM can Saguaro use?" on NVIDIA and AMD too.** Where the RAM is small next to the model, the setup asks in plain words and maps the answer to each engine's own setting (Qwen3.8-Flash-Next and Qwen4: the RAM tier; GLM: its RAM tier; Ling: its RAM cap); a big-RAM machine is not asked and runs as before. `--ram-budget-gib N` answers it for scripts.
 - **Fixed: a Mac never got the model menu** - every Mac set up GLM-5.3-Flash, so `--yes` on a 32 GB Mac took a 96 GB model. A Mac now gets the menu; with 64 GB or less it defaults to Qwen4-35B-A3B, and each row says how it runs beside other apps (Qwen4 about 38 tokens/s in 12 GB; Flash-Next and GLM slow beside other apps - best on a Mac left to them).
 - **Mac: Flash-Next and GLM take the RAM budget too.** GLM's expert pool honours `--expert-gb` exactly (it could overshoot: 8.7 GB asked gave 11.6) and gives memory back when macOS reports pressure, as Qwen4's arena does.
