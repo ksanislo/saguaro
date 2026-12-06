@@ -373,6 +373,10 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
+  # SAGUARO_DS4_READER_PIN's rule: which CPUs a GPU's prompt-path readers pin to - its NUMA node's physical cores
+  # (src/ds4/ds4_reader_pin.hpp; no GPU, no CUDA - as the lines above)
+  add_executable(ds4_reader_pin_test tests/ds4_reader_pin_test.cpp)
+  add_test(NAME ds4_reader_pin_test COMMAND ds4_reader_pin_test)
   # a verify window's shared-expert stream rule (DS4_STREAM_SHARED, off by default): tokens per expert, the threshold
   # prefix and its slot cap, the counter's histogram - the header lane_take_win uses, no GPU, no engine
   add_executable(ds4_win_shared_test tests/ds4_win_shared_test.cpp)
