@@ -143,7 +143,11 @@ bool attn_flash_available();
 /// AMD, RDNA 3 / 3.5 / 4 (ik2_rdna.inc): the prompt's routed experts of a layer in three launches from their blocks.
 /// Rows: a token's pick each, grouped by expert in expert order; tiles: int4 {expert, first row, rows <= 32, 0} over
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
-/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
+/// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0; or gate and up of one type and down of
+/// its own among those and IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M with one of the IQ types there - SAGUARO_IK2_RDNA_IQ=0: not
+/// these) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
+/// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
+constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,

@@ -2922,6 +2922,21 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
     return s7 | (p & 1) << 7;
 #endif
 }
+// IQ2_XXS / IQ2_XS grids: ggml's tables too (8 values a uint64)
+__host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) {
+#ifdef __CUDA_ARCH__
+    return __ldg(ik2_iq::dev::iq2xxs_grid + i);
+#else
+    return ik2_iq::host::iq2xxs_grid[i];
+#endif
+}
+__host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) {
+#ifdef __CUDA_ARCH__
+    return __ldg(ik2_iq::dev::iq2xs_grid + i);
+#else
+    return ik2_iq::host::iq2xs_grid[i];
+#endif
+}
 
 // MXFP4: a block's scale, half of 2^(e - 127) (the codes below are twice their values; e < 2: the two denormals)
 __host__ __device__ __forceinline__ float e8m0_half(uint8_t e) {
@@ -3147,6 +3162,27 @@ __device__ __forceinline__ float q8_blk1_dot(const uint32_t* p, float d1, float4
                  dot_u32_f4(__ldg(p + 15), g6) + dot_u32_f4(__ldg(p + 16), g7));
 }
 
+
+// four bytes as a uint32 from any address (the odd block sizes, 18 / 66 / 74 / 82 / 110, put rows at any alignment)
+__device__ __forceinline__ uint32_t ld4u(const uint8_t* p) {
+#ifdef MAYA_USE_HIP   // (AMD: one load at any address - gfx10 on read a word wherever it lies; the same bytes)
+    uint32_t v;
+    __builtin_memcpy(&v, p, 4);
+    return v;
+#endif
+    if (((uintptr_t) p & 3) == 0) return __ldg((const uint32_t*) p);
+    return (uint32_t) __ldg(p) | ((uint32_t) __ldg(p + 1) << 8) | ((uint32_t) __ldg(p + 2) << 16) |
+           ((uint32_t) __ldg(p + 3) << 24);
+}
+// two bytes as a uint32 (a block's FP16 scale, a 16-bit field)
+__device__ __forceinline__ uint32_t ld2u(const uint8_t* p) {
+#ifdef MAYA_USE_HIP
+    uint16_t v;
+    __builtin_memcpy(&v, p, 2);
+    return v;
+#endif
+    return (uint32_t) p[0] | ((uint32_t) p[1] << 8);
+}
 
 // ---- IQ3_XXS / IQ4_XS: one 32-value sub-block against 32 inputs (xv: 8 float4, the padded xs of that sub-block)
 
