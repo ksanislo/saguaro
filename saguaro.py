@@ -11018,6 +11018,7 @@ def qwen4_engine_path(m: str, files: list, exe: Path | None = None) -> dict:
 
 
 QWEN4_VISION_GPU_TOKENS = 1024
+QWEN4_VISION_MIN_TOKENS = 64   # (Qwen4's processor: shortest_edge 65536 pixels = 64 tokens; mtmd's Qwen-VL default is 8)
 
 
 def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None) -> Path | None:
@@ -11152,7 +11153,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if vexe is not None and mmproj is not None:
         # (no_pad_resize: Qwen4's pictures stretched to the smart_resize size, as the HF processor does)
         cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION,
-                   "no_pad_resize": True}
+                   "no_pad_resize": True, "min_tokens": QWEN4_VISION_MIN_TOKENS}
         if par < 2 and (hip or len(cards) > 1):
             warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
                  "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
@@ -11304,7 +11305,7 @@ def qwen4_mac_vision_block(vexe: Path, mmproj: Path, files: list) -> dict:
     """The Mac config's "vision" entry: vision-qfn resident on the GPU (Metal) with the mmproj, the first shard for its
     vocabulary; up to 1024 picture tokens (a 2048 x 2048 warm-up held 1.15 GB on an M2 Max, Q4F.METAL_VISION_GIB)."""
     return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
-            "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True}
+            "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True, "min_tokens": QWEN4_VISION_MIN_TOKENS}
 
 
 def qwen4_mac_pictures(a, pc: dict, meta: dict, llama: Path, d: Path, m: str) -> tuple:
