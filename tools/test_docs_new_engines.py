@@ -11,6 +11,7 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
+import saguaro  # noqa: E402
 import maya_quants as Q  # noqa: E402
 import hy4_fit as HY4F  # noqa: E402
 import ik2_fit as IK2F  # noqa: E402
@@ -63,11 +64,13 @@ class Docs(unittest.TestCase):
         self.assertIn("nvidia-smi -lgc 1590,1590", PAGES["docs/HY4-FLASH.md"])
 
     def test_inkling_on_amd_is_said_alike_everywhere(self):
-        """SETUP, MODELS, the setup's --help, the web catalog and AMD_SAGUARO.md say what the setup does (the 9070 XT
+        """SETUP, MODELS, the setup's --help and AMD_SAGUARO.md say what the setup does (the 9070 XT
         box, 2026-11-22): Inkling 2 Mini runs on NVIDIA and on one AMD RDNA 3 / 4 GPU of 12 GB+ (the offload path),
         and is
         recommended there; the RX 9070 XT speeds quoted are ik2_fit's. The redesigned README states no requirement of
-        its own - it calls NVIDIA and AMD equals and links the two pages - so it is checked that way."""
+        its own - it calls NVIDIA and AMD equals and links the two pages - so it is checked that way.  (The saguaro.py
+        source reads are gone - the source-text sweep: --help's description is saguaro.__doc__ itself; the
+        --model-dir help's {IK2_SHOWN} template and model_pull.py's phrase have no cheap seam.)"""
         flat = lambda t: " ".join(t.split())   # noqa: E731
         readme, setup = flat(PAGES["README.md"]), flat(PAGES["docs/SETUP.md"])
         models = flat(PAGES["docs/MODELS.md"])
@@ -83,13 +86,7 @@ class Docs(unittest.TestCase):
         self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", setup)
         self.assertIn("16-23 GB AMD RDNA 3 / 4 GPU", setup)
         self.assertNotIn("(20-40 minutes plus the download)", readme)
-        src = (ROOT / "saguaro.py").read_text(encoding="utf-8")
-        head = flat(src[:src.index(chr(34) * 3, src.index(chr(34) * 3) + 3)])
-        self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", head)
-        md = flat(src[src.index('ap.add_argument("--model-dir"'):][:900])
-        self.assertIn("{IK2_SHOWN}", md)
-        pull = flat((ROOT / "serve" / "model_pull.py").read_text(encoding="utf-8"))
-        self.assertNotIn("that holds every expert", pull)
+        self.assertIn("one AMD RDNA 3 / 4 GPU of 12 GB or more", flat(saguaro.__doc__))
         ik2 = flat(PAGES["docs/INKLING2-MINI.md"])
         for dec, read in IK2F.MEASURED_AMD.values():
             self.assertIn(f"about {dec} tok/s", ik2)
@@ -117,7 +114,9 @@ class Docs(unittest.TestCase):
                     self.assertTrue((base / target).exists(), f"{name}: {target}")
 
     def test_no_upstream_program_names(self):
-        """saguaro-hy4 / saguaro-ik2 everywhere a user reads; upstream's names only where the lineage is told."""
+        """saguaro-hy4 / saguaro-ik2 everywhere a user reads; upstream's names only where the lineage is told.
+        (The loop that read saguaro.py and the four serve/tools .py sources for these names is gone - the
+        source-text sweep: no function-call replacement for a whole-file absence check.)"""
         for name, text in PAGES.items():
             self.assertNotIn("maya-hy4", text.replace("maya-hy4-flash-maya-s.json", ""), name)
             self.assertNotIn("maya-ik2", text, name)
@@ -125,10 +124,6 @@ class Docs(unittest.TestCase):
             text = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotIn("maya-vision", text, name)
             self.assertLessEqual(text.count("maya-ik2"), 1, name)           # (INKLING2.md: "upstream's maya-ik2")
-        for src in ("saguaro.py", "serve/models.py", "serve/model_pull.py", "tools/hy4_fit.py", "tools/ik2_fit.py"):
-            text = (ROOT / src).read_text(encoding="utf-8")
-            self.assertNotIn("maya-ik2", text, src)
-            self.assertNotIn("build/maya-hy4", text, src)
 
 
 if __name__ == "__main__":

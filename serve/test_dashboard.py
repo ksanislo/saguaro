@@ -523,7 +523,6 @@ class QfnContext(unittest.TestCase):
 
 
 QFN_CPP = (ROOT / "engines" / "qfn" / "src" / "program" / "generate.cpp").read_text(encoding="utf-8")
-QFN_GEN = (ROOT / "serve" / "qfn_engine.py").read_text(encoding="utf-8")
 QFN_KBT, QFN_CTX = 12672, 1048576         # a QFN Q8 position's bytes (12 QSA layers x 1056 B), its 1M context
 
 # saguaro-qfn's lines as T6a left them printing (the INFO main line, the engine_kind line, the solo-decode STAT, the
@@ -586,10 +585,6 @@ class QfnStatsToMonitor(unittest.TestCase):
         self.assertNotIn("disk_gb=0.0 \"", QFN_CPP)
         self.assertIn('"INFO engine_kind=qfn experts=%lld vram_slots=%lld vram_gb=%.1f ram_slots=%lld ram_gb=%.1f\\n"',
                       QFN_CPP)
-        for src in (QFN_GEN,):
-            self.assertIn('self.info["context_ram"] = ram', src)
-            self.assertIn('self.info["slot_memory"] = cards', src)
-            self.assertIn('self.info["sessions"]', src)
 
     def test_driver_reads_them_into_the_engines_facts(self):
         eng = self.driver([QFN_INFO, QFN_KIND, QFN_HMEM, QFN_KMEM, QFN_STAT, QFN_SESS, QFN_SAVE])
@@ -945,12 +940,6 @@ class Offline(unittest.TestCase):
         self.assertTrue((self.WEB / "fonts" / "OFL.txt").is_file())
         index = (self.WEB.parent / "web" / "index.html").read_text(encoding="utf-8")
         self.assertNotIn("fonts.googleapis", index)
-
-    def test_about_shows_only_saguaros_version(self):
-        # the engine's own version is no longer printed to users (About > Version); Saguaro's own stays
-        about = (self.WEB / "settings.js").read_text(encoding="utf-8")
-        self.assertIn("Saguaro v${ver}", about)
-        self.assertNotIn("engine ${eng.version}", about)
 
     def test_the_index_favicon_version_is_the_placeholder(self):
         # the favicon's cache-bust version comes from VERSION at serve time: the file carries the placeholder, not a hard-coded one
@@ -1348,12 +1337,6 @@ console.log(JSON.stringify({log, id: r.id, root: r.root, models: r.models}));"""
         self.assertEqual((got["id"], got["root"]), ("glm-5.3-flash", "/"))
         self.assertEqual([(m["model"], m["state"]) for m in got["models"]],
                          [("deepseek-v4.1-flash", "starting"), ("glm-5.3-flash", "ready")])
-        # and the page itself never sends a model-routed /v1/* request on the Models view: the only v1/* left in the
-        # page are a chat send and a stream (user actions), and the Models page reads llama-swap's /running instead.
-        for name in ("models.js", "server.js"):
-            src = (ROOT / "serve" / "web" / name).read_text(encoding="utf-8")
-            self.assertNotIn("fetch(`${root}v1/models`", src, name)  # (the W1 warm-up that woke the model is gone)
-            self.assertNotIn("v1/models`", src, name)                # (nothing in the page fetches the model list)
 
     def test_the_models_page_shows_not_loaded_when_running_refuses(self):
         # W1: the old ask was a /v1/models that a refusing supervisor answered with an error line ("The model list did
@@ -1369,8 +1352,6 @@ const r = await sv.loadSwapModels();
 console.log(JSON.stringify({log, r}));""")
         self.assertEqual(got["log"], ["/running"])                  # (the loads-nothing probe; never a /v1/* ask)
         self.assertIsNone(got["r"])                                 # (no gate / refused: the page's unloaded branch)
-        page = (ROOT / "serve" / "web" / "models.js").read_text(encoding="utf-8")
-        self.assertIn("Model not loaded - it starts when you send a message", page)   # (the sentence, not an error)
 
     def test_a_resumed_answer_waits_out_the_closed_gate(self):
         # P125n: an answer cut off by a reload - or one whose stream died when llama-swap unloaded the model - took

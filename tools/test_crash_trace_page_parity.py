@@ -160,43 +160,61 @@ class CrashPageRouting(unittest.TestCase):
         self.assertEqual(kind({"exe": "build/saguaro-qwen4-metal", "arch": "qwen4exp"}), "batch")
 
     def test_the_line_driver_raises_the_start_failure_with_the_fields(self):
-        s = text("serve/server.py")
-        self.assertIn("class EngineStartFailed(RuntimeError):", s)
-        self.assertIn("self.exit_code = exit_code", s)
-        self.assertIn("self.lines = list(lines or [])", s)
-        # StrataEngine's before-READY death: the process's exit code and the log's last lines go on the exception
-        self.assertIn("raise EngineStartFailed(", s)
-        self.assertIn("exit_code=code, lines=lines", s)
-        self.assertIn("def engine_log_tail(", s)
+        """EngineStartFailed - what serve/server.py raises when the line engine dies before READY - carries the
+        crash page's two fields.  (The serve/server.py source-text pins this replaced are gone - the source-text
+        sweep: StrataEngine's own raise is covered off a real process by serve/test_load_crash.py.)"""
+        try:
+            sys.path.insert(0, str(ROOT))
+            from serve.server import EngineStartFailed, engine_log_tail
+        except ImportError as e:                     # (the driver's own deps: the house venv has them)
+            self.skipTest(f"serve.server is not importable here: {e}")
+        err = EngineStartFailed("the engine exited before it was ready", exit_code=43, lines=["a", "b"])
+        self.assertEqual((err.exit_code, err.lines), (43, ["a", "b"]))
+        bare = EngineStartFailed("the engine exited before it was ready")
+        self.assertIsNone(bare.exit_code)            # (None only when the process would not report one)
+        self.assertEqual(bare.lines, [])             # (list(lines or []))
+        self.assertTrue(callable(engine_log_tail))
 
     def test_the_batch_driver_attaches_the_fields_to_engine_died(self):
-        # the batch driver the shared server runs
-        for rel in ("serve/qfn_engine.py",):
-            with self.subTest(driver=rel):
-                s = text(rel)
-                self.assertIn("def start_log_tail_lines(", s)
-                self.assertIn("err.exit_code = self.proc.returncode", s)
-                self.assertIn("err.lines = start_log_tail_lines(log, log_start)", s)
+        """The batch driver's log-tail helper - what serve/qfn_engine.py attaches to EngineDied as .lines - reads
+        the engine's last lines off the log.  (The source-text pins this replaced are gone - the source-text
+        sweep: the fields' consumer side is serve/test_load_crash.py's EngineDied page test.)"""
+        try:
+            sys.path.insert(0, str(ROOT))
+            from serve.qfn_engine import start_log_tail_lines
+        except ImportError as e:
+            self.skipTest(f"serve.qfn_engine is not importable here: {e}")
+        self.assertEqual(start_log_tail_lines(None, 0), [])
+        scratch = ROOT / "scratch"
+        scratch.mkdir(exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=scratch) as d:
+            log = Path(d) / "engine.log"
+            log.write_text("old line\nengine line one\nengine line two\n", encoding="utf-8")
+            self.assertEqual(start_log_tail_lines(str(log), 0),
+                             ["old line", "engine line one", "engine line two"])
 
     def test_the_standing_page_reads_the_fields_and_draws_the_crash(self):
-        s = text("serve/server.py")
-        # LoadState.fail reads them off the exception (either driver's)
-        self.assertIn('getattr(error, "exit_code", None)', s)
-        self.assertIn('getattr(error, "lines", None)', s)
-        # /health of a failed load: the crash, the code in words, the lines, and the way out
-        self.assertIn('out["crashed"] = True', s)
-        self.assertIn('out["exit_code"] = self.exit_code', s)
-        self.assertIn("engine_exit_words(self.exit_code)", s)
-        self.assertIn('out["lines"] = self.crash_lines', s)
-        self.assertIn('out["again"] = Path(self.config_path).name', s)
-        self.assertIn('path == "/api/load-again"', s)
-        # and the page's crash view: the code, the scrollable lines, the two buttons
-        js = text("serve/web/starting.js")
-        self.assertIn("h.crashed", js)
-        self.assertIn("h.exit_code", js)
-        self.assertIn("h.lines", js)
-        self.assertIn("h.again", js)
-        self.assertIn("api/load-again", js)
+        """LoadState.fail reads the two fields off either driver's exception and says crash.  (The /health and
+        load-again source pins and the starting.js pins this replaced are gone - the source-text sweep:
+        serve/test_load_crash.py covers them over HTTP, through POST /api/load-again and on Node.)"""
+        try:
+            sys.path.insert(0, str(ROOT))
+            from serve.server import EngineDied, EngineStartFailed, LoadState
+        except ImportError as e:
+            self.skipTest(f"serve.server is not importable here: {e}")
+        state = LoadState("glm-5.3-flash")
+        state.fail(EngineStartFailed("the engine exited before it was ready", exit_code=43,
+                                     lines=["saguaro fake: FATAL: could not allocate 61 GB"]))
+        self.assertEqual((state.exit_code, state.crash_lines, state.crashed),
+                         (43, ["saguaro fake: FATAL: could not allocate 61 GB"], True))
+        died = EngineDied("the engine exited before it was ready")     # (the batch driver attaches them itself)
+        died.exit_code, died.lines = -11, ["Segmentation fault"]
+        other = LoadState("qwen3.8-flash-next")
+        other.fail(died)
+        self.assertEqual((other.exit_code, other.crash_lines, other.crashed), (-11, ["Segmentation fault"], True))
+        plain = LoadState("glm-5.3-flash")
+        plain.fail(RuntimeError("the config is wrong"))                # (a config error: no engine died)
+        self.assertFalse(plain.crashed)
 
 
 if __name__ == "__main__":
