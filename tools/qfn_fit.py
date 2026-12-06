@@ -57,7 +57,12 @@ KV_RESIDENT_MIN = 4096                                 # the smallest resident K
 SCALED_CONTEXT = 32768                                 # the context a scaled-down layout gets (QFN_CONTEXTS' smallest)
 MAX_GROUP = 4                                         # a layer split runs on up to four cards (the live configs)
 DEFAULT_CONTEXT = 65536                               # one card (measured there: prompts up to 60K tokens)
-SPLIT_CONTEXT = 262144                                # a split: the K/V's RAM is cheap, the cards do not notice
+SPLIT_CONTEXT = 262144                                # a split whose RAM cannot pin the YaRN reach's K/V: the
+#                                                     #  K/V's RAM is cheap, the cards do not notice - but a PC
+#                                                     #  that cannot pin a full context's stays at 256K
+SPLIT_PARALLEL = 2                                    # the answers at once a split's config is written with
+#                                                     #  (set_up_qfn's default on several cards; the live 4 x T4
+#                                                     #  box raised its own to 8 - qfn_context_cost prices it)
 # (both must stay among the contexts saguaro.py offers - QFN_CONTEXTS; test_setup_qfn guards it)
 # C18 - the YaRN extension past the trained context: the engine reads plain RoPE to YARN_ORIG_CTX and the YaRN
 # table past it (SAGUARO_YARN_ELASTIC=1, elastic: short chats never feel it), with --rope-scale reaching
@@ -226,12 +231,33 @@ def yarn_scale_text(n: int) -> str:
     return "4" if scale is None else "%g" % scale
 
 
+def ctx_label(n: int) -> str:
+    """A context as the plan's lines say it, in saguaro.py's words (its context_label: 1048576 -> "1M",
+    262144 -> "256K"); repeated here because qfn_fit stands alone - saguaro.py imports this module, not the
+    other way round."""
+    return f"{n // 1048576}M" if n % 1048576 == 0 else f"{n // 1024}K"
+
+
 def kv_pinned_gib(n: int, par: int = 1) -> float:
     """GiB of pinned RAM the K/V of `par` conversations of `n` tokens each costs at --kv int8: the engine's
     own KV_BYTES (~12.7 KB a token, measured) times the context times the answers at once - ~13 GB of it a
     conversation at 1M. The newest --kv-resident cells of each conversation sit on the cards too, but the
     whole cache is pinned RAM either way."""
     return n * KV_BYTES * max(1, int(par)) / GIB
+
+
+def split_recommended_context(ram_gb: float, quant: str, tier: int | None) -> int:
+    """The context a split (two or more cards) recommends: the YaRN reach - CONTEXT_MAX, the live 4 x T4 box's
+    1048576 - wherever the elastic K/V makes it free (U2b step 1): the pinned K/V of a full context at the
+    layout's default answers at once (SPLIT_PARALLEL) fits in the RAM the expert tier and the system leave -
+    qfn_context_cost's own boundary, and the cost line says the rest once the answers-at-once is chosen.  At
+    the load the engine pins none of it (--kv-resident's window is all the cards hold, and the K/V grows as a
+    conversation fills), so the recommendation costs the cards nothing and only conversations that fill past
+    256K spend the RAM.  Else the split's SPLIT_CONTEXT; RAM unread (0) keeps it too.  `tier`: this PC's expert
+    tier in GiB as plan() lays it out (None: the page cache holds the experts, or the RAM was not read)."""
+    if (tier or 0) + kv_pinned_gib(CONTEXT_MAX, SPLIT_PARALLEL) <= ram_gb - RAM_SYSTEM_GIB:
+        return CONTEXT_MAX
+    return SPLIT_CONTEXT
 
 
 def stage_bounds(cards: list, quant: str = "ud-q4_k_xl") -> list:
@@ -495,12 +521,16 @@ def plan(cards: list, ram_gb: float, quant: str = "ud-q4_k_xl", cpu: dict | None
     slow_ = slow_why(cards, ram_gb, quant) if slow else None
     n = len(cards)
     split = layer_split(cards, quant) if why is None else None
-    full_ctx = DEFAULT_CONTEXT if n <= 1 else SPLIT_CONTEXT
-    ctx = SCALED_CONTEXT if slow else full_ctx
-    t4 = sm75_only(cards)
     # --resident-budget-gib: a pinned tier of RAM - 20 (never above the model's expert bytes) only while the page
     # cache cannot hold the experts; when it can, no tier: the file cache is it, as the live 252 GB box runs it.
     budget = resident_budget_gib(ram_gb, quant) if ram_gb and not page_cache_tier(ram_gb, quant) else None
+    # U2b step 1: the split's recommendation is the YaRN reach (1M, the live 4 x T4 box's own) wherever the
+    # elastic K/V makes it free - the pinned K/V of a full context at the layout's default answers at once fits
+    # beside the tier and the system (split_recommended_context); else the split's 262144.  One card keeps its
+    # measured 65536 (prompts up to 60K tokens there).
+    full_ctx = DEFAULT_CONTEXT if n <= 1 else split_recommended_context(ram_gb, quant, budget)
+    ctx = SCALED_CONTEXT if slow else full_ctx
+    t4 = sm75_only(cards)
     if slow and budget is not None:                # (v1.2.1-B review finding 3: the tier's 8 GiB floor sits beside
         room = int(ram_gb - ram_min_gib(quant))    #  the minimum's own budget on a thin-RAM PC - a 16 GB one clears
         budget = min(budget, room) or None         #  the 15.9 GB minimum but could not pin 8 GiB and run too.  On a
@@ -527,13 +557,13 @@ def plan(cards: list, ram_gb: float, quant: str = "ud-q4_k_xl", cpu: dict | None
                  "the next ones read through the OS file cache - this PC's RAM leaves no room for a pinned tier"
                  if ram_gb else "the next ones in a RAM - 20 GiB RAM tier, the rest from the SSD")
     said = ("no cards named" if not cards else
-            f"one card: the experts it holds in VRAM, {tier_said}, a {ctx // 1024}K context" if n <= 1 else
+            f"one card: the experts it holds in VRAM, {tier_said}, a {ctx_label(ctx)} context" if n <= 1 else
             f"{n} cards: the {LAYERS} layers split across them ({split}), each caching its own layers' experts, "
-            f"a {ctx // 1024}K context")
+            f"a {ctx_label(ctx)} context")
     said += " - below the measured layout: expect slow decode" if slow else ""
     turned = (["drafting off",                                # (v1.2.1-B review finding 5: no (--mtp-max-t 1)
                f"--kv-resident {min(ctx, KV_RESIDENT_MIN)} instead of {min(full_ctx, KV_RESIDENT)}",   #  here - the
-               f"a {ctx // 1024}K context instead of {full_ctx // 1024}K"] if slow else [])            #  flag is
+               f"a {ctx_label(ctx)} context instead of {ctx_label(full_ctx)}"] if slow else [])       #  flag is
                                                           #  only written where a drafter exists, and only
                                                           #  write_config_qfn knows that; a layout with no
                                                           #  drafter drafts off either way)

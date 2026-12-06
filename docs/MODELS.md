@@ -93,9 +93,12 @@ The same question also offers turboderp's **EXL3 3.05** and **EXL3 4.05** bpw fi
 and newer, AMD RDNA 3 / 4) - [what they are](#community-quants-of-glm-53-flash). Their `EXL3-sc_4.10bpw` sibling is not
 in the list; you take it by hand (`--model EXL3-sc_4.10bpw`).
 
-Its context menu: 8192 to 1048576 tokens, 32768 by default - GLM-5.3-Flash's own reach, which the engine runs with
-elastic caches; on the Mac the menu stops at 131072, the length the Metal engine is measured to. Maya-XS asks for the
-131072 it is made for, with its int8 KV cache and its thinking budget of 8192.
+Its context menu: 8192 to 1048576 tokens - GLM-5.3-Flash's own reach, which the engine runs with elastic caches: a
+context not in use costs nothing at the load (0 MiB pinned; the latent cache grows a granule at a time as a
+conversation reaches past it), so **Maya-L asks for the 1048576** - measured on the 4 x Tesla T4 box's own shape
+([BENCHMARKS.md](BENCHMARKS.md)) - and the other Maya quants keep the 32768 default. On the Mac the menu stops at
+131072, the length the Metal engine is measured to. Maya-XS asks for the 131072 it is made for, with its int8 KV
+cache and its thinking budget of 8192.
 
 On AMD, GLM-5.3-Flash reads pictures too: setup builds its image encoder for the GPU (no AMD run of one is measured
 here yet - [docs/AMD_SAGUARO.md](AMD_SAGUARO.md)).

@@ -476,7 +476,7 @@ class Steps(unittest.TestCase):
         d, gguf = self.files()
         tok = self.tok(d)
         path, cfg = self.write({"gpus": [t4(2)], "backend": "cuda"}, gguf, tok, 32768, d, a=args(drafting="off"))
-        self.assertEqual(path.name, "saguaro-inkling-2-mini.json")
+        self.assertEqual(path.name, "saguaro-inkling-2-mini-gpu2.json")   # (U2b step 3: the cards in the name)
         self.assertEqual(cfg["exe"], str(maya.IK2_EXE))
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "32768", "--gpus", "1", "--chunk", "2048",
                                        "--threads", "8", "--drafting", "off"])
@@ -511,27 +511,58 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["args"][cfg["args"].index("--chunk") + 1], "4096")
 
     def test_the_config_follows_the_cards(self):
-        """Two cards after one: the flags are the two-card layout's (a kept --chunk would be the one card's); the
-        user's own variable and the server's settings stay."""
+        """U2b step 3: each card selection its own config - the two-card pair's setup writes beside the one card's
+        (-gpu2 / -gpu23) with the two-card layout's flags (a kept --chunk would be the one card's); within a
+        selection the user's own variable and the server's settings stay."""
         d, gguf = self.files()
         tok = self.tok(d)
-        path, cfg = self.write({"gpus": [t4(2)], "backend": "cuda"}, gguf, tok, 32768, d)
-        cfg["env"]["MY_VAR"] = "1"
-        cfg["env"]["SAGUARO_IK2_PIN"] = "0"                   # (the previous engine's: dropped)
-        cfg["api_key"] = "k"
-        path.write_text(json.dumps(cfg), encoding="utf-8")
+        one, cfg1 = self.write({"gpus": [t4(2)], "backend": "cuda"}, gguf, tok, 32768, d)
+        self.assertEqual(one.name, "saguaro-inkling-2-mini-gpu2.json")
+        cfg1["env"]["MY_VAR"] = "1"
+        cfg1["env"]["SAGUARO_IK2_PIN"] = "0"                   # (the previous engine's: dropped)
+        cfg1["api_key"] = "k"
+        one.write_text(json.dumps(cfg1), encoding="utf-8")
         v = {"exe": "/b/vision-glm", "mmproj": str(d / "mmproj-BF16.gguf"), "gpu": True}
-        path, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d, v, args(drafting="off"))
+        two, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d, v, args(drafting="off"))
+        self.assertEqual(two.name, "saguaro-inkling-2-mini-gpu23.json")   # (the pair's own, beside the one card's)
         self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "131072", "--gpus", "2", "--chunk", "8192",
                                        "--threads", "8", "--drafting", "off"])
-        self.assertEqual(cfg["env"], {"SAGUARO_IK2_ROOM_MB": "1024", "SAGUARO_IK2_WARM": str(maya.IK2_PROFILE),
-                                      "MY_VAR": "1"})
-        self.assertEqual((cfg["gpu"], cfg["api_key"], cfg["vision"]), ([2, 3], "k", v))
-        # (the same cards again: a --chunk set by hand stays)
+        self.assertEqual(cfg["env"], {"SAGUARO_IK2_ROOM_MB": "1024", "SAGUARO_IK2_WARM": str(maya.IK2_PROFILE)})
+        self.assertEqual((cfg["gpu"], cfg.get("api_key"), cfg["vision"]), ([2, 3], None, v))
+        # (the one card's config untouched beside it: its own variable stayed with it)
+        self.assertEqual(json.loads(one.read_text(encoding="utf-8"))["env"]["MY_VAR"], "1")
+        # (the same cards again: a --chunk set by hand stays, and the server's settings with it)
         cfg["args"][cfg["args"].index("--chunk") + 1] = "4096"
-        path.write_text(json.dumps(cfg), encoding="utf-8")
+        cfg["api_key"] = "k"
+        two.write_text(json.dumps(cfg), encoding="utf-8")
         path, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d)
         self.assertEqual(cfg["args"][cfg["args"].index("--chunk") + 1], "4096")
+        self.assertEqual(cfg["api_key"], "k")
+
+    def test_two_pairs_keep_two_configs(self):
+        """U2b step 3, the live 4 x T4 box's shape: the [0, 1] pair and the [2, 3] pair each get their own config
+        (-gpu01 / -gpu23 - the names the box's hand-edited ones already carry) instead of both pairs overwriting
+        one file; a base-named config a setup before U2b wrote is adopted in place by the pair whose cards it
+        holds; a suffixed file that is there already is found as it is."""
+        d, gguf = self.files()
+        tok = self.tok(d)
+        p01, c01 = self.write({"gpus": [t4(0), t4(1)], "backend": "cuda"}, gguf, tok, 131072, d)
+        p23, c23 = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d)
+        self.assertEqual((p01.name, p23.name), ("saguaro-inkling-2-mini-gpu01.json",
+                                                "saguaro-inkling-2-mini-gpu23.json"))
+        self.assertEqual((c01["gpu"], c23["gpu"]), ([0, 1], [2, 3]))
+        # (a setup before U2b wrote one base-named config for the pair that ran last: that pair adopts it in
+        #  place - its key with it - and the other pair's suffixed file stays the other pair's)
+        base = self.root / "saguaro-inkling-2-mini.json"
+        base.write_text(json.dumps({"exe": str(maya.IK2_EXE), "gpu": [2, 3], "api_key": "k",
+                                    "args": ["--model", str(gguf), "--max-context", "131072"]}), encoding="utf-8")
+        p23.unlink()
+        path, cfg = self.write({"gpus": [t4(2), t4(3)], "backend": "cuda"}, gguf, tok, 131072, d)
+        self.assertEqual(path, base)                            # (adopted: no -gpu23 file beside it)
+        self.assertEqual(cfg["api_key"], "k")
+        path, cfg = self.write({"gpus": [t4(0), t4(1)], "backend": "cuda"}, gguf, tok, 131072, d)
+        self.assertEqual(path, p01)                             # (its own file, found as it is: the base's key is
+        self.assertNotIn("api_key", cfg)                        #  the adopted pair's, not this one's)
 
     def write_amd(self, gguf, tok, d, ex, a=None):
         pc = {"gpus": [amd("gfx1201", 15.9)], "backend": "hip"}
@@ -554,7 +585,8 @@ class Steps(unittest.TestCase):
         val = lambda cfg, f: cfg["args"][cfg["args"].index(f) + 1] if f in cfg["args"] else None   # noqa: E731
         p_ud, c_ud = self.write_amd(ud, tok, d, 14.7)
         p_q, c_q = self.write_amd(t4q, tok, d, 11.45)
-        self.assertEqual((p_ud.name, p_q.name), ("saguaro-inkling-2-mini.json", "saguaro-inkling-2-mini-t4-nvfp4-iq3_xxs.json"))
+        self.assertEqual((p_ud.name, p_q.name), ("saguaro-inkling-2-mini-gpu0.json",
+                                                 "saguaro-inkling-2-mini-t4-nvfp4-iq3_xxs-gpu0.json"))
         self.assertEqual((val(c_ud, "--chunk"), val(c_q, "--chunk")), ("2048", "1024"))
         self.assertEqual(json.loads(p_ud.read_text(encoding="utf-8"))["args"], c_ud["args"])   # (untouched)
         self.assertNotEqual(Q.config_label(c_ud), Q.config_label(c_q))
