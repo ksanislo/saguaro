@@ -495,9 +495,13 @@ struct PcieModel {
 
 /// The adapter's own state.  One per session, reused every layer so the token path allocates nothing (P2.T10).
 struct ForesightSwap;
+struct QfnPrefetch;
 
 struct ExpertDispatch {
     ForesightSwap* fs = nullptr;   ///< Foresight swap space (SAGUARO_FS_SLOTS; null = off)
+    /// X2 (SAGUARO_QFN_PREFETCH): the decode-side guess feeding `fs` (see qfn_prefetch.hpp).  Null = off: the
+    /// dispatch records and asks nothing, and the token stream is exactly what it was.
+    QfnPrefetch* pf = nullptr;
     strata::kernels::cpu::ExpertPool* pool = nullptr;
     ExpertSource* src = nullptr;
     RouterLookahead* lookahead = nullptr;   ///< CS-T: warms the next layer's predicted file-tier experts

@@ -25,6 +25,16 @@ struct Progress {
     /// a step that blocks in one call (a file flush, a host->device transfer of a whole session) is given until this
     /// time (steady ms; 0 = none) instead of the watchdog's limit - an explicit, bounded allowance, not a beat
     std::atomic<int64_t> allow_until_ms{0};
+    /// B1 (issue #29's report, #31's second look): the wait the read path is parked on RIGHT NOW - the batched
+    /// chunk finish crosses waits that only differ in who is supposed to wake them (a successor stage's future, a
+    /// hand-off event on a card, the decode-turn gate, the queue's drain). null: no named wait. The watchdog and
+    /// the stall report print it, so the next "finishing the chunk" line names its primitive.
+    std::atomic<const char*> waiting{nullptr};
+    std::atomic<int64_t> waiting_since_ms{0};   ///< when the named wait began (steady ms; 0: none)
+    /// B1: a wait parked past half the watchdog's limit says so once, from the watchdog thread, and clears on the
+    /// wait's end: a long but legitimate park (#2065's paging card drains a stream slowly) gets named at 30 s of
+    /// silence and still gets its full 60; a lost wake-up is identified by name while it is still killable.
+    std::atomic<bool> waiting_said{false};
 };
 
 inline int64_t progress_now_ms() {
@@ -59,6 +69,28 @@ inline void progress_at(const char* where, int64_t detail = -1, int64_t chunk = 
 }
 
 inline void progress_beat() { progress().beats.fetch_add(1, std::memory_order_relaxed); }
+/// B1: name the wait a read-path thread is about to park in, and clear it on the way out. The stall report
+/// (generate.cpp's stall_report / stage_text) prints the name with how long it has been held: "the engine is
+/// stopped at a wait" and "which wait" are then one line, not a stack dump.
+inline void progress_wait(const char* what) {
+    Progress& p = progress();
+    p.waiting.store(what, std::memory_order_relaxed);
+    p.waiting_since_ms.store(progress_now_ms(), std::memory_order_relaxed);
+    p.waiting_said.store(false, std::memory_order_relaxed);   // (a new wait is a new thing to say)
+}
+inline void progress_wait_end() {
+    Progress& p = progress();
+    p.waiting.store(nullptr, std::memory_order_relaxed);
+    p.waiting_since_ms.store(0, std::memory_order_relaxed);
+    p.waiting_said.store(false, std::memory_order_relaxed);
+}
+/// RAII around one parked wait (a future's get(), a stream sync, a gate, a queue drain).
+struct ProgressWait {
+    explicit ProgressWait(const char* what) { progress_wait(what); }
+    ~ProgressWait() { progress_wait_end(); }
+    ProgressWait(const ProgressWait&) = delete;
+    ProgressWait& operator=(const ProgressWait&) = delete;
+};
 inline void progress_tick() { progress().ticks.fetch_add(1, std::memory_order_relaxed); }
 /// A beat that also sets (seconds > 0) or clears (0) the allowance of a blocking step: the watchdog does not fire
 /// before the allowance ends, and fires at its end if nothing beat since.

@@ -43,6 +43,10 @@ struct PrefillStats {
     int64_t swiglu_h = 0;           ///< ...and groups that fell back to writing H (switch on, fused pass not applicable)
     int64_t experts_cpu = 0;        ///< ...computed on the CPU pool instead of streamed (SAGUARO_PREFILL_CPU_SHARE)
     double cpu_share = 0;           ///< ...the share of the streamed ones it took last (measured by default)
+    int64_t help_chunks = 0;        ///< SAGUARO_PREFILL_HELP_MULTI: read chunks - a pipelined read's or a batched /
+                                    ///< queued one's - the idle stage's GPU streamed + computed a share of (0 when the
+                                    ///< feature is off: byte-identical read)
+    int64_t help_tokens = 0;        ///< ...their tokens (the help's evidence line: it ran, and on how much of the read)
     double ms_ple = 0;
 };
 
@@ -489,12 +493,28 @@ private:
     Prefill* next_ = nullptr;
     int hand_node_ = -1;
     Prefill* helper_ = nullptr;         ///< set_stage_helper
+    /// SAGUARO_PREFILL_HELP_MULTI (the idle card past a one-chunk prompt): this stage's chunk watermark - the last
+    /// chunk its own thread PUT (queued every layer of, published where the chunk's rows go to the stage below).
+    /// Every stage publishes it on every chunk, counted in the chunks IT read (a later stage that cuts a handed-off
+    /// chunk into smaller ones of its own counts faster, which the guard below only ever over-satisfies).  The
+    /// ordering guard (DS4 help-guard 8d73f40, strata/prefill/prefill_help.hpp) reads the owner's so a helper never
+    /// starts a chunk before its owner put it; the lend window (neighbour_idle_to_lend) reads the HELPER's, so a
+    /// stage lending to its neighbour never lends a chunk the neighbour is past.  -1 before its first chunk.
+    std::atomic<int64_t> chunk_put_{-1};
+    /// The chunks this stage has started (its thread's own counting, the `k` its watermark is published in).  Only the
+    /// stage's own run_impl thread touches it.
+    int64_t chunk_seq_ = 0;
+    /// SAGUARO_PREFILL_HELP_MULTI: the last prompt-help INFO line this stage printed (the status is one line per read,
+    /// and a batched read asks per chunk: the line is printed when the answer CHANGES, not every 1024 tokens).
+    std::string mh_logged_;
     bool single_chunk_ = false;         ///< a later stage: the prompt is one chunk (set by the stage before)
     int64_t stopped_at_ = -1;           ///< stop_at_chunk ended the last run after this many tokens (-1: it read all)
     bool pipe_chunked_ = false;         ///< a later stage: the chunks came from a --prefill-pipe plan (set likewise)
     int64_t force_chunk_ = 0;           ///< force_chunk, for the next run (0: none)
     bool force_single_ = false, force_planned_ = false;
-    bool bind_stage_helper(int64_t T);  // binds the helper's buffers for a one-chunk prompt of T tokens
+    bool bind_stage_helper(int64_t T, double frac = -1.0);  // binds the helper's buffers for a one-chunk prompt of T tokens
+                                                            // (frac < 0: the size-based split_help_frac(T); the multi-chunk
+                                                            // help passes its own share, SAGUARO_PREFILL_HELP_MULTI_FRAC)
     const float* hand_in_ = nullptr;    ///< the previous stage's rows of the chunk being read (host, pinned)
     bool hand_in_peer_ = false;         ///< ... in this stage's VRAM instead (enable_peer_handoff)
     /// SAGUARO_HANDOFF_PIPE: the previous stage's per-piece "landed in hand_in_" events (cudaEvent_t[hand_pieces_],

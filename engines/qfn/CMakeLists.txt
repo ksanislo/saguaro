@@ -147,6 +147,21 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(conversation_split_failure_test src/core/conversation_split_failure_test.cpp)
   target_include_directories(conversation_split_failure_test PRIVATE include)
   add_test(NAME conversation_split_failure_test COMMAND conversation_split_failure_test)
+  # X3: the threaded host memcpy worker behind the conversation snapshot copies, CPU only
+  find_package(Threads REQUIRED)
+  add_executable(conversation_host_copy_test src/core/conversation_host_copy_test.cpp)
+  target_include_directories(conversation_host_copy_test PRIVATE include)
+  target_link_libraries(conversation_host_copy_test PRIVATE Threads::Threads)
+  add_test(NAME conversation_host_copy_test COMMAND conversation_host_copy_test)
+  # X3: the restore-copy micro-benchmark (host only: the worker, the 16 MiB segments, the platform NUMA queries)
+  add_executable(park_copy_bench bench/micro/park_copy_bench.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
+  target_include_directories(park_copy_bench PRIVATE include)
+  target_link_libraries(park_copy_bench PRIVATE Threads::Threads)
+  # X3: the parked-segment NUMA placement (SAGUARO_PARK_NUMA): hooks, pool tagging, the local-first take
+  add_executable(park_numa_test src/core/park_numa_test.cpp src/core/park_numa.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp)
+  target_include_directories(park_numa_test PRIVATE include)
+  target_link_libraries(park_numa_test PRIVATE Threads::Threads)
+  add_test(NAME park_numa_test COMMAND park_numa_test)
   add_executable(conversation_memory_test src/core/conversation_memory_test.cpp src/core/conversation_memory.cpp)
   target_include_directories(conversation_memory_test PRIVATE include)
   add_test(NAME conversation_memory_test COMMAND conversation_memory_test)
@@ -361,6 +376,10 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_gate_test tests/program/batch_gate_test.cpp)
   target_include_directories(batch_gate_test PRIVATE include)
   add_test(NAME batch_gate_test COMMAND batch_gate_test)
+  # B1: the batched read's queue gate - signalled release, live holds, and the urgent piece that goes on at once
+  add_executable(br_gate_test tests/program/br_gate_test.cpp)
+  target_include_directories(br_gate_test PRIVATE include)
+  add_test(NAME br_gate_test COMMAND br_gate_test)
   # SAGUARO_STAGE_SERVE: the layer split's stages' cores, by their GPUs' NUMA nodes and their layers (header-only)
   add_executable(stage_cores_test tests/program/stage_cores_test.cpp)
   target_include_directories(stage_cores_test PRIVATE include)
@@ -401,6 +420,17 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(share_rules_test PRIVATE include)
   add_test(NAME share_rules_test COMMAND share_rules_test)
 
+  # SAGUARO_PREFILL_HELP_MULTI: the idle card on a multi-chunk read - the schedule, the (layer, expert) share and the
+  # DS4 help-guard 8d73f40 ordering rule: header-only, no GPU
+  add_executable(prefill_help_test tests/prefill/prefill_help_test.cpp)
+  target_include_directories(prefill_help_test PRIVATE include)
+  add_test(NAME prefill_help_test COMMAND prefill_help_test)
+  # SAGUARO_DECODE_WORK_STEAL: a waiting stage card taking the busy stage's expert rows - the gate, the
+  # (layer, expert) share and the off-card cost model (the fleet capture's bandwidths): header-only, no GPU
+  add_executable(work_steal_test tests/core/work_steal_test.cpp)
+  target_include_directories(work_steal_test PRIVATE include)
+  add_test(NAME work_steal_test COMMAND work_steal_test)
+
   # G14: the SAGUARO_GDN_CHUNK arch gate (gdn_chunk_path_of) - the launch bytes tested against the card's
   # own opt-in ceiling (cudaDevAttrMaxSharedMemoryPerBlockOptin, 49152 on sm_6x): both the 66048 B kkt tile
   # and the 86016 B wmma tile are past it, so Pascal and every non-Volta cc refuse the switch):
@@ -408,6 +438,13 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(gdn_chunk_arch_gate_test tests/prefill/gdn_chunk_arch_gate_test.cpp)
   target_include_directories(gdn_chunk_arch_gate_test PRIVATE include)
   add_test(NAME gdn_chunk_arch_gate_test COMMAND gdn_chunk_arch_gate_test)
+
+  # X6: the SAGUARO_GDN_CHUNKED_SM75 host rules (gdn_chunk_sm75.hpp) - the cc gate (mma.m16n8k8 and ldmatrix
+  # are Turing 7.5 instructions: 7.5+ pass, Pascal/Volta/Xavier and a failed query refuse, the occupancy half
+  # of the gate stays card-side) and the token floor both chunked forces dispatch on: header-only, no GPU
+  add_executable(gdn_chunk_sm75_gate_test tests/prefill/gdn_chunk_sm75_gate_test.cpp)
+  target_include_directories(gdn_chunk_sm75_gate_test PRIVATE include)
+  add_test(NAME gdn_chunk_sm75_gate_test COMMAND gdn_chunk_sm75_gate_test)
 
   # the Windows HIP auto prefill chunk cap (#1630) and the commit-limit verdict (#1607): header-only, no GPU
   add_executable(host_limits_test tests/platform/host_limits_test.cpp)
@@ -421,6 +458,17 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
   add_test(NAME vram_policy_test COMMAND vram_policy_test)
+
+  # X2 (SAGUARO_QFN_PREFETCH): the guess rule (recents, heat, caps, dedup, skip) and the ring's slot-reuse rule
+  # (ring_pick_slot) - host bookkeeping only, no GPU and no CUDA.  std::mutex: the thread library on the strict
+  # toolchains where it still lives outside libc (host_ring_test's lesson; this block runs without a GPU toolkit,
+  # so it finds Threads itself).
+  find_package(Threads REQUIRED)
+  add_executable(qfn_prefetch_test tests/core/qfn_prefetch_test.cpp src/core/qfn_prefetch.cpp)
+  target_include_directories(qfn_prefetch_test PRIVATE include)
+  target_link_libraries(qfn_prefetch_test PRIVATE Threads::Threads)
+  add_test(NAME qfn_prefetch_test COMMAND qfn_prefetch_test)
+  set_tests_properties(qfn_prefetch_test PROPERTIES TIMEOUT 30)
 endif()
 
 # ---- strata_plan ----------------------------------------------------------
@@ -436,7 +484,7 @@ target_link_libraries(strata-plan PRIVATE strata_plan)
 # ---- strata_core (GPU runtime) ---------------------------------------------
 # Only built when a GPU backend is on, so the Phase 1 targets keep working without a toolkit.
 if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
-  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp src/core/numa_place.cpp src/core/graph.cpp src/core/weights.cpp
+  add_library(strata_core STATIC src/core/device.cu src/core/pinned.cu src/platform/memory.cpp src/platform/numa.cpp src/platform/numa_cpus.cpp src/core/numa_place.cpp src/core/park_numa.cpp src/core/graph.cpp src/core/weights.cpp
                                src/core/layout.cpp)
   target_include_directories(strata_core PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/include)
   # the DFlash2 drafter (src/core/dflash2.cpp, src/kernels/cuda/dflash2.cu) exists in the CUDA and HIP builds; the Metal and SYCL builds compile without it
@@ -674,6 +722,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   # library is the honest shape of the dependency graph: core knows about devices and weights, kernels know
   # about arithmetic, and this one knows the ORDER the arithmetic happens in.
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
+    src/core/qfn_prefetch.cpp   # X2 (SAGUARO_QFN_PREFETCH): the decode-side guess - host bookkeeping, no device calls
     src/core/remote_expert_opt.cu
     src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/mtp_gguf.cpp src/core/dflash2.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
@@ -1147,6 +1196,10 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
       set_tests_properties(dma_batch_registered_parity PROPERTIES TIMEOUT 120)
     endif()
     add_executable(gdn_rec_parity src/prefill/gdn_rec_parity.cu)
+    # gdn_rec_parity.cu includes gdn_chunk_sm75.cuh, which includes the host-rules header
+    # strata/prefill/gdn_chunk_sm75.hpp from include/ - this target links only the CUDA runtime, so like
+    # dma_batch_parity above it needs the include dir itself (strata_prefill's PUBLIC dir is not in its path)
+    target_include_directories(gdn_rec_parity PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
     target_link_libraries(gdn_rec_parity PRIVATE ${_strata_gpu_runtime_target})
     add_test(NAME gdn_rec_parity COMMAND gdn_rec_parity)
     # the prompt path's BF16 products against cuBLAS's own BF16 GEMM, within fp32 rounding (sm_7x runs them on the

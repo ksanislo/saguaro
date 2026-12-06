@@ -3,6 +3,7 @@
 #include "strata/core/progress.hpp"
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,10 +30,38 @@ inline size_t parked_block_pool_cap() {
     }();
     return cap;
 }
+/// X3 (SAGUARO_PARK_NUMA, engine-installed via strata/core/park_numa.hpp): NUMA hooks so parked bytes land where
+/// the RESTORE thread will read them.  The parked conversation's 16 MiB blocks outlive their first park: the pool
+/// hands them to whoever parks next, on whichever socket that thread runs on, and pages never follow their reader
+/// (the 12-02 restore suspicion: parked bytes on one node, the pinned target pool and the serve thread on the
+/// other).  With the hooks in, fresh blocks get their placement set BEFORE their first touch (the copy is the
+/// first touch under SAGUARO_PARK_FAST), and the pool tags each free block with its page's node and hands the
+/// taker a same-node block when it has one.  Null hooks (tests, non-Linux, switch off): every path is the old one.
+struct ParkNumaHooks {
+    int (*node_of)(const void* addr);        // the node this resident address sits on; -1 when unknown
+    bool (*bind_local)(void* p, size_t n);   // set placement of untouched bytes to the CALLING thread's node
+    int (*this_node)();                      // the node the calling thread runs on; -1 when unknown
+};
+inline const ParkNumaHooks*& park_numa_hooks() {
+    static const ParkNumaHooks* h = nullptr;
+    return h;
+}
+inline void park_numa_install(const ParkNumaHooks* h) { park_numa_hooks() = h; }
+inline bool park_numa_hooks_in() { return park_numa_hooks() != nullptr; }
+inline std::atomic<unsigned long long>& park_pool_takes() { static std::atomic<unsigned long long> v{0}; return v; }
+inline std::atomic<unsigned long long>& park_pool_local() { static std::atomic<unsigned long long> v{0}; return v; }
+inline std::atomic<unsigned long long>& park_fresh_binds() { static std::atomic<unsigned long long> v{0}; return v; }
+inline void parked_block_pool_numa_stats(unsigned long long& takes, unsigned long long& local,
+                                        unsigned long long& binds) {
+    takes = park_pool_takes().load();
+    local = park_pool_local().load();
+    binds = park_fresh_binds().load();
+}
+
 struct ParkedBlockPool {
     static constexpr size_t block = 16u << 20;
     std::mutex mu;
-    std::vector<void*> free;
+    std::vector<std::pair<void*, int>> free;   // (X3) each block tagged with its page's node (-1: unknown)
     size_t held = 0;
 };
 inline ParkedBlockPool& parked_block_pool() {
@@ -43,16 +72,27 @@ inline void* parked_block_pool_take() {
     ParkedBlockPool& P = parked_block_pool();
     std::lock_guard<std::mutex> lk(P.mu);
     if (P.free.empty()) return nullptr;
-    void* p = P.free.back();
+    size_t at = P.free.size() - 1;             // (the old LIFO pick)
+    const ParkNumaHooks* h = park_numa_hooks();
+    const int want = h != nullptr && h->this_node != nullptr ? h->this_node() : -1;
+    if (want >= 0)
+        for (size_t i = P.free.size(); i-- > 0;)   // local-first: a block already on this thread's node
+            if (P.free[i].second == want) { at = i; ++park_pool_local(); break; }
+    void* p = P.free[at].first;
+    P.free[at] = P.free.back();
     P.free.pop_back();
     P.held -= ParkedBlockPool::block;
+    ++park_pool_takes();
     return p;
 }
 inline bool parked_block_pool_give(void* p) {
     ParkedBlockPool& P = parked_block_pool();
     std::lock_guard<std::mutex> lk(P.mu);
     if (P.held + ParkedBlockPool::block > parked_block_pool_cap()) return false;
-    P.free.push_back(p);
+    int tag = -1;
+    const ParkNumaHooks* h = park_numa_hooks();
+    if (h != nullptr && h->node_of != nullptr) tag = h->node_of(p);
+    P.free.emplace_back(p, tag);
     P.held += ParkedBlockPool::block;
     return true;
 }
@@ -65,7 +105,7 @@ inline size_t parked_block_pool_trim(size_t keep_bytes) {
     {
         std::lock_guard<std::mutex> lk(P.mu);
         while (P.held > keep_bytes && !P.free.empty()) {
-            out.push_back(P.free.back());
+            out.push_back(P.free.back().first);
             P.free.pop_back();
             P.held -= ParkedBlockPool::block;
         }
@@ -281,7 +321,14 @@ private:
         T* allocate(size_t n) {
             if (n * sizeof(T) == segment_bytes && parked_block_pool_cap() > 0)
                 if (void* p = parked_block_pool_take()) return static_cast<T*>(p);
-            return std::allocator<T>::allocate(n);
+            void* fresh = std::allocator<T>::allocate(n);
+            // (X3, SAGUARO_PARK_NUMA: a block fresh from the allocator gets its placement set now - its pages
+            //  are untouched, and the park's copy thread writes them first on this node)
+            const ParkNumaHooks* h = park_numa_hooks();
+            if (n * sizeof(T) == segment_bytes && h != nullptr && h->bind_local != nullptr &&
+                h->bind_local(fresh, n * sizeof(T)))
+                ++park_fresh_binds();
+            return static_cast<T*>(fresh);
         }
         void deallocate(T* p, size_t n) {
             if (n * sizeof(T) != segment_bytes || !parked_block_pool_give(p))

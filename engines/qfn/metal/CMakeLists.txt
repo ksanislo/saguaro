@@ -93,13 +93,15 @@ set(S ${SAGUARO_ROOT}/src)
 set(SAGUARO_METAL_HOST_SOURCES
   ${S}/core/device.cu ${S}/core/pinned.cu ${S}/platform/memory.cpp ${S}/core/graph.cpp ${S}/core/weights.cpp ${S}/core/layout.cpp
   ${S}/core/layer.cpp ${S}/core/session.cpp ${S}/core/expert_source.cpp ${S}/core/remote_experts.cpp ${S}/core/expert_cache.cpp
+  ${S}/core/qfn_prefetch.cpp   # X2: host bookkeeping the dispatch links against (the switch itself is never wired on Metal)
   ${S}/core/native_head.cpp ${S}/core/native_dense.cpp ${S}/core/verify.cpp ${S}/core/mtp.cpp
   ${S}/core/conversation_snapshot.cpp ${S}/core/conversation_state.cpp ${S}/core/conversation_memory.cpp
   ${S}/core/peer_experts.cpp ${S}/core/arch_defaults.cpp ${S}/core/vmm.cpp ${S}/core/devnotes.cpp ${S}/core/conversation_file.cpp
   ${S}/kernels/ngram.cpp ${S}/ngram/ple_reader.cpp ${S}/platform/direct_file.cpp
   ${S}/prefill/prefill.cpp
   ${S}/core/session_dir.cpp ${S}/core/session_log.cpp ${S}/core/numa_place.cpp   # Saguaro: saved conversations, the
-  ${S}/platform/numa.cpp ${S}/platform/numa_cpus.cpp                               # session log, NUMA placement (a no-op off Linux)
+  ${S}/platform/numa.cpp ${S}/platform/numa_cpus.cpp ${S}/core/park_numa.cpp     # session log, NUMA placement and the
+  # X3 park-NUMA hooks (generate.cpp calls park_numa_enable/on unconditionally; all three are no-ops off Linux)
   ${S}/spec/suffix_drafter.cpp ${S}/spec/controller.cpp ${S}/spec/draft_policy.cpp ${S}/spec/draft_source.cpp
   ${S}/kernels/cpu/pool.cpp ${S}/kernels/cpu/expert_layout.cpp ${S}/kernels/cpu/native_expert.cpp
   ${S}/kernels/cpu/hadamard.cpp ${S}/kernels/cpu/tq_cpu.cpp)   # Gyro: the Hadamard rotation, the scalar trellis rows

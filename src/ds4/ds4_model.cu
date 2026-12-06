@@ -12,10 +12,12 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_ep.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
+#include "ds4_win_shared.hpp"
 #include "ds4_elastic.hpp"
 
 #include "ds4_gguf.cuh"
@@ -40,6 +42,7 @@
 #include "ds4_path_policy.hpp"
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
+#include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
@@ -906,9 +909,10 @@ struct Chunk {
     uint64_t chk_n = 0;                      // (DS4_FLOW_HELPER_CHECK) the run's items compared with the files
     bool buffered = false;                   // the run's reads all through the page cache (a short run: run_dev_chunks)
     // layer-major (a run of several chunks, every layer on this device): the layers one after another, each through
-    // all the chunks; a chunk's state between its layers (h | pre | topk | cand, chunk k at k chunk_hand_bytes()) in
-    // host memory, and the layer cache - RAM slots where the experts a layer's chunk reads from the files are kept for
-    // its later chunks, so each is read once a run
+    // all the chunks; a chunk's state between its layers (h | pre | topk | cand, chunk k at k chunk_hand_bytes() - at
+    // (k % read_group) with SAGUARO_DS4_READ_GROUP, which holds one group's states at a time) in host memory, and the
+    // layer cache - RAM slots where the experts a layer's chunk reads from the files are kept for its later chunks, so
+    // each is read once a run
     bool lm = false, lm_pinned = false;
     uint8_t* lm_state = nullptr;
     size_t lm_state_bytes = 0;
@@ -919,6 +923,12 @@ struct Chunk {
     std::vector<int> lc_of;                  // expert -> its slot (-1: none)
     std::vector<int64_t> lc_writer;          // slot -> the item reading its expert into it
     uint64_t it_lc = 0;                      // items taken from the layer cache
+    // SAGUARO_DS4_READ_GROUP=<chunks> (X14): the run is layer-major in groups of this many consecutive chunks, each
+    // group layer after layer on its own (one expert upload serves the group's chunks, re-entered next group). 0: the
+    // all-chunks pass (no grouping). Set in lm_begin from the switch, only while the run is layer-major; the order, the
+    // bounded layer-cache reuse and the byte maths all come from ds4_read_group.hpp (read_group_*).
+    int read_group = 0;                      // chunks per layer-major group (0: off)
+    uint64_t rg_groups = 0;                  // (INFO) the groups a grouped run entered its layers through
     // ERNIE-5.5 (Geo::ernie; lay_chunk): an attention slab's MLA rows (absorbed q, heads' output, the output gate, the
     // indexer's q / weights / picks), a chunk's kva rows, the indexer's keys, the shared expert's output, gate / up's
     // F32 sums for a set whose gate and up differ in type
@@ -999,6 +1009,11 @@ struct Layer {
     std::vector<uint8_t*> helper;               // expert -> its blob in the helper GPU's pool (DS4_HELPER), or null:
                                                 //   chosen among those without a VRAM slot, never one after (cache_queue)
     unsigned long long* helper_tab = nullptr;   // the same on the helper GPU (0: not its; null: none of the layer's)
+    // (DS4_EP) expert -> its blob on the partner GPU that computes it in decode (empty / null: not one - it is on the
+    // owner's CPU lane in every other path); the partner (devs index, -1: none) and its table of them there
+    std::vector<uint8_t*> ep_at;
+    int ep_dev = -1;
+    unsigned long long* ep_tab = nullptr;
     // the helper's recent slots (DS4_HELPER_RECENT): hr_n blobs of its pool from hr_base, each a copy of a CPU-lane
     // expert the layer used lately (hr_exp: -1 none; hr_fill: the expert a fill is bringing, -1 none) - its file parts
     // stay where they are, so one goes out by its table entry alone, the least recently used first (hr_stamp: the tick
@@ -1929,6 +1944,46 @@ struct Model::Impl {
     static constexpr double kHelperWaitMs = 10000.0;
     static constexpr double kHelperIdleMs = 5000.0;   // (its stream's work, waited for at a check's end and teardown)
     bool helper_keep = false;                     // its stream did not finish at the end: no memory freed under it
+    // DS4_EP=1 (static expert parallel decode, ep_reserve): each paired card keeps a pool of its partner's next-hottest
+    // experts in room taken from its own; in decode the partner computes those picks on a stream of its own (ep_loop
+    // enqueues each window's jobs in seq order) and the owner adds its partial after its own sum (ep_add)
+    bool ep_on = false;
+    struct EpDev {
+        int owner = -1;   // the devs index whose layers' experts this card computes (-1: none)
+        cudaStream_t st = nullptr;
+        uint8_t* pool = nullptr;
+        size_t cap = 0, used = 0;
+        int n = 0;
+        unsigned long long* plan = nullptr;
+        float *w = nullptr, *x = nullptr, *h = nullptr, *hw = nullptr, *part = nullptr;
+        unsigned long long* grp_ptr = nullptr;
+        int *grp_start = nullptr, *grp_ent = nullptr, *n_groups = nullptr;
+    };
+    std::vector<EpDev> ep_devs;     // [devs index]
+    unsigned* ep_flags = nullptr;   // host-mapped: [kRing] took, [kRing] answered (the seq), then quit
+    float* ep_res = nullptr;        // host-mapped [kRing][kWin][dim]: the partner's weighted sum a token
+    struct EpJob {
+        int il;
+        unsigned seq;
+        int T;
+    };
+    std::mutex ep_mu;
+    std::condition_variable ep_cv;
+    std::deque<EpJob> ep_q;
+    unsigned* ep_abort = nullptr;   // host-mapped [kRing]: a take's release (its slot's job will not be published)
+    struct EpLive {
+        int il;
+        unsigned seq;
+        double t;
+    };
+    std::deque<EpLive> ep_live;     // (DS4_EP_DEBUG) the queued jobs not yet answered, for the stall dump
+    bool ep_debug = false;
+    std::thread ep_wd;
+    bool ep_quit = false;
+    std::atomic<bool> ep_dead{false};
+    std::thread ep_th;
+    std::atomic<long long> ep_reqs{0}, ep_part{0}, ep_cpu{0}, ep_all{0};   // (serve_lane's counts of the split layers)
+    std::atomic<long long> ep_jobs{0}, ep_rel{0};   // (the windows' partner jobs enqueued, a failed window's takes released)
     // an integrated helper's pool is host RAM: reserved from helper_open on in every load-time RAM budget (ram_room),
     // until its upload has filled it (an allocation alone may not commit the pages ram_avail would see)
     uint64_t helper_pending = 0;
@@ -2156,6 +2211,19 @@ struct Model::Impl {
     int ln_win_max = std::getenv("DS4_STREAM_SLOTS") != nullptr
                          ? std::max(0, std::min(pcie::kSlots, std::atoi(std::getenv("DS4_STREAM_SLOTS"))))
                          : pcie::kSlots;
+    // DS4_STREAM_SHARED / SAGUARO_DS4_STREAM_SHARED (off by default until the manager's card test): a verify window
+    // streams the experts its tokens SHARE - the ones N or more of the window's tokens route to, most-shared first,
+    // the slots' number - instead of the split its cost model picks, and single-use ones stay on the CPU lane
+    // (ds4_win_shared.hpp, lane_take_win).  1: the rule at N = 2; above kWin: kWin; 0 / unset: today's cost model,
+    // byte for byte.  The rule's own tokens-per-expert counter rides along (the INFO line proves it ran)
+    const int ln_win_shared = win_shared_n();
+    WinSharedHist wsh;   // the service thread's counter of the windows the rule chose in (its only caller)
+    static int win_shared_n() {   // (1: on at the default threshold; a huge N asks for kWin)
+        const char* v = std::getenv("SAGUARO_DS4_STREAM_SHARED");
+        if (v == nullptr || std::atoi(v) <= 0) return 0;
+        const int n = std::atoi(v);
+        return std::min(n <= 1 ? 2 : n, kWin);
+    }
     size_t flow_part[3] = {0, 0, 0};   // the flow's staging room for each part: its largest over the trunk's layers
     std::vector<int> ram_free;
     std::deque<RamSwap> ram_queue;
@@ -2863,6 +2931,7 @@ struct Model::Impl {
         if (hr_th.joinable()) hr_th.join();
         if (hr_busy.load()) helper_keep = true;   // (a copy that did not finish: its stage and the pool stay)
         helper_close();   // (before any memory its stream reads or writes goes: the requests, its flags and answers)
+        ep_close();       // (DS4_EP: the same, its streams)
         if (hr_st != nullptr && !helper_keep) {   // (after the helper's stream: its last 'tables' job's hr_tab_ev)
             int cur = 0;
             cudaGetDevice(&cur);
@@ -4280,6 +4349,16 @@ struct Model::Impl {
                 err = "exl3 scratch on CUDA" + std::to_string(d.id);
                 return false;
             }
+            if (module_warm_on()) {   // (DS4_MODULE_WARM: our kernels in before the budgets read the free VRAM)
+                size_t f0 = 0, f1 = 0, tot = 0;
+                CK(mem_info(&f0, &tot));
+                const double t0 = now_ms();
+                const auto [n, bad] = module_warm_current();
+                CK(mem_info(&f1, &tot));
+                std::fprintf(stderr, "saguaro ds4: CUDA%d DS4_MODULE_WARM: %d kernels loaded (%d not) in %.0f ms, %.0f MiB; the "
+                                     "rest (cuBLAS's) load lazily\n",
+                             d.id, n, bad, now_ms() - t0, ((double) f0 - (double) f1) / 1048576.0);
+            }
             CK(mem_info(&d.free0, &d.total));
         }
         late_read();   // (#1026: what this PC's start and requests took after the plan before - kept free beside it)
@@ -5533,7 +5612,9 @@ struct Model::Impl {
         // the experts: VRAM slots in what each device has left (after the PCIe lane's staging slots), the rest on the host
         if (!lane_alloc(err)) return false;
         if (!xp_alloc(err)) return false;   // (DS4_PREFETCH's rings: off, nothing)
+        if (!ep_reserve(err)) return false;   // (DS4_EP: the partners' pools out of the expert room)
         if (!place_experts(err)) return false;
+        if (ep_on && !ep_select(err)) return false;
         lend_shadow_pin();   // (DS4_LEND_SHADOW: the tails' shadows, pinned in parallel)
         el_report();         // (DS4_ELASTIC_CONV: what the pool left the experts)
         if (helper_id >= 0 && !helper_select(err)) return false;
@@ -5727,6 +5808,7 @@ struct Model::Impl {
                 return false;   // (SAGUARO_DS4_TP_CHECK=1: at load, no request yet)
             if (helper_n > 0 && ds4_env("DS4_HELPER_CHECK") != nullptr) helper_check();   // (before the lane runs)
             if (helper_n > 0) helper_th = std::thread([this] { helper_loop(); });
+            if (!ep_open(err)) return false;   // (DS4_EP: before the service thread)
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
             service = std::thread([this, core] {
@@ -7181,7 +7263,7 @@ struct Model::Impl {
                 it.ram = c.lc + (size_t) j * stride;
                 it.after = c.lc_writer[(size_t) j];
                 hit = true;
-            } else if (k + 1 < (int) c.fl_T.size() && c.lc_used < c.lc_n) {   // (a later chunk may pick it)
+            } else if (read_group_keep(k, c.read_group, (int) c.fl_T.size()) && c.lc_used < c.lc_n) {   // (a later chunk of this layer - within the read's group - may pick it)
                 const int jn = c.lc_used++;
                 c.lc_of[(size_t) e] = jn;
                 c.lc_writer[(size_t) jn] = (int64_t) i;
@@ -7297,15 +7379,13 @@ struct Model::Impl {
     bool flow_next1(const Chunk& c, int k, int il, int& k2, int& il2) const {
         const auto it = std::find(c.fl_layers.begin(), c.fl_layers.end(), il);
         const size_t i = (size_t) (it - c.fl_layers.begin());
-        if (c.lm) {   // (layer-major: the layer's next chunk, then the next layer's first)
-            if (k + 1 < (int) c.fl_T.size()) {
-                k2 = k + 1;
-                il2 = il;
-                return true;
-            }
-            if (i + 1 >= c.fl_layers.size()) return false;
-            k2 = 0;
-            il2 = c.fl_layers[i + 1];
+        if (c.lm) {   // (layer-major: the engine's all-chunks order, or with SAGUARO_DS4_READ_GROUP a group after
+                      //  group - the same (chunk, layer) units, a permutation, so the flow stays in step with the run)
+            int li2 = 0, k2n = 0;
+            if (!read_group_next(k, (int) i, c.read_group, (int) c.fl_T.size(), (int) c.fl_layers.size(), k2n, li2))
+                return false;
+            k2 = k2n;
+            il2 = c.fl_layers[(size_t) li2];
             return true;
         }
         if (i + 1 < c.fl_layers.size()) {
@@ -9179,6 +9259,7 @@ struct Model::Impl {
         struct Job {
             int layer, e;
             bool help;   // (into the helper GPU's pool)
+            bool ep = false;   // (DS4_EP: into the partner's pool)
         };
         std::vector<Job> jobs;
         size_t maxb = 0;
@@ -9186,6 +9267,7 @@ struct Model::Impl {
             maxb = std::max(maxb, l.blob);
             for (int e = 0; e < l.n_exp; ++e)
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) jobs.push_back({l.il, e, l.slot[(size_t) e] < 0});
+                else if (ep_owned(l, e)) jobs.push_back({l.il, e, false, true});
         }
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
@@ -9213,7 +9295,10 @@ struct Model::Impl {
                     if (jobs[i].help)
                         ok = ok && cudaSetDevice(helper_id) == cudaSuccess &&
                              cudaMemcpy(l.helper[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
-                    for (int m = 0; m < l.nm && ok && !jobs[i].help; ++m) {   // (a group: each member its part)
+                    if (jobs[i].ep)
+                        ok = ok && cudaSetDevice(devs[(size_t) l.ep_dev].id) == cudaSuccess &&
+                             cudaMemcpy(l.ep_at[(size_t) e], stage, l.blob, cudaMemcpyHostToDevice) == cudaSuccess;
+                    for (int m = 0; m < l.nm && ok && !jobs[i].help && !jobs[i].ep; ++m) {   // (a group: each member its part)
                         const Layer& x = member(l, m);
                         cudaSetDevice(devs[(size_t) x.dev].id);
                         if (l.nm > 1) blob_to_half(l, stage, m, stage2);
@@ -10222,7 +10307,7 @@ struct Model::Impl {
         // The device decides before the service thread returns this route's mask, so route-local coverage is not enough.
         // Every possible non-VRAM pick must have a pinned source and no other producer/skip rule may be involved.
         if (!ln_zc_all_live || !ln_zc_nowait || tok_ab_off.load() || l.nm != 1 || l.mtp ||
-            l.helper_tab != nullptr || disk_skip_w > 0.0f || ram_skip_w > 0.0f)
+            l.helper_tab != nullptr || l.ep_dev >= 0 || disk_skip_w > 0.0f || ram_skip_w > 0.0f)
             return false;
         for (int e = 0; e < l.n_exp; ++e)
             if (l.slot[(size_t) e] < 0 && !zc_ok(l, e)) return false;
@@ -14244,6 +14329,13 @@ struct Model::Impl {
         }
         for (const Swap& sw : ready) {
             Layer& l = L[(size_t) sw.layer];
+            if (ep_owned(l, sw.in)) {   // (DS4_EP: a partner-held expert takes no owner slot - cache_queue's rule
+                                        //  leaves it out; a stale queue entry ends here, nothing switched)
+                l.swap_pending = false;
+                l.sw_in = -1;
+                --sw_inflight;
+                continue;
+            }
             XpEdit xi(xp_v(sw.layer, sw.in)), xo(sw.out != sw.in ? xp_v(sw.layer, sw.out) : nullptr);
             const int old_slot = l.slot[(size_t) sw.out];
             const std::array<uint8_t*, 4> old_parts = l.hh[(size_t) sw.in];
@@ -14304,9 +14396,10 @@ struct Model::Impl {
                 bool filling = false;   // (a recent slot's fill brings it: the swaps leave it be)
                 for (int i = 0; i < l.rc_n; ++i) filling = filling || l.rc_fill[(size_t) i] == e;
                 // (never one of the helper's either: its picks are its own, in one place - the sync path's hits can
-                //  name them)
-                if (!filling && l.slot[(size_t) e] < 0 && !helper_owned(l, e) && !(l.hr_n > 0 && hr_filling(l, e)) &&
-                    !el_taken(l, e) &&
+                //  name them; nor a DS4_EP partner's: it computes that one on its card already - a VRAM slot would
+                //  make the owner and the partner both add it)
+                if (!filling && ep_swappable(ep_owned(l, e)) && l.slot[(size_t) e] < 0 && !helper_owned(l, e) &&
+                    !(l.hr_n > 0 && hr_filling(l, e)) && !el_taken(l, e) &&
                     (best < 0 || l.heat[(size_t) e] > l.heat[(size_t) best]))
                     best = e;
             }
@@ -14623,8 +14716,10 @@ struct Model::Impl {
                 for (int i = 0; i < m && n < xp_max; ++i)
                     for (int t = 0; t < T && n < xp_max; ++t) {
                         const int e = r.ahead[t][(a - 1) * kAhead1 + i];
-                        if (e < 0 || e >= nx.n_exp || nx.slot[(size_t) e] >= 0 || nx.ram[(size_t) e] < 0 || e == nx.sw_in ||
-                            xp_held(j, e))
+                        // (DS4_EP: a partner-held expert's table entry is its tag - mapping a ring copy there would
+                        //  make the owner and the partner both compute it; ep_swappable's rule)
+                        if (e < 0 || e >= nx.n_exp || !ep_swappable(ep_owned(nx, e)) || nx.slot[(size_t) e] >= 0 ||
+                            nx.ram[(size_t) e] < 0 || e == nx.sw_in || xp_held(j, e))
                             continue;
                         xp_q.push_back({j, e, a, seq});
                         ++n;
@@ -14654,7 +14749,8 @@ struct Model::Impl {
                 j.ram0 = *(volatile const int*) &n.ram[(size_t) j.e];
                 // (stale: the target layer's request seen - its routing read the table already)
                 if (busy || xp_paused() || (int) (svc_next.load(std::memory_order_acquire) - (j.seq + (unsigned) j.a)) > 0 ||
-                    *(volatile const int*) &n.slot[(size_t) j.e] >= 0 || j.ram0 < 0 || j.e == n.sw_in) {
+                    *(volatile const int*) &n.slot[(size_t) j.e] >= 0 || j.ram0 < 0 || j.e == n.sw_in ||
+                    ep_owned(n, j.e)) {   // (DS4_EP: its ring map would stand beside the partner's copy: ep_swappable)
                     ++xp_stale;
                     continue;
                 }
@@ -16425,6 +16521,7 @@ struct Model::Impl {
         cudaGetDevice(&cur);
         const uint64_t avail0 = ram_avail();
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
+        if (ok && module_warm_on()) (void) module_warm_current();   // (a helper GPU outside devs: its kernels too)
         size_t fr = 0, tot = 0;
         cudaDeviceProp pr{};
         ok = ok && mem_info(&fr, &tot) == cudaSuccess && cudaGetDeviceProperties(&pr, helper_id) == cudaSuccess;
@@ -17286,6 +17383,586 @@ struct Model::Impl {
         helper_st = nullptr;
     }
 
+    // ---- DS4_EP=1: static expert parallel decode.  Cards in pairs on one host bridge (DS4_EP_PAIRS, CUDA ids,
+    // "0:1,2:3"): before placement each takes DS4_EP_SHARE (0.5) of its expert room for a pool, so its own layers keep
+    // fewer experts; the pool then holds its partner's layers' most-routed CPU-lane experts (ep_select).  To the owner
+    // they stay CPU-lane experts (RAM copy, prompt path, host-routed path); only decode's async routing hands them to
+    // the partner: their table entry is kEpTag.  The live features (X10) run beside it: the reader, borrow with its
+    // lend shadow / FAT_LENT, elastic take, prefetch, read help and the expert cache's swaps all work on the owner's
+    // OWN slots, RAM copies and hits - a held expert has no slot, never reaches the CPU-lane hits and the swaps, the
+    // prefetch ring and the stream lane's pulls take them out of their candidates (ep_swappable).  What still refuses:
+    // the helper GPU and the recent slots (their own VRAM fills), and the modes that route on other tables.
+    static bool ep_layer(const Layer& l) { return !l.mtp && l.nm == 1 && l.lay.fmt == gg::kFmtMXFP4 && l.n_cls == 1; }
+    static bool ep_owned(const Layer& l, int e) { return !l.ep_at.empty() && l.ep_at[(size_t) e] != nullptr; }
+    bool ep_reserve(std::string& err) {
+        const char* v = std::getenv("SAGUARO_DS4_EP");
+        if (v == nullptr || std::strcmp(v, "0") == 0) return true;
+        if (std::strcmp(v, "1") != 0) {
+            err = std::string("SAGUARO_DS4_EP=") + v + ": 1 or 0";
+            return false;
+        }
+        auto on = [](const char* k) {
+            const char* x = ds4_env(k);
+            return x != nullptr && x[0] != '\0' && std::strcmp(x, "0") != 0;
+        };
+        std::string bad;
+        for (const char* k : {"DS4_HELPER", "DS4_TP_GGUF_UNEVEN"})
+            if (on(k)) bad += std::string(" ") + k;
+        if (recent_n > 0) bad += " DS4_RECENT (set =0)";
+        if (!pk.gguf) bad += " a non-GGUF pack";
+        if (helper_id >= 0) bad += " DS4_HELPER";
+        if (sync_decode || async_max_t < kWin) bad += " DS4_SYNC / DS4_ASYNC_T < 16 (EP runs on async windows only)";
+        if (!bad.empty()) {
+            err = "SAGUARO_DS4_EP=1 (static expert parallel decode) refuses:" + bad;
+            return false;
+        }
+        // what runs beside it, said at load (INFO): the live features the X10 pass made EP-aware
+        std::string live;
+        for (const char* k : {"DS4_PREFETCH", "DS4_BORROW", "DS4_LEND_SHADOW", "DS4_FAT_LENT", "DS4_READER",
+                              "DS4_READ_HELP", "DS4_COPY_SWAP"})
+            if (on(k)) live += std::string(" ") + k;
+        if (el_take_env() && on("DS4_ELASTIC_CONV")) live += " DS4_ELASTIC_TAKE";
+        if (o.expert_cache) live += " expert-cache";
+        double share = 0.5;
+        if (const char* sv = std::getenv("SAGUARO_DS4_EP_SHARE")) {
+            if (!ep_share_ok(sv)) {
+                err = std::string("SAGUARO_DS4_EP_SHARE=") + sv + ": 0.05 .. 0.95";
+                return false;
+            }
+            share = ep_share(sv);
+        }
+        ep_devs.assign(devs.size(), EpDev{});
+        const char* pv = std::getenv("SAGUARO_DS4_EP_PAIRS");
+        const std::string ps = pv != nullptr ? pv : "0:1,2:3";
+        auto di_of = [&](int id) {
+            for (size_t i = 0; i < devs.size(); ++i)
+                if (devs[i].id == id) return (int) i;
+            return -1;
+        };
+        std::vector<std::pair<int, int>> pairs;
+        if (!ep_parse_pairs(ps, di_of, pairs, err)) {
+            if (!err.empty()) err = "SAGUARO_DS4_EP_PAIRS=" + ps + ": " + err;
+            return false;
+        }
+        std::string said;
+        for (const auto& q : pairs) {
+            ep_devs[(size_t) q.first].owner = q.second;
+            ep_devs[(size_t) q.second].owner = q.first;
+            said += (said.empty() ? "" : ", ") + std::string("CUDA") + std::to_string(devs[(size_t) q.first].id) +
+                    " <-> CUDA" + std::to_string(devs[(size_t) q.second].id);
+        }
+        std::string pools;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            EpDev& P = ep_devs[di];
+            if (P.owner < 0) continue;
+            Dev& d = devs[di];
+            cudaSetDevice(d.id);
+            size_t fr = 0, tot = 0;
+            CK(mem_info(&fr, &tot));
+            const double room = std::max(0.0, (double) fr - (double) keep_b(d)) * o.vram_experts;   // (the run's reserve:
+            P.cap = (size_t) (share * room) & ~(size_t) 255;   //  keep_b, like the expert room's other accountings)
+            if (P.cap == 0 || !dalloc(d, P.pool, P.cap, err, &d.experts)) {
+                if (err.empty()) err = "DS4_EP: no expert room on CUDA" + std::to_string(d.id);
+                return false;
+            }
+            pools += " CUDA" + std::to_string(d.id) + " " + std::to_string(P.cap >> 20) + " MiB";
+        }
+        ep_on = true;
+        xfer_wait1(true);   // (a partner's 64-block hand-off spin kept its EP kernels off the card: the hang of 11-15)
+        std::fprintf(stderr, "saguaro ds4: DS4_EP on: %s; each card's pool for its partner's experts (share %.2f of its expert "
+                             "room):%s; decode's routing only - and beside it:%s (held experts take no owner slot, no "
+                             "swap, no prefetch map, no lane pull)\n", said.c_str(), share, pools.c_str(),
+                     live.empty() ? " nothing else on" : live.c_str());
+        return true;
+    }
+    // (after place_experts) each pool: its partner's layers' CPU-lane experts, the most-routed first (the profile's
+    // share of their layer), while they fit
+    bool ep_select(std::string& err) {
+        for (size_t di = 0; di < devs.size(); ++di) {
+            EpDev& P = ep_devs[di];
+            if (P.owner < 0) continue;
+            std::vector<EpCand> c;
+            double own = 0, cpu = 0;   // (the owner's expected picks a token: in its VRAM, on the CPU lane before this)
+            for (const Layer& l : L) {
+                if (l.dev != P.owner || !ep_layer(l)) continue;
+                const uint32_t* p = prof.data() + (size_t) l.il * g.n_exp;
+                double sum = 0;
+                for (int e = 0; e < l.n_exp; ++e) sum += p[e];
+                for (int e = 0; e < l.n_exp; ++e) {
+                    const double sh = sum > 0 ? p[e] / sum * l.k_exp : 0.0;
+                    if (l.slot[(size_t) e] >= 0) own += sh;
+                    else {
+                        cpu += sh;
+                        c.push_back({l.il, e, sh, align256(l.blob)});
+                    }
+                }
+            }
+            double took = 0;
+            for (const EpCand& x : ep_select_pool(c, P.cap)) {
+                Layer& l = L[(size_t) x.layer];
+                if (l.ep_at.empty()) l.ep_at.assign((size_t) l.n_exp, nullptr);
+                l.ep_at[(size_t) x.e] = P.pool + P.used;
+                l.ep_dev = (int) di;
+                P.used += x.bytes;
+                ++P.n;
+                took += x.share;
+            }
+            std::fprintf(stderr, "saguaro ds4: DS4_EP: CUDA%d holds %d experts of CUDA%d's layers (%.2f of %.2f GB): of a token's "
+                                 "picks there (by the profile) %.2f in CUDA%d's VRAM, %.2f on CUDA%d, %.2f left on the CPU "
+                                 "lane\n", devs[di].id, P.n, devs[(size_t) P.owner].id, P.used / 1e9, P.cap / 1e9, own,
+                         devs[(size_t) P.owner].id, took, devs[di].id, cpu - took);
+        }
+        (void) err;
+        return true;
+    }
+    // (after the service's buffers, before it starts) the partners' tables, streams and scratch, the owners' table
+    // entries tagged, the load check (every split layer through both paths on its partner: this also loads their
+    // kernels before any take can spin), then the enqueuing thread
+    bool ep_open(std::string& err) {
+        if (!ep_on) return true;
+        const size_t D = (size_t) g.dim, FF = (size_t) g.ff, WE = (size_t) kWin * kPicks;
+        if (!hmap(ep_flags, (size_t) 2 * kRing + 32, err) || !hmap(ep_res, (size_t) kRing * kWin * D, err) ||
+            !hmap(ep_abort, (size_t) kRing, err))
+            return false;
+        int lo = 0, hi = 0;
+        for (size_t di = 0; di < devs.size(); ++di) {
+            EpDev& P = ep_devs[di];
+            if (P.owner < 0) continue;
+            Dev& d = devs[di];
+            cudaSetDevice(d.id);
+            CK(cudaDeviceGetStreamPriorityRange(&lo, &hi));
+            CK(cudaStreamCreateWithPriority(&P.st, cudaStreamNonBlocking, hi));
+            if (!gg::prepare(P.st) || !dalloc(d, P.plan, WE, err) || !dalloc(d, P.w, WE, err) ||
+                !dalloc(d, P.x, (size_t) kWin * D, err) || !dalloc(d, P.h, (size_t) kPicks * FF, err) ||
+                !dalloc(d, P.hw, WE * FF, err) || !dalloc(d, P.part, WE * D, err) || !dalloc(d, P.grp_ptr, WE, err) ||
+                !dalloc(d, P.grp_start, WE + 1, err) || !dalloc(d, P.grp_ent, WE, err) || !dalloc(d, P.n_groups, 1, err)) {
+                if (err.empty()) err = "DS4_EP: CUDA" + std::to_string(d.id) + "'s stream scratch";
+                return false;
+            }
+        }
+        int layers = 0;
+        for (Layer& l : L) {
+            if (l.ep_dev < 0) continue;
+            ++layers;
+            std::vector<unsigned long long> t((size_t) l.n_exp, 0ull), own((size_t) l.n_exp, 0ull);
+            for (int e = 0; e < l.n_exp; ++e) t[(size_t) e] = (unsigned long long) l.ep_at[(size_t) e];
+            if (!dalloc(devs[(size_t) l.ep_dev], l.ep_tab, (size_t) l.n_exp, err)) return false;
+            CK(cudaMemcpy(l.ep_tab, t.data(), t.size() * 8, cudaMemcpyHostToDevice));
+            cudaSetDevice(devs[(size_t) l.dev].id);
+            CK(cudaMemcpy(own.data(), l.vram_tab, own.size() * 8, cudaMemcpyDeviceToHost));
+            for (int e = 0; e < l.n_exp; ++e) {
+                if (!ep_owned(l, e)) continue;
+                if (own[(size_t) e] != 0ull || l.slot[(size_t) e] >= 0) {
+                    err = "DS4_EP: layer " + std::to_string(l.il) + " expert " + std::to_string(e) +
+                          " is in its owner's VRAM too";
+                    return false;
+                }
+                own[(size_t) e] = kEpTag;
+            }
+            CK(cudaMemcpy(l.vram_tab, own.data(), own.size() * 8, cudaMemcpyHostToDevice));
+        }
+        if (!ep_check(err) || !ep_check_routed(err)) return false;
+        ep_th = std::thread([this] { ep_loop(); });
+        const char* dv = std::getenv("SAGUARO_DS4_EP_DEBUG");
+        ep_debug = dv != nullptr && std::atoi(dv) != 0;
+        if (ep_debug) ep_wd = std::thread([this] { ep_watch(); });
+        std::fprintf(stderr, "saguaro ds4: DS4_EP: %d layers split; check passed\n", layers);
+        return true;
+    }
+    // (ep_loop, or the load check) the partner's share of request seq of layer l on its stream: the take (its picks
+    // by its table, their weights, the tokens' x), the expert kernels into ep_res's slot (no CPU part, no shared
+    // expert), then the answered flag.  tokens: a window token by token (the check's reference)
+    bool ep_enqueue(const Layer& l, const Req* req, int slot, unsigned sq, int T, bool tokens = false) {
+        EpDev& P = ep_devs[(size_t) l.ep_dev];
+        const size_t D = (size_t) g.dim;
+        const int e0 = gg::launch_errors();
+        if (cudaSetDevice(devs[(size_t) l.ep_dev].id) != cudaSuccess) return false;
+        helper_take(req, sq, l.k_exp, g.dim, l.ep_tab, l.n_exp, P.plan, P.w, P.x, ep_flags + slot, ep_abort + slot,
+                    P.st);
+        float* out = ep_res + (size_t) slot * kWin * D;
+        bool ok = true;
+        if (T > 1 && !tokens) {
+            gf::MoeWin mw;
+            mw.plan_ptr = P.plan;
+            mw.T = T;
+            mw.k = l.k_exp;
+            mw.grp_ptr = P.grp_ptr;
+            mw.grp_start = P.grp_start;
+            mw.grp_ent = P.grp_ent;
+            mw.n_groups = P.n_groups;
+            gf::moe_win_group(mw, P.st);
+            x3::WinArgs wa;
+            wa.grp_ptr = P.grp_ptr;
+            wa.grp_start = P.grp_start;
+            wa.grp_ent = P.grp_ent;
+            wa.n_groups = P.n_groups;
+            wa.plan_ptr = P.plan;
+            wa.plan_w = P.w;
+            wa.x = P.x;
+            wa.x_stride = D;
+            wa.h = P.hw;
+            wa.part = P.part;
+            wa.out = out;
+            wa.out_stride = D;
+            wa.lay = l.lay;
+            wa.T = T;
+            wa.k = l.k_exp;
+            wa.n_embd = g.dim;
+            wa.n_ff = g.ff;
+            wa.limit = g.lim;
+            ok = gg::win_experts(wa, P.st);
+        }
+        for (int t = 0; ok && (T == 1 || tokens) && t < T; ++t) {
+            x3::MoeArgs ma;
+            ma.plan_ptr = P.plan + (size_t) t * kPicks;
+            ma.plan_w = P.w + (size_t) t * kPicks;
+            ma.lay = l.lay;
+            ma.k = l.k_exp;
+            ma.n_embd = g.dim;
+            ma.n_ff = g.ff;
+            ma.limit = g.lim;
+            gg::moe_gate_up(ma, P.x + (size_t) t * D, P.h, P.st);
+            gg::moe_down(ma, P.h, nullptr, out + (size_t) t * D, P.st);
+        }
+        ok = ok && cudaGetLastError() == cudaSuccess && gg::launch_errors() == e0;
+        signal_seq(ep_flags + kRing + slot, sq, P.st);   // (always: the owner waits for it)
+        return ok && cudaGetLastError() == cudaSuccess;
+    }
+    void ep_loop() {
+        for (;;) {
+            EpJob j;
+            {
+                std::unique_lock<std::mutex> lk(ep_mu);
+                ep_cv.wait(lk, [&] { return ep_quit || !ep_q.empty(); });
+                if (ep_q.empty()) return;
+                j = ep_q.front();
+                ep_q.pop_front();
+            }
+            const Layer& l = L[(size_t) j.il];
+            if (!ep_enqueue(l, reqs + j.seq % kRing, (int) (j.seq % kRing), j.seq, j.T) && !ep_dead.exchange(true))
+                std::fprintf(stderr, "saguaro ds4: DS4_EP: a launch for layer %d failed on CUDA%d - restart the engine\n", l.il,
+                             devs[(size_t) l.ep_dev].id);
+        }
+    }
+    // (the window's plan, async) its split layers' jobs, in seq order
+    void ep_window(int T, const WinPlan& wp) {
+        if (!ep_on) return;
+        {
+            std::lock_guard<std::mutex> lk(ep_mu);
+            for (int il = 0; il < g.nl; ++il)
+                if (L[(size_t) il].ep_dev >= 0 && wp.seq[il] != 0) {
+                    ep_abort[wp.seq[il] % kRing] = 0u;   // (its slot's last job answered: the window before it ended)
+                    ep_q.push_back({il, wp.seq[il], T});
+                    ++ep_jobs;   // (the INFO line's proof the partner was asked at all)
+                    if (ep_debug) ep_live.push_back({il, wp.seq[il], now_ms()});
+                }
+        }
+        ep_cv.notify_one();
+    }
+    // (a window that failed after ep_window) its jobs the owner never published: their takes released (they compute
+    // nothing and answer), waited for up to 2 s - so the next window's takes are not queued behind a take that waits for good
+    void ep_release(const WinPlan& wp) {
+        if (!ep_on) return;
+        std::vector<unsigned> open_;
+        for (int il = 0; il < g.nl; ++il) {
+            const unsigned sq = wp.seq[il];
+            if (L[(size_t) il].ep_dev < 0 || sq == 0) continue;
+            if (*(volatile unsigned*) (ep_flags + kRing + sq % kRing) == sq) continue;
+            *(volatile unsigned*) (ep_abort + sq % kRing) = 1u;
+            open_.push_back(sq);
+        }
+        ep_rel += (long long) open_.size();   // (the INFO line: how often a failed window released its takes)
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+        const double t0 = now_ms();
+        for (unsigned sq : open_)
+            while (*(volatile unsigned*) (ep_flags + kRing + sq % kRing) != sq && now_ms() - t0 < 2000.0)
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+        size_t left = 0;
+        for (unsigned sq : open_) left += *(volatile unsigned*) (ep_flags + kRing + sq % kRing) != sq;
+        if (!open_.empty())
+            std::fprintf(stderr, "saguaro ds4: DS4_EP: a failed window: %zu partner takes released%s\n", open_.size(),
+                         left ? (", " + std::to_string(left) + " did not answer - restart the engine").c_str() : "");
+    }
+    // (DS4_EP_DEBUG=1) a queued job unanswered for 10 s: every unanswered job's state, once a stall (all host-mapped)
+    void ep_watch() {
+        // (a job is answered once its slot's answered word reached its seq: the slot moves on to later seqs - seq - 64
+        //  apart - so "at least" (wrap-safe), never "equal"; a stall is the oldest unanswered job's age)
+        auto done = [&](const EpLive& j) {
+            return (int) (*(volatile unsigned*) (ep_flags + kRing + j.seq % kRing) - j.seq) >= 0;
+        };
+        bool said = false;
+        unsigned front = 0;
+        for (;;) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(250));
+            std::lock_guard<std::mutex> lk(ep_mu);
+            if (ep_quit) return;
+            ep_live.erase(std::remove_if(ep_live.begin(), ep_live.end(), done), ep_live.end());
+            if (ep_live.empty()) continue;
+            if (ep_live.front().seq != front) said = false;   // (ep_live in seq order: its front is the oldest)
+            front = ep_live.front().seq;
+            const double age = now_ms() - ep_live.front().t;
+            if (said || age < 10000.0) continue;
+            said = true;
+            std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG: the oldest unanswered job waits %.1f s; %zu jobs in flight, "
+                                 "%zu not yet enqueued:\n", age / 1000.0, ep_live.size(), ep_q.size());
+            int n = 0;
+            for (const EpLive& j : ep_live) {
+                if (++n > 16) break;
+                const int sl = (int) (j.seq % kRing);
+                const Layer& l = L[(size_t) j.il];
+                std::fprintf(stderr, "saguaro ds4: DS4_EP_DEBUG:   layer %d CUDA%d -> CUDA%d seq %u slot %d: reqs.seq %u T %d, took %u, "
+                                     "answered %u, abort %u, resps.seq %u\n", j.il, devs[(size_t) l.dev].id,
+                             devs[(size_t) l.ep_dev].id, j.seq, sl, *(volatile unsigned*) &reqs[sl].seq,
+                             *(volatile int*) &reqs[sl].T, *(volatile unsigned*) (ep_flags + sl),
+                             *(volatile unsigned*) (ep_flags + kRing + sl), *(volatile unsigned*) (ep_abort + sl),
+                             *(volatile unsigned*) &resps[sl].seq);
+            }
+        }
+    }
+    // the load check, on a private request (no service thread yet): every split layer, its partner's picks of up to k
+    // of its experts, through the token path (T 1) and the window path at T 2, 3, 5, 9, 16 (token 0 the same, the others
+    // a mix, one expert in every token: groups of up to T - each kernel size decode can launch, loaded now) - each
+    // window's token 0 the token path's bit for bit, finite, not all zero; then ep_add on the owner, exact
+    bool ep_check(std::string& err) {
+        Req* rq = nullptr;
+        if (!hmap(rq, 1, err)) return false;
+        const size_t D = (size_t) g.dim;
+        std::vector<float> a(D), b(D);
+        uint32_t rng = 0x9e3779b9u;
+        auto rnd = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return ((rng >> 8) & 0xffff) / 32768.0f - 1.0f;
+        };
+        unsigned sq = 0;
+        int n = 0;
+        std::vector<float*> o1s(devs.size(), nullptr);
+        for (const Layer& l : L) {
+            if (l.ep_dev < 0) continue;
+            std::vector<int> mine;
+            for (int e = 0; e < l.n_exp; ++e)
+                if (ep_owned(l, e)) mine.push_back(e);
+            if (mine.empty()) continue;
+            const int Ts[] = {1, 2, 3, 5, 9, kWin};
+            bool same = true;
+            for (int pass = 0; pass < (int) (sizeof Ts / sizeof Ts[0]); ++pass) {
+                const int T = Ts[pass];
+                rng = 0x9e3779b9u + (uint32_t) l.il;
+                for (int t = 0; t < T; ++t) {
+                    for (int i = 0; i < kPicks; ++i) {
+                        const int e = i >= l.k_exp ? -1
+                                      : t == 0      ? mine[(size_t) i % mine.size()]
+                                      : i == 0      ? mine[0]
+                                      : (i & 1)     ? mine[(size_t) (i * 7 + t) % mine.size()]
+                                                    : (i * 37 + t * 11) % l.n_exp;
+                        rq->ids[t][i] = e;
+                        rq->w[t][i] = 1.0f / (float) l.k_exp;
+                    }
+                    for (size_t i = 0; i < D; ++i) rq->x[t][i] = rnd();
+                }
+                rq->T = T;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                rq->seq = ++sq;
+                if (!ep_enqueue(l, rq, 0, sq, T)) {
+                    err = "DS4_EP check: layer " + std::to_string(l.il) + "'s launches";
+                    return false;
+                }
+                CK(cudaStreamSynchronize(ep_devs[(size_t) l.ep_dev].st));
+                std::memcpy((pass == 0 ? a : b).data(), ep_res, D * 4);
+                same = same && (pass == 0 || std::memcmp(a.data(), b.data(), D * 4) == 0);
+            }
+            bool fin = true, nz = false;
+            for (size_t i = 0; i < D; ++i) fin = fin && std::isfinite(a[i]), nz = nz || a[i] != 0.0f;
+            if (!fin || !nz || !same) {
+                err = "DS4_EP check: layer " + std::to_string(l.il) + " on CUDA" + std::to_string(devs[(size_t) l.ep_dev].id) +
+                      (!fin ? ": not finite" : !nz ? ": all zero" : ": the window's token 0 differs from the token path's");
+                return false;
+            }
+            ++n;
+            // ep_add on the owner (its kernels loaded too): ones + the partial, exact
+            Dev& d = devs[(size_t) l.dev];
+            cudaSetDevice(d.id);
+            float*& o1 = o1s[(size_t) l.dev];
+            if (o1 == nullptr && !dalloc(d, o1, D, err)) return false;
+            std::vector<float> one(D, 1.0f), got(D);
+            CK(cudaMemcpy(o1, one.data(), D * 4, cudaMemcpyHostToDevice));
+            ep_add(o1, ep_res, (int) D, ep_flags + kRing, sq, d.st);   // (b: the last window's token 0)
+            CK(cudaStreamSynchronize(d.st));
+            CK(cudaMemcpy(got.data(), o1, D * 4, cudaMemcpyDeviceToHost));
+            for (size_t i = 0; i < D; ++i)
+                if (got[i] != 1.0f + b[i]) {
+                    err = "DS4_EP check: ep_add on CUDA" + std::to_string(d.id) + " is not exact";
+                    return false;
+                }
+        }
+        *(volatile unsigned*) (ep_flags + kRing) = 0u;
+        std::memset((void*) ep_flags, 0, (size_t) 2 * kRing * 4);
+        std::fprintf(stderr, "saguaro ds4: DS4_EP check: %d layers, token and window paths alike on the partners, ep_add exact\n", n);
+        return true;
+    }
+    // the routed check (after ep_check, before any request): a split layer's real token path end to end - the owner's
+    // routing on its table (the tags) into the decode ring at seq % kRing, the partner's take there while the partner's
+    // own stream waits on a hand-off (xfer_get, as in a window: the 11-15 hang), its kernels, ep_add on the owner.  Each
+    // layer at T 1 and 3; no answer in 5 s fails the load (the take released, nothing left spinning).  Checked: every
+    // tagged pick planned 0, every other its table entry, x published, ep_add's sum = the partial a private request of
+    // the same picks gives
+    bool ep_check_routed(std::string& err) {
+        const size_t D = (size_t) g.dim;
+        unsigned* hold = ep_flags + 2 * kRing + 8;   // (the partner stream's hand-off flag)
+        Req* rq = nullptr;
+        if (!hmap(rq, 1, err)) return false;
+        uint32_t rng = 0x2545f491u;
+        auto rnd = [&] {
+            rng = rng * 1664525u + 1013904223u;
+            return ((rng >> 8) & 0xffff) / 32768.0f - 1.0f;
+        };
+        unsigned sq = 0x40000000u;
+        int n = 0, tagged = 0;
+        std::vector<float*> o1s(devs.size(), nullptr);
+        auto fail = [&](const Layer& l, const std::string& why) {
+            err = "DS4_EP routed check: layer " + std::to_string(l.il) + " (CUDA" + std::to_string(devs[(size_t) l.dev].id) +
+                  " -> CUDA" + std::to_string(devs[(size_t) l.ep_dev].id) + "): " + why;
+            return false;
+        };
+        for (const Layer& l : L) {
+            if (l.ep_dev < 0) continue;
+            std::vector<int> mine, other;
+            for (int e = 0; e < l.n_exp; ++e) (ep_owned(l, e) ? mine : other).push_back(e);
+            if (mine.empty()) continue;
+            std::vector<unsigned long long> tab((size_t) l.n_exp);
+            Dev& d = devs[(size_t) l.dev];
+            Dev& pd = devs[(size_t) l.ep_dev];
+            EpDev& P = ep_devs[(size_t) l.ep_dev];
+            cudaSetDevice(d.id);
+            CK(cudaMemcpy(tab.data(), l.vram_tab, tab.size() * 8, cudaMemcpyDeviceToHost));
+            std::vector<float> bias((size_t) l.n_exp, 0.0f);
+            if (l.gate_bias != nullptr) CK(cudaMemcpy(bias.data(), l.gate_bias, bias.size() * 4, cudaMemcpyDeviceToHost));
+            float mb = 0.0f;
+            for (float b : bias) mb = std::max(mb, std::fabs(b));
+            const float hi = std::max(30.0f, (2.0f * mb + 2.0f) * (2.0f * mb + 2.0f));   // (sqrt(hi) beats any bias)
+            for (int T : {1, 3}) {
+                const unsigned s1 = ++sq;
+                const int slot = (int) (s1 % kRing);
+                std::vector<float> lg((size_t) T * 1024, -30.0f), x((size_t) T * D);
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < l.k_exp; ++i) {
+                        const bool m = (i & 1) == 0 || other.empty();
+                        lg[(size_t) t * 1024 + (size_t) (m ? mine[(size_t) (i + 3 * t) % mine.size()]
+                                                           : other[(size_t) (i * 13 + 5 * t) % other.size()])] = hi;
+                    }
+                for (float& v : x) v = rnd();
+                CK(cudaMemcpy(d.glog, lg.data(), lg.size() * 4, cudaMemcpyHostToDevice));
+                CK(cudaMemcpy(d.x, x.data(), x.size() * 4, cudaMemcpyHostToDevice));
+                *(volatile unsigned*) hold = 0u;
+                *(volatile unsigned*) (ep_abort + slot) = 0u;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                // the partner: its own stream waiting on a hand-off, then the take on its EP stream
+                Xfer xf;
+                xf.n = 1;
+                xf.src[0] = ep_res + (size_t) (kRing - 1) * kWin * D;
+                xf.dst[0] = P.part;
+                xf.bytes[0] = (size_t) kWin * D * 4;
+                cudaSetDevice(pd.id);
+                xfer_get(xf, hold, 1u, pd.st);
+                if (!ep_enqueue(l, reqs + slot, slot, s1, T)) return fail(l, "the partner's launches");
+                // the owner: the routing as decode publishes it (the tags), then ep_add
+                cudaSetDevice(d.id);
+                route_publish(d.glog, l.gate_bias, l.n_exp, l.k_exp, T, g.route_scale, l.vram_tab, d.x, (int) D, d.ridx,
+                              d.rw, d.plan_ptr, reqs + slot, s1, d.st);
+                float*& o1 = o1s[(size_t) l.dev];
+                if (o1 == nullptr && !dalloc(d, o1, (size_t) kWin * D, err)) return false;
+                std::vector<float> one((size_t) T * D, 1.0f), got((size_t) T * D);
+                CK(cudaMemcpyAsync(o1, one.data(), one.size() * 4, cudaMemcpyHostToDevice, d.st));
+                ep_add(o1, ep_res + (size_t) slot * kWin * D, T * (int) D, ep_flags + kRing + slot, s1, d.st);
+                const double t0 = now_ms();
+                while (*(volatile unsigned*) (ep_flags + kRing + slot) != s1 && now_ms() - t0 < 5000.0)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                const bool answered = *(volatile unsigned*) (ep_flags + kRing + slot) == s1;
+                *(volatile unsigned*) hold = 1u;
+                if (!answered) {   // (released: the take passes, the kernels answer, the owner's wait ends)
+                    *(volatile unsigned*) (ep_abort + slot) = 1u;
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    const double t1 = now_ms();
+                    while (*(volatile unsigned*) (ep_flags + kRing + slot) != s1 && now_ms() - t1 < 5000.0)
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    return fail(l, "the partner did not answer a routed token in 5 s (T " + std::to_string(T) +
+                                       ", its stream waiting on a hand-off)");
+                }
+                CK(cudaStreamSynchronize(d.st));
+                cudaSetDevice(pd.id);
+                CK(cudaStreamSynchronize(pd.st));
+                CK(cudaStreamSynchronize(P.st));
+                cudaSetDevice(d.id);
+                std::vector<int> idx((size_t) T * kPicks);
+                std::vector<unsigned long long> plan((size_t) T * kPicks);
+                CK(cudaMemcpy(idx.data(), d.ridx, idx.size() * 4, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(plan.data(), d.plan_ptr, plan.size() * 8, cudaMemcpyDeviceToHost));
+                CK(cudaMemcpy(got.data(), o1, got.size() * 4, cudaMemcpyDeviceToHost));
+                int mine_t = 0;
+                for (int t = 0; t < T; ++t)
+                    for (int i = 0; i < l.k_exp; ++i) {
+                        const int e = idx[(size_t) t * kPicks + i];
+                        const unsigned long long p = plan[(size_t) t * kPicks + i];
+                        if (e < 0 || e >= l.n_exp) return fail(l, "a pick out of range");
+                        if (ep_owned(l, e) ? p != 0ull : p != tab[(size_t) e]) return fail(l, "a pick planned wrong");
+                        mine_t += ep_owned(l, e);
+                    }
+                if (mine_t == 0) return fail(l, "no tagged pick routed");
+                tagged += mine_t;
+                if (std::memcmp((const void*) reqs[slot].x[0], x.data(), D * 4) != 0)
+                    return fail(l, "the token's x not published");
+                // the reference: the same picks through a private request
+                std::memcpy((void*) rq, (const void*) &reqs[slot], sizeof(Req));
+                const unsigned s2 = ++sq;
+                const int slot2 = (int) (s2 % kRing);
+                *(volatile unsigned*) (ep_abort + slot2) = 0u;
+                rq->seq = s2;
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                if (!ep_enqueue(l, rq, slot2, s2, T)) return fail(l, "the reference's launches");
+                cudaSetDevice(pd.id);
+                CK(cudaStreamSynchronize(P.st));
+                const float* ref = ep_res + (size_t) slot2 * kWin * D;
+                for (size_t i = 0; i < (size_t) T * D; ++i)
+                    if (got[i] != 1.0f + ref[i]) return fail(l, "ep_add's sum is not the partner's partial");
+            }
+            ++n;
+        }
+        std::memset((void*) reqs, 0, sizeof(Req) * kRing);   // (the service thread starts at seq 1 on a clean ring)
+        std::memset((void*) resps, 0, sizeof(Resp) * kRing);
+        std::memset((void*) ep_flags, 0, ((size_t) 2 * kRing + 32) * 4);
+        std::memset((void*) ep_abort, 0, (size_t) kRing * 4);
+        std::fprintf(stderr, "saguaro ds4: DS4_EP routed check: %d layers, %d tagged picks through the owners' routing, the partners' "
+                             "takes beside a waiting hand-off, ep_add = the partial\n", n, tagged);
+        return true;
+    }
+    void ep_close() {
+        if (!ep_on) return;
+        {
+            std::lock_guard<std::mutex> lk(ep_mu);
+            ep_quit = true;
+        }
+        ep_cv.notify_all();
+        if (ep_th.joinable()) ep_th.join();
+        if (ep_wd.joinable()) ep_wd.join();
+        if (ep_abort != nullptr)   // (every take still waiting released)
+            for (int i = 0; i < kRing; ++i) *(volatile unsigned*) (ep_abort + i) = 1u;
+        for (size_t di = 0; di < ep_devs.size(); ++di) {
+            EpDev& P = ep_devs[di];
+            if (P.st == nullptr) continue;
+            cudaSetDevice(devs[di].id);
+            const double t0 = now_ms();
+            cudaError_t q;
+            while ((q = cudaStreamQuery(P.st)) == cudaErrorNotReady && now_ms() - t0 < kHelperIdleMs)
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (q != cudaSuccess) {
+                (void) cudaGetLastError();
+                helper_keep = true;   // (its stream still reads host memory: kept, the process ends with it)
+                continue;
+            }
+            cudaStreamDestroy(P.st);
+            P.st = nullptr;
+        }
+    }
+
     // the decode path's host side: each published routing in turn - its CPU lane experts (if any) into the answer's
     // part, then the answer's seq.  Spins while requests come (a token's 40 layers), naps after 2 ms without one.
     // DS4_ROUTE_TRACE=FILE: the CPU lane's requests (a window's routing, layer by layer) for offline cache studies -
@@ -17393,6 +18070,7 @@ struct Model::Impl {
                 // byte is 0 runs exactly today's rule, and the auto-switch's counts do not see the request's skips.
                 const bool t_ok = !l.mtp && li < g.nl;
                 int heavy = 0, cold = 0, heavy_cpu = 0;
+                int n_ep = 0;   // (DS4_EP: the partner's picks)
                 const bool xpl = xp_dist > 0 && xp_layer_ok(l);
                 const uint8_t* xfl = xpl && !ahead_for.empty() && ahead_for[(size_t) li] == next
                                          ? ahead_fl.data() + (size_t) li * 1024 : nullptr;
@@ -17420,6 +18098,10 @@ struct Model::Impl {
                         const bool light = dsk && r.w[t][i] < disk_skip_w * wsum;
                         if (aon && !light) ++heavy;
                         if (l.slot[(size_t) e] < 0) {
+                            if (ep_owned(l, e)) {   // (DS4_EP: the partner computes it)
+                                ++n_ep;
+                                continue;
+                            }
                             if (held_out(l, e)) ++st.lend_picks;   // (its slot under a prompt's kept room)
                             if (hon && l.helper[(size_t) e] != nullptr) {
                                 hpicks.push_back({e, t * kPicks + i});
@@ -17456,6 +18138,19 @@ struct Model::Impl {
                             picks.push_back({e, t * kPicks + i});
                         } else if (l.rc_n > 0 && l.slot[(size_t) e] >= l.rc_base && l.slot[(size_t) e] < l.rc_base + l.rc_n)
                             l.rc_stamp[(size_t) (l.slot[(size_t) e] - l.rc_base)] = rc_clock.load(std::memory_order_relaxed);
+                    }
+                }
+                if (l.ep_dev >= 0) {   // (DS4_EP: every 16384 requests of the split layers, where their picks went)
+                    ep_part += n_ep;
+                    ep_cpu += (long long) picks.size();
+                    ep_all += (long long) T * l.k_exp;
+                    if (++ep_reqs % 16384 == 0) {
+                        const double all = (double) std::max(1LL, ep_all.load());
+                        std::fprintf(stderr, "saguaro ds4: DS4_EP: %lld requests of the split layers: of their picks %.1f%% on "
+                                             "the partner, %.1f%% on the CPU lane, the rest in the owner's VRAM; %lld partner "
+                                             "jobs enqueued, %lld takes released\n",
+                                     ep_reqs.load(), 100.0 * ep_part.load() / all, 100.0 * ep_cpu.load() / all,
+                                     ep_jobs.load(), ep_rel.load());
                     }
                 }
                 if (rtrace != nullptr) {
@@ -17731,6 +18426,10 @@ struct Model::Impl {
     // 32 GB card's experts).  Not where every expert of its layers fits in VRAM (no CPU lane), nor where the times file
     // says this GPU's split never streams (its start costs no VRAM then).
     bool lane_alloc(std::string& err) {
+        if (ln_win_shared > 0 && pk.gguf)   // (the switch, at load: whether the lane can take it follows below)
+            std::fprintf(stderr, "saguaro ds4: DS4_STREAM_SHARED=%d: a verify window streams the experts %d or more of "
+                                 "its tokens share, the single-use ones stay on the CPU lane (opt-in: the window "
+                                 "split's cost model aside, ds4_win_shared.hpp)\n", ln_win_shared, ln_win_shared);
         if (!pk.gguf || lane_env_off() || !moe_token_path || sync_decode) return true;
         ln_file = lane_file();
         if (const char* v = std::getenv("DS4_STREAM_FORCE")) ln_force = v;
@@ -18039,7 +18738,14 @@ struct Model::Impl {
         // the window's distinct experts: (tokens, expert), in RAM ones the candidates
         std::vector<std::pair<int, int>> ex;   // (-tokens, expert)
         int n_u = 0, n_cold = 0;
-        {
+        if (ln_win_shared > 0) {   // (DS4_STREAM_SHARED: the rule counts TOKENS - a token routing through one expert
+                                   //  with two of its picks counts once (ds4_win_shared.hpp); from here on, as below)
+            for (const auto& p : win_shared_experts(picks)) {
+                ++n_u;
+                if (lane_warm(l, p.second)) ex.push_back(p);
+                else ++n_cold;
+            }
+        } else {
             std::vector<std::pair<int, int>> sp = picks;
             std::sort(sp.begin(), sp.end());
             for (size_t a = 0; a < sp.size();) {
@@ -18058,7 +18764,22 @@ struct Model::Impl {
         // (tok_ab_off is the whole-step check's turn of a token's step - set by step(), so a window would keep the
         // last token's turn: only its verdict, unless the lane pulls in place, which is what that check guards against)
         const bool off = !ln_zc && (tok_ab.verdict < 0 || A.verdict < 0);
-        if (k.ok() && !off && ln_force.empty()) {
+        if (ln_win_shared > 0) {
+            // (DS4_STREAM_SHARED: the shared experts stream and nothing else - the threshold prefix of the list, most-
+            //  shared first, at most the slots; the single-use ones and everything past the threshold stay on the CPU
+            //  lane.  The cost model is aside: the A/B check measured THAT split, so its verdict does not gate this
+            //  one; the whole-step check's turn and DS4_STREAM_FORCE's test mode still stream nothing, and an
+            //  untimed class (k.ok()) takes the lane off either way)
+            if (k.ok() && ln_force.empty() && (ln_zc || tok_ab.verdict >= 0)) {
+                ns = win_shared_count(ex, ln_win_shared, std::min(D.slots, ln_win_max));
+                if (!ex.empty()) {   // (the tokens-per-expert counter: the INFO line proves the rule chose in)
+                    wsh.add(ex, ln_win_shared, ns);
+                    if (wsh.wins == 1 || (wsh.wins & 1023) == 0)
+                        std::fprintf(stderr, "saguaro ds4: PCIe lane: DS4_STREAM_SHARED=%d, verify windows: %s\n",
+                                     ln_win_shared, wsh.text().c_str());
+                }
+            }
+        } else if (k.ok() && !off && ln_force.empty()) {
             double bt = 1e30;
             const int top = std::min({(int) ex.size(), D.slots, ln_win_max});
             for (int s_ = 0; s_ <= top; ++s_) {
@@ -21029,13 +21750,23 @@ struct Model::Impl {
         const int D = g.dim, H = g.hc, nk = (int) run.T.size();
         Streamer S;   // (none: the flow streams)
         const size_t hb = chunk_hand_bytes();
+        // SAGUARO_DS4_READ_GROUP (X14): run the layer-major read in groups of read_group consecutive chunks, each group
+        // layer after layer on its own (one expert upload serves the group's chunks, re-entered next group). The order
+        // is group, then layer, then the group's chunk - the run's (chunk, layer) units, a permutation of the all-chunks
+        // pass (exact by construction). read_group = 0 (off): gsz = nk, a single group over every chunk, the loop below
+        // reducing to the all-chunks layer-major order the engine took before the switch existed.
+        const int gsz = c.read_group > 1 ? c.read_group : nk;   // the group loop's step (nk: one group when off)
+        const int last_gb = nk > 0 ? ((nk - 1) / gsz) * gsz : 0;   // the last group's first chunk (for the progress store)
+        const bool rg = c.read_group > 1;   // grouping on: a chunk's between-layer state sits at (k % gsz), one group's held
+        const auto state_at = [&](int k) { return c.lm_state + (size_t) (rg ? k % gsz : k) * hb; };
         // the Engram rows: (layer, chunk) after (layer, chunk) in the run's order, each read on a helper thread while
         // the one before runs (slot u % 2, once unit u - 2's copy of it is done)
         std::vector<std::pair<int, int>> egu;   // (Engram layer, chunk)
-        for (int il : c.fl_layers)
-            if (L[(size_t) il].eg >= 0)
-                for (int k = 0; k < nk; ++k)
-                    if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
+        for (int gb = 0; gb < nk; gb += gsz)
+            for (int il : c.fl_layers)
+                if (L[(size_t) il].eg >= 0)
+                    for (int k = gb, kend = std::min(gb + gsz, nk); k < kend; ++k)
+                        if (run.runs(k, il)) egu.push_back({L[(size_t) il].eg, k});
         const size_t eg_per = (size_t) (pk.eg_ngram - 1) * pk.eg_heads * (pk.eg_hd + pk.eg_hd / 32);
         auto read_eg = [this, &c, &run, &egu, eg_per](size_t u) {
             if (u >= 2) cudaEventSynchronize(c.eg_ev[u % 2]);
@@ -21047,11 +21778,13 @@ struct Model::Impl {
         size_t eg_u = 0;
         std::future<void> eg_next;
         if (!egu.empty()) eg_next = std::async(std::launch::async, read_eg, (size_t) 0);
+        for (int gb = 0; gb < nk; gb += gsz) {   // (SAGUARO_DS4_READ_GROUP: one group's layer-major pass; off: one group of all)
+        const int kend_g = std::min(gb + gsz, nk);
         for (size_t li = 0; li < c.fl_layers.size(); ++li) {
             const int il = c.fl_layers[li];
             Layer& L0 = L[(size_t) il];
             const bool last_l = li + 1 == c.fl_layers.size();
-            for (int k = 0; k < nk; ++k) {
+            for (int k = gb; k < kend_g; ++k) {
                 if (!run.runs(k, il)) continue;   // (a skipped early chunk: nothing after the yoco layer)
                 if (halt_now()) return halt_end(di, err);   // (a Stop: one GPU, this one)
                 const int64_t p0 = run.p0[(size_t) k];
@@ -21080,7 +21813,7 @@ struct Model::Impl {
                     embed(c.emb, T, c.h, D, H, s);
                     init_pre(c.pre, T, s);
                 } else {   // or its state after the layer before
-                    const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, false);
+                    const Xfer x = chunk_xfer(state_at(k), c, T, false);
                     for (int i = 0; i < x.n; ++i)
                         CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyHostToDevice, s));
                 }
@@ -21100,7 +21833,7 @@ struct Model::Impl {
                 if (dump_l != nullptr) dump_layer(d, c.h, il, p0, T);
                 if (kvo) continue;   // (no layer after it reads this chunk's state)
                 if (!last_l) {   // the chunk's state kept for the next layer
-                    const Xfer x = chunk_xfer(c.lm_state + (size_t) k * hb, c, T, true);
+                    const Xfer x = chunk_xfer(state_at(k), c, T, true);
                     for (int i = 0; i < x.n; ++i)
                         CK(cudaMemcpyAsync(x.dst[i], x.src[i], x.bytes[i], cudaMemcpyDeviceToHost, s));
                     continue;
@@ -21134,7 +21867,8 @@ struct Model::Impl {
                     }
                 }
             }
-            lm_layers.store((int) li + 1, std::memory_order_release);
+            if (gb == last_gb) lm_layers.store((int) li + 1, std::memory_order_release);   // (progress: the last group's layers are the ones every chunk passed)
+        }
         }
         if (c.flow && !read_help_end((int) di, err)) return false;
         S.report_prefill(d.id, std::accumulate(run.T.begin(), run.T.end(), 0), chunk, c.stream_bytes - stream_start);
@@ -21839,11 +22573,56 @@ struct Model::Impl {
     // (DS4_LAYER_MAJOR=0: never); then its host memory: the chunks' states (pinned, else pageable) and the layer cache,
     // the largest layer's experts read from the files if RAM allows (ram_avail() less kRamMargin; DS4_LAYER_CACHE_MB
     // sets it) - at least one expert, or not layer-major
+    // X14b (12-03): the card trial changed nothing and proved nothing - its group line printed only with --verbose,
+    // and the 4-card read it ran never enters layer-major at all. So lm_begin reports, once per process at the
+    // first read: SAGUARO_DS4_READ_GROUP on (the groups it will run) or off with the first reason why - the
+    // multi-card pipeline instead of the single-GPU layer-major path, a one-chunk run, DS4_LAYER_MAJOR=0, no flow,
+    // nothing streamed from the files, the "(nk - lm_passes) * file_b <= moved" gate (with its numbers), or host
+    // memory that will not hold the read. One plain INFO line, the house single-line stderr pattern; later reads
+    // prove themselves through the DS4_FLOW_STATS tail, which now follows a line that proved the path ran.
+    static void rg_note(const char* msg) {
+        static std::atomic<bool> once{false};
+        if (once.exchange(true, std::memory_order_relaxed)) return;
+        std::fprintf(stderr, "saguaro ds4: %s\n", msg);
+    }
     bool lm_begin(const Run& run) {
         static const char* env = std::getenv("DS4_LAYER_MAJOR");
-        if (devs.size() != 1 || run.T.size() < 2 || (env != nullptr && std::atoi(env) == 0)) return false;
+        // SAGUARO_DS4_READ_GROUP=<chunks> (X14): run the layer-major read in groups of this many consecutive chunks,
+        // each group on its own (one expert upload serves the group's chunks, re-entered next group) - a smaller host
+        // RAM footprint and layer-cache working set at the cost of re-entering each layer once per group. 0 / unset /
+        // "1" / a size that names a single group: the all-chunks pass, exactly as before the switch existed.
+        static const char* rg_env = std::getenv("SAGUARO_DS4_READ_GROUP");
+        const int nk = (int) run.T.size();
+        const int rg_g = read_group_parse(rg_env);
+        const bool rg = read_group_active(rg_g, nk);
+        const char* sw = rg_env != nullptr ? rg_env : "unset";
+        char msg[280];
+        if (devs.size() != 1) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: this read runs the multi-card pipeline (%zu "
+                                          "devices), not the single-GPU layer-major path the grouping lives in - "
+                                          "experts stream once a chunk", sw, devs.size());
+            rg_note(msg);
+            return false;
+        }
+        if (nk < 2) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: a run of %d chunk is shorter than "
+                                          "layer-major (and its grouping) reads", sw, nk);
+            rg_note(msg);
+            return false;
+        }
+        if (env != nullptr && std::atoi(env) == 0) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: DS4_LAYER_MAJOR=0 turns the layer-major "
+                                          "path (and the grouping) off", sw);
+            rg_note(msg);
+            return false;
+        }
         Chunk& c = *chunks[0];
-        if (!c.flow) return false;
+        if (!c.flow) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the read runs without the flow, which "
+                                          "layer-major (and the grouping) needs", sw);
+            rg_note(msg);
+            return false;
+        }
         size_t need = 0, n_exp = 0, blob_max = 0;
         double file_b = 0;
         for (int il = 0; il < g.nl; ++il) {
@@ -21859,9 +22638,30 @@ struct Model::Impl {
         }
         int64_t rows = 0;
         for (int T : run.T) rows += T;
-        const size_t hb = chunk_hand_bytes(), state_b = run.T.size() * hb;
+        // the chunk states held between layers: every chunk's at once for the all-chunks pass, one group's at a time
+        // when grouped (run_dev_layers lays chunk k at (k % read_group) and a group finishes before the next starts),
+        // so the pinned host RAM the read holds is the group's worth, not the whole run's
+        const size_t hb = chunk_hand_bytes();
+        const int live_chunks = rg ? std::min(nk, rg_g) : nk;
+        const size_t state_b = (size_t) live_chunks * hb;
         const double moved = 2.0 * (double) rows * ((double) hb / (double) chunk) * (double) g.nl;
-        if (need == 0 || (double) (run.T.size() - 1) * file_b <= moved) return false;
+        // worth it: the expert bytes the layer-major order reads fewer times than the chunk-major one ((nk - passes)
+        // layers re-streamed once fewer each, a grouped read saving fewer than the all-chunks pass) beat the host RAM
+        // the chunk states cross. OFF (rg false): passes = 1, the original (nk - 1) * file_b test unchanged.
+        const long lm_passes = read_group_passes(nk, rg_g);
+        if (need == 0) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: this model streams no experts from the "
+                                          "files, so layer-major would save no read", sw);
+            rg_note(msg);
+            return false;
+        }
+        if ((double) (nk - (int) lm_passes) * file_b <= moved) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the layer-major read is not worth it - "
+                                          "(nk - lm_passes) * file_b <= moved: (%d - %d) * %.1f GB <= %.1f GB",
+                          sw, nk, (int) lm_passes, file_b / 1e9, moved / 1e9);
+            rg_note(msg);
+            return false;
+        }
         size_t lc_bytes = need;
         if (const char* mb = std::getenv("DS4_LAYER_CACHE_MB")) lc_bytes = std::min(need, (size_t) std::atoll(mb) << 20);
         else {
@@ -21869,18 +22669,32 @@ struct Model::Impl {
             if (avail != ~uint64_t{0})
                 lc_bytes = std::min<uint64_t>(need, avail > ram_margin() + state_b ? avail - ram_margin() - state_b : 0);
         }
-        if (lc_bytes < blob_max) return false;
+        if (lc_bytes < blob_max) {
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: the layer cache the host RAM leaves is "
+                                          "%.1f GB, under the largest layer's %.1f GB", sw,
+                          (double) lc_bytes / 1e9, (double) blob_max / 1e9);
+            rg_note(msg);
+            return false;
+        }
         void* st_p = nullptr;
         c.lm_pinned = cudaHostAlloc(&st_p, state_b, cudaHostAllocPortable) == cudaSuccess;
         if (!c.lm_pinned) {
             cudaGetLastError();
             st_p = os::anon_alloc(state_b, -1, 1);
-            if (st_p == nullptr) return false;
+            if (st_p == nullptr) {
+                std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: host RAM would not hold the read's "
+                                              "%d chunk states (%.1f GB)", sw, live_chunks, (double) state_b / 1e9);
+                rg_note(msg);
+                return false;
+            }
         }
         c.lc = (uint8_t*) os::anon_alloc(lc_bytes, -1, 1);
         if (c.lc == nullptr) {
             if (c.lm_pinned) cudaFreeHost(st_p);
             else os::anon_free(st_p, state_b);
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: host RAM would not hold the read's layer "
+                                          "cache (%.1f GB)", sw, (double) lc_bytes / 1e9);
+            rg_note(msg);
             return false;
         }
         c.lm_state = (uint8_t*) st_p;
@@ -21888,7 +22702,23 @@ struct Model::Impl {
         c.lc_bytes = lc_bytes;
         c.lc_of.assign(n_exp, -1);
         c.lc_writer.assign(n_exp, -1);
+        c.read_group = rg ? rg_g : 0;   // 0: the all-chunks layer-major pass (no grouping)
+        c.rg_groups = rg ? (uint64_t) read_group_count(nk, rg_g) : 0;
         c.lm = true;
+        if (rg)
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%d on: the read's %d chunks run layer-major in %d "
+                                          "groups of up to %d (%.1f GB of chunk states held at a time)",
+                          rg_g, nk, read_group_count(nk, rg_g), rg_g, (double) state_b / 1e9);
+        else if (rg_g > 1)
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%d off: %d reaches the run's %d chunks - "
+                                          "layer-major reads them in one all-chunks pass", rg_g, rg_g, nk);
+        else
+            std::snprintf(msg, sizeof msg, "SAGUARO_DS4_READ_GROUP=%s off: layer-major reads the run's %d chunks in "
+                                          "one all-chunks pass", sw, nk);
+        rg_note(msg);
+        if (rg && o.verbose)
+            std::fprintf(stderr, "saguaro ds4: layer-major read in %d groups of up to %d chunks (SAGUARO_DS4_READ_GROUP=%d)\n",
+                         read_group_count(nk, rg_g), rg_g, rg_g);
         lm_layers.store(0);
         return true;
     }
@@ -21906,6 +22736,8 @@ struct Model::Impl {
             os::anon_free(c.lc, c.lc_bytes);
             c.lm_state = c.lc = nullptr;
             c.lm_state_bytes = c.lc_bytes = 0;
+            c.read_group = 0;
+            c.rg_groups = 0;
             c.lm = c.lm_pinned = false;
         }
     }
@@ -23300,10 +24132,17 @@ struct Model::Impl {
                 if (flow_helper)
                     std::snprintf(hps, sizeof hps, ", %llu from the helper's pool (%.1f GB)",
                                   (unsigned long long) c.it_helper, (double) (c.io->device_bytes() - c.io_h0) / 1e9);
-                char lcs[160] = "";
-                if (c.lm)
-                    std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks, %.1f GB "
-                                  "of RAM)", (unsigned long long) c.it_lc, (int) run.T.size(), (double) c.lc_bytes / 1e9);
+                char lcs[256] = "";
+                if (c.lm) {
+                    if (c.read_group > 1)   // (SAGUARO_DS4_READ_GROUP: the chunk groups this read ran layer-major in)
+                        std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks in "
+                                      "groups of %d, %llu groups, %.1f GB of RAM)", (unsigned long long) c.it_lc,
+                                      (int) run.T.size(), c.read_group, (unsigned long long) c.rg_groups,
+                                      (double) c.lc_bytes / 1e9);
+                    else
+                        std::snprintf(lcs, sizeof lcs, ", %llu again from the layer cache (layer-major, %d chunks, %.1f GB "
+                                      "of RAM)", (unsigned long long) c.it_lc, (int) run.T.size(), (double) c.lc_bytes / 1e9);
+                }
                 std::fprintf(stderr,
                              "saguaro ds4 prompt stream, CUDA%d: %d tokens in %.0f ms; %llu experts streamed: %llu from the files "
                              "(%.1f GB, %.2f GB/s: %.1f GB from the disk unbuffered, %.1f GB through the page cache), %llu "
@@ -23586,14 +24425,16 @@ struct Model::Impl {
         wplan.nrow = 0;
         plan_window(p0, T, wplan);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
+        if (wplan.async) ep_window(T, wplan);                         // (DS4_EP)
         static const bool prof_any_t = std::getenv("DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
         prof_window = prof_on && (T == 1 || prof_any_t);
         prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
-        if (par) {
-            if (!forward_par(p0, T, err)) return false;
-        } else if (!forward_serial(p0, T, err)) return false;
+        if (!(par ? forward_par(p0, T, err) : forward_serial(p0, T, err))) {
+            if (wplan.async) ep_release(wplan);   // (DS4_EP: the unreached layers' takes)
+            return false;
+        }
         st.layer_ms += now_ms() - tl;
         for (auto& b : eg_win)
             if (b->live) eg_finish(*b);
@@ -25337,6 +26178,8 @@ struct Model::Impl {
                     return false;
                 }
             }
+            if (lead && l.ep_dev >= 0)   // (DS4_EP: the partner's partial, after the owner's own sum)
+                ep_add(d.moe_out, ep_res + (size_t) slot * kWin * D, T * D, ep_flags + kRing + slot, sq, s);
             if (lead && xp_dist > 0 && !l.mtp && xp_dev[(size_t) l.dev].n > 0) {   // (DS4_PREFETCH: done with its slots)
                 const XpDev& X = xp_dev[(size_t) l.dev];
                 xp_clear(X.d_slot, X.n, l.il, X.freed, s);
@@ -25612,12 +26455,14 @@ struct Model::Impl {
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
         plan_window(0, T, wp);
         if (helper_n > 0 && wp.async) helper_window(T, wp);
+        if (wp.async) ep_window(T, wp);
         prof_window = false;
         n_logits = T;
         logits_all = false;
         const double tl = now_ms();
         spec_win = spec;
         ok = par ? forward_par(0, T, err) : forward_serial(0, T, err);
+        if (!ok && wp.async) ep_release(wp);   // (DS4_EP: the unreached layers' takes)
         spec_win = false;
         st.layer_ms += now_ms() - tl;
         if (spec) st.verify_ms += now_ms() - tl;

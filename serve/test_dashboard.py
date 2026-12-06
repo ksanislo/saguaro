@@ -2264,13 +2264,17 @@ console.log(JSON.stringify({
         self.assertEqual(got["lend"], [True, True])                     # (the note on the hatched segment)
         self.assertEqual(got["held"], [True, True, True])               # (the advice, in the Banners slot)
 
-    def test_memory_pressure_gets_a_banner(self):
-        # ADDENDUM 7: the memory-pressure line. The real mangonel page has 93 GB free (over the 16 GB park
-        # floor) and parked chats at a third of their budget: no line. A synthetic page under the park floor
-        # and over the parked budget brings both lines, in the existing Banner style. Round-2 finding 3: the
-        # engine prints its park floor with the 16 GiB default whatever --conversation-cache-mib is, so the
-        # same page with the budget at 0 (parking off: budget_bytes is its budget_live()) must say nothing -
-        # close-your-programs advice for a mechanism that cannot park is worse than silence.
+    def test_memory_pressure_line_uses_the_engines_own_rule(self):
+        # ADDENDUM 7 / W2 (PLAN-w2-ram-alert): the memory-pressure line follows the ENGINE's rule. The raw
+        # comparison cried wolf on mortar (12-02): 91 GB host, 81 GB used - 80 GB of them the engine's own pinned
+        # tier and K/V pool - 10.5 GB free under the 11.5 GB park floor: the engine credited its share and parked
+        # nothing, while the page told the user to close other programs for the engine's own RAM. The page now
+        # warns only under the engine's verdict: available + the share the engine credits (park_pinned_mib /
+        # park_credit_mib - the credit the engine applies right now, 0 at the hard floor or while the swap
+        # moves, park_policy.hpp's severe / swap_high; the page has no swap reading of its own). When it fires
+        # it names what is using RAM: "Close other programs" only when other programs hold at least the
+        # shortfall. Round-2 finding 3 stays: parking off (budget_bytes 0) says nothing - and an engine that
+        # cannot report its own share gets no low-RAM line at all, rather than an accusation it cannot support.
         got = self.node("""
 const mo = await import(web + "/monitor.js");
 const {fileURLToPath} = await import("node:url");
@@ -2279,14 +2283,27 @@ const {html, render} = await import(web + "/preact.js");
 document.createElementNS = (ns, t) => el;
 document.createTextNode = (s) => ({nodeType: 3, nodeValue: s, data: s});
 const m = JSON.parse(readFileSync(fileURLToPath(web) + "/../fixtures/metrics-mangonel.json", "utf8"));
-const GB = 1073741824;
-const pm = {engine: {park_free_mib: 16384},
-            hardware: {gpus: [], ram_total: 64 * GB, ram_used: 56 * GB},
-            context: {parked: {bytes: 20 * GB, budget_bytes: 16 * GB, conversations: 4}},
-            live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
-            totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
-                     prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
-            loop_guard: {on: false}, hardware_static: {}};
+const GB = 1073741824, MIB = 1048576;
+// a Monitor page around the park facts: floor 11.5 GB, parked inside 40 GB unless stated otherwise
+const mk = (used_gb, total_gb, eng, parked = [8, 40]) => ({engine: {park_free_mib: 11776, ...eng},
+  hardware: {gpus: [], ram_total: total_gb * GB, ram_used: used_gb * GB},
+  context: {parked: {bytes: parked[0] * GB, budget_bytes: parked[1] * GB, conversations: 4}},
+  live: {conversations: [], chats: []}, requests: [], requests_kept: 0,
+  totals: {since: 1, requests: 0, prompt_tokens: 0, reused: 0, output_tokens: 0,
+           prompt_ms: 0, decode_ms: 0, read_s: 0, decode_s: 0},
+  loop_guard: {on: false}, hardware_static: {}});
+// mortar (12-02), calm by its own rule: 81 of 91 used, 80 of them the engine's own and credited -> no line
+const mortar = mk(81, 91, {park_pinned_mib: 80 * 1024, park_credit_mib: 80 * 1024});
+// the same engine, other programs at 20 GB: the free RAM sits under the hard floor, the engine stops crediting
+// (park_credit_mib 0 - the swap / severe case it judges), and the other programs hold more than the shortfall
+const others = mk(101, 102, {park_pinned_mib: 80 * 1024, park_credit_mib: 0}, [20, 16]);
+// the engine itself is the heavy one: 10 free under the 11.5 floor, credit stopped (swap moving), others at 1 GB
+const swap = mk(81, 91, {park_pinned_mib: 80 * 1024, park_credit_mib: 0});
+// an engine without the share fields, raw free under the floor: silence, not a guess
+const noShare = mk(90, 91, {});
+// the engine says its share and the cache is still off (budget_bytes 0): nothing about parking either
+const off = mk(90, 91, {park_pinned_mib: 80 * 1024, park_credit_mib: 0});
+off.context.parked.budget_bytes = 0;
 const esc = (s) => String(s).replaceAll("&", "&amp;").replaceAll("<", "&lt;").replaceAll('"', "&quot;");
 const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
   if (Array.isArray(v)) return v.map(renderAll).join("");
@@ -2295,30 +2312,39 @@ const renderAll = (v) => { if (v == null || typeof v === "boolean") return "";
   const at = Object.entries(v.props).filter(([k, x]) => k !== "children" && !k.startsWith("on") && x != null && x !== false)
     .map(([k, x]) => ` ${k}="${esc(x)}"`).join("");
   return `<${v.type}${at}>${renderAll(v.props.children)}</${v.type}>`; };
-let page = "";
-const cap = () => { st.S.conn = "ok"; st.S.metrics = pm; page = renderAll(mo.MonitorPage()); return null; };
-render(html`<${cap}/>`, el);
-const cm = JSON.parse(JSON.stringify(pm));   // (the same page with --conversation-cache-mib 0: the floor is
-cm.context.parked.budget_bytes = 0;          //  still printed by the engine, the live budget reads 0)
-let page2 = "";
-const cap2 = () => { st.S.conn = "ok"; st.S.metrics = cm; page2 = renderAll(mo.MonitorPage()); return null; };
-render(html`<${cap2}/>`, el);
+let rendered = "";
+const cap = () => { st.S.conn = "ok"; st.S.metrics = metric; rendered = renderAll(mo.MonitorPage()); return null; };
+let metric = mortar;
+const renderPage = (v) => { metric = v; render(html`<${cap}/>`, el); return rendered; };
+const page1 = renderPage(mortar), page2 = renderPage(others);
 console.log(JSON.stringify({
   none: mo.memoryPressure(m),
-  low: mo.memoryPressure(pm),
-  off: mo.memoryPressure(cm),
-  banners: [page.includes("RAM is nearly full: 8.0 GB free"),
-            page.includes("over their budget: 20.0 of 16.0 GB")],
-  offBanners: [page2.includes("RAM is nearly full"), page2.includes("over their budget")],
+  mortar: mo.memoryPressure(mortar),
+  others: mo.memoryPressure(others),
+  swap: mo.memoryPressure(swap),
+  noShare: mo.memoryPressure(noShare),
+  off: mo.memoryPressure(off),
+  mortarBanners: [page1.includes("RAM is nearly full"), page1.includes("over their budget")],
+  othersBanners: [page2.includes("RAM is nearly full: 1.0 GB free"),
+                  page2.includes("over their budget: 20.0 of 16.0 GB")],
 }));""")
-        self.assertEqual(got["none"], [])                               # (the real page: pressure-free, no line)
-        self.assertEqual([tone for tone, _ in got["low"]], ["warn", "warn"])
-        self.assertIn("Close other programs", got["low"][0][1])         # (the low-RAM line says what to do)
-        self.assertIn("drops first", got["low"][1][1])                   # (and the parks one what the engine does)
-        self.assertEqual(got["banners"], [True, True])                  # (both land on Banners, not on a card)
+        self.assertEqual(got["none"], [])                               # (mangonel without a share: no low-RAM line)
+        self.assertEqual(got["mortar"], [])                             # (mortar, calm by its own rule: the engine's
+                                                                        #  80 GB credited back, the floor nowhere near)
+        self.assertEqual(got["mortarBanners"], [False, False])          # (nothing on Banners either)
+        self.assertEqual([tone for tone, _ in got["others"]], ["warn", "warn"])
+        self.assertIn("other programs hold 21.0 GB of the 101.0 GB in use", got["others"][0][1])
+        self.assertIn("Close other programs", got["others"][0][1])      # (others hold more than the shortfall: they
+                                                                        #  are the cause, and the advice fits)
+        self.assertIn("drops first", got["others"][1][1])               # (the parked-over-budget line is unchanged)
+        self.assertEqual(got["othersBanners"], [True, True])            # (both land on Banners, not on a card)
+        self.assertEqual([tone for tone, _ in got["swap"]], ["warn"])
+        self.assertIn("This engine's own resident model and cache hold 80.0 GB", got["swap"][0][1])
+        self.assertNotIn("Close other programs", got["swap"][0][1])     # (others hold 1 GB of a 1.5 GB shortfall:
+                                                                        #  closing them is not the advice here)
+        self.assertEqual(got["noShare"], [])                            # (no share reported: silence, not a guess)
         self.assertEqual(got["off"], [])                                # (parking off: the floor still prints, and
                                                                         #  the page keeps quiet about it)
-        self.assertEqual(got["offBanners"], [False, False])             # (nothing on Banners either)
 
     def test_the_ram_tooltip_names_its_give_back_once_and_in_one_unit(self):
         # round-2 finding 4: the e-ram tooltip had spelled the same binary figure GB and GiB in one sentence;

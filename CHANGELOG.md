@@ -24,6 +24,72 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **A conversation saved as a session log comes back mapped, not read whole (F5):** a 100K-token switch-back under RAM pressure 198.6 s -> 1.4 s (Mac); every platform reads only what it needs beyond the mapped K/V.
 - **Mac: Qwen4 to 1M context with elastic K/V (F1).** The K/V grows with the conversation; when memory runs short the streamed expert arena gives way (and takes the room back after), and on a Mac a park bigger than a 16th of the RAM is saved straight to disk from the GPU instead of RAM (a 240K-token conversation: swap 10 GB -> 2-6 GB; back in 3.1 s).
 - **Fixed: Inkling 2 Mini crashed at 64K context on a 16 GB AMD card** after its K/V grew (the BLAS workspace and AMD expert rows were not reserved); it now keeps room for them, or fails the request with a message instead of crashing (IK3).
+- **Qwen3.8: a batched read stuck at "finishing the chunk" now names the wait it is parked on, and the one wait
+  of that path that never had a wake-up got one (the 12-02 23:47 stall, 4x T4, eight conversations):** the
+  `SAGUARO_BATCH_READS_DECODE_WINDOWS` gate between a stage's chunks was a poll - 500 us sleeps around a flag
+  only the pumping thread could flip, and its parked-stage counter (`br_holds`) had lost both its decrement and
+  its reader - while every other wait of the chunk finish (the previous chunk on the next card, the hand-off
+  download, the issuer join, the queue's drain, the GPU syncs) was invisible to issue #29's report. The gate is
+  now a condition-variable wait that every turn change signals (`strata/program/br_gate.hpp`, CPU-tested by
+  `br_gate_test`), `br_holds` counts parked stages for real, a queued urgent read that a batch already sliced
+  skips the gate the way `plan_batch` already fast-lists it, and the stall line ends with
+  `waiting on <the primitive> for <N> ms`. The card that stalled at 427 MiB free still points at its parked GPU
+  waits (#2065/#267) - the named waits are what says so next time.
+- **Qwen3.8: decode copies the next layers' likely experts over the idle link (opt-in, off by default):**
+  `SAGUARO_QFN_PREFETCH=1` (engine; needs an `--expert-profile` start for the heat part - without one the guesses
+  ride on the conversation's own recent picks). While the host plans a window's layer L, the conversation's recent
+  picks and the profile's heat name each next layer's experts no cache holds, and the Foresight ring's copy stream
+  moves them to VRAM beside the CPU's work - the layer's own plan still decides who computes each expert, so the
+  token stream is exact with the switch on and off, and a guess that misses just leaves the CPU lane as before.
+  The card test moved it: +3 % solo on the T4 but a 2-chat loss, and neutral on a single RX 9070 XT whose copies
+  mostly went to experts no lane was going to compute. So the guesses now fly only while ONE conversation decodes
+  (the ring's copies compete with a second chat's expert traffic over the same link), and on a single card they
+  read the CPU lane's own plan - the lane's recent misses, not the router's full picks or the corpus heat
+  (`SAGUARO_QFN_PF_LANE=0` restores the old rule) - while the hits say what they earned: the engine log's rows
+  carry hits and wasted copies per token and how many of the hits landed on CPU-lane experts. Ring
+  `SAGUARO_QFN_PF_RING` slots per layer (default 2), guesses `SAGUARO_QFN_PF_AHEAD` layers deep (default 1); the
+  INFO line and the engine log's counter rows prove the run used it. The card test (solo / 2 chats / a long read,
+  on vs off) is with the manager; Metal ignores the switch.
+- **DeepSeek: static expert-parallel decode runs with the live features (`SAGUARO_DS4_EP=1`, default off; on
+  mangonel's 4x T4 since 12-03 - decode solo 12 -> 23 tok/s, 2 chats 15.7 -> 26.4, 4 chats 16.9 -> 31, a 32K read
+  ~5 % slower):** the parked same-socket partner pool (pr/ds4-ep-static, pr/ds4-batch-1115) rebased onto this engine -
+  each paired card keeps a pool of its partner's layers' hottest CPU-lane experts, decode's routing hands those picks
+  to the partner (its kernels on a stream of its own) and adds the partial after its own sum, exactly as the prototype
+  did - and it now loads with the reader, borrow + lend-shadow/FAT_LENT, elastic take, prefetch, read help and the
+  expert cache's swaps on: held experts take no owner slot, no swap-in, no prefetch map and no lane pull, the rest
+  work on the owner's own slots, copies and hits untouched. CPU checks of the load's rules (pairs, share, pool):
+  `tests/ds4_ep_test.cpp`. EP and its module warm read only their `SAGUARO_` names (`SAGUARO_DS4_EP`, `_EP_SHARE`,
+  `_EP_PAIRS`, `_EP_DEBUG`, `SAGUARO_DS4_MODULE_WARM`, `_MODULE_WARM_SKIP`, `_MODULE_WARM_MB`).
+- **DeepSeek long reads: hold a chunk group's activations in host RAM (X14, `SAGUARO_DS4_READ_GROUP`, default
+  off):** the single-GPU layer-major read (`run_dev_layers` / `lm_begin`) runs layer after layer through every
+  chunk at once, so each layer's experts are read from the files once for the run - but it pins every chunk's
+  state and a whole layer's cache, which fails when host RAM is short and the read falls back to chunk-major
+  (experts streamed once per chunk). `SAGUARO_DS4_READ_GROUP=<chunks>` runs the layer-major read in groups of
+  consecutive chunks, one group layer after layer at a time: one expert upload serves the group's chunks, and
+  only one group's states are held, trading streamed bytes for host RAM. Default off / a single-group size is the
+  all-chunks pass byte-for-byte; the order is a permutation of the same `(chunk, layer)` units, so the answer is
+  unchanged for any group size (`tests/ds4_read_group_test.cpp`). The 12-03 card trial changed nothing: 32K reads with `=2` measured
+  59.7/60.1 s on 4x T4 against 59.6-60.7 s off - a layout where layer-major, and with it the grouping, cannot
+  engage at all - and 26.4/25.3 s on the RX 9070 XT against 25.0-26.6 s off. The first read of a process now
+  prints one plain INFO line saying on/off and the first reason why not, with the gate's numbers.
+- **The setup can draft with the 4.3 GB drafter (opt-in, for the card test):** `SAGUARO_DS4_DRAFTER=xs2` points any
+  Maya quant's setup at the 2-bit DSpark drafter - DeepSeek's drafter with its routed experts in IQ2_XXS, Maya-XS's
+  own, pinned in `tools/ds4/download_gguf.json` (`maya / drafters` at the repo's pinned commit) - instead of the
+  shared 8 GB one, and the pack's `mtp.*` blocks are built from it. A complete pair beside the quants is taken as it
+  is; nothing downloads on its own, and an unknown name stops the setup rather than quietly drafting with the wrong
+  file. Unset, every quant keeps what it ships with; the acceptance and speed comparison against the 8 GB drafter
+  (`SAGUARO_DS4_DRAFT_COST=1`) is the manager's card test before anything defaults to it.
+- **A verify window can stream the experts its tokens share (opt-in, off):** `SAGUARO_DS4_STREAM_SHARED=N`
+  (`DS4_STREAM_SHARED`, off by default until the cards measure it) picks a DSpark verify window's PCIe-lane split by
+  what the window's tokens have in common instead of by the cost model: the experts `N` or more of its tokens route
+  to stream to the GPU (their bytes cross the link once, the device computes them once for all their tokens; most-
+  shared first, `DS4_STREAM_SLOTS` at most), and the single-use ones stay on the CPU lane, where a whole matrix
+  never crosses the link for one row. `1` is the rule at `N=2`. The engine logs the rule's counters with the
+  windows' tokens-per-expert histogram (`DS4_STREAM_SHARED ... verify windows: ...`), so the card test reads the
+  sharing off the log; the split's A/B checks, `DS4_STREAM_FORCE` and the slot rules stay as they are, and off the
+  switch the split is today's, byte for byte. The rule is `src/ds4/ds4_win_shared.hpp`, checked on the CPU by
+  `tests/ds4_win_shared_test.cpp` (token grouping, threshold prefix, cap, histogram).
+
 ### Saguaro 1.3.2 (2026-12-05)
 
 - **Saved conversations: `--setup --session-saves on|evict|off` (issue #6).** `on` (default) saves each finished turn; `evict` writes

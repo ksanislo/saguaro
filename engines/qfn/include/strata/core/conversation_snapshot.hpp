@@ -35,6 +35,10 @@ std::string conversation_snapshot_take_split(double total_ms = -1.0);
 // at their end; the steps that print no split (a turn save's syncs, a borrow's copies) must not add their time
 // to the next park's, or the split can exceed the whole it claims to break down.
 void conversation_snapshot_reset_split();
+// X3: how many threaded copy calls on this thread ran a whole layer's batched parts (SAGUARO_RESTORE_BATCH)
+// since the record was last taken/reset - read it just before the split is taken, and print it as
+// INFO sess_event=restored's sess_copy_batched field so the log proves the feature ran.
+long conversation_snapshot_batched_calls();
 bool conversation_kv_restore(const ConversationKv& image, const QsaState& state, const ModelGeometry& g,
                              int64_t upto, bool include_index, std::string& error);
 // conversation_kv_save(from) + conversation_kv_restore(to) without a host image, for two states of the same layout.

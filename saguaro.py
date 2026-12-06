@@ -2534,21 +2534,37 @@ def draft_note(a, pc: dict, draft: str) -> str:
     return "none on one GPU (the MTP block pays only where the GPU holds every expert: the engine decodes without it)"
 
 
+def dflash_test_allowed() -> bool:
+    """The manager's card-test switch (SAGUARO_GLM_DFLASH_TEST, default OFF): the engine runs a DFlash2 drafter on
+    every card from Pascal up - below sm_80 the drafter's GEMVs take the dp4a kernels instead of the int8 tensor cores
+    (glm_fast.cu mma_arch: major >= 8 only), and HIP takes its RDNA / tiled kernels (the mma path is CUDA-only) - so
+    the drafter *runs* on a Tesla P40, a Turing card or an RDNA4 GPU; what is unknown is whether it *wins* against the
+    MTP block (or, on one GPU, against not drafting) there.  Upstream hides the choice on those cards (this function's
+    two forced-"mtp" returns), because the tensor-core drafting it measured is sm_80+.  Set this switch to offer
+    DFlash2 there too, so a hand config or the speed calibration can pick it and the card test can time it; unset the
+    setup keeps MTP exactly as before.  It only unlocks the *offer* - a --yes setup still defaults to MTP unless
+    --draft dflash2 names it, so nothing changes for anyone who does not set it."""
+    return os.environ.get("SAGUARO_GLM_DFLASH_TEST", "").strip() not in ("", "0")
+
+
 def choose_draft(a, pc: dict, inst: dict) -> str:
     """"mtp" (the model's own MTP block; the default) or "dflash2" (a DFlash2 drafter, downloaded in step 5): --draft,
     else asked - the earlier setup's answer is the default.  AMD (HIP) setups keep MTP, except one Ryzen AI Max APU
     (hip_unified_memory: Strix / Gorgon Halo), where DFlash2 is measured (a Radeon 8060S with every expert in its
     memory: glm_dflash_test passes; --bench decode +9% against the MTP block, the speed calibration +5%).  So do NVIDIA
-    GPUs before sm_80 (RTX 30 / A100): on Tesla V100s DFlash2 decoded slower than the MTP block (one GPU and two).  A
-    DFlash2 answer is then checked on this PC by the speed calibration (speed_calibration): it stays only where it is
-    faster.  On Metal both are exact and neither is measured: MTP is the default, the choice is yours."""
+    GPUs before sm_80 (Pascal / Volta / Turing): on Tesla V100s DFlash2 decoded slower than the MTP block (one GPU and
+    two), and there the drafter runs on the dp4a GEMVs, not the tensor cores it was measured on.  A DFlash2 answer is
+    then checked on this PC by the speed calibration (speed_calibration): it stays only where it is faster.  On Metal
+    both are exact and neither is measured: MTP is the default, the choice is yours.  Both forced-MTP paths are lifted
+    when SAGUARO_GLM_DFLASH_TEST is set (dflash_test_allowed), so a card outside sm_80 can be tested with DFlash2."""
     if getattr(a, "draft", None):
         return a.draft
     gpus = pc.get("gpus") or []
     one_apu = pc.get("backend") == "hip" and len(gpus) == 1 and hip_unified_memory(gpus[0])
-    if pc.get("backend") == "hip" and not one_apu:
+    allow = dflash_test_allowed()
+    if pc.get("backend") == "hip" and not one_apu and not allow:
         return "mtp"
-    if pc.get("backend") != "hip" and pc.get("archs") and min(int(x) for x in pc["archs"]) < 80:
+    if pc.get("backend") != "hip" and pc.get("archs") and min(int(x) for x in pc["archs"]) < 80 and not allow:
         return "mtp"
     default = inst.get("draft") if inst.get("draft") in DRAFTS else "mtp"
     metal = pc.get("backend") == "metal"
@@ -7619,11 +7635,40 @@ def ds4_quant_drafter(quant: str) -> dict | None:
             "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
 
 
+def ds4_alt_drafter() -> dict | None:
+    """The alternative DSpark drafter this setup is told to draft with (download_gguf.json's maya / drafters / <name>,
+    e.g. "xs2": the 4.3 GB drafter with its experts in 2 bits, Maya-XS's own) as offer_download's form plus "json", or
+    None when SAGUARO_DS4_DRAFTER is not set: every quant keeps the drafter it ships with.  Set (the cards' drafter
+    comparison): it wins over a quant's own and over the shared 8 GB one, and an unknown name stops the setup rather
+    than quietly drafting with the wrong file."""
+    name = (os.environ.get("SAGUARO_DS4_DRAFTER") or "").strip().lower()
+    if not name:
+        return None
+    my = read_json(DS4_GGUF_MANIFEST).get("maya") or {}
+    dr = (my.get("drafters") or {}).get(name) or {}
+    if not dr.get("files") or not dr.get("json") or not my.get("revision"):
+        have = ", ".join(sorted(k for k in (my.get("drafters") or {}) if not k.startswith("_"))) or "none pinned"
+        fail(f"SAGUARO_DS4_DRAFTER={name}: no such drafter in {DS4_GGUF_MANIFEST.name} (pinned: {have})")
+    files = {Path(k).name: v for k, v in dr["files"].items()}
+    return {"about": f"the {name} DSpark drafter ({dr.get('about', 'its own formats')})",
+            "format": "ds4-drafter", "repo": my["repo"], "revision": my["revision"], "folder": "dspark",
+            "files": {k: v[0] for k, v in files.items()}, "sha256": {k: v[1] for k, v in files.items()},
+            "download_gb": sum(v[0] for v in files.values()) / 1e9, "json": dr["json"]}
+
+
 def ds4_drafter_step(a, d: Path, quant: str | None = None) -> bool:
     """The DSpark drafter in d (beside the GGUFs' folders, shared by both): downloaded when it is not there, then made
     the GGUF path's formats (tools/ds4/drafter_pack.py: dspark.bin) - its three shards are removed after that.  A quant
-    with its own drafter (ds4_quant_drafter) gets that one instead.  False: not there (not downloaded): the model runs
-    without it."""
+    with its own drafter (ds4_quant_drafter) gets that one instead, and SAGUARO_DS4_DRAFTER=<name> (ds4_alt_drafter)
+    wins over both while the cards compare drafters.  False: not there (not downloaded): the model runs without it."""
+    alt = ds4_alt_drafter()
+    if alt is not None:
+        want = [d / n for n in alt["files"]]
+        if any(file_incomplete(alt, f) for f in want) and not offer_download(a, "the DSpark drafter", d, want, alt):
+            warn("the DSpark drafter was not downloaded: the model runs without it")
+            return False
+        ok(f"the DSpark drafter: {d / alt['json']} (SAGUARO_DS4_DRAFTER)")
+        return True
     own = ds4_quant_drafter(quant) if quant else None
     if own is not None:
         want = [d / n for n in own["files"]]
@@ -8449,7 +8494,9 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     if shared:
         engram, without = ds4_share_step(shared), shared["without"]
     drafter = gguf and ds4_drafter_step(a, d.parent / "dspark", quant)   # (the EXL3 quant has its own)
-    own = ds4_quant_drafter(quant) if gguf else None   # (Maya-XS: its own drafter beside the shared one)
+    # the drafter the pack is built with: SAGUARO_DS4_DRAFTER's one when set, else the quant's own (Maya-XS: its
+    # 2-bit one beside the shared 8 GB), else the shared one (dj None: the pack takes dspark/dspark.json)
+    own = (ds4_alt_drafter() or ds4_quant_drafter(quant)) if gguf else None
     dj = d.parent / "dspark" / own["json"] if own is not None and drafter else None
     pack = ds4_pack_step(a, d, gguf, engram=engram, files=files, drafter=dj, without=without)   # 6
     if gguf:                                           # 7 (DeepSeek's checkpoint's tower, added to the pack)

@@ -3,6 +3,7 @@
 #include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/prefill_help.hpp"   // SAGUARO_PREFILL_HELP_MULTI: the idle card past a one-chunk prompt (header-only rule)
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/kernels/dflash2.hpp"
 #endif
@@ -11,6 +12,7 @@
 #include "strata/prefill/pipe_auto.hpp"
 #include "strata/core/read_backing.hpp"
 #include "strata/program/layer_pause.hpp"
+#include "strata/program/br_gate.hpp"
 #include <atomic>
 #if defined(__cpp_lib_atomic_wait)
 #define STRATA_ATOMIC_WAIT 1   // #1488: std::atomic::wait / notify_all are a GCC 11 library feature; GCC 10 spins instead
@@ -2241,6 +2243,24 @@ double split_help_frac(int64_t T) {
     const double f = std::min(0.45, 0.5 - (double) T / 16384.0);
     return f >= 0.3 ? f : 0.0;
 }
+// SAGUARO_PREFILL_HELP_MULTI=1 (opt-in, default off until the manager's card test): lend the idle stage's GPU a share
+// of a MULTI-chunk read's experts on the window where its neighbour genuinely idles (the fill chunk of the first
+// stage), reusing the one-chunk help's peer path per chunk with the DS4 8d73f40 ordering guard.  Off: the read is
+// byte-identical (nothing here runs).  Unset or 0: false, computed once.
+bool multi_help_env() {
+    static const bool v = [] { const char* e = std::getenv("SAGUARO_PREFILL_HELP_MULTI"); return e != nullptr && std::atoi(e) != 0; }();
+    return v;
+}
+// The share of a chunk's streamed experts the idle neighbour takes on a multi-chunk read.  SAGUARO_PREFILL_HELP_MULTI_FRAC
+// sets it; else the one-chunk help's size-based split_help_frac for the chunk (so the same measured rule applies).
+double multi_help_frac(int64_t T) {
+    static const double fixed = [] {
+        const char* e = std::getenv("SAGUARO_PREFILL_HELP_MULTI_FRAC");
+        return e ? std::clamp(std::atof(e), 0.0, 1.0) : -1.0;
+    }();
+    if (fixed >= 0.0) return fixed;
+    return split_help_frac(T);
+}
 }  // namespace
 
 namespace {
@@ -2300,10 +2320,10 @@ bool Prefill::set_stage_helper(Prefill* helper, std::string& err) {
 
 // A one-chunk prompt of T tokens on a layer split: binds the stream-only peer to the helper stage's prompt buffers
 // (that stage idles until this one hands its rows over).  False when it cannot help this prompt.
-bool Prefill::bind_stage_helper(int64_t T) {
+bool Prefill::bind_stage_helper(int64_t T, double frac_override) {
     Impl& m = *impl_;
     if (!m.help_pp || helper_ == nullptr || m.pp) return false;
-    const double frac = split_help_frac(T);
+    const double frac = frac_override >= 0.0 ? frac_override : split_help_frac(T);
     if (frac <= 0.0 || T < stream_all_min() || m.src == nullptr || m.ring <= STAGE || fused_ring()) return false;
     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
     for (int64_t l = stage_lb_; l < stage_le_; ++l) {
@@ -3223,6 +3243,61 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             std::swap(m.pp, m.help_pp);
         }
     } help_scope{m, helped};
+    // SAGUARO_PREFILL_HELP_MULTI (opt-in, default off until the manager's card test): a read on a layer split lends its
+    // idle neighbour a share of the chunk's streamed experts - the shipped one-chunk prompt's peer path, one chunk at a
+    // time - wherever that neighbour genuinely has nothing of its own.  For a read `run` does itself the pipeline says
+    // which chunk that is from the prompt alone (the fill chunk: its next stage is handed chunk 0 only after this one
+    // hands it off).  The live config reads EVERY prompt through the prompt queue instead (SAGUARO_BATCH_READS=1 with
+    // SAGUARO_SLOT_ADMIT_MULTI): the queue's worker runs the chunk loop below with a job, a long prompt is sliced
+    // across its chunks, its pieces still flow stage to stage, and the neighbour is usually mid-chunk of the read
+    // BEFORE - so there the window is a per-chunk fact, decided by neighbour_idle_to_lend
+    // (strata/prefill/prefill_help.hpp): lend only once the hand-off of the chunk before this one has RETURNED (the
+    // neighbour's run_impl ends with its card synced and its prompt buffers released, and this stage's hand-offs are
+    // the only thing that ever queues work on that card) and its watermark reached k-1 (DS4 8d73f40 / f548a05, the
+    // other side of the same ordering guard).  The steady-state BUSY-card share (DS4's full -11.7 %) still needs a
+    // scratch of the helper's own and stays future work.  OFF (the default): both switches unset, so the block below
+    // reads two static env flags, computes arithmetic and prints nothing - the read's bits are untouched.
+    bool multi_help = false;
+    const char* mh_reason = "not asked (SAGUARO_PREFILL_HELP_MULTI=1)";
+    if (multi_help_env() || split_help_env()) {
+        strata::prefill::help::MultiHelpSetup mh_set;
+        mh_set.asked = multi_help_env();
+        mh_set.split_help = split_help_env();
+        mh_set.multi_gpu = next_ != nullptr;
+        mh_set.stages = stage_count();
+        mh_set.mmq = mmq_plan().any;
+        mh_set.peer = m.pp != nullptr;   // a real --peer-device peer (the help peer is m.help_pp, and helped is off here)
+        mh_set.helper = helper_ != nullptr && helper_->stage_lb_ > stage_lb_;   // a LATER stage's card (DS4-safe direction)
+        mh_set.fused_ring = fused_ring();
+        mh_set.single_chunk = single_chunk;
+        mh_set.queued = job != nullptr;
+        mh_reason = strata::prefill::help::multi_help_off(mh_set);
+        multi_help = mh_reason == nullptr && hand_in_ == nullptr;
+        // One INFO line at the read's start naming whether the help runs and, if it does not, the first reason (the
+        // card test's first question; the gate's off-reason used to be computed and thrown away).  Only when help was
+        // asked for at all, only on a layer split's head stage, and only when the answer CHANGED: a batched / queued
+        // read reaches this point once per chunk the queue cut it into, and the same line every 1024 tokens is noise.
+        if (next_ != nullptr && hand_in_ == nullptr) {
+            char mh_line[320];
+            if (multi_help)
+                std::snprintf(mh_line, sizeof mh_line,
+                              "saguaro prefill: prompt help (SAGUARO_PREFILL_HELP_MULTI): ON - %s read on %d "
+                              "stages, lends the idle neighbour its share of every chunk it is done with (the "
+                              "chunk before this one: %s)",
+                              job ? (bat ? "batched" : "queued") : "its own", mh_set.stages,
+                              (!next_run_.valid() ||
+                               next_run_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+                                  ? "done, its card idles now" : "still reading - no lend on this chunk");
+            else
+                std::snprintf(mh_line, sizeof mh_line,
+                              "saguaro prefill: prompt help (SAGUARO_PREFILL_HELP_MULTI): off - %s", mh_reason);
+            if (mh_logged_ != mh_line) {
+                mh_logged_ = mh_line;
+                std::fprintf(stderr, "%s\n", mh_line);
+                std::fflush(stderr);
+            }
+        }
+    }
     PfTimer pt;
     PeTimer pe;
     if (m.pp) pe.dev = m.pp->dev; else pe.on = false;
@@ -3348,6 +3423,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         pipe_auto_record(this, T, p0, ms_since(t0));
     };
     bool pa_sampled = false;
+    // SAGUARO_PREFILL_HELP_MULTI: binds the idle neighbour's peer for ONE chunk of a read (a pipelined read of its own,
+    // a batched / queued chunk of the prompt queue) and settles its streams back at the chunk's end (even on an early
+    // return), mirroring HelpScope one chunk at a time.  Declared inside the loop so it unwinds on every exit of an
+    // iteration; the hand-off settles it earlier, before the neighbour is launched for its own chunk.
+    struct ChunkHelp {
+        Impl& m;
+        bool on = false;
+        ~ChunkHelp() {
+            if (!on) return;
+            const core::OnDevice d(m.pp->dev);
+            cudaStreamSynchronize(m.pp->s_cp);
+            cudaStreamSynchronize(m.pp->s_out);
+            cudaStreamSynchronize(m.pp->s);
+            std::swap(m.pp, m.help_pp);
+        }
+    };
     for (int64_t c0 = 0; c0 < n; c0 += C) {
         if (job) job_busy_.store(true, std::memory_order_release);
         if (stop_cb && stop_cb()) { err = "cancelled"; return false; }
@@ -3360,6 +3451,30 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         if (std::getenv("SAGUARO_TRACE")) { std::fprintf(stderr, "saguaro trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
         const int64_t T = std::min(C, n - c0), p0 = pos0 + c0;
+        // this stage's chunk number, the sequence its watermark (chunk_put_) is published in and the guard below reads.
+        // Counted per stage, ever upward: a later stage that cuts a handed-off chunk into smaller ones of its own counts
+        // faster than its owner, which only ever over-satisfies the one-ahead rule it is used for.
+        const int64_t k = chunk_seq_++;
+        // SAGUARO_PREFILL_HELP_MULTI: lend the neighbour's idle card a share of THIS chunk, the one-chunk help's
+        // mechanism per chunk.  The window (neighbour_idle_to_lend, strata/prefill/prefill_help.hpp): the neighbour has
+        // finished everything handed to it so far - this stage's previous hand-off RETURNED (its run_impl ends with the
+        // neighbour's stream synced and its prompt buffers released, and no one but this hand-off ever queues work on
+        // that card: a decode turn waits until every stage cleared its chunk, and this chunk holds this stage's from
+        // its top, `job_busy_`, until the settle below) - and the neighbour's watermark reached k-1, so it is never lent
+        // a chunk it is already past.  For a read `run` does itself this is the fill window the prompt itself implies
+        // (nothing was handed on yet: the first chunk) and stays that; on the batched / queued read it opens again at
+        // every chunk whose predecessor the neighbour caught up with (the queue's bursts, a neighbour that fell behind).
+        ChunkHelp ch{m};
+        if (multi_help &&
+            strata::prefill::help::neighbour_idle_to_lend(
+                !next_run_.valid() ||
+                    next_run_.wait_for(std::chrono::seconds(0)) == std::future_status::ready,
+                helper_->chunk_put_.load(std::memory_order_acquire), k) &&
+            bind_stage_helper(T, multi_help_frac(T))) {
+            std::swap(m.pp, m.help_pp);
+            ch.on = true;
+            ++stats_.help_chunks; stats_.help_tokens += T;
+        }
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(SAGUARO_HAVE_DFLASH2)
         // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
@@ -5797,7 +5912,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 return false;
             }
         }
+        // B1: the chunk's layers are all queued; the read still waits for the expert stream's ISSUER to run out
+        // of copies (it can park on a ring slot whose `used` event the GPU never records - the same family the
+        // P125x fix caught one layer earlier), and for the PLE gather ahead of a resumed chunk. Name both.
         if (issuer.joinable()) {
+            const strata::core::ProgressWait pw("the chunk's expert stream to finish issuing (issuer)");
             issuer.join();
             stats_.ms_experts_host += iss_ms;
             stats_.experts_streamed += iss_streamed;
@@ -5806,6 +5925,22 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         stats_.tokens += T;
         core::progress_at("reading the prompt (batched): finishing the chunk from token", p0);
         pt.mark(kPfStart, cs);
+        // SAGUARO_PREFILL_HELP_MULTI: settle the neighbour's peer before handing this chunk on, so the next stage
+        // (whose prompt buffers the peer borrowed for its share) starts its own chunk only once the peer has finished
+        // writing them - the settle the one-chunk HelpScope does at run end, taken one chunk earlier here.  The
+        // ChunkHelp destructor then finds nothing bound (early returns inside the loop still settle through it).
+        if (ch.on) {
+            const core::OnDevice d(m.pp->dev);
+            cudaStreamSynchronize(m.pp->s_cp);
+            cudaStreamSynchronize(m.pp->s_out);
+            cudaStreamSynchronize(m.pp->s);
+            std::swap(m.pp, m.help_pp);
+            ch.on = false;
+        }
+        // this stage's chunk watermark, published by EVERY stage on EVERY chunk (DS4's PUT: all of chunk k's layers are
+        // on its streams at this point), so the neighbour's lend window (neighbour_idle_to_lend) and a helper's own
+        // guard read a real number whatever path the chunk came down - a read of its own, a queue's or a hand-off's.
+        chunk_put_.store(k, std::memory_order_release);
         if (next_ != nullptr) {
             // The current hand-off slot was used two chunks ago.
             const bool peer = m.hand_peer[hand_buf_] != nullptr;
@@ -5824,14 +5959,28 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                                              out_kind, m.cs) == cudaSuccess;
                     ok = ok && cudaEventRecord(m.hand_ev[hand_buf_][i], m.cs) == cudaSuccess;
                 }
-                if (!ok || cudaEventSynchronize(m.hand_done[hand_buf_]) != cudaSuccess) {
+                // B1: the hand-off's downloads ride this stage's compute stream: if the card stops draining it,
+                // this is where the read parks - name the wait (its waker is the GPU) for the stall report.
+                if (ok) {
+                    const strata::core::ProgressWait pw("the chunk's hand-off download on this card (GPU stream)");
+                    ok = cudaEventSynchronize(m.hand_done[hand_buf_]) == cudaSuccess;
+                }
+                if (!ok) {
                     err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-            } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, out_kind, m.cs) != cudaSuccess ||
-                       cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            } else if (cudaMemcpyAsync(h, m.R, (size_t) T * D * 4, out_kind, m.cs) != cudaSuccess) {
                 err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
+            } else {
+                // B1 (the 12-02 form): without SAGUARO_HANDOFF_PIPE the whole chunk's rows download here and the
+                // host waits for them - the wait the 23:47:11 line found the reader in, on the hand-off's own
+                // stream sync. Named now, like its pipelined sibling above.
+                const strata::core::ProgressWait pw("the chunk's hand-off download on this card (GPU stream)");
+                if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+                    err = std::string("prefill: the layer split's hand-off: ") + cudaGetErrorString(cudaGetLastError());
+                    return false;
+                }
             }
             pa_sample(T, p0, lp_resume, pa_cpu0, pa_str0, tsetup);
             pa_sampled = pa_sampled || pa_rec;
@@ -5840,7 +5989,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             if (stage_cb && !stage_cb(p0 + T, err)) return false;
             if (bat) seg_report(false);
             job_busy_.store(false, std::memory_order_release);   // (this card's part of the chunk is done)
-            if (next_run_.valid() && !next_run_.get()) { err = next_err_; return false; }
+            if (next_run_.valid()) {
+                // B1: the successor's PREVIOUS chunk must land before this one is handed on - its task (the next
+                // card's run_impl, on this stage's hand-off worker or a std::async thread) is parked on its own
+                // waits (the decode-turn gate, its GPU syncs, and one level deeper the same). The only unbounded
+                // host-side wait of the chunk finish: name it, so a "finishing the chunk" stall says whose chunk
+                // is the missing one.
+                const strata::core::ProgressWait pw("the previous chunk on the next card (hand-off chain)");
+                if (!next_run_.get()) { err = next_err_; return false; }
+            }
             next_err_.clear();
             next_->hand_in_ = h;
             next_->hand_in_peer_ = peer;
@@ -5924,7 +6081,14 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #endif
         if (chunk_cb || stage_cb || (job && job_last && c0 + T >= n)) {   // (a queued prompt's state is final at on_done)
             const auto toc = Clock::now();
-            if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            // B1: this stage's last sync before the chunk's callbacks (the drafter's prefill, the checkpoints):
+            // a card that stops draining its compute stream parks the read here - name it for the stall report.
+            cudaError_t fin_rc;
+            {
+                const strata::core::ProgressWait pw("the chunk's GPU work on this stage (finish sync)");
+                fin_rc = cudaStreamSynchronize(m.cs);
+            }
+            if (fin_rc != cudaSuccess) {
                 err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
                 return false;
             }
@@ -5972,9 +6136,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         bad(ss.gdn_state, 64 * 1024);
         std::fprintf(stderr, "\n");
     }
-    if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
-        err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
-        return false;
+    {   // B1: the run's last word to this card's stream (the queued read ends behind it): name the wait.
+        const strata::core::ProgressWait pw("the read's last chunk on this card (end sync)");
+        if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
+            err = std::string("prefill: ") + cudaGetErrorString(cudaGetLastError());
+            return false;
+        }
     }
     // (PR #121) an expert copy that failed on the copy stream surfaces here, not in the next request
     if (const cudaError_t cst = cudaStreamSynchronize(m.copy); cst != cudaSuccess) {
@@ -6117,6 +6284,8 @@ bool Prefill::drain_pipeline(std::string& err) {
     bool ok = true;
 
     if (next_run_.valid()) {
+        // B1: same wait as the chunk loop's, at the run's end: name it for the stall report.
+        const strata::core::ProgressWait pw("the previous chunk on the next card (hand-off chain)");
         if (!next_run_.get()) {
             err = next_err_;
             ok = false;
@@ -6169,7 +6338,14 @@ void Prefill::enqueue(std::vector<std::shared_ptr<PromptJob>> jobs, bool front) 
                         std::unique_lock<std::mutex> lk(jq.mu);
                         jq.cv.wait(lk, [&] { return jq.stop || !jq.q.empty(); });
                         if (jq.q.empty()) return;
-                        for (const auto& x : jq.q) urgent = urgent || (x->urgent && x->taken == 0);
+                        // B1: the gate also skips its wait for a queued urgent read that plan_batch would still
+                        // put in the next chunk's FAST list - never started, or already sliced with at most the
+                        // FAST share left. The old `taken == 0` test missed the sliced one: a short read whose
+                        // first tokens had gone into a long shared chunk waited a whole decode turn for its REST.
+                        const int64_t fast = batch_fast().tokens;
+                        for (const auto& x : jq.q)
+                            urgent = urgent || strata::program::br_urgent_queued(x->urgent, x->taken,
+                                                                                 (int64_t) x->tokens.size(), fast);
                     }
                     if (!urgent) between_chunks(last_ms);
                     last_ms = -1.0;
@@ -6420,6 +6596,10 @@ void Prefill::drain_jobs() {
     if (!jobs_) return;
     {
         std::unique_lock<std::mutex> lk(jobs_->mu);
+        // B1: the admission run's scope exit parks here until the queue's worker has run every piece. If the
+        // worker itself is parked in one of the named waits above, the pump's stall line says THIS wait and the
+        // worker's own last beat says the rest; both named, the two lines together locate the hold-up.
+        const strata::core::ProgressWait pw("the prompt queue to drain (drain_jobs)");
         jobs_->idle.wait(lk, [&] { return jobs_->q.empty() && !jobs_->busy; });
     }
     std::string e;   // (a job's error went to its on_done)

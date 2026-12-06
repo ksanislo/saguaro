@@ -240,10 +240,14 @@ write the bare form. Biggest first.
     ref/PERF-LEDGER.md:603-605); the Engram decode partition (`DS4_ENGRAM_DECODE_KEEP`, rejected,
     ref/PERF-LEDGER.md:563-568); the read share (`SAGUARO_DS4_READ_SHARE`, which *is* in the tree at
     `src/ds4/ds4_main.cpp:2166`, none of its arms met the 25 %-of-solo bar, ref/PERF-LEDGER.md:506-510);
-    expert-parallel decode (`DS4_EP`, parked: -38 % solo vs live,
-    ref/PERF-LEDGER.md:732-737); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
-    (slower on x86, ref/PERF-LEDGER.md:693-697); `DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
-    ref/PERF-LEDGER.md:588-593); `DS4_SETTLE_FEED` (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
+    expert-parallel decode (`SAGUARO_DS4_EP`, parked at -38 % solo vs live - the prototype,
+    ref/PERF-LEDGER.md:732-737 - rebased onto dev by X10 (12-03) and made aware of the live features (reader, borrow
+    + lend-shadow/FAT_LENT, elastic take, prefetch, read help, expert-cache and copy swaps): in the tree, default OFF;
+    live on mangonel's 4x T4 since 12-03: decode solo 12 -> 23, 2 chats 15.7 -> 26.4, 4 chats 16.9 -> 31 tok/s, a 32K
+    read ~5 % slower); `--parallel 8` (no gain, "keep 4", ref/PERF-LEDGER.md:624-629); Engram O_DIRECT
+    (slower on x86, ref/PERF-LEDGER.md:693-697); `SAGUARO_DS4_MODULE_WARM` lazy modules (+5-6 experts, under the bar,
+    ref/PERF-LEDGER.md:588-593 - rode EP's rebase: in the tree, off unless set or EP is on); `DS4_SETTLE_FEED`
+    (harmful: n2 -28 %, ref/PERF-LEDGER.md:535-539); card-local expert
     RAM (`DS4_COPY_LOCAL=1`, decode -3..-4 %, ref/PERF-LEDGER.md:238).
 
 ## MM3
@@ -535,8 +539,13 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     Switch and default: `SAGUARO_BF16_TC=1` with `SAGUARO_BF16_TC_SKIP=indexer,router,ssm` (live).
     Gain: the skip list is the cost side - router alone on TC gives top-1 96.91 %, all three 96.58 % (the ledger's bar, 96.24 %, is a floor: both
     pass it); its recorded verdict is FAIL on the quality gate, so the skip list stays (ref/PERF-LEDGER.md:28, 451-452). Answer-changing.
-11. **GDN chunked recurrence ported to Turing - correct, parked by the 70 W cap.** Where: `gdn_conv()` in
-    `engines/qfn/src/prefill/kernels.cu`. Switch and default: `SAGUARO_GDN_CHUNKED_SM75=1`, off.
+11. **GDN chunked recurrence ported to Turing - correct, parked by the 70 W cap.** Where: the dispatch and the
+    ran/refused counters `gdn_rec_chunked_sm75_logged()` in `engines/qfn/src/prefill/kernels.cu`, the kernels in
+    `engines/qfn/src/prefill/gdn_chunk_sm75.cuh`, the host rules (the cc gate, the token floor) in
+    `engines/qfn/include/strata/prefill/gdn_chunk_sm75.hpp` with its CPU test
+    `engines/qfn/tests/prefill/gdn_chunk_sm75_gate_test.cpp` (X6), the card test `gdn_rec_parity` (1e-4 against
+    the scan, T = 1..32768, `--bench`). Switch and default: `SAGUARO_GDN_CHUNKED_SM75=1`, off; a forced switch
+    on a pre-Turing card (the P40 first class) refuses once and the default scan answers.
     Gain: the kernel 1.74-2.0x and its own phase 13.8 -> 8.3 s per 77K read, the read flat (+0.7 %; 2K +0.61 %,
     8K +1.2 %) because long reads are power-capped, and short/medium means are under the +2 % bar
     (ref/PERF-LEDGER.md:283-287, 456-465, 610-613). Answer-changing (FP16 hi/lo, KL 0.0061, top-1 96.78 %).
@@ -587,6 +596,30 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     the PCIe fetch-overlap port (pr/qfn-fetch-overlap: exact, solo behind in 3/3 rotated pairs,
     ref/PERF-LEDGER.md:617-623). Parked for capacity rather than speed: conversation slots 8 -> 4 (+49 expert slots,
     n4 +3.6 %, ref/PERF-LEDGER.md:511-517).
+17. **Batched restore copy on a persistent copy pool (X3).** Why: the 12-02 live log restored 2.5 GB at 1.2-2.8 GB/s
+    with the split saying `26 threaded / 39 single memcpy` - every K/V part is its own threaded call today, so a
+    13-layer image pays 65 calls, 39 of them one runtime memcpy each under the 4 MiB threshold, and every threaded
+    call spawns and joins its threads afresh. Where: `conversation_kv_restore[_prefix]`
+    (`engines/qfn/src/core/conversation_snapshot.cpp`), the shared worker and pool (`include/strata/core/host_copy.hpp`),
+    the INFO counter and split note in `generate.cpp` (`sess_copy_batched`, `batched <n> layers`); the off-engine
+    reproducer is `bench/micro/park_copy_bench.cpp`.
+    Switch and default: `SAGUARO_RESTORE_BATCH=1`, off; unset/`0` runs the per-part path exactly as before.
+    Gain: dev-box micro-bench (DDR4 dual-socket, not the live box): batched-on-pool 7-9 GB/s against the same
+    shape's warm 3.4-5.4 and cold 2.0-4.3 GB/s (scratch/bench, 12-03); the card numbers are the manager's.
+    Exact: the same bytes in the same order; the residency refresh and the restore's waits are untouched.
+18. **Parked segments placed on the parking thread's NUMA node (X3).** Why: the parked conversation's 16 MiB blocks
+    outlive their first park - the block pool (`SAGUARO_PARK_POOL_MIB`) hands them to whoever parks next, on whichever
+    socket that thread runs on, and the pages never follow their reader: the restore reads parked bytes over the UPI if
+    the parking thread ran on the other socket (the 12-02 restore suspicion next to the pinned-pool work, QFN entry 16).
+    Where: `include/strata/core/conversation_buffer.hpp` (the pool blocks carry their node tag now, a take prefers a
+    same-node block, and a fresh segment's placement is set before its first touch), `src/core/park_numa.cpp` +
+    `include/strata/core/park_numa.hpp` (the hooks: mbind preferred-and-move, get_mempolicy probes, the node of the
+    current CPU), installed from `generate.cpp` at startup; the CPU module is `park_numa_test.cpp`.
+    Switch and default: `SAGUARO_PARK_NUMA=1`, off; unset/`0` leaves the pool exactly as it was (the tests install no
+    hooks). Linux multi-node only: a single-node box says so at startup and ignores it.
+    Gain: pages are placed, not hunted: no `move_pages` per restore; a same-node parked segment reads without crossing
+    sockets. The live halves are the manager's to measure.
+    Exact: the bytes never move once resident - placement only decides where untouched pages land.
 
 ## serve + web
 

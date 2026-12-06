@@ -5317,6 +5317,9 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
         static const bool pcie_min1 = [] { const char* v = std::getenv("SAGUARO_PCIE_MIN1"); return v && std::atoi(v) != 0; }();
         if (pcie_min1 && pcie_ok && m < 1 && nmiss >= 2) m = 1;
         int miss_rank = 0, groups = 0, entries = 0, fetches = 0;
+        // X2b: the misses of the full count, in routing order, as they pass - a ring hit at full-miss position p
+        // took work off the CPU lane exactly when p < nmiss - m (the last m of the misses were the PCIe share's)
+        int seen_miss = 0;
         GpuPlanSink& P = *d.plan;
         const uint8_t* dma_src[64];
         int64_t pcie_i0[64];
@@ -5340,9 +5343,11 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                     kd = 2;                        // multi-GPU: the second GPU computes it
                 } else if (helper_holds(e)) {
                     // left to the helper: kind -1 until RemoteExperts::begin() claims the row (see above)
-                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr)) {
+                } else if (d.fs != nullptr && d.fs->take(d.layers, e, ptr, seen_miss < nmiss - m)) {
+                    ++seen_miss;                   // a miss the ring served (it was counted in nmiss either way)
                     kd = 0;                        // Foresight: a landed swap-space slot holds it - a GPU group like a hit
                 } else {
+                    ++seen_miss;
                     if (d.fs != nullptr) d.fs->note_miss(d.src, d.layers, e);
                     if (miss_rank >= nmiss - m && fetches < P.staging_cap && fetches < 64) {
                         const uint8_t* src = d.src->pinned(d.layers, e) ? d.src->blob(d.layers, e) : nullptr;
@@ -5401,6 +5406,36 @@ void expert_pool_dispatch_multi(ExpertDispatch& d, const float* x_f, const int32
                        d.host_res[(size_t) d.layers * (size_t) d.n_expert + (size_t) e] >= 0) ? 0
                     : (e >= 0 && e < d.n_expert && d.peer != nullptr && d.peer->has(d.layers, e)) ? 2 : -1;
         }
+    }
+    // X2 (SAGUARO_QFN_PREFETCH): this window has now planned layer L, and the PCIe link sits idle while the CPU
+    // works on it.  Record the window's picks as this conversation's latest at this layer, then guess the next
+    // layers' not-in-cache experts (recent picks, then the profile's heat - see qfn_prefetch.hpp) and hand them to
+    // the Foresight ring's predict, whose copy stream runs beside this layer's CPU work.  A guess only moves
+    // bytes: each layer's own plan still decides who computes each expert, and an expert a cache holds or the ring
+    // already has on its way is not handed (the guesses say what was actually new to the ring).
+    // X2b (the lane plan, on for a single card): the record stamps only the experts THIS lane is about to compute
+    // (kind -1: not resident, not the PCIe share, not tail-skipped, not a dropped repeat), and the list drops the
+    // profile's heat - the guess reads the CPU lane's own plan, because only its experts' hits save CPU work
+    // (the 9070 XT's 268K full-list/heat copies were "not the experts the CPU lane was going to compute").
+    if (d.pf != nullptr && d.fs != nullptr) {
+        const uint64_t xwin = d.fs->completed.load(std::memory_order_acquire);
+        if (d.pf->lane_plan != 0 && d.peer == nullptr && d.remote_count == 0) {
+            static thread_local std::vector<int32_t> lane_ids;
+            lane_ids.clear();
+            for (int64_t i = 0; i < n; ++i)
+                if (kind[i] == -1) lane_ids.push_back(ids[i]);
+            d.pf->record(d.layers, lane_ids.data(), (int64_t) lane_ids.size(), xwin);
+        } else {
+            d.pf->record(d.layers, ids, n, xwin);
+        }
+        const int32_t* xres = d.host_res;
+        const int64_t xne = d.n_expert;
+        d.pf->ask(d.layers, xwin,
+                  [&](int64_t l, int32_t e) { return d.fs->predict(d.src, l, e); },
+                  [&](int64_t l, int32_t e) {
+                      return (xres != nullptr && xres[(size_t) l * (size_t) xne + (size_t) e] >= 0) ||
+                             d.fs->holding(l, e);
+                  });
     }
     if (d.peer != nullptr) {                 // multi-GPU: start the second GPU's share before the CPU's own work
         std::string perr;
@@ -6785,7 +6820,7 @@ namespace strata::core {
 
 bool ForesightSwap::init(int slots_per_layer, int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
                          const std::vector<int>& devices, std::string& err) {
-    slots = slots_per_layer;
+    slots = slots_per_layer > 64 ? 64 : slots_per_layer;   // the reuse rule stack-indexes a layer's slots (see ring_pick_slot)
     n_layers = layers;
     n_expert = experts;
     const size_t ns = (size_t) (layers * slots);
@@ -6885,7 +6920,7 @@ void ForesightSwap::fill_loop() {
     }
 }
 
-bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr) {
+bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr, bool cpu_lane) {
     std::lock_guard<std::mutex> smu_lk(smu_);
     const int s = where[(size_t) (layer * n_expert + expert)];
     if (s < 0) return false;
@@ -6917,8 +6952,12 @@ bool ForesightSwap::take(int64_t layer, int32_t expert, unsigned long long& ptr)
         }
     }
     sl.last_ref = completed.load(std::memory_order_acquire);
+    sl.served = true;   // X2b: this fill earned its bytes; a later reuse no longer calls it wasted
     ptr = sl.dptr;
     ++hits;
+    served_bytes += sl.bytes;
+    if (sl.by_guess) ++guess_hits;   // X2: this hit was a guess earning its bytes, not a re-read of a miss
+    if (cpu_lane) ++cpu_hits;        // X2b: and its expert was the CPU lane's, not the PCIe share's
     return true;
 }
 
@@ -6947,33 +6986,44 @@ void ForesightSwap::note_miss(ExpertSource* src, int64_t layer, int32_t expert) 
     request_locked(src, layer, expert, false);
 }
 
-void ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
-    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return;
+bool ForesightSwap::predict(ExpertSource* src, int64_t layer, int32_t expert) {
+    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
     std::lock_guard<std::mutex> smu_lk(smu_);
-    request_locked(src, layer, expert, true);
+    return request_locked(src, layer, expert, true);
 }
 
-void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy) {
-    if (failed.load(std::memory_order_relaxed)) return;
+bool ForesightSwap::holding(int64_t layer, int32_t expert) const {
+    if (layer < 0 || layer >= n_layers || expert < 0 || expert >= n_expert) return false;
+    std::lock_guard<std::mutex> smu_lk(const_cast<std::mutex&>(smu_));   // report()'s read-only lock, same shape
+    return where[(size_t) (layer * n_expert + expert)] != -1;   // a slot's, or held by an exchange (#2134)
+}
+
+bool ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t expert, bool predicted_copy) {
+    if (failed.load(std::memory_order_relaxed)) return false;
     const size_t key = (size_t) (layer * n_expert + expert);
-    if (where[key] != -1) return;                       // already on its way, or held by an exchange (#2134)
+    if (where[key] != -1) return false;                   // already on its way, or held by an exchange (#2134)
     const uint64_t now = completed.load(std::memory_order_acquire);
     if (admit > 1 && !predicted_copy) {
         if (now > miss_at[key] + 4) miss_cnt[key] = 0;
         miss_at[key] = now;
         if (miss_cnt[key] < 255) ++miss_cnt[key];
-        if (miss_cnt[key] < admit) return;
+        if (miss_cnt[key] < admit) return false;
     }
     const int c = layer_card[(size_t) layer];
     if (card_round[(size_t) c] != now) { card_round[(size_t) c] = now; card_used[(size_t) c] = 0; }
-    if (card_used[(size_t) c] >= budget) { ++over_budget; return; }
-    if (src == nullptr || !src->pinned(layer, expert)) return;   // async copies need the pinned arena
+    if (card_used[(size_t) c] >= budget) { ++over_budget; return false; }
+    if (src == nullptr || !src->pinned(layer, expert)) return false;   // async copies need the pinned arena
     const uint8_t* b = src->blob(layer, expert);
-    if (b == nullptr) return;
-    int best = -1;
-    uint64_t best_ref = ~0ull;
-    for (int s = 0; s < slots; ++s) {   // an empty slot, else the one used longest ago that no window can still read
+    if (b == nullptr) return false;
+    // an empty slot, else the one used longest ago that no window can still read: the resolution (a copy still
+    // in flight, or landing, is waited for) stays here, the choice itself is the ring rule (qfn_prefetch.hpp,
+    // pinned by qfn_prefetch_test)
+    RingSlotView views[64];
+    for (int s = 0; s < slots; ++s) {
         Slot& sl = slot[(size_t) (layer * slots + s)];
+        views[s].used = sl.expert != -1;
+        views[s].last_ref = sl.last_ref;
+        views[s].reusable = false;
         if (sl.loading) {   // copied in but never asked for since: landed long ago -> an ordinary candidate
             if (sl.last_ref + (uint64_t) depth > now || !sl.issued.load(std::memory_order_acquire)) continue;
             const cudaError_t q = cudaEventQuery((cudaEvent_t) sl.ev);
@@ -6981,37 +7031,51 @@ void ForesightSwap::request_locked(ExpertSource* src, int64_t layer, int32_t exp
             sl.loading = false;
             sl.ready = true;
         }
-        if (sl.expert == -1) { best = s; break; }      // never used (a dropped slot, kDropped, waits like a used one)
-        if (sl.last_ref + (uint64_t) depth > now) continue;
-        if (sl.last_ref < best_ref) { best_ref = sl.last_ref; best = s; }
+        views[s].reusable = sl.last_ref + (uint64_t) depth <= now;
     }
-    if (best < 0) { ++busy; return; }
+    const int best = ring_pick_slot(views, slots);   // a never-used slot waits like a used one only when dropped (kDropped: an owned one)
+    if (best < 0) { ++busy; return false; }
     Slot& sl = slot[(size_t) (layer * slots + best)];
-    if (sl.expert >= 0) where[(size_t) (layer * n_expert + sl.expert)] = -1;
+    if (sl.expert >= 0) {
+        where[(size_t) (layer * n_expert + sl.expert)] = -1;
+        // X2b (the wasted copies): this fill's bytes were copied in and never read before the slot went to
+        // someone else.  A slot an exchange dropped carries kDropped (< 0): the `dropped` counter's, not a waste.
+        if (!sl.served) ++wasted;
+    }
     sl.expert = expert;
     sl.ready = false;
     sl.loading = true;
+    sl.by_guess = predicted_copy;
+    sl.served = false;
     sl.issued.store(false, std::memory_order_relaxed);
     sl.src = b;
     sl.last_ref = now;
     where[key] = (int16_t) best;
     ++card_used[(size_t) c];
     ++copies;
-    if (predicted_copy) ++predicted;
+    copy_bytes += sl.bytes;
+    if (predicted_copy) { ++predicted; predicted_bytes += sl.bytes; }
     {
         std::lock_guard<std::mutex> lk(mu_);
         queue_.push_back(layer * slots + best);
     }
     cv_.notify_one();
+    return true;
 }
 
 std::string ForesightSwap::report() const {
     std::lock_guard<std::mutex> smu_lk(const_cast<std::mutex&>(smu_));
-    char buf[320];
+    char buf[480];
     std::snprintf(buf, sizeof buf, "foresight swap: %llu experts served from the swap space, %llu copies (%llu from the "
-                                   "router look-ahead), %llu not landed yet, %llu no free slot, %llu over budget%s",
+                                   "look-ahead or the guess), %llu MiB copied (%.1f MiB of it guessed), %.1f MiB served, "
+                                   "%llu hits on guessed slots (%llu on the CPU lane), %llu never-served copies, "
+                                   "%llu not landed yet, %llu no free slot, %llu over budget%s",
                   (unsigned long long) hits, (unsigned long long) copies, (unsigned long long) predicted,
-                  (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget, verify ? "" : "");
+                  (unsigned long long) (copy_bytes >> 20), (double) predicted_bytes / 1048576.0,
+                  (double) served_bytes / 1048576.0, (unsigned long long) guess_hits,
+                  (unsigned long long) cpu_hits, (unsigned long long) wasted,
+                  (unsigned long long) pending, (unsigned long long) busy, (unsigned long long) over_budget,
+                  verify ? "" : "");
     std::string r = buf;
     if (dropped > 0) r += ", " + std::to_string(dropped) + " dropped by exchanges";
     if (verify) r += ", verified " + std::to_string(verify_ok) + " ok / " + std::to_string(verify_bad) + " BAD";
@@ -7043,6 +7107,36 @@ ForesightSwap* foresight_swap_from_env(int64_t layers, int64_t experts, const st
     std::fprintf(stderr, "saguaro serve: foresight swap: %d slots per layer on %zu card(s), up to %d copies per card and "
                          "window, admit after %d miss(es), reuse after %d windows\n",
                  f->slots, devices.size(), f->budget, f->admit, f->depth);
+    return f;
+}
+
+ForesightSwap* foresight_swap_for_prefetch(int64_t layers, int64_t experts, const std::vector<int>& card_of_layer,
+                                           const std::vector<int>& devices) {
+    if (const char* dp = std::getenv("SAGUARO_VERIFY_DEVICE_PLAN"); dp && std::atoi(dp) != 0) {
+        std::fprintf(stderr, "saguaro serve: qfn prefetch: off beside SAGUARO_VERIFY_DEVICE_PLAN (the device would plan "
+                             "resident layers without the host)\n");
+        return nullptr;
+    }
+    const char* v = std::getenv("SAGUARO_QFN_PF_RING");
+    const int slots = v == nullptr ? 2 : std::max(1, std::min(std::atoi(v), 64));
+    auto* f = new ForesightSwap();
+    auto env_int = [](const char* name, int def, int lo) { const char* e = std::getenv(name); const int x = e ? std::atoi(e) : def; return x < lo ? lo : x; };
+    f->budget = env_int("SAGUARO_FS_BUDGET", 32, 1);
+    f->admit = env_int("SAGUARO_FS_ADMIT", 1 << 20, 1);   // miss-copies only on an explicit ask (see the header)
+    f->depth = env_int("SAGUARO_FS_DEPTH", 4, 2);
+    f->verify = env_int("SAGUARO_FS_VERIFY", 0, 0) != 0;
+    std::string err;
+    if (!f->init(slots, layers, experts, card_of_layer, devices, err)) {
+        std::fprintf(stderr, "saguaro serve: qfn prefetch: %s - prefetch off\n", err.c_str());
+        delete f;
+        return nullptr;
+    }
+    uint64_t bytes = 0;
+    const auto& lay = strata::kernels::cpu::expert_layout();
+    for (int64_t l = 0; l < layers; ++l) bytes += (uint64_t) f->slots * (uint64_t) lay.blob_bytes(l);
+    std::fprintf(stderr, "saguaro serve: qfn prefetch: the ring: %d slots per layer on %zu card(s) (%llu MiB), up to %d "
+                         "copies per card and window, reuse after %d windows\n",
+                 f->slots, devices.size(), (unsigned long long) (bytes >> 20), f->budget, f->depth);
     return f;
 }
 

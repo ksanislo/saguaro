@@ -361,10 +361,18 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME exl3_hip_scalar_policy_test COMMAND exl3_hip_scalar_policy_test)
   add_executable(ds4_path_policy_test tests/ds4_path_policy_test.cpp)
   add_test(NAME ds4_path_policy_test COMMAND ds4_path_policy_test)
+  # the X14 layer-major chunk grouping behind SAGUARO_DS4_READ_GROUP: the group order (a permutation of the run's
+  # (chunk, layer) units for every size) and the byte maths (src/ds4/ds4_read_group.hpp; no GPU, no CUDA)
+  add_executable(ds4_read_group_test tests/ds4_read_group_test.cpp)
+  add_test(NAME ds4_read_group_test COMMAND ds4_read_group_test)
   add_executable(ds4_tp_kind_test tests/ds4_tp_kind_test.cpp)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
+  # a verify window's shared-expert stream rule (DS4_STREAM_SHARED, off by default): tokens per expert, the threshold
+  # prefix and its slot cap, the counter's histogram - the header lane_take_win uses, no GPU, no engine
+  add_executable(ds4_win_shared_test tests/ds4_win_shared_test.cpp)
+  add_test(NAME ds4_win_shared_test COMMAND ds4_win_shared_test)
   add_executable(ds4_prefill_stats_test tests/ds4_prefill_stats_test.cpp)
   add_test(NAME ds4_prefill_stats_test COMMAND ds4_prefill_stats_test)
   add_executable(ds4_pcie_test tests/ds4_pcie_test.cpp)
@@ -386,6 +394,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_serve_wire_test tests/ds4_serve_wire_test.cpp)
   target_link_libraries(ds4_serve_wire_test PRIVATE maya_warnings)
   add_test(NAME ds4_serve_wire_test COMMAND ds4_serve_wire_test)
+  # DS4_EP's load-time arithmetic (SAGUARO_DS4_EP, X10): the share, the pairs, the pool's greedy pick and the rule
+  # the expert-moving engines follow beside it (src/ds4/ds4_ep.hpp; no GPU, no CUDA - as the line above)
+  add_executable(ds4_ep_test tests/ds4_ep_test.cpp)
+  target_link_libraries(ds4_ep_test PRIVATE maya_warnings)
+  add_test(NAME ds4_ep_test COMMAND ds4_ep_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
