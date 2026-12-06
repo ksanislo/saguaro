@@ -16,6 +16,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 #include <string>
@@ -144,6 +145,9 @@ struct Ops {
     virtual Buf alloc(size_t bytes) = 0;                 // zeroed
     virtual Buf alloc_lazy(size_t bytes) { return alloc(bytes); }   // zeroed; Metal backs its pages as they are written
     virtual void free_lazy(const Buf&) {}                // an alloc_lazy buffer given back (a K/V that grew past it)
+    // the cache in E4M3 where kv8_k > 0 (SAGUARO_IK2_KV=fp8): K stored * kv8_k, V * kv8_v; Metal's ops only
+    virtual bool kv8_ok() const { return false; }
+    float kv8_k = 0, kv8_v = 0;
     virtual void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) = 0;
     virtual void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) = 0;
     virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
@@ -468,6 +472,7 @@ private:
     Ops* ops_ = nullptr;
     int ctx_ = 0, chunk_ = 1, pos_ = 0, last_T_ = 1;
     void kv_fit(int cells);
+    int kv_eb_ = 2;   // (the cache's bytes an element: 2 FP16, 1 E4M3)
     const uint8_t *embd_ = nullptr, *outw_ = nullptr;
     int tyembd_ = 0, tyoutw_ = 0;
     std::vector<LayerW> L_;
@@ -553,6 +558,13 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
     HD_ = (int) HD;
     KD_ = (int) KD;
     HR_ = (int) HR;
+    // the cache: FP16, or E4M3 (SAGUARO_IK2_KV=fp8: half the bytes; CUDA's scales, K * 16 where qk_clip <= 28, V * 32)
+    const char* kvs = std::getenv("SAGUARO_IK2_KV");
+    const bool kv8 = kvs && std::string(kvs) == "fp8";
+    if (kvs && !kv8 && std::string(kvs) != "f16") return err = std::string("SAGUARO_IK2_KV=") + kvs + ": the Mac has f16 and fp8", false;
+    if (kv8 && !ops.kv8_ok()) return err = "SAGUARO_IK2_KV=fp8: Metal only (not the CPU reference ops)", false;
+    ops.kv8_k = kv8 ? (c.qk_clip <= 28.0f ? 16.0f : 1.0f) : 0, ops.kv8_v = kv8 ? 32.0f : 0;
+    kv_eb_ = kv8 ? 1 : 2;
     // the layout: the rewrite's fused gate_up + its names (the engine reads only that one, the first target's file)
     const bool rw = f.info("blk.0.ffn_gate_up_exps.weight") != nullptr;
     if (!rw) { err = "this engine reads the llama.cpp-master (GGUF_shard_rewrite) layout only"; return false; }
@@ -708,8 +720,8 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
         // (a chunk - or a verify window - writes its keys before its queries read)
         Vi.cap = sl ? std::min(ctx, c.window + std::max(chunk_, kWin)) : std::min(ctx, kKvFirst);
         // (the no-window visits' caches: lazily backed, grown in steps by kv_fit as the conversation reaches them)
-        Vi.kc = sl ? ops.alloc((size_t) Vi.cap * KD * 2) : ops.alloc_lazy((size_t) Vi.cap * KD * 2);
-        Vi.vc = sl ? ops.alloc((size_t) Vi.cap * KD * 2) : ops.alloc_lazy((size_t) Vi.cap * KD * 2);
+        Vi.kc = sl ? ops.alloc((size_t) Vi.cap * KD * kv_eb_) : ops.alloc_lazy((size_t) Vi.cap * KD * kv_eb_);
+        Vi.vc = sl ? ops.alloc((size_t) Vi.cap * KD * kv_eb_) : ops.alloc_lazy((size_t) Vi.cap * KD * kv_eb_);
         Vi.h_k = ops.alloc(3 * KD * 4);
         Vi.h_v = ops.alloc(3 * KD * 4);
         Vi.h_attn = ops.alloc(3 * C * 4);
@@ -848,8 +860,8 @@ inline void Engine::kv_fit(int cells) {
         if (c_.sliding[(size_t) Vi.l] || cells <= Vi.cap || Vi.cap >= ctx_) continue;
         if (!synced) ops_->sync(), synced = true;   // (every queued write into the old buffers has landed)
         const int cap = std::min(ctx_, (cells + kKvStep - 1) / kKvStep * kKvStep);
-        kv_regrow(*ops_, Vi.kc, (size_t) cap * KD * 2, (size_t) pos_ * KD * 2);
-        kv_regrow(*ops_, Vi.vc, (size_t) cap * KD * 2, (size_t) pos_ * KD * 2);
+        kv_regrow(*ops_, Vi.kc, (size_t) cap * KD * kv_eb_, (size_t) pos_ * KD * kv_eb_);
+        kv_regrow(*ops_, Vi.vc, (size_t) cap * KD * kv_eb_, (size_t) pos_ * KD * kv_eb_);
         Vi.cap = cap;
     }
     if (synced) std::fprintf(stderr, "ik2-metal: the K/V grew to %d cells\n", std::min(ctx_, (cells + kKvStep - 1) / kKvStep * kKvStep));
