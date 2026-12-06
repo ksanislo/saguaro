@@ -91,6 +91,18 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   sharing off the log; the split's A/B checks, `DS4_STREAM_FORCE` and the slot rules stay as they are, and off the
   switch the split is today's, byte for byte. The rule is `src/ds4/ds4_win_shared.hpp`, checked on the CPU by
   `tests/ds4_win_shared_test.cpp` (token grouping, threshold prefix, cap, histogram).
+- **DeepSeek: elastic K/V reaches a tensor-parallel group (`--tp`), so an eligible two-card config no longer
+  carves every conversation's whole context at load:** the setup writes `--tp 2` on every multi-GPU box, and until
+  now that turned elastic K/V off - a 1M config paid for 1M per conversation whether it was used or not. The expert
+  tail's take (`DS4_ELASTIC_CONV`, on by default) now extends to a group giving its tail as one: every member gives
+  the same granule count of its tail to the pool at once, the group's head drives the take and the give-back, and
+  the loan guard sees the whole group, so a conversation's caches grow with it and a context not in use costs
+  nothing. A group qualifies when its members split evenly and its layers are GGUF MXFP4 with one class
+  (`src/ds4/ds4_elastic_group.hpp`, checked on the CPU by `tests/ds4_elastic_group_test.cpp`); an uneven or EXL3
+  group's caches stand whole as before, and one GPU is untouched. A taken tensor-parallel expert computes from the
+  file - its bytes are split across its members' tails, and the RAM tier would hold one member's part alone. The
+  `--tp 2` card runs - the 262144-vs-1048576 load, a 2-chat run, a 60K read, decode tok/s against `--tp` without
+  the pool - are with the manager; it ships only if decode and read are within noise.
 
 ### Saguaro 1.3.2 (2026-12-05)
 
