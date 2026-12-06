@@ -951,6 +951,16 @@ int main() {
     endif()
   endforeach()
 
+  # the CPU lane's cal file's format and parse (glm_cal: cal_vals / cal_parse / cal_put), with and without the prompt
+  # row's " row <ms>" field: CPU only, header-only (maya/core/glm_cal.hpp), no engine and no GPU linked
+  if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/core/glm_cal_test.cpp")
+    enable_testing()
+    add_executable(glm_cal_test tests/core/glm_cal_test.cpp)
+    target_include_directories(glm_cal_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    add_test(NAME glm_cal_test COMMAND glm_cal_test)
+    set_tests_properties(glm_cal_test PROPERTIES TIMEOUT 60)
+  endif()
+
   # `strata generate` (P2.S6).  The FIRST user-facing program: everything under it is a component, and this is
   # what composes them into a token.  No tokenizer - the prompt arrives as ids - because Gate C1 compares logits
   # against llama.cpp on the SAME ids and a tokenizer on one side of that comparison is a second variable.

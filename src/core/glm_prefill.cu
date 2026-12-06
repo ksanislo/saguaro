@@ -820,7 +820,11 @@ struct Glm5Model::PrefillState {
     std::vector<float> c_ff;
     std::vector<float> c_x3;   // EXL3: the CPU rows' inputs, byte sums and down inputs
     uint64_t cpu_experts = 0, cpu_rows = 0;
-    double ms_cpu = 0, row_ms = 0.05;   // row_ms: the host's cost of a row, learned (the split's estimate)
+    // row_ms's start: the lane's timed cost of a prompt row (FastState::cpu_row_ms, fast_cpu_lane_setup) -
+    // kRowMs0 where it was not timed (one 3090 beside 2x Xeon 6152: ~0.056 ms)
+    static constexpr double kRowMs0 = 0.05;
+    double ms_cpu = 0, row_ms = kRowMs0;      // row_ms: the host's cost of a row, learned (the split's estimate)
+    bool row_set = false;                     // row_ms took its start (row0 at the first plan)
     // the split's balance, learned: the host's estimates times kappa, nudged each layer by the host's time over the
     // copy stream's (ev_c0 .. ev_c1: the staged copies) - the two lanes should end together
     double kappa = 1.0;
@@ -2513,6 +2517,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         return pf_cpu && pf_cpu_dev && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
                (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
     };
+    // a prompt row's cost on the CPU lane before one is learned: the lane's timed one (kept in SAGUARO_GLM_CPU_CAL
+    // like its other timing), else kRowMs0.  The split's first plan starts from it (row_set keeps it once); the
+    // per-row learn below then nudges row_ms from the prompt's own layers
+    if (!S->row_set) {
+        S->row_ms = F->cpu_row_ms > 0.0 ? F->cpu_row_ms : PrefillState::kRowMs0;
+        S->row_set = true;
+    }
 
     // ---- PRESTAGING: layer il's predicted experts -> pbuf on the copy stream, behind what it carries (the layer
     //      before's staged groups) and once the layer before has read pbuf (ev_pfree)
@@ -3198,8 +3209,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         {
             static const char* row_env = getenv("SAGUARO_GLM_PREFILL_CPU_ROW_MS");
             // the planning cost of a row: the env's, else learned from the layers before (their host time less an
-            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms; EXL3 K4 Xeon
-            // w7-3465X ~0.016 ms/row)
+            // expert's weights each, over their rows), starting from the lane's timed one (row_ms's start,
+            // FastState::cpu_row_ms; one 3090 beside 2x Xeon 6152: ~0.056 ms)
             const double row_ms = row_env != nullptr ? std::atof(row_env) : S->row_ms;
             if (cpu_lane(il)) {
                 std::vector<size_t> ram_i;

@@ -19,11 +19,13 @@
 #include "glm_slot_writer.hpp"   // (the background slot writer's queue: host code, tested without CUDA)
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
+#include "maya/core/glm_cal.hpp"
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/iq_kernels.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
+#include "maya/kernels/cpu/kq_avx512.hpp"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 #include "maya/platform/env_switch.hpp"
@@ -80,6 +82,11 @@
 #endif
 
 namespace gf = maya::kernels::glmf;
+
+// (the cal file's format and parse live in maya/core/glm_cal.hpp, so the CPU-only test holds them to the file)
+using maya::core::cal_parse;
+using maya::core::cal_put;
+using maya::core::cal_vals;
 
 // NON_LOCAL is the process's WDDM system-memory budget, not free VRAM.
 // Match CUDA's adapter by LUID; adapter 0 need not be the CUDA device.
@@ -3826,34 +3833,6 @@ static int physical_cores() {
 #endif
 }
 
-// SAGUARO_GLM_CPU_CAL file: replace key's line with vals (empty: drop it)
-static void cal_put(const std::string& file, const std::string& key, const std::string& vals) {
-    std::string keep;
-    if (FILE* cf = std::fopen(file.c_str(), "r")) {
-        char line[2048];
-        while (std::fgets(line, sizeof line, cf)) {
-            const char* tab = std::strrchr(line, '\t');
-            if (tab == nullptr || std::string(line, (size_t) (tab - line)) != key) keep += line;
-        }
-        std::fclose(cf);
-    }
-    if (!vals.empty()) keep += key + "\t" + vals + "\n";
-    const std::string tmp = file + ".tmp";
-    if (FILE* cf = std::fopen(tmp.c_str(), "w")) {
-        const bool ok = std::fputs(keep.c_str(), cf) >= 0;
-        if (std::fclose(cf) == 0 && ok) {
-            std::error_code ec;
-            std::filesystem::rename(tmp, file, ec);
-        }
-    }
-}
-
-static std::string cal_vals(double c, double p, double ps, double ref) {
-    char v[128];
-    std::snprintf(v, sizeof v, ref > 0.0 ? "%.4f %.4f %.4f %.4f" : "%.4f %.4f %.4f", c, p, ps, ref);
-    return v;
-}
-
 // The one-pool lane (one GPU's pool, or the pool a split's GPUs share) on a PC with two NUMA nodes or more.  Left to
 // the OS, its threads landed differently from start to start: a 2 x 20-core Xeon's 36 threads timed 0.131 ms an expert
 // on some starts and 0.233 on others, nothing between (each timing its own plan, greedy answers and speed).  So the
@@ -4329,7 +4308,7 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
     // layer, card and pool (cal_pc)
     const char* calf = getenv("SAGUARO_GLM_CPU_CAL");
     std::string cal_key;
-    double c_ms = 0.0, p_ms = 0.0, ps_ms = 0.0;
+    double c_ms = 0.0, p_ms = 0.0, ps_ms = 0.0, r_ms = 0.0;
     bool cached = false, redo = false, taken_over = false, redo_as_it_is = false, saved_packed = false;
     if (calf != nullptr && *calf != '\0') {
         char bus[32] = "?";
@@ -4355,10 +4334,10 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                 *tab = 0;
                 const bool mine = cal_key == line;
                 if (!mine && (std::strncmp(line, "cal", 3) == 0 || cal_rest(line) != rest)) continue;
-                double c = 0.0, p = 0.0, ps = 0.0, ref = 0.0;
-                const int n = std::sscanf(tab + 1, "%lf %lf %lf %lf", &c, &p, &ps, &ref);
+                double c = 0.0, p = 0.0, ps = 0.0, ref = 0.0, r = 0.0;
+                const int n = cal_parse(tab + 1, c, p, ps, ref, r);
                 if (n < 3 || !(c > 0.0) || !(p > 0.0) || !(ps > 0.0)) continue;
-                c_ms = c, p_ms = p, ps_ms = ps;
+                c_ms = c, p_ms = p, ps_ms = ps, r_ms = r;
                 F->cal_ref = n >= 4 ? ref : 0.0;
                 cached = true;
                 own = mine;
@@ -4375,13 +4354,80 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         // a saved line is this PC's choice of placement too (" node": packed, measured faster here)
         if (cached && !lane_decided) lane_place(saved_packed && !lpin.packed.empty(), true);
         if (cached && taken_over) {
-            cal_put(calf, cal_key, cal_vals(c_ms, p_ms, ps_ms, F->cal_ref) + (F->lane_packed ? " node" : ""));
+            cal_put(calf, cal_key, cal_vals(c_ms, p_ms, ps_ms, F->cal_ref, r_ms) + (F->lane_packed ? " node" : ""));
             std::fprintf(stderr, "glm fast: CUDA%d CPU lane: the timing an earlier version saved on this PC is kept "
                                  "(%.4f / %.4f / %.4f ms)\n", dev_, c_ms, p_ms, ps_ms);
         }
     }
     const size_t blob = F->L[(size_t) il_cal].blob;
     const double was[3] = {c_ms, p_ms, ps_ms};
+    // A prompt row's cost on this lane (glm_prefill.cu's CPU share plans an expert at 2 x c_ms + row_ms a row).  The
+    // split starts every prompt at PrefillState::kRowMs0, 0.05 ms - one 3090 beside 2x Xeon 6152's - and only learns a
+    // row's cost from the prompt's own routed layers: on 2x E5-2697 v2 (AVX, 128-bit rows: ~0.25 ms a row) the share
+    // took about 5x the rows the CPU could finish before PCIe's copies, and an 8K prompt's start took 26.5 s against
+    // 14.3 without the share.  Timed once here with the prompt path's own kernels on this pool, one RAM-tier expert's
+    // gate/up and down rows for kRowCal tokens: (the fastest of 8 calls - 2 c_ms) / kRowCal, kept in the cal line
+    // (" row") like the other timings, so the first plan already has this lane's row cost.  Not where AVX-512's packed
+    // rows take a prompt's experts (kq_avx512: their own cost - kRowMs0 is theirs) nor on EXL3 (0: the plan keeps
+    // kRowMs0).  SAGUARO_GLM_PREFILL_CPU_ROW_MS overrides it.
+    const auto time_rows = [&]() -> double {
+        namespace kc = maya::kernels::cpu;
+        const auto& Ly = F->L[(size_t) il_cal];
+        const auto& nf = F->cpu_fmt[(size_t) il_cal];
+        constexpr int kRowCal = 32, kGu = 32, kDn = 64;   // (kGu / kDn: the prompt path's row jobs)
+        const int E = g.n_embd, nff = (int) nf.n_ff;
+        if (Ly.exl3 || nff <= 0 || nff % kGu != 0 || E % kDn != 0 || cal_all.empty()) return 0.0;
+        if (kc::kq_avx512_ok() && (kc::kq_type_ok(nf.gu_type) || kc::kq_type_ok(nf.d_type))) return 0.0;
+#ifdef __linux__
+        cpu_set_t self;   // (as time_c: this thread is the pool's last one)
+        const bool held = !lpin.spread.empty() && !F->cpu_pin.empty() &&
+                          pthread_getaffinity_np(pthread_self(), sizeof self, &self) == 0;
+        if (held) glmfast::pin_thread(pthread_self(), F->cpu_pin);
+        struct Back {
+            bool on;
+            cpu_set_t* set;
+            ~Back() {
+                if (on) pthread_setaffinity_np(pthread_self(), sizeof *set, set);
+            }
+        } back{held, &self};
+#endif
+        constexpr size_t kA = kc::kNativeActBytes, kH = kc::kNativeHBytes;
+        std::vector<float> xs((size_t) kRowCal * E), ff((size_t) kRowCal * nff), outr((size_t) kRowCal * E);
+        std::vector<uint8_t> act((size_t) kRowCal * kA), hq((size_t) kRowCal * kH);
+        std::vector<const void*> a((size_t) kRowCal), h((size_t) kRowCal);
+        std::vector<float*> fo((size_t) kRowCal), oo((size_t) kRowCal);
+        for (int t = 0; t < kRowCal; ++t) {
+            for (int i = 0; i < E; ++i) xs[(size_t) t * E + i] = 0.01f * (float) (((i + 13 * t) * 37) % 101 - 50);
+            a[(size_t) t] = act.data() + (size_t) t * kA;
+            h[(size_t) t] = hq.data() + (size_t) t * kH;
+            fo[(size_t) t] = ff.data() + (size_t) t * nff;
+            oo[(size_t) t] = outr.data() + (size_t) t * E;
+        }
+        const auto one = [&](const uint8_t* ex) {   // (glm_prefill.cu's CPU rows for one expert, its native path)
+            F->cpu_pool->run(kRowCal, [&](int t) { kc::native_quant_act(nf, xs.data() + (size_t) t * E, act.data() + (size_t) t * kA); });
+            F->cpu_pool->run(nff / kGu, [&](int j) {
+                kc::native_gu_rows_split(nf, ex, ex + Ly.gu_bytes, a.data(), kRowCal, fo.data(), j * kGu, (j + 1) * kGu,
+                                         g.swiglu_exp);
+            });
+            F->cpu_pool->run(kRowCal, [&](int t) { kc::native_quant_h(nf, fo[(size_t) t], hq.data() + (size_t) t * kH); });
+            F->cpu_pool->run(E / kDn, [&](int j) {
+                kc::native_down_rows_split(nf, ex + Ly.down_off, h.data(), kRowCal, oo.data(), j * kDn, (j + 1) * kDn);
+            });
+        };
+        size_t k = 0;
+        for (const auto tw = std::chrono::steady_clock::now();   // (100 ms of the same work for the clocks)
+             std::chrono::steady_clock::now() - tw < std::chrono::milliseconds(100);)
+            one(cal_all[k++ % cal_all.size()]);
+        double best = 0.0;
+        for (int i = 0; i < 8; ++i) {
+            const uint8_t* ex = cal_all[k++ % cal_all.size()];
+            const auto t0 = std::chrono::steady_clock::now();
+            one(ex);
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            best = i == 0 ? ms : std::min(best, ms);
+        }
+        return std::max(0.005, (best - 2.0 * c_ms) / kRowCal);
+    };
     if (!cached || redo) {
     // ---- calibration, each lane alone: the CPU after 100 ms of the same work (an idle CPU's clocks take tens of ms to
     //      ramp up - a decode keeps them up), then five rounds of 16 runs ~100 ms apart (the same work between them
@@ -4453,6 +4499,8 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
                      dev_, cpu_groups().size(), c_ms, c_packed,packed ? "one node" : "over the nodes");
         if (packed) c_ms = c_packed;
     }
+    const double r_was = r_ms;
+    r_ms = time_rows();
     cudaEvent_t e0 = nullptr, e1 = nullptr;
     cudaEventCreate(&e0);
     cudaEventCreate(&e1);
@@ -4499,14 +4547,23 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         if (!same) std::fprintf(stderr, "%.4f / %.4f / %.4f\n", now[0], now[1], now[2]);
         c_ms = now[0], p_ms = now[1], ps_ms = now[2];
         if (!same) F->cal_ref = 0.0;
+        if (same && r_was > 0.0) r_ms = r_was;   // (the row's cost goes with the timing the PC keeps)
     }
-    if (!cal_key.empty()) cal_put(calf, cal_key, cal_vals(c_ms, p_ms, ps_ms, cached ? F->cal_ref : 0.0) + (F->lane_packed ? " node" : ""));
+    if (!cal_key.empty()) cal_put(calf, cal_key, cal_vals(c_ms, p_ms, ps_ms, cached ? F->cal_ref : 0.0, r_ms) + (F->lane_packed ? " node" : ""));
+    } else if (!(r_ms > 0.0)) {   // a kept line from before the row's cost: timed now, added to it (the lane's other
+        r_ms = time_rows();       // timings stay the kept ones - no full re-time for the row's sake)
+        if (r_ms > 0.0 && !cal_key.empty())
+            cal_put(calf, cal_key, cal_vals(c_ms, p_ms, ps_ms, F->cal_ref, r_ms) + (F->lane_packed ? " node" : ""));
     }
     if (const char* wv = getenv("SAGUARO_GLM_LANE_WHERE"); wv != nullptr && std::atoi(wv) != 0)
         lane_where(dev_, *F->cpu_pool, F->cpu_pool->size(), cal_all, blob, !cached || redo ? "timed" : "not timed");
     F->cpu_c_ms = c_ms;   // (the prompt path splits its staged experts by them too)
     F->cpu_p_ms = p_ms;
     F->cpu_ps_ms = ps_ms;
+    F->cpu_row_ms = r_ms;
+    if (r_ms > 0.0)
+        std::fprintf(stderr, "glm fast: CUDA%d CPU lane: a prompt row %.4f ms beyond an expert's 2 x %.4f (the prompt's "
+                             "CPU share plans with it; SAGUARO_GLM_PREFILL_CPU_ROW_MS overrides)\n", dev_, r_ms, c_ms);
     // the split: k of f to the host minimises max(PCIe (f - k) p, lane overhead + k c) (lane_plan)
     unsigned long long plan = 0;
     std::string tab;
@@ -5367,7 +5424,7 @@ void Glm5Model::lane_drift_check() {
         F->drift_e0 = e, F->drift_us0 = us;
         if (F->cal_ref <= 0.0) {   // first window after timing: the reference
             F->cal_ref = ms;
-            cal_put(F->cal_file, F->cal_key, cal_vals(F->cpu_c_ms, F->cpu_p_ms, F->cpu_ps_ms, ms) + (F->lane_packed ? " node" : ""));
+            cal_put(F->cal_file, F->cal_key, cal_vals(F->cpu_c_ms, F->cpu_p_ms, F->cpu_ps_ms, ms, F->cpu_row_ms) + (F->lane_packed ? " node" : ""));
             continue;
         }
         const int dir = ms > 1.15 * F->cal_ref ? 1 : ms < F->cal_ref / 1.15 ? -1 : 0;
