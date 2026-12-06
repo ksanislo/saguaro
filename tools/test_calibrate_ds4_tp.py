@@ -15,6 +15,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 import calibrate_ds4_tp as C4  # noqa: E402
+import maya_quants as MQ  # noqa: E402  ERNIE-5.5's installer record (the model's name ernie_key reads)
 
 C4.usable_cpus = lambda: 88   # (a host with more CPUs than the 44 threads below: the lane leaves some free)
 
@@ -58,7 +59,7 @@ class FakeEngine:
 class Run:
     """measure() over FakeEngines: the starts it made, and its result."""
 
-    def __init__(self, speed, read=lambda tp: 900.0, vram=NINE, args=None, fail=lambda tp, n: False, **kw):
+    def __init__(self, speed, read=lambda tp: 900.0, vram=NINE, args=None, fail=lambda tp, n: False, inst=None, **kw):
         self.starts = []
 
         def start(cfg):
@@ -69,6 +70,8 @@ class Run:
             self.starts.append((e.tp, C4.arg(cfg["args"], "--cpu-threads")))
             return e
         cfg = {"args": args or ["--pack", "/m/maya-ds4", "--max-context", "65536", "--tp", "2"]}
+        if inst is not None:
+            cfg["installer"] = inst   # (ERNIE-5.5's record: what write_config_ernie writes on a deepseek-family config)
         self.res = C4.measure(cfg, vram, [[1, 2, 3]] * 12, [0] * 16000, start, say=lambda *a: None)
 
 
@@ -191,6 +194,35 @@ class Measure(unittest.TestCase):
         self.assertTrue(all(s[1] == "40" for s in r.starts[:4]))
         self.assertEqual(r.starts[4:], [(8, "30")])
         self.assertEqual(r.res["args"], {"--tp": 8, "--cpu-threads": 40})
+
+
+ERNIE_INST = {"family": "deepseek", "model": MQ.ERNIE, "ds4_quant": "ernie-s"}   # (what write_config_ernie records)
+
+
+class ErnieTp(unittest.TestCase):
+    """ERNIE-5.5 - a deepseek-family config whose installer names the model: the engine's preflight turns every
+    --tp down to 1 (one GPU a layer, ernie_supported in ds4_model.cu), so the tensor parallel sweep is the
+    config's own --tp alone - another --tp would be a start of the model measuring the same setting again,
+    minutes of load each.  The CPU threads are still measured: ernie_supported forces --threads off, not the
+    CPU lane's count."""
+
+    ERNIE_ARGS = ["--pack", "/m/ernie-5.5-maya-s", "--max-context", "65536", "--tp", "1"]
+
+    def test_the_tp_sweep_is_the_configs_own_alone(self):
+        r = Run(lambda tp, w: DECODE[tp], lambda tp: READ[tp], args=self.ERNIE_ARGS, inst=ERNIE_INST)
+        self.assertEqual([s[0] for s in r.starts], [1, 1])   # (the baseline, then 33 threads: no gain, stopped)
+        self.assertEqual(r.res["args"], {"--tp": 1, "--cpu-threads": None})
+        self.assertEqual(list(r.res["report"]["tp_sweep"]), ["1"])
+
+    def test_a_config_without_tp_is_measured_as_the_engine_runs_it(self):
+        args = [a for a in self.ERNIE_ARGS if a not in ("--tp", "1")]   # (a hand-made config: the engine's tp 1)
+        r = Run(lambda tp, w: DECODE[tp], lambda tp: READ[tp], args=args, inst=ERNIE_INST)
+        self.assertEqual({s[0] for s in r.starts}, {1})
+        self.assertEqual(list(r.res["report"]["tp_sweep"]), ["1"])
+
+    def test_a_deepseek_config_still_sweeps_tp(self):
+        r = Run(lambda tp, w: DECODE[tp], lambda tp: READ[tp])   # (the same nine GPUs, no installer record)
+        self.assertEqual([s[0] for s in r.starts[:4]], [2, 4, 8, 9])
 
 
 class ReadRate(unittest.TestCase):

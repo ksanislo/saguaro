@@ -65,7 +65,8 @@ SPLIT_PARALLEL = 2                                    # the answers at once a sp
 #                                                     #  box raised its own to 8 - qfn_context_cost prices it)
 # (both must stay among the contexts saguaro.py offers - QFN_CONTEXTS; test_setup_qfn guards it)
 # C18 - the YaRN extension past the trained context: the engine reads plain RoPE to YARN_ORIG_CTX and the YaRN
-# table past it (SAGUARO_YARN_ELASTIC=1, elastic: short chats never feel it), with --rope-scale reaching
+# table past it (SAGUARO_YARN_ELASTIC - the engine's own default for a YaRN config since PA9, and still written
+# on every config - elastic: short chats never feel it), with --rope-scale reaching
 # CONTEXT_MAX = orig x factor (the live 4 x T4 box runs 1M this way: ./ref, and CONTEXT_TESTED qfn).  The
 # engine's --rope-scale parses a double (src/program/generate.cpp: std::atof into "double rope_scale", its
 # check only demands >= 1), so a fractional factor is written as computed and never rounded up: 384K is 1.5.
@@ -99,8 +100,9 @@ def pipe_seed(value: str) -> tuple[bool, float]:
 # compute capability 7.5 - it is what makes a 4 x T4 box's cards fast, and untested elsewhere.  Since K1 the exact
 # members (SM75_PERF, SM75_STACK, SM75_Q8G, KQL, ARGMAX_ROWS_SM70, GDN_KEYHEAD) are also the ENGINE's own sm_75
 # defaults, so the keys are belt-and-braces - kept, because test_setup_qfn pins the generated config and the
-# values-changing ones (BF16_TC*, SELECT_SM75, MMQ_KTAIL/KQ...) are not part of any default.  SAGUARO_MMQ_KQ is not
-# part of it: the setup writes it everywhere, AMD included.  Two values differ between the live boxes' quants:
+# values-changing ones (BF16_TC*, SELECT_SM75, MMQ_KTAIL...) are not part of any default.  SAGUARO_MMQ_KQ is not
+# part of T4_ENV either: the setup writes it everywhere, AMD included - and since PA9 it is the engine's own
+# default (on, SAGUARO_MMQ_KQ=0 declines), so a hand-made config keeps the K-quant MMQ prompt path.  Two values differ between the live boxes' quants:
 # the Q8_0 box skips the BF16 tensor-core projections of indexer, router and ssm (UD-Q4_K_XL skips nothing) and
 # runs no SAGUARO_SELECT_SM75 (./ref/Qwen3.8-Flash-Next-*.json).
 T4_ENV = {"SAGUARO_SM75_PERF": "1", "SAGUARO_SM75_STACK": "1", "SAGUARO_SM75_Q8G": "1", "SAGUARO_KQL": "3",
@@ -126,6 +128,9 @@ GENERIC_ARGS = ["--conversation-cache-mib", "auto", "--conversation-cache-slots"
 T4_ONLY_ENV = {"SAGUARO_ARGMAX_ROWS_SM70": "1", "SAGUARO_GDN_KEYHEAD": "1"}
 # PASCAL: every card compute capability 6.x (Tesla P40 / P100, GTX 10): the sm_6x Q8 rows for the model and the
 # MTP drafter (proven on a P40: IQ3_S + MTP ~20 tok/s); DENSE_F32 only on IQ3_S, where it was measured exact there.
+# Since PA9 the two Q8 keys are also the engine's own Pascal defaults (q8_sm60_on() in native_mmvq.cu,
+# mtp_q8_sm60() in mtp.cpp; =0 opts out), so they are belt-and-braces - kept, because test_setup_qfn pins the
+# generated config (as the T4_ENV keys above are).
 PASCAL_ENV = {"SAGUARO_Q8_SM60": "1", "SAGUARO_MTP_Q8_SM60": "1"}
 PASCAL_ENV_QUANT = {"gsq-iq3_s": {"SAGUARO_DENSE_F32": "1"}}
 # MULTI-GPU: the layer split's pipeline (stage pools, NUMA loads, P2P boundaries, reads beside the batch slots and

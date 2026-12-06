@@ -1,5 +1,6 @@
-// src/kernels/cuda/q8_sm60.cuh - a Q8_0 decode GEMV for Pascal GP100 (compute capability 6.0), opt-in with
-// SAGUARO_Q8_SM60=1.  Included by native_mmvq.cu, and by a standalone parity/speed check, so both run this code.
+// src/kernels/cuda/q8_sm60.cuh - a Q8_0 decode GEMV for Pascal GP100 (compute capability 6.0), on by default on
+// the sm_6x cards since PA9 (SAGUARO_Q8_SM60; =0 off).  Included by native_mmvq.cu, and by a standalone parity/speed
+// check, so both run this code.
 //
 // Reads the packed planes of SAGUARO_Q8_PACKED (the SAME int8 values row-major, n_in bytes per row, then one fp16 scale
 // per 32 of them) for every Q8_0 dense matrix and the head, whatever their shape.  Why the packed kernel above is slow

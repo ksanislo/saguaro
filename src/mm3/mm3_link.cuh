@@ -242,7 +242,7 @@ struct Links {
     // size, each after the one before (forward on the receiver's stream, back on the sender's, as a layer's hand-offs
     // follow each other): three pairs of chains, the middle of each taken.  The pair goes through host memory when ours
     // is the shorter by SAGUARO_LINK_PICK_MARGIN percent (5) in the middle and in two of the three pairs.
-    // SAGUARO_LINK_PICK=driver (MAYA_LINK_PICK the same) keeps the driver's copy wherever its test passed.  A pair used
+    // SAGUARO_LINK_PICK=driver keeps the driver's copy wherever its test passed.  A pair used
     // one way only, or without buffers, stays as it is.
     bool pick_by_time(const std::vector<char>& used, const std::vector<void*>& tbuf, size_t piece_bytes,
                       const std::vector<cudaStream_t>& st, std::string& err) {

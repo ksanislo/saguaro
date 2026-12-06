@@ -111,7 +111,7 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **CPU lane / PCIe share** — `--pcie-frac` (the share of the RAM-tier experts computed by the GPU over PCIe; a lone
   GPU refines it in its first decode windows), `--pool-workers` / `--pool-cores` / `--pool-affinity`, `--host-core`,
   `--aux-cpus` — SETTINGS.md; Pascal takes the CPU prefill share up to 3072-token chunks by default `dd590ad4f`.
-- **MMQ int8 prompt kernels** — `SAGUARO_MMQ_KQ`: the K-quant experts' prompt products through llama.cpp's MMQ int8
+- **MMQ int8 prompt kernels** — `SAGUARO_MMQ_KQ` (on by default since PA9, `=0` the FP16 path): the K-quant experts' prompt products through llama.cpp's MMQ int8
   kernels instead of the FP16 dequant path (the `strata_kq` library beside the engine; other rounding — changes the
   answers), `_LAYERS` picks layers; `_DIRECT` reads the resident experts in place in their cache slots (bitwise the
   same as gathering; `2`: the guard layout A/B); `_KTAIL` skips a row's padded zero tail; `_SWIGLU_Q8` fuses SwiGLU
@@ -181,8 +181,9 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Free-RAM floor** — defaults to 16 GiB or an eighth of the host's RAM, whichever is less `63ca2b293`.
 - **Partial pinning** — `SAGUARO_PARTIAL_PIN` caps the paced complement's registration `adec69b88`; automatic with
   the elastic K/V host copy `f8ab034eb`.
-- **Pinned memory** — 2 MB large pages for the resident pool when the OS gives them (`SAGUARO_NO_LARGEPAGES` skips);
-  an mlock failure names what it hit `bbf211719` (P125q, `lock_resident_ranges`).
+- **Pinned memory** — 4 KB pages for the resident pool by default since PA9 (`SAGUARO_NO_LARGEPAGES` on: the
+  large-page attempt and the `MADV_HUGEPAGE` request are what #771's 432 s start and #2126's compaction stall
+  describe; `=0` asks for them); an mlock failure names what it hit `bbf211719` (P125q, `lock_resident_ranges`).
 - **Verification knobs** — `SAGUARO_KV_VERIFY`: a place's K/V fingerprint tracked across moves `518498679`.
 
 ### Conversations
@@ -358,7 +359,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   `SAGUARO_YARN_ELASTIC=1`); past the trained context the setup says what a choice costs (~12.7 KB of pinned RAM a
   context token a conversation in INT8; a context × answers-at-once whose K/V exceeds the RAM is refused) —
   SETTINGS.md "Long contexts".
-- **Elastic YaRN** — a conversation reads plain RoPE until a request of it passes `--yarn-orig-ctx`
+- **Elastic YaRN** — on by default for a YaRN config since PA9 (`SAGUARO_YARN_ELASTIC`; `=0` the always-YaRN run): a conversation reads plain RoPE until a request of it passes `--yarn-orig-ctx`
   (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table; short chats never feel the extension (their
   tokens differ from an always-YaRN run's by design) — SETTINGS.md.
 - **Speed calibration** — `--calibrate` measures the PC's b/a for `--prefill-pipe` — SETTINGS.md.
@@ -390,7 +391,8 @@ this section is the feature list — every feature, switch and behaviour, how it
   us a read at T 1, bitwise") — SETTINGS.md.
 - **Pascal (sm_60/61)** — a supported tier since 1.2.5: the build is arch-driven, the STRATA_EXPERIMENTAL_SM60 gate
   is gone `ea4fe0ecc` (S11); the opt-in exact twins (until `tools/card_tests/p40_sweep.sh` measures them):
-  `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`), `DENSE_F32`,
+  `Q8_SM60` / `MTP_Q8_SM60` (the drafter's Q8_0 head and projections on the Pascal GEMV `67b4a9805`; ON by default
+  on sm_60/61 since PA9 - not bitwise, float rounding only, `=0` opts out), `DENSE_F32`,
   `PATTN_SM60` (sm_6x prompt attention without partials `fd9cafe78`; ON by default on sm_60/61 since 1.3.2, issue #4's
   2 x P40 measured reads +4.4-5.8 %), `DOWN_WS` (decode down projection staged in
   shared memory `795497c3d`), `GDN_CHUNK` with an arch gate and an sm_61-sized kkt tile `776675dfd` (the gate asks
@@ -492,7 +494,7 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 |---|---|---|---|---|---|---|---|
 | **[contract]** Layer split / planner | yes `--layer-split` auto + `tools/qfn_fit.py` planner | yes parts, auto layer split for EXL3 `1a860faf2`; prestage opt-in `d9182006c` | yes `--tp` + parts | yes `--tp` groups of 4/2, layer-split fallback (SETTINGS) | yes tensor parallel over the cards (CHANGELOG 2026-11-21) | yes two GPUs with the experts split (v1.1.74 section) | yes `--layer-split N0,N1` `4f670cdd4` |
 | **[contract]** Tensor parallel | no | no — not taken (v1.1.75) | yes `--tp`, exact peer-VRAM all-reduce `aff8816a2`, ReBAR P2P opt-in (v1.1.50 `#762`) | yes `--tp` (SETTINGS) | yes TP, token windows ~30% faster `b56f90863` | partial — experts split over two GPUs, not TP | yes opt-in `--tp` `6e29814af`, zero-CPU-sync mapped-PCIe signaling `b20cfa216` |
-| **[contract]** P2P / link pick | yes `SAGUARO_P2P_HANDOFF`, `--peer-device`, SETTINGS | yes experimental MI50/gfx906 P2P split hops `6665bc0c0` | yes peer access per allocation `4df276854`, identical-GPU pairing `9659ae12a` | yes `MAYA_LINK_PICK` timed at load `a17693f5d`, `SAGUARO_MM3_HOST_STAGE` | ? | yes LINK_PICK (67.4 -> 73.2 tok/s, SETTINGS MM3 table) | yes mapped-PCIe direct signaling `b20cfa216` |
+| **[contract]** P2P / link pick | yes `SAGUARO_P2P_HANDOFF`, `--peer-device`, SETTINGS | yes experimental MI50/gfx906 P2P split hops `6665bc0c0` | yes peer access per allocation `4df276854`, identical-GPU pairing `9659ae12a` | yes `SAGUARO_LINK_PICK` timed at load `a17693f5d`, `SAGUARO_MM3_HOST_STAGE` | ? | yes `SAGUARO_LINK_PICK` (67.4 -> 73.2 tok/s, SETTINGS MM3 table) | yes mapped-PCIe direct signaling `b20cfa216` |
 | **[contract]** NUMA staging | yes `SAGUARO_NUMA_PLACE`/`_POOL`, `SAGUARO_PARALLEL_LOAD`, SETTINGS | yes DFlash window on one node `f4422ff71` | yes `pr/ds4-numa-stage` `97ee988dd` | ? | ? | ? | ? |
 | **[contract]** Parallel load | yes `SAGUARO_PARALLEL_LOAD` (+`_REGISTER`), SETTINGS | ? | ? | ? | yes `kv_load_mu` around the parallel layer load (upstream #1371 port `90f9c1d8d`) | ? | ? |
 | **[contract]** Data-parallel replicas | yes `"replicas"` config key, SETTINGS | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) | yes (server-level) |
@@ -583,9 +585,13 @@ Metal column below describes the 1.2.13/1.2.14 engine and is kept for its histor
 
 From [METAL.md](METAL.md) and the release notes (1.2.13, 1.2.14):
 
+*The Qwen4 column's rows below the Engine one are the retired `src/metal/qwen4` engine's (1.2.13/1.2.14): Qwen4-35B-A3B
+on the Mac runs on QFN's Metal engine since 1.3.0 (`4d9f70d28`), and those cells have not been re-audited against
+METAL.md's Qwen4 section - which is the current description.*
+
 | | QFN Metal | Qwen4 Metal | GLM Metal | Inkling Metal |
 |---|---|---|---|---|
-| Engine | `engines/qfn/metal` (`312f0320e`, `e98b488d8`) | `src/metal/qwen4`, `saguaro-qwen4-metal`, llama.cpp pin `59b716523` (METAL.md) | `src/metal` (`glm_metal.cpp`), experimental (METAL.md) | `saguaro-ik2-metal` (1.2.13/1.2.14) |
+| Engine | `engines/qfn/metal` (`312f0320e`, `e98b488d8`) | `engines/qfn/metal` — the same compiled engine as QFN Metal (`saguaro-qwen4-metal` retired 1.3.0, METAL.md) | `src/metal` (`glm_metal.cpp`), experimental (METAL.md) | `saguaro-ik2-metal` (1.2.13/1.2.14) |
 | Models offered | the two streaming quants (gsq-iq3_s, ud-q4_k_xl) | qwen4-35b-a3b | GLM-5.3-Flash | Inkling 2 Mini |
 | Context | 16384-262144 (the trained context; no elastic YaRN on the Mac yet — METAL.md) | menu from the fit; K/V grows in steps 32K/64K/128K… with its own expert placement (METAL.md) | stops at 131072 (METAL.md) | ? |
 | Pictures | no tower yet (METAL.md) | yes, vision-qfn against the Metal libllama with mtmd (1.2.13) | yes `vision-glm`, on the GPU (METAL.md) | ? |
@@ -768,8 +774,9 @@ matrix cells above, and its gaps ranked by the hurt to 100K+ agent fleets are it
     *Reference:* one entry in `PARALLEL_FAMILIES` (`saguaro.py:2523`), once the owner confirms which side is current
     (a4 open question). *Estimate:* 1-2 h. *Impact:* low-medium — a working configuration is refused at setup.
 25. **Metal coverage: DeepSeek, MiniMax, Hy4, Ling have no Mac build** — declared out of scope "for now"
-    (METAL.md), and the setup stops with that reason. *Reference:* the four existing Metal engines
-    (`engines/qfn/metal`, `src/metal/qwen4`, `src/metal`, `saguaro-ik2-metal`). *Estimate:* 40+ h each — this is a
+    (METAL.md), and the setup stops with that reason. *Reference:* the existing Metal engines
+    (`engines/qfn/metal` — Flash-Next and Qwen4 on one since 1.3.0 -, `src/metal`, `saguaro-ik2-metal`).
+    *Estimate:* 40+ h each — this is a
     per-engine port, not a feature. *Impact:* scope decision, not a defect; listed so it is a decision, not an
     accident.
 26. **Verification debt (no code known to be missing, no card run owed):** Ling past the trained 262144 — offered

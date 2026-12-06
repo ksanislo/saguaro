@@ -5748,7 +5748,9 @@ def calibrate_ds4_config(cfg_path: Path) -> bool:
         return False
     found = {g["index"]: g for g in S.gpus() or []}
     vram = [found[i]["vram_gb"] for i in cfg.get("gpu") or [] if i in found]
-    n_tp = len(CAL4.tp_candidates(vram)) or 1
+    # (ERNIE-5.5: the engine's preflight forces --tp 1 - one GPU a layer - so measure() sweeps the config's own
+    #  --tp alone; the announced count and the estimate below follow what is tried)
+    n_tp = 1 if Q.ernie_key(cfg) else len(CAL4.tp_candidates(vram)) or 1
     say()
     say(f"  Tuning {DS4} for this PC: the output speed with each tensor parallel grouping of the GPUs that differs")
     say(f"  ({n_tp} here) and with fewer CPU threads. Every setting is a start of the model of its own, so it takes")

@@ -1336,7 +1336,7 @@ bool pf_wmma() {
     return on;
 #endif
 }
-// SAGUARO_MMQ_KQ_LAYERS=a-b,c,... (with SAGUARO_MMQ_KQ=1): only these layers' K-quant experts (Q4_K / Q5_K / Q6_K /
+// SAGUARO_MMQ_KQ_LAYERS=a-b,c,... (with SAGUARO_MMQ_KQ, on by default since PA9): only these layers' K-quant experts (Q4_K / Q5_K / Q6_K /
 // Q5_1) go through int8 MMQ; the other layers keep the FP16 dequant path. Unset: every layer.
 bool mmq_kq_layer(int64_t l, int gt, int dt) {
     static const std::vector<char> on = [] {

@@ -494,7 +494,9 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
    Where: `direct_mode()` in `engines/qfn/src/prefill/moe_mmq.cu`, `src/prefill/mmq_kq_loader.cpp`,
    `src/prefill/moe_mmq_tab.cuh` (KTAIL). Switch and default: `SAGUARO_MMQ_KQ=1`, `SAGUARO_MMQ_DIRECT=1`,
    `SAGUARO_MMQ_KTAIL=1`, `SAGUARO_MMQ_SWIGLU_Q8=1`, off by default (`SAGUARO_MMQ_DIRECT` on by default on a
-   compute-7.5 card since K3 - the live T4 configs' env has set it since 11-13); live on Q4 (all) and Q8 (with
+   compute-7.5 card since K3 - the live T4 configs' env has set it since 11-13; `SAGUARO_MMQ_KQ` on by default
+   since PA9, `=0` declines - the setup wrote it on every config, AMD included, so a hand-made one kept the FP16
+   prompt path); live on Q4 (all) and Q8 (with
    `--vram-reserve-mib 689 / -later 687`). Gain: Q4 all reads +2.63 %, solo 99.98 %, n2 100.00 %
    (ref/PERF-LEDGER.md:583-587); Q8 +1.40 % (ref/PERF-LEDGER.md:756). Exact (KL 0, 0 flips; the tab library is ABI 2,
    binary + `libstrata_kq.so` + `libstrata_kq_tab.so` are one set).
@@ -518,7 +520,8 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
    ("same bytes"; a session saved by an older engine version is not read).
 7. **Elastic YaRN: 1M context, each conversation moved to YaRN only when it passes 262144.** Why: one box serving both
    short and 1M chats without paying YaRN's accuracy cost on short ones. Where:
-   `engines/qfn/src/program/generate.cpp:main`. Switch and default: `SAGUARO_YARN_ELASTIC=1` with
+   `engines/qfn/src/program/generate.cpp:main`. Switch and default: `SAGUARO_YARN_ELASTIC` (on by default for a
+   YaRN config since PA9, `=0` declines) with
    `--rope-scaling yarn --rope-scale 4 --yarn-orig-ctx 262144`; live on Q4 and Q8 (ref/ROLLBACK.md:72-74).
    Gain: not measured as a speed change (a capability). Answer-changing for the one conversation that crosses the
    threshold; pictures move with it.
@@ -567,8 +570,10 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
 14. **Pascal (Tesla P40): exact FP32 dense GEMMs and packed Q8_0 rows, offered by the setup.** Where:
     `dense_f32_on()` in `engines/qfn/src/prefill/gemm.cu`, the rows in `src/kernels/cuda/native_mmvq.cu`
     (`q8_sm60.cuh`), the env class in `tools/qfn_fit.py` (`PASCAL_ENV`, `PASCAL_ENV_QUANT`).
-    Switch and default: `SAGUARO_DENSE_F32=1`, `SAGUARO_Q8_SM60=1`, `SAGUARO_MTP_Q8_SM60=1`, all opt-in; the setup
-    writes the two Q8 ones on all-sm_6x PCs and `SAGUARO_DENSE_F32` only on GSQ IQ3_S.
+    Switch and default: `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` are the engine's own Pascal defaults since PA9
+    (on on cc 6.x, `=0` opts out, `=1` forces on any card; not bitwise - float rounding only, the manager's
+    KL/greedy check on a Pascal card is the open card check), and the setup still writes them on all-sm_6x PCs;
+    `SAGUARO_DENSE_F32` stays opt-in, written only on GSQ IQ3_S.
     Gain: reads +4.9 % (10.5K) / +1.9 % (33.9K) with DENSE_F32 on a P40 (ref/reports/REPORT-p40-batch.md:45-46).
     Bit-exact: `gemm_f32_parity` 5,201 sizes all bitwise against that cuBLAS 12.0
     (ref/reports/REPORT-p40-batch.md:34) - re-run it if CUDA changes.

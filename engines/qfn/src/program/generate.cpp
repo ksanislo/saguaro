@@ -3985,9 +3985,9 @@ int main(int argc, char** argv) {
     // NaN angle inside one of the twelve QSA layers.  Only the RANGES are checked - the config itself is
     // resolved after the model file has had its say, right before session_init.
     strata::kernels::RopeScaling rope_cfg;   // type filled here; the rest at the resolution below
-    // SAGUARO_YARN_ELASTIC=1 (with --rope-scaling yarn): each conversation runs plain RoPE until it is about to write past
-    // the original context (yarn_thr) - a prompt that long, or a reply crossing it - then the configured YaRN (rope_cfg)
-    // for the rest of its life
+    // SAGUARO_YARN_ELASTIC (on by default for a YaRN config since PA9; =0 opts out): each conversation runs plain
+    // RoPE until it is about to write past the original context (yarn_thr) - a prompt that long, or a reply
+    // crossing it - then the configured YaRN (rope_cfg) for the rest of its life
     bool yarn_rows = false;
     int64_t yarn_thr = 0;
     constexpr int64_t kSoloPinAhead = 32768;   // SAGUARO_KV_HOST_ELASTIC: the solo reply's cells pinned ahead of it
@@ -4160,7 +4160,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
 #if defined(SAGUARO_PREFILL_MMQ)
-            // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (SAGUARO_MMQ_KQ=1) are a library of their own on CUDA
+            // MODEL-UPDATE Phase 1: the K-quants' prompt kernels (SAGUARO_MMQ_KQ, on by default since PA9) are a library of their own on CUDA
             // (strata_kq): asking for the formats opens it now, before the expert cache takes the free VRAM
             (void) strata::prefill::mmq::supported(f.gu_type);
             (void) strata::prefill::mmq::supported(f.d_type);
@@ -4416,7 +4416,10 @@ int main(int argc, char** argv) {
             return 2;
         }
         strata::kernels::rope_scaling_set(rope_cfg);
-        if (const char* ye = std::getenv("SAGUARO_YARN_ELASTIC"); ye != nullptr && ye[0] == '1') {
+        // on by default since PA9 for a YaRN config (the setup wrote =1 on every config, so a hand-made one kept
+        // the always-YaRN run); =0 opts out, =1 still asks on any config.  A none/linear rope run is not told
+        // about a switch it cannot use unless it asks for it.
+        if (const char* ye = std::getenv("SAGUARO_YARN_ELASTIC"); ye != nullptr ? ye[0] != '0' : rope_cfg.type == RST::YaRN) {
             if (rope_cfg.type != RST::YaRN || !o.native_rope || !o.native_qsa_indexer ||
                 (o.kv != "int8" && o.kv != "k8v4" && o.kv != "f16") ||
                 (std::getenv("SAGUARO_KV_INT8_ROT") != nullptr && std::getenv("SAGUARO_KV_INT8_ROT")[0] == '1')) {

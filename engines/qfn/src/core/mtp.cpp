@@ -1,6 +1,7 @@
 // src/core/mtp.cpp - see include/strata/core/mtp.hpp.
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/devnotes.hpp"
+#include "strata/core/emulate.hpp"
 #include "strata/core/mtp.hpp"
 #include "strata/core/mtp_gguf.hpp"
 #include "strata/core/pin_budget.hpp"
@@ -85,15 +86,32 @@ bool mtp_catchup_all() {
     }();
     return on;
 }
-// SAGUARO_MTP_Q8_SM60=1 (opt-in, with SAGUARO_Q8_SM60=1): the drafter's own Q8_0 matrices (the draft head's subset,
+// SAGUARO_MTP_Q8_SM60 (with SAGUARO_Q8_SM60): the drafter's own Q8_0 matrices (the draft head's subset,
 // the projections) run on the Pascal GEMV too (the drafts differ in rounding only: the Pascal kernel sums in another
-// order; the replies do not depend on the drafts)
+// order; the replies do not depend on the drafts).  ON by default on a Pascal (cc 6.x) card since PA9, as
+// SAGUARO_Q8_SM60 is; =0 turns it off, =1 forces it on any card for tests.  The packing asks
+// native_q8_0_sm60_pack*, which declines (the GGUF layout stays) when SAGUARO_Q8_SM60=0 turned the main kernel off.
 bool mtp_q8_sm60() {
-    static const bool on = [] {
+#if defined(__HIPCC__)
+    return false;   // (as q8_sm60_on: a CUDA kernel for one NVIDIA chip, HIP builds never run it)
+#else
+    static const int env = [] {
         const char* v = std::getenv("SAGUARO_MTP_Q8_SM60");
-        return v != nullptr && v[0] == '1';
+        return v != nullptr && v[0] != '\0' ? (std::atoi(v) == 0 ? 0 : 1) : -1;
     }();
-    return on;
+    if (env > 0) return true;
+    if (env == 0) return false;
+    static int ok[16] = {};   // per device: 1 a Pascal card (cc 6.x), -1 not, 0 not asked yet
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16) { cudaGetLastError(); return false; }
+    if (ok[dev] == 0) {
+        int major = 0;
+        cudaDeviceGetAttribute(&major, cudaDevAttrComputeCapabilityMajor, dev);
+        cudaGetLastError();
+        ok[dev] = strata::cc_major_of(major) == 6 ? 1 : -1;
+    }
+    return ok[dev] > 0;
+#endif
 }
 constexpr int GGML_Q8_0 = 8;
 constexpr int GGML_Q4_0 = 2;
@@ -429,9 +447,9 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                               "self_attn.v_proj.weight", "self_attn.o_proj.weight", "mlp.shared_expert.gate_proj.weight",
                               "mlp.shared_expert.up_proj.weight", "mlp.shared_expert.down_proj.weight"};
     for (const char* n : required) if (!q8(n)) { err = std::string("mtp: ") + n + " is missing (q8_0)"; return false; }
-    // SAGUARO_MTP_Q8_SM60=1: the projections on the Pascal GEMV (--batch's shared drafters read the same pointers), as
-    // packed copies like the main model's: the prompt path's draft_kv reads four of them in the GGUF layout (MMQ);
-    // --mtp-q4 reads its Q4_0 copies instead
+    // SAGUARO_MTP_Q8_SM60 (Pascal default): the projections on the Pascal GEMV (--batch's shared drafters read the
+    // same pointers), as packed copies like the main model's: the prompt path's draft_kv reads four of them in the
+    // GGUF layout (MMQ); --mtp-q4 reads its Q4_0 copies instead
     if (shared == nullptr && dense4_ == nullptr && mtp_q8_sm60()) {
         int packed = 0;
         uint64_t packed_bytes = 0;
@@ -445,7 +463,7 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
                 }
         vram_ += packed_bytes;
         if (packed > 0)
-            std::fprintf(stderr, "saguaro mtp: %d of %zu projections on the Pascal Q8_0 GEMV (SAGUARO_MTP_Q8_SM60=1, %.1f "
+            std::fprintf(stderr, "saguaro mtp: %d of %zu projections on the Pascal Q8_0 GEMV (SAGUARO_MTP_Q8_SM60, %.1f "
                                  "MiB more VRAM)\n", packed, sizeof(required) / sizeof(required[0]),
                          (double) packed_bytes / 1048576.0);
     }
@@ -879,12 +897,13 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
             if (dhead_type_ == 14 && strata::kernels::native_q6_k_packed_enabled())   // SAGUARO_Q6_PACKED=1
                 strata::kernels::native_q6_k_pack(dhead_, (int) (row_bytes / 210) * 256, (int) n_dvocab_,
                                                   "MTP draft head");
-            // SAGUARO_MTP_Q8_SM60=1: the subset on the Pascal GEMV like the main head, but packed in place - nothing but
-            // record_rest's native_mmvq reads it (the prompt path never does), and a copy would cost its size again
+            // SAGUARO_MTP_Q8_SM60 (Pascal default): the subset on the Pascal GEMV like the main head, but packed in
+            // place - nothing but record_rest's native_mmvq reads it (the prompt path never does), and a copy would
+            // cost its size again
             if (dhead_type_ == GGML_Q8_0 && owns_draft_head_ && mtp_q8_sm60() && row_bytes == g_->n_embd / 32 * 34 &&
                 strata::kernels::native_q8_0_sm60_pack_in_place(dhead_, (int) g_->n_embd, (int) n_dvocab_,
                                                                 "MTP draft head"))
-                std::fprintf(stderr, "saguaro mtp: the draft head on the Pascal Q8_0 GEMV (SAGUARO_MTP_Q8_SM60=1)\n");
+                std::fprintf(stderr, "saguaro mtp: the draft head on the Pascal Q8_0 GEMV (SAGUARO_MTP_Q8_SM60)\n");
         }
     }
     if (coupled_draft_env() && cparams_ == nullptr && !setup_coupled(err)) return false;
