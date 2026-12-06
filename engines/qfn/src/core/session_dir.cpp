@@ -1046,9 +1046,10 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
     if (transient) *transient = false;
     const bool log = fs::path(path).extension() == kSessionLogExt;
     auto read = [&](const SessionFileIdentity& id) {
-        // (v1/v2: K/V as views into the mapping, no RAM copy; an appending file's chunks are read into owned buffers)
-        return log ? session_log_read(path, id, image, bytes, error, o_.limits, &st, o_.log_format)
-                   : session_file_map(path, id, image, bytes, error, request ? o_.limits : preload_limits_, &st);
+        // (K/V as views into a mapping of the file, no RAM copy; a preload reads an appending file into owned buffers)
+        const SessionReadLimits& limits = request ? o_.limits : preload_limits_;
+        return log ? session_log_read(path, id, image, bytes, error, limits, &st, o_.log_format)
+                   : session_file_map(path, id, image, bytes, error, limits, &st);
     };
     if (read(o_.id)) return true;
     if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later
