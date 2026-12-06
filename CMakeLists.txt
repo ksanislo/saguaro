@@ -214,7 +214,7 @@ option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
-option(DS4_CUDA_PEER_AR "DeepSeek TP2: build the exact peer-VRAM prompt all-reduce on CUDA (run time: MAYA_DS4_HIP_PEER_AR)" ON)
+option(DS4_CUDA_PEER_AR "DeepSeek TP2: build the exact peer-VRAM prompt all-reduce on CUDA (run time: SAGUARO_DS4_HIP_PEER_AR)" ON)
 if(DS4_CUDA_PEER_AR)
   add_compile_definitions(DS4_CUDA_PEER_AR=1)
 endif()

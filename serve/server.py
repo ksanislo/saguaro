@@ -2285,7 +2285,10 @@ class StrataEngine:
             prev = None                             # a new read (another `new`): the belt starts over
         if prev:
             done = max(done, prev[1])               # the belt over this read's beats so far
+        belt.pop(rid, None)
         belt[rid] = (new, done)
+        while len(belt) > 64:                       # (bounded: the rid beaten longest ago goes, as QFN's driver prunes)
+            belt.pop(next(iter(belt)))
         try:
             stage_ms = float(kv.get("stage_ms") or 0.0)
         except ValueError:
@@ -2601,7 +2604,7 @@ class StrataEngine:
                     yield None
                 elif line.startswith("RHB "):             # PLAN-pa10: a reading request's live beat (the same
                     hb = self._rhb(line)                  #  line QFN's driver parses); the hook run() installed
-                    cb = getattr(self._tls, "on_hb", None)   #  books it (Service._note_hb: the live read rate)
+                    cb = getattr(getattr(self, "_tls", None), "on_hb", None)   #  books it (Service._note_hb)
                     if hb is not None and cb:
                         cb(hb)
                     if cancel.is_set():
@@ -2861,7 +2864,7 @@ class StrataEngine:
                     yield None
                 elif line.startswith("RHB "):             # PLAN-pa10: this request's live beat (_route brought
                     hb = self._rhb(line)                  #  it here, rid-tagged); the hook run() installed books
-                    cb = getattr(self._tls, "on_hb", None)   #  it (Service._note_hb: the live read rate)
+                    cb = getattr(getattr(self, "_tls", None), "on_hb", None)   #  it (Service._note_hb)
                     if hb is not None and cb:
                         cb(hb)
                     if cancel.is_set():

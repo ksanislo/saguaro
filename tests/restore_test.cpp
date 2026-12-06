@@ -332,6 +332,63 @@ static void test_read_ahead_cap(const Engine& e) {
     EXPECT(waiting.size() == 3 && deferred.empty(), "c released once its read landed");
 }
 
+/// the cap's other ways room frees (review int-133 nit 4): a slot gone (forget) and a failed read each post a refused
+/// read again, and take's own read for a request is never capped
+static void test_read_ahead_cap_reposts(const Engine& e) {
+    Restores r;
+    std::string fail_path;   // (the reader fails this one file, as a damaged disk would)
+    set_reader(r.pool, e, [&](const std::string& p, std::vector<uint8_t>& out, std::string& err) {
+        if (p == fail_path) {
+            err = "it did not read";
+            return false;
+        }
+        return read_file(p, out, err);
+    });
+    const std::vector<uint8_t> big(2048, 9);
+    const std::string f1 = write_file("rp1.bin", big), f2 = write_file("rp2.bin", big),
+                      f3 = write_file("rp3.bin", big), f4 = write_file("rp4.bin", big),
+                      f5 = write_file("rp5.bin", big);
+    const uint64_t fsz = big.size();
+    r.set_cap(fsz * 2);
+    std::set<std::string> slots = {f1, f2, f3, f4, f5};
+    const auto land = [&] {
+        return r.land([&](const std::string& p) { return slots.count(p) != 0; },
+                      [&](const std::string& p) { slots.erase(p); }, [&](const std::string&) {});
+    };
+    EXPECT(r.want(f1) && r.want(f2), "f1, f2 posted");
+    r.pool.flush();
+    EXPECT(land() == 2 && r.held() == fsz * 2, "f1, f2 landed: at the cap");
+    EXPECT(r.want(f3) && r.cap_blocked(f3), "f3 refused at the cap");
+    // a slot gone: its landed bytes go, and the refused read is posted
+    slots.erase(f1);
+    r.forget(f1);
+    EXPECT(r.held() == fsz && r.in_flight(f3) && !r.cap_blocked(f3), "forget freed room: f3 posted again");
+    r.pool.flush();
+    EXPECT(land() == 1 && r.landed(f3) && r.held() == fsz * 2, "f3 landed: at the cap again");
+    // a failed read: refused f4 waits; f5's read is posted over a take, fails, and its room goes to f4
+    EXPECT(r.want(f4) && r.cap_blocked(f4), "f4 refused at the cap");
+    std::vector<uint8_t> got;
+    std::string err;
+    EXPECT(r.take(f2, got, err) && got == big, "f2 taken");
+    EXPECT(r.in_flight(f4) && !r.cap_blocked(f4), "taking f2 posted f4");
+    r.pool.flush();
+    EXPECT(land() == 1 && r.landed(f4), "f4 landed");
+    fail_path = f5;
+    EXPECT(r.want(f5) && r.cap_blocked(f5), "f5 refused at the cap");
+    slots.erase(f3);
+    r.forget(f3);
+    EXPECT(r.in_flight(f5), "f5 posted once f3 went");
+    r.pool.flush();
+    EXPECT(land() == 1 && !r.landed(f5) && slots.count(f5) == 0, "f5's read failed: its slot dropped");
+    // take reads a request's own file even with the read-ahead at the cap: it is not read-ahead
+    const std::string f6 = write_file("rp6.bin", big);
+    EXPECT(r.held() == fsz, "f4 alone is held");
+    r.set_cap(fsz);   // (the read-ahead at the cap: a want of f6 would be refused)
+    got.clear();
+    EXPECT(r.take(f6, got, err) && got == big, "take read f6 whatever the cap");
+    EXPECT(!r.cap_blocked(f6) && r.held() == fsz, "take's own read is not read-ahead: nothing blocked, nothing held");
+}
+
 int main() {
     std::error_code ec;
     g_dir = fs::current_path() / "restore_test-tmp";
@@ -352,6 +409,7 @@ int main() {
         test_destructor_drains(e);
         test_engine_flow(e);
         test_read_ahead_cap(e);
+        test_read_ahead_cap_reposts(e);
     }
     fs::remove_all(g_dir, ec);
     if (g_fail == 0) std::printf("restore_test: ok (%zu engines)\n", sizeof kEngines / sizeof kEngines[0]);

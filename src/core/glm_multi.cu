@@ -19,6 +19,7 @@
 #include <cuda.h>
 #endif
 
+#include <atomic>
 #include <climits>
 #include <cmath>
 #include <cstdio>
@@ -1000,7 +1001,12 @@ void Glm5Model::seq_release(int s, bool all) {
     // through to its next answer (another context's memory, the expert pool's slots, or the request ends)
     if (s >= 0)
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
-            if (m->pf_hold_seq() == s) return;
+            if (m->pf_hold_seq() == s) {
+                static std::atomic<bool> said{false};   // (once: a refusal is the rule's defence, not expected)
+                if (!said.exchange(true))
+                    std::fprintf(stderr, "glm: sequence %d is not released - a prompt read holds it (bl1)\n", s);
+                return;
+            }
     // P125g (give-back): sequence s's pinned host latent copy goes back with its context - on every platform (the
     // host copy grows granule-wise everywhere, and since G20 the elastic VRAM mechanism does too, CUDA's and
     // ROCm's alike, where the build has the virtual memory API).

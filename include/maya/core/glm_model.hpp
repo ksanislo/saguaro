@@ -1307,7 +1307,7 @@ public:
     /// before, a streamed model's prompt is not read beside - its host copies and maps follow the bound sequence.
     /// The rule alone is maya/core/glm_beside_stream.hpp (host-tested); the switch is read here
     bool prefill_beside_ok() const {
-        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", true);
+        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", maya::core::kBesideStreamDefault);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
         return true;

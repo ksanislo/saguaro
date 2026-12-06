@@ -17,6 +17,9 @@
 
 namespace maya::core {
 
+/// SAGUARO_GLM_BESIDE_STREAM's default (bl2: on) - the gate reads the switch with it, the host test pins it.
+constexpr bool kBesideStreamDefault = true;
+
 /// One part's answer: a part without a streamed K/V (no --kv-streaming, or no DSA layer on it) is always
 /// beside-ok; a streamed part only with the switch on - its read takes the sequence's own stream into its View.
 inline bool beside_part_ok(bool streamed, bool beside_stream) { return !streamed || beside_stream; }

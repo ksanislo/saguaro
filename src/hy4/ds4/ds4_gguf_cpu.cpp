@@ -270,7 +270,7 @@ const Cpu& cpu() {
 // The tier for this CPU, measured: every vector tier it runs times the same small warm job (64 rows of a 5120-wide
 // matrix, in L2, against 1, 2 and 4 activations - the compute a row takes, which is where the tiers differ; streaming
 // from RAM they all reach the memory's speed) in interleaved rounds, the best round of each counting.  The choice never
-// changes an answer (the tiers give the same bits), only the speed.  DS4_MX_TIER=<name> picks one by hand.
+// changes an answer (the tiers give the same bits), only the speed.  SAGUARO_DS4_MX_TIER=<name> picks one by hand.
 std::string g_tier_report;
 int measure_tier(const std::vector<int>& cand);
 int pick_tier() {

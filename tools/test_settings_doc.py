@@ -79,7 +79,7 @@ ENGINE_CHECKED = [
     "SAGUARO_DS4_PROMPT_SKIP", "SAGUARO_DS4_PROMPT_PICK", "SAGUARO_DS4_LOAD_THREADS",
     "SAGUARO_DS4_LOAD_DROP_CACHE", "SAGUARO_DS4_LOAD_INTERLEAVE", "SAGUARO_DS4_COPY_PIN",
     "SAGUARO_DS4_PIN_BY_NEED", "SAGUARO_DS4_PIN_LAST", "SAGUARO_DS4_IQ_PERSIST",
-    # (these four the docs carry under their old unprefixed spelling, which the engine's env helper still reads)
+    # (these four the docs once carried under their old unprefixed spelling; the engine reads only the SAGUARO_ names)
     "SAGUARO_DS4_IQ512", "SAGUARO_DS4_DENSE_REQ", "SAGUARO_DS4_ENGRAM_RAM", "SAGUARO_DS4_REQUIRE_ALL_RAM",
     "SAGUARO_DS4_MULTI_ATTN",
     "SAGUARO_DS4_VISION_RESIDENT", "SAGUARO_DS4_EXPERT_MMQ", "SAGUARO_DS4_PREFILL_FUSED",

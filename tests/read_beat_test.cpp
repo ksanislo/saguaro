@@ -133,6 +133,27 @@ static void test_belt() {
     }
 }
 
+static void test_belt_per_rid() {   // (--parallel: two rids' reads interleaved never reset each other's belt)
+    maya::program::ReadBeat b;
+    const std::string out = capture([&] {
+        b.beat(1, 500, 1000, 0, 100.0);
+        b.beat(2, 50, 4000, 0, 100.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        b.beat(1, 300, 1000, 0, 340.0);   // (rid 1 repeats an older figure after rid 2's beat: still belted)
+    });
+    const auto ls = lines_of(out);
+    EXPECT(ls.size() == 3, "three beats printed");
+    if (ls.size() == 3) EXPECT(field(ls[2], "rid") == 1 && field(ls[2], "done") == 500, "rid 1's belt held: done=500");
+}
+
+static void test_rids_bounded() {   // (a long run's rids: the oldest are forgotten, a new one still prints at once)
+    maya::program::ReadBeat b;
+    const std::string out = capture([&] {
+        for (long long r = 1; r <= 200; ++r) b.beat(r, 1, 10, 0, 1.0);
+    });
+    EXPECT(lines_of(out).size() == 200, "every new rid's first beat prints: %zu", lines_of(out).size());
+}
+
 static void test_warm_run_no_line() {
     maya::program::ReadBeat b;
     const std::string out = capture([&] { b.beat(0, 0, 0, 500, 10.0); });   // (nothing of this read is new)
@@ -144,6 +165,8 @@ int main() {
     test_unit_named();
     test_rate_limit_per_rid();
     test_belt();
+    test_belt_per_rid();
+    test_rids_bounded();
     test_warm_run_no_line();
     if (g_fail) {
         std::fprintf(stderr, "%d failure(s)\n", g_fail);

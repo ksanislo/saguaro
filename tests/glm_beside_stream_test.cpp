@@ -40,6 +40,9 @@ int main() {
     CHECK(!beside_model_ok(head_only, 2, false));
     CHECK(beside_model_ok(head_only, 2, true));
 
+    // bl2: the switch's default is on (a flip back to off would pass every truth-table check above)
+    CHECK(maya::core::kBesideStreamDefault);
+
     std::printf("glm_beside_stream_test: ok\n");
     return 0;
 }

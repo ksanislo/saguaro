@@ -11,9 +11,9 @@
 //
 // Cheap by construction: host counters only - no device syncs, no readbacks, no allocation on the beat path
 // (one printf + fflush).  Rate limit: at most one line per 230 ms per rid (QFN's cadence; a different rid's
-// beat is never held back by it).  done= is belted per read - never decreasing, a new read (another rid or
-// another `new`) starts the belt over - so a progress callback repeating its last figure never walks the
-// server's figure back.  The mutex is taken only on the beat path (a GLM / DS4 / Ling progress callback can
+// beat is never held back by it).  done= is belted per rid and read - never decreasing, a new read of a rid (another
+// `new`) starts its belt over - so a progress callback repeating its last figure never walks the server's figure
+// back, also with several rids' reads interleaved.  At most 64 rids are remembered (the oldest beaten goes).  The mutex is taken only on the beat path (a GLM / DS4 / Ling progress callback can
 // run on a pipeline thread); nothing else synchronises with it.
 #include <chrono>
 #include <cstdio>
@@ -34,28 +34,43 @@ class ReadBeat {
               long long pos0 = 0, long long chunk = 0, const char* stage = "read") {
         if (newn <= 0 || done < 0) return;   // nothing of this read is being read (a warm run)
         std::lock_guard<std::mutex> lk(mu_);
-        if (belt_rid_ != rid || belt_new_ != newn) {   // a new read: the belt starts over
-            belt_rid_ = rid;
-            belt_new_ = newn;
-            belt_done_ = 0;
-        }
-        if (done > belt_done_) belt_done_ = done;
         const auto now = std::chrono::steady_clock::now();
-        const auto it = last_t_.find(rid);
-        if (it != last_t_.end() && std::chrono::duration<double, std::milli>(now - it->second).count() < 230.0)
-            return;
-        last_t_[rid] = now;
+        auto it = reads_.find(rid);
+        if (it == reads_.end()) {
+            if (reads_.size() >= kKeep) {   // (bounded: the rid not beaten longest goes - QFN prunes past 64 too)
+                auto old = reads_.begin();
+                for (auto j = reads_.begin(); j != reads_.end(); ++j)
+                    if (j->second.t < old->second.t) old = j;
+                reads_.erase(old);
+            }
+            it = reads_.emplace(rid, Read{}).first;
+            it->second.t = now - std::chrono::seconds(1);   // (a new rid's first beat is never held back)
+        }
+        Read& r = it->second;
+        if (r.newn != newn) {   // a new read of this rid: its belt starts over
+            r.newn = newn;
+            r.done = 0;
+        }
+        if (done > r.done) r.done = done;
+        if (std::chrono::duration<double, std::milli>(now - r.t).count() < 230.0) return;
+        r.t = now;
+        const long long belted = r.done;
         const long long pi = chunk > 0 ? 1 : 0, pn = chunk > 0 ? 1 : 0;   // the unit just finished: its passes stand
         std::printf("RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f"
                     " pos0=%lld chunk=%lld\n",
-                    rid, stage, belt_done_, newn, reused, pi, pn, ms, stage_ms, chunk > 0 ? pos0 : -1LL, chunk);
+                    rid, stage, belted, newn, reused, pi, pn, ms, stage_ms, chunk > 0 ? pos0 : -1LL, chunk);
         std::fflush(stdout);
     }
 
   private:
+    struct Read {
+        std::chrono::steady_clock::time_point t;   // its last line's time
+        long long newn = -1, done = 0;             // the read's new tokens, and its belted done=
+    };
+    static constexpr size_t kKeep = 64;
     std::mutex mu_;
-    std::map<long long, std::chrono::steady_clock::time_point> last_t_;   // rid -> its last line's time
-    long long belt_rid_ = -1, belt_new_ = -1, belt_done_ = 0;
+    std::map<long long, Read> reads_;   // rid -> its read (a belt per rid: interleaved --parallel reads never
+                                        //  reset each other's)
 };
 
 }  // namespace maya::program
