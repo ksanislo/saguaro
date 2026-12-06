@@ -4989,12 +4989,13 @@ bool Model::load(const Options& o_in, std::string& err) {
 bool Model::state_ok() const {
     // (M2: the cache layout is not asked - the streamed rows are taken from the host copy the ring streams
     //  from, the resident ones (--kv-streaming off, and every --parallel conversation) from the VRAM caches;
-    //  the .bin's rows are the same bytes either way.  What is asked: not the tensor-parallel engine, whose
-    //  caches live in mm3_tp.cu's body, and no DSpark drafter loaded (a file covers the target's caches alone))
-    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr, p->draftm != nullptr);
+    //  the .bin's rows are the same bytes either way.  bl4: the drafter is not asked either - its ring rows
+    //  ride the file's trailing "dspark" section.  What is asked: not the tensor-parallel engine, whose
+    //  caches live in mm3_tp.cu's body)
+    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr);
 }
-std::string Model::state_refusal() const {   // (asked where state_ok() said no: which of the two it was)
-    return mm3::state_refusal_note(tpe != nullptr, p->draftm != nullptr);
+std::string Model::state_refusal() const {   // (asked where state_ok() said no: --tp is the whole story)
+    return mm3::state_refusal_note(tpe != nullptr);
 }
 std::string Model::state_id() const {
     const auto& g = p->g;

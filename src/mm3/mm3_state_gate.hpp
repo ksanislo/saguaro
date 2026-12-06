@@ -10,10 +10,13 @@
 // --parallel it is per conversation: every sequence's cache is set aside as it is displaced and read
 // back into a sequence whose prompt continues it.
 //
-// Left out on purpose: the tensor-parallel path (the caches live in the --tp engine's own body, which
-// carries no state_save) and a run that loaded the DSpark drafter (a file covers the target's caches
-// alone - a restored conversation would leave the drafter drafting against some other conversation's
-// rows; --parallel runs without the drafter anyway, the load turns it off with a NOTE).
+// Left out on purpose: the tensor-parallel path only (the caches live in the --tp engine's own body,
+// which carries no state_save).  The DSpark drafter no longer stands in the way (bl4): its ring rows
+// ride the file's trailing "dspark" section (below), placed at their positions by the run that reads
+// them - a restored conversation drafts against its own rows, and a file saved without the drafter
+// restores with the window reset (the drafts are weak until `window` new positions were read, not
+// wrong - the target verifies them); --parallel runs without the drafter anyway, the load turns it
+// off with a NOTE.
 //
 // Host-only on purpose - tests/mm3_state_gate_test.cpp pins the rule, the notes and the sizes without a card.
 #pragma once
@@ -26,13 +29,13 @@
 
 namespace mm3 {
 
-/// whether this loaded engine saves and restores conversations: neither --tp nor the drafter loaded.
-inline bool state_ok_rule(bool tp, bool drafter) { return !tp && !drafter; }
+/// whether this loaded engine saves and restores conversations: not the tensor-parallel path (bl4:
+/// the drafter is not asked - its ring rows ride the file's trailing "dspark" section).
+inline bool state_ok_rule(bool tp) { return !tp; }
 
 /// the engine's own words when it may not ("" when it may): SAGUARO_MM3_SLOT_DIR is ignored, and why.
-inline std::string state_refusal_note(bool tp, bool drafter) {
+inline std::string state_refusal_note(bool tp) {
     if (tp) return "the tensor-parallel path (--tp) does not save conversations (SAGUARO_MM3_SLOT_DIR ignored)";
-    if (drafter) return "conversations are not saved with the DSpark drafter loaded (SAGUARO_MM3_SLOT_DIR ignored)";
     return "";
 }
 

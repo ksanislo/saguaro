@@ -135,7 +135,7 @@ public:
     /// loaded draft's) restores with the draft's window reset.  `id`: what makes a file this model's (the formats,
     /// the layers) - and nothing else: a file written under one layout restores under the other, and a conversation
     /// moves between drafter on / off.  state_refusal(): the
-    /// engine's own words when state_ok() says no (--tp, or the DSpark drafter loaded; mm3_state_gate.hpp).
+    /// engine's own words when state_ok() says no (--tp is the whole story; mm3_state_gate.hpp).
     bool state_ok() const;
     std::string state_refusal() const;
     std::string state_id() const;

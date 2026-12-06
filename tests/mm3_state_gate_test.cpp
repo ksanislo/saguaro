@@ -4,7 +4,8 @@
 // The rule's point (M2, the a2 audit's MiniMax gap): saving does NOT depend on the cache layout any
 // more - the streamed layout takes its rows from the host copy, the resident one (no KV streaming, and
 // every conversation under --parallel) from the VRAM caches - so neither `streamed` nor `seqs` is an
-// argument here, and the byte sizes are one rule for both. --tp and a loaded DSpark drafter stay out.
+// argument here, and the byte sizes are one rule for both.  bl4: a loaded DSpark drafter stays in
+// (its ring rows ride the file's trailing "dspark" section); --tp stays out.
 #include <algorithm>
 #include <cstdio>
 #include <string>
@@ -21,19 +22,15 @@ int main() {
     using mm3::state_file_bytes;
 
     // the rule: the layouts are not asked - streamed and resident, solo and --parallel, all save;
-    // the tensor-parallel path and a run with the drafter loaded do not
-    CHECK(state_ok_rule(false, false));
-    CHECK(!state_ok_rule(true, false));
-    CHECK(!state_ok_rule(false, true));
-    CHECK(!state_ok_rule(true, true));
+    // so is a run with the drafter loaded (bl4: its ring rows ride the file's trailing section) -
+    // only the tensor-parallel path does not save
+    CHECK(state_ok_rule(false));
+    CHECK(!state_ok_rule(true));
 
     // the notes: no word where saves stand; a refusal says the setting is ignored, and --tp leads
-    CHECK(state_refusal_note(false, false).empty());
-    CHECK(state_refusal_note(true, false).find("SAGUARO_MM3_SLOT_DIR ignored") != std::string::npos);
-    CHECK(state_refusal_note(true, false).find("--tp") != std::string::npos);
-    CHECK(state_refusal_note(false, true).find("DSpark") != std::string::npos);
-    CHECK(state_refusal_note(false, true).find("SAGUARO_MM3_SLOT_DIR ignored") != std::string::npos);
-    CHECK(state_refusal_note(true, true) == state_refusal_note(true, false));   // (--tp is the whole story)
+    CHECK(state_refusal_note(false).empty());
+    CHECK(state_refusal_note(true).find("SAGUARO_MM3_SLOT_DIR ignored") != std::string::npos);
+    CHECK(state_refusal_note(true).find("--tp") != std::string::npos);
 
     // the sizes: one layer's rows are kcb + ksb + vcb + vsb + icb a position (a BF16 format has no
     // scales), the conversation n positions of it, the file every layer's - the streamed and the
