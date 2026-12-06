@@ -85,7 +85,11 @@ from the SSD into an arena of what the answer leaves beside the dense weights. O
 12 GB of other apps: 8 GB about 19 tokens/s, 12 GB (recommended) 38, 16 GB 46, the whole model (19.3 GB) 55; the first
 token of a 5.6K prompt about 12 s in each, no swapping. `--ram-budget-gib N` answers it; an update keeps the earlier
 answer. When macOS runs short of memory the arena gives some back and takes it again later (`SAGUARO_METAL_PRESSURE`).
-Inkling 2 Mini holds the whole model and has no smaller setting.
+Qwen3.8-Flash-Next asks the same (its arena; IQ3_S beside an 8 GB app: 12 GB about 8 tokens/s, 16 GB 11, 18.4 GB
+12.5), and GLM-5.3-Flash too (its expert pool, `--expert-gb`, at least about 6.9 GB; beside an 8 GB app on 32 GB the
+pool gave memory back to that floor at every amount: about 2.4 tokens/s). On a Mac of 64 GB or less the model menu
+offers Qwen4 and says which models run well beside other apps. Inkling 2 Mini holds the whole model and has no
+smaller setting.
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
