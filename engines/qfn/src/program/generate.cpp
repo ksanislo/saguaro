@@ -11774,6 +11774,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ++evicted;
                     return admit();
                 };
+#if defined(__APPLE__)
+                {   // a Mac's RAM is its GPU's too (the K/V, Qwen4's expert arena): a park over a 16th of it goes to disk
+                    // from the GPU (Ken 12-05: a 3.6 GB park of a 240K-token conversation took the swap to 10 GB)
+                    const auto m = strata::core::sample_host_memory();
+                    if (m && m->limit > 0 && estimate > m->limit / 16) {
+                        std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%zu MiB is over a 16th of this "
+                                             "Mac's %llu MiB of RAM: saved to disk instead)\n", estimate >> 20,
+                                     (unsigned long long) (m->limit >> 20));
+                        spill();
+                        return true;
+                    }
+                }
+#endif
                 if (!admit_room()) return refuse_ram();
                 if (evicted) say_evicted();
                 strata::core::SavedConversation image;
