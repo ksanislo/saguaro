@@ -16,6 +16,7 @@
 // slot while it is overwritten: the device is parked in that layer's wait kernel, the layer's
 // resident experts are excluded, and every other layer's slots are untouched.
 #include "glm_fast_state.hpp"
+#include "glm_slot_writer.hpp"   // (the background slot writer's queue: host code, tested without CUDA)
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_model.hpp"
@@ -9822,135 +9823,10 @@ bool slot_copy_run(const std::vector<SlotCopy>& tasks, uint8_t* host, bool pinne
     return true;
 }
 
-// the background writer of slot files: one job at a time, in order.  A job is pending by its final path until it is
-// renamed there (+ its after() run) or abandoned (cancelled, or the write failed: the temporary file removed).
-struct SlotWriter {
-    struct Job {
-        std::string tmp, path;
-        HostBuf buf;
-        size_t bytes = 0;
-        std::function<bool(uint64_t)> after;
-        bool cancelled = false;
-    };
-    std::mutex mu;
-    std::condition_variable cv;
-    std::deque<std::shared_ptr<Job>> q;
-    std::vector<std::shared_ptr<Job>> pending;
-    std::vector<std::string> failed;   // final paths whose write or commit failed, until failures() takes them
-    size_t queued = 0;                 // bytes of the pending jobs' images
-    std::thread th;
-    bool stop = false;
-    // a save's turn to take an image of `bytes`: while the pending images and it exceed SAGUARO_GLM_SLOT_FAST_QUEUE_MB
-    // (8192), wait for the writer (an empty queue always admits one); the seconds waited.  At exit the queue holds at
-    // most this plus the image in flight: ~8 s to write at ~1 GB/s, inside the server's 50 s quit (SAGUARO_ENGINE_QUIT_S,
-    // serve/server.py) - slot_flush below waits for it, and a failed write is reported (generate.cpp's slot_reap)
-    double admit(size_t bytes) {
-        static const size_t cap = (size_t) std::max(0.0, getenv("SAGUARO_GLM_SLOT_FAST_QUEUE_MB")
-                                                             ? std::atof(getenv("SAGUARO_GLM_SLOT_FAST_QUEUE_MB")) : 8192.0) << 20;
-        const auto t0 = std::chrono::steady_clock::now();
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return pending.empty() || queued + bytes <= cap; });
-        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-    }
-    void push(std::shared_ptr<Job> j) {
-        std::lock_guard<std::mutex> lk(mu);
-        if (!th.joinable()) th = std::thread([this] { run(); });
-        queued += j->bytes;
-        q.push_back(j);
-        pending.push_back(std::move(j));
-        cv.notify_all();
-    }
-    bool is_pending(const std::string& path) {
-        for (const auto& j : pending)
-            if (j->path == path) return true;
-        return false;
-    }
-    void done(const std::shared_ptr<Job>& j) {   // (mu held)
-        pending.erase(std::find(pending.begin(), pending.end(), j));
-        queued -= j->bytes;
-        hostbuf_put(j->buf);
-        j->buf = {};
-        cv.notify_all();
-    }
-    void wait(const std::string& path) {
-        std::unique_lock<std::mutex> lk(mu);
-        cv.wait(lk, [&] { return !is_pending(path); });
-    }
-    void cancel(const std::string& path) {
-        std::lock_guard<std::mutex> lk(mu);
-        for (size_t i = 0; i < q.size(); ++i)
-            if (q[i]->path == path) {   // not started: gone
-                const auto j = q[i];
-                q.erase(q.begin() + (long) i);
-                done(j);
-                return;
-            }
-        for (const auto& j : pending)
-            if (j->path == path) j->cancelled = true;   // being written: removed when the write ends
-    }
-    // (jobs, bytes) waited for
-    std::pair<size_t, size_t> flush() {
-        std::unique_lock<std::mutex> lk(mu);
-        const std::pair<size_t, size_t> r{pending.size(), queued};
-        cv.wait(lk, [&] { return pending.empty(); });
-        return r;
-    }
-    std::vector<std::string> failures() {
-        std::lock_guard<std::mutex> lk(mu);
-        std::vector<std::string> r;
-        r.swap(failed);
-        return r;
-    }
-    void run() {
-        std::unique_lock<std::mutex> lk(mu);
-        for (;;) {
-            cv.wait(lk, [&] { return stop || !q.empty(); });
-            if (q.empty()) return;
-            const auto j = q.front();
-            q.pop_front();
-            lk.unlock();
-            const auto t0 = std::chrono::steady_clock::now();
-            bool ok = false;
-            if (FILE* f = std::fopen(j->tmp.c_str(), "wb")) {
-                ok = std::fwrite(j->buf.p, 1, j->bytes, f) == j->bytes;
-                ok = std::fclose(f) == 0 && ok;
-            }
-            const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-            lk.lock();
-            std::error_code ec;
-            if (!ok || j->cancelled) {
-                std::filesystem::remove(j->tmp, ec);
-                if (!ok) {
-                    std::fprintf(stderr, "glm slots: background write of %s failed (disk full?) - not kept\n",
-                                 j->path.c_str());
-                    failed.push_back(j->path);
-                }
-            } else {
-                std::filesystem::rename(j->tmp, j->path, ec);
-                if (ec || (j->after && !j->after((uint64_t) j->bytes))) {
-                    std::filesystem::remove(j->tmp, ec);
-                    std::filesystem::remove(j->path, ec);
-                    std::fprintf(stderr, "glm slots: committing %s failed - not kept\n", j->path.c_str());
-                    failed.push_back(j->path);
-                } else {
-                    std::fprintf(stderr, "glm slots: fast save written in the background: %.2f GB in %.1f s (%.2f GB/s)\n",
-                                 j->bytes / 1e9, s, s > 0 ? j->bytes / 1e9 / s : 0.0);
-                }
-            }
-            j->after = nullptr;
-            done(j);
-        }
-    }
-    ~SlotWriter() {
-        {
-            std::unique_lock<std::mutex> lk(mu);
-            cv.wait(lk, [&] { return q.empty(); });   // (what was queued is written: a normal exit keeps it)
-            stop = true;
-            cv.notify_all();
-        }
-        if (th.joinable()) th.join();
-    }
-};
+// the background writer of slot files: the queue itself is glm_slot_writer.hpp (host code, its ordering tested
+// without CUDA); the engine's instantiation writes the job's HostBuf image (pinned while the cache has room, else
+// malloc'd) and gives it back with hostbuf_put when the job ends.
+using SlotWriter = SlotWriterQ<HostBuf, &hostbuf_put>;
 SlotWriter& slot_writer() {
     static SlotWriter w;
     return w;

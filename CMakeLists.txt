@@ -1768,6 +1768,14 @@ int main() {
   add_executable(glm_split_devices_test tests/glm_split_devices_test.cpp)
   target_include_directories(glm_split_devices_test PRIVATE include)
   add_test(NAME glm_split_devices_test COMMAND glm_split_devices_test)
+  # the slot writer's queue (glm_slot_writer.hpp): push / wait(path) / cancel / flush order, the failed-write list,
+  # the queue cap, the buffer's hand-back - host only, no CUDA (the engine's writer is its
+  # SlotWriterQ<HostBuf, hostbuf_put> instantiation, glm_fast_path.cu)
+  add_executable(glm_slot_writer_test tests/glm_slot_writer_test.cpp)
+  target_include_directories(glm_slot_writer_test PRIVATE src/core)
+  target_link_libraries(glm_slot_writer_test PRIVATE Threads::Threads)
+  add_test(NAME glm_slot_writer_test COMMAND glm_slot_writer_test)
+  set_tests_properties(glm_slot_writer_test PROPERTIES TIMEOUT 120)
   add_executable(glm_pack_test src/core/glm_pack_test.cpp)
   target_include_directories(glm_pack_test PRIVATE ${_maya_gpu_include_directories})
   target_link_libraries(glm_pack_test PRIVATE ${_maya_gpu_glm_libs} ${_maya_gpu_runtime_target})
