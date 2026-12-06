@@ -274,7 +274,7 @@ const Cpu& cpu() {
 std::string g_tier_report;
 int measure_tier(const std::vector<int>& cand);
 int pick_tier() {
-    if (const char* f = std::getenv("DS4_MX_TIER"))
+    if (const char* f = std::getenv("SAGUARO_DS4_MX_TIER"))
         for (int t = 0; t < kMxTiers; ++t)
             if (std::string(f) == mx_tier_name(t) && mx_tier_ok(t)) {
                 g_tier_report = std::string("DS4_MX_TIER=") + f;
@@ -329,7 +329,7 @@ int measure_tier(const std::vector<int>& cand) {
     return cand[bi];
 }
 int prefetch_bytes() {
-    const char* f = std::getenv("DS4_MX_PF");
+    const char* f = std::getenv("SAGUARO_DS4_MX_PF");
     return f != nullptr ? std::max(0, std::atoi(f)) : 0;
 }
 

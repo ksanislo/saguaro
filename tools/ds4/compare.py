@@ -18,7 +18,7 @@ def main() -> int:
     ap.add_argument("--ref", required=True)
     ap.add_argument("--engine", required=True)
     ap.add_argument("--vocab", type=int, default=129280)
-    ap.add_argument("--layers", help="the engine's DS4_DUMP_H file: each layer's residual stream against the ref's")
+    ap.add_argument("--layers", help="the engine's SAGUARO_DS4_DUMP_H file: each layer's residual stream against the ref's")
     a = ap.parse_args()
     r = np.load(a.ref)
     ref = r["logits"].astype(np.float64)

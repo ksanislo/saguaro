@@ -56,7 +56,7 @@ class Docs(unittest.TestCase):
 
     def test_layout_flags_are_the_setups(self):
         self.assertIn("`" + " ".join(HY4F.T4_ARGS) + "`", PAGES["docs/HY4-FLASH.md"])
-        self.assertIn("HY4_HOT=1", PAGES["docs/HY4-FLASH.md"])
+        self.assertIn("SAGUARO_HY4_HOT=1", PAGES["docs/HY4-FLASH.md"])
         t4 = lambda i: {"index": i, "name": "Tesla T4", "vram_gb": 16.0, "arch": "75"}   # noqa: E731
         for n in (1, 2):
             lay = IK2F.layout([t4(i) for i in range(n)])
@@ -101,7 +101,7 @@ class Docs(unittest.TestCase):
         self.assertIn("LICENSE.hy4-flash", PAGES["docs/HY4-FLASH.md"])
         self.assertTrue((ROOT / "LICENSE.hy4-flash").is_file())
         self.assertIn("Apache 2.0", PAGES["docs/INKLING2-MINI.md"])
-        self.assertIn("HY4_VISION_F16=1", PAGES["docs/HY4-FLASH.md"])   # (pictures: measured on T4s, the FP16 path)
+        self.assertIn("SAGUARO_HY4_VISION_F16=1", PAGES["docs/HY4-FLASH.md"])   # (pictures: measured on T4s, the FP16 path)
         self.assertIn("LICENSE.hy4-flash", PAGES["NOTICE.md"])
 
     def test_links_resolve(self):

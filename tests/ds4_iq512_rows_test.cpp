@@ -229,10 +229,10 @@ int main(int argc, char** argv) {
     const bool avx1 = cpu_avx1_only();
     if (avx1) kTypes.assign(std::begin(kTypesAvx1), std::end(kTypesAvx1));
     else kTypes.assign(std::begin(kTypes512), std::end(kTypes512));
-    const char* e = std::getenv("DS4_IQ512");
+    const char* e = std::getenv("SAGUARO_DS4_IQ512");
     if (argc > 1 && std::string(argv[1]) == "--bench") {
         std::printf("ds4_iq512_rows_test --bench: DS4_IQ512=%s DS4_IQ_OWN=%s, one thread\n", e != nullptr ? e : "(unset)",
-                    std::getenv("DS4_IQ_OWN") != nullptr ? std::getenv("DS4_IQ_OWN") : "(unset)");
+                    std::getenv("SAGUARO_DS4_IQ_OWN") != nullptr ? std::getenv("SAGUARO_DS4_IQ_OWN") : "(unset)");
         for (int type : kTypes)
             for (int nt : {1, 2, 4}) bench(type, nt);
         // (the GLM lane's multi-token rows, AVX-512 against AVX2, on the same rows: what one thread says about 512-bit
@@ -250,7 +250,7 @@ int main(int argc, char** argv) {
                 cpu_x512() ? "yes" : "no");
     for (int type : kTypes) std::printf(" %s %s", ggml_type_name((ggml_type) type), gg::iq_cpu_own_rows(type) ? "on" : "off");
     std::printf("\n");
-    if (avx1 && std::getenv("DS4_IQ_OWN") == nullptr)
+    if (avx1 && std::getenv("SAGUARO_DS4_IQ_OWN") == nullptr)
         for (int type : kTypes)
             if (!gg::iq_cpu_own_rows(type)) {
                 std::printf("FAIL: an AVX-only CPU but the lane does not take the %s AVX1 rows\n", ggml_type_name((ggml_type) type));

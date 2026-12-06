@@ -166,7 +166,7 @@ bool pdep_slow_cpu() {
 // =1 keeps the measured choice (ggml-cpu's dot for one token, pdep where it times faster); unset: 0 on the CPUs above
 bool iq1_no_pdep() {
     static const bool v = [] {
-        const char* e = std::getenv("DS4_IQ1_PDEP");
+        const char* e = std::getenv("SAGUARO_DS4_IQ1_PDEP");
         if (e != nullptr && e[0] != '\0') return std::atoi(e) == 0;
         return pdep_slow_cpu();
     }();
@@ -698,7 +698,7 @@ int x512_from(int type) {
         int k[3];   // (IQ2_XS, IQ3_XXS, IQ1_M)
     };
     static const From from = [] {
-        const char* v = std::getenv("DS4_IQ512");
+        const char* v = std::getenv("SAGUARO_DS4_IQ512");
         const int mode = v == nullptr || v[0] == '\0' ? -1 : std::atoi(v) != 0 ? 1 : 0;   // (-1 unset)
         const CpuFam f = cpu_fam();
         From m{};
@@ -718,7 +718,7 @@ bool x512_type(int type) {
 template <int TY>
 void iq_rows_n(const uint8_t* w, size_t rb, int n, const void* const* act, int nt, float* const* out, int r0, int r1) {
     static const bool w512 = [] {
-        const char* v = std::getenv("DS4_IQ_AVX2");   // (=1: the AVX2 rows on an AVX-512 CPU, to compare)
+        const char* v = std::getenv("SAGUARO_DS4_IQ_AVX2");   // (=1: the AVX2 rows on an AVX-512 CPU, to compare)
         return (TY == 18 || TY == 21) && g_codes_ok && isa().w512 && !(v != nullptr && std::atoi(v) != 0);
     }();
     const int nb = n / QK_K;
@@ -935,11 +935,11 @@ bool own(int type) {
     static int mode = -1;   // DS4_IQ_OWN: -1 measured, 0 never, 1 always
     static bool force_avx2 = false, force_gather = false;
     static const bool allowed = [] {
-        const char* v = std::getenv("DS4_IQ_OWN");
+        const char* v = std::getenv("SAGUARO_DS4_IQ_OWN");
         mode = v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
-        const char* a2 = std::getenv("DS4_IQ_AVX2");
+        const char* a2 = std::getenv("SAGUARO_DS4_IQ_AVX2");
         force_avx2 = a2 != nullptr && std::atoi(a2) != 0;
-        const char* gt = std::getenv("DS4_IQ_GATHER");
+        const char* gt = std::getenv("SAGUARO_DS4_IQ_GATHER");
         force_gather = gt != nullptr && std::atoi(gt) != 0;
         g_codes_ok = build_codes3();   // (the 512-bit rows' tables; without them those rows are not used)
         build_ks64();
@@ -1030,7 +1030,7 @@ bool own(int type) {
         }
         if (gflag != nullptr) *gflag = tg < tb;
         ok[k] = std::min(tb, tg) < 0.9 * tn;
-        if (std::getenv("DS4_IQ_VERBOSE") != nullptr)
+        if (std::getenv("SAGUARO_DS4_IQ_VERBOSE") != nullptr)
             std::fprintf(stderr, "saguaro ds4: CPU lane %s rows (%d token%s): native %.0f us, ours %.0f us%s -> %s\n",
                          ggml_type_name((ggml_type) type), nt, nt > 1 ? "s" : "", tn, tb, gflag != nullptr ? (std::string(" (second form: gather / one table / pdep ") + std::to_string((int) tg) + " us)").c_str() : "",
                          ok[k] ? (gflag != nullptr && *gflag ? "ours (second form)" : "ours") : "native");

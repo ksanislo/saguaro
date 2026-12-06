@@ -2,6 +2,7 @@
 #include "hy4_lane.hpp"
 
 #include "maya/kernels/cpu/pool.hpp"
+#include "maya/platform/saguaro_env.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -276,7 +277,7 @@ LaneWaits lane_waits() {
 #else
     const bool windows = false;
 #endif
-    return lane_waits(windows, [](const char* k) -> const char* { return std::getenv(k); });
+    return lane_waits(windows, [](const char* k) -> const char* { return maya::platform::saguaro_env(k); });
 }
 
 LaneReserve lane_reserve(int lane_cores, bool auto_size, const std::function<const char*(const char*)>& env) {
@@ -362,7 +363,7 @@ Lane::Lane(int threads) : p(new Impl) {
     if (threads < 0) threads = (int) order.size();
     // the core reserve: the last workers (the nodes' last cores) parked while other programs run - always, never or
     // by the load measured from here on (the first sample now)
-    const LaneReserve lr = lane_reserve(threads + 1, auto_size, [](const char* k) -> const char* { return std::getenv(k); });
+    const LaneReserve lr = lane_reserve(threads + 1, auto_size, [](const char* k) -> const char* { return maya::platform::saguaro_env(k); });
     p->reserve = std::min(std::max(0, lr.cores), threads);
     p->reserve_mode = p->reserve > 0 ? lr.mode : (int) LaneReserve::kNever;
     p->reserve_log = lr.log;
@@ -511,7 +512,7 @@ namespace {
 constexpr int kMaxNt = 64;      // tokens one call's rows take at most (a group's: its weights read once for them)
 int group_nt() {                 // (HY4_LANE_NT: a group's tokens, 1 .. kMaxNt; default 32)
     static const int v = [] {
-        const char* e = std::getenv("HY4_LANE_NT");
+        const char* e = std::getenv("SAGUARO_HY4_LANE_NT");
         const int n = e ? std::atoi(e) : 32;
         return std::max(1, std::min(kMaxNt, n));
     }();

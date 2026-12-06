@@ -2321,7 +2321,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 
     if (o_.tp && ngpu > 1) {
         double spin_ms = 2.0;
-        if (const char* es = std::getenv("HY4_CREW_SPIN_MS")) spin_ms = std::max(0.0, std::atof(es));
+        if (const char* es = std::getenv("SAGUARO_HY4_CREW_SPIN_MS")) spin_ms = std::max(0.0, std::atof(es));
         tp_crew_ = std::make_unique<hy4::Crew>(ngpu, spin_ms * 1e-3);
         const int max_r = std::max(kMaxWin, gpus_[0].pf_cap);
         tp_buf_rows_ = max_r;

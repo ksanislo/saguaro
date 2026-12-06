@@ -2,7 +2,7 @@
 
 For an eligible tensor-parallel pair, startup compares the ordinary host-mapped reduction, exact-F32 AR2, and direct peer-VRAM reduction. It selects the lowest median GPU time at the configured full prefill-chunk size. The peer path preserves member-0-plus-member-1 F32 addition order; it changes transport, not routing or weight precision. A faster collective is not a guarantee of the same percentage improvement in whole-model prefill.
 
-`SAGUARO_DS4_HIP_PEER_AR` is off by default (opt-in until it is measured on a two-GPU AMD PC). Set it in a serving config's `env`; native launches use `DS4_HIP_PEER_AR`. The choices are:
+`SAGUARO_DS4_HIP_PEER_AR` is off by default (opt-in until it is measured on a two-GPU AMD PC). Set it in a serving config's `env`; native launches use `SAGUARO_DS4_HIP_PEER_AR`. The choices are:
 
 - `auto`: compare compatible transports once during model loading.
 - `0` or unset: retain the existing transport, with no peer allocation or timing probe.
@@ -57,7 +57,7 @@ wall-clock rate of 1,000,000 kHz). `SAGUARO_DS4_HIP_PEER_AR` turns it on as on H
 - **CUDA's lazy module loading:** a kernel's first launch on a device loads it there, and with peer access on that can
   wait for running work - beside a rank already spinning for its partner, for good (the probe submits both ranks from
   one thread). `peer_ar_preload()` loads the transports' kernels on each device before anything spins.
-- **The partner wait** is `DS4_PEER_AR_TIMEOUT_S` (60 s; it was two). A 469K-token prompt had one rank more than two
+- **The partner wait** is `SAGUARO_DS4_PEER_AR_TIMEOUT_S` (60 s; it was two). A 469K-token prompt had one rank more than two
   seconds ahead of its partner at one all-reduce, a skew the host transport waits out.
 - `ds4_peer_allreduce_test` builds on CUDA too (`cmake --build build --target ds4_peer_allreduce_test`,
   `CUDA_VISIBLE_DEVICES=0,1 ./build/ds4_peer_allreduce_test`).

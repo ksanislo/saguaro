@@ -2,6 +2,7 @@
 #include "ds4_gguf.cuh"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
+#include "maya/platform/saguaro_env.hpp"
 
 #include "ds4_iq.cuh"
 #include "ds4_numerics.cuh"
@@ -436,7 +437,7 @@ void q8k_quant(const float* x, size_t ldx, int rows, int k, int8_t* q, float* d,
 // the low-bit experts' activations: Q8_K's rounding (the CPU lane's; DS4_IQ_Q8K=0: q8_1's, per 32)
 bool iq_q8k() {
     static const bool on = [] {
-        const char* v = std::getenv("DS4_IQ_Q8K");
+        const char* v = std::getenv("SAGUARO_DS4_IQ_Q8K");
         return v == nullptr || std::atoi(v) != 0;
     }();
     return on;
@@ -1455,8 +1456,7 @@ bool prepare(cudaStream_t s) { return scratch(s) != nullptr; }
 namespace {
 std::atomic<int> g_q8_mode{-1};   // (tests: q8_mode)
 bool q8_env(const char* name) {   // (unset: on)
-    const char* v = std::getenv((std::string("SAGUARO_") + name).c_str());
-    if (v == nullptr) v = std::getenv(name);
+    const char* v = maya::platform::saguaro_env(name);
     return v == nullptr || std::atoi(v) != 0;
 }
 }  // namespace
@@ -1757,16 +1757,16 @@ void mv_launch(int f, const BfJobs& J, int nj, int max_n, bool vec, cudaStream_t
         // (DS4_MV_ROWS / DS4_MV_PACK as ds4_iq's: rows a warp and the packed sums at several activations; DS4_Q8_ROWS=0:
         //  a row a warp, a warp_sum a sum, as before - all the same bits)
         static const int rw = [] {
-            const char* v = std::getenv("DS4_MV_ROWS");
+            const char* v = std::getenv("SAGUARO_DS4_MV_ROWS");
             const int r = v != nullptr ? std::atoi(v) : 2;
             return r == 1 || r == 2 || r == 4 ? r : 2;
         }();
         static const bool on = [] {
-            const char* v = std::getenv("DS4_Q8_ROWS");
+            const char* v = std::getenv("SAGUARO_DS4_Q8_ROWS");
             return v == nullptr || std::atoi(v) != 0;
         }();
         static const bool pk = [] {
-            const char* v = std::getenv("DS4_MV_PACK");
+            const char* v = std::getenv("SAGUARO_DS4_MV_PACK");
             return v == nullptr || std::atoi(v) != 0;
         }();
         // (at <= 4 activations a row a warp when every row is longer than 4096: T4, R 2 slower there - wo_b 172 -> 193 us)

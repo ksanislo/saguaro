@@ -140,7 +140,7 @@ inline bool alloc(int dev, const std::vector<int>& peers, size_t bytes, Buf& b, 
 
 inline bool wanted() {
     const char* e = std::getenv("SAGUARO_DS4_PEER_VMM");
-    if (e == nullptr) e = std::getenv("DS4_PEER_VMM");
+    if (e == nullptr) e = std::getenv("SAGUARO_DS4_PEER_VMM");
     return e != nullptr && std::atoi(e) != 0;
 }
 

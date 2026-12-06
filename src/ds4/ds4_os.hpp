@@ -508,7 +508,7 @@ inline bool resident_sampled(const void* p, size_t bytes, int samples = 8) {
 inline void prefetch_cold(const std::vector<std::pair<const void*, size_t>>& ranges) {
 #if defined(_WIN32)
     static const bool all = [] {   // (DS4_PF_ALL=1: every range, as before)
-        const char* v = std::getenv("DS4_PF_ALL");
+        const char* v = std::getenv("SAGUARO_DS4_PF_ALL");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (all) return prefetch(ranges);
@@ -566,7 +566,7 @@ inline void* anon_alloc(size_t bytes, int node, int nodes, int thp = 1) {
     // SAGUARO_NO_LARGEPAGES=1 / DS4_NO_HUGEPAGES=1: no MADV_HUGEPAGE (THP defrag on madvise with the RAM full of page
     // cache compacts at every fault: Strata's 102 GB copy fell to 54 MB/s)
     static const bool no_huge = [] {
-        for (const char* k : {"SAGUARO_NO_LARGEPAGES", "DS4_NO_HUGEPAGES"})
+        for (const char* k : {"SAGUARO_NO_LARGEPAGES", "SAGUARO_DS4_NO_HUGEPAGES"})
             if (const char* v = std::getenv(k); v != nullptr && v[0] != '\0' && v[0] != '0') return true;
         return false;
     }();

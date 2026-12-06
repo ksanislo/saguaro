@@ -142,7 +142,7 @@ class Fit(unittest.TestCase):
     def test_four_t4s_as_measured(self):
         lay = F.layout([t4(i) for i in range(4)], self.PLAN, "maya-s")
         self.assertEqual(lay["args"], ["--tp", "4", "--chunk", "2048", "--reserve-gb", "0.5"])
-        self.assertEqual(lay["env"], {"HY4_HOT": "1", "HY4_VISION_F16": "1"})
+        self.assertEqual(lay["env"], {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_VISION_F16": "1"})
         self.assertEqual((lay["context"], lay["measured"], lay["fits"]), (131072, True, True))
         self.assertIn("32 tok/s", F.speeds(lay, "maya-s"))
         self.assertIn("590 tok/s", F.speeds(lay, "maya-s"))
@@ -213,7 +213,7 @@ class Fit(unittest.TestCase):
         for flag in F.T4_ARGS[::2] + ["--pack", "--max-context", "--vision", "--cpu-threads", "--kv", "--kv-streaming",
                                       "--main-gpu", "--vram-experts"]:
             self.assertIn(f'a == "{flag}"', src, flag)
-        self.assertIn('"HY4_HOT"', (ROOT / "src" / "hy4" / "hy4_model.cu").read_text(encoding="utf-8"))
+        self.assertIn('"SAGUARO_HY4_HOT"', (ROOT / "src" / "hy4" / "hy4_model.cu").read_text(encoding="utf-8"))
 
     def test_recommended_size(self):
         sizes = {"maya-xs": 52.0, "maya-s": 64.0, "maya-m": 76.0, "maya-l": 100.0}
@@ -408,7 +408,7 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["exe"], str(maya.HY4_EXE))
         self.assertEqual(cfg["args"], ["--pack", str(pack), "--max-context", "131072", "--tp", "4", "--chunk", "2048",
                                        "--reserve-gb", "0.5"])
-        self.assertEqual(cfg["env"], {"HY4_HOT": "1", "HY4_VISION_F16": "1", "HY4_Q4X": "0"})      # (no AVX2 here: the 4-bit copies off)
+        self.assertEqual(cfg["env"], {"SAGUARO_HY4_HOT": "1", "SAGUARO_HY4_VISION_F16": "1", "SAGUARO_HY4_Q4X": "0"})      # (no AVX2 here: the 4-bit copies off)
         self.assertEqual((cfg["gpu"], cfg["tokenizer"], cfg["model_name"]),
                          ([0, 1, 2, 3], str(pack / "tokenizer"), "hy4-flash"))
         self.assertEqual((cfg["sampling"], cfg["reasoning_effort"]), ({"temperature": 0.9, "top_p": 1.0}, "high"))
@@ -510,7 +510,7 @@ class Steps(unittest.TestCase):
 
 
 class HotSeed(unittest.TestCase):
-    """The HY4_HOT scores shipped (data/hy4-hot-seed, a file a size, upstream v1.1.75): HY4_HOT_SEED where there is
+    """The SAGUARO_HY4_HOT scores shipped (data/hy4-hot-seed, a file a size, upstream v1.1.75): SAGUARO_HY4_HOT_SEED where there is
     one - a layout's folder takes its size's; none for a model without one."""
 
     def test_seed(self):
@@ -522,11 +522,11 @@ class HotSeed(unittest.TestCase):
             (seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin").write_bytes(b"HY4HOT1\0")
             cfg = lambda folder: {"exe": "saguaro-hy4", "args": ["--pack", str(root / folder / "saguaro-hy4")]}   # noqa: E731
             with patch.object(SV, "HY4_HOT_SEEDS", seeds), patch("serve.server.models.family", return_value="hy4"):
-                self.assertEqual(SV.child_env(cfg("Hy4-Flash-Maya-XS"))["HY4_HOT_SEED"],
+                self.assertEqual(SV.child_env(cfg("Hy4-Flash-Maya-XS"))["SAGUARO_HY4_HOT_SEED"],
                                  str(seeds / "hy4-expert-hot-Hy4-Flash-Maya-XS.bin"))
                 self.assertEqual(SV.hy4_hot_seed(cfg("Hy4-Flash-Maya-XS-8GB")).name, "hy4-expert-hot-Hy4-Flash-Maya-XS.bin")
                 self.assertIsNone(SV.hy4_hot_seed(cfg("Hy4-Flash-Maya-S")))
-                self.assertNotIn("HY4_HOT_SEED", SV.child_env(cfg("Other")))
+                self.assertNotIn("SAGUARO_HY4_HOT_SEED", SV.child_env(cfg("Other")))
         for size in ("XS", "S", "M", "L"):                     # (shipped)
             self.assertTrue((ROOT / "data" / "hy4-hot-seed" / f"hy4-expert-hot-Hy4-Flash-Maya-{size}.bin").is_file())
 

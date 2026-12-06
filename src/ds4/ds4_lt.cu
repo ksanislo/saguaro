@@ -84,7 +84,7 @@ int bucket(int t) {   // (a kernel picked for a power-of-two bucket of rows serv
 }
 
 bool off() {
-    static const bool o = std::getenv("DS4_LT") != nullptr && std::atoi(std::getenv("DS4_LT")) == 0;
+    static const bool o = std::getenv("SAGUARO_DS4_LT") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_LT")) == 0;
     return o;
 }
 
@@ -149,7 +149,7 @@ bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int 
     auto it = d.picks.find(key);
     if (it == d.picks.end()) {
         Pick pick;
-        const bool verbose = std::getenv("DS4_LT_VERBOSE") != nullptr;
+        const bool verbose = std::getenv("SAGUARO_DS4_LT_VERBOSE") != nullptr;
         const auto sv = d.saved.find(key);
         if (sv != d.saved.end()) {   // the store's pick for this GPU kind and hipBLASLt, if it still takes the shape
             std::vector<int> ids{sv->second};

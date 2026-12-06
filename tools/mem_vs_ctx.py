@@ -108,7 +108,7 @@ PINNED_DECLARED_RES = (re.compile(r"([\d.]+) Gi?B of pinned RAM"),
                        # (G3: saguaro-hy4's streamed rows say the same lazy phrase as GLM's cache - match the phrase)
                        re.compile(r"grows with use: .*up to ([\d.]+) GB"))
 # DS4 (PLAN-ds4-elastic): the elastic KV reports the pool the conversations back themselves out of ("their whole
-# contexts X GB -> a shared pool of Y MB", DS4_ELASTIC_BUDGET_MB a card).  The pool is the ceiling-independent part
+# contexts X GB -> a shared pool of Y MB", SAGUARO_DS4_ELASTIC_BUDGET_MB a card).  The pool is the ceiling-independent part
 # of the caches: equal between the contexts is the rule, a pool that grew with --max-context is the old bug.
 KV_POOL_RES = re.compile(r"a shared pool of ([\d.]+) MB")
 PLACEMENT_FIGURES = (("experts_vram", "experts in VRAM"), ("experts_ram_gib", "experts in RAM"),

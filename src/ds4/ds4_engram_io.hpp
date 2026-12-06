@@ -257,16 +257,16 @@ public:
         std::vector<int> ids(n);
         for (size_t i = 0; i < n; ++i) ids[i] = (int) i;
         static const bool force_std = [] {
-            const char* s = std::getenv("DS4_EG_SORT_MODE");
+            const char* s = std::getenv("SAGUARO_DS4_EG_SORT_MODE");
             return s && std::strcmp(s, "std") == 0;
         }();
         static const bool force64 = [] {
-            const char* s = std::getenv("DS4_EG_SORT_MODE");
+            const char* s = std::getenv("SAGUARO_DS4_EG_SORT_MODE");
             return s && std::strcmp(s, "radix64") == 0;
         }();
-        static const bool profile = std::getenv("DS4_EG_PROFILE") != nullptr;
+        static const bool profile = std::getenv("SAGUARO_DS4_EG_PROFILE") != nullptr;
         static const bool dedup = [] {
-            const char* s = std::getenv("DS4_EG_DEDUP");
+            const char* s = std::getenv("SAGUARO_DS4_EG_DEDUP");
             return !s || std::strcmp(s, "0") != 0;
         }();
         const char* sorted_by = "std";
@@ -472,7 +472,7 @@ private:
             if (u == os::kBadFd) u = os::open_unbuffered(paths_[(size_t) r.file]);
             if (u != os::kBadFd && os::pread_unbuffered(u, al, r.n, r.off)) {
                 const uint8_t* src = al + r.off % os::kDirectAlign;
-                static const bool check = std::getenv("DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
+                static const bool check = std::getenv("SAGUARO_DS4_EG_CHECK") != nullptr;   // (each row read buffered too)
                 if (check) {
                     std::vector<uint8_t> ref(r.n);
                     os::fd_t& f2 = fds[(size_t) r.file];
@@ -499,7 +499,7 @@ private:
                 // #505); on a V100 with 61 GB it made 2K-8K prompts 3-4% slower, so it stays off unless asked for
                 static const bool eg_random = [] {
                     const char* v = std::getenv("SAGUARO_DS4_EG_RANDOM");
-                    if (v == nullptr) v = std::getenv("DS4_EG_RANDOM");
+                    if (v == nullptr) v = std::getenv("SAGUARO_DS4_EG_RANDOM");
                     return v != nullptr && std::atoi(v) != 0;
                 }();
                 if (eg_random && fds[(size_t) file] != os::kBadFd) (void) posix_fadvise(fds[(size_t) file], 0, 0, POSIX_FADV_RANDOM);
