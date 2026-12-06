@@ -35,15 +35,16 @@ int abi_args_size() { return (int) sizeof(mmq_args); }
 #endif
 namespace {
 #if defined(SAGUARO_MMQ_KQUANTS)
-// MODEL-UPDATE Phase 1: the K-quant products through MMQ are opt-in at run time (SAGUARO_MMQ_KQ=1); on CUDA their
-// kernels are the strata_kq library (mmq_kq_loader.cpp), opened only then
+// MODEL-UPDATE Phase 1: the K-quant products through MMQ are on by default since PA9 (SAGUARO_MMQ_KQ=0 declines;
+// the setup wrote =1 on every config, AMD included, so a hand-made one kept the FP16 prompt path); on CUDA their
+// kernels are the strata_kq library (mmq_kq_loader.cpp), opened when a K-quant format is first asked for
 bool kq_ok() {
 #if defined(SAGUARO_KQ_DSO)
     return kq::available();
 #else
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_MMQ_KQ");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] != '0';
     }();
     return on;
 #endif

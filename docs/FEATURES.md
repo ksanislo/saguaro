@@ -99,7 +99,7 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **CPU lane / PCIe share** — `--pcie-frac` (the share of the RAM-tier experts computed by the GPU over PCIe; a lone
   GPU refines it in its first decode windows), `--pool-workers` / `--pool-cores` / `--pool-affinity`, `--host-core`,
   `--aux-cpus` — SETTINGS.md; Pascal takes the CPU prefill share up to 3072-token chunks by default `dd590ad4f`.
-- **MMQ int8 prompt kernels** — `SAGUARO_MMQ_KQ`: the K-quant experts' prompt products through llama.cpp's MMQ int8
+- **MMQ int8 prompt kernels** — `SAGUARO_MMQ_KQ` (on by default since PA9, `=0` the FP16 path): the K-quant experts' prompt products through llama.cpp's MMQ int8
   kernels instead of the FP16 dequant path (the `strata_kq` library beside the engine; other rounding — changes the
   answers), `_LAYERS` picks layers; `_DIRECT` reads the resident experts in place in their cache slots (bitwise the
   same as gathering; `2`: the guard layout A/B); `_KTAIL` skips a row's padded zero tail; `_SWIGLU_Q8` fuses SwiGLU
@@ -169,8 +169,9 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Free-RAM floor** — defaults to 16 GiB or an eighth of the host's RAM, whichever is less `63ca2b293`.
 - **Partial pinning** — `SAGUARO_PARTIAL_PIN` caps the paced complement's registration `adec69b88`; automatic with
   the elastic K/V host copy `f8ab034eb`.
-- **Pinned memory** — 2 MB large pages for the resident pool when the OS gives them (`SAGUARO_NO_LARGEPAGES` skips);
-  an mlock failure names what it hit `bbf211719` (P125q, `lock_resident_ranges`).
+- **Pinned memory** — 4 KB pages for the resident pool by default since PA9 (`SAGUARO_NO_LARGEPAGES` on: the
+  large-page attempt and the `MADV_HUGEPAGE` request are what #771's 432 s start and #2126's compaction stall
+  describe; `=0` asks for them); an mlock failure names what it hit `bbf211719` (P125q, `lock_resident_ranges`).
 - **Verification knobs** — `SAGUARO_KV_VERIFY`: a place's K/V fingerprint tracked across moves `518498679`.
 
 ### Conversations
@@ -346,7 +347,7 @@ this section is the feature list — every feature, switch and behaviour, how it
   `SAGUARO_YARN_ELASTIC=1`); past the trained context the setup says what a choice costs (~12.7 KB of pinned RAM a
   context token a conversation in INT8; a context × answers-at-once whose K/V exceeds the RAM is refused) —
   SETTINGS.md "Long contexts".
-- **Elastic YaRN** — a conversation reads plain RoPE until a request of it passes `--yarn-orig-ctx`
+- **Elastic YaRN** — on by default for a YaRN config since PA9 (`SAGUARO_YARN_ELASTIC`; `=0` the always-YaRN run): a conversation reads plain RoPE until a request of it passes `--yarn-orig-ctx`
   (`SAGUARO_YARN_ELASTIC_THR` overrides), then reads the YaRN table; short chats never feel the extension (their
   tokens differ from an always-YaRN run's by design) — SETTINGS.md.
 - **Speed calibration** — `--calibrate` measures the PC's b/a for `--prefill-pipe` — SETTINGS.md.

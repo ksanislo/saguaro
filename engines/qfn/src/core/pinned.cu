@@ -57,6 +57,18 @@ struct SharedArenaHeader {
 };
 static_assert(sizeof(SharedArenaHeader) <= kSharedArenaHeaderBytes);
 
+// SAGUARO_NO_LARGEPAGES: ON by default since PA9 - the setup wrote =1 on every config, so a hand-made one kept
+// the large-page attempt and the MADV_HUGEPAGE request that #771 and #2126 describe (the compaction stall that
+// stretched a start to 432 s, the 148K failed compactions).  =0 asks for the large pages and the THP request as
+// before.  The same tokens either way - a speed switch.  Read once.
+bool no_large_pages() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_NO_LARGEPAGES");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 #ifndef _WIN32
 // bytes in free blocks of 2 MiB or more (/proc/buddyinfo, order >= 9): what MADV_HUGEPAGE can get without compaction
 uint64_t free_huge_bytes() {
@@ -120,8 +132,9 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
     // MEM_LARGE_PAGES needs SeLockMemoryPrivilege; a normal account does not have it and VirtualAlloc then
     // fails with ERROR_PRIVILEGE_NOT_HELD.  That is the EXPECTED outcome on a desktop, not an error.
     SIZE_T large = GetLargePageMinimum();
-    // A/B switch: SAGUARO_NO_LARGEPAGES=1 skips the large-page attempt, same run, same boot.
-    if (large > 0 && std::getenv("SAGUARO_NO_LARGEPAGES") == nullptr) {
+    // A/B switch: SAGUARO_NO_LARGEPAGES (on by default since PA9) skips the large-page attempt, same run, same
+    // boot; =0 asks for it.
+    if (large > 0 && !no_large_pages()) {
         // MEM_LARGE_PAGES requires the allocation size to be an exact multiple of the large page size -
         // anything else is ERROR_INVALID_PARAMETER (87), which reads like a privilege problem but is not.
         // Round up: the slack is under 2 MB and the tail stays unused.
@@ -138,8 +151,8 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         note = "large pages refused for " + std::to_string((unsigned long long) lbytes) + " B (GetLargePageMinimum=" +
                std::to_string((unsigned long long) large) + ", VirtualAlloc error " +
                std::to_string((unsigned long long) GetLastError()) + "); using 4 KB pages";
-    } else if (std::getenv("SAGUARO_NO_LARGEPAGES") != nullptr) {
-        note = "large pages skipped (SAGUARO_NO_LARGEPAGES); using 4 KB pages";
+    } else if (no_large_pages()) {
+        note = "large pages skipped (SAGUARO_NO_LARGEPAGES, on by default; =0 asks for them); using 4 KB pages";
     } else {
         note = "this system has no large-page minimum; using 4 KB pages";
     }
@@ -235,10 +248,11 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         return (uint8_t*) map + kSharedArenaHeaderBytes;
     }
 
-    // SAGUARO_NO_LARGEPAGES=1 is the same-run A/B switch the Windows branch documents; honor it
-    // here too, so the large-page path can be compared without changing the pool or rebooting.
-    if (std::getenv("SAGUARO_NO_LARGEPAGES") != nullptr) {
-        note = "large pages skipped (SAGUARO_NO_LARGEPAGES); using 4 KB pages";
+    // SAGUARO_NO_LARGEPAGES (on by default since PA9, =0 asks for the pages): the same-run A/B the Windows
+    // branch documents, in the other direction - the default skips, so the large-page path can be compared
+    // without changing the pool or rebooting.
+    if (no_large_pages()) {
+        note = "large pages skipped (SAGUARO_NO_LARGEPAGES, on by default; =0 asks for them); using 4 KB pages";
     } else {
         void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE,
                        MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB | MAP_HUGE_2MB, -1, 0);
@@ -289,14 +303,14 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
         std::fclose(f);
     }
     const bool skip_thp_request = std::getenv("SAGUARO_NO_ARENA_THP") != nullptr || thp_mode == "always";
-    if (std::getenv("SAGUARO_NO_LARGEPAGES") == nullptr && skip_thp_request) {
+    if (!no_large_pages() && skip_thp_request) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());
         note += std::getenv("SAGUARO_NO_ARENA_THP") != nullptr
                     ? "; transparent huge pages skipped (SAGUARO_NO_ARENA_THP)"
                     : "; transparent huge pages are on for every mapping (THP always): MADV_HUGEPAGE not requested";
-    } else if (std::getenv("SAGUARO_NO_LARGEPAGES") == nullptr && std::getenv("SAGUARO_ARENA_THP") == nullptr &&
+    } else if (!no_large_pages() && std::getenv("SAGUARO_ARENA_THP") == nullptr &&
                free_huge_bytes() < bytes / 2) {
         // #2126: THP "madvise" + defrag "madvise" makes every fault of a MADV_HUGEPAGE mapping reclaim and compact
         // until it finds a 2 MiB block.  When less than half of the arena could be backed by blocks that are free
@@ -309,7 +323,7 @@ void* reserve(uint64_t bytes, PageBacking& got, std::string& note, const std::st
                 " GiB of free 2 MiB blocks for a " + std::to_string(bytes >> 30) +
                 " GiB arena, compaction would stall the load (SAGUARO_ARENA_THP=1 requests them anyway) (#2126)";
         std::fprintf(stderr, "saguaro: expert arena: %s\n", note.c_str());   // said now: the load that follows can take minutes
-    } else if (std::getenv("SAGUARO_NO_LARGEPAGES") == nullptr && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
+    } else if (!no_large_pages() && madvise(p, bytes, MADV_HUGEPAGE) == 0) {
         const std::string four_k = "; using 4 KB pages";
         if (note.size() >= four_k.size() && note.compare(note.size() - four_k.size(), four_k.size(), four_k) == 0)
             note.resize(note.size() - four_k.size());

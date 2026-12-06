@@ -111,7 +111,7 @@ Lib open_lib() {
     const std::string path = own_folder() + STRATA_KQ_LIB_NAME;
     void* h = open_path(path);
     if (h == nullptr) {
-        std::fprintf(stderr, "saguaro: K-quant prompt kernels (SAGUARO_MMQ_KQ=1): %s not found next to the engine - "
+        std::fprintf(stderr, "saguaro: K-quant prompt kernels (SAGUARO_MMQ_KQ, on by default): %s not found next to the engine - "
                              "these experts take the FP16 prompt path\n", STRATA_KQ_LIB_NAME);
         return L;
     }
@@ -140,7 +140,7 @@ Lib open_lib() {
         }
     }
     cudaSetDevice(cur);
-    std::fprintf(stderr, "saguaro: K-quant prompt kernels from %s (SAGUARO_MMQ_KQ=1)\n", path.c_str());
+    std::fprintf(stderr, "saguaro: K-quant prompt kernels from %s (SAGUARO_MMQ_KQ)\n", path.c_str());
     L.ok = true;
     if (direct_mode() != 0) open_tab(L, n);
     return L;
@@ -156,7 +156,7 @@ const Lib& lib() {
 bool wanted() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_MMQ_KQ");
-        return v != nullptr && v[0] == '1';
+        return v == nullptr || v[0] != '0';   // on by default since PA9; =0 declines
     }();
     return on;
 }
