@@ -3918,11 +3918,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro generate: --repeatable refuses %s\n", why.c_str());
             return 2;
         }
-        std::fprintf(stderr, "saguaro generate: --repeatable (level 1): static residency, no adaptive tier, no PCIe reads,"
-                             " no batch slots, %s; the same prompt gives the same tokens on every start%s\n",
-                     o.prefill_chunk > 0 ? ("prefill chunk " + std::to_string(o.prefill_chunk)).c_str()
-                                         : (o.prefill_pipe > 0 ? "token path, pipelined prefill" : "token path"),
-                     o.serve ? " (serve forces one request at a time)" : "");
+        std::fprintf(stderr, "saguaro generate: --repeatable (level 1): chunk %lld%s pcie 0 adapt off elastic-give off "
+                             "batch 0%s; the same prompt gives the same tokens on every start\n",
+                     (long long) o.prefill_chunk, o.prefill_chunk > 0 ? "" : " (0: the token path)",
+                     o.serve ? ", one request at a time" : "");
     }
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
