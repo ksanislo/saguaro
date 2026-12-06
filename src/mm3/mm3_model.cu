@@ -5197,8 +5197,11 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
         const bool sec = std::fread(hdr, 1, sizeof hdr, f) == sizeof hdr;
         if (sec) dspark_header_get(hdr, hs);
         const auto& dg = I.draftm->geo();
+        // (the window too: a file saved by a pack with a larger sliding_window would otherwise give
+        //  state_load an m_use past this run's ring - ring_runs assumes m <= ring, so the second run's
+        //  rows would read / write past the kc / vc allocation; a mismatch resets the window instead)
         if (sec && dspark_header_ok(hs) && hs.layers == (uint64_t) dg.n_layers &&
-            hs.kv == (uint64_t) dg.n_kv * dg.hd) {
+            hs.kv == (uint64_t) dg.n_kv * dg.hd && hs.window == (uint64_t) dg.window) {
             if (!I.draftm->state_load(n, n_file, hs, f, err)) {
                 err = "saved conversations: " + err;
                 return false;

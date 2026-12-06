@@ -588,9 +588,11 @@ struct Draft::Impl {
     }
     bool state_load(int n, int file_rows, const DsparkSection& hs, std::FILE* f, std::string& err) {
         const size_t KV = (size_t) g.n_kv * g.hd, rb = KV * 2;
-        if (hs.layers != (uint64_t) g.n_layers || hs.kv != KV) {
+        // (the window too: ring_runs assumes m <= ring, and m_use can reach the file's window - a larger
+        //  one would place rows past the kc / vc ring allocation)
+        if (hs.layers != (uint64_t) g.n_layers || hs.kv != KV || hs.window != (uint64_t) g.window) {
             err = "dspark: the section is not this draft's (layers " + std::to_string(hs.layers) + ", kv " +
-                  std::to_string(hs.kv) + ")";
+                  std::to_string(hs.kv) + ", window " + std::to_string(hs.window) + ")";
             return false;
         }
         const size_t m_file = (size_t) hs.rows;   // the section's rows: positions [file_rows - m_file, file_rows)
