@@ -205,7 +205,7 @@ bool numa_mapped(const void* p) {
     return owned().count(const_cast<void*>(p)) != 0;
 }
 #else
-bool numa_bind(void*, uint64_t, int, bool, std::string* err) {
+bool numa_bind(void*, uint64_t, int, bool, std::string* err, bool) {
     if (err) *err = "NUMA placement is Linux only";
     return false;
 }
