@@ -771,9 +771,8 @@ private:
     const float* tap_gather_ = nullptr;
     int tap_gather_dev_ = -1;
     int tap_chain_idx_ = -1;                      ///< this stage's place in the chain (0 = the first stage)
-    bool tap_gather_self_ = false;                ///< set_taps_gather_self: the gatherer reads the staging through tap_dev()
+    bool tap_gather_self_ = false;                ///< set_taps_gather_self: the gatherer's own rows go into the gather staging too
     int64_t tap_gather_stride_ = 0;               ///< tap_gather_'s row stride: n_taps x n_embd (the gatherer's layout)
-    bool tap_whole_ = false;                      ///< this stage owns every tap (one card, or the gatherer): no copy
     bool tap_p2p_ = true;
     std::vector<int> tap_owned_;                  ///< the taps this stage captures (global slots, owned order)
     std::FILE* tap_file_ = nullptr;

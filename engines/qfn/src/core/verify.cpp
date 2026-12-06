@@ -914,7 +914,6 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return false;
         }
         tap_stride_ = (int64_t) nt * N;
-        tap_whole_ = whole;
         tap_gather_stride_ = (int64_t) tap_layers_.size() * N;   // the gatherer's layout: [max_t][n_taps][n_embd]
         if (!whole && tap_gather_ == nullptr) {
             err = "verify: the layer split's taps have no gather target (set_taps_gather on the drafter's stage)";
@@ -2430,9 +2429,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // PLAN-bl36: this stage's tap rows go to the drafter's card with the window - peer to peer into the
         // gather target's staging, captured here so the chain's own hand-off (below) orders them before the next
         // stage reads the window: the gatherer needs no wait of its own.  The gatherer's own stage copies nothing
-        // (it reads the staging through tap_dev()).  Without peer access the engine refuses DMTP on the split at
-        // setup (set_taps_gather), so there is no host-staged path.
-        if (tap_on_ && !batch_rec_ && !tap_whole_ && !tap_gather_self_ && tap_p2p_ && tap_gather_ != nullptr) {
+        // here (its self-copy is below, after the head).  Without peer access the engine refuses DMTP on the
+        // split at setup (set_taps_gather), so there is no host-staged path.  A whole source (it owns every tap -
+        // no DMTP tap set allows it, the final mixer's is the last stage's; a DFlash2-on-split wiring would)
+        // copies like any other: its staging is the gather layout already, so the stride copy is straight.
+        if (tap_on_ && !batch_rec_ && !tap_gather_self_ && tap_p2p_ && tap_gather_ != nullptr) {
             for (size_t i = 0; i < tap_owned_.size(); ++i) {
                 // tap_dev_'s row i holds the tap of global slot tap_owned_[i]; the gatherer's staging holds it
                 // at its global slot (its [max_t][n_taps][n_embd] layout, what dm.draft reads)
@@ -2556,8 +2557,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 #if defined(SAGUARO_HAVE_DFLASH2)
         // PLAN-bl36: the gatherer's own tap rows go into the gather staging too - a local copy, captured here so
         // it follows this stage's captures (the final mixer's above); the split's synchronous commit orders the
-        // whole graph before the drafter's round reads the staging.
-        if (tap_on_ && !batch_rec_ && !tap_whole_ && tap_gather_self_ && tap_p2p_ && tap_gather_ != nullptr) {
+        // whole graph before the drafter's round reads the staging.  Not gated on tap_whole_: a gatherer owning
+        // every tap has its staging in the gather layout already (the stride copy is straight), and the separate
+        // dm_tap_gather the drafter reads would otherwise stay uninitialized - no source stage owns a tap then,
+        // so no other copy exists (REVIEW-RESULT bl36's latent finding).
+        if (tap_on_ && !batch_rec_ && tap_gather_self_ && tap_p2p_ && tap_gather_ != nullptr) {
             for (size_t i = 0; i < tap_owned_.size(); ++i) {
                 strata::kernels::dm_tap_rows(tap_dev_ + (size_t) i * N, tap_stride_,
                                              const_cast<float*>(tap_gather_) + (size_t) tap_owned_[i] * N,
