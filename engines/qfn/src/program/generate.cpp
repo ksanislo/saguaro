@@ -133,6 +133,7 @@ bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t
 #include "strata/program/admit_reuse.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/async_log.hpp"   // qe2 idea 9: the engine's stderr never holds a step (SAGUARO_LOG_ASYNC)
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
 #ifndef NOMINMAX
@@ -2917,8 +2918,11 @@ static void saguaro_fatal_trace(int sig) {
     char head[160];
     const int len = std::snprintf(head, sizeof head, "saguaro: FATAL signal %d - stack (%d frames), saguaro_fatal_trace at %p:\n", sig, n,
                                   (void*) &saguaro_fatal_trace);
-    if (len > 0) (void) !write(2, head, (size_t) len);
-    backtrace_symbols_fd(f, n, 2);
+    // qe2 idea 9: past the async log's queue - the process is dying and the queue's threads may never run again, so
+    // the trace goes to the fd stderr really is (2 unless SAGUARO_LOG_ASYNC put a pipe there).  Same for the frames.
+    const int fd = strata::core::async_log_real_fd().load();
+    if (len > 0) (void) !write(fd, head, (size_t) len);
+    backtrace_symbols_fd(f, n, fd);
     std::signal(sig, SIG_DFL);
     std::raise(sig);
 }
@@ -2928,6 +2932,14 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // qe2 idea 9 (QEngine's QE_LOG_ASYNC, its issue #32 - a rate-limited journal stalled a tee and the stall
+    // ended the process at a slot hand-off): from here the engine's stderr is a pipe into a bounded queue of
+    // whole lines, and two threads carry the queue to the real stderr.  A log write copies a line and returns
+    // however the reader is doing, so no GPU step ever waits on a stalled log reader; a full queue drops the
+    // oldest line and says how many.  SAGUARO_LOG_ASYNC=0 is the synchronous stderr as before.  The protocol
+    // is on stdout and never touches the queue; the exit paths flush (atexit, the watchdogs before their
+    // abort, the _Exit sites beside their fflush) and a crash's own stack trace is written past the queue.
+    strata::core::async_log_install();
 #if defined(__linux__)
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
     // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
@@ -13913,6 +13925,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                                 stall_report(stderr, st.ticks_since(s));
                                 strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
                                 std::fflush(stderr);
+                                strata::core::async_log_flush();   // qe2 idea 9: abort runs no atexit, and the report above is in the queue
                                 std::abort();
                             }
                             case strata::core::WatchdogVerdict::Keep:
@@ -15764,6 +15777,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // the pool's words): gate on either string, the note is the same on the card either way.
                     if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return false;
@@ -16565,6 +16579,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // on its own, exit 1, the EOF ends the requests; no kill, and the pump sees a clean exit code.
                     if (strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return false;
@@ -23775,6 +23790,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (cudaPeekAtLastError() != cudaSuccess || strata::core::verify_err_stuck_gpu(err)) {
                             std::fflush(stdout);
                             std::fflush(stderr);
+                            strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                             std::_Exit(1);
                         }
                         return 1;
@@ -24027,6 +24043,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // return would unwind onto a stream that never ends - leave with a clean exit code instead.
                     if (strata::core::verify_err_stuck_gpu(m)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return 1;
@@ -24861,6 +24878,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // shown message can be the drive's pool failure while err carries the note - gate on either.
                     if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return 1;
@@ -25818,6 +25836,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::metal_engine::stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
         std::fflush(stdout);
         std::fflush(stderr);
+        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
         std::_Exit(0);
 #endif
         return 0;
@@ -26641,6 +26660,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     stall_report(stderr, pr.ticks.load() - ticks_at);
                     strata::core::release_gpu_waits(stderr);
                     std::fflush(stderr);
+                    strata::core::async_log_flush();   // qe2 idea 9: abort runs no atexit
                     std::abort();
                 }
             }).detach();
