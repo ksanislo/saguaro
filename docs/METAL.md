@@ -2,13 +2,17 @@
 
 Back to the [README](../README.md).
 
-GLM-5.3-Flash on a Mac with Apple Silicon, on its GPU through Metal, with the same dashboard and the same
+On a Mac the setup asks which model: GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini. On a Mac of
+64 GB or less it offers Qwen4-35B-A3B and marks how each runs beside other apps (Qwen4 and Inkling well; Flash-Next and
+GLM slow there, best on a Mac left to them), then asks how much of the RAM Saguaro may use (below).
+
+GLM-5.3-Flash runs on a Mac with Apple Silicon, on its GPU through Metal, with the same dashboard and the same
 OpenAI- and Anthropic-compatible API as on Linux and Windows (streamed answers, tool calls, thinking levels). It reads
 pictures (`vision-glm`, the image encoder, runs on the GPU too), and it drafts
 with the model's MTP block or the DFlash2 drafter (`--draft dflash2`) when that is faster on the Mac. One conversation at a time;
 its context menu stops at 131072, the length this engine is measured to (the CUDA / HIP one goes to 1M). The setup
-offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash and Hy4-Flash are NVIDIA / AMD only
-for now, and picking one stops the setup with that reason.
+offers no model beyond the ones below: DeepSeek-V4.1-Flash, MiniMax-M3.1-Flash, Hy4-Flash, Ling-3.2-air and
+ERNIE-5.5-Flash are NVIDIA / AMD only for now, and picking one stops the setup with that reason.
 
 Qwen3.8-Flash-Next runs on the Mac too, on `saguaro-qfn`'s Metal engine (`engines/qfn/metal`): the setup offers its
 two streaming quants (`gsq-iq3_s`, `ud-q4_k_xl` - the other three of them are NVIDIA / AMD only), with no picture tower
@@ -79,17 +83,22 @@ A config that names an earlier Qwen4 engine - `saguaro-qwen4-metal` (before 1.3.
 (1.3.0 and 1.3.1) - is set up again on `build-metal/qfn/saguaro-qfn` at its next start, its context, port and model
 files kept.
 
-**RAM for Saguaro (Qwen4, 1.3.4):** on a Mac whose memory is small next to the model (64 GB or less), the setup asks
-"How much RAM can Saguaro use?" and keeps the rest for your other apps. Less than the whole model streams the experts
-from the SSD into an arena of what the answer leaves beside the dense weights. On an M2 Max 32 GB, UD-IQ3_XXS, beside
-12 GB of other apps: 8 GB about 19 tokens/s, 12 GB (recommended) 38, 16 GB 46, the whole model (19.3 GB) 55; the first
-token of a 5.6K prompt about 12 s in each, no swapping. `--ram-budget-gib N` answers it; an update keeps the earlier
-answer. When macOS runs short of memory the arena gives some back and takes it again later (`SAGUARO_METAL_PRESSURE`).
-Qwen3.8-Flash-Next asks the same (its arena; IQ3_S beside an 8 GB app: 12 GB about 8 tokens/s, 16 GB 11, 18.4 GB
-12.5; UD-Q4_K_XL with no other app: 13.5 GB about 4.8, 16 GB 6, 18.4 GB 6.9), and GLM-5.3-Flash too (its expert pool, `--expert-gb`, at least about 6.9 GB; beside an 8 GB app on 32 GB the
-pool gave memory back to that floor at every amount: about 2.4 tokens/s). On a Mac of 64 GB or less the model menu
-offers Qwen4 and says which models run well beside other apps. Inkling 2 Mini holds the whole model and has no
-smaller setting.
+**RAM for Saguaro (1.3.4):** on a Mac whose memory is small next to the model (64 GB or less), the setup asks
+"How much RAM can Saguaro use?" and keeps the rest for your other apps; `--ram-budget-gib N` answers it, a setup again
+keeps the earlier answer, and the dashboard's Settings > Model offers the same amounts (applied at the next load).
+Less than all of it streams the experts from the SSD into what the answer leaves beside the rest of the model, and when
+macOS runs short of memory that part gives some back and takes it again later (`SAGUARO_METAL_PRESSURE`). Measured on
+an M2 Max 32 GB:
+
+- Qwen4-35B-A3B UD-IQ3_XXS (the streamed arena), beside 12 GB of other apps: 8 GB about 19 tokens/s, 12 GB
+  (recommended) 38, 16 GB 46, the whole model (19.3 GB) 55; the first token of a 5.6K prompt about 12 s in each, no
+  swapping.
+- Qwen3.8-Flash-Next (its arena): GSQ-RCO IQ3_S beside an 8 GB app, 12 GB about 8 tokens/s, 16 GB 11, 18.4 GB 12.5;
+  UD-Q4_K_XL with no other app, 13.5 GB about 4.8, 16 GB 6, 18.4 GB 6.9.
+- GLM-5.3-Flash (its expert pool, `--expert-gb`, at least about 6.9 GB): beside an 8 GB app the pool gave memory back
+  to that floor at every amount, about 2.4 tokens/s.
+
+Inkling 2 Mini holds the whole model and has no smaller setting.
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
@@ -126,7 +135,7 @@ the experts streaming from the SSD). If you try it on a Mac, please tell us how 
 
 ```sh
 ./saguaro.sh --backend metal --check            # this Mac: chip, unified memory, Xcode's compiler, CMake
-./saguaro.sh --backend metal --setup            # build maya-metal, download the model, write the config
+./saguaro.sh --backend metal --setup            # pick the model, build its engine, download it, write the config
 ./saguaro.sh                                    # start it: dashboard at http://127.0.0.1:8080
 ```
 
