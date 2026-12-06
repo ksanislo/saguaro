@@ -553,7 +553,7 @@ disagrees, this table wins.
 | Row | QFN (+ Qwen4) | GLM | DeepSeek / ERNIE | MiniMax | Hy4 | Inkling | Ling |
 |---|---|---|---|---|---|---|---|
 | Saves kept across a restart on a stock setup | yes (`--session-dir`) | no: the slot folder is emptied at start unless `SAGUARO_GLM_SLOT_KEEP`, which the setup does not write | yes (the setup writes `SAGUARO_DS4_SLOT_DIR`) | no: the setup writes no `SAGUARO_MM3_SLOT_DIR` | no: the setup writes no `SAGUARO_HY4_SLOT_DIR` | no: the setup writes no `SAGUARO_IK2_SLOT_DIR` | yes |
-| Saves written in the background | yes (a writer thread, delta logs) | partial: opt-in `SAGUARO_GLM_SLOT_FAST` | yes (1.3.4, bl11: `SAGUARO_DS4_SLOT_BG`, on) | yes once saves are on | yes (1.3.4, bl13: up to `SAGUARO_HY4_SLOT_BG_GB`, 8 GB) | yes (1.3.4, bl12: `SAGUARO_IK2_SLOT_BG`, on) | yes (1.3.4, bl14: `SAGUARO_LING_RESTORE_BG`, on) |
+| Saves written in the background | yes (a writer thread, delta logs) | yes (1.3.4, bl3: `SAGUARO_GLM_SLOT_FAST` on by default) | yes (1.3.4, bl11: `SAGUARO_DS4_SLOT_BG`, on) | yes once saves are on | yes (1.3.4, bl13: up to `SAGUARO_HY4_SLOT_BG_GB`, 8 GB) | yes (1.3.4, bl12: `SAGUARO_IK2_SLOT_BG`, on) | yes (1.3.4, bl14: `SAGUARO_LING_RESTORE_BG`, on) |
 | Restore off the serve thread | yes (reader pool) | yes (1.3.4: `include/maya/program/restore.hpp`) | yes (1.3.4: restore.hpp) | yes (1.3.4: restore.hpp) | no | partial (1.3.4: read through restore.hpp, the request waits for it) | no |
 | Several restores at once (F10) | yes (min(4, batch) readers) | no | no | no | no | no | no |
 | Folder cap on real disk use, room before the write, in-use guard | yes (`--session-dir-gib`, default 64; real size re-read before each write; never evicts a conversation in use) | partial: 4 slots / 16 GB of tracked bytes, trimmed after the write; under 8 GB free the save is skipped | partial: 16 GB of tracked files; refuses a save under 8 GB free | partial: 64 GB tracked, trimmed after the write, no free-disk floor | partial: 64 GB tracked, after the write, no floor | partial: 64 GB tracked, trimmed only at start/exit, no in-use guard | partial: a 2 GB cap, room made before the write |
@@ -579,7 +579,7 @@ conversation of up to that size is captured to RAM on the serve thread and writt
 read-back waits the write out; a larger one is still written in line); **Ling** (bl14: `SAGUARO_LING_RESTORE_BG`, on -
 the `.lingrp` restore points). Each engine plans its folder's room on the serve thread before it submits a write
 (`session_cap.hpp`, the writes in flight counted). MiniMax and GLM keep their own paths (MM3 writes in the background
-once saves are on; GLM's `SAGUARO_GLM_SLOT_FAST`).
+once saves are on; GLM's `SAGUARO_GLM_SLOT_FAST`, on by default since 1.3.4).
 
 ### Metal (Mac) builds
 
