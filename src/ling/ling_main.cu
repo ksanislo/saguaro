@@ -25,6 +25,7 @@
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/bg_writer.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -1093,8 +1094,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             max_snaps = std::min<size_t>((size_t) (snap_budget / snap_bytes), 24);
         }
     }
-    std::deque<ling::Model::KdaSnapshot> snaps;
-    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes)
+    // shared_ptr<const ...>: a background write job shares the snapshot it is writing (bl14), so evicting the
+    // cache entry frees the cache's hold only - the snapshot lives until the job's write ends.
+    std::deque<std::shared_ptr<const ling::Model::KdaSnapshot>> snaps;
+    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes on *ptr)
     bool snap_budget_said = false;
     const std::string& rdir = model.opts().restore_dir;
 
@@ -1135,7 +1138,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
-        for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
+        for (auto& ds : disk_snaps) snaps.push_back(std::make_shared<ling::Model::KdaSnapshot>(std::move(ds)));
         const uint64_t cap_b = model.restore_dir_cap_bytes();
         const std::string cap_s = cap_b == ling::sys::kRestoreCapNone ? std::string("0: none written")
                                   : cap_b == 0 ? std::string("auto: the disk decides")
@@ -1146,6 +1149,72 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
 
+    // The background disk writer (bl14): a persisting point's .lingrp write runs on this writer thread's queue
+    // (include/maya/program/bg_writer.hpp, QFN's SessionDir writer's rules), never on the serve thread - the
+    // follow-up request's first token does not wait for the write.  No held-bytes cap: a point over the RAM
+    // budget is written then not kept today (its synchronous write holds it on the stack), and the job holds
+    // the only reference to it until written, exactly as the plan asks; the queue's depth is what the cut
+    // marks' push rate and the write speed decide, as QFN leaves it to the disk.
+    //
+    // ORDER (bl14 step 3), read before touching the restore folder's cap: this writer thread is the ONLY one
+    // running enforce_restore_dir_cap (ling_restore.hpp) while serving - every .lingrp write goes through it,
+    // and the save's cap pass (save_restore_file -> enforce_restore_dir_cap, twice: before and after the
+    // rename) runs there and nowhere else.  The startup disk load above (load_restore_disk ->
+    // load_restore_dir, whose own cap pass is the other enforce_restore_dir_cap caller) ran BEFORE this
+    // writer existed - the two never overlap, and that ordering is what keeps the cap's delete-a-file pass
+    // from racing a write's.  A later lazy-restore task (the Ling refresh's item 3) must claim / serialize
+    // its reads through this same writer, not open a second one.
+    // SAGUARO_LING_RESTORE_BG (bl14): 1 (the default) writes the points on the writer thread; 0 = the
+    // synchronous write as before - the serve thread waits for the .lingrp write (push_snap's fallback).
+    const char* rbg = std::getenv("SAGUARO_LING_RESTORE_BG");
+    const bool restore_bg = rbg == nullptr || std::strcmp(rbg, "0") != 0;
+    std::unique_ptr<maya::program::BgWriter> bgw;
+    if (restore_bg && !rdir.empty()) {
+        maya::program::BgWriter::Options bo;
+        bo.delay_s = 0.0;   // (Ling never claims a queued write back: no reason to hold one on the queue)
+        bo.say = [](const std::string& m) { std::fprintf(stderr, "ling restore: %s\n", m.c_str()); };
+        bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
+        std::fprintf(stderr, "ling restore: disk writes run on the background writer (SAGUARO_LING_RESTORE_BG)\n");
+    }
+    // A submitted write's error text, by the job's key (the snapshot's file hash): the drained Result carries
+    // no text, so the writer's write fn fills the slot it failed on and the serve thread reads it here.
+    std::unordered_map<uint64_t, std::shared_ptr<std::string>> bg_errs;
+    // The drained outcomes (bl14), on the serve thread: a failed write says so with today's message -
+    // "ling restore: skipping save" - and a finished one just gives its error slot back.  A write the exit
+    // dropped or a claim cancelled reports nothing (bg_writer.hpp: cancelled writes are silent).
+    auto bg_drain = [&] {
+        if (bgw == nullptr) return;
+        std::vector<maya::program::BgWriter::Result> rs;
+        bgw->drain_done(rs);
+        for (const auto& r : rs) {
+            bgw->forget(r.key);   // (drained: its "finished ok" mark is not kept for the engine's life)
+            std::string err;
+            auto it = bg_errs.find(r.key);
+            if (it != bg_errs.end()) {
+                err = *it->second;
+                bg_errs.erase(it);
+            }
+            if (r.ok) continue;
+            std::fprintf(stderr, "ling restore: skipping save: %s\n",
+                         err.empty() ? "the background write failed" : err.c_str());
+        }
+    };
+    // Exit (bl14 step 4): every queued write goes out within 45 s and what is left is given up on - the
+    // writer's say notes the drops ("what is on disk is what the last write left").  A fault exit (rc 3)
+    // skips the flush and only drops: the engine is going down anyway.  The destructor then joins the
+    // writer; a write already running ends at its next block - save_restore_file has no blocks, so it
+    // finishes the snapshot it is on (bounded by one write's time) and the join is that short.
+    auto bg_exit = [&](bool fault) {
+        if (bgw == nullptr) return;
+        if (fault) {
+            bgw->drop_queued();
+        } else {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+            if (!bgw->flush_until(deadline, "exit")) bgw->drop_queued();
+        }
+        bg_drain();   // (the writes the flush finished: their failures are said here too)
+    };
+
     // The prefix rule (pics matching too) and the deepest-prefix scan both live in ling_restore.hpp now, unit-
     // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
     // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
@@ -1154,29 +1223,39 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     //  kept there, push_snap(..., false)) written to the restore folder, so a restart continues it; the estimate said
     //  to the server first (include/maya/program/exit_save.hpp), which waits that long instead of its fixed 50 s)
     auto exit_save_snaps = [&]() {
-        if (rdir.empty() || snaps.empty()) return;
-        std::vector<const ling::Model::KdaSnapshot*> todo;
-        uint64_t est = 0;
+        if (rdir.empty() || (snaps.empty() && (bgw == nullptr || bgw->held_bytes() == 0))) return;
+        std::vector<std::shared_ptr<ling::Model::KdaSnapshot>> todo;
+        uint64_t est = bgw != nullptr ? bgw->held_bytes() : 0;   // (bl14: the writes still queued go first)
         for (size_t i = 0; i < snaps.size(); ++i) {
             const auto& sp = snaps[i];
-            if (sp.mla_lat.empty() || sp.tokens.size() < 8) continue;
+            if (sp->mla_lat.empty() || sp->tokens.size() < 8) continue;
             bool extended = false;   // (a longer point of the same conversation stands: that one is its end)
             for (size_t j = 0; j < snaps.size() && !extended; ++j)
-                extended = j != i && snaps[j].tokens.size() > sp.tokens.size() &&
-                           std::equal(sp.tokens.begin(), sp.tokens.end(), snaps[j].tokens.begin());
+                extended = j != i && snaps[j]->tokens.size() > sp->tokens.size() &&
+                           std::equal(sp->tokens.begin(), sp->tokens.end(), snaps[j]->tokens.begin());
             if (extended) continue;
+            const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
+            if (bgw != nullptr && bgw->state(key) != maya::program::BgWriter::State::no &&
+                bgw->state(key) != maya::program::BgWriter::State::yes)
+                continue;   // (bl14: queued or being written by the writer - counted in its held bytes above)
             char fname[64];
-            std::snprintf(fname, sizeof fname, "%016llx.lingrp",
-                          (unsigned long long) ling::sys::restore_snapshot_hash(sp, model.restore_expect().key));
+            std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) key);
             std::error_code ec;
             if (std::filesystem::exists(std::filesystem::path(rdir) / fname, ec)) continue;   // (on disk already)
-            todo.push_back(&sp);
-            est += ling::sys::restore_snapshot_ram_bytes(sp);
+            todo.push_back(sp);
+            est += ling::sys::restore_snapshot_ram_bytes(*sp);
         }
-        if (todo.empty()) return;
+        if (todo.empty() && est == 0) return;
         maya::exit_save::Exit ex("ling restore", est, todo.size());
+        if (bgw != nullptr) {   // (bl14: the queued writes within the estimate's deadline, the rest dropped)
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                      std::chrono::duration<double>(ex.budget()));
+            if (!bgw->flush_until(deadline, "exit")) bgw->drop_queued();
+            bg_drain();
+        }
         size_t n = 0;
-        for (const auto* sp : todo) {
+        for (const auto& sp : todo) {
             if (!ex.time_left()) {
                 ex.skipped();
                 continue;
@@ -1195,20 +1274,50 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          bool persist_disk) {
         if (max_snaps == 0 || toks.size() < 8) return;
         for (const auto& s : snaps) {
-            if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
+            if (s->tokens.size() == toks.size() && s->tokens == toks && s->pics == pics) return;
         }
-        ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty());
+        ling::Model::KdaSnapshot sp_val;
+        model.save_kda_snapshot(sp_val, toks, pics, persist_disk || !rdir.empty());
+        auto sp = std::make_shared<ling::Model::KdaSnapshot>(std::move(sp_val));
+        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(*sp);
         if (persist_disk && !rdir.empty()) {
-            std::string serr;
-            if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
-                std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+            // bl14: the write goes on the writer thread's queue, keyed by the file's own hash - the job shares
+            // sp, so the cache below may evict this entry while the write runs (a snapshot over the RAM budget
+            // is written then not kept, as today: the job then holds the only reference until written).  The
+            // failure message rides the drained Result's key back to the serve thread (bg_drain below); a
+            // refused submit (the held cap) writes synchronously, as before.
+            bool queued = false;
+            if (bgw != nullptr) {
+                const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
+                auto serr = std::make_shared<std::string>();
+                ling::Model* const mp = &model;
+                maya::program::BgWriter::Job job;
+                job.key = key;
+                job.bytes = nb;
+                job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
+                    if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
+                    std::string err;
+                    const maya::exit_save::Timed timed;   // (this run's write rate: the exit save's estimate)
+                    if (!mp->save_restore_disk(*sp, dir, err)) {
+                        *serr = err;
+                        return false;
+                    }
+                    timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
+                    return true;
+                };
+                queued = bgw->submit(std::move(job));
+                if (queued) bg_errs[key] = std::move(serr);
+            }
+            if (!queued) {
+                std::string serr;
+                if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
+                    std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+                }
             }
         }
         // The byte budget over the count: hold the cache within the measured headroom however deep its snapshots
         // go (the oldest give way first; a snapshot bigger than the whole budget is not held in memory at all -
         // it stays on disk where it was just written, and shallower points keep working).
-        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(sp);
         if (snap_budget > 0 && nb > snap_budget) {
             if (!snap_budget_said) {
                 snap_budget_said = true;
@@ -1219,15 +1328,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             return;
         }
         while (snaps.size() >= max_snaps) {
-            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(*snaps.front());
             snaps.pop_front();
         }
         while (snap_budget > 0 && !snaps.empty() && snap_ram + nb > snap_budget) {
-            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(*snaps.front());
             snaps.pop_front();
         }
         snap_ram += nb;
-        snaps.push_back(std::move(sp));
+        snaps.push_back(sp);
     };
 
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>) ------------------------------
@@ -1379,14 +1488,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 try {
                     beat("restore");
                     model.conv_bind(a.conv);           // (the restore writes the BOUND conversation's rows)
-                    model.restore_kda_snapshot(snaps[(size_t) keep_si]);
-                    cv.tokens = snaps[(size_t) keep_si].tokens;
-                    cv.pics = snaps[(size_t) keep_si].pics;
+                    model.restore_kda_snapshot(*snaps[(size_t) keep_si]);
+                    cv.tokens = snaps[(size_t) keep_si]->tokens;
+                    cv.pics = snaps[(size_t) keep_si]->pics;
                     kept = true;
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "ling pause: request %lld: the restore point at %zu tokens did not "
                                          "restore (%s); the read goes back\n", a.r.rid,
-                                 snaps[(size_t) keep_si].tokens.size(), e.what());
+                                 snaps[(size_t) keep_si]->tokens.size(), e.what());
                 }
             }
             if (!kept) {
@@ -1767,7 +1876,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (best_snap >= 0) {
                     beat("restore");
                     try {
-                        model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                        model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                     } catch (const ling::GpuFaultError& e) {
                         std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, e.what(),
                                     a.r.rid, a.r.ids.size());
@@ -1785,9 +1894,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         release_conv(a);
                         return 0;
                     }
-                    a.reused = snaps[(size_t) best_snap].tokens.size();
-                    cv.tokens = snaps[(size_t) best_snap].tokens;
-                    cv.pics = snaps[(size_t) best_snap].pics;
+                    a.reused = snaps[(size_t) best_snap]->tokens.size();
+                    cv.tokens = snaps[(size_t) best_snap]->tokens;
+                    cv.pics = snaps[(size_t) best_snap]->pics;
                 } else {
                     model.reset();
                     a.reused = 0;
@@ -1948,6 +2057,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         int rc = 0;
         std::string mline;
         while (!g_sig_quit.load()) {
+            bg_drain();   // (bl14: the finished background writes' outcomes, said on the serve thread)
             size_t guard = 0;
             std::string l;
             while (guard++ < 64 && in.next_now(l)) {   // (a queued STOP / PAUSE / GEN outranks another turn)
@@ -2002,6 +2112,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         g_wd_busy.store(false);
         exit_save_snaps();
+        bg_exit(rc != 0);   // (bl14 step 4: the multi QUIT / bare STOP's end - flush the queued writes, note the drops)
         return rc;
     }
 
@@ -2011,6 +2122,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::string line;
 
     while (!g_sig_quit.load() && in.next(line)) {
+        bg_drain();   // (bl14: the finished background writes' outcomes, said on the serve thread)
         if (line == "QUIT") break;
         if (line == "VLEND") {
             size_t mib = 0;
@@ -2102,11 +2214,12 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 // reservation cannot back) end the request here, not the serve loop: same ERR + DONE cancel
                 // and recovery the prefill's catch below gives, or the engine would die on a refused snapshot
                 try {
-                    model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                    model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                 } catch (const ling::GpuFaultError& e) {
                     std::printf("ERR %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(), r.ids.size());
                     std::fflush(stdout);
                     g_wd_busy.store(false);
+                    bg_exit(true);   // (bl14 review N1: this fault exit drops the queued writes too, bounded)
                     return 3;
                 } catch (const std::exception& e) {
                     std::printf("ERR restore failed: %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(),
@@ -2118,7 +2231,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     g_wd_busy.store(false);
                     continue;
                 }
-                reused = snaps[(size_t) best_snap].tokens.size();
+                reused = snaps[(size_t) best_snap]->tokens.size();
             } else {
                 model.reset();
                 reused = 0;
@@ -2241,6 +2354,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         if (fatal_gpu) {
             g_wd_busy.store(false);
+            bg_exit(true);   // (bl14 step 4: a fault exit drops the queued writes, noting them)
             return 3;
         }
         const double t1 = now_ms();
@@ -2257,7 +2371,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             bool kept = false;
             if (keep_si >= 0) {
                 try {
-                    const ling::Model::KdaSnapshot& sp = snaps[(size_t) keep_si];
+                    const ling::Model::KdaSnapshot& sp = *snaps[(size_t) keep_si];
                     beat("restore");
                     model.restore_kda_snapshot(sp);
                     live_tokens = sp.tokens;
@@ -2267,7 +2381,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     // (the same request-only rule as the prefill's catch: a snapshot that will not restore says so
                     // and the read goes back clean - the serve loop stands, as it did before the keep existed)
                     std::fprintf(stderr, "ling pause: the restore point at %zu tokens did not restore (%s); "
-                                         "the read goes back\n", snaps[(size_t) keep_si].tokens.size(), e.what());
+                                         "the read goes back\n", snaps[(size_t) keep_si]->tokens.size(), e.what());
                 }
             }
             if (!kept) {
@@ -2522,6 +2636,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         e.what(), produced, r.ids.size(), prompt_ms, now_ms() - t1, d_acc, d_off, reused);
             std::fflush(stdout);
             g_wd_busy.store(false);
+            bg_exit(true);   // (bl14 step 4: a fault exit drops the queued writes, noting them)
             return 3;
         } catch (const ling::RouteError& e) {
             std::printf("ERR route error: %s\nDONE %d %zu %.1f %.1f cancel %llu %llu %zu 0 0\n",
@@ -2565,6 +2680,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         g_wd_busy.store(false);
     }
     exit_save_snaps();
+    bg_exit(false);   // (bl14 step 4: the solo loop's end - flush the queued writes, note the drops)
     return 0;
 }
 

@@ -13,6 +13,7 @@
 #include <fstream>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <string>
 #include <utility>
 #include <vector>
@@ -728,12 +729,15 @@ inline bool pics_match_prefix(const std::vector<std::pair<int64_t, uint64_t>>& a
 // The index of the deepest restore point that is a strict prefix of `ids` (pictures matching too), or -1: the
 // normal reuse rule and a cut read's keep point alike.  Equal-length matches resolve to the LAST (newest) entry:
 // a later push of the same prefix is the fresher state to stand at (deepest wins, newest wins the tie).
-inline int deepest_prefix_snap(const std::deque<RestoreSnapshotData>& snaps, const std::vector<int>& ids,
+// The serve loop's cache holds shared_ptr<const RestoreSnapshotData> (bl14): a background write job shares the
+// snapshot it writes, so evicting the cache entry must not free it mid-write.
+inline int deepest_prefix_snap(const std::deque<std::shared_ptr<const RestoreSnapshotData>>& snaps,
+                               const std::vector<int>& ids,
                                const std::vector<std::pair<int64_t, uint64_t>>& pics) {
     int best = -1;
     size_t best_len = 0;
     for (int si = 0; si < (int) snaps.size(); ++si) {
-        const auto& sp = snaps[(size_t) si];
+        const auto& sp = *snaps[(size_t) si];
         if (sp.tokens.size() < best_len || sp.tokens.size() >= ids.size()) continue;
         if (std::equal(sp.tokens.begin(), sp.tokens.end(), ids.begin()) &&
             pics_match_prefix(sp.pics, pics, sp.tokens.size())) {
