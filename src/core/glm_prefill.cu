@@ -2495,6 +2495,25 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         return v;
     };
 
+    // whether layer il's plan may give experts to the CPU (SAGUARO_GLM_PREFILL_CPU=0: never)
+    static const bool pf_cpu = [] {
+        const char* v = getenv("SAGUARO_GLM_PREFILL_CPU");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // the start-up timing's gate: the CPU lane takes prompt experts only when PCIe moves one more than this many times
+    // slower than the lane computes it (SAGUARO_GLM_PREFILL_CPU_GATE, default 2; the per-expert plan below still
+    // balances both lanes, so a lower gate only lets it try: one RTX 5070 on PCIe 4.0 x16 beside an EPYC 7302,
+    // 0.357 vs 0.252 ms, Maya-S24 2K / 8K-token prompts 309 / 323 -> 404 / 428 tok/s at 0)
+    static const double pf_cpu_gate = [] {
+        const char* v = getenv("SAGUARO_GLM_PREFILL_CPU_GATE");
+        return v != nullptr ? std::atof(v) : 2.0;
+    }();
+    const bool pf_cpu_dev = prompt_cpu_dev_ok(dev_);   // SAGUARO_GLM_PREFILL_CPU_DEVS
+    const auto cpu_lane = [&](int il) {
+        return pf_cpu && pf_cpu_dev && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
+               (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
+    };
+
     // ---- PRESTAGING: layer il's predicted experts -> pbuf on the copy stream, behind what it carries (the layer
     //      before's staged groups) and once the layer before has read pbuf (ev_pfree)
     const auto next_moe = [&](int il) {
@@ -2544,7 +2563,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         const int cap = std::min(S->NP, (int) std::min<size_t>(S->pbuf_bytes / P.stride,
                                                                 S->ev_pdone.size() * PrefillState::kPreEv));
         const double rate = S->pre_rate[Ly.recr ? 0 : 1];
-        const int want = !adapt || rate <= 0.0 ? cap : std::max(std::min(cap, 16), std::min(cap, (int) std::lround(rate * T)));
+        int want = !adapt || rate <= 0.0 ? cap : std::max(std::min(cap, 16), std::min(cap, (int) std::lround(rate * T)));
+        // SAGUARO_GLM_PRESTAGE_PROP=1 (upstream #1493): a single-GPU run with the CPU lane active scales the buffer
+        // down proportionally when a chunk T is smaller than min(S->T, 12288) (down to a floor of 24), so a short
+        // chunk's prestage burst does not idle the CPU lane; an explicit SAGUARO_GLM_PRESTAGE keeps its whole buffer
+        // every chunk (as before).  Can shift the resident/CPU split and greedy tokens.
+        static const bool ring_set = getenv("SAGUARO_GLM_PRESTAGE") != nullptr;
+        static const bool prestage_prop = [] {
+            const char* v = getenv("SAGUARO_GLM_PRESTAGE_PROP");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        if (!adapt && !ring_set && prestage_prop && S->T > T && cpu_lane(il))
+            want = std::min(want, std::max(std::min(cap, 24), (int) ((int64_t) cap * T / std::min<int64_t>(S->T, 12288))));
         const int n = (int) std::min<size_t>((size_t) want, cand.size());
         if (n == 0) return;
         std::partial_sort(cand.begin(), cand.begin() + n, cand.end(),
@@ -2567,24 +2597,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         S->pre_issued += (uint64_t) n;
     };
 
-    // whether layer il's plan may give experts to the CPU (SAGUARO_GLM_PREFILL_CPU=0: never)
-    static const bool pf_cpu = [] {
-        const char* v = getenv("SAGUARO_GLM_PREFILL_CPU");
-        return v == nullptr || std::atoi(v) != 0;
-    }();
-    // the start-up timing's gate: the CPU lane takes prompt experts only when PCIe moves one more than this many times
-    // slower than the lane computes it (SAGUARO_GLM_PREFILL_CPU_GATE, default 2; the per-expert plan below still
-    // balances both lanes, so a lower gate only lets it try: one RTX 5070 on PCIe 4.0 x16 beside an EPYC 7302,
-    // 0.357 vs 0.252 ms, Maya-S24 2K / 8K-token prompts 309 / 323 -> 404 / 428 tok/s at 0)
-    static const double pf_cpu_gate = [] {
-        const char* v = getenv("SAGUARO_GLM_PREFILL_CPU_GATE");
-        return v != nullptr ? std::atof(v) : 2.0;
-    }();
-    const bool pf_cpu_dev = prompt_cpu_dev_ok(dev_);   // SAGUARO_GLM_PREFILL_CPU_DEVS
-    const auto cpu_lane = [&](int il) {
-        return pf_cpu && pf_cpu_dev && F->cpu_pool && F->cpu_c_ms > 0.0 && F->cpu_p_ms > pf_cpu_gate * F->cpu_c_ms &&
-               (size_t) il < F->cpu_fmt.size() && F->cpu_fmt[(size_t) il].n_ff > 0;
-    };
     // the CPU lane's stream (x down, the rows' tokens down) and its pinned buffers
     const auto cpu_bufs = [&](int cpu_nrows) {
         bool ok = true;
@@ -3180,11 +3192,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // weights + SAGUARO_GLM_PREFILL_CPU_ROW_MS a row, times the learned balance kappa) stays under the PCIe time of
         // what is left.  Their rows go last in the sorted order; their outputs are uploaded into OUTP before the
         // combine.  SAGUARO_GLM_PREFILL_CPU=0: off.
+        static const char* base_env = getenv("SAGUARO_GLM_PREFILL_CPU_BASE");
+        const double cpu_base = base_env != nullptr ? std::atof(base_env) : 2.0;
         std::vector<Staged> cpu_set;
         {
             static const char* row_env = getenv("SAGUARO_GLM_PREFILL_CPU_ROW_MS");
             // the planning cost of a row: the env's, else learned from the layers before (their host time less an
-            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms)
+            // expert's weights each, over their rows; one 3090 beside 2x Xeon 6152: ~0.056 ms; EXL3 K4 Xeon
+            // w7-3465X ~0.016 ms/row)
             const double row_ms = row_env != nullptr ? std::atof(row_env) : S->row_ms;
             if (cpu_lane(il)) {
                 std::vector<size_t> ram_i;
@@ -3219,8 +3234,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 int cpu_rows_taken = 0;
                 for (size_t i : ram_i) {
                     // (an expert's fixed cost is about twice the lane's one-token expert: its weights, and the
-                    // multi-row kernel's unpacking of every row)
-                    const double c = S->kappa * (2.0 * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
+                    // multi-row kernel's unpacking of every row - SAGUARO_GLM_PREFILL_CPU_BASE scales it; EXL3
+                    // processes rows concurrently from trellis weights in 1.0x single-expert fixed overhead)
+                    const double c = S->kappa * (cpu_base * F->cpu_c_ms + row_ms * S->h_counts[staged[i].e]);
                     if (t_cpu + c > t_pcie - p_ms) break;
                     if (cpu_rows_taken + S->h_counts[staged[i].e] > cpu_cap) break;
                     cpu_rows_taken += S->h_counts[staged[i].e];
@@ -4089,7 +4105,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             }
             if (cpu_nrows >= 64)   // (a layer with a few rows says little about the per-row cost)
                 S->row_ms = 0.5 * S->row_ms +
-                            0.5 * std::max(0.005, (dt - 2.0 * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
+                            0.5 * std::max(0.005, (dt - cpu_base * (double) ncx * F->cpu_c_ms) / (double) cpu_nrows);
             // the balance: when the copy stream's staged copies ended against when the host's experts did, both from
             // the plan's start (prestage copies it still owed and x's way down included)
             if (n_staged_pcie > 0) {
