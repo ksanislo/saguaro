@@ -1297,7 +1297,7 @@ QFN_RAM_HELD_GIB = 4.0
 QFN_RAM_TIER_FLOOR_GIB = 8.0                       # (qfn_fit's least tier)
 QFN_RAM_TIER_FLOOR_GIB_SMALL = 4.0                 # (a 16 GB PC's extra, slower line: Ken 12-06)
 QFN_SMALL_RAM_GIB = 16.5
-QFN_SMALL_SLOWER = " - slower"
+QFN_SMALL_SLOWER = " - slower: measured 0-25% on a fast SSD, more on a slow one"
 
 
 def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: dict):
@@ -2933,7 +2933,8 @@ def choose_family(a, prev: dict) -> str:
                                      if any(map(mm3_gguf_published, ("gguf-xs", "gguf-s"))) else "") + "."),
             (QFN_SHOWN, (f"recommended for this PC ({Q.QFN_QUANTS[qfn_q]})" if qfn_q else None)
              if fit == "qfn" else "new", qfn_about()),
-            (QWEN4_SHOWN, "new" if Q4F.released() else "not released yet", qwen4_about()),
+            (QWEN4_SHOWN, "recommended for this PC" if fit == "qwen4" else "new" if Q4F.released() else "not released yet",
+             qwen4_about()),
             (HY4_SHOWN, "recommended for this PC" if fit == "hy4" else "new", hy4_about(here)),
             (LING_SHOWN, "new", ling_about()),
             (IK2_SHOWN, "recommended for this PC" if fit == "ik2" else "new", ik2_about()),

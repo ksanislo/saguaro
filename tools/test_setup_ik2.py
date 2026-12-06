@@ -380,6 +380,11 @@ class Picker(unittest.TestCase):
         for part in ("one or two", "16 GB", "8 GB", "AMD", "40 tok/s", "51 tok/s", "Apache 2.0"):
             self.assertIn(part, about)
 
+    def test_qwen4_row_recommended_on_a_small_pc(self):
+        fam, got = self.rows([t4(0)], ram=32.0)
+        self.assertEqual(fam, "qwen4")
+        self.assertEqual(got["rows"][maya.FAMILIES.index("qwen4")][1], "recommended for this PC")
+
     def test_four_t4s_get_hy4_and_a_setup_before_wins(self):
         fam, got = self.rows([t4(i) for i in range(4)])
         self.assertEqual(fam, "hy4")
