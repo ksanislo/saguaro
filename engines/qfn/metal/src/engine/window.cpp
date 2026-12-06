@@ -1569,6 +1569,7 @@ bool Window::stream_arena(std::string& err) {
                      budget / gb, st_->shrink_to() / gb);
         budget = (double) st_->shrink_to();
     }
+    err.clear();   // (a retry that took a smaller arena: the try before's message is not this load's error)
     if (pg_on && !prompt_gemm_init(err)) return false;
     {   // what the process really holds now, against the plan and the cap (a number that disagrees is a bug in the count)
         const ProcMem pm1 = proc_mem();

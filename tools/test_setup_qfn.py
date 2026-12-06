@@ -2904,6 +2904,11 @@ class MacRamBudget(MacContextG13):
         self.assertAlmostEqual(cfg["installer"]["ram_budget_menu"]["top"], top, places=6)
         self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], str(maya.qfn_metal_arena_gb("gsq-iq3_s", 32.0)))
 
+    def test_the_lines_are_each_quants_own(self):
+        held = maya.QFN_METAL_HELD_GB["ud-q4_k_xl"] / 1.073741824
+        self.assertIn("about 6 tokens/s", maya.qfn_metal_speed("ud-q4_k_xl", 16 - held, False))   # (UD-Q4: measured)
+        self.assertIn("about 11 tokens/s", maya.qfn_metal_speed("gsq-iq3_s", 9.5, False))
+
     def test_a_big_mac_not_asked(self):
         with tempfile.TemporaryDirectory() as t:
             cfg = self.setup(Path(t), _mem=(192.0, 180.0))

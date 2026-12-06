@@ -86,7 +86,7 @@ from the SSD into an arena of what the answer leaves beside the dense weights. O
 token of a 5.6K prompt about 12 s in each, no swapping. `--ram-budget-gib N` answers it; an update keeps the earlier
 answer. When macOS runs short of memory the arena gives some back and takes it again later (`SAGUARO_METAL_PRESSURE`).
 Qwen3.8-Flash-Next asks the same (its arena; IQ3_S beside an 8 GB app: 12 GB about 8 tokens/s, 16 GB 11, 18.4 GB
-12.5), and GLM-5.3-Flash too (its expert pool, `--expert-gb`, at least about 6.9 GB; beside an 8 GB app on 32 GB the
+12.5; UD-Q4_K_XL with no other app: 13.5 GB about 4.8, 16 GB 6, 18.4 GB 6.9), and GLM-5.3-Flash too (its expert pool, `--expert-gb`, at least about 6.9 GB; beside an 8 GB app on 32 GB the
 pool gave memory back to that floor at every amount: about 2.4 tokens/s). On a Mac of 64 GB or less the model menu
 offers Qwen4 and says which models run well beside other apps. Inkling 2 Mini holds the whole model and has no
 smaller setting.

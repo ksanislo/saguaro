@@ -11466,17 +11466,19 @@ def qfn_metal_streams(quant: str, ram_gb: float) -> bool:
     return QFN_METAL_GPU_FILE_GB[quant] + QFN_METAL_OVERHEAD_GB > ram_gb * QFN_METAL_SHARE
 
 
-# The RAM question's lines for Qwen3.8-Flash-Next on a Mac: (arena GiB, decode tok/s) measured on an M2 Max 32 GB, GSQ-RCO
-# IQ3_S at 32K beside an 8 GB app (12 / 16 / 18.4 GB budgets), between the points; a Mac that holds it all: not measured
-QFN_METAL_SPEED = ((5.5, 8.0), (9.5, 11.0), (11.9, 12.5))
+# The RAM question's lines for Qwen3.8-Flash-Next on a Mac: (arena GiB, decode tok/s) measured on an M2 Max 32 GB at 32K,
+# between the points - GSQ-RCO IQ3_S beside an 8 GB app (12 / 16 / 18.4 GB budgets), UD-Q4_K_XL with no other app
+# (13.5 / 16 / 18.4 GB); a Mac that holds it all: not measured
+QFN_METAL_SPEED = {"gsq-iq3_s": ((5.5, 8.0), (9.5, 11.0), (11.9, 12.5)),
+                   "ud-q4_k_xl": ((3.7, 4.8), (6.2, 6.0), (8.7, 6.9))}
 QFN_METAL_ARENA_FLOOR_GB = 4.0                     # (as qfn_metal_arena_gb: under it the engine sizes its own)
 
 
-def qfn_metal_speed(arena_gib: float, resident: bool) -> str:
+def qfn_metal_speed(quant: str, arena_gib: float, resident: bool) -> str:
     """The RAM menu's words for a Flash-Next Mac budget: the measured speed at that arena, or resident."""
     if resident:
         return "the whole model in memory"
-    pts = QFN_METAL_SPEED
+    pts = QFN_METAL_SPEED[quant]
     x = min(max(arena_gib, pts[0][0]), pts[-1][0])
     for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
         if x <= x1:
@@ -11490,7 +11492,7 @@ def qfn_metal_budget(a, quant: str, ram: float, stream: bool, old: dict):
     top = held + (qfn_metal_arena_gb(quant, ram) or QFN_METAL_ARENA_FLOOR_GB) / 1.073741824 if stream else \
         (QFN_METAL_GPU_FILE_GB[quant] + QFN_METAL_OVERHEAD_GB) / 1.073741824
     floor = held + QFN_METAL_ARENA_FLOOR_GB / 1.073741824
-    speed = lambda g: qfn_metal_speed(g - held, g >= top - 0.05 and not stream)   # noqa: E731
+    speed = lambda g: qfn_metal_speed(quant, g - held, g >= top - 0.05 and not stream)   # noqa: E731
     budget = ram_budget_step(a, ram, floor, top, speed, Q.QFN_QUANTS[quant], old)
     menu = RB.menu(ram, floor, top, speed, {"kind": "metal_arena", "held": round(held, 2), "learn": False},
                    resident_top=not stream) if RB.asked(ram, top) or budget is not None else None
