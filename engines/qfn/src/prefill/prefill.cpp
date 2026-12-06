@@ -1747,6 +1747,16 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
               std::to_string(o.failed_bytes >> 20) + " MiB)";
         return false;
     }
+    {   // stall-132: the BF16 products' activation conversion buffer at its largest now, while no verify window exists:
+        // grown later by a larger chunk it was freed and re-allocated on the read's thread, and that cudaFree waited
+        // for a doorbell window spinning on this card while holding the driver's lock (the 12-05 batched-read stalls)
+        const int64_t k_max = std::max<int64_t>({(int64_t) g.hc * g.n_embd, (int64_t) g.n_embd, (int64_t) LR});
+        if (!m.gemm.reserve_bf16_x((int64_t) T, k_max)) {
+            (void) cudaGetLastError();
+            std::fprintf(stderr, "saguaro prefill: the BF16 conversion buffer for %lld-token chunks could not be taken "
+                                 "now (it grows at first use)\n", (long long) T);
+        }
+    }
     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }
     return true;
 }

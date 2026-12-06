@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <vector>
 
 namespace strata::prefill {
 
@@ -74,6 +75,14 @@ public:
     /// Caller-owned buffers only: the scratch and workspace moved (the prompt path laid its buffers out again).
     void rebind(uint16_t* scratch, int64_t scratch_elems, void* workspace, size_t ws_bytes);
 
+    /// stall-132: the BF16 path's activation conversion buffer at its largest for chunks of up to T rows (K <= k_max),
+    /// taken at a quiet point so no chunk grows it beside a verify window (a grow there used to cudaFree, which waits for
+    /// the whole device).  false: no VRAM for it now (it grows at first use).  Frees what grow() retired.
+    bool reserve_bf16_x(int64_t T, int64_t k_max);
+    /// Frees the buffers a grow retired (a cudaFree: call only where no window can be in flight on this device).
+    void release_retired();
+    size_t retired_count() const { return retired_.size(); }
+
     uint16_t* scratch() const { return scratch_; }
     int64_t scratch_elems() const { return scratch_elems_; }
     void* stream() const { return stream_; }
@@ -113,6 +122,7 @@ private:
     const uint16_t* unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t ldx);
     uint16_t* unpadded_x_ = nullptr;
     int64_t unpadded_x_elems_ = 0;
+    std::vector<void*> retired_;   // grown-out-of buffers, freed at a quiet point (stall-132)
     void* mmq_ctx_ = nullptr;
     void* mmq_buf_ = nullptr;
     bool mmq_failed_ = false;
