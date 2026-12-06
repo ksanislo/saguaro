@@ -20731,7 +20731,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const bool kept = !sl.active && !sl.reading && !sl.partial && sl.cached && (int) b != admit_slot &&
                                   !adm_queued[b] && !adm_paused[b] && adm_reading != (int) b && adm_stop_of[b] == nullptr;
                 const bool cont = eidle_seen[b].see(now, kept, sl.t0, sl.ids.size());
-                const double idle_s = cont ? std::chrono::duration<double>(now - eidle_seen[b].since).count() : 0.0;
+                if (!cont) continue;   // (the first tick of a kept stretch: not idle yet - a 0 s bar would park at once)
+                const double idle_s = std::chrono::duration<double>(now - eidle_seen[b].since).count();
                 bool big = false;
                 for (const auto& v : bslot_ss) big = big || v[b]->slot_cells > 1;
                 if (!big) continue;
