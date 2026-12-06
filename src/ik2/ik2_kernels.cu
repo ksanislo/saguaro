@@ -8600,13 +8600,19 @@ int block_values(int type) {
     if (strata_fmt::block_values(type)) return strata_fmt::block_values(type);
     return type == kNVFP4 || type == kQ2_0 ? 64
          : type == kQ5_0 || type == kQ8_0 || type == kIQ4_NL || type == kMXFP4 ? 32
-         : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ3_XXS || type == kIQ4_XS ? 256 : 0;
+         : type == kQ4_K || type == kQ5_K || type == kQ6_K || type == kIQ2_XXS || type == kIQ2_XS ||
+                  type == kIQ3_XXS || type == kIQ3_S || type == kIQ2_S || type == kIQ4_XS || type == kIQ1_S ||
+                  type == kIQ1_M
+             ? 256
+         : 0;
 }
 size_t block_bytes(int type) {
     if (strata_fmt::block_values(type)) return strata_fmt::block_bytes(type);
     return type == kNVFP4 ? 36 : type == kQ5_0 ? 22 : type == kQ8_0 ? 34 : type == kIQ4_NL ? 18
          : type == kQ4_K ? 144 : type == kQ5_K ? 176 : type == kQ6_K ? 210
-         : type == kIQ3_XXS ? 98 : type == kIQ4_XS ? 136
+         : type == kIQ2_XXS ? 66 : type == kIQ2_XS ? 74
+         : type == kIQ3_XXS ? 98 : type == kIQ3_S ? 110 : type == kIQ2_S ? 82 : type == kIQ4_XS ? 136
+         : type == kIQ1_S ? 50 : type == kIQ1_M ? 56
          : type == kQ2_0 ? 18 : type == kMXFP4 ? 17 : 0;
 }
 
