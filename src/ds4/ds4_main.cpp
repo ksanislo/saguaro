@@ -1108,12 +1108,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (bl11: a writing slot's copy still counts - the writer holds it until its result is drained)
     const auto slot_publish = [&]() { m.set_parked_bytes(slot_table.ram_bytes()); };
     const auto slot_drop = [&](size_t i) {
+        // (bl11: a dropped conversation is never written - a writing slot's key is claimed first (a queued write
+        //  is dropped, a running one stops at its next block and is waited for); a file its write had already
+        //  finished ok is the folder's no longer: it goes with the slot)
+        std::string gone;
+        if (slot_table.slots()[i].state == maya::ds4::SlotState::writing && slot_bgw != nullptr &&
+            slot_bgw->claim(slot_table.slots()[i].wkey))
+            gone = slot_table.slots()[i].wpath;
         if (slot_table.slots()[i].data)   // a RAM slot: its buffer simply dies
             slot_table.slots()[i].data.reset();
         else {
             std::error_code ec;
             std::filesystem::remove(slot_table.slots()[i].path, ec);
             std::filesystem::remove(meta_of(slot_table.slots()[i].path), ec);
+        }
+        if (!gone.empty()) {
+            std::error_code ec;
+            std::filesystem::remove(gone, ec);
+            std::filesystem::remove(meta_of(gone), ec);
         }
         slot_table.drop(i);
         slot_publish();
@@ -1370,13 +1382,20 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (best == SIZE_MAX) return 0;
         const size_t whole_len = slot_table.slots()[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ram = slot_table.slots()[best].data != nullptr;
+        // (bl11: a writing slot is taken back from its RAM copy.  Its key is claimed at the END of this take -
+        //  past every use of `best`, because the commit's slot_trim can drop other slots and shift the indices:
+        //  a queued write is dropped, a running one stops at its next block and is waited for; a file the write
+        //  had already finished ok commits the slot, a stopped or failed one leaves the slot in RAM as it was,
+        //  its copy still held)
+        auto data = slot_table.slots()[best].data;
+        const bool writing = slot_table.slots()[best].state == maya::ds4::SlotState::writing;
+        const uint64_t wkey = slot_table.slots()[best].wkey;
+        const std::string wpath = slot_table.slots()[best].wpath;
+        const bool ram = data != nullptr;
         std::string e;
         bool back = false;
         std::vector<maya::ds4::PicMark> marks;
-        if (ram)
-            back = m.slot_load(slot_table.slots()[best].data->data(), slot_table.slots()[best].data->size(),
-                               (int64_t) whole_len, e, &marks);
+        if (ram) back = m.slot_load(data->data(), data->size(), (int64_t) whole_len, e, &marks);
         else {
             std::ifstream f(slot_table.slots()[best].path, std::ios::binary);
             std::vector<uint8_t> file;
@@ -1395,13 +1414,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
                  ") - reading its prompt again");
-            slot_drop(best);
+            slot_drop(best);   // (a writing slot's key is claimed there: the one that failed to come back is not written)
             return 0;
         }
         if (len < whole_len && !(m.restore((int64_t) len) && (size_t) m.pos() == len)) {
             note("going back to token " + std::to_string(len) + " of a kept conversation failed - reading its prompt again");
             m.reset();
-            return 0;
+            return 0;   // (the slot stays as it was - a writing one keeps its write in flight)
         }
         {   // the pictures the state holds now (the ones past `len` went with the tokens the restore dropped)
             std::vector<Pic> hp;
@@ -1415,6 +1434,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (!ram) {   // its age counts from its last use (a file slot's only)
             std::error_code ec;
             fs::last_write_time(meta_of(slot_table.slots()[best].path), fs::file_time_type::clock::now(), ec);
+        }
+        if (writing && slot_bgw != nullptr) {   // (bl11: resolve the write in flight now, past every `best` use)
+            if (slot_bgw->claim(wkey))
+                slot_commit(best, wpath);
+            else
+                slot_table.to_ram(best);
         }
         char msg[256];
         std::string part;
