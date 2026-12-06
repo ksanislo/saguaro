@@ -56,6 +56,18 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   measures it. A card behind a narrow slot wants a different CPU-lane count from its neighbour: GLM's
   `SAGUARO_GLM_CPU_LANE0` / `SAGUARO_GLM_CPU_LANE1` (an RTX 4070 Ti SUPER on PCIe 3.0 x4 beside an RTX 5070 Ti on
   4.0 x16: 6 / 2 threads beat the default 4 / 4, [SETTINGS.md](SETTINGS.md)).
+- **Measuring a switch on a split: `tools/card_tests/p40_sweep.sh` takes the split's own config.** Point `CFG=` at
+  the layer-split config and the sweep measures the **split** as one unit, not each card: every card the config's
+  `gpu` names is checked sm_6x (a P40 / P100; `ALLOW_OTHER_GPU=1` for another 6.x box), every run samples **every**
+  card's clocks / power / throttle state and a pair counts only when each card of both runs shares its state, and the
+  result is one table for the config. Each arm sets its switch **explicitly** - the off arm the switch's documented
+  off value, never unset (on Pascal the `SAGUARO_SM61_DEFAULTS` table turns `SAGUARO_PATTN_SM60` **on**, so an unset
+  off arm would run "on") - and a spec whose off arm would not change the engine's default is refused (`SAGUARO_GDN_CHUNK=1`:
+  the wmma path *is* the default). The config's model picks the switch list (Qwen4 -> the Qwen4 list, which adds the
+  Pascal Q8 rows `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` and the prompt MMQ path `SAGUARO_MMQ_DIRECT`; otherwise the
+  Flash-Next list); `SWITCHES=` / `--only` still override. `--prefill-pipe` is left to the config (the split's engine
+  arg, not a switch), and `--dry-run` prints the plan - switches, runs, wall time, the cards - without starting a
+  server or touching a card.
 - This subsection was measured on our 4x Tesla T4, and on a 2x Tesla P40 box (issue #4: Qwen4-35B-A3B Q8_0, layer
   split at 22, 55.0 tok/s with drafting, 656-708 tok/s reading - [BENCHMARKS.md](BENCHMARKS.md)). On other cards treat it
   as "try and `--bench`", and send a `--report` back.
@@ -129,9 +141,12 @@ limit sits on a single card:
   `SAGUARO_SM75_PERF`, `SAGUARO_SM75_STACK`, `SAGUARO_KQL`, `SAGUARO_SM75_Q8G`, `SAGUARO_GDN_KEYHEAD`,
   `SAGUARO_ARGMAX_ROWS_SM70` on a 7.5 card, `SAGUARO_SM70_TABLE` on a 7.0 card. They give bitwise the same
   tokens; leave them alone (`0` only for an A/B).
-- **Pascal (P40 / P100, sm_60/61): opt-in until a P40 measures it.** `SAGUARO_SM61_DEFAULTS`' table is empty; the
-  setup writes `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` (the packed Pascal kernels) for all-sm_6x PCs - that is
-  why a P40 config's `"env"` carries them. Our P40 figures are from **one** P40 (Ryzen 5 3600): 17.8 tok/s
+- **Pascal (P40 / P100, sm_60/61): opt-in until a P40 measures it.** `SAGUARO_SM61_DEFAULTS`' table now holds one
+  measured member, `SAGUARO_PATTN_SM60` (ON by default on an sm_61 card since 1.3.2, the issue #4 2x P40's Qwen4
+  Q8_0; `SAGUARO_SM61_DEFAULTS=0` turns the whole table off); the rest stay opt-in until
+  `tools/card_tests/p40_sweep.sh` measures them. The setup writes `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` (the
+  packed Pascal kernels) for all-sm_6x PCs - that is why a P40 config's `"env"` carries them. Our P40 figures are
+  from **one** P40 (Ryzen 5 3600): 17.8 tok/s
   GSQ-RCO IQ3_S ([BENCHMARKS.md](BENCHMARKS.md)); the 2x P40 30.8 / 18.1 tok/s row is a user's report (#1, 2x Xeon
   E5-2697 v2).
 - **Power caps cost little on these cards**: #1's 2x P40 at a 125 W cap kept its decode speed (30.8 tok/s, the
