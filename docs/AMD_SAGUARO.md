@@ -342,6 +342,13 @@ Without the RAM store (the experts read through the page cache) the same PC deco
 T4 build the logits differ as little as the T4 build differs from itself run to run (KL 0.013-0.025 against a T4 floor
 of 0.009-0.020), and the top-1 accuracy and log-likelihood on the prompts' own next tokens are the same.
 
+Elastic conversation KV now runs on AMD as well (PLAN-bl22-ds4-elastic-hip): `saguaro-ds4` backs each conversation's
+compressed KV and index keys from a pool made at load (`DS4_ELASTIC_BUDGET_MB`, 256 MiB a card) on ROCm's own virtual
+memory API - `hipMemAddressReserve` / `hipMemCreate` / `hipMemMap` / `hipMemSetAccess`, in the shapes hy4's, ling's,
+GLM's and ik2's growing caches use - and a card's expert tail grows the pool for a prompt (`DS4_ELASTIC_TAKE`), as on
+CUDA (`DS4_ELASTIC_CONV` forces either way). A ROCm without that API, or a card whose driver does not manage virtual
+memory, keeps whole-allocation caches and the start line says so. Not measured on a card yet.
+
 ## MiniMax-M3.1-Flash on AMD
 
 `./saguaro.sh --setup --backend hip --model minimax-maya-s` (or `minimax-maya-xs`; Linux). Its engine (`saguaro-mm3`)
