@@ -19,6 +19,10 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
+### Saguaro 1.3.4 (unreleased)
+
+- **Mac: two conversations at once by default (Qwen4).** The setup asks how many answer together, 1 to 3 (default 2; a config's own value is kept); each gets its own K/V and state, and drafting runs while one conversation is alone. M2 Max 32 GB: two unrelated conversations 64.5 tokens/s together with the experts resident (56 for one alone), 46.7 streamed (about 35 alone); each answer is the same as it is alone.
+
 ### Saguaro 1.3.3 (unreleased)
 
 - **No thinking limit by default.** A model now reasons until it ends its own reasoning; the old default closed it at 32768 tokens and forced the answer, which made for worse answers on hard questions (and long context is the aim). A config still at the old 32768 moves to no limit on the next setup or switch; a budget you set (the settings' Thinking budget field) stays, and GLM Maya-XS keeps its 8192 (it thinks past 32K and never answers without one). A request's tiny `max_tokens` (1024 or fewer, a title) still keeps room for the answer.
