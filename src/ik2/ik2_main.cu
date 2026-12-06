@@ -14331,9 +14331,9 @@ int main(int argc, char** argv) {
                    (g_kv_fp8 ? "fp8" : "f16") + "|" + std::to_string(M.V.size()) + "|" + std::to_string(KD) + "|" +
                    std::to_string(C) + "|" + std::to_string(c.window) + "|v1";
         }();
-        // (bl12 step 1: the folder file's read and write live in ik2_convs.hpp - write_conv_file is the
-        //  pure write, usable off-thread and polling a cancel flag between blocks; read_conv the head or
-        //  the whole.  What stays here is the serve-thread commit: the file's name and the clean mark)
+        // (bl12: the folder file's read and write live in ik2_convs.hpp - write_conv_file is the pure
+        //  write, usable off-thread and polling a cancel flag between blocks; read_conv the head or the
+        //  whole; the serve-thread commit - the file's name, the clean mark - rides Table)
         ik2::convs::ConvOpts copts;
         copts.dir = slot_dir, copts.ident = slot_ident, copts.snap_h = snap_h, copts.n_visits = M.V.size();
         copts.slot_min = slot_min, copts.slot_gb = slot_gb, copts.keep_n = keep_n, copts.keep_gb = keep_gb;
@@ -14345,15 +14345,6 @@ int main(int argc, char** argv) {
         ik2::convs::Table tbl(copts, say);
         auto& parked = tbl.parked;
         if (!slot_dir.empty()) tbl.load_folder();
-        // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
-        // snapshots and the rows; written under a temporary name first
-        auto conv_write = [&](Conv& cv) -> bool {
-            if (!cv.payload) return false;
-            std::atomic<bool> none{false};
-            if (!ik2::convs::write_conv_file(copts, cv.hist, cv.sig, *cv.payload, cv.file, none)) return false;
-            cv.file = ik2::convs::conv_path(slot_dir, cv.hist), cv.dirty = false;
-            return true;
-        };
         // the rows [0, n) of the visits without a window, to or from host memory.  Coming back (save: false) it may
         // write past the committed start step of an elastic K / V - a conversation kept before, or read from the
         // folder after a restart - so its chunks are committed first (a3).  0: done (copied, or nothing to commit);
@@ -16010,11 +16001,13 @@ int main(int argc, char** argv) {
         }
         if (tbl.on()) {   // the engine ends: the conversations worth it go to the folder
             park_active();
-            int n = 0;
-            for (auto& cv : parked)
-                if (cv.loaded && cv.dirty && !cv.writing && cv.hist.size() >= slot_min && conv_write(cv)) ++n;
+            // (bl12 step 4: every conversation worth it is submitted - as the trim submits them - and the
+            //  writer gets until 45 s from now to finish them (the server's SAGUARO_ENGINE_QUIT_S is 50 by
+            //  default); what the deadline leaves is dropped, so the exit is never blocked by a slow write)
+            const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(45));
             tbl.folder_trim();
-            say(std::to_string(n) + " conversation(s) saved");
+            say(std::to_string(wd.first) + " conversation(s) saved" +
+                (wd.second ? ", " + std::to_string(wd.second) + " dropped" : ""));
         }
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);
