@@ -293,6 +293,9 @@ public:
     /// written to a file; slot_load puts them back as the live state and the snapshot, so a conversation set aside
     /// while others ran continues where it was.  The bytes written, or 0 + err.
     uint64_t slot_save(const std::string& path, std::string& err);
+    // the bytes slot_save writes for a conversation of n positions (the folder cap's room before the write: the
+    // KDA state, the index pools and the DSA runs, every part - int-134 card: priced from its real size)
+    uint64_t slot_bytes(int64_t n);
     bool slot_load(const std::string& path, int64_t n_pos, std::string& err);
     /// The same, in host RAM: the exact bytes the file version writes, in a caller-held buffer whose
     /// lifetime is the conversation's (engine-side: the run's).  Nothing reaches the disk.  The bytes

@@ -9,7 +9,9 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <atomic>
 #include <functional>
+#include <memory>
 #include <string>
 #include <thread>
 #include <vector>
@@ -123,6 +125,54 @@ int main() {
         EXPECT(out.find("rid=2 ") != std::string::npos && out.find("rid=1 ") != std::string::npos,
                "the inner read's beat, then the outer's again");
         EXPECT(dones(out).size() == 2, "nothing after the read ended");
+    }
+    // a worker ticking while the read ends (DeepSeek's device threads, a split's parts): the end waits for the tick
+    // running its handler, and no tick reaches the handler after the end (the handler's state dies with it)
+    {
+        struct State {
+            std::atomic<bool> alive{true};
+            std::atomic<int> calls{0}, after{0};
+        };
+        auto st = std::make_shared<State>();
+        std::atomic<bool> stop{false};
+        std::thread worker([&] {
+            while (!stop.load()) RL::tick(0, 0, 1, 2, 64);
+        });
+        for (int round = 0; round < 200; ++round) {
+            {
+                RL::Scope sc([st](int64_t, int64_t, int64_t, int64_t, int64_t) {
+                    if (!st->alive.load()) ++st->after;
+                    ++st->calls;
+                    std::this_thread::sleep_for(std::chrono::microseconds(50));   // (a tick still running at the end)
+                    if (!st->alive.load()) ++st->after;
+                });
+                std::this_thread::sleep_for(std::chrono::microseconds(200));
+                st->alive.store(true);
+            }
+            st->alive.store(false);   // (the Scope has ended: its handler must not run any more)
+            std::this_thread::sleep_for(std::chrono::microseconds(100));
+            st->alive.store(true);
+        }
+        stop.store(true);
+        worker.join();
+        EXPECT(st->calls.load() > 0, "the worker's ticks reached the reads");
+        EXPECT(st->after.load() == 0, "no tick ran a read's handler after its end");
+    }
+    // reads ending out of order: the newer one ends last, the older first - ticks still go to the one alive
+    {
+        maya::program::ReadBeat beat;
+        const std::string out = capture([&] {
+            auto a = std::make_unique<RL::Beats>(beat, 11, 0, 1000, 4, [] { return 1.0; });
+            auto b = std::make_unique<RL::Beats>(beat, 12, 0, 1000, 4, [] { return 1.0; });
+            a.reset();   // (the older read ends first)
+            RL::tick(0, 0, 1, 4, 1000);
+            pause_beat();
+            b.reset();
+            RL::tick(0, 0, 2, 4, 1000);
+        });
+        EXPECT(out.find("rid=12 ") != std::string::npos && out.find("rid=11 ") == std::string::npos,
+               "the tick went to the read still alive");
+        EXPECT(dones(out).size() == 1, "nothing after both ended");
     }
     if (g_fail) {
         std::fprintf(stderr, "read_layers_test: %d failure(s)\n", g_fail);

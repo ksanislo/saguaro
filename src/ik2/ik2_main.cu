@@ -16033,6 +16033,7 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                if (layer_beats) layer_beats->chunk_end((int64_t) (p0 + n));   // (its last visit too)
                                 // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
                                 read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
                                                (long long) (ids.size() - (size_t) L), (long long) L,
@@ -16062,6 +16063,7 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                if (layer_beats) layer_beats->chunk_end((int64_t) (p0 + n));   // (its last visit too)
                                 // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
                                 read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
                                                (long long) (ids.size() - (size_t) L), (long long) L,

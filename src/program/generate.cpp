@@ -1806,8 +1806,11 @@ static int glm_pack_generate(const Options& o) {
         std::error_code ec;
         {   // room before the write: its size from the slots written so far (session_cap::Rate; none yet: the rows)
             std::string why;
-            // (int-134: the fixed state apart from the rows a token - the model's K/V bytes a position the hint)
-            if (!slot_room(slot_rate.guess(snap_tokens.size(), (double) model.kv_bytes_token()), "", &why)) {
+            // (int-134: the file's real size where the model can count it - slot_save's own layout; else the slots
+            //  written so far, the fixed state apart from the rows a token)
+            const uint64_t exact = model.slot_bytes((int64_t) snap_tokens.size());
+            if (!slot_room(exact > 0 ? exact : slot_rate.guess(snap_tokens.size(), (double) model.kv_bytes_token()),
+                           "", &why)) {
                 note("the conversation is not set aside - " + why);
                 return;
             }

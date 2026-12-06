@@ -10223,6 +10223,26 @@ float* Glm5Model::slot_bounce() {
 #endif
 }
 
+uint64_t Glm5Model::slot_bytes(int64_t n) {   // (slot_save's layout, counted: the same headers and runs)
+    if (n < 0) return 0;
+    uint64_t b = 8 + 4 + 8;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        if (m->fast_ == nullptr) return 0;
+        const Glm5Geometry& g = m->g_;
+        const int64_t run = (int64_t) g.d_inner() * g.kda_head_dim + (int64_t) 3 * g.d_inner() * (g.d_conv - 1);
+        int32_t n_rec = 0;
+        for (int il = m->l0_; il < m->l1_; ++il) n_rec += g.is_recr(il);
+        const auto runs = slot_dsa_runs(g, m->fast_mode_, m->lat_q8_, m->l0_, m->l1_, m->mtp_il_, m->state_, m->pool_base(),
+                                        m->kv_ != nullptr ? &m->kv_->host : nullptr, m->dsa_lat_, m->dsa_ik_,
+                                        m->dsa_ig_, m->dsa_pool_, n);
+        int64_t floats = (n_rec > 0 ? (int64_t) n_rec * run : 0) +
+                         (int64_t) m->dsa_layers().size() * 2 * (g.idx_kpool - 1) * g.idx_key;
+        for (const auto& r : runs) floats += r.second;
+        b += 4 * 4 + 8 + 8 * (uint64_t) runs.size() + (uint64_t) floats * sizeof(float);
+    }
+    return b;
+}
+
 uint64_t Glm5Model::slot_save(const std::string& path, std::string& err) {
     std::vector<Glm5Model*> halves;
     for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {

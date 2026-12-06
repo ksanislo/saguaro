@@ -7,11 +7,13 @@
 // installed: tick() is a load and a return (decode, tests, every read without a server).
 //
 // One read at a time is the engines' shape (a beside read runs alone, a --parallel engine reads one request's
-// chunk at a time): a Scope replaces the one before it and puts it back when it ends.
+// chunk at a time): the newest Scope takes the ticks; reads may end in any order, and a read's end waits for the
+// ticks still running its handler (they run on the engines' worker threads).
 #pragma once
 
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -121,9 +123,18 @@ namespace read_layers {
 /// the chunk's tokens).  Called from the engine's prompt threads.
 using Fn = std::function<void(int64_t lb, int64_t pos0, int64_t pass, int64_t passes, int64_t chunk)>;
 
+// One installed read: its handler and the ticks running it right now (a Scope's end waits them out - the handler
+// captures the Beats it belongs to, which dies with the Scope)
+struct Entry {
+    Fn fn;
+    std::mutex mu;
+    std::condition_variable cv;
+    int calls = 0;
+};
+
 struct Hook {
     std::mutex mu;
-    std::shared_ptr<Fn> fn;
+    std::vector<std::shared_ptr<Entry>> live;   // installed reads, the newest last (the one ticks go to)
     std::atomic<bool> on{false};
 };
 inline Hook& hook() {
@@ -132,39 +143,59 @@ inline Hook& hook() {
 }
 
 /// A host point between a prompt chunk's layer passes: the stage whose first layer is `lb` has passed `pass` of
-/// its `passes` layers of the chunk [pos0, pos0 + chunk).
+/// its `passes` layers of the chunk [pos0, pos0 + chunk).  Called from the engines' prompt threads (a split's
+/// parts, DeepSeek's device threads, Ling's stages): the read's handler runs outside the hook's lock, counted, so
+/// the read's end waits for it.
 inline void tick(int64_t lb, int64_t pos0, int64_t pass, int64_t passes, int64_t chunk) {
     Hook& h = hook();
     if (!h.on.load(std::memory_order_relaxed)) return;
-    std::shared_ptr<Fn> f;
+    std::shared_ptr<Entry> e;
     {
         std::lock_guard<std::mutex> lk(h.mu);
-        f = h.fn;
+        if (h.live.empty()) return;
+        e = h.live.back();
+        std::lock_guard<std::mutex> ek(e->mu);
+        ++e->calls;
     }
-    if (f && *f) (*f)(lb, pos0, pass, passes, chunk);
+    if (e->fn) e->fn(lb, pos0, pass, passes, chunk);
+    {
+        std::lock_guard<std::mutex> ek(e->mu);
+        --e->calls;
+    }
+    e->cv.notify_all();
 }
 
-/// The read's handler for its lifetime (the one before it is put back when it ends).
+/// The read's handler for its lifetime.  Reads end in any order (the newest installed is the one ticks go to);
+/// the end removes this read's handler and waits for the ticks still running it, so nothing it captures is used
+/// after it.
 class Scope {
 public:
-    explicit Scope(Fn fn) {
+    explicit Scope(Fn fn) : e_(std::make_shared<Entry>()) {
+        e_->fn = std::move(fn);
         Hook& h = hook();
         std::lock_guard<std::mutex> lk(h.mu);
-        prev_ = h.fn;
-        h.fn = std::make_shared<Fn>(std::move(fn));
+        h.live.push_back(e_);
         h.on.store(true, std::memory_order_relaxed);
     }
     ~Scope() {
         Hook& h = hook();
-        std::lock_guard<std::mutex> lk(h.mu);
-        h.fn = prev_;
-        h.on.store(h.fn != nullptr, std::memory_order_relaxed);
+        {
+            std::lock_guard<std::mutex> lk(h.mu);
+            for (auto it = h.live.begin(); it != h.live.end(); ++it)
+                if (*it == e_) {
+                    h.live.erase(it);
+                    break;
+                }
+            h.on.store(!h.live.empty(), std::memory_order_relaxed);
+        }
+        std::unique_lock<std::mutex> ek(e_->mu);   // (no new tick reaches it now: wait out the ones running)
+        e_->cv.wait(ek, [this] { return e_->calls == 0; });
     }
     Scope(const Scope&) = delete;
     Scope& operator=(const Scope&) = delete;
 
 private:
-    std::shared_ptr<Fn> prev_;
+    std::shared_ptr<Entry> e_;
 };
 
 /// The usual install: a read of prompt tokens [reused, upto) through `layers` layers in all, beaten as RHB lines of

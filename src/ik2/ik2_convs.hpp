@@ -322,7 +322,8 @@ public:
     // yet).  A 'writing' entry whose old file goes has its write claimed first (bl12 step 3); a kept conversation
     // whose file went: in host memory, written again when it leaves; only in the folder, its entry loses the file
     // (reap_gone drops it - not here, a caller may hold a reference into `parked`)
-    bool folder_room(uint64_t need, const std::string& keep, std::string* why) {
+    bool folder_room(uint64_t need, const std::string& keep, std::string* why,
+                     maya::session_cap::Plan* out = nullptr) {
         namespace fs = std::filesystem;
         std::error_code ec;
         for (const Conv& cv : parked)   // (a write in flight: only what is not on disk yet - its .tmp so far, or its
@@ -339,6 +340,7 @@ public:
             busy.push_back(p == keep || (in_use && in_use(p)));
         }
         const maya::session_cap::Plan plan = folder_.plan(need, files, rec, busy);
+        if (out != nullptr) *out = plan;
         if (!plan.fits) {
             if (why != nullptr) *why = plan.why;
             return false;
@@ -523,12 +525,24 @@ private:
         std::string why;
         const uint64_t need = (uint64_t) cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8 +
                               (cv.payload ? cv.payload->snaps.size() * 64 : 0) + o_.ident.size() + 4096;
-        if (folder_room(need, "", &why)) return true;
+        maya::session_cap::Plan p;
+        if (folder_room(need, "", &why, &p)) return true;
         // (int-134 card: writes still in flight hold room no plan can free - their files are not there to evict.  Let
-        //  them land (a file, then the oldest the plan may remove), then plan again.  No drain here: a caller may
-        //  hold a reference into `parked`)
+        //  them land (a file, then the oldest the plan may remove), then plan again - only when that can make this
+        //  save fit: once landed, their .tmp bytes (now unremovable, in the plan's `kept`) become removable files and
+        //  their rest is no longer asked; this save's own need must then fit under the cap beside what still stays.
+        //  No drain here: a caller may hold a reference into `parked`)
+        uint64_t tmp_on = 0;
+        bool any = false;
+        for (const Conv& w : parked)
+            if (w.writing && &w != &cv) {
+                any = true;
+                tmp_on += folder_.bytes_of(conv_path(o_.dir, w.hist) + ".tmp");
+            }
+        const uint64_t kept_after = p.kept >= tmp_on ? p.kept - tmp_on : 0;
+        const bool can_help = any && need <= p.cap && kept_after <= p.cap - need;
         bool waited = false;
-        if (bgw_)
+        if (bgw_ && can_help)
             for (const Conv& w : parked)
                 if (w.writing && &w != &cv) {
                     bgw_->wait(conv_hash(w.hist));
@@ -541,17 +555,14 @@ private:
 
     // A write in flight's bytes not on disk yet: its payload less what its .tmp (or its finished file) holds
     uint64_t in_flight_rest(const Conv& cv) const {
+        // (measured as the folder's `used` measures it - session_cap's bytes_of: the allocated blocks, or the test's
+        //  seam - so on ZFS (blocks reported late, compressed) the part not counted there is counted here)
         namespace fs = std::filesystem;
         std::error_code ec;
         const std::string path = conv_path(o_.dir, cv.hist);
         uint64_t on = 0;
-        const auto t = fs::file_size(path + ".tmp", ec);
-        if (!ec) on = (uint64_t) t;
-        else {
-            ec.clear();
-            const auto f = fs::file_size(path, ec);
-            if (!ec) on = (uint64_t) f;
-        }
+        if (fs::exists(path + ".tmp", ec)) on = folder_.bytes_of(path + ".tmp");
+        else if (fs::exists(path, ec)) on = folder_.bytes_of(path);
         const uint64_t b = (uint64_t) cv.bytes();
         return on >= b ? 0 : b - on;
     }
