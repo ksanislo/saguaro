@@ -9383,6 +9383,9 @@ void tp_forward(const int* tok, int T, int pos0, bool all_logits, OutMode out_mo
     int nb[kTpMax] = {}, nb_pre[kTpMax] = {}, n_bank[kTpMax] = {};
     const float* msg[kTpMax] = {};
     for (int vis = 0; vis < c.n_visit; ++vis) {
+        // (int-134 card: the --tp path's live read beat, as forward()'s - a visit's start; its all-reduce keeps the host
+        //  within a visit of the GPUs)
+        if (T > kTwoWin) maya::program::read_layers::tick(0, pos0, vis, c.n_visit, T);
         const int l = M0.V[vis].l;
         for (int m = 0; m < N; ++m) {
             use_dev(m);
@@ -15547,6 +15550,7 @@ int main(int argc, char** argv) {
                         maya::program::read_layers::Beats pass_beats(
                             read_beat, r.rid, (int64_t) r.cached, (int64_t) r.ids.size(), (int64_t) M.V.size(),
                             [&] { return r.read_ms + (now() - f0) * 1e3; });
+                        pass_beats.chunk_end((int64_t) r.p0);   // (this pass starts there)
                         forward(M, r.ids.data() + r.p0, n, (int) r.p0, false,
                                 last_c ? OutMode::kLogits : OutMode::kNone, std::string(), lo, nullptr, t_exp);
                     }                                             //  QFN's meaning: the read's own running time, the

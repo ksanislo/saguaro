@@ -207,6 +207,7 @@ public:
         : beat_(beat), rid_(rid), reused_(reused), upto_(upto), ms_(std::move(ms)),
           scope_([this](int64_t lb, int64_t pos0, int64_t pass, int64_t passes, int64_t chunk) {
               rp_.report(lb, pos0, pass, passes, chunk);
+              if (chunk > 0) chunk_.store(chunk, std::memory_order_relaxed);
               emit_();
           }) {
         rp_.reset(reused, upto, layers);
@@ -218,15 +219,22 @@ public:
     int64_t done() const { return rp_.done(); }
 
 private:
+    // (the line names the chunk size (chunk=) with pos0=-1: the server's restart gate reads the unit's size from it
+    //  - a chunk-end PP line a little below the beats' cross-card figure is the engine running behind its own share,
+    //  not a restarted read (int-134 card: GLM's chunk-end spikes) - while pos0=-1 adds no share of its own, the
+    //  figure already holds it)
     void emit_() {
         const int64_t d = rp_.done();
-        if (d > 0) beat_.beat(rid_, (long long) d, (long long) (upto_ - reused_), (long long) reused_, ms_());
+        if (d > 0)
+            beat_.beat(rid_, (long long) d, (long long) (upto_ - reused_), (long long) reused_, ms_(), 0.0, -1LL,
+                       (long long) chunk_.load(std::memory_order_relaxed));
     }
     ReadBeat& beat_;
     long long rid_;
     int64_t reused_, upto_;
     std::function<double()> ms_;
     ReadProgress rp_;
+    std::atomic<int64_t> chunk_{0};   // (the last chunk size a tick named)
     Scope scope_;   // (last: installed once the rest is built, removed first)
 };
 

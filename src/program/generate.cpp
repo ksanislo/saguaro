@@ -1742,7 +1742,10 @@ static int glm_pack_generate(const Options& o) {
             if (why != nullptr) *why = plan.why;
             return false;
         }
-        maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        const size_t dropped = maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        if (dropped > 0)   // (int-134 card: an eviction says so, whichever save made the room)
+            note(std::to_string(dropped) + " least recently used conversation(s) removed to stay under the folder's cap (" +
+                 gb(plan.cap) + ")");
         return true;
     };
     if (slot_max > 0 && !slot_ram) (void) slot_room(0, "", nullptr);   // (kept slots over the cap: the oldest go)
@@ -3757,6 +3760,7 @@ static int glm_pack_generate(const Options& o) {
             R->beats = std::make_unique<maya::program::read_layers::Beats>(
                 read_beat, (long long) gp->rid, (int64_t) rreuse, (int64_t) rtotal, (int64_t) model.geometry().n_layers,
                 [rt0, &read_ms_since] { return read_ms_since(rt0); });
+        if (R->beats) R->beats->chunk_end((int64_t) from);   // (this piece starts there: every card past it)
         model.prefill_progress = [&, R, rtag, rt0, rreuse, rfrom, rtotal](int64_t done, int64_t total) {
             (void) total;
             if (R->beats) R->beats->chunk_end((int64_t) (rfrom + (size_t) done));

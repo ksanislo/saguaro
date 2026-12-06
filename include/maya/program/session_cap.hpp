@@ -128,11 +128,14 @@ inline Plan plan_room(uint64_t need, uint64_t cap, uint64_t used, const std::vec
     return p;
 }
 
-/// A file's bytes on the disk: its allocated blocks (a sparse or preallocated file counts as it is).
+/// A file's bytes on the disk: its allocated blocks, and never less than its size (int-134 card: on ZFS st_blocks
+/// lags a fresh write by seconds, so a folder just written to measured far under its real use and the cap was
+/// crossed; a compressing file system is then counted at its files' sizes - the cap holds, a little early).
 inline uint64_t on_disk_bytes(const std::string& path) {
 #ifndef _WIN32
     struct stat st {};
-    if (::stat(path.c_str(), &st) == 0) return (uint64_t) st.st_blocks * 512u;
+    if (::stat(path.c_str(), &st) == 0)
+        return std::max<uint64_t>((uint64_t) st.st_blocks * 512u, (uint64_t) st.st_size);
 #endif
     std::error_code ec;
     const uint64_t n = (uint64_t) std::filesystem::file_size(path, ec);

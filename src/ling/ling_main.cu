@@ -1562,6 +1562,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             maya::program::read_layers::Beats seg_beats(read_beat, a.r.rid, (int64_t) a.reused, (int64_t) a.r.ids.size(),
                                                         (int64_t) model.cfg().n_layers,
                                                         [&] { return a.read_ms + (now_ms() - a.pass_t0); });
+            seg_beats.chunk_end((int64_t) a.cur_pos);   // (this segment starts there)
             try {
                 logits = model.prefill(
                     a.r.ids.data() + a.cur_pos, seg_n, (int) a.cur_pos, nullptr,

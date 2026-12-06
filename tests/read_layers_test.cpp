@@ -86,6 +86,10 @@ int main() {
         }
         EXPECT(out.find("rid=0 ") != std::string::npos && out.find("new=8192") != std::string::npos &&
                    out.find("reused=1000") != std::string::npos, "the line's read fields");
+        // (int-134 card: the line names its chunk's size with pos0=-1 - the server's restart gate reads the unit from
+        //  it, so a chunk-end PP line a little below the beats is not a restart; pos0=-1 adds no share of its own)
+        EXPECT(out.find("chunk=4096") != std::string::npos && out.find("pos0=-1 ") != std::string::npos,
+               "the beat names its chunk size, pos0=-1");
     }
     // a 2-card split (layers 0-4 and 5-9): the second card behind the first never walks the figure back; the chunk
     // end gives full credit

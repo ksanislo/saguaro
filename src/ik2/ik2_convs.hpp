@@ -559,6 +559,8 @@ private:
         //  seam - so on ZFS (blocks reported late, compressed) the part not counted there is counted here)
         namespace fs = std::filesystem;
         std::error_code ec;
+        // (finished - its file is whole, the folder counts it - though not drained yet: nothing left to write)
+        if (bgw_ && bgw_->state(conv_hash(cv.hist)) == maya::program::BgWriter::State::yes) return 0;
         const std::string path = conv_path(o_.dir, cv.hist);
         uint64_t on = 0;
         if (fs::exists(path + ".tmp", ec)) on = folder_.bytes_of(path + ".tmp");

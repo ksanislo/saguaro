@@ -2071,6 +2071,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                       (int64_t) m.n_layers(), [&] {
                                                           return P.read_ms + (P.feed_t0 > 0 ? now_ms() - P.feed_t0 : 0.0);
                                                       });
+        layer_beats.chunk_end((int64_t) P.done);   // (this piece starts there: every device past it)
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
             layer_beats.chunk_end((int64_t) (P.done + (size_t) d));

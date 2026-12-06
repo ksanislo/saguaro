@@ -1368,6 +1368,35 @@ struct Model::Impl {
     const bool pick_log = saguaro_env("DS4_PICK_LOG") != nullptr && std::atoi(saguaro_env("DS4_PICK_LOG")) != 0;
     static constexpr double kPickRes = 0.9;  // (this share of the CPU-lane experts in RAM: windows if predicted faster)
     std::atomic<int> lm_layers{0};           // (layer-major) the layers every chunk went through
+    // (int-134 card: the live read beat follows the GPU, not the host - a chunk's layers are enqueued at once and
+    //  run for seconds after: each device's layer ends are events, the run's progress loop ticks the ones done)
+    struct BeatEv {
+        cudaEvent_t ev = nullptr;
+        int64_t lb = 0, p0 = 0, T = 0;
+        int pass = 0, passes = 0;
+    };
+    struct BeatQ {
+        std::mutex mu;
+        std::deque<BeatEv> q;
+        std::vector<cudaEvent_t> pool;
+    };
+    std::vector<std::unique_ptr<BeatQ>> beat_q;
+    // the layer ends the GPUs reached, ticked in order (every device; `all`: the run is over, recycle the rest)
+    void beat_poll(bool all) {
+        for (auto& bq : beat_q) {
+            if (!bq) continue;
+            std::lock_guard<std::mutex> lk(bq->mu);
+            while (!bq->q.empty()) {
+                BeatEv& b = bq->q.front();
+                const cudaError_t r = cudaEventQuery(b.ev);
+                if (r == cudaErrorNotReady && !all) break;
+                if (r == cudaSuccess) maya::program::read_layers::tick(b.lb, b.p0, b.pass, b.passes, b.T);
+                else if (r != cudaErrorNotReady) cudaGetLastError();
+                bq->pool.push_back(b.ev);
+                bq->q.pop_front();
+            }
+        }
+    }
     WinPlan wplan;
     int head_dev = 0;
     x3::Mat head;
@@ -22261,7 +22290,28 @@ struct Model::Impl {
                 if (!run.runs(k, il)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
-                maya::program::read_layers::tick(beat_lb, p0, ++beat_done, beat_n, T);   // (int-134)
+                ++beat_done;
+                if (di < beat_q.size() && beat_q[di] && maya::program::read_layers::hook().on.load(std::memory_order_relaxed)) {
+                    BeatQ& bq = *beat_q[di];   // (int-134: the layer's end on the GPU, ticked by beat_poll when reached)
+                    BeatEv b;
+                    {
+                        std::lock_guard<std::mutex> lk(bq.mu);
+                        if (!bq.pool.empty()) b.ev = bq.pool.back(), bq.pool.pop_back();
+                    }
+                    if (b.ev != nullptr || cudaEventCreateWithFlags(&b.ev, cudaEventDisableTiming) == cudaSuccess) {
+                        b.lb = beat_lb, b.p0 = p0, b.T = T, b.pass = beat_done, b.passes = beat_n;
+                        if (cudaEventRecord(b.ev, s) == cudaSuccess) {
+                            std::lock_guard<std::mutex> lk(bq.mu);
+                            bq.q.push_back(b);
+                        } else {
+                            cudaGetLastError();
+                            std::lock_guard<std::mutex> lk(bq.mu);
+                            bq.pool.push_back(b.ev);
+                        }
+                    } else {
+                        cudaGetLastError();
+                    }
+                }
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
@@ -24013,6 +24063,11 @@ struct Model::Impl {
         // (a part with more to come: the next part's first chunk's Engram rows asked for now, behind the run's own -
         //  this thread only waits for the devices meanwhile)
         const bool ahead_next = whole != nullptr && !run_end;
+        if (beat_q.size() < devs.size()) {   // (int-134: the read beat's layer-end queues, one a device)
+            beat_q.resize(devs.size());
+            for (auto& bq : beat_q)
+                if (!bq) bq = std::make_unique<BeatQ>();
+        }
         for (size_t di = 0; di < devs.size(); ++di)
             (bgr ? rworkers : workers)[di]->submit([this, di, &run, &errs, rs = bgr ? sq_bound : -1] {
                 g_rd_seq = rs;   // (DS4_READER: this thread works for the read - its conversation, its streams)
@@ -24071,6 +24126,7 @@ struct Model::Impl {
                 halt.store(true, std::memory_order_release);
                 if (eg_pf != nullptr) eg_pf->wake();
             }
+            beat_poll(false);   // (int-134: the layer ends the GPUs reached since the last pass)
             if (progress && lm) {   // (layer-major: the share of the layers every chunk went through)
                 const int nd = lm_layers.load(std::memory_order_acquire);
                 if (nd > 0 && nd < g.nl) progress((int64_t) n * nd / g.nl);
@@ -24081,7 +24137,10 @@ struct Model::Impl {
                 if (reported > 0 && reported < run.T.size())
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
-            if (all) break;
+            if (all) {
+                beat_poll(true);   // (the run's devices idle: the last layer ends ticked, the queues empty)
+                break;
+            }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));
         }
         if (bgr) {   // (the devices done: the gate back, the read's conversation bound again)

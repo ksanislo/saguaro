@@ -215,7 +215,8 @@ static void real_stat(const fs::path& root) {
     sc::Folder::Options o;
     o.dir = dir.string();
     sc::Folder f(o);
-    (void) f.folder_bytes();   // (ZFS may still report 512 bytes here: not checked)
+    // (int-134 card: never under the file's size - ZFS's late blocks once made a just-written folder look empty)
+    CHECK(f.folder_bytes() >= (uint64_t) (1 << 21), "real disk: the folder counts its file's size at least");
     sc::Plan p = f.plan(0, {{(dir / "a.bin").string()}}, {1}, {false});
     CHECK(p.fits && p.cap > 0, "real disk: a cap");
     fs::remove_all(dir);

@@ -312,5 +312,50 @@ class WithinChunk(FakeEngineMixin, unittest.TestCase):
         self.assertTrue(all(r and r > 0 for r in inner), rates)
 
 
+class SplitAhead(FakeEngineMixin, unittest.TestCase):
+    """int-134 card (GLM's chunk-end spikes): on a split the beats' cross-card figure runs a little ahead of the
+    chunk-end PP line (cards ahead of the tail count part of the next chunk).  A PP line below it is the engine
+    behind its own share, not a restarted read: with the beat naming its chunk size (chunk=, pos0=-1) nothing is
+    re-booked and the per-second rate stays smooth - no spike at the chunk ends."""
+
+    def test_no_spike_at_chunk_ends(self):
+        svc = make_svc()
+        eng = self.engine()
+        svc.engine = eng
+        t = [1000.0]
+        rates = []
+        with unittest.mock.patch("serve.server.time.time", lambda: t[0]):
+            stat = reader(RequestStat())
+            svc.running.add(stat)
+            svc.status.update(busy=True)
+
+            def on_hb(d, st=stat):
+                t[0] += 0.25
+                svc._note_hb_safe(st, d)
+                rates.append(svc._prefill_tok_s())
+            eng._tls.on_hb = on_hb
+            eng._tls.on_read = lambda n, ts=None, ex=False, prov=False, rms=None, st=stat: \
+                svc._note_read(st, n, ts, ex, prov, rms)   # (the PP lines' hook, as run() installs it)
+            svc._read_start(stat)
+            lines, chunk, lead = [], 4096, 300      # (the beats lead the tail's chunk end by `lead` tokens)
+            for c in range(6):
+                for k in range(1, 9):
+                    done = chunk * c + chunk * k // 8 + lead
+                    lines.append(f"RHB rid=0 stage=read done={done} new={6 * chunk + lead} reused=0 pass=1/1 "
+                                 f"ms={250 * (8 * c + k)} stage_ms=0 pos0=-1 chunk={chunk}")
+                end = chunk * (c + 1)
+                lines.append(f"PP {end} {6 * chunk + lead} {2000.0 * (c + 1):.1f} 2048.0 0 new_read={end} "
+                             f"read_ms={2000.0 * (c + 1):.1f}")
+            for ln in lines + ["DONE 1 24876 100 10 stop 0 0 0"]:
+                eng.lines.put(ln)
+            for _ in eng.generate([1], 1, {}, threading.Event()):
+                pass
+        live = [r for r in rates if r]
+        self.assertTrue(live)
+        med = sorted(live)[len(live) // 2]
+        self.assertLess(max(live), 3 * med, rates)          # no chunk-end spike
+        self.assertEqual(sum(1 for r in rates[4:] if not r), 0, rates)   # no zero run past the first second
+
+
 if __name__ == "__main__":
     unittest.main()
