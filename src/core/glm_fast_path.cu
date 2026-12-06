@@ -3102,20 +3102,24 @@ void x3_jobs(glmfast::Workers& pool, int n, int E, int FF, const GP& gu_prep, co
     const int CD = std::max(1, std::min({kRuns, DB, T / std::max(1, DQ * n)}));
     // run c of C over B bands holds the bands [B c / C, B (c + 1) / C); band k is in run ((k + 1) C - 1) / B
     const auto run_of = [](int k, int C, int B) { return (int) (((int64_t) (k + 1) * C - 1) / B); };
-    // the counters (a run's finished pieces) and flags (a piece's input prepared): the caller's, reused call to call
-    static thread_local std::unique_ptr<std::atomic<int>[]> flags;
+    // the counters (a run's finished pieces) and flags (a piece's input prepared): the caller's, reused call to call;
+    // cache-line padded (each counter / flag its own line, so a spin on one never shares a line with another's store)
+    struct alignas(64) PadAtomic {
+        std::atomic<int> v;
+    };
+    static thread_local std::unique_ptr<PadAtomic[]> flags;
     static thread_local size_t n_flags = 0;
     const size_t per = (size_t) (CG + CD + 2 * GQ + DQ), need = (size_t) n * per;
     if (n_flags < need) {
-        flags.reset(new std::atomic<int>[need]);
+        flags.reset(new PadAtomic[need]);
         n_flags = need;
     }
-    for (size_t k = 0; k < need; ++k) flags[k].store(0, std::memory_order_relaxed);
-    std::atomic<int>* const fl = flags.get();
-    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c]; };
-    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c]; };
-    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q]; };
-    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q]; };
+    for (size_t k = 0; k < need; ++k) flags[k].v.store(0, std::memory_order_relaxed);
+    PadAtomic* const fl = flags.get();
+    const auto c_gu = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + c].v; };
+    const auto c_dn = [&](int i, int c) -> std::atomic<int>& { return fl[(size_t) i * per + CG + c].v; };
+    const auto f_gu = [&](int i, int r, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + r * GQ + q].v; };
+    const auto f_dn = [&](int i, int q) -> std::atomic<int>& { return fl[(size_t) i * per + CG + CD + 2 * GQ + q].v; };
     const auto spin = [](const std::atomic<int>& v, int want) {
         while (v.load(std::memory_order_acquire) < want) glmfast::cpu_relax();
     };
