@@ -990,7 +990,10 @@ sessions_cleanup_all() {   # every sessions.* folder this sweep made: the engine
 
 # ---- the clock lock: opt-in (--lock-clocks), never the default, because this card runs production.  On a split, ----
 # ---- every card of the config's gpu list is locked and given back, so the whole sweep measures one state. ----------
-LOCK_DONE=""      # what was taken on the cards: "lgc", "rmc", both - empty means there is nothing to give back
+LOCK_DONE=""      # what was taken, PER CARD: "<card>:lgc" / "<card>:rmc" tokens - a card's successful lock never
+                  # overwrites what another card took (a plain assignment lost the first card's "rmc" when a later
+                  # card's -lgc succeeded), and nothing is given back on a card the sweep did not lock; empty means
+                  # there is nothing to give back
 
 max_clock_line() {   # EVERY card's own maximum clocks as "<idx> sm mem" lines ("?" when nvidia-smi will not say), so
                      # the lock command and the printed hint use each card's numbers and never an invented one
@@ -1020,7 +1023,7 @@ lock_clocks() {   # hold every card of the sweep at its maximum clocks, so each 
         out=$(sudo nvidia-smi -lgc "$msm,$msm" -i "$ci" 2>&1); rc=$?
         [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
         if [ "$rc" = 0 ]; then
-            LOCK_DONE="lgc"
+            LOCK_DONE="${LOCK_DONE:+$LOCK_DONE }${ci}:lgc"
         else
             echo "   the driver refused the SM clock lock (rc=$rc): the sweep runs unlocked and its table marks the pairs"
             echo "   it cannot vouch for.  By hand: sudo nvidia-smi -lgc $msm,$msm -i $ci"
@@ -1029,7 +1032,7 @@ lock_clocks() {   # hold every card of the sweep at its maximum clocks, so each 
             out=$(sudo nvidia-smi -lmc "$mmem,$mmem" -i "$ci" 2>&1); rc=$?
             [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
             if [ "$rc" = 0 ]; then
-                LOCK_DONE="$LOCK_DONE rmc"
+                LOCK_DONE="${LOCK_DONE:+$LOCK_DONE }${ci}:rmc"
             else
                 echo "   the memory clock was not locked (rc=$rc - many Tesla boards refuse -lmc); the recorded clocks say"
                 echo "   which state each run really measured"
@@ -1040,17 +1043,19 @@ $(max_clock_line)
 EOF
 }
 
-unlock_clocks() {   # give back whatever --lock-clocks took, on EVERY card of the split: this box serves production,
-                    # the sweep does not keep the cards
+unlock_clocks() {   # give back, PER CARD, whatever --lock-clocks took (LOCK_DONE's "<card>:lgc" / "<card>:rmc"
+                    # tokens): this box serves production, the sweep does not keep the cards, and a card the sweep
+                    # locked nothing on is not touched either - -rgc/-rmc on it would reset clocks another process
+                    # may have taken on it during the sweep
     [ -n "$LOCK_DONE" ] || return 0
-    echo "-- giving the cards back their default clocks (--lock-clocks took: $LOCK_DONE)"
-    local ci
-    for ci in "${GPU_INDEXES[@]}"; do
-        case " $LOCK_DONE " in
-            *" lgc "*) sudo nvidia-smi -rgc -i "$ci" 2>&1 | sed 's/^/   /' ;;
-        esac
-        case " $LOCK_DONE " in
-            *" rmc "*) sudo nvidia-smi -rmc -i "$ci" 2>&1 | sed 's/^/   /' ;;
+    echo "-- giving the cards back their default clocks (--lock-clocks took:$LOCK_DONE)"
+    local tok ci what
+    for tok in $LOCK_DONE; do
+        ci=${tok%%:*}
+        what=${tok##*:}
+        case "$what" in
+            lgc) sudo nvidia-smi -rgc -i "$ci" 2>&1 | sed 's/^/   /' ;;
+            rmc) sudo nvidia-smi -rmc -i "$ci" 2>&1 | sed 's/^/   /' ;;
         esac
     done
     LOCK_DONE=""
