@@ -1819,7 +1819,7 @@ int autotune_sweep_hip(void* handle_v, void* stream_v) {
                                                 &count) == HIPBLAS_STATUS_SUCCESS) {
                 for (int h = 0; h < count; ++h) {
                     if (hs[h].state != HIPBLAS_STATUS_SUCCESS || hs[h].workspaceSize > ws_bytes) continue;
-                    const auto algo = hs[h].algo;
+                    auto algo = hs[h].algo;   // (non-const: hipblaslt_ext::getIndexFromAlgo takes a reference)
                     const int64_t id = hipblaslt_ext::getIndexFromAlgo(algo);
                     if (id <= 0) continue;
                     bool failed = false;
