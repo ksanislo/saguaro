@@ -100,7 +100,9 @@ share of the memory - 128K on 32 GB, 512K on 64 GB, 1M on 96 GB and more; the la
 one conversation at a time; Strata's packs are not offered on the Mac. Its logits match the engine's own
 CPU reference ops (top-1 the same on 32 teacher-forced tokens, KL 6e-6 one token at a time). Prompts are read in chunks
 of 512 (`--chunk` up to 1024: about 8% faster, 0.5 GB more). On an M2 Max 32 GB at 64K, `--bench`: about 33 tokens/s
-writing, 469 tokens/s reading a 2K prompt and 442 at 8K; the first start maps the 17.6 GB file (about 9 s).
+writing, 469 tokens/s reading a 2K prompt and 442 at 8K; the first start maps the 17.6 GB file (about 9 s). One
+conversation at a time: two at once were measured, not built (the engine's 2-row step against one row, M2 Max 32 GB) -
+about 1.39x the tokens/s in total on short prompts and 1.09x at 40K, each answer 30-45% slower.
 
 **Drafting (Inkling 2 Mini):** the setup downloads unsloth's DSpark drafter (`dspark-Inkling-2-Mini-Q8_0.gguf`, 0.4 GB,
 sha256 checked) and writes `--drafting on --draft <it>`: the drafter and the prompt lookup propose, and one window of up
