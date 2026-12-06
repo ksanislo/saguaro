@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.4 (unreleased)
 
+- **The P40 switch sweep runs on a split (issue #4).** `tools/card_tests/p40_sweep.sh` takes a layer-split config of Pascal cards, sets every arm's value explicitly (its "off" arm used to unset a switch that is now on by default, so it measured "on" twice), and has a Qwen4 switch list beside Flash-Next's.
 - **Qwen4: a small picture gets at least 64 tokens,** as Qwen4's own image processor gives it (it got as few as 8 before); large pictures are unchanged.
 - **Qwen4: tool calls are read by the model's own tokens.** A `<tool_call>` opens and closes only at Qwen4's call tokens, so an answer that explains or quotes the tag stays text instead of being taken for a call (ported from basalt, MIT).
 - **GLM and Ling can give RAM back under memory pressure (opt-in: `SAGUARO_GLM_GIVE_BACK=1`, `SAGUARO_LING_GIVE_BACK=1`).** On Linux, when free RAM falls under 4 GB or memory pressure rises, GLM frees whole 1 GB pieces of its RAM tier and Ling whole unpinned layers - those experts are read from the SSD again - and they come back when RAM frees up. Off, nothing changes; the setup does not turn them on yet.

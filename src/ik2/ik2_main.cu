@@ -5846,6 +5846,8 @@ int split_unpin_plan(Model& M, const std::vector<double>& value) {
 size_t g_ram_cap_b = 0, g_ram_held_b = 0;   // (0: no cap; the experts' bytes in RAM under it, hot swaps' copies too)
 std::vector<char> g_ram_out;
 bool ram_cap_set() { const char* v = getenv("SAGUARO_IK2_RAM_GB"); return v && *v; }
+double ram_cap_gib() { return ram_cap_set() ? std::max(0.0, std::atof(getenv("SAGUARO_IK2_RAM_GB"))) : 0.0; }
+bool g_ram_forced = false;   // (the cap turned the dynamic cache off: the cache path, never the fixed tier - it does not relearn)
 int ram_cap_plan(Model& M, const std::vector<double>& value) {
     const char* v = getenv("SAGUARO_IK2_RAM_GB");
     if (!v || !*v) return 0;
@@ -12106,11 +12108,18 @@ int main(int argc, char** argv) {
         const char* dyn_env = getenv("SAGUARO_IK2_OFF_DYNAMIC");
         g_off_dynamic = g_off_want && (dyn_env && *dyn_env ? std::atoi(dyn_env) != 0 : !g_two.want);
 #if !defined(_WIN32) && !defined(MAYA_USE_HIP)
-        // (SAGUARO_IK2_RAM_GB: the dynamic cache pins every expert at the load; the cap needs the fixed tier's late pins)
-        if (g_off_dynamic && ram_cap_set() && !(dyn_env && *dyn_env)) {
-            g_off_dynamic = false;
-            std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB - the fixed VRAM tier instead of the dynamic GPU cache (it "
-                        "pins every expert; same bits, SAGUARO_IK2_OFF_DYNAMIC=1 keeps it and ignores the cap)\n");
+        // (SAGUARO_IK2_RAM_GB: the dynamic cache pins every expert at the load; a cap under the experts' size needs the
+        //  late pins and the cache path - one T4, Inkling 2 Mini: dynamic 43 tok/s, cache path 33, fixed tier 15)
+        if (g_off_dynamic && ram_cap_set() && !(dyn_env && *dyn_env) && !S.sv) {   // (a Strata pack: no late pins)
+            if (ram_cap_gib() * 1073741824.0 >= (double) exp_b) {
+                std::printf("RAM cap %.1f GiB (SAGUARO_IK2_RAM_GB): every expert (%.1f GiB) fits under it - the dynamic GPU "
+                            "cache stays\n", ram_cap_gib(), exp_b / 1073741824.0);
+            } else {
+                g_off_dynamic = false;
+                g_ram_forced = true;
+                std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB - the cache path instead of the dynamic GPU cache (it pins "
+                            "every expert; same bits, SAGUARO_IK2_OFF_DYNAMIC=1 keeps it and ignores the cap)\n");
+            }
         }
 #endif
 #ifdef MAYA_USE_HIP   // (AMD: the offload path where the experts do not fit - checked on an RX 9070 XT, gfx1201)
@@ -12768,7 +12777,8 @@ int main(int argc, char** argv) {
     if (ram_cap_set()) {
         const char* why = "it is for NVIDIA on Linux for now";
 #else
-    if (ram_cap_set() && !pin_later) {   // (the cap is applied only where the experts no GPU holds are pinned late)
+    // (the cap is applied only where the experts no GPU holds are pinned late; one every expert fits under binds nothing)
+    if (ram_cap_set() && !pin_later && !(g_exp_bytes && ram_cap_gib() * 1073741824.0 >= (double) g_exp_bytes)) {
         const char* why = !g_off_want ? (g_fast_want ? "every expert is in VRAM, none in RAM"
                                                      : "the cache path (SAGUARO_IK2_OFF=0) pins every expert")
                         : S.sv ? "a Strata pack's experts are read whole into RAM"
@@ -13937,7 +13947,8 @@ int main(int argc, char** argv) {
             for (auto& t : th) t.join();
             if (fails) die("the offload path: the experts the tier does not hold are not mapped for the GPU (SAGUARO_IK2_OFF=0 "
                            "runs the cache path)");
-            const bool part = left_b.load() > 0 || ram_capped > 0;   // (some in plain RAM or the files: the cache path)
+            // (some in plain RAM or the files, or the cap took the dynamic cache's place: the cache path)
+            const bool part = left_b.load() > 0 || ram_capped > 0 || g_ram_forced;
             double anon = 0;
 #ifdef _WIN32
             {   // (the process's private commit - what it takes of the RAM and the page file)

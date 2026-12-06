@@ -27,6 +27,13 @@
 #                                                                    # (sudo nvidia-smi -lgc/-lmc, given back on exit;
 #                                                                    # opt-in and never the default - production box)
 #
+# A SPLIT config (a layer split, "gpu": [0, 1] - issue #4's 2x P40 running Qwen4 Q8_0) sweeps the split as the unit
+# under measurement: every card of the config's own gpu list is checked (each a P40, each compute capability 6.x -
+# ALLOW_OTHER_GPU=1 for another sm_6x box), every run samples EVERY card's state before / during / after itself, a
+# pair counts only when every card of both runs shares its state (the per-card clock checks, kept per card), and the
+# table is ONE table for the config - not one per card.  --lock-clocks and the lock hint address every card.  See
+# docs/TUNING.md ("Several cards (a layer split)") for how a 2x P40 box runs it.
+#
 # Per switch: PAIRS (5 by default) pairs of fresh servers, order rotated (a pair runs off-then-on or on-then-off by its
 # number and by the switch index, so a warming card or a neighbour's job cannot favour one arm).  Every run loads the
 # model once and measures decode tok/s at 0 / 8K / 30K context and the 8K prompt read - all from the engine's own
@@ -77,15 +84,43 @@
 # cannot pin down (it records no engine-log path): an open question for the engine, and the identity gate keeps
 # refusing to vouch for those rows either way.
 #
-# The switches (SWITCHES=, comma or newline separated, NAME or NAME=value; the off arm UNSETS the variable, so the
-# engine's own default is the baseline): the Tesla P100's measured stack, which never fires on a P40 because
-# nv_defaults.cpp keys it on mj == 6 && mn == 0, plus the sm_61 twins added with the P40 audit and the two prompt
-# switches:
+# The switches: TWO lists, and the config's own model picks one (installer.family "qwen4" or a model_name naming
+# Qwen4 -> the Qwen4 list; the Flash-Next list otherwise - SWITCHES= or --only still overrides).  Every arm sets
+# its value EXPLICITLY: the off arm the switch's documented off value (the table in switch_off_value(), read off
+# engines/qfn's own getenv sites and SETTINGS.md's rows), NEVER unset.  Unsetting is what made the sm_61 sweep's
+# off arm "on": SAGUARO_PATTN_SM60 is ON by default on Pascal (nv_default_env()'s mj == 6 && mn == 1 entry, 1.3.2),
+# so an off arm that unsets the variable gets the default's 1 and both arms run the switch.  A spec whose off arm
+# would not change the engine's default is REFUSED (its two arms would measure the same code): SAGUARO_GDN_CHUNK=1
+# is that case - the wmma path IS the default and =1 selects it - so =1 joins no list and the check turns it away
+# if a hand-written list carries it.
+#
+# The Flash-Next list (the measured stack, which never fires on a P40 because nv_defaults.cpp keys it on
+# mj == 6 && mn == 0, plus the sm_61 twins added with the P40 audit and the two prompt switches):
 #
 #   SAGUARO_ADAPT_NOWAIT=1  SAGUARO_ADAPT_LAG=2  SAGUARO_SIDE_MIXER=2  SAGUARO_FUSE_WAIT=2
 #   SAGUARO_B6_MMVQ_ROWS=1  SAGUARO_FUSE_DECODE=1  SAGUARO_GR_UP75=1     (the sm_60 stack)
 #   SAGUARO_QSA_ROWS=1  SAGUARO_ATTN_V3=1  SAGUARO_ARGMAX_ROWS_SM61=1  SAGUARO_SM61_Q8ROWS1=1
-#   SAGUARO_PATTN_SM60=1    SAGUARO_GDN_CHUNK=1    SAGUARO_GDN_CHUNK=2
+#   SAGUARO_PATTN_SM60=1    SAGUARO_GDN_CHUNK=2
+#
+# The Qwen4 list (engines/qfn serves both models - the kernels compiled for each shape, dispatched at the launch
+# site - so the decode / verify / expert-tier members above act on Qwen4's paths too and stay; what Qwen4 adds
+# are the rows its own paths read, per the P40 audit and issue #4's 2x P40 Qwen4 Q8_0 measurements):
+#
+#   SAGUARO_Q8_SM60=1  SAGUARO_MTP_Q8_SM60=1  SAGUARO_SM61_Q8ROWS1=1    (the Pascal Q8 rows: the packed Q8_0
+#   kernel the setup writes for all-sm_6x PCs - its off arm =0 is the A/B - the MTP drafter's Q8_0 projections,
+#   and the dense Q8_0 GEMV row mapping that overlaps them)
+#   SAGUARO_PATTN_SM60=1                                                (the prompt attention's sm_6x kernels)
+#   SAGUARO_MMQ_DIRECT=1  SAGUARO_B6_MMVQ_ROWS=1                        (the prompt MMQ path and the expert GEMV)
+#   SAGUARO_QSA_ROWS=1  SAGUARO_ATTN_V3=1  SAGUARO_GDN_CHUNK=2          (the GDN / QSA kernels)
+#   SAGUARO_ADAPT_NOWAIT=1  SAGUARO_ADAPT_LAG=2  SAGUARO_SIDE_MIXER=2  SAGUARO_FUSE_WAIT=2
+#   SAGUARO_FUSE_DECODE=1  SAGUARO_GR_UP75=1  SAGUARO_ARGMAX_ROWS_SM61=1
+#
+# What is Flash-Next-ONLY is not in either list: the K-quant expert-pack switches (SAGUARO_KQ_SPLIT,
+# SAGUARO_EXPERT_V2K, SAGUARO_SM75_Q8ROWS1 - the Turing table's members, for Flash-Next's UD-Q4_K_XL / Q8_0
+# packs) and SAGUARO_HC_Q8 ("not a switch on a Qwen4 GGUF": Qwen4's hyper-connection projections are the GGUF's
+# own Q8_0 rows).  --prefill-pipe is the split's ENGINE ARG (auto, or the measured 500 on a 2x P40 box), not a
+# switch: the sweep leaves it to the config and measures whatever the config runs - sweep a split with the pipe
+# the box serves, and change the pipe with the config, not with the sweep.
 #
 # The identity gate, by switch: a bitwise switch is identical when its greedy tokens equal the baseline's (and each of
 # the three sm_61 twins names itself in the engine log when it took effect - "saguaro attn-v3:",
@@ -95,8 +130,10 @@
 # QFN_BUILD=<dir> names a build that has it; SAGUARO_GDN_CHUNK changes the summation order, so its row says `KL` and
 # the verdict belongs to tools/qfn/kl.py - an exact table never takes it.  SAGUARO_SM61_Q8ROWS1 only bites where the
 # GGUF-layout exact kernels run: the setup writes SAGUARO_Q8_SM60=1 for all-sm_6x PCs and there the packed Pascal
-# kernel covers the same Q8_0 matrices, so add SAGUARO_Q8_SM60=0 (or TABLE=1 with a filled sm_61 table) to see the row
-# mapping at all, and bench the two together - they overlap.
+# kernel covers the same Q8_0 matrices, so its row is only visible with the packed kernel out of the way - bench
+# SAGUARO_Q8_SM60=1 (on arm packed as the config writes it, off arm =0) beside SAGUARO_SM61_Q8ROWS1=1, or run the
+# sweep with TABLE=1 and a filled sm_61 table; they overlap.  A spec whose value equals the switch's documented
+# off value (SAGUARO_Q8_SM60=0 and the like) is refused: both arms would run the same code.
 #
 # What it touches: a TEST COPY of the given config (its own session dir, its own engine log and server log, no
 # api_key, port 8091) under --out (default ${XDG_CACHE_HOME:-$HOME/.cache}/saguaro-sweep/<time>, OUTSIDE the tree -
@@ -107,9 +144,11 @@
 # must be able to hold every arm's session folder at once (the config's own session folder sizes one arm, 20 GB when
 # the config does not say) - one STOP line otherwise; and the run ends by printing the bytes its folder holds.
 # The live box's config, log and sessions are only read.
-# The card is the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
-# so it is nvidia-smi's number): a config naming more than one card is refused, and so is a card nvidia-smi does not
-# call a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box).  A second GPU is never selected, measured or touched.
+# The cards are the config's own `gpu` (the server passes it as CUDA_VISIBLE_DEVICES with CUDA_DEVICE_ORDER=PCI_BUS_ID,
+# so they are nvidia-smi's numbers): every card must be one nvidia-smi calls a P40 (ALLOW_OTHER_GPU=1 for another
+# sm_6x box) and answer as compute capability 6.x, so a sweep - one card or a split - is all-sm_6x.  A second GPU
+# is never selected, measured or touched: the config's own gpu list is the whole sweep's world, and a split's
+# sessions, engines and figures are the SPLIT's (the table is per config, not per card).
 # nvidia-smi is READ - the card guard, and three state samples per run - and WRITTEN only by --lock-clocks, which is
 # opt-in, needs root, and gives the clocks back with -rgc/-rmc when the sweep ends: without that flag the sweep
 # changes nothing on the card, whatever its table concludes.
@@ -205,7 +244,11 @@ if [ "$OUT_INSIDE" != 1 ] && INSTALL=$(out_in_install "$OUT"); then
     exit 1
 fi
 
-DEFAULT_SWITCHES="SAGUARO_ADAPT_NOWAIT=1
+GPU_INDEXES=()                             # the config's own gpu list (filled by the card guard; one card or a split)
+GPU_NAMES=()
+# The two switch lists (the header says which is which and what is Flash-Next-only).  The config's own model picks
+# one in build_switch_list() below; SWITCHES= still overrides both.
+FLASH_NEXT_SWITCHES="SAGUARO_ADAPT_NOWAIT=1
 SAGUARO_ADAPT_LAG=2
 SAGUARO_SIDE_MIXER=2
 SAGUARO_FUSE_WAIT=2
@@ -217,27 +260,86 @@ SAGUARO_ATTN_V3=1
 SAGUARO_ARGMAX_ROWS_SM61=1
 SAGUARO_SM61_Q8ROWS1=1
 SAGUARO_PATTN_SM60=1
-SAGUARO_GDN_CHUNK=1
 SAGUARO_GDN_CHUNK=2"
-[ -n "${SWITCHES:-}" ] && DEFAULT_SWITCHES=$(printf '%s' "$SWITCHES" | tr ',' '\n')
-SW=()
-while IFS= read -r s; do
-    s=$(printf '%s' "$s" | tr -d ' \t')
-    [ -n "$s" ] && SW+=("$s")
-done <<EOF
-$DEFAULT_SWITCHES
-EOF
-if [ -n "$ONLY" ]; then      # --only picks the runs, in the order given; one outside the default list is allowed too
-    ONLY_LIST=$(printf '%s' "$ONLY" | tr ',' '\n')              # (so SAGUARO_Q8_SM60=0 joins the Q8ROWS1 A/B)
+QWEN4_SWITCHES="SAGUARO_Q8_SM60=1
+SAGUARO_MTP_Q8_SM60=1
+SAGUARO_SM61_Q8ROWS1=1
+SAGUARO_PATTN_SM60=1
+SAGUARO_MMQ_DIRECT=1
+SAGUARO_B6_MMVQ_ROWS=1
+SAGUARO_QSA_ROWS=1
+SAGUARO_ATTN_V3=1
+SAGUARO_GDN_CHUNK=2
+SAGUARO_FUSE_DECODE=1
+SAGUARO_GR_UP75=1
+SAGUARO_ADAPT_NOWAIT=1
+SAGUARO_ADAPT_LAG=2
+SAGUARO_SIDE_MIXER=2
+SAGUARO_FUSE_WAIT=2
+SAGUARO_ARGMAX_ROWS_SM61=1"
+
+switch_off_value() {   # the switch's DOCUMENTED off value - what its off arm sets explicitly, never unset (an unset
+                       # off arm takes the engine's default, and the sm_6x table turns SAGUARO_PATTN_SM60 ON there).
+                       # Read off engines/qfn's own getenv sites and SETTINGS.md's Pascal rows; empty = the sweep
+                       # does not document it (the caller then assumes the boolean 0 and says so)
+    case "$1" in
+        SAGUARO_ADAPT_LAG) printf '1' ;;    # generate.cpp: unset or 1 keeps the tier in line (the lag is opt-in)
+        SAGUARO_GDN_CHUNK) printf '1' ;;    # gdn_chunk.cu: the wmma path IS the default; =2 the FP32 FMA scan
+        SAGUARO_ADAPT_NOWAIT|SAGUARO_SIDE_MIXER|SAGUARO_FUSE_WAIT|SAGUARO_B6_MMVQ_ROWS) printf '0' ;;
+        SAGUARO_FUSE_DECODE|SAGUARO_GR_UP75|SAGUARO_QSA_ROWS) printf '0' ;;
+        SAGUARO_ATTN_V3|SAGUARO_ARGMAX_ROWS_SM61|SAGUARO_SM61_Q8ROWS1) printf '0' ;;
+        SAGUARO_PATTN_SM60) printf '0' ;;   # qsa_pattn.cu: unset compiles off; the sm_6x table is what turns it on
+        SAGUARO_Q8_SM60|SAGUARO_MTP_Q8_SM60|SAGUARO_MMQ_DIRECT|SAGUARO_MMQ_KQ) printf '0' ;;
+        *) printf '' ;;
+    esac
+}
+
+build_switch_list() {   # the config's model picks the list (Qwen4's paths read their own rows - the header names
+                        # them), SWITCHES= / --only still override; every spec is checked against its documented
+                        # off value and a spec whose off arm would not change the engine's default is refused
+    local model_kind=${1:-flash} src=$FLASH_NEXT_SWITCHES
+    [ "$model_kind" = qwen4 ] && src=$QWEN4_SWITCHES
+    [ -n "${SWITCHES:-}" ] && src=$(printf '%s' "$SWITCHES" | tr ',' '\n')
     SW=()
+    local s
     while IFS= read -r s; do
         s=$(printf '%s' "$s" | tr -d ' \t')
         [ -n "$s" ] && SW+=("$s")
     done <<EOF
+$src
+EOF
+    if [ -n "$ONLY" ]; then      # --only picks the runs, in the order given
+        ONLY_LIST=$(printf '%s' "$ONLY" | tr ',' '\n')
+        SW=()
+        while IFS= read -r s; do
+            s=$(printf '%s' "$s" | tr -d ' \t')
+            [ -n "$s" ] && SW+=("$s")
+        done <<EOF
 $ONLY_LIST
 EOF
-    [ ${#SW[@]} -gt 0 ] || { echo "--only wants NAME[=value](,NAME[=value]...)"; exit 1; }
-fi
+        [ ${#SW[@]} -gt 0 ] || { echo "--only wants NAME[=value](,NAME[=value]...)"; exit 1; }
+    fi
+    local spec name val off kept=()
+    for spec in "${SW[@]}"; do
+        name=${spec%%=*}
+        val=${spec#*=}
+        [ "$val" = "$spec" ] && val=1
+        off=$(switch_off_value "$name")
+        if [ -z "$off" ]; then
+            off=0    # undocumented: every SAGUARO_* read in engines/qfn is boolean-ish, 0 being its off
+            echo "NOTE: $name has no documented off value in the sweep's table; its off arm sets 0 (assumed)"
+        fi
+        if [ "$val" = "$off" ]; then
+            echo "SKIP: $spec refused - its off arm would set the same value ($off), so both arms would run the"
+            echo "      same code and the row would measure nothing (the check that refuses a switch whose off"
+            echo "      arm would not change the engine's default; e.g. SAGUARO_GDN_CHUNK=1: wmma IS the default)"
+            continue
+        fi
+        kept+=("$spec")
+    done
+    SW=(${kept[@]+"${kept[@]}"})
+    [ ${#SW[@]} -gt 0 ] || { echo "every switch in the list was refused: nothing to sweep"; exit 1; }
+}
 
 DIR=$OUT
 RUNS=$DIR/runs.jsonl
@@ -555,17 +657,26 @@ if noise_max is not None:
         print("\nthe NOISE arm's own arm-means disagree far more than its same-state pairs do (%s): the card moved"
               " state during the sweep, which is why those deltas are not trusted."
               % ", ".join(label(c) for c in wide))
-gpu_ids = sorted({str(r.get("gpu", "?")).split(":")[0] for r in runs})
-idx = gpu_ids[0] if len(gpu_ids) == 1 else "<n>"
-msm = mmem = "?"
+# the cards: every nvidia-smi index the runs recorded (a split's "gpu" field is "0,1"), and each card's own maximum
+# clocks from the runs' samples - so the lock hint addresses every card of the split, with its own numbers
+cards = {}
+for r in runs:
+    ids, _, _name = str(r.get("gpu", "?")).partition(":")
+    for i in ids.split(","):
+        i = i.strip()
+        if i:
+            cards.setdefault(i, True)
+maxc = {}
 for r in runs:
     st = r.get("gpu_state") or {}
     for k in ("during", "after", "before"):
-        msm, mmem = gs.max_clocks(st.get(k)) if gs else ("?", "?")
-        if msm not in ("?", None):
-            break
-    if msm not in ("?", None):
-        break
+        s = st.get(k)
+        if not isinstance(s, dict):
+            continue
+        for c, mms in (gs.max_clocks_by_card(s) if gs else {}).items():
+            key = c if c else (sorted(cards)[0] if len(cards) == 1 else "<n>")
+            if key not in maxc and mms[0] not in ("?", None):
+                maxc[key] = mms
 if dropped or splits or not any((r.get("gpu_state") or {}) for r in runs):
     print("\nthe sweep could not keep one state for every run. Which state moved says which fix helps:")
     print("  --warm  a throwaway FULL pass of the arm's own config immediately before every measured run: for the")
@@ -573,12 +684,14 @@ if dropped or splits or not any((r.get("gpu_state") or {}) for r in runs):
     print("          an identical predecessor; it also pays the cold page cache outside the measured runs")
     print("  lock the clocks for the run, opt-in (--lock-clocks) and never by default, because it changes the card for")
     print("  every process on the box and needs root:")
-    print("     sudo nvidia-smi -lgc %s,%s -i %s   (the SM clock, the card's own maximum)" % (msm, msm, idx))
-    if mmem not in ("?", None):
-        print("     sudo nvidia-smi -lmc %s,%s -i %s   (the memory clock, where this driver allows it)"
-              % (mmem, mmem, idx))
-    print("     sudo nvidia-smi -rgc -i %s   and -rmc when it is over - the sweep gives them back itself if it locked"
-          " them" % idx)
+    for c in (sorted(cards) or ["<n>"]):
+        msm, mmem = maxc.get(c, ("?", "?"))
+        print("     sudo nvidia-smi -lgc %s,%s -i %s   (the SM clock, the card's own maximum)" % (msm, msm, c))
+        if mmem not in ("?", None):
+            print("     sudo nvidia-smi -lmc %s,%s -i %s   (the memory clock, where this driver allows it)"
+                  % (mmem, mmem, c))
+        print("     sudo nvidia-smi -rgc -i %s   and -rmc when it is over - the sweep gives them back itself if it locked"
+              " them" % c)
 PY
 }
 
@@ -704,6 +817,43 @@ fi
 [ -n "$CFG_SRC" ] || { echo "CFG=/path/to/saguaro-<model>.json is required (see the header)"; exit 1; }
 [ -f "$CFG_SRC" ] || { echo "no config at $CFG_SRC"; exit 1; }
 
+# the config's own model picks the switch list (Qwen4's paths read their own rows - the header names both lists
+# and what is Flash-Next-only), and build_switch_list refuses a spec whose off arm would not change the engine's
+MODEL_KIND=$("$PYTHON" - "$CFG_SRC" <<'PY'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("flash")          # unreadable JSON: the file-exists check above passed, so the default list is used
+    raise SystemExit(0)
+name = str(cfg.get("model_name") or "").lower()
+fam = str((cfg.get("installer") or {}).get("family") or "").lower()
+print("qwen4" if "qwen4" in name or fam == "qwen4" else "flash")
+PY
+) || MODEL_KIND=flash
+build_switch_list "$MODEL_KIND"
+echo "switch list: the $([ "$MODEL_KIND" = qwen4 ] && printf 'Qwen4' || printf 'Flash-Next') list (the config's model)"
+
+CFG_GPU=$("$PYTHON" - "$CFG_SRC" <<'PY'
+import json, sys
+try:
+    cfg = json.load(open(sys.argv[1], encoding="utf-8"))
+except Exception:
+    print("?")
+    raise SystemExit(0)
+g = cfg.get("gpu")
+if isinstance(g, (list, tuple)):
+    items = g
+elif isinstance(g, int) and not isinstance(g, bool):
+    items = [g]
+elif isinstance(g, str):
+    items = [p.split(":")[0] for p in g.split(",")]
+else:
+    items = []
+print(",".join(str(x).strip() for x in items if str(x).strip()) or "?")
+PY
+) || CFG_GPU="?"
+
 MAXCTX=$(printf '%s\n' $CONTEXTS | sort -n | tail -1)   # the biggest read dominates the estimate (CONTEXTS= changes it)
 RUN_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 3 * DECODE / 15 + 3 * ID_TOKENS / 15 + 30 ))   # the load, the reads at ~200 tok/s, the answers at ~15 tok/s
 WARM_SECONDS=$(( 300 + MAXCTX / 200 + 2 * READ_CTX / 200 + 2 * DECODE / 15 ))
@@ -715,6 +865,14 @@ EXTRA=0
 say "the plan"
 printf 'switches: %d + NOISE   pairs: %s   runs: %s   contexts: %s   decode: %s tok   port: %s   out: %s\n' \
     "${#SW[@]}" "$PAIRS" "$TOTAL" "$CONTEXTS" "$DECODE" "$PORT" "$OUT"
+if [ "$CFG_GPU" != "?" ] && [ "$(printf '%s' "$CFG_GPU" | awk -F, '{print NF}')" -gt 1 ]; then
+    printf 'cards (the config'"'"'s gpu, nvidia-smi numbers): %s - a SPLIT: every card is checked sm_6x, every run\n' \
+        "$CFG_GPU"
+    printf '  samples every card state, a pair counts only when every card of both runs shares its state, and the\n'
+    printf '  table is one table for the config - the split is the unit under measurement, not each card\n'
+else
+    printf 'cards (the config'"'"'s gpu, nvidia-smi numbers): %s\n' "$CFG_GPU"
+fi
 printf 'card state: each run records the card (sm/mem clocks, max clocks, pstate, power draw and limit, temperature,\n'
 printf '  throttle reasons) before, during and after itself, and a delta is taken only over pairs whose two runs share\n'
 printf '  a clock state.  Speed state: a sweep whose dec_0 splits into a fast and a slow cluster (night 2: the host-\n'
@@ -741,32 +899,64 @@ fi
 mkdir -p "$DIR" || fail "cannot write $DIR"
 space_gate "$DIR" "$(( TOTAL * PER_SESSION ))" "$WHY" || exit 1
 
-# ---- the card guard: the config's own gpu, exactly one card, and it is a P40 --------------------------------------
+# ---- the card guard: the config's own gpu - ONE card, or a SPLIT of sm_6x cards (issue #4's 2x P40).  Every card ----
+# ---- of the list must be a P40 (ALLOW_OTHER_GPU=1 for another sm_6x box) and, when nvidia-smi answers it, a 6.x ----
+# ---- compute capability, so a split sweep is all-sm_6x; a second GPU outside the config's list is never used. ------
 CARD=$("$PYTHON" - "$CFG_SRC" <<'PY'
 import json, subprocess, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 g = cfg.get("gpu")
-items = g if isinstance(g, (list, tuple)) else str(g or "").split(",")
+if isinstance(g, (list, tuple)):
+    items = g
+elif isinstance(g, int) and not isinstance(g, bool):
+    items = [g]
+elif isinstance(g, str):
+    items = [p.split(":")[0] for p in g.split(",")]
+else:
+    items = []
 idx = [int(str(x).strip()) for x in items if str(x).strip() != ""]
-if len(idx) != 1:
-    sys.exit("this sweep measures ONE card: the config's gpu is %r" % (g,))
-out = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True)
-if out.returncode != 0:
-    sys.exit("nvidia-smi did not answer: %s" % (out.stderr.strip() or "no output"))
-names = [n.strip() for n in out.stdout.splitlines()]
-i = idx[0]
-if i >= len(names):
-    sys.exit("nvidia-smi has no card %d (it lists %d)" % (i, len(names)))
-print("%d|%s" % (i, names[i]))
+if not idx:
+    sys.exit("the config names no card (gpu): the sweep measures the config's own cards")
+if len(set(idx)) != len(idx):
+    sys.exit("the config's gpu names a card twice: %r" % (g,))
+def smi(field):
+    out = subprocess.run(["nvidia-smi", "--query-gpu=" + field, "--format=csv,noheader"],
+                         capture_output=True, text=True)
+    if out.returncode != 0:
+        sys.exit("nvidia-smi did not answer (--query-gpu=%s): %s" % (field, out.stderr.strip() or "no output"))
+    return [n.strip() for n in out.stdout.splitlines()]
+names = smi("name")
+for i in idx:
+    if i < 0 or i >= len(names):
+        sys.exit("nvidia-smi has no card %d (it lists %d)" % (i, len(names)))
+caps = []
+try:
+    caps = smi("compute_cap")     # an older driver may not answer it: the name check below then carries the guard
+except SystemExit:
+    caps = []
+for i in idx:
+    cap = caps[i] if i < len(caps) else ""    # caps is nvidia-smi's FULL per-physical-card list: card i's own
+                                              # capability is caps[i], never the position in the config's gpu list
+                                              # (a non-prefix list like [0,2] would otherwise read another card's cap)
+    if cap and not cap.startswith("6."):
+        sys.exit("card %d is compute capability %s, not sm_6x: a split sweep is all-sm_6x (P40 / P100 / GTX 10)"
+                 % (i, cap))
+print("\n".join("%d|%s" % (i, names[i]) for i in idx))
 PY
 ) || { echo "$CARD" >&2; exit 1; }
-GPU_INDEX=${CARD%%|*}
-GPU_NAME=${CARD#*|}
-echo "card: nvidia-smi #$GPU_INDEX = $GPU_NAME (the config's own gpu; a second GPU is never used)"
-case "$GPU_NAME" in
-    *P40*) : ;;
-    *) [ "$ALLOW_OTHER_GPU" = 1 ] || { echo "card $GPU_INDEX is '$GPU_NAME', not a P40: ALLOW_OTHER_GPU=1 to sweep it anyway"; exit 1; } ;;
-esac
+GPU_INDEXES=() GPU_NAMES=()
+while IFS='|' read -r ci cn; do
+    [ -n "$ci" ] && { GPU_INDEXES+=("$ci"); GPU_NAMES+=("$cn"); }
+done <<< "$CARD"
+GPU_INDEX=${GPU_INDEXES[0]}
+GPU_NAME=${GPU_NAMES[0]}
+echo "cards: nvidia-smi $(IFS=,; printf '%s' "${GPU_INDEXES[*]}") = $(IFS=,; printf '%s' "${GPU_NAMES[*]}") (the config's own gpu; one card, or a split of ${#GPU_INDEXES[@]} - a second GPU outside the list is never used)"
+for ci in "${!GPU_INDEXES[@]}"; do
+    case "${GPU_NAMES[$ci]}" in
+        *P40*) : ;;
+        *) [ "$ALLOW_OTHER_GPU" = 1 ] || { echo "card ${GPU_INDEXES[$ci]} is '${GPU_NAMES[$ci]}', not a P40: ALLOW_OTHER_GPU=1 to sweep it anyway"; exit 1; } ;;
+    esac
+done
 
 busy_check
 mkdir -p "$DIR/cfg" "$DIR/probes" || fail "cannot write $DIR"
@@ -798,57 +988,76 @@ sessions_cleanup_all() {   # every sessions.* folder this sweep made: the engine
     true
 }
 
-# ---- the clock lock: opt-in (--lock-clocks), never the default, because this card runs production ------------------
-LOCK_DONE=""      # what was taken on the card: "lgc", "rmc", both - empty means there is nothing to give back
+# ---- the clock lock: opt-in (--lock-clocks), never the default, because this card runs production.  On a split, ----
+# ---- every card of the config's gpu list is locked and given back, so the whole sweep measures one state. ----------
+LOCK_DONE=""      # what was taken, PER CARD: "<card>:lgc" / "<card>:rmc" tokens - a card's successful lock never
+                  # overwrites what another card took (a plain assignment lost the first card's "rmc" when a later
+                  # card's -lgc succeeded), and nothing is given back on a card the sweep did not lock; empty means
+                  # there is nothing to give back
 
-max_clock_line() {   # the card's own maximum clocks as "sm mem" ("?" when nvidia-smi will not say), so the lock
-                     # command and the printed hint use this card's numbers and never an invented one
-    "$PYTHON" "$GPU_STATE_PY" --max-clocks "$GPU_INDEX" 2>/dev/null || printf '? ?'
+max_clock_line() {   # EVERY card's own maximum clocks as "<idx> sm mem" lines ("?" when nvidia-smi will not say), so
+                     # the lock command and the printed hint use each card's numbers and never an invented one
+    local ci
+    for ci in "${!GPU_INDEXES[@]}"; do
+        printf '%s %s\n' "${GPU_INDEXES[$ci]}" \
+            "$("$PYTHON" "$GPU_STATE_PY" --max-clocks "${GPU_INDEXES[$ci]}" 2>/dev/null || printf '? ?')"
+    done
 }
 
-lock_clocks() {   # hold the card at its maximum clocks for the sweep, so every run measures one clock state - the
-                  # only way to be SURE the card does not move under the measurement (the table can otherwise only
-                  # drop the pairs that visibly changed state).  Needs root, changes the card for every process on
+lock_clocks() {   # hold every card of the sweep at its maximum clocks, so each run measures one clock state - the
+                  # only way to be SURE the cards do not move under the measurement (the table can otherwise only
+                  # drop the pairs that visibly changed state).  Needs root, changes the cards for every process on
                   # the box, so it is opt-in; the driver refusing it is printed and the sweep carries on, with its
                   # pairs judged on the state each run actually recorded
-    local maxs msm mmem out rc
-    maxs=$(max_clock_line); msm=${maxs%% *} ; mmem=${maxs##* }
-    if [ "$msm" = "?" ]; then
-        echo "NOTE: --lock-clocks was asked for but this nvidia-smi gave no maximum clocks; by hand:"
-        echo "  sudo nvidia-smi -lgc <max>,<max> -i $GPU_INDEX      sudo nvidia-smi -rgc -i $GPU_INDEX (afterwards)"
-        return 0
-    fi
-    echo "-- --lock-clocks: holding card $GPU_INDEX ($GPU_NAME) at $msm MHz for the sweep (root, and it affects every"
-    echo "   process on this box - production was already checked; the clocks are given back when the sweep ends)"
-    out=$(sudo nvidia-smi -lgc "$msm,$msm" -i "$GPU_INDEX" 2>&1); rc=$?
-    [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
-    if [ "$rc" = 0 ]; then
-        LOCK_DONE="lgc"
-    else
-        echo "   the driver refused the SM clock lock (rc=$rc): the sweep runs unlocked and its table marks the pairs"
-        echo "   it cannot vouch for.  By hand: sudo nvidia-smi -lgc $msm,$msm -i $GPU_INDEX"
-    fi
-    if [ "$mmem" != "?" ]; then
-        out=$(sudo nvidia-smi -lmc "$mmem,$mmem" -i "$GPU_INDEX" 2>&1); rc=$?
+    local ci maxs msm mmem out rc
+    while read -r ci maxs; do
+        [ -n "$ci" ] || continue
+        msm=${maxs%% *} ; mmem=${maxs##* }
+        if [ "$msm" = "?" ]; then
+            echo "NOTE: --lock-clocks was asked for but card $ci's nvidia-smi gave no maximum clocks; by hand:"
+            echo "  sudo nvidia-smi -lgc <max>,<max> -i $ci      sudo nvidia-smi -rgc -i $ci (afterwards)"
+            continue
+        fi
+        echo "-- --lock-clocks: holding card $ci at $msm MHz for the sweep (root, and it affects every"
+        echo "   process on this box - production was already checked; the clocks are given back when the sweep ends)"
+        out=$(sudo nvidia-smi -lgc "$msm,$msm" -i "$ci" 2>&1); rc=$?
         [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
         if [ "$rc" = 0 ]; then
-            LOCK_DONE="$LOCK_DONE rmc"
+            LOCK_DONE="${LOCK_DONE:+$LOCK_DONE }${ci}:lgc"
         else
-            echo "   the memory clock was not locked (rc=$rc - many Tesla boards refuse -lmc); the recorded clocks say"
-            echo "   which state each run really measured"
+            echo "   the driver refused the SM clock lock (rc=$rc): the sweep runs unlocked and its table marks the pairs"
+            echo "   it cannot vouch for.  By hand: sudo nvidia-smi -lgc $msm,$msm -i $ci"
         fi
-    fi
+        if [ "$mmem" != "?" ]; then
+            out=$(sudo nvidia-smi -lmc "$mmem,$mmem" -i "$ci" 2>&1); rc=$?
+            [ -z "$out" ] || printf '%s\n' "$out" | sed 's/^/   /'
+            if [ "$rc" = 0 ]; then
+                LOCK_DONE="${LOCK_DONE:+$LOCK_DONE }${ci}:rmc"
+            else
+                echo "   the memory clock was not locked (rc=$rc - many Tesla boards refuse -lmc); the recorded clocks say"
+                echo "   which state each run really measured"
+            fi
+        fi
+    done <<EOF
+$(max_clock_line)
+EOF
 }
 
-unlock_clocks() {   # give back whatever --lock-clocks took: this box serves production, the sweep does not keep the card
+unlock_clocks() {   # give back, PER CARD, whatever --lock-clocks took (LOCK_DONE's "<card>:lgc" / "<card>:rmc"
+                    # tokens): this box serves production, the sweep does not keep the cards, and a card the sweep
+                    # locked nothing on is not touched either - -rgc/-rmc on it would reset clocks another process
+                    # may have taken on it during the sweep
     [ -n "$LOCK_DONE" ] || return 0
-    echo "-- giving card $GPU_INDEX back its default clocks (--lock-clocks took: $LOCK_DONE)"
-    case " $LOCK_DONE " in
-        *" lgc "*) sudo nvidia-smi -rgc -i "$GPU_INDEX" 2>&1 | sed 's/^/   /' ;;
-    esac
-    case " $LOCK_DONE " in
-        *" rmc "*) sudo nvidia-smi -rmc -i "$GPU_INDEX" 2>&1 | sed 's/^/   /' ;;
-    esac
+    echo "-- giving the cards back their default clocks (--lock-clocks took:$LOCK_DONE)"
+    local tok ci what
+    for tok in $LOCK_DONE; do
+        ci=${tok%%:*}
+        what=${tok##*:}
+        case "$what" in
+            lgc) sudo nvidia-smi -rgc -i "$ci" 2>&1 | sed 's/^/   /' ;;
+            rmc) sudo nvidia-smi -rmc -i "$ci" 2>&1 | sed 's/^/   /' ;;
+        esac
+    done
     LOCK_DONE=""
 }
 
@@ -904,22 +1113,39 @@ fi
 # ---- one arm of one pair: write its config, start, measure, stop, append one runs.jsonl line -----------------------
 GPU_STATE_PY=tools/card_tests/p40_gpu_state.py
 
-gpu_state_json() {   # one sample of the card the sweep measures, as one compact JSON line (--gpu N).  The OFF arm of
-                     # night 1 (an unchanged engine) measured 16.40 / 21.40 / 16.35 / 21.25 tok/s across switches:
-                     # the card ran the sweep in two clock states, and a run that does not say which one it ran in
-                     # cannot be compared with anything, so every run keeps a sample before, during and after itself
-    "$PYTHON" "$GPU_STATE_PY" --gpu "$GPU_INDEX" 2>/dev/null \
-        || printf '{"error": "the state sampler did not run: %s"}' "$GPU_STATE_PY"
+gpu_state_json() {   # one sample of EVERY card the sweep measures, as one compact JSON line: a one-card sweep is the
+                     # flat sample of --gpu N; a split is {"<idx>": sample, ...} keyed by nvidia-smi index (what
+                     # p40_gpu_state.is_split() reads back).  The OFF arm of night 1 (an unchanged engine) measured
+                     # 16.40 / 21.40 / 16.35 / 21.25 tok/s across switches: the card ran the sweep in two clock
+                     # states, and a run that does not say which one it ran in cannot be compared with anything, so
+                     # every run keeps a sample - of every card of the split - before, during and after itself
+    if [ "${#GPU_INDEXES[@]}" -gt 1 ]; then
+        "$PYTHON" - "$(IFS=,; printf '%s' "${GPU_INDEXES[*]}")" <<'PY' 2>/dev/null \
+            || printf '{"error": "the state sampler did not run for the split"}'
+import json, sys
+sys.path.insert(0, "tools/card_tests")
+import p40_gpu_state as gs
+print(json.dumps({g: gs.sample(g) for g in sys.argv[1].split(",")}, sort_keys=True))
+PY
+    else
+        "$PYTHON" "$GPU_STATE_PY" --gpu "$GPU_INDEX" 2>/dev/null \
+            || printf '{"error": "the state sampler did not run: %s"}' "$GPU_STATE_PY"
+    fi
 }
-gpu_state_show() {   # one already-taken sample, as one readable line
+gpu_state_show() {   # one already-taken sample, as one readable line (a split's line names every card)
     "$PYTHON" "$GPU_STATE_PY" --show "$1" 2>/dev/null || printf '(no sample)'
 }
 
-write_cfg() {   # write_cfg <file> <on|off> <NAME> <value> <session-dir>
-    "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$5" "$ELOG" \
+write_cfg() {   # write_cfg <file> <on|off> <NAME> <value> <offvalue> <session-dir>.  Every arm sets its value
+                # EXPLICITLY: the on arm the switch's on value, the off arm the switch's DOCUMENTED off value -
+                # never unset.  Unsetting is what made the sm_61 sweep's off arm "on": SAGUARO_PATTN_SM60 is ON by
+                # default on Pascal (nv_default_env()'s mj==6&&mn==1 entry), so an off arm that unsets gets the
+                # default's 1 and both arms run the switch.  The off value comes from switch_off_value() (the caller
+                # passes it), so the two arms always differ by exactly the one switch.
+    "$PYTHON" - "$CFG_SRC" "$1" "$2" "$3" "$4" "$5" "$6" "$ELOG" \
               "$PORT" "$TABLE" <<'PY' || fail "could not write the test config"
 import json, os, pathlib, sys
-src, dst, mode, name, val, sess, log, port, table = sys.argv[1:10]
+src, dst, mode, name, val, offval, sess, log, port, table = sys.argv[1:11]
 cfg = json.load(open(src, encoding="utf-8"))
 args = list(cfg.get("args") or [])
 env = cfg.setdefault("env", {})
@@ -942,7 +1168,8 @@ if name == "-":
 elif mode == "on":
     env[name] = val
 else:
-    env.pop(name, None)         # the off arm is the engine's own default
+    env[name] = offval          # the off arm: the switch's documented off value, EXPLICIT - never unset, because
+                                # the engine's own default table would re-apply the on value (PATTN on sm_6x)
 if table != "1":
     env["SAGUARO_SM61_DEFAULTS"] = "0"    # a filled sm_61 table would set members of this very list (TABLE=1 keeps it)
 if os.environ.get("SAGUARO_TEST_EXE"):
@@ -952,14 +1179,17 @@ PY
 }
 
 measure() {   # measure <switch> <pair> <arm> <card-state-before> [record=1]: warm-up, the measured requests, the
-              # identity probes; the card's own state before / during / after; one jsonl line.  record=0 runs the
-              # SAME requests and writes NOTHING - it is a --warm pass (night 2: only a full pass through the
-              # request sequence reorders the page cache the way a measured run does; a 16-token touch does not)
+              # identity probes; the card's own state before / during / after (EVERY card of a split); one jsonl
+              # line.  record=0 runs the SAME requests and writes NOTHING - it is a --warm pass (night 2: only a
+              # full pass through the request sequence reorders the page cache the way a measured run does; a
+              # 16-token touch does not)
     "$PYTHON" - "$PORT" "$ELOG" "$DIR/probes" "$CONTEXTS" "$READ_CTX" "$DECODE" "$ID_TOKENS" "$1" "$2" "$3" \
-              "$RUNS" "$GPU_INDEX" "$GPU_NAME" "$4" "${5:-1}" <<'PY' || return 1
+              "$RUNS" "$(IFS=,; printf '%s' "${GPU_INDEXES[*]}")" "$(IFS=,; printf '%s' "${GPU_NAMES[*]}")" \
+              "$4" "${5:-1}" <<'PY' || return 1
 import hashlib, json, os, re, sys, time, urllib.request
 port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname, state0, record \
     = sys.argv[1:16]
+gpus = [g for g in gpu.split(",") if g != ""]
 contexts = contexts.split()
 decode, id_tok = int(decode), int(id_tok)
 sys.path.insert(0, "tools/card_tests")          # the sampler/signature helper the report uses too
@@ -975,7 +1205,9 @@ else:
 def card_sample():
     if gs is None:
         return {"error": CARD_ERR}
-    return gs.sample(gpu)
+    if len(gpus) > 1:                          # a split: one sample per card, keyed by nvidia-smi index
+        return {g: gs.sample(g) for g in gpus}
+    return gs.sample(gpus[0])
 
 
 def size(path):
@@ -1030,8 +1262,10 @@ if arm == "on" and sw in MARK:
     with open(elog, "r", encoding="utf-8", errors="replace") as f:
         if MARK[sw] not in f.read():
             sys.exit(f"the engine log has no '{MARK[sw]}' line: this on arm never took effect, so the run would measure "
-                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 that SAGUARO_Q8_SM60=0 joins "
-                     f"the A/B (the packed Pascal kernel otherwise covers the same Q8_0 matrices)")
+                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 bench SAGUARO_Q8_SM60=1 "
+                     f"beside it (its off arm =0) or run the sweep with TABLE=1 and a filled sm_61 table: the packed "
+                     f"Pascal kernel otherwise covers the same Q8_0 matrices, and SAGUARO_Q8_SM60=0 is refused as a "
+                     f"spec - its value IS the switch's documented off value")
 for c in contexts:
     text = open(os.path.join(probes, f"ctx{c}.txt"), encoding="utf-8").read()
     off = size(elog)
@@ -1102,6 +1336,7 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     local name=${spec%%=*} val=${spec#*=} sw=$spec
     [ "$val" = "$spec" ] && val=1
     [ "$sw" = "NOISE" ] && { name="-"; val="-"; }      # the noise arm: neither arm sets anything
+    local off; off=$(switch_off_value "$name"); [ "$name" = "-" ] && off="-"   # the off arm's explicit value
     if already_ran "$sw" "$pair" "$arm"; then
         echo "-- $sw pair $pair $arm: already in runs.jsonl, kept (FRESH=1 to redo)"
         return 0
@@ -1115,8 +1350,8 @@ run_one() {   # run_one <spec> <index> <pair> <arm>
     ELOG="$DIR/engine-$idx-$pair-$arm.log"
     : > "$ELOG"
     local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM"
-    write_cfg "$cf" "$arm" "$name" "$val" "$sess"
-    echo "-- $sw pair $pair arm=$arm on :$PORT (card $GPU_INDEX $GPU_NAME), log $slog"
+    write_cfg "$cf" "$arm" "$name" "$val" "$off" "$sess"
+    echo "-- $sw pair $pair arm=$arm on :$PORT (card $(IFS=,; printf '%s' "${GPU_INDEXES[*]}") $(IFS=,; printf '%s' "${GPU_NAMES[*]}")), log $slog"
     echo "   card before: $(gpu_state_show "$before_state")"
     serve_start "$cf" "$slog" "$sw pair $pair $arm"
     measure "$sw" "$pair" "$arm" "$before_state" || fail "$sw pair $pair $arm: the measurement failed (a line goes to runs.jsonl only on success, so a finished run is kept and this one is simply redone on the next start)"
@@ -1145,11 +1380,12 @@ warm_run() {   # warm_run <spec> <index> <pair> <arm>: --warm's predecessor of O
     local name=${spec%%=*} val=${spec#*=}
     [ "$val" = "$spec" ] && val=1
     [ "$spec" = "NOISE" ] && { name="-"; val="-"; }
+    local off; off=$(switch_off_value "$name"); [ "$name" = "-" ] && off="-"   # the arm's own off value too
     local cf="$DIR/cfg/warm-$idx-$pair-$arm.json" slog="$DIR/serve-warm-$idx-$pair-$arm.log"
     ELOG="$DIR/engine-warm-$idx-$pair-$arm.log"  # its own log: the offsets measure() uses start at 0
     : > "$ELOG"
     local sess="$DIR/sessions.$$-$(date -u +%Y%m%d-%H%M%S)-$RANDOM-w$arm"
-    write_cfg "$cf" "$arm" "$name" "$val" "$sess"   # the arm's own environment: the run behind it must match
+    write_cfg "$cf" "$arm" "$name" "$val" "$off" "$sess"   # the arm's own environment: the run behind it must match
     echo "-- warm-up for $spec pair $pair arm=$arm (throwaway FULL pass: its figures are not recorded), log $slog"
     echo "   card before: $(gpu_state_show "$(gpu_state_json)")"
     busy_check
