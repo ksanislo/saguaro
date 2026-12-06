@@ -77,12 +77,17 @@ Biggest first.
    on in the live config; `SAGUARO_GLM_ARENA_THREADS` for the count). Gain: load 141-157 -> 81 s
    (ref/PERF-LEDGER.md:418, ref/ROLLBACK.md:28). Exact.
 10. **Slot save/take for all parts at once, through a reused pinned buffer, written in the background.**
-    Where: `slot_fast_on()` and the slot writer in `src/core/glm_fast_path.cu`, the file writes in
-    `src/program/generate.cpp`. Switch and default: `SAGUARO_GLM_SLOT_FAST=1` with `SAGUARO_GLM_SLOT_FAST_PIN_MB`
-    (4096) / `_QUEUE_MB` (8192), off by default, on in the live config (ref/ROLLBACK.md:27).
+    Where: `slot_fast_on()` and the slot image in `src/core/glm_fast_path.cu`, the writer's queue in
+    `src/core/glm_slot_writer.hpp` (its ordering in `tests/glm_slot_writer_test.cpp`), the file writes in
+    `src/program/generate.cpp`. Switch and default: `SAGUARO_GLM_SLOT_FAST` with `SAGUARO_GLM_SLOT_FAST_PIN_MB`
+    (4096) / `_QUEUE_MB` (8192), on by default (`=0` opts out; before 1.3.4 off by default, on in the live config,
+    ref/ROLLBACK.md:27).
     Gain: small saves 115-168 ms -> 7 ms warm, 0.15 GB in 45 ms, ~0.9 s/GB off the switch's time-to-first-token
     (ref/PERF-LEDGER.md:419-420). Exact (a first try was rolled back for breaking the elastic release, not for the
-    slot path).
+    slot path; the flip's audit: the slot's image is taken - every part's copies synchronized and joined - before a
+    release can run, so the elastic release has nothing in flight from the slot path; the pin fallback to malloc
+    (WSL's ~1 GB cap, HIP) is silent and counted in the fast save's line; the exit's queue, at most `_QUEUE_MB` plus
+    the image in flight, is ~8 s at ~1 GB/s inside the server's 50 s quit).
 11. **The CPU lane's pool at 20 threads and only on CUDA0/3 for prompts.** Why: the lane saturates past 16 and its
     copies contend with the cards that stream experts. Where: `Glm5Model::fast_cpu_lane_setup` and
     `prompt_cpu_dev_ok()` in `src/core/glm_prefill.cu`. Switch and default: `SAGUARO_GLM_CPU_LANE=20` and
