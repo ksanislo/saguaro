@@ -579,6 +579,15 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
   target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  # bl38: hc_q8_load_bench - the SAGUARO_HC_Q8 read's two kernels (copies of fused_gr.cu's gr_down_q8_kernel /
+  # gr_up_q8_kernel) with the old per-lane 2-byte Q8_0 loads against the SAGUARO_HC_Q8_COALESCED loader, timed at
+  # both shapes; --check compares the two loaders' outputs bitwise.  Not built by default: the manager builds it on
+  # the card host (cmake --build <dir> --target hc_q8_load_bench) and runs it on a P40 / T4.  CUDA only.
+  if(SAGUARO_ENABLE_CUDA AND NOT SAGUARO_HIP_GFX906)
+    add_executable(hc_q8_load_bench EXCLUDE_FROM_ALL src/kernels/cuda/hc_q8_load_bench.cu)
+    target_include_directories(hc_q8_load_bench PRIVATE include)
+    target_link_libraries(hc_q8_load_bench PRIVATE ${_strata_gpu_runtime_target})
+  endif()
   # Exact gfx1100 prompt scorer (PR1825 method port): optional standalone test,
   # also available where the published source omits tests/.
   option(SAGUARO_PARITY_GFX1100_QSA_SCORES "Build the exact gfx1100 QSA score/ID check" OFF)
