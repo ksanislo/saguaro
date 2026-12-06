@@ -5541,11 +5541,13 @@ struct Model::Impl {
         if (el != nullptr) {
             bool can_take = false;
             for (size_t di = 0; di < chunks.size(); ++di)
-                if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->tp_lend && !chunks[di]->x3_lend)
+                // (PLAN-bl21: an x3_lend lender gives the pool granules of its cache's recent slots too; a
+                // tensor-parallel lender still does not)
+                if (chunks[di] != nullptr && chunks[di]->borrow && !(chunks[di]->tp_lend && !chunks[di]->x3_lend))
                     can_take = true;
             if (!can_take && el_env() < 0) {
                 std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
-                                     "prompt-path tail, or only a tensor-parallel or EXL3 one): every conversation's "
+                                     "prompt-path tail, or only a tensor-parallel one): every conversation's "
                                      "caches allocated whole\n");
                 for (size_t di = 0; di < devs.size(); ++di) {   // (el_fill's charge, if it ran: the plan is the whole caches' again)
                     Dev& d = devs[di];
@@ -10999,6 +11001,21 @@ struct Model::Impl {
                 return "layer " + std::to_string(l.il) + " is not a one-GPU takeable layer";
         return "";
     }
+    // (PLAN-bl21: whether layer l's recent slot v lies in a granule the elastic take has given - an x3_lend lender's
+    // tail, its VRAM unmapped - so no fill may stream into it and no landing land in it while it is gone)
+    bool el_slot_given(const Layer& l, int v) const {
+        if (recent_n <= 0) return false;
+        const size_t di = (size_t) l.dev;
+        if (di >= elt.size() || !elt[di].on) return false;
+        const ElTake& t = elt[di];
+        if (t.lo >= t.top) return false;   // (nothing given)
+        const int sl = l.rc_base + v;
+        if (sl < l.n_main || sl >= l.n_slots) return false;   // (not a tail slot)
+        const size_t u = align256(unit(l));
+        const size_t base = (size_t) (l.xbase - devs[di].tail);
+        const size_t off = base + (size_t) (sl - l.n_main) * devs[di].tail_step;
+        return off < t.top && off + u > t.lo;
+    }
     static uint64_t el_hash(const uint8_t* p, size_t n) {
         uint64_t h = 1469598103934665603ull;
         for (size_t i = 0; i < n; i += 8) {
@@ -11231,6 +11248,9 @@ struct Model::Impl {
         if (di >= elt.size() || !elt[di].on || n == 0 || elt[di].lo < elt[di].floor + el->gran) return 0;
         if (rd_live.load(std::memory_order_acquire)) return 0;   // (DS4_READER: never under a read's device run)
         if (!el_quiet()) return 0;
+        // (PLAN-bl21: an x3_lend lender's tail is the cache's recent slots - no fill may be in flight, or start, while
+        // one of their granules is given; rc_drain(true) waits for them all, as a prompt that borrows the slots does)
+        if (recent_n > 0) rc_drain(true);
         ElTake& t = elt[di];
         Dev& d = devs[di];
         const size_t G = el->gran;
@@ -11258,7 +11278,7 @@ struct Model::Impl {
             uint8_t* st = el_stash_at(di, a);
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
-                if (l.lay.fmt != gg::kFmtMXFP4) continue;   // (PLAN-bl21: only MXFP4 takes here yet; an EXL3 layer's granules come through its RAM copy in the next step)
+                const bool exl3 = l.lay.fmt != gg::kFmtMXFP4;   // (PLAN-bl21: a native EXL3 lender's tail takes through its RAM copy)
                 const size_t u = align256(unit(l)), base = (size_t) (l.xbase - d.tail);
                 for (int sl = l.n_main; sl < l.n_slots; ++sl) {
                     const size_t off = base + (size_t) (sl - l.n_main) * d.tail_step;
@@ -11273,6 +11293,29 @@ struct Model::Impl {
                     for (int x = 0; x < l.n_exp && e < 0; ++x)
                         if (l.slot[(size_t) x] == sl) e = x;
                     if (e < 0) continue;   // (none in it, or taken with the granule above)
+                    if (exl3) {
+                        // (PLAN-bl21: an EXL3 lender's recent-slot expert computes from its RAM copy hh - the trellis
+                        // split the CPU lane reads, as a lent slot's expert does - so there is no copy tier, no file
+                        // readahead and no host matrix; its VRAM slot is given, so the cache's copy of it is out and no
+                        // fill may stream into the slot while the granule is gone)
+                        XpEdit xe(xp_v(l.il, e));   // (DS4_PREFETCH: out of VRAM)
+                        const int ri = sl - l.rc_base;
+                        if (ri >= 0 && ri < l.rc_n) {
+                            if (l.rc_exp[(size_t) ri] == e) l.rc_exp[(size_t) ri] = -1;
+                            if (l.rc_fill[(size_t) ri] == e) l.rc_fill[(size_t) ri] = -1;
+                            if (l.rc_land[(size_t) ri] == e) l.rc_land[(size_t) ri] = -1;
+                        }
+                        l.slot[(size_t) e] = -1;
+                        --l.n_vram;
+                        if (el_mark.size() < L.size()) el_mark.resize(L.size());
+                        if (el_mark[(size_t) l.il].empty()) el_mark[(size_t) l.il].assign((size_t) l.n_exp, 0);
+                        el_mark[(size_t) l.il][(size_t) e] = 1;
+                        if (!tab_entry(l, e)) lend_broken = true;
+                        t.rec.push_back({l.il, e, sl, off, -1});   // (ram -1: it computes from hh, no copy tier)
+                        ++nexp;
+                        ++nram;   // (hh is its RAM copy: it counts as "from RAM" in the take's line)
+                        continue;
+                    }
                     XpEdit xe(xp_v(l.il, e));   // (DS4_PREFETCH: out of VRAM, into a RAM slot)
                     const int rs = el_to_ram(di, l, e, sl, blob);   // (its bytes still mapped: this granule is not given yet)
                     nram += rs >= 0;
@@ -11381,8 +11424,16 @@ struct Model::Impl {
                     t.ram_free.push_back(r.ram);
                 }
                 l.slot[(size_t) r.e] = r.slot;
-                l.host[(size_t) r.e] = nullptr;
+                // (PLAN-bl21: an MXFP4 expert's file mapping is dropped; an EXL3 expert's host is its hh copy, left as
+                // the take found it - the CPU lane reads hh, not host)
+                if (l.lay.fmt == gg::kFmtMXFP4) l.host[(size_t) r.e] = nullptr;
                 ++l.n_vram;
+                // (PLAN-bl21: an EXL3 lender's recent slot - the cache's copy of the expert goes back with it, if the
+                // slot has not been taken by the cache meanwhile)
+                if (l.lay.fmt != gg::kFmtMXFP4) {
+                    const int ri = r.slot - l.rc_base;
+                    if (ri >= 0 && ri < l.rc_n && l.rc_exp[(size_t) ri] < 0) l.rc_exp[(size_t) ri] = r.e;
+                }
                 if (!tab_entry(l, r.e)) lend_broken = true;
                 ++nexp;
             }
@@ -14065,10 +14116,12 @@ struct Model::Impl {
                 if (filling) continue;
                 int v = -1;   // an empty slot, else the least recently used one not filling
                 for (int i = 0; i < l.rc_n && v < 0; ++i)
-                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0) v = i;
+                    if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && l.rc_exp[(size_t) i] < 0 &&
+                        !el_slot_given(l, i))   // (PLAN-bl21: a granule the elastic take has given is not refilled)
+                        v = i;
                 if (v < 0)
                     for (int i = 0; i < l.rc_n; ++i)
-                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 &&
+                        if (l.rc_fill[(size_t) i] < 0 && l.rc_land[(size_t) i] < 0 && !el_slot_given(l, i) &&
                             (v < 0 || l.rc_stamp[(size_t) i] < l.rc_stamp[(size_t) v]))
                             v = i;
                 if (v < 0) break;
