@@ -3611,8 +3611,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         }
         core::progress_at("reading the prompt (batched): preparing the chunk from token", p0);   // #251
 #if defined(SAGUARO_HAVE_DFLASH2)
-        // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window)
-        const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
+        // DFlash2 prompt taps: the rows of this chunk at positions >= tap_first_ (the drafter looks back one window).
+        // Gated on the capture's write target tap_cap_base_ (the full staging on the gatherer and one card, a split
+        // source stage's own slice tap_local_, null where no tap is captured - PLAN-bl36): a split source stage
+        // leaves tap_dev_ null, so gating on it left its captures and gather copy dark.
+        const int64_t tap_t0 = tap_cap_base_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
         const int64_t tap_rows = T - tap_t0;
         if (tap_rows > tap_cap_) { err = "prefill: the DFlash2 tap staging is smaller than the chunk's tapped rows"; return false; }
 #else
