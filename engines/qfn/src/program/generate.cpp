@@ -137,6 +137,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/fast_lane.hpp"
 #include "strata/program/admit_reuse.hpp"
 #include "strata/program/br_gate.hpp"
+#include "strata/program/repeatable.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
 #include "strata/core/device.hpp"
@@ -254,6 +255,7 @@ int elastic_slots_mode() {
 // gives the slots room from below its prompt loan, and takes it back when the slots let it go
 bool elastic_give_env() {
     static const bool on = [] {
+        if (strata::program::repeatable()) return false;   // bl33 --repeatable: the cache never lends to the slots (DESIGN.md 4.3)
         const char* v = std::getenv("SAGUARO_ELASTIC_SLOTS_GIVE");
         return v != nullptr && v[0] != '\0' && v[0] != '0';
     }();
@@ -269,7 +271,8 @@ int64_t elastic_slots_env(const char* name, int64_t dflt) {
 bool elastic_idle_env() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ELASTIC_IDLE");
-        return v != nullptr && v[0] != '\0' && v[0] != '0' && elastic_give_env() && elastic_slots_mode() == 2;
+        return !strata::program::repeatable() && v != nullptr && v[0] != '\0' && v[0] != '0' &&
+               elastic_give_env() && elastic_slots_mode() == 2;
     }();
     return on;
 }
@@ -862,6 +865,12 @@ struct Options {
     bool split_skip_if_fits = false;
     /// Plan v0.3 P8: stay resident and take requests on stdin (see the --serve block in main).
     bool serve = false;
+    /// bl33 --repeatable (SAGUARO_REPEATABLE=1, the config's "repeatable": true): the opt-in TESTING mode that pins the
+    /// knobs a greedy answer would otherwise depend on (batch shape, machine state, run-to-run timing), so the same prompt
+    /// gives the same tokens on every start.  Production is unchanged (off unless asked).  apply_repeatable() below sets the
+    /// level-1 overrides and refuses an explicitly conflicting setting; strata::program::repeatable() is what the engine's
+    /// env-switch lambdas read to force themselves off (DESIGN.md 2/4.2-4.4, PLAN-bl33-qfn-repeatable-l1.md).
+    bool repeatable = false;
     /// The vision path: keep a per-cell (t, h, w) rotary position table so --serve can take GENI requests.
     bool vision = false;
     int adapt_swaps = 96;
@@ -956,6 +965,53 @@ struct Options {
     int cvec_mode = 1;                     ///< 0 = project, 1 = add (llama.cpp's default)
     int cvec_single = -1;                  ///< --cvec-dir single:L (project mode): layer L's direction everywhere
 };
+
+// bl33 --repeatable (level 1): the mode's one function (DESIGN.md 2/4.2-4.4, PLAN-bl33-qfn-repeatable-l1.md step 1).
+// Maps Options to the pure decision's view (strata/program/repeatable.hpp), sets the mode's flag - which the engine's
+// env-switch lambdas (elastic give/idle, adapt overlap/lag, route priors, the batch-reads-beside-slots path) read to
+// force themselves off, since those are `static const` lambdas Options alone cannot reach - applies the level-1
+// overrides, and returns the refusal message naming the first explicitly conflicting setting ("" when nothing does).
+// A refusal leaves Options untouched: --repeatable never silently overrides a setting the run asked for.  A no-op
+// (returns "") when the mode was not asked for.  The chunk and pipe VALUES are left as the run set them (a fixed
+// --prefill N / --prefill-pipe R stays; the defaults 0 / -1 are the token path / off, also fixed) - only the AUTO
+// forms are pinned off (and an explicit auto is refused above).
+std::string apply_repeatable(Options& o) {
+    if (!o.repeatable) return "";
+    strata::program::set_repeatable(true);
+    strata::program::RepeatableView v;
+    v.adapt_every_given = o.adapt_every_given;
+    v.adapt_every = o.adapt_every;
+    v.adapt_warm_every = o.adapt_warm_every;
+    v.adapt_warm_rounds = o.adapt_warm_rounds;
+    v.adapt_async = o.adapt_async;
+    v.expert_profile_save = o.expert_profile_save;
+    v.pcie_frac = o.pcie_frac;
+    v.pcie_frac_auto = o.pcie_frac_auto;
+    v.prefill_auto = o.prefill_auto;
+    v.prefill_chunk = o.prefill_chunk;
+    v.prefill_pipe_auto = o.prefill_pipe_auto;
+    v.prefill_pipe = o.prefill_pipe;
+    v.batch = o.batch;
+    v.batch_groups = o.batch_groups;
+    v.batch_groups_auto = o.batch_groups_auto;
+    v.batch_mtp = o.batch_mtp;
+    const std::string why = strata::program::apply(v);
+    if (!why.empty()) return why;   // refused: Options stays as the run set it, and main exits naming the setting
+    o.adapt_every = v.adapt_every;
+    o.adapt_warm_every = v.adapt_warm_every;
+    o.adapt_warm_rounds = v.adapt_warm_rounds;
+    o.adapt_async = v.adapt_async;
+    o.expert_profile_save = v.expert_profile_save;
+    o.pcie_frac = v.pcie_frac;
+    o.pcie_frac_auto = v.pcie_frac_auto;
+    o.prefill_auto = v.prefill_auto;
+    o.prefill_pipe_auto = v.prefill_pipe_auto;
+    o.batch = v.batch;
+    o.batch_groups = v.batch_groups;
+    o.batch_groups_auto = v.batch_groups_auto;
+    o.batch_mtp = v.batch_mtp;
+    return "";
+}
 
 void usage() {
     std::fprintf(stderr,
@@ -1105,7 +1161,13 @@ void usage() {
                  "  --batch-mtp          --batch (opt-in, needs --mtp and --spec): each slot also verifies one MTP proposal per\n"
                  "                       window (SAGUARO_BATCH_MTP=1 does the same); works on one GPU and on a layer split (the\n"
                  "                       slot drafters sit on the last stage's GPU; not with --batch-groups); needs VRAM per slot\n"
-                 "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
+                  "  --batch-groups G     --batch with a layer split: the slots in G groups pipelined through the GPUs\n"
+                  "  --repeatable         opt-in TESTING mode (SAGUARO_REPEATABLE=1, the config's \"repeatable\": true):\n"
+                  "                       pins the knobs a greedy answer would otherwise depend on (static residency, no\n"
+                  "                       adaptive tier, no PCIe reads, a fixed prompt chunk/pipe, no batch slots) so the\n"
+                  "                       same prompt gives the same tokens on every start; refuses --adapt-every,\n"
+                  "                       --adapt-async, --expert-profile-save, --pcie-frac, --prefill auto,\n"
+                  "                       --prefill-pipe auto and --batch (naming the one it refuses); docs/REPEATABLE.md\n"
                  "  --pipeline-windows N --serve with a layer split on two GPUs (on by default for 2+ stages on AMD gfx12;\n"
                  "                       SAGUARO_PIPELINE_AUTO=0 or N=0 turns it off): one conversation's verify windows\n"
                  "                       with the GPUs overlapped - 1 = the prompt's short reads, 2 = decode as well\n"
@@ -1306,6 +1368,7 @@ void turbo_key(Turbo& t, const std::string& key, const char* val) {
 /// SAGUARO_ROUTE_PRIOR / SAGUARO_ROUTE_RESIDENT re-pick the top-10 after the router, which would undo a Turbo cut.
 bool turbo_repick_on() {
     static const bool repick = [] {
+        if (strata::program::repeatable()) return false;   // bl33 --repeatable: the router's top-10 stands, never re-picked
         const char* a = std::getenv("SAGUARO_ROUTE_PRIOR");
         const char* b = std::getenv("SAGUARO_ROUTE_RESIDENT");
         return (a && std::atof(a) > 0.0) || (b && std::atof(b) > 0.0);
@@ -1314,6 +1377,12 @@ bool turbo_repick_on() {
 }
 /// The drop a request's reply routes with (0 with a re-pick on: said once).
 int turbo_drop_of(const Turbo& t) {
+    if (t.drop > 0 && strata::program::repeatable()) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "saguaro serve: turbo drop is off under --repeatable (the run is exact)\n");
+        said = true;
+        return 0;
+    }
     if (t.drop > 0 && turbo_repick_on()) {
         static bool said = false;
         if (!said) std::fprintf(stderr, "saguaro serve: turbo drop is off beside SAGUARO_ROUTE_PRIOR / SAGUARO_ROUTE_RESIDENT\n");
@@ -1341,6 +1410,13 @@ std::atomic<bool> g_turbo_skip_dirty{false};
 /// table; ssd only where the layout mirrors the RAM tier.  Each refusal said once, and the request runs exact.
 int turbo_skip_of(const Turbo& t) {
     namespace ts = strata::program::turbo_skip;
+    if (t.skip != 0 && strata::program::repeatable()) {
+        static bool said = false;
+        if (!said) std::fprintf(stderr, "saguaro serve: turbo skip is off under --repeatable (skipping reads the device's "
+                                        "usage table; the run is exact)\n");
+        said = true;
+        return 0;
+    }
     switch (ts::refusal(t.skip, turbo_repick_on(), g_turbo_res, g_turbo_ssd)) {
     case 1: {
         static bool said = false;
@@ -2052,7 +2128,11 @@ bool adapt_nowait() {
 /// 0.1.39 (the very next window waits for the copies: ~4.6 ms per window on an RTX 2060 SUPER over PCIe 3.0 x8); lag 2 is
 /// opt-in (SAGUARO_ADAPT_LAG=2).  The batch paths, --pipeline-windows and the peer tier are not lagged.  (#764)
 int adapt_lag() {
-    static const int v = [] { const char* e = std::getenv("SAGUARO_ADAPT_LAG"); return e ? std::max(1, std::atoi(e)) : 1; }();
+    static const int v = [] {
+        if (strata::program::repeatable()) return 1;   // bl33 --repeatable: the very next window always waits for the copies
+        const char* e = std::getenv("SAGUARO_ADAPT_LAG");
+        return e ? std::max(1, std::atoi(e)) : 1;
+    }();
     return v;
 }
 
@@ -2064,6 +2144,7 @@ int adapt_lag() {
 /// (=1 turns it on); the startup log names the state, and why when it cannot run.
 bool adapt_overlap() {
     static const bool v = [] {
+        if (strata::program::repeatable()) return false;   // bl33 --repeatable: the copies land before the next window (DESIGN.md 4.3)
         const char* e = std::getenv("SAGUARO_ADAPT_OVERLAP");
         // Opt-in on every backend (#2010).  Windows CUDA since 0.1.43: an RTX 5070 decoded Q2_0 2.6% slower with it
         // (story decode, -2.1% code), IQ3_XXS no faster.  Linux CUDA was on by default from 0.1.43 (same tokens, +5.5..8.3%
@@ -3273,6 +3354,7 @@ int main(int argc, char** argv) {
         else if (a == "--split-skip-if-fits") o.split_skip_if_fits = true;
         else if (a == "--pcie-mode") o.pcie_mode = next("--pcie-mode");
         else if (a == "--serve") o.serve = true;
+        else if (a == "--repeatable") o.repeatable = true;
         else if (a == "--vision") o.vision = true;
         else if (a == "--session-save-reclaim") o.session_save_reclaim = true;
         else if (a == "--prompt-cache") o.prompt_cache = std::max(0, std::atoi(next("--prompt-cache")));
@@ -3826,6 +3908,22 @@ int main(int argc, char** argv) {
         }
     }
 #endif
+    // bl33 --repeatable (level 1): SAGUARO_REPEATABLE=1 is the same switch as --repeatable (the serve config's
+    // "repeatable": true becomes the flag).  Refused settings exit 2 naming the flag, before any of the blocks below
+    // read them; otherwise the level-1 overrides are in force from here on (the dflash2 warm-up below is gated on
+    // adapt_every > 0, the PCIe default block on pcie_frac < 0 - both see the pinned values).
+    if (!o.repeatable && strata::program::repeatable_env(std::getenv("SAGUARO_REPEATABLE"))) o.repeatable = true;
+    if (o.repeatable) {
+        if (const std::string why = apply_repeatable(o); !why.empty()) {
+            std::fprintf(stderr, "saguaro generate: --repeatable refuses %s\n", why.c_str());
+            return 2;
+        }
+        std::fprintf(stderr, "saguaro generate: --repeatable (level 1): static residency, no adaptive tier, no PCIe reads,"
+                             " no batch slots, %s; the same prompt gives the same tokens on every start%s\n",
+                     o.prefill_chunk > 0 ? ("prefill chunk " + std::to_string(o.prefill_chunk)).c_str()
+                                         : (o.prefill_pipe > 0 ? "token path, pipelined prefill" : "token path"),
+                     o.serve ? " (serve forces one request at a time)" : "");
+    }
     if (o.prefill_auto && (o.no_prefill_borrow || o.expert_profile.empty())) {
         o.prefill_auto = false;       // nothing to lend from: the buffers are reserved for the session, so keep them small
         o.prefill_chunk = 2048;
@@ -18906,6 +19004,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_BATCH_READS_MAX (4) of them, each an even share of a chunk (Prefill::take_batch); 0: off.
         // SAGUARO_BATCH_READS_CHUNK=N: the reads' loan sized for N-token shared chunks (default: the piece's)
         static const int br_max = [] {
+            if (strata::program::repeatable()) return 0;   // bl33 --repeatable: no reads beside the slots (DESIGN.md 4.3)
             const int m = strata::prefill::Prefill::batch_reads_max();
             if (m > 0 && !adm_multi) {
                 std::fprintf(stderr, "saguaro batch: SAGUARO_BATCH_READS needs SAGUARO_SLOT_ADMIT_MULTI=1: off\n");
