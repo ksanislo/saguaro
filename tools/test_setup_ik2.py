@@ -1032,7 +1032,7 @@ class Metal(unittest.TestCase):
 
     def test_fit(self):
         self.assertAlmostEqual(F.metal_need_gib(32768), F.METAL_FILE_GIB + F.METAL_ROOM_GIB + 1.0, places=6)
-        self.assertEqual(F.metal_context(self.WS), 65536)
+        self.assertEqual(F.metal_context(self.WS), 131072)
         self.assertTrue(F.metal_fit(self.WS, 131072)["runs"])
         self.assertIsNone(F.metal_context(0.75 * 24))   # (a 24 GB Mac: the 16.4 GiB file and macOS's share do not fit)
         self.assertIn("working set", F.metal_fit(0.75 * 16, 32768)["why"])
@@ -1042,7 +1042,7 @@ class Metal(unittest.TestCase):
         self.assertEqual(F.metal_contexts(self.WS)[-1], 131072)
         self.assertEqual(F.metal_contexts(0.75 * 64)[-1], 524288)
         self.assertEqual(F.metal_contexts(0.75 * 96)[-1], 1048576)
-        self.assertEqual(F.metal_context(0.75 * 96), 65536)   # (the recommendation: still the measured 64K)
+        self.assertEqual(F.metal_context(0.75 * 96), 1048576)   # (the recommendation: the largest that fits)
         self.assertEqual(F.metal_contexts(0.75 * 24), [])
 
     def test_gate(self):
@@ -1082,7 +1082,7 @@ class Metal(unittest.TestCase):
             cfg, gguf, dl = self.setup(t, have=False)
         self.assertTrue(Path(cfg["exe"]).name.startswith("saguaro-ik2"))   # (the server's family by the exe's name)
         self.assertEqual(maya.Q.family_of(cfg), "ik2")
-        self.assertEqual(cfg["args"][:7], ["--model", str(gguf), "--max-context", "65536", "--drafting", "on", "--draft"])
+        self.assertEqual(cfg["args"][:7], ["--model", str(gguf), "--max-context", "131072", "--drafting", "on", "--draft"])
         self.assertEqual(Path(cfg["args"][7]).name, "dspark-Inkling-2-Mini-Q8_0.gguf")
         self.assertEqual((cfg["backend"], cfg["gpu"], cfg["installer"]["drafting"]), ("metal", [0], "on"))
         dl.assert_called_once()                       # (the drafter through the setup's own download path)
@@ -1090,7 +1090,7 @@ class Metal(unittest.TestCase):
     def test_drafting_off_where_it_does_not_pay(self):
         with tempfile.TemporaryDirectory() as t:
             cfg, gguf, dl = self.setup(Path(t), draft="off")
-        self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "65536"])
+        self.assertEqual(cfg["args"], ["--model", str(gguf), "--max-context", "131072"])
         self.assertEqual(cfg["installer"]["drafting"], "off")
         dl.assert_not_called()                        # (no drafter fetched where drafting is off)
 

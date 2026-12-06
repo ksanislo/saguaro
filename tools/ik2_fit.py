@@ -499,7 +499,6 @@ METAL_FILE_GIB = 17629759456 / GIB                  # UD-Q4_K_XL's GGUF, mapped 
 METAL_ROOM_GIB = 1.0
 METAL_SPARE_GIB = 1.5                               # macOS's and the server's share of Metal's working set
 METAL_CONTEXTS = CONTEXTS                           # (the cache grows as it fills: a size unused costs nothing; offered where it fits)
-METAL_RECOMMEND_MAX = 65536
 
 
 def metal_need_gib(ctx: int, file_gib: float = METAL_FILE_GIB) -> float:
@@ -541,7 +540,7 @@ def metal_contexts(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> list:
 
 
 def metal_context(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> int | None:
-    """The context the setup recommends on a Mac: the largest offered up to METAL_RECOMMEND_MAX; None: not even the
+    """The context the setup recommends on a Mac: the largest offered (unused, it costs nothing); None: not even the
     smallest fits."""
-    fits = [c for c in metal_contexts(ws_gib, file_gib) if c <= METAL_RECOMMEND_MAX]
+    fits = metal_contexts(ws_gib, file_gib)
     return max(fits) if fits else None
