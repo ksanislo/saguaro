@@ -157,15 +157,37 @@ inline uint64_t keep_free_setting() {
     return g > 0 ? (uint64_t) (g * 1e9) : 0;
 }
 
-/// Bytes a token, learned from the saves an engine wrote, for a write whose size is known only once it is written
-/// (GLM, Hy4 write the state straight to the file): the room made before it is tokens x the last rate seen (none
-/// seen yet: 0, and the trim after the write holds the cap).
+/// A save's size before it is written, learned from the saves an engine wrote (GLM, Hy4 write the state straight to
+/// the file): a save is a fixed part (the conversation's recurrent state, the same at 28 tokens as at 31K) plus a part
+/// a token (its K/V rows).  int-134 card smoke: one rate a token from the last save priced a 31K GLM conversation after
+/// a 28-token one at 158 GB (it was 0.58 GB) - so the two parts are learned apart:
+///  - two saves of different lengths: the line through the shortest and the longest seen (slope >= 0, fixed >= 0);
+///  - one save (or all one length) and the engine's own bytes a token (`per_token`, its K/V row; 0: none): that
+///    save's bytes less its rows are the fixed part;
+///  - one save and no hint: that save's bytes when the next is no longer, else tokens x its rate (the old guess);
+///  - none seen: per_token x tokens (0 without a hint: the trim after the write holds the cap).
 struct Rate {
-    double bpt = 0.0;
+    uint64_t t_lo = 0, b_lo = 0, t_hi = 0, b_hi = 0;   // the shortest and the longest save seen (tokens, bytes)
     void learn(uint64_t bytes, size_t tokens) {
-        if (bytes > 0 && tokens > 0) bpt = (double) bytes / (double) tokens;
+        if (bytes == 0 || tokens == 0) return;
+        if (t_lo == 0 || tokens <= t_lo) t_lo = tokens, b_lo = bytes;
+        if (t_hi == 0 || tokens >= t_hi) t_hi = tokens, b_hi = bytes;
     }
-    uint64_t guess(size_t tokens) const { return (uint64_t) (bpt * (double) tokens); }
+    uint64_t guess(size_t tokens, double per_token = 0.0) const {
+        const double t = (double) tokens;
+        if (t_hi == 0) return (uint64_t) (per_token * t);
+        if (t_hi > t_lo) {
+            const double slope = std::max(0.0, ((double) b_hi - (double) b_lo) / ((double) t_hi - (double) t_lo));
+            const double fixed = std::max(0.0, (double) b_lo - slope * (double) t_lo);
+            return (uint64_t) (fixed + std::max(slope, per_token) * t);
+        }
+        if (per_token > 0.0) {
+            const double fixed = std::max(0.0, (double) b_hi - per_token * (double) t_hi);
+            return (uint64_t) (fixed + per_token * t);
+        }
+        if (tokens <= t_hi) return b_hi;
+        return (uint64_t) ((double) b_hi / (double) t_hi * t);
+    }
 };
 
 /// One engine's folder: where, the cap set, the floor, and the seams.

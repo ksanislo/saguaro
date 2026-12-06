@@ -49,6 +49,7 @@ using maya::platform::saguaro_env;
 #include "maya/program/bg_writer.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/read_layers.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 
@@ -2065,8 +2066,14 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const size_t from = P.from;
         const size_t start = P.done;
         int64_t beat_at = -1;   // (the run's progress at the last beat)
+        // (int-134: the live beat within a chunk - the devices' layer passes tick, read_layers.hpp)
+        maya::program::read_layers::Beats layer_beats(read_beat, r.rid >= 0 ? r.rid : 0, (int64_t) from, (int64_t) total,
+                                                      (int64_t) m.n_layers(), [&] {
+                                                          return P.read_ms + (P.feed_t0 > 0 ? now_ms() - P.feed_t0 : 0.0);
+                                                      });
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
+            layer_beats.chunk_end((int64_t) (P.done + (size_t) d));
             // (a beat only when it moved: the run calls this every 50 ms with what is done so far - a wedged chunk run
             //  repeats its last value for hours, #539, and must not look alive to the watchdog)
             if (d + (int64_t) P.done != beat_at) {

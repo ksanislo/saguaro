@@ -63,6 +63,7 @@
 #include "maya/platform/saguaro_env.hpp"
 using maya::platform::saguaro_env;
 #include "maya/platform/idle_gate.hpp"
+#include "maya/program/read_layers.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
@@ -22189,6 +22190,15 @@ struct Model::Impl {
             run.snaps(p0, T, wp);
             bool started = false;
             std::vector<char> got(srcs.size(), 0);
+            // (int-134: the live read beat between this device's layer passes - its first layer and how many it runs)
+            int beat_lb = -1, beat_n = 0, beat_done = 0;
+            for (int jl = 0; jl < g.nl; ++jl)
+                for (int m = 0; m < L[(size_t) jl].nm; ++m)
+                    if (member(L[(size_t) jl], m).dev == di) {
+                        if (beat_lb < 0) beat_lb = jl;
+                        ++beat_n;
+                        break;
+                    }
             for (int il = 0; il < g.nl; ++il) {
                 if (halt_now()) return halt_end(di, err);   // (one GPU: after the layer it is on)
                 Layer& L0 = L[(size_t) il];
@@ -22251,6 +22261,7 @@ struct Model::Impl {
                 if (!run.runs(k, il)) continue;
                 if (trace && !c.flow && tr_ev.size() == 2 + 2 * (size_t) k) tr_rec(s);
                 if (!run_layer(L0, mi, p0, T, wp, S, err, run, k, il)) return false;
+                maya::program::read_layers::tick(beat_lb, p0, ++beat_done, beat_n, T);   // (int-134)
                 if (dump_l != nullptr && mi == 0) dump_layer(d, c.h, il, p0, T);
                 const bool last = il + 1 == g.nl || L[(size_t) il + 1].grp != L0.grp;
                 // the hand-off, once the next group took the chunk before last (the chunks it takes: past the yoco
@@ -27130,6 +27141,7 @@ const std::vector<LogprobRow>& Model::logprobs() const { return p_->lp_rows; }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
 int Model::image_token() const { return p_->img_tok; }
 int Model::dim() const { return p_->g.dim; }
+int Model::n_layers() const { return p_->g.nl; }
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span, std::string& err) {
     return p_->encode_image(rgb, width, height, span, err);
 }

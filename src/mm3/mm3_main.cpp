@@ -77,6 +77,7 @@
 #include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/read_layers.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 #if defined(_WIN32)
@@ -1102,6 +1103,9 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             //  (pipelined) path's chunks land here as they finish, the helper rate-limits them)
             read_beat.beat(0, (long long) (done - from), (long long) (r.ids.size() - from), (long long) from, ms);
         };
+        // (int-134: the live beat within a chunk - the layers tick, read_layers.hpp)
+        maya::program::read_layers::Beats layer_beats(read_beat, 0, (int64_t) from, (int64_t) r.ids.size(),
+                                                      (int64_t) m.n_layers(), [&] { return now() * 1e3 - t0; });
         for (size_t a = from; a < r.ids.size();) {
             const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) W, r.ids.size() - a));
             const bool last = a + (size_t) T == r.ids.size();
@@ -1885,6 +1889,10 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (ids.size() - bfrom2), C));   // (PF1)
         const auto s_pre = m.stats();   // (the read's routing base: a cancelled read reports it, as finish() the decode's)
         bool ok = true, cancel = false;
+        // (int-134: the live beat within a chunk - the layers tick, read_layers.hpp; the steps between are out)
+        maya::program::read_layers::Beats layer_beats(read_beat, g.rid, (int64_t) bfrom2, (int64_t) ids.size(),
+                                                      (int64_t) m.n_layers(),
+                                                      [&] { return now() * 1e3 - g.t0 - g.gap_ms; });
         for (size_t a = bfrom2; a < ids.size();) {
             const int T = (int) std::min<size_t>((size_t) W, ids.size() - a);
             const bool last = a + (size_t) T == ids.size();

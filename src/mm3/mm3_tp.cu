@@ -28,6 +28,7 @@
 #include "mm3_os.hpp"
 #include "mm3_vision.hpp"
 #include "maya/program/prompt_chunks.hpp"
+#include "maya/program/read_layers.hpp"
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
@@ -1942,6 +1943,8 @@ struct TpEngine::Impl {
                 sum_norm(gr, T, extra, nx ? L[(size_t) li + 1].in1.data() : nullptr, nx ? gr.p_xa : nullptr, gr.p_part,
                          chunk, H);
                 normed = nx;
+                // (int-134: the live read beat between this group's layers - read_layers.hpp)
+                maya::program::read_layers::tick(gr.l0, pos0 + a, li + 1 - gr.l0, gr.l1 - gr.l0, T);
                 if (draftm && tap_of[(size_t) li] >= 0 && R > 0) {   // (the draft's taps: the last R positions kept)
                     const int j = tap_of[(size_t) li];
                     for (int t = std::max(0, T - R); t < T; ++t)
@@ -2848,6 +2851,7 @@ bool TpEngine::forward(const int* ids, int n, int pos0, int want, float* logits,
     return p->forward(ids, n, pos0, want, logits, err);
 }
 int TpEngine::vocab() const { return p->g.vocab; }
+int TpEngine::n_layers() const { return p->g.n_layers; }
 int TpEngine::max_ctx() const { return p->o.max_ctx; }
 int TpEngine::bos() const { return p->g.bos; }
 int TpEngine::eos() const { return p->g.eos; }

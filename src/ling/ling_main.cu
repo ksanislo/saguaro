@@ -25,6 +25,7 @@
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/read_layers.hpp"
 #include "maya/program/bg_writer.hpp"
 
 #include "hy4_kernels.cuh"
@@ -1557,6 +1558,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             beat("prefill");
             a.pass_t0 = now_ms();
             const float* logits = nullptr;
+            // (int-134: the live beat within the segment - the stages' layers tick, read_layers.hpp)
+            maya::program::read_layers::Beats seg_beats(read_beat, a.r.rid, (int64_t) a.reused, (int64_t) a.r.ids.size(),
+                                                        (int64_t) model.cfg().n_layers,
+                                                        [&] { return a.read_ms + (now_ms() - a.pass_t0); });
             try {
                 logits = model.prefill(
                     a.r.ids.data() + a.cur_pos, seg_n, (int) a.cur_pos, nullptr,
@@ -2287,6 +2292,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         size_t cur_pos = reused;
         // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prefill callback
         maya::program::ReadBeat read_beat;
+        // (int-134: the live beat within a block - the stages' layers tick, read_layers.hpp)
+        maya::program::read_layers::Beats layer_beats(read_beat, 0, (int64_t) reused, (int64_t) r.ids.size(),
+                                                      (int64_t) model.cfg().n_layers, [&] { return now_ms() - t0; });
         try {
             for (size_t seg_end : cuts) {
                 const int seg_n = (int) (seg_end - cur_pos);

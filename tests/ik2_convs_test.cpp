@@ -266,6 +266,36 @@ int main() {
         assert(lines.has("went to the folder"));
     }
 
+    // 8. int-134 card smoke: under a cap that holds ONE conversation, each save makes room by removing the oldest
+    //    file - a write still in flight is waited out (its file then counted once, as the folder's) instead of
+    //    pricing the next save at twice its size and refusing it
+    {
+        const fs::path d8 = dir / "cap";
+        fs::create_directories(d8);
+        Lines lines;
+        ConvOpts o = opts_for(d8.string());
+        o.keep_free = 0;
+        o.slot_cap = 48 * 1024;   // (one ~33 KB file fits, two do not)
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        auto big = [](std::vector<int> h, uint64_t used) {
+            Conv cv = make_conv(std::move(h), used);
+            cv.payload->fk.assign(1, std::vector<uint8_t>(16384, 1));
+            cv.payload->fv.assign(1, std::vector<uint8_t>(16384, 2));
+            return cv;
+        };
+        tbl.parked.push_back(big({200, 201, 202}, 1));
+        tbl.parked.push_back(big({210, 211, 212}, 2));
+        tbl.parked.push_back(big({220, 221, 222}, 3));
+        const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        assert(!lines.has("not saved"));   // (no save refused: room made each time)
+        int files = 0;
+        uint64_t bytes = 0;
+        for (const auto& de : fs::directory_iterator(d8))
+            if (de.path().extension() == ".ik2c") ++files, bytes += (uint64_t) fs::file_size(de.path());
+        assert(files == 1 && bytes <= o.slot_cap);   // (the newest stands; the older were removed to make room)
+        assert(wd.first >= 1);
+    }
+
     fs::remove_all(dir);
     std::printf("ik2_convs_test: ok\n");
     return 0;

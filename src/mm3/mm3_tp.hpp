@@ -30,6 +30,7 @@ public:
     bool load(const Options& o, std::string& err);
     bool forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err);
     int vocab() const;
+    int n_layers() const;   // (the read beat's layer count)
     int max_ctx() const;
     int bos() const;
     int eos() const;

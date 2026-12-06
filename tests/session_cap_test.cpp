@@ -221,8 +221,31 @@ static void real_stat(const fs::path& root) {
     fs::remove_all(dir);
 }
 
+// int-134 card smoke: a 28-token GLM slot of 0.15 GB (its fixed state), then a 31,016-token one - priced at 158 GB by
+// one rate a token; the real file was 0.58 GB.  The fixed part and the rows are learned apart now.
+static void rate_rules() {
+    sc::Rate r;
+    CHECK(r.guess(1000) == 0, "nothing seen, no hint: 0");
+    CHECK(r.guess(1000, 14000.0) == 14000000ull, "nothing seen: the rows at the hint");
+    r.learn(150000000ull, 28);   // (0.15 GB at 28 tokens: the state)
+    const uint64_t g1 = r.guess(31016, 14000.0);
+    CHECK(g1 > 400000000ull && g1 < 800000000ull, "one tiny save + the K/V hint: the 31K one near 0.58 GB, got %llu",
+          (unsigned long long) g1);
+    CHECK(r.guess(20) == 150000000ull, "one save, no hint, a shorter one: that save's bytes");
+    r.learn(580000000ull, 31016);   // (the real 31K file)
+    const uint64_t g2 = r.guess(60000);
+    CHECK(g2 > 900000000ull && g2 < 1100000000ull, "the line through both: 60K about 0.99 GB, got %llu",
+          (unsigned long long) g2);
+    CHECK(r.guess(28) >= 149000000ull && r.guess(28) <= 151000000ull, "the short one stays its size");
+    sc::Rate d;   // a long save first, then a short one: the same line
+    d.learn(580000000ull, 31016);
+    d.learn(150000000ull, 28);
+    CHECK(d.guess(60000) == g2, "the order of the saves does not matter");
+}
+
 int main() {
     pure_rules();
+    rate_rules();
     const char* t = std::getenv("TMPDIR");
     const fs::path root = fs::path(t && *t ? t : "/tmp") /
                           ("session_cap_test-" + std::to_string((long long) std::chrono::steady_clock::now().time_since_epoch().count()));

@@ -295,6 +295,7 @@ public:
     // next conversation's opening, its generation_config's eos_token_id [2, 8]), else 1 as before
     std::string eos() const;
     int dim() const;
+    int n_layers() const;   // (the read beat's layer count, read_layers.hpp)
     const std::vector<int32_t>& tokens() const;   // what the state has consumed, in order
 
     /// --parallel's conversations (Options::seqs): each its own state.  seq_bind(s): every call of this class acts on

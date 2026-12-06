@@ -56,6 +56,7 @@
 #include "mm3_vmm.hpp"
 #include "mm3_wscan.hpp"
 #include "../core/vram_late.hpp"   // (#1026: the reserve held for the whole run)
+#include "maya/program/read_layers.hpp"
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
@@ -4732,6 +4733,8 @@ struct Model::Impl {
                 }
                 CK(cudaSetDevice(D[(size_t) dv].id));
                 if (!layer(li, T, pos0 + T - 1, err)) return false;
+                if (!cap && T > kWin)   // (int-134: a prompt chunk's live read beat between the layers, read_layers.hpp)
+                    maya::program::read_layers::tick(0, pos0, li + 1, g.n_layers, T);
                 // (a token's or a window's layer: Windows + AMD start its queued work now - a host-free layer has no
                 //  wait of its own that would, so the GPU runs this layer while the host enqueues the next)
                 if (!cap && T <= kWin && o.fast_decode) k::submit(D[(size_t) dv].s);
@@ -5449,6 +5452,7 @@ bool Model::write_tune(const std::string& settings, std::string& err) const {
     return true;
 }
 int Model::vocab() const { return tpe ? tpe->vocab() : p->g.vocab; }
+int Model::n_layers() const { return tpe ? tpe->n_layers() : p->g.n_layers; }
 int Model::max_ctx() const { return tpe ? tpe->max_ctx() : p->o.max_ctx; }
 int Model::bos() const { return tpe ? tpe->bos() : p->g.bos; }
 int Model::eos() const { return tpe ? tpe->eos() : p->g.eos; }

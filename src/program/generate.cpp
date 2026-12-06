@@ -21,6 +21,7 @@
 #include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/read_layers.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -1803,9 +1804,10 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         std::error_code ec;
-        {   // room before the write: its size as the last slot's bytes a token (none written yet: the trim after it)
+        {   // room before the write: its size from the slots written so far (session_cap::Rate; none yet: the rows)
             std::string why;
-            if (!slot_room(slot_rate.guess(snap_tokens.size()), "", &why)) {
+            // (int-134: the fixed state apart from the rows a token - the model's K/V bytes a position the hint)
+            if (!slot_room(slot_rate.guess(snap_tokens.size(), (double) model.kv_bytes_token()), "", &why)) {
                 note("the conversation is not set aside - " + why);
                 return;
             }
@@ -2389,6 +2391,11 @@ static int glm_pack_generate(const Options& o) {
                 }
             }
             int seg_chunk = 0;   // (exact pieces: the chunk the segment's uncut read takes, from its first piece on)
+            // (int-134: the live beat within a chunk - the prompt path's layer passes tick, read_layers.hpp)
+            maya::program::read_layers::Beats layer_beats(read_beat, tag.empty() ? 0 : std::atoll(tag.c_str()),
+                                                          (int64_t) reuse, (int64_t) prompt.size(),
+                                                          (int64_t) model.geometry().n_layers,
+                                                          [&] { return read_ms_since(t0); });
             while (pok && at < snap_at) {
                 const size_t seg_end = mi < marks.size() ? marks[mi] : snap_at;
                 size_t piece = prompt_piece ? prompt_piece() : 0;
@@ -2406,6 +2413,7 @@ static int glm_pack_generate(const Options& o) {
                 const size_t base = at - reuse;
                 model.prefill_progress = [&](int64_t done, int64_t total) {
                     (void) total;
+                    layer_beats.chunk_end((int64_t) (reuse + base + (size_t) done));
                     pp_line(base + (size_t) done);
                     return !read_stopped();
                 };
@@ -3071,6 +3079,7 @@ static int glm_pack_generate(const Options& o) {
         std::string err;
         std::vector<int32_t> part;
         size_t from = 0, to = 0;   // the prompt's tokens [from, to) this read covers
+        std::unique_ptr<maya::program::read_layers::Beats> beats;   // (int-134: the live beat within its chunks)
     };
     std::unique_ptr<Reader> reader;
     static const bool prefill_fg = env_num("SAGUARO_GLM_PREFILL_FG", 0) != 0;
@@ -3741,8 +3750,13 @@ static int glm_pack_generate(const Options& o) {
         const std::string rtag = std::to_string(gp->rid) + " ";
         const auto rt0 = gp->t0;
         const size_t rreuse = gp->reuse, rfrom = from, rtotal = gp->prompt.size();
-        model.prefill_progress = [&, rtag, rt0, rreuse, rfrom, rtotal](int64_t done, int64_t total) {
+        if (o.serve)
+            R->beats = std::make_unique<maya::program::read_layers::Beats>(
+                read_beat, (long long) gp->rid, (int64_t) rreuse, (int64_t) rtotal, (int64_t) model.geometry().n_layers,
+                [rt0, &read_ms_since] { return read_ms_since(rt0); });
+        model.prefill_progress = [&, R, rtag, rt0, rreuse, rfrom, rtotal](int64_t done, int64_t total) {
             (void) total;
+            if (R->beats) R->beats->chunk_end((int64_t) (rfrom + (size_t) done));
             if (o.serve) {
                 const double ms = read_ms_since(rt0);   // (the read's own time: the gaps this read took are not in it)
                 // (parity 1: new_read= / read_ms=, QFN's meaning - this read's own tokens and its own running time)

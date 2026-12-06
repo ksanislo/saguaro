@@ -17,6 +17,7 @@
 #include "maya/kernels/glmd_batch.hpp"
 #include "maya/kernels/glmd_dec.hpp"
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/program/read_layers.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -4928,6 +4929,8 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
             } else {
                 ffn_moe_prefill_macro(gi, l, il, B, is_last, layer_borrowed[(size_t) il], local_mb);
             }
+            // (int-134: the live read beat between this stage's layers, read_layers.hpp)
+            maya::program::read_layers::tick(gp.l0, cp0, il + 1 - gp.l0, gp.l1 - gp.l0, B);
         }
         if (gi == ngpu - 1 && mtp_loaded_ && mtp_pf_h_host_.size() >= (size_t) (off + B) * (size_t) E) {
             set_dev(gp.dev);

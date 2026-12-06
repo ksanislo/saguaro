@@ -36,6 +36,7 @@
 #include "maya/prefill/moe_mmq.hpp"
 
 #include "ggml.h"
+#include "maya/program/read_layers.hpp"
 
 #include <cublas_v2.h>
 #include <cuda_fp16.h>
@@ -2686,6 +2687,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     for (int il = l0_; il < l1_; ++il) {
         progress_at("the prompt: layer", il);   // a layer is the serve watchdog's heartbeat (issue #40)
         progress_beat();
+        // (int-134: the live read beat between the layer passes - this part has passed il - l0_ of its layers of
+        //  the chunk [p0, p0 + T); the layer's route sync below keeps the host within a layer of the GPU)
+        maya::program::read_layers::tick(l0_, p0, il - l0_, l1_ - l0_, T);
         const auto& Ly = F->L[(size_t) il];
         const bool skip_output = tail_skip && il == g.n_layers - 1;
         if (S->trace) cudaEventRecord(S->tr[(size_t) il].start, s);
@@ -4296,6 +4300,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
     }
     S->collect();
+    maya::program::read_layers::tick(l0_, p0, l1_ - l0_, l1_ - l0_, T);   // (int-134: this part's chunk passed)
     if (S->trace) {
         cudaStreamSynchronize(s);
         cudaStreamSynchronize(F->copy);

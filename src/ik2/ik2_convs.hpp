@@ -322,8 +322,8 @@ public:
     bool folder_room(uint64_t need, const std::string& keep, std::string* why) {
         namespace fs = std::filesystem;
         std::error_code ec;
-        for (const Conv& cv : parked)
-            if (cv.writing) need += cv.bytes();
+        for (const Conv& cv : parked)   // (a write in flight: only what is not on disk yet - its .tmp so far, or its
+            if (cv.writing) need += in_flight_rest(cv);   //  finished file, the folder already counts; int-134 card)
         std::vector<std::vector<std::string>> files;
         std::vector<uint64_t> rec;
         std::vector<bool> busy;
@@ -521,8 +521,36 @@ private:
         const uint64_t need = (uint64_t) cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8 +
                               (cv.payload ? cv.payload->snaps.size() * 64 : 0) + o_.ident.size() + 4096;
         if (folder_room(need, "", &why)) return true;
+        // (int-134 card: writes still in flight hold room no plan can free - their files are not there to evict.  Let
+        //  them land (a file, then the oldest the plan may remove), then plan again.  No drain here: a caller may
+        //  hold a reference into `parked`)
+        bool waited = false;
+        if (bgw_)
+            for (const Conv& w : parked)
+                if (w.writing && &w != &cv) {
+                    bgw_->wait(conv_hash(w.hist));
+                    waited = true;
+                }
+        if (waited && folder_room(need, "", &why)) return true;
         say_("a conversation not saved: " + why);
         return false;
+    }
+
+    // A write in flight's bytes not on disk yet: its payload less what its .tmp (or its finished file) holds
+    uint64_t in_flight_rest(const Conv& cv) const {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string path = conv_path(o_.dir, cv.hist);
+        uint64_t on = 0;
+        const auto t = fs::file_size(path + ".tmp", ec);
+        if (!ec) on = (uint64_t) t;
+        else {
+            ec.clear();
+            const auto f = fs::file_size(path, ec);
+            if (!ec) on = (uint64_t) f;
+        }
+        const uint64_t b = (uint64_t) cv.bytes();
+        return on >= b ? 0 : b - on;
     }
 
     // The synchronous write, as before bl12: the serve thread holds it (the writer off, or the held cap

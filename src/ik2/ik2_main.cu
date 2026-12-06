@@ -48,6 +48,7 @@
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/read_layers.hpp"
 #include "maya/program/slot_persist.hpp"   // (bl15: which slot's conversation is saved before its slot is overwritten)
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
@@ -9591,6 +9592,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         ~PfxPass() { g_pfx_pass = was; }
     } pfx_pass(T > kTwoWin && !(getenv("SAGUARO_IK2_PFX_SHORT") && !std::atoi(getenv("SAGUARO_IK2_PFX_SHORT"))));
     for (int vis = 0; vis < c.n_visit; ++vis) {
+        if (T > kTwoWin) maya::program::read_layers::tick(0, pos0, vis, c.n_visit, T);   // (int-134: the live read beat)
         const int l = M.V[vis].l;   // (the layer: its weights, its experts in the cache; the state is the visit's)
         Layer& Ly = bind_visit(M, vis);
         if (Ly.dev != g_cur) {   // the next GPU's layers: the stream and the block states go along
@@ -10365,6 +10367,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     int nb = 0;
     g_pfx_pass = true;   // (the split: the layers' experts on every GPU - pfx_plan)
     for (int vis = 0; vis < c.n_visit; ++vis) {   // (no loop here: a looped model's prompts go through forward())
+        maya::program::read_layers::tick(0, pos0, vis, c.n_visit, T);   // (int-134: the live read beat)
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis);
         g_pf.start();
@@ -15515,8 +15518,13 @@ int main(int argc, char** argv) {
                     beat("a prompt pass (--parallel)");
                     std::swap(g_img, r.img);
                     const double f0 = now();   // (read_ms=: this pass alone - the PP parity fields, a2 §4 "S",
-                    forward(M, r.ids.data() + r.p0, n, (int) r.p0, false, last_c ? OutMode::kLogits : OutMode::kNone,
-                            std::string(), lo, nullptr, t_exp);   //  QFN's meaning: the read's own running time, the
+                    {   // (int-134: the live beat within the pass - the visits tick, read_layers.hpp)
+                        maya::program::read_layers::Beats pass_beats(
+                            read_beat, r.rid, (int64_t) r.cached, (int64_t) r.ids.size(), (int64_t) M.V.size(),
+                            [&] { return r.read_ms + (now() - f0) * 1e3; });
+                        forward(M, r.ids.data() + r.p0, n, (int) r.p0, false,
+                                last_c ? OutMode::kLogits : OutMode::kNone, std::string(), lo, nullptr, t_exp);
+                    }                                             //  QFN's meaning: the read's own running time, the
                     r.read_ms += (now() - f0) * 1e3;              //  waits between passes and the others' steps out)
                     std::swap(g_img, r.img);
                     if (last_c) sh[r.slot].last = std::move(lo);
@@ -15952,6 +15960,12 @@ int main(int argc, char** argv) {
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
             // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prompt passes
             maya::program::ReadBeat read_beat;
+            // (int-134: and within a pass - the visits tick, read_layers.hpp)
+            std::unique_ptr<maya::program::read_layers::Beats> layer_beats;
+            if (serve_maya && L < ids.size())
+                layer_beats = std::make_unique<maya::program::read_layers::Beats>(
+                    read_beat, 0, (int64_t) L, (int64_t) ids.size(), (int64_t) M.V.size(),
+                    [&] { return (now() - t0) * 1e3; });
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);

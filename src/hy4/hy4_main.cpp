@@ -1018,7 +1018,7 @@ struct SlotStore {
         std::string err;
         // (room before the write: its size - state_bytes, or as the last save's rate - plus the background writes
         //  still held in RAM, whose files are not on disk yet)
-        if (!room((bytes != 0 ? bytes : rate.guess(state.size())) + bg_held(), "", &err)) {
+        if (!room((bytes != 0 ? bytes : rate.guess(state.size(), (double) m.kv_bytes_token())) + bg_held(), "", &err)) {
             note("a conversation not saved: " + err);
             return;
         }

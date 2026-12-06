@@ -274,5 +274,43 @@ class BeatReadout(FakeEngineMixin, unittest.TestCase):
             self.assertEqual(svc.totals["peak_prefill_engine"]["tok_s"], 4000 / 2.0)
 
 
+class WithinChunk(FakeEngineMixin, unittest.TestCase):
+    """int-134 card smoke: the engines' PP lines come at chunk ends (5-24 s apart on T4s) - the RHB beats from inside
+    the chunk (read_layers.hpp's layer ticks) must move the live read rate between them, every sampled second."""
+
+    def test_beats_move_the_rate_between_chunk_ends(self):
+        svc = make_svc()
+        eng = self.engine()
+        svc.engine = eng
+        t = [1000.0]
+        rates = []
+        with unittest.mock.patch("serve.server.time.time", lambda: t[0]):
+            stat = reader(RequestStat())
+            svc.running.add(stat)
+            svc.status.update(busy=True)
+
+            def on_hb(d, st=stat):
+                t[0] += 0.25                            # (a beat every 250 ms, as the helper lets them through)
+                svc._note_hb_safe(st, d)
+                rates.append(svc._prefill_tok_s())
+            eng._tls.on_hb = on_hb
+            svc._read_start(stat)
+            lines = []
+            for c in range(2):                          # two 4096-token chunks, 10 layer beats each, PP at the end
+                for k in range(1, 11):
+                    done = 4096 * c + 4096 * k // 10
+                    lines.append(f"RHB rid=0 stage=read done={done} new=8192 reused=0 pass=0/0 ms={250 * (10 * c + k)} "
+                                 f"stage_ms=0 pos0=-1 chunk=0")
+                end = 4096 * (c + 1)
+                lines.append(f"PP {end} 8192 {2500.0 * (c + 1):.1f} 1638.4 0 new_read={end} read_ms={2500.0 * (c + 1):.1f}")
+            for ln in lines + ["DONE 1 8192 100 10 stop 0 0 0"]:
+                eng.lines.put(ln)
+            for _ in eng.generate([1], 1, {}, threading.Event()):
+                pass
+        self.assertEqual(stat.read_pos, 8192)
+        inner = rates[4:9]                              # beats well inside the first chunk: no PP line yet
+        self.assertTrue(all(r and r > 0 for r in inner), rates)
+
+
 if __name__ == "__main__":
     unittest.main()

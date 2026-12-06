@@ -215,6 +215,7 @@ public:
     const std::vector<double>& ppl_nll() const;
     bool pipelined() const;
     int vocab() const;
+    int n_layers() const;   // (the read beat's layer count, read_layers.hpp)
     int max_ctx() const;
     int bos() const;
     int eos() const;
