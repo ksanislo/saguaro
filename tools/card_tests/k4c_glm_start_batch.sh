@@ -62,7 +62,7 @@ CLAIM_TAG=${CLAIM_TAG:-k4c-agent}
 STATUS=/tmp/gpu-status
 ASK_Q="What is 17x23? Reply with just the number."
 ASK_WANT=391
-ASK_MAX_TOKENS=64                    # the plan fixes the question and the ready timeout; 64 leaves a
+ASK_MAX_TOKENS=${ASK_MAX_TOKENS:-64} # the plan fixes the question and the ready timeout; 64 leaves a
                                      # thinking model room to reach the answer after its reasoning
 ASK_TIMEOUT=300                      # the answer request's own cap (a ready engine answers in seconds)
 
