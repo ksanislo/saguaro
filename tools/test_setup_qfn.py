@@ -3004,7 +3004,8 @@ class AnswersAtOnceC18(SetupFlow):
         said = []
         with tempfile.TemporaryDirectory() as t, cpu(), \
                 patch.object(maya, "warn", side_effect=lambda *x: said.append(" ".join(map(str, x)))):
-            cfg = self.setup(Path(t), context=1048576, parallel=2, _mem=(64.0, 50.0))
+            cfg = self.setup(Path(t), context=1048576, parallel=2, _mem=(64.0, 50.0),
+                             ram_budget_gib=999)   # (all of it: the dedicated tier this test sizes)
         warns = [s for s in said if "GiB of RAM: the K/V alone pins about 27 GB" in s]   # (GiB: mem_gb's unit,
                                                                                          #  now labelled as such)
         self.assertEqual(len(warns), 1, said)
@@ -3029,7 +3030,7 @@ class AnswersAtOnceC18(SetupFlow):
         with tempfile.TemporaryDirectory() as t, cpu(), \
                 patch.object(maya, "memlock_soft_gib", return_value=80.0), \
                 patch.object(maya, "warn", side_effect=lambda *x: said.append(" ".join(map(str, x)))):
-            self.setup(Path(t), context=1048576)
+            self.setup(Path(t), context=1048576, ram_budget_gib=999)   # (all of it: the dedicated tier)
         warns = [s for s in said if "memory-lock" in s]
         self.assertEqual(len(warns), 1, said)
         self.assertIn("83 GB pinned RAM tier", warns[0])
@@ -3041,6 +3042,41 @@ class AnswersAtOnceC18(SetupFlow):
                 patch.object(maya, "warn", side_effect=lambda *x: said.append(" ".join(map(str, x)))):
             self.setup(Path(t), context=1048576)
         self.assertEqual(len([s for s in said if "memory-lock" in s]), 1)     # (the tier's own: not a second)
+
+
+class CudaRamBudget(SetupFlow):
+    """"How much RAM can Saguaro use?" for Flash-Next on CUDA/HIP (qfn_ram_question): the answer less what the
+    process holds is --resident-budget-gib; the top is the dedicated tier as before."""
+
+    def test_a_64gb_pc_asked(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), _mem=(64.0, 50.0), ram_budget_gib=24)
+        a, inst = cfg["args"], cfg["installer"]
+        self.assertEqual(a[a.index("--resident-budget-gib") + 1], "20")       # (24 less the 4 GiB held)
+        self.assertEqual(inst["ram_budget_gib"], 24)
+        r = inst["ram_budget_menu"]["recipe"]
+        self.assertEqual((r["kind"], r["flag"], r["held"], r["top"]), ("arg", "--resident-budget-gib", 4.0, "44"))
+
+    def test_yes_takes_the_recommendation(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t))                                          # (91.7 GiB: the 71 GiB tier is asked)
+        a = cfg["args"]
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 32)               # (the largest step under 40%)
+        self.assertEqual(a[a.index("--resident-budget-gib") + 1], "28")
+
+    def test_the_top_is_the_dedicated_tier(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), ram_budget_gib=999)
+        a = cfg["args"]
+        self.assertEqual(a[a.index("--resident-budget-gib") + 1], "71")
+        self.assertNotIn("ram_budget_gib", cfg["installer"])
+        self.assertIn("ram_budget_menu", cfg["installer"])                     # (the page can still pick less)
+
+    def test_a_page_cache_box_not_asked(self):
+        with tempfile.TemporaryDirectory() as t:
+            cfg = self.setup(Path(t), _mem=(252.0, 240.0))
+        self.assertNotIn("--resident-budget-gib", cfg["args"])
+        self.assertNotIn("ram_budget_menu", cfg["installer"])
 
 
 class Parallel(unittest.TestCase):

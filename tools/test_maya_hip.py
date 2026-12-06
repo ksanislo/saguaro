@@ -259,6 +259,25 @@ class HipSetupTests(unittest.TestCase):
         self.a.gpu = 3
         self.assertEqual(maya.check_pc(self.a)["gpus"], [self.gpus[3]])
 
+    def test_the_ram_answer_is_the_glm_tier(self):
+        """shared-mode-134 S1: GLM on a 64 GB PC with one R9700 - a 24 GB answer leaves the expert tier 22 GiB
+        (SAGUARO_GLM_RAM_GB); the page's top drops it (the engine's own sizing); an APU is not asked."""
+        pc = {"backend": "hip", "gpus": [self.gpus[1]]}
+        self.a.ram_budget_gib, self.a.yes = 24, True
+        with patch.object(maya, "mem_gb", return_value=(64, 50)):
+            rb = maya.glm_cuda_budget(self.a, pc, "Maya-S-v2-IQ2_XXS", 64.0, {})
+            self.assertEqual(rb[0], 24)
+            p = maya.write_config(self.a, pc, {}, self.root / "pack", "Maya-S-v2-IQ2_XXS", 8192, self.root / "data",
+                                  None, rb=rb)
+        cfg = maya.read_json(p)
+        self.assertEqual(cfg["env"]["SAGUARO_GLM_RAM_GB"], "22")
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 24)
+        c = maya.RB.apply_to(cfg, cfg["installer"]["ram_budget_menu"]["top"])
+        self.assertNotIn("SAGUARO_GLM_RAM_GB", c["env"])
+        apu = {"backend": "hip", "gpus": [{"index": 3, "arch": "gfx1151", "vendor": "amd", "name": "Radeon 8060S",
+                                           "vram_gb": 112, "unified_memory": True}]}
+        self.assertEqual(maya.glm_cuda_budget(self.a, apu, "Maya-S-v2-IQ2_XXS", 128.0, {})[:2], (None, None))
+
     def test_strix_halo_defaults_use_system_ram_not_vram(self):
         self.gpus.append({"index": 3, "arch": "gfx1151", "vendor": "amd",
                           "name": "AMD Radeon (gfx1151)", "vram_gb": 0.5})

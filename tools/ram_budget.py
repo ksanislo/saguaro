@@ -59,7 +59,8 @@ def label(gib: float, speed: str, rec: bool, top: bool, least: bool) -> str:
 #                                          `held` (SAGUARO_METAL_STREAM=1, SAGUARO_METAL_ARENA_GB in GB); the top
 #                                          resident ("resident_top") or the largest arena; "learn": False keeps
 #                                          the expert profile as it is (Flash-Next: its shipped one)
-#   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top);
+#   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top, or
+#                                             set to "top" where the recipe gives one: QFN's dedicated tier);
 #                                             "gb": True writes it in GB (GLM on a Mac: --expert-gb)
 #   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top)
 def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False) -> dict:
@@ -104,6 +105,8 @@ def apply_to(cfg: dict, gib: float) -> dict:
             del args[i:i + 2]
         if not top:
             args += [f, f"{(pick - held) * 2 ** 30 / 1e9:.1f}" if r.get("gb") else f"{pick - held:g}"]
+        elif r.get("top") is not None:
+            args += [f, str(r["top"])]
         cfg["args"] = args
     elif r["kind"] == "env":
         if top:

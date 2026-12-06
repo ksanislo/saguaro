@@ -74,6 +74,13 @@ class Menu(unittest.TestCase):
         c = RB.apply_to(self.cfg({"kind": "arg", "flag": "--expert-gb", "held": 4, "gb": True}), 12)
         self.assertEqual(c["args"][-2:], ["--expert-gb", f"{8 * 2 ** 30 / 1e9:.1f}"])          # (GLM: GB)
 
+    def test_arg_top(self):
+        c = RB.apply_to(self.cfg({"kind": "arg", "flag": "--resident-budget-gib", "held": 4, "top": "15"}), 12)
+        self.assertEqual(c["args"][-2:], ["--resident-budget-gib", "8"])
+        c = RB.apply_to(c, 19.3)                                                  # (the top: QFN's dedicated tier back)
+        self.assertEqual(c["args"].count("--resident-budget-gib"), 1)
+        self.assertEqual(c["args"][-2:], ["--resident-budget-gib", "15"])
+
     def test_refused(self):
         with self.assertRaises(ValueError):
             RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4}), 10)     # (not on the menu)

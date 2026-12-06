@@ -1198,6 +1198,31 @@ def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_o
     return cs[pick]
 
 
+# GLM-5.3-Flash on NVIDIA / AMD: the RAM answer less what the process holds beside its expert tier is SAGUARO_GLM_RAM_GB
+GLM_RAM_HELD_GIB = 2.0                             # (the process beside the tier; the card proof sizes it)
+GLM_RAM_TIER_FLOOR_GIB = 8.0
+
+
+def glm_cuda_budget(a, pc: dict, quant: str, ram: float, old: dict):
+    """"How much RAM can Saguaro use?" for GLM-5.3-Flash on NVIDIA / AMD (ram_budget_step): (budget GiB or None at the
+    top, the menu kept in the config or None, the GiB held beside the tier). An APU's memory is all RAM: not asked."""
+    held = GLM_RAM_HELD_GIB
+    if any(hip_unified_memory(g) or g.get("unified_memory") for g in pc["gpus"]) or quant not in MODELS:
+        return None, None, held
+    vram = sum(g.get("vram_gb", 0) for g in pc["gpus"])
+    spill = max(MODELS[quant]["download_gb"] - vram, 0.0) / 1.073741824   # (the experts the cards do not hold)
+    full = min(spill, ram - 6.0)                   # (unset: the engine takes MemAvailable less its 6 GiB headroom)
+    if full <= GLM_RAM_TIER_FLOOR_GIB:
+        return None, None, held
+    top, floor = held + full, held + GLM_RAM_TIER_FLOOR_GIB
+    speed = lambda g: "every expert the cards do not hold in RAM" if g >= top - 0.05 and full >= spill else \
+        f"{min(100.0, (g - held) / spill * 100):.0f}% of the experts outside VRAM in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, Q.shown("glm", quant), old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "SAGUARO_GLM_RAM_GB", "held": held}) \
+        if RB.asked(ram, top) or budget is not None else None
+    return (budget if budget is not None and budget < top - 0.05 else None), menu, held
+
+
 def glm_metal_budget(a, quant: str, ctx: int, ram: float, old: dict):
     """"How much RAM can Saguaro use?" for GLM-5.3-Flash on a Mac (ram_budget_step): (budget GiB or None at the top, the
     menu kept in the config or None, the GiB held beside the pool)."""
@@ -1221,6 +1246,31 @@ def glm_metal_budget(a, quant: str, ctx: int, ram: float, old: dict):
     menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--expert-gb", "held": round(held, 2), "gb": True}) \
         if RB.asked(ram, top) or budget is not None else None
     return (budget if budget is not None and budget < top - 0.05 else None), menu, held
+
+
+# Qwen3.8-Flash-Next / Qwen4 on NVIDIA / AMD: the RAM answer less what the process holds beside the expert tier (the
+# engine's own resident headroom, generate.cpp: 4 GiB) is --resident-budget-gib - the tier that gives memory back
+QFN_RAM_HELD_GIB = 4.0
+QFN_RAM_TIER_FLOOR_GIB = 8.0                       # (qfn_fit's least tier)
+
+
+def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: dict):
+    """"How much RAM can Saguaro use?" for saguaro-qfn on NVIDIA / AMD (ram_budget_step): (the tier GiB to write or
+    None for the layout's own, the menu kept in the config or None, the answer GiB or None). tier: the layout's --resident-budget-gib (None:
+    the experts all in the page cache / one arena)."""
+    full = float(tier) if tier is not None else float(experts_gib)
+    if full <= QFN_RAM_TIER_FLOOR_GIB:   # (a small RAM part, Qwen4-35B-A3B's spill: nothing to choose below the least tier)
+        return None, None, None
+    held, top = QFN_RAM_HELD_GIB, QFN_RAM_HELD_GIB + full
+    floor = held + min(QFN_RAM_TIER_FLOOR_GIB, full)
+    speed = lambda g: "the whole RAM tier, as on a dedicated PC" if g >= top - 0.05 else \
+        f"{min(100.0, (g - held) / max(experts_gib, full) * 100):.0f}% of the experts in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, what, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--resident-budget-gib", "held": held,
+                                            "top": None if tier is None else str(tier)}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (int(budget - held) if below else None), menu, (budget if below else None)
 
 
 def ram_budget_fixed(a, ram_gib: float, need_gib: float, what: str, why: str) -> None:
@@ -5235,6 +5285,8 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             # the OS's path-list separator: a ':' would also split a Windows drive letter (C:\...)
             hip_env["SAGUARO_HIPBLASLT_TUNING"] = os.pathsep.join(tables)
         env = merge_env(hip_env, env)
+    if rb and rb[0] is not None and not metal:     # (glm_cuda_budget: the tier what the RAM answer leaves; --env wins)
+        env = merge_env({"SAGUARO_GLM_RAM_GB": f"{rb[0] - rb[2]:g}"}, env)
     env = merge_env(env)                           # (--env KEY='s drops resolve here: nothing of them is written,
     if env:                                       #  and a drop with nothing before it leaves no empty env)
         cfg["env"] = env
@@ -7503,6 +7555,8 @@ def _set_up(a, prev: dict) -> Path | None:
     rb = None
     if metal and choice[0] == "download":   # (the pool streams from the SSD: what the answer leaves it, --expert-gb)
         rb = glm_metal_budget(a, choice[1], ctx, mem_gb()[0], prev if prev.get("backend") == "metal" and inst.get("quant") == choice[1] else {})
+    elif choice[0] == "download":   # (NVIDIA / AMD: the expert tier in RAM, SAGUARO_GLM_RAM_GB)
+        rb = glm_cuda_budget(a, pc, choice[1], mem_gb()[0], prev if prev.get("backend", "cuda") == pc["backend"] and inst.get("quant") == choice[1] else {})
     draft = choose_draft(a, pc, inst)
     ok("drafting: " + draft_note(a, pc, draft))
     llama = tools_step(a)                              # 3
@@ -10272,6 +10326,9 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     profile = var / "expert-profile.bin"
     ram = mem_gb()[0]
     lay = QF.plan(pc["gpus"], ram, quant, qfn_cpu_info())   # (NVIDIA: one card or the layer split; adds nothing on
+    rb = getattr(a, "qfn_rb", None) or (None, None, None)
+    if rb[0] is not None:                                     # (step 2's RAM answer)
+        lay["resident_budget_gib"] = rb[0]
                                                             #  AMD; the CPU's facts drive the TOPOLOGY class)
     # v1.2.1-D fix (f): data/expert-profile-qfn.bin ranks 48 layers x 512 experts, and copying it into every quant's
     # var/ stopped the Coder (256 experts a layer, half of them pruned) at load with "a profile for a different
@@ -10410,7 +10467,10 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
-    cfg["installer"] = {**inst, "quant": Q.QFN_QUANTS[quant], "models_dir": str(models), "model_dir": str(d),
+    cfg["installer"] = {**inst, "quant": Q.QFN_QUANTS[quant],
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] else {}),
+                        "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     if slow_draft:                                     # (so a start does not measure drafting on a PC that cannot
         cfg["installer"]["mtp_calibration"] = {"date": time.strftime("%Y-%m-%d %H:%M"),   #  use it: set_up_qfn's
@@ -10501,6 +10561,11 @@ def set_up_qfn(a, prev: dict) -> Path | None:
     lay = QF.plan(pc["gpus"], ram, quant)
     if not lay["fits"]:
         fail(lay["reason"], "a PC with more RAM / VRAM, or another model")
+    a.qfn_rb = (None, None, None) if lay["resident_budget_gib"] is None and not QF.page_cache_tier(ram, quant) else \
+        qfn_ram_question(a, ram, QF.quant_gib(quant), lay["resident_budget_gib"], Q.QFN_QUANTS[quant],
+                         prev if is_qfn_config(prev or {}) else {})   # (a thin-RAM layout pins no tier: not asked)
+    if a.qfn_rb[0] is not None:   # (the RAM answer: a smaller tier, the rest streamed; it gives memory back)
+        lay["resident_budget_gib"] = a.qfn_rb[0]
     ok(f"model: {Q.shown('qfn', quant, m['download_gb'])} - Qwen's Qwen3.8-Flash-Next (Qwen Community License 1.0: "
        "LICENSE.qwen-community-1.0) on its own engine, saguaro-qfn")
     if hip:
@@ -10987,6 +11052,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
              "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
     if t4:
         args += QF.QUANT_ARGS.get(q, [])
+    rb = getattr(a, "qwen4_rb", None) or (None, None, None)
+    if rb[0] is not None:
+        args += ["--resident-budget-gib", str(rb[0])]
     workers = QF.pool_workers(cpu)
     if workers:
         args += ["--pool-workers", str(workers)]
@@ -11048,6 +11116,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": "compiled",
                         **({"drafter": str(drafter)} if drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -11113,6 +11183,11 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     rec = Q4F.default_context(m, ctx_cards, quant=q, ram_gb=ram)
     ctx = choose_context(a, prev_ctx, cat["contexts"], rec)
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
+    # (the experts outside VRAM: one arena of them all; a smaller RAM answer caps them in a --resident-budget-gib tier)
+    spill = Q4F.fit(m, q, ctx_cards, ram, pc.get("backend") or "cuda", ctx=ctx).get("spill_gib") or 0.0
+    stem = f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}"
+    a.qwen4_rb = qfn_ram_question(a, ram, spill, None, Q.shown("qwen4", f"{m}-{q}"),
+                                  read_json(CN.locate(ROOT, stem)) or (prev if Q.qwen4_key(prev or {}) else {}))
     models = models_folder(a, inst)
     d = models / e["name"]
     ok(f"model folder: {d}")
@@ -13102,6 +13177,30 @@ def ling_gguf_gib(gguf: Path) -> float:
     return sum(f.stat().st_size for f in files if f.is_file()) / LINGF.GIB
 
 
+# Ling-3.2-air: the RAM answer less what the process holds is --ram-cap-gib (the engine's RAM tier of whole layers)
+LING_RAM_HELD_GIB = 2.0                            # (the process beside the tier; the card proof sizes it)
+LING_RAM_TIER_FLOOR_GIB = 8.0
+
+
+def ling_ram_question(a, pc: dict, ram: float, vrams: list, size_gib: float, old: dict):
+    """"How much RAM can Saguaro use?" for Ling-3.2-air (ram_budget_step): (--ram-cap-gib to write or None, the menu
+    kept in the config or None, the answer GiB or None). An APU's memory is all RAM, and a model the cards hold: not asked."""
+    if any(hip_unified_memory(g) for g in pc.get("gpus") or []) or size_gib <= sum(vrams):
+        return None, None, None
+    held = LING_RAM_HELD_GIB
+    full = min(size_gib, ram - 8.0)                # (a layer not whole in VRAM is held whole in RAM; unset: avail - 8)
+    if full <= LING_RAM_TIER_FLOOR_GIB:
+        return None, None, None
+    top, floor = held + full, held + LING_RAM_TIER_FLOOR_GIB
+    speed = lambda g: "every layer the cards do not hold in RAM" if g >= top - 0.05 and full >= size_gib else \
+        f"{min(100.0, (g - held) / size_gib * 100):.0f}% of the expert layers in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, LING_SHOWN, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--ram-cap-gib", "held": held}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (round(budget - held, 1) if below else None), menu, (budget if below else None)
+
+
 def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, kv: str, drafting: str,
                       models_root: Path, d: Path, mmproj: Path | None, quant_name: str, prev: dict,
                       key: str | None = None) -> Path:
@@ -13146,7 +13245,12 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
                         ctx, LINGF.normalize_kv(kv), quant_name)
     if par > 1:
         args += ["--parallel", str(par)]
-    kept = keep_args(old.get("args") or [], args, LING_KEPT_FLAGS)
+    rb = getattr(a, "ling_rb", None) or (None, None, None)
+    if rb[0] is not None:
+        args += ["--ram-cap-gib", f"{rb[0]:g}"]
+    # (asked: the answer replaces a cap the config before wrote)
+    kept = keep_args(old.get("args") or [], args,
+                     tuple(f for f in LING_KEPT_FLAGS if f != "--ram-cap-gib" or rb[1] is None))
     inst = {"family": "ling", "quant": quant_name, **({"ling_quant": key} if key else {}), "drafting": drafting}
     sampling, effort = Q.model_defaults({"installer": inst})   # (the model's own, every setup)
     cfg = {"exe": str(LING_EXE), "backend": pc.get("backend", "cuda"), "gpu": gpus, "args": args, "cwd": str(ROOT),
@@ -13169,6 +13273,8 @@ def write_config_ling(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, 
     if kept:
         ok("kept from the config before: " + ", ".join(kept))
     cfg["installer"] = {**inst, "models_dir": str(models_root), "model_dir": str(d), "cal_file": str(cal_file),
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
@@ -13274,6 +13380,8 @@ def set_up_ling(a, prev: dict) -> Path | None:
         warn(f"{label} at {context_label(ctx)} will run slowly: {line}")
     else:
         ok(f"fit ({label}, {context_label(ctx)}, {kv.upper()} cache): {line}")
+    a.ling_rb = ling_ram_question(a, pc, ram_gb, vrams, gguf_gib if gguf_gib is not None else
+                                  ling_entry(key)["download_gb"] * 1e9 / LINGF.GIB, prev)
     drafting = ling_drafting(a, prev_args)
     ok("drafting: " + {"off": "off - every token from a full model step",
                        "mtp": "on (the model's draft block), not measured",
