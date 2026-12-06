@@ -139,6 +139,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/br_gate.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/core/async_log.hpp"   // qe2 idea 9: the engine's stderr never holds a step (SAGUARO_LOG_ASYNC)
 #include "strata/core/device.hpp"
 #include "strata/core/emulate.hpp"
 #ifndef NOMINMAX
@@ -2933,8 +2934,11 @@ static void saguaro_fatal_trace(int sig) {
     char head[160];
     const int len = std::snprintf(head, sizeof head, "saguaro: FATAL signal %d - stack (%d frames), saguaro_fatal_trace at %p:\n", sig, n,
                                   (void*) &saguaro_fatal_trace);
-    if (len > 0) (void) !write(2, head, (size_t) len);
-    backtrace_symbols_fd(f, n, 2);
+    // qe2 idea 9: past the async log's queue - the process is dying and the queue's threads may never run again, so
+    // the trace goes to the fd stderr really is (2 unless SAGUARO_LOG_ASYNC put a pipe there).  Same for the frames.
+    const int fd = strata::core::async_log_real_fd().load();
+    if (len > 0) (void) !write(fd, head, (size_t) len);
+    backtrace_symbols_fd(f, n, fd);
     std::signal(sig, SIG_DFL);
     std::raise(sig);
 }
@@ -2944,6 +2948,14 @@ int main(int argc, char** argv) {
     // pipe or a file is block-buffered, so a program that dies loses every line it had already printed - which
     // turns "it crashed at step 7" into "it crashed somewhere", and the difference is a debugging session.
     std::setvbuf(stdout, nullptr, _IONBF, 0);
+    // qe2 idea 9 (QEngine's QE_LOG_ASYNC, its issue #32 - a rate-limited journal stalled a tee and the stall
+    // ended the process at a slot hand-off): from here the engine's stderr is a pipe into a bounded queue of
+    // whole lines, and two threads carry the queue to the real stderr.  A log write copies a line and returns
+    // however the reader is doing, so no GPU step ever waits on a stalled log reader; a full queue drops the
+    // oldest line and says how many.  SAGUARO_LOG_ASYNC=0 is the synchronous stderr as before.  The protocol
+    // is on stdout and never touches the queue; the exit paths flush (atexit, the watchdogs before their
+    // abort, the _Exit sites beside their fflush) and a crash's own stack trace is written past the queue.
+    strata::core::async_log_install();
 #if defined(__linux__)
     for (int sig : {SIGSEGV, SIGBUS, SIGABRT, SIGFPE, SIGILL}) std::signal(sig, saguaro_fatal_trace);
     // P125z2: SIGUSR1 dumps the host-range ring (last 128 events: reserves, pins, unpins, bound failures) to
@@ -13985,62 +13997,57 @@ vs.d_skip_usage = gs.d_skip_usage;
                     strata::platform::name_this_thread("saguaro-watch");
                     strata::aux_cpus::pin_current_thread();
                     strata::core::Progress& p = strata::core::progress();
-                    uint64_t last = p.beats.load(), ticks_at = p.ticks.load();
-                    auto since = std::chrono::steady_clock::now();
-                    auto io_since = since;
-                    uint64_t io_last = file_tier_activity();
-                    auto io_active_at = since;   // the last second the file tier was busy
-                    bool io_noted = false;
+                    // the decision itself is WatchdogState (progress.hpp), pure and pinned by watchdog_test
+                    strata::core::WatchdogState st;
+                    const int64_t limit_ms = (int64_t) limit * 1000, io_limit_ms = (int64_t) io_limit * 1000;
+                    auto sample = [&]() {
+                        return strata::core::WatchdogSample{strata::core::progress_now_ms(), p.beats.load(),
+                                                            p.busy.load(), file_tier_activity(), p.ticks.load(),
+                                                            p.allow_until_ms.load()};
+                    };
+                    st.tick(sample(), limit_ms, io_limit_ms);   // the thread's own start is the last quiet moment
                     for (;;) {
                         std::this_thread::sleep_for(std::chrono::seconds(1));
-                        const auto now = std::chrono::steady_clock::now();
-                        const uint64_t b = p.beats.load();
-                        if (!p.busy.load() || b != last) { last = b; ticks_at = p.ticks.load(); since = now; io_since = now; io_active_at = now; io_noted = false; io_last = file_tier_activity(); continue; }
-                        {   // sampled every second, also during the first `limit` seconds, so a busy file tier is seen
-                            const uint64_t a = file_tier_activity();
-                            if (a >= io_last + 16) io_active_at = now;   // 16 = faults + MiB read in a second: busy
-                            io_last = a;
-                        }
+                        const strata::core::WatchdogSample s = sample();
+                        const strata::core::WatchdogVerdict verdict = st.tick(s, limit_ms, io_limit_ms);
                         // B1: a read parked in one of the named waits of the batched chunk finish says its name at
                         // half the limit - #2065's paging card legitimately drains a stream slowly and gets its full
                         // 60 s either way; a lost wake-up is identified by name while it is still just a warning.
-                        if (limit >= 4 && p.waiting.load() != nullptr &&
-                            now - since >= std::chrono::seconds(limit / 2) &&
+                        // (st.beat_ms: the quiet clock's start, reset by tick when the beats move or the request ends)
+                        if (limit >= 4 && s.busy && p.waiting.load() != nullptr &&
+                            s.now_ms - st.beat_ms >= (int64_t) (limit / 2) * 1000 &&
                             !p.waiting_said.exchange(true, std::memory_order_relaxed)) {
                             std::fprintf(stderr, "saguaro serve: no step finished for %lld s, waiting on %s (for "
                                                  "%lld ms) - if it outlives %d s the engine stops (%s, issue #29)\n",
-                                         (long long) std::chrono::duration_cast<std::chrono::seconds>(now - since)
-                                             .count(),
-                                         p.waiting.load(),
+                                         (long long) ((s.now_ms - st.beat_ms) / 1000), p.waiting.load(),
                                          (long long) (strata::core::progress_now_ms() - p.waiting_since_ms.load()),
                                          limit, stage_text().c_str());
                             std::fflush(stderr);
                         }
-                        if (now - since < std::chrono::seconds(limit)) continue;
-                        if (io_limit > limit && now - io_since < std::chrono::seconds(io_limit)) {
-                            // a thrashing host has seconds with almost no reads (one thread waiting on one page while
-                            // swap is written): busy within the last 10 s still counts as slow, not stuck (P2003, 46 GB)
-                            if (now - io_active_at < std::chrono::seconds(10)) {
-                                if (!io_noted) {
-                                    io_noted = true;
-                                    std::fprintf(stderr, "saguaro serve: no step finished for %d s, but the file tier is still being read "
-                                                         "(slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
-                                                 limit, io_limit);
-                                }
-                                continue;
+                        switch (verdict) {
+                            case strata::core::WatchdogVerdict::NoteSlow:
+                                // a thrashing host has seconds with almost no reads (one thread waiting on one page
+                                // while swap is written): busy within the last 10 s still counts as slow, not stuck
+                                // (P2003, 46 GB)
+                                std::fprintf(stderr, "saguaro serve: no step finished for %d s, but the file tier is still being read "
+                                                     "(slow storage or low RAM): waiting up to %d s in all (SAGUARO_WATCHDOG_IO_S) (#1407)\n",
+                                             limit, io_limit);
+                                break;
+                            case strata::core::WatchdogVerdict::Fire: {
+                                std::fprintf(stderr, "saguaro serve: no progress for %d s during a request (%s) - stopping "
+                                                     "the engine so the server starts it again (issue #29)%s\n",
+                                             limit, stage_text().c_str(),
+                                             launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
+                                                                 "finish with it (#1341)" : "");
+                                stall_report(stderr, st.ticks_since(s));
+                                strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
+                                std::fflush(stderr);
+                                strata::core::async_log_flush();   // qe2 idea 9: abort runs no atexit, and the report above is in the queue
+                                std::abort();
                             }
+                            case strata::core::WatchdogVerdict::Keep:
+                                break;
                         }
-                        // a blocking step's explicit allowance (session files): still within it, not yet stuck
-                        if (strata::core::progress_now_ms() < p.allow_until_ms.load()) continue;
-                        std::fprintf(stderr, "saguaro serve: no progress for %d s during a request (%s) - stopping "
-                                             "the engine so the server starts it again (issue #29)%s\n",
-                                     limit, stage_text().c_str(),
-                                     launch_blocking() ? "; CUDA_LAUNCH_BLOCKING=1 is set, and no verify window can "
-                                                         "finish with it (#1341)" : "");
-                        stall_report(stderr, p.ticks.load() - ticks_at);
-                        strata::core::release_gpu_waits(stderr);   // #267: no spin kernel outlives the process
-                        std::fflush(stderr);
-                        std::abort();
                     }
                 }).detach();
         }
@@ -15887,6 +15894,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // the pool's words): gate on either string, the note is the same on the card either way.
                     if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return false;
@@ -16688,6 +16696,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // on its own, exit 1, the EOF ends the requests; no kill, and the pump sees a clean exit code.
                     if (strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return false;
@@ -23992,6 +24001,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if (cudaPeekAtLastError() != cudaSuccess || strata::core::verify_err_stuck_gpu(err)) {
                             std::fflush(stdout);
                             std::fflush(stderr);
+                            strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                             std::_Exit(1);
                         }
                         return 1;
@@ -24254,6 +24264,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // return would unwind onto a stream that never ends - leave with a clean exit code instead.
                     if (strata::core::verify_err_stuck_gpu(m)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return 1;
@@ -25088,6 +25099,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // shown message can be the drive's pool failure while err carries the note - gate on either.
                     if (strata::core::verify_err_stuck_gpu(shown) || strata::core::verify_err_stuck_gpu(err)) {
                         std::fflush(stderr);
+                        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
                         std::_Exit(1);
                     }
                     return 1;
@@ -26065,6 +26077,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::metal_engine::stream_exit();   // (a streamed arena's report and learned expert profile, Qwen4-35B-A3B)
         std::fflush(stdout);
         std::fflush(stderr);
+        strata::core::async_log_flush();   // qe2 idea 9: _Exit runs no atexit
         std::_Exit(0);
 #endif
         return 0;
@@ -26892,6 +26905,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     stall_report(stderr, pr.ticks.load() - ticks_at);
                     strata::core::release_gpu_waits(stderr);
                     std::fflush(stderr);
+                    strata::core::async_log_flush();   // qe2 idea 9: abort runs no atexit
                     std::abort();
                 }
             }).detach();
