@@ -385,6 +385,15 @@ if(MAYA_BUILD_TESTS)
   # maya-ds4 --serve's watchdog: it fires on a request that stopped moving, never on a long one still moving (#539)
   add_executable(ds4_watchdog_test tests/ds4_watchdog_test.cpp)
   add_test(NAME ds4_watchdog_test COMMAND ds4_watchdog_test)
+  # the shared background save writer for the src/ engines (include/maya/program/bg_writer.hpp, bl10): QFN's
+  # SessionDir writer's rules engine-neutral - the delay, claim/urge/wait, the held-bytes cap, flush_until +
+  # drop_queued, drain_done (host code only, no GPU, no CUDA - as the tests above)
+  add_executable(bg_writer_test tests/bg_writer_test.cpp)
+  target_include_directories(bg_writer_test PRIVATE include)
+  target_link_libraries(bg_writer_test PRIVATE maya_warnings)
+  find_package(Threads REQUIRED)
+  target_link_libraries(bg_writer_test PRIVATE Threads::Threads)
+  add_test(NAME bg_writer_test COMMAND bg_writer_test)
   # maya-ds4's restore points: the one a prompt goes back to, the ones a read keeps (marks= / shared=), the cases
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
