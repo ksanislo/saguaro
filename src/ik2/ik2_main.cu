@@ -8686,6 +8686,9 @@ struct SpecCtl {
     uint64_t pauses = 0;
     void begin(int P) {
         lost = false, mt = mT = mn = 0, look = probe, n_wide = 0;
+        // (the rests: each request's own - the text before it says little about this one)
+        conf_net = 0, conf_back = conf_wait = 0;
+        tr_t = tr_T = tr_lt = tr_lT = 0, tr_hold = tr_level = 0;
         if (!gate || !adapt) return;
         if (depth0 >= 0 && P <= depth0 + depth0 / 4 + 4096 && P >= depth0 - depth0 / 5 - 4096) return;
         depth0 = P, fresh_plain = kFreshPlain, calib = P >= kDeep;
@@ -8843,6 +8846,7 @@ struct SpecCtl {
         took_width(B, tw);
         measured(B, acc, tw + td);
         lam_add(acc + 1, tw + td);
+        conf_result((acc + 1) * c_plain - (tw + td));
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
         for (int j = 0; j + 1 < B && j <= acc; ++j)   // (draft j was reached: the j before it were kept)
             pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
@@ -8851,6 +8855,63 @@ struct SpecCtl {
         plain_run = 0;
         if (backoff) gap = looked && !pays(kBlockMax) ? std::min(128, gap * 2) : probe;
         looked = false;
+    }
+    // (the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts
+    //  while the recent drafts lose time on balance it rests after one that lost: 1, 2, 4 .. plain tokens,
+    //  SAGUARO_IK2_DRAFT_REST the most (0, the default: never - on a Radeon 8065S the rests lost more windows than
+    //  they saved).  The balance is over about thirty drafting steps (conf_net: the seconds a drafting step saved
+    //  against plain tokens, no window: minus its own time - decayed): text the drafter follows stays above zero
+    //  through a few lost windows; plain prose sits clearly below - a sixth of a drafting step's time and more.
+    //  A step that won halves the rest, a balance back above zero ends it.  Text the drafter follows - code, lists,
+    //  a long document's words - drafts at every step as before)
+    int conf_back = 0, conf_wait = 0;
+    double conf_net = 0;
+    int conf_rest = getenv("SAGUARO_IK2_DRAFT_REST") ? std::max(0, atoi(getenv("SAGUARO_IK2_DRAFT_REST"))) : 0;
+    void conf_result(double net) {   // net: the seconds the step saved against plain tokens
+        // (the balance over about thirty drafting steps: text the drafter follows stays above zero through a
+        //  few lost windows; plain prose sits clearly below - a sixth of a drafting step's time and more)
+        conf_net = 0.97 * conf_net + 0.03 * net;
+        if (conf_net >= -0.15 * c_draft || conf_rest == 0 || c_draft <= 0.05 * c_plain) conf_back = 0;
+        else if (net > 0) conf_back /= 2;
+        else conf_back = std::min(std::max(1, conf_back * 2), conf_rest);
+        conf_wait = conf_back;
+    }
+    // (the rests: plain tokens)
+    bool conf_skip() {
+        if (conf_wait > 0) return --conf_wait, true;
+        return false;
+    }
+    // (SAGUARO_IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the
+    //  drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and
+    //  over the request's longer run (decayed, about seventy tokens).  Where both ran slower than plain tokens the
+    //  drafter rests kTrustRest plain tokens, four times as long after each further stretch that lost, a stretch
+    //  that clearly paid one level back.  Text the drafter follows on the whole never rests - one poor stretch in
+    //  it is not a reason (the first try rested on those: a thinking answer lost 14%).  Each request starts clean.
+    //  The decision only: the tokens are the same)
+    static constexpr int kTrustN = 12, kTrustRest = 48;
+    int trust_on = getenv("SAGUARO_IK2_DRAFT_TRUST") ? atoi(getenv("SAGUARO_IK2_DRAFT_TRUST")) : 0;
+    double tr_t = 0, tr_T = 0, tr_lt = 0, tr_lT = 0;
+    int tr_hold = 0, tr_level = 0;
+    uint64_t tr_rests = 0, tr_rested = 0;
+    bool trust_skip() {
+        if (tr_hold <= 0) return false;
+        --tr_hold, ++tr_rested;
+        return true;
+    }
+    void trust_add(double tokens, double secs) {
+        if (!trust_on || c_plain <= 0 || secs <= 0) return;
+        tr_t += tokens, tr_T += secs;
+        tr_lt = 0.98 * tr_lt + tokens, tr_lT = 0.98 * tr_lT + secs;
+        if (tr_t < kTrustN) return;
+        const double gain = tr_t * c_plain / tr_T;   // (above 1: the stretch beat plain tokens)
+        const double run = tr_lt * c_plain / tr_lT;  // (... the longer run)
+        if (gain < 1.0 && run < 1.0 && tr_lt >= 20.0) {
+            tr_hold = std::min(kTrustRest << (2 * tr_level), 768), tr_level = std::min(tr_level + 1, 2);
+            ++tr_rests;
+        } else if (gain > 1.05 && tr_level > 0) {
+            --tr_level;
+        }
+        tr_t = tr_T = 0;
     }
     uint64_t offered() const { return drafted + l_drafted; }
     uint64_t kept() const { return accepted + l_accepted; }
@@ -9643,6 +9704,42 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
+    }
+    // (SAGUARO_IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a
+    //  window - a window's rows are the one-token path's to the bit, its dense weights read once for its tokens.
+    //  On a PC bound by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48
+    //  tokens 5.1 s on a Radeon 8065S.  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved
+    //  here to the chunk's rows)
+    static const int pfx_win = getenv("SAGUARO_IK2_PFX_WIN") ? std::atoi(getenv("SAGUARO_IK2_PFX_WIN")) : 0;
+    if (pfx_win && T >= 2 && T <= 96 && !all_logits && (g_fast || g_off_dynamic) && g_block && g_block_exact &&
+        dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() && (!g_taps || T + kBlockMax <= g_taps_ld) &&
+        !M.V.empty() && M.V[0].rec_old[0] && M.V[0].rec_x[0]) {
+        bool img = false;
+        for (int t = 0; t < T; ++t) img = img || g_img.at(pos0 + t) >= 0;
+        if (!img) {
+            OutMode om = out_mode;
+            if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            const int ntap = g_final_tap + 1;
+            const size_t pl = (size_t) g_taps_ld * C;
+            for (int a = 0; a < T; a += kBlockMax) {
+                const int n = std::min(kBlockMax, T - a);
+                const bool last = a + n >= T;
+                std::vector<float> lo;
+                std::vector<int> am;
+                fast_block(M, tok + a, n, pos0 + a, last ? om : OutMode::kNone, lo, &am);
+                if (g_taps && T > kBlockMax)   // (the first window's rows wait past the chunk's)
+                    for (int tp = 0; tp < ntap; ++tp)
+                        CU(cudaMemcpyAsync(g_taps + tp * pl + (size_t) (a ? a : T) * C, g_taps + tp * pl,
+                                           (size_t) n * C * 4, cudaMemcpyDeviceToDevice, g_s));
+                if (last && om == OutMode::kArgmax) argmax_out->assign(1, am.back());
+                if (last && om == OutMode::kLogits) logits_out.insert(logits_out.end(), lo.end() - c.n_vocab, lo.end());
+            }
+            if (g_taps && T > kBlockMax)
+                for (int tp = 0; tp < ntap; ++tp)
+                    CU(cudaMemcpyAsync(g_taps + tp * pl, g_taps + tp * pl + (size_t) T * C, (size_t) kBlockMax * C * 4,
+                                       cudaMemcpyDeviceToDevice, g_s));
+            return;
+        }
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
@@ -16255,14 +16352,19 @@ int main(int argc, char** argv) {
                     // (the drafter's drafts first, the width from how sure it is of each: the rule by the
                     //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob)
                     if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
-                        const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
-                        SampleCfg sc0;
-                        sc0.temp = temp, sc0.salt = req_salt;
-                        const double t0 = now();
-                        spec_drafts(M, drafter, tok, (int) hist.size(), K, sc0, c_dr, c_cf, &req_draft_s);
-                        c_td = now() - t0;
-                        sctl.note_draft(c_td);
-                        B = sctl.choose_conf(K, c_cf, temp > 0 ? 1 : 0), src = B >= 2 ? 1 : 0, c_given = true;
+                        if (sctl.conf_skip() || sctl.trust_skip()) {   // (the drafter rests: a plain token)
+                            B = 1, src = 0;
+                        } else {
+                            const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
+                            SampleCfg sc0;
+                            sc0.temp = temp, sc0.salt = req_salt;
+                            const double t0 = now();
+                            spec_drafts(M, drafter, tok, (int) hist.size(), K, sc0, c_dr, c_cf, &req_draft_s);
+                            c_td = now() - t0;
+                            sctl.note_draft(c_td);
+                            B = sctl.choose_conf(K, c_cf, temp > 0 ? 1 : 0), src = B >= 2 ? 1 : 0, c_given = true;
+                            if (B < 2) sctl.conf_result(-c_td);   // (the step that drafted and gave no window)
+                        }
                     }
                 }
                 if (B >= 2) {
@@ -16282,9 +16384,11 @@ int main(int argc, char** argv) {
                     req_verify_s += tw, ++req_rounds;
                     sctl.took_verify(B, tw - (req_draft_s - draft_s0));
                     if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw), sctl.lam_add((double) next.size(), tw);
-                    else if (c_given) sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
-                    else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - draft_s0,
-                                        sctl.conf_on ? own_cf : nullptr, temp > 0 ? 1 : 0);
+                    else if (c_given) {
+                        sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
+                        sctl.trust_add((double) next.size(), tw + c_td);
+                    } else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - draft_s0,
+                                          sctl.conf_on ? own_cf : nullptr, temp > 0 ? 1 : 0);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -16328,6 +16432,7 @@ int main(int argc, char** argv) {
                     const double dt = now() - tp0;
                     sctl.took_plain(dt);
                     sctl.lam_add(1.0, dt + c_td);   // (the drafter's step that gave no window is charged to the rate)
+                    if (c_td > 0) sctl.trust_add(1.0, dt + c_td);   // (... and judged by what the answer ran at)
                 }
                 hist.push_back(tok);
             }
