@@ -1185,6 +1185,21 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          err.empty() ? "the background write failed" : err.c_str());
         }
     };
+    // Exit (bl14 step 4): every queued write goes out within 45 s and what is left is given up on - the
+    // writer's say notes the drops ("what is on disk is what the last write left").  A fault exit (rc 3)
+    // skips the flush and only drops: the engine is going down anyway.  The destructor then joins the
+    // writer; a write already running ends at its next block - save_restore_file has no blocks, so it
+    // finishes the snapshot it is on (bounded by one write's time) and the join is that short.
+    auto bg_exit = [&](bool fault) {
+        if (bgw == nullptr) return;
+        if (fault) {
+            bgw->drop_queued();
+        } else {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
+            if (!bgw->flush_until(deadline, "exit")) bgw->drop_queued();
+        }
+        bg_drain();   // (the writes the flush finished: their failures are said here too)
+    };
 
     // The prefix rule (pics matching too) and the deepest-prefix scan both live in ling_restore.hpp now, unit-
     // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
@@ -2022,6 +2037,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (hr == 3) { rc = 3; break; }
         }
         g_wd_busy.store(false);
+        bg_exit(rc != 0);   // (bl14 step 4: the multi QUIT / bare STOP's end - flush the queued writes, note the drops)
         return rc;
     }
 
@@ -2256,6 +2272,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         }
         if (fatal_gpu) {
             g_wd_busy.store(false);
+            bg_exit(true);   // (bl14 step 4: a fault exit drops the queued writes, noting them)
             return 3;
         }
         const double t1 = now_ms();
@@ -2537,6 +2554,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         e.what(), produced, r.ids.size(), prompt_ms, now_ms() - t1, d_acc, d_off, reused);
             std::fflush(stdout);
             g_wd_busy.store(false);
+            bg_exit(true);   // (bl14 step 4: a fault exit drops the queued writes, noting them)
             return 3;
         } catch (const ling::RouteError& e) {
             std::printf("ERR route error: %s\nDONE %d %zu %.1f %.1f cancel %llu %llu %zu 0 0\n",
@@ -2579,6 +2597,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          produced, live_tokens.size());
         g_wd_busy.store(false);
     }
+    bg_exit(false);   // (bl14 step 4: the solo loop's end - flush the queued writes, note the drops)
     return 0;
 }
 
