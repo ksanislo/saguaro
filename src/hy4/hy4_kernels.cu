@@ -521,7 +521,7 @@ __global__ void rms_kernel(const float* __restrict__ x, size_t ldx, int n, const
     }
 }
 
-// rms_kernel over more of the GPU for a few rows (HY4_RMS_SPLIT, on by default, rows <= 32): a row's 256-thread block
+// rms_kernel over more of the GPU for a few rows (SAGUARO_HY4_RMS_SPLIT, on by default, rows <= 32): a row's 256-thread block
 // was one SM's work.  Pass a: grid (4, rows) of 2 warps, warp w of the 8 doing rms_kernel's warp w - its threads'
 // squares (i = 32 w + lane + 256 j) summed in rms_kernel's order and warp_sum'd - each warp's sum aside.  Pass b: the
 // 8 sums warp_sum'd as block_sum's second step, then the row scaled and rounded as before (grid (n / 256, rows): the
@@ -734,7 +734,7 @@ __global__ void __launch_bounds__(512) hc_fin_kernel(const float* __restrict__ x
                                                      float neps, const Q8Out q8) {
     hc_fin_body<HEAD, 8>(blockIdx.x, x, hc, E, part, scale, base, eps, hc_eps, mag, cur, post, mix_out, nw, neps, q8);
 }
-// hc_fin over more of the GPU (HY4_HC_SPLIT, on by default): a token's 512-thread block was one SM's work, 4 blocks for
+// hc_fin over more of the GPU (SAGUARO_HY4_HC_SPLIT, on by default): a token's 512-thread block was one SM's work, 4 blocks for
 // a 4-token window.  Pass a: grid (4, T) of 4 warps, warp w of the 16 doing hc_fin's warp w - its thread's values,
 // d = 32 w + lane + 512 q, their squares summed in hc_fin's order and warp_sum'd - the mixes made again in each block
 // (the same products); the un-normed values to cur, each warp's sum to wsum.  Pass b: the 16 sums warp_sum'd as

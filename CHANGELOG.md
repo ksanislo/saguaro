@@ -60,6 +60,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **The build picks the GPU architecture of the machine by default (`CMAKE_CUDA_ARCHITECTURES=native`);** with no GPU in the machine configure stops and names `-DCMAKE_CUDA_ARCHITECTURES` / `CUDAARCHS`.
 - **The picture reader can be put on a chosen card (`--vision-gpu N` at the setup, `"vision": {"gpu": N}` in the config).** The encoder then sits on that card alone and its ~2 GB comes off that card instead of the model's own; the number is checked against the PC's cards.
 - **Inkling 2 drafts by the drafter's own probability (`SAGUARO_IK2_DRAFT_POLICY=prob`, default `by_pos`; `SAGUARO_IK2_DRAFT_CONF`).** A step's window follows how sure the drafter is, with opt-in rests when drafting loses time (`SAGUARO_IK2_DRAFT_REST`, `_TRUST`); `SAGUARO_IK2_PFX_WIN=1` (off) reads a 2 to 96 token prompt through the verify windows.
+- **Hy4-Flash: the `--tp 2` kernels are faster.** The RMS norm and the hyper-connection finish run over more of the GPU for a few rows (`SAGUARO_HY4_RMS_SPLIT`, `SAGUARO_HY4_HC_SPLIT`, on; `0` = as before) - same results.
 
 ### Saguaro 1.3.3 (2026-12-05)
 
