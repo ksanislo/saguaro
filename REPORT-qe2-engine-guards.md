@@ -231,10 +231,10 @@ confirming on a real start that the log is whole.
 | `5867929c2` | idea 8: `WatchdogState`/`WatchdogSample`/`WatchdogVerdict` in `progress.hpp` + the thread switches on the verdict + `watchdog_test` + the two `SETTINGS.md` rows |
 | `eb7ca35e5` | idea 9: `strata/core/async_log.hpp` + the install/flush/real-fd wiring in `generate.cpp` + `async_log_test` + the `SETTINGS.md` row |
 
-Diffstat vs base `afddfbab1`: **11 files changed, 1666 insertions(+), 47 deletions(-)** — `SURVEY.md` 496,
-`async_log.hpp` 397, `async_log_test.cpp` 329, `watchdog_test.cpp` 180, `nonfinite_scan_test.cpp` 82,
+Diffstat vs base `afddfbab1`, the four work commits: **11 files changed, 1666 insertions(+), 47 deletions(-)** —
+`SURVEY.md` 496, `async_log.hpp` 397, `async_log_test.cpp` 329, `watchdog_test.cpp` 180, `nonfinite_scan_test.cpp` 82,
 `progress.hpp` +63, `generate.cpp` 92 (ideas 8 and 9 together), `CMakeLists.txt` +16, `nonfinite.hpp` 41,
-`verify.cpp` 12, `SETTINGS.md` +5.
+`verify.cpp` 12, `SETTINGS.md` +5. With this report it is 12 files / 1909 insertions.
 
 No QEngine code was copied — all three pieces are re-stated from this tree's own kernels and call sites — so no MIT
 notice travels with them.
