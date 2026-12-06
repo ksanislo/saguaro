@@ -38,10 +38,10 @@ have PASSed: a release needs basic checks that ran.  The release notes' check li
 commands) lists which hosts the rc passed on.
 
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
-updates its code and runs the checks.  --gguf names the model file on the host (the served-smoke and
-restart-saves steps need it).
+updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
+(--config, or its most recently used saguaro-*.json) on the gate's own port.
 
-Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, missing --gguf, the production
+Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, the production
 install as --beta, an unreachable host, or --release refused).
 The pure parts (the steps' command generation, the table, the release plan) need no ssh and no GPU:
 tools/test_release_gate.py.
@@ -97,18 +97,22 @@ def steps_for(host: str, ref: str, a) -> list:
 
 
 def _step_update(ref: str, beta: str) -> str:
-    """The stock install/update: the README's clone line when the beta install is missing, then the CHANGELOG's
-    update (git pull's equivalent for a ref, then the installer) - --yes takes the recommended answers, --no-start
-    so the gate owns the server's lifecycle; the setup recompiles only what changed."""
+    """The stock install/update: a missing beta install is cloned and set up (the README's clone line, then the
+    setup at the ref with the recommended answers, --no-start so the gate owns the server's lifecycle); an existing
+    one takes the stock update (./saguaro.sh --update --ref: the ref checked out, then the engines of EVERY installed
+    config whose source changed rebuilt - not the last setup's model alone, 1.3.3-rc1's gate on the Mac)."""
     return f"""set -e
 BETA={beta}
 if [ ! -d "$BETA/.git" ]; then
   git clone {REPO_URL} "$BETA"
+  cd "$BETA"
+  git checkout {shlex.quote(ref)}
+  ./saguaro.sh --yes --no-start
+  exit 0
 fi
 cd "$BETA"
 git fetch origin --tags
-git checkout {shlex.quote(ref)}
-./saguaro.sh --yes --no-start
+./saguaro.sh --update --ref {shlex.quote(ref)}
 """
 
 
@@ -141,34 +145,6 @@ cd "$BETA" || exit 1
 ./saguaro.sh --report || exit 1
 test -f saguaro-report.txt || {{ echo "saguaro-report.txt was not written"; exit 1; }}
 """
-
-
-def _served_args(beta: str, a, tool: str, model_flag: str, root: bool, extra=()) -> str:
-    """The tool line shared by served-smoke and restart-saves: the beta install's own venv and its own tools, the
-    model file, the gate's own port; --exe / --engine-args only when given (--split-gpus is served_smoke's)."""
-    parts = [f".venv/bin/python {tool}",
-             f"{model_flag} {shlex.quote(a.gguf)}"]
-    if root:
-        parts.append(f"--root {beta}")
-    parts += [f"--port {a.port}",
-              f"--gpu {shlex.quote(a.gpu)}",
-              f"--ctx {a.ctx}"]
-    if a.mtp and a.mtp.lower() != "none":
-        parts.append(f"--mtp {shlex.quote(a.mtp)}")
-    if a.exe:
-        parts.append(f"--exe {shlex.quote(a.exe)}")
-    if a.split_gpus and tool.endswith("served_smoke.py"):
-        parts.append(f"--split-gpus {a.split_gpus}")
-    if a.engine_args:
-        parts.append(f"--engine-args {shlex.quote(a.engine_args)}")
-    parts += list(extra)
-    return f"cd {beta} || exit 1\n" + " \\\n  ".join(parts) + "\n"
-
-
-def _step_served_smoke(beta: str, a) -> str:
-    """answer / stream / thinking / tool / parallel / drafting (tools/qwen4/served_smoke.py's items) against the
-    beta install's own server.py (--root is the install) on the gate's own port."""
-    return _served_args(beta, a, "tools/qwen4/served_smoke.py", "--gguf", True)
 
 
 def _config_pick(a) -> str:
@@ -263,16 +239,29 @@ rc=$?
 """
 
 
+def _step_served_smoke(beta: str, a) -> str:
+    """answer / stream / thinking / tool / parallel / drafting (tools/qwen4/served_smoke.py's items): the install's
+    own run config, copied by the tool with only its port, log and saved conversations moved, served by the install's
+    own server.py (--root) on the gate's own port."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_config_pick(a)}.venv/bin/python tools/qwen4/served_smoke.py --config "$CFG" --root "$BETA" --port {a.port}
+"""
+
+
 def _step_restart_saves(beta: str, a) -> str:
-    """A restart with saves: a conversation over the API, the server restarted, the next turn read from disk
-    (tools/qwen4/saves_check.py's "disk" item, --served: the install's own server.py on the gate's port)."""
-    return _served_args(beta, a, "tools/qwen4/saves_check.py", "--model", False,
-                        extra=[f"--items {shlex.quote(a.saves_items)}", "--served"])
+    """A restart with saves: tools/qwen4/vision_smoke.py --saves on the install's own config - a picture
+    conversation, the server restarted, the follow-up read back from disk (and the picture items)."""
+    return f"""BETA={beta}
+cd "$BETA" || exit 1
+{_config_pick(a)}.venv/bin/python tools/qwen4/vision_smoke.py --config "$CFG" --root "$BETA" --port {a.port} --saves
+"""
 
 
 def _step_load(beta: str, a) -> str:
     """The short load run, for the engines that changed (--load): tools/parity_load.py --steady-s <n>."""
     return f"""cd {beta} || exit 1
+if [ ! -f tools/parity_load.py ]; then echo "SKIP load: tools/parity_load.py is not in this tree"; exit 0; fi
 .venv/bin/python tools/parity_load.py --steady-s {a.steady_s}
 """
 
@@ -473,8 +462,7 @@ def main(argv=None) -> int:
                     help="the release commands for the rc REF - refused unless its gate table passed")
     ap.add_argument("--beta", default=BETA_DEFAULT, help=f"the beta install on the host (default {BETA_DEFAULT}; "
                                                          "never the production install)")
-    ap.add_argument("--gguf", default=None, help="the model file on the host (the served-smoke and restart-saves "
-                                                 "steps need it)")
+    ap.add_argument("--gguf", default=None, help="(ignored since 1.3.3: the steps run the install's own config)")
     ap.add_argument("--exe", default=None, help="the engine binary (served_smoke / saves_check's --exe; their "
                                                 "default when not given)")
     ap.add_argument("--port", type=int, default=8091, help="the gate's own port for the smoke and saves servers "
@@ -523,10 +511,6 @@ def main(argv=None) -> int:
         record(path, {"ts": now(), "ref": a.ref, "host": a.host, "verdict": "AWAY", "reason": a.away, "steps": {}})
         print(f"AWAY {a.host}: {a.away} (recorded)")
         return 0
-    if not a.gguf:
-        print("refused: --gguf is needed - the served-smoke and restart-saves steps run the model file on the "
-              "host (the beta install's config names it under --native)")
-        return 2
     steps = steps_for(a.host, a.ref, a)
     if a.dry_run:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
