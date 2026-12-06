@@ -54,7 +54,11 @@ It first asks which model to set up:
   sources and checks every file against its pinned size (and, once downloaded, its sha256: `tools/ds4/download.json`, `download-3.5bpw.json`);
   `--model-dir DIR` uses files you already have; the pack is `DIR/maya-ds4/` (`tools/ds4/pack.py`, about a minute);
   pictures need nothing more - the model's own vision tower runs in the engine; the config is `saguaro-ds4.json`, with
-  tensor parallel across pairs of equal GPUs (`--tp 2`). The engine balances its own layer split; `./saguaro.sh --calibrate`
+  tensor parallel across pairs of equal GPUs (`--tp 2`). On two or more NVIDIA cards a GGUF quant's setup also writes
+  expert-parallel decode: `SAGUARO_DS4_EP=1`, the cards chosen paired in `SAGUARO_DS4_EP_PAIRS` - each card keeps a
+  pool of its partner's layers' hottest CPU-lane experts and computes them for it on decode (4x T4: solo 12 -> 23
+  tok/s, four chats 16.9 -> 31; [SETTINGS.md](SETTINGS.md#deepseek-the-pcie-lane)); one card or AMD: not written.
+  The engine balances its own layer split; `./saguaro.sh --calibrate`
   (not offered by the setup) measures each `--tp` that groups your GPUs differently and fewer CPU threads, an engine
   start each (about an hour on 9 GPUs), and keeps the fastest answers whose long prompts still read at 60% of the
   config's own `--tp`'s speed; a setting the engine does not start with is left out (`tools/calibrate_ds4_tp.py`; the
