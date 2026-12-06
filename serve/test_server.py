@@ -1996,7 +1996,8 @@ class WebApp(unittest.TestCase):
 
     def test_the_model_shown_model_first(self):
         """/health's model_label - "MiniMax M3.1 · Maya-XS", from the config's installer record (maya_quants), configs
-        of earlier releases too - is what the sidebar shows; the API's model id stays as it was."""
+        of earlier releases too - is what the sidebar shows; the API's model id stays as it was.  (The sidebar.js and
+        chat-view.js source-text pins that followed are gone - the source-text sweep: no cheap seam here.)"""
         import maya_quants
         old = {"exe": "/m/build/maya-mm3", "args": ["--pack", "/m/X/maya-mm3"], "model_name": "minimax-m3.1-flash",
                "installer": {"family": "minimax", "quant": "MiniMax-M3.1-Flash-Maya-XS", "mm3_quant": "gguf-xs"}}
@@ -2007,13 +2008,6 @@ class WebApp(unittest.TestCase):
             self.svc.model_label = None
         self.assertEqual((health["model_label"], health["model"]), ("MiniMax M3.1 · Maya-XS", self.svc.model))
         self.assertIsNone(json.loads(self.get("/health")[2])["model_label"])   # (a hand-written config: the id)
-        side = (ROOT / "serve/web/sidebar.js").read_text(encoding="utf-8")   # (the sidebar's model card: the one label)
-        self.assertIn("modelLabel(S.health, {compact: true})", side)
-        self.assertNotIn("S.health.model_label || modelName", side)
-        chat = (ROOT / "serve/web/chat-view.js").read_text(encoding="utf-8")   # (item 9 in the chat too: the header's
-        self.assertNotIn("title=${S.health.model}", chat)                      #  model button and the new chat's card
-        self.assertNotIn("title=${h.model ||", chat)                           #  hover the label, not the API id
-        self.assertIn("title=${name}", chat)                                   # (the sidebar's choice, now everywhere)
 
     def test_the_model_is_named_in_two_parts(self):
         """/health's and /metrics' model_name_pretty and model_quant: the model's display name and its files' name
@@ -2116,7 +2110,8 @@ class WebApp(unittest.TestCase):
 
     def test_text_file_limit_follows_the_context(self):
         """#635: /health tells the chat page how big a text file the context holds (about 4 bytes a token, 512 KB to
-        16 MB); the page reads it instead of a fixed 512 KB."""
+        16 MB); the page reads it instead of a fixed 512 KB.  (The chats.js source-text pin that followed is gone -
+        the source-text sweep: no cheap seam here.)"""
         from serve.server import text_file_limit
         self.assertEqual(text_file_limit(32768), 512 * 1024)               # (never less than before)
         self.assertEqual(text_file_limit(262144), 1024 * 1024)
@@ -2125,9 +2120,6 @@ class WebApp(unittest.TestCase):
         self.assertEqual(text_file_limit(0), 512 * 1024)
         health = json.loads(self.get("/health")[2])
         self.assertEqual(health["max_text_file"], text_file_limit(health["max_context"]))
-        page = (ROOT / "serve/web/chats.js").read_text(encoding="utf-8")
-        self.assertIn("S.health.max_text_file", page)
-        self.assertNotIn("MAX_TEXT_FILE", page)
 
     def test_home_screen_start_url(self):
         """The manifest's start_url and scope resolve to the page, not to /web/ (iOS's Add to Home Screen opened a 404);
@@ -2814,9 +2806,10 @@ class VisionRoomOnDemand(unittest.TestCase):
     def test_pictures_reserve_nothing_in_the_engine(self):
         """(the start plan - context, cache, drafter - is the same with pictures on or off: the server hands maya-ik2
         no room figure for the encoder, and the engine's drafter check reads none; a 24 GB card at 262,144 lost its
-        drafter to that figure)"""
+        drafter to that figure).  (The serve/server.py text pin that shared this loop is gone - the source-text
+        sweep: the start tests below assert the vision process's exact argv and env.)"""
         root = Path(__file__).resolve().parent.parent
-        for f in ("serve/server.py", "src/ik2/ik2_main.cu"):
+        for f in ("src/ik2/ik2_main.cu",):
             self.assertNotIn("IK2_VISION_GIB", (root / f).read_text(encoding="utf-8"), f)
 
     def test_on_the_gpu_when_it_has_room(self):
