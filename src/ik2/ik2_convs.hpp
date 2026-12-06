@@ -489,6 +489,14 @@ public:
         return {wrote, dropped};
     }
 
+    // A conversation that is not kept (bl15: a --parallel slot's, saved before its slot is overwritten and at
+    // QUIT): room made, then written on the caller's thread.  False: not written (no room, writes off, the
+    // write failed)
+    bool save_now(Conv& cv) {
+        if (!writes() || !room_for(cv)) return false;
+        return write_conv(cv);
+    }
+
     std::vector<Conv> parked;
 
 private:

@@ -168,6 +168,9 @@ and, after an answer, how many picks it fetched; the closer the tier is to all o
   `--parallel` sets them (the setup's command line does not take the flag for Inkling 2).
 - **Conversations kept:** up to four are set aside in RAM and come back without their prompt read again. They are
   saved across a restart only when the config's env names a folder (`SAGUARO_IK2_SLOT_DIR`); the setup sets none yet.
+  With `--parallel N` the slots keep nothing in RAM, but each slot's conversation is saved to that folder before a
+  request overwrites its slot (unless the same conversation or another slot continues it) and when the engine ends -
+  the same `.ik2c` files a solo start reads back; a slot a request was still on is saved up to its last snapshot.
 - **Drafting** is on where it was measured to pay (the layouts above: `--drafting on`; off on two cards, an AMD card's
   offload path and Pascal); elsewhere `--drafting auto` measures once whether it pays on the PC. The setup fetches the
   drafter (its GGUF, 0.4 GB) where its room fits. `--parallel 2` decodes without it. No Turbo.

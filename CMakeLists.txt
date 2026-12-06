@@ -485,10 +485,15 @@ if(MAYA_BUILD_TESTS)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)
    target_include_directories(mm3_state_gate_test PRIVATE src/mm3)
    add_test(NAME mm3_state_gate_test COMMAND mm3_state_gate_test)
-  # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
-  # estimate (src/ik2/ik2_tier.hpp; no GPU)
-  add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
-  add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
+   # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
+   # estimate (src/ik2/ik2_tier.hpp; no GPU)
+   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
+   add_test(NAME ik2_tier_test COMMAND ik2_tier_test)
+  # saguaro-ik2's slot saves under --parallel: which slot conversation SAGUARO_IK2_SLOT_DIR saves before its slot
+  # is overwritten (include/maya/program/slot_persist.hpp, QFN's slot_persist rule ported; no GPU)
+  add_executable(ik2_slot_persist_test tests/ik2_slot_persist_test.cpp)
+  target_include_directories(ik2_slot_persist_test PRIVATE include)
+  add_test(NAME ik2_slot_persist_test COMMAND ik2_slot_persist_test)
   # the Metal engine's CPU reference: every op and block type against a hand-worked value, and (on an x86 that builds
   # it) the NVFP4 row dots and the whole routed expert against the CPU lane (src/ik2/metal/ik2_metal_ref.hpp; no GPU)
   add_executable(ik2_metal_ref_test tests/ik2_metal_ref_test.cpp)

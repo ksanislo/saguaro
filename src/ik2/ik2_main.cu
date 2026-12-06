@@ -48,6 +48,7 @@
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/slot_persist.hpp"   // (bl15: which slot's conversation is saved before its slot is overwritten)
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -14328,11 +14329,15 @@ int main(int argc, char** argv) {
         //  answer) finds this false and rolls back exactly as before the change. A kept read parked by a
         //  different conversation and unparked again reads it false too: the worst that costs is today's
         //  rollback over its rows, never a wrong answer)
-        // (one conversation in VRAM, its K / V there: not with --parallel's slots or KV streaming)
+        // (one conversation in VRAM, its K / V there: not with --parallel's slots or KV streaming.  The HOST keeping
+        //  is solo's - one conversation stands aside in RAM at a time.  bl15: the folder is not: a slot's conversation
+        //  is saved to it before its slot is overwritten and when the engine ends under --parallel too, so the gate
+        //  that stands over SAGUARO_IK2_SLOT_DIR is the layouts the .ik2c format cannot hold, not the slots)
         const bool conv_ok = g_par <= 1 && !g_kv_streaming && !g_kv_q4;
+        const bool save_ok = !g_kv_streaming && !g_kv_q4;
         const int keep_n = conv_ok ? std::max(0, getenv("SAGUARO_IK2_KEEP") ? std::atoi(getenv("SAGUARO_IK2_KEEP")) : 4) : 0;
         const double keep_gb = getenv("SAGUARO_IK2_KEEP_GB") ? std::atof(getenv("SAGUARO_IK2_KEEP_GB")) : 8.0;
-        const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
+        const std::string slot_dir = save_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
         const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 0);   // (auto: the disk decides)
         // (bl12: the folder write goes on a writer's queue, never on the serve thread; 0: synchronous, as before)
@@ -14992,6 +14997,43 @@ int main(int argc, char** argv) {
                     if (sn.slot == s) sn.pos = -1;
                 sh[s].hist.clear(), sh[s].sig.clear(), sh[s].last.clear();
             };
+            // (bl15: a slot's conversation as a Conv for the folder - what park_active builds for the host keeping,
+            //  from the slot's own state, and WITHOUT disturbing it: the request that follows may roll back to a
+            //  snapshot of this slot, so the ring's snapshots are COPIED out (their pos <= n only) and an end
+            //  snapshot is taken off the ring when none marks the end.  upto < 0: the slot's whole conversation
+            //  (admit's overwrite, a free slot at QUIT); upto >= 0: only up to that position, which a snapshot must mark -
+            //  a slot a request was still on holds rows past what its history says, and past a snapshot-marked position
+            //  nothing is consistent to save (a busy slot at QUIT).  full_rows and snap_copy read the BOUND slot
+            //  (bind_slot swaps the visits' pointers; the full layers' rows sit at the slot's offset of the one
+            //  buffer, the sliding layers' rings are the slot's own), so the slot's device state is only read,
+            //  never written.  false: nothing saved (no snapshot marks `upto`, or the write failed) - the caller
+            //  says so; the SAGUARO_IK2_SLOT_MIN gate stands over the whole conversation at the call sites)
+            auto slot_to_conv = [&](int s, int upto) -> bool {
+                bind_slot(M, s);
+                SlotH& S = sh[s];
+                const int n = upto < 0 ? (int) S.hist.size() : upto;
+                if (n <= 0) return false;
+                Conv cv;
+                cv.payload = std::make_shared<ik2::convs::ConvPayload>();
+                bool have_end = false;
+                for (const auto& sn : snaps)
+                    if (sn.slot == s && sn.pos >= 0 && sn.pos <= n) {
+                        if (sn.pos == n) have_end = true;
+                        cv.payload->snaps.push_back(sn);
+                    }
+                if (!have_end) {
+                    if (upto >= 0) return false;
+                    Snap end;
+                    end.pos = n, end.slot = s;
+                    snap_copy(end, true);
+                    cv.payload->snaps.push_back(std::move(end));
+                }
+                if (full_rows(cv, n, true)) return false;
+                cv.hist.assign(S.hist.begin(), S.hist.begin() + n);
+                cv.sig.assign(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                cv.used = tbl.tick();
+                return tbl.save_now(cv);   // (room made first, written on this thread: the slot is overwritten next)
+            };
             auto sample = [&](Req& r, std::vector<std::pair<float, int>>& cd) -> int {   // (as the one-at-a-time loop's)
                 const int kk = std::min((int) cd.size(), r.top_k > 0 ? std::min(r.top_k, kCandK) : kCandK);
                 std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
@@ -15073,6 +15115,26 @@ int main(int argc, char** argv) {
                         if (snaps[i].slot == s && snaps[i].pos >= 0 && snaps[i].pos <= (int) L &&
                             snaps[i].pos < (int) r.ids.size() && (best < 0 || snaps[i].pos > snaps[best].pos))
                             best = i;
+                    // (bl15: before the slot is overwritten - the rollback below the held end or the reset - the
+                    //  held conversation goes to the folder when the rule says it is worth it (SAGUARO_IK2_SLOT_MIN
+                    //  and up) and nothing else holds it: from_this_slot is the request's prompt starting with the
+                    //  whole held conversation (the same prompt re-sent with its last logits gone - it re-reads the
+                    //  tail the rollback drops, so nothing is lost), and another slot's history continuing the held
+                    //  one means the conversation lives on there.  A STOP / PAUSE saves nothing: only the overwrite
+                    //  and QUIT do)
+                    std::vector<const std::vector<int>*> others;
+                    others.reserve((size_t) g_par > 1 ? (size_t) g_par - 1 : 0);
+                    for (int i = 0; i < g_par; ++i)
+                        if (i != s) others.push_back(&sh[i].hist);
+                    if (tbl.writes() && S.hist.size() >= slot_min &&
+                        maya::program::slot_persist_wanted(!S.hist.empty(), L == S.hist.size(), S.hist, r.ids, others)) {
+                        if (slot_to_conv(s, -1))
+                            say("a conversation of " + std::to_string(S.hist.size()) +
+                                " tokens saved to the folder before its slot was overwritten");
+                        else
+                            say("a conversation of " + std::to_string(S.hist.size()) +
+                                " tokens could not be saved to the folder before its slot was overwritten");
+                    }
                     if (L == S.hist.size() && L == r.ids.size() && !S.last.empty()) {
                         // (the same tokens again: the last logits answer)
                     } else if (best >= 0) {
@@ -15343,6 +15405,53 @@ int main(int argc, char** argv) {
                 act.remove_if([](const Req& r) { return r.phase == 3; });
                 g_wd_busy = !act.empty();
                 std::fflush(stdout);
+            }
+            // (bl15: the engine ends - the slots' conversations go to the folder, as the solo path's do: every free
+            //  slot with at least SAGUARO_IK2_SLOT_MIN tokens, and the busy ones - the requests QUIT ended mid-flight -
+            //  up to the last position a snapshot of SAGUARO_IK2_SLOT_MIN tokens or more marks (past such a position
+            //  the slot holds rows no snapshot backs; nothing consistent is saved there and the slot is said so).
+            //  The server gives the engine SAGUARO_ENGINE_QUIT_S (50 s) to end: saving stops past 40 s and says so)
+            if (tbl.writes()) {
+                const double tq = now();
+                int saved = 0, skipped = 0;
+                bool over = false;
+                for (int s = 0; s < g_par; ++s) {
+                    SlotH& S = sh[s];
+                    if (S.hist.size() < slot_min) continue;
+                    if (now() - tq > 40.0) {
+                        over = true;
+                        break;
+                    }
+                    bind_slot(M, s);
+                    if (S.busy) {
+                        int best = -1;
+                        for (int i = 0; i < (int) snaps.size(); ++i)
+                            if (snaps[i].slot == s && snaps[i].pos >= 0 && snaps[i].pos <= (int) S.hist.size() &&
+                                (best < 0 || snaps[i].pos > snaps[best].pos))
+                                best = i;
+                        if (best < 0 || snaps[best].pos < (int) slot_min) {
+                            say("slot " + std::to_string(s) + " was busy when the engine ended and no snapshot of " +
+                                std::to_string(slot_min) + " tokens or more marks what it holds: not saved");
+                            ++skipped;
+                            continue;
+                        }
+                        if (!slot_to_conv(s, snaps[best].pos)) {
+                            say("slot " + std::to_string(s) + "'s conversation could not be saved to the folder");
+                            ++skipped;
+                            continue;
+                        }
+                    } else if (!slot_to_conv(s, -1)) {
+                        say("a conversation of " + std::to_string(S.hist.size()) + " tokens in slot " +
+                            std::to_string(s) + " could not be saved to the folder");
+                        ++skipped;
+                        continue;
+                    }
+                    ++saved;
+                }
+                tbl.folder_trim();
+                say(std::to_string(saved) + " conversation(s) saved" +
+                    (skipped ? ", " + std::to_string(skipped) + " not saved" : "") +
+                    (over ? " - saving stopped past 40 s, the rest are not saved" : ""));
             }
             g_offs.lane.reset();
             std::fflush(stdout);
