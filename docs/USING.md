@@ -38,7 +38,9 @@ Back to the [README](../README.md).
   (`store:true`, `previous_response_id`). Responses are not stored by default. Options and limits:
   [RESPONSES.md](RESPONSES.md).
 - **Thinking:** Off, Low, High or Max in Settings or per request; each model starts at its card's default.
-- **Pictures:** attach one in the chat, or send image parts through either API.
+- **Pictures:** attach one in the chat, or send image parts through either API. The image encoder runs on the
+  model's first card by default; `--vision-gpu N` at the setup (the config's `"vision"` entry's `"gpu": N`) runs it
+  on a card of your choice instead - [SETTINGS.md](SETTINGS.md).
 - **From another device:** `./saguaro.sh --setup --host 0.0.0.0 --api-key <secret>`. Always set a key.
 - **Tuning:** `./saguaro.sh --calibrate` tunes the engine to your hardware in 10-15 minutes. Every setting:
   [SETTINGS.md](SETTINGS.md).

@@ -52,7 +52,8 @@ no tuning step - it balances its own split):
      and the size - and starts only after you answer y (or pass --download-model)
   6. builds the pack (the engine's index of the model files) inside the model folder
   7. images: compiles the vision encoder (`build-vision/bin/vision-glm`) and fetches the model's vision files
-     (1.1 GB, shown and asked first like the model; --no-vision skips it)
+     (1.1 GB, shown and asked first like the model; --no-vision skips it; --vision-gpu N puts the encoder on
+     card N - its own card, resident - instead of the model's first)
   8. writes saguaro-<model>.json and run-saguaro-<model>.sh (.bat on Windows) - with the settings tuned for this PC
      earlier, or it offers the tuning (./saguaro.sh --calibrate does it any time) - and starts the dashboard on
      http://127.0.0.1:8080
