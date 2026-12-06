@@ -154,7 +154,9 @@ It first asks which model to set up:
   on Apple Silicon `--backend metal` sets it up too, in the two quants whose experts stream from the SSD
   (GSQ-RCO IQ3_S and UD-Q4_K_XL, a context of 16384 to 262144, no pictures and no draft layer there -
   [METAL.md](METAL.md)).
-  NVIDIA from Pascal on (compute capability 6.1: a Tesla P40 is what it is measured on): one GPU of 16 GB or more, or up
+  NVIDIA from Pascal on (compute capability 6.0 and newer: a Tesla P40 is what it is measured on; a Tesla P100 (6.0)
+  gets its own FP16 kernels but has not run it for us yet - the setup says so loudly, [P100-TESTING.md](P100-TESTING.md)
+  is how to test it), the same for Qwen4: one GPU of 16 GB or more, or up
   to four equal ones taking the 48
   layers in turn (`--gpus A,B,C,D`; four "16 GB" sm_75 cards get the live 4x Tesla T4 server's own split); AMD: one
   RDNA 3 / 4 GPU of 16 GB or more, an APU not yet. `--check` prints the layout it would write for your cards, or the

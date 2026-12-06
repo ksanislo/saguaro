@@ -22,6 +22,9 @@ or holds inline asm whose PTX contains mma.sync / wgmma / ldmatrix / cp.async.  
 compile - #if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700 (the house form), a >= 750 / >= 800 branch, the
 #else of a SAGUARO_PRE75_BUILD block, a HIP-only or host-only block - clears it.  The check is about the Pascal
 (sm_61) compile; per-arch guards for sm_70 / sm_75 stays (e.g. cp.async behind >= 800) are that build's own affair.
+The engines offered on compute capability 6.0 (Tesla P100: engines/qfn, saguaro-ik2) are read a second time with
+__CUDA_ARCH__ = 600, where a raw __dp4a call (6.1+) is an offender too - engines/qfn goes through STRATA_DP4A
+(include/strata/kernels/dp4a.hpp: the bit-exact VMAD form below 6.1).
 Known offenders that stay are listed in EXCEPTIONS with their reason.  No GPU, no CUDA toolkit: it reads the sources.
 """
 from __future__ import annotations
@@ -53,6 +56,11 @@ WORLD_QFN = {"__CUDA_ARCH__": "610", "SAGUARO_PRE75_BUILD": "1"}   # (strata's P
 WORLD_LING = {"__CUDA_ARCH__": "610", "MAYA_DS4_IQ_ONLY": "1", "DS4_IQ_MIN_FORMS": "1",
               "MAYA_LING_SWIGLU": "1"}   # (saguaro-ling and its CUDA tests' target_compile_definitions)
 WORLD_DS4 = {"__CUDA_ARCH__": "610"}   # (maya-ds4's Pascal pass defines nothing on the command line, 1.2.8 P3)
+# the sm_60 (Tesla P100, GP100) pass of the engines offered on compute capability 6.0 (qfn_fit / ik2_fit MIN_CC 60):
+# besides the sm_70+ list, a raw __dp4a (6.1+) is an offender there - go through STRATA_DP4A (dp4a.hpp's VMAD form)
+WORLD_QFN60 = {"__CUDA_ARCH__": "600", "SAGUARO_PRE75_BUILD": "1"}
+WORLD_IK2_60 = {"__CUDA_ARCH__": "600", "SAGUARO_IK2_PASCAL": "1"}
+RAW_DP4A = re.compile(r"\b__dp4a\s*\(")
 
 QFN_TARGETS = ("strata", "strata_kq", "strata_kq_tab")   # (qfn_engine's BUILD_COMMAND target list)
 IK2_TARGETS = ("saguaro-ik2",)                            # (pulls ik2_kernels in through its link line)
@@ -199,7 +207,8 @@ def cuda_files(root: Path) -> dict:
 
         def bases_root(rel):
             return [str(Path(rel).parent), (root / "include").as_posix(), (root / "src").as_posix(), *subdirs]
-        for targets, world in ((IK2_TARGETS, WORLD_IK2), (LING_TARGETS, WORLD_LING), (DS4_TARGETS, WORLD_DS4)):
+        for targets, world in ((IK2_TARGETS, WORLD_IK2), (IK2_TARGETS, WORLD_IK2_60), (LING_TARGETS, WORLD_LING),
+                               (DS4_TARGETS, WORLD_DS4)):
             got = {rel for rel in cmake_target_sources(text, targets) if rel.endswith((".cu", ".cuh"))}
             note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
                   for rel in include_closure({(root / rel).as_posix() for rel in got}, bases_root)), world)
@@ -213,8 +222,10 @@ def cuda_files(root: Path) -> dict:
         def bases_qfn(rel):
             return [str(Path(rel).parent), (qfn / "include").as_posix(), (qfn / "src").as_posix(),
                     *subdirs, qfn.as_posix()]
-        note((Path(rel).resolve().relative_to(root.resolve()).as_posix()
-              for rel in include_closure({(qfn / rel).as_posix() for rel in got}, bases_qfn)), WORLD_QFN)
+        closure = [Path(rel).resolve().relative_to(root.resolve()).as_posix()
+                   for rel in include_closure({(qfn / rel).as_posix() for rel in got}, bases_qfn)]
+        note(closure, WORLD_QFN)
+        note(closure, WORLD_QFN60)
     return files
 
 
@@ -317,11 +328,16 @@ def compiled_lines(text: str, world: dict):
 
 
 def offenders(rel: str, text: str, world: dict) -> list:
-    """[(line, name, what)] for each sm_70+ intrinsic the file's Pascal compile reaches."""
+    """[(line, name, what)] for each sm_70+ intrinsic the file's Pascal compile reaches (and, in an sm_60 world, each
+    raw __dp4a: GP100 has no dp4a, so a call that does not go through STRATA_DP4A fails the sm_60 build)."""
     stripped = strip_comments_and_strings(text)
     lines = text.split("\n")
     found = []
+    sm60 = world.get("__CUDA_ARCH__") == "600"
     for no, line in compiled_lines(stripped, world):
+        if sm60 and RAW_DP4A.search(line):
+            found.append((no, "__dp4a", "raw __dp4a (sm_61+; sm_60 has none - use STRATA_DP4A)"))
+            continue
         for name, pat, why in INTRINSICS:
             if re.search(pat, line):
                 found.append((no, name, f"{name} ({why})"))
@@ -350,13 +366,17 @@ def main() -> int:
     root = Path(sys.argv[1]) if len(sys.argv) > 1 else Path(__file__).resolve().parents[1]
     bad = check(root)
     for rel, no, _name, what in bad:
-        print(f"{rel}:{no}: {what} in what an sm_61 (Pascal) CUDA pass compiles - guard it with "
-              f"#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700, as src/ik2/ik2_off.cu does")
+        if _name == "__dp4a":
+            print(f"{rel}:{no}: {what} in what an sm_60 (Tesla P100) CUDA pass compiles - call STRATA_DP4A "
+                  f"(include/strata/kernels/dp4a.hpp) or guard it with __CUDA_ARCH__ >= 610")
+        else:
+            print(f"{rel}:{no}: {what} in what an sm_61 (Pascal) CUDA pass compiles - guard it with "
+                  f"#if !defined(__CUDA_ARCH__) || __CUDA_ARCH__ >= 700, as src/ik2/ik2_off.cu does")
     if not bad:
         files = cuda_files(root)
         print(f"check_pre75: {len(files)} CUDA source(s) of the Pascal-tier engines (saguaro-ik2, saguaro-ling and its "
               f"CUDA tests, saguaro-ds4, engines/qfn) - every sm_70+ intrinsic sits in a guard the sm_61 pass does "
-              f"not compile")
+              f"not compile, and the sm_60 pass of engines/qfn and saguaro-ik2 calls no raw __dp4a")
     return 1 if bad else 0
 
 
