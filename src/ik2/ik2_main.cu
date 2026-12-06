@@ -31,7 +31,7 @@
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
 #ifdef SAGUARO_IK2_PASCAL
-#include "ik2_pascal.cuh"  // (Pascal's token-path and verify-window kernels: k::arch_class 60)
+#include "ik2_pascal.cuh"  // (Pascal's paths: token-path and verify-window kernels, k::arch_class 60; k::pascal::prompt_on() gates the prompt's dense GEMM route)
 #endif
 #include "ik2_tier.hpp"  // (the VRAM tier's order: upstream v1.1.85, two_setup's cand-sort)
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
@@ -559,6 +559,42 @@ void gemm16(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y
 
 uint8_t* g_stage = nullptr;   // a raw tensor on its way to its FP16 decode
 size_t g_stage_bytes = 0;
+
+#ifdef SAGUARO_IK2_PASCAL
+// (bl24: the prompt's dense GEMMs as cuBLAS Sgemm on F32 upcasts of the FP16 tiles - on the P40 Sgemm's kernels run
+//  ~2x the FP16-input kernels' from T 512 up (QFN's measurement: 8.4-9.8 against 4.3-4.6 TFLOPS) and a prompt chunk's
+//  T is far past that; REPORT-bl24.md.  The experts stay on gemm16: at their per-expert shape (2304 x ~128-256 tokens
+//  at a 4096 chunk) cuBLAS's FP16 kernels win - 6.3 against Sgemm's 3.7 TFLOPS, and the whole-prompt A/B with the
+//  experts on Sgemm went 375 -> 294 tok/s at 8K read, bl23 765410d14.)
+float* g_w32 = nullptr;   // a tile's FP16 -> F32 upcast for the route (grow-only, as g_stage's)
+size_t g_w32_n = 0;
+float* g_x32 = nullptr;   // X's upcast, the same
+size_t g_x32_n = 0;
+constexpr int kPascalSgemmMinT = 512;        // tokens from which Sgemm's rate beats the FP16 kernels'; below it the
+                                             // weight read dominates and FP16's half the bytes win (QFN's crossover)
+constexpr size_t kPascalW32Max = 20000000;   // the largest tile the route upcasts (the fused q|k|v|r|gate[|sink]:
+                                             // 8600 x 2304); a larger one stays on gemm16
+bool pascal_route(int N, int Kd, int T) {
+    return k::pascal::prompt_on() && T >= kPascalSgemmMinT && (size_t) N * Kd <= kPascalW32Max;
+}
+// Y [T][N] (ldy) = X [T][K] . W [N][K]^T through the upcasts, F32 sums: gemm16's layout, and the same operand values
+// (the upcast is exact - k::to_f32), so the difference from gemm16 is the kernel's sum order alone
+void gemm16_f32(const uint16_t* W, int N, int Kd, const uint16_t* X, int T, float* Y, int ldy) {
+    const size_t nw = (size_t) N * Kd, nx = (size_t) T * Kd;
+    if (nw > g_w32_n) {
+        if (g_w32) cudaFree(g_w32);
+        g_w32 = dalloc<float>(g_w32_n = nw);
+    }
+    if (nx > g_x32_n) {
+        if (g_x32) cudaFree(g_x32);
+        g_x32 = dalloc<float>(g_x32_n = nx);
+    }
+    k::to_f32(W, nw, g_w32, g_s);
+    k::to_f32(X, nx, g_x32, g_s);
+    const float one = 1.0f, zero = 0.0f;
+    CB(cublasSgemm(g_blas, CUBLAS_OP_T, CUBLAS_OP_N, N, T, Kd, &one, g_w32, Kd, g_x32, Kd, &zero, Y, ldy));
+}
+#endif
 
 bool g_dense_q8 = false;
 // The KV cache in FP16 (SAGUARO_IK2_KV=fp8: E4M3, half the bytes).  Against ref/inkling2.py over 48 tokens FP16 kept every
@@ -1131,12 +1167,20 @@ uint16_t* g_w16 = nullptr;   // a matrix's FP16 decode for the prompt path's GEM
 size_t g_w16_n = 0;          // values it holds
 // Y [T][N] = X [T][K] . W^T: one token straight over the blocks (x32), more through an FP16 decode and a GEMM (x16).
 // A matrix larger than the decode buffer (the head: its few rows of logits) goes a token at a time over its blocks.
+// On Pascal (SAGUARO_IK2_PASCAL_PROMPT, on for the arch class) the GEMM is cuBLAS Sgemm on F32 upcasts of the same
+// values from T 512 up - gemm16_f32 above; the experts and the small products (router, sink) are not matmul's.
 void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y, int ldy) {
     if (!m.seg.empty()) {
         for (const auto& sg : m.seg) matmul(sg.second, x32, x16, T, Y + sg.first, ldy);
         return;
     }
     if (m.f16) {
+#ifdef SAGUARO_IK2_PASCAL
+        if (pascal_route(m.N, m.K, T)) {
+            gemm16_f32(m.f16, m.N, m.K, x16, T, Y, ldy);
+            return;
+        }
+#endif
         gemm16(m.f16, m.N, m.K, x16, T, Y, ldy);
         return;
     }
@@ -1146,6 +1190,12 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
     }
     if (m.q8) k::decode_q8p_f16(m.q8, m.q8d, (size_t) m.N * m.K, g_w16, g_s);
     else k::decode_f16(m.type, m.raw, (size_t) m.N * m.K, g_w16, g_s);
+#ifdef SAGUARO_IK2_PASCAL
+    if (pascal_route(m.N, m.K, T)) {
+        gemm16_f32(g_w16, m.N, m.K, x16, T, Y, ldy);
+        return;
+    }
+#endif
     gemm16(g_w16, m.N, m.K, x16, T, Y, ldy);
 }
 
@@ -2214,6 +2264,10 @@ ExpertCache& dev_cache(int d) { return g_dev[d].EC; }
 void use_dev(int d) {
     if (d == g_cur) return;
     if (g_stage) cudaFree(g_stage), g_stage = nullptr, g_stage_bytes = 0;   // (the previous device's)
+#ifdef SAGUARO_IK2_PASCAL
+    if (g_w32) cudaFree(g_w32), g_w32 = nullptr, g_w32_n = 0;   // (the prompt route's upcasts: the previous device's)
+    if (g_x32) cudaFree(g_x32), g_x32 = nullptr, g_x32_n = 0;
+#endif
     CU(cudaSetDevice(d));
     g_cur = d;
     g_s = g_dev[d].s, g_cs = g_dev[d].cs, g_ev = g_dev[d].ev, g_blas = g_dev[d].blas;
@@ -3398,6 +3452,9 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
                 k::decode_f16(Ly.ty[1], up, (size_t) F * C, X.w16 + (size_t) F * C, g_s);
             }
             g_pf.lap(g_pf.ex[1]);
+            // (Pascal, bl24: the experts stay on cuBLAS FP16 - at their per-expert shape (2304 x ~128-256 tokens at a
+            //  4096 chunk) Sgemm measured slower and the whole-prompt A/B lost 81 tok/s at 8K read (REPORT-bl24.md);
+            //  only matmul()'s dense projections take the upcast route)
             gemm16(X.w16, 2 * F, C, X.ex16, cnt_e, X.gu32, 2 * F);
             g_pf.lap(g_pf.ex[2]);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s,
@@ -10842,7 +10899,7 @@ void check_preview(int n_gpu, bool serve) {
         if (p.major < 6) refuse(gpu + " is too old: saguaro-ik2 needs an NVIDIA GPU of sm_60 (Pascal) or newer");
         if (p.major == 6) {   // (Pascal: second-class support - no tensor cores, k::arch_class 60's scalar kernels)
             std::printf("NOTE saguaro ik2: %s is a Pascal GPU (second-class support): no tensor cores, so a token's "
-                        "attention and experts run on the scalar kernels, prompts on cuBLAS, and drafting runs on the "
+                        "attention and experts run on the scalar kernels, prompts on cuBLAS (dense projections Sgemm over F32 upcasts, experts FP16), and drafting runs on the "
                         "verify window's own kernels (SAGUARO_IK2_PASCAL_BLOCK=0: off)\n", gpu.c_str());
             std::fflush(stdout);
         }

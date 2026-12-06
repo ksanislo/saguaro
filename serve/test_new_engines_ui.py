@@ -380,7 +380,7 @@ class Catalog(unittest.TestCase):
     def test_a_card_too_small_or_too_old(self):
         self.assertIn("8 GB of VRAM or more", self.cat([t4(0, 6.0)])["inkling-2-mini"]["fit"])
         self.assertIn("the offload path", self.cat([t4(0, 8.0)])["inkling-2-mini"]["fit"])
-        p40 = [{"index": 0, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"}]   # (Pascal: second-class, accepted)
+        p40 = [{"index": 0, "name": "Tesla P40", "vram_gb": 24.0, "arch": "61"}]   # (Pascal: on its own kernels, accepted)
         self.assertEqual(self.cat(p40)["inkling-2-mini"]["fit"], "This PC: one card: every expert in VRAM")
         old = [{"index": 0, "name": "Tesla M40", "vram_gb": 24.0, "arch": "52"}]
         self.assertIn("compute capability 6.0", self.cat(old)["inkling-2-mini"]["fit"])

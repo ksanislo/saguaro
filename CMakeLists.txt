@@ -1421,7 +1421,7 @@ int main() {
         set(_ik2_filter OFF)   # (anything else: as CMake gives it)
       elseif(_base STREQUAL "90")
         list(APPEND _ik2_archs "90a")
-      elseif(NOT _base LESS 60)   # (Pascal, second-class: the scalar kernels - k::arch_class 60)
+      elseif(NOT _base LESS 60)   # (Pascal: the FP32 kernels of its own - k::arch_class 60)
         list(APPEND _ik2_archs "${_a}")
       endif()
     endforeach()
