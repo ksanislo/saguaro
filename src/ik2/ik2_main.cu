@@ -14301,10 +14301,8 @@ int main(int argc, char** argv) {
         //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64): the
         //   folder's size at most (the oldest go first); SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
         // (bl12: the struct itself lives in ik2_convs.hpp - its payload in a shared ConvPayload a write job
-        //  can own without copying it - with the folder file's read and write and, next, the table)
+        //  can own without copying it - with the folder file's read and write and the table below)
         using ik2::convs::Conv;
-        std::vector<Conv> parked;
-        uint64_t conv_clock = 0;
         bool read_kept = false;   // (P125l review fix 1: the conversation in the cache ENDS at a read STOPped
         //  between its chunk passes - the cancelled read's keep below set it, cleared whenever a request changes
         //  the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent
@@ -14319,6 +14317,8 @@ int main(int argc, char** argv) {
         const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
         const double slot_gb = getenv("SAGUARO_IK2_SLOT_GB") ? std::atof(getenv("SAGUARO_IK2_SLOT_GB")) : 64.0;
+        // (bl12: the folder write goes on a writer's queue, never on the serve thread; 0: synchronous, as before)
+        const bool slot_bg = !getenv("SAGUARO_IK2_SLOT_BG") || std::atoi(getenv("SAGUARO_IK2_SLOT_BG")) != 0;
         auto say = [&](const std::string& m) {
             std::fprintf(stderr, "saguaro ik2 sessions: %s\n", m.c_str());
             if (serve_maya) std::printf("NOTE sessions: %s\n", m.c_str()), std::fflush(stdout);
@@ -14331,12 +14331,20 @@ int main(int argc, char** argv) {
                    (g_kv_fp8 ? "fp8" : "f16") + "|" + std::to_string(M.V.size()) + "|" + std::to_string(KD) + "|" +
                    std::to_string(C) + "|" + std::to_string(c.window) + "|v1";
         }();
-        bool slot_on = false;
         // (bl12 step 1: the folder file's read and write live in ik2_convs.hpp - write_conv_file is the
         //  pure write, usable off-thread and polling a cancel flag between blocks; read_conv the head or
         //  the whole.  What stays here is the serve-thread commit: the file's name and the clean mark)
         ik2::convs::ConvOpts copts;
         copts.dir = slot_dir, copts.ident = slot_ident, copts.snap_h = snap_h, copts.n_visits = M.V.size();
+        copts.slot_min = slot_min, copts.slot_gb = slot_gb, copts.keep_n = keep_n, copts.keep_gb = keep_gb;
+        copts.days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
+        copts.bg = slot_bg;
+        // (bl12 step 2: the table - the parked conversations, the folder's scan and trim, and, with
+        //  SAGUARO_IK2_SLOT_BG on, the BgWriter that takes a conversation out of host memory on its own
+        //  thread.  The scan that used to stand here is Table::load_folder)
+        ik2::convs::Table tbl(copts, say);
+        auto& parked = tbl.parked;
+        if (!slot_dir.empty()) tbl.load_folder();
         // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
         // snapshots and the rows; written under a temporary name first
         auto conv_write = [&](Conv& cv) -> bool {
@@ -14346,57 +14354,6 @@ int main(int argc, char** argv) {
             cv.file = ik2::convs::conv_path(slot_dir, cv.hist), cv.dirty = false;
             return true;
         };
-        auto folder_trim = [&]() {   // the folder under its size: the files not touched longest go
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            std::vector<std::pair<fs::file_time_type, fs::path>> fl;
-            uint64_t tot = 0;
-            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                if (de.path().extension() != ".ik2c") continue;
-                fl.push_back({fs::last_write_time(de.path(), ec), de.path()});
-                tot += (uint64_t) fs::file_size(de.path(), ec);
-            }
-            std::sort(fl.begin(), fl.end());
-            for (size_t i = 0; i < fl.size() && (double) tot > slot_gb * 1073741824.0; ++i) {
-                tot -= (uint64_t) fs::file_size(fl[i].second, ec);
-                fs::remove(fl[i].second, ec);
-                for (size_t j = 0; j < parked.size(); ++j)
-                    if (parked[j].file == fl[i].second.string()) {
-                        if (parked[j].loaded) parked[j].file.clear(), parked[j].dirty = true;
-                        else parked.erase(parked.begin() + (ptrdiff_t) j--);
-                    }
-            }
-        };
-        if (!slot_dir.empty()) {
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            fs::create_directories(slot_dir, ec);
-            if (!fs::is_directory(slot_dir, ec)) {
-                say("folder " + slot_dir + " not usable: conversations are not saved");
-            } else {
-                slot_on = true;
-                const double days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
-                int n = 0;
-                for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                    if (de.path().extension() == ".tmp") {
-                        fs::remove(de.path(), ec);
-                        continue;
-                    }
-                    if (de.path().extension() != ".ik2c") continue;
-                    const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
-                                                                     fs::last_write_time(de.path(), ec)).count() / 86400.0;
-                    Conv cv;
-                    if (age > days || !ik2::convs::read_conv(copts, de.path().string(), cv, true)) {   // (old, or another model's or format's)
-                        fs::remove(de.path(), ec);
-                        continue;
-                    }
-                    parked.push_back(std::move(cv));
-                    ++n;
-                }
-                folder_trim();
-                say("folder " + slot_dir + ": " + std::to_string(n) + " saved conversation(s)");
-            }
-        }
         // the rows [0, n) of the visits without a window, to or from host memory.  Coming back (save: false) it may
         // write past the committed start step of an elastic K / V - a conversation kept before, or read from the
         // folder after a restart - so its chunks are committed first (a3).  0: done (copied, or nothing to commit);
@@ -14493,31 +14450,6 @@ int main(int argc, char** argv) {
             last.clear();
         };
         std::string act_file;   // (the folder's file the conversation in the cache came from)
-        auto trim_parked = [&]() {   // the kept conversations within their count and memory: the least recent leave
-            for (;;) {
-                int n = 0, lru = -1;
-                size_t b = 0;
-                for (int j = 0; j < (int) parked.size(); ++j) {
-                    if (!parked[j].loaded) continue;
-                    ++n, b += parked[j].bytes();
-                    if (lru < 0 || parked[j].used < parked[lru].used) lru = j;
-                }
-                if (lru < 0 || (n <= keep_n && (double) b <= keep_gb * 1073741824.0)) return;
-                Conv& cv = parked[lru];
-                bool kept = false;
-                if (slot_on && cv.hist.size() >= slot_min && (!cv.dirty || conv_write(cv))) {   // (its head stays: the file is it)
-                    cv.points.clear();
-                    for (const auto& sn : cv.payload->snaps) cv.points.push_back({sn.pos, !sn.last.empty()});
-                    cv.payload.reset();
-                    cv.loaded = false, kept = true;
-                    say("a conversation of " + std::to_string(cv.hist.size()) + " tokens went to the folder");
-                }
-                if (!kept) {
-                    say("a conversation of " + std::to_string(cv.hist.size()) + " tokens was dropped");
-                    parked.erase(parked.begin() + lru);
-                }
-            }
-        };
         // the conversation in the cache set aside as it stands (a snapshot at its end, its rows); the cache's rows
         // stay as they are
         auto park_active = [&]() {
@@ -14537,14 +14469,14 @@ int main(int argc, char** argv) {
             for (auto& sn : snaps)
                 if (sn.pos >= 0) cv.payload->snaps.push_back(std::move(sn));
             full_rows(cv, (int) hist.size(), true);
-            cv.hist = hist, cv.sig = hist_sig, cv.used = ++conv_clock, cv.file = act_file;
+            cv.hist = hist, cv.sig = hist_sig, cv.used = tbl.tick(), cv.file = act_file;
             say("a conversation of " + std::to_string(hist.size()) + " tokens set aside (" +
                 std::to_string(cv.bytes() >> 20) + " MiB, " + std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
             parked.push_back(std::move(cv));
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
             act_file.clear();
-            trim_parked();
+            tbl.trim_parked();
         };
         // a kept conversation into the cache: the whole of it (it leaves the kept ones), or its start up to a
         // snapshot at `upto` (it stays kept: the request goes another way from there).  0: in the cache;
@@ -14595,7 +14527,7 @@ int main(int argc, char** argv) {
                 (whole ? "back in the cache" : "taken up to token " + std::to_string(n)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
             if (whole) parked.erase(parked.begin() + j);
-            else cv.used = ++conv_clock;
+            else cv.used = tbl.tick();
             return 0;
         };
         auto parse_ints = [](const std::string& t) {
@@ -15385,6 +15317,7 @@ int main(int argc, char** argv) {
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
+            tbl.drain();   // (bl12: the finished background saves, applied before this request's own work)
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
             int max_new = 0, top_k = 0, spec_key = 0;
@@ -15527,7 +15460,7 @@ int main(int argc, char** argv) {
                     //  today's rollback if yet another conversation arrives before its own request comes back)
                     const auto pts = parked[j_best].loaded ? points_of(parked[j_best].payload->snaps) : parked[j_best].points;
                     const bool fork = r_best < (int) parked[j_best].hist.size() && later_turn(pts, r_best);
-                    parked[j_best].used = ++conv_clock;
+                    parked[j_best].used = tbl.tick();
                     const std::vector<int> key = parked[j_best].hist;
                     if (!hist.empty()) park_active();
                     reset();
@@ -16065,12 +15998,12 @@ int main(int argc, char** argv) {
             busy = false;
             g_wd_busy = false;
         }
-        if (slot_on) {   // the engine ends: the conversations worth it go to the folder
+        if (tbl.on()) {   // the engine ends: the conversations worth it go to the folder
             park_active();
             int n = 0;
             for (auto& cv : parked)
-                if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min && conv_write(cv)) ++n;
-            folder_trim();
+                if (cv.loaded && cv.dirty && !cv.writing && cv.hist.size() >= slot_min && conv_write(cv)) ++n;
+            tbl.folder_trim();
             say(std::to_string(n) + " conversation(s) saved");
         }
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)

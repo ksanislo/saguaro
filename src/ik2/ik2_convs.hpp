@@ -7,13 +7,24 @@
 // visits without a window - in vectors of its own, and conv_write wrote it to conv-<hash>.ik2c on the
 // serve thread.  Now the payload lives in a shared ConvPayload the write job can own without copying it,
 // and conv_write is split into the pure write_conv_file (usable off-thread: it polls a cancel flag
-// between blocks) and the serve-thread commit (cv.file, dirty = false).
+// between blocks) and the serve-thread commit (cv.file, dirty = false).  Above them sits the table
+// itself: the parked conversations, the folder's scan and trim, and - where SAGUARO_IK2_SLOT_BG is on -
+// the background writer (include/maya/program/bg_writer.hpp, bl10) that takes a conversation out of host
+// memory: trim_parked() submits the LRU one to it (the entry becomes 'writing', no longer counted against
+// SAGUARO_IK2_KEEP / SAGUARO_IK2_KEEP_GB, so the trim moves on) and drain() applies the result when the
+// serve thread gets to it - the success path as today (points, the payload cleared, loaded = false, "went
+// to the folder") or the failure path (dropped).  The writer's held-bytes cap is SAGUARO_IK2_KEEP_GB
+// (at most twice the keep budget in RAM during writes); a submit that would pass it is refused and the
+// caller writes synchronously, as today.
 //
 // The folder file (kConvMagic, the head then the snapshots and the rows) is byte for byte what ik2_main.cu
 // wrote before: the same fields in the same order, the same temporary name and rename.
 
+#include "maya/program/bg_writer.hpp"
+
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <filesystem>
@@ -212,6 +223,262 @@ inline bool read_conv(const ConvOpts& o, const std::string& path, Conv& cv, bool
     cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
     return ok;
 }
+
+// The parked conversations and their folder: the table the serve loop keeps, the folder's scan and trim,
+// and - where SAGUARO_IK2_SLOT_BG is on - the background writer that takes a conversation out of host
+// memory (bl12 step 2).  The table is serve-thread-only: the writer's thread runs the write fns and never
+// touches it; finished writes' outcomes are applied by drain(), which the serve thread calls at the top of
+// each request and inside trim_parked().
+class Table {
+public:
+    Table(ConvOpts o, std::function<void(const std::string&)> say)
+        : say_(std::move(say)), o_(std::move(o)) {
+        on_ = !o_.dir.empty();
+        if (on_ && o_.bg)
+            bgw_ = std::make_unique<maya::program::BgWriter>(maya::program::BgWriter::Options{
+                .delay_s = 0.0,   // (bl12: written as soon as the writer gets to it - a conversation taken
+                                  //  back is claimed, not delayed out)
+                // (at most twice SAGUARO_IK2_KEEP_GB in RAM during the writes: over that a submit is
+                //  refused and the caller writes synchronously, as today)
+                .max_held_bytes = (uint64_t) (o_.keep_gb * 1073741824.0),
+                .say = [this](const std::string& m) {
+                    if (say_) say_(m);   // (may fire on the writer's thread: the engine's say is stdio)
+                },
+            });
+    }
+    // (the destructor: BgWriter's flushes what is queued and joins - declared last, destroyed first, while
+    //  o_ and say_ are still alive for a job's write fn)
+    ~Table() = default;
+    Table(const Table&) = delete;
+    Table& operator=(const Table&) = delete;
+
+    bool on() const { return on_; }              // (the folder is usable: conversations are saved)
+    uint64_t tick() { return ++clock_; }         // (the conversations' order: the least recent leaves first)
+    const ConvOpts& opts() const { return o_; }
+
+    // The start's folder scan: the .tmp files go, files older than SAGUARO_IK2_SLOT_DAYS or of another
+    // model's or format's go, the rest are read for their heads; then the folder is trimmed to its size.
+    void load_folder() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        fs::create_directories(o_.dir, ec);
+        if (!fs::is_directory(o_.dir, ec)) {
+            say_("folder " + o_.dir + " not usable: conversations are not saved");
+            on_ = false;
+            return;
+        }
+        on_ = true;
+        int n = 0;
+        for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
+            if (de.path().extension() == ".tmp") {
+                fs::remove(de.path(), ec);
+                continue;
+            }
+            if (de.path().extension() != ".ik2c") continue;
+            const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
+                                                             fs::last_write_time(de.path(), ec)).count() / 86400.0;
+            Conv cv;
+            if (age > o_.days || !read_conv(o_, de.path().string(), cv, true)) {   // (old, or another model's or format's)
+                fs::remove(de.path(), ec);
+                continue;
+            }
+            parked.push_back(std::move(cv));
+            ++n;
+        }
+        folder_trim();
+        say_("folder " + o_.dir + ": " + std::to_string(n) + " saved conversation(s)");
+    }
+
+    // The folder under its size: the files not touched longest go.  A 'writing' entry whose file goes has
+    // its write claimed first (bl12 step 3), so the trim never leaves a file it just removed pointed at.
+    void folder_trim() {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        std::vector<std::pair<fs::file_time_type, fs::path>> fl;
+        uint64_t tot = 0;
+        for (const auto& de : fs::directory_iterator(o_.dir, ec)) {
+            if (de.path().extension() != ".ik2c") continue;
+            fl.push_back({fs::last_write_time(de.path(), ec), de.path()});
+            tot += (uint64_t) fs::file_size(de.path(), ec);
+        }
+        std::sort(fl.begin(), fl.end());
+        for (size_t i = 0; i < fl.size() && (double) tot > o_.slot_gb * 1073741824.0; ++i) {
+            tot -= (uint64_t) fs::file_size(fl[i].second, ec);
+            fs::remove(fl[i].second, ec);
+            for (size_t j = 0; j < parked.size(); ++j)
+                if (parked[j].file == fl[i].second.string()) {
+                    claim_writing(parked[j]);
+                    if (parked[j].loaded) parked[j].file.clear(), parked[j].dirty = true;
+                    else parked.erase(parked.begin() + (ptrdiff_t) j--);
+                }
+        }
+    }
+
+    // The finished background writes, applied (bl12 step 2): a conversation whose write finished ok keeps
+    // its head and leaves host memory ("went to the folder"); a failed one is dropped.  The serve thread
+    // calls this at the top of each request and inside trim_parked(); announce false (the engine's end)
+    // leaves the tally to the caller.  Returns {written, dropped}.
+    std::pair<int, int> drain(bool announce = true) {
+        int wrote = 0, dropped = 0;
+        if (!bgw_) return {0, 0};
+        std::vector<maya::program::BgWriter::Result> rs;
+        bgw_->drain_done(rs);
+        for (const auto& r : rs) {
+            int j = -1;
+            for (int q = 0; q < (int) parked.size(); ++q)
+                if (parked[q].writing && conv_hash(parked[q].hist) == r.key) { j = q; break; }
+            if (j < 0) continue;   // (the entry moved on - a claim took its write back; its report is nobody's)
+            Conv& cv = parked[j];
+            cv.writing = false;
+            if (r.ok) {
+                cv.file = conv_path(o_.dir, cv.hist), cv.dirty = false;
+                went_to_folder(cv, announce);
+                ++wrote;
+            } else {
+                if (announce)
+                    say_("a conversation of " + std::to_string(cv.hist.size()) + " tokens was dropped");
+                parked.erase(parked.begin() + j);
+                ++dropped;
+            }
+        }
+        return {wrote, dropped};
+    }
+
+    // The kept conversations within their count and memory: the least recent leave (bl12 step 2).  Where
+    // the writer is on, a conversation worth saving is submitted to it - the entry becomes 'writing', is
+    // no longer counted, and the trim moves on; its result is applied by drain().  Where the writer is off
+    // - SAGUARO_IK2_SLOT_BG=0, or the submit would pass the held cap - the write is synchronous, as today.
+    void trim_parked() {
+        drain();
+        for (;;) {
+            int n = 0, lru = -1;
+            size_t b = 0;
+            for (int j = 0; j < (int) parked.size(); ++j) {
+                if (!parked[j].loaded || parked[j].writing) continue;   // (a write in flight: on its way, not host memory)
+                ++n, b += parked[j].bytes();
+                if (lru < 0 || parked[j].used < parked[lru].used) lru = j;
+            }
+            if (lru < 0 || (n <= o_.keep_n && (double) b <= o_.keep_gb * 1073741824.0)) return;
+            Conv& cv = parked[lru];
+            bool kept = false;
+            if (on_ && cv.hist.size() >= o_.slot_min) {
+                if (bgw_ && !cv.dirty) {
+                    went_to_folder(cv);   // (its file is already it: no write, the head stays)
+                    kept = true;
+                } else if (bgw_ && submit(cv)) {
+                    kept = true;          // (on its way; the payload stays in RAM until the result is drained)
+                } else if (write_conv(cv)) {
+                    went_to_folder(cv);
+                    kept = true;
+                }
+            }
+            if (!kept) {
+                say_("a conversation of " + std::to_string(cv.hist.size()) + " tokens was dropped");
+                parked.erase(parked.begin() + lru);
+            }
+        }
+    }
+
+    // A 'writing' entry the caller takes back - its conversation comes back (unpark), a park supersedes
+    // it, or folder_trim removes its file (bl12 step 3): its write is dropped or cancelled and waited
+    // for, the entry stops being 'writing', and its payload stays in RAM either way.  True: the file is
+    // complete (the write had finished ok before the claim) - the entry's file then names it.
+    bool claim_writing(Conv& cv) {
+        if (!cv.writing) return false;
+        cv.writing = false;
+        if (!bgw_) return false;
+        const bool complete = bgw_->claim(conv_hash(cv.hist));
+        if (complete) cv.file = conv_path(o_.dir, cv.hist), cv.dirty = false;
+        return complete;
+    }
+
+    // The engine ends (bl12 step 4): every conversation worth saving goes to the folder - submitted like
+    // trim_parked's - and the writer gets until `deadline` to finish them (BgWriter::flush_until); what
+    // is left when the deadline passes is dropped (drop_queued), so the exit is never blocked by a slow
+    // write.  Silent per conversation (the caller says the tally).  Returns {written, dropped}.
+    std::pair<int, int> save_all(std::chrono::steady_clock::time_point deadline) {
+        int wrote = 0, dropped = 0;
+        const auto d0 = drain(false);   // (whatever finished already is saved)
+        wrote += d0.first, dropped += d0.second;
+        int queued = 0;
+        for (auto& cv : parked) {
+            if (!cv.loaded || !cv.dirty || cv.hist.size() < o_.slot_min || cv.writing) continue;
+            if (bgw_ && submit(cv)) {
+                ++queued;
+                continue;
+            }
+            if (write_conv(cv)) {
+                went_to_folder(cv, false);
+                ++wrote;
+            } else {
+                ++dropped;
+            }
+        }
+        if (bgw_) {
+            if (!bgw_->flush_until(deadline, "exit")) bgw_->drop_queued();
+            const auto d = drain(false);
+            wrote += d.first, dropped += d.second;
+        }
+        for (const auto& cv : parked)   // (what the deadline left: still in RAM, not in the folder)
+            if (cv.loaded && cv.dirty && cv.hist.size() >= o_.slot_min) ++dropped;
+        return {wrote, dropped};
+    }
+
+    std::vector<Conv> parked;
+
+private:
+    // The synchronous write, as before bl12: the serve thread holds it (the writer off, or the held cap
+    // refused the submit).  The commit - the file's name, the clean mark - is the serve thread's, as the
+    // background write's is in drain().
+    bool write_conv(Conv& cv) {
+        if (!cv.payload) return false;
+        std::atomic<bool> none{false};
+        const bool ok = write_conv_file(o_, cv.hist, cv.sig, *cv.payload, cv.file, none);
+        if (ok) cv.file = conv_path(o_.dir, cv.hist), cv.dirty = false;
+        return ok;
+    }
+
+    // The submit (bl12 step 2): the payload's shared object goes to the writer's queue without a copy;
+    // the job's key is the conversation's file hash, so a resubmit of the same conversation replaces the
+    // queued one ("never written twice") and a claim reaches exactly this conversation's write.
+    bool submit(Conv& cv) {
+        if (!bgw_ || !cv.payload) return false;
+        const uint64_t bytes = cv.payload->bytes();
+        ConvOpts oc = o_;
+        const auto hist = cv.hist;
+        const auto sig = cv.sig;
+        auto pl = cv.payload;
+        const std::string old = cv.file;
+        maya::program::BgWriter::Job j;
+        j.key = conv_hash(hist);
+        j.bytes = bytes;
+        j.write = [oc, hist, sig, pl, old](const std::atomic<bool>& cancel) {
+            return write_conv_file(oc, hist, sig, *pl, old, cancel);
+        };
+        if (!bgw_->submit(std::move(j))) return false;
+        cv.writing = true;
+        return true;
+    }
+
+    // The success path as today (ik2_main.cu's trim_parked): the snapshots' places become the points,
+    // the payload leaves host memory, only the file's head stays.
+    void went_to_folder(Conv& cv, bool announce = true) {
+        cv.points.clear();
+        if (cv.payload)
+            for (const auto& sn : cv.payload->snaps) cv.points.push_back({sn.pos, !sn.last.empty()});
+        cv.payload.reset();
+        cv.loaded = false;
+        cv.writing = false;
+        if (announce)
+            say_("a conversation of " + std::to_string(cv.hist.size()) + " tokens went to the folder");
+    }
+
+    std::function<void(const std::string&)> say_;
+    ConvOpts o_;
+    bool on_ = false;
+    uint64_t clock_ = 0;
+    std::unique_ptr<maya::program::BgWriter> bgw_;   // (declared last: destroyed first, while o_ / say_ live)
+};
 
 }  // namespace convs
 }  // namespace ik2
