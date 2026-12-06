@@ -42,6 +42,12 @@ Back to the [README](../README.md).
 - **From another device:** `./saguaro.sh --setup --host 0.0.0.0 --api-key <secret>`. Always set a key.
 - **Tuning:** `./saguaro.sh --calibrate` tunes the engine to your hardware in 10-15 minutes. Every setting:
   [SETTINGS.md](SETTINGS.md).
+- **Repeatable answers:** drafting proposes tokens and the verify step decides which are kept, so an answer with
+  drafting on is near-identical to plain greedy's but not bit-identical: the verify window's width shifts the logits,
+  and where two tokens nearly tie the pick can flip - a near-tie can differ run to run (measured 12-05: 1 token in
+  200 differed with GLM's MTP block and 4 in 200 with DeepSeek's MTP, all at near-ties). For repeatable answers turn
+  drafting off (`--drafting off`, or a request's `"spec": 1`) and keep the experts in VRAM
+  (`SAGUARO_ELASTIC_SLOTS_GIVE=0`); the full recipe: [SETTINGS.md](SETTINGS.md#repeatable-answers).
 - <a name="deepseek-engram-prompt-read-ahead"></a><a name="deepseek-conversations-kept"></a><a name="deepseek-loading-the-experts"></a>**Each model's own options** - GLM-5.3-Flash's several requests at once (`--parallel`), long contexts and DFlash2
   drafter; DeepSeek's kept conversations, expert loading and Engram read-ahead; MiniMax's thinking levels:
   [MODELS.md](MODELS.md).
