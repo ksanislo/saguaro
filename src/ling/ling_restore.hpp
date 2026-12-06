@@ -11,10 +11,13 @@
 #include <deque>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <string>
 #include <utility>
 #include <vector>
+
+#include "maya/program/session_cap.hpp"
 
 namespace ling::sys {
 
@@ -262,63 +265,62 @@ inline bool validate_snapshot_against_expect(const RestoreSnapshotData& snap, co
     return true;
 }
 
+// The folder's cap, one policy with every engine (include/maya/program/session_cap.hpp, QFN's): its real use (every
+// file, allocated blocks) held under `max_bytes` and the disk's free space less the 16 GB floor, room made BEFORE a
+// write - the least recently written .lingrp first.  max_bytes 0: auto (the disk decides); kRestoreCapNone: nothing
+// is written.  The seams are the tests' (a file system whose block report lags or compresses; a disk of a set size).
+constexpr uint64_t kRestoreCapNone = maya::session_cap::kNone;
+struct RestoreCapSeams {
+    std::function<uint64_t(const std::string&)> stat_bytes;
+    std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
+};
+
 inline bool enforce_restore_dir_cap(const std::string& dir, uint64_t max_bytes, uint64_t reserve_bytes,
-                                    size_t* evicted_out = nullptr, std::string* err = nullptr) {
+                                    size_t* evicted_out = nullptr, std::string* err = nullptr,
+                                    const RestoreCapSeams& seams = {}) {
     if (evicted_out) *evicted_out = 0;
     if (dir.empty()) return false;
-    if (max_bytes == 0 || reserve_bytes > max_bytes) {
-        if (err) {
-            *err = "snapshot size (" + std::to_string(reserve_bytes >> 20) + " MiB) exceeds restore-dir cap (" +
-                   std::to_string(max_bytes >> 20) + " MiB)";
-        }
+    if (max_bytes == kRestoreCapNone) {
+        if (err) *err = "restore points are not written (--restore-dir-max-mb 0)";
         return false;
     }
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return true;
 
-    struct Entry {
-        std::filesystem::path path;
-        std::filesystem::file_time_type mtime;
-        uint64_t size = 0;
-    };
-    std::vector<Entry> files;
-    uint64_t total = 0;
+    maya::session_cap::Folder::Options fo;
+    fo.dir = dir;
+    fo.max_bytes = max_bytes;
+    fo.keep_free = maya::session_cap::keep_free_setting();
+    fo.setting = "--restore-dir-max-mb";
+    fo.stat_bytes = seams.stat_bytes;
+    fo.disk_space = seams.disk_space;
+    maya::session_cap::Folder folder(fo);
+    std::vector<std::vector<std::string>> files;
+    std::vector<uint64_t> rec;
     for (const auto& de : std::filesystem::directory_iterator(dir, ec)) {
         if (ec) break;
-        if (!de.is_regular_file(ec) || ec) continue;
-        if (de.path().extension() != ".lingrp") continue;
-        const uint64_t sz = de.file_size(ec);
-        if (ec) continue;
-        const auto mt = de.last_write_time(ec);
-        if (ec) continue;
-        files.push_back({de.path(), mt, sz});
-        total += sz;
+        std::error_code fc;
+        if (!de.is_regular_file(fc) || fc || de.path().extension() != ".lingrp") continue;
+        const auto mt = de.last_write_time(fc);
+        files.push_back({de.path().string()});
+        rec.push_back(fc ? 0 : (uint64_t) mt.time_since_epoch().count());
     }
-    if (total + reserve_bytes <= max_bytes) return true;
-
-    std::sort(files.begin(), files.end(), [](const Entry& a, const Entry& b) {
-        if (a.mtime != b.mtime) return a.mtime < b.mtime;
-        return a.path.filename().string() < b.path.filename().string();
-    });
-    size_t evicted = 0;
-    for (const auto& fe : files) {
-        if (total + reserve_bytes <= max_bytes) break;
-        std::error_code rec;
-        if (std::filesystem::remove(fe.path, rec) && !rec) {
-            total = (total >= fe.size) ? (total - fe.size) : 0;
-            ++evicted;
-        }
-    }
-    if (evicted_out) *evicted_out = evicted;
-    if (total + reserve_bytes > max_bytes) {
-        if (err) *err = "unable to free enough room under restore-dir cap";
+    const maya::session_cap::Plan plan = folder.plan(reserve_bytes, files, rec, std::vector<bool>(files.size(), false));
+    if (!plan.fits) {
+        if (err) *err = plan.why;
         return false;
     }
+    size_t evicted = 0;
+    for (size_t i : plan.drop) {
+        std::error_code rec_ec;
+        if (std::filesystem::remove(files[i][0], rec_ec) && !rec_ec) ++evicted;
+    }
+    if (evicted_out) *evicted_out = evicted;
     return true;
 }
 
 inline bool save_restore_file(const RestoreSnapshotData& snap, const RestoreExpect& ex, const std::string& dir,
-                              uint64_t max_dir_bytes, std::string& err) {
+                              uint64_t max_dir_bytes, std::string& err, const RestoreCapSeams& seams = {}) {
     if (dir.empty()) {
         err = "restore directory not configured";
         return false;
@@ -348,7 +350,7 @@ inline bool save_restore_file(const RestoreSnapshotData& snap, const RestoreExpe
     }
 
     size_t evicted = 0;
-    if (!enforce_restore_dir_cap(dir, max_dir_bytes, out_bytes, &evicted, &err)) return false;
+    if (!enforce_restore_dir_cap(dir, max_dir_bytes, out_bytes, &evicted, &err, seams)) return false;
 
     char fname[64];
     std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) restore_snapshot_hash(snap, ex.key));
@@ -421,7 +423,7 @@ inline bool save_restore_file(const RestoreSnapshotData& snap, const RestoreExpe
         err = "rename failed on " + final_p + ": " + ec.message();
         return false;
     }
-    (void) enforce_restore_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+    (void) enforce_restore_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr, seams);
     return true;
 }
 
@@ -652,13 +654,15 @@ inline bool load_restore_file(const std::filesystem::path& path, const RestoreEx
     return true;
 }
 
+// (at the engine's start: a .tmp an interrupted write left goes first - it would count toward the cap for ever)
 inline size_t load_restore_dir(const std::string& dir, const RestoreExpect& ex, uint64_t max_dir_bytes,
                                std::vector<RestoreSnapshotData>& out,
-                               std::vector<std::string>* skipped_logs = nullptr) {
+                               std::vector<std::string>* skipped_logs = nullptr, const RestoreCapSeams& seams = {}) {
     if (dir.empty()) return 0;
     std::error_code ec;
     if (!std::filesystem::is_directory(dir, ec)) return 0;
-    if (max_dir_bytes > 0) (void) enforce_restore_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr);
+    (void) maya::session_cap::purge_stale_tmp(dir, std::filesystem::file_time_type::clock::now());
+    if (max_dir_bytes != kRestoreCapNone) (void) enforce_restore_dir_cap(dir, max_dir_bytes, 0, nullptr, nullptr, seams);
 
     struct FileRec {
         std::filesystem::path path;

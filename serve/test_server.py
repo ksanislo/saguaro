@@ -3644,6 +3644,17 @@ class EngineEndTests(unittest.TestCase):
         self.assertIn("the engine ends (exit 3)", n)
         self.assertNotIn("RAM", n)
 
+    def test_an_engine_that_stops_itself_names_why_not_ram(self):
+        # upstream #1306: saguaro-ik2's own stop (exit 1) was read as a lack of RAM
+        n = self.note("[saguaro] done: 47 tokens in 4 s (19.8 tok/s)\nsaguaro ik2: expert cache: no slot free\n",
+                      returncode=1)
+        self.assertIn("stopped itself with an error", n)
+        self.assertIn("Its log line: saguaro ik2: expert cache: no slot free", n)
+        self.assertNotIn("out of RAM", n)
+        self.assertIn("stopped itself", self.note("saguaro-ik2: no device memory left\n", returncode=1))
+        self.assertIn("out of RAM", self.note("[saguaro] done: 47 tokens in 4 s (19.8 tok/s)\n", returncode=1))
+        self.assertIn("out of RAM", self.note("saguaro ik2: expert cache: no slot free\n", returncode=-9))
+
     def test_a_gpu_out_of_memory_in_a_request_is_said_as_such(self):
         """saguaro-ik2 (the 9070 XT box, 2026-11-22): a cudaMalloc out of memory in a 10K prompt ends the request with
         an ERR
@@ -4363,6 +4374,116 @@ class EngineRequestLine(unittest.TestCase):
         m = ENGINE_REQUEST.search("saguaro serve: prompt 40 tokens = 0 reused + 40 read in 306 ms (131.0 tok/s), "
                                   "256 generated in 5185 ms (49.4 tok/s), drafts accepted 1 of 2, 0 checkpoints")
         self.assertEqual((m["gen"], m["moved"]), ("256", None))
+
+class GlmLateClose(unittest.TestCase):
+    """#1286: after a thinking budget's close, GLM's own second </think> ends the thinking."""
+
+    @staticmethod
+    def run_parser(pieces, armed=True):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=True, quoted_think_end=True)
+        evs = p.feed("worked on it</think>")
+        p.late_close = armed
+        for s in pieces:
+            evs += p.feed(s)
+        evs += p.finish()
+        kinds = [e.kind for e in evs]
+        text = lambda k: "".join(e.text for e in evs if e.kind == k)   # noqa: E731
+        return kinds, text("reasoning"), text("content")
+
+    def test_second_close_ends_the_thinking(self):
+        for pieces in (["more 1+2=3\n</think>{\"a\": 1}"], ["more 1+2", "=3\n</th", "ink>", "{\"a\": 1}"]):
+            with self.subTest(pieces=pieces):
+                kinds, reasoning, content = self.run_parser(pieces)
+                self.assertIn("late_close", kinds)
+                self.assertEqual(reasoning, "worked on it")
+                self.assertNotIn("</think>", content)
+                i = kinds.index("late_close")
+                self.assertEqual(content, "more 1+2=3\n" + "{\"a\": 1}")
+                self.assertTrue(all(k == "content" for k in kinds[i + 1:]))
+
+    def test_quoted_tag_and_unarmed_parser_keep_the_text(self):
+        kinds, _, content = self.run_parser(["Use `</think>` to close."])
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "Use `</think>` to close.")
+        kinds, _, content = self.run_parser(["a</think>b"], armed=False)
+        self.assertNotIn("late_close", kinds)
+        self.assertEqual(content, "a</think>b")
+
+    def test_a_call_first_disarms(self):
+        from serve.frontend import OutputParser
+        p = OutputParser(thinking=False, quoted_think_end=True)
+        p.late_close = True
+        p.feed("<tool_call>f<arg_key>x</arg_key><arg_value>1</arg_value></tool_call>")
+        self.assertFalse(p.late_close)
+
+    def test_whole_reply_moves_the_text(self):
+        from serve.server import openai_collect
+        mk = lambda d, **kw: {"id": "c", "created": 0, "model": "m", "usage": {},   # noqa: E731
+                              "choices": [{"index": 0, "delta": d, "finish_reason": None}], **kw}
+        chunks = [mk({"reasoning_content": "r"}), mk({"content": "late work "}), mk({}, saguaro_late_close=True),
+                  mk({"content": "answer"})]
+        msg = openai_collect(chunks)["choices"][0]["message"]
+        self.assertEqual(msg["content"], "answer")
+        self.assertEqual(msg["reasoning_content"], "rlate work ")
+
+    def run_service(self, answer, budget=100, env=None, anthropic=False, glm=True, chunks=False):
+        """Our GLM closes its thinking with a TOKEN (token_only_end): the budget's close and the model's own second
+        </think> both arrive as that id, end to end through Service.run and the whole Chat Completions reply."""
+        tok = ThinkTok()
+        engine = BudgetEngine(tok, ThinkingBudgetAtASentenceEnd.SENT, "")
+        engine.answer = tok.encode(answer, parse_special=True) + tok.encode("<|im_end|>", parse_special=True)
+        svc = Service(engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        svc.think_budget = budget
+        svc.engine_kind = "glm"
+        body = {"messages": [{"role": "user", "content": "Plan the roofs."}], "max_tokens": 8192,
+                "reasoning_effort": "high"}
+        from serve.frontend import openai_to_messages
+        from serve.server import openai_chunks, openai_collect
+        msgs, schemas, kw = openai_to_messages(body)
+        ids, thinking, max_new = svc.prepare(msgs, schemas, kw, 8192)
+        svc.template.glm_effort = glm   # (the GLM template's flag; the Qwen file renders the test's prompt)
+        if not glm:
+            svc.engine_kind = "qfn"
+        with unittest.mock.patch.dict(os.environ, env or {}):
+            if anthropic:
+                from serve.server import anthropic_collect, anthropic_events
+                return anthropic_collect(anthropic_events(svc, body, ids, thinking, schemas, max_new,
+                                                          threading.Event()))
+            if chunks:
+                return list(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
+            out = openai_collect(openai_chunks(svc, body, ids, thinking, schemas, max_new, threading.Event()))
+        return out["choices"][0]["message"]
+
+    def test_anthropic_stream_takes_the_late_close(self):
+        # (int-133 review: anthropic_events had no block kind for the late_close event - a KeyError on /v1/messages)
+        msg = self.run_service("late work 1+2=3\n</think>Done.", anthropic=True)
+        text = "".join(b.get("text", "") for b in msg["content"] if b["type"] == "text")
+        self.assertTrue(text.endswith("Done."))
+        self.assertNotIn("</think>", text)
+
+    def test_close_tokens_stream_on_qfn_and_glm(self):
+        # (int-133 review: #1392's THINK_CLOSED items left _answer on every token_only_end template, not only
+        #  DeepSeek's, and broke the OpenAI and Anthropic streams of every thinking reply)
+        for glm in (True, False):
+            for answer in ("Done.", "more</think>Done."):
+                with self.subTest(glm=glm, answer=answer):
+                    msg = self.run_service(answer, glm=glm)
+                    self.assertTrue((msg.get("content") or "").endswith("Done."))
+                    items = self.run_service(answer, glm=glm, chunks=True)
+                    self.assertTrue(items)
+                    out = self.run_service(answer, glm=glm, anthropic=True)
+                    self.assertTrue(any(b["type"] == "text" for b in out["content"]))
+
+    def test_the_second_close_token_after_a_budget(self):
+        msg = self.run_service("late work 1+2=3\n</think>Done.")
+        self.assertEqual(msg.get("content"), "Done.")
+        self.assertTrue((msg.get("reasoning_content") or "").endswith("late work 1+2=3\n"))
+        msg = self.run_service("late work</think>Done.", env={"SAGUARO_LATE_CLOSE": "0"})
+        self.assertEqual(msg.get("content"), "late workDone.")   # (off: the token is dropped, as before)
+        msg = self.run_service("Done.")
+        self.assertEqual(msg.get("content"), "Done.")
+
 
 if __name__ == "__main__":   # (at the end of the file: with it before the classes defined after it,
     unittest.main()          #  `python -m serve.test_server` silently skipped those tests - U84b nit 6)

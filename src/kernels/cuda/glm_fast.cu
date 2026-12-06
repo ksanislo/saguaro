@@ -3980,6 +3980,8 @@ struct RouteArgs {
     int res_k;                  // ... SAGUARO_GLM_RESIDENT_TOPK: only the res_k heaviest of the route's experts run
                                 // (0: all); the top-1 always runs, the kept weights are renormalised when the model's are
     int tag;                    // into the request's pad_ (SAGUARO_GLM_ROUTE_DUMP: 1 + its sequence; 0 = none)
+    int* prov = nullptr;        // a provisional route (prov_t >= 1): the window's serial and log (see ProvLog)
+    int prov_t = 0;
 };
 
 __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRID_CONSTANT RouteArgs a) {
@@ -4143,6 +4145,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             rq->win_n = a.win_n;
             rq->win_rows = a.win_rows;
             rq->pad_ = a.tag;
+            rq->prov = 0;
             __threadfence_system();
             rq->seq = seq;
             __threadfence_system();
@@ -4158,8 +4161,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
     __shared__ unsigned int s_cnt[8];
     __shared__ unsigned long long s_plan[8], s_fsrc[8];
     const bool lane_plan = a.cpu_plan != 0ull && skip_from > 0;
-    if (tid < a.k && tid < 8)
-        s_cnt[tid] = lane_plan && a.d.dcnt != nullptr ? ++a.d.dcnt[(size_t) a.layer * E + s_ids[tid]] : 0u;
+    // a provisional route (ProvLog): its log entry; its counts are not added here (prov_commit adds a kept token's) -
+    // the plan reads the count the increment would give
+    ProvLog* const plog = a.prov != nullptr
+        ? (ProvLog*) ((char*) a.prov + kProvHead) + ((size_t) a.prov_t * (size_t) a.prov[1] + (size_t) a.layer) : nullptr;
+    if (tid < a.k && tid < 8) {
+        const bool counted = lane_plan && a.d.dcnt != nullptr;
+        const size_t ck = (size_t) a.layer * E + s_ids[tid];
+        s_cnt[tid] = !counted ? 0u : plog != nullptr ? a.d.dcnt[ck] + 1u : ++a.d.dcnt[ck];
+        if (plog != nullptr) plog->cnt[tid] = counted ? (int) ck : -1;
+    } else if (plog != nullptr && tid < 8) {
+        plog->cnt[tid] = -1;
+    }
     // ROUTE_FAST: what thread 0's plan reads from global memory, loaded at once - the route experts' counts (after the
     // increments above: a route's keys are distinct) and helper flags, this layer's spares, and the next layer's
     // spares and the predicted experts' entries.  The plan keeps its own copies of the spares it takes and writes
@@ -4249,6 +4262,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         unsigned long long* rtab = a.d.tab + a.d.n_keys;
         unsigned long long* spares = a.d.tab + 2 * (size_t) a.d.n_keys + (size_t) a.layer * kSpares;
         int next_spare = 0;
+        int n_pr = 0;   // (a provisional route: its promotions logged)
         // SAGUARO_GLM_MISS_SKIP_W: a light expert (its share of the route's weights below the bar) that is not in VRAM
         // is left out instead of fetched or computed on the CPU - the weight it carries is what the token loses
         const float msw = skipped ? 0.0f : a.miss_skip_w;
@@ -4321,6 +4335,12 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                         a.d.tab[key] = ptr;
                         promo |= 1u << i;
                         s_pp[i] = ptr;
+                        if (plog != nullptr) {   // (logged: prov_commit gives the spare back if the token is cancelled)
+                            plog->pr_key[n_pr] = (int) key;
+                            plog->pr_sp[n_pr] = next_spare;
+                            plog->pr_ptr[n_pr] = ptr;
+                            ++n_pr;
+                        }
                     } else if (a.scr_used != nullptr) {
                         // a verify window: a scratch slot no earlier token of the layer took
                         const unsigned int u = *a.scr_used;
@@ -4395,8 +4415,18 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
                 a.d.pf_dst[npf] = dst;
                 s_pfid[npf] = e;
                 s_pfptr[npf] = dst;
+                if (plog != nullptr) {
+                    plog->pf_key[npf] = (int) key;
+                    plog->pf_sp[npf] = first;
+                    plog->pf_ptr[npf] = dst;
+                }
                 ++npf;
             }
+        }
+        if (plog != nullptr) {
+            plog->n_pr = n_pr;
+            plog->n_pf = npf;
+            plog->stamp = a.prov[0];
         }
         *a.d.pf_n = npf;
         s_npf = npf;
@@ -4449,6 +4479,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
             q->win_n = a.win_n;
             q->win_rows = a.win_rows;
             q->pad_ = a.tag;
+            q->prov = (a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0);   // (ProvLog)
             q->skip_mask = s_skip;
             q->pf_n = s_npf;
             rq->layer = a.layer;
@@ -4481,6 +4512,7 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const MAYA_GRI
         q->win_n = a.win_n;
         q->win_rows = a.win_rows;
         q->pad_ = a.tag;
+        q->prov = (a.prov != nullptr ? (int) ((((unsigned int) a.prov[0] & kProvSerMask) << 4) | (unsigned int) a.prov_t) : 0);   // (ProvLog)
         q->skip_mask = s_skip;
         for (int i = 0; i < 8; ++i) {
             const bool on = i < a.k;   // (the entries past k as the host never reads them: zero)
@@ -6711,7 +6743,7 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                int max_prefetch, const float* ahead_logits, const float* const* ahead_bias, int n_ahead,
                int skip_from, unsigned long long cpu_plan, int promote_min, int pf_rank, int near_n, int win,
                unsigned int* scr_used, int win_n, int disk_skip_from, float disk_skip_w, float miss_skip_w,
-               int win_rows, bool resident_ok, int tag, int res_k_req) {
+               int win_rows, bool resident_ok, int tag, int res_k_req, int* prov, int prov_t) {
     RouteArgs a{logits, bias, n_expert, k, w_scale, norm_w ? 1 : 0, layer, x, n_embd, d,
                 sh_gate, sh_up, sh_limit, n_ff_sh, (block_q8_1*) sh_hq, pred_logits, pred_bias, max_prefetch,
                 ahead_logits, {}, 0, skip_from, d.cpu_seq != nullptr ? cpu_plan : 0ull, promote_min,
@@ -6723,6 +6755,10 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
     }();
     a.affinity = affinity;
     a.tag = tag;
+    if (prov != nullptr && prov_t >= 1 && prov_t < 16) {   // a provisional route (ProvLog)
+        a.prov = prov;
+        a.prov_t = prov_t;
+    }
     // SAGUARO_GLM_RESIDENT_SKIP_W / SAGUARO_GLM_RESIDENT_TOPK (changes the answers; Turbo): read once; 0 = off
     static const float res_w = [] {
         const char* v = getenv("SAGUARO_GLM_RESIDENT_SKIP_W");
@@ -7413,6 +7449,50 @@ void set_skip(const int* flag) {
 void skip_gate(const volatile int* host_from, int t, int* flag, cudaStream_t s) {
     skip_gate_kernel<<<1, 1, 0, s>>>(host_from, t, flag);
     launch_check("skip_gate");
+}
+
+__global__ void prov_tag_kernel(int* prov, int serial) {
+    prov[0] = serial;
+}
+
+// one thread a (token, layer) entry: the cancelled tokens' spares back (a claim's key was not resident before it - the
+// route only claims for a key whose entry is 0 - and no two claims share a key or a spare, so the entries are
+// independent), the kept tokens' deferred counts added (atomically: two entries may count one key)
+__global__ void prov_commit_kernel(const int* prov, int serial, int T, int keep, int l0, int l1,
+                                   unsigned long long* tab, int n_keys, unsigned int* dcnt) {
+    const int nl = l1 - l0;
+    const int r = blockIdx.x * blockDim.x + threadIdx.x;
+    if (nl <= 0 || r >= (T - 1) * nl) return;
+    const int t = 1 + r / nl, il = l0 + r % nl;
+    const ProvLog* e = (const ProvLog*) ((const char*) prov + kProvHead) + ((size_t) t * (size_t) prov[1] + (size_t) il);
+    if (e->stamp != serial) return;
+    if (t >= keep) {
+        unsigned long long* sp = tab + 2 * (size_t) n_keys;
+        for (int i = 0; i < e->n_pf && i < 8; ++i) {
+            tab[e->pf_key[i]] = 0ull;
+            sp[(size_t) (il + 1) * kSpares + e->pf_sp[i]] = e->pf_ptr[i];
+        }
+        for (int i = 0; i < e->n_pr && i < 8; ++i) {
+            tab[e->pr_key[i]] = 0ull;
+            sp[(size_t) il * kSpares + e->pr_sp[i]] = e->pr_ptr[i];
+        }
+    } else if (dcnt != nullptr) {
+        for (int i = 0; i < 8; ++i)
+            if (e->cnt[i] >= 0) atomicAdd(dcnt + e->cnt[i], 1u);
+    }
+}
+
+void prov_tag(int* prov, int serial, cudaStream_t s) {
+    prov_tag_kernel<<<1, 1, 0, s>>>(prov, serial);
+    launch_check("prov_tag");
+}
+
+void prov_commit(int* prov, int serial, int T, int keep, int l0, int l1, unsigned long long* tab, int n_keys,
+                 unsigned int* dcnt, cudaStream_t s) {
+    const int n = (T - 1) * (l1 - l0);
+    if (prov == nullptr || n <= 0) return;
+    prov_commit_kernel<<<(n + 127) / 128, 128, 0, s>>>(prov, serial, T, keep, l0, l1, tab, n_keys, dcnt);
+    launch_check("prov_commit");
 }
 
 void embed_tok(const void* table, int type, int n_rows, const int* tok, int n_embd, float* out, cudaStream_t s) {

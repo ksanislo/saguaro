@@ -38,6 +38,7 @@
 #include <condition_variable>
 #include <csignal>
 #include <cstdio>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <deque>
@@ -69,8 +70,13 @@
 #include "mm3_serve_wire.hpp"
 #include "mm3_slots.hpp"
 #include "mm3_vision.hpp"
+#include "maya/program/prompt_chunks.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/restore.hpp"
+#include "maya/program/exit_save.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
+#include "maya/program/read_beat.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
 #if defined(_WIN32)
@@ -436,8 +442,10 @@ struct Lookup {
 // written under temporary names first; a newer save of a conversation removes its older, shorter ones.  The
 // streamed and the resident layout write the same bytes, so a conversation saved by --kv-streaming continues after a
 // start that runs it in VRAM (and under --parallel, where every conversation has its own cache, saved and read back
-// into the sequence that takes it).  The folder's .bin files are kept under SAGUARO_MM3_SLOT_GB (64), least recently
-// used first out; older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
+// into the sequence that takes it).  The folder's real use is kept under SAGUARO_MM3_SLOT_GB (auto by default: the
+// disk decides - the folder's use plus the free space less the 16 GB floor; a number still caps, 0 is off) and the
+// disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp);
+// older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
 // saved.
 struct SlotStore {
     struct Slot {
@@ -451,6 +459,8 @@ struct SlotStore {
     size_t min_tokens = 1024;
     uint64_t cap = 64ull << 30;
     bool on = false;
+    maya::session_cap::Folder folder;   // (the cap on the folder's real use, the disk's floor: session_cap.hpp)
+    maya::session_cap::Rate rate;       // (bytes a token of the last save: the room made before the next one)
     // ---- S7: a conversation set aside off the serve thread (parity item 11, mm3_park.hpp).  A park copies the
     // cache into a block of the pool (sized once, out of the engine's RAM budget, reused park after park) and
     // writes its files on the park worker, while the serve loop goes on decoding the others; the conversation is
@@ -480,6 +490,9 @@ struct SlotStore {
     mm3::ParkQueue queue;
     long long park_next = 1;
     bool park_on = false;
+    // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+    // ported): a request waits for its own read, the others go on; state_load's copy stays on the serve thread
+    maya::restore::Restores restores;
     static uint64_t fnv(const std::vector<int>& t) {
         uint64_t h = 1469598103934665603ull;
         for (int x : t) {
@@ -498,7 +511,7 @@ struct SlotStore {
         fmt = mm3::MetaFmt(id);
         dir = d;
         if (const char* v = ::mm3::env("MM3_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
-        if (const char* v = ::mm3::env("MM3_SLOT_GB")) cap = (uint64_t) (std::atof(v) * 1073741824.0);
+        cap = maya::session_cap::cap_setting(::mm3::env("MM3_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
         const double days = ::mm3::env("MM3_SLOT_DAYS") ? std::atof(::mm3::env("MM3_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -507,6 +520,15 @@ struct SlotStore {
             return;
         }
         on = true;
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = dir.string();
+            fo.max_bytes = cap;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_MM3_SLOT_GB";
+            fo.log = [](const std::string& m) { note(m); };
+            folder = maya::session_cap::Folder(fo);
+        }
         for (const auto& de : fs::directory_iterator(dir, ec)) {
             const std::string pth = de.path().string();
             if (de.path().extension() == ".tmp") {
@@ -534,24 +556,41 @@ struct SlotStore {
         std::error_code ec;
         std::filesystem::remove(slots[i].bin, ec);
         std::filesystem::remove(slots[i].bin.substr(0, slots[i].bin.size() - 4) + ".meta", ec);
+        restores.forget(slots[i].bin);
         slots.erase(slots.begin() + (long) i);
     }
-    void trim(const std::string& keep) {   // (least recently written first out while over the cap)
+    /// room for `need` bytes in the folder (session_cap.hpp: its real use under the cap and the disk's floor), the
+    /// least recently written going first, never `keep`; false (+ why): it does not fit, nothing was dropped
+    bool room(uint64_t need, const std::string& keep, std::string* why = nullptr) {
         namespace fs = std::filesystem;
-        for (;;) {
-            uint64_t tot = 0;
-            for (const Slot& x : slots) tot += x.bytes;
-            if (tot <= cap || slots.size() <= 1) return;
-            size_t old = (size_t) -1;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (const Slot& x : slots) {
             std::error_code ec;
-            for (size_t i = 0; i < slots.size(); ++i) {
-                if (slots[i].bin == keep) continue;
-                if (old == (size_t) -1 || fs::last_write_time(slots[i].bin, ec) < fs::last_write_time(slots[old].bin, ec))
-                    old = i;
-            }
-            if (old == (size_t) -1) return;
-            drop(old);
+            files.push_back({x.bin, x.bin.substr(0, x.bin.size() - 4) + ".meta"});
+            rec.push_back((uint64_t) fs::last_write_time(x.bin, ec).time_since_epoch().count());
+            // (a file whose read is in flight or landed is in use too: restore.hpp's reader holds it)
+            busy.push_back(x.bin == keep || restores.in_flight(x.bin) || restores.landed(x.bin));
         }
+        const maya::session_cap::Plan p = folder.plan(need, files, rec, busy);
+        if (!p.fits) {
+            if (why != nullptr) *why = p.why;
+            return false;
+        }
+        maya::session_cap::drop_all(p, [&](size_t i) { drop(i); });
+        return true;
+    }
+    /// the folder back under its cap (`keep`: the save just written stays when anything else can go); a save the
+    /// cap cannot hold even alone goes too
+    void trim(const std::string& keep) {
+        std::string why;
+        if (room(0, keep, &why) || keep.empty()) return;
+        for (size_t i = slots.size(); i-- > 0;)
+            if (slots[i].bin == keep) {
+                drop(i);
+                note("a conversation not kept: " + why);
+            }
     }
     static bool prefix_of(const std::vector<int>& a, const std::vector<int>& b) {   // a is a prefix of b
         return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
@@ -610,6 +649,7 @@ struct SlotStore {
     }             //  its file landed - its pool block does not sit held until the next save or load)
     /// every park of this run on disk, then the worker's threads gone and the pool's RAM back (the engine's end)
     void finish() {
+        restores.pool.flush();   // (the reads in flight land first, then the park worker's)
         queue.flush();
         reap();
         queue.stop();
@@ -626,8 +666,11 @@ struct SlotStore {
         sl.bin = bin;
         sl.toks = std::move(toks);
         sl.bytes = bytes != 0 ? bytes : (uint64_t) std::filesystem::file_size(bin, ec);
+        maya::exit_save::rate().note(sl.bytes, secs);   // (this run's write rate: the exit's estimate)
+        rate.learn(sl.bytes, sl.toks.size());
         slots.push_back(std::move(sl));
         trim(bin);
+        if (slots.empty() || slots.back().bin != bin) return;   // (over the cap alone: trim dropped it and said so)
         char msg[160];
         std::snprintf(msg, sizeof msg, "saved a conversation of %zu tokens (%.2f GB) in %.1f s",
                       slots.back().toks.size(), (double) slots.back().bytes / 1e9, secs);
@@ -689,6 +732,19 @@ struct SlotStore {
     /// the conversation in the cache (state, n tokens) to the folder - copied into a pooled block and written by the
     /// park worker while the serve loop goes on with the other conversations, or (no pool, no room in it, or the park
     /// would not start) inline on this thread as before.
+    /// save() would write `state` (on, long enough, not already saved or parking)
+    bool would_save(const std::vector<int>& state) {
+        if (!on || state.size() < min_tokens) return false;
+        reap();
+        for (const Slot& x : slots)
+            if (prefix_of(state, x.toks)) return false;
+        for (const auto& kv : parks) {
+            const Park& pr = *kv.second;
+            const int* t = pr.toks(pool);
+            if (t != nullptr && state.size() <= pr.n && std::equal(state.begin(), state.end(), t)) return false;
+        }
+        return true;
+    }
     void save(mm3::Model& m, const std::vector<int>& state, long long cache = 0) {
         if (!on || state.size() < min_tokens) return;
         reap();
@@ -699,10 +755,19 @@ struct SlotStore {
             const int* t = pr.toks(pool);
             if (t != nullptr && state.size() <= pr.n && std::equal(state.begin(), state.end(), t)) return;
         }
+        if (folder.off()) return;   // (SAGUARO_MM3_SLOT_GB=0: nothing is written)
         const double t0 = now();
         char nm[64];
         std::snprintf(nm, sizeof nm, "conv-%016llx", (unsigned long long) fnv(state));
         const std::string bin = (dir / (std::string(nm) + ".bin")).string(), meta = (dir / (std::string(nm) + ".meta")).string();
+        {   // room before the write (session_cap.hpp): the state image's bytes, as the park and the inline save write them
+            const size_t need = m.park_bytes((int) state.size());
+            std::string why;
+            if (!room(need != 0 ? need + fmt.bytes(state.size()) : rate.guess(state.size()), "", &why)) {
+                note("a conversation not saved: " + why);
+                return;
+            }
+        }
         if (park_on) {
             const size_t img = m.park_bytes((int) state.size());
             const long lease = img != 0 ? pool.lease(img + fmt.bytes(state.size())) : -1;
@@ -794,21 +859,13 @@ struct SlotStore {
                 break;
             }
         }
-        int best = -1;
         size_t bl = 0;   // (the shared start with the request: what is read back - the last token always read again)
-        for (size_t i = 0; i < slots.size(); ++i) {
-            const auto& t = slots[i].toks;
-            size_t n = 0;
-            while (n < t.size() && n + 1 < ids.size() && t[n] == ids[n]) ++n;
-            if (n > from + 256 && n >= min_tokens / 2 && n > bl) best = (int) i, bl = n;
-        }
+        const int best = pick(ids, from, bl);
         if (best < 0) return 0;
         const double t0 = now();
         Slot& sl = slots[(size_t) best];
         std::string err;
-        std::FILE* f = std::fopen(sl.bin.c_str(), "rb");
-        const bool ok = f != nullptr && m.state_load((int) bl, f, err, (int) sl.toks.size());
-        if (f != nullptr) std::fclose(f);
+        const bool ok = load_state(m, sl, bl, err);
         if (!ok) {
             note("a saved conversation not read (" + (err.empty() ? std::string("the file") : err) + "): removed");
             drop((size_t) best);
@@ -821,6 +878,48 @@ struct SlotStore {
         std::snprintf(msg, sizeof msg, "read back a saved conversation of %zu tokens in %.1f s", state.size(), now() - t0);
         note(msg);
         return 1;
+    }
+    /// the best slot this request continues past `from` (the pick load() makes): its index, or -1 (none); `bl` the
+    /// tokens it covers.  serve_multi's deferral asks it before admitting, so a request whose conversation's file is
+    /// still being read waits for its own read instead of blocking the loop.
+    int pick(const std::vector<int>& ids, size_t from, size_t& bl) const {
+        int best = -1;
+        bl = 0;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& t = slots[i].toks;
+            size_t n = 0;
+            while (n < t.size() && n + 1 < ids.size() && t[n] == ids[n]) ++n;
+            if (n > from + 256 && n >= min_tokens / 2 && n > bl) best = (int) i, bl = n;
+        }
+        return best;
+    }
+    /// the landed reads applied (each serve_multi pass): bytes kept by file, a failed read's slot dropped
+    void reap_restores() {
+        const auto at = [&](const std::string& bin) {
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (slots[i].bin == bin) return i;
+            return SIZE_MAX;
+        };
+        restores.land([&](const std::string& bin) { return at(bin) != SIZE_MAX; },
+                      [&](const std::string& bin) { drop(at(bin)); },
+                      [&](const std::string& msg) { note(msg); });
+    }
+    /// the saved conversation's state into the model from the worker's bytes through a memory stream (the file
+    /// read here only where the C library has none: Windows)
+    bool load_state(mm3::Model& m, Slot& sl, size_t bl, std::string& err) {
+        if constexpr (maya::restore::kMemStream) {
+            std::vector<uint8_t> bytes;
+            if (!restores.take(sl.bin, bytes, err)) return false;
+            if (std::FILE* mf = maya::restore::open_bytes(bytes)) {
+                const bool ok = m.state_load((int) bl, mf, err, (int) sl.toks.size());
+                std::fclose(mf);
+                return ok;
+            }
+        }
+        std::FILE* f = std::fopen(sl.bin.c_str(), "rb");
+        const bool ok = f != nullptr && m.state_load((int) bl, f, err, (int) sl.toks.size());
+        if (f != nullptr) std::fclose(f);
+        return ok;
     }
 };
 
@@ -848,6 +947,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         return e == nullptr || std::atoi(e) != 0;
     }();
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop's pp_line below
+    maya::program::ReadBeat read_beat;
     // (parity audit, shared/server gap: READY says its own `keepread` - P124j's keep of a STOPped read has no switch
     //  here, so the word always rides: the tokens it read stand in the state, its cancel DONE reports how far it read
     //  (the DONE's reused), and the next request of the same prompt reads only the rest.  serve/server.py takes
@@ -879,7 +980,13 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
     std::string line, err;
     while (in.next(line)) {
         if (line == "QUIT") {
-            if (held.empty()) slots.save(m, state);   // (the conversation in the cache: the next start reads on)
+            if (held.empty() && slots.would_save(state)) {   // (the conversation in the cache: the next start reads on)
+                // (A2 item 2: the exit's estimate said to the server, which waits that long instead of its fixed 50 s)
+                maya::exit_save::Exit ex("mm3 sessions", m.park_bytes((int) state.size()) + (64ull << 20), 1);
+                slots.save(m, state);
+                slots.finish();
+                ex.finish(1);
+            }
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
@@ -981,6 +1088,8 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
         //  groups - and reports each chunk done; else calls of `chunk` tokens)
         const bool whole = m.pipelined();
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);   // (the model's: prefill-tune.txt applies there)
+        // (PF1: equal chunks of the read, a light tail kept - maya/program/prompt_chunks.hpp)
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (r.ids.size() - from), C));
         auto pp_line = [&](size_t done) {
             const double ms = now() * 1e3 - t0;
             // (parity 1, as QFN's PP lines: new_read= this read's tokens from where it started (its reused base
@@ -989,9 +1098,12 @@ int serve(mm3::Model& m, const std::vector<int>& eos, int chunk, bool spec_on, f
             std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (done - from) / ms : 0.0, from, done - from, ms);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - done= is the new tokens finished from the reused base; the whole
+            //  (pipelined) path's chunks land here as they finish, the helper rate-limits them)
+            read_beat.beat(0, (long long) (done - from), (long long) (r.ids.size() - from), (long long) from, ms);
         };
         for (size_t a = from; a < r.ids.size();) {
-            const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) C, r.ids.size() - a));
+            const int T = (int) (whole ? r.ids.size() - a : std::min<size_t>((size_t) W, r.ids.size() - a));
             const bool last = a + (size_t) T == r.ids.size();
             if (last) use_c = !full_env && cands_for(r, r.ids, {}, cd);   // (the first token's history: the prompt)
             if (whole)
@@ -1336,6 +1448,8 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             SlotStore::note(m.state_refusal());
     }
     const bool abl_default = m.ablating();   // (a GEN without ablate=: as the engine started)
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loop below
+    maya::program::ReadBeat read_beat;
     // (the same words as solo's: a STOP <rid> keeps that sequence's read (its state holds the tokens it read, the
     //  cancel DONE reports how far, release() hands the sequence back holding them, and the next request of that
     //  prompt takes the sequence whose tokens it extends the most) - P124j - and `pause` says the server's fair
@@ -1383,6 +1497,7 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
     };
     std::vector<std::unique_ptr<Gen>> run;
     std::deque<std::string> waiting;   // GEN lines no idle sequence could take yet
+    maya::restore::Deferred<std::string> deferred;   // GEN lines waiting for their conversation's read
     const bool full_env = std::getenv("MM3_FULL_LOGITS") != nullptr;
     const int V = m.vocab();
     std::vector<float> lg, lg1((size_t) V);
@@ -1686,6 +1801,20 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             waiting.push_back(line);
             return;
         }
+        // (its kept conversation's file not read yet: the read posted, the line set aside while the others decode;
+        //  it comes back once the read has landed.  Speculative - load()'s own pick may differ, then it reads that
+        //  file itself.  Pictures' and abliterated requests skip load().)
+        if (maya::restore::kMemStream && slots.on && r.file.empty() && !abl) {
+            size_t bl = 0;
+            const int sbest = slots.pick(r.ids, bfrom, bl);
+            if (sbest >= 0) {
+                const std::string& bin = slots.slots[(size_t) sbest].bin;
+                if (slots.restores.want(bin)) {
+                    deferred.add(bin, line);
+                    return;
+                }
+            }
+        }
         if (stages > 1) drain();   // (the pipeline empty: the prompt's forwards and its pictures use every GPU)
         if (run.empty()) {   // (a STOP for all before this request: nothing it could stop)
             in.stop.store(false);
@@ -1753,10 +1882,11 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
         m.bind(best);
         m.set_images(std::move(rows));
         const int C = std::max(1, m.chunk() > 0 ? m.chunk() : chunk);
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (ids.size() - bfrom2), C));   // (PF1)
         const auto s_pre = m.stats();   // (the read's routing base: a cancelled read reports it, as finish() the decode's)
         bool ok = true, cancel = false;
         for (size_t a = bfrom2; a < ids.size();) {
-            const int T = (int) std::min<size_t>((size_t) C, ids.size() - a);
+            const int T = (int) std::min<size_t>((size_t) W, ids.size() - a);
             const bool last = a + (size_t) T == ids.size();
             if (last) g.use_c = !full_env && cands_for(g.r, ids, {}, g.cd);   // (the first token's history: the prompt)
             m.bind(best);
@@ -1771,6 +1901,9 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             std::printf("PP %d %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", g.rid, a, ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (a - bfrom2) / ms : 0.0, bfrom2, a - bfrom2, ms);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - the chunk just finished is [a - T, a))
+            read_beat.beat(g.rid, (long long) (a - bfrom2), (long long) (ids.size() - bfrom2), (long long) bfrom2,
+                           ms, 0.0, (long long) (a - (size_t) T), (long long) T);
             // (P124j: the STOP is taken after the LAST chunk too - before, `last` broke to decode first;
             //  the cancel path below keeps what this request read)
             if (in.stop.load() || in.stopped(g.rid)) {
@@ -1852,27 +1985,56 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
     };
     std::string line;
     while (!quit) {
-        if (run.empty() && waiting.empty() && !m.ctx_give(0.25)) {   // (idle: experts back, then wait for a line)
-            if (!in.next(line)) break;
-            handle(line);
+        if (run.empty() && waiting.empty() && deferred.empty() && !m.ctx_give(0.25)) {
+            if (!in.next(line)) break;   // (idle: experts back, then wait for a line - nothing running, waiting,
+            handle(line);                //  or deferred for a read)
         }
         while (!quit && in.try_next(line)) handle(line);
         if (quit) break;
+        slots.reap_restores();
+        deferred.release(slots.restores, [&](std::string l) { waiting.push_back(std::move(l)); });
         while (!waiting.empty() && idle_seq()) {
             line = std::move(waiting.front());
             waiting.pop_front();
             admit(line);
         }
         if (!run.empty()) stages > 1 ? pipe_step() : step();
-        else if (waiting.empty() && in.ended()) break;
+        else if (waiting.empty() && deferred.empty() && in.ended()) break;
+        else if (run.empty() && (!waiting.empty() || !deferred.empty()))
+            slots.restores.pool.wait_any(25);   // (only reads to wait for: the next landing, input re-polled)
+    }
+    // (A2: QUIT with requests still running - the server sends STOP first - ends them at their next step as a STOP
+    //  does, each keeping the tokens it wrote, so their conversations are saved below too; before, QUIT left the
+    //  loop at once and every busy conversation was lost)
+    if (quit && !run.empty()) {
+        in.stop.store(true);
+        for (int k = 0; k < 256 && !run.empty(); ++k) stages > 1 ? pipe_step() : step();
     }
     if (slots.on) {   // (the engine ends - the server's unload: each idle conversation's cache saved for the next start)
         if (stages > 1) drain();
+        std::vector<int> todo;
+        uint64_t est = 0;
         for (int s = 0; s < N; ++s)
-            if (!seqs[(size_t) s].busy && seqs[(size_t) s].held.empty() && !seqs[(size_t) s].abl) {
+            if (!seqs[(size_t) s].busy && seqs[(size_t) s].held.empty() && !seqs[(size_t) s].abl &&
+                slots.would_save(seqs[(size_t) s].state)) {
+                todo.push_back(s);
+                est += m.park_bytes((int) seqs[(size_t) s].state.size()) + (64ull << 20);
+            }
+        if (!todo.empty()) {   // (A2 item 2: the exit's estimate, the server waits that long; past it none starts)
+            maya::exit_save::Exit ex("mm3 sessions", est, todo.size());
+            size_t n = 0;
+            for (int s : todo) {
+                if (!ex.time_left()) {
+                    ex.skipped();
+                    continue;
+                }
                 m.bind(s);
                 slots.save(m, seqs[(size_t) s].state, s);   // (S7: parked, and the parks of the sequences land one
-            }                                               //  after the other off this thread)
+                ++n;                                        //  after the other off this thread)
+            }
+            slots.finish();
+            ex.finish(n);
+        }
     }
     slots.finish();   // (... and all of them are on disk before the engine goes)
     return 0;

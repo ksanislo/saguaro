@@ -824,9 +824,10 @@ int main() {
             check(sd.files() == 3 && sd.bytes() == folder_bytes(d6), "cap: bytes() is the folder on disk");
             one = folder_bytes(d6) / 3;
         }
-        // another engine's leftovers: the removed q36 runtime's saves go at open; any other file counts toward the cap
+        // another engine's leftovers: the removed q36 runtime's saves go at open (an earlier run's stray .tmp too: the
+        // test below); any other file counts toward the cap
         { std::ofstream q(d6 / "q36-0123456789abcdef.q36log", std::ios::binary); q << std::string(100000, 'q'); }
-        { std::ofstream o(d6 / ".deadbeef.sessionlog.0123.tmp", std::ios::binary); o << std::string(one / 2, 't'); }
+        { std::ofstream o(d6 / "someone-elses.dat", std::ios::binary); o << std::string(one / 2, 't'); }
         {
             SessionDir::Options capped = lo;
             // room for the three files and the stray one, and half a file more
@@ -845,7 +846,7 @@ int main() {
                   "cap: an append crossing the cap evicts the least recently used conversation");
             check(folder_bytes(d6) <= capped.max_bytes, "cap: the folder on disk (stray file included) stays under it");
             check(peak <= capped.max_bytes, "cap: evicted before the write, never over the cap while writing");
-            check(fs::exists(d6 / ".deadbeef.sessionlog.0123.tmp"), "cap: a file that is not a conversation is never deleted");
+            check(fs::exists(d6 / "someone-elses.dat"), "cap: a file that is not a conversation is never deleted");
             // a conversation bigger than the whole cap is refused, and evicts nothing for it
             std::vector<int32_t> huge = tokens(700000, 40000);
             sd.write(std::make_shared<SavedConversation>(grown(huge, 9)));
@@ -853,7 +854,7 @@ int main() {
             check(sd.files() == 2 && file_of(huge).empty(), "cap: a write that cannot fit is refused, nothing evicted for it");
             watch = false;
         }
-        fs::remove(d6 / ".deadbeef.sessionlog.0123.tmp");
+        fs::remove(d6 / "someone-elses.dat");
         // a live conversation's file (its turn saves' track still held) is never evicted; once its place lets go, it can be
         {
             SessionDir::Options capped = lo;
@@ -1169,6 +1170,21 @@ int main() {
             check(t->ready() && t->image && t->image->live.ids == ids, "the settled job carries the result");
         }
         fs::remove_all(d8);
+    }
+    {   // a stray temporary file an earlier run's interrupted write left goes at open: counted toward the cap otherwise
+        const fs::path dt = fs::temp_directory_path() / ("strata-sessiondir-tmp-" + std::to_string(
+            std::chrono::steady_clock::now().time_since_epoch().count()));
+        fs::create_directories(dt);
+        { std::ofstream(dt / ".0123456789abcdef.session.deadbeef.tmp") << std::string(4096, 'x'); }
+        { std::ofstream(dt / "keep.txt") << "x"; }   // (not ours: counted, never deleted)
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        {
+            SessionDir sd(opts(dt, id));
+            sd.open();
+        }
+        check(!fs::exists(dt / ".0123456789abcdef.session.deadbeef.tmp"), "open: a stray .tmp of an earlier run is deleted");
+        check(fs::exists(dt / "keep.txt"), "open: another file in the folder stays");
+        fs::remove_all(dt);
     }
     fs::remove_all(dir);
     std::printf("session_dir_test: %d checks passed\n", checks);

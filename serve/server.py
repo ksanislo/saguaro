@@ -185,7 +185,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
                                   if isinstance(i, dict) and i.get("type") in ("image", "video") else i for i in c]}
         out.append(m)
     return out
-from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+from serve.frontend import (CALL_END, CALL_START, THINK_END, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages,
                             deepseek_effort_kwargs, deepseek_images,
                             effort_kwargs,
@@ -974,6 +974,15 @@ THINK_GRACE = 512
 # at the engine's own EOS token it goes on from the quote with this note as the server's (Service.run), at most
 # THINK_RESTARTS times.  The answer's own markers still end the turn, in the answer.
 THINK_RESTARTS = 2
+
+
+def late_close_on() -> bool:
+    """#1286 (SAGUARO_LATE_CLOSE, on by default): after a thinking budget's close, GLM's own second </think> in the
+    answer ends the thinking there (OutputParser.late_close; a whole Chat Completions reply moves the text before it
+    to reasoning_content)."""
+    return os.environ.get("SAGUARO_LATE_CLOSE", "1") != "0"
+
+
 THINK_NOTE = ("[The server's note, not the user: your thinking was cut off there - an end-of-turn marker written "
               "inside the thinking is a quote, not the turn's end. Do not stop: go on with the thinking, right where "
               "it stopped.]")
@@ -994,6 +1003,71 @@ def without_reasoning(answer):
                 yield item
     finally:
         answer.close()
+
+
+# DeepSeek can close its thinking early, go on thinking in the answer and close a second time before the real answer
+# (#1392).  The end-of-thinking token's text is dropped (no literal tag in the answer), so the server itself moves what
+# came between the two closes into the reasoning: after a close, the answer's first text is held back - up to
+# THINK_RECLOSE_HOLD characters, a tool call, or a new thinking - and a second close turns what was held into reasoning.
+# Text beyond the hold has gone out already and stays the answer's.  The tokens are the same; only their label moves.
+# SAGUARO_THINK_RECLOSE_HOLD=0: no hold (as before).
+THINK_RECLOSE_HOLD = max(0, int(os.environ.get("SAGUARO_THINK_RECLOSE_HOLD") or 400))
+THINK_CLOSED = "think_closed"       # _answer's own item: (THINK_CLOSED, tokens so far); never leaves run()
+
+
+def reclose_as_reasoning(answer, limit: int | None = None):
+    """Service.run's items with DeepSeek's second end-of-thinking handled (see THINK_RECLOSE_HOLD); closed with it."""
+    limit = THINK_RECLOSE_HOLD if limit is None else limit
+    state, held, size, at, moved = "idle", [], 0, 0, 0     # idle -> hold (after a close) -> spent (the hold overflowed)
+
+    def out():
+        nonlocal held, size
+        evs, held, size = held, [], 0
+        return [("event", ev) for ev in evs]
+    try:
+        for item in answer:
+            kind, value = item if isinstance(item, tuple) and len(item) == 2 else (None, None)
+            if kind == THINK_CLOSED:
+                if limit <= 0:
+                    continue
+                if state == "hold" and held:
+                    # closed again with nothing but text since the last close: that text was thinking
+                    print(f"[saguaro] thinking closed a second time after {value - at} tokens: they go to the "
+                          "reasoning", flush=True)
+                    for ev in held:
+                        yield "event", dataclasses.replace(ev, kind="reasoning")
+                    moved += value - at
+                    held, size = [], 0
+                elif state == "spent":
+                    print("[saguaro] thinking closed a second time after more text than is held back: that text stays "
+                          "the answer's", flush=True)
+                    continue
+                state, at = "hold", value
+                continue
+            if state == "hold" and kind == "event" and value.kind == "content":
+                held.append(value)
+                size += len(value.text or "")
+                if size > limit:
+                    yield from out()
+                    state = "spent"
+                continue
+            if kind == "event" and value.kind != "content":
+                if state == "hold" and (held or value.kind != "reasoning"):
+                    yield from out()                       # (a call, or a new thinking: what was held is the answer)
+                    state = "idle"
+                elif state == "spent" and value.kind == "reasoning":
+                    state = "idle"
+            elif kind == "done":
+                yield from out()
+                if moved and isinstance(value, dict) and value.get("reasoning_tokens") is not None:
+                    value = {**value, "reasoning_tokens": min(value["reasoning_tokens"] + moved,
+                                                              value.get("completion_tokens") or 0)}
+                item = (kind, value)
+            yield item
+        yield from out()
+    finally:
+        answer.close()
+
 
 # A model whose thinking ends the turn even after the restarts above leaves nothing for the answer; the turn goes out
 # with a reasoning block and no content at all, which an agent client retries as an empty answer.  As the loop guard
@@ -1948,6 +2022,24 @@ class StrataEngine:
     def _route(self, line: str) -> bool:
         """Several conversations at once: a request's own lines (T / LP / PP / RESUME / DONE / ERR <rid> ...) go to its
         queue, the engine's (STAT, NOTE) are handled here; True when the line was taken."""
+        if line.startswith("RHB "):
+            # (PLAN-pa10: a reading request's live beat - `RHB rid=<id> ...`, the shared helper's line
+            #  (include/maya/program/read_beat.hpp); routed to its request's queue like its PP lines, the request's
+            #  own loop parses it (_rhb) and books it.  A beat for a request already gone is dropped, as its
+            #  T / PP lines are)
+            rid = 0
+            for tok in line.split()[1:]:
+                if tok.startswith("rid="):
+                    try:
+                        rid = int(tok[4:])
+                    except ValueError:
+                        pass
+                    break
+            with self._routes_lock:
+                q = self._routes.get(rid)
+            if q is not None:
+                q.put(line)
+            return True
         if line.startswith(self._TAGGED):
             f = line.split(None, 2)
             if len(f) >= 2 and f[1].isdigit():
@@ -2011,6 +2103,14 @@ class StrataEngine:
         if getattr(getattr(self, "proc", None), "returncode", None) in (-2, -15):   # (#539: read as a lack of RAM)
             return ("A signal from outside ended it (SIGINT or SIGTERM: Ctrl+C, kill, a service manager), not a lack "
                     "of RAM.")
+        if getattr(getattr(self, "proc", None), "returncode", None) == 1:
+            # (upstream #1306: an engine that stops itself names why in its last line, "saguaro ik2: ..." - exit 1 is
+            # never the out-of-memory killer, which ends it with SIGKILL)
+            hit = next((ln.strip() for ln in reversed(tail.splitlines()) if ln.strip()), "")
+            if re.match(r"saguaro[ -][\w.-]+(?: [\w.-]+)?: \S", hit):
+                return ("The engine stopped itself with an error, not for a lack of RAM; a fresh engine starts with "
+                        f"the next request. Its log line: {hit[:600]} - please report it at "
+                        "github.com/ksanislo/saguaro/issues.")
         return ("The usual cause is running out of RAM: Linux then ends the biggest program (check: sudo dmesg | "
                 "grep -i -E 'killed process|out of memory'); Windows slows down instead. Close other programs or use a "
                 "smaller model (Q2_0 / IQ2_XS).")
@@ -2155,6 +2255,55 @@ class StrataEngine:
             except ValueError:
                 pass
         return new, ms
+
+    def _rhb(self, line):
+        """`RHB rid=<rid|0> stage=read done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> stage_ms=<ms>
+        pos0=<p> chunk=<c>` (PLAN-pa10): the non-QFN engines' live read beat - the same line QFN's driver parses
+        (serve/qfn_engine.py's _rhb), printed from inside their chunk loops by the shared helper
+        (include/maya/program/read_beat.hpp): GLM, DS4/ERNIE, MM3, Hy4, IK2 and Ling, so the web graph follows
+        their prompt reads at the beat cadence instead of showing the per-chunk PP lines as bursts.  -> the hb
+        dict Service._note_hb takes (the live per-second read rate), or None when the line cannot be parsed.
+        done= is belted per read - never decreasing within one, a new read (another rid or another `new`) starts
+        the belt over - so a progress callback repeating its figure never walks the server's figure back.  The
+        fields are plain integers / floats: int() of the string, no float round-trip; a malformed field reads as
+        absent (the chunk-less beats carry pos0=-1 chunk=0: no unit in flight, nothing to share)."""
+        kv = dict(x.partition("=")[::2] for x in line.split()[1:] if "=" in x)
+        try:
+            done, new, reused, ms = int(kv["done"]), int(kv["new"]), int(kv["reused"]), float(kv["ms"])
+        except (KeyError, ValueError):
+            return None
+        rid = 0
+        try:
+            rid = int(kv.get("rid") or 0)
+        except ValueError:
+            pass
+        belt = getattr(self, "_rhb_belt", None)
+        if belt is None:
+            belt = self._rhb_belt = {}
+        prev = belt.get(rid)
+        if not (prev and prev[0] == new):
+            prev = None                             # a new read (another `new`): the belt starts over
+        if prev:
+            done = max(done, prev[1])               # the belt over this read's beats so far
+        belt[rid] = (new, done)
+        try:
+            stage_ms = float(kv.get("stage_ms") or 0.0)
+        except ValueError:
+            stage_ms = 0.0
+        entry = {"stage": kv.get("stage") or "read", "done": done, "new": new, "reused": reused, "ms": ms,
+                 "stage_ms": stage_ms, "rt": max(0.0, ms - stage_ms), "slot": None, "rid": rid,
+                 "t": time.time()}
+        pi, slash, pn = kv.get("pass", "").partition("/")
+        entry["pass"] = [int(pi), int(pn)] if pi.isdigit() and slash and pn.isdigit() else None
+        try:
+            entry["chunk"] = max(0, int(kv.get("chunk") or 0))
+        except ValueError:
+            entry["chunk"] = 0
+        try:
+            entry["pos0"] = int(kv["pos0"]) if "pos0" in kv else None
+        except ValueError:
+            entry["pos0"] = None
+        return entry
 
     def _parse_done(self, line):
         f = line.split()
@@ -2450,6 +2599,14 @@ class StrataEngine:
                     if cancel.is_set():                   # lines reset the 10 s wait, so without this a long prompt
                         return                            # would send no keep-alives at all)
                     yield None
+                elif line.startswith("RHB "):             # PLAN-pa10: a reading request's live beat (the same
+                    hb = self._rhb(line)                  #  line QFN's driver parses); the hook run() installed
+                    cb = getattr(self._tls, "on_hb", None)   #  books it (Service._note_hb: the live read rate)
+                    if hb is not None and cb:
+                        cb(hb)
+                    if cancel.is_set():
+                        return
+                    yield None
                 elif line.startswith("STAT "):
                     self._parse_stat(line)
                 elif line.startswith("NOTE "):                # what happens to the kept conversations
@@ -2702,6 +2859,14 @@ class StrataEngine:
                     if cancel.is_set():
                         return
                     yield None
+                elif line.startswith("RHB "):             # PLAN-pa10: this request's live beat (_route brought
+                    hb = self._rhb(line)                  #  it here, rid-tagged); the hook run() installed books
+                    cb = getattr(self._tls, "on_hb", None)   #  it (Service._note_hb: the live read rate)
+                    if hb is not None and cb:
+                        cb(hb)
+                    if cancel.is_set():
+                        return
+                    yield None
                 elif line.startswith("RESUME "):        # (this request's RESUME, _route brought it here:
                     self.reused = int(f[2]) if len(f) >= 3 and f[2].isdigit() else None   #  <rid> <reused> - its
                     #  read's own figure, the continue line's (P124b); f[1] is the rid _route routed on)
@@ -2779,8 +2944,9 @@ class StrataEngine:
                 pass
 
     def close(self):
-        """QUIT, then wait for the engine to end: with kept conversations (SAGUARO_GLM_SLOT_KEEP) it first writes the
-        one it holds, so it gets SAGUARO_ENGINE_QUIT_S seconds (50; llama-swap's unloadTimeout should exceed it)."""
+        """QUIT, then wait for the engine to end: SAGUARO_ENGINE_QUIT_S seconds (50) - or, once the engine says what its
+        exit save holds (`INFO exit_save_s=<s> exit_save_bytes=<n>`, include/maya/program/exit_save.hpp; QFN's design),
+        that budget plus the time to free the memory it holds (serve/qfn_engine.py release_budget_s, QFN's rule)."""
         wait = float(os.environ.get("SAGUARO_ENGINE_QUIT_S", "50") or 50)
         try:
             if self.can_stop:                           # a request in flight ends at its next step first: QUIT
@@ -2802,6 +2968,13 @@ class StrataEngine:
                     break
                 if line.startswith("NOTE "):
                     print("[saguaro] " + line[5:].strip(), flush=True)
+                note = exit_save_note(line)
+                if note is not None:
+                    end = max(end, time.monotonic() + note["s"] + exit_release_s(self.proc.pid))
+                    print(f"[saguaro] stopping: the engine saves its conversations - about {note['bytes'] / 1e9:.1f} "
+                          f"GB, waiting up to {end - time.monotonic():.0f} s (its save and freeing its memory)",
+                          flush=True)
+            wait = max(wait, end - time.monotonic())
             self.proc.wait(timeout=max(0.1, end - time.monotonic()))
         except subprocess.TimeoutExpired:
             print(f"[saguaro] the engine did not end within {wait:.0f} s: stopped", flush=True)
@@ -2810,6 +2983,24 @@ class StrataEngine:
             if self.proc.poll() is None:
                 print(f"[saguaro] the engine could not be told to stop ({type(e).__name__}): stopped", flush=True)
                 self.proc.kill()
+
+
+def exit_save_note(line) -> dict | None:
+    """An engine's `INFO exit_save_s=<s> exit_save_bytes=<n>` (its exit save's budget) as {"s", "bytes"}; else None."""
+    if not isinstance(line, str) or not line.startswith("INFO exit_save_s="):
+        return None
+    f = dict(kv.partition("=")[::2] for kv in line[5:].split())
+    try:
+        s, n = float(f.get("exit_save_s") or 0), int(f.get("exit_save_bytes") or 0)
+    except ValueError:
+        return None
+    return {"s": s, "bytes": n} if s > 0 and math.isfinite(s) else None
+
+
+def exit_release_s(pid: int) -> float:
+    """The time the engine takes to free its memory after the save - QFN's rule (serve/qfn_engine.py)."""
+    from serve import qfn_engine as QE
+    return QE.release_budget_s(QE.process_rss_bytes(pid))
 
 
 PICTURE_DIR_PREFIXES = ("saguaro-vision-", "saguaro-ds4-pictures-", "saguaro-hy4-pictures-", "saguaro-mm3-pictures-")
@@ -7023,6 +7214,8 @@ class Service:
         """Yields ("event", Event) as text arrives, then ("done", {"finish": .., "completion_tokens": ..}).  Inkling 2's
         hidden thinking (prepare: a picture with thinking off, IK2_HIDDEN_THINK) has its reasoning events left out."""
         answer = self._answer(ids, thinking, tools, max_new, sampling, cancel)
+        if getattr(self.template, "deepseek", False) and self.think_end_id is not None:
+            answer = reclose_as_reasoning(answer)      # (its THINK_CLOSED items: #1392)
         if getattr(self.template, "inkling", False) and (sampling or {}).get("_prefill") == IK2_HIDDEN_THINK:
             return without_reasoning(answer)
         return answer
@@ -7036,6 +7229,9 @@ class Service:
         responses = (sampling or {}).get("_responses") is True
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False)   # (#1412: glm_dsa is not a Saguaro template, the effort flag is)
+        # (#1392's THINK_CLOSED items: only run()'s DeepSeek wrapper takes them out - on any other template one would
+        #  reach the streams as an unknown item, and token_only_end (P124q) is set for QFN/GLM/MiniMax/Hy4 too)
+        reclose = getattr(self.template, "deepseek", False) and self.think_end_id is not None
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
         def new_parser(in_thinking=None, note=False):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
@@ -7364,13 +7560,26 @@ class Service:
                                 print(f"[saguaro] thinking reached its budget ({think_budget} tokens"
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
+                            # #1286: GLM closed at its budget (the hard one, or at a sentence's end past the soft
+                            # one) goes on with its working in the answer and closes it again itself - that second
+                            # </think> ends the thinking (OutputParser.late_close).  GLM only (glm_effort); its close
+                            # is a token here (token_only_end), fed to the parser as the tag below while armed
+                            if think_budget > 0 and n > (soft if soft else think_budget) and late_close_on() \
+                                    and getattr(self.template, "glm_effort", False):
+                                parser.late_close = True
                         text, stopped = detok.push(t), False
                         if t in (self.think_end_id, alt_end) and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
                             # was already closed (see the last restart) - would otherwise put the tag verbatim into
-                            # the answer's text (measured: 46 turns of 11-23; an 8-char piece each)
-                            text = ""
+                            # the answer's text (measured: 46 turns of 11-23; an 8-char piece each).  The one
+                            # exception: GLM's second close after a budget's (#1286, parser.late_close armed) - the
+                            # parser takes the tag and drops it, ending the late thinking (and moves the text before
+                            # it itself, so no THINK_CLOSED for it)
+                            late = parser.late_close and not end_think and parser.state == "content"
+                            text = THINK_END if late else ""
+                            if reclose and thinking and not late and (end_think or parser.state == "content"):
+                                yield THINK_CLOSED, n      # (run(): a second close moves the text between, #1392)
                         if t in self.stop_ids and parser.state == "reasoning" and not answered and not called \
                                 and not pending:
                             # a marker inside the thinking is the model's own text - it quotes the server's own markers
@@ -7398,6 +7607,8 @@ class Service:
                                 for ev in parser.close_reasoning():
                                     answered = answered or ev.kind != "reasoning"
                                     yield "event", ev
+                                if reclose and thinks and parser.token_only_end:
+                                    yield THINK_CLOSED, n  # (closed for the model: the same as its own close)
                                 if thinks and self.think_end_id is not None:
                                     ids_k = [*ids_k, self.think_end_id]
                                 thinks = False
@@ -7527,6 +7738,9 @@ class Service:
                                 said.append(ev.text)
                             elif ev.kind == "reasoning":
                                 reason_said.append(ev.text)
+                            elif ev.kind == "late_close":   # (#1286: the answer's text so far was thinking)
+                                reason_said += said
+                                said.clear()
                             elif ev.kind == "tool_call":
                                 called = True
                             if blocked and (pending or ev.kind.startswith("tool")):
@@ -7989,6 +8203,17 @@ def _openai_chunks(svc: Service, req: dict, ids, thinking, tools, max_new, cance
                         held_lp += ev.logprobs or []
                         continue
                     yield text_chunk({"content": ev.text}, ev.logprobs)
+                elif ev.kind == "late_close":
+                    # #1286: the text so far was the thinking, closed late by the model itself.  Held JSON-mode text
+                    # goes out as reasoning; a whole reply (openai_collect) moves what it has; a stream already sent it
+                    if json_mode and held:
+                        yield text_chunk({"reasoning_content": "".join(held)}, held_lp, "reasoning_content")
+                        held.clear()
+                        held_lp = []
+                    elif not req.get("stream"):
+                        c = chunk({})
+                        c["saguaro_late_close"] = True
+                        yield c
                 elif ev.kind == "tool_start":
                     streamed[ev.call.id] = calls
                     calls += 1
@@ -8141,6 +8366,12 @@ def openai_collect(chunks, logprobs: bool = False) -> dict:
             continue
         if c.get("strata_mcp"):
             mcp.append(c["strata_mcp"])
+        if c.get("saguaro_late_close"):           # (#1286: the answer's text so far was the thinking)
+            reasoning += content
+            content.clear()
+            lp_reasoning += lp_content
+            lp_content = []
+            continue
         lp = c["choices"][0].get("logprobs") or {}
         lp_content += lp.get("content") or []
         lp_reasoning += lp.get("reasoning_content") or []
@@ -8202,6 +8433,8 @@ def anthropic_events(svc: Service, req: dict, ids, thinking, tools, max_new, can
                     continue
                 if ev.kind == "tool_call" and ev.call.id in streamed:
                     continue
+                if ev.kind == "late_close":
+                    continue                            # (#1286: the text before it already went out as text)
                 want = {"reasoning": "thinking", "content": "text", "tool_call": "tool_use", "tool_start": "tool_use"}[ev.kind]
                 if ev.kind not in ("tool_call", "tool_start") and not ev.text:
                     continue
@@ -10137,6 +10370,7 @@ SERVER_ENV = ("SAGUARO_ENGINE_STALL_S", "SAGUARO_REQUEST_QUIET_S", "SAGUARO_DRAI
               "SAGUARO_MAX_BODY_MIB", "SAGUARO_FAIR_SLICE_S", "SAGUARO_FAIR_READ_S", "SAGUARO_FAIR_READ_YIELD_S",
               "SAGUARO_DS4_KEEP_THINKING",
               "SAGUARO_SERVER_LOG", "SAGUARO_GLM_THINK_RESERVE", "SAGUARO_LOOP_GUARD", "SAGUARO_QUEUE_PING_S",
+              "SAGUARO_LATE_CLOSE",
               "SAGUARO_PRIORITY_AGE_S", "SAGUARO_PRIORITY_IDLE_S", "SAGUARO_WAIT_EVENT_S", "SAGUARO_WAIT_SPACE_S",
               "SAGUARO_UPDATE_CHECK", "SAGUARO_PACK_TEMPLATE") + RESPONSE_ENV_KEYS + \
     ("SAGUARO_DS4_RESTORE_POINTS", "SAGUARO_DS4_RESTORE_TAIL")

@@ -1,0 +1,61 @@
+#pragma once
+// PLAN-pa10 (parity item 10): the live read-progress beat inside a chunk for the non-QFN engines.
+// QFN prints an RHB beat several times a second during a prompt read (read_progress.hpp's figure + generate.cpp's
+// rhb_print) and serve/server.py turns them into the live per-second read rate and the turn record's read_ms.
+// The other six engines (GLM, DS4/ERNIE, MM3, Hy4, IK2, Ling) printed progress only per chunk (or not at all),
+// so the web graph showed bursts for them.  This is the same line from inside their chunk loops - one host
+// point per chunk (or per progress-callback call) - in the format the server parses for QFN:
+//
+//   RHB rid=<rid|0> stage=read done=<new tokens done> new=<new tokens total> reused=<n>
+//       pass=<i>/<n> ms=<read ms> stage_ms=<ms> pos0=<unit's first token> chunk=<unit's tokens>
+//
+// Cheap by construction: host counters only - no device syncs, no readbacks, no allocation on the beat path
+// (one printf + fflush).  Rate limit: at most one line per 230 ms per rid (QFN's cadence; a different rid's
+// beat is never held back by it).  done= is belted per read - never decreasing, a new read (another rid or
+// another `new`) starts the belt over - so a progress callback repeating its last figure never walks the
+// server's figure back.  The mutex is taken only on the beat path (a GLM / DS4 / Ling progress callback can
+// run on a pipeline thread); nothing else synchronises with it.
+#include <chrono>
+#include <cstdio>
+#include <map>
+#include <mutex>
+
+namespace maya::program {
+
+class ReadBeat {
+  public:
+    /// A beat of the read in flight.  rid: the request's id on the wire (0 solo); done: the new tokens whose
+    /// reading is complete (the reused base out); newn: the read's new tokens in total; reused: the base;
+    /// ms: the read's own running time so far; stage_ms: the part of it spent staging (0: none said - these
+    /// engines stage before their read clock starts); pos0 / chunk: the unit just finished (its first token /
+    /// its tokens; 0 / 0: none named - a mid-run progress point - and the line then carries pos0=-1 chunk=0,
+    /// QFN's piece-boundary shape).
+    void beat(long long rid, long long done, long long newn, long long reused, double ms, double stage_ms = 0.0,
+              long long pos0 = 0, long long chunk = 0, const char* stage = "read") {
+        if (newn <= 0 || done < 0) return;   // nothing of this read is being read (a warm run)
+        std::lock_guard<std::mutex> lk(mu_);
+        if (belt_rid_ != rid || belt_new_ != newn) {   // a new read: the belt starts over
+            belt_rid_ = rid;
+            belt_new_ = newn;
+            belt_done_ = 0;
+        }
+        if (done > belt_done_) belt_done_ = done;
+        const auto now = std::chrono::steady_clock::now();
+        const auto it = last_t_.find(rid);
+        if (it != last_t_.end() && std::chrono::duration<double, std::milli>(now - it->second).count() < 230.0)
+            return;
+        last_t_[rid] = now;
+        const long long pi = chunk > 0 ? 1 : 0, pn = chunk > 0 ? 1 : 0;   // the unit just finished: its passes stand
+        std::printf("RHB rid=%lld stage=%s done=%lld new=%lld reused=%lld pass=%lld/%lld ms=%.0f stage_ms=%.0f"
+                    " pos0=%lld chunk=%lld\n",
+                    rid, stage, belt_done_, newn, reused, pi, pn, ms, stage_ms, chunk > 0 ? pos0 : -1LL, chunk);
+        std::fflush(stdout);
+    }
+
+  private:
+    std::mutex mu_;
+    std::map<long long, std::chrono::steady_clock::time_point> last_t_;   // rid -> its last line's time
+    long long belt_rid_ = -1, belt_new_ = -1, belt_done_ = 0;
+};
+
+}  // namespace maya::program

@@ -23,6 +23,8 @@
 #include "ds4_watchdog.hpp"
 
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
+#include "maya/program/read_beat.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -1129,12 +1131,17 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     if (!rdir.empty()) {
         std::vector<ling::Model::KdaSnapshot> disk_snaps;
         std::vector<std::string> skipped;
+        // (an interrupted save's .tmp: load_restore_dir purges it first, session_cap.hpp)
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
         for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
-        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
-                     rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
+        const uint64_t cap_b = model.restore_dir_cap_bytes();
+        const std::string cap_s = cap_b == ling::sys::kRestoreCapNone ? std::string("0: none written")
+                                  : cap_b == 0 ? std::string("auto: the disk decides")
+                                               : std::to_string(cap_b >> 20) + " MiB";
+        std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %s under the disk's floor, loaded %zu)\n",
+                     rdir.c_str(), cap_s.c_str(), snaps.size());
     }
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
@@ -1143,6 +1150,47 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
     // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
 
+    // (A2: the engine's end - every conversation's newest restore point that lives only in RAM (an answer's end is
+    //  kept there, push_snap(..., false)) written to the restore folder, so a restart continues it; the estimate said
+    //  to the server first (include/maya/program/exit_save.hpp), which waits that long instead of its fixed 50 s)
+    auto exit_save_snaps = [&]() {
+        if (rdir.empty() || snaps.empty()) return;
+        std::vector<const ling::Model::KdaSnapshot*> todo;
+        uint64_t est = 0;
+        for (size_t i = 0; i < snaps.size(); ++i) {
+            const auto& sp = snaps[i];
+            if (sp.mla_lat.empty() || sp.tokens.size() < 8) continue;
+            bool extended = false;   // (a longer point of the same conversation stands: that one is its end)
+            for (size_t j = 0; j < snaps.size() && !extended; ++j)
+                extended = j != i && snaps[j].tokens.size() > sp.tokens.size() &&
+                           std::equal(sp.tokens.begin(), sp.tokens.end(), snaps[j].tokens.begin());
+            if (extended) continue;
+            char fname[64];
+            std::snprintf(fname, sizeof fname, "%016llx.lingrp",
+                          (unsigned long long) ling::sys::restore_snapshot_hash(sp, model.restore_expect().key));
+            std::error_code ec;
+            if (std::filesystem::exists(std::filesystem::path(rdir) / fname, ec)) continue;   // (on disk already)
+            todo.push_back(&sp);
+            est += ling::sys::restore_snapshot_ram_bytes(sp);
+        }
+        if (todo.empty()) return;
+        maya::exit_save::Exit ex("ling restore", est, todo.size());
+        size_t n = 0;
+        for (const auto* sp : todo) {
+            if (!ex.time_left()) {
+                ex.skipped();
+                continue;
+            }
+            std::string serr;
+            const maya::exit_save::Timed timed;
+            if (model.save_restore_disk(*sp, rdir, serr)) {
+                timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
+                ++n;
+            } else if (!serr.empty())
+                std::fprintf(stderr, "ling restore: exit save skipped: %s\n", serr.c_str());
+        }
+        ex.finish(n);
+    };
     auto push_snap = [&](const std::vector<int>& toks, const std::vector<std::pair<int64_t, uint64_t>>& pics,
                          bool persist_disk) {
         if (max_snaps == 0 || toks.size() < 8) return;
@@ -1386,6 +1434,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             a.cur_tok = sample_one(a, logits, cv.tokens);
             if (!emit_token(a, a.cur_tok)) finish_act(a);
         };
+        // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from read_turn's prefill callback
+        maya::program::ReadBeat read_beat;
         auto read_turn = [&](Act& a) -> int {         // 0 its turn continues, 1 the request ended, 3 GPU fault
             ConvSlot& cv = slots[(size_t) a.conv];
             if (a.cut.load() || g_sig_quit.load()) { cancel_read(a); return 1; }
@@ -1412,6 +1462,11 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                                     a.r.ids.size(), ms, ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0,
                                     a.reused, tot_new, ms);
                         std::fflush(stdout);
+                        // (PLAN-pa10: the live beat - this callback runs while the segment's prefill runs; the
+                        //  helper's rate limit keeps it to ~four a second per rid, the belt keeps done= from
+                        //  walking back on a repeated figure)
+                        read_beat.beat(a.r.rid, (long long) tot_new, (long long) (a.r.ids.size() - a.reused),
+                                       (long long) a.reused, ms);
                         return !(a.cut.load() || g_sig_quit.load());
                     },
                     &a.cut);
@@ -1946,6 +2001,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (hr == 3) { rc = 3; break; }
         }
         g_wd_busy.store(false);
+        exit_save_snaps();
         return rc;
     }
 
@@ -2116,6 +2172,8 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         bool fatal_gpu = false;
         const float* logits = nullptr;
         size_t cur_pos = reused;
+        // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prefill callback
+        maya::program::ReadBeat read_beat;
         try {
             for (size_t seg_end : cuts) {
                 const int seg_n = (int) (seg_end - cur_pos);
@@ -2134,6 +2192,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", done_abs, r.ids.size(), ms,
                                     ms > 0.0 ? 1000.0 * (double) tot_new / ms : 0.0, reused, tot_new, ms);
                         std::fflush(stdout);
+                        // (PLAN-pa10: the live beat - this callback runs while the segment's prefill runs; the
+                        //  helper's rate limit keeps it to ~four a second, the belt keeps done= from walking back)
+                        read_beat.beat(0, (long long) tot_new, (long long) (r.ids.size() - reused),
+                                       (long long) reused, ms);
                         if (in.stop.load() || g_sig_quit.load()) {
                             cancelled = true;
                             return false;
@@ -2502,6 +2564,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          produced, live_tokens.size());
         g_wd_busy.store(false);
     }
+    exit_save_snaps();
     return 0;
 }
 
@@ -2647,7 +2710,10 @@ int main(int argc, char** argv) {
         else if (a == "--profile-out") opt.profile_out = val("--profile-out");
         else if (a == "--cal-file") opt.cal_file = val("--cal-file");
         else if (a == "--restore-dir") { opt.restore_dir = val("--restore-dir"); restore_dir_named = true; }
-        else if (a == "--restore-dir-max-mb") opt.restore_dir_max_mb = (size_t) std::max(0, std::atoi(val("--restore-dir-max-mb").c_str()));
+        else if (a == "--restore-dir-max-mb") {
+            const std::string v = val("--restore-dir-max-mb");
+            opt.restore_dir_max_mb = v == "auto" ? -2 : std::max<int64_t>(0, std::atoll(v.c_str()));
+        }
         else if (a == "--lookahead") {
             const std::string v = val("--lookahead");
             opt.lookahead = (v == "on" || v == "1") ? 1 : (v == "off" || v == "0" ? 0 : -1);

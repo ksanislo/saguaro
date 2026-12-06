@@ -53,6 +53,10 @@ jobs:
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_memory_test.cpp -o "$RUNNER_TEMP/glm_memory_test"
           "$RUNNER_TEMP/glm_memory_test"
+      - name: GLM speculative verify-window commit invariants (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude tests/glm_verify_commit_test.cpp -o "$RUNNER_TEMP/glm_verify_commit_test"
+          "$RUNNER_TEMP/glm_verify_commit_test"
       # (the upstream MAYA_GLM_NO_REUSE and multi-NUMA diagnostics steps (tests/glm_dsa/*) are not taken:
       #  Saguaro dropped the glm-dsa tree in M1 and its tests came in with it)
       - name: DeepSeek CPU row preparation (CPU only)
@@ -67,8 +71,24 @@ jobs:
           "$RUNNER_TEMP/ds4_read_group_test"
       - name: Ling slot-order regression, restore-point validation, NUMA & direct-read (CPU only)
         run: |
-          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude -Isrc/ling -Isrc/ds4 tests/ling_unit_test.cpp -o "$RUNNER_TEMP/ling_unit_test"
           "$RUNNER_TEMP/ling_unit_test"
+      - name: Saved conversations' disk reads off the serve thread, every engine's use (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/restore_test.cpp -o "$RUNNER_TEMP/restore_test"
+          (cd "$RUNNER_TEMP" && ./restore_test)
+      - name: The exit save's estimate and budget, every engine's (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/exit_save_test.cpp -o "$RUNNER_TEMP/exit_save_test"
+          "$RUNNER_TEMP/exit_save_test"
+      - name: Saved-conversation folder cap, one policy for every engine (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -Iinclude tests/session_cap_test.cpp -o "$RUNNER_TEMP/session_cap_test"
+          TMPDIR="$RUNNER_TEMP" "$RUNNER_TEMP/session_cap_test"
+      - name: Equal prompt chunks, every engine's read loop (CPU only)
+        run: |
+          c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -Iinclude -Iengines/qfn/include tests/prompt_chunks_test.cpp -o "$RUNNER_TEMP/prompt_chunks_test"
+          "$RUNNER_TEMP/prompt_chunks_test"
       - name: Hy4 tensor-parallel Summer startup race (CPU only)
         run: |
           c++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -DHY4_TP_HOST_ONLY tests/hy4_tp_summer_test.cpp src/hy4/hy4_tp.cpp -o "$RUNNER_TEMP/hy4_tp_summer_test"

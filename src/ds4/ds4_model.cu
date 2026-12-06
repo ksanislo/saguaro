@@ -52,6 +52,7 @@
 #include <dlfcn.h>
 #endif
 #include "maya/kernels/cpu/exl3_cpu.hpp"
+#include "maya/program/prompt_chunks.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/bf16_bits.hpp"
 #include "maya/kernels/f16_bits.hpp"
@@ -23619,11 +23620,13 @@ struct Model::Impl {
             said = true;
         }
         int per = 0;   // (the widest chunk)
-        auto part = [&](int a0, int a1) {   // rows [a0, a1) in equal chunks of at most `chunk`
+        // rows [a0, a1) in equal chunks of at most `chunk` (PF1's rule on the 256 tile; every tail evened out, as
+        // DeepSeek always did: stream_all_min 0)
+        auto part = [&](int a0, int a1) {
             if (a1 <= a0) return;
-            const int nc = (a1 - a0 + chunk - 1) / chunk, w = (a1 - a0 + nc - 1) / nc;
+            const int w = (int) std::max<int64_t>(1, maya::program::even_chunk(a1 - a0, chunk, 0));
             for (int x = a0; x < a1; x += w) fp.ends.push_back(std::min(x + w, a1));
-            per = std::max(per, w);
+            per = std::max(per, std::min(w, a1 - a0));
         };
         if (a > 0 && (!cut_rows || a == n)) {   // (every row KV-only: no chunk cut)
             part(0, a);

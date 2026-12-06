@@ -111,8 +111,9 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
 ## Limits
 
 - **One conversation at a time.** A second request waits for the first.
-- **Saved conversations are off unless you name a folder:** add `"HY4_SLOT_DIR": "<folder>"` (and `"HY4_SLOT_GB"`, 64
-  by default) to the config's `env`. A conversation set aside by another, or at a restart or model switch, is then
+- **Saved conversations are off unless you name a folder:** add `"HY4_SLOT_DIR": "<folder>"` (and `"HY4_SLOT_GB"`,
+  `auto` by default - the folder's use plus the free space less the 16 GB floor; a number of GB still caps, `0` is off)
+  to the config's `env`. A conversation set aside by another, or at a restart or model switch, is then
   read back instead of read again: 10K tokens saved in 0.3 s (0.36 GB) and read back in 0.5-1.0 s on four T4s.
   Conversations with pictures are not saved. This works with KV streaming, KV spill and a loaded drafter too:
   the rows are saved by position and land back in whatever layout the new run uses, and the drafter's own cache

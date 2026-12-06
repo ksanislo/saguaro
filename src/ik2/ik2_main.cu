@@ -32,7 +32,9 @@
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
 #include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
 #include "mm3_link.cuh"   // (two GPUs: the copies between them, peer only where tested)
+#include "maya/program/prompt_chunks.hpp"   // (PF1: a read's equal chunks)
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #include "sf_codecs.h"
 #include "strata_inkling.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -42,6 +44,9 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
+#include "maya/program/session_cap.hpp"
+#include "maya/program/read_beat.hpp"
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -13268,6 +13273,7 @@ int main(int argc, char** argv) {
         //  file-info lookup and no per-try measurement runs)
         const auto* head_w = g_kv_vmm ? S.info("output.weight") : nullptr;
         const int head_rows = head_w ? (int) (head_w->elements() / c.C) : 201024;
+        bool blas_refused = false;
         for (int kv8 = kv_want == "fp8" ? 1 : 0; kv8 <= (kv_want == "f16" ? 0 : 1) && !drafter; ++kv8) {
             // (the card review 11-28, its nit and its fail-fast: one log line per try, and a try that cannot
             //  fit does not run - its own bytes beside every expert are the plan's own draft_room figure,
@@ -13316,7 +13322,15 @@ int main(int argc, char** argv) {
                 }
                 }
             } catch (const std::exception& e) {
-                die(e.what());
+                // (a BLAS call refused - #1514: a ROCm build whose BLAS could not load its kernel for the GPU - leaves
+                //  the GPU as it was: the model then runs without drafting, the same answers, said in one line)
+                if (!std::strstr(e.what(), ": cuBLAS ")) die(e.what());
+                if (dr) ik2::draft::destroy(dr);
+                (void) cudaGetLastError();
+                std::printf("NOTE saguaro ik2: the drafter left out: %s - the GPU's BLAS library refused it; the answers "
+                            "are the same, without drafting's speed\n", e.what());
+                blas_refused = true;
+                break;
             }
             g_taps = dalloc<float>((size_t) (g_final_tap + 1) * g_taps_ld * c.C);
             CU(cudaStreamSynchronize(g_s));
@@ -13347,9 +13361,10 @@ int main(int argc, char** argv) {
             if (g_drem.dev >= 0)
                 std::printf("drafter: on GPU %d (SAGUARO_IK2_DRAFT_GPU): its VRAM is that GPU's, GPU 0's expert tier keeps the room\n", g_drem.dev);
         } else {
-            std::printf("NOTE saguaro ik2: the drafter left out: beside it the cache would not hold every expert (%.2f "
-                        "GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
-                        kv_want == "f16" ? " with FP16 context rows" : "");
+            if (!blas_refused)   // (a refused BLAS call: said in the catch)
+                std::printf("NOTE saguaro ik2: the drafter left out: beside it the cache would not hold every expert "
+                            "(%.2f GiB short%s) - a smaller --max-context leaves it room\n", short_b / 1073741824.0,
+                            kv_want == "f16" ? " with FP16 context rows" : "");
             draft_path.clear();
         }
         std::fflush(stdout);
@@ -14304,8 +14319,11 @@ int main(int argc, char** argv) {
         //   SAGUARO_IK2_KEEP (4): conversations kept in host memory (0: none - a new conversation drops the old one);
         //   SAGUARO_IK2_KEEP_GB (8): their host memory at most; SAGUARO_IK2_SLOT_DIR: a folder they are saved in when
         //   they leave host memory and when the engine ends, and read back from - across restarts.
-        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64): the
-        //   folder's size at most (the oldest go first); SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
+        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (auto by
+        //   default: the disk decides - the folder's use plus the free space less the 16 GB floor; a number still caps;
+        //   0: none written): the folder's real use at most, held under the disk's 16 GB floor, room
+        //   made before each write, the oldest first, never the conversation in the cache (session_cap.hpp);
+        //   SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
         struct Conv {
             std::vector<int> hist;
             std::vector<uint64_t> sig;
@@ -14341,7 +14359,7 @@ int main(int argc, char** argv) {
         const double keep_gb = getenv("SAGUARO_IK2_KEEP_GB") ? std::atof(getenv("SAGUARO_IK2_KEEP_GB")) : 8.0;
         const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
-        const double slot_gb = getenv("SAGUARO_IK2_SLOT_GB") ? std::atof(getenv("SAGUARO_IK2_SLOT_GB")) : 64.0;
+        const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 0);   // (auto: the disk decides)
         auto say = [&](const std::string& m) {
             std::fprintf(stderr, "saguaro ik2 sessions: %s\n", m.c_str());
             if (serve_maya) std::printf("NOTE sessions: %s\n", m.c_str()), std::fflush(stdout);
@@ -14356,6 +14374,49 @@ int main(int argc, char** argv) {
         }();
         constexpr uint64_t kConvMagic = 0x31564e4f43324b49ull;   // "IK2CONV1"
         bool slot_on = false;
+        std::string act_file;   // (the folder's file the conversation in the cache came from)
+        maya::session_cap::Folder slot_folder;
+        // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+        // ported); the parse and the rows into the model stay on this thread
+        maya::restore::Restores restores;
+        // room for `need` bytes in the folder (session_cap.hpp): its files not touched longest go, never act_file nor
+        // `keep`; false (+ why): it does not fit and nothing went.  A kept conversation whose file went: in host
+        // memory, written again when it leaves; only in the folder, its entry loses the file (reap_gone drops it -
+        // not here, a caller may hold a reference into `parked`)
+        auto folder_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+            namespace fs = std::filesystem;
+            std::error_code ec;
+            std::vector<std::vector<std::string>> files;
+            std::vector<uint64_t> rec;
+            std::vector<bool> busy;
+            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
+                if (de.path().extension() != ".ik2c") continue;
+                const std::string p = de.path().string();
+                std::error_code tc;
+                files.push_back({p});
+                rec.push_back((uint64_t) fs::last_write_time(de.path(), tc).time_since_epoch().count());
+                // (a file whose read is in flight or landed is in use too: restore.hpp's reader holds it)
+                busy.push_back(p == act_file || p == keep || restores.in_flight(p) || restores.landed(p));
+            }
+            const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+            if (!plan.fits) {
+                if (why != nullptr) *why = plan.why;
+                return false;
+            }
+            for (size_t i : plan.drop) {
+                fs::remove(files[i][0], ec);
+                for (Conv& cv : parked)
+                    if (cv.file == files[i][0]) {
+                        cv.file.clear();
+                        if (cv.loaded) cv.dirty = true;
+                    }
+            }
+            return true;
+        };
+        auto reap_gone = [&]() {   // (kept only in the folder, and its file went)
+            for (size_t j = parked.size(); j-- > 0;)
+                if (!parked[j].loaded && parked[j].file.empty()) parked.erase(parked.begin() + (ptrdiff_t) j);
+        };
         // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
         // snapshots and the rows; written under a temporary name first
         auto conv_write = [&](Conv& cv) -> bool {
@@ -14365,6 +14426,16 @@ int main(int argc, char** argv) {
             char nm[64];
             std::snprintf(nm, sizeof nm, "conv-%016llx.ik2c", (unsigned long long) hsh);
             const std::string path = (fs::path(slot_dir) / nm).string(), tmp = path + ".tmp";
+            {   // (room before the write: the rows and snapshots, the head's tokens, signatures and places)
+                std::string why;
+                const uint64_t need = (uint64_t) cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8 +
+                                      cv.snaps.size() * 64 + slot_ident.size() + 4096;
+                if (!folder_room(need, "", &why)) {
+                    say("a conversation not saved: " + why);
+                    return false;
+                }
+            }
+            const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
             FILE* f = std::fopen(tmp.c_str(), "wb");
             if (!f) return false;
             bool ok = true;
@@ -14398,13 +14469,18 @@ int main(int argc, char** argv) {
             }
             fs::rename(tmp, path, ec);
             if (ec) return false;
+            timed.done(cv.bytes());
             if (!cv.file.empty() && cv.file != path) fs::remove(cv.file, ec);   // (its shorter self)
             cv.file = path, cv.dirty = false;
             return true;
         };
-        // head: the tokens and the snapshots' places alone (what a request is matched against)
-        auto conv_read = [&](const std::string& path, Conv& cv, bool head) -> bool {
-            FILE* f = std::fopen(path.c_str(), "rb");
+        // head: the tokens and the snapshots' places alone (what a request is matched against).  `bytes`: the file
+        // already in RAM (moved from), parsed through a memory stream; null: the file opened here.
+        auto conv_read = [&](const std::string& path, Conv& cv, bool head,
+                             std::vector<uint8_t>* bytes = nullptr) -> bool {
+            std::vector<uint8_t> image;   // (the memory stream's buffer: it must outlive f)
+            if (bytes != nullptr) image = std::move(*bytes);
+            FILE* f = bytes != nullptr ? maya::restore::open_bytes(image) : std::fopen(path.c_str(), "rb");
             if (!f) return false;
             bool ok = true;
             auto r = [&](void* p, size_t n) { ok = ok && (n == 0 || std::fread(p, 1, n, f) == n); };
@@ -14460,26 +14536,16 @@ int main(int argc, char** argv) {
             cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
             return ok;
         };
-        auto folder_trim = [&]() {   // the folder under its size: the files not touched longest go
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            std::vector<std::pair<fs::file_time_type, fs::path>> fl;
-            uint64_t tot = 0;
-            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                if (de.path().extension() != ".ik2c") continue;
-                fl.push_back({fs::last_write_time(de.path(), ec), de.path()});
-                tot += (uint64_t) fs::file_size(de.path(), ec);
-            }
-            std::sort(fl.begin(), fl.end());
-            for (size_t i = 0; i < fl.size() && (double) tot > slot_gb * 1073741824.0; ++i) {
-                tot -= (uint64_t) fs::file_size(fl[i].second, ec);
-                fs::remove(fl[i].second, ec);
-                for (size_t j = 0; j < parked.size(); ++j)
-                    if (parked[j].file == fl[i].second.string()) {
-                        if (parked[j].loaded) parked[j].file.clear(), parked[j].dirty = true;
-                        else parked.erase(parked.begin() + (ptrdiff_t) j--);
-                    }
-            }
+        // (unpark's read: the worker's, waited for here - the request waits for its own; Windows reads inline)
+        auto conv_read_async = [&](const std::string& path, Conv& cv, bool head) -> bool {
+            if constexpr (!maya::restore::kMemStream) return conv_read(path, cv, head);
+            std::vector<uint8_t> bytes;
+            std::string err;
+            return restores.take(path, bytes, err) && conv_read(path, cv, head, &bytes);
+        };
+        auto folder_trim = [&]() {   // the folder under its cap (session_cap.hpp); entries left without a file go
+            (void) folder_room(0, "", nullptr);
+            reap_gone();
         };
         if (!slot_dir.empty()) {
             namespace fs = std::filesystem;
@@ -14488,7 +14554,14 @@ int main(int argc, char** argv) {
             if (!fs::is_directory(slot_dir, ec)) {
                 say("folder " + slot_dir + " not usable: conversations are not saved");
             } else {
-                slot_on = true;
+                slot_on = slot_cap != maya::session_cap::kNone;   // (SAGUARO_IK2_SLOT_GB=0: nothing is written)
+                maya::session_cap::Folder::Options fo;
+                fo.dir = slot_dir;
+                fo.max_bytes = slot_cap;
+                fo.keep_free = maya::session_cap::keep_free_setting();
+                fo.setting = "SAGUARO_IK2_SLOT_GB";
+                fo.log = [&](const std::string& m) { say(m); };
+                slot_folder = maya::session_cap::Folder(fo);
                 const double days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
                 int n = 0;
                 for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
@@ -14602,9 +14675,9 @@ int main(int argc, char** argv) {
             hist_sig.clear();
             last.clear();
         };
-        std::string act_file;   // (the folder's file the conversation in the cache came from)
         auto trim_parked = [&]() {   // the kept conversations within their count and memory: the least recent leave
             for (;;) {
+                reap_gone();
                 int n = 0, lru = -1;
                 size_t b = 0;
                 for (int j = 0; j < (int) parked.size(); ++j) {
@@ -14665,7 +14738,7 @@ int main(int argc, char** argv) {
             const double tp = now();
             if (!parked[j].loaded) {
                 Conv cv;
-                if (!conv_read(parked[j].file, cv, false)) {
+                if (!conv_read_async(parked[j].file, cv, false)) {
                     say("a saved conversation could not be read: " + parked[j].file);
                     parked.erase(parked.begin() + j);
                     return -1;
@@ -15121,6 +15194,8 @@ int main(int argc, char** argv) {
             std::mt19937_64 rng_g(1234);
             const bool keep_read = keep_read_on();   // (SAGUARO_IK2_KEEP_READ, READY's multi `keepread` word said it)
             bool quit = false;
+            // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the prompt-pass loop
+            maya::program::ReadBeat read_beat;
             auto slot_reset = [&](int s) {
                 bind_slot(M, s);
                 for (int vis = 0; vis < (int) M.V.size(); ++vis) {
@@ -15397,7 +15472,10 @@ int main(int argc, char** argv) {
                 for (auto& r : act) {
                     if (r.phase != 1) continue;
                     bind_slot(M, r.slot);
-                    const int n = (int) std::min<size_t>(chunk, r.ids.size() - r.p0);
+                    // (PF1: equal passes of the read [cached, end), a light tail kept)
+                    const size_t W = (size_t) std::max<int64_t>(
+                        1, maya::program::even_chunk((int64_t) (r.ids.size() - (size_t) r.cached), chunk));
+                    const int n = (int) std::min<size_t>(W, r.ids.size() - r.p0);
                     const bool last_c = r.p0 + n == r.ids.size();
                     std::vector<float> lo;
                     beat("a prompt pass (--parallel)");
@@ -15416,6 +15494,11 @@ int main(int argc, char** argv) {
                                     //  where it started - the reused base never counts - as DS4/MM3 print them; an
                                     //  old server reads the positional fields exactly as before, _pp_read_fields
                                     //  (serve/server.py) takes the key=value pair after them)
+                    // (PLAN-pa10: the live beat - the pass just finished is [r.p0 - n, r.p0); ms is the read's
+                    //  own running time, as PP's read_ms= says it)
+                    read_beat.beat(r.rid, (long long) (r.p0 - (size_t) r.cached),
+                                   (long long) (r.ids.size() - (size_t) r.cached), (long long) r.cached,
+                                   r.read_ms, 0.0, (long long) (r.p0 - (size_t) n), (long long) n);
                     if (last_c) prompt_done(r);
                     break;
                 }
@@ -15785,6 +15868,8 @@ int main(int argc, char** argv) {
             //  the p_ms snapshot below and - P125l review nit - the stopped read's keep snapshot alike)
             static const bool draft_snap = draft_snap_on();   // (one definition: READY's keepread word asks the same thing)
             g_lend.want = (int) ids.size();   // (KV lending: at the answer's first token)
+            // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this read's prompt passes
+            maya::program::ReadBeat read_beat;
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
                 const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
@@ -15802,7 +15887,9 @@ int main(int argc, char** argv) {
                     const size_t s1 = p_ms > s0 ? p_ms : ids.size();
                     if (T_sup > 0 && (n_gpu == 1 || dual()) && (int) (s1 - s0) > 64) {
                         BigScratch bs;
-                        const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) (s1 - s0), (int) s1, bs);
+                        // (PF1: equal passes of the segment, a light tail kept - maya/program/prompt_chunks.hpp)
+                        const int T_pass = (int) std::max<int64_t>(1, maya::program::even_chunk(
+                            (int64_t) (s1 - s0), big_begin(M, g_dev[0].W, dev_cache(0), (int) (s1 - s0), (int) s1, bs)));
                         for (size_t p0 = s0; p0 < s1; p0 += T_pass) {
                             beat("a prompt pass (the layer-major path)");
                             if (g_cancel) {   // (a prompt half run: the passes so far are kept, P125l)
@@ -15825,17 +15912,22 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
+                                read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
+                                               (long long) (ids.size() - (size_t) L), (long long) L,
+                                               read_ms, 0.0, (long long) p0, (long long) n);
                             }
                         }
                         big_end(g_dev[0].W, dev_cache(0), bs);
                     } else {
-                        for (size_t p0 = s0; p0 < s1; p0 += chunk) {
+                        const size_t W = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (s1 - s0), chunk));
+                        for (size_t p0 = s0; p0 < s1; p0 += W) {
                             beat("a prompt pass");
                             if (g_cancel) {
                                 cancelled = true, read_pos = (int) p0;
                                 break;
                             }
-                            const int n = (int) std::min<size_t>(chunk, s1 - p0);
+                            const int n = (int) std::min<size_t>(W, s1 - p0);
                             const bool last_c = p0 + n == ids.size();
                             std::vector<float> lo;
                             const double f0 = now();   // (read_ms=: this pass alone)
@@ -15849,6 +15941,10 @@ int main(int argc, char** argv) {
                                             ms, (p0 + n - L) / std::max(1e-3, ms / 1e3), (int) L, (p0 + n) - L,
                                             read_ms);
                                 std::fflush(stdout);
+                                // (PLAN-pa10: the live beat - the pass just finished is [p0, p0 + n))
+                                read_beat.beat(0, (long long) ((p0 + n) - (size_t) L),
+                                               (long long) (ids.size() - (size_t) L), (long long) L,
+                                               read_ms, 0.0, (long long) p0, (long long) n);
                             }
                         }
                     }
@@ -16176,9 +16272,25 @@ int main(int argc, char** argv) {
         }
         if (slot_on) {   // the engine ends: the conversations worth it go to the folder
             park_active();
-            int n = 0;
+            // (A2 item 2: the exit's estimate - what is left to write over this run's write rate - said to the
+            //  server, which waits that long instead of its fixed 50 s; past it no new file is started)
+            std::vector<Conv*> todo;
+            uint64_t est = 0;
             for (auto& cv : parked)
-                if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min && conv_write(cv)) ++n;
+                if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min) {
+                    todo.push_back(&cv);
+                    est += cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8;
+                }
+            maya::exit_save::Exit ex("saguaro ik2 sessions", est, todo.size(), serve_maya ? stdout : nullptr);
+            int n = 0;
+            for (Conv* cv : todo) {
+                if (!ex.time_left()) {
+                    ex.skipped();
+                    continue;
+                }
+                if (conv_write(*cv)) ++n;
+            }
+            ex.finish((size_t) n);
             folder_trim();
             say(std::to_string(n) + " conversation(s) saved");
         }
@@ -16234,8 +16346,9 @@ int main(int argc, char** argv) {
     g_lend.want = g_depth + (int) prompt.size();   // (KV lending: at the answer's first token)
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {   // (the drafter's context: its taps)
         BigScratch bs;
-        const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
-        if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
+        const int T_big = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
+        const int T_pass = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) prompt.size(), T_big));   // (PF1)
+        if (T_big != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
@@ -16247,8 +16360,9 @@ int main(int argc, char** argv) {
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
     } else {
-        for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
-            const int n = std::min(chunk, (int) prompt.size() - p0);
+        const int W = (int) std::max<int64_t>(1, maya::program::even_chunk((int64_t) prompt.size(), chunk));   // (PF1)
+        for (int p0 = 0; p0 < (int) prompt.size(); p0 += W) {
+            const int n = std::min(W, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
             const OutMode om = all ? OutMode::kLogits : (!last ? OutMode::kNone : ((gen > 0 || drafter) ? OutMode::kArgmax : OutMode::kNone));
             std::vector<float> lo;
