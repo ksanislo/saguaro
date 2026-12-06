@@ -9408,6 +9408,27 @@ def mm3_pack_step(a, d: Path, files: list, gguf: bool = False, companions: Path 
     return pack
 
 
+MM3_RAM_HELD_GIB = 2.0                             # (the process beside the pinned pool; the card proof sizes it)
+MM3_RAM_POOL_FLOOR_GIB = 8.0
+
+
+def mm3_ram_question(a, pc: dict, need: float, ram: float, name: str, old: dict):
+    """"How much RAM can Saguaro use?" for MiniMax (ram_budget_step): (SAGUARO_MM3_RAM_GB to write or None, the menu
+    kept in the config or None, the answer GiB or None). Not asked where the experts outside VRAM are few (8 GB or less)."""
+    spill = max(float(need) - sum(float(g.get("vram_gb") or 0) for g in pc["gpus"]), 0.0)
+    if spill <= MM3_RAM_POOL_FLOOR_GIB:
+        return None, None, None
+    held = MM3_RAM_HELD_GIB
+    top, floor = held + spill, held + MM3_RAM_POOL_FLOOR_GIB
+    speed = lambda g: "every expert the cards do not hold in RAM" if g >= top - 0.05 else \
+        f"{min(100.0, (g - held) / spill * 100):.0f}% of the experts outside VRAM in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, name, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "SAGUARO_MM3_RAM_GB", "held": held, "gb": True}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (round((budget - held) * 2 ** 30 / 1e9, 1) if below else None), menu, (budget if below else None)
+
+
 def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", own: bool = False) -> Path:
     """saguaro-mm3.json and run-saguaro-mm3.sh (a Saguaro GGUF quant: saguaro-minimax-maya-xs.json -
@@ -9504,6 +9525,11 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    rb = getattr(a, "mm3_rb", None) or (None, None, None)
+    if rb[1] is not None:                              # (asked: the answer replaces the cap the config before had)
+        env.pop("SAGUARO_MM3_RAM_GB", None)
+    if rb[0] is not None:
+        env["SAGUARO_MM3_RAM_GB"] = f"{rb[0]:g}"
     if env:
         cfg["env"] = env
     if a.host:
@@ -9516,6 +9542,8 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     cfg["installer"] = {"family": "minimax", "models_dir": str(models),
                         "quant": MM3 if quant == "exl3" else MM3_QUANTS[quant], "mm3_quant": quant,
                         "model_dir": str(d), **({"own": True} if own else {}),
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
@@ -9571,6 +9599,7 @@ def set_up_mm3(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
     mm3_context_notes(ctx, vram, total, fmt, need, par, apu)
+    a.mm3_rb = mm3_ram_question(a, pc, need, total, name, prev if config_family(prev or {}) == "minimax" else {})
     models = models_folder(a, inst)
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
