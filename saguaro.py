@@ -8523,14 +8523,14 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
     return pack
 
 
-# DeepSeek-V4.1-Flash / ERNIE-5.5-Flash on saguaro-ds4: the RAM answer less what the process holds is DS4_COPY_GB (in GB,
+# DeepSeek-V4.1-Flash / ERNIE-5.5-Flash on saguaro-ds4: the RAM answer less what the process holds is SAGUARO_DS4_COPY_GB (in GB,
 # 1e9) - the hottest CPU-lane experts copied into RAM, the rest read in place from the page cache
 DS4_RAM_HELD_GIB = 2.0                             # (the process beside the copies; the card proof sizes it)
 DS4_RAM_FLOOR_GIB = 8.0
 
 
 def ds4_ram_question(a, vram: float, need_gb: float, ram: float, what: str, old: dict):
-    """"How much RAM can Saguaro use?" for saguaro-ds4 (ram_budget_step): (DS4_COPY_GB to write or None, the menu
+    """"How much RAM can Saguaro use?" for saguaro-ds4 (ram_budget_step): (SAGUARO_DS4_COPY_GB to write or None, the menu
     kept in the config or None, the answer GiB or None). Asked only where --mmap-experts auto would copy every CPU-lane
     expert (they fit with the engine's 8 GiB room and 8 GiB margin): elsewhere they are read in place already."""
     spill = max(float(need_gb) - float(vram), 0.0) / 1.073741824
@@ -8541,20 +8541,20 @@ def ds4_ram_question(a, vram: float, need_gb: float, ram: float, what: str, old:
     speed = lambda g: "every expert the cards do not hold copied into RAM" if g >= top - 0.05 else \
         f"the {min(100.0, (g - held) / spill * 100):.0f}% most-used experts in RAM, the rest read from the SSD"  # noqa: E731
     budget = ram_budget_step(a, ram, floor, top, speed, what, old)
-    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "DS4_COPY_GB", "held": held, "gb": True}) \
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "SAGUARO_DS4_COPY_GB", "held": held, "gb": True}) \
         if RB.asked(ram, top) or budget is not None else None
     below = budget is not None and budget < top - 0.05
     return (round((budget - held) * 1.073741824, 1) if below else None), menu, (budget if below else None)
 
 
 def ds4_ram_env(old_env: dict | None, a) -> dict:
-    """The config before's env with the RAM answer (ds4_ram_question): asked, its DS4_COPY_GB replaces the old one."""
+    """The config before's env with the RAM answer (ds4_ram_question): asked, its SAGUARO_DS4_COPY_GB replaces the old one."""
     env = dict(old_env or {})
     rb = getattr(a, "ds4_rb", None) or (None, None, None)
     if rb[1] is not None:
-        env.pop("DS4_COPY_GB", None)
+        env.pop("SAGUARO_DS4_COPY_GB", None)
     if rb[0] is not None:
-        env["DS4_COPY_GB"] = f"{rb[0]:g}"
+        env["SAGUARO_DS4_COPY_GB"] = f"{rb[0]:g}"
     return env
 
 

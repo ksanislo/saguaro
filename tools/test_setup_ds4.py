@@ -279,17 +279,17 @@ class Config(unittest.TestCase):
 
     def test_the_ram_answer_is_the_copy_size(self):
         """shared-mode-134 S1b: 2 x 24 GB and 256 GB of RAM hold every CPU-lane expert of the 2.9-bit EXL3 (auto copies
-        them all) - a 96 GB answer copies the hottest 94 GiB (DS4_COPY_GB, in GB), over the size the config before had;
+        them all) - a 96 GB answer copies the hottest 94 GiB (SAGUARO_DS4_COPY_GB, in GB), over the size the config before had;
         128 GB, where auto copies none and reads in place: not asked."""
         with patch.object(maya, "warn", lambda *a: None):
             rb = maya.ds4_ram_question(args(ram_budget_gib=96, yes=True), 48.0, 230.0, 256.0, "DeepSeek", {})
             self.assertEqual(maya.ds4_ram_question(args(yes=True), 48.0, 230.0, 128.0, "DeepSeek", {}), (None, None, None))
         self.assertEqual(rb[0], round(94 * 1.073741824, 1))
-        _, c = self.write(args(ds4_rb=rb), old={"args": [], "env": {"DS4_COPY_GB": "40"}})
-        self.assertEqual(c["env"]["DS4_COPY_GB"], f"{rb[0]:g}")
+        _, c = self.write(args(ds4_rb=rb), old={"args": [], "env": {"SAGUARO_DS4_COPY_GB": "40"}})
+        self.assertEqual(c["env"]["SAGUARO_DS4_COPY_GB"], f"{rb[0]:g}")
         self.assertEqual(c["installer"]["ram_budget_gib"], 96)
         c = maya.RB.apply_to(c, c["installer"]["ram_budget_menu"]["top"])
-        self.assertNotIn("DS4_COPY_GB", c["env"])
+        self.assertNotIn("SAGUARO_DS4_COPY_GB", c["env"])
 
     def test_exl3_pictures_on_v100(self):
         """The EXL3 quant's vision tower is the GGUF's (the same BF16 cuBLAS GEMMs): pictures on V100s too, and a setup
