@@ -65,8 +65,8 @@ measured** (card, count, CPU); a number measured on one machine is a starting po
   off arm would run "on") - and a spec whose off arm would not change the engine's default is refused (`SAGUARO_GDN_CHUNK=1`:
   the wmma path *is* the default). The config's model picks the switch list (Qwen4 -> the Qwen4 list, which adds the
   Pascal Q8 rows `SAGUARO_Q8_SM60` / `SAGUARO_MTP_Q8_SM60` and the prompt MMQ path `SAGUARO_MMQ_DIRECT`; otherwise the
-  Flash-Next list); `SWITCHES=` / `--only` still override. `--prefill-pipe` is left to the config (the split's engine
-  arg, not a switch), and `--dry-run` prints the plan - switches, runs, wall time, the cards - without starting a
+  Flash-Next list); `SWITCHES=` or the script's own "only" option still override. `--prefill-pipe` is left to the config (the split's engine
+  arg, not a switch), and the script's dry-run mode prints the plan - switches, runs, wall time, the cards - without starting a
   server or touching a card.
 - This subsection was measured on our 4x Tesla T4, and on a 2x Tesla P40 box (issue #4: Qwen4-35B-A3B Q8_0, layer
   split at 22, 55.0 tok/s with drafting, 656-708 tok/s reading - [BENCHMARKS.md](BENCHMARKS.md)). On other cards treat it
