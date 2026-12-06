@@ -8491,6 +8491,47 @@ def ds4_pack_step(a, d: Path, gguf: bool = False, announce: bool = True, engram:
     return pack
 
 
+# DeepSeek-V4.1-Flash / ERNIE-5.5-Flash on saguaro-ds4: the RAM answer less what the process holds is DS4_COPY_GB (in GB,
+# 1e9) - the hottest CPU-lane experts copied into RAM, the rest read in place from the page cache
+DS4_RAM_HELD_GIB = 2.0                             # (the process beside the copies; the card proof sizes it)
+DS4_RAM_FLOOR_GIB = 8.0
+
+
+def ds4_ram_question(a, vram: float, need_gb: float, ram: float, what: str, old: dict):
+    """"How much RAM can Saguaro use?" for saguaro-ds4 (ram_budget_step): (DS4_COPY_GB to write or None, the menu
+    kept in the config or None, the answer GiB or None). Asked only where --mmap-experts auto would copy every CPU-lane
+    expert (they fit with the engine's 8 GiB room and 8 GiB margin): elsewhere they are read in place already."""
+    spill = max(float(need_gb) - float(vram), 0.0) / 1.073741824
+    if spill <= DS4_RAM_FLOOR_GIB or spill + 16.0 > ram:
+        return None, None, None
+    held = DS4_RAM_HELD_GIB
+    top, floor = held + spill, held + DS4_RAM_FLOOR_GIB
+    speed = lambda g: "every expert the cards do not hold copied into RAM" if g >= top - 0.05 else \
+        f"the {min(100.0, (g - held) / spill * 100):.0f}% most-used experts in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, what, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "DS4_COPY_GB", "held": held, "gb": True}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (round((budget - held) * 1.073741824, 1) if below else None), menu, (budget if below else None)
+
+
+def ds4_ram_env(old_env: dict | None, a) -> dict:
+    """The config before's env with the RAM answer (ds4_ram_question): asked, its DS4_COPY_GB replaces the old one."""
+    env = dict(old_env or {})
+    rb = getattr(a, "ds4_rb", None) or (None, None, None)
+    if rb[1] is not None:
+        env.pop("DS4_COPY_GB", None)
+    if rb[0] is not None:
+        env["DS4_COPY_GB"] = f"{rb[0]:g}"
+    return env
+
+
+def ds4_ram_installer(a) -> dict:
+    rb = getattr(a, "ds4_rb", None) or (None, None, None)
+    return {**({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+            **({"ram_budget_menu": rb[1]} if rb[1] is not None else {})}
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", vision: bool | None = None) -> Path:
     """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way).  A
@@ -8564,7 +8605,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
@@ -8589,7 +8630,7 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {"family": "deepseek", "models_dir": str(models), "quant": DS4, "ds4_quant": quant,
-                        "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+                        "model_dir": str(d), **ds4_ram_installer(a), "written": time.strftime("%Y-%m-%d %H:%M")}
     cal = saved_calibration(cfg, any_context=True)     # --tp and the CPU threads tuned on this PC for this quant before
     if cal is not None and isinstance(cal.get("args"), dict):
         had = [f for f in CAL4.KEYS if f in (old.get("args") or [])[:-1] and   # (the config before's own values win,
@@ -8633,6 +8674,8 @@ def set_up_ds4(a, prev: dict) -> Path | None:
     ctx = choose_context(a, prev_ctx, DS4_CONTEXTS, rec)
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
+    a.ds4_rb = ds4_ram_question(a, vram, ds4_memory_gb(quant), mem_gb()[0], Q.shown("deepseek", quant),
+                                prev if (prev.get("installer") or {}).get("ds4_quant") == quant else {})
     models = models_folder(a, inst)
     d = ds4_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
@@ -8916,7 +8959,7 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         if old.get(k) is not None:
             cfg[k] = old[k]
             kept.append(k)
-    env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
@@ -8940,7 +8983,8 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
         ok("kept from the config before: " + ", ".join(kept))
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {"family": "deepseek", "model": ERNIE, "models_dir": str(models), "quant": ERNIE,
-                        "ds4_quant": quant, "model_dir": str(d), "written": time.strftime("%Y-%m-%d %H:%M")}
+                        "ds4_quant": quant, "model_dir": str(d), **ds4_ram_installer(a),
+                        "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, port)}")
@@ -8967,6 +9011,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else "") +
        (" (the elastic caches take the experts' room as a conversation grows; upstream measured to 128K, past "
         "the model's trained reach the answer is extrapolation - docs/ERNIE55.md)" if ctx > 131072 else ""))
+    a.ds4_rb = ds4_ram_question(a, vram, ERNIE_MEMORY_GB[quant], mem_gb()[0], Q.shown("deepseek", quant),
+                                prev if (prev.get("installer") or {}).get("ds4_quant") == quant else {})
     inst = prev.get("installer") or {}
     models = models_folder(a, inst)
     d = ernie_dir(a, models, prev, quant)

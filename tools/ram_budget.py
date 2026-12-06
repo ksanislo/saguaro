@@ -62,7 +62,8 @@ def label(gib: float, speed: str, rec: bool, top: bool, least: bool) -> str:
 #   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top, or
 #                                             set to "top" where the recipe gives one: QFN's dedicated tier);
 #                                             "gb": True writes it in GB (GLM on a Mac: --expert-gb)
-#   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top)
+#   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top);
+#                                             "gb": True writes it in GB (DeepSeek: DS4_COPY_GB)
 def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False) -> dict:
     """What installer["ram_budget_menu"] keeps: the amounts, their lines (as the setup showed them), the recommended
     one, the top (all of it) and the recipe."""
@@ -112,7 +113,7 @@ def apply_to(cfg: dict, gib: float) -> dict:
         if top:
             env.pop(r["name"], None)
         else:
-            env[r["name"]] = f"{pick - held:g}"
+            env[r["name"]] = f"{(pick - held) * 2 ** 30 / 1e9:.1f}" if r.get("gb") else f"{pick - held:g}"
     else:
         raise ValueError(f"RAM for Saguaro: an unknown recipe {r['kind']!r}")
     if top:
