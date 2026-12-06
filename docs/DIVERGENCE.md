@@ -438,9 +438,9 @@ The Inkling 2 Mini engine (saguaro-ik2), our own port; live since 11-23 as the t
 2. **Pascal (Tesla P40): our own kernels, and the host memory released.** Why: the generic scalar kernels sit at
    45-50 % of the P40's bandwidth and ik2 pinned its whole GGUF. Where: `src/ik2/ik2_pascal.cu` / `.cuh` (the gates
    `expert_layout()`/`env_on()` at :498-534), hooked from `src/ik2/ik2_kernels.cu` and `src/ik2/ik2_main.cu`.
-   Switch and default: `SAGUARO_IK2_PASCAL_EXPERTS`, `_PASCAL_Q8_EXPERTS`, `_PASCAL_Q8`, `_PASCAL_Q8_SPLIT`,
-   `_PASCAL_ATTN` (on for the Pascal arch class, `=0` per path) and `SAGUARO_IK2_RELEASE_HOST` (default on for
-   Pascal); `--chunk auto` is Pascal's default when `--chunk` is not given (8192, else 4096). Gain: decode
+    Switch and default: `SAGUARO_IK2_PASCAL_EXPERTS`, `_PASCAL_Q8_EXPERTS`, `_PASCAL_Q8`, `_PASCAL_Q8_SPLIT`,
+    `_PASCAL_ATTN`, `_PASCAL_BLOCK` (on for the Pascal arch class, `=0` per path) and `SAGUARO_IK2_RELEASE_HOST` (default on for
+    Pascal); `--chunk auto` is Pascal's default when `--chunk` is not given (8192, else 4096). Gain: decode
    36.2 / 32.4 / 28.7 -> 40.1 / 37.3 / 33.5 tok/s (0 / 8K / 30K deep, ECC on), `--chunk auto` reads +19 %
    (8K 384 -> 458), peak RSS 14-17 GB -> 2.2 GB with the same logits (ref/PERF-LEDGER.md:886-888,
    ref/reports/REPORT-ik2-p40-tuning.md:28-34, 62). Run to run bit-equal; KL vs the T4 reference 2.1e-3, the

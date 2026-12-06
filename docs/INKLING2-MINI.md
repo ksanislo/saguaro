@@ -15,7 +15,7 @@ Back to [the models](MODELS.md) and the [README](../README.md). How the engine w
 
 | | |
 | --- | --- |
-| **GPU** | One or two NVIDIA cards of 8 GB or more, Pascal (Tesla P40 / GTX 10, compute capability 6.x: the scalar kernels, no drafting) and newer, V100 / Tesla T4 / RTX 20 and newer on the tensor-core kernels; or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Linux; a Mac with 32 GB or more runs it on its own Metal engine ([METAL.md](METAL.md#inkling)). No Windows engine here. |
+| **GPU** | One or two NVIDIA cards of 8 GB or more, Pascal (Tesla P40 / GTX 10, compute capability 6.x: the scalar kernels, drafting on its exact verify window) and newer, V100 / Tesla T4 / RTX 20 and newer on the tensor-core kernels; or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Linux; a Mac with 32 GB or more runs it on its own Metal engine ([METAL.md](METAL.md#inkling)). No Windows engine here. |
 | **RAM** | The experts the card does not hold, pinned, beside the system: about 6 GiB with one 16 GB card, about 13 GiB with an 8 GB one; RAM and VRAM together about 24 GB (no SSD tier: the setup refuses less). |
 | **Disk** | 18.3 GB: the GGUF (17.6 GB) and the vision tower (0.6 GB); 0.4 GB more for the drafter (its GGUF, from Maya's repo) where drafting runs (one NVIDIA card from V100 / Tesla T4 on, the offload path too where the experts' tier leaves it room; an AMD GPU holding every expert). An NVMe SSD loads it in about ten seconds. |
 
@@ -23,7 +23,7 @@ Back to [the models](MODELS.md) and the [README](../README.md). How the engine w
 | --- | --- | ---: | --- |
 | One 8-16 GB card (one Tesla T4) | `--gpus 1 --chunk 2048`, the seed expert profile (`SAGUARO_IK2_WARM`) | 32K | the offload path: the most-used in VRAM (2,303 of 3,072 on a T4), the rest in pinned RAM, fetched by the GPU |
 | Two 16 GB cards (two Tesla T4s) | `--gpus 2 --chunk 8192` | 131K | the split: all in VRAM across the two cards |
-| One card of 24 GB or more | `--gpus 1 --chunk 2048` (Pascal, a Tesla P40: no `--chunk` - the engine picks 8192 / 4096) | up to 256K (FP16 cache: 128K) | all in VRAM; drafting on (Pascal: off) |
+| One card of 24 GB or more | `--gpus 1 --chunk 2048` (Pascal, a Tesla P40: no `--chunk` - the engine picks 8192 / 4096) | up to 256K (FP16 cache: 128K) | all in VRAM; drafting on (Pascal: on its exact window) |
 | One 16 GB AMD RDNA 3 / 4 GPU (an RX 9070 XT) | `--gpus 1 --chunk 2048`, the seed profile, `SAGUARO_IK2_RESERVE_MB=1024` | 32K | the offload path as on NVIDIA (the one-T4 quant: all in VRAM, `--chunk 1024`; each GGUF has its own config; the Models page refuses a Prompt chunk past 1024 there) |
 | One AMD GPU of 24 GB or more | `--gpus 1 --chunk 1024` | up to 128K | all in VRAM |
 
@@ -31,8 +31,8 @@ The two T4 rows and the RX 9070 XT row were measured here. The others are upstre
 there on RTX 3090s, V100s and a Radeon 8065S, see [INKLING2.md](INKLING2.md) section 8). Drafting (Ken 11-23, measured in logs/saguaro/REPORT-ik2-draft-gain.md; the setup writes `--drafting on`): on with one
 T4 - the UD-Q4_K_XL expert cache with the rounding-level verify window (+8.6 %; answers can differ from drafting off at
 near-ties, KL 5e-5), the one-T4 quant resident with the exact window (+4..+5 %, bit-identical in the measured runs);
-on with every expert on an AMD GPU (+11 %, bit-identical in the measured runs); off on two cards (the engine does not draft on the split yet), on an AMD card's
-offload path (measured slower) and on Pascal. Volta, Ampere and newer: `--drafting auto` (measured once on the PC).
+on with every expert on an AMD GPU (+11 %, bit-identical in the measured runs); off on two cards (the engine does not draft on the split yet) and on an AMD card's
+offload path (measured slower); Pascal drafts on its own exact verify window. Volta, Ampere and newer: `--drafting auto` (measured once on the PC).
 Where the drafter's room does not fit beside the model the setup does not fetch it and the prompt lookup drafts alone.
 Each of the engine's drafting switches stays a `SAGUARO_IK2_*` setting (INKLING2.md).
 
