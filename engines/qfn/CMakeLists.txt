@@ -1899,6 +1899,16 @@ if(SAGUARO_NATIVE_EXPERTS)
     add_executable(dequant_q5_1_test tests/core/dequant_q5_1_test.cpp)
     target_link_libraries(dequant_q5_1_test PRIVATE strata_artifact ggml-base)
     add_test(NAME dequant_q5_1_test COMMAND dequant_q5_1_test)
+    # SAGUARO_DF2_HEAD_Q4's re-quant (include/strata/kernels/df2_head_q4.hpp - the DFlash2 kernel's own arithmetic,
+    # host copy) against ggml's, byte for byte: the Q4_0 quantization of random rows and the Q8_0 / Q6_K de-quant +
+    # re-quant end to end, random and structured blocks.  -ffp-contract=off keeps the reference's x*id + 8.5 as the
+    # two roundings ggml's source has - as ggml's own compiled reference is on this (FMA-less) build host; the test
+    # names an FMA host's contracted ggml reference as the cause if it ever meets one.  No GPU, no model.
+    add_executable(df2_head_q4_test tests/core/df2_head_q4_test.cpp)
+    target_include_directories(df2_head_q4_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_link_libraries(df2_head_q4_test PRIVATE ggml-base)
+    set_source_files_properties(tests/core/df2_head_q4_test.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    add_test(NAME df2_head_q4_test COMMAND df2_head_q4_test)
   endif()
   # the router lookahead's dot on each rung this CPU has (AVX2, the older CPUs' AVX1) against a double reference
   add_executable(router_dot_parity src/kernels/cpu/router_dot_parity.cpp)
