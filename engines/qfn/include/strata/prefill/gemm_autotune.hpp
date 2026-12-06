@@ -27,6 +27,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <string>
@@ -155,6 +156,11 @@ public:
             return false;
         }
         const std::string tmp = path + ".tmp";
+        {   // a fresh install has no var/<model> folder yet
+            std::error_code ec;
+            const auto parent = std::filesystem::path(path).parent_path();
+            if (!parent.empty()) std::filesystem::create_directories(parent, ec);
+        }
         std::FILE* f = std::fopen(tmp.c_str(), "w");
         if (f == nullptr) {
             err = "cannot write " + tmp;
