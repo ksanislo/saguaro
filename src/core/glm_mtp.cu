@@ -26,6 +26,7 @@
 // The NextN cache's entry p pairs h_p with the token at p + 1 (the prompt path writes them so).
 #include "glm_fast_state.hpp"
 #include "maya/core/glm_model.hpp"
+#include "maya/core/glm_verify_commit.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/sampler.hpp"
 #include "maya/platform/env_switch.hpp"
@@ -956,19 +957,15 @@ bool Glm5Model::decode_spec_pipe(maya::kernels::SamplerParams& sp, int64_t max_n
             rows_hx = TL->fast_->win.head_x + sl0 * (size_t) g.n_embd;
         }
         // ---- the kept tokens go out in order
-        bool more = true;
-        int kept = 0;
-        for (; kept < acc; ++kept) {
-            sp.counter += 1;
-            ++produced;
-            more = emit(forced(out[(size_t) kept])) && produced < max_new;
-            if (!more || force_tok_ >= 0) {
-                ++kept;
-                break;
-            }
-        }
-        const int keep = 1 + kept;
-        const int32_t y2 = forced(out[(size_t) keep - 1]);
+        // (upstream #1475: a stop, pause or max_new inside the window commits only the rows up to the last emitted
+        //  token - pos_ == full - 1, so the saved state stays the decoded one - and forced() is not called for an
+        //  unused y2)
+        const auto vc = commit_verify_window_tokens(
+            acc, out.data(), max_new, sp.counter, produced, last_tok_, force_tok_,
+            [this](int32_t s) { return forced(s); }, emit);
+        const bool more = vc.more;
+        const int keep = vc.keep;
+        const int32_t y2 = vc.y2;
         // ---- the commit: the kept rows' recurrent states restored/replayed per part; wait for the crew threads to
         // finish enqueueing their commit work before touching the block part's stream below
         if (!window_commit(keep, err, commit_wait || !more)) { ok = false; break; }

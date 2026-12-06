@@ -408,6 +408,9 @@ class Steps(unittest.TestCase):
         self.assertEqual(cfg["exe"], str(maya.HY4_EXE))
         self.assertEqual(cfg["args"], ["--pack", str(pack), "--max-context", "131072", "--tp", "4", "--chunk", "2048",
                                        "--reserve-gb", "0.5"])
+        slots = Path(cfg["env"].pop("HY4_SLOT_DIR"))       # (kept conversations: this install's own state, A2 item 1)
+        self.assertEqual(slots.parts[-4:], ("var", "models", pack.parent.name, "slots"))
+        self.assertTrue(slots.is_dir())
         self.assertEqual(cfg["env"], {"HY4_HOT": "1", "HY4_VISION_F16": "1", "HY4_Q4X": "0"})      # (no AVX2 here: the 4-bit copies off)
         self.assertEqual((cfg["gpu"], cfg["tokenizer"], cfg["model_name"]),
                          ([0, 1, 2, 3], str(pack / "tokenizer"), "hy4-flash"))

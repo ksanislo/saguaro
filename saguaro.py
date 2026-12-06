@@ -5197,6 +5197,12 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
            (": " + ", ".join(f"{k}={v}" for k, v in cal["settings"].items()) if cal.get("settings") else ""))
         if cal.get("context"):
             ok(f"(tuned at context {cal['context']}: {ME} --calibrate tunes this context too)")
+    if not metal:   # (kept conversations: the engine's slot folder and its keep switch - without it the folder is emptied
+                    #  at every start, src/program/generate.cpp; Metal's ggml path keeps none)
+        env = dict(cfg.get("env") or {})
+        kept_conversations(a, env, pack.parent, None, "SAGUARO_GLM_SLOT_DIR", keep="SAGUARO_GLM_SLOT_KEEP")
+        if env:
+            cfg["env"] = env
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
     ok(f"start script: {write_run_script(cfg_path, port)}")
@@ -5270,6 +5276,18 @@ def keep_args(old: list, new: list, flags: tuple) -> list:
             new += [flag, v]
         kept.append(f"{flag} {v}")
     return kept
+
+
+def drop_flag(args: list, flag: str) -> list:
+    """`args` without every `flag` and the value after it."""
+    out, i = [], 0
+    while i < len(args):
+        if args[i] == flag and i + 1 < len(args):
+            i += 2
+            continue
+        out.append(args[i])
+        i += 1
+    return out
 
 
 def flag_value(args: list, flag: str):
@@ -9279,6 +9297,8 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = merge_env(old.get("env"), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    kept_conversations(a, env, d, old, "SAGUARO_MM3_SLOT_DIR",
+                       note="; under --tp or with DSpark drafting the engine keeps none and says so")
     if env:
         cfg["env"] = env
     if a.host:
@@ -9912,6 +9932,40 @@ def qfn_ram_budget(ram: float) -> int:
 STATE_MOVED = "MOVED.txt"   # (the note left in a model folder's old var/ when an install took its state over)
 
 
+def kept_conversations(a, env: dict, d: Path, old: dict | None, key: str, keep: str | None = None,
+                       note: str = "") -> None:
+    """The engine's saved-conversation folder in its config's env (A2 item 1: a restart keeps every engine's
+    conversations on a stock install): <install>/var/models/<model>/slots, this install's own state as QFN's sessions
+    (install_state), in `key`; `keep` (an engine that also needs its keep switch, GLM's SAGUARO_GLM_SLOT_KEEP) set to 1.
+    A folder the config before or --env names wins; the model folder's shared var/slots of setups before becomes this
+    install's own.  --session-saves off (the QFN setup's issue #6 switch): no folder written and `keep` 0 - nothing
+    saved, a restart reads every conversation again; on: `keep` back to 1."""
+    mode = getattr(a, "session_saves", None)
+    mine = str(install_state(d, old) / "slots")
+    if env.get(key) == str(Path(d) / "var" / "slots"):   # (the shared folder of setups before: this install's own now)
+        env.pop(key)
+    if mode == "off":
+        if env.get(key) == mine:
+            env.pop(key)
+        if keep:
+            env[keep] = "0"
+        ok(f"kept conversations: off (--session-saves off) - {key} not written, a restart reads every conversation "
+           "again from its prompt")
+        return
+    slots = Path(env.get(key) or mine)
+    try:
+        slots.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        warn(f"{slots}: {e} - conversations are not kept across a restart")
+        return
+    env.setdefault(key, str(slots))
+    if keep:
+        if mode == "on":
+            env[keep] = "1"
+        env.setdefault(keep, "1")
+    ok(f"kept conversations: {slots} ({key}{note})")
+
+
 def install_state(model_dir: Path, old: dict | None = None) -> Path:
     """This install's state for a model (sessions, kept slots, the learned expert profile): <install>/var/models/<name>.
     The model folder is shared by every install on one --models-dir (production and its beta), its state is not.  The
@@ -10198,6 +10252,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     args += ["--max-context", str(ctx), "--kv", "int8", "--kv-resident", str(min(ctx, lay["kv_resident"])),
              "--vram-reserve-mib", str(reserve), "--session-dir", str(var / "sessions")]   # (kv_resident: 32768
                                                                                          #  comfortable, 4096 scaled down)
+    args += ["--session-dir-gib", "auto"]              # (the folder's cap: the disk decides, under its 16 GB floor -
+                                                       #  the engine's own 64 GiB is ~4 conversations at 1M)
     ok(f"VRAM kept free on each GPU: {reserve} MiB " +
        ("(--vram-reserve-mib)" if getattr(a, "vram_reserve_mib", None) is not None else
         f"({gpu_reserve_why(pc['gpus'])}; --vram-reserve-mib changes it)"))
@@ -10249,8 +10305,8 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if vision is not None:                             # (pictures: GENI requests, each image's rows at its pad tokens)
         args.append("--vision")
     saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
-    if saves == "off":
-        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
+        args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
@@ -10860,6 +10916,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     args += ["--prefill", "auto", "--max-context", str(ctx), "--kv", "int8",
              "--kv-resident", str(min(ctx, Q4F.KV_RESIDENT)), "--vram-reserve-mib", str(reserve),
              "--session-dir", str(var / "sessions")] + list(QF.GENERIC_ARGS)
+    args += ["--session-dir-gib", "auto"]              # (the folder's cap: the disk decides, under its 16 GB floor)
     if t4:
         args += QF.QUANT_ARGS.get(q, [])
     workers = QF.pool_workers(cpu)
@@ -10869,8 +10926,8 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if profile is not None:
         args += ["--expert-profile", str(profile), "--expert-profile-save", str(profile)]
     saves = session_saves_mode(a, old)                 # (--session-saves on|evict|off: issue #6, the QFN engine's)
-    if saves == "off":
-        args += ["--session-dir-gib", "0"]             # (the engine: the folder is not opened, nothing is written)
+    if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
+        args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
@@ -11812,6 +11869,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
+    kept_conversations(a, env, d, old, "HY4_SLOT_DIR")
     if env:
         cfg["env"] = env
     if a.host:
@@ -12394,6 +12452,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     for k in IK2F.LAYOUT_ENV - set(lay_env):          # (another layout's settings are not kept: a big card, two cards)
         env.pop(k, None)
     env = merge_env(env, parse_env(a.env))             # (the user's own --env wins; KEY= drops a key)
+    kept_conversations(a, env, d, old, "SAGUARO_IK2_SLOT_DIR")
     if env:
         cfg["env"] = env
     if a.host:

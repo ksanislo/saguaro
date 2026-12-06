@@ -1149,6 +1149,13 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
     target_include_directories(dequant_wide_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(dequant_wide_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
     add_test(NAME dequant_wide_parity COMMAND dequant_wide_parity)
+    # SAGUARO_Q8_SM60's one copy: a dense Q8_0 matrix kept only as packed planes, bitwise the two-copy layout's GEMVs
+    # (1-8 columns) and prompt dequants, and the CPU's values (GPU, synthetic, no model)
+    add_executable(q8_one_copy_parity src/kernels/q8_one_copy_parity.cpp)
+    target_include_directories(q8_one_copy_parity PRIVATE ${_strata_gpu_include_directories})
+    target_link_libraries(q8_one_copy_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    add_test(NAME q8_one_copy_parity COMMAND q8_one_copy_parity)
+    set_tests_properties(q8_one_copy_parity PROPERTIES SKIP_RETURN_CODE 77)
   endif()
   # programmatic dependent launch (pdl.hpp) in a captured verify-shaped chain: bitwise vs ordinary launches over
   # replays with poisoned buffers, and only kernel-to-kernel programmatic edges (GPU, synthetic, no model; the edges

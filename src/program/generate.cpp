@@ -17,6 +17,8 @@
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/env_report.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/exit_save.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
@@ -35,6 +37,7 @@
 #define NOMINMAX   // gguf_reader.hpp includes windows.h
 #endif
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/program/restore.hpp"   // (a saved conversation's disk read off the serve thread)
 #if defined(_WIN32)
 #include <functional>
 #include <windows.h>
@@ -1392,8 +1395,9 @@ static int glm_pack_generate(const Options& o) {
     // that conversation aside in a file (Glm5Model::slot_save: its snapshot and DSA caches), then takes back the slot
     // it does continue (slot_load) - chats, and an agent's side requests, that interleave no longer re-read each
     // other's prompts.  SAGUARO_GLM_SLOTS=<n> files (default 4, 0 off), for conversations of SAGUARO_GLM_SLOT_MIN tokens
-    // or more (1024), in SAGUARO_GLM_SLOT_DIR (default <pack>/slots, emptied at start), at most SAGUARO_GLM_SLOT_GB on
-    // disk (16) and never below 8 GB free.  A conversation with pictures is set aside too: its slot keeps img_hash() of
+    // or more (1024), in SAGUARO_GLM_SLOT_DIR (default <pack>/slots, emptied at start), the folder's real use at most
+    // SAGUARO_GLM_SLOT_GB (16; auto: the disk decides) held under the disk's 16 GB floor, room made before each write
+    // (session_cap.hpp).  A conversation with pictures is set aside too: its slot keeps img_hash() of
     // them and is taken back only by a prompt with the same pictures at the same places.  Or the slots
     // live in RAM and nothing reaches the disk: SAGUARO_GLM_SLOT_RAM_GB (0, off) caps their bytes there - the states
     // are host buffers that die with the run, so SLOT_DIR, SLOT_GB (1) and the disk-space guard do not apply.
@@ -1416,12 +1420,22 @@ static int glm_pack_generate(const Options& o) {
     std::vector<Slot> slots;
     uint64_t slot_clock = 0, slot_seq = 0;
     bool snap_in_slot = false;   // the model's snapshot is one of the slots, unchanged since
+    // ---- saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+    // ported): a request waits for its own read, the others go on; the copy into the model stays on this thread.
+    // The reader first waits for the slot's background save (SAGUARO_GLM_SLOT_FAST), as slot_load(path) did.
+    maya::restore::Restores restores;
+    restores.pool.set_reader([](const std::string& path, std::vector<uint8_t>& out, std::string& err) {
+        maya::core::Glm5Model::slot_wait(path);
+        return maya::restore::read_file(path, out, err);
+    });
     const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
     int slot_max = model.fast() && getenv("SAGUARO_GLM_NO_REUSE") == nullptr ? (int) env_num("SAGUARO_GLM_SLOTS", 4) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_GLM_SLOT_MIN", 1024));
-    const uint64_t slot_budget = (uint64_t) (env_num("SAGUARO_GLM_SLOT_GB", 16) * 1073741824.0);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(getenv("SAGUARO_GLM_SLOT_GB"), 16);
+    maya::session_cap::Folder slot_folder;   // (the disk slots' folder and its cap: set with slot_dir below)
+    maya::session_cap::Rate slot_rate;       // (bytes a token of the last slot: the room made before the next one)
     // slots in RAM: the conversation's state is parked in a host buffer instead of a file.  The cap moves to RAM too
-    // (slot_cap below); the states die with the run, so SLOT_KEEP, SLOT_DAYS, SLOT_DIR and the 8 GB-free disk guard
+    // (slot_cap below); the states die with the run, so SLOT_KEEP, SLOT_DAYS, SLOT_DIR and the folder's cap
     // are theirs no longer.  Nothing on the disk is touched: in RAM mode the slots folder is neither used nor wiped.
     const bool slot_ram = env_num("SAGUARO_GLM_SLOT_RAM_GB", 0) > 0;
     const uint64_t slot_cap =
@@ -1559,6 +1573,16 @@ static int glm_pack_generate(const Options& o) {
                                                  : std::filesystem::path(o.glm_pack) / "slots";
         std::error_code ec;
         std::filesystem::create_directories(slot_dir, ec);
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = slot_dir.string();
+            fo.max_bytes = slot_budget;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_GLM_SLOT_GB";
+            fo.log = [&](const std::string& m) { note(m); };
+            slot_folder = maya::session_cap::Folder(fo);
+        }
+        if (slot_folder.off()) slot_max = 0;   // (SAGUARO_GLM_SLOT_GB=0: nothing is written)
         struct Found { std::string bin; std::vector<int32_t> toks; uint64_t bytes; fs::file_time_type t; uint64_t img; };
         std::vector<Found> found;
         size_t refused = 0, tower_refused = 0;
@@ -1632,6 +1656,7 @@ static int glm_pack_generate(const Options& o) {
             maya::core::Glm5Model::slot_cancel(slots[i].path);   // (a background write still under way: dropped)
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
+            restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
     };
@@ -1645,12 +1670,79 @@ static int glm_pack_generate(const Options& o) {
                     slot_drop(i);
                 }
     };
-    const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep`
+    // (the landed reads, each serve pass: bytes kept by their file slot's path, a failed read's slot dropped)
+    const auto reap_restores = [&] {
+        const auto file_slot = [&](const std::string& path) {
+            for (size_t i = 0; i < slots.size(); ++i)
+                if (!slots[i].data && slots[i].path == path) return i;
+            return SIZE_MAX;
+        };
+        restores.land([&](const std::string& path) { return file_slot(path) != SIZE_MAX; },
+                      [&](const std::string& path) { slot_drop(file_slot(path)); },
+                      [&](const std::string& msg) { note(msg); });
+    };
+    // A file slot into the model from the worker's bytes (the RAM overload).  That overload is exact-split only, so
+    // a slot saved under another layer split falls back to the file overload's ANY_SPLIT remap (re-read here).
+    const auto slot_load_file = [&](const std::string& path, int64_t len, std::string& e) -> bool {
+        std::vector<uint8_t> bytes;
+        if (!restores.take(path, bytes, e)) return false;
+        if (model.slot_load(bytes, len, e)) return true;
+        return model.slot_load(path, len, e);
+    };
+    // (--parallel: the file slot slot_take would take back for this prompt, when its bytes are not landed yet -
+    //  gen_admit posts its read and defers the request; empty: nothing to wait for)
+    const auto restore_defer_bin = [&](const std::vector<int32_t>& prompt) -> std::string {
+        if (slot_max <= 0) return {};
+        size_t best = SIZE_MAX, len = 0;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            const auto& t = slots[i].tokens;
+            if (t.size() > len && t.size() < prompt.size() && std::equal(t.begin(), t.end(), prompt.begin()) &&
+                img_hash(t.size()) == slots[i].img) {
+                best = i;
+                len = t.size();
+            }
+        }
+        if (best == SIZE_MAX || slots[best].data || slots[best].path.empty()) return {};
+        if (restores.landed(slots[best].path)) return {};
+        return slots[best].path;
+    };
+    // (A2: the engine's end saves every context's conversation; those saves must not evict each other through the
+    //  slot count / size cap - a slot used after slot_exit_clock is one of them and never the LRU victim)
+    uint64_t slot_exit_clock = UINT64_MAX;
+    const auto slot_lru = [&](size_t keep) {   // the least recently used slot other than `keep` (SIZE_MAX: none)
         size_t lru = SIZE_MAX;
         for (size_t i = 0; i < slots.size(); ++i)
-            if (i != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used)) lru = i;
+            if (i != keep && slots[i].used <= slot_exit_clock && (lru == SIZE_MAX || slots[i].used < slots[lru].used))
+                lru = i;
         return lru;
     };
+    // room for `need` bytes in the disk slots' folder (session_cap.hpp: its real use under SAGUARO_GLM_SLOT_GB and the
+    // disk's floor): the least recently used go first (a system prompt's too - #179's rule is LRU only), never `keep`;
+    // false (+ why): it does not fit and nothing went
+    const auto slot_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+        std::vector<size_t> at;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].data) continue;   // (a RAM slot: no file)
+            at.push_back(i);
+            files.push_back({slots[i].path, meta_of(slots[i].path)});
+            rec.push_back(slots[i].used);
+            // (in use too: a file whose read is in flight or landed - restore.hpp's reader holds it - and an exit save
+            //  of this end, which another exit save never evicts, A2)
+            busy.push_back(slots[i].path == keep || slots[i].used > slot_exit_clock ||
+                           restores.in_flight(slots[i].path) || restores.landed(slots[i].path));
+        }
+        const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+        if (!plan.fits) {
+            if (why != nullptr) *why = plan.why;
+            return false;
+        }
+        maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        return true;
+    };
+    if (slot_max > 0 && !slot_ram) (void) slot_room(0, "", nullptr);   // (kept slots over the cap: the oldest go)
     // the conversation in the model (its snapshot, snap_tokens) into a slot.  `detaches`: the caller releases this
     // context right after (seq_release) or the engine is shutting down, so the slot is the conversation's only copy -
     // only then does the pinned host copy go back with the park (P125g).  Every park the conversation continues from
@@ -1668,7 +1760,11 @@ static int glm_pack_generate(const Options& o) {
                 slots[i].tokens.size() <= snap_tokens.size() &&
                 std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                 slot_drop(i);
-        while (!slots.empty() && slots.size() >= (size_t) slot_max) slot_drop(slot_lru(SIZE_MAX));
+        while (!slots.empty() && slots.size() >= (size_t) slot_max) {
+            const size_t i = slot_lru(SIZE_MAX);
+            if (i == SIZE_MAX) break;   // (only this shutdown's saves left)
+            slot_drop(i);
+        }
         if (slot_ram) {   // the conversation is parked in a host buffer; nothing touches the disk
             const auto t0 = std::chrono::steady_clock::now();
             std::string e;
@@ -1691,6 +1787,7 @@ static int glm_pack_generate(const Options& o) {
             size_t evicted = 0;
             while (slots.size() > 1 && total > slot_cap) {
                 const size_t i = slot_lru(slots.size() - 1);
+                if (i == SIZE_MAX) break;
                 total -= slots[i].bytes;
                 slot_drop(i);
                 ++evicted;
@@ -1704,11 +1801,12 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         std::error_code ec;
-        const auto space = std::filesystem::space(slot_dir, ec);
-        if (!ec && space.available < (uint64_t) 8 << 30) {
-            std::fprintf(stderr, "glm slots: under 8 GB free in %s - the conversation is not set aside\n",
-                         slot_dir.string().c_str());
-            return;
+        {   // room before the write: its size as the last slot's bytes a token (none written yet: the trim after it)
+            std::string why;
+            if (!slot_room(slot_rate.guess(snap_tokens.size()), "", &why)) {
+                note("the conversation is not set aside - " + why);
+                return;
+            }
         }
         const auto t0 = std::chrono::steady_clock::now();
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1723,11 +1821,16 @@ static int glm_pack_generate(const Options& o) {
             const std::string mp = meta_of(path);
             const std::vector<int32_t> toks = snap_tokens;
             const uint64_t img = snap_img_hash;
-            bytes = model.slot_save_bg(path + ".tmp", path, [&meta_write, mp, toks, img](uint64_t b) {
+            const auto w0 = std::chrono::steady_clock::now();   // (the write's rate, the exit's estimate: when whole)
+            bytes = model.slot_save_bg(path + ".tmp", path, [&meta_write, mp, toks, img, w0](uint64_t b) {
+                maya::exit_save::rate().note(
+                    b, std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count());
                 return meta_write(mp, toks, b, img);
             }, e);
         } else {
+            const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
             bytes = model.slot_save(path + ".tmp", e);
+            timed.done(bytes);
         }
         if (bytes == 0 || (!bg && ((std::filesystem::rename(path + ".tmp", path, ec), ec) ||
                                    !meta_write(meta_of(path), snap_tokens, bytes, snap_img_hash)))) {
@@ -1739,18 +1842,31 @@ static int glm_pack_generate(const Options& o) {
         }
         slots.push_back({snap_tokens, path, bytes, ++slot_clock});
         slots.back().img = snap_img_hash;
+        slot_rate.learn(bytes, snap_tokens.size());
+        // the folder under its cap with this slot in it: a background write's bytes are not on disk yet (room made
+        // for them), a written one's are; one the cap cannot hold even alone goes again (its write cancelled)
+        size_t evicted = slots.size();
+        {
+            std::string why;
+            // (a background write's .tmp is already counted by the folder for what it holds so far: only the rest)
+            uint64_t rest = 0;
+            if (bg) {
+                std::error_code tc;
+                const uintmax_t on_disk = std::filesystem::file_size(path + ".tmp", tc);
+                rest = tc || on_disk >= bytes ? (tc ? bytes : 0) : bytes - (uint64_t) on_disk;
+            }
+            if (!slot_room(rest, path, &why)) {
+                slot_drop(slots.size() - 1);
+                note("the conversation is not set aside - " + why);
+                return;
+            }
+        }
+        evicted -= slots.size();
         snap_in_slot = true;
         if (detaches)   // P125g: parked AND given up on disk too - the granules go back only with a detaching park
             model.kv_pinned_release();
         uint64_t total = 0;
         for (const auto& s : slots) total += s.bytes;
-        size_t evicted = 0;
-        while (slots.size() > 1 && total > slot_cap) {
-            const size_t i = slot_lru(slots.size() - 1);
-            total -= slots[i].bytes;
-            slot_drop(i);
-            ++evicted;
-        }
         char m[256];
         std::snprintf(m, sizeof m, "saved a %zu-token conversation%s (%s in %.1f s); %zu kept, %s%s",
                       snap_tokens.size(), why, gb(bytes).c_str(),
@@ -1780,7 +1896,7 @@ static int glm_pack_generate(const Options& o) {
         std::string e;
         const bool back = slots[best].data
                               ? model.slot_load(*slots[best].data, (int64_t) len, e)
-                              : model.slot_load(slots[best].path, (int64_t) len, e);
+                              : slot_load_file(slots[best].path, (int64_t) len, e);
         if (!back) {
             note("taking a conversation back failed (" + e + ") - trying the next slot or checkpoint");
             slot_load_failed = true;
@@ -1824,8 +1940,9 @@ static int glm_pack_generate(const Options& o) {
     // tokens - only where at least 512 fresh tokens lie before.  A prompt that leaves the conversation before the
     // snapshot's position - an edited or replaced last message, another chat with the same system prompt and tools, a
     // client that rewrote an older turn - restores the longest checkpoint it starts with and reads only the rest,
-    // where it read everything from token 0.  Text prompts only; SAGUARO_GLM_NO_REUSE turns it off with the rest of the
-    // reuse.  SEVERAL CONVERSATIONS AT ONCE (SAGUARO_GLM_SEQS > 1) keep them only with SAGUARO_GLM_MULTI_CKPTS=1 (#711):
+    // where it read everything from token 0.  A checkpoint of a conversation with pictures is matched only by a prompt
+    // with the same pictures at the same places (its img hash, the snapshot's rule; upstream #1334); SAGUARO_GLM_NO_REUSE
+    // turns it off with the rest of the reuse.  SEVERAL CONVERSATIONS AT ONCE (SAGUARO_GLM_SEQS > 1) keep them only with SAGUARO_GLM_MULTI_CKPTS=1 (#711):
     // each context then has checkpoints of its own conversation.  The model's checkpoint slots are host buffers that
     // take whichever sequence is bound when one is written, and a checkpoint is good only for the sequence whose DSA
     // rows it stood on, so context c owns the slots [c * ckpt_max, (c + 1) * ckpt_max): its list goes in and out with
@@ -1835,6 +1952,8 @@ static int glm_pack_generate(const Options& o) {
     struct Ckpt {
         std::vector<int32_t> tokens;   // the conversation's first tokens the checkpoint holds the state after (empty: free)
         uint64_t used = 0;
+        uint64_t img = kNoImages;      // img_hash() of the pictures inside the checkpointed prefix: good only for the same
+                                       // pictures at the same places - the snapshot's rule (#1334)
     };
     std::vector<Ckpt> ckpts;   // the bound context's (several conversations: each context's in turn, see bind_ctx)
     uint64_t ckpt_clock = 0;
@@ -1869,7 +1988,7 @@ static int glm_pack_generate(const Options& o) {
     const auto ckpt_marks = [&](const std::vector<int32_t>& prompt, size_t from, size_t end) {
         constexpr int32_t kUserTok = 154827, kObsTok = 154829;   // <|user|>, <|observation|>
         std::vector<size_t> at;
-        if (ckpt_max <= 0 || !cur_img_pos.empty() || end <= from + 512) return at;
+        if (ckpt_max <= 0 || end <= from + 512) return at;
         size_t first = 0, last = 0;
         for (size_t i = 1; i < end; ++i)
             if (prompt[i] == kUserTok || prompt[i] == kObsTok) {
@@ -1961,6 +2080,7 @@ static int glm_pack_generate(const Options& o) {
             return;
         }
         ckpts[c].tokens.assign(prompt.begin(), prompt.begin() + (long) p);
+        ckpts[c].img = img_hash(p);   // (#1334: the state is good only for these pictures at these places)
         ckpts[c].used = ++ckpt_clock;
     };
     // A route that found a non-finite score (or an expert id out of range) means a NaN or an infinity in the state the
@@ -2045,11 +2165,11 @@ static int glm_pack_generate(const Options& o) {
                              img_hash(snap_tokens.size()) == snap_img_hash && getenv("SAGUARO_GLM_NO_REUSE") == nullptr;
         // the longest checkpoint this prompt starts with (it holds less than the snapshot when both match)
         int ck = -1;
-        if (ckpt_max > 0 && cur_img_pos.empty())
+        if (ckpt_max > 0)
             for (int c = 0; c < (int) ckpts.size(); ++c) {
                 const auto& t = ckpts[(size_t) c].tokens;
                 if (!t.empty() && t.size() < prompt.size() && (ck < 0 || t.size() > ckpts[(size_t) ck].tokens.size()) &&
-                    std::equal(t.begin(), t.end(), prompt.begin()))
+                    std::equal(t.begin(), t.end(), prompt.begin()) && ckpts[(size_t) c].img == img_hash(t.size()))
                     ck = c;
             }
         const size_t ck_len = ck >= 0 ? ckpts[(size_t) ck].tokens.size() : 0;
@@ -2121,16 +2241,17 @@ static int glm_pack_generate(const Options& o) {
         // while this prompt runs, so it costs the prompt nothing.  SAGUARO_GLM_CKPT_TURN=0: off.  After the slot
         // restore and ckpt_drop_past: a conversation just taken back from a slot gets it too (before, the restore
         // dropped the checkpoint kept here, and an edited turn after A -> B -> A read all of A again: #400)
-        if (reuse > 0 && !from_ckpt && reuse == snap_tokens.size() && reuse >= 512 && ckpt_max > 0 &&
-            cur_img_pos.empty()) {
+        if (reuse > 0 && !from_ckpt && reuse == snap_tokens.size() && reuse >= 512 && ckpt_max > 0) {
             static const bool turn_on = [] { const char* v = getenv("SAGUARO_GLM_CKPT_TURN"); return !v || atoi(v) != 0; }();
             constexpr int32_t kUserTok = 154827, kObsTok = 154829;   // <|user|>, <|observation|>
             size_t last = 0;
             for (size_t i = prompt.size() - 1; i-- > reuse;)
                 if (prompt[i] == kUserTok || prompt[i] == kObsTok) { last = i; break; }
             bool have = false;
+            const uint64_t want_img = img_hash(reuse);
             for (const auto& c : ckpts)
-                have = have || (c.tokens.size() == reuse && std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()));
+                have = have || (c.tokens.size() == reuse && c.img == want_img &&
+                                std::equal(c.tokens.begin(), c.tokens.end(), prompt.begin()));
             if (turn_on && last >= reuse && last < reuse + 512 && !have) ckpt_keep(prompt, reuse, true);
         }
         return reuse;
@@ -2346,12 +2467,12 @@ static int glm_pack_generate(const Options& o) {
                     ckpt_drop_past(kept);
                     std::fprintf(stderr, "glm slots: a cancelled prompt keeps the %zu tokens it read (%zu new)\n", kept,
                                  kept - reuse);
-                } else if (keep_cancelled && !as_is && ckpt_max > 0 && cur_img_pos.empty()) {
+                } else if (keep_cancelled && !as_is && ckpt_max > 0) {
                     int best = -1;
                     for (int c = 0; c < (int) ckpts.size(); ++c) {
                         const auto& t = ckpts[(size_t) c].tokens;
                         if (!t.empty() && t.size() <= at && (best < 0 || t.size() > ckpts[(size_t) best].tokens.size()) &&
-                            std::equal(t.begin(), t.end(), prompt.begin()))
+                            std::equal(t.begin(), t.end(), prompt.begin()) && ckpts[(size_t) c].img == img_hash(t.size()))
                             best = c;
                     }
                     std::string ce;
@@ -2967,6 +3088,7 @@ static int glm_pack_generate(const Options& o) {
         int64_t gt = 0;
         double msw = -1.0;   // its miss bar and live Turbo, for the context it gets (PLAN-turbo-live)
         int msf = -1, tdrop = 0, tskip = 0;
+        std::string restore_bin;   // (the file whose read this request waits for; empty: none)
     };
     std::deque<Pending> pending;
     // the room a context must leave for the answer (at most what the request asked for): a long prompt goes to a
@@ -3794,7 +3916,7 @@ static int glm_pack_generate(const Options& o) {
                                const maya::kernels::SamplerParams& rq) {
         if (reader) {   // one prompt read at a time: this one waits for it
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip, {}});
             return;
         }
         if (!multi_drain() || !resolve_ready()) {
@@ -3831,6 +3953,16 @@ static int glm_pack_generate(const Options& o) {
             g->lp.reset(g->sp.lp = maya::kernels::lp_sink_get(g->sp.lp_k, le));
             if (g->sp.lp == nullptr) std::fprintf(stderr, "glm multi: request %d: %s\n", rid, le.c_str());
         }
+        // (its kept conversation's file not read yet: the read posted, the request waits in `pending` while the
+        //  others run; admit_pending takes it again once the read has landed.  Speculative - a context snapshot
+        //  covering more may win in the end, then the bytes wait for whoever takes that file.)
+        const std::string rbin = restore_defer_bin(g->prompt);
+        if (!rbin.empty()) {
+            restores.want(rbin);
+            pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
+                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip, rbin});
+            return;
+        }
         // the context: an idle one that holds the prompt and the room after it, and whose snapshot - or one of its
         // conversation checkpoints (SAGUARO_GLM_MULTI_CKPTS: an edited last message, a cancelled answer sent again
         // without it, an older turn rewritten) - this prompt extends (the longest), else the least recently used of
@@ -3847,11 +3979,11 @@ static int glm_pack_generate(const Options& o) {
             if (!st.empty() && st.size() < g->prompt.size() && std::equal(st.begin(), st.end(), g->prompt.begin()) &&
                 img_hash(st.size()) == hh)
                 len = st.size();
-            if (ckpt_max > 0 && cur_img_pos.empty()) {   // (checkpoints are kept of text prompts only)
-                const std::vector<Ckpt>& cl = c == cur_ctx ? ckpts : ctxs[(size_t) c].ckpts;
+            if (ckpt_max > 0) {   // (#1334: a checkpoint of a conversation with pictures matches the same pictures in
+                const std::vector<Ckpt>& cl = c == cur_ctx ? ckpts : ctxs[(size_t) c].ckpts;   // the same places)
                 for (const Ckpt& k : cl)
                     if (k.tokens.size() > len && k.tokens.size() < g->prompt.size() &&
-                        std::equal(k.tokens.begin(), k.tokens.end(), g->prompt.begin()))
+                        std::equal(k.tokens.begin(), k.tokens.end(), g->prompt.begin()) && img_hash(k.tokens.size()) == k.img)
                         len = k.tokens.size();
             }
             if (len > blen) {
@@ -3873,7 +4005,7 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, req_gt, req_msw, req_msf, req_tdrop, req_tskip, {}});
             std::fprintf(stderr, "glm multi: request %d waits for a context that holds %lld tokens\n", rid,
                          (long long) want);
             return;
@@ -3885,7 +4017,7 @@ static int glm_pack_generate(const Options& o) {
                 return;
             }
             pending.push_back({rid, ids, max_new, rq, req_think_budget, req_think_end, cur_img_pos, cur_img_rows,
-                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip});
+                               req_bias, 0, req_msw, req_msf, req_tdrop, req_tskip, {}});
             std::fprintf(stderr, "glm multi: request %d waits for context memory (%lld tokens)\n", rid, (long long) want);
             return;
         }
@@ -4067,6 +4199,11 @@ static int glm_pack_generate(const Options& o) {
             if (stopped) {
                 std::printf("DONE %d 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", w.rid, w.ids.size());
                 pending.erase(pending.begin() + (long) i);
+                continue;
+            }
+            // (still waiting for its conversation's read: skipped, not re-parsed; a STOP for it is taken above)
+            if (!w.restore_bin.empty() && restores.in_flight(w.restore_bin)) {
+                ++i;
                 continue;
             }
             const int64_t want = (int64_t) w.ids.size() + std::min<int64_t>(w.max_new, multi_room) + 8;
@@ -5155,7 +5292,14 @@ static int glm_pack_generate(const Options& o) {
     };
     std::string line;
     bool trimmed = true;
+    // (a pending request still waits for its conversation's read)
+    const auto restore_wait_pending = [&]() {
+        for (const Pending& w : pending)
+            if (!w.restore_bin.empty() && restores.in_flight(w.restore_bin)) return true;
+        return false;
+    };
     for (;;) {
+        reap_restores();
         if (multi && !pending.empty()) admit_pending();
         if (multi && !gens.empty()) trimmed = false;
         else if (multi && !trimmed && model.elastic() && !in_lines_ready()) {
@@ -5171,6 +5315,10 @@ static int glm_pack_generate(const Options& o) {
                 multi_step();
                 continue;
             }
+        } else if (multi && restore_wait_pending() && !in_lines_ready() && !quit_req.load() && !in_eof) {
+            // (only reads to wait for: the next landing, re-polling the input every 25 ms)
+            restores.pool.wait_any(25);
+            continue;
         } else if (!next_line(line)) {
             break;
         }
@@ -5505,14 +5653,47 @@ static int glm_pack_generate(const Options& o) {
                 gen_finish(*gp);
             }
         gen_sweep();
-        if (slot_keep && !slot_ram)
+        if (slot_keep && !slot_ram && slot_max > 0) {
+            // (A2 item 2: the exit's estimate said to the server, which waits that long instead of its fixed 50 s;
+            //  past it no context's save starts.  This shutdown's saves are kept whole: they do not evict each other)
+            std::vector<int> todo;
+            uint64_t est = 0;
             for (int c = 0; c < (int) ctxs.size(); ++c) {
-                bind_ctx(c);
-                slot_put(" on shutdown", true);   // the engine ends: every parked copy can go back
+                const std::vector<int32_t>& t = c == cur_ctx ? snap_tokens : ctxs[(size_t) c].snap_tokens;
+                const bool in_slot = c == cur_ctx ? snap_in_slot : ctxs[(size_t) c].snap_in_slot;
+                if (in_slot || t.size() < slot_min) continue;
+                todo.push_back(c);
+                est += (uint64_t) t.size() * model.kv_bytes_token() + (256ull << 20);
             }
+            if (!todo.empty()) {
+                maya::exit_save::Exit ex("glm slots", est, todo.size(), o.serve ? stdout : nullptr);
+                slot_exit_clock = slot_clock;
+                slot_max = std::max(slot_max, (int) (slots.size() + todo.size()));
+                size_t n = 0;
+                for (int c : todo) {
+                    if (!ex.time_left()) {
+                        ex.skipped();
+                        continue;
+                    }
+                    bind_ctx(c);
+                    slot_put(" on shutdown", true);   // the engine ends: every parked copy can go back
+                    ++n;
+                }
+                maya::core::Glm5Model::slot_flush();   // (SLOT_FAST: the background writes on disk before the estimate's end)
+                ex.finish(n);
+            }
+        }
+        save_profile("quit");   // #477 (the multi exit returned before it: A2)
+        maya::core::Glm5Model::set_routing_dump("", err);
         return 0;
     }
-    if (slot_keep && !slot_ram) slot_put(" on shutdown", true);   // the engine ends: the parked copy can go back
+    if (slot_keep && !slot_ram && slot_max > 0 && !snap_in_slot && snap_tokens.size() >= slot_min) {
+        maya::exit_save::Exit ex("glm slots", (uint64_t) snap_tokens.size() * model.kv_bytes_token() + (256ull << 20), 1,
+                                 o.serve ? stdout : nullptr);
+        slot_put(" on shutdown", true);   // the engine ends: the parked copy can go back
+        maya::core::Glm5Model::slot_flush();
+        ex.finish(1);
+    }
     save_profile("quit");   // #477
     maya::core::Glm5Model::set_routing_dump("", err);   // --dump-routing: the trace closed whole
     return 0;

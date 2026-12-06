@@ -27,6 +27,7 @@
 #include "mm3_kernels.cuh"
 #include "mm3_os.hpp"
 #include "mm3_vision.hpp"
+#include "maya/program/prompt_chunks.hpp"
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
@@ -2022,9 +2023,11 @@ struct TpEngine::Impl {
                 err = "token id " + std::to_string(ids[t]) + " outside the vocabulary";
                 return false;
             }
-        // the chunks: of `chunk` tokens, the last holding every wanted row
+        // the chunks: equal ones of at most `chunk` tokens (PF1, a light tail kept: maya/program/prompt_chunks.hpp), the
+        // last holding every wanted row
         std::vector<PChunk> cks;
-        for (int a = 0; a < n; a += chunk) cks.push_back({a, std::min(chunk, n - a), 0});
+        const int w = (int) std::max<int64_t>(1, maya::program::even_chunk(n, chunk));
+        for (int a = 0; a < n; a += w) cks.push_back({a, std::min(w, n - a), 0});
         if (r1 > r0) {
             if (r1 - r0 > kWin) {
                 err = "tp: more than " + std::to_string(kWin) + " rows of logits from a prompt";

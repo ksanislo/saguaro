@@ -41,6 +41,8 @@
 #include "maya/core/vram_mark.hpp"
 #include "maya/platform/idle_gate.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/restore.hpp"
+#include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
 #include "maya/spec/draft_policy.hpp"
 #include "maya/spec/suffix_drafter.hpp"
@@ -973,8 +975,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // reads on from them.  SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  SAGUARO_DS4_SLOT_GB
-    // (16) caps the folder's .bin files: at start, and after every write, the folder's least recently used conversation
-    // is removed while they are over it (never the one just written, so a conversation bigger than the cap stays).
+    // (16; auto: the disk decides) caps the folder's real use (every file, session_cap.hpp), held under the disk's
+    // 16 GB floor: at start, and before every write, the folder's least recently used conversations are removed to
+    // make room; a write that does not fit even then is refused (the conversation is read again when it comes back).
     // SAGUARO_DS4_SLOT_MIN (1024) is the shortest conversation set aside (a
     // shorter one is read again in about the time its slot would take).  Pictures travel as their marks: where a span
     // starts, the fingerprint of its pixels, its length - not the pixels, not the rows (the KV of the span is what the
@@ -986,7 +989,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);
-    const uint64_t slot_budget = (uint64_t) (env_num("SAGUARO_DS4_SLOT_GB", 16) * 1073741824.0);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(std::getenv("SAGUARO_DS4_SLOT_GB"), 16);
+    maya::session_cap::Folder slot_folder;   // (set with slot_dir below)
     const uint64_t slot_ram_budget = [] {
         const char* k = "SAGUARO_DS4_SLOT_RAM_GB", *v = std::getenv(k);
         if (v == nullptr) return (uint64_t) 0;
@@ -1101,6 +1105,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (`parked=`), and the Monitor's Context panel counts what sits parked in RAM outside the slots apart from
     // what is in them.  Every change to the RAM slots publishes here, so the beat re-prints on a park or a drop.
     const auto slot_publish = [&]() { m.set_parked_bytes(slot_ram_bytes()); };
+    // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
+    // ported): a request waits for its own read, the others go on; slot_load's copy into the model stays here
+    maya::restore::Restores restores;
     const auto slot_drop = [&](size_t i) {
         if (slots[i].data)   // a RAM slot: its buffer simply dies
             slots[i].data.reset();
@@ -1108,6 +1115,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             std::error_code ec;
             std::filesystem::remove(slots[i].path, ec);
             std::filesystem::remove(meta_of(slots[i].path), ec);
+            restores.forget(slots[i].path);
         }
         slots.erase(slots.begin() + (long) i);
         slot_publish();
@@ -1116,48 +1124,41 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         ram = disk = 0;
         for (const Slot& s : slots) (s.data ? ram : disk) += 1;
     };
-    // the folder's conversations (their .bin; a .meta beside each is a few KB: identity and tokens)
-    const auto slot_folder_bytes = [&]() {
-        uint64_t total = 0;
-        std::error_code ec;
-        for (const auto& de : std::filesystem::directory_iterator(slot_dir, ec)) {
-            const std::string fn = de.path().filename().string();
-            if (fn.rfind("slot-", 0) == 0 && fn.size() > 9 && fn.compare(fn.size() - 4, 4, ".bin") == 0) {
-                const uint64_t bytes = (uint64_t) std::filesystem::file_size(de.path(), ec);
-                if (!ec) total += bytes;
-            }
+    // room for `need` bytes in the folder (session_cap.hpp: its real use under SAGUARO_DS4_SLOT_GB and the disk's
+    // floor): its least recently used conversations go first, never `keep`; false (+ why): it does not fit and
+    // nothing went
+    const auto slot_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
+        std::vector<size_t> at;
+        std::vector<std::vector<std::string>> files;
+        std::vector<uint64_t> rec;
+        std::vector<bool> busy;
+        for (size_t i = 0; i < slots.size(); ++i) {
+            if (slots[i].data) continue;   // (a RAM slot: no file)
+            at.push_back(i);
+            files.push_back({slots[i].path, meta_of(slots[i].path)});
+            rec.push_back(slots[i].used);
+            // (a file whose read is in flight or landed is in use too: restore.hpp's reader holds it)
+            busy.push_back(slots[i].path == keep || restores.in_flight(slots[i].path) || restores.landed(slots[i].path));
         }
-        return total;
+        const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
+        if (!plan.fits) {
+            if (why != nullptr) *why = plan.why;
+            return false;
+        }
+        const size_t dropped = maya::session_cap::drop_all(plan, [&](size_t k) { slot_drop(at[k]); });
+        if (dropped > 0)
+            note(std::to_string(dropped) + " least recently used conversation(s) removed to stay under the folder's cap (" +
+                 gb(plan.cap) + ")");
+        return true;
     };
-    // the folder over SAGUARO_DS4_SLOT_GB: its least recently used conversation goes first, and never `keep` (the one just
-    // written), so a conversation bigger than the cap stays
-    const auto slot_trim = [&](const std::string& keep) {
-        const uint64_t before = slot_folder_bytes();
-        size_t dropped = 0;
-        while (slot_folder_bytes() > slot_budget) {
-            size_t lru = SIZE_MAX;
-            for (size_t i = 0; i < slots.size(); ++i)
-                if (!slots[i].data && slots[i].path != keep && (lru == SIZE_MAX || slots[i].used < slots[lru].used))
-                    lru = i;
-            if (lru == SIZE_MAX) break;
-            slot_drop(lru);
-            ++dropped;
-        }
-        if (dropped > 0) {
-            char msg[256];
-            std::snprintf(msg, sizeof msg, "the folder held %s (over SAGUARO_DS4_SLOT_GB, %s): %zu least recently used "
-                          "conversation(s) removed, %s left", gb(before).c_str(), gb(slot_budget).c_str(), dropped,
-                          gb(slot_folder_bytes()).c_str());
-            note(msg);
-        }
-    };
+    // the folder over its cap: its least recently used conversations go, never `keep`
+    const auto slot_trim = [&](const std::string& keep) { (void) slot_room(0, keep, nullptr); };
     // a RAM slot into the folder (its bytes, then its .meta); false: not written (its bytes go, then)
     const auto slot_write_file = [&](Slot& s) -> bool {
         std::error_code ec;
-        const auto space = std::filesystem::space(slot_dir, ec);
-        if (!ec && space.available < ((uint64_t) 8 << 30)) {   // (8 GB free, the GLM engine's guard)
-            std::fprintf(stderr, "saguaro ds4 slots: under 8 GB free in %s - the conversation is not written\n",
-                         slot_dir.string().c_str());
+        std::string why;   // (room before the write: the state's bytes and its .meta)
+        if (!slot_room(s.data->size() + s.tokens.size() * 4 + 65536, "", &why)) {
+            std::fprintf(stderr, "saguaro ds4 slots: the conversation is not written - %s\n", why.c_str());
             return false;
         }
         const auto stamp = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -1287,19 +1288,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::vector<maya::ds4::PicMark> marks;
         if (ram) back = m.slot_load(slots[best].data->data(), slots[best].data->size(), (int64_t) whole_len, e, &marks);
         else {
-            std::ifstream f(slots[best].path, std::ios::binary);
             std::vector<uint8_t> file;
-            if (f) {
-                f.seekg(0, std::ios::end);
-                const std::streamoff n = f.tellg();
-                f.seekg(0, std::ios::beg);
-                if (n > 0) {
-                    file.resize((size_t) n);
-                    if (f.read((char*) file.data(), n))
-                        back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
-                    else e = "reading " + slots[best].path + " failed";
-                } else e = slots[best].path + " is empty";
-            } else e = "cannot read " + slots[best].path;
+            if (restores.take(slots[best].path, file, e))
+                back = m.slot_load(file.data(), file.size(), (int64_t) whole_len, e, &marks);
         }
         if (!back) {
             note("taking a conversation back failed (" + (e.empty() ? std::string("it did not load") : e) +
@@ -1334,6 +1325,21 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                       prompt.size() - len);
         note(msg);
         return len;
+    };
+    // (--parallel: the file a GEN line's best kept conversation must be read from, its read posted; empty: none
+    //  to wait for.  Speculative - slot_take's floor may pick another slot, whose bytes it then reads itself.  A
+    //  picture's request is not deferred: slot_best checks pictures read in prompt_begin.)
+    const auto restore_wait = [&](const std::string& ln) -> std::string {   // the file's path the request waits
+        const bool geni = ln.rfind("GENI ", 0) == 0;                        // for; empty: no deferral
+        if (geni || ln.rfind("GEN ", 0) != 0) return {};
+        Req r;
+        if (!parse_gen(ln, r, false)) return {};
+        size_t len = 0;
+        const size_t best = slot_best(r.ids, {}, 0, len);
+        if (best == SIZE_MAX) return {};
+        const std::string& path = slots[best].path;
+        if (slots[best].data || path.empty()) return {};   // (a RAM slot: nothing to read)
+        return restores.want(path) ? path : std::string();
     };
     // SHARED STARTS (#607): the state at the end of a system prompt and its tools (the shared= restore point of a
     // prompt read from token 0) is also kept apart from its conversation, in RAM, so a NEW conversation behind the same
@@ -1424,6 +1430,15 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                                                       : std::filesystem::path(pack) / "slots";
         std::error_code ec;
         std::filesystem::create_directories(slot_dir, ec);
+        {
+            maya::session_cap::Folder::Options fo;
+            fo.dir = slot_dir.string();
+            fo.max_bytes = slot_budget;
+            fo.keep_free = maya::session_cap::keep_free_setting();
+            fo.setting = "SAGUARO_DS4_SLOT_GB";
+            fo.log = [&](const std::string& m) { note(m); };
+            slot_folder = maya::session_cap::Folder(fo);
+        }
         if (!std::filesystem::is_directory(slot_dir, ec)) {
             std::fprintf(stderr, "saguaro ds4 slots: %s is not writable - conversations are not set aside\n",
                          slot_dir.string().c_str());
@@ -1478,7 +1493,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                               " conversation(s) kept from earlier runs (" + gb(total) + ")";
             if (refused) msg += ", " + std::to_string(refused) + " not this model's or incomplete - removed";
             note(msg);
-            slot_trim("");   // (the folder over SAGUARO_DS4_SLOT_GB: the least recently used conversation goes first)
+            slot_trim("");   // (the folder over its cap: the least recently used conversations go first)
         }
     }
     if (slot_max > 0 && slot_ram_budget > 0) {
@@ -2445,6 +2460,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         uint64_t use_clock = 0;
         std::vector<std::unique_ptr<Act>> acts;
         std::deque<std::string> waiting;   // GEN lines no conversation is free for yet
+        maya::restore::Deferred<std::string> deferred;   // GEN lines waiting for their conversation's read
         std::deque<Act*> read_line;        // the prompts being read, in turn: a piece each, then to the back
         const bool read_pieces = [] {
             const char* v = std::getenv("SAGUARO_DS4_READ_ORDER");
@@ -2700,8 +2716,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             while (at != read_line.end() && one_piece(*at)) ++at;
             read_line.insert(at, a);
         };
+        bool admit_deferred = false;   // (admit set the line aside for its read: the ones behind go on)
         // a GEN line into a free conversation: its prompt begun, and read in turn (arrival, or with pictures: whole now)
-        const auto admit = [&](const std::string& ln) -> bool {   // (false: it waits, put back first in line)
+        const auto admit = [&](const std::string& ln) -> bool {   // (false: it waits - deferred for its read,
+            //  out of `waiting`, or put back first in line for room)
+            const std::string rbin = restore_wait(ln);
+            if (!rbin.empty()) {
+                deferred.add(rbin, ln);
+                admit_deferred = true;
+                return false;
+            }
             const bool geni = ln.rfind("GENI ", 0) == 0;
             auto a = std::make_unique<Act>();
             Req& r = a->r;
@@ -2836,7 +2860,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             while (!quit && !waiting.empty() && std::find(seq_rid.begin(), seq_rid.end(), -1LL) != seq_rid.end()) {
                 const std::string g = waiting.front();
                 waiting.pop_front();
-                if (!admit(g)) break;   // (DS4_ELASTIC_CONV: no room yet - a running request's end tries again)
+                admit_deferred = false;
+                if (!admit(g)) {
+                    if (admit_deferred) continue;   // (deferred for its read - out of `waiting`: the ones behind go on)
+                    break;   // (DS4_ELASTIC_CONV: no room yet - a running request's end tries again)
+                }
                 beat();
             }
         };
@@ -3520,11 +3548,27 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 eng.stop();
                 return;
             }
-            if (waiting.empty()) {
+            if (waiting.empty() && deferred.empty()) {
                 g_busy.store(false);   // (waiting for a request: no watchdog)
                 m.save_profile();
             }
         };
+        // (the landed reads, applied on this thread - posted here by the worker's notify through the rig - and the
+        //  requests that waited for them back in line)
+        const auto restore_land = [&] {
+            const auto file_slot = [&](const std::string& path) {
+                for (size_t i = 0; i < slots.size(); ++i)
+                    if (slots[i].path == path && !slots[i].data) return i;
+                return SIZE_MAX;
+            };
+            restores.land([&](const std::string& path) { return file_slot(path) != SIZE_MAX; },
+                          [&](const std::string& path) { slot_drop(file_slot(path)); },
+                          [&](const std::string& msg) { note(msg); });
+            deferred.release(restores, [&](std::string ln) { waiting.push_back(std::move(ln)); });
+            admit_waiting();
+            settle();
+        };
+        restores.pool.set_notify([&eng, &restore_land] { eng.add([&] { restore_land(); }, kLine); });
         // a line: a request (admitted when a conversation is free), QUIT (every request stopped, the engine's end once
         // they are), anything else answered at once (STOP <rid> is the reader's)
         const auto on_line = [&](const std::string& ln) {
@@ -3561,6 +3605,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         eng.run();
         reader.join();
         if (bg_th.joinable()) bg_th.join();
+        // (the engine's end: no more notes to the rig, then every read in flight lands)
+        restores.pool.set_notify(nullptr);
+        restores.pool.flush();
         // Each idle sequence still owns its conversation when the parallel scheduler exits.
         if (slot_max > 0) {
             for (int s = 0; s < nseq; ++s) {

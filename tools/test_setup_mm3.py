@@ -491,5 +491,60 @@ class Gguf(unittest.TestCase):
             self.assertFalse((d / ix.replace(".bin", ".gguf")).exists())
 
 
+
+class KeptConversations(unittest.TestCase):
+    """kept_conversations (A2 item 1): every engine's save folder in this install's var/models/<model>/slots, its keep
+    switch on; a folder named before wins; --session-saves off writes none (and keep 0)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.model = self.root / "models" / "MiniMax-M3.1-Flash-Maya-XS"
+        self.model.mkdir(parents=True)
+        self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "ok", lambda *a: None)]
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+        self.tmp.cleanup()
+
+    def mine(self):
+        return self.root / "var" / "models" / self.model.name / "slots"
+
+    def test_default_writes_this_installs_folder(self):
+        env = {}
+        maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "SAGUARO_MM3_SLOT_DIR")
+        self.assertEqual(env, {"SAGUARO_MM3_SLOT_DIR": str(self.mine())})
+        self.assertTrue(self.mine().is_dir())
+
+    def test_keep_switch_and_a_folder_named_before(self):
+        env = {"SAGUARO_GLM_SLOT_DIR": "/elsewhere/slots"}
+        with patch.object(Path, "mkdir"):
+            maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "SAGUARO_GLM_SLOT_DIR",
+                                    keep="SAGUARO_GLM_SLOT_KEEP")
+        self.assertEqual(env, {"SAGUARO_GLM_SLOT_DIR": "/elsewhere/slots", "SAGUARO_GLM_SLOT_KEEP": "1"})
+        env = {"SAGUARO_GLM_SLOT_KEEP": "0"}           # (the user's own 0 stays; --session-saves on turns it back on)
+        maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "SAGUARO_GLM_SLOT_DIR", keep="SAGUARO_GLM_SLOT_KEEP")
+        self.assertEqual(env["SAGUARO_GLM_SLOT_KEEP"], "0")
+        maya.kept_conversations(SimpleNamespace(session_saves="on"), env, self.model, {}, "SAGUARO_GLM_SLOT_DIR",
+                                keep="SAGUARO_GLM_SLOT_KEEP")
+        self.assertEqual(env["SAGUARO_GLM_SLOT_KEEP"], "1")
+
+    def test_shared_folder_of_setups_before_becomes_this_installs(self):
+        env = {"HY4_SLOT_DIR": str(self.model / "var" / "slots")}
+        maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "HY4_SLOT_DIR")
+        self.assertEqual(env, {"HY4_SLOT_DIR": str(self.mine())})
+
+    def test_session_saves_off_writes_none(self):
+        env = {"SAGUARO_IK2_SLOT_DIR": str(self.mine())}   # (a setup before wrote it)
+        maya.kept_conversations(SimpleNamespace(session_saves="off"), env, self.model, {}, "SAGUARO_IK2_SLOT_DIR")
+        self.assertEqual(env, {})
+        env = {}
+        maya.kept_conversations(SimpleNamespace(session_saves="off"), env, self.model, {}, "SAGUARO_GLM_SLOT_DIR",
+                                keep="SAGUARO_GLM_SLOT_KEEP")
+        self.assertEqual(env, {"SAGUARO_GLM_SLOT_KEEP": "0"})
+
 if __name__ == "__main__":
     unittest.main()

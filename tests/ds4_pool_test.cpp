@@ -1,7 +1,8 @@
 // ds4_pool_test: IoQueue's device-copy jobs (DS4_FLOW_HELPER's copies out of the helper's pool), CPU only - a fake
 // copy function stands in for the GPU runtime; DS4_FLOW_DOWN_PART's compact_rows - in place against a naive gather,
 // alone and on IoQueue's three kinds of job; DS4_TP_BORROW's tail arithmetic (ds4_borrow.hpp); and Pool::start waking
-// a worker that is going to sleep (a batch no caller helps).
+// a worker that is going to sleep (a batch no caller helps); Pool::run with one caller and two at once (#1421): every
+// job of a batch once, with its own caller's fn, and run() returns only when they are done.
 // Build: g++ -std=c++17 -O2 -pthread -I src/ds4 tests/ds4_pool_test.cpp
 #include "ds4_borrow.hpp"
 #include "ds4_pool.hpp"
@@ -9,6 +10,8 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <functional>
+#include <random>
 #include <thread>
 #include <vector>
 #if !defined(_WIN32)
@@ -355,9 +358,54 @@ void compact_rows_jobs() {
 #endif
 }
 
+// `rounds` batches of 1..64 jobs: each job's slot in this caller's own array counted once, checked when run() returns
+// (a job still running then, or another caller's, shows as a count that is not 1)
+std::atomic<int> run_bad{0};
+void pool_caller(Pool& pool, int rounds, unsigned seed) {
+    std::mt19937 rng(seed);
+    std::vector<std::atomic<int>> hit(64);
+    for (int r = 0; r < rounds && run_bad.load() == 0; ++r) {
+        const int n = 1 + (int) (rng() % 64);
+        for (auto& h : hit) h.store(0);
+        pool.run(n, [&](int i) {
+            if (i < 0 || i >= n) {
+                run_bad.fetch_add(1);
+                return;
+            }
+            if ((i & 7) == 0) std::this_thread::yield();
+            hit[(size_t) i].fetch_add(1);
+        });
+        for (int i = 0; i < 64; ++i)
+            if (hit[(size_t) i].load() != (i < n ? 1 : 0)) run_bad.fetch_add(1);
+    }
+}
+
+void pool_run_callers(int rounds) {
+    for (int spin : {0, 50, 200}) {   // one caller: workers sleep and wake between batches, and spin
+        Pool pool(7, {}, spin);
+        pool_caller(pool, rounds, 1u + (unsigned) spin);
+    }
+    EXPECT(run_bad.load() == 0);
+    Pool pool(7, {}, 50);             // two threads on one pool at once (#1421)
+    std::atomic<int> finished{0};
+    std::thread a([&] { pool_caller(pool, rounds, 7u); finished.fetch_add(1); });
+    std::thread b([&] { pool_caller(pool, rounds, 11u); finished.fetch_add(1); });
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(120);
+    while (finished.load() < 2 && std::chrono::steady_clock::now() < end)
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    if (finished.load() < 2) {
+        std::fprintf(stderr, "FAILED: two callers on one pool did not finish in 120 s\n");
+        std::fflush(stderr);
+        std::_Exit(2);
+    }
+    a.join();
+    b.join();
+    EXPECT(run_bad.load() == 0);
+}
+
 }  // namespace
 
-int main() {
+int main(int argc, char** argv) {
     device_copy_ok();
     device_copy_fails();
     memory_copy_unchanged();
@@ -366,6 +414,7 @@ int main() {
     compact_rows_shapes();
     compact_rows_jobs();
     pool_start_wakes_sleeper();
+    pool_run_callers(argc > 1 ? std::atoi(argv[1]) : 20000);
     if (failures) {
         std::fprintf(stderr, "ds4_pool_test: %d FAILED\n", failures);
         return 1;

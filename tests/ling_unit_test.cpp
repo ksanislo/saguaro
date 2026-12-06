@@ -306,13 +306,22 @@ static void test_restore_dir_cap_eviction() {
     const uint64_t ks = ex.key.model_id.size() + ex.key.quant_tag.size() + ex.key.engine_version.size();
     EXPECT(ling::sys::compute_restore_file_bytes(ex, 8, 1, ks, one_sz), "compute_restore_file_bytes");
     const uint64_t cap = one_sz * 2 + 128;
+    // (the cap counts real disk use; measured here through the seams - each file's size as written, a roomy disk -
+    //  so the figures hold on tmpfs's page-rounded blocks and on ZFS's late, compressed ones alike)
+    ling::sys::RestoreCapSeams seams;
+    seams.stat_bytes = [](const std::string& p) {
+        std::error_code sec;
+        const uint64_t n = (uint64_t) fs::file_size(p, sec);
+        return sec ? 0 : n;
+    };
+    seams.disk_space = [](uint64_t& f, uint64_t& t) { f = 1ull << 40, t = 2ull << 40; return true; };
 
     std::string err;
-    EXPECT(ling::sys::save_restore_file(sp1, ex, td.string(), cap, err), "save sp1: %s", err.c_str());
+    EXPECT(ling::sys::save_restore_file(sp1, ex, td.string(), cap, err, seams), "save sp1: %s", err.c_str());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT(ling::sys::save_restore_file(sp2, ex, td.string(), cap, err), "save sp2: %s", err.c_str());
+    EXPECT(ling::sys::save_restore_file(sp2, ex, td.string(), cap, err, seams), "save sp2: %s", err.c_str());
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    EXPECT(ling::sys::save_restore_file(sp3, ex, td.string(), cap, err), "save sp3 evicts sp1: %s", err.c_str());
+    EXPECT(ling::sys::save_restore_file(sp3, ex, td.string(), cap, err, seams), "save sp3 evicts sp1: %s", err.c_str());
 
     uint64_t total_b = 0;
     size_t count = 0;
@@ -326,7 +335,7 @@ static void test_restore_dir_cap_eviction() {
            count, (unsigned long long) total_b, (unsigned long long) cap);
 
     std::vector<ling::sys::RestoreSnapshotData> loaded;
-    EXPECT(ling::sys::load_restore_dir(td.string(), ex, cap, loaded) == 2, "2 newest snapshots kept");
+    EXPECT(ling::sys::load_restore_dir(td.string(), ex, cap, loaded, nullptr, seams) == 2, "2 newest snapshots kept");
     bool saw1 = false, saw2 = false, saw3 = false;
     for (const auto& s : loaded) {
         if (s.tokens == sp1.tokens) saw1 = true;
@@ -335,6 +344,18 @@ static void test_restore_dir_cap_eviction() {
     }
     EXPECT(!saw1 && saw2 && saw3, "oldest evicted, sp2 & sp3 retained");
     EXPECT(!ling::sys::save_restore_file(sp1, ex, td.string(), one_sz / 2, err), "refuse snapshot larger than cap");
+    EXPECT(!ling::sys::save_restore_file(sp1, ex, td.string(), ling::sys::kRestoreCapNone, err, seams),
+           "--restore-dir-max-mb 0: nothing written");
+    // the disk's floor: a disk with less free than the 16 GB kept free takes no new point (the set cap is roomy)
+    ling::sys::RestoreCapSeams full = seams;
+    full.disk_space = [](uint64_t& f, uint64_t& t) { f = 1ull << 30, t = 2ull << 40; return true; };
+    EXPECT(!ling::sys::save_restore_file(sp1, ex, td.string(), 64ULL << 20, err, full), "a disk under the floor refuses");
+    // a .tmp an interrupted write left is gone after the next start's load
+    { std::ofstream(td / "x.lingrp.tmp") << "partial"; }
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    loaded.clear();
+    (void) ling::sys::load_restore_dir(td.string(), ex, cap, loaded, nullptr, seams);
+    EXPECT(!fs::exists(td / "x.lingrp.tmp"), "stale .tmp deleted at start");
 
     fs::remove_all(td, ec);
     std::printf("PASS test_restore_dir_cap_eviction (oldest evicted, total<=cap, oversized refused)\n");

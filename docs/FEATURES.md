@@ -436,7 +436,7 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 | Feature | QFN (+ Qwen4) | GLM | DeepSeek | MiniMax | Hy4 | Inkling | Ling |
 |---|---|---|---|---|---|---|---|
 | **[contract]** Chunked reads, auto chunk sizing | yes `--prefill auto`, SETTINGS | yes auto prefill retried against the measured pool `42dba3eab` | yes 4K chunks default multi-GPU (v1.1.48), `--prefill-chunk` | partial — `--chunk` + offline calibration tune the chunk, but nothing sizes it against free VRAM: default 1024, `plan_memory` never sizes the chunk (a4 S2.1: `src/mm3/mm3_model.hpp:29-30`, `src/mm3/mm3_model.cu:2351-2354`) | yes chunked prompts (CHANGELOG 2026-11-21) | partial — `--chunk auto` takes the largest of 8192/4096 that keeps every expert in VRAM, but the default is a fixed 2048 (a4 S2.1: `src/ik2/ik2_main.cu:11327`, `:12023-12050`) | yes chunks keep their expanded keys between them `253fdaec7` |
-| **[contract]** Equal chunks, no short tail | yes `3be55513a` (PF1) | no | no | no | no | no | no |
+| **[contract]** Equal chunks, no short tail | yes `3be55513a` (PF1) | yes one GPU too (a split already was), `include/maya/program/prompt_chunks.hpp` | yes (always was; now on the shared rule, every tail evened) | yes serve reads + the TP pipeline | yes `forward` + the pipelined body | yes every read path | yes macro-blocks |
 | **[contract]** Live read rate (RHB/PP lines) | yes `8477e8189` + `a07c6ed53` + `2982523b4` | yes PP `new_read=`/`read_ms=` lines (a4 S2.7: `src/program/generate.cpp:3547-3554`) | yes PP `new_read=`/`read_ms=` `4e1014576` | yes `fc002158f` | yes `0825e2e63` | yes PP lines with the live bar `8fa8a1cb0` | ? |
 | **[contract]** Several reads in flight | yes `SAGUARO_SLOT_ADMIT_MULTI`, SETTINGS | no — one Reader; the others wait in `pending` (a4 S2.4: `src/program/generate.cpp:2863-2868`, `:3727-3731`) | yes `READ_ORDER=arrival` keeps writing while a prompt reads (v1.1.48); the readers take turns on a `read_line` deque (a4 S2.4: `src/ds4/ds4_main.cpp:2279-2286`) | no — `admit` reads the whole prompt inline on the serve loop; one read progresses at a time (a4 S2.4: `src/mm3/mm3_main.cpp:1628-1720`, `:1854-1868`) | no — one conversation at a time (HY4-FLASH.md Limits) | partial — one read pass per turn, FIFO among readers (a4 S2.4: `src/ik2/ik2_main.cu:15068-15070`) | partial — `--parallel` interleaves one conversation at a time (LING.md §8) |
 | **[contract]** Read beside decode | yes slot admit `SAGUARO_SLOT_ADMIT`, SETTINGS | yes — the Reader thread plus `SAGUARO_GLM_PREFILL_INTERLEAVE` (a4 S2.5: `src/program/generate.cpp:1257-1264`, `:2863+`) | partial — `READ_ORDER=arrival` (v1.1.48) | yes (nuance) — decode steps interleave between the read's chunks (`gap_ms`); picture prompts are not interleaved (a4 S2.5: `src/mm3/mm3_main.cpp:1321-1323`, `:1752`, `:1769-1787`) | no — one conversation (Limits) | yes — each turn runs one read pass and every writing conversation's token in one step (a4 S2.5: `src/ik2/ik2_main.cu:15068-15070`) | partial — one GPU only, interleaved (LING.md §8) |
@@ -735,7 +735,8 @@ matrix cells above, and its gaps ranked by the hurt to 100K+ agent fleets are it
 19. **Give-way to other apps (VRAM lend) is QFN-only.** `POST /v1/vram` + the segmented expert cache exist nowhere
     else. *Reference:* QFN `--vram-elastic` (`engines/qfn` vram_policy; `b17004235` live beat). *Estimate:* 16-24 h
     per engine. *Impact:* medium — desktop sharing is a product-contract behaviour (the plan's row list names it).
-20. **Equal chunks (PF1) is QFN-only.** Every other engine still reads a short last chunk (the RX 9070 XT's ~3 s at
+20. **DONE (q1 p3): equal chunks on every engine**, one rule (`include/maya/program/prompt_chunks.hpp`, QFN's
+    `even_chunk` as is; `tests/prompt_chunks_test.cpp` checks it against QFN's per engine). Was: every other engine read a short last chunk (the RX 9070 XT's ~3 s at
     half power on a 2,662-token tail, SETTINGS). *Reference:* `3be55513a` (`engines/qfn/include/strata/program/prefill_plan.hpp`
     + `engines/qfn/tests/program/prefill_plan_test.cpp`). *Estimate:* 4-8 h per engine. *Impact:* low-medium.
 21. **Fatal-signal stack trace parity.** QFN (`3b94f71dc`), DS4 (`f2bed8f91`), MM3 (`3c6bd2002`) and Ling
@@ -775,6 +776,6 @@ Qwen4 (the q36 runtime driver) already has, against the QFN reference: batch dec
 (1.2.14), restores beside decode (1.2.14), RAM parking with a budget (1.2.14), folder caps (1.2.14), int8 K/V
 backed on demand (1.2.5-era `4732bd812`), native 1M context, pictures (`b30e06970`, `2455c3849`), MoE split across
 cards (`ebb62c0f0`), head split (1.2.13), give-way without a second copy (`e4ba02106`). What it still lacks against
-QFN: the layer pause (11), the checkpoint spread (12), the vision lend (14), Turbo (16), equal chunks (20), the fatal
+QFN: the layer pause (11), the checkpoint spread (12), the vision lend (14), Turbo (16), the fatal
 trace / crash page / VRAM line (21-23, unverified), and the slot-keep/solo routing family (QFN `aaf1b50fd`,
 `ef7cfddb1` — Qwen4's session routing is its own; verify equivalence).
