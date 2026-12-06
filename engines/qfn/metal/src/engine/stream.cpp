@@ -231,6 +231,7 @@ int ExpertStream::cls_of(int s) const {   // the class ranges are contiguous
 void ExpertStream::lru_unlink(int s) {
     Slot& x = slots_[(size_t) s];
     Cls& k = cls_[(size_t) cls_of(s)];
+    if (x.prev < 0 && k.head != s) return;   // not on the list (a slot the arena gave way): its head stays
     if (x.prev >= 0) slots_[(size_t) x.prev].next = x.next; else k.head = x.next;
     if (x.next >= 0) slots_[(size_t) x.next].prev = x.prev; else k.tail = x.prev;
     x.prev = x.next = -1;

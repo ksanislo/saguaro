@@ -175,6 +175,7 @@ public:
     // rest back at its first window - Qwen4-35B-A3B to 1M on a 32 GB Mac
     bool kv_room(int64_t want, int64_t* room, std::string& why);
     ArenaMem kv_mem() const;
+    void arena_regrow(const char* when, bool trimmed);
     void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -2933,15 +2934,21 @@ void Window::kv_fit(int64_t cells, bool trim) {
     }
     if (cells > cap_cells_) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
     kv_used_ = std::max(kv_used_, cells);
-    if (shrank && stream_ && st_->given_bytes() > 0) {   // what the arena gave a longer K/V, back while macOS has it
-        const ArenaMem am = kv_mem();
-        int n = 0;
-        const uint64_t back = st_->grow_back([&](uint64_t b) { return arena_grow(am, mac_avail_now(), (double) b); }, &n);
-        if (back > 0)
-            std::fprintf(stderr, "strata metal stream: the expert arena grew back %.2f GB (%d slots) after the K/V shrank to %lld "
-                                 "cells; the arena is %.2f GB now%s\n", back / 1e9, n, (long long) cap_cells_,
-                         st_->arena_used_bytes() / 1e9, st_->given_bytes() ? " (the rest when macOS has the memory)" : "");
-    }
+    if (shrank) arena_regrow("the K/V shrank", true);
+}
+
+// what the arena gave a longer K/V, back: after a trim by the fill's own rule (a set SAGUARO_METAL_ARENA_GB, as the
+// stock Qwen4 configs have, is its size whatever macOS keeps); at a request that fits only above macOS's keep
+void Window::arena_regrow(const char* when, bool trimmed) {
+    if (!stream_ || st_->given_bytes() == 0) return;
+    ArenaMem am = kv_mem();
+    if (const char* e = std::getenv("SAGUARO_METAL_ARENA_GB"); e && trimmed) am.arena_gb = std::atof(e);
+    int n = 0;
+    const uint64_t back = st_->grow_back([&](uint64_t b) { return arena_grow(am, mac_avail_now(), (double) b); }, &n);
+    if (back > 0)
+        std::fprintf(stderr, "strata metal stream: the expert arena grew back %.2f GB (%d slots) - %s; the arena is %.2f GB now%s\n",
+                     back / 1e9, n, when, st_->arena_used_bytes() / 1e9,
+                     st_->given_bytes() ? " (the rest when macOS has the memory)" : "");
 }
 
 // kv_room's and the arena's give-way rule: the RAM, SAGUARO_METAL_KEEP_FREE_GB (arena_budget.h: arena_keep)
@@ -2961,7 +2968,11 @@ bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
     const double per = (double) kv_cell_bytes(), gb = 1e9;
     // far fewer cells than the K/V holds: the rest goes back at the request's first window (QFN's kvg_trim)
     kv_shrink_to_ = cap_cells_ > want + 2 * kKvStep && cap_cells_ > kKvFirst ? want : -1;
-    if (want <= cap_cells_) { *room = want; return true; }
+    if (want <= cap_cells_) {
+        *room = want;
+        arena_regrow("a request that fits the K/V", false);
+        return true;
+    }
     // the memory the K/V may still take: what macOS gives now less what it keeps (arena_budget.h's rule)
     const ArenaMem am = kv_mem();
     const double keep = arena_keep(am) + arena_ple_reserve(am);
