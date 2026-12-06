@@ -104,6 +104,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
+#include "strata/prefill/tap_split.hpp"   // PLAN-bl36: which stage of a layer split captures which tap row
 #if defined(SAGUARO_PREFILL_MMQ)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -23659,8 +23660,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (use_dm) {   // DMTP: a new conversation's ring, filled from the prompt's tail this read covers (reused rows have no taps)
                 dm.reset();
                 const int64_t w = dm.window_rows();
-                sp.set_taps_mix(dm.tap_layers(), std::max<int64_t>(0, n - 1 - w), std::min<int64_t>(w, 4096));
+                const int64_t tap_first = std::max<int64_t>(0, n - 1 - w), tap_cap = std::min<int64_t>(w, 4096);
+                sp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
                 sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return dm.context(taps, rows, pos0, e); };
+                if (multi_gpu) {   // PLAN-bl36: every stage captures the taps its layers produce into its own
+                                    // staging; the last stage's (the drafter's card) gathers them and fires on_taps
+                    for (size_t i = 0; i < stages.size(); ++i) {
+                        strata::prefill::Prefill& ssp = stages[i]->sp;
+                        ssp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
+                        ssp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
+                    }
+                }
             }
 #endif
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};

@@ -2510,6 +2510,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(kv_prefix_keep_test src/prefill/kv_prefix_keep_test.cpp)
   target_include_directories(kv_prefix_keep_test PRIVATE include)
   add_test(NAME kv_prefix_keep_test COMMAND kv_prefix_keep_test)
+  # the layer split's tap mapping: which stage captures which DFlash2 / DMTP tap row, the final mixer on the last
+  # stage (pure bookkeeping, no GPU - include/strata/prefill/tap_split.hpp, PLAN-bl36)
+  add_executable(tap_split_test src/prefill/tap_split_test.cpp)
+  target_include_directories(tap_split_test PRIVATE include)
+  add_test(NAME tap_split_test COMMAND tap_split_test)
   # --prefill-pipe auto: the b/a estimator on synthetic stage-chunk timings (P40 pair, 4 x T4 shapes), the chunk rule
   add_executable(pipe_auto_test src/prefill/pipe_auto_test.cpp)
   target_include_directories(pipe_auto_test PRIVATE include)
