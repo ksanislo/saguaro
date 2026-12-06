@@ -1,7 +1,8 @@
-// src/kernels/cpu/kq_avx1_parity.cpp - the AVX1 Q4_K / Q5_1 / Q8_0 expert rows (kq_avx1.cpp) against ggml-cpu's own
-// per-token dots, bit for bit.  No GPU, no model: experts of Flash-Next's shape (expert.hpp: gate/up 640 x 2560, down
-// 2560 x 640; Qwen4's 512 x 2048 / 2048 x 512 rows: qwen4_quant_exact), quantized from random weights by ggml and also random bytes with fp16 scales of every kind
-// (subnormal and negative included), activations quantized the way the engine quantizes them.
+// src/kernels/cpu/kq_avx1_parity.cpp - the AVX1 Q4_K / Q6_K / Q5_1 / Q8_0 expert rows (kq_avx1.cpp) against
+// ggml-cpu's own per-token dots, bit for bit.  No GPU, no model: experts of Flash-Next's shape (expert.hpp: gate/up
+// 640 x 2560, down 2560 x 640; Qwen4's 512 x 2048 / 2048 x 512 rows: qwen4_quant_exact), quantized from random
+// weights by ggml and also random bytes with fp16 scales of every kind (subnormal and negative included),
+// activations quantized the way the engine quantizes them.
 //
 //     kq_avx1_parity            every row of every token count 1..9, 16, 64 and a few row ranges: memcmp-equal
 //                               to ggml's vec_dot per token (what the engine runs with SAGUARO_CPU_KERNELS=old),
@@ -88,11 +89,12 @@ void pin(int c) {
 #endif
 }
 
-// the fp16 fields at the front of each block (d; and dmin / m for Q4_K / Q5_1): random values of every class but
-// inf/nan, so the kernels' own fp16 conversion meets subnormals, zero and negatives
+// the fp16 fields of each block (d at the front, and dmin / m for Q4_K / Q5_1; Q6_K's d is the block's last field):
+// random values of every class but inf/nan, so the kernels' own fp16 conversion meets subnormals, zero and negatives
 void scramble_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
     const size_t bs = ggml_type_size((ggml_type) type);
-    const int fields = type == 8 ? 1 : 2;
+    const int fields = type == 8 || type == 14 ? 1 : 2;
+    const size_t off = type == 14 ? bs - 2 : 0;
     for (size_t o = 0; o + bs <= bytes; o += bs)
         for (int k = 0; k < fields; ++k) {
             uint16_t h;
@@ -102,7 +104,7 @@ void scramble_scales(uint8_t* p, size_t bytes, int type, std::mt19937& rng) {
                 case 1: h = (uint16_t) (((r >> 16) % 0x7C00u) | (r & 0x8000u)); break;  // any finite
                 default: { const ggml_fp16_t v = ggml_fp32_to_fp16(((r >> 8) % 1000) * 1e-5f * ((r & 4) ? -1.f : 1.f)); std::memcpy(&h, &v, 2); }
             }
-            std::memcpy(p + o + 2 * k, &h, 2);
+            std::memcpy(p + o + off + 2 * k, &h, 2);
         }
 }
 
@@ -340,7 +342,7 @@ int bench(const std::vector<std::string>& pairs, const std::vector<int>& nts, co
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
     bool do_bench = false;
-    std::vector<std::string> pairs = split("q4_K/q5_1,q8_0/q8_0,q4_K/q8_0");
+    std::vector<std::string> pairs = split("q4_K/q5_1,q8_0/q8_0,q4_K/q8_0,q6_K/q8_0");
     std::vector<int> nts = {1, 2, 4, 8, 64}, threads = {1, 8, 16}, cpus;
     int mb = 1024, reps = 5, part = 0;
     for (int i = 1; i < argc; ++i) {
