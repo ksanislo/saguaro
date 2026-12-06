@@ -416,6 +416,20 @@ def qwen4_mtp(cfg: dict) -> bool:
     return cfg.get("arch") == "qwen4exp" and p is not None and (str(p).isdigit() or Path(p).is_file())
 
 
+def qwen4_dmtp(cfg: dict) -> Path | None:
+    """Qwen4's DMTP block drafter (after the MTP's first draft): the folder the config names (--draft-model with --draft dmtp)
+    or, once switched off, the setup's download beside the model (<model folder>/DMTP); None when not on this PC."""
+    args = cfg.get("args") or []
+    if cfg.get("arch") != "qwen4exp" and not (flag(args, "--native") or "").lower().count("qwen4"):
+        return None
+    p = flag(args, "--draft-model") if flag(args, "--draft") == "dmtp" else None
+    if p is None:
+        native = flag(args, "--native")
+        p = str(Path(native).parent.parent / "DMTP") if native else None
+    d = Path(p) if p else None
+    return d if d is not None and (d / "config.json").is_file() and (d / "model.safetensors").is_file() else None
+
+
 def mm3_pack_has(cfg: dict, key: str) -> bool:
     """MiniMax's pack indexes `key` (mm3.txt: "dspark.num_hidden_layers" its drafter, "vision.hidden_size" its vision
     tower - saguaro.py's checks)."""
@@ -459,7 +473,8 @@ def choices(cfg: dict) -> dict:
         return {"draft": ["dspark", "none"] if ds4_has_drafter(cfg) else ["none"],
                 "images": ds4_has_vision(cfg) or "--vision" not in (cfg.get("args") or [])}
     if family(cfg) == "qfn":                           # (images: the engine's --vision, the setup's vision entry)
-        return {"draft": ["mtp", "none"] if qfn_mtp(cfg) is not None or qwen4_mtp(cfg) else ["none"],
+        return {"draft": (["mtp"] + (["dmtp"] if qwen4_dmtp(cfg) is not None else []) + ["none"])
+                         if qfn_mtp(cfg) is not None or qwen4_mtp(cfg) else ["none"],
                 "images": bool(cfg.get("vision") or cfg.get("vision_off")
                                or "--vision" in [str(a) for a in (cfg.get("args") or [])])}
     f = dflash_file(cfg)
@@ -527,7 +542,8 @@ def _settings_of(cfg: dict) -> dict:
         out.update(images=bool(cfg.get("vision")) or "--vision" in [str(a) for a in args],
                    reserve_mib=_int(flag(args, "--vram-reserve-mib")),
                    parallel=_int(cfg.get("parallel"), 1),
-                   draft="mtp" if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
+                   draft=("dmtp" if flag(args, "--draft") == "dmtp" else "mtp")
+                   if flag(args, "--mtp") and flag(args, "--mtp-max-t") != "1" else "none",
                    expert_cache=None if ec == "auto" else _int(ec), prefill=None if pf == "auto" else _int(pf),
                    kv=flag(args, "--kv", "fp16"), kv_resident=_int(flag(args, "--kv-resident")),
                    ram_gib=_int(flag(args, "--resident-budget-gib")))
@@ -819,7 +835,12 @@ def _apply(cfg: dict, settings: dict) -> dict:
         if qfn_mtp(cfg) is not None:   # (loaded either way - the drafts are what "none" switches off)
             args = set_flag(args, "--mtp", qfn_mtp(cfg))
         if flag(args, "--mtp") is not None:
-            args = drop_flag(args, "--mtp-max-t") if s["draft"] == "mtp" else set_flag(args, "--mtp-max-t", 1)
+            args = drop_flag(args, "--mtp-max-t") if s["draft"] in ("mtp", "dmtp") else set_flag(args, "--mtp-max-t", 1)
+        dm = qwen4_dmtp(cfg)
+        if s["draft"] == "dmtp" and dm is not None:   # (DMTP continues the MTP's first draft: windows of 8)
+            args = set_flag(set_flag(set_flag(args, "--draft", "dmtp"), "--draft-model", str(dm)), "--spec", 8)
+        elif flag(args, "--draft") == "dmtp":
+            args = set_flag(drop_flag(drop_flag(args, "--draft"), "--draft-model"), "--spec", 3)
         par = _num(s, "parallel", 1, 8, "Answers at once", none_ok=False)
         if par > 1:
             out["parallel"] = par

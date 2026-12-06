@@ -550,7 +550,7 @@ class Setup(unittest.TestCase):
         self.assertEqual(rows[seen[1][2]][1], "recommended")
         self.assertEqual(dict((r[0].split()[0], r[1]) for r in rows)["UD-IQ1_M"], "all of it on this card")
 
-    def write(self, model, quant, n_cards, gpus=None, out=None, pictures=False, backend="cuda", drafter=False, **kw):
+    def write(self, model, quant, n_cards, gpus=None, out=None, pictures=False, backend="cuda", drafter=False, dmtp=False, **kw):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             name = F.model(model)["name"]
@@ -566,7 +566,8 @@ class Setup(unittest.TestCase):
                 mmproj = d / "mmproj-F16.gguf" if pictures else None
                 vexe = t / "build-vision-qfn" / "bin" / "vision-qfn" if pictures else None
                 out = maya.write_config_qwen4(args(**kw), pc, {}, model, quant, [gguf], pack, 65536, t / "models",
-                                              d, {}, mmproj=mmproj, vexe=vexe, drafter=gguf if drafter else None)
+                                              d, {}, mmproj=mmproj, vexe=vexe, drafter=gguf if drafter else None,
+                                              dmtp=d / "DMTP" if dmtp else None)
             return out, json.loads(out.read_text(encoding="utf-8")), gguf
 
     RTX = [{"index": 0, "vram_gb": 11.0, "arch": "75", "name": "NVIDIA GeForce RTX 2080 Ti"},
@@ -827,6 +828,26 @@ class Setup(unittest.TestCase):
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
         self.assertNotIn("SAGUARO_TURN_SAVE", cfg["env"])
         self.assertEqual(cfg["args"][cfg["args"].index("--session-dir-gib") + 1], "auto")   # (the cap only: saves on)
+
+    def test_write_config_dmtp(self):
+        """--draft dmtp: one card writes --spec 8 --draft dmtp --draft-model <model>/DMTP beside --mtp; a layer split
+        drafts with DMTP too (bl36: every stage captures the taps its layers produce and they are gathered to the
+        drafter's card, the last stage's), writing the same --draft dmtp --spec 8 - the engine falls back to the MTP's
+        own window (--spec 3) at start where a stage cannot reach the drafter's card peer to peer."""
+        for be in ("cuda", "hip"):
+            _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 1, backend=be, drafter=True, dmtp=True)
+            a = cfg["args"]
+            self.assertEqual(a[a.index("--spec") + 1], "8")
+            self.assertEqual(a[a.index("--draft") + 1: a.index("--draft") + 4], ["dmtp", "--draft-model", str(gguf.parent / "DMTP")])
+            self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
+            self.assertEqual(cfg["installer"]["dmtp"], str(gguf.parent / "DMTP"))
+        _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", 4, drafter=True, dmtp=True)
+        a = cfg["args"]
+        self.assertEqual(cfg["layer_split"], "11,22,33")               # (the 4-T4 split the tap gather is for)
+        self.assertEqual(a[a.index("--spec") + 1], "8")
+        self.assertEqual(a[a.index("--draft") + 1: a.index("--draft") + 4], ["dmtp", "--draft-model", str(gguf.parent / "DMTP")])
+        self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
+        self.assertEqual(cfg["installer"]["dmtp"], str(gguf.parent / "DMTP"))
 
     def test_compiled_engine_path(self):
         with mock.patch.object(maya.Q4F, "print_path", return_value={"path": "runtime"}) as pp, \

@@ -344,6 +344,27 @@ public:
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
     void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
+    /// DMTP: the same staging with SGLang's "post_next_hc_mix" taps - for a layer L below the last the attention mix of layer L + 1, for
+    /// the last layer the final mixer's output (the head's input).
+    void set_taps_mix(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { set_taps(layers, first_pos, cap_rows); tap_mix_ = true; }
+    /// LAYER SPLIT (PLAN-bl36): this stage's taps are captured into the full staging (tap_dev_) and copied into
+    /// the gatherer's staging (the last stage's `tap_dev()`, on the drafter's card) after every chunk that has
+    /// tapped rows - peer to peer where this GPU can reach that card (`gather_dev` on `gather_dev_dev`), the
+    /// hand-off's rule.  Without peer access there is no tap copy (the engine refuses DMTP on such a split at
+    /// setup); `on_taps` belongs on the gatherer's stage, which fires it once every earlier stage of the chunk
+    /// has handed on (the hand-off's own events order the copies).  The staging of a stage that asked for taps
+    /// (set_taps_mix / set_taps) is allocated by its `init`, so the gather target is a valid pointer from the
+    /// first chunk on.  Set before `init`, on every stage.
+    void set_taps_gather(const float* gather_dev, int gather_dev_id) {
+        tap_gather_ = gather_dev; tap_gather_dev_ = gather_dev_id;
+    }
+    /// The stage's tap staging (null until allocated: by `init` when taps were asked for).  A layer split's
+    /// gatherer hands this to the other stages' set_taps_gather.
+    const float* tap_dev() const { return tap_dev_; }
+    /// PLAN-bl36: allocate the tap staging now (init allocates it when set_taps asked for taps before init; a
+    /// layer split's gather target must exist before the other stages' first chunk hands taps to it).  A no-op
+    /// when no taps were asked for or the staging stands.  Run with this stage's device current.
+    bool alloc_tap_staging(int64_t n_layers, int64_t n_embd, std::string& err);
     void clear_taps();
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
@@ -490,6 +511,22 @@ private:
     std::vector<int> tap_layers_;
     int64_t tap_first_ = 0, tap_cap_ = 0;
     float* tap_dev_ = nullptr;
+    bool tap_mix_ = false;
+    float* tap_fin_ = nullptr;     ///< set_taps_mix: the final mixer's scratch (8 rows: lo, rs, xn)
+    // PLAN-bl36 (the layer split's taps): a stage that owns every tap (one card, or the gatherer - the last
+    // stage, on_taps' stage) carries the full staging tap_dev_ ([cap_rows][n_taps][n_embd]) and captures its taps
+    // at their global slots; a stage that owns some but not all captures them into its own slice tap_local_
+    // ([cap_rows][owned][n_embd]) at local slots and copies them into the gatherer's staging (tap_gather_, on
+    // tap_gather_dev_) peer to peer after every chunk - without peer access there is no tap copy (the engine
+    // refuses DMTP on such a split at setup).  tap_cap_base_ / tap_cap_stride_ are the capture's write target and
+    // row stride (the full staging or the own slice); tap_owned_ the taps it captures (global slots, owned order).
+    const float* tap_gather_ = nullptr;  ///< set_taps_gather: the gatherer's staging
+    int tap_gather_dev_ = -1;
+    bool tap_p2p_ = true;
+    float* tap_local_ = nullptr;         ///< a capturing-but-not-gathering stage's own slice
+    float* tap_cap_base_ = nullptr;
+    int64_t tap_cap_stride_ = 0;
+    std::vector<int> tap_owned_;         ///< the taps this stage captures (global slots, owned order)
     Prefill* next_ = nullptr;
     int hand_node_ = -1;
     Prefill* helper_ = nullptr;         ///< set_stage_helper

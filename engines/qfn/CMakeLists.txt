@@ -609,6 +609,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/qsa_pattn.cu src/kernels/cuda/qsa_pattn_qwen4.cu
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
+                          src/kernels/cuda/dmtp.cu
                           src/kernels/cuda/iq_kernels.cu src/kernels/cuda/iq_kernels_qwen4.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
@@ -759,7 +760,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_library(strata_engine STATIC src/core/layer.cpp src/core/session.cpp src/core/expert_source.cpp src/core/remote_experts.cpp
     src/core/qfn_prefetch.cpp   # X2 (SAGUARO_QFN_PREFETCH): the decode-side guess - host bookkeeping, no device calls
     src/core/remote_expert_opt.cu
-    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/mtp_gguf.cpp src/core/dflash2.cpp
+    src/core/expert_cache.cpp src/core/native_head.cpp src/core/native_dense.cpp src/core/verify.cpp src/core/mtp.cpp src/core/mtp_gguf.cpp src/core/dflash2.cpp src/core/dmtp.cpp
     src/core/conversation_snapshot.cpp src/core/conversation_state.cpp src/core/conversation_memory.cpp src/core/peer_experts.cpp
     src/core/arch_defaults.cpp src/core/nv_defaults.cpp src/core/vmm.cpp src/core/devnotes.cpp src/core/conversation_file.cpp src/core/session_dir.cpp
     src/core/session_log.cpp)
@@ -2599,6 +2600,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(kv_prefix_keep_test src/prefill/kv_prefix_keep_test.cpp)
   target_include_directories(kv_prefix_keep_test PRIVATE include)
   add_test(NAME kv_prefix_keep_test COMMAND kv_prefix_keep_test)
+  # the layer split's tap mapping: which stage captures which DFlash2 / DMTP tap row, the final mixer on the last
+  # stage (pure bookkeeping, no GPU - include/strata/prefill/tap_split.hpp, PLAN-bl36)
+  add_executable(tap_split_test src/prefill/tap_split_test.cpp)
+  target_include_directories(tap_split_test PRIVATE include)
+  add_test(NAME tap_split_test COMMAND tap_split_test)
   # --prefill-pipe auto: the b/a estimator on synthetic stage-chunk timings (P40 pair, 4 x T4 shapes), the chunk rule
   add_executable(pipe_auto_test src/prefill/pipe_auto_test.cpp)
   target_include_directories(pipe_auto_test PRIVATE include)

@@ -593,7 +593,7 @@ DFLASH = {"repo": "Anbeeld/GLM-5.3-Flash-DFlash2-GGUF", "revision": "f3569acb7f9
           "file": "GLM-5.3-Flash-DFlash2-Q4_K_M.gguf", "bytes": 697017248,
           "sha256": "f4158ffb805b26c4fe439669c2009908a80ea89e1576ecea4d03eaded18f017c",
           "license": "CC BY-NC-ND 4.0"}   # (the repo's: non-commercial use only, shown wherever it is offered)
-DRAFTS = ("mtp", "dflash2")                        # the setup's drafting choices; MTP the default
+DRAFTS = ("mtp", "dflash2", "dmtp")                # the setup's drafting choices; MTP the default (dmtp: Qwen4-35B-A3B only)
 # DeepSeek-V4.1-Flash-1017: its own engine (src/ds4, build/saguaro-ds4) reads LibertAIDAI's EXL3 quant at 2.9 bits in
 # place from its safetensors; its two Engram tables come from DeepSeek's base repo.  Every file is pinned and checked
 # (tools/ds4/download.json).  Linux and NVIDIA from Pascal 6.1 on (Tesla P40 / GTX 10 on again since 1.2.8 (P3):
@@ -10923,7 +10923,8 @@ def qwen4_entry(m: str, part: str, q: str | None = None) -> dict:
     fs = spec["files"]
     g = {**g, **{k: spec[k] for k in ("repo", "revision", "license") if spec.get(k)}}   # (Q8_0: ggml-org's repo)
     what = {"quant": f"{e['name']} {spec.get('type')}: the model" + (" and its n-gram table" if len(fs) > 1 else ""),
-            "mtp": f"{e['name']}'s MTP drafter", "mmproj": f"{e['name']}'s picture tower"}[part]
+            "mtp": f"{e['name']}'s MTP drafter", "mmproj": f"{e['name']}'s picture tower",
+            "dmtp": f"{e['name']}'s DMTP drafter"}[part]
     return {"about": f"{what} ({g['repo']}, {g.get('license') or e.get('license')})", "format": "qwen4-gguf",
             "repo": g["repo"], "revision": g["revision"], "folder": spec.get("folder", ""),
             "files": {k: v[0] for k, v in fs.items()}, "sha256": {k: v[1] for k, v in fs.items()},
@@ -11136,12 +11137,13 @@ RESIDENT_PREFILL_PIPE = "500"
 
 def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pack: Path, ctx: int, models: Path,
                        d: Path, prev: dict, mmproj: Path | None = None, vexe: Path | None = None,
-                       exe: Path | None = None, drafter: Path | None = None) -> Path:
+                       exe: Path | None = None, drafter: Path | None = None, dmtp: Path | None = None) -> Path:
     """saguaro-qwen4-<model>-<quant>[-hip].json and its start script: QFN's engine (saguaro-qfn, which reads the
     model's sizes from the GGUF) - QFN's pack, args and tuning keys, a layer split.  Pictures (vexe: the reader, mmproj here):
     the elastic reader, as Qwen3.8-Flash-Next's.
     drafter: the MTP source, --mtp <GGUF> (the file holding blk.40; QFN's drafter is built from it at load,
-    its draft head over the first 65536 token ids)."""
+    its draft head over the first 65536 token ids).  dmtp: the DMTP drafter's folder (--draft dmtp --draft-model DIR,
+    windows of 8: the MTP's first draft and DMTP's six)."""
     step(9, "the configuration and the start script")
     exe = exe or qfn_exe()
     port = a.port or 8080
@@ -11181,9 +11183,18 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
     t4 = QF.sm75_only(cards)
     cpu = qfn_cpu_info()
-    args += ["--spec", "3", "--spec-min-p", "0.7"]
+    if dmtp is not None and split:
+        # (bl36: DMTP runs on a layer split too - every stage captures the taps its layers produce and they are
+        #  gathered to the drafter's card, the last stage's.  The engine checks the cards' peer access at start and
+        #  falls back to the MTP's own window (--spec 3) where a stage cannot reach the drafter's card.)
+        ok("drafting: the DMTP block drafter on this layer split gathers its taps to the last card "
+           "(the engine falls back to the MTP where the cards lack peer access)")
+    args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.7"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
+        if dmtp is not None:                       # (DMTP: the block after the MTP's first draft; exact, the window decides)
+            args += ["--draft", "dmtp", "--draft-model", str(dmtp)]
+            ok(f"drafting: the MTP's first draft, then the DMTP block drafter ({dmtp})")
     fitted = Q4F.fit(m, q, [c.get("vram_gb", 0) for c in cards], mem_gb()[0],
                      backend=pc.get("backend") or "cuda", ctx=ctx)
     if split:
@@ -11262,6 +11273,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "quant": e["quants"][q]["type"], "qwen4_path": "compiled",
                         **({"drafter": str(drafter)} if drafter is not None else {}),
+                        **({"dmtp": str(dmtp)} if dmtp is not None and drafter is not None else {}),
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
                         **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
@@ -11363,8 +11375,13 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
             got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
                                  need=False)
             drafter = got[0] if got else None
+    dmtp = None
+    if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
+        # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
+        got = qwen4_download(a, d / e["dmtp"]["folder"], qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter", need=False)
+        dmtp = got[0].parent if got else None
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
-                              exe=exe, drafter=drafter)   # 9
+                              exe=exe, drafter=drafter, dmtp=dmtp)   # 9
 
 
 # ------------------------------------------------------------------------------------------------ Qwen4 on a Mac
@@ -14009,7 +14026,8 @@ def main() -> int:
     ap.add_argument("--draft", choices=list(DRAFTS),
                     help="how the model drafts: mtp = its MTP block (the default), dflash2 = a DFlash2 drafter "
                          f"(downloads {DFLASH['bytes'] / 1e9:.1f} GB; NVIDIA RTX 30 / A100 and newer, Apple Silicon, "
-                         "and one AMD Ryzen AI Max APU)")
+                         "and one AMD Ryzen AI Max APU), dmtp = Qwen4-35B-A3B's DMTP block drafter after its MTP "
+                         "(Piggy12/Qwen4-35B-A3B-dmtp, Apache-2.0, 0.7 GB; one card, opt-in)")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its 1.1 GB of files)")
     ap.add_argument("--vision-dir", metavar="FOLDER",
