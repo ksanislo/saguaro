@@ -1190,7 +1190,6 @@ import hashlib, json, os, re, sys, time, urllib.request
 port, elog, probes, contexts, read_ctx, decode, id_tok, sw, pair, arm, runs_path, gpu, gname, state0, record \
     = sys.argv[1:16]
 gpus = [g for g in gpu.split(",") if g != ""]
-gnames = [n for n in gname.split(",")]
 contexts = contexts.split()
 decode, id_tok = int(decode), int(id_tok)
 sys.path.insert(0, "tools/card_tests")          # the sampler/signature helper the report uses too
