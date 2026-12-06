@@ -11,6 +11,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "s26_tsum.cuh"
+#include "q8_warp_load.cuh"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -1629,6 +1630,28 @@ constexpr int Q8_KC = N / 4, Q8_NKC = D / Q8_KC;    // 640 (Qwen4 512): 16 chunk
 constexpr int Q8_CPS = N / Q8_KC;                   // chunks per stream
 constexpr int Q8_SPB = Q8_KC / 128;                 // 5 (4) steps of 4 Q8_0 blocks (8 lanes x 4 values each)
 static_assert(LR % (WARPS * Q8_RPW) == 0 && Q8_KC % 128 == 0 && LR <= 3 * 128, "the Q8 read's row groups, steps, up steps");
+// SAGUARO_HC_Q8_COALESCED (default 0 until a P40 / T4 measurement says otherwise): the weight loads of
+// gr_down_q8_kernel / gr_up_q8_kernel go through q8_warp_load4 / q8_warp_load2 (q8_warp_load.cuh) - a
+// warp reads 4 consecutive Q8_0 blocks as 34 aligned u32 words and redistributes by shuffles, instead of
+// the per-lane 2-byte reads below.  Byte-identical outputs (the same values in the same registers, the
+// same dot and sum order); wave64 keeps the 2-byte path (the absolute-lane shuffles assume a 32-lane warp).
+// The kernels cannot getenv, so launch_q8_t pushes the switch into g_q8_coal once (s2_gemv_fast.cu's pattern).
+__device__ int g_q8_coal = 0;
+__device__ __forceinline__ bool q8_coalesced() { return g_q8_coal != 0; }
+void q8_coal_init() {
+    static const int done = [] {
+        const char* v = std::getenv("SAGUARO_HC_Q8_COALESCED");
+        const int val = (v != nullptr && v[0] == '1') ? 1 : 0;
+        const cudaError_t e = cudaMemcpyToSymbol(g_q8_coal, &val, sizeof(val));
+        if (e != cudaSuccess) std::fprintf(stderr, "q8_coal_init: cudaMemcpyToSymbol failed: %s\n", cudaGetErrorString(e));
+        return 0;
+    }();
+    (void) done;
+}
+// the coalesced read's 4-block windows start at a 4-byte-aligned base: the allocation is, and so are the
+// row and chunk strides ((D / 32) * 34, (Q8_KC / 32) * 34, (LR / 32) * 34) and 136 * s - each a multiple
+// of 4 exactly when D, Q8_KC and LR are multiples of 64 (Q8_KC's comes from the static_assert above)
+static_assert(D % 64 == 0 && LR % 64 == 0, "the coalesced Q8 read: every 4-block window's base is 4-byte aligned");
 __device__ __forceinline__ uint32_t q8_ld16(const uint8_t* p) { return *(const uint16_t*) p; }
 __device__ __forceinline__ float q8_half(uint32_t h) { return __half2float(__ushort_as_half((unsigned short) h)); }
 __device__ __forceinline__ float4 q8_four(uint32_t q, float d) {
@@ -1649,6 +1672,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
     const int row0 = inj ? warp : (rg * WARPS + warp) * Q8_RPW;
     const uint8_t* wb = inj ? m.a[0].q8_inject : m.a[0].q8_down;
     const int sub = lane & 7, bl = lane >> 3;       // lanes 8b..8b+7: one Q8_0 block, 4 values each
+    const bool coal = q8_coalesced() && (warpSize == 32);
     uint32_t q[Q8_RPW][Q8_SPB];
     float dq[Q8_RPW][Q8_SPB];
 #pragma unroll
@@ -1657,9 +1681,15 @@ __global__ void __launch_bounds__(THREADS) gr_down_q8_kernel(GrMulti m, float* _
         const uint8_t* row = wb + (size_t) (row0 + r) * (D / 32) * Q8B + (size_t) kc * (Q8_KC / 32) * Q8B;
 #pragma unroll
         for (int s = 0; s < Q8_SPB; ++s) {
-            const uint8_t* blk = row + (4 * s + bl) * Q8B;
-            dq[r][s] = q8_half(q8_ld16(blk));
-            q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            if (coal) {   // SAGUARO_HC_Q8_COALESCED: the window of four blocks at 4*s (the down read has no tail: Q8_KC % 128 == 0)
+                uint32_t db;
+                strata::kernels::q8_warp_load4(row + 4 * s * Q8B, lane, q[r][s], db);
+                dq[r][s] = q8_half(db);
+            } else {
+                const uint8_t* blk = row + (4 * s + bl) * Q8B;
+                dq[r][s] = q8_half(q8_ld16(blk));
+                q[r][s] = q8_ld16(blk + 2 + 4 * sub) | q8_ld16(blk + 4 + 4 * sub) << 16;
+            }
         }
     }
     float ssp[T];
@@ -1770,6 +1800,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
     __shared__ float g[T][HC][UPM_COLS];
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int d0 = blockIdx.x * UPM_COLS;
+    [[maybe_unused]] const bool coal = q8_coalesced() && (warpSize == 32);   // (UT 12 / 14 read K-quant rows: never)
     if (t < T * HC) {
         const int k = t / HC, c = t - k * HC;
         float ss = 0.0f;
@@ -1809,13 +1840,24 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_kernel(GrMulti m, const floa
 #pragma unroll
         for (int s = 0; s < 3; ++s) {   // lane: values 4 lane + 128 s (the third step: lanes 0-15)
             const int v = 4 * lane + 128 * s;
-            if (v < LR) {
-                if constexpr (UT == 8) {
+            if constexpr (UT == 8) {
+                if (coal) {   // SAGUARO_HC_Q8_COALESCED: the window of four blocks at 4*s, or its two-block
+                              // tail (LR / 32 blocks a row is an even number, so a tail window holds two).
+                              // Every lane loads and shuffles - the full-mask shuffles need all 32 - the
+                              // lanes past LR discard.
+                    const uint8_t* win = row + 4 * s * Q8B;
+                    uint32_t q = 0, db = 0;
+                    if (4 * s + 3 < LR / 32) strata::kernels::q8_warp_load4(win, lane, q, db);
+                    else if (4 * s < LR / 32) strata::kernels::q8_warp_load2(win, lane, q, db);
+                    w[s] = (v < LR) ? q8_four(q, q8_half(db)) : make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                } else if (v < LR) {
                     const uint8_t* blk = row + (v >> 5) * Q8B;
                     w[s] = q8_four(q8_ld16(blk + 2 + (v & 31)) | q8_ld16(blk + 4 + (v & 31)) << 16, q8_half(q8_ld16(blk)));
                 } else {
-                    w[s] = kq_up_four<UT>(row, v);
+                    w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
                 }
+            } else if (v < LR) {
+                w[s] = kq_up_four<UT>(row, v);
             } else {
                 w[s] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
             }
@@ -2210,6 +2252,7 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
 
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
+    q8_coal_init();
     static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
