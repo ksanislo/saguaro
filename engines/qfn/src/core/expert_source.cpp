@@ -3842,7 +3842,8 @@ uint64_t FileExpertSource::restore_resident(uint64_t bytes, int64_t* experts_tak
 bool FileExpertSource::pin_cache_complement(
     const ExpertCache& cache, std::string& err, bool pin,
     const std::vector<std::pair<int32_t, int32_t>>& additional_gpu_pairs, int64_t lend_from_slot,
-    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank) {
+    uint64_t headroom_bytes, uint64_t budget_bytes, const std::vector<std::pair<int32_t, int32_t>>* rank,
+    const hostram::Wants* others) {
     err.clear();
     const auto pin_t0 = std::chrono::steady_clock::now();
     if (base_ == nullptr) { err = "FileExpertSource: open the mapped experts before pinning a complement"; return false; }
@@ -3907,6 +3908,27 @@ bool FileExpertSource::pin_cache_complement(
             return false;
         }
         budget_physical = physical;
+        // bl30 (the k5 survey's idea 2, part 1): plan every host-RAM consumer from the machine in the fixed
+        // priority order (host_ram_plan.hpp) and say the whole picture in ONE start line.  The tier's want is
+        // the budget asked; the other consumers' wants come from the caller (generate.cpp's options) or are
+        // unknown here (0).  The plan cuts only when the sum is over the room (MemAvailable less the 4 GiB it
+        // keeps): then the tier's share is what this copy takes - the site's own consumer, the order kept, the
+        // pinned extras, the conversation cache and the PLE row cache giving way first - and the line says
+        // what was cut and why.  The #403 clamp below still refines the tier's final size (its 256 MiB
+        // margin); when the plan fits, the budget stands as it was: identical to before this line.
+        if (!what_fits) {
+            hostram::Wants w;
+            w.tier = budget_bytes;
+            if (others != nullptr) {
+                w.ple = others->ple;
+                w.conversation = others->conversation;
+                w.pinned = others->pinned;
+            }
+            const hostram::Plan plan =
+                hostram::plan_host_ram(strata::platform::total_physical_memory(), physical, w);
+            std::fprintf(stderr, "FileExpertSource: %s\n", plan.said.c_str());
+            if (plan.over && plan.tier.cut && plan.tier.bytes < budget_bytes) budget_bytes = plan.tier.bytes;
+        }
         const uint64_t available = std::min(physical, budget_commit);
         const char* limit = budget_commit < physical ? "commit" : "RAM";
         const uint64_t clamped = detail::clamp_resident_budget(budget_bytes, physical, budget_commit, headroom_bytes);

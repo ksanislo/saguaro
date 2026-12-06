@@ -53,6 +53,25 @@ RESERVE_GIB = 700 / 1024                              # kept free beside the exp
 RAM_BUFFER_GIB = 4.0                                  # a 32K context's K/V pinned in RAM (0.4 GiB at --kv int8)
 #                                                     #  and read staging
 RAM_SYSTEM_GIB = 8.0                                   # the OS, the server and a working page cache
+# bl30 - the host-RAM plan's rules, the engine's twin: engines/qfn/include/strata/core/host_ram_plan.hpp is
+# the shared table of the rules (the two comments must stay in step).  Every host-RAM consumer of a QFN load,
+# planned from the machine in one fixed priority order:
+#   1. the expert RAM tier    --resident-budget-gib: what the setup asked (RAM - RAM_SPARE_GB, never above
+#                              the expert bytes); never reduced below the ask unless it cannot fit
+#   2. the PLE row cache      --ple-row-cache's default: 1,048,576 rows x 90 B (PLE_ROW_BYTES) ~ 0.09 GiB
+#   3. the conversation cache --conversation-cache-mib: the setup writes `auto` - its pool sizes itself from
+#                              the RAM free at serve start, so it subtracts nothing here
+#   4. the pinned extras      the pin reserve (Windows CUDA only, 800 MiB by default) and the staging /
+#                              hand-off buffers (they size themselves at first use): ~0 on the Linux PCs
+# The room: the wants' sum may reach the machine's RAM less RAM_PLAN_RESERVE_GB - the engine's MemAvailable
+# less 4 GiB at load; the setup reads the total, the engine the free, the order and the figures are the same.
+# Over the room: cut from the BOTTOM of the order up - the pinned extras first, then the conversation cache,
+# then the PLE row cache, the expert tier last and only when everything below it is exhausted and it still
+# cannot fit.  When the sum fits, every consumer keeps its want: the plan is then identical to the
+# per-consumer sizing each does today.
+RAM_PLAN_RESERVE_GB = 4.0                              # the room the plan keeps beside every consumer
+PLE_ROW_CACHE_GIB = (1 << 20) * 90 / (1 << 30)         # the engine's default --ple-row-cache: 1,048,576 rows
+#                                                     #  of 90 B (ngram.hpp's PLE_ROW_BYTES) ~ 0.09 GiB
 KV_RESIDENT_MIN = 4096                                 # the smallest resident K/V window a layout is laid out with
 SCALED_CONTEXT = 32768                                 # the context a scaled-down layout gets (QFN_CONTEXTS' smallest)
 MAX_GROUP = 4                                         # a layer split runs on up to four cards (the live configs)
@@ -191,6 +210,57 @@ def resident_budget_gib(ram_gb: float, quant: str | None = None) -> int:
     tier = max(8, int(ram_gb - RAM_SPARE_GB))
     experts = quant_gib(quant) if quant else 0.0
     return min(tier, int(experts)) if experts > 0 else tier
+
+
+def host_ram_plan(ram_gb: float, quant: str | None = None, pinned_gib: float = 0.0) -> dict:
+    """bl30: the engine's host-RAM plan (engines/qfn/include/strata/core/host_ram_plan.hpp) in the setup's
+    estimate - the same priority order and the same rules (the table above), so setup and engine agree on what
+    a load will claim.  The machine's figure is `ram_gb` (the setup reads the total; the engine re-plans from
+    MemAvailable at its own start).  The wants: the tier as resident_budget_gib() lays it out, the PLE row
+    cache at the engine's default, the conversation cache at 0 (the setup writes --conversation-cache-mib
+    auto: its pool sizes itself from the RAM free at serve start, which is what the plan leaves it), the
+    pinned extras as handed in (0: the engine's pin reserve is Windows-only and the staging buffers size
+    themselves at first use).  Returns {"tier", "ple", "conversation", "pinned", "room", "wanted", "over",
+    "said"} - the budgets in GiB (the tier an int, the figure plan() writes), the room the wants were planned
+    in (ram_gb - RAM_PLAN_RESERVE_GB), whether the plan cut, and one plain line.  ram_gb 0 (not read): every
+    want stands, nothing planned."""
+    got = {"tier": resident_budget_gib(ram_gb, quant), "ple": PLE_ROW_CACHE_GIB, "conversation": 0.0,
+           "pinned": float(pinned_gib)}
+    room = max(0.0, ram_gb - RAM_PLAN_RESERVE_GB) if ram_gb else 0.0
+    wanted = got["tier"] + got["ple"] + got["conversation"] + got["pinned"]
+    out = dict(got)
+    out.update(room=room, wanted=wanted, over=False, said="")
+    if not ram_gb:
+        out["said"] = "host RAM plan: the RAM was not read - every consumer keeps its want"
+        return out
+    if wanted <= room:
+        out["said"] = (f"host RAM plan: {ram_gb:.0f} GB of RAM, {room:.1f} GB of room (the "
+                       f"{RAM_PLAN_RESERVE_GB:.0f} GB kept beside every consumer): the expert tier "
+                       f"{got['tier']} GiB, the PLE row cache {PLE_ROW_CACHE_GIB:.2f} GiB, the conversation "
+                       f"cache auto, the pinned extras {got['pinned']:.2f} GiB - all as asked, the sum "
+                       f"{wanted:.2f} GiB fits")
+        return out
+    # Over-committed: cut from the bottom of the order up (the table above) - the pinned extras first, then
+    # the conversation cache, then the PLE row cache, the expert tier last and only when it cannot fit.
+    need = wanted - room
+    names = {"pinned": "the pinned extras", "conversation": "the conversation cache",
+             "ple": "the PLE row cache", "tier": "the expert tier"}
+    cuts = []
+    for key in ("pinned", "conversation", "ple", "tier"):
+        if need <= 0 or got[key] <= 0:
+            continue
+        want = float(got[key])
+        take = min(want, need)
+        got[key] = want - take
+        need -= take
+        cuts.append(f"{names[key]} {want:.2f} -> {want - take:.2f} GiB")
+    out.update(got)
+    out["tier"] = int(got["tier"])
+    out["over"] = True
+    out["said"] = (f"host RAM plan: {ram_gb:.0f} GB of RAM, {room:.1f} GB of room (the "
+                   f"{RAM_PLAN_RESERVE_GB:.0f} GB kept beside every consumer): the sum {wanted:.2f} GiB is "
+                   f"over it - cut {', '.join(cuts)} (the bottom of the order first, the expert tier last)")
+    return out
 
 
 def page_cache_tier(ram_gb: float, quant: str) -> bool:
@@ -528,7 +598,11 @@ def plan(cards: list, ram_gb: float, quant: str = "ud-q4_k_xl", cpu: dict | None
     split = layer_split(cards, quant) if why is None else None
     # --resident-budget-gib: a pinned tier of RAM - 20 (never above the model's expert bytes) only while the page
     # cache cannot hold the experts; when it can, no tier: the file cache is it, as the live 252 GB box runs it.
-    budget = resident_budget_gib(ram_gb, quant) if ram_gb and not page_cache_tier(ram_gb, quant) else None
+    # bl30: through the host-RAM plan (host_ram_plan, the engine's own order and rules): on every layout the
+    # setup lays out the plan is the tier as resident_budget_gib lays it - the other consumers' wants fit the
+    # room beside it - and on a machine over-committed the plan cuts from the bottom of the order first.
+    budget = (host_ram_plan(ram_gb, quant)["tier"]
+              if ram_gb and not page_cache_tier(ram_gb, quant) else None)
     # U2b step 1: the split's recommendation is the YaRN reach (1M, the live 4 x T4 box's own) wherever the
     # elastic K/V makes it free - the pinned K/V of a full context at the layout's default answers at once fits
     # beside the tier and the system (split_recommended_context); else the split's 262144.  One card keeps its

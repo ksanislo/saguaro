@@ -9734,8 +9734,23 @@ int main(int argc, char** argv) {
             }
         }
 #endif
+        // bl30: the host-RAM plan's wants beside the tier's (host_ram_plan.hpp - the plan itself is made once
+        // inside pin_cache_complement): the PLE row cache as it was opened (--ple-row-cache rows of the
+        // geometry's row bytes), the conversation cache when it is explicit (the auto pool sizes itself from
+        // the RAM free at serve start - the park block below - so the load-time plan counts it as nothing),
+        // and the pinned extras' pin reserve (the same figures pin_budget.hpp holds: Windows CUDA 640 soft +
+        // its quarter as hard, at least 64; Linux holds none, and the staging / hand-off buffers size
+        // themselves at first use).
+        strata::core::hostram::Wants ram_others;
+        ram_others.ple = (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
+        ram_others.conversation = o.conversation_cache_mib > 0 ? ((uint64_t) o.conversation_cache_mib << 20) : 0;
+        {
+            const uint64_t soft_mib = strata::core::pin_detail::soft_reserve_default_mib();
+            ram_others.pinned =
+                soft_mib == 0 ? 0 : (soft_mib + (soft_mib / 4 > 64 ? soft_mib / 4 : 64)) << 20;
+        }
         bool resident_ok = src.pin_cache_complement(xcache, err, o.resident_pin, stage_pairs, lend_from,
-                                                    o.resident_headroom, o.resident_budget, &rank_all);
+                                                    o.resident_headroom, o.resident_budget, &rank_all, &ram_others);
         std::string whole_err;
         if (!resident_ok && o.resident_soft) {
             // #467: the whole complement does not fit - keep what does, the hottest by the profile, through the #403

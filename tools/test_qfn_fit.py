@@ -54,6 +54,50 @@ class Sizes(unittest.TestCase):
         self.assertFalse(F.page_cache_tier(91.7, "ud-q4_k_xl"))                              # the 96 GB box: tier
         self.assertFalse(F.page_cache_tier(120.0, "ud-q4_k_xl"))                             # 104 + 20 > 120: tier
 
+    def test_host_ram_plan_fits_on_the_measured_pc(self):
+        """bl30: the engine's host-RAM plan (host_ram_plan.hpp) in the setup's estimate - the same priority
+        order and rules.  On the measured 96 GB PC every want fits the room, so the plan is the tier as
+        resident_budget_gib lays it: identical to today (the plan's step 3's "else identical to today")."""
+        p = F.host_ram_plan(91.7, "ud-q4_k_xl")
+        self.assertFalse(p["over"])
+        self.assertEqual(p["tier"], F.resident_budget_gib(91.7, "ud-q4_k_xl"))    # the tier stands as asked
+        self.assertAlmostEqual(p["ple"], F.PLE_ROW_CACHE_GIB, places=9)          # the PLE row cache's want
+        self.assertEqual(p["conversation"], 0.0)                                  # auto: sizes from free RAM
+        self.assertAlmostEqual(p["room"], 91.7 - F.RAM_PLAN_RESERVE_GB, places=6)  # the RAM less the 4 GiB
+        self.assertIn("all as asked", p["said"])
+        self.assertIn("the expert tier 71 GiB", p["said"])
+
+    def test_host_ram_plan_cuts_from_the_bottom_when_over_committed(self):
+        """A machine over-committed (the wants' sum over the room): the cut comes off the BOTTOM of the order
+        up - the pinned extras first, then the conversation cache, then the PLE row cache, the expert tier last
+        and only when it cannot fit.  A 12 GB PC with the pinned extras (the 0.78 GiB a Windows box holds):
+        the room is 8 GB, the wants 8.87 - the pinned extras and the PLE row cache give way and the tier keeps
+        its 8 GiB floor (the room covers it once the bottom is spent)."""
+        p = F.host_ram_plan(12.0, "ud-q4_k_xl", pinned_gib=0.78)
+        self.assertTrue(p["over"])
+        self.assertAlmostEqual(p["room"], 12.0 - F.RAM_PLAN_RESERVE_GB, places=6)   # 8 GB of room
+        self.assertEqual(p["pinned"], 0.0)                                        # the pinned extras give first
+        self.assertAlmostEqual(p["ple"], 0.0, places=9)                           # then the PLE row cache
+        self.assertEqual(p["tier"], F.resident_budget_gib(12.0, "ud-q4_k_xl"))    # the tier keeps its floor
+        self.assertIn("the pinned extras 0.78 -> 0.00 GiB", p["said"])
+        self.assertIn("the PLE row cache 0.09 -> 0.00 GiB", p["said"])
+
+    def test_host_ram_plan_cuts_the_tier_last_when_it_cannot_fit(self):
+        """When even the exhausted bottom leaves the tier over the room, the tier is cut too - it cannot fit
+        below what the order left it.  A 10 GB PC: the room is 6 GB, the PLE row cache gives its 0.09 GiB and
+        the tier's 8 GiB floor gives the rest (6), because the order never spares what cannot fit."""
+        p = F.host_ram_plan(10.0, "ud-q4_k_xl")
+        self.assertTrue(p["over"])
+        self.assertEqual(p["tier"], 6)                                            # below the 8 GiB floor's ask
+        self.assertLess(p["tier"], F.resident_budget_gib(10.0, "ud-q4_k_xl"))
+        self.assertIn("the expert tier 8.00 -> 6.00 GiB", p["said"])
+
+    def test_host_ram_plan_unread_ram_keeps_every_want(self):
+        """ram_gb 0 (the RAM was not read): nothing is planned, every want stands, and the line says so."""
+        p = F.host_ram_plan(0.0, "ud-q4_k_xl")
+        self.assertFalse(p["over"])
+        self.assertIn("not read", p["said"])
+
     def test_the_two_kv_readings_are_one_number(self):
         """Review finding 2: the per-card minimum and the CLI's line must not read the resident K/V two ways.
         kv_resident_gib IS kv_vram_gib - the engine's own INFO kv_bytes_token (12 QSA layers x 1,056 B at
