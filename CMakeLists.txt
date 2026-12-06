@@ -394,6 +394,14 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(bg_writer_test PRIVATE Threads::Threads)
   add_test(NAME bg_writer_test COMMAND bg_writer_test)
+  # maya-ds4's conversation slot table and its state rules (src/ds4/ds4_slots.hpp, bl11): ram -> writing -> disk,
+  # take and drop while writing (claim), the cap loop's pick skipping a writing slot - against a real BgWriter
+  # (host code only, no GPU, no CUDA - as the tests above)
+  add_executable(ds4_slots_test tests/ds4_slots_test.cpp)
+  target_include_directories(ds4_slots_test PRIVATE include)
+  target_link_libraries(ds4_slots_test PRIVATE maya_warnings)
+  target_link_libraries(ds4_slots_test PRIVATE Threads::Threads)
+  add_test(NAME ds4_slots_test COMMAND ds4_slots_test)
   # maya-ds4's restore points: the one a prompt goes back to, the ones a read keeps (marks= / shared=), the cases
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
