@@ -978,8 +978,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // reads on from them.  (bl11: the folder write goes to a background writer - include/maya/program/bg_writer.hpp,
     // one per engine - not the serve thread: the slot keeps its RAM copy, counted in RAM until the write's result is
     // drained at the top of each request and after each slot_put; a slot whose write is in flight is never
-    // resubmitted, and a take or a drop claims its key first so a conversation taken back is never written.  The
-    // state rules live in src/ds4/ds4_slots.hpp, unit tested on a CPU by tests/ds4_slots_test.cpp.)
+    // resubmitted, and a take or a drop claims its key first so a conversation taken back is never written.
+    // SAGUARO_DS4_SLOT_BG (on) turns it; 0: the serve thread writes, as before bl11.  The state rules live in
+    // src/ds4/ds4_slots.hpp, unit tested on a CPU by tests/ds4_slots_test.cpp.)
     // SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  SAGUARO_DS4_SLOT_GB
@@ -993,6 +994,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     const auto env_num = [](const char* k, double d) { const char* v = std::getenv(k); return v ? std::atof(v) : d; };
     const char* slot_keep_env = std::getenv("SAGUARO_DS4_SLOT_KEEP");
     const bool slot_keep = slot_keep_env == nullptr || std::atoi(slot_keep_env) != 0;   // (on unless told 0)
+    // (bl11: on unless told 0 - 0 is today's synchronous folder write on the serve thread, as before bl11)
+    const char* slot_bg_env = std::getenv("SAGUARO_DS4_SLOT_BG");
+    const bool slot_bg = slot_bg_env == nullptr || std::atoi(slot_bg_env) != 0;
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);
@@ -1244,13 +1248,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (bl11 step 2: the slot's folder write goes to the BgWriter instead of this thread - the cap loop submits
     //  the LRU slot that leaves RAM.  The slot keeps its RAM copy (it still counts in RAM and in the budget) and
     //  is marked writing until slot_drain commits the write's result; the cap loop skips writing slots, so one
-    //  is never resubmitted.  Refused (the held cap, or the writer ending) or no writer: today's synchronous
-    //  write on this thread, its false dropping the slot as today)
+    //  is never resubmitted.  SAGUARO_DS4_SLOT_BG=0, a refusal (the held cap, the writer ending) or no writer:
+    //  today's synchronous write on this thread, its false dropping the slot as today)
     const auto slot_submit = [&](size_t i) {
         const maya::ds4::SlotRec& s = slot_table.slots()[i];
         const std::string path = slot_next_path();
         const auto job = slot_write_job(s.data, s.tokens, s.cks, s.pics, path);
-        if (slot_bgw != nullptr) {
+        if (slot_bg && slot_bgw != nullptr) {
             const uint64_t key = ++slot_wkey;
             maya::program::BgWriter::Job j;
             j.key = key;
@@ -1612,8 +1616,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     //  the serve thread (slot_submit).  delay_s 0: DS4 writes only the LRU slot that leaves RAM, so the delay's
     //  "a conversation taken back at once is never written" window does not apply here; no held cap: the
     //  engine's own RAM budget decides.  `say` may fire on the writer thread: it only prints, never calls back
-    //  into the writer)
-    if (slot_max > 0) {
+    //  into the writer.  SAGUARO_DS4_SLOT_BG=0: no writer - the serve thread writes, as before bl11)
+    if (slot_max > 0 && slot_bg) {
         maya::program::BgWriter::Options bo;
         bo.delay_s = 0;
         bo.say = [](const std::string& msg) { std::fprintf(stderr, "saguaro ds4 slots: %s\n", msg.c_str()); };
@@ -3713,17 +3717,18 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     if (slot_max > 0) {
         if (!multi) slot_put(" as the engine ended");
         size_t written = 0;
-        while (true) {   // (bl11: every RAM slot is submitted - the writing ones are already in the writer and
-                         //  lru_ram skips them; a write can take the folder's least recently used conversation
-                         //  away: the list is asked again)
-            const size_t i = slot_table.lru_ram();
-            if (i == SIZE_MAX) break;
-            slot_submit(i);
-        }
-        // (bl11: the exit budget - the server gives SAGUARO_ENGINE_QUIT_S (50 by default) to QUIT; the flush runs
-        // to 5 s before it, at most 600 s as QFN's exit save.  Past the deadline the queued writes are given up
-        // on (drop_queued: what is on disk stays what the last write left) so the exit is never blocked by them)
-        if (slot_bgw != nullptr) {
+        if (slot_bg && slot_bgw != nullptr) {
+            while (true) {   // (bl11: every RAM slot is submitted - the writing ones are already in the writer and
+                             //  lru_ram skips them; a write can take the folder's least recently used conversation
+                             //  away: the list is asked again)
+                const size_t i = slot_table.lru_ram();
+                if (i == SIZE_MAX) break;
+                slot_submit(i);
+            }
+            // (bl11: the exit budget - the server gives SAGUARO_ENGINE_QUIT_S (50 by default) to QUIT; the flush
+            //  runs to 5 s before it, at most 600 s as QFN's exit save.  Past the deadline the queued writes are
+            //  given up on (drop_queued: what is on disk stays what the last write left) so the exit is never
+            //  blocked by them)
             const double quit_s = [] {
                 const char* v = std::getenv("SAGUARO_ENGINE_QUIT_S");
                 return v != nullptr ? std::atof(v) : 50.0;
@@ -3735,7 +3740,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (!slot_bgw->flush_until(deadline, "exit")) slot_bgw->drop_queued();
             written = slot_drain();
         } else {
-            while (true) {   // (no writer: today's synchronous write, as before)
+            while (true) {   // (SAGUARO_DS4_SLOT_BG=0: today's synchronous write on this thread, as before bl11)
                 const size_t i = slot_table.lru_ram();
                 if (i == SIZE_MAX) break;
                 if (slot_write_sync(i)) ++written;
