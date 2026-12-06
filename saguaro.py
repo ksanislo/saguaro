@@ -11145,9 +11145,13 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     # holds streams the experts, into an arena of what the answer leaves beside the dense weights and the fixed buffers
     held = QWEN4_COMPILED_METAL_DENSE_GIB + QWEN4_COMPILED_METAL_FIXED_GIB + (Q4F.METAL_VISION_GIB if pics else 0.0)
     top = held + arena if stream else qwen4_compiled_metal_gib(m, q) + (Q4F.METAL_VISION_GIB if pics else 0.0)
-    budget = ram_budget_step(a, ram, held + QWEN4_COMPILED_METAL_ARENA_FLOOR_GIB, top,
-                             lambda g: qwen4_mac_speed(g - held, g >= top - 0.05 and not stream), Q.shown("qwen4", f"{m}-{q}"),
-                             qwen4_mac_old(prev, m, q))
+    speed = lambda g: qwen4_mac_speed(g - held, g >= top - 0.05 and not stream)   # noqa: E731
+    budget = ram_budget_step(a, ram, held + QWEN4_COMPILED_METAL_ARENA_FLOOR_GIB, top, speed,
+                             Q.shown("qwen4", f"{m}-{q}"), qwen4_mac_old(prev, m, q))
+    # (the menu kept in the config: the web page's Settings offer the same lines, applied at the next load)
+    rb_menu = RB.menu(ram, held + QWEN4_COMPILED_METAL_ARENA_FLOOR_GIB, top, speed,
+                      {"kind": "metal_arena", "held": round(held, 2)}, resident_top=not stream) \
+        if RB.asked(ram, top) or getattr(a, "ram_budget_gib", None) is not None else None
     if budget is not None and budget < top - 0.05:
         stream, arena = True, budget - held
     elif budget is not None:
@@ -11160,7 +11164,7 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     # (the arena without the reader: it comes off once the reader is there, step 8)
     return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d, draft=draft, pics=pics,
                                        arena=None if arena is None else arena + (Q4F.METAL_VISION_GIB if pics else 0.0),
-                                       budget=budget)
+                                       budget=budget, rb_menu=rb_menu)
 
 
 def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64) -> None:
@@ -11269,7 +11273,7 @@ def qwen4_compiled_metal_arena_gib(ws: float, ram: float, pics: bool) -> float:
 
 def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,
                                 draft: bool = False, pics: bool = False, arena: float | None = None,
-                                budget: float | None = None) -> Path | None:
+                                budget: float | None = None, rb_menu: dict | None = None) -> Path | None:
     """The compiled Qwen4 path on a Mac, steps 3-9: QFN's Metal engine (build-metal/qfn/saguaro-qfn, the one
     Qwen3.8-Flash-Next runs on), the files, QFN's pack of shard 1 (iq_pack --compat-bf16), the config:
     QFN's Metal arguments with every expert resident (SAGUARO_METAL_STREAM=0), or with `arena` GiB the experts
@@ -11318,6 +11322,8 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     # streaming: the engine's choice written (not an old config's); an arena set by hand (not the one the setup wrote) kept
     if arena is not None and mmproj is not None:
         arena -= Q4F.METAL_VISION_GIB
+    if rb_menu and pics and mmproj is None:   # (no reader after all: its room is the arena's, on the page too)
+        rb_menu["recipe"]["held"] = round(rb_menu["recipe"]["held"] - Q4F.METAL_VISION_GIB, 2)
     arena_gb = None if arena is None else f"{arena * 2 ** 30 / 1e9:.1f}"
     oenv = old.get("env") or {}
     hand = arena is not None and oenv.get("SAGUARO_METAL_ARENA_GB") not in (None, (old.get("installer") or {}).get("arena_gb"))
@@ -11356,6 +11362,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         **({"arena_gb": arena_gb} if arena_gb else {}),
                         **({"ram_budget_gib": budget} if budget is not None else {}),
+                        **({"ram_budget_menu": rb_menu} if rb_menu else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")

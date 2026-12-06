@@ -606,6 +606,19 @@ function Command({c, saved}) {
   return html`<pre class="mdl-cmd">${segs.map((x) => html`<span class=${x.cls}>${x.t}</span>`)}</pre>`;
 }
 
+// RAM for Saguaro (1.3.4): the menu the setup kept in the config (tools/ram_budget.py), its lines as the setup said
+// them; the server applies a pick with the menu's recipe, at the model's next load
+const gbOf = (c) => `${Math.abs(c - Math.round(c)) < 0.05 ? Math.round(c) : c.toFixed(1)} GB`;
+function ramRow(m, d, s) {
+  const rb = m.ram_budget, cur = Number(d.ram_budget);
+  const i = rb.choices.findIndex((c) => Math.abs(c - cur) < 0.05);
+  return html`<${Row} label="RAM for Saguaro" changed=${Math.abs(cur - Number(s.ram_budget)) > 0.05}
+    hint=${`How much of this computer's ${gbOf(rb.ram_gib)} of memory the model may use; the rest stays free for your other apps, and what does not fit is read from the SSD. Applies when the model loads next.`}
+    below=${i >= 0 ? html`<div class="mdl-field__hint">${rb.labels[i]}</div>` : null}>
+    <${Seg} label="RAM for Saguaro" value=${i >= 0 ? rb.choices[i] : null} options=${rb.choices.map((c) => ({id: c, label: gbOf(c)}))}
+      onChange=${(v) => setDraft({ram_budget: v})}/><//>`;
+}
+
 function Editor({m}) {
   const d = MS.draft, s = m.settings;
   const ref = useRef(null);
@@ -614,6 +627,7 @@ function Editor({m}) {
   const rows = d.envRows || Object.entries(d.env || {});
   const setEnv = (r) => setDraft({envRows: r});
   const tabs = [...fieldsOf(m, d), {label: "Advanced", adv: true}];
+  if (m.ram_budget && !tabs[0].adv) tabs[0] = {...tabs[0], rows: [ramRow(m, d, s), ...tabs[0].rows]};
   const tab = Math.min(MS.tab, tabs.length - 1);
   const sent = toSend(d);
   const keys = Object.keys(s);

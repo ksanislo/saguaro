@@ -59,6 +59,40 @@ function General() {
       <div class="keys">${keys.map(([w, k]) => html`<span class="keys__row"><span>${w}</span><${Kbd} k=${k}/></span>`)}</div></div>`}`;
 }
 
+// RAM for Saguaro (1.3.4): the running model's menu, as the setup kept it in its config (the Models page's Engine
+// settings show the same row); a pick is saved into the config and applies when the model loads next
+const gbOf = (c) => `${Math.abs(c - Math.round(c)) < 0.05 ? Math.round(c) : c.toFixed(1)} GB`;
+function RamBudget() {
+  const [m, setM] = useState(null), [pick, setPick] = useState(null), [msg, setMsg] = useState(""), [busy, setBusy] = useState(false);
+  useEffect(() => {
+    api("api/models").then((d) => setM(((d && d.models) || []).find((x) => x.running && x.ram_budget) || false)).catch(() => setM(false));
+  }, []);
+  if (!m) return null;
+  const rb = m.ram_budget, cur = Number(m.settings.ram_budget), v = pick != null ? pick : cur;
+  const i = rb.choices.findIndex((c) => Math.abs(c - v) < 0.05);
+  const save = async () => {
+    setBusy(true);
+    try {
+      const out = await api("api/models/settings", {method: "POST", body: {file: m.file, settings: {ram_budget: v}}});
+      setMsg(out.restarts ? "Saved: Saguaro loads the model again with it after the answer being written."
+        : "Saved: it applies when the model loads next (its next start).");
+      setM({...m, settings: {...m.settings, ram_budget: v}});
+      setPick(null);
+    } catch (e) {
+      setMsg(e.message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return html`<${Row} label="RAM for Saguaro" sub=${`How much of this computer's ${gbOf(rb.ram_gib)} of memory the model may use; the rest stays free for your other apps, and what does not fit is read from the SSD.`}>
+      <${Seg} label="RAM for Saguaro" value=${i >= 0 ? rb.choices[i] : null} options=${rb.choices.map((c) => ({id: c, label: gbOf(c)}))}
+        onChange=${(x) => { setPick(x); setMsg(""); }}/><//>
+    ${i >= 0 ? html`<p class="set-note">${rb.labels[i]}</p>` : null}
+    ${Math.abs(v - cur) > 0.05 ? html`<div class="callout callout--warn"><span>Applies when the model loads next: saving it loads the model again (${loadTime()}) where Saguaro's start script runs it.</span>
+      <button type="button" class="btn btn--primary btn--sm" disabled=${busy} onClick=${save}>${busy ? "Saving…" : `Use ${gbOf(v)}`}</button></div>`
+      : msg ? html`<p class="set-note">${msg}</p>` : null}`;
+}
+
 // ------------------------------------------------------------------ Model: the context size and the port
 function Model() {
   const c = S.ctxInfo, stops = ctxStops(), h = S.health, eng = (S.metrics && S.metrics.engine) || {};
@@ -110,7 +144,8 @@ function Model() {
           : pi.restarts ? `Saguaro starts again on port ${pv} (${loadTime()}). Apps that use the API need the new address too.`
                         : `Saved for the next start: this server was not started by Saguaro's start script, so it stays on ${pi.port} until then.`}</span>
         ${pv >= 1024 && pv <= 65535 ? html`<button type="button" class="btn btn--primary btn--sm" onClick=${() => confirmPort(pv)}>Move to ${pv}</button>` : null}
-      </div>` : null}` : null}`;
+      </div>` : null}` : null}
+    ${!h.supervisor ? html`<${RamBudget}/>` : null}`;
 }
 
 // ------------------------------------------------------------------ Network: the allow list and the low-priority idle grace

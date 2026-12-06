@@ -563,6 +563,42 @@ class Settings(unittest.TestCase):
                 M.apply(cfg, bad)
 
 
+class RamBudget(unittest.TestCase):
+    """RAM for Saguaro (1.3.4) on the Models page / Settings > Model: the menu the setup kept (tools/ram_budget.py),
+    shown as a setting, a pick applied with its recipe; a config without one refuses the key."""
+    def mac_cfg(self, d: Path) -> Path:
+        p = qfn_cfg(d, mtp=False)
+        cfg = json.loads(p.read_text())
+        cfg["backend"], cfg["env"] = "metal", {"SAGUARO_METAL_STREAM": "0"}
+        cfg["installer"]["ram_budget_menu"] = M.RB.menu(32, 7.9, 19.3, lambda g: f"about {g:.0f} tokens/s",
+                                                        {"kind": "metal_arena", "held": 6.4}, resident_top=True)
+        p.write_text(json.dumps(cfg))
+        return p
+
+    def test_shown_and_applied(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = self.mac_cfg(Path(t))
+            desc = M.describe(p, None)
+            self.assertEqual(desc["settings"]["ram_budget"], 19.3)            # (no answer kept: all of it)
+            self.assertEqual(desc["ram_budget"]["choices"], [8, 12, 16, 19.3])
+            out = M.save(p, {**desc["settings"], "ram_budget": 12})
+            self.assertTrue(out["changed"])                                    # (the engine's env changed: a restart)
+            cfg = M.read(p)
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertEqual(cfg["installer"]["ram_budget_gib"], 12)
+            self.assertEqual(M.describe(p, None)["settings"]["ram_budget"], 12)
+            self.assertFalse(M.save(p, M.describe(p, None)["settings"])["changed"])   # (unchanged: nothing applied)
+            with self.assertRaises(ValueError):
+                M.apply(cfg, {"ram_budget": 10})                               # (not on the menu)
+
+    def test_no_menu(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = qfn_cfg(Path(t))
+            self.assertNotIn("ram_budget", M.describe(p, None)["settings"])
+            with self.assertRaises(ValueError):
+                M.apply(M.read(p), {"ram_budget": 12})
+
+
 class QfnTurbo(unittest.TestCase):
     """QFN's Turbo: in the config it turns the Lamina drafting on and Answers at once back to one (no no-op: QFN has
     no expert-skipping environment knobs).  Its lossy half is the live per-request Turbo, which the button never

@@ -37,6 +37,46 @@ class Rule(unittest.TestCase):
                          "6.5 GB - about 20 tokens/s (leaves the most for your other apps)")
 
 
+class Menu(unittest.TestCase):
+    """The menu the setup keeps in the config and the page applies (RB.menu / RB.apply_to)."""
+    def cfg(self, recipe, resident_top=True):
+        m = RB.menu(32, 7.9, 19.3, lambda g: f"{g:.0f}", recipe, resident_top)
+        return {"args": ["--expert-profile", "/p/prof.bin", "--mtp", "x"], "env": {"SAGUARO_METAL_STREAM": "0"},
+                "installer": {"ram_budget_menu": m}}
+
+    def test_menu(self):
+        m = RB.menu(32, 7.9, 19.3, lambda g: f"about {g:.0f}", {"kind": "metal_arena", "held": 6.4})
+        self.assertEqual(m["choices"], [8, 12, 16, 19.3])
+        self.assertEqual(m["recommended"], 12)
+        self.assertEqual(m["labels"][1], "12 GB - about 12 (recommended)")
+
+    def test_metal_arena(self):
+        c = RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4}), 12)
+        self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")
+        self.assertEqual(c["env"]["SAGUARO_METAL_ARENA_GB"], f"{5.6 * 2 ** 30 / 1e9:.1f}")
+        self.assertEqual(c["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], "/p/prof.bin")   # (streamed: it learns the routing)
+        self.assertEqual(c["installer"]["ram_budget_gib"], 12)
+        c = RB.apply_to(c, 19.3)                                                         # (the top: resident again)
+        self.assertEqual(c["env"], {"SAGUARO_METAL_STREAM": "0"})
+        self.assertNotIn("ram_budget_gib", c["installer"])
+        c = RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4}, resident_top=False), 19.3)
+        self.assertEqual(c["env"]["SAGUARO_METAL_STREAM"], "1")                          # (a model that must stream)
+
+    def test_arg_env(self):
+        c = RB.apply_to(self.cfg({"kind": "arg", "flag": "--resident-budget-gib", "held": 4}), 12)
+        self.assertEqual(c["args"][-2:], ["--resident-budget-gib", "8"])
+        c = RB.apply_to(c, 19.3)
+        self.assertNotIn("--resident-budget-gib", c["args"])
+        c = RB.apply_to(self.cfg({"kind": "env", "name": "SAGUARO_GLM_RAM_GB", "held": 2}), 16)
+        self.assertEqual(c["env"]["SAGUARO_GLM_RAM_GB"], "14")
+
+    def test_refused(self):
+        with self.assertRaises(ValueError):
+            RB.apply_to(self.cfg({"kind": "metal_arena", "held": 6.4}), 10)     # (not on the menu)
+        with self.assertRaises(ValueError):
+            RB.apply_to({"installer": {}}, 12)                                    # (no menu kept)
+
+
 class Step(unittest.TestCase):
     class A:
         yes = True

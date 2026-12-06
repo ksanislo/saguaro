@@ -43,6 +43,7 @@ import config_names  # noqa: E402  (tools/) the config name family: saguaro-<mod
 import data_folders  # noqa: E402  (tools/) the data folder beside the project: saguaro-data, else Saguaro-data, else
 #  Maya-data, else saguaro-data (the one rule; models_dirs lists every one that exists for the leftover scan)
 import maya_quants  # noqa: E402  (tools/) the quants' names users see, and each config's family
+import ram_budget as RB  # noqa: E402  (tools/) "RAM for Saguaro": the menu the setup kept, and its recipe
 
 # the server's notes: SWITCH_FILE says saguaro.py which config to start next (a switch), DELETE_FILE says the next
 # server to delete a config (it was the one running).  Written under these 1.2.2 names since C122; a note left by
@@ -467,7 +468,23 @@ def choices(cfg: dict) -> dict:
 
 
 # ------------------------------------------------------------------ settings <-> the config
+def ram_budget_menu(cfg: dict) -> dict | None:
+    """The "RAM for Saguaro" menu the setup kept in the config (tools/ram_budget.py), or None: not offered."""
+    m = (cfg.get("installer") or {}).get("ram_budget_menu")
+    return m if isinstance(m, dict) and m.get("choices") and m.get("recipe") else None
+
+
 def settings_of(cfg: dict) -> dict:
+    """The page's settings of a config: its engine's own (_settings_of) and, where the setup kept a menu for it, the
+    RAM for Saguaro (GiB; the menu's top: all of it)."""
+    out = _settings_of(cfg)
+    m = ram_budget_menu(cfg)
+    if m:
+        out["ram_budget"] = (cfg.get("installer") or {}).get("ram_budget_gib") or m["top"]
+    return out
+
+
+def _settings_of(cfg: dict) -> dict:
     args = cfg.get("args") or []
     env = {str(k): str(v) for k, v in (cfg.get("env") or {}).items()}
     out = {"context": _int(flag(args, "--max-context"), 32768), "gpus": gpus_of(cfg), "env": env}
@@ -594,7 +611,27 @@ def qfn_yarn_follow(args: list) -> list:
 
 def apply(cfg: dict, settings: dict) -> dict:
     """The config with `settings` written into it (a ValueError says what is wrong, nothing changed).  Keys left out
-    keep the config's value."""
+    keep the config's value.  ram_budget (RAM for Saguaro): the menu's recipe, after the engine's own settings."""
+    if not isinstance(settings, dict):
+        raise ValueError("the settings must be a JSON object")
+    if "ram_budget" not in settings:
+        return _apply(cfg, settings)
+    settings = dict(settings)
+    want = settings.pop("ram_budget")
+    out = _apply(cfg, settings)
+    if want is None or not ram_budget_menu(cfg):
+        if want is not None:
+            raise ValueError("not a setting of this model: ram_budget")
+        return out
+    was = settings_of(cfg)["ram_budget"]
+    try:
+        want = float(want)
+    except (TypeError, ValueError):
+        raise ValueError("RAM for Saguaro: an amount in GB") from None
+    return RB.apply_to(out, want) if abs(want - float(was)) > 0.05 else out
+
+
+def _apply(cfg: dict, settings: dict) -> dict:
     if not isinstance(settings, dict):
         raise ValueError("the settings must be a JSON object")
     fam = family(cfg)
@@ -1076,7 +1113,7 @@ def describe(path: Path, running: str | None) -> dict:
     cur = shown_settings(cfg)
     setup = dict(inst.get("as_set_up") or cur)
     if family(cfg) == "qfn":                           # (an as_set_up from before QFN's own field set: its CYBER-
-        setup = {k: v for k, v in setup.items() if k in QFN_KEYS}   # FROST keys (ram_gb!) would be refused on Reset)
+        setup = {k: v for k, v in setup.items() if k in QFN_KEYS + ("ram_budget",)}   # FROST keys (ram_gb!) would be refused on Reset)
     setup["env"] = shown_env(setup.get("env"))
     name_pretty, name_quant = maya_quants.display_names(cfg)   # (the two parts a page names with, as /health says them:
                                                                #  the row says the model's name as the header does)
@@ -1090,6 +1127,7 @@ def describe(path: Path, running: str | None) -> dict:
             "ok": why is None, "missing": why,
             **({"needs": needs(cfg)} if needs(cfg) else {}),
             "settings": cur, "setup": setup, "choices": choices(cfg), "command": command(cfg),
+            **({"ram_budget": ram_budget_menu(cfg)} if ram_budget_menu(cfg) else {}),
             "contexts": (ERNIE_CONTEXTS if maya_quants.ernie_key(cfg) else
                          {"deepseek": DS4_CONTEXTS, "minimax": MM3_CONTEXTS,
                           "qfn": QFN_CONTEXTS, "hy4": HY4_CONTEXTS, "ik2": IK2_CONTEXTS,

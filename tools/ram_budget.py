@@ -50,3 +50,68 @@ def label(gib: float, speed: str, rec: bool, top: bool, least: bool) -> str:
     if rec:
         note = "recommended" + (f"; {note}" if note else "")
     return f"{shown(gib)} - {speed}" + (f" ({note})" if note else "")
+
+
+# ------------------------------------------------------------------ the menu kept in the config (the web page's Settings)
+# The setup writes the question's menu and a recipe into the config (installer["ram_budget_menu"]): the page shows the
+# same lines and applies a pick with the recipe, at the model's next load. The recipe, one of:
+#   {"kind": "metal_arena", "held": GiB}   Qwen4 on a Mac: below the top the experts stream, the arena = the pick less
+#                                          `held` (SAGUARO_METAL_STREAM=1, SAGUARO_METAL_ARENA_GB in GB); the top
+#                                          resident ("resident_top") or the largest arena
+#   {"kind": "arg", "flag": F, "held": GiB}   an engine argument F = the pick less `held` (dropped at the top)
+#   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top)
+def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False) -> dict:
+    """What installer["ram_budget_menu"] keeps: the amounts, their lines (as the setup showed them), the recommended
+    one, the top (all of it) and the recipe."""
+    cs = choices(ram_gib, floor_gib, top_gib)
+    rec = recommended(ram_gib, floor_gib, top_gib)
+    return {"choices": cs, "labels": [label(c, speed_of(c), c == rec, i == len(cs) - 1, i == 0) for i, c in enumerate(cs)],
+            "recommended": rec, "top": cs[-1], "ram_gib": round(float(ram_gib), 1), "recipe": dict(recipe),
+            "resident_top": bool(resident_top)}
+
+
+def apply_to(cfg: dict, gib: float) -> dict:
+    """`cfg` (changed in place, and returned) set to `gib` of RAM by its menu's recipe; installer["ram_budget_gib"]
+    kept below the top, dropped at it. A ValueError: no menu, or an amount it does not offer."""
+    inst = cfg.setdefault("installer", {})
+    m = inst.get("ram_budget_menu")
+    if not m:
+        raise ValueError("RAM for Saguaro: this model's setup did not offer a choice here")
+    pick = min(m["choices"], key=lambda c: abs(c - float(gib)))
+    if abs(pick - float(gib)) > 0.05:
+        raise ValueError(f"RAM for Saguaro: one of {', '.join(shown(c) for c in m['choices'])}")
+    top = abs(pick - m["top"]) < 0.05
+    r = m["recipe"]
+    held = float(r.get("held", 0))
+    env = cfg.setdefault("env", {})
+    args = [str(a) for a in cfg.get("args") or []]
+    if r["kind"] == "metal_arena":
+        if top and m.get("resident_top"):
+            env["SAGUARO_METAL_STREAM"] = "0"
+            for k in ("SAGUARO_METAL_ARENA_GB", "SAGUARO_METAL_EXPERT_PROFILE_SAVE"):
+                env.pop(k, None)
+        else:   # (streamed: the arena learns this Mac's routing into the config's expert profile, as the setup writes it)
+            env["SAGUARO_METAL_STREAM"] = "1"
+            env["SAGUARO_METAL_ARENA_GB"] = f"{(pick - held) * 2 ** 30 / 1e9:.1f}"
+            if "--expert-profile" in args[:-1]:
+                env["SAGUARO_METAL_EXPERT_PROFILE_SAVE"] = args[args.index("--expert-profile") + 1]
+    elif r["kind"] == "arg":
+        f = r["flag"]
+        while f in args[:-1]:
+            i = args.index(f)
+            del args[i:i + 2]
+        if not top:
+            args += [f, f"{pick - held:g}"]
+        cfg["args"] = args
+    elif r["kind"] == "env":
+        if top:
+            env.pop(r["name"], None)
+        else:
+            env[r["name"]] = f"{pick - held:g}"
+    else:
+        raise ValueError(f"RAM for Saguaro: an unknown recipe {r['kind']!r}")
+    if top:
+        inst.pop("ram_budget_gib", None)
+    else:
+        inst["ram_budget_gib"] = pick
+    return cfg
