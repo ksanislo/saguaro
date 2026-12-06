@@ -1381,7 +1381,16 @@ struct Model::Impl {
         std::vector<cudaEvent_t> pool;
     };
     std::vector<std::unique_ptr<BeatQ>> beat_q;
-    // the layer ends the GPUs reached, ticked in order (every device; `all`: the run is over, recycle the rest)
+    // layer ends not ticked yet, on any device
+    bool beat_pending() {
+        for (auto& bq : beat_q) {
+            if (!bq) continue;
+            std::lock_guard<std::mutex> lk(bq->mu);
+            if (!bq->q.empty()) return true;
+        }
+        return false;
+    }
+    // the layer ends the GPUs reached, ticked in order (every device; `all`: recycle the rest unticked)
     void beat_poll(bool all) {
         for (auto& bq : beat_q) {
             if (!bq) continue;
@@ -24138,7 +24147,12 @@ struct Model::Impl {
                     progress(run.p0[reported - 1] + run.T[reported - 1] - run.p0[0]);
             }
             if (all) {
-                beat_poll(true);   // (the run's devices idle: the last layer ends ticked, the queues empty)
+                // (the workers are idle once the run's layers are ENQUEUED: the last chunks are still on the GPUs.
+                //  Their layer ends are ticked as they come - an errored event is recycled, so this cannot hang)
+                while (beat_pending()) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                    beat_poll(false);
+                }
                 break;
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(50));

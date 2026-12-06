@@ -5,8 +5,8 @@
 // QFN's policy, ported (engines/qfn/src/core/session_dir.cpp: session_dir_cap, usage_locked, make_room_locked):
 //  - the cap is the set size (0: the disk alone decides) held under what the disk can give - the folder's own bytes
 //    plus the disk's free space, less a floor kept free (kKeepFree, 16 GB);
-//  - it counts the folder's REAL use: every regular file in it, by its allocated blocks (st_blocks), re-read at
-//    each write - not the bytes an engine believes it wrote;
+//  - it counts the folder's REAL use: every regular file in it, by its allocated blocks (st_blocks) and never less
+//    than its size (ZFS reports blocks late), re-read at each write - not the bytes an engine believes it wrote;
 //  - room is made BEFORE a write, least recently used first, never a conversation in use; a write that would not
 //    fit even with every evictable file gone evicts nothing and is refused.
 // Each engine hands in only what is its own: its files per conversation, their recency, which are in use, and how
@@ -203,7 +203,8 @@ public:
         std::string setting = "the cap";   // the knob's name, for the log
         // the disk's free and total bytes (tests); unset: the folder's file system
         std::function<bool(uint64_t& free, uint64_t& total)> disk_space;
-        // one file's on-disk bytes (tests: a file system whose block report lags or compresses, ZFS); unset: st_blocks
+        // one file's on-disk bytes (tests: a file system whose block report lags or compresses, ZFS); unset:
+        // on_disk_bytes - max(st_blocks x 512, its size)
         std::function<uint64_t(const std::string&)> stat_bytes;
         std::function<void(const std::string&)> log;
     };
