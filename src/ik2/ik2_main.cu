@@ -15144,8 +15144,8 @@ int main(int argc, char** argv) {
             //  from the slot's own state, and WITHOUT disturbing it: the request that follows may roll back to a
             //  snapshot of this slot, so the ring's snapshots are COPIED out (their pos <= n only) and an end
             //  snapshot is taken off the ring when none marks the end.  upto < 0: the slot's whole conversation
-            //  (a free slot at QUIT); upto >= 0: only up to that position, which a snapshot must mark - a slot a
-            //  request was still on holds rows past what its history says, and past a snapshot-marked position
+            //  (admit's overwrite, a free slot at QUIT); upto >= 0: only up to that position, which a snapshot must mark -
+            //  a slot a request was still on holds rows past what its history says, and past a snapshot-marked position
             //  nothing is consistent to save (a busy slot at QUIT).  full_rows and snap_copy read the BOUND slot
             //  (bind_slot swaps the visits' pointers; the full layers' rows sit at the slot's offset of the one
             //  buffer, the sliding layers' rings are the slot's own), so the slot's device state is only read,
@@ -15270,7 +15270,7 @@ int main(int argc, char** argv) {
                         if (i != s) others.push_back(&sh[i].hist);
                     if (slot_on && S.hist.size() >= slot_min &&
                         maya::program::slot_persist_wanted(!S.hist.empty(), L == S.hist.size(), S.hist, r.ids, others)) {
-                        if (slot_to_conv(s))
+                        if (slot_to_conv(s, -1))
                             say("a conversation of " + std::to_string(S.hist.size()) +
                                 " tokens saved to the folder before its slot was overwritten");
                         else
