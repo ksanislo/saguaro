@@ -808,6 +808,12 @@ struct SlotStore {
         return h;
     }
     static void note(const std::string& m) {
+        // (bl13 review's observation 4: BgWriter's `say` may fire on the writer thread with the writer's lock
+        //  held, beside the serve thread's own notes - one note's stderr line and its stdout NOTE line are one
+        //  unit, so two threads' notes cannot interleave between the two.  note() never calls back into the
+        //  BgWriter, so the order is always the writer's mu_ -> this one, never the reverse)
+        static std::mutex mu;
+        const std::lock_guard<std::mutex> lk(mu);
         std::fprintf(stderr, "saguaro hy4 sessions: %s\n", m.c_str());
         std::printf("NOTE sessions: %s\n", m.c_str());
         std::fflush(stdout);
