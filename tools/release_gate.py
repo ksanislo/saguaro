@@ -37,12 +37,19 @@ not run is a FAIL, not AWAY - --release refuses while any host has no recorded r
 have PASSed: a release needs basic checks that ran.  The release notes' check line (printed with the release
 commands) lists which hosts the rc passed on.
 
+Before any host is touched, the gate runs tools/check_non_linux.py on the checkout it is run from: the Mac
+build's platform/ and core/ sources compiled in both worlds (the Linux definitions and the non-Linux stubs a Mac
+compiles) and their symbols compared - a Linux-only signature change whose stub was not updated (12-05's
+numa_bind broke the macOS link and was found only on the Mac) refuses the deployment here, on the box with the
+compiler, instead of on a deploy.  The check SKIPs - exit 0 - on a box with no C++ compiler; --dry-run prints
+and runs nothing, so it never reaches the pre-check.
+
 The beta install is set up once with the stock commands (its model, its own port, beside production); the gate
 updates its code and runs the checks.  The served-smoke and restart-saves steps run the install's own run config
 (--config, or its most recently used saguaro-*.json) on the gate's own port.
 
 Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, the production
-install as --beta, an unreachable host, or --release refused).
+install as --beta, an unreachable host, the non-Linux stubs pre-check refusing the checkout, or --release refused).
 The pure parts (the steps' command generation, the table, the release plan) need no ssh and no GPU:
 tools/test_release_gate.py.
 """
@@ -529,6 +536,18 @@ def main(argv=None) -> int:
             print(f"\n--- {name} ---   (ssh {a.host} {' '.join(remote_shell(a.host))})")
             print(script.rstrip("\n"))
         return 0
+    # the non-Linux stubs pre-check (the module docstring): on this checkout, before any host is touched - a
+    # tree whose non-Linux stubs drifted from its Linux definitions cannot build on the Mac, and the gate does
+    # not deploy it to find that out there.  (The check SKIPs - exit 0 - on a box with no C++ compiler.)
+    print("--- stubs (local: tools/check_non_linux.py on this checkout) ---", flush=True)
+    check = subprocess.run([sys.executable, str(ROOT / "tools" / "check_non_linux.py")],
+                           capture_output=True, text=True)
+    print((check.stdout or "") + (check.stderr or ""), end="")
+    if check.returncode != 0:
+        print(f"refused: the non-Linux stubs check failed on this checkout - the Mac build breaks where its "
+              f"non-Linux stubs drifted from the Linux definitions (12-05, numa_bind); fix it before the gate "
+              f"deploys {a.ref}")
+        return 2
     return run_host(a.host, a.ref, a, path)
 
 
