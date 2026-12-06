@@ -1268,11 +1268,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // (bl11: the background writes' results, drained on the serve thread - at the top of each request and after
     //  each slot_put: a finished write commits its slot (its RAM copy goes, the folder's cap runs, the VRAM lines
     //  follow); a failed one drops the slot, as the synchronous write's false did.  A slot taken back or dropped
-    //  in between has no key to find - claim forgot it - and its Result is skipped)
-    const auto slot_drain = [&]() {
-        if (slot_bgw == nullptr) return;
+    //  in between has no key to find - claim forgot it - and its Result is skipped.  Returns how many writes
+    //  committed here - the engine's end counts them in its "wrote N conversation(s)" note)
+    const auto slot_drain = [&]() -> size_t {
+        if (slot_bgw == nullptr) return 0;
         std::vector<maya::program::BgWriter::Result> res;
         slot_bgw->drain_done(res);
+        size_t written = 0;
         for (const auto& r : res) {
             const size_t i = slot_table.find_writing(r.key);
             if (i == SIZE_MAX) continue;
@@ -1280,9 +1282,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             if (r.ok) {
                 std::fprintf(stderr, "saguaro ds4 slots: wrote a conversation to %s (%.1f s)\n", path.c_str(), r.s);
                 slot_commit(i, path);
+                ++written;
             } else
                 slot_drop(i);
         }
+        return written;
     };
     // the conversation in the model into a slot (the state is lost otherwise: another one takes the model)
     const auto slot_put = [&](const char* why) {
@@ -3709,11 +3713,34 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     if (slot_max > 0) {
         if (!multi) slot_put(" as the engine ended");
         size_t written = 0;
-        while (true) {   // (a write can take the folder's least recently used conversation away: the list is asked again)
+        while (true) {   // (bl11: every RAM slot is submitted - the writing ones are already in the writer and
+                         //  lru_ram skips them; a write can take the folder's least recently used conversation
+                         //  away: the list is asked again)
             const size_t i = slot_table.lru_ram();
             if (i == SIZE_MAX) break;
-            if (slot_write_sync(i)) ++written;
-            else slot_drop(i);   // (its state could not be written: there is nothing more to do at the engine's end)
+            slot_submit(i);
+        }
+        // (bl11: the exit budget - the server gives SAGUARO_ENGINE_QUIT_S (50 by default) to QUIT; the flush runs
+        // to 5 s before it, at most 600 s as QFN's exit save.  Past the deadline the queued writes are given up
+        // on (drop_queued: what is on disk stays what the last write left) so the exit is never blocked by them)
+        if (slot_bgw != nullptr) {
+            const double quit_s = [] {
+                const char* v = std::getenv("SAGUARO_ENGINE_QUIT_S");
+                return v != nullptr ? std::atof(v) : 50.0;
+            }();
+            const double budget = std::min(std::max(quit_s - 5.0, 1.0), 600.0);
+            const auto deadline = std::chrono::steady_clock::now() +
+                                  std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                      std::chrono::duration<double>(budget));
+            if (!slot_bgw->flush_until(deadline, "exit")) slot_bgw->drop_queued();
+            written = slot_drain();
+        } else {
+            while (true) {   // (no writer: today's synchronous write, as before)
+                const size_t i = slot_table.lru_ram();
+                if (i == SIZE_MAX) break;
+                if (slot_write_sync(i)) ++written;
+                else slot_drop(i);   // (its state could not be written: there is nothing more to do at the engine's end)
+            }
         }
         if (written > 0) {
             int ram = 0, disk = 0;
