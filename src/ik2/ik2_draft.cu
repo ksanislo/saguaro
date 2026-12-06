@@ -580,8 +580,14 @@ void gemm_h(Drafter* d, const uint16_t* W, int N, int K, const void* X, int T, f
 }
 // Y [T][N] (ldy) = X [T][K] . W^T, X as act() made it: BF16 for a BF16 matrix, FP16 for a Q8_0 one
 void gemm(Drafter* d, const DMat& W, int N, int K, const uint16_t* X, int T, float* Y, int ldy) {
-    if (W.q) k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
-    else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
+    if (W.q) {
+#ifdef MAYA_USE_HIP   // (AMD: q8_tile's instruction is a stand-in there - a kernel of AMD's own, SAGUARO_IK2_DRAFT_Q8COLS=0: off)
+        static const bool cols =
+                !(std::getenv("SAGUARO_IK2_DRAFT_Q8COLS") && !std::atoi(std::getenv("SAGUARO_IK2_DRAFT_Q8COLS")));
+        if (cols && k::q8_f16_cols(W.q, W.qd, N, K, X, T, Y, ldy, d->s)) return;
+#endif
+        k::q8_tile(W.q, W.qd, N, K, X, T, Y, ldy, d->s);
+    } else if (d->h16) gemm_h(d, W.bf, N, K, X, T, Y, ldy);   // (W.bf FP16 then: h16)
     else gemm_bf(d, W.bf, N, K, X, T, Y, ldy);
 }
 void act(Drafter* d, const float* x, size_t n, uint16_t* y) {

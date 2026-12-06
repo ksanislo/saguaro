@@ -162,6 +162,14 @@ void moe_rows_combine(const float* y32, const int* inv, const float* wtr, int T,
 /// AMD: y [T][ldy] = x [T][K] . W [N][K]^T, BF16 in, F32 sums, T <= 8 (the drafter's block): the weights read once,
 /// a warp's rows sharing each x load.  False (nothing launched): not this shape (K % 8, alignment, T) - the BLAS then.
 bool gemm_bf16_cols(const uint16_t* W, int N, int K, const uint16_t* x, int T, float* y, int ldy, cudaStream_t s);
+/// AMD: ... for a planar Q8_0 matrix (q the int8 codes, d a block of 32's FP16 scale), x FP16: the drafter's layers,
+/// where q8_tile's instruction is a stand-in (SAGUARO_IK2_DRAFT_Q8COLS=0: q8_tile).  False (nothing launched): K not a
+/// multiple of 256, T > 8, or alignment.  (A value is its int8 times the block's scale and the sums run in another
+/// order than q8_tile's: the drafts only.)
+bool q8_f16_cols(const int8_t* q, const uint16_t* d, int N, int K, const uint16_t* x, int T, float* y, int ldy,
+                 cudaStream_t s);
+/// (a measurement: the rows a warp of q8_f16_cols takes - 2, 4, 8; 0: the default, SAGUARO_IK2_Q8COLS_R)
+void q8_f16_cols_rows(int r);
 #endif
 
 /// o *= sigmoid(g), n values.
