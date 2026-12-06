@@ -1,203 +1,158 @@
-# REVIEW-RESULT - bl36: Qwen4 DMTP on a layer split (taps gathered to the drafter's card)
+# REVIEW-RESULT - bl36: Qwen4 DMTP on a layer split (re-review after the fixes)
 
-**Verdict: FIX-FIRST** - one high finding: the prompt path's per-stage tap capture and gather never fire on a split's
-source stages (prefill.cpp:3615), so DMTP on a layer split drafts from an uninitialized gather staging and silently
-delivers ~0 acceptance. The branch's headline feature does not work as implemented; the verify path (step 2) and the
-setup (step 4) are sound, and feature-OFF / one-card behaviour is unchanged. Fix the gate, re-run the CPU tests, then
-the manager's card batch is worth its time - it would have caught this at its first check (taps equal per row).
+**Verdict: MERGE** - all three findings of the FIX-FIRST round (this file at `43f04e0c1`) are fixed correctly and
+re-verified here: the HIGH gate now reads the capture's write target (`tap_cap_base_`), so a split's source stages
+capture and gather their taps; the MEDIUM gatherer self-copy / source copy are ungated (`tap_whole_` removed, no other
+reader); the docs match shipped behaviour. Feature-OFF and one-card paths are byte-identical by reading; no new locks,
+threads, hot-path prints or generated-file changes; no secrets; **no new findings**. The one thing a review host cannot
+settle is the GPU confirmation, and the previous HIGH finding was exactly a silent, GPU-only failure no CPU test
+reaches - so the manager's card step (the plan's `dmtp_check.py`: gathered taps equal the one-card taps per row,
+clock-locked) is the decisive check and is listed first below. This host does have the toolkit (nvcc 13.1), so unlike
+the FIX-FIRST round the build was verified here directly, not just taken on claim.
 
-Scope: `git diff 74c2dbc..HEAD` read against PLAN-bl36 / REPORT-bl36. The bulk of the diff is the merged dm1 base
-(`13859ec11`, the plan's base: `dmtp.hpp/cpp/cu`, the mtp head accessors, `tools/qwen4_dmtp`, docs, models.json,
-`serve/models.py`) - reviewed lightly, no blocker found there. The bl36 work itself is `d3d7ce4e8`, `448738a65`,
-`a31a961da`, `7c9535266` (+ the report `081155ee1`). No GPU was run here; nothing that uses a card was run.
+Scope: `git diff 74c2dbc..HEAD` re-read against PLAN-bl36 / REPORT-bl36 / FIX-REPORT, with the three fix commits
+(`ca7880010` HIGH, `6fedcfa6b` MEDIUM, `d99661412` LOW) checked line by line and the wiring they rely on re-traced
+through `prefill.cpp` / `verify.cpp` / `generate.cpp` / `saguaro.py`. The dm1 base (`13859ec11`) and the four bl36
+step commits were reviewed in the FIX-FIRST round and are not re-litigated; this round confirms the fixes and that the
+one-card / feature-OFF behaviour is unchanged. No GPU was run and nothing that uses a card was run - build only.
 
-## Findings
+## The three fixes, verified
 
-### HIGH - the split's prompt-path taps are dead: source stages never capture and never copy (prefill.cpp:3615)
+### HIGH (`ca7880010`) - the split's prompt-path taps were dead; the gate now reads the write target - FIXED
 
-The per-chunk tapped-row count is gated on the FULL staging pointer:
+The per-chunk tapped-row gate (prefill.cpp:3618) now reads `tap_cap_base_ != nullptr` - the capture's write target -
+instead of the full staging `tap_dev_`. `tap_cap_base_` is set before the chunk loop to `full ? tap_dev_ : tap_local_`
+(prefill.cpp:3518), where `full = whole || gatherer` (prefill.cpp:3484):
 
-    prefill.cpp:3615  const int64_t tap_t0 = tap_dev_ != nullptr ? std::min<int64_t>(T, std::max<int64_t>(0, tap_first_ - p0)) : T;
-    prefill.cpp:3616  const int64_t tap_rows = T - tap_t0;
+- **one card / gatherer**: `full` holds, `tap_cap_base_ == tap_dev_` (both non-null with taps) - the gate is the same
+  expression the FIX-FIRST round found correct, so behaviour is byte-identical there;
+- **split source stage owning taps**: `tap_cap_base_ == tap_local_` (its own slice, allocated prefill.cpp:3493-3500 /
+  `alloc_tap_staging` 1217-1224), non-null - the DMTP mix capture (prefill.cpp:4237-4240), the DFlash2 row
+  (prefill.cpp:5997-5999) and the final mixer (prefill.cpp:6000-6025, writing `tap_cap_base_` at :6022) now fire, and
+  the gather copy into the drafter's staging (prefill.cpp:6121-6128, reading `tap_cap_base_` at `tap_cap_stride_` into
+  the global slot `tap_owned[i].slot`) now fires. This is the mechanism the FIX-FIRST round found inert; the gate was
+  the only thing keeping it dark, and the copy machinery itself was already correct;
+- **a stage owning no tap / feature OFF**: `tap_cap_base_` stays null (member default prefill.hpp:527; the block at
+  prefill.cpp:3477 is skipped when `tap_layers_` is empty, and `clear_taps` resets it, prefill.cpp:1246) - `tap_rows`
+  stays 0 and nothing is captured or copied, as before.
 
-This line predates bl36 (untouched by it; in the dm1 base the only stage that ever allocated `tap_dev_` was the
-one holding every layer, so `tap_dev_ != nullptr` and "this stage taps" coincided). bl36 changed the allocation
-scheme: a split's source stage - owning some taps but neither the whole model nor the gatherer - allocates its own
-slice `tap_local_` and leaves `tap_dev_` null (run_impl: prefill.cpp:3493-3500; the pre-allocation
-`alloc_tap_staging` does the same, prefill.cpp:1215-1224; wired per source at generate.cpp:10933-10941 and
-per request at generate.cpp:23766-23770). So on every source stage:
+I re-traced the whole source-stage path and found no second `tap_dev_`-gated site the fix missed: every capture and
+the gather copy read `tap_cap_base_` (prefill.cpp:4239, 5998, 6022, 6125), and the only remaining `tap_dev_` reader in
+the chunk path is `on_taps(tap_dev_, ...)` (prefill.cpp:6266), which is set only on the gatherer / one card
+(generate.cpp:10923, 23771) and there reads the full staging the sources copied into (`set_taps_gather` names the
+gatherer's `tap_dev()`, generate.cpp:10936, 23765). The `tap_rows > tap_cap_` check (prefill.cpp:3620) now also
+applies to a source stage and cannot newly fire: `tap_cap_` / `tap_first_` are equal across stages (set per request,
+generate.cpp:23756-23769) and a chunk runs whole on the next stage or is cut smaller downstream, so a source's
+`tap_rows` never exceeds the one-card path's for the same prompt. The hand-off ordering the copy relies on is the one
+the FIX-FIRST round verified (the copy rides `m.cs` before the hand-off's events, prefill.cpp:6121-6128 vs :6140-6147;
+the next stage waits GPU-side, prefill.cpp:3641) - unchanged by the fix.
 
-- `tap_dev_ == nullptr` → `tap_t0 = T` → `tap_rows = 0` (prefill.cpp:3615-3616), and
-- every capture is gated on `tap_rows > 0` - the DMTP mix capture (prefill.cpp:4234), the DFlash2 capture
-  (prefill.cpp:5994) and the final mixer (prefill.cpp:5997) - so the source captures nothing into `tap_local_`, and
-- the gather copy (prefill.cpp:6118, also gated on `tap_rows > 0`) never fires.
+### MEDIUM, latent (`6fedcfa6b`) - a whole-staging gatherer never filled the gather staging - FIXED
 
-The gatherer (last stage, `on_taps`'s stage) allocates `tap_dev_` (prefill.cpp:3485-3492: `full = whole || gatherer`)
-so it captures only its OWN taps - for the 4-T4 split's DMTP taps {1,11,21,31,final}, that is the final mixer alone
-(slot 4 of 5; tap_split_test pins exactly this ownership) - and fires `on_taps` (prefill.cpp:6261-6263) with
-`dm.context(taps, rows, pos0, ...)` (generate.cpp:10923-10925). The slots the source stages own are never written:
-`cudaMalloc`'d, uninitialized VRAM. The drafter's context K/V ring is then built from garbage for 4 of the 5 taps;
-its proposals are garbage, the verifier rejects them, and the split runs at ~MTP-alone acceptance - silently, with no
-error and no log line. Tokens stay exact (drafts only propose), so nothing downstream objects.
+The gatherer's self-copy into the gather staging (verify.cpp:2564-2570) and the source copy (verify.cpp:2436-2444)
+no longer carry `!tap_whole_`; the `tap_whole_` member and its assignment (verify.cpp:916) are removed. A grep across
+`engines/qfn`, `src`, `include`, `tests`, `tools`, `serve` finds no remaining reader (the one hit is a comment at
+verify.cpp:2560), so the removal is clean. The two properties the FIX-FIRST round's suggested hardening needed both
+hold on reading:
 
-Net effect: plan step 1's mechanism ("each stage allocates tap rows only for the tapped layers it owns ... copies
-them into the drafter card's tap_dev_ slice; on_taps fires on the drafter's card once all stages of that chunk are
-in") is inert. The report's claim "Before a chunk is handed on, a source stage copies its slice into the gatherer's
-staging peer to peer" (REPORT-bl36, step 1) is false as implemented. The verify path (step 2) does NOT have this
-gate - `record_window`'s captures and the in-graph gather copies (verify.cpp:1515-1519, 2435-2443) key on `tap_on_`
-and the window's own `T`, not on `tap_dev_` - so the per-window gather works; but the prompt context ring comes from
-`on_taps`, so end-to-end the feature still fails.
+- a whole stage's staging is the gather layout already - `nt = whole ? tap_layers_.size() : owned.size()`
+  (verify.cpp:909), so `tap_stride_ == tap_gather_stride_ == n_taps * N` (verify.cpp:916-917) and `tap_owned_[i] == i`
+  (`tap_rows_for_stage` returns `TapRow{i, prod}` in order, tap_split.hpp:30-34) - the stride copy at verify.cpp:2566
+  is straight and local (the gather staging `dm_tap_gather` lives on the gatherer's card, generate.cpp:10902-10903, and
+  `tap_p2p_` is true for it: the probe is skipped for a whole stage, verify.cpp:922, and the gatherer's own stage takes
+  `tap_p2p_ = true`, verify.cpp:923-924);
+- the case stays unreachable through the wired serve path, as the FIX-FIRST round found: a whole gatherer implies no
+  earlier stage owns a tap, so stage 0's verifier keeps none and generate.cpp:11081-11084 (`!ver.tapping()`,
+  verify.hpp:402) refuses DMTP then - the fix is defensive hardening for a future DFlash2-on-split wiring, not a change
+  to any reachable configuration. The source copy losing the guard is consistent with prefill's ungated gather copy
+  (prefill.cpp:6121) and a whole source's copy is equally straight; peer access to the drafter's card is enabled for
+  every source at setup (generate.cpp:10889-10897).
 
-Why the tests did not catch it: the plan's CPU test covers the pure mapping (`tap_split.hpp`, correct) and the setup
-test covers the config; neither exercises the CUDA capture path, and no GPU run was done (the report says so). This
-is precisely what the plan's card step ("taps split vs one-card equal per row", `tools/qwen4_dmtp/dmtp_check.py`)
-would catch - on the first row of the first prompt.
+One card is untouched: `tap_gather_self_` is set only for a split's last stage (generate.cpp:10912) and `tap_gather_`
+is null without `set_taps_gather`, so both copy sites stay shut there (verify.cpp:2436, 2564).
 
-Fix direction (the coder's call, stated for completeness): gate prefill.cpp:3615 on "this stage captures taps this
-chunk" rather than on the full staging - `tap_cap_base_ != nullptr` works: it is set at prefill.cpp:3518
-(`full ? tap_dev_ : tap_local_`, null for a stage owning no tap and for no-tap runs), is computed before the chunk
-loop (prefill.cpp:3576), and keeps the one-card and feature-OFF behaviour identical (`tap_cap_base_ == tap_dev_`
-there, null with no taps). The rest of the source-stage machinery (`tap_cap_stride_`, the local-slot captures, the
-gather copy at prefill.cpp:6118-6126 reading `tap_cap_base_ + i * N` at `tap_cap_stride_` into the gather staging's
-global slot) is correct as written for that case - `dm_tap_rows`' contract (kernels/dmtp.hpp:62-63) matches the
-`[rows][n_taps][n_embd]` layout `DmtpDrafter::record_context` reads (dmtp.cpp:608-610, `tap_n = taps_.size() * N_`).
+### LOW (`d99661412`) - the docs described the pre-bl36 behaviour - FIXED
 
-### MEDIUM (latent) - a whole-staging gatherer never fills the gather staging (verify.cpp:2560)
+docs/SETTINGS.md:2541 and docs/MODELS.md:384 now say a layer split runs DMTP - every stage captures the taps its
+layers produce, gathered peer to peer into the drafter's card (the last stage's), falling back to the MTP's own window
+where a stage cannot reach that card - and keep the `--batch` / `--pipeline-windows` refusal and MODELS' Mac caveat.
+The wording matches the engine's own refusal (generate.cpp:10888-10897), the setup's `ok()` line (saguaro.py:11090)
+and the extended test docstring (tools/test_setup_qwen4.py:831-834). No behaviour change.
 
-The gatherer's own copy into `dm_tap_gather` is gated on `!tap_whole_` (verify.cpp:2560), but the gather staging the
-drafter reads (generate.cpp:11087 `dm_taps_dev`, dm.draft at generate.cpp:25373) is a SEPARATE buffer from the
-gatherer's own `tap_dev_` (allocated generate.cpp:10900-10907). A gatherer that owns every tap (`whole`, so its
-`tap_dev_` is already `[T][n_taps][n_embd]`) would skip the copy, and with a source owning no tap there is no other
-copy - `dm.draft` would read an uninitialized buffer. The prefill path is immune (its `on_taps` reads the gatherer's
-`tap_dev_` directly).
+## Checks that passed (re-confirmed this round)
 
-Currently UNREACHABLE through the wired serve path, and the review verified why: "gatherer owns every tap" implies
-no earlier stage owns any tap (the stages' layer ranges are contiguous and ordered - generate.cpp:10370,
-10387), stage 0's verifier in particular; and generate.cpp:11081-11084 turns DMTP off when `!ver.tapping()` (stage
-0 owns no tap). For DMTP's taps the only split with a whole gatherer is the first cut at 2 (producing layers
-{2,12,22,32,39}), which that guard refuses. It stays a finding because the guard is incidental: relaxing
-generate.cpp:11081 (e.g. to check the gatherer, or for a DFlash2-on-split wiring, where DMTP's final-tap argument
-does not hold and a whole SOURCE stage is possible) turns this live. Note the two copy sites are inconsistent about
-it: the verify source copy (verify.cpp:2435) also carries `!tap_whole_`, while the prefill gather copy
-(prefill.cpp:6118) has no such guard and copies a whole source correctly. Suggested hardening: drop `!tap_whole_`
-from the gatherer's self-copy (a whole gatherer's staging has the gather layout already, so the stride copy is
-straight), or point `dm_taps_dev` at the gatherer's own `tap_dev()` when it is whole.
-
-### LOW - the docs still describe the pre-bl36 behaviour (docs/SETTINGS.md:2541, docs/MODELS.md:384)
-
-bl36's commits touch no file under docs/ (`git log 13859ec11..HEAD -- docs/` is empty), and both user-facing pages
-still say the split refuses DMTP:
-
-- docs/SETTINGS.md:2541: "One card, one conversation at a time: with `--batch` ..., a split or `--pipeline-windows`
-  the MTP drafts alone with its own window (`--spec 8 is taken as 3`)."
-- docs/MODELS.md:384: "One card and one conversation at a time for now (with `parallel` above 1, a split or a Mac
-  the MTP drafts)."
-
-After this branch a split runs DMTP (falling back to the MTP where the cards lack peer access - the setup's own
-ok() line, saguaro.py:11090-11091, and the extended test docstring, tools/test_setup_qwen4.py:831-834, say so). The
-plan does not name a docs step, so this is a polish item, but the two lines now contradict shipped behaviour and the
-P2P fallback caveat belongs with them.
-
-### Observations (no action required)
-
-- generate.cpp:11081-11084 refuses DMTP when stage 0's verifier keeps no taps. For DMTP that is exactly the first
-  cut at 2 (stage 0 [0,2) owns no producing layer); safe degradation (the MTP drafts), slightly conservative - a
-  split could gather from stages 1..n-1. In that same case the already-allocated `dm_tap_gather`
-  (generate.cpp:10903) is never freed for the process lifetime - a harmless leftover at startup only.
-- The peer-access check runs per chunk in prefill (cudaDeviceCanAccessPeer + EnablePeerAccess, prefill.cpp:3505-3514;
-  the enable is idempotent, `cudaErrorPeerAccessAlreadyEnabled` handled) and once per stage in verify's init
-  (verify.cpp:923-938) and at setup (generate.cpp:10789-10797). Correct; the per-chunk probe is minor overhead that
-  could be hoisted to the setup block.
-- dm1-based research tools in the diff range carry outside-repo default paths - engines/qfn/tools/qwen4_dmtp/dmtp_ref.py:33
-  (`DMTP_NPY_DIR` default `/data/llm/saguaro-dm1-dmtp-data/npy`, env-overridable) and a build comment at
-  engines/qfn/tools/qwen4_dmtp/dump_dmtp_taps.cpp:22 (`/data/llm/saguaro-dm1-dmtp-llama`). Opt-in research tooling,
-  not shipped code; noted for completeness. No secrets anywhere in the diff.
-- The report is committed (`081155ee1`, force-added) although the plan says "never commit REPORT/PLAN files" - this
-  matches the house convention visible in the history (the bl20/bl33/bl35/bl42 report and review commits force-add
-  past the shared info/exclude; PLAN-bl36 itself stays uncommitted, info/exclude:536). The commit messages carry no
-  attribution lines (checked all five bl36 commits). No CHANGELOG entry for DMTP-on-split - consistent with the dm1
-  base (which added none either); the entry is owed at release per the house practice.
-- The report's two "read-first" files live outside the worktree; the report discloses it worked from the plan's own
-  description. Agreed - nothing to do.
-- `split_same` (every stage on one GPU) is `multi_gpu == false` by construction (generate.cpp:3703), so it takes the
-  one-card path - the report's claim checks out. `mtp_first` needs `--pipeline-windows >= 2` (generate.cpp:5176) and
-  DMTP refuses `--pipeline-windows` (generate.cpp:3882), so the two cannot coincide - also checks out. The one-shot
-  generate path cannot reach a split at all (`--layer-split` requires `--serve`, generate.cpp:3672, refused at
-  generate.cpp:3695-3700), so its DFlash2/DMTP tap wiring (generate.cpp:26392-26401) stays one-card.
-
-## Checks that passed
-
-- **Feature OFF / one-card unchanged (read-verified; no binary diff possible here - no nvcc on this host):** with no
-  taps requested every new block is skipped (`tap_layers_` empty at prefill.cpp:3477; `tap_on_` false at
-  verify.cpp:901/947; `use_dm` false skips generate.cpp:10886+ and 23753+). One card with taps takes
-  `whole → full`: identical allocation sizes, `tap_cap_stride_ == tap_layers_.size() * N` reproducing the old `ntap * N`
-  (prefill.cpp:3519 vs the base's capture arithmetic), global-slot captures, the gather copy skipped (`next_ ==
-  nullptr`), and verify's `tap_stride_ == nt * N` with `tap_whole_` blocking both copy sites - byte-identical
-  behaviour, only the intended change remains: `--draft dmtp` on multi-GPU no longer turns itself off
-  (generate.cpp:3882, 6518). The `!tap_slot.empty()` guard added at prefill.cpp:5994 is defensive (the old empty-vector
-  read was unreachable behind `tap_rows > 0`).
-- **Locks / threads / stdout:** the bl36 diff adds no mutex, no thread and no hot-path print. The new work is
-  stream-ordered GPU copies and setup-time stderr lines (single-threaded setup). The hand-off worker usage is
-  pre-existing. No nested lock acquisition anywhere in the change.
-- **Ordering (design sound, moot for prefill given the HIGH finding):** the prefill copy rides the source's compute
-  stream `m.cs` before the hand-off's event records (prefill.cpp:6118-6126 before :6137/:6144), the next stage waits
-  on those events GPU-side (prefill.cpp:3628-3642) or the source host-syncs the stream (prefill.cpp:6156-6167), so
-  the gatherer's chunk start implies every earlier copy landed - the plan's "event wait, no full sync". The verify
-  copies are enqueued on the window stream `cs` before `handoff_publish` (verify.cpp:2435-2447, the flag kernel
-  verify_kernels.cu:1355-1365 runs after them on the same stream) and the next stage waits via `wait_handoff`
-  (verify.cpp:1337); the gatherer's commit synchronises its stream (verify.cpp:3898-3900; async commit is off for
-  multi-GPU by generate.cpp:5001 `set_commit_async(!multi_gpu)`), ordering the whole graph - self-copy included -
-  before `dm.draft` reads the staging. The gather staging's row capacity matches the verifier's (`ver_t`,
-  generate.cpp:10884-10885 vs 11071-11072), and the `[rows][n_taps][n_embd]` layout is what
-  `DmtpDrafter::record_context`/`draft` read (dmtp.hpp:54-62, dmtp.cpp:608-610).
-- **Generated file:** `serve/qfn_engine.py` is untouched by the diff. In this tree it is hand-written source, not a
-  generated artefact (3b064de7d "serve/qfn_engine.py is the source; delete Strata's dead server" removed
-  engines/qfn/serve/ and there is no tools/saguaro/extract_qfn_engine.py), so the source+generator rule has no bite.
-  `serve/models.py` (dm1) is split-agnostic for dmtp as the report claims (no card gate in `_apply`).
-- **Tests exercise the change, as far as CPU allows:** `tap_split_test` pins the mapping the three call sites use
-  (one card owns every tap; the 4-T4 split 11,22,33 puts each DMTP tap on exactly one stage with the final mixer on
-  the last; two-way split; out-of-range layers; local-slot order). `test_write_config_dmtp` now asserts the 4-T4
-  split writes `--spec 8 --draft dmtp --draft-model <m>/DMTP` beside `--mtp` with the installer recording the folder,
-  and that `layer_split == "11,22,33"`. Neither can reach the CUDA gather wiring - which is where the HIGH finding
-  lives; the plan's card step is the real test and must follow the fix.
-- **Report citations:** the anchors check out against this tree - base guards at prefill.cpp:3431 and verify.cpp:871
-  and the base setup gate at saguaro.py:11086-11088 (verified at `13859ec11`); new-tree anchors at generate.cpp:3882
-  (the lifted refusal), 6515-6524 (the load-time `why` + `dm_dev` on the last card), 10886-10907 (the dm_split gate,
-  the P2P refusal and the gather allocation), 11087 (`dm_taps_dev`), verify.cpp:2435/2560 (the two copy sites),
-  prefill.cpp:6112-6126 (the gather copy). Two drift by a few lines (the report's ":10886" names the dm_split gate
-  rather than the allocation at 10903; ":6112" is the copy block's comment, the copy at 6122) - anchors valid.
-- **Paths / secrets:** no secrets in the diff; outside-repo paths only in the dm1 research tools and the report's own
-  text (observations above). The bl36 code commits add no absolute paths.
+- **Feature OFF / one-card unchanged (read-verified):** with no taps `tap_cap_base_` is null exactly where `tap_dev_`
+  was, so `tap_rows == 0` and every tap block is skipped; one card with taps takes `whole -> full` and
+  `tap_cap_base_ == tap_dev_`, reproducing the FIX-FIRST round's byte-identical arithmetic. The MEDIUM fix's two copy
+  sites are gated off on one card (`tap_gather_` null). The only intended behaviour change on the branch remains the
+  lifted `--draft dmtp` multi-GPU refusal (generate.cpp:3882, 6518 region) - which is the feature.
+- **Locks / threads / stdout:** the three fix commits add no mutex, no thread and no hot-path print; the new work is
+  stream-ordered GPU copies and setup-time stderr lines (single-threaded setup). No nested lock acquisition.
+- **Generated file:** `serve/qfn_engine.py` is untouched by the whole diff range (`git diff 74c2dbc..HEAD -- serve/`
+  shows only `serve/models.py`, and only from the dm1 merges); in this tree it is hand-written source - there is no
+  `engines/qfn/serve/server.py` and no `tools/saguaro/extract_qfn_engine.py` - so the source+generator rule has no
+  bite. `serve/models.py` is split-agnostic for dmtp as the report claims (`qwen4_dmtp` / `_apply` read the config's
+  `--draft dmtp` flag with no card gate), and no bl36 step or fix commit touches `serve/`.
+- **Tests exercise the change, as far as CPU allows:** `tap_split_test` (engines/qfn/src/prefill/tap_split_test.cpp)
+  pins the per-stage mapping the three call sites use - one card owns every tap, the 4-T4 split `11,22,33` puts each
+  DMTP tap on exactly one stage with the final mixer on the last, a two-way split, out-of-range layers, the local-slot
+  order. `test_write_config_dmtp` (tools/test_setup_qwen4.py:829-848) now asserts the 4-T4 split writes `--spec 8
+  --draft dmtp --draft-model <m>/DMTP` beside `--mtp` with `layer_split == "11,22,33"` and the installer recording the
+  folder. Neither reaches the CUDA capture/gather wiring - which is where the HIGH finding lived - so the plan's card
+  step is the real test and must follow (listed first below).
+- **Paths / secrets:** no secrets in the diff; the bl36 step and fix commits add no absolute paths. The dm1 research
+  tools' outside-repo defaults (engines/qfn/tools/qwen4_dmtp/dmtp_ref.py:33 env-overridable, dump_dmtp_taps.cpp:22
+  comment) are unchanged opt-in tooling, noted in the FIX-FIRST round and left.
+- **Report / fix-report citations:** the anchors check out against this tree - prefill.cpp:3518/3618/4237/5997/6022/
+  6121/6266, verify.cpp:909-917/2436/2564, generate.cpp:10886/10903/10909-10913/11081-11087/23760-23771,
+  saguaro.py:11090, the two docs lines. The FIX-REPORT's claims (the gate, the ungated copies, the `tap_whole_`
+  removal, the docs) all match what is committed.
 
 ## Tests run (CPU only, one at a time; nothing that touches a card)
 
-- `tap_split_test` - built standalone (`g++ -std=c++20 -Wall -Wextra`, no warnings, binary under scratch/) and
-  through the CMake wiring: `ctest -R ^tap_split_test$` in scratch/build-bl36/qfn → **Test #216 Passed** (the
-  report's claim, reproduced; the target is engines/qfn/CMakeLists.txt:2513-2517).
-- `tools.test_setup_qwen4` (venv python, `python -m unittest tools.test_setup_qwen4`) → **103 tests OK**, including
+- `tap_split_test` - built standalone (`g++ -std=c++20 -Wall -Wextra -I engines/qfn/include`, no warnings, binary under
+  scratch/) -> **OK**; and through the CMake wiring: `ctest -R ^tap_split_test$` in scratch/build-bl36/qfn ->
+  **Test #216 Passed** (target engines/qfn/CMakeLists.txt:2515-2517).
+- `tools.test_setup_qwen4` (venv python, `python -m unittest tools.test_setup_qwen4`) -> **103 tests OK**, including
   the extended `test_write_config_dmtp`.
 
-## Build
+## Build (compile + link only, on this host - no GPU run)
 
-Not re-run here: this host has no nvcc (g++ only), so the touched CUDA TUs cannot be compiled in this worktree. The
-report's full `saguaro-qfn` sm_75 DFlash2 build (exit 0, no new warnings from the touched files) is the coder's claim
-on mangonel; the manager should re-confirm it on a box with the toolkit (listed below). The pure CPU side compiles
-clean (tap_split_test, above).
+This host has the toolkit (nvcc 13.1 at /usr/local/cuda/bin/nvcc; the FIX-FIRST round's host did not), so the build was
+verified here rather than taken on claim. Against the existing ninja build (scratch/build-bl36/qfn, CUDA sm_75,
+`-DSAGUARO_HAVE_DFLASH2=1`), at `nice -n 19`: the three TUs the fixes and the `verify.hpp` change touch -
+`prefill.cpp.o`, `verify.cpp.o`, `generate.cpp.o` - **compile clean**, and the full `saguaro-qfn` target **relinks
+(exit 0, 106 MB)**. The only two warnings are the pre-existing ones the FIX-FIRST round and FIX-REPORT both identify
+as predating bl36 and sitting outside every fix hunk: `verify.cpp:3717` (unused `f`, `raise_flag`'s `_WIN32`-only
+branch) and `generate.cpp:17162` (unused `w`, the batch timing line). No new warnings from the fixes.
 
 ## GPU tests left to the manager (none run here - the cards serve other work)
 
-1. **After the HIGH fix**, the plan's card step first: `tools/qwen4_dmtp/dmtp_check.py` on the mangonel 4-T4 split,
-   clock-locked - the gathered taps equal the one-card taps per row. This is the check that would have caught the
-   finding above; run it before anything else.
-2. P2P on the rig before the split runs DMTP: `nvidia-smi topo -p2p r` / `cudaDeviceCanAccessPeer` between the T4s
-   (the report's question 1). With peer access off the engine refuses DMTP on the split at start (generate.cpp:
-   10888-10897) and the host-staged fallback (the report's one open deviation) is needed before the feature
-   activates there.
+1. **The plan's card step, first - it is the check that would have caught the HIGH finding:** `tools/qwen4_dmtp/
+   dmtp_check.py` on the mangonel 4-T4 split, clock-locked - the gathered taps equal the one-card taps per row. Run it
+   before anything else and before the split's DMTP is relied on; the fix is verified by reading and by compile here,
+   but the silent-failure mode the FIX-FIRST round found is only observable on a card.
+2. P2P on the rig before the split runs DMTP: `nvidia-smi topo -p2p r` / `cudaDeviceCanAccessPeer` between the T4s.
+   With peer access off the engine refuses DMTP on the split at start (generate.cpp:10889-10897) and the host-staged
+   fallback (REPORT-bl36's one open deviation, still not implemented) is needed before the feature activates there.
 3. Acceptance + solo decode vs MTP on the split (dm1's `ab.sh`), clock-locked - the feature's point.
-4. Full `saguaro-qfn` sm_75 DFlash2 rebuild (`tools/qfn/build.sh`, `nice -n 19`) on a box with nvcc, and the
-   no-new-warnings check on verify.cpp / prefill.cpp / generate.cpp.
-5. (MEDIUM finding, optional) a two-stage split with the first cut at 2 (`--layer-split 2`) to confirm the
-   gatherer-whole edge stays refused (generate.cpp:11081) before and after any hardening of verify.cpp:2560.
+4. The full `saguaro-qfn` sm_75 DFlash2 rebuild via `tools/qfn/build.sh` on a box with the toolkit and the
+   no-new-warnings check, as a clean-tree confirmation of the incremental rebuild above.
+5. (MEDIUM hardening, optional) a two-stage split with the first cut at 2 (`--layer-split 2`) to confirm the
+   gatherer-whole edge stays refused at setup (generate.cpp:11081-11084) - the refusal fires before any window runs, so
+   the now-unguarded self-copy at verify.cpp:2564 is not reached in that configuration.
+
+## Carried forward (no action required - as the FIX-FIRST round left them)
+
+- The host-staged fallback for a no-P2P split is not implemented (REPORT-bl36's open deviation); the engine degrades
+  safely by refusing DMTP on such a split. Only needed if the manager's P2P check (item 2) finds the T4s lack peer
+  access.
+- generate.cpp:11081-11084's conservatism (DMTP refused when stage 0 keeps no taps - the first cut at 2) and the
+  never-freed `dm_tap_gather` in that case: safe startup-only degradation.
+- The per-chunk `cudaDeviceCanAccessPeer` probe in prefill (prefill.cpp:3505-3514) is minor overhead, correct as
+  written; hoistable to setup at leisure.
+- No CHANGELOG entry for DMTP-on-split - consistent with the dm1 base (none there either); owed at release per house
+  practice.
 
 REVIEW-RESULT.md force-added past the shared info/exclude that names this file, the house way for the task's review;
-no other file touched, no code edited, no attribution lines.
+no code edited, no other file touched or committed, no attribution lines.
