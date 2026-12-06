@@ -798,6 +798,7 @@ struct SlotStore {
     uint64_t bg_gb = 8ull << 30;
     std::unique_ptr<maya::program::BgWriter> bg;
     bool bg_big_noted = false;   // (a conversation over bg_gb said once, not at every save)
+    bool exit_flushed = false;   // (flush_exit ran - QUIT's call or the loop's end: the destructor's flush stays bounded)
     static constexpr uint64_t kMagic = 0x3154415453345948ull;   // "HY4STAT1"
     static uint64_t fnv(const std::vector<int>& t) {
         uint64_t h = 1469598103934665603ull;
@@ -1144,9 +1145,12 @@ struct SlotStore {
     }
     // (bl13) the engine's end (QUIT): every queued background write is written now and waited for, up to 45 s
     //  (the exit budget task raises the limit later); past the deadline the queued writes are dropped - what is
-    //  on disk stays what the last write left - so the exit is never blocked by them
+    //  on disk stays what the last write left - so the exit is never blocked by them.  Idempotent (bl13 review's
+    //  observation 6): the serve loop's end runs it on every exit path too - a broken pipe ends the loop without
+    //  QUIT, and BgWriter's destructor would otherwise flush the queue with no time bound
     void flush_exit() {
-        if (bg == nullptr) return;
+        if (bg == nullptr || exit_flushed) return;
+        exit_flushed = true;
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(45);
         if (!bg->flush_until(deadline, "exit")) {
             bg->drop_queued();
@@ -1554,6 +1558,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
         if (const std::string sr = m.stream_report(); !sr.empty()) std::fprintf(stderr, "saguaro hy4 serve: streamed: %s\n", sr.c_str());
     }
+    // (bl13 review's observation 6: the loop can end without QUIT - a broken pipe - and BgWriter's destructor
+    //  would then flush the queued writes with no time bound; flush_exit() is the bound (45 s, then drop_queued)
+    //  and is idempotent, so every exit path gets it: QUIT's own call has run it, and this is a no-op then)
+    slots.flush_exit();
     return 0;
 }
 
