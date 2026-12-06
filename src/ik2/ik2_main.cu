@@ -2084,8 +2084,12 @@ void drafter_set_f_rnn(ik2::draft::Drafter* d, const float* taps, int ld, int ro
     g_drem.cp_valid = true;
 }
 void drafter_propose(ik2::draft::Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
-                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr) {
-    if (g_drem.dev < 0) return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise);
+                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr,
+                     float* conf = nullptr) {
+    if (g_drem.dev < 0)
+        return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise, conf);
+    if (conf)
+        for (int j = 0; j < proposals; ++j) conf[j] = -1.0f;   // (a drafter on another GPU: none)
     if (pf1_peer()) {
         if (g_drem.cp_valid) CU(cudaStreamWaitEvent(g_s, g_drem.ev_cp, 0));   // (the drafter has finished with the anchor before)
         CU(cudaMemcpyPeerAsync(g_drem.anchor, g_drem.dev, anchor_h, 0, (size_t) g_drem.C * sizeof(float), g_s));
