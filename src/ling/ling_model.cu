@@ -10,6 +10,7 @@
 #include "ling_parity.hpp"
 #include "ling_sys.hpp"
 #include "ling_vmm.hpp"
+#include "maya/platform/give_back.hpp"
 #include "ds4_iq.cuh"
 #include "hy4_kernels.cuh"
 #include "maya/kernels/glm_batch.hpp"
@@ -2238,6 +2239,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
         CK(cudaStreamSynchronize(gp.s));
     }
     const std::vector<std::string> gf_paths = gf.paths();
+    gb_paths_ = gf_paths;
     std::vector<sys::FingerprintTensor> fp_tensors;   // (the restore points' file fingerprint reads the tensor table)
     fp_tensors.reserve(gf.tensors().size());
     for (const auto& t : gf.tensors())
@@ -2391,6 +2393,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
     }
     if (o_.lookahead == 1) lookahead_on_ = true;
     else if (o_.lookahead == 0) lookahead_on_ = false;
+    gb_init();
 
     if (!o_.mmproj_path.empty()) {
         vision_ = std::make_unique<VisionTower>();
@@ -2428,6 +2431,7 @@ Model::Model(const std::string& path, const Options& opt) : o_(opt), gguf_path_(
 }
 
 Model::~Model() {
+    gb_stop();
     wait_warmup();
     if (!o_.profile_out.empty()) {
         std::string perr;
@@ -2647,6 +2651,158 @@ void Model::conv_bind(int s) {
         CK(cudaStreamSynchronize(gp.s));   // (the level describes the rows the queued work reads: switch it after)
         rope_apply_level(gp, gp.s);        // (no-op without d_rope: a start below the trained context)
     }
+}
+
+// ---- SAGUARO_LING_GIVE_BACK (shared-mode-134 S3): give_back.hpp's rule over the unpinned RAM-tier layers
+bool Model::gb_can(const Layer& l) const {
+    return l.host_blobs != nullptr && l.host_nohuge && !l.host_pinned && !l.host_registered && !l.mixed_gu() &&
+           l.n_res < c_.n_expert;
+}
+
+void Model::gb_init() {
+    const char* v = getenv("SAGUARO_LING_GIVE_BACK");
+    if (v == nullptr || std::atoi(v) == 0) return;
+    if (active_offload_ == OffloadMode::kGpu || (o_.tp && gpus_.size() > 1)) {
+        std::fprintf(stderr, "ling: SAGUARO_LING_GIVE_BACK off - %s\n", o_.tp && gpus_.size() > 1
+                     ? "not with --tp" : "the GPU-fetch mode reads every expert outside VRAM from pinned RAM");
+        return;
+    }
+    int64_t held = 0;
+    int n = 0;
+    for (const auto& l : layers_)
+        if (gb_can(l)) held += (int64_t) l.host_bytes, gb_chunk_ = std::max(gb_chunk_, (int64_t) l.host_bytes), ++n;
+    if (n == 0) {
+        std::fprintf(stderr, "ling: SAGUARO_LING_GIVE_BACK - no unpinned RAM-tier layer to give back\n");
+        return;
+    }
+    gb_on_ = true;
+    gb_held_.store(held);
+    gb_th_ = std::thread([this] {
+        namespace gb = maya::platform::give_back;
+        while (!gb_quit_.load()) {
+            const gb::Reading r = gb::read_now();
+            const gb::Step st = gb::decide(r, gb::Rule{}, (uint64_t) std::max<int64_t>(0, gb_held_.load()),
+                                           (uint64_t) std::max<int64_t>(1, gb_chunk_));
+            gb_free_.store(r.avail ? (double) *r.avail / (double) (1ULL << 30) : -1.0);
+            gb_psi_.store(r.psi10 ? *r.psi10 : -1.0);
+            gb_give_.store((int64_t) st.give);
+            if (st.grow_ok) gb_grow_.store(true);
+            for (int i = 0; i < 10 && !gb_quit_.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+    });
+    std::fprintf(stderr, "ling: the RAM tier gives back under memory pressure (SAGUARO_LING_GIVE_BACK=1): %d unpinned "
+                         "layers, %.1f GiB, a layer at a time below 4 GiB free or at PSI 10, read back once 8 GiB is free\n",
+                 n, (double) held / (double) (1ULL << 30));
+}
+
+void Model::gb_tick() {
+    if (!gb_on_) return;
+    const auto open_readers = [&](std::vector<std::unique_ptr<sys::DirectGgufReader>>& rs) {
+        std::string err;
+        for (const std::string& p : gb_paths_) {
+            rs.push_back(std::make_unique<sys::DirectGgufReader>());
+            if (!rs.back()->open(p, o_.direct_io, err)) {
+                std::fprintf(stderr, "ling: SAGUARO_LING_GIVE_BACK off - %s\n", err.c_str());
+                rs.clear();
+                return false;
+            }
+        }
+        return !rs.empty();
+    };
+    const int fs = gb_fill_state_.load(std::memory_order_acquire);
+    if (fs >= 2) {   // (a layer read back: in between tokens only)
+        if (gb_fill_th_.joinable()) gb_fill_th_.join();
+        Layer& l = layers_[(size_t) gb_fill_il_];
+        if (fs == 2) {
+            l.host_blobs = gb_fill_buf_;
+            l.host_bytes = gb_fill_bytes_;
+            l.host_nohuge = true;
+            l.ssd_backed = false;
+            l.cex.gate = l.host_blobs + l.tr[0];
+            l.cex.up = l.host_blobs + l.tr[1];
+            l.cex.down = l.host_blobs + l.tr[2];
+            l.cex.step = l.blob;
+            gb_held_ += (int64_t) gb_fill_bytes_;
+            std::fprintf(stderr, "ling: RAM tier grew back layer %d (%.2f GiB; %.1f GiB free)\n", gb_fill_il_,
+                         (double) gb_fill_bytes_ / (double) (1ULL << 30), gb_free_.load());
+        } else {
+            sys::free_nohuge(gb_fill_buf_, gb_fill_bytes_);
+            gb_out_.push_back(gb_fill_il_);
+            std::fprintf(stderr, "ling: RAM tier could not read layer %d back - it stays on the SSD\n", gb_fill_il_);
+        }
+        gb_fill_buf_ = nullptr;
+        gb_fill_il_ = -1;
+        gb_fill_state_.store(0);
+        return;
+    }
+    if (fs != 0) return;
+    const int64_t give = gb_give_.load();
+    if (give > 0) {
+        int best = -1;   // (the layer whose experts VRAM holds most: it leans on RAM least)
+        for (int il = 0; il < (int) layers_.size(); ++il)
+            if (gb_can(layers_[(size_t) il]) && (best < 0 || layers_[(size_t) il].n_res >= layers_[(size_t) best].n_res))
+                best = il;
+        if (best < 0) return;
+        if (ssd_readers_.empty()) {
+            if (!open_readers(ssd_readers_)) {
+                gb_on_ = false;
+                return;
+            }
+            for (auto& r : ssd_readers_) r->set_chunk_bytes(std::min<size_t>(max_blob_, 2u << 20));
+        }
+        for (auto& gp : gpus_) {   // (nothing queued still reads it)
+            set_dev(gp.dev);
+            CK(cudaDeviceSynchronize());
+        }
+        Layer& l = layers_[(size_t) best];
+        uint8_t* p = l.host_blobs;
+        const size_t b = l.host_bytes;
+        l.host_blobs = nullptr;
+        l.host_bytes = 0;
+        l.ssd_backed = true;
+        l.cex.gate = l.cex.up = l.cex.down = nullptr;
+        sys::free_nohuge(p, b);
+        gb_held_ -= (int64_t) b;
+        gb_give_.store(std::max<int64_t>(0, give - (int64_t) b));
+        gb_out_.push_back(best);
+        std::fprintf(stderr, "ling: RAM tier gave back layer %d (%.2f GiB, its experts read from the SSD; %.1f GiB free, "
+                             "PSI %.1f) - %.1f GiB in RAM now\n", best, (double) b / (double) (1ULL << 30),
+                     gb_free_.load(), gb_psi_.load(), (double) gb_held_.load() / (double) (1ULL << 30));
+    } else if (!gb_out_.empty() && gb_grow_.exchange(false)) {
+        gb_fill_il_ = gb_out_.back();
+        gb_out_.pop_back();
+        const Layer& l = layers_[(size_t) gb_fill_il_];
+        gb_fill_bytes_ = l.blob * (size_t) c_.n_expert;
+        gb_fill_buf_ = (uint8_t*) sys::alloc_nohuge(gb_fill_bytes_);
+        if (gb_fill_buf_ == nullptr) {
+            gb_out_.push_back(gb_fill_il_);
+            gb_fill_il_ = -1;
+            return;
+        }
+        gb_fill_state_.store(1);
+        gb_fill_th_ = std::thread([this, &l, open_readers] {   // (its own readers: the decode's stay its own)
+            std::vector<std::unique_ptr<sys::DirectGgufReader>> rs;
+            bool ok = open_readers(rs);
+            for (auto& r : rs) r->set_chunk_bytes(std::min<size_t>(max_blob_, 2u << 20));
+            const size_t nr = rs.size();
+            ok = ok && (size_t) l.gate_file < nr && (size_t) l.up_file < nr && (size_t) l.down_file < nr;
+            for (int e = 0; ok && e < c_.n_expert && !gb_quit_.load(); ++e) {
+                uint8_t* dst = gb_fill_buf_ + (size_t) e * l.blob;
+                ok = rs[(size_t) l.gate_file]->read_span(l.gate_file_off + (uint64_t) e * l.eg_stride, l.eg_stride, dst + l.tr[0]) &&
+                     rs[(size_t) l.up_file]->read_span(l.up_file_off + (uint64_t) e * l.eu_stride, l.eu_stride, dst + l.tr[1]) &&
+                     rs[(size_t) l.down_file]->read_span(l.down_file_off + (uint64_t) e * l.ed_stride, l.ed_stride, dst + l.tr[2]);
+            }
+            gb_fill_state_.store(ok && !gb_quit_.load() ? 2 : 3, std::memory_order_release);
+        });
+    }
+}
+
+void Model::gb_stop() {
+    gb_quit_.store(true);
+    if (gb_th_.joinable()) gb_th_.join();
+    if (gb_fill_th_.joinable()) gb_fill_th_.join();
+    if (gb_fill_buf_ != nullptr) sys::free_nohuge(gb_fill_buf_, gb_fill_bytes_);
+    gb_fill_buf_ = nullptr;
 }
 
 void Model::wait_warmup() {
@@ -3492,6 +3648,7 @@ void Model::decode_segment(int gi, bool capture_safe) {
 
 const float* Model::step(int token, int pos) {
     wait_warmup();
+    gb_tick();
     check_token_id(token, "step");
     kv_conv_advance((int64_t) pos + 1);
     tok_promo_budget_ = (o_.no_promo || o_.repeatable) ? 0 : 32;
@@ -4638,6 +4795,7 @@ const float* Model::prefill(const int* tokens, int n, int pos0, std::vector<floa
                             const std::function<bool(int, int)>& on_progress,
                             const std::atomic<bool>* stop_flag) {
     wait_warmup();
+    gb_tick();
     if (n <= 0) throw std::runtime_error("prefill: empty prompt");
     for (int i = 0; i < n; ++i) check_token_id(tokens[i], "prefill");
     kv_conv_advance((int64_t) pos0 + n);
@@ -5822,6 +5980,7 @@ void Model::decode_segment_win(int gi, int W, bool capture_safe) {
 const float* Model::step_window(const int* tokens, int W, int pos0) {
     wait_warmup();
     if (W <= 1) return step(tokens[0], pos0);
+    gb_tick();
     if (W > kMaxWin) throw std::runtime_error("step_window requires W <= 4");
     for (int t = 0; t < W; ++t) check_token_id(tokens[t], "step_window");
     kv_conv_advance((int64_t) pos0 + W);

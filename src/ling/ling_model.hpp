@@ -594,6 +594,24 @@ private:
     bool conv_mrope_ = false;    // the conversation used M-RoPE rows (their rope positions are not their index)
     std::vector<VlendSaved> vlend_saved_;
     std::thread warmup_thread_;
+    // SAGUARO_LING_GIVE_BACK=1 (shared-mode-134 S3, opt-in): an unpinned RAM-tier layer given back to the SSD at a time
+    // under memory pressure (give_back.hpp), read back in the background once RAM is free; unset: none of it
+    bool gb_on_ = false;
+    std::vector<std::string> gb_paths_;
+    std::thread gb_th_, gb_fill_th_;
+    std::atomic<bool> gb_quit_{false}, gb_grow_{false};
+    std::atomic<int64_t> gb_held_{0}, gb_give_{0};
+    std::atomic<double> gb_free_{-1.0}, gb_psi_{-1.0};
+    int64_t gb_chunk_ = 0;
+    std::vector<int> gb_out_;                  // the layers given back, newest last
+    std::atomic<int> gb_fill_state_{0};        // 0 idle, 1 reading, 2 read, 3 failed
+    int gb_fill_il_ = -1;
+    uint8_t* gb_fill_buf_ = nullptr;
+    size_t gb_fill_bytes_ = 0;
+    bool gb_can(const Layer& l) const;
+    void gb_init();
+    void gb_tick();
+    void gb_stop();
     std::atomic<bool> warmup_done_{true};
     std::string last_kernel_;
     // --parallel (L9): the conversations.  bound_conv_'s host-side state lives in the live fields above (the
