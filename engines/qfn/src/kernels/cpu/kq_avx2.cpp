@@ -1,14 +1,15 @@
-// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's expert rows (Q4_K gate/up, Q5_1 and Q8_0 down) for several
-// tokens at once, BIT-EXACT against ggml-cpu's own dot products.
+// src/kernels/cpu/kq_avx2.cpp - Unsloth UD-Q4_K_XL's / UD-Q6_K_XL's expert rows (Q4_K and Q6_K gate/up, Q5_1 and
+// Q8_0 down) for several tokens at once, BIT-EXACT against ggml-cpu's own dot products.
 //
 // ggml-cpu is built for AVX2 here (SAGUARO_PORTABLE: GGML_AVX2=ON, GGML_AVX512=OFF), so its vec_dot for these formats
-// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q5_1_q8_1,
-// ggml_vec_dot_q8_0_q8_0.  The functions below are those branches with the loop over tokens moved inside the loop
-// over blocks: everything that depends only on the weights (the 4-bit unpacking, the 6-bit scales and mins, the
-// fifth bits, the absolute values of the Q8_0 weights, the fp16 scales) is done once per block, and every token then
-// runs exactly ggml's integer chain and ggml's float operations in ggml's order - so each token's result is ggml's
-// to the bit (native_expert_parity checks it), whatever the number of tokens.  Unlike the i-quant kernels (#152)
-// the group size therefore never changes an answer.
+// is the __AVX2__ branch of ggml-cpu/arch/x86/quants.c: ggml_vec_dot_q4_K_q8_K, ggml_vec_dot_q6_K_q8_K,
+// ggml_vec_dot_q5_1_q8_1, ggml_vec_dot_q8_0_q8_0.  The functions below are those branches with the loop over tokens
+// moved inside the loop over blocks: everything that depends only on the weights (the 4-bit unpacking, the 6-bit
+// scales and mins, the fifth bits, the Q6_K 6-bit quants and their 8-bit scales, the absolute values of the Q8_0
+// weights, the fp16 scales) is done once per block, and every token then runs exactly ggml's integer chain and
+// ggml's float operations in ggml's order - so each token's result is ggml's to the bit (native_expert_parity checks
+// it), whatever the number of tokens.  Unlike the i-quant kernels (#152) the group size therefore never changes an
+// answer.
 //
 // The gain is the weight-side work and the weight bytes, read once per verify window instead of once per token.
 #include "strata/kernels/cpu/kq_avx2.hpp"
@@ -80,6 +81,18 @@ alignas(32) const uint8_t k_shuffle[256] = {
     12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,12,13,
     14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15,14,15};
 inline __m256i get_scale_shuffle_k4(int i) { return _mm256_loadu_si256((const __m256i*) k_shuffle + i); }
+// the Q6_K dot's scale shuffles (ggml-cpu/arch/x86/quants.c's get_scale_shuffle): 16 bytes, each of the block's 16
+// 8-bit scales repeated 8 times (one scale per 16 of the 256 values)
+alignas(16) const uint8_t k_shuffle_q6k[128] = {
+     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+     2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+     4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+     6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+     8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+    12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+    14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15};
+inline __m128i get_scale_shuffle_q6k(int i) { return _mm_loadu_si128((const __m128i*) k_shuffle_q6k + i); }
 
 // ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX2__)
 void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
@@ -142,6 +155,71 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float*
         m = _mm_add_ss(m, _mm_movehdup_ps(m));
         res[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
     }
+}
+
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX2__).  The block's 6-bit quants (ql + the two bits of qh per
+// group) and its 16 8-bit scales are decoded once; each token runs ggml's integer chain - the pair products, the
+// scale madds, the bsums x scales -32 correction - and ggml's float order (one fmadd of d * the block's integer
+// sum per block, hsum_float_8 at the end).
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, int nt, float* res) {
+    const __m256i m3 = _mm256_set1_epi8(3);
+    const __m256i m15 = _mm256_set1_epi8(15);
+    const __m256i m12 = _mm256_set1_epi8(12);
+    const __m256i m48 = _mm256_set1_epi8(48);
+    const __m256i mc0 = _mm256_set1_epi8((char) 0xC0);
+    __m256 acc[MAXT];
+    for (int t = 0; t < nt; ++t) acc[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float xd = h2f(x[i].d);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        const __m256i scales_16 = _mm256_cvtepi8_epi16(scales);
+        __m256i q4v[2][4], sc16[2][4];
+        int is = 0;
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m256i q4bits1 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bits2 = _mm256_loadu_si256((const __m256i*) q4); q4 += 32;
+            const __m256i q4bitsH = _mm256_loadu_si256((const __m256i*) qh); qh += 32;
+            const __m256i q4h_0 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m3), 4);
+            const __m256i q4h_1 = _mm256_slli_epi16(_mm256_and_si256(q4bitsH, m12), 2);
+            const __m256i q4h_2 = _mm256_and_si256(q4bitsH, m48);
+            const __m256i q4h_3 = _mm256_srli_epi16(_mm256_and_si256(q4bitsH, mc0), 2);
+            q4v[j][0] = _mm256_or_si256(_mm256_and_si256(q4bits1, m15), q4h_0);
+            q4v[j][1] = _mm256_or_si256(_mm256_and_si256(q4bits2, m15), q4h_1);
+            q4v[j][2] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits1, 4), m15), q4h_2);
+            q4v[j][3] = _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(q4bits2, 4), m15), q4h_3);
+            for (int k = 0; k < 4; ++k) sc16[j][k] = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales, get_scale_shuffle_q6k(is + k)));
+            is += 4;
+        }
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_K* y = (const block_q8_K*) act[t] + i;
+            const float d = y->d * xd;
+            const int8_t* q8 = y->qs;
+            const __m256i q8sums = _mm256_loadu_si256((const __m256i*) y->bsums);
+            const __m256i q8sclsub = _mm256_slli_epi32(_mm256_madd_epi16(q8sums, scales_16), 5);
+            __m256i sumi = _mm256_setzero_si256();
+            for (int j = 0; j < QK_K / 128; ++j) {
+                const __m256i q8_0 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_1 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_2 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                const __m256i q8_3 = _mm256_loadu_si256((const __m256i*) q8); q8 += 32;
+                __m256i p16_0 = _mm256_maddubs_epi16(q4v[j][0], q8_0);
+                __m256i p16_1 = _mm256_maddubs_epi16(q4v[j][1], q8_1);
+                __m256i p16_2 = _mm256_maddubs_epi16(q4v[j][2], q8_2);
+                __m256i p16_3 = _mm256_maddubs_epi16(q4v[j][3], q8_3);
+                p16_0 = _mm256_madd_epi16(sc16[j][0], p16_0);
+                p16_1 = _mm256_madd_epi16(sc16[j][1], p16_1);
+                p16_2 = _mm256_madd_epi16(sc16[j][2], p16_2);
+                p16_3 = _mm256_madd_epi16(sc16[j][3], p16_3);
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_0, p16_1));
+                sumi = _mm256_add_epi32(sumi, _mm256_add_epi32(p16_2, p16_3));
+            }
+            sumi = _mm256_sub_epi32(sumi, q8sclsub);
+            acc[t] = _mm256_fmadd_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi), acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX2__)
@@ -217,6 +295,7 @@ void q8_0_dot_nt(const block_q8_0* x, int nb, const void* const* act, int nt, fl
 void dot_rows(int type, const uint8_t* row, int n, const void* const* act, int nt, float* res) {
     switch (type) {
         case 12: q4k_dot((const block_q4_K*) row, n / QK_K, act, nt, res); break;
+        case 14: q6k_dot((const block_q6_K*) row, n / QK_K, act, nt, res); break;
         case 7: q5_1_dot_nt((const block_q5_1*) row, n / QK5_1, act, nt, res); break;
         case 8: q8_0_dot_nt((const block_q8_0*) row, n / QK8_0, act, nt, res); break;
         default: break;

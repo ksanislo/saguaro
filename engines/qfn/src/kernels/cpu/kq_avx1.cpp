@@ -74,11 +74,12 @@ void bf16_rows_dot_multi_avx1(const uint16_t* w, int rows, int cols, const float
 
 }  // namespace strata::kernels::cpu
 
-// ---- The Unsloth / Q8_0 packs' expert rows (Q4_K, Q5_1, Q8_0) for several tokens at once, bit-exact against
+// ---- The Unsloth / Q8_0 packs' expert rows (Q4_K, Q6_K, Q5_1, Q8_0) for several tokens at once, bit-exact against
 // ggml-cpu's own __AVX__ dots (ggml-cpu/arch/x86/quants.c, the SAGUARO_ISA_FLOOR=avx build): kq_avx2.cpp's scheme in
-// 128-bit integer lanes.  Everything that depends only on the weights (nibbles, fifth bits, 6-bit scales, |q8|, the
-// fp16 scales) is done once per block; each token then runs ggml's integer chain and ggml's float operations in
-// ggml's order, so every token's result is ggml's to the bit whatever the group size (the `Fast` forms excepted).
+// 128-bit integer lanes.  Everything that depends only on the weights (nibbles, fifth bits, 6-bit scales, the Q6_K
+// 6-bit quants and their 8-bit scales, |q8|, the fp16 scales) is done once per block; each token then runs ggml's
+// integer chain and ggml's float operations in ggml's order, so every token's result is ggml's to the bit whatever
+// the group size (the `Fast` forms excepted).
 extern "C" float ggml_table_f32_f16[1 << 16];   // ggml-cpu.c
 
 namespace strata::kernels::cpu {
@@ -105,6 +106,18 @@ inline float hsum_float_8(const __m256 x) {
     return _mm_cvtss_f32(res);
 }
 inline __m256i set_m128i(__m128i hi, __m128i lo) { return _mm256_insertf128_si256(_mm256_castsi128_si256(lo), hi, 1); }
+// the Q6_K dot's scale shuffles (ggml-cpu/arch/x86/quants.c's get_scale_shuffle): 16 bytes, each of the block's 16
+// 8-bit scales repeated 8 times (one scale per 16 of the 256 values)
+alignas(16) const uint8_t k_shuffle_q6k[128] = {
+     0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 1, 1, 1, 1,
+     2, 2, 2, 2, 2, 2, 2, 2, 3, 3, 3, 3, 3, 3, 3, 3,
+     4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 5, 5, 5, 5, 5, 5,
+     6, 6, 6, 6, 6, 6, 6, 6, 7, 7, 7, 7, 7, 7, 7, 7,
+     8, 8, 8, 8, 8, 8, 8, 8, 9, 9, 9, 9, 9, 9, 9, 9,
+    10,10,10,10,10,10,10,10, 11,11,11,11,11,11,11,11,
+    12,12,12,12,12,12,12,12, 13,13,13,13,13,13,13,13,
+    14,14,14,14,14,14,14,14, 15,15,15,15,15,15,15,15};
+inline __m128i get_scale_shuffle_q6k(int i) { return _mm_loadu_si128((const __m128i*) k_shuffle_q6k + i); }
 
 // ---- Q4_K x Q8_K (ggml_vec_dot_q4_K_q8_K, __AVX__).  Fast (SAGUARO_CPU_KERNELS=fast): the two 16-value halves of a
 // scale's 32 values summed in int16 (|sum| <= 7680) before one madd, half the madds; the same integer total spread
@@ -186,6 +199,108 @@ void q4k_dot(const block_q4_K* x, int nb, const void* const* act, float* res) {
         m = _mm_add_ss(m, _mm_movehdup_ps(m));
         res[t] = hsum_float_8(acc[t]) + _mm_cvtss_f32(m);
     }
+}
+
+// ---- Q6_K x Q8_K (ggml_vec_dot_q6_K_q8_K, __AVX__).  The block's 6-bit quants (ql + qh's two bits per group) and
+// its 16 8-bit scales decode once; each token runs ggml's integer chain - the pair maddubs, the scale madds, the
+// bsums x scales <<5 -32 correction - and ggml's float order (mul + add, no FMA on AVX1: one d * the block's
+// integer sum per block, hsum_float_8 at the end).  No fast form: this is ggml's own lane structure.
+template <int NT>
+void q6k_dot(const block_q6_K* x, int nb, const void* const* act, float* res) {
+    const __m128i m3 = _mm_set1_epi8(3);
+    const __m128i m15 = _mm_set1_epi8(15);
+    const __m128i m12 = _mm_set1_epi8(12);
+    const __m128i m48 = _mm_set1_epi8(48);
+    const __m128i mc0 = _mm_set1_epi8((char) 0xC0);
+    __m256 acc[NT];
+    const block_q8_K* y[NT];
+    for (int t = 0; t < NT; ++t) { acc[t] = _mm256_setzero_ps(); y[t] = (const block_q8_K*) act[t]; }
+    for (int i = 0; i < nb; ++i) {
+        const float xd = half_at(&x[i].d, 0);
+        const uint8_t* q4 = x[i].ql;
+        const uint8_t* qh = x[i].qh;
+        const __m128i scales = _mm_loadu_si128((const __m128i*) x[i].scales);
+        const __m128i scales_16_0 = _mm_cvtepi8_epi16(scales);
+        const __m128i scales_16_1 = _mm_cvtepi8_epi16(_mm_bsrli_si128(scales, 8));
+        // the block's weights, decoded once: per 128 values j, the eight 16-value groups' 6-bit quants and their scales
+        __m128i q4v[2][8], sc16[2][8];
+        int is = 0;
+        for (int j = 0; j < QK_K / 128; ++j) {
+            const __m128i q4bitsH_0 = _mm_loadu_si128((const __m128i*) qh); qh += 16;
+            const __m128i q4bitsH_1 = _mm_loadu_si128((const __m128i*) qh); qh += 16;
+            const __m128i q4h_0 = _mm_slli_epi16(_mm_and_si128(q4bitsH_0, m3), 4);
+            const __m128i q4h_1 = _mm_slli_epi16(_mm_and_si128(q4bitsH_1, m3), 4);
+            const __m128i q4h_2 = _mm_slli_epi16(_mm_and_si128(q4bitsH_0, m12), 2);
+            const __m128i q4h_3 = _mm_slli_epi16(_mm_and_si128(q4bitsH_1, m12), 2);
+            const __m128i q4h_4 = _mm_and_si128(q4bitsH_0, m48);
+            const __m128i q4h_5 = _mm_and_si128(q4bitsH_1, m48);
+            const __m128i q4h_6 = _mm_srli_epi16(_mm_and_si128(q4bitsH_0, mc0), 2);
+            const __m128i q4h_7 = _mm_srli_epi16(_mm_and_si128(q4bitsH_1, mc0), 2);
+            const __m128i q4bits1_0 = _mm_loadu_si128((const __m128i*) q4); q4 += 16;
+            const __m128i q4bits1_1 = _mm_loadu_si128((const __m128i*) q4); q4 += 16;
+            const __m128i q4bits2_0 = _mm_loadu_si128((const __m128i*) q4); q4 += 16;
+            const __m128i q4bits2_1 = _mm_loadu_si128((const __m128i*) q4); q4 += 16;
+            q4v[j][0] = _mm_or_si128(_mm_and_si128(q4bits1_0, m15), q4h_0);
+            q4v[j][1] = _mm_or_si128(_mm_and_si128(q4bits1_1, m15), q4h_1);
+            q4v[j][2] = _mm_or_si128(_mm_and_si128(q4bits2_0, m15), q4h_2);
+            q4v[j][3] = _mm_or_si128(_mm_and_si128(q4bits2_1, m15), q4h_3);
+            q4v[j][4] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4bits1_0, 4), m15), q4h_4);
+            q4v[j][5] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4bits1_1, 4), m15), q4h_5);
+            q4v[j][6] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4bits2_0, 4), m15), q4h_6);
+            q4v[j][7] = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(q4bits2_1, 4), m15), q4h_7);
+            for (int k = 0; k < 4; ++k) {
+                const __m128i scale = _mm_shuffle_epi8(scales, get_scale_shuffle_q6k(is + k));
+                sc16[j][2 * k] = _mm_cvtepi8_epi16(scale);
+                sc16[j][2 * k + 1] = _mm_cvtepi8_epi16(_mm_bsrli_si128(scale, 8));
+            }
+            is += 4;
+        }
+        for (int t = 0; t < NT; ++t) {
+            const block_q8_K* yb = y[t] + i;
+            const float d = yb->d * xd;
+            const __m128i q8sums_0 = _mm_loadu_si128((const __m128i*) &yb->bsums[0]);
+            const __m128i q8sums_1 = _mm_loadu_si128((const __m128i*) &yb->bsums[8]);
+            const __m128i q8sclsub_0 = _mm_slli_epi32(_mm_madd_epi16(q8sums_0, scales_16_0), 5);
+            const __m128i q8sclsub_1 = _mm_slli_epi32(_mm_madd_epi16(q8sums_1, scales_16_1), 5);
+            const int8_t* q8 = yb->qs;
+            __m128i sumi_0 = _mm_setzero_si128(), sumi_1 = _mm_setzero_si128();
+            for (int j = 0; j < QK_K / 128; ++j) {
+                const __m128i q8_0 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_1 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_2 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_3 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_4 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_5 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_6 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                const __m128i q8_7 = _mm_loadu_si128((const __m128i*) q8); q8 += 16;
+                __m128i p16_0 = _mm_maddubs_epi16(q4v[j][0], q8_0);
+                __m128i p16_1 = _mm_maddubs_epi16(q4v[j][1], q8_1);
+                __m128i p16_2 = _mm_maddubs_epi16(q4v[j][2], q8_2);
+                __m128i p16_3 = _mm_maddubs_epi16(q4v[j][3], q8_3);
+                __m128i p16_4 = _mm_maddubs_epi16(q4v[j][4], q8_4);
+                __m128i p16_5 = _mm_maddubs_epi16(q4v[j][5], q8_5);
+                __m128i p16_6 = _mm_maddubs_epi16(q4v[j][6], q8_6);
+                __m128i p16_7 = _mm_maddubs_epi16(q4v[j][7], q8_7);
+                p16_0 = _mm_madd_epi16(sc16[j][0], p16_0);
+                p16_1 = _mm_madd_epi16(sc16[j][1], p16_1);
+                p16_2 = _mm_madd_epi16(sc16[j][2], p16_2);
+                p16_3 = _mm_madd_epi16(sc16[j][3], p16_3);
+                p16_4 = _mm_madd_epi16(sc16[j][4], p16_4);
+                p16_5 = _mm_madd_epi16(sc16[j][5], p16_5);
+                p16_6 = _mm_madd_epi16(sc16[j][6], p16_6);
+                p16_7 = _mm_madd_epi16(sc16[j][7], p16_7);
+                sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p16_0, p16_2));
+                sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(p16_1, p16_3));
+                sumi_0 = _mm_add_epi32(sumi_0, _mm_add_epi32(p16_4, p16_6));
+                sumi_1 = _mm_add_epi32(sumi_1, _mm_add_epi32(p16_5, p16_7));
+            }
+            sumi_0 = _mm_sub_epi32(sumi_0, q8sclsub_0);
+            sumi_1 = _mm_sub_epi32(sumi_1, q8sclsub_1);
+            const __m256i sumi = set_m128i(sumi_1, sumi_0);
+            acc[t] = _mm256_add_ps(_mm256_mul_ps(_mm256_set1_ps(d), _mm256_cvtepi32_ps(sumi)), acc[t]);
+        }
+    }
+    for (int t = 0; t < NT; ++t) res[t] = hsum_float_8(acc[t]);
 }
 
 // ---- Q5_1 x Q8_1 (ggml_vec_dot_q5_1_q8_1, __AVX__).  ys[t][ib] = {d, s} of the token's block, converted once.
@@ -302,6 +417,7 @@ void rows_pass(int type, const uint8_t* w, size_t row_bytes, size_t up_off, bool
     auto dot = [&](const uint8_t* row, float* res) {
         switch (type) {
             case 12: q4k_dot<NT, Fast>((const block_q4_K*) row, n / QK_K, act, res); break;
+            case 14: q6k_dot<NT>((const block_q6_K*) row, n / QK_K, act, res); break;
             case 7: q5_1_dot<NT, Fast>((const block_q5_1*) row, nb32, ys, act, res); break;
             default: q8_0_dot<NT>((const block_q8_0*) row, nb32, yp, yd, act, res); break;
         }

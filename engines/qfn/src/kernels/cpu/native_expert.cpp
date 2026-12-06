@@ -65,15 +65,17 @@ bool iq256_supported(int type) noexcept {
            (::strata::geo::kQwen4 && (type == 19 || type == 29));
 }
 
-bool kq256_supported(int type) noexcept { return type == 12 || type == 7 || type == 8; }
+bool kq256_supported(int type) noexcept { return type == 12 || type == 14 || type == 7 || type == 8; }
 
 bool kq128_supported(int type, int n) noexcept {
-    return n > 0 && n <= 256 * 32 && (type == 12 ? n % 256 == 0 : (type == 7 || type == 8) && n % 32 == 0);
+    return n > 0 && n <= 256 * 32 &&
+           ((type == 12 || type == 14) ? n % 256 == 0 : (type == 7 || type == 8) && n % 32 == 0);
 }
 
-// The older-CPU tier's Q4_K / Q5_1 / Q8_0 rows (kq_avx1.cpp): ggml's __AVX__ dots with the weights decoded once
-// for all tokens, the same bits per token.  Only where AVX2 is absent.  SAGUARO_CPU_KERNELS=old keeps ggml's dot,
-// =fast takes the Q4_K/Q5_1 forms with half the madds (float rounding differs from ggml's).
+// The older-CPU tier's Q4_K / Q6_K / Q5_1 / Q8_0 rows (kq_avx1.cpp): ggml's __AVX__ dots with the weights decoded
+// once for all tokens, the same bits per token.  Only where AVX2 is absent.  SAGUARO_CPU_KERNELS=old keeps ggml's
+// dot, =fast takes the Q4_K/Q5_1 forms with half the madds (float rounding differs from ggml's; Q6_K and Q8_0 have
+// no fast form).
 int kq128_mode() {   // 0 off (ggml), 1 exact, 2 fast
     static const int mode = [] {
         if (cpu_avx2_ok() || !cpu_avx1_ok()) return 0;
@@ -327,11 +329,12 @@ void native_gu_rows(const NativeFmt& f, const uint8_t* blob, const void* const* 
         return;
     }
     const int mt_min = native_gu_mt_min(f.gu_type);   // #152
-    // Unsloth UD-Q4_K_XL's Q4_K gate/up: the multi-token kernel is bit-exact against ggml's per-token dot (any group
-    // size, no #152 rule).  Opt-in, SAGUARO_KQ256=1: measured no faster in the engine (a window's expert groups hold
-    // ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x in native_expert_parity).
+    // Unsloth UD-Q4_K_XL's Q4_K and UD-Q6_K_XL's Q6_K gate/up: the multi-token kernel is bit-exact against ggml's
+    // per-token dot (any group size, no #152 rule).  Opt-in, SAGUARO_KQ256=1: measured no faster in the engine (a
+    // window's expert groups hold ~1.4 tokens and the weights stay in L1 across ggml's per-token calls; 1.01-1.13x
+    // in native_expert_parity).
     static const bool kq = [] { const char* v = std::getenv("SAGUARO_KQ256"); return cpu_avx2_ok() && v != nullptr && std::atoi(v) != 0; }();
-    if (kq && f.gu_type == 12 && nt >= 2) {   // one token: ggml's own dot below (the same bits, less overhead)
+    if (kq && (f.gu_type == 12 || f.gu_type == 14) && nt >= 2) {   // one token: ggml's own dot below (the same bits, less overhead)
         kq256_gu_rows(f.gu_type, blob, f.gu_row, f.up_off, (int) f.n_embd, act, nt, ff, r0, r1);
         return;
     }
@@ -416,7 +419,7 @@ void native_down_rows(const NativeFmt& f, const uint8_t* blob, const void* const
         tq_rows(tq_isa(), f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
-    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8)) {   // Q5_1 / Q8_0 down: bit-exact, any group size
+    if (cpu_avx2_ok() && kq && nt >= 2 && (f.d_type == 7 || f.d_type == 8 || f.d_type == 14)) {   // Q5_1 / Q8_0 / Q6_K down: bit-exact, any group size
         kq256_rows(f.d_type, blob + f.down_off, f.d_row, (int) f.n_ff, hq, nt, out, r0, r1);
         return;
     }
