@@ -122,7 +122,7 @@ bool native_q8_0_sm60_pack_quiet(const void* weights, int n_in, int n_out, const
 /// native_q8_0_sm60_pack makes. Either way native_q8_0_sm60_release must run before the caller frees the matrix.
 bool native_q8_0_sm60_pack_in_place(void* weights, int n_in, int n_out, const char* what);
 void native_q8_0_sm60_release(const void* weights);
-/// SAGUARO_Q8_SM60=1, one copy (on by default; SAGUARO_Q8_ONE_COPY=0 keeps both): the dense loader uploads only the
+/// SAGUARO_Q8_SM60=1, one copy (Qwen4 by default - q8_one_copy_rule.hpp; SAGUARO_Q8_ONE_COPY=0 keeps both, =1 any model): the dense loader uploads only the
 /// packed planes of an eligible Q8_0 matrix and registers them under their own pointer, which becomes the matrix's
 /// native_data. Every reader of such a key takes the planes: native_q8_0_mmvq (the Pascal kernel, or where it declines
 /// a shape the exact packed kernel, bitwise the GGUF-layout kernels it replaces) and the prompt path's dequant_*

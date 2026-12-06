@@ -8,6 +8,7 @@
 #include "strata/kernels/fused_gr.hpp"
 #include "strata/kernels/gfx_arch.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/q8_one_copy_rule.hpp"
 #include "strata/platform/memory.hpp"
 
 #include <cuda_runtime.h>
@@ -379,7 +380,8 @@ bool NativeDense::load(const std::vector<std::string>& shards, WeightTable& tabl
                     strata::kernels::native_q8_0_packed_eligible((int) ref.ne0, (int) ref.ne1);
                 // SAGUARO_Q8_SM60 one copy: only the packed planes go up, and every reader takes them (decode GEMVs,
                 // the prompt GEMMs' dequant) - not a merged parent, whose views read its GGUF rows at an offset
-                const bool one_copy = packable && strata::kernels::native_q8_0_one_copy() && !merged_parents.count(tensor.name);
+                const bool one_copy = packable && strata::kernels::native_q8_0_one_copy() && !merged_parents.count(tensor.name) &&
+                    strata::kernels::q8_one_copy_model_ok(::strata::geo::kQwen4, std::getenv("SAGUARO_Q8_ONE_COPY"));   // (pk1b: Qwen4 only)
                 std::vector<uint8_t> planes;
                 if (one_copy) {
                     planes.resize(bytes);
