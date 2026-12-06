@@ -25,7 +25,7 @@ EXTS = {'.cpp', '.cu', '.cuh', '.hpp', '.h', '.cc'}
 READ = re.compile(r'\b(?:[A-Za-z_][A-Za-z_0-9]*[Ee]nv[A-Za-z_0-9]*)\(\s*"(SAGUARO_[A-Z0-9_]+)"')
 
 # What --repeatable (level 1) does with the switch, or why the mode's pins make it inert (generate.cpp's gates and
-# apply_repeatable's overrides; strata/program/repeatable.hpp is the decision).
+# apply_repeatable's overrides; repeatable.hpp (program/) is the decision).
 REVIEW: dict[str, str] = {
     "SAGUARO_ADAPT_ASYNC_BATCH": 'inert: --adapt-async is pinned 0',
     "SAGUARO_ADAPT_ASYNC_WAIT": 'inert: --adapt-async is pinned 0',
