@@ -1209,6 +1209,10 @@ public:
     // ---- the batched prompt path (src/core/glm_prefill.cu)
     struct PrefillState;
     PrefillState* pf_ = nullptr;
+    /// The chunk the last background (beside) read chose: prefill_begin's Tmax once the SAGUARO_GLM_PREFILL_BESIDE
+    /// (_STREAM under --kv-streaming, bl2) cap is applied (0: no background read since the load).  Said once in the
+    /// read's start line (generate.cpp); written on the caller's thread, read there right after prefill_begin
+    int pf_beside_chunk_ = 0;
     // SAGUARO_GLM_PREFILL_CALC: this (waiting) part's share of another part's MoE layer, enqueued on this GPU
     struct CalcJob;
     bool prefill_calc(const CalcJob& job, std::string& err);
@@ -1298,12 +1302,12 @@ public:
     /// decode's thread with nothing in flight.
     /// a prompt can be read beside the decode (prefill_begin's background): with --kv-streaming the read takes the
     /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
-    /// binding another sequence mid-read no longer writes into the wrong stream - allowed with
-    /// SAGUARO_GLM_BESIDE_STREAM=1 (default 0 until the card proof; bl2 turns it on).  Without the switch, as
-    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence.
+    /// binding another sequence mid-read no longer writes into the wrong stream - on by default (bl2; the default
+    /// lives here, in the engine, as the house rule asks): SAGUARO_GLM_BESIDE_STREAM=0 opts out, and then, as
+    /// before, a streamed model's prompt is not read beside - its host copies and maps follow the bound sequence.
     /// The rule alone is maya/core/glm_beside_stream.hpp (host-tested); the switch is read here
     bool prefill_beside_ok() const {
-        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", false);
+        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", true);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
         return true;
@@ -1311,6 +1315,8 @@ public:
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
     bool prefill_finish(std::string& err);
     int prefill_chunk() const;                             // tokens per chunk (0: no prompt path)
+    int prefill_beside_chunk() const { return pf_beside_chunk_; }   // the last background read's chunk (bl2: said
+                                                           // once in its start line, generate.cpp)
     int prefill_keep_slots() const;                        // the main-slot keep that chunk was picked against -
                                                            // pool_keep's number, or the pool's floor when a chunk
                                                            // under glmfast::kPromptAmortChunk called for the deeper

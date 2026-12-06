@@ -9,8 +9,8 @@
 // read kv_ directly - so the read was refused: it would have written into whichever stream the decode bound
 // meanwhile.  bl1 gave the read the sequence's own stream (PrefillState::View's kv, captured in prefill_begin
 // while the sequence is bound) and kept nothing from giving it back under it (seq_release refuses the sequence a
-// read holds), so SAGUARO_GLM_BESIDE_STREAM decides: on, the read is beside as it is without streaming; off (the
-// default until the card proof; bl2 turns it on), the read stops the others as before.
+// read holds), so SAGUARO_GLM_BESIDE_STREAM decides: on (the default since bl2), the read is beside as it is
+// without streaming; 0 (the opt-out), the read stops the others as before.
 //
 // Host-only on purpose: the switch's reading (maya::glmenv::env_flag) stays at the gate; this is the rule alone.
 #pragma once

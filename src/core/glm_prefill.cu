@@ -4505,13 +4505,28 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
     for (Glm5Model* m = split_next_.get(); m != nullptr; m = m->split_next_.get()) Tmax = std::min(Tmax, m->pf_->T);
     // beside a decode (background): chunks of at most SAGUARO_GLM_PREFILL_BESIDE tokens (1024; 0: the full size) - a
     // running kernel is not interrupted, so a smaller chunk lets the decode in between more often, and the prompt
-    // borrows less of the expert pool; the read is slower for it
+    // borrows less of the expert pool; the read is slower for it.  Under --kv-streaming every chunk also copies the
+    // read's host rows into the stage (prefill_half's kv_stage copy) over the PCIe link the decode's resolves use,
+    // so a streamed read takes its own knob (bl2): SAGUARO_GLM_PREFILL_BESIDE_STREAM, the same 1024 by default.
+    // The chunk the read chose is said once in its start line (generate.cpp: prefill_beside_chunk)
     if (background) {
         static const int beside = [] {
             const char* v = getenv("SAGUARO_GLM_PREFILL_BESIDE");
             return v ? std::max(0, std::atoi(v) / 64 * 64) : 1024;
         }();
-        if (beside > 0) Tmax = std::min(Tmax, std::max(64, beside));
+        static const int beside_stream = [] {
+            const char* v = getenv("SAGUARO_GLM_PREFILL_BESIDE_STREAM");
+            return v ? std::max(0, std::atoi(v) / 64 * 64) : 1024;
+        }();
+        bool streamed = false;   // (the read sequence's, as the gate reads it: any part's kv_)
+        for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+            if (m->kv_ != nullptr) {
+                streamed = true;
+                break;
+            }
+        const int cap = streamed ? beside_stream : beside;
+        if (cap > 0) Tmax = std::min(Tmax, std::max(64, cap));
+        pf_beside_chunk_ = Tmax;
     }
     // one GPU has no pipeline to balance: full chunks and the remainder last - every chunk stages nearly every expert,
     // so 8449 tokens as 8192 + 257 cost about one chunk's experts, as two equal 4225s about two (240 -> ~300 tok/s).

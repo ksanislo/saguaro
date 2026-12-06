@@ -4161,8 +4161,8 @@ static int glm_pack_generate(const Options& o) {
                     tag.clear();
                     const size_t n_read = g->sa - g->reuse;
                     gens.push_back(std::move(g));
-                    std::fprintf(stderr, "glm multi: request %d reads %zu prompt tokens beside %zu decoding\n", rid,
-                                 n_read, gens.size() - 1);
+                    std::fprintf(stderr, "glm multi: request %d reads %zu prompt tokens beside %zu decoding (chunks of %d)\n",
+                                 rid, n_read, gens.size() - 1, model.prefill_beside_chunk());
                     return;
                 }
                 if (!err.empty()) {

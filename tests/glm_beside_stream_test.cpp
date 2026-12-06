@@ -3,9 +3,11 @@
 //
 // The gate (Glm5Model::prefill_beside_ok) asks whether a prompt arriving while others decode may be read on a
 // thread of its own.  Without --kv-streaming every part is beside-ok; with it the read takes the sequence's own
-// host copy and residency maps into its View, so SAGUARO_GLM_BESIDE_STREAM decides - off (the default until the
-// card proof), a streamed model's read stops the others; on, it is beside as it is without streaming.  A split's
-// parts are walked in order: the model is beside-ok when every part is.
+// host copy and residency maps into its View, so SAGUARO_GLM_BESIDE_STREAM decides - on (the default since bl2,
+// read once at the gate in glm_model.hpp), it is beside as it is without streaming; 0 (the opt-out), a streamed
+// model's read stops the others.  A split's parts are walked in order: the model is beside-ok when every part is.
+// The rule takes the switch's value as a parameter, so the truth table below is the same whatever the default;
+// the default itself (true at the gate) is the engine's, not this file's.
 #include <cstdio>
 
 #include "maya/core/glm_beside_stream.hpp"
