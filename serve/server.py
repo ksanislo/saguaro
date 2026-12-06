@@ -11759,12 +11759,14 @@ def main() -> int:
               flush=True)
     svc.think_budget = int(cfg["thinking_budget"] if cfg.get("thinking_budget") is not None else
                            cfg["reasoning_budget_tokens"] if kind == "batch" and cfg.get("reasoning_budget_tokens") else
-                           maya_quants.default_thinking_budget(cfg) if kind == "line" else 32768)         if svc.think_end_id is not None else 0
+                           maya_quants.default_thinking_budget(cfg))         if svc.think_end_id is not None else 0
     if maya_quants.family_of(cfg) == "ik2":             # (saguaro-ik2 closes no thinking at a budget)
         svc.think_budget = 0
     svc.idle_unload_s = max(0.0, a.idle_unload if a.idle_unload is not None else float(cfg.get("idle_unload_s") or 0))
     if svc.think_budget:
         print(f"[saguaro] thinking budget: {svc.think_budget} tokens (then the answer)", flush=True)
+    elif svc.think_end_id is not None:
+        print("[saguaro] thinking budget: no limit (the model ends its own reasoning)", flush=True)
     svc.model_management = model_management_setting(cfg)   # ("model_management": true: llama.cpp's load/unload/sse)
     if svc.model_management:
         print("[saguaro] model management: on (/models/load, /models/unload, /models/sse)", flush=True)

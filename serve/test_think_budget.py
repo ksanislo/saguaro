@@ -1,4 +1,4 @@
-"""The thinking budget: GLM's default 8192 (others 32768, a user's value kept) and the dashboard's field (live + saved).
+"""The thinking budget: GLM Maya-XS's default 8192 (others no limit, the old 32768 moved off, a user's value kept) and the dashboard's field (live + saved).
 (U2b step 2 also pins here: Maya-L's catalog context recommendation - the class GlmMayaLContext.)"""
 import json
 import sys
@@ -20,18 +20,19 @@ DS = {"exe": "x/maya-ds4", "args": ["--pack", "p"]}
 
 class Default(unittest.TestCase):
     def test_only_glm_xs_gets_8192(self):
-        self.assertEqual(Q.default_thinking_budget(GLM_S24), 32768)
+        self.assertEqual(Q.default_thinking_budget(GLM_S24), 0)
         self.assertIsNone(Q.thinking_budget_for(GLM_S24))
         for q in ("Maya-S-v2-IQ2_XXS", "Maya-M", "Maya-M-Derisked", "Maya-L", None):
             c = {**GLM, "installer": {"quant": q}}
-            self.assertEqual(Q.default_thinking_budget(c), 32768, q)
+            self.assertEqual(Q.default_thinking_budget(c), 0, q)
             self.assertIsNone(Q.thinking_budget_for(c), q)
         self.assertEqual(Q.default_thinking_budget(GLM), 8192)
-        self.assertEqual(Q.default_thinking_budget(DS), 32768)
+        self.assertEqual(Q.default_thinking_budget(DS), 0)
         self.assertEqual(Q.thinking_budget_for(GLM), 8192)                       # none set
         self.assertEqual(Q.thinking_budget_for({**GLM, "thinking_budget": 32768}), 8192)   # the old default
         self.assertIsNone(Q.thinking_budget_for(DS))                             # others untouched
-        self.assertIsNone(Q.thinking_budget_for({**DS, "thinking_budget": 32768}))
+        self.assertEqual(Q.thinking_budget_for({**DS, "thinking_budget": 32768}), 0)   # the old default -> no limit
+        self.assertEqual(Q.thinking_budget_for({**GLM_S24, "thinking_budget": 32768}), 0)
 
     def test_user_value_kept(self):
         self.assertIsNone(Q.thinking_budget_for({**GLM, "thinking_budget": 16000}))

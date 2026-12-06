@@ -312,7 +312,7 @@ class Defaults(unittest.TestCase):
         Q = server.maya_quants
         self.assertEqual(Q.model_defaults(self.CFG), ({"temperature": 0.9, "top_p": 1.0}, "high"))
         self.assertNotEqual(Q.model_defaults(self.CFG), Q.model_defaults({"exe": "/opt/maya/build/maya"}))
-        self.assertEqual(Q.default_thinking_budget(self.CFG), 32768)
+        self.assertEqual(Q.default_thinking_budget(self.CFG), 0)
 
     @unittest.skip("upstream's checked_config_effort (#807) is not in Saguaro's server")
     def test_config_effort(self):
