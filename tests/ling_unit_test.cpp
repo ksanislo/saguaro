@@ -35,6 +35,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -364,13 +365,15 @@ static void test_default_restore_dir() {
 static void test_prefix_snap_rule_and_ram_bytes() {
     namespace S = ling::sys;
     const std::vector<int> ids{1, 2, 3, 4, 5, 6, 7, 8};
+    // the serve loop's cache shape (bl14): shared_ptr<const ...>, so a background write job can share the
+    // snapshot it writes while the cache evicts its own hold
     auto snap_of = [](std::vector<int> toks, std::vector<std::pair<int64_t, uint64_t>> pics = {}) {
-        S::RestoreSnapshotData sp;
-        sp.tokens = std::move(toks);
-        sp.pics = std::move(pics);
+        auto sp = std::make_shared<S::RestoreSnapshotData>();
+        sp->tokens = std::move(toks);
+        sp->pics = std::move(pics);
         return sp;
     };
-    std::deque<S::RestoreSnapshotData> snaps;
+    std::deque<std::shared_ptr<const S::RestoreSnapshotData>> snaps;
     EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == -1, "empty cache: nothing to stand on");
     snaps.push_back(snap_of({1, 2, 3}));
     snaps.push_back(snap_of({1, 2, 3, 4, 5}));
@@ -382,12 +385,12 @@ static void test_prefix_snap_rule_and_ram_bytes() {
     snaps.push_back(snap_of(ids));
     EXPECT(S::deepest_prefix_snap(snaps, ids, {}) == 1, "the whole prompt is not a strict prefix");
     {   // a shallower entry with mismatching pictures loses even as the newest (the review's pics-filter tie)
-        std::deque<S::RestoreSnapshotData> tie;
+        std::deque<std::shared_ptr<const S::RestoreSnapshotData>> tie;
         tie.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}}));
         tie.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}, {7, 8}}));
         const std::vector<std::pair<int64_t, uint64_t>> req{{0, 7}, {7, 8}};
         EXPECT(S::deepest_prefix_snap(tie, ids, req) == 1, "tie: the newer state (later picture) stands");
-        std::deque<S::RestoreSnapshotData> bad;
+        std::deque<std::shared_ptr<const S::RestoreSnapshotData>> bad;
         bad.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 7}}));
         bad.push_back(snap_of({1, 2, 3, 4, 5}, {{0, 6}}));   // a different picture inside the kept part
         EXPECT(S::deepest_prefix_snap(bad, ids, req) == 0, "the newest with wrong pictures loses to the match");
@@ -1000,13 +1003,13 @@ static void test_deepest_prefix_snap_rule() {
     namespace R = ling::sys;
     using Snap = R::RestoreSnapshotData;
     auto snap = [](std::vector<int> toks, std::vector<std::pair<int64_t, uint64_t>> pics = {}) {
-        Snap s;
-        s.tokens = std::move(toks);
-        s.pics = std::move(pics);
+        auto s = std::make_shared<Snap>();
+        s->tokens = std::move(toks);
+        s->pics = std::move(pics);
         return s;
     };
     const std::vector<int> ids{1, 2, 3, 4, 5, 6};
-    std::deque<Snap> snaps;
+    std::deque<std::shared_ptr<const Snap>> snaps;
     EXPECT(R::deepest_prefix_snap(snaps, ids, {}) == -1, "no restore points: nothing to stand at");
     snaps.push_back(snap({1, 2}));
     snaps.push_back(snap({1, 2, 3}));
@@ -1016,7 +1019,7 @@ static void test_deepest_prefix_snap_rule() {
     snaps.push_back(snap(ids));
     EXPECT(R::deepest_prefix_snap(snaps, ids, {}) == 1, "the whole prompt never wins");
     // pictures must agree over the kept part; a picture starting at or past the cut is not in it
-    std::deque<Snap> sp;
+    std::deque<std::shared_ptr<const Snap>> sp;
     sp.push_back(snap({1, 2}, {{0, 7}}));
     EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 7}}) == 0, "same picture over the kept part matches");
     EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 8}}) == -1, "a different picture does not");
@@ -1025,7 +1028,7 @@ static void test_deepest_prefix_snap_rule() {
     sp.push_back(snap({1, 2}, {{2, 6}}));
     EXPECT(R::deepest_prefix_snap(sp, {1, 2, 3}, {{0, 7}}) == 0, "a snapshot's picture past the cut is no part either");
     // the tie between two same-depth prefixes goes to the LAST (newest) entry: the fresher state to stand at
-    std::deque<Snap> tie;
+    std::deque<std::shared_ptr<const Snap>> tie;
     tie.push_back(snap({1, 2}, {{0, 7}}));
     tie.push_back(snap({1, 2}, {{0, 7}}));
     EXPECT(R::deepest_prefix_snap(tie, ids, {{0, 7}}) == 1, "newest wins an equal-length tie");

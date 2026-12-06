@@ -1091,8 +1091,10 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             max_snaps = std::min<size_t>((size_t) (snap_budget / snap_bytes), 24);
         }
     }
-    std::deque<ling::Model::KdaSnapshot> snaps;
-    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes)
+    // shared_ptr<const ...>: a background write job shares the snapshot it is writing (bl14), so evicting the
+    // cache entry frees the cache's hold only - the snapshot lives until the job's write ends.
+    std::deque<std::shared_ptr<const ling::Model::KdaSnapshot>> snaps;
+    uint64_t snap_ram = 0;   // bytes of host RAM `snaps` pins (ling::sys::restore_snapshot_ram_bytes on *ptr)
     bool snap_budget_said = false;
     const std::string& rdir = model.opts().restore_dir;
 
@@ -1132,7 +1134,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         (void) model.load_restore_disk(rdir, disk_snaps, &skipped);
         for (const auto& sline : skipped) std::fprintf(stderr, "%s\n", sline.c_str());
         for (auto& ds : disk_snaps) snap_ram += ling::sys::restore_snapshot_ram_bytes(ds);
-        for (auto& ds : disk_snaps) snaps.push_back(std::move(ds));
+        for (auto& ds : disk_snaps) snaps.push_back(std::make_shared<ling::Model::KdaSnapshot>(std::move(ds)));
         std::fprintf(stderr, "ling restore: disk restore points enabled at %s (cap %zu MiB, loaded %zu)\n",
                      rdir.c_str(), model.opts().restore_dir_max_mb, snaps.size());
     }
@@ -1147,20 +1149,21 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                          bool persist_disk) {
         if (max_snaps == 0 || toks.size() < 8) return;
         for (const auto& s : snaps) {
-            if (s.tokens.size() == toks.size() && s.tokens == toks && s.pics == pics) return;
+            if (s->tokens.size() == toks.size() && s->tokens == toks && s->pics == pics) return;
         }
-        ling::Model::KdaSnapshot sp;
-        model.save_kda_snapshot(sp, toks, pics, persist_disk || !rdir.empty());
+        ling::Model::KdaSnapshot sp_val;
+        model.save_kda_snapshot(sp_val, toks, pics, persist_disk || !rdir.empty());
+        auto sp = std::make_shared<ling::Model::KdaSnapshot>(std::move(sp_val));
         if (persist_disk && !rdir.empty()) {
             std::string serr;
-            if (!model.save_restore_disk(sp, rdir, serr) && !serr.empty()) {
+            if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
                 std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
             }
         }
         // The byte budget over the count: hold the cache within the measured headroom however deep its snapshots
         // go (the oldest give way first; a snapshot bigger than the whole budget is not held in memory at all -
         // it stays on disk where it was just written, and shallower points keep working).
-        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(sp);
+        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(*sp);
         if (snap_budget > 0 && nb > snap_budget) {
             if (!snap_budget_said) {
                 snap_budget_said = true;
@@ -1171,15 +1174,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             return;
         }
         while (snaps.size() >= max_snaps) {
-            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(*snaps.front());
             snaps.pop_front();
         }
         while (snap_budget > 0 && !snaps.empty() && snap_ram + nb > snap_budget) {
-            snap_ram -= ling::sys::restore_snapshot_ram_bytes(snaps.front());
+            snap_ram -= ling::sys::restore_snapshot_ram_bytes(*snaps.front());
             snaps.pop_front();
         }
         snap_ram += nb;
-        snaps.push_back(std::move(sp));
+        snaps.push_back(sp);
     };
 
     // ---- SEVERAL CONVERSATIONS AT ONCE (--parallel <n>: READY ... multi=<n>) ------------------------------
@@ -1331,14 +1334,14 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 try {
                     beat("restore");
                     model.conv_bind(a.conv);           // (the restore writes the BOUND conversation's rows)
-                    model.restore_kda_snapshot(snaps[(size_t) keep_si]);
-                    cv.tokens = snaps[(size_t) keep_si].tokens;
-                    cv.pics = snaps[(size_t) keep_si].pics;
+                    model.restore_kda_snapshot(*snaps[(size_t) keep_si]);
+                    cv.tokens = snaps[(size_t) keep_si]->tokens;
+                    cv.pics = snaps[(size_t) keep_si]->pics;
                     kept = true;
                 } catch (const std::exception& e) {
                     std::fprintf(stderr, "ling pause: request %lld: the restore point at %zu tokens did not "
                                          "restore (%s); the read goes back\n", a.r.rid,
-                                 snaps[(size_t) keep_si].tokens.size(), e.what());
+                                 snaps[(size_t) keep_si]->tokens.size(), e.what());
                 }
             }
             if (!kept) {
@@ -1712,7 +1715,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 if (best_snap >= 0) {
                     beat("restore");
                     try {
-                        model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                        model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                     } catch (const ling::GpuFaultError& e) {
                         std::printf("ERR %lld %s\nDONE %lld 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", a.r.rid, e.what(),
                                     a.r.rid, a.r.ids.size());
@@ -1730,9 +1733,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                         release_conv(a);
                         return 0;
                     }
-                    a.reused = snaps[(size_t) best_snap].tokens.size();
-                    cv.tokens = snaps[(size_t) best_snap].tokens;
-                    cv.pics = snaps[(size_t) best_snap].pics;
+                    a.reused = snaps[(size_t) best_snap]->tokens.size();
+                    cv.tokens = snaps[(size_t) best_snap]->tokens;
+                    cv.pics = snaps[(size_t) best_snap]->pics;
                 } else {
                     model.reset();
                     a.reused = 0;
@@ -2046,7 +2049,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                 // reservation cannot back) end the request here, not the serve loop: same ERR + DONE cancel
                 // and recovery the prefill's catch below gives, or the engine would die on a refused snapshot
                 try {
-                    model.restore_kda_snapshot(snaps[(size_t) best_snap]);
+                    model.restore_kda_snapshot(*snaps[(size_t) best_snap]);
                 } catch (const ling::GpuFaultError& e) {
                     std::printf("ERR %s\nDONE 0 %zu 0.0 0.0 cancel 0 0 0 0 0\n", e.what(), r.ids.size());
                     std::fflush(stdout);
@@ -2062,7 +2065,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     g_wd_busy.store(false);
                     continue;
                 }
-                reused = snaps[(size_t) best_snap].tokens.size();
+                reused = snaps[(size_t) best_snap]->tokens.size();
             } else {
                 model.reset();
                 reused = 0;
@@ -2195,7 +2198,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             bool kept = false;
             if (keep_si >= 0) {
                 try {
-                    const ling::Model::KdaSnapshot& sp = snaps[(size_t) keep_si];
+                    const ling::Model::KdaSnapshot& sp = *snaps[(size_t) keep_si];
                     beat("restore");
                     model.restore_kda_snapshot(sp);
                     live_tokens = sp.tokens;
@@ -2205,7 +2208,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
                     // (the same request-only rule as the prefill's catch: a snapshot that will not restore says so
                     // and the read goes back clean - the serve loop stands, as it did before the keep existed)
                     std::fprintf(stderr, "ling pause: the restore point at %zu tokens did not restore (%s); "
-                                         "the read goes back\n", snaps[(size_t) keep_si].tokens.size(), e.what());
+                                         "the read goes back\n", snaps[(size_t) keep_si]->tokens.size(), e.what());
                 }
             }
             if (!kept) {
