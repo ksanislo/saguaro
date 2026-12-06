@@ -642,7 +642,23 @@ bool prompt_f16() {
 }
 
 namespace {
-bool grow(uint16_t*& p, int64_t& have, int64_t want, std::vector<void*>& retired);   // (below; stall-132)
+// stall-132: a buffer that grows on the prompt path is never cudaFree'd there.  cudaFree synchronizes the whole device
+// while it holds the driver's lock: beside a verify window whose doorbell kernel spins on the same card for a host
+// word, the free waits for the spinner, every other thread's CUDA call (the pump's cudaGraphLaunch) waits for the
+// lock, and the word is never raised (gdb 12-05 16:29: cuMemFree in Gemm::bf16 vs cuGraphLaunch in rdlock, CUDA3 at
+// 100 %).  The old buffer is retired instead (the GEMMs queued on it may still read it) and freed at a quiet point
+// (Gemm::release_retired, the destructor).  The cudaMalloc alone does not wait with every module loaded (the engine's
+// CUDA_MODULE_LOADING=EAGER; gemm_grow_beside_spin_test on a T4), but nothing should grow there at all:
+// Gemm::reserve_bf16 takes the buffers at the stage's init.
+bool grow(uint16_t*& p, int64_t& have, int64_t want, std::vector<void*>& retired) {   // `have`, `want`: 2-byte elements
+    if (have >= want) return true;
+    uint16_t* q = nullptr;
+    if (cudaMalloc((void**) &q, (size_t) want * 2) != cudaSuccess) { cudaGetLastError(); return false; }
+    if (p) retired.push_back(p);
+    p = q;
+    have = want;
+    return true;
+}
 }  // namespace
 
 // A padded X (ldx > K) no kernel took: its rows copied to a contiguous FP16 buffer of stride K.  Grown, never shrunk
@@ -835,23 +851,6 @@ int bf16_path() {
     if (cc < 70) return 2;
     if (forced >= 0) return forced != 0 ? 1 : 0;
     return cc < 75 ? 1 : 0;
-}
-// stall-132: a buffer that grows on the prompt path is never cudaFree'd there.  cudaFree synchronizes the whole device
-// while it holds the driver's lock: beside a verify window whose doorbell kernel spins on the same card for a host
-// word, the free waits for the spinner, every other thread's CUDA call (the pump's cudaGraphLaunch) waits for the
-// lock, and the word is never raised (gdb 12-05 16:29: cuMemFree in Gemm::bf16 vs cuGraphLaunch in rdlock, CUDA3 at
-// 100 %).  The old buffer is retired instead (the GEMMs queued on it may still read it) and freed at a quiet point
-// (Gemm::release_retired, the destructor).  The cudaMalloc alone does not wait with every module loaded (the engine's
-// CUDA_MODULE_LOADING=EAGER; gemm_grow_beside_spin_test on a T4), but nothing should grow there at all:
-// Gemm::reserve_bf16 takes the buffers at the stage's init.
-bool grow(uint16_t*& p, int64_t& have, int64_t want, std::vector<void*>& retired) {   // `have`, `want`: 2-byte elements
-    if (have >= want) return true;
-    uint16_t* q = nullptr;
-    if (cudaMalloc((void**) &q, (size_t) want * 2) != cudaSuccess) { cudaGetLastError(); return false; }
-    if (p) retired.push_back(p);
-    p = q;
-    have = want;
-    return true;
 }
 constexpr int64_t kXSliceElems = 16ll << 20;   // 32 MiB of FP16 activations per slice (64 MiB as fp32)
 
