@@ -19,7 +19,7 @@
 #include <mutex>
 #include <vector>
 
-#include "maya/program/read_beat.hpp"
+#include "read_beat.hpp"
 
 namespace maya::program {
 

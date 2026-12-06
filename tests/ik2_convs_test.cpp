@@ -276,6 +276,11 @@ int main() {
         ConvOpts o = opts_for(d8.string());
         o.keep_free = 0;
         o.slot_cap = 48 * 1024;   // (one ~33 KB file fits, two do not)
+        o.stat_bytes = [](const std::string& f) {   // (the file's own size: ZFS compresses and reports blocks late)
+            std::error_code ec;
+            const auto n = fs::file_size(f, ec);
+            return ec ? (uint64_t) 0 : (uint64_t) n;
+        };
         Table tbl(o, [&lines](const std::string& s) { lines(s); });
         auto big = [](std::vector<int> h, uint64_t used) {
             Conv cv = make_conv(std::move(h), used);

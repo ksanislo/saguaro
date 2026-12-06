@@ -98,6 +98,8 @@ struct ConvOpts {
     uint64_t slot_cap = 0;   // (SAGUARO_IK2_SLOT_GB through session_cap::cap_setting: 0 auto - the disk decides,
                              //  a number caps, session_cap::kNone: nothing is written)
     uint64_t keep_free = maya::session_cap::kKeepFree;   // (the disk's floor, SAGUARO_SESSION_KEEP_FREE_GB)
+    std::function<uint64_t(const std::string&)> stat_bytes;   // (tests: a file's bytes as the folder counts them;
+                                                               //  unset: its allocated blocks, session_cap.hpp)
     double days = 7.0;       // (SAGUARO_IK2_SLOT_DAYS: older files are removed at start)
     int keep_n = 4;          // (SAGUARO_IK2_KEEP: conversations kept in host memory)
     double keep_gb = 8.0;    // (SAGUARO_IK2_KEEP_GB: their host memory at most)
@@ -250,6 +252,7 @@ public:
         fo.max_bytes = o_.slot_cap;
         fo.keep_free = o_.keep_free;
         fo.setting = "SAGUARO_IK2_SLOT_GB";
+        fo.stat_bytes = o_.stat_bytes;
         fo.log = [this](const std::string& m) {
             if (say_) say_(m);
         };
