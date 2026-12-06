@@ -415,7 +415,9 @@ def remote_shell(host: str) -> list:
 def ssh_run(host: str, script: str) -> tuple:
     """One step over ssh: the script on stdin, the host's shell (remote_shell).  The only function that touches ssh -
     the tests never call it.  Returns (exit code, output); ssh's own errors come back as 255."""
-    p = subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, *remote_shell(host)],
+    import socket
+    here = host == socket.gethostname().split(".")[0]   # (the gate on its own host: no ssh to itself)
+    p = subprocess.run((remote_shell(host) if here else ["ssh", "-o", "ConnectTimeout=10", host, *remote_shell(host)]),
                        input=script, text=True, capture_output=True)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
