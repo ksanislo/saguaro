@@ -1262,8 +1262,10 @@ if arm == "on" and sw in MARK:
     with open(elog, "r", encoding="utf-8", errors="replace") as f:
         if MARK[sw] not in f.read():
             sys.exit(f"the engine log has no '{MARK[sw]}' line: this on arm never took effect, so the run would measure "
-                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 that SAGUARO_Q8_SM60=0 joins "
-                     f"the A/B (the packed Pascal kernel otherwise covers the same Q8_0 matrices)")
+                     f"the off path - check the switch name, and for SAGUARO_SM61_Q8ROWS1 bench SAGUARO_Q8_SM60=1 "
+                     f"beside it (its off arm =0) or run the sweep with TABLE=1 and a filled sm_61 table: the packed "
+                     f"Pascal kernel otherwise covers the same Q8_0 matrices, and SAGUARO_Q8_SM60=0 is refused as a "
+                     f"spec - its value IS the switch's documented off value")
 for c in contexts:
     text = open(os.path.join(probes, f"ctx{c}.txt"), encoding="utf-8").read()
     off = size(elog)
