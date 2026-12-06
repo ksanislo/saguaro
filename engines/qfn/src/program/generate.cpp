@@ -50,6 +50,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/park_policy.hpp"
 #include "strata/core/park_numa.hpp"   // X3: SAGUARO_PARK_NUMA - parked 16 MiB segments land on the parking thread's node
 #include "strata/core/ram_giveback_policy.hpp"   // P125y: expert RAM tier first, conversations second, grow back calm
+#include "strata/core/host_pressure.hpp"   // PLAN-bl31: the staged host-RAM pressure response's sensing + decision
 #include "strata/core/park_release.hpp"
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
 #include "strata/core/resident_policy.hpp"
@@ -11268,6 +11269,29 @@ vs.d_skip_usage = gs.d_skip_usage;
                              park_lim.idle_s > 0 ? (", or after " + std::to_string((long long) park_lim.idle_s) + " s idle").c_str() : "",
                              (long long) o.conversation_cache_min_free_mib);
         }
+        // PLAN-bl31 (QEngine survey idea 2, part 2): the staged host-RAM pressure response.  SAGUARO_RAM_PRESSURE=0
+        // turns it off (the default is on): a 1 Hz host-only monitor thread (started after READY, on
+        // VramLive::beat's pattern, stopped with it before the teardown) samples /proc/pressure/memory,
+        // MemAvailable and pswpin (strata/core/host_pressure.hpp) and publishes the stage; the serve loop's
+        // park_tick acts on it - 1 holds the conversation cache's growth, 2 drops its oldest on-disk park,
+        // 3 shrinks the PLE row cache, 4 returns the lent RAM-tier slots.  The setting is a docs/SETTINGS.md row.
+        const bool rp_on = [] {
+            const char* v = std::getenv("SAGUARO_RAM_PRESSURE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        std::atomic<int> rp_stage{0};   // the monitor thread's stage; the serve loop reads it (park_tick)
+        // The monitor thread's own state.  It lives here (the serve scope, past VramLive::stop()'s wait at the
+        // teardown) because the beat it runs on is detached: the block after READY only starts it.
+        int rp_prev_stage = 0;
+        std::optional<uint64_t> rp_pswpin_prev;
+        Clock::time_point rp_calm = Clock::now();
+        const char* const rp_what[] = {
+            "calm",
+            "the conversation cache holds its growth (no new park, no retained K/V)",
+            "the conversation cache's oldest on-disk park leaves RAM (its session file holds it)",
+            "the PLE row cache shrinks (its bytes go back to the OS)",
+            "the expert RAM tier returns its lent slots (the prompt path reads those experts from the pack again)",
+        };
         if (o.serve) {
             // park_swap_mib= joins the INFO line (P124x) WHEN THE RULE IS ON: with SAGUARO_PARK_SWAP_MIB=0 the
             // line is exactly what it was before P124x (re-review L3 - an off switch should say nothing new);
@@ -14045,6 +14069,63 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::core::pin_reserve_release_hard();   // the load is over: nothing else needs the headroom
         std::printf("READY %lld stop\n", (long long) o.max_context);   // "stop": this engine honours STOP
         std::fflush(stdout);
+        // PLAN-bl31: the host-RAM pressure monitor - a 1 Hz host-only beat (VramLive::beat's thread pattern,
+        // stopped by its stop() before the teardown): samples the host's memory state, runs the pure stage
+        // decision (strata/core/host_pressure.hpp) and publishes the stage for the serve loop's park_tick to
+        // act on.  Never touches the device: the samples are /proc reads and the engine's own MemAvailable
+        // reader.  One line per stage change (the INFO line feeds /metrics' engine facts, as park_pinned_mib's).
+        if (rp_on && o.serve) {
+            std::printf("INFO ram_pressure_stage=0\n");
+            std::fflush(stdout);
+            strata::program::VramLive::beat([&rp_stage, &rp_prev_stage, &rp_pswpin_prev, &rp_calm, &rp_what] {
+                namespace hp = strata::core::host_pressure;
+                const auto now = Clock::now();
+                hp::PressureSample s;
+                {
+                    std::ifstream psi("/proc/pressure/memory");
+                    if (psi) s.psi_some10 = strata::core::park::psi_some10(psi);
+                }
+                strata::core::detail::HostMemory hm;
+                if (strata::core::detail::host_available_memory(hm)) s.available = hm.available;
+                s.pswpin = hp::read_pswpin();
+                s.pswpin_prev = rp_pswpin_prev;
+                rp_pswpin_prev = s.pswpin;
+                const double calm_s = std::chrono::duration<double>(now - rp_calm).count();
+                const int next = hp::pressure_stage(s, rp_prev_stage, calm_s);
+                if (hp::pressure_now(s)) rp_calm = now;   // (the calm clock restarts: 30 s means 30 s WITHOUT pressure)
+                if (next == rp_prev_stage) return;
+                std::string sig;
+                if (s.psi_some10 && *s.psi_some10 > hp::kPsiBar) {
+                    char b[64];
+                    std::snprintf(b, sizeof b, "memory stalls some avg10 %.1f", *s.psi_some10);
+                    sig += b;
+                }
+                if (s.available && *s.available < hp::kAvailableFloorBytes) {
+                    char b[64];
+                    std::snprintf(b, sizeof b, "%s%.1f GiB available", sig.empty() ? "" : ", ",
+                                  (double) *s.available / 1073741824.0);
+                    sig += b;
+                }
+                if (s.pswpin && s.pswpin_prev && *s.pswpin > *s.pswpin_prev) {
+                    char b[64];
+                    std::snprintf(b, sizeof b, "%sswap-in +%llu pages", sig.empty() ? "" : ", ",
+                                  (unsigned long long) (*s.pswpin - *s.pswpin_prev));
+                    sig += b;
+                }
+                if (next > rp_prev_stage)
+                    std::fprintf(stderr, "saguaro serve: RAM pressure stage %d entered (%s): %s\n", next,
+                                 sig.empty() ? "a signal the last sample did not show" : sig.c_str(), rp_what[next]);
+                else
+                    std::fprintf(stderr, "saguaro serve: RAM pressure stage %d after %.0f s calm: %s\n", next, calm_s,
+                                 rp_what[next]);
+                std::fflush(stderr);
+                rp_prev_stage = next;
+                rp_calm = now;
+                rp_stage.store(next, std::memory_order_release);
+                std::printf("INFO ram_pressure_stage=%d\n", next);
+                std::fflush(stdout);
+            });
+        }
         // PLAN-vram-live: the Monitor's "what fills the GPUs" follows the cards.  The elastic parts move VRAM after
         // the start (the caches give the slot budget whole chunks and take them back, VLEND, the KV grown or trimmed,
         // the streamed host copies): a card whose bookkeeping bytes moved re-prints its `VRAM dev=...` line - the
