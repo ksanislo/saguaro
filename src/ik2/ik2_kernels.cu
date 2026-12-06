@@ -2924,7 +2924,7 @@ __host__ __device__ __forceinline__ uint32_t iq_signs8(uint32_t s7) {
 }
 // IQ2_XXS / IQ2_XS grids: ggml's tables too (8 values a uint64)
 __host__ __device__ __forceinline__ uint64_t iq2xxs_grid_at(int i) {
-#ifdef __CUDA_ARCH__
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
     return __ldg(ik2_iq::dev::iq2xxs_grid + i);
 #else
     return ik2_iq::host::iq2xxs_grid[i];
@@ -2935,6 +2935,16 @@ __host__ __device__ __forceinline__ uint64_t iq2xs_grid_at(int i) {
     return __ldg(ik2_iq::dev::iq2xs_grid + i);
 #else
     return ik2_iq::host::iq2xs_grid[i];
+#endif
+}
+// IQ1_S / IQ1_M's grid (ggml's, 2048 entries of 8 values g in {-1, 0, 1}): value j of entry i.  The device reads
+// iq1s_grid_gpu (a uint32: the nibbles g + 1, values 0..3 in the low nibbles of its 4 bytes, 4..7 in the high ones),
+// the host iq1s_grid (a uint64: 8 int8) - ggml-common.h gives each side its own, and the tests hold them together.
+__host__ __device__ __forceinline__ int iq1_g(int i, int j) {
+#if defined(__CUDA_ARCH__) || defined(__HIP_DEVICE_COMPILE__)
+    return (int) ((__ldg(ik2_iq::dev::iq1s_grid_gpu + i) >> (8 * (j & 3) + 4 * (j >> 2))) & 0xFu) - 1;
+#else
+    return (int) (int8_t) (ik2_iq::host::iq1s_grid[i] >> (8 * j));
 #endif
 }
 
@@ -3083,6 +3093,29 @@ __host__ __device__ inline float decode_value(int type, const uint8_t* blocks, s
         const int hb = (b[16 + l] >> (2 * j64 + half)) & 1;
         const int val = (half ? (lo >> 4) : (lo & 0xF)) + (hb ? 16 : 0);
         return d * (float) sc * (float) val - mn * (float) m;
+    }
+    if (type == kIQ2_XXS) {   // d, qs [64]: 4 x (4 grid bytes, then 3 sign bytes and a 4-bit scale in the top nibble)
+        const uint8_t* b = blocks + (v / 256) * 66;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint8_t* q = b + 2 + 8 * ib;
+        const uint32_t aux = (uint32_t) q[4] | ((uint32_t) q[5] << 8) | ((uint32_t) q[6] << 16) |
+                             ((uint32_t) q[7] << 24);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const float db = d * (0.5f + (float) (aux >> 28)) * 0.25f;
+        const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+        const uint64_t g = iq2xxs_grid_at(q[l]);
+        return db * (float) ((g >> (8 * j)) & 0xFFu) * ((sg >> j) & 1u ? -1.0f : 1.0f);
+    }
+    if (type == kIQ1_S) {   // d, qs [32] (a grid byte a group of 8), qh [8] (16 bits a sub-block: 4 x 3 top index
+                            // bits, a 3-bit scale, the sign of the delta)
+        const uint8_t* b = blocks + (v / 256) * 50;
+        const int i = (int) (v % 256), ib = i / 32, l = (i % 32) / 8, j = i % 8;
+        const uint32_t h = (uint32_t) b[34 + 2 * ib] | ((uint32_t) b[35 + 2 * ib] << 8);
+        const float d = half_bits_to_float((uint16_t) (b[0] | (b[1] << 8)));
+        const float dl = d * (float) (2 * (int) ((h >> 12) & 7u) + 1);
+        const float delta = (h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const int g = iq1_g((int) b[2 + 4 * ib + l] | (int) (((h >> (3 * l)) & 7u) << 8), j);
+        return dl * ((float) g + delta);
     }
     return 0.0f;
 }
@@ -3362,6 +3395,67 @@ __device__ __forceinline__ float sf_chunk_dot(int type, const uint8_t* w, int it
     }
 }
 
+// the types whose rows sub32_dot reads in 32-value sub-blocks (the generic kernels' IQ1_S / IQ2_XXS path)
+__device__ __host__ __forceinline__ bool sub32_type(int type) {
+    return type == kIQ2_XXS || type == kIQ1_S;
+}
+// IQ1_S: 4 grid values (the nibbles g + 1 in the bytes of n, the delta d8 = +-1/8 added) against 4 inputs
+__device__ __forceinline__ float iq1_dot4(uint32_t n, float d8, float4 x) {
+    return ((float) ((int) (n & 15u) - 1) + d8) * x.x + ((float) ((int) ((n >> 8) & 15u) - 1) + d8) * x.y +
+           ((float) ((int) ((n >> 16) & 15u) - 1) + d8) * x.z + ((float) ((int) ((n >> 24) & 15u) - 1) + d8) * x.w;
+}
+// an IQ1_S sub-block ib of block b: its 4 qs bytes, its 16 qh bits, the two 16-value halves' scales
+struct Iq1Sub {
+    uint32_t q;   // (the 4 qs bytes)
+    uint32_t h;
+    float dl0, dl1;
+};
+__device__ __forceinline__ Iq1Sub iq1_sub(const uint8_t* b, int ib) {
+    Iq1Sub r;
+    r.q = ld4u(b + 2 + 4 * ib);
+    r.h = ld2u(b + 34 + 2 * ib);
+    r.dl0 = r.dl1 = half_bits_to_float((uint16_t) ld2u(b)) * (float) (2 * (int) ((r.h >> 12) & 7u) + 1);
+    return r;
+}
+// ... its group l (0..3): the grid entry's nibbles and the delta
+__device__ __forceinline__ uint32_t iq1_group(const Iq1Sub& r, int l, float& d8) {
+    const uint32_t top = (r.h >> (3 * l)) & 7u;
+    d8 = (r.h & 0x8000u) ? -IQ1S_DELTA : IQ1S_DELTA;
+    return __ldg(ik2_iq::dev::iq1s_grid_gpu + (((r.q >> (8 * l)) & 0xFFu) | (top << 8)));
+}
+// sub-block sb of a row of `type` from w against those 32 inputs: the sum of the products.  Block layouts (ggml's):
+// IQ2_XXS, 66 bytes: d, 8 x (4 grid bytes, 3 sign bytes, a 4-bit scale in the top nibble); IQ1_S, 50: d, qs [32],
+// qh [8] (16 bits).
+__device__ __forceinline__ float sub32_dot(int type, const uint8_t* w, int sb, const float4 (&xv)[8]) {
+    if (type == kIQ1_S) {   // a value: dl (g + delta), g in {-1, 0, 1}, delta +-1/8
+        const Iq1Sub r = iq1_sub(w + (size_t) (sb >> 3) * 50, sb & 7);
+        float a0 = 0.0f, a1 = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            float d8;
+            const uint32_t n = iq1_group(r, l, d8);
+            const float v = iq1_dot4(n, d8, xv[2 * l]) + iq1_dot4(n >> 4, d8, xv[2 * l + 1]);
+            (l < 2 ? a0 : a1) += v;
+        }
+        return r.dl0 * a0 + r.dl1 * a1;
+    }
+    if (type == kIQ2_XXS) {
+        const uint8_t* b = w + (size_t) (sb >> 3) * 66;
+        const uint8_t* q = b + 2 + 8 * (sb & 7);
+        const uint32_t qw = ld4u(q), aux = ld4u(q + 4);
+        const float d = half_bits_to_float((uint16_t) ld2u(b));
+        float a = 0.0f;
+#pragma unroll
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid_at((int) ((qw >> (8 * l)) & 0xFFu));
+            const uint32_t sg = iq_signs8((aux >> (7 * l)) & 127u);
+            a += sdot4_u8((uint32_t) g, sg, xv[2 * l]) + sdot4_u8((uint32_t) (g >> 32), sg >> 4, xv[2 * l + 1]);
+        }
+        return d * (0.5f + (float) (aux >> 28)) * 0.25f * a;
+    }
+    return 0.0f;
+}
+
 template <bool PK = false>
 __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
     const int lane = threadIdx.x & 31;
@@ -3530,6 +3624,12 @@ __device__ float row_dot(int type, const uint8_t* w, const float* xs, int K) {
             load_xv8(xs + sb * 36, xv);
             acc += iq3 ? iq3xxs_sub_dot(w + (size_t) (sb >> 3) * 98, sb & 7, xv)
                        : iq4xs_sub_dot(w + (size_t) (sb >> 3) * 136, sb & 7, xv);
+        }
+    } else if (sub32_type(type)) {
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float4 xv[8];
+            load_xv8(xs + sb * 36, xv);
+            acc += sub32_dot(type, w, sb, xv);
         }
     } else if (PK && sf_chunk_type(type) && (K & 31) == 0 && ((uintptr_t) w & 3) == 0) {
         for (int it = lane; it < K / 32; it += 32) acc += sf_chunk_dot(type, w, it, xs + it * 36);
@@ -3769,6 +3869,13 @@ __device__ void row_dot_2(int type, const uint8_t* wg, const uint8_t* wu, const 
             const size_t off = (size_t) (sb >> 3) * bb;
             ag += iq3 ? iq3xxs_sub_dot(wg + off, sb & 7, xv) : iq4xs_sub_dot(wg + off, sb & 7, xv);
             au += iq3 ? iq3xxs_sub_dot(wu + off, sb & 7, xv) : iq4xs_sub_dot(wu + off, sb & 7, xv);
+        }
+    } else if (sub32_type(type)) {
+        for (int sb = lane; sb < K / 32; sb += 32) {
+            float4 xv[8];
+            load_xv8(xs + sb * 36, xv);
+            ag += sub32_dot(type, wg, sb, xv);
+            au += sub32_dot(type, wu, sb, xv);
         }
     } else if (PK && sf_chunk_type(type) && (K & 31) == 0 && (((uintptr_t) wg | (uintptr_t) wu) & 3) == 0) {
         for (int it = lane; it < K / 32; it += 32) {
