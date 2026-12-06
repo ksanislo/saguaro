@@ -10,6 +10,7 @@
 #include "strata/prefill/warm_policy.hpp"
 #include "strata/prefill/kv_prefix_keep.hpp"
 #include "strata/prefill/pipe_auto.hpp"
+#include "strata/prefill/read_gap.hpp"   // SAGUARO_READ_GAP_LOG: the between-chunk host gap's split (bl32, survey idea 11)
 #include "strata/core/read_backing.hpp"
 #include "strata/program/layer_pause.hpp"
 #include "strata/program/br_gate.hpp"
@@ -3139,6 +3140,13 @@ struct PeTimer {
 };
 }  // namespace
 
+// SAGUARO_READ_GAP_LOG=1 (bl32, the k5 survey's idea 11 measure): the between-chunk host gap's split, one line
+// per read (read_gap.hpp).  Read once at start-up; off = the probe's clocks, vectors and lines never run.
+static const bool read_gap_on = [] {
+    const char* e = std::getenv("SAGUARO_READ_GAP_LOG");
+    return e != nullptr && std::atoi(e) != 0;
+}();
+
 bool urgent_chunk(const PromptJob& j);   // (below: SAGUARO_BATCH_READS_FAST)
 
 bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::string& err,
@@ -3204,6 +3212,16 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     const auto t_start = Clock::now();
     const int64_t LB = stage_lb_, LE = stage_le_;
+    // SAGUARO_READ_GAP_LOG: the between-chunk host gap's probe state (off: none of it runs - read_gap.hpp).
+    // tg0 marks a chunk's last kernel enqueue (the layer loop's end); the boundary's sample goes in at the next
+    // chunk's first enqueue (its `tsetup` mark, a few lines into the chunk top); b_row / b_ple collect the two
+    // parts the host thread spends inside the window; the gather thread's own wall and the layer 1 PLE wait go
+    // into gap_col (the gathers run on their std::async threads, so the collector is shared and locked).
+    auto gap_col = read_gap_on ? std::make_shared<strata::prefill::read_gap::Collect>() : nullptr;
+    Clock::time_point tg0{};
+    bool tg0_set = false;
+    double b_row = 0, b_ple = 0;
+    int64_t chunks_run = 0;
     // The direct successor's future lives on the Prefill object. Intermediate
     // stages therefore do not drain the complete remaining GPU chain here.
     double host_sync_ms = 0, host_chunk_ms = 0, host_setup_ms = 0;   // SAGUARO_PREFILL_TIMING: the host's share
@@ -3514,6 +3532,15 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
+        if (read_gap_on) {   // SAGUARO_READ_GAP_LOG: the boundary's gap - this chunk's first enqueue is below
+            ++chunks_run;
+            if (tg0_set) {
+                tg0_set = false;
+                const double gap = ms_since(tg0);
+                gap_col->add_sample(strata::prefill::read_gap::Sample{gap, b_row, b_ple, gap - b_row - b_ple});
+                b_row = b_ple = 0.0;
+            }
+        }
         const int64_t pa_cpu0 = stats_.experts_cpu, pa_str0 = stats_.experts_streamed;   // (--prefill-pipe auto)
         // ---- embeddings, broadcast to the four streams - or, in a later stage of a layer split, the rows the
         // previous stage handed on
@@ -3639,20 +3666,39 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // (~84 MB of H2D) - and the next chunk's gather restarts at its own top, as it does after the first chunk.
         const bool ple_reads = l_from <= std::max<int64_t>(LB, 1);   // ple_on means LB <= 1: this is l_from <= 1
         if (ple_on && ple_reads && !ple_next.valid())
-            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
-                strata::aux_cpus::pin_current_thread();
-                return ple_gather(c0, b, ple_next_err);
-            });
+            ple_next = std::async(std::launch::async,
+                                  [&ple_gather, &ple_next_err, c0, b = ple_buf, gap_col] {
+                                      strata::aux_cpus::pin_current_thread();
+                                      if (!gap_col) return ple_gather(c0, b, ple_next_err);
+                                      const auto t_gather = Clock::now();   // SAGUARO_READ_GAP_LOG: the gather's
+                                      const bool ok = ple_gather(c0, b, ple_next_err);   // own wall (build + SSD)
+                                      gap_col->add_gather(ms_since(t_gather));
+                                      return ok;
+                                  });
         bool ple_pending = ple_on && ple_reads;
-        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started
-        auto ple_land = [&]() -> bool {
+        // the chunk's rows onto the device just before layer 1 reads them, and the next chunk's gather started.
+        // `tail` says which call site this is (SAGUARO_READ_GAP_LOG): layer 1's wait is mid-chunk (ple@L1), the
+        // chunk tail's would be inside the window to the next chunk (ple / row) - on today's paths the tail's is
+        // a no-op (ple_pending is spent at layer 1; only a stage that ends before layer 1 reaches it with work).
+        auto ple_land = [&](bool tail) -> bool {
             if (!ple_pending) return true;
             ple_pending = false;
             const auto tp = Clock::now();
-            if (!ple_next.get()) {
+            bool got;
+            if (read_gap_on) {
+                const auto t_wait = Clock::now();
+                got = ple_next.get();
+                const double w = ms_since(t_wait);
+                if (tail) b_ple += w;
+                else gap_col->add_ple_l1(w);
+            } else {
+                got = ple_next.get();
+            }
+            if (!got) {
                 err = ple_next_err;
                 return false;
             }
+            const auto t_row = read_gap_on ? Clock::now() : Clock::time_point{};
             // #1996: the pageable fallback (no RAM to pin) goes up through a pinned slot; the pinned buffers as before
             if ((m.ple_pageable[ple_buf].empty()
                      ? cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs)
@@ -3668,12 +3714,18 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     err = std::string("prefill: the PLE rows' upload failed: ") + cudaGetErrorString(cudaGetLastError());
                     return false;
                 }
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1] {
-                    strata::aux_cpus::pin_current_thread();
-                    return ple_gather(c1, b, ple_next_err);
-                });
+                ple_next = std::async(std::launch::async,
+                                      [&ple_gather, &ple_next_err, c1 = c0 + C, b = ple_buf ^ 1, gap_col] {
+                                          strata::aux_cpus::pin_current_thread();
+                                          if (!gap_col) return ple_gather(c1, b, ple_next_err);
+                                          const auto t_gather = Clock::now();   // SAGUARO_READ_GAP_LOG
+                                          const bool ok = ple_gather(c1, b, ple_next_err);
+                                          gap_col->add_gather(ms_since(t_gather));
+                                          return ok;
+                                      });
             }
             ple_buf ^= 1;
+            if (read_gap_on && tail) b_row += ms_since(t_row);   // the tail's row handling: upload, event, launch
             stats_.ms_ple += ms_since(tp);
             return true;
         };
@@ -3979,7 +4031,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             const core::LayerView v(*m.wt, l);
             if (l == std::max<int64_t>(LB, 1)) {   // the PLE rows, read from layer 1 on (a wait for the SSD read of the first chunk lands on "ple")
                 pt.mark(kPfPle, cs);
-                if (!ple_land()) return false;
+                if (!ple_land(false)) return false;   // SAGUARO_READ_GAP_LOG: layer 1's wait is mid-chunk (ple@L1)
             }
             // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
             if (l == 1 && ple_on && ple_batch) {
@@ -5932,10 +5984,17 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 }
             }
         }
-        if (!ple_land()) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
+        if (read_gap_on && c0 + C < n) {   // SAGUARO_READ_GAP_LOG: chunk k's last kernel enqueue - the layer loop
+            tg0 = Clock::now();            // is where every compute kernel of the chunk goes on a stream
+            tg0_set = true;
+        }
+        if (!ple_land(true)) return false;   // a stage that ends before layer 1: the rows land anyway, the next gather starts
         if (ple_on && !ple_reads && ple_next.valid()) {   // P125j: a chunk before a resumed one read its rows ahead:
-            if (!ple_next.get()) {                        // waited out, landed nowhere - and no stale gather left
-                err = ple_next_err;                       // in ple_next for the NEXT chunk's top to mistake for its own
+            const auto t_wait = read_gap_on ? Clock::now() : Clock::time_point{};   // SAGUARO_READ_GAP_LOG: this
+            const bool got = ple_next.get();                        // wait is inside the window (the chunk tail)
+            if (read_gap_on) b_ple += ms_since(t_wait);
+            if (!got) {                               // waited out, landed nowhere - and no stale gather left
+                err = ple_next_err;                   // in ple_next for the NEXT chunk's top to mistake for its own
                 return false;
             }
         }
@@ -6226,6 +6285,12 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     }
     stats_.ms_total += ms_since(t_start);
     if (pa_sampled && hand_in_ == nullptr) pipe_auto_read_done();   // (one prompt read, for the settle line)
+    if (read_gap_on && gap_col && hand_in_ == nullptr) {   // SAGUARO_READ_GAP_LOG: one line per read - the head
+        // stage is the one that sees the read as a run of chunks (a later stage is handed one chunk at a time)
+        const strata::prefill::read_gap::Summary sum = gap_col->summary(ms_since(t_start));
+        std::fprintf(stderr, "%s\n", strata::prefill::read_gap::format(sum, n, chunks_run, LB, LE).c_str());
+        std::fflush(stderr);
+    }
     {
         static const bool f16_range = std::getenv("SAGUARO_F16_RANGE") != nullptr;
         float xm = 0.0f, wy[2] = {0.0f, 0.0f}; unsigned long long xo = 0, wyo[2] = {0, 0};

@@ -2590,6 +2590,12 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(pipe_auto_test PRIVATE include)
   target_compile_features(pipe_auto_test PRIVATE cxx_std_17)
   add_test(NAME pipe_auto_test COMMAND pipe_auto_test)
+  # SAGUARO_READ_GAP_LOG: the between-chunk host gap's summary math on synthetic timings (bl32, the k5 survey's
+  # idea 11): the p90 rule, the totals / means / shares, the parts-sums-to-gap accounting, the line (pure, no GPU)
+  add_executable(read_gap_test src/prefill/read_gap_test.cpp)
+  target_include_directories(read_gap_test PRIVATE include)
+  target_compile_features(read_gap_test PRIVATE cxx_std_17)
+  add_test(NAME read_gap_test COMMAND read_gap_test)
   # issue #29: tiny batches with sleeping workers, as on a big-VRAM card; a hang fails it
   add_executable(pool_stress src/kernels/cpu/pool_stress.cpp)
   target_link_libraries(pool_stress PRIVATE strata_kernels_cpu)
