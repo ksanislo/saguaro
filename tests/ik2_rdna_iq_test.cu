@@ -252,18 +252,22 @@ static int run_set(const int C, const int F, const int ty0, const int ty1, const
             } else if (generic_rows(tg) && generic_rows(tu) && generic_rows(td)) {
                 bad += compare(-1) != 0;
             } else {
-                // (no generic rows for these types here: run the AMD kernels and check they wrote something)
+                // (no generic rows for these types here: run the AMD kernels and check they wrote something.  h is
+                //  filled with 0xEE; 0xEEEE is outside the SwiGLU's reach (|h| < gcap * ucap = 400, while 0xEEEE is
+                //  about -7095), so an entry still 0xEEEE is one the kernels did not write - the count below is true
+                //  coverage, not the fill counting itself, and "wrote nothing" now fails)
                 k::experts_rdna_iq_set(1);
                 CU(cudaMemset(h[1], 0xEE, (size_t) S * F * 2));
                 CU(cudaMemset(y[1], 0xEE, (size_t) S * C * 4));
                 run(1, true, true);
                 const auto h_new = host(h[1], (size_t) S * F);
-                size_t nz = 0;
-                for (size_t i = 0; i < h_new.size(); ++i) nz += h_new[i] != 0;
+                size_t nw = 0;
+                for (size_t i = 0; i < h_new.size(); ++i) nw += h_new[i] != 0xEEEE;
                 std::printf("  %d token%s: this tree's generic kernels have no case for these types (their rows are "
-                            "zeros) - nothing to hold to; the AMD kernels wrote %zu of %zu non-zero h%s\n",
-                            T, T > 1 ? "s" : "", nz, h_new.size(), nz ? "" : "  - FAILED");
-                bad += nz == 0;
+                            "zeros) - nothing to hold to; the AMD kernels wrote %zu of %zu h (the rest still the 0xEE "
+                            "fill)%s\n",
+                            T, T > 1 ? "s" : "", nw, h_new.size(), nw ? "" : "  - FAILED");
+                bad += nw == 0;
             }
             if (timing) {
                 float t[2][2] = {{1e9f, 1e9f}, {1e9f, 1e9f}};
