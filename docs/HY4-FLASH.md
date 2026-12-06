@@ -26,7 +26,7 @@ this project's hardware.
 
 | | |
 | --- | --- |
-| **GPU** | NVIDIA or AMD (HIP), Linux (one RX 9070 XT with 96 GB of RAM ran Maya-S at 17.3 tok/s writing, ~445 reading - [below](#limits)); the setup recommends it on four equal NVIDIA cards. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache - has to fit in VRAM: about 10 GB, and the same whatever context you pick: past the elastic start step (a 32K step of positions) the context costs nothing at the load, its rows and the indexer's pools grow with what a conversation writes. The experts fill the rest and the others run on the CPU. |
+| **GPU** | NVIDIA - compute capability 7.0 or newer, not on Pascal (Tesla P40 / P100, GTX 10): the engine's kernels are tensor-core only, there are no Pascal kernels (on a Pascal card the setup names the models it runs instead) - or AMD (HIP), Linux (one RX 9070 XT with 96 GB of RAM ran Maya-S at 17.3 tok/s writing, ~445 reading - [below](#limits)); the setup recommends it on four equal NVIDIA cards. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache - has to fit in VRAM: about 10 GB, and the same whatever context you pick: past the elastic start step (a 32K step of positions) the context costs nothing at the load, its rows and the indexer's pools grow with what a conversation writes. The experts fill the rest and the others run on the CPU. |
 | **RAM** | Enough for VRAM + RAM to reach the size's figure above (Maya-S: 64 GB), plus the system's own. |
 | **Disk** | An NVMe SSD with 117 GB for Maya-S (trunk, table, vision tower). The table is read on every token: no spinning disk. |
 
