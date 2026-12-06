@@ -6137,7 +6137,13 @@ int main(int argc, char** argv) {
     if (piped_mtp_env && !stages.empty()) batch_mtp = true;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
-        const char* why = o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
+#if defined(SAGUARO_GPU_METAL)
+        const bool on_mac = true;   // (the Mac's batch slots take one row a window: the window has no per-slot folds)
+#else
+        const bool on_mac = false;
+#endif
+        const char* why = on_mac ? "the Mac build's batch slots draft nothing (one row a slot a window)"
+                        : o.batch < 2 ? "it needs --batch 2 or more" : o.mtp.empty() ? "it needs --mtp"
                         : o.spec < 2 ? "it needs --spec T (T >= 2)" : split_same
                         ? "it needs each stage of a layer split on its own GPU"
                         : !o.serve ? "it needs --serve" : nullptr;
@@ -6177,9 +6183,7 @@ int main(int argc, char** argv) {
     std::vector<std::vector<std::unique_ptr<strata::core::SessionState>>> bslot_ss;
     if (o.batch != 0) {
         const int cap = strata::kernels::kVerifyMaxT;
-        // MP2 (audit B8): the batch path has no Metal arm yet - the slots would be carved through the metal_compat
-        // shim, the engine would claim batch_slots= to the server and die in the first batch kernel stub.  The Mac
-        // build refuses --batch outright (said once), reports no slots, and the server answers one at a time.
+        // the Mac build runs its slots on the decode window's (metal/src/engine/window.cpp), at most kMetalMaxSlots
 #if defined(SAGUARO_GPU_METAL)
         const bool on_mac = true;
 #else
@@ -6254,12 +6258,23 @@ int main(int argc, char** argv) {
                 cudaError_t slot_alloc;
                 {   // P124e (round 5, manager card): accounted by name, merged across the slots
                     const strata::core::DeviceNote dn("each --batch slot's session state (one carve, merged over the slots)", bytes);
+#if defined(SAGUARO_GPU_METAL)
+                    // Metal: the decode window holds each slot's K/V and state, so the carve is untouched address space
+                    buf = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+                    slot_alloc = buf != MAP_FAILED ? cudaSuccess : cudaErrorMemoryAllocation;
+                    if (buf == MAP_FAILED) buf = nullptr;
+#else
                     slot_alloc = cudaMalloc(&buf, bytes);
+#endif
                 }
                 if (slot_alloc != cudaSuccess ||
                     strata::core::session_init(g, o.max_context, K, buf, *u, lo, hi, slot_kind, rope) == 0) {
                     (void) cudaGetLastError();
+#if defined(SAGUARO_GPU_METAL)
+                    if (buf != nullptr) munmap(buf, bytes);
+#else
                     if (buf != nullptr) (void) cudaFree(buf);
+#endif
                     size_t fb = 0, tb = 0;
                     cudaMemGetInfo(&fb, &tb);
                     std::fprintf(stderr, "saguaro generate: WARNING: --batch %d: slot %d's session does not fit on CUDA%d "

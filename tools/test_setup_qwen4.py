@@ -384,6 +384,37 @@ class Ladder(unittest.TestCase):
                                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
 
 
+class MacParallel(unittest.TestCase):
+    """Answers at once on a Mac (mac-batch2): asked 1-3, default 2 or the earlier config's value; above 3 refused."""
+    def run_(self, par, old, answer=None):
+        a = SimpleNamespace(parallel=par, yes=True)
+        asked = []
+        def ask(q, opts, dflt, yes):
+            asked.append((q, opts, dflt))
+            return answer or dflt
+        with mock.patch.object(maya, "ask", side_effect=ask), mock.patch.object(maya, "ok"), \
+                contextlib.redirect_stdout(io.StringIO()):
+            return maya.parallel_qwen4_mac(a, old), asked
+
+    def test_default_two(self):
+        n, asked = self.run_(None, {})
+        self.assertEqual(n, 2)
+        self.assertEqual(asked[0][1], ["1", "2", "3"])
+        self.assertEqual(asked[0][2], "2")
+
+    def test_keeps_earlier_value(self):
+        self.assertEqual(self.run_(None, {"parallel": 1})[0], 1)          # (a chosen 1 is kept)
+        self.assertEqual(self.run_(None, {"parallel": 6})[1][0][2], "2")   # (out of the Mac's range: the default)
+
+    def test_flag_not_asked(self):
+        n, asked = self.run_(3, {})
+        self.assertEqual((n, asked), (3, []))
+
+    def test_above_cap_refused(self):
+        with mock.patch.object(maya, "fail", side_effect=SystemExit), self.assertRaises(SystemExit):
+            self.run_(4, {})
+
+
 class Bench(unittest.TestCase):
     """./saguaro.sh --bench on a Qwen4 config: its prompt in Qwen4's own form (thinking off), the engine command the
     server would start (the compiled engine's args), its name line."""

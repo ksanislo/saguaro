@@ -45,6 +45,7 @@ struct QsaArgs {
     uint max_cells;
     uint n_tok;
     float eps;
+    uint row0;        // qsa_merge: the first prepared row it writes (a batch window's slot group; 0 alone)
 };
 
 // cache layout per layer
@@ -372,7 +373,7 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     const int j = tid & 15;
     const float q2s[8] = {1.0f, 0.25f, 0.0625f, 0.015625f, 0.00390625f, 0.0009765625f, 0.000244140625f, 0.00006103515625f};
     const float p4s[4] = {1.0f, 0.00390625f, 1.52587890625e-05f, 5.9604644775390625e-08f};
-    device float* raw = xp + uint(t) * n + d;
+    device float* raw = xp + uint(t + int(a.row0)) * n + d;
     raw[0] = y;
     raw[plane] = y * q2s[j & 7];
     raw[2 * plane] = y * p4s[j & 3];
@@ -382,6 +383,6 @@ kernel void qsa_merge(device const float* part [[buffer(0)]], device const float
     if (j == 0) {
         float s0 = 0.0f, s1 = 0.0f;
         for (int k = 0; k < 16; k += 2) { s0 += msum[tid + k]; s1 += msum[tid + k + 1]; }
-        xp[4 * plane + uint(t) * (n / 16) + d / 16] = s0 + s1;
+        xp[4 * plane + uint(t + int(a.row0)) * (n / 16) + d / 16] = s0 + s1;
     }
 }

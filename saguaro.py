@@ -6143,14 +6143,19 @@ def server_command(cfg_path: Path, a) -> tuple:
             fail(f"{cfg_path.name}: its pack and MTP drafter are still the other engine's: saguaro-qfn reads a pack of "
                  "its own", f"run {ME} --setup once to build them (the files are already there)")
 
-    if getattr(a, "parallel", None) and cfg.get("backend") != "metal":   # --parallel given at a start: kept in the
-        if is_qfn_config(cfg):                                            #  config (Metal: one conversation, MP2)
+    qwen4_mac = cfg.get("backend") == "metal" and cfg.get("arch") == "qwen4exp"   # (the Mac's batch slots: Qwen4 only)
+    if getattr(a, "parallel", None) and qwen4_mac and int(a.parallel) > QWEN4_METAL_PARALLEL_MAX:
+        fail(f"--parallel {a.parallel} on Qwen4 on a Mac: the Mac engine runs at most {QWEN4_METAL_PARALLEL_MAX} "
+             "conversations at once", f"pass --parallel {QWEN4_METAL_PARALLEL_MAX} or fewer")
+    if getattr(a, "parallel", None) and (cfg.get("backend") != "metal" or qwen4_mac):   # --parallel given at a start:
+        if is_qfn_config(cfg):                                            #  kept in the config (other Mac models: one)
             cfg["parallel"] = a.parallel   # (saguaro-qfn takes no --parallel: its server's "parallel" is the engine's --batch)
         else:
             set_arg(cfg.setdefault("args", []), "--parallel", a.parallel)
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
-    elif getattr(a, "parallel", None):                 # (MP2 / audit B8: the Mac build has no batch slots yet - the
-        warn("--parallel is not in the Mac build yet: the engine answers one at a time (not kept in the config)")
+    elif getattr(a, "parallel", None):                 # (the Mac's other models: one conversation at a time)
+        warn("--parallel on a Mac: only Qwen4 answers several at once there; this model answers one at a time "
+             "(not kept in the config)")
     select_build_backend(cfg.get("backend", "cuda"))
     args = cfg.get("args") or []
     ds4 = config_family(cfg) == "deepseek"
@@ -11133,6 +11138,27 @@ QWEN4_COMPILED_METAL_MAX_BUFFER = 0.585          # (maxBufferLength / RAM, M2 Ma
                                                  #  keeps its downs 13 GB from its gates, too far apart to be split)
 
 
+QWEN4_METAL_PARALLEL_MAX = 3   # (the Mac engine's batch slots: batch_gate.hpp's kMetalMaxSlots)
+
+
+def parallel_qwen4_mac(a, old: dict) -> int:
+    """Answers at once for Qwen4 on a Mac: --parallel N, else asked (an earlier config's value the default, else 2)."""
+    par = getattr(a, "parallel", None)
+    if par is None:
+        was = old.get("parallel")
+        dflt = was if isinstance(was, int) and not isinstance(was, bool) and 1 <= was <= QWEN4_METAL_PARALLEL_MAX else 2
+        par = int(ask(f"Answers at once (1-{QWEN4_METAL_PARALLEL_MAX})? ",
+                      [str(i) for i in range(1, QWEN4_METAL_PARALLEL_MAX + 1)], str(dflt), a.yes))
+        a.parallel = par
+    if int(par) > QWEN4_METAL_PARALLEL_MAX:
+        fail(f"--parallel {par} on Qwen4 on a Mac: the Mac engine runs at most {QWEN4_METAL_PARALLEL_MAX} conversations "
+             "at once", f"pass --parallel {QWEN4_METAL_PARALLEL_MAX} or fewer")
+    if int(par) > 1:
+        ok(f"answers at once: {par} (the engine's --batch {par}; each one more holds its own K/V, "
+           f"{qwen4_compiled_metal_kv_gib(QWEN4_COMPILED_METAL_KV_FIRST):.1f} GB at the start; MTP drafts while one runs)")
+    return int(par)
+
+
 def qwen4_compiled_metal_gib(m: str, q: str) -> float:
     """GiB of Metal's working set saguaro-qfn holds from its start, at any --max-context (its K/V grows later)."""
     return Q4F.files(m, q)[0][1] / 2 ** 30 + QWEN4_COMPILED_METAL_FIXED_GIB
@@ -11190,6 +11216,9 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     mmproj = vexe = None
     if pics:   # (Metal has no VLEND lend: the reader stays resident in the unified memory)
         mmproj, vexe = qwen4_mac_pictures(a, pc, meta, llama, d, m)
+    # answers at once: up to QWEN4_METAL_PARALLEL_MAX conversations in the engine's batch windows (--batch N, MTP only
+    # while one runs); 2 unless asked (M2 Max 32 GB, UD-IQ3_XXS, two at once: 64.5 tok/s together resident, 46.7 streamed)
+    par = parallel_qwen4_mac(a, old)
     step(9, "the configuration and the start script")
     port = a.port or 8080
     (var / "sessions").mkdir(parents=True, exist_ok=True)
@@ -11229,6 +11258,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
            "arch": "qwen4exp", "backend": "metal", "gpu": [0], "sampling": sampling, "reasoning_effort": effort,
            "port": port}
+    cfg["parallel"] = par   # (1 written too: a later setup keeps a chosen 1)
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
