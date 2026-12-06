@@ -2888,7 +2888,9 @@ class Vision:
     def __init__(self, cfg: dict, log=None, env: dict | None = None, start: bool = True):
         # (no "model": no text model - Inkling 2's encoder reads its pictures from the mmproj alone)
         args = [cfg["exe"], "--mmproj", cfg["mmproj"]] + (["--model", cfg["model"]] if cfg.get("model") else [])
-        if cfg.get("gpu"):
+        vgpu = cfg.get("gpu")
+        # "gpu": <n> means GPU <n> - 0 among them (bool is an int in Python: the pin is an int that is not a bool)
+        if vgpu is True or (isinstance(vgpu, int) and not isinstance(vgpu, bool)):
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
@@ -3205,12 +3207,23 @@ def vision_plan(cfg: dict, env: dict, cache_file: Path):
     picture arrives, else the CPU."""
     vcfg = cfg.get("vision") or None
     venv = dict(env)
-    if vcfg and vcfg.get("gpu") and gpu_list(cfg) and cfg.get("backend") not in ("hip", "metal"):
-        venv["CUDA_VISIBLE_DEVICES"] = str(gpu_list(cfg)[0])   # the encoder on the first GPU only
+    # the encoder's GPU: "gpu": true is the engine's first card as before, "gpu": <n> pins it to card n
+    # (nvidia-smi's number): on a second card the encoder's ~2 GB come off that card instead of off the
+    # expert pool of the model's own card (where VLEND would have to empty its tail for every picture)
+    vgpu = vcfg.get("gpu") if vcfg else None
+    vdev = vgpu if isinstance(vgpu, int) and not isinstance(vgpu, bool) else None
+    if vcfg and (vdev is not None or vgpu) and cfg.get("backend") != "metal":
+        vis = vdev if vdev is not None else (gpu_list(cfg) or [None])[0]
+        if vis is not None:   # CUDA_DEVICE_ORDER=PCI_BUS_ID in child_env keeps nvidia-smi's numbering
+            venv["HIP_VISIBLE_DEVICES" if cfg.get("backend") == "hip" else "CUDA_VISIBLE_DEVICES"] = str(vis)
     # the GLM engine lends the encoder the tail of its expert cache while it encodes, sized by what the encoder
     # measured on this GPU ("resident": true keeps the encoder running beside the model, holding its VRAM)
     # (Metal: one memory shared with the engine, which answers ERR to VLEND / VRECLAIM: the encoder stays resident)
-    on_demand = bool(vcfg) and vcfg.get("gpu") and not vcfg.get("resident") and cfg.get("backend") != "metal"
+    # (a pinned card: the lending frees the pool on the engine's own card, which the encoder does not run on
+    # there, so a pinned encoder is resident; pinned to the engine's first card, it still lends as before)
+    on_demand = (bool(vcfg) and (vdev is not None or vgpu) and not vcfg.get("resident")
+                 and cfg.get("backend") != "metal"
+                 and (vdev is None or vdev == (gpu_list(cfg) or [None])[0]))
     engine_env, fp = env, None
     if on_demand:
         fp = vision_footprint(vcfg, venv, cache_file, (gpu_list(cfg) or [0])[0])
@@ -11107,7 +11120,9 @@ def start_qfn(cfg: dict, tok):
             # the elastic encoder (QFN's own reader class): it stays down until Service._vision_up starts it
             vision = QE.Vision(dict(vcfg), log=vlog, env=QE.vision_env(cfg, env))
         else:
-            print("loading the vision encoder ...", flush=True)
+            vgpu = vcfg.get("gpu")
+            print("loading the vision encoder ..." + (f" (GPU {vgpu}, resident)"
+                  if isinstance(vgpu, int) and not isinstance(vgpu, bool) else ""), flush=True)
             vision = Vision(dict(vcfg), log=vlog, env=QE.vision_env(cfg, env))
     print("loading the model (the first start takes a minute or two) ...", flush=True)
     exe = cfg["exe"] if os.path.isabs(cfg["exe"]) else os.path.abspath(os.path.join(cfg.get("cwd") or ".", cfg["exe"]))
@@ -11635,14 +11650,17 @@ def main() -> int:
             # pictures: the encoder's environment, whether it runs on demand, and the engine's environment (one function,
             # also the bench's: tools/maya_bench.py start_command)
             vcfg, venv, on_demand, fp, engine_env = vision_plan(cfg, env, Path(a.config).resolve().with_name("vision-memory.json"))
+            vgpu_in = vcfg_in.get("gpu") if vcfg_in else None
+            gpu_in = vgpu_in is True or (isinstance(vgpu_in, int) and not isinstance(vgpu_in, bool))
             if on_demand:
                 print(f"[saguaro] images: the vision encoder needs {fp[1] / 2**30:.2f} GB on this GPU at up to {fp[0]} "
                       "image tokens", flush=True)
-            elif vcfg_in and vcfg_in.get("gpu") and vcfg and not vcfg.get("gpu"):
+            elif gpu_in and vcfg and vcfg.get("gpu") is False:
                 print("[saguaro] images: the vision encoder could not be measured on the GPU - it runs on the CPU",
                       flush=True)
             if vcfg and not on_demand:
-                print("loading the vision encoder ...", flush=True)
+                print("loading the vision encoder ..." + (f" (GPU {vgpu_in}, resident)"
+                      if isinstance(vgpu_in, int) and not isinstance(vgpu_in, bool) else ""), flush=True)
                 vision = Vision(vcfg, log=vlog, env=venv)
             print("loading the model (the first start takes a minute or two) ...", flush=True)
             if len(gpu_list(cfg)) > 1 and models.family(cfg) not in ("ik2", "ling"):
