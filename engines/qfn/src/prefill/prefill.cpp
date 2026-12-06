@@ -131,7 +131,9 @@ void experts_native(const Batch&, const NativeGeom&, int, int64_t, const void*, 
 // hands over, draft_kv declines (the MTP hook reads the window's rows itself).
 namespace strata::metal_engine {
 bool window_ensure(const strata::core::ModelGeometry& g, strata::core::SessionState& ss, int64_t max_cells, std::string& err);
-bool prompt_run(const int64_t* tokens, int64_t n, int64_t pos0, const float* const* embd_rows,
+// (into the window slot holding `ss`: the main conversation's, or a --batch slot's that set_session named)
+bool prompt_run(const strata::core::SessionState* ss, const int64_t* tokens, int64_t n, int64_t pos0,
+                const float* const* embd_rows,
                 const std::function<bool(const float*, int64_t, int64_t, std::string&)>& on_chunk, std::string& err);
 }  // namespace strata::metal_engine
 #endif
@@ -1559,6 +1561,7 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     (void) wt; (void) src; (void) cache; (void) host_res; (void) stream; (void) borrow;
     (void) borrow_bytes;
     m.T = chunk > 0 ? chunk : 1;
+    m.ss = &ss;
     return strata::metal_engine::window_ensure(g, ss, ss.qsa_states[ss.qsa_primary()].max_cells, err);
 #endif
     m.wt = &wt; m.g = &g; m.ss = &ss; m.src = src; m.cache = cache; m.host_res = host_res;
@@ -6610,7 +6613,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
 #if defined(SAGUARO_GPU_METAL)
     {
         const auto t0 = std::chrono::steady_clock::now();
-        const bool ok = strata::metal_engine::prompt_run(tokens, n, pos0, embd_rows, on_chunk, err);
+        const bool ok = strata::metal_engine::prompt_run(impl_ ? impl_->ss : nullptr, tokens, n, pos0, embd_rows, on_chunk, err);
         stats_.tokens += n;
         stats_.chunks += 1;
         stats_.ms_total += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
