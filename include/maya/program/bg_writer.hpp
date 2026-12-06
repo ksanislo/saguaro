@@ -39,8 +39,9 @@
 //     under its own mutex (the writer holds this one while it calls, so `done` must not call back into the
 //     BgWriter - dead lock).  An engine whose slot tables are serve-thread-only (DS4, IK2, Hy4 are) leaves
 //     `done` empty and polls `drain_done` from its serve thread instead.
-//   * `say` may be called with the writer's lock held, like QFN's log (session_dir.hpp:149 "Called with the
-//     folder's lock held"): it must not call back into the BgWriter either.
+//   * `say` may fire on the writer thread or a caller's thread, with the writer's lock held, like QFN's log
+//     (session_dir.hpp:149 "Called with the folder's lock held"): it must be thread-safe and must not call
+//     back into the BgWriter - dead lock.
 //   * A cancelled write (claim or drop_queued asked for it and the write fn saw the flag) reports NOTHING:
 //     no `done`, no drained Result - the caller of claim() already knows from its return, and a late report
 //     for a key the engine has moved on would corrupt its tables.  A write that finished on its own - ok or
@@ -103,8 +104,9 @@ public:
         /// false) and the caller writes synchronously, as today - no RAM blow-up.  0: no cap (the engines'
         /// own budgets decide, as QFN's max_bytes 0 leaves it to the disk, session_dir.hpp:125).
         uint64_t max_held_bytes = 0;
-        /// One log line per event (a refusal, a flush, a drop, a cancelled write), as QFN's log.  May be
-        /// called with the writer's lock held: it must not call back into the BgWriter.
+        /// One log line per event (a refusal, a flush, a drop, a cancelled write), as QFN's log.  May fire on
+        /// the writer thread or a caller's thread, with the writer's lock held: it must be thread-safe and
+        /// must not call back into the BgWriter.
         std::function<void(const std::string&)> say;
     };
 
