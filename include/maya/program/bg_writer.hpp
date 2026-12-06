@@ -1,6 +1,6 @@
 #pragma once
 // include/maya/program/bg_writer.hpp - one shared background save writer for the src/ engines (DS4, IK2, Hy4,
-// Ling; MM3/GLM later): a saved conversation goes to disk on THIS thread's queue, not on the serve thread.
+// Ling; MM3/GLM later): a saved conversation goes to disk on a writer thread's queue, never on the serve thread.
 //
 // Today every engine but QFN writes a saved conversation to disk ON THE SERVE THREAD: every request waits for a
 // multi-GB write (DS4 slot_write_file <- slot_put, IK2 conv_write <- trim_parked, Hy4 SlotStore::save, Ling
