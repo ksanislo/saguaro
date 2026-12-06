@@ -845,7 +845,14 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     cu(cudaHostAlloc(&d->h_out, (kBlock - 1) * sizeof(int), cudaHostAllocDefault), "h_out");
     d->conf = dalloc<float>(kBlock);
     cu(cudaHostAlloc(&d->conf_h, kBlock * sizeof(float), cudaHostAllocDefault), "conf_h");
-    d->want_conf = !(getenv("SAGUARO_IK2_DRAFT_CONF") && !atoi(getenv("SAGUARO_IK2_DRAFT_CONF")));
+    // (SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h
+    //  pinned.  Only the rule by probability reads them (SAGUARO_IK2_DRAFT_POLICY=prob): off otherwise, the drafts'
+    //  step not paying for a record that does not run)
+    {
+        const char* pol = getenv("SAGUARO_IK2_DRAFT_POLICY");
+        d->want_conf = pol && std::string(pol) == "prob" &&
+                       !(getenv("SAGUARO_IK2_DRAFT_CONF") && !atoi(getenv("SAGUARO_IK2_DRAFT_CONF")));
+    }
     d->par = dalloc<int>(8);
     cu(cudaHostAlloc(&d->par_h, 8 * sizeof(int), cudaHostAllocDefault), "par_h");
     std::memset(d->par_h, 0, 8 * sizeof(int));
