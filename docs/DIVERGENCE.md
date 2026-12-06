@@ -439,14 +439,20 @@ The Inkling 2 Mini engine (saguaro-ik2), our own port; live since 11-23 as the t
    45-50 % of the P40's bandwidth and ik2 pinned its whole GGUF. Where: `src/ik2/ik2_pascal.cu` / `.cuh` (the gates
    `expert_layout()`/`env_on()` at :498-534), hooked from `src/ik2/ik2_kernels.cu` and `src/ik2/ik2_main.cu`.
    Switch and default: `SAGUARO_IK2_PASCAL_EXPERTS`, `_PASCAL_Q8_EXPERTS`, `_PASCAL_Q8`, `_PASCAL_Q8_SPLIT`,
-   `_PASCAL_ATTN` (on for the Pascal arch class, `=0` per path) and `SAGUARO_IK2_RELEASE_HOST` (default on for
-   Pascal); `--chunk auto` is Pascal's default when `--chunk` is not given (8192, else 4096). Gain: decode
+   `_PASCAL_ATTN`, `_PASCAL_PROMPT` (on for the Pascal arch class, `=0` per path) and `SAGUARO_IK2_RELEASE_HOST`
+   (default on for Pascal); `--chunk auto` is Pascal's default when `--chunk` is not given (8192, else 4096). Gain: decode
    36.2 / 32.4 / 28.7 -> 40.1 / 37.3 / 33.5 tok/s (0 / 8K / 30K deep, ECC on), `--chunk auto` reads +19 %
    (8K 384 -> 458), peak RSS 14-17 GB -> 2.2 GB with the same logits (ref/PERF-LEDGER.md:886-888,
    ref/reports/REPORT-ik2-p40-tuning.md:28-34, 62). Run to run bit-equal; KL vs the T4 reference 2.1e-3, the
    cross-kernel-class class. The bigger chunk does change answers after long prompts (chunk 2048 vs 4096/8192 alone:
    4e-3 on the one-T4 quant, 9.5e-3 on UD-Q4, top-1 93.7 %) - recorded as Ken's decision, and `--chunk 2048` restores
    the old numerics (ref/reports/REPORT-ik2-p40-tuning.md:48).
+   bl24 added the prompt's dense GEMMs to the same path: from T 512 up they go cuBLAS Sgemm on F32 upcasts of the
+   FP16 tiles (`SAGUARO_IK2_PASCAL_PROMPT`, on for the class, `=0` cuBLAS FP16), the experts' and the router's GEMMs
+   staying on cuBLAS FP16 - on the P40 Sgemm's kernels run 8.4-9.8 TFLOPS against the FP16-input kernels' 4.3-4.6 from
+   T 512 (QFN's measurement, engines/qfn/src/prefill/gemm.cu), and the other way at the experts' per-expert shape
+   (bl23, REPORT-bl24.md). The upcast is exact, so the difference from cuBLAS FP16 is the sum order alone; the read
+   gain and the KL vs `=0` are owed to the card batch's P40 run.
 3. **Two cards as a pair, with drafting off under `--tp`.** Where: the same `--tp` path as Hy4's; the live profiles run
    `bin/saguaro-ik2 --tp 2` on one socket pair each, group `inkling-pairs` (ref/live-stack-notes.md:28-29).
    Switch and default: `--tp 2`; drafting is off there because `tp_forward` is the prompt path (a host sync every

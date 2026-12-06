@@ -10776,9 +10776,10 @@ void check_preview(int n_gpu, bool serve) {
         const std::string gpu = "GPU " + std::to_string(d) + " (" + p.name + ", sm_" + std::to_string(p.major) +
                                 std::to_string(p.minor) + ")";
         if (p.major < 6) refuse(gpu + " is too old: saguaro-ik2 needs an NVIDIA GPU of sm_60 (Pascal) or newer");
-        if (p.major == 6) {   // (Pascal: second-class support - no tensor cores, k::arch_class 60's scalar kernels)
-            std::printf("NOTE saguaro ik2: %s is a Pascal GPU (second-class support): no tensor cores, so a token's "
-                        "attention and experts run on the scalar kernels, prompts on cuBLAS, and drafting is off\n", gpu.c_str());
+        if (p.major == 6) {   // (Pascal: no tensor cores - the FP32 kernels of their own, src/ik2/ik2_pascal.cu)
+            std::printf("NOTE saguaro ik2: %s is a Pascal GPU: no tensor cores, so a token's attention and experts run "
+                        "on the FP32 kernels of their own (src/ik2/ik2_pascal.cu), a prompt's dense projections on cuBLAS "
+                        "Sgemm over F32 upcasts and its experts on cuBLAS FP16, and drafting is off\n", gpu.c_str());
             std::fflush(stdout);
         }
 #endif

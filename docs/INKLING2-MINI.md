@@ -134,10 +134,12 @@ reading) - what the setup quotes for these layouts.
 ## Tuning on your hardware
 
 `saguaro-ik2` runs on NVIDIA cards from Volta on (compute capability 7.0: V100, Tesla T4, RTX 20 and newer), Linux;
-Pascal (Tesla P40 / P100, GTX 10: compute capability 6.x) is second-class - no tensor cores, so it takes FP32
-kernels of its own (`src/ik2/ik2_pascal.cu`; checked on one Tesla P40 24 GB, ECC on, with CUDA 12.0, every expert
+Pascal (Tesla P40 / P100, GTX 10: compute capability 6.x) takes FP32 kernels of its own - no tensor cores
+(`src/ik2/ik2_pascal.cu`; the prompt's dense projections go cuBLAS Sgemm on F32 upcasts of the FP16 tiles from 512
+tokens up - `SAGUARO_IK2_PASCAL_PROMPT=0` keeps cuBLAS FP16 - and its experts and router go cuBLAS FP16; checked on
+one Tesla P40 24 GB, ECC on, with CUDA 12.0, every expert
 resident, UD-Q4_K_XL: decode 40 / 37 / 33.5 tok/s at 0 / 8K / 30K tokens deep, reads 458 / 315 tok/s at 8K / 30K with
-the prompt chunk Pascal picks, 4096 there; the PC keeps ~2 GB of the model files in RAM; build with CUDA 12.x and
+the prompt chunk Pascal picks, 4096 there - the reads predate the Sgemm route; the PC keeps ~2 GB of the model files in RAM; build with CUDA 12.x and
 `-DCMAKE_CUDA_ARCHITECTURES=61`). A
 card of 24 GB or more keeps the whole model in VRAM and needs none of this; on 16 GB cards these settings matter. Each
 is a flag or an `env` entry in the config (`saguaro-inkling-2-mini-gpu<the cards>.json`, Models page or by hand); restart the model after
