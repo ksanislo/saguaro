@@ -2538,7 +2538,7 @@ the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `-
 writes it): [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) (Apache-2.0, 0.7 GB: DIR holds
 its `config.json` and `model.safetensors`, downloaded pinned and sha256-checked) continues the MTP block's first draft
 with six more in one pass, a window of 8 (`--spec 8`; `--draft-conf P` ends it where the product of the selector's
-probabilities falls below P). One card, one conversation at a time: with `--batch` (the config's `"parallel"` above 1), a split or `--pipeline-windows` the MTP drafts alone with its own window (`--spec 8` is taken as 3).
+probabilities falls below P). One conversation at a time: with `--batch` (the config's `"parallel"` above 1) or `--pipeline-windows` the MTP drafts alone with its own window (`--spec 8` is taken as 3). One card or a layer split: on a split every stage captures the taps its layers produce and they are gathered peer to peer into the drafter's card, the last stage's (it holds the head, as the MTP does); where a stage cannot reach that card the engine falls back to the MTP's own window at start.
 Exact: the verify window decides every token. About 0.7 GB of VRAM before the expert cache is sized.
 
 | Setting | Default | What it does |
