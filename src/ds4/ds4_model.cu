@@ -12,6 +12,7 @@
 // and after the last layer logits = head(rmsnorm(sum_s pre[s] h[s])).
 #include "ds4_model.hpp"
 #include "ds4_borrow.hpp"
+#include "ds4_elastic_group.hpp"
 #include "ds4_ep.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
@@ -1866,16 +1867,46 @@ struct Model::Impl {
         const char* v = ds4_env("DS4_ELASTIC_CONV");
         return v == nullptr ? -1 : std::atoi(v) != 0 ? 1 : 0;
     }
+    // (bl20) a tensor-parallel group's members lay their tails out identically - every group layer's aligned part
+    // of a slot the same bytes on each member (the even split; DS4_TP_GGUF_UNEVEN's differing parts do not): the
+    // take gives one granule index on every member at once, and it covers the same experts everywhere.  The
+    // members' unit bytes in layer order, as tp_group_even_split compares them (ds4_elastic_group.hpp).
+    bool el_group_even(int gi) const {
+        if (gi < 0 || gi >= (int) groups.size()) return false;
+        const Group& G = groups[(size_t) gi];
+        std::vector<std::vector<size_t>> members(G.mem.size());
+        for (const Layer& l : L) {
+            if (l.grp != gi || l.mtp) continue;   // (the group's layers, as the tail loop lays them out)
+            for (size_t m = 0; m < G.mem.size(); ++m)
+                for (int q = 0; q < l.nm; ++q) {
+                    const Layer& x = member(l, q);
+                    if (x.dev == G.mem[m]) {
+                        members[m].push_back(align256(unit(x)));
+                        break;
+                    }
+                }
+        }
+        return tp_group_even_split(members);
+    }
     // the layers el_take can move experts out of (its refusal, without the lending chunk's own flags): one-GPU GGUF
-    // MXFP4 layers, no tensor-parallel group, no mixed classes, the take on.  (Not the mixed arenas' maddr as
-    // el_take_refusal checks: this runs at el_open, before place_experts ever fills one - the n_cls clause above
+    // MXFP4 layers, no mixed classes, the take on - one GPU's, or a tensor-parallel group's whose members split
+    // evenly (bl20: a group gives its tail's granules as one, el_group_even).  (Not the mixed arenas' maddr as
+    // el_take_refusal checks: this runs at el_open, before place_experts ever fills one - the n_cls clause below
     // rejects mixed layers here anyway)
     bool el_layers_ok() const {
         if (!el_take_env()) return false;
+        std::vector<char> even(groups.size(), 0);   // (each group's even-split check once)
         for (const Layer& l : L) {
             if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
             if (l.n_exp == 0) continue;   // (no experts to move: a dense layer says nothing about the take)
-            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
+            if (l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
+            if (l.nm > 1) {
+                if (l.grp < 0 || l.grp >= (int) groups.size()) return false;
+                if (!even[(size_t) l.grp]) {
+                    even[(size_t) l.grp] = 1;
+                    if (!el_group_even(l.grp)) return false;
+                }
+            }
         }
         return true;
     }
@@ -10965,10 +10996,40 @@ struct Model::Impl {
         return !el_mark.empty() && (size_t) l.il < el_mark.size() && !el_mark[(size_t) l.il].empty() &&
                el_mark[(size_t) l.il][(size_t) e] != 0;
     }
+    // (bl20) why a tensor-parallel group cannot give the pool granules (empty: it can): every member a tp_lend
+    // lender of the group, none an EXL3 one, the group's layers GGUF MXFP4 with no mixed class, and the members
+    // splitting evenly - their tails laying out identically, so one granule index given on each covers the same
+    // experts everywhere (ds4_elastic_group.hpp)
+    std::string el_group_take_refusal(size_t di) const {
+        if (el == nullptr) return "no take room asked";
+        int gi = -1;
+        for (size_t g = 0; g < groups.size(); ++g)
+            for (int m : groups[g].mem)
+                if (m == (int) di) gi = (int) g;
+        if (gi < 0) return "a device outside any tensor-parallel group";
+        const Group& G = groups[(size_t) gi];
+        if (G.mem.size() < 2) return "a one-member group";
+        for (int m : G.mem) {
+            if ((size_t) m >= chunks.size() || chunks[(size_t) m] == nullptr || !chunks[(size_t) m]->tp_lend)
+                return "a member does not lend the prompt path";
+            if (chunks[(size_t) m]->x3_lend) return "an EXL3 lender";
+            if (el_rmax.size() <= (size_t) m || el_rmax[(size_t) m] == 0) return "no take room asked";
+        }
+        if (recent_n > 0) return "DS4_RECENT's slots";
+        if (copy_swap) return "DS4_COPY_SWAP";
+        if (!el_group_even(gi)) return "the group's members do not split evenly";
+        for (const Layer& l : L)
+            if (l.grp == gi && !l.mtp && l.n_exp > 0 &&
+                (l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()))
+                return "layer " + std::to_string(l.il) + " is not a GGUF MXFP4 layer";
+        return "";
+    }
     // (place_experts, a lending card's tail) why device di cannot give (empty: it can)
     std::string el_take_refusal(size_t di, const Chunk& c) const {
-        if (el == nullptr || el_rmax.size() <= di || el_rmax[di] == 0) return "no take room asked";
-        if (c.tp_lend || c.x3_lend) return "a tensor-parallel or EXL3 lender";
+        if (el == nullptr) return "no take room asked";
+        if (c.tp_lend) return el_group_take_refusal(di);   // (bl20: a tensor-parallel group gives its tail as one)
+        if (c.x3_lend) return "an EXL3 lender";
+        if (el_rmax.size() <= di || el_rmax[di] == 0) return "no take room asked";
         if (recent_n > 0) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
         for (const Layer& l : L)

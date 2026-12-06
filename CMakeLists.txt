@@ -367,6 +367,11 @@ if(MAYA_BUILD_TESTS)
   add_test(NAME ds4_read_group_test COMMAND ds4_read_group_test)
   add_executable(ds4_tp_kind_test tests/ds4_tp_kind_test.cpp)
   add_test(NAME ds4_tp_kind_test COMMAND ds4_tp_kind_test)
+  # (bl20) the elastic take's tensor-parallel group arithmetic: the even-split check (the members' tails lay out
+  # identically, one granule index covering the same slots on each) and the group granule count - the header
+  # ds4_elastic_group.hpp uses, no GPU, no CUDA
+  add_executable(ds4_elastic_group_test tests/ds4_elastic_group_test.cpp)
+  add_test(NAME ds4_elastic_group_test COMMAND ds4_elastic_group_test)
   add_executable(ds4_draft_placement_test tests/ds4_draft_placement_test.cpp)
   add_test(NAME ds4_draft_placement_test COMMAND ds4_draft_placement_test)
   # a verify window's shared-expert stream rule (DS4_STREAM_SHARED, off by default): tokens per expert, the threshold
