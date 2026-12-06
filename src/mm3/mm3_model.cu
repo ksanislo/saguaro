@@ -5303,6 +5303,8 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     const auto bail = [&](const std::string& why) {
         cudaSetDevice(prev);
         j.plans.clear();   // (live was never set: the slot is still nobody's)
+        j.dsegs.clear();
+        j.dsec_dst = nullptr;
         err = why;
         return -1;
     };
@@ -5490,6 +5492,9 @@ void Model::park_end(int id) {
     j.dst = nullptr;
     j.bytes = 0;
     j.plans.clear();
+    j.dsegs.clear();   // (and the draft's section: the next park_begin resets them anyway - cleared here so a
+                       //  dead job holds no pointers, the way it holds no plans)
+    j.dsec_dst = nullptr;
     j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly empty, so
                                                       //  a park_begin beside this worker cannot take a half-torn job)
 }

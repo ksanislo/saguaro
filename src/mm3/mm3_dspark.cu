@@ -537,7 +537,11 @@ struct Draft::Impl {
     }
     // the rows the section holds for a conversation of n positions: the last min(n, window), less
     // any the valid run does not cover - a row never written is another conversation's (or
-    // malloc's) bytes, and saving it would mark them valid on the run that reads them back
+    // malloc's) bytes, and saving it would mark them valid on the run that reads them back.
+    // (the span ends at the last position - fill_to == n - 1 in every reachable state: every solo
+    //  forward feeds the drafter's context, a gap or a backwards feed restarts the run, and picture
+    //  conversations are never saved - which is what the restore's pos0 = file_rows - m_file relies
+    //  on to land the rows on their positions)
     size_t state_span(int n, size_t& p0) const {
         p0 = 0;
         if (n <= 0 || fill_to < fill_from) return 0;
