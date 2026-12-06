@@ -20,6 +20,7 @@
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/vram_live.hpp"
+#include "maya/program/read_beat.hpp"
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/core/layout.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -2256,6 +2257,10 @@ static int glm_pack_generate(const Options& o) {
         }
         return reuse;
     };
+    // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from the chunk loops below - the
+    // token path's, the batched path's progress callback and the --parallel Reader's: one host point per chunk,
+    // rate-limited per rid inside the helper
+    maya::program::ReadBeat read_beat;
     // the prompt from token i on through the token path, the state saved before snap_at (an identical or extending
     // prompt can reuse it) - after the batched path, only the tokens from there are left
     const auto prep_tail = [&](const std::vector<int32_t>& prompt, size_t i_first, size_t reuse, const char*& finish,
@@ -2263,6 +2268,7 @@ static int glm_pack_generate(const Options& o) {
                                size_t* stopped = nullptr) -> int {
         std::vector<float> lg;
         bool snapped = false;
+        const long long bt_rid = tag.empty() ? 0 : std::atoll(tag.c_str());   // (the beat's rid=: the tag's, 0 solo)
         for (size_t i = i_first; i < prompt.size();) {
             maya::core::progress_at("the prompt: the token path, at token", (int64_t) i);
             maya::core::progress_beat();
@@ -2294,6 +2300,9 @@ static int glm_pack_generate(const Options& o) {
                 //  the positional fields exactly as before)
                 std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), i, prompt.size(),
                             ms, (double) (i - reuse) / (ms / 1000.0 + 1e-9), reuse, i - reuse, ms);
+                // (PLAN-pa10: the live beat - the chunk just read is [i - chunk, i))
+                read_beat.beat(bt_rid, (long long) (i - reuse), (long long) (prompt.size() - reuse),
+                               (long long) reuse, ms, 0.0, (long long) (i - chunk), (long long) chunk);
             }
             if (read_stopped()) {
                 finish = "cancel";
@@ -2354,6 +2363,9 @@ static int glm_pack_generate(const Options& o) {
                 std::printf("PP %s%zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", tag.c_str(), reuse + done,
                             prompt.size(), ms, (double) done / (ms / 1000.0 + 1e-9), reuse, done, ms);
                 std::fflush(stdout);
+                // (PLAN-pa10: the live beat - the batched path's chunks land here as they finish)
+                read_beat.beat(tag.empty() ? 0 : std::atoll(tag.c_str()), (long long) done,
+                               (long long) (prompt.size() - reuse), (long long) reuse, ms);
             };
             // the first user turn's marker: the end of the system prompt (ckpt_marks' `first`)
             const size_t sys_end = maya::core::system_prompt_end(prompt.data(), prompt.size(), 154827);   // <|user|>
@@ -3737,6 +3749,9 @@ static int glm_pack_generate(const Options& o) {
                             rfrom + (size_t) done, rtotal, ms, (double) reread / (ms / 1000.0 + 1e-9), rreuse,
                             reread, ms);
                 std::fflush(stdout);
+                // (PLAN-pa10: the live beat - the Reader's chunks land here as they finish; the rid is the tag's)
+                read_beat.beat(std::atoll(rtag.c_str()), (long long) reread, (long long) (rtotal - rreuse),
+                               (long long) rreuse, ms);
             }
             return !stop_req.load() && !admit_stop.load();
         };

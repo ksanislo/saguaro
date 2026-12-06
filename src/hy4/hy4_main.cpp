@@ -120,6 +120,7 @@
 #include "maya/platform/fatal_trace.hpp"
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
+#include "maya/program/read_beat.hpp"
 
 namespace {
 
@@ -1180,6 +1181,8 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         if (pp_body && in.stop.load()) cancel = true;
         // (PF1: a chunked body in equal chunks, a tail under 1024 tokens kept - maya/program/prompt_chunks.hpp)
         const size_t W = (size_t) std::max<int64_t>(1, maya::program::even_chunk((int64_t) (body - from), C));
+        // PLAN-pa10: the live read beat (the RHB line the server parses for QFN) from this chunk loop
+        maya::program::ReadBeat read_beat;
         for (size_t a = from; !cancel && a < r.ids.size();) {
             const int T = pp_body && a == from ? (int) (body - from)
                                                : (int) std::min<size_t>(W, (a < body ? body : r.ids.size()) - a);
@@ -1198,6 +1201,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             std::printf("PP %zu %zu %.1f %.1f %zu new_read=%zu read_ms=%.1f\n", a, r.ids.size(), ms,
                         ms > 0 ? 1000.0 * (double) (a - from) / ms : 0.0, from, a - from, now() * 1e3 - tr0);
             std::fflush(stdout);
+            // (PLAN-pa10: the live beat - the chunk just finished is [a - T, a); ms is the read's own clock, as
+            //  the line's read_ms= says it)
+            read_beat.beat(0, (long long) (a - from), (long long) (r.ids.size() - from), (long long) from,
+                           now() * 1e3 - tr0, 0.0, (long long) (a - (size_t) T), (long long) T);
             if (in.stop.load() && !last) {
                 cancel = true;
                 break;
