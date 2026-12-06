@@ -81,7 +81,7 @@ CLAIM_LINE=""
 STOPPED_PROD=0
 cleanup() {
     [ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
-    for p in $(port_pids); do kill "$p" 2>/dev/null; done
+    if [ "$DRY" = 0 ]; then for p in $(port_pids); do kill "$p" 2>/dev/null; done; fi
     [ "$STOPPED_PROD" = 1 ] && [ "$DRY" = 0 ] && sudo -n systemctl start saguaro 2>/dev/null
     if [ -n "$CLAIM_LINE" ] && [ "$DRY" = 0 ] && [ -f "$STATUS" ]; then
         grep -vxF "$CLAIM_LINE" "$STATUS" > "$STATUS.k4c.$$" && cat "$STATUS.k4c.$$" > "$STATUS" && rm -f "$STATUS.k4c.$$"
