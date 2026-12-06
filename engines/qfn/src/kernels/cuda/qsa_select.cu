@@ -948,6 +948,9 @@ __global__ void __launch_bounds__(256, 1) block_scores_sm60_kernel(const float* 
         if (lane == 0) {
             int e = 0;
             if (m > 0.0f && m <= FLT_MAX) (void) frexpf(m, &e);
+            // a denormal-scale row (every |value| < 2^-126) would give e <= -128 and 1.0f / 2^e = inf; clamp so the
+            // inverse stays finite - the row's scaled values are tiny either way, the scores stay finite
+            if (e < -126) e = -126;
             (r < ROWS ? sq[r] : sk[r - ROWS]) = ldexpf(1.0f, e);
         }
     }
