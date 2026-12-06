@@ -129,17 +129,20 @@ int main() {
     cudaEvent_t a, b;
     CU(cudaEventCreate(&a));
     CU(cudaEventCreate(&b));
-    auto timed = [&](auto fn) {
+    // (two lambdas, not one with a defaulted parameter: nvcc 13.1's frontend segfaults on the generic lambda with a
+    //  default argument - bl24's build hit it)
+    auto timedN = [&](auto fn, int it) {
         fn(0);
         CU(cudaDeviceSynchronize());
         CU(cudaEventRecord(a));
-        for (int i = 0; i < IT; ++i) fn(i % NSET);
+        for (int i = 0; i < it; ++i) fn(i % NSET);
         CU(cudaEventRecord(b));
         CU(cudaEventSynchronize(b));
         float ms = 0;
         CU(cudaEventElapsedTime(&ms, a, b));
-        return ms / IT;
+        return ms / it;
     };
+    auto timed = [&](auto fn) { return timedN(fn, IT); };
     auto maxrel_h = [&](const uint16_t* p, const uint16_t* q, size_t n) {
         std::vector<uint16_t> u(n), v(n);
         CU(cudaMemcpy(u.data(), p, n * 2, cudaMemcpyDeviceToHost));
@@ -191,34 +194,54 @@ int main() {
         t_q0.push_back(t);
         std::printf("generic  q8 %dx%d %.1f us %.0f GB/s\n", m.N, m.K, t * 1e3, (double) m.N * m.K * 1.0625 / t / 1e6);
     }
-    if (getenv("BENCH_GEMM")) {   // the prompt's expert GEMMs: Y [T][M] = X [T][K] . W [M][K]^T (cuBLAS's picks and algos)
+    if (getenv("BENCH_GEMM")) {   // the prompt's GEMMs, Y [T][M] = X [T][K] . W [M][K]^T: the experts' shapes (cuBLAS
+                                  // FP16 keeps them - bl23, REPORT-bl24.md) and the dense projections' (bl24: the
+                                  // route runs cuBLAS Sgemm on F32 upcasts of the same values from T 512 up); the
+                                  // parity line after the timings is the route's numerics at a dense shape
         cublasHandle_t hb;
         cublasCreate(&hb);
-        const int Ms[] = {2304, 2304}, Ks[] = {2304, 1152};
+        struct GS { int M, K; bool dense; const int* Ts; int nT; };
+        const int Tex[] = {64, 128, 256, 512, 2048};
+        const int Tde[] = {256, 512, 2048, 4096, 8192};
+        const GS gs[] = {{2304, 2304, false, Tex, 5}, {2304, 1152, false, Tex, 5},
+                         {8576, 2304, true, Tde, 5}, {8600, 2304, true, Tde, 5}, {2304, 3072, true, Tde, 5}};
+        const size_t maxMK = 8600 * 2304, maxXT = 8192 * 3072, maxYT = 8192 * 8600;
         float *W32, *X32, *Y;
         uint16_t *W16, *X16;
-        CU(cudaMalloc(&W32, (size_t) 2304 * 2304 * 4));
-        CU(cudaMalloc(&X32, (size_t) 2048 * 2304 * 4));
-        CU(cudaMalloc(&Y, (size_t) 2048 * 2304 * 4));
-        CU(cudaMalloc(&W16, (size_t) 2304 * 2304 * 2));
-        CU(cudaMalloc(&X16, (size_t) 2048 * 2304 * 2));
-        CU(cudaMemset(W32, 0, (size_t) 2304 * 2304 * 4));
-        CU(cudaMemset(X32, 0, (size_t) 2048 * 2304 * 4));
-        CU(cudaMemset(W16, 0, (size_t) 2304 * 2304 * 2));
-        CU(cudaMemset(X16, 0, (size_t) 2048 * 2304 * 2));
+        CU(cudaMalloc(&W32, maxMK * 4));
+        CU(cudaMalloc(&X32, maxXT * 4));
+        CU(cudaMalloc(&Y, maxYT * 4));
+        CU(cudaMalloc(&W16, maxMK * 2));
+        CU(cudaMalloc(&X16, maxXT * 2));
+        CU(cudaMemset(W32, 0, maxMK * 4));
+        CU(cudaMemset(X32, 0, maxXT * 4));
+        CU(cudaMemset(Y, 0, maxYT * 4));
+        CU(cudaMemset(W16, 0, maxMK * 2));
+        CU(cudaMemset(X16, 0, maxXT * 2));
         const float one = 1.0f, zero = 0.0f;
-        for (int si = 0; si < 2; ++si)
-            for (int T : {64, 128, 256, 512, 2048}) {
-                const int M = Ms[si], K = Ks[si];
+        for (const auto& g : gs)
+            for (int ti = 0; ti < g.nT; ++ti) {
+                const int M = g.M, K = g.K, T = g.Ts[ti];
+                // (the dense shapes at a chunk's T are long runs: fewer iterations, the same measure)
+                const int it = g.dense ? (T <= 2048 ? 20 : (T <= 4096 ? 10 : 8)) : IT;
                 const double fl = 2.0 * M * K * T;
                 auto tf = [&](float ms) { return fl / ms / 1e9; };
-                const float t16 = timed([&](int) {
+                const float t16 = timedN([&](int) {
                     cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &one, W16, CUDA_R_16F, K, X16, CUDA_R_16F, K, &zero,
                                  Y, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
-                });
-                const float t32 = timed([&](int) {
+                }, it);
+                const float t32 = timedN([&](int) {
                     cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &one, W32, K, X32, K, &zero, Y, M);
-                });
+                }, it);
+                // (W^T X^T the other way round: Y^T [M][T] = W . X^T - cuBLAS's "nt")
+                const float tsw = timedN([&](int) {
+                    cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, T, M, K, &one, X32, K, W32, K, &zero, Y, T);
+                }, it);
+                if (g.dense) {
+                    std::printf("gemm dense M %d K %d T %4d: fp16 %.2f TFLOPS, sgemm(upcast) %.2f (x%.2f), swapped %.2f\n",
+                                M, K, T, tf(t16), tf(t32), t16 / t32, tf(tsw));
+                    continue;
+                }
                 float best = 1e9;
                 int ba = -1;
                 for (int a = 0; a <= 23; ++a) {
@@ -231,13 +254,39 @@ int main() {
                     });
                     if (t < best) best = t, ba = a;
                 }
-                // (W^T X^T the other way round: Y^T [M][T] = W . X^T - cuBLAS's "nt")
-                const float tsw = timed([&](int) {
-                    cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, T, M, K, &one, X32, K, W32, K, &zero, Y, T);
-                });
                 std::printf("gemm M %d K %d T %4d: fp16 %.2f TFLOPS, sgemm %.2f, sgemm swapped %.2f, best F32 algo %d %.2f\n", M, K,
                             T, tf(t16), tf(t32), tf(tsw), ba, tf(best));
             }
+        {   // (the route's numerics at the fused q|k|v|r|gate shape: the same operand values through gemm16 and
+            //  through the upcasts + Sgemm - max relative difference, and whether the sums are bitwise the same)
+            const int M = 8576, K = 2304, T = 512;
+            std::vector<uint16_t> hw((size_t) M * K), hx((size_t) T * K);
+            for (auto& v : hw) { const __half h = __float2half(nd(rng)); std::memcpy(&v, &h, 2); }
+            for (auto& v : hx) { const __half h = __float2half(nd(rng)); std::memcpy(&v, &h, 2); }
+            CU(cudaMemcpy(W16, hw.data(), (size_t) M * K * 2, cudaMemcpyHostToDevice));
+            CU(cudaMemcpy(X16, hx.data(), (size_t) T * K * 2, cudaMemcpyHostToDevice));
+            k::to_f32(W16, (size_t) M * K, W32, 0);
+            k::to_f32(X16, (size_t) T * K, X32, 0);
+            cublasGemmEx(hb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &one, W16, CUDA_R_16F, K, X16, CUDA_R_16F, K, &zero,
+                         Y, CUDA_R_32F, M, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            cublasSgemm(hb, CUBLAS_OP_T, CUBLAS_OP_N, M, T, K, &one, W32, K, X32, K, &zero, Y + (size_t) T * M, M);
+            CU(cudaDeviceSynchronize());
+            std::vector<float> u((size_t) T * M), v((size_t) T * M);
+            CU(cudaMemcpy(u.data(), Y, (size_t) T * M * 4, cudaMemcpyDeviceToHost));
+            CU(cudaMemcpy(v.data(), Y + (size_t) T * M, (size_t) T * M * 4, cudaMemcpyDeviceToHost));
+            double m = 0, sc = 0;
+            size_t diff = 0;
+            for (size_t i = 0; i < u.size(); ++i) {
+                sc = std::max(sc, (double) std::fabs(u[i]));
+                m = std::max(m, std::fabs((double) u[i] - v[i]) / sc);
+                uint32_t ab, bb;
+                std::memcpy(&ab, &u[i], 4);
+                std::memcpy(&bb, &v[i], 4);
+                if (ab != bb) ++diff;
+            }
+            std::printf("parity qkvrg %dx%d T %d: gemm16 vs sgemm(upcast) maxrel %.3e, bitwise %s (%zu of %zu differ)\n", M, K,
+                        T, m, diff == 0 ? "yes" : "no", diff, u.size());
+        }
     }
     {
         const int c = 0;

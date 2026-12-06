@@ -9,6 +9,8 @@
 //   * the decodes (NVFP4, Q8_0, Q5_K, Q6_K): the device's F32 values bit for bit the host's, FP16 = F32 rounded (NVFP4:
 //     exact), NVFP4 against the format's definition.  (Q8_0 / Q5_K / Q6_K against ggml's values: not here yet - the
 //     real model's seams cover them.)
+//   * k::to_f32's FP16 -> F32 bitwise, subnormals and extremes included (the prompt route's upcast, bl24: the dense
+//     projections' Sgemm then sees the same operands as cuBLAS's FP16 kernels).
 #include "../src/ik2/ik2_iq_tables.h"
 #include "../src/ik2/ik2_kernels.cuh"
 #ifdef SAGUARO_IK2_PASCAL
@@ -108,6 +110,34 @@ uint16_t f2h_host(float f) {   // (memcpy: __half_as_ushort is device-only in CU
     uint16_t r;
     std::memcpy(&r, &h, 2);
     return r;
+}
+
+// (bl24: the prompt route's upcast - k::to_f32 must be exact for every FP16 value, subnormals and extremes included:
+//  the dense projections' Sgemm then sees the same operands as cuBLAS's FP16 kernels, and the difference from gemm16
+//  is the kernel's sum order alone)
+void test_to_f32_exact() {
+    const size_t n = 1u << 20;
+    std::vector<uint16_t> h(n);
+    for (auto& v : h) {   // (finite values across the range: exponents 1-30, any mantissa, either sign - 31 is Inf/NaN)
+        const uint16_t e = (uint16_t) (1 + rng() % 30), m = (uint16_t) (rng() & 1023);
+        v = (uint16_t) (((uint32_t) (rng() & 1) << 15) | ((uint32_t) e << 10) | m);
+    }
+    const uint16_t fixed[] = {0x0000, 0x8000, 0x0001, 0x8001, 0x03FF, 0x83FF, 0x0400, 0x8400, 0x7B7F, 0xFB7F};
+    for (size_t i = 0; i < 10; ++i) h[i] = fixed[i], h[n - 1 - i] = fixed[9 - i];
+    uint16_t* dh = dev(h);
+    float* dy = dev_n<float>(n);
+    k::to_f32(dh, n, dy, 0);
+    const std::vector<float> got = host(dy, n);
+    size_t bad = 0;
+    for (size_t i = 0; i < n; ++i) {   // (bitwise: the cast is exact - the bits, not a tolerance)
+        const float want = h2f_host(h[i]);
+        uint32_t gb, wb;
+        std::memcpy(&gb, &got[i], 4);
+        std::memcpy(&wb, &want, 4);
+        if (gb != wb) ++bad;
+    }
+    expect_true("to_f32: FP16 -> F32 bitwise, subnormals and extremes", bad == 0);
+    cudaFree(dh), cudaFree(dy);
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -3658,6 +3688,7 @@ int main() {
     test_route();
     test_moe_pieces();
     test_decode();
+    test_to_f32_exact();
     test_iq_ref();
     test_experts_mv();
     test_attn_decode();

@@ -2,7 +2,7 @@
 // 1/64 rate there, so the token path's mat-vecs get kernels of their own in FP32 (the generic scalar kernels reach
 // ~55-65 % of what a P40 reads with ECC on, ~255 GB/s).  Every entry returns false where it does not take the case
 // (the caller then runs the generic kernel).  NVIDIA only; each path has a switch (SAGUARO_IK2_PASCAL_EXPERTS / _Q8
-// / _ATTN = 0: off).
+// / _ATTN / _PROMPT = 0: off).
 #pragma once
 
 #include "ik2_kernels.cuh"
@@ -16,6 +16,10 @@ namespace ik2::k::pascal {
 bool experts_on();
 bool q8_on();
 bool attn_on();
+/// the prompt path's dense GEMM route (no kernel of its own: matmul()'s projections go cuBLAS Sgemm on F32 upcasts
+/// of the FP16 tiles - Sgemm's kernels run ~2x the FP16-input kernels' at the chunk's T on the P40; the experts stay
+/// on cuBLAS FP16, whose kernels win at their per-expert shape)
+bool prompt_on();
 
 /// experts_gate_up_swiglu's job (same arguments, same h): NVFP4 or Q8_0 gate and up at C 2304 (Inkling-2-Mini's
 /// width); false otherwise.

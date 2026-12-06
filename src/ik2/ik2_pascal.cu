@@ -534,6 +534,10 @@ bool q8_on() {
     static const bool on = env_on("SAGUARO_IK2_PASCAL_Q8");
     return on && pascal_gpu();
 }
+bool prompt_on() {
+    static const bool on = env_on("SAGUARO_IK2_PASCAL_PROMPT");
+    return on && pascal_gpu();
+}
 bool gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                     const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
                     const int* orow, int h_ld, const int* cls, int want, cudaStream_t s) {
