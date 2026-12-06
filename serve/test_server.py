@@ -4494,6 +4494,147 @@ class GlmLateClose(unittest.TestCase):
         msg = self.run_service("Done.")
         self.assertEqual(msg.get("content"), "Done.")
 
+class VisionPinsItsCard(unittest.TestCase):
+    """upstream #1050: the config's "vision": {"gpu": <n>} runs the image encoder on card n (nvidia-smi's number,
+    HIP's on AMD): the pin sets the encoder's visible-device environment and the encoder is resident then - the
+    on-demand lending frees the pool on the engine's own card, which the encoder does not run on there.  "gpu":
+    true is the engine's first card as before, with the lending; "gpu": 0 counts (bool is an int in Python: the
+    pin is an int that is not a bool).  No GPU: the plan's measurements are mocked, nothing is started."""
+
+    def cfg(self, cards=(0, 1), backend=None, **vision):
+        c = {"exe": "saguaro-glm", "gpu": list(cards), "args": [],
+             "vision": {"exe": "vision-glm", "mmproj": "/m/mmproj.gguf", **vision}}
+        if backend:
+            c["backend"] = backend
+        return c
+
+    def plan(self, cfg, env=None, footprint=(4096, 2 << 30)):
+        import serve.server as SV
+        cache = Path(tempfile.gettempdir()) / "bl52-vision-plan-test-memory.json"
+        with unittest.mock.patch.object(SV, "vision_footprint", return_value=footprint) as fp:
+            out = SV.vision_plan(cfg, dict(env) if env is not None else {}, cache)
+        return out, fp
+
+    def test_gpu_true_is_the_first_card_with_the_lending(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=True))
+        self.assertEqual(venv.get("CUDA_VISIBLE_DEVICES"), "0")     # (the encoder on the first GPU only, as before)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", venv)
+        self.assertTrue(on_demand)
+        self.assertEqual(meas.call_args.args[3], 0)                 # (measured on the first card)
+        self.assertEqual(vcfg["max_tokens"], 4096)                  # (the plan's cap; the footprint is mocked)
+        self.assertIn("SAGUARO_GLM_VISION_LEND_MB", engine_env)
+
+    def test_gpu_true_with_resident_keeps_no_lending(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=True, resident=True))
+        self.assertEqual(venv.get("CUDA_VISIBLE_DEVICES"), "0")
+        self.assertFalse(on_demand)
+        meas.assert_not_called()
+
+    def test_pinned_to_the_first_card_still_lends(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=0))
+        self.assertEqual(venv.get("CUDA_VISIBLE_DEVICES"), "0")     # (0 is falsy in Python, but it is a card number)
+        self.assertTrue(on_demand)
+        self.assertEqual(meas.call_args.args[3], 0)
+
+    def test_pinned_not_first_is_resident_and_no_lending(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=2))
+        self.assertEqual(venv.get("CUDA_VISIBLE_DEVICES"), "2")     # (the encoder's ~2 GB come off card 2)
+        self.assertFalse(on_demand)                                 # (the lending frees card 0's pool, which the
+        meas.assert_not_called()                                     #  encoder does not run on: it stays resident)
+        self.assertIsNone(fp)
+        self.assertNotIn("SAGUARO_GLM_VISION_LEND_MB", engine_env)
+
+    def test_a_pinned_card_needs_no_gpu_list(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(cards=(), gpu=3))
+        self.assertEqual(venv.get("CUDA_VISIBLE_DEVICES"), "3")     # (the config names no card: a spare one still
+        self.assertFalse(on_demand)                                 #  can hold the encoder)
+        meas.assert_not_called()
+
+    def test_gpu_false_neither_pins_nor_lends(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=False))
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", venv)
+        self.assertFalse(on_demand)
+        meas.assert_not_called()
+        self.assertIs(vcfg["gpu"], False)
+
+    def test_no_gpu_key_at_all(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg())
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", venv)              # (no "gpu": no encoder on any card)
+        self.assertFalse(on_demand)
+        meas.assert_not_called()
+
+    def test_hip_pins_through_HIP_VISIBLE_DEVICES(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=True, backend="hip"))
+        self.assertEqual(venv.get("HIP_VISIBLE_DEVICES"), "0")      # (the encoder on the first card, as child_env
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", venv)              #  numbers them; the plan narrows it to that one)
+        self.assertTrue(on_demand)
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=3, backend="hip"))
+        self.assertEqual(venv.get("HIP_VISIBLE_DEVICES"), "3")
+        self.assertFalse(on_demand)
+        meas.assert_not_called()
+
+    def test_metal_never_pins(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=3, backend="metal"))
+        self.assertNotIn("CUDA_VISIBLE_DEVICES", venv)              # (one memory shared with the engine)
+        self.assertNotIn("HIP_VISIBLE_DEVICES", venv)
+        self.assertFalse(on_demand)
+        meas.assert_not_called()
+
+    def test_a_failed_measurement_still_falls_back_to_the_cpu(self):
+        (vcfg, venv, on_demand, fp, engine_env), meas = self.plan(self.cfg(gpu=True), footprint=None)
+        self.assertIs(vcfg["gpu"], False)                           # (vision_plan's own demotion, as before)
+        self.assertFalse(on_demand)
+        self.assertIsNone(fp)
+
+    def test_the_encoder_processes_take_gpu_for_an_int_too(self):
+        """serve/server.py's Vision and serve/qfn_engine's reader: "gpu": <n> (0 among them) is a GPU encoder -
+        --gpu goes to the process, and QFN's default image-token cap is the GPU's."""
+        import serve.server as SV
+        from serve.qfn_engine import Vision as QVision
+        for gpu in (True, 0, 3):
+            v = SV.Vision({"exe": "vision-glm", "mmproj": "/m/mmproj.gguf", "gpu": gpu}, start=False)
+            self.assertIn("--gpu", v.args, gpu)
+            q = {"exe": "vision-qfn", "mmproj": "/m/mmproj.gguf", "model": "/m/vocab.gguf", "gpu": gpu}
+            self.assertIn("--gpu", QVision.reader_args(q), gpu)
+            self.assertEqual(QVision.token_limit(q), 1024, gpu)     # (the GPU default, not the CPU's 300)
+        for gpu in (False, None):
+            v = SV.Vision({"exe": "vision-glm", "mmproj": "/m/mmproj.gguf", "gpu": gpu}, start=False)
+            self.assertNotIn("--gpu", v.args)
+            q = {"exe": "vision-qfn", "mmproj": "/m/mmproj.gguf", "model": "/m/vocab.gguf"}
+            if gpu is not None:
+                q["gpu"] = gpu
+            self.assertNotIn("--gpu", QVision.reader_args(q))
+            self.assertEqual(QVision.token_limit(q), 300)
+
+    def test_qfn_vision_env_reads_the_pin(self):
+        """serve/qfn_engine.py's vision_env (the QFN start's reader environment): "gpu": <n> pins the reader to
+        card n - QFN's older "cuda_device": N names the same card and still works; "gpu": true pins nothing."""
+        from serve.qfn_engine import vision_env
+        env = {"CUDA_VISIBLE_DEVICES": "0,1"}
+        out = vision_env({"vision": {"gpu": 3}}, dict(env))
+        self.assertEqual((out["CUDA_VISIBLE_DEVICES"], out["CUDA_DEVICE_ORDER"]), ("3", "PCI_BUS_ID"))
+        out = vision_env({"vision": {"gpu": True}}, dict(env))
+        self.assertEqual(out["CUDA_VISIBLE_DEVICES"], "0,1")        # (unchanged: the reader runs on the first card)
+        out = vision_env({"vision": {"cuda_device": 2}}, dict(env))
+        self.assertEqual(out["CUDA_VISIBLE_DEVICES"], "2")
+        out = vision_env({"vision": {"gpu": 3, "cuda_device": 2}}, dict(env))
+        self.assertEqual(out["CUDA_VISIBLE_DEVICES"], "3")          # (the newer name wins)
+        out = vision_env({"backend": "hip", "vision": {"gpu": 3}}, {}, {})
+        self.assertEqual(out["HIP_VISIBLE_DEVICES"], "3")
+        out = vision_env({"backend": "hip", "vision": {"gpu": True}}, {"HIP_VISIBLE_DEVICES": "0,1"}, {})
+        self.assertEqual(out["HIP_VISIBLE_DEVICES"], "0,1")         # (no pin, no iGPU among them: unchanged)
+
+    def test_qfn_cpu_fallback_counts_a_pinned_card(self):
+        from serve import qfn_engine                      # (its import puts engines/qfn on sys.path)
+        vision_reader = qfn_engine.vision_reader
+        base = {"exe": "/v/vision-qfn-hip", "mmproj": "/m/mmproj.gguf", "cpu_exe": "/v/vision-qfn"}
+        for gpu in (True, 0, 3):
+            out = vision_reader.cpu_fallback({**base, "gpu": gpu})
+            self.assertIsNotNone(out, gpu)
+            self.assertEqual(out["exe"], "/v/vision-qfn")
+            self.assertIs(out["gpu"], False)                        # (the fallback itself is the CPU reader)
+        self.assertIsNone(vision_reader.cpu_fallback({**base, "gpu": False}))
+
 
 if __name__ == "__main__":   # (at the end of the file: with it before the classes defined after it,
     unittest.main()          #  `python -m serve.test_server` silently skipped those tests - U84b nit 6)

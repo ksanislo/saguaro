@@ -52,7 +52,8 @@ no tuning step - it balances its own split):
      and the size - and starts only after you answer y (or pass --download-model)
   6. builds the pack (the engine's index of the model files) inside the model folder
   7. images: compiles the vision encoder (`build-vision/bin/vision-glm`) and fetches the model's vision files
-     (1.1 GB, shown and asked first like the model; --no-vision skips it)
+     (1.1 GB, shown and asked first like the model; --no-vision skips it; --vision-gpu N puts the encoder on
+     card N - its own card, resident - instead of the model's first)
   8. writes saguaro-<model>.json and run-saguaro-<model>.sh (.bat on Windows) - with the settings tuned for this PC
      earlier, or it offers the tuning (./saguaro.sh --calibrate does it any time) - and starts the dashboard on
      http://127.0.0.1:8080
@@ -5095,6 +5096,40 @@ def vision_step(a, pc, meta, llama: Path, d: Path, quant: str, models: Path | No
     return {"exe": str(VEXE), "mmproj": str(files["mmproj"]), "model": str(files["vocab"]), "gpu": True}
 
 
+VISION_KEEP = ("gpu", "threads", "max_tokens", "no_flash_attn", "resident")
+
+
+def vision_keep(old: dict | None, new: dict) -> dict:
+    """The config's fresh "vision" entry with the encoder's settings from the config before: a card it is pinned
+    to ("gpu": <n>, serve/server.py), its image-token cap, threads, precision and the resident switch are settings
+    the user chose, not files the setup owns - they survive a setup again like the kept engine args do.  (The
+    Models page moves the entry whole between "vision" and "vision_off", so a toggle keeps the pin; both places
+    are read here.)"""
+    out = dict(new)
+    for k in VISION_KEEP:
+        if old and k in old:
+            out[k] = old[k]
+    return out
+
+
+def vision_entry(a, old: dict, fresh: dict, pc: dict) -> dict:
+    """The config's "vision" entry the writers write: the fresh one the step brought, the config before's encoder
+    settings kept (vision_keep), and --vision-gpu N's card written over them.  N must be a card this PC holds -
+    numbered as the server's vision_plan reads them (nvidia-smi's, HIP's on AMD): the pin runs the image encoder
+    on that card alone, resident, so a 2-model box or a spare small card can hold it (upstream #1050)."""
+    out = vision_keep(old.get("vision") or old.get("vision_off"), fresh)
+    n = getattr(a, "vision_gpu", None)
+    if n is not None:
+        found = S.amd_gpus() if pc.get("backend") == "hip" else S.gpus()
+        have = sorted(g["index"] for g in found or [])
+        if n not in have:
+            fail(f"GPU {n} is not a card this PC has (--vision-gpu)",
+                 "use one of: " + (", ".join(str(i) for i in have) if have else
+                                   "none of them can be listed here - --vision-gpu is a CUDA or HIP card number"))
+        out["gpu"] = n
+    return out
+
+
 # ------------------------------------------------------------------------------------------------ 8. config + start
 BACKEND_SUFFIX = {"hip": "-hip", "metal": "-metal"}   # (a GLM config's name: saguaro-<quant><suffix>.json)
 
@@ -5305,8 +5340,6 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
         cfg["host"] = a.host
     if a.api_key:
         cfg["api_key"] = a.api_key
-    if vision:
-        cfg["vision"] = vision
     suffix = BACKEND_SUFFIX.get(pc.get("backend"), "")
     cfg_path = CN.locate(ROOT, f"{glm_config_stem(quant)}{suffix}")   # (an install's file wherever it still sits:
     legacy = CN.locate(ROOT, f"maya-{quant.lower()}{suffix}")         #  an older maya- name keeps being updated; a
@@ -5321,6 +5354,9 @@ def write_config(a, pc, meta, pack: Path, quant: str, ctx: int, models: Path, vi
             (ROOT / f"run-{legacy.stem}.{ext}").unlink(missing_ok=True)
         ok(f"{legacy.name} (this quant's config before) is now {cfg_path.name}")
     cfg["log"] = str(cfg_path.with_suffix(".log"))
+    if vision:                                       # (the config before's encoder settings survive a setup again -
+        cfg["vision"] = vision_entry(a, read_json(cfg_path), vision, pc)
+                                                     #  a pinned card, the cap, threads; --vision-gpu N is written over)
     local = choice[1] if choice and choice[0] == "local" else None   # (choose_model's answer)
     if PROFILE.exists() and profile_fits(pack):
         cfg["args"] += ["--expert-profile", str(PROFILE)]
@@ -10595,7 +10631,7 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
            **({"vram_elastic": True} if vram_elastic else {}),   # (engine_args -> --vram-elastic: the encoder's
                                                                  #  room on a card with no batch slots to give
                                                                  #  it - see the lend-path note above)
-           **({"vision": vision} if vision else {})}
+           **({"vision": vision_entry(a, old, vision, pc)} if vision else {})}
     if par > 1:
         cfg["parallel"] = par
         ok(f"answers at once: {par} (\"parallel\": {par}: its server gives the engine --batch {par}, up to {par} "
@@ -11265,7 +11301,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if a.api_key:
         cfg["api_key"] = a.api_key
     if cvision is not None:
-        cfg["vision"] = cvision
+        cfg["vision"] = vision_entry(a, old, cvision, pc)
         if cvram_elastic:
             cfg["vram_elastic"] = True
         ok(f"pictures: ON - {Path(cvision['exe']).name} with {mmproj.name}; it starts when the first picture arrives, "
@@ -11676,7 +11712,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     if a.api_key:
         cfg["api_key"] = a.api_key
     if mmproj is not None:
-        cfg["vision"] = qwen4_mac_vision_block(vexe, mmproj, files)
+        cfg["vision"] = vision_entry(a, old, qwen4_mac_vision_block(vexe, mmproj, files), pc)
         ok(f"pictures: ON - {vexe.name} with {mmproj.name}, resident on the GPU (up to {QWEN4_VISION_GPU_TOKENS} picture "
            f"tokens, about {Q4F.METAL_VISION_GIB:.1f} GB beside the engine)")
     cfg["log"] = str(cfg_path.with_suffix(".log"))
@@ -12859,7 +12895,7 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
            **({"backend": pc["backend"]} if pc.get("backend") in ("hip", "intel") else {}),
            "gpu": [g["index"] for g in pc["gpus"]], "sampling": sampling, "reasoning_effort": effort,
            "lib_dirs": meta.get("lib_dirs") or old.get("lib_dirs") or [], "port": port,
-           **({"vision": vision} if vision else {})}
+           **({"vision": vision_entry(a, old, vision, pc)} if vision else {})}
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
@@ -14030,6 +14066,14 @@ def main() -> int:
                          "(Piggy12/Qwen4-35B-A3B-dmtp, Apache-2.0, 0.7 GB; one card, opt-in)")
     ap.add_argument("--no-vision", action="store_true", help="text only: no image encoder (saves its build and "
                                                              "its 1.1 GB of files)")
+    ap.add_argument("--vision-gpu", type=int, metavar="N",
+                    help="the picture encoder's card: N (nvidia-smi's number, HIP's on AMD) runs the image encoder "
+                         "on that card alone, resident - its ~2 GB come off that card instead of the model's own "
+                         "(a 2-model box, or a host with a spare small card); written into the config's \"vision\" "
+                         "entry (\"gpu\": N) and kept by a setup again.  Not given: the model's first card, as "
+                         "before - the encoder then runs on demand, lending the expert pool's tail.  For the "
+                         "models with their own encoder (GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4, Inkling 2 Mini); "
+                         "DeepSeek's and MiniMax's vision tower runs in the engine (its --vision-gpu in the args)")
     ap.add_argument("--vision-dir", metavar="FOLDER",
                     help="GLM-5.3-Flash: the folder with the vision encoder's files (mmproj-GLM-5.3-Flash-F16.gguf, "
                          "GLM-5.3-Flash-vocab.gguf) when they are not in <model folder>/vision, the model folder or "

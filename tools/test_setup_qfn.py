@@ -2107,6 +2107,119 @@ class PicturesOnEveryLayout(unittest.TestCase):
             self.assertTrue(svc.vision_held)
 
 
+class TheEncodersCard(unittest.TestCase):
+    """upstream #1050 / bl52: --vision-gpu N writes "gpu": N into the config's "vision" entry - the image encoder
+    runs on card n alone, resident (serve/server.py's vision_plan; QFN's reader takes the pin through
+    serve/qfn_engine.py's vision_env) - and N is checked against the PC's cards before it is written.  A setup again
+    keeps the entry's encoder settings (the pin, the cap, threads, the precision, the resident switch) from
+    "vision" or "vision_off": the Models page moves the entry whole between the two, so an Images toggle keeps the
+    pin, and a re-setup does not undo it - "gpu": 0 among them, the falsy number."""
+
+    VISION = {"exe": "vision-qfn", "mmproj": "m.gguf", "model": "s.gguf", "gpu": True, **maya.QFN_VISION}
+
+    def written(self, t: Path, n=4, **kw):
+        """write_config_qfn on a fresh 1-4 T4 layout; returns (the config's path, its parsed json)."""
+        models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+        files = [t / "gguf" / nm for nm in maya.qfn_entry("ud-q4_k_xl")["files"]]
+        gpus = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75", "display": False} for i in range(n)]
+        with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(252.0, 240.0)), \
+                patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                patch("sys.stdout", new=io.StringIO()), patch.object(maya.S, "UI", None), \
+                patch.object(maya.S, "gpus", return_value=[{"index": i} for i in range(4)]):
+            p = maya.write_config_qfn(args(backend="cuda", **kw), {"backend": "cuda", "gpus": gpus}, {},
+                                      "ud-q4_k_xl", files, d / "pack", models / "MTP", 262144 if n > 1 else 65536,
+                                      models, d, {}, dict(self.VISION))
+        return p, json.loads(p.read_text())
+
+    def test_the_flag_writes_the_pin(self):
+        with tempfile.TemporaryDirectory() as t:
+            p, cfg = self.written(Path(t), vision_gpu=3)
+            self.assertEqual(cfg["vision"], {**self.VISION, "gpu": 3})
+            self.assertIn("--vision", cfg["args"])           # (the lend path stands: the flag only moves the card)
+
+    def test_a_card_the_pc_does_not_have_is_refused(self):
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            models, d = t / "models", t / "models" / "Qwen3.8-Flash-Next-UD-Q4_K_XL"
+            files = [t / "gguf" / nm for nm in maya.qfn_entry("ud-q4_k_xl")["files"]]
+            gpus = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75", "display": False}
+                    for i in range(4)]
+            out = io.StringIO()
+            with cpu(), patch.object(maya, "ROOT", t), patch.object(maya, "mem_gb", return_value=(252.0, 240.0)), \
+                    patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                    patch("sys.stdout", new=out), patch.object(maya.S, "UI", None), \
+                    patch.object(maya.S, "gpus", return_value=[{"index": i} for i in range(4)]):
+                with self.assertRaises(SystemExit):
+                    maya.write_config_qfn(args(backend="cuda", vision_gpu=9), {"backend": "cuda", "gpus": gpus}, {},
+                                          "ud-q4_k_xl", files, d / "pack", models / "MTP", 262144,
+                                          models, d, {}, dict(self.VISION))
+        self.assertIn("GPU 9 is not a card this PC has (--vision-gpu)", out.getvalue())
+        self.assertIn("use one of: 0, 1, 2, 3", out.getvalue())
+
+    def test_a_setup_again_keeps_the_pin(self):
+        with tempfile.TemporaryDirectory() as t:
+            p, cfg = self.written(Path(t))
+            self.assertEqual(cfg["vision"], self.VISION)     # (a first setup: the fresh entry)
+            cfg["vision"].update(gpu=0, max_tokens=2048)     # (pinned to card 0 - the falsy number counts)
+            p.write_text(json.dumps(cfg))
+            _, again = self.written(Path(t))
+            self.assertEqual(again["vision"], {**self.VISION, "gpu": 0, "max_tokens": 2048})
+            _, with_flag = self.written(Path(t), vision_gpu=3)   # (the flag given now wins over the kept pin)
+            self.assertEqual(with_flag["vision"]["gpu"], 3)
+            self.assertEqual(with_flag["vision"]["max_tokens"], 2048)   # (the cap is kept all the same)
+
+    def test_an_images_toggle_keeps_the_pin(self):
+        with tempfile.TemporaryDirectory() as t:
+            p, cfg = self.written(Path(t))
+            cfg["vision"]["gpu"] = 2
+            cfg["vision_off"] = cfg.pop("vision")            # (the Models page's Images off: the entry moves whole)
+            p.write_text(json.dumps(cfg))
+            _, back = self.written(Path(t))
+            self.assertEqual(back["vision"]["gpu"], 2)       # (Images on again: the pin is still there)
+            self.assertNotIn("vision_off", back)
+
+
+class VisionEntryKeeps(unittest.TestCase):
+    """vision_keep / vision_entry (saguaro.py), the one helper the five writers' "vision" entries go through:
+    the encoder's own settings survive from the config before ("vision" or "vision_off"), --vision-gpu N is
+    written over them after a check against the PC's cards."""
+
+    def test_keep_takes_the_encoder_settings_and_leaves_the_rest(self):
+        fresh = {"exe": "/v/vision-qfn", "mmproj": "/m/m.gguf", "gpu": True, "elastic": True}
+        old = {"exe": "/old/vision-qfn", "mmproj": "/old/m.gguf", "gpu": 0, "threads": 4, "max_tokens": 2048,
+               "no_flash_attn": True, "resident": True, "elastic": False, "elastic_mib": 999}
+        out = maya.vision_keep(old, fresh)
+        self.assertEqual(out, {"exe": "/v/vision-qfn", "mmproj": "/m/m.gguf", "gpu": 0, "threads": 4,
+                               "max_tokens": 2048, "no_flash_attn": True, "resident": True,
+                               "elastic": True})               # (not a kept key: the fresh one stands)
+        self.assertEqual(maya.vision_keep(None, fresh), fresh)
+        self.assertEqual(maya.vision_keep({}, fresh), fresh)
+
+    def test_entry_writes_the_flag_over_the_kept_pin(self):
+        a = SimpleNamespace(vision_gpu=3)
+        pc = {"backend": "cuda"}
+        old = {"vision": {"gpu": 1, "max_tokens": 2048}}
+        with patch.object(maya.S, "gpus", return_value=[{"index": i} for i in range(4)]):
+            out = maya.vision_entry(a, old, {"exe": "/v", "gpu": True}, pc)
+        self.assertEqual(out, {"exe": "/v", "gpu": 3, "max_tokens": 2048})
+        a = SimpleNamespace()                                  # (no flag: the kept pin stands)
+        with patch.object(maya.S, "gpus", return_value=[{"index": i} for i in range(4)]) as g:
+            out = maya.vision_entry(a, old, {"exe": "/v", "gpu": True}, pc)
+        self.assertEqual(out["gpu"], 1)
+        g.assert_not_called()                                  # (no card check without the flag)
+
+    def test_entry_refuses_a_card_it_cannot_see(self):
+        a = SimpleNamespace(vision_gpu=7)
+        pc = {"backend": "hip"}
+        with patch.object(maya.S, "amd_gpus", return_value=[{"index": 0}, {"index": 1}]):
+            text = refusal(lambda: maya.vision_entry(a, {}, {"exe": "/v", "gpu": True}, pc))
+        self.assertIn("GPU 7 is not a card this PC has (--vision-gpu)", text)
+        self.assertIn("use one of: 0, 1", text)
+        with patch.object(maya.S, "gpus", return_value=[]):    # (a PC whose cards cannot be listed: said plainly)
+            text = refusal(lambda: maya.vision_entry(a, {}, {"exe": "/v", "gpu": True}, {"backend": "cuda"}))
+        self.assertIn("none of them can be listed here", text)
+
+
 class CheckLine(unittest.TestCase):
     def test_the_check_line_names_the_t4_split_only_for_a_split(self):
         t4 = [{"index": i, "name": "Tesla T4", "vram_gb": 15.0, "arch": "75"} for i in range(4)]

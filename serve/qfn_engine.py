@@ -3315,13 +3315,16 @@ class Vision:
                 return max(0, int(cfg["max_tokens"]))
             except (TypeError, ValueError):
                 pass
-        return Vision.DEFAULT_MAX_TOKENS["gpu" if cfg.get("gpu") else "cpu"]
+        g = cfg.get("gpu")
+        return Vision.DEFAULT_MAX_TOKENS["gpu" if g is True or (isinstance(g, int) and not isinstance(g, bool))
+                                         else "cpu"]
 
     @staticmethod
     def reader_args(cfg: dict) -> list:
         absolute = lambda p: os.path.abspath(p) if os.path.dirname(str(p)) else p   # the encoder runs in its own dir (#480)  # noqa: E731
         args = [absolute(cfg["exe"]), "--mmproj", absolute(cfg["mmproj"]), "--model", absolute(cfg["model"])]
-        if cfg.get("gpu"):
+        vgpu = cfg.get("gpu")
+        if vgpu is True or (isinstance(vgpu, int) and not isinstance(vgpu, bool)):   # "gpu": <n>: still --gpu
             args.append("--gpu")
         if cfg.get("threads"):
             args += ["--threads", str(cfg["threads"])]
@@ -3805,7 +3808,9 @@ def engine_args(cfg: dict) -> list[str]:
     if isinstance(cfg.get("vision"), dict) and "--vision" not in args:
         args.append("--vision")
         note = "added --vision"
-        if cfg["vision"].get("gpu") and "--vram-reserve-mib" not in args:
+        vgpu = cfg["vision"].get("gpu")
+        if (vgpu is True or (isinstance(vgpu, int) and not isinstance(vgpu, bool))) \
+                and "--vram-reserve-mib" not in args:
             args += ["--vram-reserve-mib", "700"]
             note += " and --vram-reserve-mib 700"
         print(f'[saguaro] the config has a "vision" section but no --vision in its args: {note} (run setup again with '
@@ -4284,14 +4289,18 @@ def vision_card_off_igpu(env: dict, archs: dict[int, str] | None = None) -> int 
     if not ig or not own:
         return None
     print(f"[saguaro] the picture reader runs on GPU {own[-1]}, not on the built-in graphics (GPU {','.join(str(i) for i in sorted(ig))}) "
-          "that draws the desktop; \"vision\": {\"cuda_device\": N} chooses another card", flush=True)
+          "that draws the desktop; \"vision\": {\"gpu\": N} chooses another card", flush=True)
     return own[-1]
 
 def vision_env(cfg: dict, env: dict, archs: dict[int, str] | None = None) -> dict:
-    """The image encoder's environment: the engine's, unless the config's vision section names its own "cuda_device"
-    (numbered like nvidia-smi) - then the encoder runs on that card alone, so a spare GPU can hold it while the engine
-    keeps all of its own cards' VRAM (#408, Efs-O).  Without it, nothing changes."""
-    dev = (cfg.get("vision") or {}).get("cuda_device")
+    """The image encoder's environment: the engine's, unless the config's vision section pins its own card -
+    "gpu": <n> (numbered like nvidia-smi, the pin serve/server.py's vision_plan reads; QFN's own older name for
+    the same thing is "cuda_device": N) - then the encoder runs on that card alone, so a spare GPU can hold it
+    while the engine keeps all of its own cards' VRAM (#408, Efs-O).  Without it, nothing changes."""
+    v = cfg.get("vision") or {}
+    dev = v.get("gpu")
+    if not (isinstance(dev, int) and not isinstance(dev, bool)):
+        dev = v.get("cuda_device")
     if dev is None and cfg.get("backend") == "hip":
         dev = vision_card_off_igpu(env, archs)
     if dev is None:

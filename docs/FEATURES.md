@@ -293,7 +293,9 @@ this section is the feature list — every feature, switch and behaviour, how it
 - **Pictures on every 1-4 T4 layout** — the elastic encoder starts on VRAM the engine lends it and there are exactly
   two lend paths — `c38fc4e80` (U7 step 4).
 - **Vision config keys** — `"vision"`: `"exe"` / `"mmproj"` / `"model"` (the files it reads), `"gpu"` (true: on its
-  card with ~700 MiB of the engine's VRAM kept free for it; false: on the CPU), `"resident"` (the encoder runs beside
+  card with ~700 MiB of the engine's VRAM kept free for it; a card number - `--vision-gpu N` at the setup - runs the
+  encoder on that card alone, resident, its VRAM coming off that card instead of the model's own; false: on the CPU),
+  `"resident"` (the encoder runs beside
   the model and holds its VRAM, instead of the on-demand start that lends the tail of the expert cache; Metal is
   always like this), `"threads"` (CPU encode), `"max_tokens"` / `"min_tokens"` per picture (1024 GPU / 300 CPU
   defaults), `"no_flash_attn"`, `"elastic"` (start with the first picture, stop `elastic_idle_s` 30 without one,
