@@ -14335,11 +14335,15 @@ int main(int argc, char** argv) {
         //  answer) finds this false and rolls back exactly as before the change. A kept read parked by a
         //  different conversation and unparked again reads it false too: the worst that costs is today's
         //  rollback over its rows, never a wrong answer)
-        // (one conversation in VRAM, its K / V there: not with --parallel's slots or KV streaming)
+        // (one conversation in VRAM, its K / V there: not with --parallel's slots or KV streaming.  The HOST keeping
+        //  is solo's - one conversation stands aside in RAM at a time.  bl15: the folder is not: a slot's conversation
+        //  is saved to it before its slot is overwritten and when the engine ends under --parallel too, so the gate
+        //  that stands over SAGUARO_IK2_SLOT_DIR is the layouts the .ik2c format cannot hold, not the slots)
         const bool conv_ok = g_par <= 1 && !g_kv_streaming && !g_kv_q4;
+        const bool save_ok = !g_kv_streaming && !g_kv_q4;
         const int keep_n = conv_ok ? std::max(0, getenv("SAGUARO_IK2_KEEP") ? std::atoi(getenv("SAGUARO_IK2_KEEP")) : 4) : 0;
         const double keep_gb = getenv("SAGUARO_IK2_KEEP_GB") ? std::atof(getenv("SAGUARO_IK2_KEEP_GB")) : 8.0;
-        const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
+        const std::string slot_dir = save_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
         const double slot_gb = getenv("SAGUARO_IK2_SLOT_GB") ? std::atof(getenv("SAGUARO_IK2_SLOT_GB")) : 64.0;
         auto say = [&](const std::string& m) {
