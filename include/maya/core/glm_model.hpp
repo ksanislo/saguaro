@@ -20,7 +20,9 @@
 #pragma once
 
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/core/glm_beside_stream.hpp"
 #include "maya/core/glm_dflash.hpp"
+#include "maya/core/glm_env.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -1223,6 +1225,16 @@ public:
     // prices - one layer's rows up to kPrefillPricePositions positions, not the ceiling's whole kv_stage_bytes_),
     // score_pools: the score rows' pool capacity (< 1: the same price, S->price_pools)
     std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX, int64_t score_pools = -1) const;
+    // (bl1) the KV stream this part's prompt path reads and writes: the sequence being read's own (the View's kv,
+    // captured in prefill_begin while it is bound - the decode may bind another meanwhile), or the bound sequence's
+    // before any read (the load's pricing, kv_stage_bytes_'s own stream).  Null: not streamed
+    const KvStream* pf_kv() const;
+    // (bl1) the sequence a prompt read holds: the View's sequence while a read is in flight (prefill_begin fills
+    // the View on every part, prefill_finish - and a failed begin - clears it), -1 when no read is in flight.
+    // While a read runs on a sequence (the Reader's, beside the decode), its state, its elastic backing and its
+    // KV stream must not be given back (seq_release) or parked under it: the read writes them from its View while
+    // the decode binds other sequences
+    int pf_hold_seq() const;
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {
@@ -1276,11 +1288,16 @@ public:
     /// the bound sequence's layout and lends (false with `err` empty: no prompt path for these n tokens - the token
     /// path), prefill_run reads, finish returns and moves that sequence's position.  begin and finish on the
     /// decode's thread with nothing in flight.
-    /// a prompt can be read beside the decode (prefill_begin's background): not with --kv-streaming, whose host
-    /// copies and maps follow the bound sequence
+    /// a prompt can be read beside the decode (prefill_begin's background): with --kv-streaming the read takes the
+    /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
+    /// binding another sequence mid-read no longer writes into the wrong stream - allowed with
+    /// SAGUARO_GLM_BESIDE_STREAM=1 (default 0 until the card proof; bl2 turns it on).  Without the switch, as
+    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence.
+    /// The rule alone is maya/core/glm_beside_stream.hpp (host-tested); the switch is read here
     bool prefill_beside_ok() const {
+        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", false);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
-            if (m->kv_ != nullptr) return false;
+            if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
         return true;
     }
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);

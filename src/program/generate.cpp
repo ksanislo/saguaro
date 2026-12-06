@@ -2927,7 +2927,8 @@ static int glm_pack_generate(const Options& o) {
     // of its own (prefill_begin's background: the prompt's stream, its own copy of the sequence's layout), and the
     // others go on decoding; its last token and the snapshot follow on this thread (reader_finish).  One at a time:
     // a request that arrives meanwhile waits in `pending`.  SAGUARO_GLM_PREFILL_FG=1: the prompt stops the others, as
-    // before (and with --kv-streaming, whose host copies follow the bound sequence)
+    // before - and so does --kv-streaming without SAGUARO_GLM_BESIDE_STREAM (the read's host copies follow the bound
+    // sequence; the switch gives the read the sequence's own, bl1)
     struct Reader {
         Gen* g = nullptr;
         std::thread th;
@@ -3716,6 +3717,8 @@ static int glm_pack_generate(const Options& o) {
     // ELASTIC CONTEXTS (SAGUARO_GLM_ELASTIC): the contexts share a budget per card for their context-sized caches.
     // When a request needs more than is left, idle contexts give theirs back, least recently used first - the
     // conversation goes to a slot first (when slots are on), so its next turn reloads it instead of reading it again
+    // (bl1: a request being read beside the decode keeps its context busy from its admission to its end, so a
+    // sequence the Reader holds is never chosen here - and seq_release refuses it too)
     const auto release_idle = [&](int keep, const std::function<bool()>& enough, double min_idle_s = 0) -> bool {
         if (!model.elastic()) return enough();
         const auto now = std::chrono::steady_clock::now();
@@ -3762,7 +3765,8 @@ static int glm_pack_generate(const Options& o) {
     };
     // the engine idle: idle contexts beyond the SAGUARO_GLM_ELASTIC_KEEP most recent (1) give their memory back (to a
     // slot first), and what the budget holds beyond its base goes back to the experts - a conversation alone gets the
-    // whole pool again
+    // whole pool again (bl1: a context being read is busy, so never among them - and seq_release refuses the
+    // sequence a read holds too)
     const auto idle_trim = [&] {
         static const int keep_n = (int) env_num("SAGUARO_GLM_ELASTIC_KEEP", 1);
         std::vector<int> order;

@@ -585,6 +585,11 @@ struct Glm5Model::PrefillState {
         float* pool = nullptr;   // the pooled indexer keys' base (the sequence's side arena; state when inlined)
         int64_t pos = 0, max_ctx = 0;
         int ik_ring = 0;
+        // (bl1) the read sequence's own KV stream (--kv-streaming: its host copy and residency maps), captured in
+        // prefill_begin while that sequence is bound - the decode may bind another meanwhile, so the prompt path
+        // reads and writes the read's stream through here, never kv_ (the bound sequence's).  Null: not streamed
+        // (no --kv-streaming, or no DSA layer on this part)
+        KvStream* kv = nullptr;
         std::vector<int64_t> kda_S, kda_conv, dsa_lat, dsa_ik, dsa_ig, dsa_pool, img_pos;
         std::vector<float> img_rows;
         const float* image_row(int64_t p, int E) const {
@@ -1521,8 +1526,9 @@ bool Glm5Model::prefill_setup(std::string& err) {
     // own end (prefill_carve).  The line names the price, so a card log shows a ceiling-sized price the moment one
     // comes back.
     const int log_ts = mixer_sub((size_t) S->T, g, has_kda, has_dsa, has_dense, has_moe, S->price_pools, S->sub_env);
+    const KvStream* const log_K = pf_kv();   // (the load's own pricing: no read in flight, the bound stream's)
     const double log_stage = (double) std::min<uint64_t>(
-        kv_stage_bytes_, (uint64_t) glmfast::kPrefillPricePositions * (kv_ != nullptr ? (uint64_t) kv_->row_bytes : 0)) /
+        kv_stage_bytes_, (uint64_t) glmfast::kPrefillPricePositions * (log_K != nullptr ? (uint64_t) log_K->row_bytes : 0)) /
                            1048576.0;
     std::fprintf(stderr, "glm prefill: CUDA%d chunks of %d tokens (--prefill %s; mixer sub-batches of %d), borrowing "
                          "%.0f MB of the expert pool while a prompt runs (activations %.0f, weight scratch %.0f, expert "
@@ -1628,6 +1634,19 @@ Glm5Model::PinnedPrompt Glm5Model::prefill_pinned() const {
     return p;
 }
 
+// (bl1) the KV stream this part's prompt path reads and writes: the read sequence's own while a read is in flight
+// (the View's kv, captured in prefill_begin - the decode may bind another meanwhile), the bound sequence's before
+// any read (the load's pricing: kv_stage_bytes_'s own stream)
+const Glm5Model::KvStream* Glm5Model::pf_kv() const {
+    return pf_ != nullptr && pf_->v.kv != nullptr ? pf_->v.kv : kv_;
+}
+
+// (bl1) the sequence a prompt read holds: the View's sequence while the read is in flight, -1 otherwise (a failed
+// begin resets every part's View, and prefill_finish clears it)
+int Glm5Model::pf_hold_seq() const {
+    return pf_ != nullptr && pf_->v.state != nullptr ? pf_->v.seq : -1;
+}
+
 std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage, int64_t score_pools) const {
     const PrefillState* S = pf_;
     // (the stage a chunk is priced with: the first sequence's, the longest context's one-layer copy capped at
@@ -1636,7 +1655,7 @@ std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage
     if (kv_stage == SIZE_MAX)
         kv_stage = (size_t) std::min<uint64_t>(kv_stage_bytes_,
                                                (uint64_t) glmfast::kPrefillPricePositions *
-                                                   (kv_ != nullptr ? (uint64_t) kv_->row_bytes : 0));
+                                                   (pf_kv() != nullptr ? (uint64_t) pf_kv()->row_bytes : 0));
     if (score_pools < 1) score_pools = S->price_pools;
     return chunk_bytes(g_, T, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, (int) score_pools, S->sub_env,
                        mtp_il_ >= 0, kv_stage);
@@ -1680,12 +1699,15 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     // KV streaming: the stage holds the positions up to the prompt's end (whole pages), not the whole context - at 1M
     // positions the whole one is 1 GB a part, which every prompt would take from the expert pool.  A layout priced
     // before any read (end < 0: the load's bind) prices the kPrefillPricePositions the chunk was chosen with.
+    // (bl1: the read's own stream's pages and rows - a background read of a sequence the decode has bound away
+    // sizes its stage by that sequence's context, not the bound one's)
     size_t stage = (size_t) kv_stage_bytes_;
-    if (stage > 0 && kv_ != nullptr) {
-        const int64_t pg = kv_->page, all = (int64_t) kv_->n_blocks * pg;
+    const KvStream* const K = pf_kv();
+    if (stage > 0 && K != nullptr) {
+        const int64_t pg = K->page, all = (int64_t) K->n_blocks * pg;
         const int64_t rows = end >= 0 ? std::min(all, (end + pg - 1) / pg * pg)
                                       : std::min(all, glmfast::kPrefillPricePositions);
-        stage = std::min(stage, (size_t) rows * (size_t) kv_->row_bytes);
+        stage = std::min(stage, (size_t) rows * (size_t) K->row_bytes);
     }
     S->stage_bytes = stage;
     // the indexer's score rows: one per completed pool, the read's own end's pools (dsa_score names no pool past
@@ -2169,7 +2191,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
     const cudaStream_t s = S->cs;
     const PrefillState::View& V = S->v;
     if (!el_.empty() && !seq_grow(V.seq < 0 ? 0 : V.seq, p0 + T, err)) return false;   // elastic: the chunk backed
-    if (kv_ != nullptr && !kv_pin(kv_, p0 + T, err)) return false;   // P125g: the chunk's host pages registered first
+    if (V.kv != nullptr && !kv_pin(V.kv, p0 + T, err)) return false;   // P125g: the chunk's host pages registered first (bl1: the read's own stream)
     const int E = g.n_embd, DI = g.d_inner(), HD = g.kda_head_dim, K = g.n_exp_used;
     const float one = 1.0f, zero = 0.0f;
     {   // an error left in the thread's state by an earlier kernel is what the first cuBLAS call reports
@@ -2590,18 +2612,19 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 
     // KV streaming: a DSA layer's cache before the chunk (whole pages: a chunk starting inside one finds it complete)
     // goes into the stage on kv_ss once the work queued so far has read the stage, so the layers before that DSA
-    // layer overlap the copy (glm DSA layers have recurrent ones between them)
-    const auto kv_stage_bytes = [&]() { return (size_t) ((p0 + kv_->page - 1) / kv_->page) * kv_->page * kv_->row_bytes; };
+    // layer overlap the copy (glm DSA layers have recurrent ones between them).  (bl1: from the read sequence's own
+    // stream - V.kv, not kv_, the bound sequence's)
+    const auto kv_stage_bytes = [&]() { return (size_t) ((p0 + V.kv->page - 1) / V.kv->page) * V.kv->page * V.kv->row_bytes; };
     const auto kv_dsa_from = [&](int il) {
         for (; il < l1_; ++il)
             if (!g.is_recr(il)) return il;
         return -1;
     };
     const auto kv_prefetch = [&](int il) -> bool {
-        if (S->kv_ss == nullptr || kv_ == nullptr || p0 <= 0 || il < 0 || kv_->host[(size_t) il] == nullptr) return true;
+        if (S->kv_ss == nullptr || V.kv == nullptr || p0 <= 0 || il < 0 || V.kv->host[(size_t) il] == nullptr) return true;
         if (!glmfast::cuda_ok(cudaEventRecord(S->kv_free, s), "glm prefill: the KV stage", err) ||
             !glmfast::cuda_ok(cudaStreamWaitEvent(S->kv_ss, S->kv_free, 0), "glm prefill: the KV stage", err) ||
-            !glmfast::cuda_ok(cudaMemcpyAsync(S->kv_stage, kv_->host[(size_t) il], kv_stage_bytes(), cudaMemcpyDefault,
+            !glmfast::cuda_ok(cudaMemcpyAsync(S->kv_stage, V.kv->host[(size_t) il], kv_stage_bytes(), cudaMemcpyDefault,
                                               S->kv_ss), "glm prefill: the KV stage", err) ||
             !glmfast::cuda_ok(cudaEventRecord(S->kv_ready, S->kv_ss), "glm prefill: the KV stage", err))
             return false;
@@ -2675,7 +2698,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         // KV streaming: the layer's cache before the chunk, from its host copy into the staging copy (whole pages: a
         // chunk starting inside one finds it complete), which the chunk's rows are written into too and the attention
         // reads; the host copy and the resident slots get the chunk's rows as well (dsa_prep)
-        uint8_t* const kv_host = !Ly.recr && kv_ != nullptr ? kv_->host[(size_t) il] : nullptr;
+        uint8_t* const kv_host = !Ly.recr && V.kv != nullptr ? V.kv->host[(size_t) il] : nullptr;
         if (kv_host != nullptr && p0 > 0) {
             if (S->kv_next == il) {   // staged on kv_ss meanwhile
                 if (!glmfast::cuda_ok(cudaStreamWaitEvent(s, S->kv_ready, 0), "glm prefill: the KV stage wait", err))
@@ -2785,8 +2808,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (kv_host != nullptr) {
                     d.lat_host = (uint16_t*) kv_host;
                     d.lat_slots = (uint16_t*) (V.state + V.dsa_lat[(size_t) il]);
-                    d.lat_table = kv_->map[(size_t) il].page_table;
-                    d.lat_page = kv_->page;
+                    d.lat_table = V.kv->map[(size_t) il].page_table;
+                    d.lat_page = V.kv->page;
                 }
                 d.lat_q8 = lat_q8_;
                 d.kv_lora = g.kv_lora;
@@ -4233,12 +4256,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             d.kv_raw = kv;
             d.kv_norm = Ly.kv_a_norm;
             d.lat = (uint16_t*) (V.state + V.dsa_lat[(size_t) mtp_il_]);
-            if (kv_ != nullptr && kv_->host[(size_t) mtp_il_] != nullptr) {   // KV streaming: no attention here, no stage
+            if (V.kv != nullptr && V.kv->host[(size_t) mtp_il_] != nullptr) {   // KV streaming: no attention here, no stage
                 d.lat = nullptr;
-                d.lat_host = (uint16_t*) kv_->host[(size_t) mtp_il_];
+                d.lat_host = (uint16_t*) V.kv->host[(size_t) mtp_il_];
                 d.lat_slots = (uint16_t*) (V.state + V.dsa_lat[(size_t) mtp_il_]);
-                d.lat_table = kv_->map[(size_t) mtp_il_].page_table;
-                d.lat_page = kv_->page;
+                d.lat_table = V.kv->map[(size_t) mtp_il_].page_table;
+                d.lat_page = V.kv->page;
             }
             d.lat_q8 = lat_q8_;
             d.kv_lora = g.kv_lora;
@@ -4361,7 +4384,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                       (unsigned long long) S->ct_res_r, (unsigned long long) S->ct_pre,
                       (unsigned long long) S->ct_cpu_e, (unsigned long long) S->ct_cpu_r, S->ct_cpu_ms, S->ct_plan,
                       S->ct_disk_ms, S->ct_hop_in, (double) S->stage_bytes / 1048576.0, S->score_pools, S->max_pools,
-                      kv_ != nullptr ? (double) kv_->pinned_now() / 1e9 : 0.0,
+                      V.kv != nullptr ? (double) V.kv->pinned_now() / 1e9 : 0.0,
                       lmax, lmin < 1e30 ? lmin : 0.0,
                       S->sev_layer.empty() ? " (no staged groups)" : "");
         std::fprintf(stderr, "%s", line);
@@ -4512,6 +4535,9 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
         v.pos = m->pos_;
         v.max_ctx = m->max_ctx_;
         v.ik_ring = m->ik_ring_;
+        // (bl1) the read sequence's own KV stream, while it is bound here: the decode may bind another sequence
+        // mid-read, and the prompt path reads and writes the read's host copy and maps through the View, never kv_
+        v.kv = m->kv_;
         v.kda_S = m->kda_S_;
         v.kda_conv = m->kda_conv_;
         v.dsa_lat = m->dsa_lat_;
@@ -4527,7 +4553,7 @@ bool Glm5Model::prefill_begin(int64_t n, int32_t next_token, bool background, st
         }
         // P125g: ... and the prompt's granules of the host copy registered here, same reason (kv_pin's slack covers
         // the whole read; prefill_half repeats it per chunk, which is where a refusal on a long prompt lands)
-        if (m->kv_ != nullptr && !kv_pin(m->kv_, v.pos + n, err)) {
+        if (v.kv != nullptr && !kv_pin(v.kv, v.pos + n, err)) {
             for (Glm5Model* k = this; k != nullptr; k = k->split_next_.get()) k->pf_->v = PrefillState::View{};
             return false;
         }
