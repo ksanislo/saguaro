@@ -454,6 +454,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(resident_policy_test tests/program/resident_policy_test.cpp)
   target_include_directories(resident_policy_test PRIVATE include)
   add_test(NAME resident_policy_test COMMAND resident_policy_test)
+  # bl30: the host-RAM plan (host_ram_plan.hpp) - every consumer sized from the machine in the fixed priority
+  # order, the cut from the bottom of the order when the machine is over-committed: header-only, no GPU
+  add_executable(host_ram_plan_test tests/core/host_ram_plan_test.cpp)
+  target_include_directories(host_ram_plan_test PRIVATE include)
+  add_test(NAME host_ram_plan_test COMMAND host_ram_plan_test)
   # P124x (b): the VRAM floor the ROCm expert cache sizes against (vram_policy.hpp): header-only, no GPU
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
