@@ -80,11 +80,11 @@ class TpUneven(unittest.TestCase):
             out = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
             self.assertEqual(out.returncode, 0, out.stdout)
 
-    def test_the_settings_are_documented_and_read_both_ways(self):
+    def test_the_settings_are_documented_and_read_by_their_one_name(self):
         src = (ROOT / "src/ds4/ds4_model.cu").read_text()
         for name in ("TP_GGUF_UNEVEN", "TP_CHECK"):
             self.assertIn(f'std::getenv("SAGUARO_DS4_{name}")', src)
-            self.assertIn(f'std::getenv("DS4_{name}")', src)
+            self.assertNotIn(f'std::getenv("DS4_{name}")', src)   # (the rename: no bare name read)
             self.assertIn(f"`SAGUARO_DS4_{name}`", (ROOT / "docs/SETTINGS.md").read_text())
 
 

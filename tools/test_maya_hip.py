@@ -304,7 +304,11 @@ class HipSetupTests(unittest.TestCase):
         self.a.gpu = 1
         p = maya.write_config(self.a, maya.check_pc(self.a), {}, self.root / "pack", "test", 8192,
                               self.root / "data", None)
-        self.assertEqual(maya.read_json(p)["env"], {
+        env = dict(maya.read_json(p)["env"])
+        # (A2 item 1: the conversations are kept across a restart - this install's own slot folder)
+        self.assertEqual(Path(env.pop("SAGUARO_GLM_SLOT_DIR")).parts[-1], "slots")
+        self.assertEqual(env.pop("SAGUARO_GLM_SLOT_KEEP"), "1")
+        self.assertEqual(env, {
             "SAGUARO_GLM_SPLIT": "0", "SAGUARO_GLM_RESERVE_MB": "3072", "SAGUARO_GLM_RAM_HEADROOM_GB": "16",
             "SAGUARO_VRAM_RESERVE_SETUP_MB": "3072",   # (#1156: the reserve is the setup's own)
             "SAGUARO_GLM_PREFILL_SUB": "1024", "SAGUARO_GLM_PREFILL_MB": "4096"})

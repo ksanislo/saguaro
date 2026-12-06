@@ -4553,7 +4553,7 @@ struct Model::Impl {
         // the groups' width: o.tp, less while the experts' blocks do not split in it (a member takes n_ff / tp of each
         // expert: the down's inputs in whole blocks - a GGUF's 256-value types split n_ff 2304 in 1, 3 or 9 parts)
         int tp = o.tp;
-        // SAGUARO_DS4_TP_GGUF_UNEVEN=1 (read as SAGUARO_DS4_TP_GGUF_UNEVEN, or DS4_TP_GGUF_UNEVEN): a GGUF's experts split
+        // SAGUARO_DS4_TP_GGUF_UNEVEN=1: a GGUF's experts split
         // in whole blocks, as even as they go (no flow on its groups yet)
         const char* tpu = std::getenv("SAGUARO_DS4_TP_GGUF_UNEVEN");
         if (tpu == nullptr) tpu = std::getenv("SAGUARO_DS4_TP_GGUF_UNEVEN");

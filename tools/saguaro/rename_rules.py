@@ -271,6 +271,9 @@ EXC_TEXT = [
     # P1369: a test docstring quoting the QFN engine's real header path - engines/qfn keeps include/strata,
     # so the text is correct as it stands and the internal family must not rewrite it: kept, reported by --check
     ("serve/test_read_rate_true.py", re.compile(r"engines/qfn/include/strata/")),
+    # PF1: the shared equal-chunk rule's test checks it against QFN's own (engines/qfn/include/strata/program/
+    # prefill_plan.hpp, on the test's include path): the strata header and namespace are QFN's real ones
+    ("tests/prompt_chunks_test.cpp", re.compile(r"strata/program/prefill_plan\.hpp|strata::program::prefill_plan")),
     # M126 / PR1243: the W4A8 switch's test asserts the upstream MAYA_DS4_* spellings are GONE and pins the
     # build macros that stay MAYA_* (its own allow list) - every MAYA_ name in the file is quoted on purpose,
     # the way test_setup_qfn.py above does it.  Left unexcused, its string literals read as env uses to the

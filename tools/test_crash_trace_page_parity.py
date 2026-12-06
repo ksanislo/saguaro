@@ -125,7 +125,8 @@ class LineEngines(unittest.TestCase):
     def test_qfn_keeps_its_own_copy_of_the_handler(self):
         src = text(QFN_MAIN)
         self.assertIn("static void saguaro_fatal_trace(int sig)", src)
-        self.assertIn("backtrace_symbols_fd(f, n, 2)", src)
+        # (qe2: the frames go to the fd stderr really is - 2, or the one SAGUARO_LOG_ASYNC kept behind its queue)
+        self.assertRegex(src, r"backtrace_symbols_fd\(f, n, (2|fd)\)")
         self.assertIn("std::signal(sig, SIG_DFL);", src)
         install = [ln for ln in src.splitlines() if "std::signal(sig, saguaro_fatal_trace)" in ln]
         self.assertEqual(len(install), 1, "QFN's main installs the handler for its signal list")
