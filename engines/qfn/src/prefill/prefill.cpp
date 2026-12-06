@@ -1750,11 +1750,24 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
     {   // stall-132: the BF16 products' activation conversion buffer at its largest now, while no verify window exists:
         // grown later by a larger chunk it was freed and re-allocated on the read's thread, and that cudaFree waited
         // for a doorbell window spinning on this card while holding the driver's lock (the 12-05 batched-read stalls)
-        const int64_t k_max = std::max<int64_t>({(int64_t) g.hc * g.n_embd, (int64_t) g.n_embd, (int64_t) LR});
-        if (!m.gemm.reserve_bf16_x((int64_t) T, k_max)) {
+        // and the weight one at this stage's largest BF16 matrix: which products go through it depends on the chunk
+        // (a 6-token chunk takes the hc up projection that the fused upmix takes for long ones - the 16:29 stall)
+        int64_t k_max = std::max<int64_t>({(int64_t) g.hc * g.n_embd, (int64_t) g.n_embd, (int64_t) LR});
+        int64_t w_max = 0;
+        for (const auto& kv : wt.all()) {
+            const core::WeightRef& w = kv.second;
+            int layer = -1;
+            if (w.kind != core::WeightKind::Bf16InF32 || w.data == nullptr ||
+                std::sscanf(kv.first.c_str(), "blk.%d.", &layer) != 1 || layer < stage_lb_ || layer >= stage_le_)
+                continue;
+            w_max = std::max<int64_t>(w_max, w.elements);
+            k_max = std::max<int64_t>(k_max, w.ne0);
+        }
+        if (!m.gemm.reserve_bf16((int64_t) T, k_max, w_max)) {
             (void) cudaGetLastError();
-            std::fprintf(stderr, "saguaro prefill: the BF16 conversion buffer for %lld-token chunks could not be taken "
-                                 "now (it grows at first use)\n", (long long) T);
+            std::fprintf(stderr, "saguaro prefill: the BF16 conversion buffers (%lld-token chunks, %lld MiB of weight) "
+                                 "could not be taken now (they grow at first use)\n", (long long) T,
+                         (long long) ((w_max * 2) >> 20));
         }
     }
     { int wd = 0; if (cudaGetDevice(&wd) == cudaSuccess) warm_gemm_libraries(wd); else (void) cudaGetLastError(); }

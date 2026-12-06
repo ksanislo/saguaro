@@ -652,7 +652,7 @@ const uint16_t* Gemm::unpad_x(const uint16_t* X, int64_t T, int64_t K, int64_t l
     if (X == nullptr || T <= 0 || K <= 0 || ldx <= K) return nullptr;
     const int64_t need = T * K;
     if (need > unpadded_x_elems_) {
-        if (!grow(unpadded_x_, unpadded_x_elems_, need, retired_)) return nullptr;   // (stall-132: no free here)
+        if (!grow_tc(unpadded_x_, unpadded_x_elems_, need)) return nullptr;   // (stall-132: no free here)
     }
     if (cudaMemcpy2DAsync(unpadded_x_, (size_t) K * sizeof(uint16_t), X, (size_t) ldx * sizeof(uint16_t),
                           (size_t) K * sizeof(uint16_t), (size_t) T, cudaMemcpyDeviceToDevice,
@@ -841,7 +841,9 @@ int bf16_path() {
 // word, the free waits for the spinner, every other thread's CUDA call (the pump's cudaGraphLaunch) waits for the
 // lock, and the word is never raised (gdb 12-05 16:29: cuMemFree in Gemm::bf16 vs cuGraphLaunch in rdlock, CUDA3 at
 // 100 %).  The old buffer is retired instead (the GEMMs queued on it may still read it) and freed at a quiet point
-// (Gemm::release_retired, the destructor); the allocation keeps the old one until the new one exists.
+// (Gemm::release_retired, the destructor).  The cudaMalloc alone does not wait with every module loaded (the engine's
+// CUDA_MODULE_LOADING=EAGER; gemm_grow_beside_spin_test on a T4), but nothing should grow there at all:
+// Gemm::reserve_bf16 takes the buffers at the stage's init.
 bool grow(uint16_t*& p, int64_t& have, int64_t want, std::vector<void*>& retired) {   // `have`, `want`: 2-byte elements
     if (have >= want) return true;
     uint16_t* q = nullptr;
@@ -995,10 +997,6 @@ bool rdna2_sgemm_on(int64_t N) {
     }
     return v == 1;
 }
-// `have`, `want`: FP32 elements (the buffers are the instance's 2-byte tc_ buffers, sized in 2-byte elements)
-bool rdna2_grow(uint16_t*& p, int64_t& have_u16, int64_t want_f32, std::vector<void*>& retired) {
-    return grow(p, have_u16, 2 * want_f32, retired);   // (stall-132: retired, not freed, on the prompt path)
-}
 constexpr int64_t kRdna2SliceF32 = 32ll << 20;   // 128 MiB of FP32 activations per slice
 }  // namespace
 
@@ -1010,7 +1008,7 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
     const int64_t rows = std::max<int64_t>(1, std::min<int64_t>(T, kRdna2SliceF32 / K));
     // growing frees a buffer an earlier GEMM on this stream may still read (as the sm_60 FP32 route does)
     if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * rows * K) (void) hipStreamSynchronize((hipStream_t) stream_);
-    if (!rdna2_grow(tc_w_, tc_w_elems_, N * K, retired_) || !rdna2_grow(tc_x_, tc_x_elems_, rows * K, retired_)) return false;
+    if (!grow_tc(tc_w_, tc_w_elems_, 2 * N * K) || !grow_tc(tc_x_, tc_x_elems_, 2 * rows * K)) return false;
     float* const wf = reinterpret_cast<float*>(tc_w_);
     float* const xf = reinterpret_cast<float*>(tc_x_);
     const float alpha = 1.0f;
@@ -1027,22 +1025,36 @@ bool Gemm::rdna2_sgemm(const uint16_t* X, const uint16_t* W, float* Y, int64_t T
 }
 #endif
 
-// stall-132: the activation slice's conversion buffer at its largest for chunks of up to T rows (K up to k_max), taken
-// at a quiet point (the stage's init: no verify window exists yet), so no later chunk grows it beside a running window.
-// The weight buffer needs no reserve: its size is the stage's own weights, all of which the first chunk ever read on
-// the stage (before any slot decodes) converts.  false: no room now (it grows at first use, as before).
-bool Gemm::reserve_bf16_x(int64_t T, int64_t k_max) {
-    if (T <= 0 || k_max <= 0) return true;
+// stall-132: the conversion buffers at their largest - the activation slice for chunks of up to T rows (K up to k_max),
+// the weight for a matrix of w_elems - taken at a quiet point (the stage's init: no verify window exists yet), so no
+// later chunk grows them beside a running window.  false: no room now (they grow at first use, as before).
+bool Gemm::reserve_bf16(int64_t T, int64_t k_max, int64_t w_elems) {
     bool ok = true;
 #if !defined(__HIPCC__)
     const int path = bf16_path();
     if (path == 1 || path == 2) {
         const int64_t mult = path == 2 ? 2 : 1;
-        ok = grow(tc_x_, tc_x_elems_, mult * std::min<int64_t>(T * k_max, kXSliceElems), retired_);
+        if (T > 0 && k_max > 0) ok = grow(tc_x_, tc_x_elems_, mult * std::min<int64_t>(T * k_max, kXSliceElems), retired_);
+        if (w_elems > 0) ok = grow(tc_w_, tc_w_elems_, mult * w_elems, retired_) && ok;
     }
+    reserved_ = true;
+#else
+    (void) T; (void) k_max; (void) w_elems;
 #endif
     release_retired();
     return ok;
+}
+
+// grow() for the instance's buffers, counted: a buffer that still has to grow after the reserve is an allocation on the
+// prompt path beside running windows (safe only while no module loads lazily and nothing is freed) - said once, so a
+// size the reserve missed shows up in the log
+bool Gemm::grow_tc(uint16_t*& p, int64_t& have, int64_t want) {
+    if (have >= want) return true;
+    if (reserved_ && late_grows_++ == 0)
+        std::fprintf(stderr, "saguaro prefill: a BF16 conversion buffer grew past its reserve (%lld -> %lld MiB): an "
+                             "allocation beside running verify windows can stop the engine (stall-132)\n",
+                     (long long) ((have * 2) >> 20), (long long) ((want * 2) >> 20));
+    return grow(p, have, want, retired_);
 }
 
 // Frees the buffers grow() retired.  Only where nothing can be in flight on this Gemm's device that waits for the host:
@@ -1123,7 +1135,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
         int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
         bool fit = false;
         for (;;) {
-            if (grow(tc_w_, tc_w_elems_, mult * w_rows * K, retired_) && grow(tc_x_, tc_x_elems_, mult * x_rows * K, retired_)) { fit = true; break; }
+            if (grow_tc(tc_w_, tc_w_elems_, mult * w_rows * K) && grow_tc(tc_x_, tc_x_elems_, mult * x_rows * K)) { fit = true; break; }
             if (w_rows <= 64 && x_rows <= 64) break;
             w_rows = std::max<int64_t>(std::min<int64_t>(w_rows, 64), w_rows / 2);
             x_rows = std::max<int64_t>(std::min<int64_t>(x_rows, 64), x_rows / 2);
@@ -1171,7 +1183,7 @@ void Gemm::bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64
 #if !defined(__HIPCC__)
     if (x_f16) {   // not the tensor-core path after all (one output row, or no room): X back to BF16, a slice at a time
         const int64_t x_rows = std::max<int64_t>(1, std::min<int64_t>(T, kXSliceElems / K));
-        if (!grow(tc_x_, tc_x_elems_, x_rows * K, retired_)) {
+        if (!grow_tc(tc_x_, tc_x_elems_, x_rows * K)) {
             std::fprintf(stderr, "prefill gemm: no GPU memory for converting an FP16 image back to BF16\n");
             std::exit(1);
         }
@@ -1225,7 +1237,7 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
         const int64_t x_rows = (T + n_sl - 1) / n_sl;
         // (grow() retires the old buffer now, stall-132; the sync stays for this stream's own order)
         if (tc_w_elems_ < 2 * N * K || tc_x_elems_ < 2 * x_rows * K) cudaStreamSynchronize((cudaStream_t) stream_);
-        if (grow(tc_w_, tc_w_elems_, 2 * N * K, retired_) && grow(tc_x_, tc_x_elems_, 2 * x_rows * K, retired_)) {
+        if (grow_tc(tc_w_, tc_w_elems_, 2 * N * K) && grow_tc(tc_x_, tc_x_elems_, 2 * x_rows * K)) {
             static bool said = false;
             if (!said) {
                 said = true;
