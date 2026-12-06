@@ -1199,6 +1199,34 @@ Prefill::~Prefill() {
     release();
 }
 
+bool Prefill::alloc_tap_staging(int64_t n_layers, int64_t n_embd, std::string& err) {
+#if defined(SAGUARO_HAVE_DFLASH2)
+    if (tap_layers_.empty()) return true;
+    const int64_t lb = stage_lb_, le = stage_le_ < 0 ? n_layers : stage_le_;
+    const std::vector<strata::prefill::TapRow> owned =
+        strata::prefill::tap_rows_for_stage(tap_layers_, n_layers, lb, le, tap_mix_);
+    const bool whole = !owned.empty() && owned.size() == tap_layers_.size();
+    const bool gatherer = on_taps != nullptr;
+    if (whole || gatherer) {
+        if (tap_dev_ == nullptr &&
+            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) n_embd * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "prefill: the DFlash2 tap staging does not fit in VRAM";
+            return false;
+        }
+    } else if (!owned.empty()) {
+        if (tap_local_ == nullptr &&
+            cudaMalloc((void**) &tap_local_, (size_t) tap_cap_ * owned.size() * (size_t) n_embd * 4) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "prefill: the layer split's tap slice does not fit in VRAM";
+            return false;
+        }
+    }
+    // a stage owning no tap (and not the gatherer) carries no staging
+#endif
+    return true;
+}
+
 void Prefill::clear_taps() {
     if (tap_fin_ != nullptr) {
         cudaFree(tap_fin_);
@@ -1209,10 +1237,15 @@ void Prefill::clear_taps() {
         cudaFree(tap_dev_);
         tap_dev_ = nullptr;
     }
+    if (tap_local_ != nullptr) {
+        cudaFree(tap_local_);
+        tap_local_ = nullptr;
+    }
     tap_gather_ = nullptr;
     tap_gather_dev_ = -1;
     tap_cap_base_ = nullptr;
     tap_cap_stride_ = 0;
+    tap_owned_.clear();
     tap_layers_.clear();
     on_taps = nullptr;
 }
@@ -1610,17 +1643,6 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         err = "prefill: the stage's layer range is wrong";
         return false;
     }
-#if defined(SAGUARO_HAVE_DFLASH2)
-    // PLAN-bl36: the tap staging of a stage that asked for taps (set_taps_mix / set_taps) is allocated here, so a
-    // layer split's gather target (the drafter's stage's tap_dev(), handed to the other stages by set_taps_gather)
-    // is a valid pointer from the first chunk on.
-    if (tap_alloc_ && !tap_layers_.empty() && tap_dev_ == nullptr &&
-        cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
-        (void) cudaGetLastError();
-        err = "prefill: the DFlash2 tap staging does not fit in VRAM";
-        return false;
-    }
-#endif
     // the CPU share's staged-chunk limit, before the ring is sized below (a caller that sizes loans first armed it)
     arm_cpu_share(cpu_pool_ != nullptr);
     for (int b = 0; next_ != nullptr && b < 2; ++b) {
@@ -3444,26 +3466,38 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
 #if defined(SAGUARO_HAVE_DFLASH2)
     std::vector<int> tap_slot, tap_mslot;
     int tap_fslot = -1;
-    // PLAN-bl36: on a layer split every stage captures the taps whose producing layer it owns (tap_split.hpp)
-    // into its own full staging and copies them into the gatherer's staging (the last stage's tap_dev_, on the
-    // drafter's card) before handing the chunk on - peer to peer where the cards reach each other (the hand-off's
-    // rule); without peer access there is no tap copy and the engine refuses DMTP on such a split at setup.  One
-    // card (or a stage owning every layer) keeps the whole set and fires on_taps from it.
+    // PLAN-bl36: on a layer split every stage captures the taps whose producing layer it owns (tap_split.hpp).
+    // The gatherer (the last stage, on_taps' stage) or one card carries the full staging tap_dev_ and captures at
+    // the global slots; a stage owning some but not all captures into its own slice tap_local_ at local slots and
+    // copies them into the gatherer's staging before handing the chunk on - peer to peer where the cards reach
+    // each other (the hand-off's rule); without peer access there is no tap copy and the engine refuses DMTP on
+    // such a split at setup.  A stage owning no tap captures nothing.
     std::vector<strata::prefill::TapRow> tap_owned;
+    tap_owned_.clear();
     if (!tap_layers_.empty()) {
         const int64_t n_layers = g.n_layers;
         const int64_t lb = stage_lb_, le = stage_le_ < 0 ? n_layers : stage_le_;
         tap_owned = strata::prefill::tap_rows_for_stage(tap_layers_, n_layers, lb, le, tap_mix_);
+        for (const strata::prefill::TapRow& tr : tap_owned) tap_owned_.push_back(tr.slot);
         const bool whole = !tap_owned.empty() && tap_owned.size() == tap_layers_.size();
-        const bool gatherer = on_taps != nullptr;   // set_taps_gather's target (one card: the only stage with on_taps)
-        if (tap_dev_ == nullptr &&
-            cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
-            (void) cudaGetLastError();
-            tap_dev_ = nullptr;
-            err = "prefill: the DFlash2 tap staging does not fit in VRAM";
-            return false;
-        }
-        if (!whole && !gatherer) {
+        const bool gatherer = on_taps != nullptr;
+        const bool full = whole || gatherer;
+        if (full) {
+            if (tap_dev_ == nullptr &&
+                cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tap_dev_ = nullptr;
+                err = "prefill: the DFlash2 tap staging does not fit in VRAM";
+                return false;
+            }
+        } else if (!tap_owned.empty()) {
+            if (tap_local_ == nullptr &&
+                cudaMalloc((void**) &tap_local_, (size_t) tap_cap_ * tap_owned.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tap_local_ = nullptr;
+                err = "prefill: the layer split's tap slice does not fit in VRAM";
+                return false;
+            }
             if (tap_gather_ == nullptr) {
                 err = "prefill: the layer split's taps have no gather target (set_taps_gather on the drafter's stage)";
                 return false;
@@ -3479,19 +3513,21 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) tap_p2p_ = false;
             }
         }
-        // the capture's write target and row stride: the full staging at the global slot (every stage carries it)
-        tap_cap_base_ = tap_dev_;
-        tap_cap_stride_ = (int64_t) tap_layers_.size() * N;
+        // the capture's write target and row stride: the full staging at the global slot, a split stage's own
+        // slice at the local slot (tap_owned's order - the gather copies read it back)
+        tap_cap_base_ = full ? tap_dev_ : tap_local_;
+        tap_cap_stride_ = (int64_t) (full ? tap_layers_.size() : tap_owned.size()) * N;
         tap_slot.assign((size_t) g.n_layers, -1);
         if (!tap_mix_) {
-            for (const strata::prefill::TapRow& tr : tap_owned)
-                tap_slot[(size_t) tap_layers_[tr.slot]] = tr.slot;
+            for (size_t i = 0; i < tap_owned.size(); ++i)
+                tap_slot[(size_t) tap_layers_[tap_owned[i].slot]] = full ? tap_owned[i].slot : (int) i;
         } else {   // DMTP: layer L's tap is layer L + 1's attention mix, the last layer's the final mixer
             tap_mslot.assign((size_t) g.n_layers + 1, -1);
-            for (const strata::prefill::TapRow& tr : tap_owned) {
-                const int L = tap_layers_[tr.slot];
-                if (L == n_layers - 1) tap_fslot = tr.slot;
-                else tap_mslot[(size_t) tr.layer] = tr.slot;
+            for (size_t i = 0; i < tap_owned.size(); ++i) {
+                const int L = tap_layers_[tap_owned[i].slot];
+                const int sl = full ? tap_owned[i].slot : (int) i;
+                if (L == n_layers - 1) tap_fslot = sl;
+                else tap_mslot[(size_t) tap_owned[i].layer] = sl;
             }
             const size_t fin = (size_t) strata::kernels::kFusedGrMaxT * ((size_t) g.hc_lr + (size_t) g.hc + (size_t) g.hc * (size_t) g.n_embd);
             if (tap_fslot >= 0 && tap_fin_ == nullptr && cudaMalloc((void**) &tap_fin_, fin * 4) != cudaSuccess) {
@@ -5980,7 +6016,7 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                             a.w_inject = nullptr;
                             if (q8) { a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8; a.up_type = hu->hc_q8_type; }
                             a.eps = EPS; a.lo = f_lo + (size_t) t * g.hc_lr; a.rs = f_rs + (size_t) t * HC;
-                            a.mixed = tap_cap_base_ + ((size_t) (r0 + t) * (size_t) tap_layers_.size() + (size_t) tap_fslot) * N;
+                            a.mixed = tap_cap_base_ + (size_t) (r0 + t) * (size_t) tap_cap_stride_ + (size_t) tap_fslot * N;
                         }
                         strata::kernels::fused_gr_read_multi(fa, nr, f_xn, m.cs);
                     }
@@ -6080,10 +6116,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
         // earlier stage's copy has landed by the time the last stage reads its chunk - the gatherer needs no wait
         // of its own.
         if (next_ != nullptr && tap_rows > 0 && !tap_owned.empty() && tap_p2p_ && tap_gather_ != nullptr) {
-            for (const strata::prefill::TapRow& tr : tap_owned) {
-                // one row-strided copy per owned tap into the gatherer's [rows][n_taps][n_embd] staging
-                strata::kernels::dm_tap_rows(tap_dev_ + (size_t) tr.slot * N, (int64_t) tap_layers_.size() * N,
-                                             const_cast<float*>(tap_gather_) + (size_t) tr.slot * N,
+            for (size_t i = 0; i < tap_owned.size(); ++i) {
+                // this stage's slice (tap_cap_base_, local slot i, tap_cap_stride_ apart) into the gatherer's
+                // [rows][n_taps][n_embd] staging at the tap's global slot - one row-strided copy per owned tap
+                strata::kernels::dm_tap_rows(tap_cap_base_ + (size_t) i * N, tap_cap_stride_,
+                                             const_cast<float*>(tap_gather_) + (size_t) tap_owned[i].slot * N,
                                              (int64_t) tap_layers_.size() * N, N, (int) tap_rows, m.cs);
             }
         }

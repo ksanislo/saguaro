@@ -3875,11 +3875,13 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
-    // --draft dmtp where it cannot run (several conversations, a split, pipelined windows): the MTP drafts with its own
-    // window (--spec 3, the setup's), not DMTP's 8 - an MTP chain of 7 accepts little past its third draft
-    if (o.draft == "dmtp" && (o.batch > 0 || o.pipeline_windows > 0 || multi_gpu)) {
-        std::fprintf(stderr, "saguaro generate: --draft dmtp is for one card and one conversation at a time (not --batch, "
-                             "--pipeline-windows or a layer split): the MTP drafts instead, --spec %d -> %d\n", o.spec, std::min(o.spec, 3));
+    // --draft dmtp where it cannot run (several conversations, pipelined windows): the MTP drafts with its own
+    // window (--spec 3, the setup's), not DMTP's 8 - an MTP chain of 7 accepts little past its third draft.
+    // A layer split runs DMTP since bl36 (the taps are gathered to the drafter's card, the last stage's - it
+    // holds the head, as the MTP does; mtp_first's first-card drafter is not supported on a split)
+    if (o.draft == "dmtp" && (o.batch > 0 || o.pipeline_windows > 0)) {
+        std::fprintf(stderr, "saguaro generate: --draft dmtp is for one conversation at a time (not --batch or "
+                             "--pipeline-windows): the MTP drafts instead, --spec %d -> %d\n", o.spec, std::min(o.spec, 3));
         o.draft = "mtp";
         o.spec = std::min(o.spec, 3);
     }
@@ -6513,11 +6515,14 @@ int main(int argc, char** argv) {
         if (o.draft == "dmtp") {
             const char* why = o.mtp.empty() ? "it needs --mtp (it continues the MTP's first draft) and --spec 2 or more"
                               : !native_pack ? "it needs a native pack"
-                              : multi_gpu || o.batch > 0 || o.pipeline_windows > 0 ? "it is for one card and one conversation at a time (not --batch, --pipeline-windows or a layer split) in this build"
+                              : o.batch > 0 || o.pipeline_windows > 0 ? "it is for one conversation at a time (not --batch or --pipeline-windows) in this build"
                               : o.draft_model.empty() ? "it needs --draft-model DIR (the DMTP checkpoint's folder)" : nullptr;
             if (why == nullptr) {
                 const char* fw = std::getenv("SAGUARO_DMTP_FULL_WINDOW");   // the full-attention layer's window (default the sliding layers')
-                if (dm.load(o.draft_model, 0, fw != nullptr ? std::atoi(fw) : 2048, err)) use_dm = true;
+                // PLAN-bl36: on a layer split the drafter lives on the last stage's card (it holds the head, as
+                // the MTP does, and the tap gather staging is allocated there); one card keeps CUDA0
+                const int dm_dev = multi_gpu && last_st ? last_st->dev : 0;
+                if (dm.load(o.draft_model, dm_dev, fw != nullptr ? std::atoi(fw) : 2048, err)) use_dm = true;
                 else std::fprintf(stderr, "saguaro generate: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
             } else {
                 std::fprintf(stderr, "saguaro generate: --draft dmtp is off: %s; the MTP drafts instead\n", why);
@@ -10893,15 +10898,48 @@ int main(int argc, char** argv) {
             }
             if (dm_split) {
                 const int64_t nt = (int64_t) dm.tap_layers().size();
-                if (cudaMalloc((void**) &dm_tap_gather, (size_t) ver_t * (size_t) nt * (size_t) g.n_embd * 4) != cudaSuccess) {
-                    (void) cudaGetLastError();
-                    std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: the tap gather staging does not fit\n");
-                    return 1;
+                {
+                    const strata::core::OnDevice on(stages.back()->dev);   // the gather staging lives on the drafter's card
+                    if (cudaMalloc((void**) &dm_tap_gather, (size_t) ver_t * (size_t) nt * (size_t) g.n_embd * 4) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: the tap gather staging does not fit\n");
+                        return 1;
+                    }
                 }
                 for (int st = 0; st < n_stages; ++st) {
                     stage_ver(st).set_taps_mix(dm.tap_layers());
                     stage_ver(st).set_taps_gather(dm_tap_gather, stages.back()->dev, st);
                     if (st == n_stages - 1) stage_ver(st).set_taps_gather_self();   // the gatherer reads the staging through tap_dev()
+                }
+                // PLAN-bl36: the prompt path's taps.  The gatherer (the last stage, the drafter's card) carries
+                // the full staging and fires on_taps; its staging must exist before the first chunk, so it is
+                // allocated here.  Every other stage captures the taps its layers produce into its own slice and
+                // copies them into the gatherer's staging (set_taps_gather).  The per-request set_taps_mix only
+                // moves the window's first position.
+                const int64_t tap_cap0 = std::min<int64_t>(dm.window_rows(), 4096);
+                {
+                    strata::prefill::Prefill& gp = stages.back()->sp;
+                    gp.set_taps_mix(dm.tap_layers(), 0, tap_cap0);
+                    gp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                        return dm.context(taps, rows, pos0, e);
+                    };
+                    const strata::core::OnDevice on(stages.back()->dev);
+                    std::string pf_err;
+                    if (!gp.alloc_tap_staging(g.n_layers, g.n_embd, pf_err)) {
+                        std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: %s\n", pf_err.c_str());
+                        return 1;
+                    }
+                }
+                for (size_t i = 0; i < stages.size(); ++i) {   // stage 0 (sp) and stages 1 .. n-2: the sources
+                    strata::prefill::Prefill& pfp = (i == 0) ? sp : stages[i - 1]->sp;
+                    pfp.set_taps_mix(dm.tap_layers(), 0, tap_cap0);
+                    pfp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
+                    const strata::core::OnDevice on(i == 0 ? stage_dev(0) : stages[i - 1]->dev);
+                    std::string pf_err;
+                    if (!pfp.alloc_tap_staging(g.n_layers, g.n_embd, pf_err)) {
+                        std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: %s\n", pf_err.c_str());
+                        return 1;
+                    }
                 }
             }
 #endif
@@ -23716,25 +23754,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                 dm.reset();
                 const int64_t w = dm.window_rows();
                 const int64_t tap_first = std::max<int64_t>(0, n - 1 - w), tap_cap = std::min<int64_t>(w, 4096);
-                sp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
-                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return dm.context(taps, rows, pos0, e); };
-                if (multi_gpu) {   // PLAN-bl36: every stage captures the taps its layers produce into its own
-                                    // staging; the last stage's (the drafter's card) gathers them and fires on_taps
+                auto ctx = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool {
+                    return dm.context(taps, rows, pos0, e);
+                };
+                if (multi_gpu && !stages.empty() && stages.back()->sp.tap_dev() != nullptr) {
+                    // PLAN-bl36: the setup wired the split's taps (every stage captures the taps its layers
+                    // produce into its own slice; the last stage's - the drafter's card - gathers them and fires
+                    // on_taps).  This read only moves the window's first position.
+                    sp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
+                    sp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
                     for (size_t i = 0; i < stages.size(); ++i) {
                         strata::prefill::Prefill& ssp = stages[i]->sp;
                         ssp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
-                        ssp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
+                        if (i + 1 < stages.size()) ssp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
                     }
-                    // the prompt path's tap copies ride the peer link too (the hand-off's rule); where a stage
-                    // cannot reach the drafter's card the read ends with the reason (the verify path refused the
-                    // same split at setup, so this only fires when the two probes disagree)
-                    for (size_t i = 0; i + 1 < stages.size(); ++i) {
-                        int can = 0;
-                        if (cudaDeviceCanAccessPeer(&can, stages[i]->dev, stages.back()->dev) != cudaSuccess || can == 0) {
-                            e = "the layer split's DMTP taps need peer access to the drafter's card";
-                            return false;
-                        }
-                    }
+                    stages.back()->sp.on_taps = ctx;
+                } else {
+                    sp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
+                    sp.on_taps = ctx;
                 }
             }
 #endif

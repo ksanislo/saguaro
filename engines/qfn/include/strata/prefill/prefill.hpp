@@ -343,7 +343,7 @@ public:
     /// mean of the hc streams) for the prompt rows at positions >= `first_pos`, at most `cap_rows` rows per chunk (a staging buffer of
     /// cap_rows x layers x n_embd floats is allocated at the first chunk).  After each chunk that has such rows, on_taps(taps
     /// [rows][layers][n_embd] device, rows, first position, err) runs with the stream synchronized.  clear_taps frees the staging.
-    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; tap_alloc_ = !layers.empty(); }
+    void set_taps(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { tap_layers_ = layers; tap_first_ = first_pos; tap_cap_ = cap_rows; }
     /// DMTP: the same staging with SGLang's "post_next_hc_mix" taps - for a layer L below the last the attention mix of layer L + 1, for
     /// the last layer the final mixer's output (the head's input).
     void set_taps_mix(const std::vector<int>& layers, int64_t first_pos, int64_t cap_rows) { set_taps(layers, first_pos, cap_rows); tap_mix_ = true; }
@@ -361,6 +361,10 @@ public:
     /// The stage's tap staging (null until allocated: by `init` when taps were asked for).  A layer split's
     /// gatherer hands this to the other stages' set_taps_gather.
     const float* tap_dev() const { return tap_dev_; }
+    /// PLAN-bl36: allocate the tap staging now (init allocates it when set_taps asked for taps before init; a
+    /// layer split's gather target must exist before the other stages' first chunk hands taps to it).  A no-op
+    /// when no taps were asked for or the staging stands.  Run with this stage's device current.
+    bool alloc_tap_staging(int64_t n_layers, int64_t n_embd, std::string& err);
     void clear_taps();
     std::function<bool(const float* taps, int64_t rows, int64_t pos0, std::string& err)> on_taps;
 
@@ -509,17 +513,20 @@ private:
     float* tap_dev_ = nullptr;
     bool tap_mix_ = false;
     float* tap_fin_ = nullptr;     ///< set_taps_mix: the final mixer's scratch (8 rows: lo, rs, xn)
-    // PLAN-bl36 (the layer split's taps): every stage carries the full staging (tap_dev_, allocated by init when
-    // set_taps_mix asked for taps - tap_alloc_) and captures its owned taps at their global slots (tap_cap_base_ /
-    // tap_cap_stride_); a stage that does not gather copies them into the gatherer's staging (tap_gather_, on
+    // PLAN-bl36 (the layer split's taps): a stage that owns every tap (one card, or the gatherer - the last
+    // stage, on_taps' stage) carries the full staging tap_dev_ ([cap_rows][n_taps][n_embd]) and captures its taps
+    // at their global slots; a stage that owns some but not all captures them into its own slice tap_local_
+    // ([cap_rows][owned][n_embd]) at local slots and copies them into the gatherer's staging (tap_gather_, on
     // tap_gather_dev_) peer to peer after every chunk - without peer access there is no tap copy (the engine
-    // refuses DMTP on such a split at setup).
-    bool tap_alloc_ = false;             ///< set_taps_mix / set_taps: init allocates the full staging
+    // refuses DMTP on such a split at setup).  tap_cap_base_ / tap_cap_stride_ are the capture's write target and
+    // row stride (the full staging or the own slice); tap_owned_ the taps it captures (global slots, owned order).
     const float* tap_gather_ = nullptr;  ///< set_taps_gather: the gatherer's staging
     int tap_gather_dev_ = -1;
     bool tap_p2p_ = true;
+    float* tap_local_ = nullptr;         ///< a capturing-but-not-gathering stage's own slice
     float* tap_cap_base_ = nullptr;
     int64_t tap_cap_stride_ = 0;
+    std::vector<int> tap_owned_;         ///< the taps this stage captures (global slots, owned order)
     Prefill* next_ = nullptr;
     int hand_node_ = -1;
     Prefill* helper_ = nullptr;         ///< set_stage_helper

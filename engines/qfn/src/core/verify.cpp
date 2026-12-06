@@ -891,11 +891,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const std::vector<strata::prefill::TapRow> owned =
             strata::prefill::tap_rows_for_stage(tap_layers_, g.n_layers, lb_, le_, tap_mix_);
         const bool whole = !owned.empty() && owned.size() == tap_layers_.size();
-        const size_t nt = whole ? tap_layers_.size() : owned.size();
+        // PLAN-bl36: the research dump stays one card's experiment (the full-range stage only, as before); a
+        // split stage that owns no tap captures nothing (no staging, no copies) and stays off.
+        const bool dump_ok = tap_path == nullptr || (lb_ == 0 && (le_ < 0 || le_ == g.n_layers));
         tap_slot_.assign((size_t) g.n_layers, -1);
         tap_mslot_.assign((size_t) g.n_layers + 1, -1);
         tap_final_ = -1;
         tap_owned_.clear();
+        if (dump_ok && !owned.empty()) {
         for (size_t i = 0; i < owned.size(); ++i) {
             const int l = tap_layers_[owned[i].slot];
             tap_owned_.push_back(owned[i].slot);
@@ -903,7 +906,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             else if (l == g.n_layers - 1) tap_final_ = (int) i;
             else tap_mslot_[(size_t) l + 1] = (int) i;
         }
-        if (nt == 0 || cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
+        const size_t nt = whole ? tap_layers_.size() : owned.size();
+        if (cudaMalloc((void**) &tap_dev_, (size_t) T * nt * N * 4) != cudaSuccess ||
             (tap_path != nullptr && (cudaMalloc((void**) &tap_scratch_, (size_t) HC * N * 4) != cudaSuccess ||
                                      !mapped((size_t) T * nt * N * 4, (void**) &h_tap_, (void**) &m_tap_)))) {
             err = "verify: the DFlash2 tap buffers could not be allocated";
@@ -917,15 +921,19 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             return false;
         }
         if (!whole && tap_gather_ != nullptr) {
-            int can = 0;   // the hand-off's rule: peer to peer into the gatherer's VRAM where the cards reach each other
-            if (cudaDeviceCanAccessPeer(&can, device_, tap_gather_dev_) != cudaSuccess || can == 0) {
-                (void) cudaGetLastError();
-                tap_p2p_ = false;
+            if (device_ == tap_gather_dev_) {
+                tap_p2p_ = true;   // the gatherer's own stage: its copy is local, no peer access to enable
             } else {
-                const OnDevice on(device_);
-                const cudaError_t e = cudaDeviceEnablePeerAccess(tap_gather_dev_, 0);
-                (void) cudaGetLastError();
-                if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) tap_p2p_ = false;
+                int can = 0;   // the hand-off's rule: peer to peer into the gatherer's VRAM where the cards reach each other
+                if (cudaDeviceCanAccessPeer(&can, device_, tap_gather_dev_) != cudaSuccess || can == 0) {
+                    (void) cudaGetLastError();
+                    tap_p2p_ = false;
+                } else {
+                    const OnDevice on(device_);
+                    const cudaError_t e = cudaDeviceEnablePeerAccess(tap_gather_dev_, 0);
+                    (void) cudaGetLastError();
+                    if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) tap_p2p_ = false;
+                }
             }
         }
         if (tap_path != nullptr) {
@@ -937,6 +945,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             std::fprintf(stderr, "saguaro: SAGUARO_TAP_FILE %s: %zu taps of %lld floats per row\n", tap_path, nt, (long long) N);
         }
         tap_on_ = true;
+        }
     }
     if (bal_ != nullptr) {   // set_pcie_balance: four stamp words per (layer, group)
         if (!mapped((size_t) g.n_layers * 2 * 4 * 8, (void**) &h_bal_, (void**) &m_bal_)) {
@@ -2544,6 +2553,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // #879: whether each row's logits are all finite, beside the pick (read after the window's own sync)
         if (nan_guard_on()) strata::kernels::logits_nonfinite_rows(head_logits_, T, (int) n_vocab_, m_nf_, cs);
     }
+#if defined(SAGUARO_HAVE_DFLASH2)
+        // PLAN-bl36: the gatherer's own tap rows go into the gather staging too - a local copy, captured here so
+        // it follows this stage's captures (the final mixer's above); the split's synchronous commit orders the
+        // whole graph before the drafter's round reads the staging.
+        if (tap_on_ && !batch_rec_ && !tap_whole_ && tap_gather_self_ && tap_p2p_ && tap_gather_ != nullptr) {
+            for (size_t i = 0; i < tap_owned_.size(); ++i) {
+                strata::kernels::dm_tap_rows(tap_dev_ + (size_t) i * N, tap_stride_,
+                                             const_cast<float*>(tap_gather_) + (size_t) tap_owned_[i] * N,
+                                             tap_gather_stride_, N, T, cs);
+            }
+        }
+#endif
     stamp(g.n_layers, 1, 0);
     if (tap_on_ && !batch_rec_ && tap_file_ != nullptr) copy_from_mapped(m_tap_, tap_dev_, (int64_t) T * (int64_t) tap_layers_.size() * N, cs);
     return true;
