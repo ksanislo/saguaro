@@ -385,7 +385,7 @@ class Ladder(unittest.TestCase):
 
 
 class MacParallel(unittest.TestCase):
-    """Answers at once on a Mac (mac-batch2): asked 1-3, default 1 or the earlier config's value; above 3 refused."""
+    """Answers at once on a Mac (mac-batch2): asked 1-3, default 2 or the earlier config's value; above 3 refused."""
     def run_(self, par, old, answer=None):
         a = SimpleNamespace(parallel=par, yes=True)
         asked = []
@@ -396,15 +396,15 @@ class MacParallel(unittest.TestCase):
                 contextlib.redirect_stdout(io.StringIO()):
             return maya.parallel_qwen4_mac(a, old), asked
 
-    def test_default_one(self):
+    def test_default_two(self):
         n, asked = self.run_(None, {})
-        self.assertEqual(n, 1)
+        self.assertEqual(n, 2)
         self.assertEqual(asked[0][1], ["1", "2", "3"])
-        self.assertEqual(asked[0][2], "1")
+        self.assertEqual(asked[0][2], "2")
 
     def test_keeps_earlier_value(self):
-        self.assertEqual(self.run_(None, {"parallel": 2})[0], 2)
-        self.assertEqual(self.run_(None, {"parallel": 6})[1][0][2], "1")   # (out of the Mac's range: not offered)
+        self.assertEqual(self.run_(None, {"parallel": 1})[0], 1)          # (a chosen 1 is kept)
+        self.assertEqual(self.run_(None, {"parallel": 6})[1][0][2], "2")   # (out of the Mac's range: the default)
 
     def test_flag_not_asked(self):
         n, asked = self.run_(3, {})

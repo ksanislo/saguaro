@@ -11137,11 +11137,11 @@ QWEN4_METAL_PARALLEL_MAX = 3   # (the Mac engine's batch slots: batch_gate.hpp's
 
 
 def parallel_qwen4_mac(a, old: dict) -> int:
-    """Answers at once for Qwen4 on a Mac: --parallel N, else asked (an earlier config's value the default, else 1)."""
+    """Answers at once for Qwen4 on a Mac: --parallel N, else asked (an earlier config's value the default, else 2)."""
     par = getattr(a, "parallel", None)
     if par is None:
         was = old.get("parallel")
-        dflt = was if isinstance(was, int) and not isinstance(was, bool) and 1 <= was <= QWEN4_METAL_PARALLEL_MAX else 1
+        dflt = was if isinstance(was, int) and not isinstance(was, bool) and 1 <= was <= QWEN4_METAL_PARALLEL_MAX else 2
         par = int(ask(f"Answers at once (1-{QWEN4_METAL_PARALLEL_MAX})? ",
                       [str(i) for i in range(1, QWEN4_METAL_PARALLEL_MAX + 1)], str(dflt), a.yes))
         a.parallel = par
@@ -11212,7 +11212,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     if pics:   # (Metal has no VLEND lend: the reader stays resident in the unified memory)
         mmproj, vexe = qwen4_mac_pictures(a, pc, meta, llama, d, m)
     # answers at once: up to QWEN4_METAL_PARALLEL_MAX conversations in the engine's batch windows (--batch N, MTP only
-    # while one runs); 1 unless asked (M2 Max 32 GB, UD-IQ3_XXS, two at once: 64.5 tok/s together resident, 46.7 streamed)
+    # while one runs); 2 unless asked (M2 Max 32 GB, UD-IQ3_XXS, two at once: 64.5 tok/s together resident, 46.7 streamed)
     par = parallel_qwen4_mac(a, old)
     step(9, "the configuration and the start script")
     port = a.port or 8080
@@ -11253,8 +11253,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
            "tokenizer": str(pack / "tokenizer"), "model_name": f"{e['name']}-{e['quants'][q]['type']}",
            "arch": "qwen4exp", "backend": "metal", "gpu": [0], "sampling": sampling, "reasoning_effort": effort,
            "port": port}
-    if par > 1:
-        cfg["parallel"] = par
+    cfg["parallel"] = par   # (1 written too: a later setup keeps a chosen 1)
     for k in ("host", "api_key", "cors_origins", "mcp_servers"):
         if old.get(k) is not None:
             cfg[k] = old[k]
