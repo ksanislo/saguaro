@@ -102,6 +102,9 @@ public:
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
     void free(Buffer& b);
+    // a no-copy buffer re-made over the first `bytes` of the same memory (the streamed arena giving way to a K/V and
+    // growing back); the caller maps or unmaps the pages past the old end, and no command buffer may still use it
+    void rewrap(Buffer& b, size_t bytes);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
     // times over; commits and waits.  Returns the GPU time (GPUEndTime - GPUStartTime) in seconds.

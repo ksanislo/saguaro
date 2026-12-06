@@ -274,6 +274,13 @@ void Context::free(Buffer& b) {
     b = Buffer{};
 }
 
+void Context::rewrap(Buffer& b, size_t bytes) {
+    void* p = b.ptr;
+    allocated_ -= b.bytes;
+    free(b);
+    b = wrap(p, bytes);
+}
+
 static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
     require_fit(d, "dispatch");
     [enc setComputePipelineState:P(d.p)];

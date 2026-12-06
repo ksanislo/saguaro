@@ -69,6 +69,12 @@ public:
     // slots while a prompt runs and gives them back after
     uint8_t* region(uint64_t bytes);
     void hold_region(bool hold);
+    // A growing K/V on a Mac short of RAM (Ken 12-05, F1 option c): give_way retires up to `bytes` of slots from the
+    // chunks' ends (each class keeps min_slots beside the prompt's region) until `bytes` of them were in RAM, and unmaps
+    // them (returns those RAM bytes); grow_back revives them while room(bytes) allows.  Only between windows.
+    uint64_t give_way(uint64_t bytes, int* experts);
+    uint64_t grow_back(const std::function<bool(uint64_t)>& room, int* experts);
+    uint64_t given_bytes() const { return given_; }
     void report(FILE* f) const;
     void reset_stats();
     // the decode windows' routing ranked into a profile at SAGUARO_METAL_EXPERT_PROFILE_SAVE (every
@@ -77,6 +83,15 @@ public:
 
 private:
     uint64_t shrink_to_ = 0;
+    mtl::Context* cx_ = nullptr;
+    int min_slots_ = 0;
+    bool wired_ = false;
+    std::vector<uint64_t> full_;     // each chunk's size before any give-way
+    std::vector<uint8_t> gave_;      // the slots give_way retired (grow_back revives only these)
+    uint64_t given_ = 0;
+    int chunk_of(int s) const { return (int) (code_[(size_t) s] >> 28); }
+    uint64_t slot_bytes(int s) const;
+    void drain_locked(std::unique_lock<std::mutex>& g);
     struct Lay { uint64_t g, gs, u, us, d, ds; int cls; };
     struct Slot { int16_t layer = -1; int16_t e = -1; int prev = -1, next = -1; bool pre = false; int left = 0; uint64_t pin = 0; std::atomic<int> state{0}; };  // 0 idle, 1 queued, 2 reading
     struct Cls { uint64_t pages = 0; int n = 0; int base = 0; int head = -1, tail = -1; };  // slot range [base, base+n)

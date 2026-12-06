@@ -174,6 +174,7 @@ public:
     // the elastic K/V (QFN's kvg_ensure / kvg_trim): how far a request may grow it now; a much shorter one gives the
     // rest back at its first window - Qwen4-35B-A3B to 1M on a 32 GB Mac
     bool kv_room(int64_t want, int64_t* room, std::string& why);
+    ArenaMem kv_mem() const;
     void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
@@ -2921,13 +2922,37 @@ void Window::kv_resize(int64_t cap) {
 }
 
 void Window::kv_fit(int64_t cells, bool trim) {
+    bool shrank = false;
     if (trim && kv_shrink_to_ >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
         const int64_t to = std::min<int64_t>(max_cells_, (std::max(kv_shrink_to_, cells) + kKvStep - 1) / kKvStep * kKvStep);
         kv_shrink_to_ = -1;
-        if (to < cap_cells_) kv_resize(std::max<int64_t>(to, std::min<int64_t>(max_cells_, kKvFirst)));
+        if (to < cap_cells_) {
+            kv_resize(std::max<int64_t>(to, std::min<int64_t>(max_cells_, kKvFirst)));
+            shrank = true;
+        }
     }
     if (cells > cap_cells_) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
     kv_used_ = std::max(kv_used_, cells);
+    if (shrank && stream_ && st_->given_bytes() > 0) {   // what the arena gave a longer K/V, back while macOS has it
+        const ArenaMem am = kv_mem();
+        int n = 0;
+        const uint64_t back = st_->grow_back([&](uint64_t b) { return arena_grow(am, mac_avail_now(), (double) b); }, &n);
+        if (back > 0)
+            std::fprintf(stderr, "strata metal stream: the expert arena grew back %.2f GB (%d slots) after the K/V shrank to %lld "
+                                 "cells; the arena is %.2f GB now%s\n", back / 1e9, n, (long long) cap_cells_,
+                         st_->arena_used_bytes() / 1e9, st_->given_bytes() ? " (the rest when macOS has the memory)" : "");
+    }
+}
+
+// kv_room's and the arena's give-way rule: the RAM, SAGUARO_METAL_KEEP_FREE_GB (arena_budget.h: arena_keep)
+ArenaMem Window::kv_mem() const {
+    uint64_t phys = 0;
+    size_t len = sizeof phys;
+    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    ArenaMem am;
+    am.phys = (double) phys;
+    if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
+    return am;
 }
 
 bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
@@ -2938,21 +2963,65 @@ bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
     kv_shrink_to_ = cap_cells_ > want + 2 * kKvStep && cap_cells_ > kKvFirst ? want : -1;
     if (want <= cap_cells_) { *room = want; return true; }
     // the memory the K/V may still take: what macOS gives now less what it keeps (arena_budget.h's rule)
-    uint64_t phys = 0;
-    size_t len = sizeof phys;
-    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
-    ArenaMem am;
-    am.phys = (double) phys;
-    if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
-    const double keep = arena_keep(am) + arena_ple_reserve(am), avail = mac_avail_now();
-    const double spare = std::max(0.0, avail - keep);
+    const ArenaMem am = kv_mem();
+    const double keep = arena_keep(am) + arena_ple_reserve(am);
+    double avail = mac_avail_now(), spare = std::max(0.0, avail - keep);
+    if (cap_cells_ + (int64_t) (spare / per) < want) {   // the pooled park blocks first: freed RAM nobody counts
+        const size_t t = strata::core::parked_block_pool_trim(0);
+        if (t > 0) {
+            avail = mac_avail_now();
+            spare = std::max(0.0, avail - keep);
+            std::fprintf(stderr, "strata metal: %.2f GB of pooled park blocks given back for the K/V\n", t / gb);
+        }
+    }
     *room = std::min<int64_t>(cap, cap_cells_ + (int64_t) (spare / per));
+    bool least = false;
+    if (*room < want && stream_) {   // Ken 12-05 (F1 option c): the expert arena gives way, macOS's keep stays whole
+        const int64_t target = std::min<int64_t>(max_cells_, (want + kKvStep - 1) / kKvStep * kKvStep);
+        uint64_t gave = 0;
+        int n = 0;
+        // in rounds, measured again after each: arena pages macOS had already swapped out free swap, not RAM
+        bool held = false;   // giving freed no RAM: what macOS lacks is held elsewhere (a park, other programs' swap)
+        for (int round = 0; round < 8 && *room < want && !least && !held; ++round) {
+            const double need = (double) (target - cap_cells_) * per - (avail - keep) + 64.0 * (1 << 20);
+            int k = 0;
+            const double before = avail;
+            // the first round 1 GB: does unmapping the arena free RAM now, or only swap macOS had moved it to
+            const double ask = round == 0 ? std::min(need, 1e9) : need;
+            const uint64_t g = st_->give_way((uint64_t) std::max(0.0, ask), &k);
+            least = (double) g < ask;
+            gave += g;
+            n += k;
+            // macOS counts unmapped pages as free about a second later (measured on the M2 Max): wait up to 2 s
+            avail = mac_avail_now();
+            for (int w = 0; w < 20 && g > 0 && avail - before < 0.5 * (double) g; ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                avail = mac_avail_now();
+            }
+            held = g > 0 && avail - before < 0.5 * (double) g;
+            spare = std::max(0.0, avail - keep);
+            *room = std::min<int64_t>(cap, cap_cells_ + (int64_t) (spare / per));
+        }
+        if (gave > 0 && *room >= want)
+            std::fprintf(stderr, "strata metal stream: the expert arena gave way: %.2f GB of RAM (%d slots) to the K/V of a %lld-token "
+                                 "conversation; the arena is %.2f GB now (decode reads more experts from the SSD)\n",
+                         gave / gb, n, (long long) want, st_->arena_used_bytes() / gb);
+        else if (gave > 0) {   // not enough even so: the arena takes all of it back rather than stay small for nothing
+            int b = 0;
+            st_->grow_back([](uint64_t) { return true; }, &b);
+            std::fprintf(stderr, "strata metal stream: the expert arena gave %.2f GB and it was not enough for a %lld-token "
+                                 "conversation%s: taken back (the arena is %.2f GB)\n",
+                         gave / gb, (long long) want, held ? " (macOS's free memory did not rise: it is held elsewhere)" : "",
+                         st_->arena_used_bytes() / gb);
+            least = least && !held;
+        }
+    }
     if (*room < want) {
         char b[512];
-        std::snprintf(b, sizeof b, "this conversation needs %lld tokens of context: its K/V would take %.1f GB more, and this Mac "
-                                   "has room for %lld tokens now (%.1f GB available, %.1f GB kept for macOS)%s",
+        std::snprintf(b, sizeof b, "this conversation needs %lld tokens of context (%.1f GB more K/V); this Mac has room for %lld "
+                                   "tokens now: %.1f GB available beside the %.1f GB kept for macOS%s (the engine holds %.1f GB)",
                       (long long) want, (double) (want - cap_cells_) * per / gb, (long long) *room, avail / gb, keep / gb,
-                      stream_ ? "; a smaller SAGUARO_METAL_ARENA_GB leaves the K/V more" : "");
+                      least ? ", with the expert arena already at its least" : "", proc_mem().footprint / gb);
         why = b;
     }
     return true;
