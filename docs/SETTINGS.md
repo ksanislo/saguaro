@@ -2534,6 +2534,18 @@ the first 65536 token ids; `--mtp-draft-vocab FILE` names another subset), or `-
 `tools/mtp_from_gguf.py`'s folder. The setup writes it unless `--drafting off`; DFlash2 is refused for Qwen4.
 `--spec` / `--spec-min-p` / `--mtp-max-t` are the Flash-Next section's rows.
 
+**The DMTP block drafter** (`--draft dmtp --draft-model DIR`, with `--mtp`; `./saguaro.sh --setup --draft dmtp`
+writes it): [Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) (Apache-2.0, 0.7 GB: DIR holds
+its `config.json` and `model.safetensors`, downloaded pinned and sha256-checked) continues the MTP block's first draft
+with six more in one pass, a window of 8 (`--spec 8`; `--draft-conf P` ends it where the product of the selector's
+probabilities falls below P). One card, one conversation at a time: with `--batch` (the config's `"parallel"` above 1), a split or `--pipeline-windows` the MTP drafts alone with its own window (`--spec 8` is taken as 3).
+Exact: the verify window decides every token. About 0.7 GB of VRAM before the expert cache is sized.
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SAGUARO_DMTP_FULL_WINDOW` | 2048 | the DMTP drafter's full-attention layer: how many context rows it keeps and reads (the other four layers read 2048 by design). The reference after a 4,932-token code prompt: 4.26 tokens per verify step with the whole context, 4.28 at 2048, 4.29 at 4096 - so no full-context ring per conversation |
+| `SAGUARO_DMTP_TRACE`, `SAGUARO_DMTP_TIMING`, `SAGUARO_DMTP_NOGRAPH`, `SAGUARO_DMTP_SCORE_START` | off | checks: every context push and round to that file for `tools/qwen4_dmtp/dmtp_check.py` (the numpy reference replays them: GPU proposals == reference); a round's GPU time in the CLI's summary; the round without its CUDA graph; the block row the six drafts are read from (1, the checkpoint's `scored_query_slots`) |
+
 **What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
 --spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the pipe: 4 x T4's
 measured value, 500 on any other split with every expert in VRAM - a chunk's fixed expert gather over a token's

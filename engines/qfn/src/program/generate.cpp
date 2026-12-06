@@ -100,6 +100,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/mtp.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
+#include "strata/core/dmtp.hpp"
 #include "strata/core/draft_cap.hpp"
 #endif
 #include "strata/prefill/prefill.hpp"
@@ -1140,6 +1141,8 @@ void usage() {
                  "  --mtp-draft-vocab FILE  opt-in: the draft head's token subset (default <mtp>/draft_vocab.bin)\n"
                  "  --draft mtp|dflash2  the draft source (default mtp); dflash2 needs --draft-model PACK (tools/dflash2_pack.py)\n"
                  "                       and keeps the MTP layer loaded as the fallback (opt-in, Flash-Next, CUDA / HIP)\n"
+                 "  --draft dmtp         Qwen4 build: the DMTP block drafter (--draft-model DIR: Piggy12/Qwen4-35B-A3B-dmtp's config.json +\n"
+                 "                       model.safetensors) continues the MTP's first draft (opt-in, CUDA / HIP)\n"
                  "  --draft-conf P       with --draft dflash2: end the window where the product of the selector's probabilities falls below P (default 0 = --spec-min-p)\n"
                  "  --draft-cap N        the widest verify window with --draft dflash2 (default by card: 5 on Strix Halo / iGPU, --spec as given elsewhere)\n"
                  "  --control-vector-scaled FILE:SCALE[,...]  a control vector GGUF on the residual stream (llama.cpp's\n"
@@ -3349,8 +3352,8 @@ int main(int argc, char** argv) {
         else if (a == "--mtp-draft-vocab") o.mtp_draft_vocab = next("--mtp-draft-vocab");
         else if (a == "--draft") {
             o.draft = next("--draft");
-            if (o.draft != "dflash2" && o.draft != "mtp") {
-                std::fprintf(stderr, "saguaro generate: --draft takes mtp or dflash2\n");
+            if (o.draft != "dflash2" && o.draft != "mtp" && o.draft != "dmtp") {
+                std::fprintf(stderr, "saguaro generate: --draft takes mtp, dflash2 or dmtp\n");
                 std::exit(2);
             }
         }
@@ -3456,6 +3459,10 @@ int main(int argc, char** argv) {
     if (strata::geo::kQwen4 && o.draft == "dflash2") {
         std::fprintf(stderr, "saguaro generate: --draft dflash2 is not available for Qwen4-35B-A3B: "
                              "the MTP drafts\n");
+        o.draft.clear();
+    }
+    if (!strata::geo::kQwen4 && o.draft == "dmtp") {
+        std::fprintf(stderr, "saguaro generate: --draft dmtp is Qwen4-35B-A3B's drafter (the saguaro-qfn-qwen4 build): the MTP drafts\n");
         o.draft.clear();
     }
 #if defined(SAGUARO_USE_HIP)
@@ -3867,6 +3874,14 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // --draft dmtp where it cannot run (several conversations, a split, pipelined windows): the MTP drafts with its own
+    // window (--spec 3, the setup's), not DMTP's 8 - an MTP chain of 7 accepts little past its third draft
+    if (o.draft == "dmtp" && (o.batch > 0 || o.pipeline_windows > 0 || multi_gpu)) {
+        std::fprintf(stderr, "saguaro generate: --draft dmtp is for one card and one conversation at a time (not --batch, "
+                             "--pipeline-windows or a layer split): the MTP drafts instead, --spec %d -> %d\n", o.spec, std::min(o.spec, 3));
+        o.draft = "mtp";
+        o.spec = std::min(o.spec, 3);
+    }
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
@@ -6419,6 +6434,8 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_HAVE_DFLASH2)
     strata::core::Dflash2Drafter df2;   // --draft dflash2 (CLI spec loop only)
     bool use_df2 = false;
+    strata::core::DmtpDrafter dm;       // --draft dmtp (Qwen4; CLI spec loop)
+    bool use_dm = false;
 #endif
     // the draft layer's geometry (the canonical model's MTP head), `static` because MtpDrafter keeps a reference; the batch
     // slots' draft-KV copies use this one too
@@ -6490,6 +6507,19 @@ int main(int argc, char** argv) {
                 }
             } else {
                 std::fprintf(stderr, "saguaro generate: --draft dflash2 is off: %s; the MTP drafts instead\n", why);
+            }
+        }
+        if (o.draft == "dmtp") {
+            const char* why = o.mtp.empty() ? "it needs --mtp (it continues the MTP's first draft) and --spec 2 or more"
+                              : !native_pack ? "it needs a native pack"
+                              : multi_gpu || o.batch > 0 || o.pipeline_windows > 0 ? "it is for one card and one conversation at a time (not --batch, --pipeline-windows or a layer split) in this build"
+                              : o.draft_model.empty() ? "it needs --draft-model DIR (the DMTP checkpoint's folder)" : nullptr;
+            if (why == nullptr) {
+                const char* fw = std::getenv("SAGUARO_DMTP_FULL_WINDOW");   // the full-attention layer's window (default the sliding layers')
+                if (dm.load(o.draft_model, 0, fw != nullptr ? std::atoi(fw) : 2048, err)) use_dm = true;
+                else std::fprintf(stderr, "saguaro generate: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
+            } else {
+                std::fprintf(stderr, "saguaro generate: --draft dmtp is off: %s; the MTP drafts instead\n", why);
             }
         }
 #endif
@@ -6993,6 +7023,7 @@ int main(int argc, char** argv) {
                                             ? (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) : 0;
 #if defined(SAGUARO_HAVE_DFLASH2)
                         if (use_df2 && native_head.loaded()) mtp_b += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits
+                        if (use_dm) mtp_b += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
 #endif
                         if (stages.empty())
                             for (const auto& d : slot_mtp) mtp_b += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
@@ -7406,6 +7437,7 @@ int main(int argc, char** argv) {
                 mtp_bind += (int64_t) d->bind_bytes(native_head.row_bytes(), n_vocab);
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2 && native_head.loaded()) mtp_bind += (int64_t) mtp.bind_bytes(native_head.row_bytes(), n_vocab) + (48 << 20);   // DFlash2's own draft head and logits, bound after this
+        if (use_dm) mtp_bind += (int64_t) strata::core::DmtpDrafter::kTail * n_vocab * 4 + (8 << 20);   // DMTP's draft logits
 #endif
         const int64_t reserve = (((int64_t) o.vram_reserve_mib + prefill_mib) << 20) + mtp_bind + pipe_first;
         const int64_t blob = (int64_t) strata::kernels::cpu::expert_layout().max_blob;
@@ -10942,6 +10974,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         ver.set_remote_expert_opt(remote_opt.get());
         if (pcie_balance() && n_stages == 1) ver.set_pcie_balance(&drive.d.pcie_model);
         if (o.batch > 0) ver.set_batch_graph_limit(batch_graph_layouts(o.batch));   // many slot layouts: LRU-bounded
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (use_dm) ver.set_taps_mix(dm.tap_layers());
+#endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
                       batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
@@ -10951,6 +10986,19 @@ vs.d_skip_usage = gs.d_skip_usage;
         }
         if (prefill_head_alias_bound) mtp.set_window_R(ver.final_R_all());
         if (pipe) mtp.set_source_R(ver.final_R_all());   // the serial decode's rows (the last stage's even verifier)
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (use_dm && (!ver.tapping() || prefill_head_alias_bound || pipe)) {
+            std::fprintf(stderr, "saguaro serve: --draft dmtp: the verifier keeps no taps here; the MTP drafts instead\n");
+            use_dm = false;
+        }
+        if (use_dm && (!dm.bind(wt, mtp.draft_head_weights(), mtp.draft_head_type(), mtp.draft_head_rows(), mtp.draft_head_vocab(), err) ||
+                       !dm.prepare(ver.tap_dev(), err))) {
+            std::fprintf(stderr, "saguaro serve: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
+            use_dm = false;
+        }
+        if (use_dm) std::fprintf(stderr, "saguaro serve: DMTP drafter on (%s): the MTP proposes the first draft, DMTP the next %d\n",
+                                 o.draft_model.c_str(), strata::core::DmtpDrafter::kTail);
+#endif
         if (strata::core::numa_place_on()) {
             std::string placed;
             const auto pb = strata::core::numa_host_placed();
@@ -14187,10 +14235,16 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::string line;
         int64_t rounds = 0;
         const int S = o.spec;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
+#endif
         if (use_mtp && S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         // --pipeline-windows 2 loads the drafter with 8 rows: the serial loop's chain keeps its own length
         else if (use_mtp && mtp.max_t() > S_mtp) mtp.set_max_drafts(S_mtp - 1);
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (use_dm) mtp.set_max_drafts(1);   // DMTP: the MTP's chain is T1 alone
+#endif
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
@@ -23601,6 +23655,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sp.set_backed_limit(true);
                 for (auto& st : stages) st->sp.set_backed_limit(true);
             }
+#if defined(SAGUARO_HAVE_DFLASH2)
+            if (use_dm) {   // DMTP: a new conversation's ring, filled from the prompt's tail this read covers (reused rows have no taps)
+                dm.reset();
+                const int64_t w = dm.window_rows();
+                sp.set_taps_mix(dm.tap_layers(), std::max<int64_t>(0, n - 1 - w), std::min<int64_t>(w, 4096));
+                sp.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return dm.context(taps, rows, pos0, e); };
+            }
+#endif
             std::vector<int64_t> cuts = {reread_to, root_at, message_at, turn_at, n - 1};
             if (pin_at >= 0) {
                 cuts.push_back(pin_at);
@@ -24845,6 +24907,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
                 }
+#if defined(SAGUARO_HAVE_DFLASH2)
+                if (use_dm && !first_window) {   // DMTP: the whole proposal, or (--draft-conf P) cut where the chance every draft holds falls below P
+                    T = S_mtp;
+                    if (spec_cost) {   // SAGUARO_SPEC_COST: QFN's rule - the window of the best expected tokens per ms
+                        strata::spec::DraftPolicy::ChainState cs;
+                        for (int idx = 0; idx < S_mtp - 1 && policy.keep_draft(cs, idx, dprob[(size_t) idx], S_mtp); ++idx) {}
+                        T = std::clamp(cs.best_rows, 1, S_mtp);
+                    } else if (o.draft_conf > 0.0) {
+                        T = 1;
+                        double chain = 1.0;
+                        while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                    }
+                }
+#endif
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
@@ -25175,8 +25251,34 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // commit, outv[a] is its row 0) - the drafts extend it on the device as the verify rows will
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
-                const bool drafted = !use_mtp || eos || produced_n >= max_new ||
-                                     mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                bool drafted;
+#if defined(SAGUARO_HAVE_DFLASH2)
+                if (use_dm && !eos && produced_n < max_new && a + 1 <= strata::core::DmtpDrafter::kRows) {
+                    // T1 from the MTP (its head input conditions the block), then DMTP's six after it
+                    drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), 0.0f);
+                    int32_t dd[strata::core::DmtpDrafter::kTail];
+                    float pp[strata::core::DmtpDrafter::kTail];
+                    if (drafted) drafted = dm.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], drafts[0], mtp.head_input(), dd, pp, err);
+                    for (size_t i = 1; drafted && i < drafts.size() && i <= (size_t) strata::core::DmtpDrafter::kTail; ++i) {
+                        drafts[i] = dd[i - 1];
+                        dprob[i] = pp[i - 1];
+                    }
+                    if (drafted && ss.ple.ready() && ss.ple.table != nullptr) {   // the next window's PLE rows read ahead
+                        int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                        auto pf = [&](int32_t tok) {
+                            uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                            strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                            prev[0] = prev[1];
+                            prev[1] = tok;
+                            ss.ple.table->prefetch_rows(rows16);
+                        };
+                        pf(outv[(size_t) a]);
+                        for (int i = 0; i + 1 < S_mtp && i < (int) drafts.size(); ++i) pf(drafts[(size_t) i]);
+                    }
+                } else
+#endif
+                drafted = !use_mtp || eos || produced_n >= max_new ||
+                          mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -26180,6 +26282,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             prefill.set_taps(df2.tap_layers(), std::max<int64_t>(0, n_prompt - 2047), 2048);
             prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return df2.context(taps, rows, pos0, e); };
         }
+        if (use_dm) {   // the drafter's context: the prompt's tail its windows read (post_next_hc_mix taps)
+            dm.reset();
+            const int64_t w = dm.window_rows();
+            prefill.set_taps_mix(dm.tap_layers(), std::max<int64_t>(0, n_prompt - w), std::min<int64_t>(w, 4096));
+            prefill.on_taps = [&](const float* taps, int64_t rows, int64_t pos0, std::string& e) -> bool { return dm.context(taps, rows, pos0, e); };
+        }
 #endif
         if (!kvg_started) {   // the elastic K/V: every cell this run can reach (no loan)
             kvg_started = true;
@@ -26537,6 +26645,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (pcie_balance()) ver.set_pcie_balance(&drive.d.pcie_model);
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (use_df2) ver.set_taps(df2.tap_layers());
+        if (use_dm) ver.set_taps_mix(dm.tap_layers());
 #endif
         if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
@@ -26565,6 +26674,17 @@ vs.d_skip_usage = gs.d_skip_usage;
             use_df2 = false;
         }
         if (use_df2) std::fprintf(stderr, "saguaro generate: DFlash2 drafter on (%s, graphs captured in %.0f ms), the MTP layer stays as the fallback\n", o.draft_model.c_str(), df2.ms_capture);
+        if (use_dm && !ver.tapping()) {
+            std::fprintf(stderr, "saguaro generate: --draft dmtp: the verifier keeps no taps here; the MTP drafts instead\n");
+            use_dm = false;
+        }
+        if (use_dm && (!dm.bind(wt, mtp.draft_head_weights(), mtp.draft_head_type(), mtp.draft_head_rows(), mtp.draft_head_vocab(), err) ||
+                       !dm.prepare(ver.tap_dev(), err))) {
+            std::fprintf(stderr, "saguaro generate: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
+            use_dm = false;
+        }
+        if (use_dm) std::fprintf(stderr, "saguaro generate: DMTP drafter on (%s): the MTP proposes the first draft, DMTP the next %d\n", o.draft_model.c_str(),
+                                 strata::core::DmtpDrafter::kTail);
 #endif
         mem_mark("the verifier and the drafter's binding");
         ver.set_sampling(sp);   // the CLI's own sampling (until 0.1.19 this loop was always greedy); no penalties here
@@ -26825,8 +26945,14 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<float> hash_rows;
         std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
+#endif
         if (use_mtp && S_mtp < o.spec) mtp.set_max_drafts(S_mtp - 1);
+#if defined(SAGUARO_HAVE_DFLASH2)
+        if (use_dm) mtp.set_max_drafts(1);   // DMTP: the MTP's chain is T1 alone
+#endif
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
         strata::spec::DraftPolicy::ChainState chain_st;
@@ -26928,6 +27054,28 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return true;
             }
 #endif
+#if defined(SAGUARO_HAVE_DFLASH2)
+            if (use_dm) {   // T1 from the MTP (its head input conditions the block), then DMTP's six
+                if (!mtp.draft(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), 0.0f)) return false;
+                int32_t dd[strata::core::DmtpDrafter::kTail];
+                float pp[strata::core::DmtpDrafter::kTail];
+                if (!dm.draft(ver.tap_dev(), a_ + 1, p, outv[(size_t) a_], drafts[0], mtp.head_input(), dd, pp, err)) return false;
+                for (size_t i = 1; i < drafts.size() && i <= (size_t) strata::core::DmtpDrafter::kTail; ++i) { drafts[i] = dd[i - 1]; dprob[i] = pp[i - 1]; }
+                if (ss.ple.ready() && ss.ple.table != nullptr) {   // the next window's PLE rows read ahead, as the DFlash2 path does
+                    int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+                    auto pf = [&](int32_t tok) {
+                        uint32_t rows16[strata::kernels::PLE_N_HEADS];
+                        strata::kernels::ngram_rows(&tok, prev, 1, ss.ple.consts, rows16);
+                        prev[0] = prev[1];
+                        prev[1] = tok;
+                        ss.ple.table->prefetch_rows(rows16);
+                    };
+                    pf(outv[(size_t) a_]);
+                    for (int i = 0; i + 1 < S_mtp && i < (int) drafts.size(); ++i) pf(drafts[(size_t) i]);
+                }
+                return true;
+            }
+#endif
             return mtp.draft(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
         };
         int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
@@ -26944,6 +27092,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 while (T < S_mtp && dprob[(size_t) T - 1] >= (float) o.spec_min_p) ++T;
             }
 #if defined(SAGUARO_HAVE_DFLASH2)
+            if (use_dm) {   // DMTP: the whole proposal, or (--draft-conf P) cut where the chance that every draft holds falls below P
+                T = S_mtp;
+                if (spec_cost && !first_window) {   // SAGUARO_SPEC_COST: QFN's rule - the window of the best expected tokens per ms
+                    strata::spec::DraftPolicy::ChainState cs;
+                    for (int idx = 0; idx < S_mtp - 1 && policy.keep_draft(cs, idx, dprob[(size_t) idx], S_mtp); ++idx) {}
+                    T = std::clamp(cs.best_rows, 1, S_mtp);
+                } else if (o.draft_conf > 0.0) {
+                    T = 1;
+                    double chain = 1.0;
+                    while (T < S_mtp && (chain *= (double) dprob[(size_t) T - 1]) >= o.draft_conf) ++T;
+                }
+            }
             if (use_df2 && o.draft_conf > 0.0) {   // DFlash2's own confidence: the chance that every draft so far holds, from the selector's probabilities
                 T = 1;
                 double chain = 1.0;
@@ -27249,6 +27409,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         }
         (void) pool_ms0;
 #if defined(SAGUARO_HAVE_DFLASH2)
+        if (use_dm && dm.rounds > 0)
+            std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dmtp", dm.ms_draft / (double) dm.rounds,
+                        (long long) dm.rounds, dm.ms_gpu / (double) dm.rounds, (double) dm.vram_bytes() / 1048576.0);
         if (use_df2 && df2.rounds > 0)
             std::printf("%-24s %.3f ms/round drafting (%lld rounds, GPU %.3f), %.0f MiB of VRAM\n", "dflash2", df2.ms_draft / (double) df2.rounds,
                         (long long) df2.rounds, df2.ms_gpu / (double) df2.rounds, (double) df2.vram_bytes() / 1048576.0);

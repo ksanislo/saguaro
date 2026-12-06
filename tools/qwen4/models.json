@@ -434,6 +434,22 @@
      ]
     }
    },
+   "dmtp": {
+    "repo": "Piggy12/Qwen4-35B-A3B-dmtp",
+    "revision": "dfa64aaed366e4e7082ab7959e0b1bd47c29d3fe",
+    "license": "apache-2.0",
+    "folder": "DMTP",
+    "files": {
+     "config.json": [
+      5154,
+      "2c94bf59925f95942182737c0875e79b4a50ddf47cdbf02ad842a7db7e57eaaa"
+     ],
+     "model.safetensors": [
+      717727840,
+      "63b3df9128975077d50b8242fa595bb0608e8fea17b44f04013b424acfbe4c6a"
+     ]
+    }
+   },
    "mmproj": {
     "folder": "",
     "files": {

@@ -170,6 +170,14 @@ public:
     /// the caller serves on without this chain (no drafts from it) instead of ending the engine.
     bool chain_refused() const { return chain_refused_; }
     const int32_t* chain_tok() const { return chain_tok_; }
+    /// DMTP: the head's input of the last draft step's row 0 (the final mixer's output that picked the draft; n_embd floats on the
+    /// drafter's device, valid until the next round), and the head the drafts come from: the draft head's subset (weights, ggml type,
+    /// rows, the subset -> token id map on the device) or, without a subset, the main head (map null).
+    const float* head_input() const { return sample_; }
+    const void* draft_head_weights() const;
+    int draft_head_type() const;
+    int64_t draft_head_rows() const;
+    const int32_t* draft_head_vocab() const { return dhead_ != nullptr ? dvocab_ : nullptr; }
     const float* chain_prob() const { return chain_prob_; }
 
     double ms_draft = 0, ms_prefill = 0;

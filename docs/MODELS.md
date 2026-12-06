@@ -377,6 +377,15 @@ it stays in RAM / the page cache and never takes VRAM - with too little RAM it i
 repo's `engram/` folder holds the same table at other precisions (BF16 41 GB, Q8_0 21.8 GB, ...) to swap in by hand;
 no quant needs them.
 
+**Drafting with DMTP (opt-in):** `./setup.sh --model qwen4-35b-a3b --draft dmtp` also downloads
+[Piggy12/Qwen4-35B-A3B-dmtp](https://huggingface.co/Piggy12/Qwen4-35B-A3B-dmtp) (Apache-2.0, 0.7 GB, pinned and
+sha256-checked) into `<model folder>/DMTP`: the MTP block proposes the first draft and DMTP's 5-layer block drafter the
+next six in one pass, a verify window of 8; the Models page's Drafting switches between it, MTP and none. One card and
+one conversation at a time for now (with `parallel` above 1, a split or a Mac the MTP drafts). Drafting never changes
+the tokens: the verify window decides every one. The drafter's own reference (`tools/qwen4_dmtp/dmtp_ref.py`) on greedy
+answers of this quant: 3.99 tokens per verify step on code, 2.74 on prose, where the MTP's first draft alone gives 1.93 /
+1.82 (the model card: HumanEval 3.82, Alpaca 2.62).
+
 The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`). The default is
 UD-Q4_K_XL wherever RAM holds the experts the card does not, its n-gram table and 8 GB to spare - the CPU keeps this
 3B-active model fast with most of its experts in RAM (one Tesla T4 with 70 % of them in pinned RAM writes 43.6

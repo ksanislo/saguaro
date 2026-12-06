@@ -2,6 +2,9 @@
 #include "strata/core/capture_lock.hpp"
 #include "strata/core/kernel_geo.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#if defined(SAGUARO_HAVE_DFLASH2)
+#include "strata/kernels/dmtp.hpp"
+#endif
 #include "strata/prefill/prefill.hpp"
 #include "strata/prefill/prefill_help.hpp"   // SAGUARO_PREFILL_HELP_MULTI: the idle card past a one-chunk prompt (header-only rule)
 #if defined(SAGUARO_HAVE_DFLASH2)
@@ -1196,6 +1199,11 @@ Prefill::~Prefill() {
 }
 
 void Prefill::clear_taps() {
+    if (tap_fin_ != nullptr) {
+        cudaFree(tap_fin_);
+        tap_fin_ = nullptr;
+    }
+    tap_mix_ = false;
     if (tap_dev_ != nullptr) {
         cudaFree(tap_dev_);
         tap_dev_ = nullptr;
@@ -3418,7 +3426,8 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
     };
     if (hand_in_ == nullptr) stopped_at_ = -1;
 #if defined(SAGUARO_HAVE_DFLASH2)
-    std::vector<int> tap_slot;
+    std::vector<int> tap_slot, tap_mslot;
+    int tap_fslot = -1;
     if (!tap_layers_.empty() && stage_lb_ == 0 && (stage_le_ < 0 || stage_le_ == g.n_layers)) {
         if (tap_dev_ == nullptr &&
             cudaMalloc((void**) &tap_dev_, (size_t) tap_cap_ * tap_layers_.size() * (size_t) g.n_embd * 4) != cudaSuccess) {
@@ -3428,7 +3437,23 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
             return false;
         }
         tap_slot.assign((size_t) g.n_layers, -1);
-        for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        if (!tap_mix_) {
+            for (size_t i = 0; i < tap_layers_.size(); ++i) tap_slot[(size_t) tap_layers_[i]] = (int) i;
+        } else {   // DMTP: layer L's tap is layer L + 1's attention mix, the last layer's the final mixer
+            tap_mslot.assign((size_t) g.n_layers + 1, -1);
+            for (size_t i = 0; i < tap_layers_.size(); ++i) {
+                const int L = tap_layers_[i];
+                if (L == g.n_layers - 1) tap_fslot = (int) i;
+                else if (L >= 0 && L < g.n_layers - 1) tap_mslot[(size_t) L + 1] = (int) i;
+            }
+            const size_t fin = (size_t) strata::kernels::kFusedGrMaxT * ((size_t) g.hc_lr + (size_t) g.hc + (size_t) g.hc * (size_t) g.n_embd);
+            if (tap_fslot >= 0 && tap_fin_ == nullptr && cudaMalloc((void**) &tap_fin_, fin * 4) != cudaSuccess) {
+                (void) cudaGetLastError();
+                tap_fin_ = nullptr;
+                err = "prefill: the DMTP tap scratch does not fit in VRAM";
+                return false;
+            }
+        }
     }
 #endif
     // a queued prompt's chunk on this stage's card (SAGUARO_BATCH_READS_DECODE_WINDOWS: a decode turn starts once no
@@ -4122,6 +4147,11 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                     gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h,
                              m.mixed_bf_lo);
                 }
+#if defined(SAGUARO_HAVE_DFLASH2)
+                if (half == 0 && tap_rows > 0 && !tap_mslot.empty() && tap_mslot[(size_t) l] >= 0)   // DMTP: this layer's attention mix
+                    strata::kernels::dm_tap_rows(m.mixed + (size_t) tap_t0 * N, N, tap_dev_ + (size_t) tap_mslot[(size_t) l] * N,
+                                                 (int64_t) tap_layers_.size() * N, N, (int) tap_rows, m.cs);
+#endif
 
                 // the HC GEMMs that read the scratch are enqueued: the next user waits for them
                 if (wd_q8.data) core::NativeDense::hc_bf16_release(m.cs, 0, 0);
@@ -5880,6 +5910,34 @@ bool Prefill::run_impl(const int64_t* tokens, int64_t n, int64_t pos0, std::stri
                 if (half == 1 && tap_rows > 0 && tap_slot[(size_t) l] >= 0)   // DFlash2: this layer's completed output, mean of the streams
                     strata::kernels::df2_tap_rows(m.R + (size_t) tap_t0 * D, tap_dev_ + (size_t) tap_slot[(size_t) l] * N, (int64_t) tap_layers_.size() * N, N,
                                                    (int) HC, (int) tap_rows, m.cs);
+                if (half == 1 && tap_rows > 0 && tap_fslot >= 0 && l == g.n_layers - 1) {   // DMTP: the final mixer of the tapped rows
+                    const core::WeightRef *hn = m.wt->find("output_hc_norm.weight"), *hd = m.wt->find("output_hc_down.weight"),
+                                          *hu = m.wt->find("output_hc_up.weight");
+                    if (!hn || !hd || !hu || (hd->hc_q8 == nullptr && hd->data == nullptr) || (hu->hc_q8 == nullptr && hu->data == nullptr)) {
+                        err = "prefill: the DMTP taps need the output_hc_* weights";
+                        return false;
+                    }
+                    const int MT = strata::kernels::kFusedGrMaxT;
+                    float* f_lo = tap_fin_;
+                    float* f_rs = f_lo + (size_t) MT * g.hc_lr;
+                    float* f_xn = f_rs + (size_t) MT * HC;
+                    const int64_t ntap = (int64_t) tap_layers_.size();
+                    for (int64_t r0 = 0; r0 < tap_rows; r0 += MT) {
+                        const int nr = (int) std::min<int64_t>(MT, tap_rows - r0);
+                        strata::kernels::FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
+                        const bool q8 = hd->hc_q8 != nullptr && hu->hc_q8 != nullptr;
+                        for (int t = 0; t < nr; ++t) {
+                            strata::kernels::FusedGrArgs& a = fa[t];
+                            a.R = m.R + (size_t) (tap_t0 + r0 + t) * D; a.R_out = const_cast<float*>(a.R); a.apply = false;
+                            a.w_norm = (const float*) hn->data; a.w_down = (const uint16_t*) hd->data; a.w_up = (const uint16_t*) hu->data;
+                            a.w_inject = nullptr;
+                            if (q8) { a.q8_down = (const uint8_t*) hd->hc_q8; a.q8_up = (const uint8_t*) hu->hc_q8; a.up_type = hu->hc_q8_type; }
+                            a.eps = EPS; a.lo = f_lo + (size_t) t * g.hc_lr; a.rs = f_rs + (size_t) t * HC;
+                            a.mixed = tap_dev_ + ((size_t) (r0 + t) * ntap + (size_t) tap_fslot) * N;
+                        }
+                        strata::kernels::fused_gr_read_multi(fa, nr, f_xn, m.cs);
+                    }
+                }
 #endif
             }
             // U5 read heartbeat (PLAN-u5-read-heartbeat, output only): a host point between the layer passes -
