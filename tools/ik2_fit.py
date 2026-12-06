@@ -492,18 +492,18 @@ def amd_layout(card: dict, experts_gib: float = EXPERTS_GIB) -> dict:
 
 # ------------------------------------------------------------------------------------------------ on a Mac (Metal)
 # saguaro-ik2-metal (src/ik2/metal): the whole GGUF mapped into Metal's share of the unified memory, every expert
-# resident; beside it the cache of the 8 visits without a window (F16, the whole context, made at load) and METAL_ROOM_GIB
+# resident; beside it the cache of the 8 visits without a window (F16, grown in steps as a conversation fills it) and METAL_ROOM_GIB
 # (the windowed visits' rings, a prompt chunk's buffers, the logits).  Measured on an M2 Max 32 GB, UD-Q4_K_XL.
 METAL_READY = True                                  # (the Mac engine offered by the setup)
 METAL_FILE_GIB = 17629759456 / GIB                  # UD-Q4_K_XL's GGUF, mapped whole
 METAL_ROOM_GIB = 1.0
 METAL_SPARE_GIB = 1.5                               # macOS's and the server's share of Metal's working set
-METAL_CONTEXTS = [32768, 65536, 131072]             # (131072: the context the other engines are tested to)
+METAL_CONTEXTS = CONTEXTS                           # (the cache grows as it fills: a size unused costs nothing; offered where it fits)
 METAL_RECOMMEND_MAX = 65536
 
 
 def metal_need_gib(ctx: int, file_gib: float = METAL_FILE_GIB) -> float:
-    """What saguaro-ik2-metal holds in Metal's working set at a context (GiB)."""
+    """What saguaro-ik2-metal holds in Metal's working set with a context filled (GiB)."""
     return file_gib + METAL_ROOM_GIB + ctx * KV_BYTES["f16"] / GIB
 
 
@@ -535,8 +535,13 @@ def metal_draft_fits(ws_gib: float, ctx: int, file_gib: float = METAL_FILE_GIB) 
     return metal_need_gib(ctx, file_gib) + metal_draft_gib(ctx) + METAL_SPARE_GIB <= ws_gib
 
 
+def metal_contexts(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> list:
+    """The contexts the setup offers on a Mac: those of METAL_CONTEXTS whose filled cache fits Metal's working set."""
+    return [c for c in METAL_CONTEXTS if metal_fit(ws_gib, c, file_gib)["runs"]]
+
+
 def metal_context(ws_gib: float, file_gib: float = METAL_FILE_GIB) -> int | None:
-    """The context the setup recommends on a Mac: the largest of METAL_CONTEXTS up to METAL_RECOMMEND_MAX that fits;
-    None: not even the smallest."""
-    fits = [c for c in METAL_CONTEXTS if c <= METAL_RECOMMEND_MAX and metal_fit(ws_gib, c, file_gib)["runs"]]
+    """The context the setup recommends on a Mac: the largest offered up to METAL_RECOMMEND_MAX; None: not even the
+    smallest fits."""
+    fits = [c for c in metal_contexts(ws_gib, file_gib) if c <= METAL_RECOMMEND_MAX]
     return max(fits) if fits else None

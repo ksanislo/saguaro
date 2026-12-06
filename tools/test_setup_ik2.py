@@ -1037,6 +1037,14 @@ class Metal(unittest.TestCase):
         self.assertIsNone(F.metal_context(0.75 * 24))   # (a 24 GB Mac: the 16.4 GiB file and macOS's share do not fit)
         self.assertIn("working set", F.metal_fit(0.75 * 16, 32768)["why"])
 
+    def test_contexts(self):
+        # (the cache grows as it fills: offered up to 1M where the filled cache fits the working set)
+        self.assertEqual(F.metal_contexts(self.WS)[-1], 131072)
+        self.assertEqual(F.metal_contexts(0.75 * 64)[-1], 524288)
+        self.assertEqual(F.metal_contexts(0.75 * 96)[-1], 1048576)
+        self.assertEqual(F.metal_context(0.75 * 96), 65536)   # (the recommendation: still the measured 64K)
+        self.assertEqual(F.metal_contexts(0.75 * 24), [])
+
     def test_gate(self):
         with patch.object(F, "METAL_READY", False):
             self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", False, 0, []))

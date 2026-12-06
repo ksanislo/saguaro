@@ -12610,7 +12610,9 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
         fail(IK2F.metal_fit(ws, IK2F.METAL_CONTEXTS[0])["why"], "a Mac with more unified memory (32 GB or more)")
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
-    ctx = choose_context(a, prev_ctx, IK2F.METAL_CONTEXTS, rec)
+    ctx = choose_context(a, prev_ctx, IK2F.metal_contexts(ws), rec,
+                         intro=["Context length = how much text the model sees at once. Its memory is taken as a",
+                                "conversation fills it (1 GB per 32K); the sizes that fit this Mac, measured up to 128K:"])
     f = IK2F.metal_fit(ws, ctx)
     if not f["runs"]:
         fail(f["why"], "a smaller context (--context)")

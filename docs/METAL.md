@@ -82,8 +82,9 @@ files kept.
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
 memory with every expert resident, beside the F16 cache of the eight visits without a window (1 GB per 32K of
-context). `./saguaro.sh --setup --backend metal --model inkling-2-mini` builds it, checks the file and writes
-`saguaro-inkling-2-mini-metal.json`; it needs a Mac with 32 GB or more (the menu: 32K, 64K recommended, 128K). Text only,
+context, taken as a conversation fills it: grown in steps of 64K, so a long context unused costs nothing). `./saguaro.sh --setup --backend metal --model inkling-2-mini` builds it, checks the file and writes
+`saguaro-inkling-2-mini-metal.json`; it needs a Mac with 32 GB or more (the menu: 32K, 64K recommended, up to 1M where the filled cache fits Metal's
+share of the memory - 128K on 32 GB, 512K on 64 GB, 1M on 96 GB and more; measured up to 128K). Text only,
 one conversation at a time; Strata's packs are not offered on the Mac. Its logits match the engine's own
 CPU reference ops (top-1 the same on 32 teacher-forced tokens, KL 6e-6 one token at a time). Prompts are read in chunks
 of 512 (`--chunk` up to 1024: about 8% faster, 0.5 GB more). On an M2 Max 32 GB at 64K, `--bench`: about 33 tokens/s
