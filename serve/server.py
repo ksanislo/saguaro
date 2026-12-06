@@ -186,6 +186,7 @@ def hy4_tool_pictures_noted(messages: list) -> list:
         out.append(m)
     return out
 from serve.frontend import (CALL_END, CALL_START, MINIMAX_NS, ChatTemplate, Event, OutputParser,  # noqa: E402
+                            CALL_MARK, CALL_MARK_END,
                             EFFORT_WORDS, QWEN_EFFORT, anthropic_to_messages, check_messages,
                             deepseek_effort_kwargs, deepseek_images,
                             effort_kwargs,
@@ -3891,6 +3892,10 @@ class Service:
             (_special_ids("</think%s>" % template.hy4_tag) or _special_ids("</think>")) \
             if getattr(template, "hy4", False) else _special_ids("</think>")
         self.think_end_id = end[0] if end else None
+        # Qwen4: <tool_call> / </tool_call> are control tokens, read by id as its reference parser does - the token
+        # goes to the parser as its mark (CALL_MARK), so a reply that writes the tag as text keeps it as text
+        call_ids = (_special_ids(CALL_START), _special_ids(CALL_END)) if getattr(template, "qwen4", False) else ([], [])
+        self.call_marks = {call_ids[0][0]: CALL_MARK, call_ids[1][0]: CALL_MARK_END} if all(call_ids) else {}
         # (P124q: a MiniMax vocabulary that holds both names ends its thinking at EITHER token - since the token
         #  rule arrived, a plain "</think>" the model samples must close the reasoning too, as its text did before.
         #  The budget's forced close and the restarts' keep send the canonical id above; a quote of the tag as
@@ -7037,7 +7042,7 @@ class Service:
         single_tool = responses and (sampling or {}).get("parallel_tool_calls") is False
         glm = getattr(self.template, "glm_effort", False)   # (#1412: glm_dsa is not a Saguaro template, the effort flag is)
         reject_tool_protocol = glm and (sampling or {}).get("_api") in ("openai", "web")
-        def new_parser(in_thinking=None, note=False):
+        def new_parser(in_thinking=None, note=False, marks=True):
             # (in_thinking: the segment's prompt already closed the thinking - see keep, below - so its first token
             # is the answer's, not the reasoning's)
             return OutputParser(thinking=thinking if in_thinking is None else thinking and in_thinking, tools=tools,
@@ -7069,7 +7074,8 @@ class Service:
                                 inkling=getattr(self.template, "inkling", False),
                                 ernie=getattr(self.template, "ernie", False),
                                 strict_tools=responses, single_tool=single_tool, inkling_note=note,
-                                reject_tool_protocol=reject_tool_protocol)
+                                reject_tool_protocol=reject_tool_protocol,
+                                call_marks=marks and bool(getattr(self, "call_marks", None)))
         prefill = (sampling or {}).get("_prefill") or ""   # the call's opening, already in the prompt (prepare)
         # Inkling 2, thinking off (the prompt opened the answer's text): a note of its reasoning there, followed by a
         # second message, is the reasoning (IK2_TEXT_PREFILL).  Only the request's own first parser reads it so
@@ -7090,7 +7096,9 @@ class Service:
         called = False                              # it wrote a tool call (then its turn does not end here)
         pending, tries, sent_call = [], {}, False
         seg = {"prompt": ids, "ids": [], "next": None}   # this engine call's prompt and tokens; the next one's
-        pre_events = parser.feed(prefill) if prefill else []
+        # (a forced call's opening is the model's call token in the prompt: its mark, where the parser reads marks)
+        pre_events = parser.feed(prefill.replace(CALL_START, CALL_MARK) if parser.call_marks else prefill) \
+            if prefill else []
         detok, n, finish = Detokenizer(self.tok), 0, "length"
         reasoning_tokens = 0
         note_tokens = 0                                 # (Inkling's held note: reasoning tokens once it is the reasoning)
@@ -7365,6 +7373,8 @@ class Service:
                                       f"{f', {soft} + {think_budget - soft} without a sentence end' if soft else ''})"
                                       ": closed, answering", flush=True)
                         text, stopped = detok.push(t), False
+                        if parser.call_marks and t in self.call_marks:   # (Qwen4's call tokens: their marks)
+                            text = self.call_marks[t]
                         if t in (self.think_end_id, alt_end) and parser.token_only_end:
                             # the token's own text: the tag is no one's text.  Not only when it closes the reasoning
                             # (end_think): a model that closes twice - or the answer's continuation, a reasoning that
@@ -7425,7 +7435,8 @@ class Service:
                         # a marker the model wrote as its answer's text - quoted, in a code fence, a tool call's body - is
                         # not the turn's end (the stream's own parser has the same rule for calls)
                         quoted = t in self.stop_ids and t not in self.eos_ids and (
-                            parser.call_opened or CALL_START in held + text or parser.in_code_after(held + text))
+                            parser.call_opened or CALL_START in held + text or CALL_MARK in held + text or
+                            parser.in_code_after(held + text))
                         if t in self.stop_ids and not quoted:
                             finish = "stop"
                             key = blocked_call() if blocked else None
@@ -7491,7 +7502,7 @@ class Service:
                                 # and looks for a real one, on the next piece.  A client's own stop string stops
                                 # wherever it is, as the API says (a closing fence, a newline in code).
                                 if s not in client_stops and (parser.in_code_after(held[:cut]) or parser.call_opened
-                                                              or CALL_START in held[:cut]):
+                                                              or CALL_START in held[:cut] or CALL_MARK in held[:cut]):
                                     text, held, stopped = held, "", False
                                 else:
                                     text, held, stopped = held[:cut], "", True
@@ -7564,7 +7575,7 @@ class Service:
                             # draft it thought better of (or a quoted example of this server's own syntax), not a call
                             # it meant to make - and never one the loop guard just blocked (blocked's own key)
                             last = None
-                            for ev in new_parser(False).feed(thought):
+                            for ev in new_parser(False, marks=False).feed(thought):   # (the reasoning's text: tags)
                                 if ev.kind == "tool_call":
                                     last = ev
                             if last is not None and (not blocked or (last.call.name, loop_guard.args_key(last.call.arguments)) not in blocked):
