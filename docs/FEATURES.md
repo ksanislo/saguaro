@@ -563,6 +563,17 @@ disagrees, this table wins.
 | Live read beats (in-chunk progress, `restore_ms`) | yes | partial: per chunk, no `restore_ms` | partial: same | partial: same | partial: same | partial: same | partial: same |
 | Fatal trace + crash page | yes (Linux) | yes | yes | yes | yes | yes | yes |
 
+**Background saves** — a shared helper now exists for taking a saved conversation off the serve thread:
+`maya::program::BgWriter` (`include/maya/program/bg_writer.hpp`, bl10), an engine-neutral port of QFN's
+`SessionDir` writer's rules (one writer thread; a short delay, so a conversation taken back at once is never
+written; `claim` drops a queued write and cancels a running one at its next block; `urge`/`wait`; a held-bytes
+cap that refuses a submit over it, so the caller writes synchronously instead of blowing up RAM;
+`flush_until` + `drop_queued` at exit; `drain_done` for the engines whose slot tables are serve-thread-only;
+unit test `tests/bg_writer_test.cpp`, CPU-only). Which engines use it today: **QFN** only — its own
+`SessionDir` writer, the reference this helper was ported from. DS4, IK2, Hy4 and Ling still write their saves
+inline on the serve thread (the "Saves written in the background" row above) and adopt `BgWriter` in bl11-bl14
+(MM3/GLM after); no engine setting exists yet — each engine adds its own when it adopts.
+
 ### Metal (Mac) builds
 
 On dev the Mac's Qwen4 runs on the QFN Metal engine (`saguaro-qwen4-metal` is gone, CHANGELOG 1.3.2); the Qwen4
