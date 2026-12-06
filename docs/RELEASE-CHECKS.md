@@ -41,20 +41,21 @@ a second install beside production, which the gate never touches, nor its ports 
 
 Each host, in order:
 
-1. the build log clean - the stock install/update (`./saguaro.sh`, `--yes --no-start` so the gate owns the
-   server's lifecycle) recompiles what changed, and its `maya-setup.log` / `build-engine.log` carry no stop or
-   error line,
+1. the build log clean - the stock update (`./saguaro.sh --update --ref <rc>`: the engines of every installed
+   config whose source changed; a new install is set up with `--yes --no-start` so the gate owns the server's
+   lifecycle), and its `maya-setup.log` / `build-engine.log` carry no stop or error line,
 2. `./saguaro.sh --report`,
-3. `served_smoke` - answer / stream / thinking / tool / parallel / drafting (`tools/qwen4/served_smoke.py`) against
-   the beta install's own server, on its own port (never production's),
+3. `served_smoke` - answer / stream / thinking / tool / parallel / drafting (`tools/qwen4/served_smoke.py --config`
+   the install's own run config) against the beta install's own server, on its own port (never production's),
 4. the CLI: `./saguaro.sh monitor --once`,
 5. the web page, headless - `tools/page_check.py` against the install's own server: the chat, Models, Monitor
    and Settings views load in headless chromium and any console error or failed request fails the step (the
    first line is named). A host with no browser (the Mac) prints SKIP and passes - the browser check runs
    before any server start, so such a host never pays for a model load; open its page by hand there.
-6. a restart with saves - the server comes back and the saved conversation does
-   (`tools/qwen4/saves_check.py --items disk --served`),
-7. for the engines that changed, a short load run (`tools/parity_load.py --steady-s 120`).
+6. a restart with saves - the server comes back and the saved (picture) conversation does
+   (`tools/qwen4/vision_smoke.py --config <the run config> --saves`),
+7. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
+   tree has no such tool).
 
 Only when every available host passes (Away hosts, below): tag, release, then update production with the same commands.
 

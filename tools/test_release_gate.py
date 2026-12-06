@@ -88,7 +88,8 @@ class UpdateStep(unittest.TestCase):
         self.assertIn(f"git clone {RG.REPO_URL}", s)                 # (the README's stock clone line)
         self.assertIn("git fetch origin --tags", s)
         self.assertIn("git checkout v1.3.0-rc8", s)
-        self.assertIn("./saguaro.sh --yes --no-start", s)             # (the stock installer; the gate owns the server)
+        self.assertIn("./saguaro.sh --yes --no-start", s)             # (a new install: the stock installer)
+        self.assertIn("./saguaro.sh --update --ref v1.3.0-rc8", s)    # (an existing one: the stock update, every config)
         self.assertIn(f'BETA={BETA}', s)
         self.assertTrue(s.startswith("set -e"))                       # (a failed clone/checkout fails the step)
 
@@ -152,36 +153,21 @@ class ReportStep(unittest.TestCase):
 
 
 class ServedSmokeStep(unittest.TestCase):
-    def test_the_tool_and_the_beta_install_as_its_root(self):
+    def test_the_install_config_and_root(self):
         s = steps()["served-smoke"]
         self.assertIn("tools/qwen4/served_smoke.py", s)
-        self.assertIn(f"--root {BETA}", s)                             # (the install's own server.py, not a dev tree's)
-        self.assertIn(f"--gguf {GGUF}", s)
+        self.assertIn('--config "$CFG"', s)                           # (the install's own run config)
+        self.assertIn('--root "$BETA"', s)                            # (the install's own server.py, not a dev tree's)
         self.assertIn("--port 8091", s)
-        self.assertIn("--gpu 0", s)
-        self.assertIn("--ctx 16384", s)
-        self.assertIn("--mtp 3", s)                                    # (drafting: the model file's MTP block)
-        self.assertTrue(s.startswith(f"cd {BETA} || exit 1\n"))
+        self.assertIn(f"BETA={BETA}", s)
+        self.assertNotIn("--gguf", s)
 
-    def test_the_optional_flags_only_when_given(self):
-        s = steps()
-        self.assertNotIn("--exe", s["served-smoke"])
-        self.assertNotIn("--split-gpus", s["served-smoke"])
-        self.assertNotIn("--engine-args", s["served-smoke"])
-        s = steps(exe="/b/saguaro-qfn", split_gpus=2, engine_args="--kv-resident 4096")
-        self.assertIn("--exe /b/saguaro-qfn", s["served-smoke"])
-        self.assertIn("--split-gpus 2", s["served-smoke"])
-        self.assertIn("--engine-args '--kv-resident 4096'", s["served-smoke"])
+    def test_a_named_config_is_used(self):
+        s = steps(config="/b/c.json")["served-smoke"]
+        self.assertIn("CFG=/b/c.json", s)
 
-    def test_mtp_none_skips_drafting(self):
-        self.assertNotIn("--mtp", steps(mtp="none")["served-smoke"])
-        self.assertNotIn("--mtp", steps(mtp="")["served-smoke"])
-
-    def test_the_port_and_gpu_knobs_reach_the_command(self):
-        s = steps(port=8123, gpu="0,1,2,3")
-        self.assertIn("--port 8123", s["served-smoke"])
-        self.assertIn("--gpu 0,1,2,3", s["served-smoke"])              # (commas are shell-safe: shlex quotes none)
-
+    def test_the_port_knob(self):
+        self.assertIn("--port 8123", steps(port=8123)["served-smoke"])
 
 class MonitorStep(unittest.TestCase):
     def test_the_cli_and_the_config_resolution(self):
@@ -253,23 +239,19 @@ class PageStep(unittest.TestCase):
 
 
 class RestartSavesStep(unittest.TestCase):
-    def test_the_tool_items_and_served(self):
+    def test_the_vision_smoke_saves_on_the_install_config(self):
         s = steps()["restart-saves"]
-        self.assertIn("tools/qwen4/saves_check.py", s)
-        self.assertIn(f"--model {GGUF}", s)
-        self.assertIn("--items disk", s)
-        self.assertIn("--served", s)
+        self.assertIn("tools/qwen4/vision_smoke.py", s)
+        self.assertIn('--config "$CFG"', s)
+        self.assertIn("--saves", s)
         self.assertIn("--port 8091", s)
-        self.assertNotIn("--root", s)                                  # (saves_check's ROOT is the install it sits in)
-
-    def test_the_items_knob(self):
-        self.assertIn("--items disk,pause", steps(saves_items="disk,pause")["restart-saves"])
-
+        self.assertNotIn("saves_check.py", s)
 
 class LoadStep(unittest.TestCase):
     def test_the_parity_load_command(self):
         s = steps(load=True)["load"]
         self.assertIn("tools/parity_load.py", s)
+        self.assertIn("SKIP load", s)                                  # (a tree without the tool skips, not fails)
         self.assertIn("--steady-s 120", s)
         self.assertIn("--steady-s 300", steps(load=True, steady_s=300)["load"])
 
@@ -438,10 +420,10 @@ class MainModes(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("unknown host", out)
 
-    def test_a_missing_gguf_is_refused(self):
-        rc, out = run_main("mangonel", "v1.3.0-rc8")
-        self.assertEqual(rc, 2)
-        self.assertIn("--gguf is needed", out)
+    def test_no_gguf_is_needed(self):
+        rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("--gguf is needed", out)
 
     def test_dry_run_prints_every_step_and_runs_nothing(self):
         rc, out = run_main("mangonel", "v1.3.0-rc8", "--dry-run", "--gguf", GGUF)

@@ -153,6 +153,7 @@ def main() -> int:
     work.mkdir(parents=True, exist_ok=True)
     cfg = json.loads(a.config.read_text(encoding="utf-8"))
     cfg.update(port=a.port, log=str(work / "server.log"))
+    cfg.pop("api_key", None)   # (the test server is local, on its own port: no key to send, none to print)
     if "--session-dir" in cfg["args"][:-1]:
         cfg["args"][cfg["args"].index("--session-dir") + 1] = str(work / "sessions")
     if a.parallel is not None:
