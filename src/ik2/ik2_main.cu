@@ -14512,6 +14512,34 @@ int main(int argc, char** argv) {
             act_file.clear();
             tbl.trim_parked();
         };
+        // (bl16: the read-back body the solo unpark below and --parallel's admit share: the file's conversation is
+        //  read whole into cv and the slot it lands in is bound (bind_slot) - its rows [0, n) come back off the
+        //  file and the snapshot at n restores the state there.  upto < 0: the whole conversation; else its start
+        //  up to the snapshot at `upto` (it stays in the folder: the request goes another way from there).
+        //  `place` puts cv's snapshots where the caller's ring wants them - the solo cache wipes the ring and takes
+        //  its head, --parallel keeps the other slots' snapshots, tags the slot's own and turns the ring - and
+        //  hands back the one at n.  hist_out / sig_out receive the restored prefix; last_out (when given) the
+        //  join snapshot's logits.  0: in; 1: its rows needed a stretch of the K / V that could not be committed -
+        //  the request fails; -1: no snapshot at `upto` - nothing was touched)
+        auto restore_into_bound = [&](auto&& place, Conv& cv, int upto, std::vector<int>& hist_out,
+                                      std::vector<uint64_t>& sig_out, std::vector<float>* last_out) -> int {
+            const bool whole = upto < 0;
+            const int n = whole ? (int) cv.hist.size() : upto;
+            int at = -1;
+            if (!cv.payload) return -1;
+            for (int i = 0; i < (int) cv.payload->snaps.size(); ++i)
+                if (cv.payload->snaps[i].pos == n) at = i;
+            if (at < 0) return -1;
+            const int fr = full_rows(cv, n, false);       // (a3: its rows land past the committed start step only
+            if (fr) return fr;                            //  if that stretch of the K / V could be committed)
+            Snap& join = place(cv, n, whole, at);
+            snap_copy(join, false);
+            hist_out.assign(cv.hist.begin(), cv.hist.begin() + n);
+            sig_out = cv.sig;
+            if (sig_out.size() > (size_t) n) sig_out.resize(n);
+            if (last_out) *last_out = join.last;
+            return 0;
+        };
         // a kept conversation into the cache: the whole of it (it leaves the kept ones), or its start up to a
         // snapshot at `upto` (it stays kept: the request goes another way from there).  0: in the cache;
         // -1: the old reasons (a folder file that would not read, no snapshot at `upto`) - as before the
@@ -14535,33 +14563,28 @@ int main(int argc, char** argv) {
             }
             Conv& cv = parked[j];
             const bool whole = upto < 0;
-            const int n = whole ? (int) cv.hist.size() : upto;
-            int at = -1;
-            for (int i = 0; i < (int) cv.payload->snaps.size(); ++i)
-                if (cv.payload->snaps[i].pos == n) at = i;
-            if (at < 0) return -1;
-            const int fr = full_rows(cv, n, false);       // (a3: its rows land past the committed start step only
-            if (fr) return fr;                            //  if that stretch of the K / V could be committed)
-            snaps.assign(n_snaps, Snap{});
-            snap_next = 0;
-            if (whole) {   // (its snapshots: the latest ones that fit)
-                std::sort(cv.payload->snaps.begin(), cv.payload->snaps.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
-                for (size_t i = 0; i < cv.payload->snaps.size() && i < (size_t) n_snaps; ++i) snaps[snap_next++] = std::move(cv.payload->snaps[i]);
-                snap_next %= n_snaps;
-                at = 0;
-                snap_copy(snaps[0], false);
-            } else {
-                snaps[0] = cv.payload->snaps[at];
-                snap_next = 1 % n_snaps;
-                snap_copy(snaps[0], false);
-            }
-            hist.assign(cv.hist.begin(), cv.hist.begin() + n);
-            hist_sig = cv.sig;
-            if (hist_sig.size() > (size_t) n) hist_sig.resize(n);
+            const int ur = restore_into_bound(
+                [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
+                    snaps.assign(n_snaps, Snap{});
+                    snap_next = 0;
+                    if (whole2) {   // (its snapshots: the latest ones that fit)
+                        auto& cs = c2.payload->snaps;
+                        std::sort(cs.begin(), cs.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
+                        for (size_t i = 0; i < cs.size() && i < (size_t) n_snaps; ++i)
+                            snaps[snap_next++] = std::move(cs[i]);
+                        snap_next %= n_snaps;
+                        return snaps[0];
+                    }
+                    snaps[0] = c2.payload->snaps[at];
+                    snap_next = 1 % n_snaps;
+                    return snaps[0];
+                },
+                cv, upto, hist, hist_sig, nullptr);
+            if (ur) return ur;
             last.clear();
             act_file = whole ? cv.file : std::string();
             say(std::string("a conversation of ") + std::to_string(cv.hist.size()) + " tokens " +
-                (whole ? "back in the cache" : "taken up to token " + std::to_string(n)) + " (" +
+                (whole ? "back in the cache" : "taken up to token " + std::to_string(upto)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
             if (whole) parked.erase(parked.begin() + j);
             else cv.used = tbl.tick();
@@ -15083,6 +15106,7 @@ int main(int argc, char** argv) {
                     Snap& sn = snaps[snap_next];
                     snap_next = (snap_next + 1) % (int) snaps.size();
                     sn.pos = (int) S.hist.size(), sn.slot = r.slot;
+                    sn.last.clear();
                     bind_slot(M, r.slot);
                     snap_copy(sn, true);
                 }
@@ -15102,6 +15126,21 @@ int main(int argc, char** argv) {
                         ++L;
                     if (s < 0 || L > bestL || (L == bestL && sh[i].used < sh[s].used)) s = i, bestL = L;
                 }
+                // (bl16: a folder head the request continues further than any slot's own state does (its join past
+                //  the slots' best and past half of SAGUARO_IK2_SLOT_MIN - slot_head_join's, a shorter one is not
+                //  worth reading back): the request reads that conversation into the slot from its file instead of
+                //  continuing whatever the slot holds.  The longest join wins; a tie leaves the slots' own state)
+                int jb = -1;
+                size_t r_best = 0;
+                if (tbl.on()) {
+                    for (int j = 0; j < (int) parked.size(); ++j) {
+                        if (parked[j].loaded) continue;   // (under --parallel the folder's heads are the parked ones)
+                        const size_t join = maya::program::slot_head_join(parked[j].hist, parked[j].sig,
+                                                                          parked[j].points, rq.ids, rq.sig,
+                                                                          slot_min / 2);
+                        if (join > r_best && join > bestL) r_best = join, jb = j;
+                    }
+                }
                 act.push_back(std::move(rq));
                 Req& r = act.back();
                 r.slot = s;
@@ -15109,6 +15148,95 @@ int main(int argc, char** argv) {
                 bind_slot(M, s);
                 SlotH& S = sh[s];
                 size_t L = bestL;
+                if (jb >= 0) {
+                    // (bl16: the folder head wins.  The slot's old conversation goes to the folder first (bl15's
+                    //  rule - the read-back overwrites the slot as any request does), the file is read whole, and
+                    //  the restore is the solo unpark's own body.  An unreadable file erases the head and the
+                    //  request goes on over the slot's own state; a read-back the K / V cannot commit fails the
+                    //  request as solo's does; no snapshot at the join leaves the slot as it was)
+                    Conv cv;
+                    const double tp = now();
+                    if (!conv_read_async(parked[jb].file, cv, false)) {
+                        say("a saved conversation could not be read: " + parked[jb].file);
+                        parked.erase(parked.begin() + jb);
+                        jb = -1;
+                    } else {
+                        std::vector<const std::vector<int>*> others;
+                        others.reserve((size_t) g_par > 1 ? (size_t) g_par - 1 : 0);
+                        for (int i = 0; i < g_par; ++i)
+                            if (i != s) others.push_back(&sh[i].hist);
+                        if (S.hist.size() >= slot_min &&
+                            maya::program::slot_persist_wanted(!S.hist.empty(), bestL == S.hist.size(), S.hist,
+                                                               r.ids, others)) {
+                            if (slot_to_conv(s, -1))
+                                say("a conversation of " + std::to_string(S.hist.size()) +
+                                    " tokens saved to the folder before its slot was overwritten");
+                            else
+                                say("a conversation of " + std::to_string(S.hist.size()) +
+                                    " tokens could not be saved to the folder before its slot was overwritten");
+                        }
+                        // (the join is the whole conversation's end when the request's prompt goes past it: the
+                        //  restore takes the whole of it with its latest snapshots; else the conversation's start
+                        //  up to the snapshot the request goes another way from - it stays whole in the folder)
+                        const bool whole_join = r_best == cv.hist.size() && r_best < r.ids.size();
+                        const int ur = restore_into_bound(
+                            [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
+                                for (auto& sn : snaps)
+                                    if (sn.slot == s) sn.pos = -1;   // (the slot's old snapshots: the rows under
+                                //  them are the file conversation's now)
+                                int put = -1;
+                                if (whole2) {   // (its snapshots: the latest ones that fit, tagged to the slot)
+                                    auto& cs = c2.payload->snaps;
+                                    std::sort(cs.begin(), cs.end(),
+                                              [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
+                                    for (size_t i = 0; i < cs.size() && i < (size_t) n_snaps; ++i) {
+                                        snaps[snap_next] = std::move(cs[i]);
+                                        snaps[snap_next].slot = s;
+                                        if (put < 0 && snaps[snap_next].pos == n) put = (int) snap_next;
+                                        snap_next = (snap_next + 1) % n_snaps;
+                                    }
+                                } else {
+                                    snaps[snap_next] = c2.payload->snaps[at];
+                                    snaps[snap_next].slot = s;
+                                    if (snaps[snap_next].pos == n) put = (int) snap_next;
+                                    snap_next = (snap_next + 1) % n_snaps;
+                                }
+                                if (put < 0) put = 0;   // (review bl16 nit 1: a file whose snapshots sit past its
+                                //  history - never one this engine writes - restores from the ring's first, not UB)
+                                return snaps[put];
+                            },
+                            cv, whole_join ? -1 : (int) r_best, S.hist, S.sig, &S.last);
+                        if (ur == 1) {
+                            // (its rows needed a stretch the K / V could not commit: the request fails as solo's
+                            //  does - the slot stands as it was (the rows never landed, the old snapshots never
+                            //  moved), the head stays for the next request)
+                            std::printf("ERR %d %s\nDONE %d 0 %zu 0 0 cancel 0 0 0 0 0\n", r.rid,
+                                        "the GPU ran out of memory taking back the saved conversation's context (a "
+                                        "smaller --max-context or fewer conversations; the engine stays up for the "
+                                        "next request)",
+                                        r.rid, r.ids.size());
+                            std::fflush(stdout);
+                            sh[s].busy = false;
+                            act.pop_back();
+                            return;
+                        }
+                        if (ur == 0) {
+                            L = r_best;   // (the join: the whole conversation's end, or the snapshot the request
+                            //  goes another way from - the block below answers a request that ends there)
+                            parked[jb].used = tbl.tick();   // (the head stays: the file is the conversation's record)
+                            say("read back a saved conversation of " + std::to_string(cv.hist.size()) + " tokens into slot " +
+                                std::to_string(s) + " in " + std::to_string((int) ((now() - tp) * 1e3)) + " ms");
+                        }
+                        // (ur < 0: no snapshot at the join - the slot stands as it was, the request goes on over
+                        //  its own state in the block below; the head is forgotten for this run, so a later request
+                        //  does not read the whole file again for nothing - review bl16 nits 2/3)
+                        if (ur < 0) {
+                            say("a saved conversation has no snapshot at its join: not read back again this run (" +
+                                parked[jb].file + ")");
+                            parked.erase(parked.begin() + jb);
+                        }
+                    }
+                }
                 if (L < S.hist.size() || L == r.ids.size()) {
                     int best = -1;
                     for (int i = 0; i < (int) snaps.size(); ++i)
