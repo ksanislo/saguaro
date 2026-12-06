@@ -145,6 +145,10 @@ bool attn_flash_available();
 /// them; eptr [E]: an expert's blocks (gate, then up at off_up / down at off_down, as a cache slot holds them).
 /// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
+/// AMD: a token's and a verify window's IQ1_S / IQ2_XXS experts on ik2_rdna_iq.inc's kernels (a wave's rows, a
+/// step's inputs read once for them, a group's decoded values shared by its members).  On by default under HIP,
+/// SAGUARO_IK2_RDNA_IQ=0: the generic kernels.  on 0 / 1: set, -1: the default again.
+void experts_rdna_iq_set(int on);
 /// h16 [rows][F] = SwiGLU(x16 . gate^T * sg[row], x16 . up^T * su[row]) (softcaps gcap / ucap), x16 [rows][C]
 void experts_rdna_gu(const uint8_t* const* eptr, const int* tiles, int n_tiles, int ty, size_t off_up,
                      const uint16_t* x16, int C, int F, const float* sg, const float* su, float gcap, float ucap,
