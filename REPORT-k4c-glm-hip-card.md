@@ -52,9 +52,10 @@ batch builds from there, not from this branch.
   reservation lines, the dmesg counts before/after — lands in `summary.txt` (and `summary.tsv`). PASS is
   10/10 fixed starts OK with no `hip 700` in a fixed log; a control that starts clean is flagged loudly
   (it would undermine the wall reading). An EXIT trap restarts production and removes the `CLAIM` on any
-  failure or interrupt; a missing `CFG`/exe or a failed service stop fails closed (rc 2) before the card
-  is touched. `--dry-run` validates the config surgery and prints the plan without claiming, starting or
-  stopping anything.
+   failure or interrupt; a missing `CFG`/exe fails closed (rc 2, the named message) before the card is
+   touched, and a failed service stop exits under `set -e` with systemctl's own rc but still fails closed
+   (the trap removes the `CLAIM`, production was never touched). `--dry-run` validates the config surgery
+   and prints the plan without claiming, starting or stopping anything.
 - `REPORT-k4c-glm-hip-card.md` — this report (force-added past the ambient `REPORT-*.md` exclude, the
   house way).
 
@@ -73,7 +74,7 @@ fix — they stay on the manager's list (section 5). What was checked is the pre
 | `bash -n tools/card_tests/k4c_glm_start_batch.sh` | clean |
 | `--dry-run` with a config that HAS a slot dir (`scratch/k4c-dryrun/cfg.json`, a dummy of the beta config's shape) | the copy: `exe` at the candidate, `port` 8097, per-start log, `SAGUARO_GLM_SLOT_DIR` moved under the out folder, `SAGUARO_GLM_VMM_DEBUG=1` added, `api_key` dropped — asserted in python |
 | `--dry-run` with a config that has NO slot dir (`cfg2.json`) | `SAGUARO_GLM_SLOT_DIR` added under the out folder — asserted |
-| missing `CFG` / missing `FIXED_EXE` | fail closed, rc 2 / rc 1 with the named message, nothing claimed, nothing started (`git status` clean afterwards) |
+| missing `CFG` / missing `FIXED_EXE` / missing `BETA_EXE` (real mode) | fail closed, rc 2 each with the named message, nothing claimed, nothing started (`git status` clean afterwards); a dry-run on a missing exe only warns and continues, rc 0 |
 
 No GPU, no card, no server, nothing outside the worktree was read or written; the dry-run artifacts are
 under `scratch/k4c-dryrun/` (gitignored).
