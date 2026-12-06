@@ -1,129 +1,122 @@
-# REVIEW-RESULT - ds4-ep-setup (review of 0c4602e87..HEAD against PLAN-/REPORT-ds4-ep-setup.md)
+# REVIEW-RESULT - ds4-ep-setup (second round: review of 0c4602e87..HEAD against PLAN-/REPORT-/FIX-REPORT-ds4-ep-setup.md)
 
-Verdict: **FIX-FIRST**
+Verdict: **MERGE**
 
-One correctness bug in the rule's own refusal list: the setup writes `SAGUARO_DS4_EP=1` onto a
-helper-index-0 config that the engine then refuses at the load. It is narrow (helper GPU at index
-exactly 0, a full helper config, GGUF, multi-GPU, a re-setup) but it is a regression on a
-previously-working config and it is in the feature's own stated logic (`SAGUARO_DS4_HELPER` is in
-`DS4_EP_REFUSALS`), not a disclosed "left to the engine" edge. The fix is one line. Everything
-else checks out: the main path is correct against the engine's `ep_reserve`, the feature-OFF path
-is byte-identical, the tests exercise the change and pass (95 whole-module, 9 new), the docs rows
-are present, no GPU was touched, no attribution lines, no generated file changed.
+The first round (847f156ca) was FIX-FIRST with three findings; all three are fixed, each with its
+test, and the fixes are correct against the engine source as read here. The whole plan module passes
+(97 OK, run in this review, CPU only). No new blocking finding. The remaining items are the
+disclosed conservative edges (safe direction: no EP written, never a broken start) and the GPU card
+batch, which stays the manager's.
 
 ## Findings
 
-### 1. (medium - fix before merge) `SAGUARO_DS4_HELPER="0"` is let through, but the engine refuses EP beside any helper
+### None blocking.
 
-The rule exempts the value `"0"` from every refusal switch
-(`saguaro.py:8589-8591`, `DS4_EP_REFUSALS` at `saguaro.py:8576`), mirroring the engine's `on()`
-helper (`src/ds4/ds4_model.cu:17508-17511`, which reads a value as off when it is empty or `"0"`).
-That is right for `SAGUARO_DS4_TP_GGUF_UNEVEN` and `SAGUARO_DS4_RECENT` (the engine reads `0` as
-off for both), but wrong for `SAGUARO_DS4_HELPER`: `0` is a valid visible-GPU index there, not
-"off". The engine has a second gate the rule does not mirror - `if (helper_id >= 0) bad +=
-" DS4_HELPER"` (`src/ds4/ds4_model.cu:17517`) - and `helper_id` is set to the helper's index
-(`0` included) whenever `SAGUARO_DS4_HELPER` + `SAGUARO_DS4_HELPER_GB` (+ `SAGUARO_DS4_WARM_CAP_GB`)
-are valid and the index is outside `--gpus` (`src/ds4/ds4_model.cu:16525-16618`, set at `:16616`).
+### 1. (informational) The LAND policing is conservative for non-numeric / exotic shapes - disclosed, safe
 
-So on a multi-GPU GGUF box, a config carrying `SAGUARO_DS4_HELPER=0` + `SAGUARO_DS4_HELPER_GB`
-(+ `SAGUARO_DS4_WARM_CAP_GB`) gets `SAGUARO_DS4_EP=1` + pairs written onto it
-(`saguaro.py:8670-8672`, and `saguaro.py:9030-9032` for ERNIE), and the engine's `ep_reserve` then
-refuses the load with its own reason (`src/ds4/ds4_model.cu:17519-17521`). Before this change the
-re-setup wrote no EP and that config loaded (a helper without EP is fine); after it, the load is
-refused. Reach: helper index 1-3 is correctly refused (the value is not `"0"`), so this bites only
-a helper at index 0 - but that is a legal shape (e.g. `--gpus 1,2,3` with helper `0`), the failure
-is a broken start the setup itself wrote, and it is latent (the manager's card items run on
-mangonel's config, which need not carry a helper).
+`ds4_ep_pairs` refuses any non-empty, non-`"0"` `SAGUARO_DS4_LAND` (`saguaro.py:8591-8595`,
+`DS4_EP_REFUSALS` at `:8578`). The engine's `env_tri` reads the value with `atoi`
+(`src/ds4/ds4_model.cu:9968-9971`), so a hand-edited `LAND=abc` is off to the engine but a refusal
+to the rule - the rule skips EP where the engine would accept it. Same for the disclosed edge the
+FIX-REPORT already names: `LAND=1` beside an explicit `SAGUARO_DS4_RECENT=0` (or `--prefill-chunk 0`)
+keeps the engine's `recent_n` at 0 (`src/ds4/ds4_model.cu:4731`) so EP could load, yet the rule
+skips it. Both directions are the safe one (EP not written; the user can still opt in by hand). No
+action owed; noted so the next reader knows the conservatism is deliberate.
 
-Fix: treat any non-empty `SAGUARO_DS4_HELPER` as a refusal (drop the `"0"` exemption for HELPER;
-the shared `(None, "", "0")` tuple stays right for the other two). A non-empty `HELPER` either
-configures a helper (`helper_id >= 0` -> the engine refuses EP) or fails to load on its own
-(`HELPER_GB`/`WARM_CAP_GB` missing, `src/ds4/ds4_model.cu:16540-16578`) - either way EP must not be
-written onto it. A test for the helper-index-0 shape should join the fix.
+### 2. (informational) A hand-edited JSON `null` env value reads as absent - disclosed, unchanged by the fixes
 
-### 2. (low) the engine's *defaulted* `SAGUARO_DS4_RECENT` is not considered (LAND=1 on multi-GPU)
+`v is not None` (`saguaro.py:8594`) treats a config carrying `"SAGUARO_DS4_HELPER": null` as
+absent, while `serve/server.py:3569` str()s it to `"None"` and the engine's `on()` would read that
+as on (`src/ds4/ds4_model.cu:17508-17511`). The FIX-REPORT discloses this and notes the behaviour
+is unchanged from before the fixes (the old code also skipped `None`); a hand-edited config should
+not carry nulls, and for `RECENT` the engine's `atof("None")` = 0 agrees with reading it as absent.
+No action owed.
 
-The rule polices only an explicit `SAGUARO_DS4_RECENT` in the env (`saguaro.py:8576`,
-`saguaro.py:8589-8591`). The engine also refuses EP when `recent_n > 0`
-(`src/ds4/ds4_model.cu:17515`), and `recent_n` defaults to 32 on a GGUF pack with
-`SAGUARO_DS4_LAND=1` and `chunk > 0` (`src/ds4/ds4_model.cu:4731`; `ln_land` follows LAND at
-`:10095`, and the one-GPU path is off on multi-GPU at `:10071`, so LAND unset -> `ln_land=false`
--> recent defaults 0). A multi-GPU GGUF config carrying `SAGUARO_DS4_LAND=1` (and no explicit
-RECENT) therefore gets EP=1 written and is then refused at the load with `DS4_RECENT (set =0)`.
-`docs/SETTINGS.md:993` already documents the "32 (a GGUF: with `SAGUARO_DS4_LAND`)" default.
-Narrow (LAND is the one-GPU streaming knob; setting it on multi-GPU is unusual), loud and
-recoverable - same family as the report's open question 3 (engine refusals left to the engine) but
-not listed there. Suggest policing LAND too, or naming it beside that open question.
+## What the fixes changed, verified against the engine (file:line)
 
-### 3. (nit) non-string env values compare unequal to `"0"`
+- **Finding 1 fixed (`56ce9a371`)**: the rule now exempts nothing from `SAGUARO_DS4_HELPER` - its
+  off set is `(None, "")` alone (`saguaro.py:8592`), so `HELPER=0` refuses. This mirrors the
+  engine's separate gate `if (helper_id >= 0) bad += " DS4_HELPER"`
+  (`src/ds4/ds4_model.cu:17517`), with `helper_id` set to the helper's index at `:16616` for a valid
+  index-0 helper with `HELPER_GB` (+ `WARM_CAP_GB`). The shared `(None, "", "0")` tuple stays right
+  for `TP_GGUF_UNEVEN` / `RECENT` / `LAND`, which the engine reads `0` as off. Test:
+  `test_the_helper_at_index_0` (`tools/test_setup_ds4.py:539`) - the `--gpus 1,2,3` +
+  `HELPER=0` shape writes no EP, the same cards without the helper pair `0:1`; the refusal case
+  (`:527`) now refuses `HELPER=0` from the config before and via `--env`, and keeps the off-value
+  assertion for the three the engine reads `0` as off.
+- **Finding 2 fixed (`af0c9cc71`)**: `SAGUARO_DS4_LAND` joins `DS4_EP_REFUSALS`
+  (`saguaro.py:8578`) with the shared `(None, "", "0")` off set - correct: `env_tri` reads `""` as
+  unset (`src/ds4/ds4_model.cu:9968-9971`), LAND off on multi-GPU leaves `ln_land` false (`:10093-10095`,
+  one-GPU path off at `:10071`), `recent_n` defaults 0 (`:4731`), EP fine. The docs EP row names the
+  LAND default (`docs/SETTINGS.md:986`); `SAGUARO_DS4_LAND` carries its own row (`docs/SETTINGS.md:992`),
+  so `test_settings_doc`'s name coverage still holds by reading. Tests: `test_what_the_engine_refuses`
+  refuses `LAND=1` (config before and `--env`) and keeps `LAND=0` writing EP (`tools/test_setup_ds4.py:527-537`).
+- **Finding 3 fixed (`62787e955`)**: the loop str()s the value before the off-set comparison
+  (`saguaro.py:8594`, `str(v) not in off`), mirroring `serve/server.py:3569` (`env[str(k)] = str(v)`),
+  so a hand-edited JSON int `0` for the three reads off (EP written, matching the engine) and the
+  helper's `0` stays a GPU index. Test: `test_a_hand_edited_config_env_value`
+  (`tools/test_setup_ds4.py:549`) through both writers.
+- The round-1 observation (a hand `EP=0` overwritten to `1` by a re-setup) needs no action - the
+  plan's intent ("the setup writes it"), asserted by `test_setup_again_re_pairs_the_cards_chosen_now`
+  (`tools/test_setup_ds4.py:558`).
 
-`saguaro.py:8590` compares raw env values; a hand-edited config carrying a JSON int
-(`SAGUARO_DS4_HELPER: 0`) is treated as a refusal by the rule (`0 != "0"`), while
-`serve/server.py:3568-3569` str()s the config's env values and the engine's `on()` would read
-`"0"` = off. The direction is conservative (EP not written), so it is safe; noted for completeness.
+## What still checks out (re-verified on HEAD, file:line)
 
-### Observation (not a bug)
-
-A hand-carried `SAGUARO_DS4_EP=0` is overwritten to `1` by a re-setup
-(`tools/test_setup_ds4.py:536-554` asserts this). That is the plan's intent ("the setup writes it")
-and the report discloses it; the user's explicit opt-out is the setup's decision now.
-
-## What checks out (verified, file:line)
-
-- The rule mirrors the engine's `ep_reserve` on the main path. The GGUF gate `quant not in
-  DS4_EXL3` (`saguaro.py:8669`) matches `set_up_ds4`'s own gguf decision (`saguaro.py:8730`). The
-  pairs are the cards in turn `0 .. n-1` (`saguaro.py:8592`), which is how the engine numbers them:
-  the server's `CUDA_VISIBLE_DEVICES` is the config's `gpu` list in order with
-  `CUDA_DEVICE_ORDER=PCI_BUS_ID` (`serve/server.py:3562-3566`, `gpu_list` `:3484-3491`), and
-  `ep_parse_pairs` resolves pair ids through the engine's devices, skipping a device no pair names
-  (`src/ds4/ds4_ep.hpp:27-54`; `ep_devs` owner `-1`, `src/ds4/ds4_model.cu:17538-17561`).
-- Writing the chosen pairs rather than leaning on the engine default is right: the default
-  `0:1,2:3` (`src/ds4/ds4_model.cu:17540`) would not fit two cards (`di_of(2)=-1` ->
-  `ep_parse_pairs` error), so the two-card case needs the explicit `0:1` (the report's rationale).
-- AMD: the rule returns None for hip (`saguaro.py:8584`). The module warm EP forces is a no-op on
-  HIP - its kernel-registration interposer is `#if !defined(MAYA_USE_HIP)`
-  (`src/ds4/ds4_main.cpp:71`, `:109`) and EP=1 forces module warm (`src/ds4/ds4_main.cpp:94-104`) -
-  so EP staying opt-in on AMD is sound. (The report's "check_hip_compat.py was green on it" is a
-  historical build claim; `tools/check_hip_compat.py` exists and does not single out EP - not
-  load-bearing, the AMD-off decision is conservative regardless.)
-- Feature OFF is unchanged: `ds4_ep_pairs` is pure and the writers add nothing when it returns None
-  (`saguaro.py:8669-8674`, `saguaro.py:9029-9034`); the config-before's keys stay and none is
-  dropped (the report's open question 1).
+- The rule mirrors the engine's `ep_reserve` on the main path: the GGUF gate `quant not in DS4_EXL3`
+  (`saguaro.py:8673`) matches `set_up_ds4`'s own `gguf = quant not in DS4_EXL3` (`saguaro.py:8734`);
+  the engine refuses a non-GGUF pack (`src/ds4/ds4_model.cu:17516`); the refusal list at
+  `saguaro.py:8578` covers `DS4_HELPER`, `DS4_TP_GGUF_UNEVEN`, `recent_n > 0` (via explicit RECENT
+  and the LAND default), plus the GGUF/hip/one-card gates the rule checks itself (`:8586-8590`).
+- The pairs are the cards in turn `0 .. n-1` (`saguaro.py:8596`), which is how the engine numbers
+  them: the server's `CUDA_VISIBLE_DEVICES` is the config's `gpu` list in order with
+  `CUDA_DEVICE_ORDER=PCI_BUS_ID` (`serve/server.py:3566`), and `ep_parse_pairs` skips a device no
+  pair names (`src/ds4/ds4_ep.hpp:27-54`). Writing the chosen pairs rather than the engine default
+  `0:1,2:3` (`src/ds4/ds4_model.cu:17540`) is right - the default would not fit two cards.
+- AMD off is sound: the rule returns None for hip (`saguaro.py:8586`); the module warm EP forces is
+  a no-op on HIP - its kernel-registration interposer is `#if !defined(MAYA_USE_HIP)`
+  (`src/ds4/ds4_main.cpp:71`, `:109`) and EP=1 forces module warm (`src/ds4/ds4_main.cpp:94-104`).
+- Feature OFF is unchanged: `ds4_ep_pairs` is pure and both writers add nothing when it returns None
+  (`saguaro.py:8673-8678`, `saguaro.py:9032-9037`); the config-before's keys stay, none dropped
+  (the report's open question 1). `rmark` touches only the reserve key and runs after the EP write.
 - The refusal check reads the merged env (config before + `--env`), and `merge_env` renames a
-  config-before's bare `DS4_X` to `SAGUARO_DS4_X` (`saguaro.py:5129-5142`), so a bare name is caught
-  too; `saguaro_env` reads only the `SAGUARO_` name (`include/maya/platform/saguaro_env.hpp:10-12`).
-- ERNIE takes the same rule with `gguf=True` (`saguaro.py:9029`); `ernie-s` is a real ERNIE quant
-  (`saguaro.py:659-661`).
-- `rmark` (the VRAM-reserve mark) touches only the reserve key and is applied after the EP write, so
-  no EP conflict (`saguaro.py:1422-1440`, applied at `:8675-8676` / `:9035-9036`).
-- Tests exercise the change and pass: `ExpertParallel` (`tools/test_setup_ds4.py:455-563`) calls the
-  new `ds4_ep_pairs` and both writers and asserts the written env; the four-card / two-card / one-card
-  / AMD / EXL3 / refusal / re-pair / odd-count / ERNIE shapes are all covered. Whole module 95 OK,
-  `ExpertParallel` 9 OK (run here, CPU only). The report's "86 OK after step 1" is consistent
-  (95 - 9).
+  config-before's bare `DS4_X` to `SAGUARO_DS4_X` (`saguaro.py:5136-5137`), so the four refusal
+  names are caught under either spelling; `saguaro_env` reads only the `SAGUARO_` name
+  (`include/maya/platform/saguaro_env.hpp:10-12`).
+- ERNIE takes the same rule with `gguf=True` (`saguaro.py:9032`); its setup forces `--tp 1`
+  (`saguaro.py:9004`), the engine's own EP preconditions.
+- Tests exercise the change: `ExpertParallel` (`tools/test_setup_ds4.py:455-583`, 11 cases) calls
+  the rule and both writers and asserts the written env. Run here, CPU only, one module at a time,
+  `TMPDIR=scratch/tmp`: whole module **97 OK** (matches FIX-REPORT's "after fix 3: 97 OK"),
+  `ExpertParallel` **11 OK** (9 from round 1 + the two new fix cases).
 - Docs: the `SAGUARO_DS4_EP` / `_EP_PAIRS` rows are present and well-formed
-  (`docs/SETTINGS.md:986`, `:988`); the three refusal names have rows (`docs/SETTINGS.md:993`,
-  `:1477`, `:1602`); the SETUP.md link anchor `#deepseek-the-pcie-lane` resolves
-  (`docs/SETTINGS.md:939`). `test_settings_doc`'s name coverage holds by reading: the new literals
-  are assignments / variable-key reads its regexes do not count as reads
-  (`tools/test_settings_doc.py:31-38`, `:110-121`) - the report's "checked by reading, not run" is
-  accurate, and the plan names only `tools/test_setup_ds4.py` to run.
-- Hygiene: no GPU run; no attribution lines (scanned all four commits); each commit carries only its
-  intended file; `serve/qfn_engine.py` and no generated file is touched (the diff is `saguaro.py`,
-  `tools/test_setup_ds4.py`, `docs/SETTINGS.md`, `docs/SETUP.md`, `REPORT-ds4-ep-setup.md`);
-  `PLAN-ds4-ep-setup.md` stays untracked per the house rule; `scratch/` is gitignored (`.gitignore:22`).
+  (`docs/SETTINGS.md:986`, `:988`); the four refusal names have rows (`docs/SETTINGS.md:993`,
+  `:1477`, `:1602`, `:992`); the SETUP.md DeepSeek section names the written EP and links to the
+  SETTINGS.md row (`docs/SETUP.md:57-61`).
+- Hygiene: the diff (`0c4602e87..HEAD`) is `saguaro.py`, `tools/test_setup_ds4.py`, `docs/SETTINGS.md`,
+  `docs/SETUP.md`, `REPORT-ds4-ep-setup.md`, `FIX-REPORT.md`, `REVIEW-RESULT.md` - no engine source,
+  no `serve/`, no generated file (`serve/qfn_engine.py` untouched, the extract rule not engaged);
+  each fix commit carries only its intended file; no attribution lines in any of the nine commits
+  (trailers scanned); no secrets or outside paths in the diff; `scratch/` is gitignored
+  (`.gitignore:22`) and the worktree is clean. No GPU run of any kind (no CUDA/HIP binaries, no
+  engine, no nvidia-smi) - the change is Python + docs, nothing to compile.
 
 ## Tests run (CPU only, the plan's module, one at a time)
 
-- `python -m unittest tools.test_setup_ds4` - whole module: **95 OK**.
-- `python -m unittest tools.test_setup_ds4.ExpertParallel -v` - the new class: **9 OK**.
+- `python -m unittest tools.test_setup_ds4` - whole module: **97 OK**.
+- `python -m unittest tools.test_setup_ds4.ExpertParallel -v` - the EP class: **11 OK**.
 
-No other module was run (the plan names `tools/test_setup_ds4.py` only). `TMPDIR=scratch/tmp`.
+No other module was run (the plan names `tools/test_setup_ds4.py` only). `tools/test_settings_doc.py`
+not run; its name coverage holds by reading (above). `TMPDIR=scratch/tmp`.
 
-## GPU tests left to the manager
+## GPU tests left to the manager (none run here)
 
 The report's six card items stand (fresh multi-GPU setup load past `ep_reserve`/`ep_check`, the
 two-card `0:1` shape, speed against the 12-03 figures interleaved, setup-again on mangonel's live
-hand config, ERNIE + EP, the AMD no-EP and EXL3 no-EP assertions). None was run here. Once finding 1
-is fixed, add its shape to the card batch: a re-setup of a GGUF multi-GPU install whose helper GPU
-is index 0 must write no EP (and a helper at index 1-3 already does).
+hand config, ERNIE + EP, the AMD no-EP and EXL3 no-EP assertions), plus the FIX-REPORT's two fix
+shapes:
+
+1. A re-setup of a GGUF multi-GPU install whose helper GPU is index 0 (`--gpus 1,2,3` with
+   `SAGUARO_DS4_HELPER=0` + `HELPER_GB` + `WARM_CAP_GB`) writes no EP, and the start loads as before
+   the feature.
+2. (optional) A multi-GPU GGUF config carrying `SAGUARO_DS4_LAND=1` re-setups to no EP and loads
+   without it - the rule's side is CPU-asserted; the card run would confirm the end.
