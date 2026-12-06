@@ -377,6 +377,8 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                               const std::function<uint64_t()>& recheck, const std::function<bool(uint64_t)>& grow) {
     const double t0 = now_ms();
     shrink_to_ = 0;
+    cx_ = &cx;
+    min_slots_ = min_slots;
     for (auto& k : cls_) k.n = 0;   // a second try (after a shrink) lays the arena out again
     // the ranking: the profile's pairs, then every pair it misses, layer-interleaved
     std::vector<std::pair<int, int>> rank;
@@ -480,6 +482,8 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
     std::memset(smap_.ptr, 0xFF, (size_t) NL * NE * 4);
     slots_ = std::vector<Slot>((size_t) base);
     retired_.assign((size_t) base, 0);
+    gave_.assign((size_t) base, 0);
+    for (const auto& c : chunks_) full_.push_back(c.bytes);
     where_.assign((size_t) NL * NE, -1);
     for (auto& k : cls_) {
         for (int s = k.base; s < k.base + k.n; ++s) {
@@ -573,6 +577,7 @@ bool ExpertStream::make_arena(mtl::Context& cx, uint64_t budget, const std::stri
                 if (mlock(c.ptr, c.bytes) == 0) pinned += c.bytes;
                 else ++failed;
             }
+            wired_ = true;
             std::fprintf(stderr, "strata metal stream: %.1f GB of the arena wired (mlock) in %.0f ms%s; macOS cannot compress it while "
                                  "the engine idles (SAGUARO_METAL_WIRE_ARENA=0 turns it off)\n", pinned / 1e9, now_ms() - tp,
                          failed ? "; SOME CHUNKS COULD NOT BE WIRED" : "");
@@ -730,10 +735,10 @@ void ExpertStream::at_layer(int l, int T, int topk, const int32_t* ids, const fl
 // A region of `bytes` at the end of one arena buffer, for a prompt's scratch buffers: its slots are emptied and held
 // (state 3) while a prompt runs (hold_region), and are ordinary slots again for decoding.
 uint8_t* ExpertStream::region(uint64_t bytes) {
-    for (int c = (int) chunks_.size() - 1; c >= 0; --c) {
+    for (int c = 0; c < (int) chunks_.size(); ++c) {   // at a chunk's front: its end can give way to a K/V
         if (chunks_[(size_t) c].bytes < bytes + (64ull << 20)) continue;
-        uint8_t* end = chunks_[(size_t) c].as<uint8_t>() + chunks_[(size_t) c].bytes;
-        uint8_t* lo = end - (bytes + PAGE - 1) / PAGE * PAGE;
+        uint8_t* lo = chunks_[(size_t) c].as<uint8_t>();
+        uint8_t* end = lo + (bytes + PAGE - 1) / PAGE * PAGE;
         region_slots_.clear();
         uint8_t* first = end;
         for (int s = 0; s < (int) slots_.size(); ++s) {
@@ -803,6 +808,129 @@ void ExpertStream::hold_region(bool hold) {
             if (!retired_[(size_t) s]) lru_back(s);   // a retired slot's memory serves the prompt only
         }
     }
+}
+
+uint64_t ExpertStream::slot_bytes(int s) const { return cls_[(size_t) cls_of(s)].pages * PAGE; }
+
+// the queued read-aheads dropped and the running reads waited for: nothing writes into a slot after this
+void ExpertStream::drain_locked(std::unique_lock<std::mutex>& g) {
+    std::vector<int> drop;
+    for (const Job& j : pre_q_)
+        if (slots_[(size_t) j.slot].state.load() == 1 && std::find(drop.begin(), drop.end(), j.slot) == drop.end())
+            drop.push_back(j.slot);
+    for (int s : drop) cancel_slot(s);
+    done_cv_.wait(g, [&] { return outstanding_ == 0; });
+}
+
+// the bytes of a slot in RAM now (mincore): a cold slot macOS compressed or swapped frees no RAM when it goes
+static uint64_t resident_bytes(const uint8_t* p, uint64_t len) {
+    const size_t pg = (size_t) getpagesize(), n = (size_t) ((len + pg - 1) / pg);
+    std::vector<char> v(n);
+    if (mincore((void*) p, (size_t) len, v.data()) != 0) return len;
+    uint64_t r = 0;
+    for (char c : v) r += (c & MINCORE_INCORE) ? pg : 0;
+    return r;
+}
+
+uint64_t ExpertStream::give_way(uint64_t bytes, int* experts) {
+    int n = 0;
+    uint64_t given = 0, freed = 0;   // the slots' bytes, and what of them was in RAM (counted against `bytes`)
+    if (cx_ != nullptr && bytes > 0) {
+        std::unique_lock<std::mutex> g(mu_);
+        drain_locked(g);
+        auto in_region = [&](int s) { return std::find(region_slots_.begin(), region_slots_.end(), s) != region_slots_.end(); };
+        std::vector<int> live(cls_.size(), 0);
+        for (int s = 0; s < (int) slots_.size(); ++s)
+            if (!retired_[(size_t) s] && !in_region(s)) ++live[(size_t) cls_of(s)];
+        for (int c = (int) chunks_.size() - 1; c >= 0 && freed < bytes; --c) {
+            mtl::Buffer& b = chunks_[(size_t) c];
+            std::vector<int> in;   // the chunk's slots still inside it, the last first
+            for (int s = 0; s < (int) slots_.size(); ++s)
+                if (chunk_of(s) == c && host_[(size_t) s] + slot_bytes(s) <= b.as<uint8_t>() + b.bytes) in.push_back(s);
+            std::sort(in.begin(), in.end(), [&](int x, int y) { return host_[(size_t) x] > host_[(size_t) y]; });
+            uint64_t end = b.bytes;
+            for (int s : in) {
+                if (freed >= bytes || in_region(s)) break;
+                const int ci = cls_of(s);
+                if (!retired_[(size_t) s]) {
+                    if (live[(size_t) ci] <= min_slots_) break;
+                    --live[(size_t) ci];
+                    Slot& x = slots_[(size_t) s];
+                    if (x.layer >= 0) {
+                        const int key = x.layer * NE + x.e;
+                        where_[(size_t) key] = -1;
+                        smap_.as<uint32_t>()[key] = 0xFFFFFFFFu;
+                    }
+                    x.layer = x.e = -1;
+                    x.pre = false;
+                    lru_unlink(s);
+                    retired_[(size_t) s] = 1;
+                    gave_[(size_t) s] = 1;
+                    given += slot_bytes(s);
+                    freed += resident_bytes(host_[(size_t) s], slot_bytes(s));
+                    ++n;
+                }
+                end = (uint64_t) (host_[(size_t) s] - b.as<uint8_t>());
+            }
+            end = std::max<uint64_t>(end, PAGE);   // (a chunk keeps a page: the cached windows bind it)
+            if (end < b.bytes) {
+                uint8_t* p = b.as<uint8_t>();
+                const uint64_t old = b.bytes;
+                cx_->rewrap(b, (size_t) end);
+                munmap(p + end, (size_t) (old - end));
+            }
+        }
+        given_ += given;
+        arena_live_ -= given;
+    }
+    if (experts) *experts = n;
+    return freed;
+}
+
+uint64_t ExpertStream::grow_back(const std::function<bool(uint64_t)>& room, int* experts) {
+    int n = 0;
+    uint64_t back = 0;
+    if (cx_ != nullptr && given_ > 0) {
+        std::unique_lock<std::mutex> g(mu_);
+        for (int c = 0; c < (int) chunks_.size(); ++c) {
+            mtl::Buffer& b = chunks_[(size_t) c];
+            if (b.bytes >= full_[(size_t) c]) continue;
+            std::vector<int> mine;   // what give_way took from this chunk, nearest the end first
+            for (int s = 0; s < (int) slots_.size(); ++s)
+                if (gave_[(size_t) s] && chunk_of(s) == c) mine.push_back(s);
+            std::sort(mine.begin(), mine.end(), [&](int x, int y) { return host_[(size_t) x] < host_[(size_t) y]; });
+            uint64_t take = 0, end = b.bytes;
+            size_t k = 0;
+            for (; k < mine.size() && room(take + slot_bytes(mine[k])); ++k) {
+                take += slot_bytes(mine[k]);
+                end = (uint64_t) (host_[(size_t) mine[k]] - b.as<uint8_t>()) + slot_bytes(mine[k]);
+            }
+            if (k == 0) break;   // no room now: the rest stays given
+            if (k == mine.size()) end = full_[(size_t) c];
+            uint8_t* p = b.as<uint8_t>();
+            const uint64_t want = end - b.bytes;
+            void* m = mmap(p + b.bytes, (size_t) want, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+            if (m != (void*) (p + b.bytes)) {   // the address range past the chunk is taken: it stays as it is
+                if (m != MAP_FAILED) munmap(m, (size_t) want);
+                continue;
+            }
+            if (wired_) mlock(m, (size_t) want);
+            cx_->rewrap(b, (size_t) end);
+            for (size_t i = 0; i < k; ++i) {
+                const int s = mine[i];
+                retired_[(size_t) s] = 0;
+                gave_[(size_t) s] = 0;
+                lru_back(s);   // empty: the first victims
+                back += slot_bytes(s);
+                ++n;
+            }
+            if (k < mine.size()) break;
+        }
+        given_ -= back;
+        arena_live_ += back;
+    }
+    if (experts) *experts = n;
+    return back;
 }
 
 void ExpertStream::save_profile(const char* why) {

@@ -24,6 +24,7 @@ namespace strata::metal_engine {
 // buffers are given back at load.  This hands out the window's CPU-visible buffers for one of the session's QSA
 // states: [K int8, V int8, K scales, V scales, pooled index rows].  false: `st` is not one of the window's.
 bool window_kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& pools);
+void window_kv_reserve(int64_t cells);   // (the window's K/V grows with the conversation: room before a restore)
 }  // namespace strata::metal_engine
 #endif
 
@@ -140,6 +141,7 @@ bool valid(const QsaState& st, const Layout& l, int64_t upto, std::string& error
 #if defined(SAGUARO_GPU_METAL)
     // the window's buffers (pools above): the session's paging fields describe buffers Metal does not use
     std::array<void*, 5> w{};
+    if (upto > 0 && upto <= st.max_cells) strata::metal_engine::window_kv_reserve(upto);
     if (upto < 0 || upto > st.max_cells || !strata::metal_engine::window_kv_pools(&st, w) ||
         l.pooled_rows > st.idx_pooled_rows) {
         error = "conversation snapshot: not a K/V state of the Metal decode window, or beyond its extent";

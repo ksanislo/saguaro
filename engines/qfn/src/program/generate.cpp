@@ -1,8 +1,10 @@
 #include "strata/platform/mac_memory.hpp"
 #if defined(SAGUARO_GPU_METAL)
 #include <sys/mman.h>
+#include <string>
 namespace strata::metal_engine {
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt);
+bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 }
 #endif
 #include "strata/core/capture_lock.hpp"
@@ -11807,6 +11809,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ++evicted;
                     return admit();
                 };
+#if defined(__APPLE__)
+                {   // a Mac's RAM is its GPU's too (the K/V, Qwen4's expert arena): a park over a 16th of it goes to disk
+                    // from the GPU (Ken 12-05: a 3.6 GB park of a 240K-token conversation took the swap to 10 GB)
+                    const auto m = strata::core::sample_host_memory();
+                    if (m && m->limit > 0 && estimate > m->limit / 16) {
+                        std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%zu MiB is over a 16th of this "
+                                             "Mac's %llu MiB of RAM: saved to disk instead)\n", estimate >> 20,
+                                     (unsigned long long) (m->limit >> 20));
+                        spill();
+                        return true;
+                    }
+                }
+#endif
                 if (!admit_room()) return refuse_ram();
                 if (evicted) say_evicted();
                 strata::core::SavedConversation image;
@@ -21140,7 +21155,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 continue;
             }
             char* endp = nullptr;
+#if defined(SAGUARO_GPU_METAL)
+            long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);   // (held to the K/V's room below)
+#else
             const long long max_new = std::strtoll(line.c_str() + (geni ? 5 : 4), &endp, 10);
+#endif
             // optional sampling keys between max_new and the ids: temperature=F, top_p=F, top_k=N, min_p=F,
             // penalty_last_n=N, penalty_repeat=F, penalty_freq=F, penalty_present=F, seed=N (text requests
             // only).  Absent keys keep today's behavior: greedy, no penalties.
@@ -21345,6 +21364,24 @@ vs.d_skip_usage = gs.d_skip_usage;
                             (long long) max_new, (long long) o.max_context);
                 continue;
             }
+#if defined(SAGUARO_GPU_METAL)
+            {   // the decode window's K/V grows with the conversation (Qwen4-35B-A3B to 1M on a 32 GB Mac): a request is held
+                // to what the memory holds now - refused when its prompt does not fit, its answer shortened when that does not
+                int64_t room = 0;
+                std::string why;
+                if (strata::metal_engine::window_kv_room(n + max_new + 8, &room, why) && n + max_new + 8 > room) {
+                    if (n + 16 > room) {
+                        std::fprintf(stderr, "saguaro serve: refused: %s\n", why.c_str());
+                        std::printf("ERR %s\n", why.c_str());
+                        std::fflush(stdout);
+                        continue;
+                    }
+                    std::fprintf(stderr, "saguaro serve: %s - this answer may run to %lld tokens\n", why.c_str(),
+                                 (long long) (room - n - 8));
+                    max_new = room - n - 8;
+                }
+            }
+#endif
             // SAGUARO_KV_HOST_ELASTIC: pinned for the prompt and the first stretch of the reply (the decode pins the rest as it
             // goes: a reply that may run to the end of a long context does not hold it all from the start)
             int64_t solo_pin = std::min<int64_t>(o.max_context, n + (pipe ? max_new : std::min<int64_t>(max_new, kSoloPinAhead)) + 64);

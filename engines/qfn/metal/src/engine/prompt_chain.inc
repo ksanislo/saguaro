@@ -61,7 +61,7 @@ bool Window::pc_setup(int C) {
     b.v3e = b.k4 && T("blk.0.ffn_gate_exps.weight").type < 144;   // the trellis experts have the v2 kernels only
     b.C = C;
     const size_t MT = (size_t) C;
-    const int MB = (int) max_cells_ / 4 + 2;
+    const int MB = (int) cap_cells_ / 4 + 2;
     b.maxrows = (int) MT * TOPK + NEXP * PC_TM;
     const int nblk_max = ((int) MT * TOPK + 1023) / 1024;
     auto F32 = [&](size_t n) { return cx_->alloc(4 * n); };
@@ -72,7 +72,8 @@ bool Window::pc_setup(int C) {
     b.ygh = F16(MT * ZV); b.gqn = F32(MT * 16 * 128); b.gkn = F32(MT * 16 * 128); b.gvc = F32(MT * ZV);
     b.ggb = F32(MT * HV * 2); b.gkq = F32(MT * 16); b.go = F32(MT * ZV);
     b.qfull = F32(MT * QG); b.kcur = F32(MT * 512); b.vcur = F32(MT * 512); b.iqr = F32(MT * 512); b.ikr = F32(MT * 128);
-    b.qcur = F32(MT * QW); b.qcurh = F16(MT * QW); b.qidx = F32(MT * 4 * 128); b.scores = F32(MT * MB);
+    b.qcur = F32(MT * QW); b.qcurh = F16(MT * QW); b.qidx = F32(MT * 4 * 128);
+    b.scores = cx_->alloc_lazy(4 * MT * MB);   // (kv_resize regrows it with the K/V's capacity)
     b.qids = cx_->alloc(4 * MT * PC_QB); b.part = F32(MT * PC_QCHUNKS * NQH * 258); b.XQ = F32(4 * MT * QW + MT * (QW / 16));
     b.xqh = F16(MT * QW);
     b.logits = F32(MT * NEXP); b.ids = cx_->alloc(4 * MT * TOPK); b.wts = F32(MT * TOPK);
@@ -229,7 +230,7 @@ bool Window::pc_chunk(const int64_t* tokens, int nT, int64_t pos0, std::string& 
             gemm(b.mixh, b.Wv, b.vcur, nT, 512, N);
             gemm(b.mixh, b.Wiq, b.iqr, nT, 512, N);
             gemm(b.mixh, b.Wik, b.ikr, nT, 128, N);
-            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) nT, eps_};
+            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) cap_cells_, (uint32_t) nT, eps_};
             D(P_(b.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(b.qfull), mtl::Arg::B(b.kcur), mtl::Arg::B(b.vcur), mtl::Arg::B(b.iqr), mtl::Arg::B(b.ikr),
                mtl::Arg::B(W_, T(bl + "attn_q_norm.weight").offset), mtl::Arg::B(W_, T(bl + "attn_k_norm.weight").offset),
@@ -410,6 +411,7 @@ bool Window::prompt(const int64_t* tokens, int64_t n, int64_t pos0,
     for (int64_t c = 0; c < n; c += C) {
         const int nT = (int) std::min<int64_t>(C, n - c);
         if (pos0 + c + nT + 1 >= max_cells_) { err = "metal prompt: the prompt runs past the context"; return false; }
+        kv_fit(pos0 + c + nT + 1);
         if (!pc_chunk(tokens + c, nT, pos0 + c, err)) return false;
         if (on_chunk) {
             const double tm0 = now_ms();

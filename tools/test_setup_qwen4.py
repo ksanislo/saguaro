@@ -1205,29 +1205,26 @@ class Metal(unittest.TestCase):
         self.assertIn("experts: streamed from the SSD", out5)
 
     def test_compiled_path_pictures_memory(self):
-        """32 GB, UD-IQ3_XXS: saguaro-qfn holds ~22.2 GiB from its start at 256K (its window's K/V; the host's
-        session carve is no Metal buffer), so the reader's 1.2 fits the 24.96 GiB working set: 256K with pictures is
-        recommended and kept; --no-vision recommends 256K too.  UD-Q4_K_XL streams, so it has no such context."""
-        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 262144)
-        self.assertIsNone(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32))
-        self.assertEqual(maya.qwen4_compiled_metal_pics_ctx("35b-a3b", "ud-iq3_xxs", 0.85 * 48, 48), 262144)
-        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs", 262144), 22.2, places=1)
+        """32 GB, UD-IQ3_XXS: saguaro-qfn holds ~19.3 GiB from its start at any context (its K/V starts at 32K
+        cells and grows with the conversation), so the reader's 1.2 fits the 24.96 GiB working set: 1M with pictures,
+        resident and drafted, is recommended; --no-vision recommends 1M too."""
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_gib("35b-a3b", "ud-iq3_xxs"), 19.3, places=1)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_kv_gib(1048576), 13.9, places=1)
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
             (t / "vision-qfn").write_text("")
             rec, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm)
-            big, out2, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, mmproj=mm)
             text, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", None, mmproj=mm, no_vision=True)
         ctx = lambda c: c["args"][c["args"].index("--max-context") + 1]
-        self.assertEqual((ctx(rec), rec["args"][-1]), ("262144", "--vision"))
+        self.assertEqual(Path(rec["exe"]).name, "saguaro-qfn")
+        self.assertEqual((ctx(rec), rec["args"][-1]), ("1048576", "--vision"))
         self.assertIn("vision", rec)
-        self.assertEqual(Path(big["exe"]).name, "saguaro-qfn")
-        self.assertEqual((ctx(big), big["args"][-1]), ("262144", "--vision"))
-        self.assertIn("vision", big)
-        self.assertIn("--mtp", big["args"])
-        self.assertNotIn("pictures: off", out2)
-        self.assertEqual(ctx(text), "262144")
+        self.assertIn("--mtp", rec["args"])
+        self.assertEqual(rec["env"]["SAGUARO_METAL_STREAM"], "0")
+        self.assertNotIn("pictures: off", out)
+        self.assertIn("1M (recommended) - the int8 K/V grows with each conversation", out)
+        self.assertEqual(ctx(text), "1048576")
 
     def test_compiled_path_drafting_off(self):
         """--drafting off, or a quant whose file has no MTP block: the compiled Mac config writes no --mtp."""
@@ -1242,21 +1239,21 @@ class Metal(unittest.TestCase):
         self.assertIn("drafting: off", out)
 
     def test_compiled_path_streams(self):
-        """Experts that do not all fit (UD-Q4_K_XL at 128K on 32 GB): saguaro-qfn streams them from the SSD
-        (SAGUARO_METAL_STREAM=1) into an arena of Metal's share less what it holds beside it, learns the routing into its
+        """Experts that do not all fit (UD-Q4_K_XL on 32 GB, its shard 1 bigger than one Metal buffer): saguaro-qfn
+        streams them from the SSD (SAGUARO_METAL_STREAM=1) into an arena of Metal's share, held to the RAM macOS's keep
+        and the spare leave, less what it holds beside it - the same at every context; it learns the routing into its
         expert profile and drafts with shard 1's MTP block; a setup again writes the engine's choice, keeps an arena set
         by hand; an arena under QWEN4_COMPILED_METAL_ARENA_MIN_GIB: the pictures go off when that leaves the room
-        (32 GB, UD-Q4_K_XL at 128K beside a big reader), else the setup stops (16 GB at 256K)."""
-        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 131072, 0.85 * 32, 32, True),
-                               15.1, places=1)
-        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib("35b-a3b", "ud-q4_k_xl", 262144, 0.85 * 32, 32, True),
-                               13.5, places=1)
+        (32 GB, UD-Q4_K_XL beside a big reader), else the setup stops (16 GB)."""
+        ram_room = 32 - 7.0 - maya.QWEN4_COMPILED_METAL_RAM_SPARE_GIB
+        arena = min(0.78 * 32 - 1.0, ram_room) - 3.1 - 3.3
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib(0.85 * 32, 32, True), arena - 1.2, places=3)
+        self.assertAlmostEqual(maya.qwen4_compiled_metal_arena_gib(0.85 * 32, 32, False), arena, places=3)
         st = maya.qwen4_compiled_metal_streams
-        self.assertTrue(st("35b-a3b", "ud-q4_k_xl", 32, "vram", 131072, 0.85 * 32))
-        self.assertFalse(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 131072, 0.85 * 32))
-        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "ram", 131072, 0.85 * 32))
-        self.assertFalse(st("35b-a3b", "ud-q4_k_xl", 48, "vram", 131072, 0.85 * 48))
-        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 32, "vram", 1048576, 0.85 * 32))   # (1M's K/V carve: no room resident)
+        self.assertTrue(st("35b-a3b", "ud-q4_k_xl", 0.85 * 32, 32))
+        self.assertFalse(st("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32))
+        self.assertTrue(st("35b-a3b", "ud-iq3_xxs", 0.85 * 24, 24))
+        self.assertFalse(st("35b-a3b", "ud-q4_k_xl", 0.85 * 48, 48))
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             cfg, out, s1, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
@@ -1264,15 +1261,15 @@ class Metal(unittest.TestCase):
             prof = a[a.index("--expert-profile") + 1]
             self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn")
             self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
-            self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 128 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_ARENA_GB"], f"{arena * 2 ** 30 / 1e9:.1f}")
             self.assertEqual(cfg["env"]["SAGUARO_METAL_EXPERT_PROFILE_SAVE"], prof)
             self.assertEqual(a[a.index("--mtp") + 1], str(s1))
             self.assertEqual(cfg["installer"]["qwen4_path"], "compiled")
             self.assertIn("experts: streamed from the SSD", out)
             cfgp = Path(t / f"{maya.Q.config_stem('qwen4', '35b-a3b-ud-q4_k_xl')}-metal.json")
             self.assertEqual(cfg["installer"]["arena_gb"], cfg["env"]["SAGUARO_METAL_ARENA_GB"])
-            q32, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768)   # (the setup's own arena follows the context)
-            self.assertEqual(q32["env"]["SAGUARO_METAL_ARENA_GB"], f"{(0.78 * 32 - 3.1 - 2.9 - 0.0127 * 32 - 1.0) * 2 ** 30 / 1e9:.1f}")
+            q32, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 32768)   # (the same arena at every context)
+            self.assertEqual(q32["env"]["SAGUARO_METAL_ARENA_GB"], cfg["env"]["SAGUARO_METAL_ARENA_GB"])
             cfgp.write_text(json.dumps({**q32, "env": {**q32["env"], "SAGUARO_METAL_ARENA_GB": "9.0",
                                                        "SAGUARO_METAL_STREAM": "0"}}))
             again, _, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072)
@@ -1283,13 +1280,13 @@ class Metal(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             with mock.patch.object(maya, "fail", side_effect=SystemExit) as f, self.assertRaises(SystemExit):
-                self.compiled_cfg(t, "ud-q4_k_xl", 262144, ram=16.0)
+                self.compiled_cfg(t, "ud-q4_k_xl", 1048576, ram=16.0)
             self.assertIn("at least 4 GiB", f.call_args.args[0])
-            self.assertIn("smaller context", f.call_args.args[1])
+            self.assertIn("smaller quant", f.call_args.args[1])
             mm = t / "Qwen4-35B-A3B" / "mmproj-F16.gguf"
             (t / "vision-qfn").write_text("")
             with mock.patch.object(maya.Q4F, "METAL_VISION_GIB", 13.0):   # (a reader that eats the arena's room)
-                tight, out3, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 131072, mmproj=mm)
+                tight, out3, _, _ = self.compiled_cfg(t, "ud-q4_k_xl", 1048576, mmproj=mm)
             self.assertEqual(tight["env"]["SAGUARO_METAL_STREAM"], "1")
             self.assertNotIn("--vision", tight["args"])
             self.assertIn("pictures: off - streaming the experts", out3)
@@ -1325,7 +1322,7 @@ class Metal(unittest.TestCase):
 
     def test_compiled_path_drafts_at_1m(self):
         """--context 1048576 keeps --mtp as 256K does (every expert on the GPU, resident or in its arena);
-        UD-IQ3_XXS at 1M streams into an arena instead (shard 1 and 1M's K/V outgrow 32 GB's Metal share)."""
+        UD-IQ3_XXS stays resident at 1M (its K/V grows with the conversation), UD-Q4_K_XL streams at both."""
         with tempfile.TemporaryDirectory() as t:
             t = Path(t)
             for q, ctx in (("ud-iq3_xxs", 262144), ("ud-iq3_xxs", 1048576), ("ud-q4_k_xl", 1048576)):
@@ -1334,7 +1331,7 @@ class Metal(unittest.TestCase):
                 self.assertEqual(Path(cfg["exe"]).name, "saguaro-qfn", (q, ctx))
                 self.assertEqual(a[a.index("--mtp") + 1], str(s1), (q, ctx))
                 self.assertIn("drafting: one MTP draft a step", out)
-                self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if ctx == 262144 and q == "ud-iq3_xxs" else "1")
+                self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "0" if q == "ud-iq3_xxs" else "1")
             self.assertGreaterEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), maya.QWEN4_COMPILED_METAL_ARENA_MIN_GIB)
             cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 1048576, no_vision=True, drafting="off")
             self.assertNotIn("--mtp", cfg["args"])

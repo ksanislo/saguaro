@@ -55,6 +55,7 @@ namespace {
 
 namespace geo = strata::geo;
 // the model's shape (compiled_geo.hpp), chosen at load: Flash-Next's 2560 / 48 layers / 512 x 10, or Qwen4-35B-A3B's
+constexpr int64_t kKvFirst = 32768, kKvStep = 65536;   // the K/V's first capacity and growth step (cells)
 constexpr int HC = geo::kHC, MAXT = 8, NVOCAB_MAX = geo::kVocab;
 int &N = geo::kN, &LR = geo::kLR, &NFF = geo::kFF, &TOPK = geo::kTopK, &NEXP = geo::kNE;
 int &NL = geo::kLayers, &NGDN = geo::kGdnLayers, &HV = geo::kVHeads, &ZV = geo::kZV, &CCH = geo::kC, &HCD = geo::kHCD,
@@ -170,6 +171,11 @@ public:
         return true;
     }
     void reset();   // a new sequence (session_zero): the running state zeroed
+    // the elastic K/V (QFN's kvg_ensure / kvg_trim): how far a request may grow it now; a much shorter one gives the
+    // rest back at its first window - Qwen4-35B-A3B to 1M on a 32 GB Mac
+    bool kv_room(int64_t want, int64_t* room, std::string& why);
+    ArenaMem kv_mem() const;
+    void kv_fit(int64_t cells, bool trim = true);   // the K/V's capacity (and the RoPE / M-RoPE tables, the scores) made to hold `cells`
     void set_max_t(int t) { max_t_ = std::min(t, MAXT); }
     // ---- the MTP draft layer (mtp.hpp's math on mac-kern's kernels; the MTP GGUF from tools/mtp_pack.py)
     bool mtp_load(const std::string& gguf, int max_t, std::string& err);
@@ -268,7 +274,14 @@ private:
     bool nb_ = false;
     int max_t_ = 1;
     int64_t max_cells_ = 0;
+    // the K/V is allocated for cap_cells_ (a step past what the conversation reached), grown and shrunk by copying:
+    // Metal wires a buffer's every page while a command buffer runs, so a lazily backed 1M K/V took 14 GB at once
+    int64_t cap_cells_ = 0, kv_used_ = 0, kv_shrink_to_ = -1;
+    void kv_resize(int64_t cap);
+    size_t kv_cell_bytes() const;
     int64_t n_vocab_ = 0;
+    double rope_base_ = 1e7;
+    void rope_fill(int64_t from, int64_t to);
     float eps_ = 1e-6f;
     // buffers
     mtl::Buffer R_, bo_, inj_[2], xn_, lo_, qkv_, z_, al_, be_, yg_, logits_, ids_, wts_, plan_, h_, ye_, gsh_, ush_,
@@ -593,8 +606,10 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     lsmp_ = kcompile({"sample.metal"}, "#define NO_GGML_COMMON 1\n");
     lple_ = kcompile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/ple.metal"}, "#define NO_GGML_COMMON 1\n");
 
-    const int MAXC = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64), MB = MAXC / 4 + 2;
-    max_cells_ = MAXC;
+    const int MAXC_ = (int) std::max<int64_t>(4096, (max_cells + 64) / 4 * 4 + 64);
+    max_cells_ = MAXC_;
+    cap_cells_ = std::min<int64_t>(MAXC_, kKvFirst);
+    const int MAXC = (int) cap_cells_, MB = MAXC / 4 + 2;   // (the buffers below: the first capacity)
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
     R_ = A(4 * MAXT * HC * N); bo_ = A(4 * MAXT * N); inj_[0] = A(4 * MAXT * HC); inj_[1] = A(4 * MAXT * HC);
     xn_ = A(4 * MAXT * HC * N); lo_ = A(4 * MAXT * LR); qkv_ = A(4 * MAXT * CCH); z_ = A(4 * MAXT * ZV);
@@ -603,15 +618,15 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
     ye_ = A(4 * MAXT * TOPK * N); gsh_ = A(4 * MAXT * NFF); ush_ = A(4 * MAXT * NFF); ysh_ = A(4 * MAXT * N);
     sg_ = A(4 * MAXT * 4); qfull_ = A(4 * MAXT * QG); kcur_ = A(4 * MAXT * 512); vcur_ = A(4 * MAXT * 512);
     iqr_ = A(4 * MAXT * 512); ikr_ = A(4 * MAXT * 128); qcur_ = A(4 * MAXT * QW); qidx_ = A(4 * MAXT * 4 * 128);
-    scores_ = A(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * 2051); part_ = A(4 * (size_t) MAXT * 65 * NQH * 258);
-    cs_ = A(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
+    scores_ = cx_->alloc_lazy(4 * (size_t) MAXT * MB); qids_ = A(4 * MAXT * 2051); part_ = A(4 * (size_t) MAXT * 65 * NQH * 258);
+    cs_ = cx_->alloc_lazy(8 * (size_t) (MAXC + 16) * 32); lm_ = A(4 * (size_t) MAXT * n_vocab_); apv_ = A(4 * MAXT * 120);
     api_ = A(4 * MAXT * 120); tokout_ = A(4 * MAXT); emb_ = A(4 * MAXT * N); pkey_ = A(4 * MAXT * HCD);
     pval_ = A(4 * MAXT * N);
     // the GDN layers' window inputs, kept per layer so commit() can fold the accepted prefix into the state
     qkvL_ = A(4 * (size_t) NGDN * MAXT * CCH); alL_ = A(4 * (size_t) NGDN * MAXT * HV); beL_ = A(4 * (size_t) NGDN * MAXT * HV);
     zL_ = A(4 * (size_t) NGDN * MAXT * ZV); ydump_ = A(4 * MAXT * ZV);
     keyn_ = A(4 * MAXT * HCD); qn_ = A(4 * MAXT * HCD); gated_ = A(4 * MAXT * HCD); normW_ = A(4 * MAXT * HCD);
-    mrope_ = A(12 * (size_t) (MAXC + 16));
+    mrope_ = cx_->alloc_lazy(12 * (size_t) (MAXC + 16));
     pleHist_ = A(4 * 9 * HCD);
     auto act = [&](int n) { Act a; a.n = n; a.b = A(4 * ((size_t) 4 * MAXT * n + (size_t) MAXT * n / 16)); return a; };
     XA_ = act(N); XF_ = act(N); XY_ = act(ZV); XQ_ = act(QW); XH_ = act(NFF); XE_ = act(N);
@@ -638,13 +653,8 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
         }
     }
     // RoPE: cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table
-    const double base = f_.meta_num.count("qwen4exp.rope.freq_base") ? f_.meta_num["qwen4exp.rope.freq_base"] : 1e7;
-    for (int p = 0; p < MAXC + 16; ++p)
-        for (int i = 0; i < 32; ++i) {
-            const double th = (double) p * std::pow(base, -2.0 * i / 64.0);
-            cs_.as<float>()[(p * 32 + i) * 2] = (float) std::cos(th);
-            cs_.as<float>()[(p * 32 + i) * 2 + 1] = (float) std::sin(th);
-        }
+    rope_base_ = f_.meta_num.count("qwen4exp.rope.freq_base") ? f_.meta_num["qwen4exp.rope.freq_base"] : 1e7;
+    rope_fill(0, MAXC + 16);
     for (int t = 0; t < MAXT; ++t)
         for (int c = 0; c < 2051; ++c) qids_.as<int>()[t * 2051 + c] = c;
     for (int l = 0; l < NL; ++l) {
@@ -662,7 +672,7 @@ bool Window::init(const strata::core::ModelGeometry& g, strata::core::SessionSta
             vsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4));
             tail_.push_back(A(4 * 4 * 128));
             dead_.push_back(A(4 * 128));
-            pooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128));
+            pooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128));   // (kv_resize keeps these four at the capacity)
         }
     }
     // ---- the HC read in Q8_0 (the owner's default on Metal, as SAGUARO_HC_Q8 on gfx12): a file's BF16 down / up / inject
@@ -919,7 +929,7 @@ void Window::layer(std::vector<mtl::Dispatch>& ds, int l, int ntok, int64_t pos0
         gemv(ds, T(b + "indexer.q_proj.weight"), XA_, iqr_, 512, ntok);
         nb_ = true;
         gemv(ds, T(b + "indexer.k_proj.weight"), XA_, ikr_, 128, ntok);
-        QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) ntok, eps_};
+        QsaArgs a{(uint32_t) pos0, 0, (uint32_t) cap_cells_, (uint32_t) ntok, eps_};
         mtl::Dispatch d;
         d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
         d.args = {mtl::Arg::B(qfull_), mtl::Arg::B(kcur_), mtl::Arg::B(vcur_), mtl::Arg::B(iqr_), mtl::Arg::B(ikr_),
@@ -1178,6 +1188,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
     mtp_src_ = nullptr;
     if (Tn < 1 || Tn > MAXT || (head && Tn > max_t_)) { err = "metal window: window size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+    kv_fit(pos0 + Tn + 1);
     const double t0 = now_ms();
     // ---- the embeddings (CPU dequant of the token rows straight into the shared buffer), broadcast to the streams
     const gguf::Tensor& te = T("token_embd.weight");
@@ -1221,7 +1232,7 @@ bool Window::run(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t
         Cached& c = hit->second;
         for (const auto& [i, kind] : c.qsa) {
             mtl::Dispatch& d = c.ds[(size_t) i];
-            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
+            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) cap_cells_, (uint32_t) (kind == 1 ? MAXT : Tn), eps_};
             // the QsaArgs: the dispatch's last inline argument (qsa_prep has the M-RoPE table bound after it)
             mtl::Arg* qa = nullptr;
             for (auto& g : d.args)
@@ -1907,7 +1918,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     }   // (the mtp_pack GGUF)
     lmtp_ = kcompile({strata_metal::resource("SAGUARO_METAL_ENGINE_KERNELS", "engine-msl", SAGUARO_METAL_ENGINE_KERNELS_DEFAULT) + "/mtp.metal"}, "#define NO_GGML_COMMON 1\n");
     auto A = [&](size_t bytes) { return cx_->alloc(bytes); };
-    const int MAXC = (int) max_cells_, MB = MAXC / 4 + 2;
+    const int MAXC = (int) cap_cells_, MB = MAXC / 4 + 2;
     mR_ = A(4 * MAXT * HC * N); memb_ = A(4 * MAXT * N); men_ = A(4 * MAXT * N); me2_ = A(4 * MAXT * N);
     mhn_ = A(4 * MAXT * HC * N); mh2_ = A(4 * HC * MAXT * N); midx_ = A(4 * MAXT * 640); mbo_ = A(4 * MAXT * N);
     minj_[0] = A(4 * MAXT * HC); minj_[1] = A(4 * MAXT * HC); mqids_ = A(4 * MAXT * 2051); mlm_ = A(4 * (size_t) n_vocab_);
@@ -1916,7 +1927,7 @@ bool Window::mtp_load(const std::string& gguf_path, int max_t, std::string& err)
     XEn_ = act(N); XHn_ = act(N);
     mkq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256)); mvq_.push_back(cx_->alloc_lazy((size_t) MAXC * 2 * 256));
     mksc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4)); mvsc_.push_back(cx_->alloc_lazy(2 * (size_t) MAXC * 2 * 4));
-    mtail_.push_back(A(4 * 4 * 128)); mdead_.push_back(A(4 * 128)); mpooled_.push_back(A(4 * (size_t) MB * 128));
+    mtail_.push_back(A(4 * 4 * 128)); mdead_.push_back(A(4 * 128)); mpooled_.push_back(cx_->alloc_lazy(4 * (size_t) MB * 128));
     {
         std::string vp;
         // the subset setup put beside the draft layer (--draft-vocab: <mtp>/rt/draft_vocab.bin, as CUDA reads it),
@@ -2107,7 +2118,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
         nb_ = true;
         gm(L + "self_attn.q_proj.weight", XA_, qfull_, QG, n);
     }
-    QsaArgs qa{(uint32_t) cell0, 0, (uint32_t) max_cells_, (uint32_t) n, eps_};
+    QsaArgs qa{(uint32_t) cell0, 0, (uint32_t) cap_cells_, (uint32_t) n, eps_};
     {
         mtl::Dispatch d;
         d.p = P(lqsa_, "qsa_prep", qsa_c(), qsa_k());
@@ -2247,6 +2258,7 @@ void Window::mtp_encode(std::vector<mtl::Dispatch>& ds, const mtl::Buffer& srcR,
 // the prompt's K/V: cell cell0 + i pairs the main window's final residual row i with the token at cell0 + i + 1
 bool Window::mtp_prefill(const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
+    kv_fit(std::min<int64_t>(max_cells_, cell0 + n + 1));
     mrope_sync(cell0, n);
     // every group of MAXT rows in one command buffer: the embedding rows of all of them in mpemb_ (row c + i)
     if ((int64_t) mpemb_rows_ < n) {
@@ -2296,6 +2308,7 @@ bool Window::mtp_draft(int Tn, const int32_t* tokens, int64_t p, int a, int max_
                        float min_p, int* n_drafts, std::string& err) {
     if (!mtp_on_) { err = "metal mtp: not loaded"; return false; }
     (void) Tn;
+    kv_fit(std::min<int64_t>(max_cells_, p + a + max_steps + 2));
     mrope_sync(p, a + max_steps + 1);
     int n = 0;
     int32_t tok = tokens[a];
@@ -2442,7 +2455,7 @@ bool Window::prompt_gemm_init(std::string& err) {
     const size_t MT = (size_t) C;
     p.maxrows = C * TOPK + NEXP * p.TM;
     p.nblk_max = (C * TOPK + 1023) / 1024;
-    const int MB = (int) max_cells_ / 4 + 2;
+    const int MB = (int) cap_cells_ / 4 + 2;
     // the buffers: measured first, then placed - on a streaming Mac inside the expert arena (a region of its slots
     // reserved only while a prompt runs: the prompt's scratch costs no decode memory), else allocated
     uint64_t need = 0;
@@ -2466,7 +2479,8 @@ bool Window::prompt_gemm_init(std::string& err) {
         p.ygh = F16(MT * ZV); p.gqn = F32(MT * 16 * 128); p.gkn = F32(MT * 16 * 128); p.gvc = F32(MT * ZV);
         p.ggb = F32(MT * 2 * HV); p.gkq = F32(MT * 16); p.go = F32(MT * ZV);
         p.qfull = F32(MT * QG); p.kcur = F32(MT * 512); p.vcur = F32(MT * 512); p.iqr = F32(MT * 512); p.ikr = F32(MT * 128);
-        p.qcur = F32(MT * QW); p.qcurh = F16(MT * QW); p.qidx = F32(MT * 4 * 128); p.scores = F32(MT * (size_t) MB);
+        p.qcur = F32(MT * QW); p.qcurh = F16(MT * QW); p.qidx = F32(MT * 4 * 128);
+        if (!measure) p.scores = cx_->alloc_lazy(4 * MT * (size_t) MB);   // (outside the arena's region: kv_resize regrows it)
         p.qids = AB(4 * MT * 2051);
         p.part = p.flash ? F32(16) : F32((size_t) p.QS * 33 * NQH * 258);
         p.XQ = F32(4 * MT * QW + 3 * (size_t) p.QS * QW + MT * (QW / 16)); p.xqh = F16(MT * QW);
@@ -2511,6 +2525,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     auto TN = [this](const std::string& n) -> const gguf::Tensor& { return this->T(n); };
     if (Tn < 1 || Tn > p.MT) { err = "metal prompt: chunk size out of range"; return false; }
     if (pos0 + Tn + 1 >= max_cells_) { err = "metal prompt: the chunk runs past the context"; return false; }
+    kv_fit(pos0 + Tn + 1);
     if (stream_ && !st_->ready() && !stream_arena(err)) return false;
     if (pend_fold_ > 0) {   // the last decode window's commit, still pending
         std::vector<mtl::Dispatch> fd;
@@ -2605,7 +2620,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
         gemm(p.embh, p.Wpk, p.pkey, T, HCD, N);
         gemm(p.embh, p.Wpv, p.pval, T, N, N);
     }
-    const int MB = (int) max_cells_ / 4 + 2;
+    const int MB = (int) cap_cells_ / 4 + 2;
     (void) MB;
     for (int l = 0; l < NL; ++l) {
         const std::string b = "blk." + std::to_string(l) + ".";
@@ -2646,7 +2661,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
             gemm(p.mixh, p.Wv, p.vcur, T, 512, N);
             gemm(p.mixh, p.Wiq, p.iqr, T, 512, N);
             gemm(p.mixh, p.Wik, p.ikr, T, 128, N);
-            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) max_cells_, (uint32_t) T, eps_};
+            QsaArgs a{(uint32_t) pos0, 0, (uint32_t) cap_cells_, (uint32_t) T, eps_};
             D(PP(p.lqsa, "qsa_prep", qsa_c(), qsa_k()),
               {mtl::Arg::B(p.qfull), mtl::Arg::B(p.kcur), mtl::Arg::B(p.vcur), mtl::Arg::B(p.iqr), mtl::Arg::B(p.ikr),
                mtl::Arg::B(W_, TN(b + "attn_q_norm.weight").offset), mtl::Arg::B(W_, TN(b + "attn_k_norm.weight").offset),
@@ -2670,7 +2685,7 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
                 // v1 attention + merge in slices of QS rows (the partials of a slice only)
                 for (int t0 = 0; t0 < T; t0 += p.QS) {
                     const int ns = std::min(p.QS, T - t0);
-                    QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) max_cells_, (uint32_t) ns, eps_};
+                    QsaArgs as{(uint32_t) (pos0 + t0), 0, (uint32_t) cap_cells_, (uint32_t) ns, eps_};
                     D(PP(p.lqsa, "qsa_attn"), {mtl::Arg::B(p.qcur, (size_t) t0 * QW * 4), mtl::Arg::B(kq_[(size_t) qi]),
                                                mtl::Arg::B(vq_[(size_t) qi]), mtl::Arg::B(ksc_[(size_t) qi]), mtl::Arg::B(vsc_[(size_t) qi]),
                                                mtl::Arg::B(p.qids, (size_t) t0 * 2051 * 4), mtl::Arg::B(p.part), mtl::Arg::V(as)},
@@ -2847,6 +2862,171 @@ bool Window::prompt_chunk(const int32_t* tokens, int Tn, int64_t pos0, std::stri
     return true;
 }
 
+
+// ---------------------------------------------------------------------------------------------- the elastic K/V
+namespace {
+// what macOS gives now without paging anything out (arena_budget.h: arena_avail)
+double mac_avail_now() {
+    vm_statistics64_data_t vs;
+    mach_msg_type_number_t cnt = HOST_VM_INFO64_COUNT;
+    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info64_t) &vs, &cnt) != KERN_SUCCESS) return 0;
+    const double pg = (double) vm_page_size;
+    return arena_avail(vs.free_count * pg, vs.purgeable_count * pg, vs.inactive_count * pg, vs.speculative_count * pg,
+                       vs.external_page_count * pg);
+}
+}  // namespace
+
+void Window::rope_fill(int64_t from, int64_t to) {
+    // cos/sin [pos][32] for the first 64 dims, NEOX pairs (i, i + 32), in double as build_rope_table
+    for (int64_t p = from; p < to; ++p)
+        for (int i = 0; i < 32; ++i) {
+            const double th = (double) p * std::pow(rope_base_, -2.0 * i / 64.0);
+            cs_.as<float>()[(p * 32 + i) * 2] = (float) std::cos(th);
+            cs_.as<float>()[(p * 32 + i) * 2 + 1] = (float) std::sin(th);
+        }
+}
+
+size_t Window::kv_cell_bytes() const {
+    // 10 attention layers' int8 K and V (512 + 512), their scales (16 + 16), pooled keys (128) on Qwen4-35B-A3B, the
+    // drafter's the same, the RoPE row (256), the M-RoPE row (12) and the scores' columns (a byte a row)
+    return (kq_.size() + mkq_.size()) * (512 + 512 + 16 + 16 + 128) + 256 + 12 + MAXT + pb_.C + (pg_ ? pg_->MT : 0);
+}
+
+void Window::kv_resize(int64_t cap) {
+    const double t0 = now_ms();
+    const int64_t old = cap_cells_, keep = std::min<int64_t>(kv_used_, std::min(old, cap));
+    auto re = [&](mtl::Buffer& b, size_t bytes, size_t copy) {
+        mtl::Buffer n = cx_->alloc_lazy(bytes);
+        if (copy) std::memcpy(n.ptr, b.ptr, std::min(copy, std::min(bytes, b.bytes)));
+        cx_->free_lazy(b);
+        b = n;
+    };
+    const size_t MB = (size_t) cap / 4 + 2, kb = (size_t) keep / 4 + 2;
+    for (auto* g : {&kq_, &vq_, &mkq_, &mvq_})
+        for (mtl::Buffer& b : *g) re(b, (size_t) cap * 512, (size_t) keep * 512);
+    for (auto* g : {&ksc_, &vsc_, &mksc_, &mvsc_})
+        for (mtl::Buffer& b : *g) re(b, (size_t) cap * 16, (size_t) keep * 16);
+    for (auto* g : {&pooled_, &mpooled_})
+        for (mtl::Buffer& b : *g) re(b, MB * 512, kb * 512);
+    re(cs_, 8 * (size_t) (cap + 16) * 32, 8 * (size_t) (std::min(old, cap) + 16) * 32);
+    if (cap > old) rope_fill(old + 16, cap + 16);
+    re(mrope_, 12 * (size_t) (cap + 16), 12 * (size_t) (std::min(old, cap) + 16));
+    re(scores_, 4 * (size_t) MAXT * MB, 0);   // (the scores: scratch, row stride cap / 4 + 2 - QsaArgs.max_cells)
+    if (pb_.C > 0) re(pb_.scores, 4 * (size_t) pb_.C * MB, 0);
+    if (pg_) re(pg_->scores, 4 * (size_t) pg_->MT * MB, 0);
+    cap_cells_ = cap;
+    kv_used_ = keep;
+    std::fprintf(stderr, "strata metal: the K/V %s to %lld cells (%.2f GB with the tables) in %.0f ms\n",
+                 cap > old ? "grew" : "gave back its cells past", (long long) cap, (double) cap * kv_cell_bytes() / 1e9,
+                 now_ms() - t0);
+}
+
+void Window::kv_fit(int64_t cells, bool trim) {
+    bool shrank = false;
+    if (trim && kv_shrink_to_ >= 0) {   // kv_room's trim, now that the host has parked the conversation it replaced
+        const int64_t to = std::min<int64_t>(max_cells_, (std::max(kv_shrink_to_, cells) + kKvStep - 1) / kKvStep * kKvStep);
+        kv_shrink_to_ = -1;
+        if (to < cap_cells_) {
+            kv_resize(std::max<int64_t>(to, std::min<int64_t>(max_cells_, kKvFirst)));
+            shrank = true;
+        }
+    }
+    if (cells > cap_cells_) kv_resize(std::min<int64_t>(max_cells_, (cells + kKvStep - 1) / kKvStep * kKvStep));
+    kv_used_ = std::max(kv_used_, cells);
+    if (shrank && stream_ && st_->given_bytes() > 0) {   // what the arena gave a longer K/V, back while macOS has it
+        const ArenaMem am = kv_mem();
+        int n = 0;
+        const uint64_t back = st_->grow_back([&](uint64_t b) { return arena_grow(am, mac_avail_now(), (double) b); }, &n);
+        if (back > 0)
+            std::fprintf(stderr, "strata metal stream: the expert arena grew back %.2f GB (%d slots) after the K/V shrank to %lld "
+                                 "cells; the arena is %.2f GB now%s\n", back / 1e9, n, (long long) cap_cells_,
+                         st_->arena_used_bytes() / 1e9, st_->given_bytes() ? " (the rest when macOS has the memory)" : "");
+    }
+}
+
+// kv_room's and the arena's give-way rule: the RAM, SAGUARO_METAL_KEEP_FREE_GB (arena_budget.h: arena_keep)
+ArenaMem Window::kv_mem() const {
+    uint64_t phys = 0;
+    size_t len = sizeof phys;
+    sysctlbyname("hw.memsize", &phys, &len, nullptr, 0);
+    ArenaMem am;
+    am.phys = (double) phys;
+    if (const char* e = std::getenv("SAGUARO_METAL_KEEP_FREE_GB")) am.keep_gb = std::atof(e);
+    return am;
+}
+
+bool Window::kv_room(int64_t want, int64_t* room, std::string& why) {
+    const int64_t cap = max_cells_ - 64;
+    want = std::min(want, cap);
+    const double per = (double) kv_cell_bytes(), gb = 1e9;
+    // far fewer cells than the K/V holds: the rest goes back at the request's first window (QFN's kvg_trim)
+    kv_shrink_to_ = cap_cells_ > want + 2 * kKvStep && cap_cells_ > kKvFirst ? want : -1;
+    if (want <= cap_cells_) { *room = want; return true; }
+    // the memory the K/V may still take: what macOS gives now less what it keeps (arena_budget.h's rule)
+    const ArenaMem am = kv_mem();
+    const double keep = arena_keep(am) + arena_ple_reserve(am);
+    double avail = mac_avail_now(), spare = std::max(0.0, avail - keep);
+    if (cap_cells_ + (int64_t) (spare / per) < want) {   // the pooled park blocks first: freed RAM nobody counts
+        const size_t t = strata::core::parked_block_pool_trim(0);
+        if (t > 0) {
+            avail = mac_avail_now();
+            spare = std::max(0.0, avail - keep);
+            std::fprintf(stderr, "strata metal: %.2f GB of pooled park blocks given back for the K/V\n", t / gb);
+        }
+    }
+    *room = std::min<int64_t>(cap, cap_cells_ + (int64_t) (spare / per));
+    bool least = false;
+    if (*room < want && stream_) {   // Ken 12-05 (F1 option c): the expert arena gives way, macOS's keep stays whole
+        const int64_t target = std::min<int64_t>(max_cells_, (want + kKvStep - 1) / kKvStep * kKvStep);
+        uint64_t gave = 0;
+        int n = 0;
+        // in rounds, measured again after each: arena pages macOS had already swapped out free swap, not RAM
+        bool held = false;   // giving freed no RAM: what macOS lacks is held elsewhere (a park, other programs' swap)
+        for (int round = 0; round < 8 && *room < want && !least && !held; ++round) {
+            const double need = (double) (target - cap_cells_) * per - (avail - keep) + 64.0 * (1 << 20);
+            int k = 0;
+            const double before = avail;
+            // the first round 1 GB: does unmapping the arena free RAM now, or only swap macOS had moved it to
+            const double ask = round == 0 ? std::min(need, 1e9) : need;
+            const uint64_t g = st_->give_way((uint64_t) std::max(0.0, ask), &k);
+            least = (double) g < ask;
+            gave += g;
+            n += k;
+            // macOS counts unmapped pages as free about a second later (measured on the M2 Max): wait up to 2 s
+            avail = mac_avail_now();
+            for (int w = 0; w < 20 && g > 0 && avail - before < 0.5 * (double) g; ++w) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                avail = mac_avail_now();
+            }
+            held = g > 0 && avail - before < 0.5 * (double) g;
+            spare = std::max(0.0, avail - keep);
+            *room = std::min<int64_t>(cap, cap_cells_ + (int64_t) (spare / per));
+        }
+        if (gave > 0 && *room >= want)
+            std::fprintf(stderr, "strata metal stream: the expert arena gave way: %.2f GB of RAM (%d slots) to the K/V of a %lld-token "
+                                 "conversation; the arena is %.2f GB now (decode reads more experts from the SSD)\n",
+                         gave / gb, n, (long long) want, st_->arena_used_bytes() / gb);
+        else if (gave > 0) {   // not enough even so: the arena takes all of it back rather than stay small for nothing
+            int b = 0;
+            st_->grow_back([](uint64_t) { return true; }, &b);
+            std::fprintf(stderr, "strata metal stream: the expert arena gave %.2f GB and it was not enough for a %lld-token "
+                                 "conversation%s: taken back (the arena is %.2f GB)\n",
+                         gave / gb, (long long) want, held ? " (macOS's free memory did not rise: it is held elsewhere)" : "",
+                         st_->arena_used_bytes() / gb);
+            least = least && !held;
+        }
+    }
+    if (*room < want) {
+        char b[512];
+        std::snprintf(b, sizeof b, "this conversation needs %lld tokens of context (%.1f GB more K/V); this Mac has room for %lld "
+                                   "tokens now: %.1f GB available beside the %.1f GB kept for macOS%s (the engine holds %.1f GB)",
+                      (long long) want, (double) (want - cap_cells_) * per / gb, (long long) *room, avail / gb, keep / gb,
+                      least ? ", with the expert arena already at its least" : "", proc_mem().footprint / gb);
+        why = b;
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------------------------------------- the hook's entry points
 namespace {
 std::string g_shard1;
@@ -2912,6 +3092,13 @@ bool window_checkpoint_save(strata::core::ConversationCheckpoint& c, std::string
 bool window_kv_pools(const strata::core::QsaState* st, std::array<void*, 5>& p) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;
     return g_the_window->kv_pools(st, p);
+}
+bool window_kv_room(int64_t want, int64_t* room, std::string& why) {
+    if (g_the_window == nullptr || !g_the_window->ready()) return false;
+    return g_the_window->kv_room(want, room, why);
+}
+void window_kv_reserve(int64_t cells) {   // (a snapshot restore writes `cells` cells straight into the K/V)
+    if (g_the_window != nullptr && g_the_window->ready()) g_the_window->kv_fit(cells, false);   // (no trim: a save checks it too)
 }
 bool window_vram_parts(uint64_t& weights, uint64_t& kv, uint64_t& pool, uint64_t& prompt) {
     if (g_the_window == nullptr || !g_the_window->ready()) return false;

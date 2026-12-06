@@ -96,11 +96,15 @@ public:
     // context grows with the conversation, as the CUDA engine's elastic pools do).  For buffers nothing reads before
     // writing; the contents are whatever the OS hands out (fresh zero pages in practice)
     Buffer alloc_lazy(size_t bytes);
+    void free_lazy(Buffer& b);                   // an alloc_lazy buffer released and unmapped (a K/V that grew past it)
     Buffer wrap(void* page_aligned, size_t bytes);  // no-copy wrap (page-aligned, size multiple of page)
     // the same, also when bytes > maxBufferLength: then overlapping chunks, each holding any range of up to
     // max_span bytes that starts in it (max_span = the largest tensor bound at one offset)
     Buffer wrap(void* page_aligned, size_t bytes, size_t max_span);
     void free(Buffer& b);
+    // a no-copy buffer re-made over the first `bytes` of the same memory (the streamed arena giving way to a K/V and
+    // growing back); the caller maps or unmaps the pages past the old end, and no command buffer may still use it
+    void rewrap(Buffer& b, size_t bytes);
 
     // Encodes `ds` into ONE compute encoder (serial or concurrent dispatch type) and ONE command buffer, `reps`
     // times over; commits and waits.  Returns the GPU time (GPUEndTime - GPUStartTime) in seconds.
