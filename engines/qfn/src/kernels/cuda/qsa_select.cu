@@ -2207,7 +2207,8 @@ void qsa_block_scores_rows(const QsaScoreRows& rows, const float* q_idx, const i
 #if !defined(__HIPCC__)
 // SAGUARO_SELECT_SM60: block_scores_sm60_kernel - unset or 1: on a card of compute capability 6.0 (Tesla P100), 0: off,
 // force: on any CUDA card (a correctness test on a P40, where FP16 runs at 1/64 rate).  False (the caller's kernels)
-// when off or on another card.
+// when off or on another card; also skipped when SAGUARO_QSA_WARP=1|select asks for the warp kernel (the caller's
+// A/B arm forces cc_major 7, and the dispatch skips this scorer then so the warp arm really runs on a P100).
 static bool block_scores_sm60(const float* pooled, const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
                               int64_t max_blocks, float* scores, cudaStream_t stream, int64_t active_blocks) {
     static const int mode = [] {   // 0 off, 1 cc 6.0, 2 any card
@@ -2358,7 +2359,9 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
         if (cc_major[dev] < 8 && block_scores_sm75(pooled, dead, q_idx, steps, nq, max_blocks, scores,
                                                    (cudaStream_t) stream, active_blocks))
             return true;
-        if (cc_major[dev] < 8 && block_scores_sm60(pooled, dead, q_idx, steps, nq, max_blocks, scores,
+        // cc_major 7 here means SAGUARO_QSA_WARP=1|select forced the A/B arm above (a real cc 7.x card already
+        // returned in sm75): on a P100 the sm60 scorer below would otherwise intercept, so honour the warp arm
+        if (cc_major[dev] < 8 && cc_major[dev] != 7 && block_scores_sm60(pooled, dead, q_idx, steps, nq, max_blocks, scores,
                                                    (cudaStream_t) stream, active_blocks))
             return true;
         if (cc_major[dev] < 8) {
