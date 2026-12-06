@@ -134,6 +134,37 @@ class ChatTemplate:
         """Hy4-flash: a tool call's opening as its template writes one - what a required call's prompt ends with."""
         return "<tool_calls%s><tool_call%s>%s" % (self.hy4_tag, self.hy4_tag, name or "")
 
+    @staticmethod
+    def _qwen4_kwargs(kwargs: dict, name, add_generation_prompt: bool) -> dict:
+        """Qwen4-35B-A3B's thinking kwargs: its template refuses a level beside thinking off, and knows xhigh / high /
+        low by name.  The one mapping the jinja render and qwen4_segments both use."""
+        kwargs = dict(kwargs)
+        level = kwargs.pop("reasoning_effort", None)
+        if level in ("off", "none"):               # (its own word for off, sent straight in chat_template_kwargs)
+            kwargs["enable_thinking"] = False
+        if kwargs.get("enable_thinking") is not False and (name or level):
+            effort = QWEN4_EFFORT.get(name) or QWEN4_EFFORT.get(level)
+            if effort:
+                kwargs["reasoning_effort"] = effort
+        if add_generation_prompt:
+            kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
+        return kwargs
+
+    def qwen4_segments(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
+                       **kwargs):
+        """Qwen4-35B-A3B's prompt as Qwen's own encoder segments (serve/qwen4_encoding.py): scaffold segments carry
+        control tokens, message and tool data never does.  Same arguments as render(); "".join(s.text) is its text."""
+        name = kwargs.pop("effort_name", None)
+        if kwargs.get("reasoning_effort") == AUTO:
+            kwargs.pop("reasoning_effort")
+            name = None
+        kwargs = self._qwen4_kwargs(kwargs, name, add_generation_prompt)
+        from serve.qwen4_encoding import Qwen4ChatEncoder
+        extra = {"preserve_thinking": kwargs["preserve_thinking"]} if "preserve_thinking" in kwargs else {}
+        return Qwen4ChatEncoder(None).encode(
+            messages, tools, add_generation_prompt=add_generation_prompt, enable_thinking=kwargs.get("enable_thinking"),
+            reasoning_effort=kwargs.get("reasoning_effort"), **extra)
+
     def render(self, messages: list[dict], tools: list[dict] | None = None, add_generation_prompt: bool = True,
                **kwargs) -> str:
         name = kwargs.pop("effort_name", None)   # (effort_kwargs: the client's level where it is not GLM's - MiniMax's)
@@ -221,16 +252,7 @@ class ChatTemplate:
             return self.template.render(messages=inkling_messages(messages), tools=tools,
                                         add_generation_prompt=add_generation_prompt, **kwargs)
         if self.qwen4:
-            # its template refuses a level beside thinking off, and knows xhigh / high / low by name
-            level = kwargs.pop("reasoning_effort", None)
-            if level in ("off", "none"):               # (its own word for off, sent straight in chat_template_kwargs)
-                kwargs["enable_thinking"] = False
-            if kwargs.get("enable_thinking") is not False and (name or level):
-                effort = QWEN4_EFFORT.get(name) or QWEN4_EFFORT.get(level)
-                if effort:
-                    kwargs["reasoning_effort"] = effort
-            if add_generation_prompt:
-                kwargs["enable_thinking"] = kwargs.get("enable_thinking") is not False
+            kwargs = self._qwen4_kwargs(kwargs, name, add_generation_prompt)
             return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                         **kwargs)
         off = False

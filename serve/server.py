@@ -4015,10 +4015,28 @@ class Service:
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
                 "max_context": getattr(self.engine, "max_context", None)}
 
+    def _qwen4_ids(self, messages, tools, kwargs, suffix):
+        """Qwen4-35B-A3B's prompt tokenized segment by segment, as Qwen's encoder defines the training format: a
+        data segment never parses a control token and BPE never merges across it.  None: the encoder refused (the
+        jinja path serves the request)."""
+        try:
+            segs = self.template.qwen4_segments(messages, tools, **kwargs)
+        except Exception as e:
+            print(f"[qwen4] segment encoder refused ({type(e).__name__}: {e}); jinja render for this request", flush=True)
+            return None
+        ids = []
+        for s in segs:
+            ids += self.tok.encode(s.text, parse_special=True, plain=() if s.allow_special else [(0, len(s.text))])
+        return ids + (self.tok.encode(suffix, parse_special=True) if suffix else [])
+
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and
         tokenized.  A special token's text inside a message or a tool is encoded as that text; only the literals the
         template (or the suffix) writes are special tokens."""
+        if getattr(self.template, "qwen4", False):
+            ids = self._qwen4_ids(messages, tools, kwargs, suffix)
+            if ids is not None:
+                return ids
         marked, marked_tools, changed = mark_literals(messages, tools, self.literals)
         prompt = self.template.render(marked, tools=marked_tools, **kwargs)
         if kwargs.get("enable_thinking") is False and prompt.endswith("<think>"):
