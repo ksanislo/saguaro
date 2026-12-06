@@ -8996,7 +8996,13 @@ struct Model::Impl {
                 if ((size_t) m < chunks.size() && chunks[(size_t) m] != nullptr && chunks[(size_t) m]->tp_lend)
                     mems.push_back(m);
             if (mems.empty()) continue;
-            std::vector<size_t> step(mems.size(), 0), need(mems.size(), 0);
+            // (bl20: DS4_ELASTIC_TAKE - the group's tail as much larger as the conversations may take below the
+            // prompt path's room; every member's tail in granules of its own, the group giving the same count at once)
+            std::string el_no = el != nullptr ? el_take_refusal((size_t) mems[0], *chunks[(size_t) mems[0]]) : "-";
+            size_t take_room = 0;
+            if (el_no.empty())
+                for (int m : mems) take_room = std::max(take_room, el_rmax[(size_t) m]);
+            std::vector<size_t> step(mems.size(), 0), need(mems.size(), 0), need_r(mems.size(), 0);
             int min_slots = 1 << 30;
             for (const Layer& l : L) {
                 if (l.grp != (int) gi || l.mtp) continue;
@@ -9009,8 +9015,9 @@ struct Model::Impl {
                 for (size_t i = 0; i < mems.size(); ++i) need[i] = lay_chunk(*chunks[(size_t) mems[i]], C, nullptr, 2);
             };
             needs(chunk);
+            for (size_t i = 0; i < mems.size(); ++i) need_r[i] = need[i] + take_room;
             const bool gx3 = chunks[(size_t) mems[0]]->x3_lend;   // (an EXL3 group: the cache's slots alone)
-            const int k = tp_tail_k(need, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
+            const int k = tp_tail_k(need_r, step, gx3 ? std::min(min_slots - 1, recent_n) : min_slots - 1);
             if (k > 0 && !tp_tail_fits(need, step, k)) {   // (few VRAM slots a layer: chunks the tails hold)
                 int c2 = chunk;
                 while (c2 > 256 && !tp_tail_fits(need, step, k)) {
@@ -9032,17 +9039,49 @@ struct Model::Impl {
                 for (int& t : n_tail) t = 0;
                 break;
             }
+            // (bl20: DS4_ELASTIC_TAKE - the group's tails in granules from the pool, all members or none: a member
+            //  that could not be made leaves the whole group without take room, so the group never gives its tail on
+            //  some members and not on the others)
+            std::vector<uint8_t*> tp_tails(mems.size(), nullptr);
+            if (take_room > 0) {
+                bool ok = true;
+                for (size_t i = 0; i < mems.size(); ++i) {
+                    cudaSetDevice(devs[(size_t) mems[i]].id);
+                    tp_tails[i] = el->tail_alloc(mems[i], (size_t) k * step[i]);
+                    if (tp_tails[i] == nullptr) ok = false;
+                }
+                if (!ok) {
+                    cudaGetLastError();
+                    el_no = "its tail could not be made in granules";
+                }
+            }
             for (size_t i = 0; i < mems.size(); ++i) {
                 Dev& d = devs[(size_t) mems[i]];
                 cudaSetDevice(d.id);
                 const size_t cap = (size_t) k * step[i];
-                uint8_t* t = nullptr;
-                if (!dalloc(d, t, cap, err)) return false;
+                uint8_t* t = tp_tails[i];
+                if (t == nullptr && !dalloc(d, t, cap, err)) return false;
                 d.tail = t;
                 d.tail_bytes = cap;
                 d.tail_step = step[i];
                 d.tail_k = k;
                 d.experts += cap;
+                if (el != nullptr && (size_t) mems[i] < elt.size()) {   // (bl20: DS4_ELASTIC_TAKE - this member's take room)
+                    ElTake& et = elt[(size_t) mems[i]];
+                    if (el_no.empty() && tp_tails[i] != nullptr) {
+                        size_t low = (cap - need[i]) & ~(size_t) 255;
+                        low = d.help_bytes > 0 && low > d.help_bytes ? (low - d.help_bytes) & ~(size_t) 255 : low;
+                        const size_t vneed_i = mems[i] == 0 && vis_mode == kVisTail ? vt.room_bytes() + 256 : 0;
+                        if (vneed_i > 0 && cap > vt.room_bytes()) low = std::min(low, (cap - vt.room_bytes()) & ~(size_t) 255);
+                        const size_t G = el->gran;
+                        et.top = low / G * G;
+                        et.floor = et.top - std::min(et.top, (el_rmax[(size_t) mems[i]] + G - 1) / G * G);
+                        et.lo = et.top;
+                        et.on = et.top > et.floor;
+                        if (!et.on) et.why = "no room below the prompt path's";
+                    } else
+                        et.why = el_no == "-" ? "" : el_no;
+                }
                 size_t xoff = 0;
                 for (Layer& l : L) {
                     if (l.grp != (int) gi || l.mtp) continue;
@@ -11237,6 +11276,8 @@ struct Model::Impl {
     // a taken expert's VRAM bytes into one of card di's RAM slots (-1: none - it computes from the file);
     // DS4_CHECK_ELASTIC: each matrix part against the file's bytes
     int el_to_ram(size_t di, Layer& l, int e, int sl, std::vector<uint8_t>& blob) {
+        if (l.nm > 1) return -1;   // (bl20: a tensor-parallel expert's bytes are split across its members' tails - the RAM
+                                   //  tier would hold member 0's part alone - so a taken one computes from the file)
         ElTake& t = elt[di];
         if (!el_ram_ready(di) || t.ram_free.empty() || l.ram.empty() || l.ram[(size_t) e] >= 0) return -1;
         const int rs = t.ram_free.back();
@@ -11266,7 +11307,7 @@ struct Model::Impl {
     }
     size_t el_ram_ok = 0, el_ram_bad = 0;   // (DS4_CHECK_ELASTIC: matrices compared)
     // card di gives the pool up to n granules of its tail (the cards quiet); the granules given
-    size_t el_take(size_t di, size_t n, const char* why) {
+    size_t el_take_solo(size_t di, size_t n, const char* why) {
         if (di >= elt.size() || !elt[di].on || n == 0 || elt[di].lo < elt[di].floor + el->gran) return 0;
         if (rd_live.load(std::memory_order_acquire)) return 0;   // (DS4_READER: never under a read's device run)
         if (!el_quiet()) return 0;
@@ -11359,8 +11400,58 @@ struct Model::Impl {
                          el_books().c_str());
         return got;
     }
+    // (bl20: DS4_ELASTIC_TAKE under --tp) a tensor-parallel group gives its tail as one: the head drives - its take
+    //  marks the group's experts and republishes every member's tab - and each member saves and gives its own granules
+    //  at the same indices.  el_take_group_head is the device that drives di's group operations: di's group's head when
+    //  the group gives as one, else -1 and di acts alone.  A member must never give alone - its granules' experts the
+    //  head never marked would leave the tabs pointing at bytes that are no longer mapped.
+    int el_take_group_head(size_t di) const {
+        for (size_t g = 0; g < groups.size(); ++g) {
+            bool in = false;
+            for (int m : groups[g].mem)
+                if (m == (int) di) {
+                    in = true;
+                    break;
+                }
+            if (!in) continue;
+            if (groups[g].mem.size() < 2) return -1;
+            if (!el_group_take_refusal(di).empty()) return -1;
+            return groups[g].mem[0];
+        }
+        return -1;
+    }
+    // the group whose head is head gives up to n granules at once - the least any member can give, so no member is
+    // asked for more than it has: the head first (marking the group's experts), then each member the head's own count
+    size_t el_take_group(size_t head, size_t n, const char* why) {
+        size_t gi = groups.size();
+        for (size_t g = 0; g < groups.size(); ++g)
+            if (!groups[g].mem.empty() && groups[g].mem[0] == (int) head) {
+                gi = g;
+                break;
+            }
+        if (gi == groups.size()) return el_take_solo(head, n, why);
+        const Group& G = groups[gi];
+        std::vector<size_t> avail;
+        for (int m : G.mem)
+            avail.push_back((size_t) m < elt.size() && elt[(size_t) m].on && elt[(size_t) m].lo > elt[(size_t) m].floor
+                                ? (elt[(size_t) m].lo - elt[(size_t) m].floor) / el->gran
+                                : 0);
+        const size_t n_group = group_granule_count(n, avail);
+        if (n_group == 0) return 0;
+        const size_t got = el_take_solo(head, n_group, why);
+        for (int m : G.mem)
+            if (m != (int) head) el_take_solo((size_t) m, got, why);
+        return got;
+    }
+    // card di gives the pool up to n granules of its tail (the cards quiet); a tensor-parallel group gives as one from
+    // its head, a member asked alone giving nothing
+    size_t el_take(size_t di, size_t n, const char* why) {
+        const int head = el_take_group_head(di);
+        if (head >= 0) return (size_t) head == di ? el_take_group((size_t) head, n, why) : 0;
+        return el_take_solo(di, n, why);
+    }
     // card di takes back up to n granules from the pool's free ones, their experts in VRAM again (the cards quiet)
-    size_t el_give_back(size_t di, size_t n, const char* why) {
+    size_t el_give_back_solo(size_t di, size_t n, const char* why, const std::vector<size_t>* also_bad = nullptr) {
         if (di >= elt.size() || !elt[di].on || n == 0 || elt[di].lo >= elt[di].top) return 0;
         if (rd_live.load(std::memory_order_acquire)) return 0;   // (DS4_READER: never under a read's device run)
         if (!el_quiet()) return 0;
@@ -11401,6 +11492,9 @@ struct Model::Impl {
         const auto bad_in = [&](size_t off, size_t u) {
             for (size_t b : t.bad)
                 if (off < b + G && off + u > b) return true;
+            if (also_bad != nullptr)   // (bl20: a member's granule whose bytes did not come back - the group's tails lay
+                for (size_t b : *also_bad)   //  out alike, so its offset marks the same granule on every member)
+                    if (off < b + G && off + u > b) return true;
             return false;
         };
         for (size_t i = 0; i < t.rec.size();) {
@@ -11453,11 +11547,49 @@ struct Model::Impl {
                          el_books().c_str());
         return got;
     }
+    // the group whose head is head gives back up to n granules at once - the least any member can: the members' bytes
+    // come back first (so the head putting an expert back in VRAM never points a tab at a granule still unmapped), then
+    // the head, which restores the group's experts and keeps any whose bytes a member could not bring back
+    size_t el_give_back_group(size_t head, size_t n, const char* why) {
+        size_t gi = groups.size();
+        for (size_t g = 0; g < groups.size(); ++g)
+            if (!groups[g].mem.empty() && groups[g].mem[0] == (int) head) {
+                gi = g;
+                break;
+            }
+        if (gi == groups.size()) return el_give_back_solo(head, n, why);
+        const Group& G = groups[gi];
+        std::vector<size_t> avail;
+        for (int m : G.mem)
+            avail.push_back((size_t) m < elt.size() && elt[(size_t) m].on && elt[(size_t) m].lo < elt[(size_t) m].top
+                                ? (elt[(size_t) m].top - elt[(size_t) m].lo) / el->gran
+                                : 0);
+        const size_t n_group = group_granule_count(n, avail);
+        if (n_group == 0) return 0;
+        std::vector<size_t> also_bad;
+        for (int m : G.mem)
+            if (m != (int) head) {
+                el_give_back_solo((size_t) m, n_group, why);
+                if ((size_t) m < elt.size())
+                    for (size_t b : elt[(size_t) m].bad) also_bad.push_back(b);
+            }
+        return el_give_back_solo(head, n_group, why, also_bad.empty() ? nullptr : &also_bad);
+    }
+    // card di gives back up to n granules to the pool, their experts in VRAM again (the cards quiet); a tensor-parallel
+    // group gives back as one from its head, a member asked alone giving nothing back
+    size_t el_give_back(size_t di, size_t n, const char* why) {
+        const int head = el_take_group_head(di);
+        if (head >= 0) return (size_t) head == di ? el_give_back_group((size_t) head, n, why) : 0;
+        return el_give_back_solo(di, n, why);
+    }
     // the loan guard: a loan about to lay bytes from `low` on card di must stay at or above top (the given part lies below
     // it) - where it would not, the given granules come back first (the cards quiet: no loan is laid yet), else the
     // loan is refused.  Every time loudly, counted ("LOAN GUARD #n")
     size_t el_guard_n = 0;
     bool el_loan_guard(size_t di, size_t low, const char* what, std::string& err) {
+        // (bl20: a tensor-parallel group's members share their tails' given range - the guard gives the group back as
+        //  one from its head, so a loan on any member sees and frees the whole group's state)
+        if (int head = el_take_group_head(di); head >= 0) di = (size_t) head;
         if (di >= elt.size() || !elt[di].on || low >= elt[di].top) return true;
         ElTake& t = elt[di];
         const int id = devs[di].id;
