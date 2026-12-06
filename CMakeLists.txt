@@ -229,8 +229,10 @@ if(MAYA_ENABLE_CUDA)
   # default (sm_75 on CUDA 13) when it is unset, so a check after it never fires. A plain `cmake -S . -B build`
   # then built for sm_75 without a word, and on an RTX 3090 (sm_86) that build loaded and answered short chats but
   # gave wrong answers past a couple of thousand tokens of context.
-  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
-    set(CMAKE_CUDA_ARCHITECTURES 120 CACHE STRING "CUDA architectures" FORCE)
+  # The default is `native`: the GPUs of the building PC (cards below compute capability 6.0 are left out below).
+  # A named architecture or a CUDAARCHS environment variable (CMake's own way, read by enable_language) is kept.
+  if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES AND "$ENV{CUDAARCHS}" STREQUAL "")
+    set(CMAKE_CUDA_ARCHITECTURES native CACHE STRING "CUDA architectures" FORCE)
   endif()
   enable_language(CUDA)
   # `enable_language(CUDA)` gives the .cu compile rules but NOT the imported targets, so `CUDA::cudart` has to
@@ -240,16 +242,27 @@ if(MAYA_ENABLE_CUDA)
   # build time (nvcc -arch=native), so a display card beside the GPUs (a Quadro P400 or a GTX 1060 next to V100s, sm_61)
   # was compiled for too and could stop the build (#56). It becomes the list of those cards' own architectures here:
   # below sm_60 is left out, and so is Pascal when a Volta or newer card is there (a Pascal-only PC keeps it:
-  # experimental); none left is an error that says why. The cache keeps "native", so a later configure looks again.
-  if(CMAKE_CUDA_ARCHITECTURES MATCHES "native" AND CMAKE_CUDA_ARCHITECTURES_NATIVE)
+  # experimental); none left is an error that says why. A PC with no GPU visible at all (a build server, a container
+  # without the cards) is its own error, naming the flag: native cannot pick an architecture for itself there, and a
+  # silent default would build for a card the PC does not have - the mistake the sm_75 default made on a 3090 box
+  # (above), one card over. The cache keeps "native", so a later configure looks again.
+  if(CMAKE_CUDA_ARCHITECTURES MATCHES "native")
     set(_found)
-    foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES_NATIVE)
-      string(REGEX REPLACE "-.*$" "" _base "${_a}")
-      if(_base MATCHES "^[0-9]+$")
-        list(APPEND _found "${_base}")
-      endif()
-    endforeach()
+    if(CMAKE_CUDA_ARCHITECTURES_NATIVE)
+      foreach(_a IN LISTS CMAKE_CUDA_ARCHITECTURES_NATIVE)
+        string(REGEX REPLACE "-.*$" "" _base "${_a}")
+        if(_base MATCHES "^[0-9]+$")
+          list(APPEND _found "${_base}")
+        endif()
+      endforeach()
+    endif()
     list(REMOVE_DUPLICATES _found)
+    if(NOT _found)
+      message(FATAL_ERROR
+        "CMAKE_CUDA_ARCHITECTURES=native, but no GPU of this PC's was detected (nvcc's native detection returned "
+        "'${CMAKE_CUDA_ARCHITECTURES_NATIVE}'): name the architecture, e.g. -DCMAKE_CUDA_ARCHITECTURES=70 "
+        "(or CUDAARCHS=70).")
+    endif()
     set(_volta OFF)
     foreach(_base IN LISTS _found)
       if(NOT _base LESS 70)
