@@ -1223,6 +1223,10 @@ public:
     // prices - one layer's rows up to kPrefillPricePositions positions, not the ceiling's whole kv_stage_bytes_),
     // score_pools: the score rows' pool capacity (< 1: the same price, S->price_pools)
     std::pair<size_t, size_t> prefill_bytes_for(size_t T, size_t kv_stage = SIZE_MAX, int64_t score_pools = -1) const;
+    // (bl1) the KV stream this part's prompt path reads and writes: the sequence being read's own (the View's kv,
+    // captured in prefill_begin while it is bound - the decode may bind another meanwhile), or the bound sequence's
+    // before any read (the load's pricing, kv_stage_bytes_'s own stream).  Null: not streamed
+    const KvStream* pf_kv() const;
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {
