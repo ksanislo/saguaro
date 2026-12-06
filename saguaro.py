@@ -1167,6 +1167,17 @@ def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_o
     return cs[pick]
 
 
+def ram_budget_fixed(a, ram_gib: float, need_gib: float, what: str, why: str) -> None:
+    """An engine that cannot run in less than it holds: where the RAM question would be asked (or --ram-budget-gib
+    is given), say so instead - what it holds and why."""
+    want = getattr(a, "ram_budget_gib", None)
+    if want is None and not RB.asked(ram_gib, need_gib):
+        return
+    say_it = warn if want is not None and float(want) < need_gib else ok
+    say_it(f"memory: {what} holds about {RB.shown(need_gib)} of this computer's {RB.shown(ram_gib)}, with no smaller "
+           f"setting ({why})" + (f"; --ram-budget-gib {float(want):g} does not apply" if want is not None else ""))
+
+
 def gpu_label(g) -> str:
     if g.get("vendor") == "amd":
         return f"GPU {g['index']} ({g['name']}, {g['vram_gb']:.0f} GB, {g['arch']})"
@@ -12690,6 +12701,8 @@ def set_up_ik2_metal(a, prev: dict, pc: dict) -> Path | None:
     m = ik2_entry(quant)
     ok(f"model: {Q.shown('ik2', quant, m['download_gb'])} - thinkingmachines' Inkling-2-Mini (Apache 2.0) - {f['why']}")
     ok(f"context: {context_label(ctx)}" + (" (recommended)" if ctx == rec else ""))
+    ram_budget_fixed(a, mem_gb()[0], IK2F.metal_need_gib(32768), "Inkling 2 Mini",
+                     "every expert stays in memory; its file's pages are macOS's to drop and read again when memory runs short")
     ok("pictures: not on the Mac yet")
     models = models_folder(a, inst)
     d = ik2_dir(a, models, prev, quant)

@@ -79,6 +79,14 @@ A config that names an earlier Qwen4 engine - `saguaro-qwen4-metal` (before 1.3.
 (1.3.0 and 1.3.1) - is set up again on `build-metal/qfn/saguaro-qfn` at its next start, its context, port and model
 files kept.
 
+**RAM for Saguaro (Qwen4, 1.3.4):** on a Mac whose memory is small next to the model (64 GB or less), the setup asks
+"How much RAM can Saguaro use?" and keeps the rest for your other apps. Less than the whole model streams the experts
+from the SSD into an arena of what the answer leaves beside the dense weights. On an M2 Max 32 GB, UD-IQ3_XXS, beside
+12 GB of other apps: 8 GB about 19 tokens/s, 12 GB (recommended) 38, 16 GB 46, the whole model (19.3 GB) 55; the first
+token of a 5.6K prompt about 12 s in each, no swapping. `--ram-budget-gib N` answers it; an update keeps the earlier
+answer. When macOS runs short of memory the arena gives some back and takes it again later (`SAGUARO_METAL_PRESSURE`).
+Inkling 2 Mini holds the whole model and has no smaller setting.
+
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
 memory with every expert resident, beside the F16 cache of the eight visits without a window (1 GB per 32K of

@@ -150,6 +150,21 @@ inline double arena_shrink(const ArenaMem& m, double planned, double available_n
     return std::min(planned, arena_budget(now));
 }
 
+/// Shared-machine mode (1.3.4): what macOS's memory pressure asks of the streamed arena (Window::pressure_tick acts).
+/// level / was: 0 normal, 1 warn, 2 critical (was: the level last acted on); since_ms: since that action or the return
+/// to normal. A warn gives 1.5 GB, a critical half the arena, at most every 2 s at one level; normal for 10 s with
+/// slots given: grow back (arena_regrow's rule then takes only what macOS has beside its keep).
+struct PressureStep { double give = 0; bool grow = false; };
+inline PressureStep pressure_step(int level, int was, double since_ms, double arena_used, double given) {
+    PressureStep s;
+    if (level > 0) {
+        if (!(since_ms < 2000 && was == level)) s.give = level == 2 ? arena_used / 2 : 1.5 * kGB;
+        return s;
+    }
+    s.grow = was == 0 && given > 0 && since_ms > 10000;
+    return s;
+}
+
 /// The stepped fill: may the next `step` bytes of the arena be filled while macOS has `available_now` free + purgeable?
 /// (the explicit SAGUARO_METAL_ARENA_GB always fills)
 inline bool arena_grow(const ArenaMem& m, double available_now, double step) {

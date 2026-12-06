@@ -130,6 +130,14 @@ int main() {
           "inactive file cache counts", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 14.1 * kGB));
     check(std::fabs(arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB) - 8.37 * kGB) < 1e6,
           "inactive anonymous memory does not (only 2 GB file-backed)", arena_avail(6.3 * kGB, 0.07 * kGB, 10.4 * kGB, 0.1 * kGB, 2.0 * kGB));
+    // shared-machine mode: macOS's memory pressure on the streamed arena (pressure_step)
+    check(pressure_step(1, 0, 0, 8 * kGB, 0).give == 1.5 * kGB, "a warn: 1.5 GB back", pressure_step(1, 0, 0, 8 * kGB, 0).give);
+    check(pressure_step(2, 1, 500, 8 * kGB, 0).give == 4 * kGB, "a critical (even right after a warn): half the arena", pressure_step(2, 1, 500, 8 * kGB, 0).give);
+    check(pressure_step(1, 1, 1500, 8 * kGB, 0).give == 0, "the same warn within 2 s: nothing more", 0);
+    check(pressure_step(1, 1, 2500, 8 * kGB, 0).give == 1.5 * kGB, "a warn that lasts: 1.5 GB every 2 s", 0);
+    check(!pressure_step(0, 0, 9000, 6 * kGB, 2 * kGB).grow && pressure_step(0, 0, 11000, 6 * kGB, 2 * kGB).grow,
+          "normal for 10 s with slots given: grow back", 0);
+    check(!pressure_step(0, 0, 60000, 8 * kGB, 0).grow, "nothing given: nothing to grow", 0);
     std::printf("%s\n", failures ? "FAILED" : "all passed");
     return failures ? 1 : 0;
 }
