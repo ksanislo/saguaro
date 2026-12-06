@@ -818,6 +818,7 @@ private:
     uint8_t* arg_scratch_ = nullptr;   ///< argmax_rows' partials and counters
     int32_t* one_ = nullptr;           ///< device {1}: the n_keep of a one-token window, which commits itself
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
+    float* splitk_ = nullptr;   ///< qe7: SAGUARO_ROUTER_SPLITK / SAGUARO_GDNAB_SPLITK's partial sums (kernels/splitk.hpp); nullptr while both are off
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };

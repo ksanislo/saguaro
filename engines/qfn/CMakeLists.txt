@@ -194,6 +194,11 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(giveback_policy_test src/core/giveback_policy_test.cpp)
   target_include_directories(giveback_policy_test PRIVATE include)
   add_test(NAME giveback_policy_test COMMAND giveback_policy_test)
+  # PLAN-qe4-vram-giveway (idea 5): the VRAM give-way when another process takes the card - give in steps under the
+  # trigger, grow back above the band top, the answered check (header-only, CPU)
+  add_executable(vram_giveway_test src/core/vram_giveway_test.cpp)
+  target_include_directories(vram_giveway_test PRIVATE include)
+  add_test(NAME vram_giveway_test COMMAND vram_giveway_test)
   # P124e: the streamed host K/V's growth sizing (header-only, CPU)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)
@@ -363,6 +368,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(gguf_split_test tests/core/gguf_split_test.cpp)
   target_link_libraries(gguf_split_test PRIVATE strata_artifact)
   add_test(NAME gguf_split_test COMMAND gguf_split_test)
+  # qe7: the split-K policy's tiling, combine order and CPU reference for the wide batched steps' router and
+  # a/b splits (header-only, CPU; the kernels' GPU parity against the reference is the manager's card batch)
+  add_executable(splitk_test src/kernels/splitk_test.cpp)
+  target_include_directories(splitk_test PRIVATE include)
+  add_test(NAME splitk_test COMMAND splitk_test)
   # the model families (qwen4exp, qwen35moe): the guards, the geometry from metadata, the layout tables (synthetic)
   add_executable(model_family_test tests/core/model_family_test.cpp)
   target_link_libraries(model_family_test PRIVATE strata_artifact)
@@ -394,6 +404,13 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(tuning_header_arch_family_test tests/prefill/tuning_header_arch_family_test.cpp)
   target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
+
+  # SAGUARO_GEMM_AUTOTUNE: the first-start autotune's table - the fingerprint gate, the atomic save, the
+  # write-once merge, the nearest-bucket lookup, the variant tokens, the sweep's shape list (synthetic files:
+  # no model, no GPU)
+  add_executable(gemm_autotune_test tests/prefill/gemm_autotune_test.cpp)
+  target_include_directories(gemm_autotune_test PRIVATE include)
+  add_test(NAME gemm_autotune_test COMMAND gemm_autotune_test)
 
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
@@ -530,6 +547,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/s_gemv.cu
                           src/kernels/cuda/s_gemv_pair.cu
+                          src/kernels/cuda/gdn_conv_fuse.cu
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
@@ -546,6 +564,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/bf16_gemv.cu
                           src/kernels/cuda/native_mmvq.cu
                           src/kernels/cuda/native_bf16.cu
+                          src/kernels/cuda/splitk.cu
                           src/kernels/cuda/native_gr_norm.cu
                           src/kernels/cuda/native_moe.cu
                           src/kernels/cuda/native_gdn.cu
@@ -1687,6 +1706,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(draft_kv_plan_test src/program/draft_kv_plan_test.cpp)
   target_include_directories(draft_kv_plan_test PRIVATE include)
   add_test(NAME draft_kv_plan_test COMMAND draft_kv_plan_test)
+  # the MTP draft layer's prefill elision plan (QEngine's MTPB_KV + MTP_1ROW): which rows get K/V, prefill K/V-only,
+  # the full layer one row at a time (header-only, CPU; MtpDrafter::first_needed and Prefill::draft_kv call it)
+  add_executable(mtp_prefill_elision_test src/core/mtp_prefill_elision_test.cpp)
+  target_include_directories(mtp_prefill_elision_test PRIVATE include)
+  add_test(NAME mtp_prefill_elision_test COMMAND mtp_prefill_elision_test)
   # coupled draft sampling's counter and penalty-ring arithmetic (header-only, CPU)
   add_executable(coupled_draft_test src/core/coupled_draft_test.cpp)
   target_include_directories(coupled_draft_test PRIVATE include)
@@ -1703,6 +1727,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
+  # the conv+SiLU expressions gdn_conv_fuse.cu shares with its epilogue, against transcriptions of the
+  # standalone kernels: tap order, slide direction, double-precision silu (header-only, CPU)
+  add_executable(gdn_conv_fuse_test src/kernels/gdn_conv_fuse_test.cpp)
+  target_include_directories(gdn_conv_fuse_test PRIVATE include)
+  add_test(NAME gdn_conv_fuse_test COMMAND gdn_conv_fuse_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)
@@ -1756,6 +1785,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(slot_idle_test src/program/slot_idle_test.cpp)
   target_include_directories(slot_idle_test PRIVATE include)
   add_test(NAME slot_idle_test COMMAND slot_idle_test)
+  # qe1: the pressure-adaptive idle reclaim's decision - the fast wait (SAGUARO_ELASTIC_IDLE_FAST_S) while another
+  # conversation decodes and the expert cache is short of slots, the timer else, never the moving slot (header-only, CPU)
+  add_executable(idle_reclaim_test src/program/idle_reclaim_test.cpp)
+  target_include_directories(idle_reclaim_test PRIVATE include)
+  add_test(NAME idle_reclaim_test COMMAND idle_reclaim_test)
   # P125v: which idle slot a batch admission beside the decoding slots takes its prefix from (header-only, CPU)
   add_executable(admit_reuse_test src/program/admit_reuse_test.cpp)
   target_include_directories(admit_reuse_test PRIVATE include)

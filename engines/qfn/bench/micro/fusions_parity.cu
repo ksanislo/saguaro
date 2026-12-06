@@ -11,11 +11,19 @@
 //      `quantize_q8_0` / `quantize_q8_K`.
 //   3. `quantize_act_images` against the three standalone quantizers (q8_0 bytes, q8_K bytes, bf16 bits).
 //   4. `bf16_gemv_pair` against two `bf16_gemv_split(32)` calls (the warp accumulation it replicates).
+//   5. `gdn_qkv_conv_silu` against the legacy decode sequence - the standalone GEMV, `gdn_conv_step`,
+//      the DtoD copy and `silu_inplace` - over several steps: the output AND the slid conv state,
+//      bitwise.  All four side kinds the pack's `attn_qkv` uses (Q8_K+S4+offset, Q8_K+S4+IQ4NL,
+//      Q8_0+S8+offset, S2); the S2 side pins `row_s2_q8` against `s2_gemv_q8`, which nothing else in
+//      this file exercised (`gemv_dispatch` refuses code_bits 2).
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 #include "strata/kernels/elementwise.hpp"
 #include "strata/kernels/f16_bits.hpp"
+#include "strata/kernels/gdn.hpp"
+#include "strata/kernels/gdn_conv_fuse.hpp"
 #include "strata/kernels/quantize_act.hpp"
+#include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 
 #include <cuda_runtime.h>
@@ -332,6 +340,52 @@ void run_bench() {
                    [&] { k::bf16_gemv_pair(dx, dw1, dy1, n1, dw2, dy2, n2, n_in, nullptr); }, reps);
         cudaFree(dx); cudaFree(dw1); cudaFree(dw2); cudaFree(dy1); cudaFree(dy2);
     }
+
+    {
+        // (e) GDN qkv in-proj + causal conv + SiLU: ONE kernel vs the legacy sequence (gemv, conv, the
+        // DtoD copy, silu - four launches), at the decode shapes: n_embd 2560 into the conv's real
+        // width C 10240, the pack's commonest form (Q8_K activations, S4 codes with an offset)
+        const long long n_in = 2560, n_out = 10240;
+        const int dc = 4;
+        const long long n_groups = n_in / 64;
+        std::vector<uint8_t> hcodes((size_t) n_out * n_in / 2);
+        std::vector<float> hscales((size_t) n_out * n_groups), hoff((size_t) n_out * n_groups),
+            hcw((size_t) n_out * dc), hcs((size_t) n_out * (dc - 1)), hx(n_in);
+        std::mt19937 rng(65u);
+        for (auto& v : hcodes) v = (uint8_t) rng();
+        std::uniform_real_distribution<float> sc(1e-3f, 3e-2f), ov(-1e-2f, 1e-2f), cw(-0.5f, 0.5f),
+            sv(-2.0f, 2.0f), xv(-4.0f, 4.0f);
+        for (auto& v : hscales) v = sc(rng);
+        for (auto& v : hoff) v = ov(rng);
+        for (auto& v : hcw) v = cw(rng);
+        for (auto& v : hcs) v = sv(rng);
+        for (auto& v : hx) v = xv(rng);
+        float* dx = dalloc<float>(n_in);
+        up(dx, hx);
+        uint8_t* dx8k = dalloc<uint8_t>((size_t) (n_in / 256) * 292 + 256);
+        k::quantize_q8_K(dx, dx8k, n_in, nullptr);
+        uint8_t* dcodes = dalloc<uint8_t>(hcodes.size());
+        float *dscales = dalloc<float>(hscales.size()), *doff = dalloc<float>(hoff.size()),
+              *dcw = dalloc<float>(hcw.size()), *dcs = dalloc<float>(hcs.size()),
+              *dcs2 = dalloc<float>(hcs.size());
+        float *dqkv = dalloc<float>(n_out + 8), *dcout = dalloc<float>(n_out + 8), *dh = dalloc<float>(n_out + 8);
+        up(dcodes, hcodes); up(dscales, hscales); up(doff, hoff); up(dcw, hcw); up(dcs, hcs); up(dcs2, hcs);
+        const k::SForm f{4, -8, 64, k::Codebook::Affine, true, 1};
+        bench_pair("gdn qkv in-proj + conv + silu  (C=10240)",
+                   [&] {
+                       k::s_gemv_q8k_split(dx8k, dcodes, dscales, doff, dqkv, n_in, n_out, f, nullptr);
+                       k::gdn_conv_step(dcs, dqkv, dcw, dcout, n_out, dc, nullptr);
+                       cudaMemcpyAsync(dh, dcout, (size_t) n_out * 4, cudaMemcpyDeviceToDevice, nullptr);
+                       k::silu_inplace(dh, n_out, nullptr);
+                   },
+                   [&] {
+                       k::gdn_qkv_conv_silu(nullptr, dx8k, f, dcodes, dscales, doff, dh, n_in, n_out, dcs2, dcw,
+                                            dc, nullptr);
+                   },
+                   reps);
+        cudaFree(dx); cudaFree(dx8k); cudaFree(dcodes); cudaFree(dscales); cudaFree(doff); cudaFree(dcw);
+        cudaFree(dcs); cudaFree(dcs2); cudaFree(dqkv); cudaFree(dcout); cudaFree(dh);
+    }
 }
 
 // ---- (a) the gate/up dual GEMV + SwiGLU kernel against its unfused pipeline, bitwise ----------------
@@ -401,6 +455,81 @@ void check_dual_gemv(int swilu_kind, const char* name) {
     cudaFree(dog); cudaFree(dou); cudaFree(d_pair); cudaFree(d_gate); cudaFree(d_up); cudaFree(d_ref);
 }
 
+// ---- (b) the GDN qkv in-proj + causal conv + SiLU kernel against its unfused pipeline, bitwise -------
+// The unfused pipeline is the one the legacy decode path ran: the standalone GEMV (dispatched the way
+// `gemv_quantized` does), then `gdn_conv_step`, then the DtoD copy into `b.h` and `silu_inplace` on it -
+// the copy is lossless, so silu on the conv output directly is the same computation on the same bits.
+// The conv STATE must come out bitwise equal too - the slide is part of the contract - so several steps
+// run against the same weights with a fresh activation each step.  Comparison is memcmp, not `==`: the
+// silu of a small negative value can be -0.0, and a sign-of-zero difference is exactly what "bitwise"
+// has to mean here.
+
+void check_gdn_conv_fuse(int side, const char* name) {
+    const long long n_in = 2560, n_out = 10240;   // decode shapes: n_embd into the conv's real width C
+    const int dc = 4;
+    const k::SForm f[4] = {{4, -8, 64, k::Codebook::Affine, true, 1},   // Q8_K, S4, offset   (Q4_K-ish)
+                           {4, 0, 32, k::Codebook::Iq4Nl, false, 1},    // Q8_K, S4, IQ4NL    (IQ4_XS-ish)
+                           {8, -16, 64, k::Codebook::Affine, true, 0},  // Q8_0, S8, offset
+                           {2, -1, 64, k::Codebook::Affine, false, 0}}; // S2 (Q2_0's attributes)
+    const long long n_groups = n_in / f[side].group_elems;
+    const size_t n_codes = (size_t) n_out * n_in * (size_t) f[side].code_bits / 8;
+    std::mt19937 rng(1000u + (unsigned) side);
+    std::uniform_real_distribution<float> sc(1e-3f, 3e-2f), ov(-1e-2f, 1e-2f), cw(-0.5f, 0.5f),
+        sv(-2.0f, 2.0f), xv(-4.0f, 4.0f);
+    std::vector<uint8_t> hcodes(n_codes);
+    std::vector<float> hscales((size_t) n_out * n_groups), hcw((size_t) n_out * dc),
+        hcs0((size_t) n_out * (dc - 1));
+    std::vector<float> hoff;
+    if (f[side].has_offset) hoff.assign((size_t) n_out * n_groups, 0.0f);
+    for (auto& v : hcodes) v = (uint8_t) rng();
+    for (auto& v : hscales) v = sc(rng);
+    for (auto& v : hoff) v = ov(rng);
+    for (auto& v : hcw) v = cw(rng);
+    for (auto& v : hcs0) v = sv(rng);
+
+    uint8_t* dcodes = dalloc<uint8_t>(n_codes);
+    float *dscales = dalloc<float>(hscales.size()), *doff = nullptr, *dcw = dalloc<float>(hcw.size());
+    float *dcsf = dalloc<float>(hcs0.size()), *dcsr = dalloc<float>(hcs0.size());
+    float *dhf = dalloc<float>(n_out + 8), *dqkv = dalloc<float>(n_out + 8), *dcout = dalloc<float>(n_out + 8);
+    up(dcodes, hcodes); up(dscales, hscales); up(dcw, hcw); up(dcsf, hcs0); up(dcsr, hcs0);
+    if (!hoff.empty()) {
+        doff = dalloc<float>(hoff.size());
+        up(doff, hoff);
+    }
+    const size_t nb80 = (size_t) (n_in / 32), nbK = (size_t) (n_in / 256);
+    uint8_t *dx80 = dalloc<uint8_t>(nb80 * 34 + 256), *dxK = dalloc<uint8_t>(nbK * 292 + 256);
+    float* dx = dalloc<float>(n_in);
+
+    const int T = 3;
+    bool ok = true;
+    for (int t = 0; t < T && ok; ++t) {
+        std::vector<float> hx(n_in);
+        for (auto& v : hx) v = xv(rng);
+        up(dx, hx);
+        k::quantize_q8_0(dx, dx80, n_in, nullptr);
+        k::quantize_q8_K(dx, dxK, n_in, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        // fused: in-proj + conv + SiLU in one launch, the conv state sliding with it
+        const bool launched = k::gdn_qkv_conv_silu(dx80, dxK, f[side], dcodes, dscales, doff, dhf, n_in, n_out,
+                                                   dcsf, dcw, dc, nullptr);
+        // unfused: the standalone sequence, dispatched the way `gemv_quantized` dispatches it
+        if (f[side].code_bits == 2) k::s2_gemv_q8(dx80, dcodes, dscales, dqkv, n_in, n_out, 32, nullptr);
+        else if (f[side].act_kind == 1)
+            k::s_gemv_q8k_split(dxK, dcodes, dscales, doff, dqkv, n_in, n_out, f[side], nullptr);
+        else k::s_gemv_q8_0_split(dx80, dcodes, dscales, doff, dqkv, n_in, n_out, f[side], nullptr);
+        k::gdn_conv_step(dcsr, dqkv, dcw, dcout, n_out, dc, nullptr);
+        k::silu_inplace(dcout, n_out, nullptr);
+        ck(cudaDeviceSynchronize(), "sync");
+        const std::vector<float> of = down(dhf, n_out), oref = down(dcout, n_out);
+        const std::vector<float> sf = down(dcsf, hcs0.size()), sref = down(dcsr, hcs0.size());
+        ok = launched && std::memcmp(of.data(), oref.data(), (size_t) n_out * sizeof(float)) == 0 &&
+             std::memcmp(sf.data(), sref.data(), hcs0.size() * sizeof(float)) == 0;
+    }
+    report(name, ok);
+    cudaFree(dcodes); cudaFree(dscales); cudaFree(dcw); cudaFree(dcsf); cudaFree(dcsr); cudaFree(doff);
+    cudaFree(dhf); cudaFree(dqkv); cudaFree(dcout); cudaFree(dx80); cudaFree(dxK); cudaFree(dx);
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -418,6 +547,10 @@ int main(int argc, char** argv) {
     check_dual_gemv(0, "s_gemv_pair_silu (legacy silu) vs gemv+gemv+swilu");
     check_dual_gemv(1, "s_gemv_pair_silu (fast silu) vs gemv+gemv+swilu");
     check_dual_gemv(2, "s_gemv_pair_silu (native silu) vs gemv+gemv+swilu");
+    check_gdn_conv_fuse(0, "gdn_qkv_conv_silu (Q8_K S4+offset) vs gemv+conv+copy+silu");
+    check_gdn_conv_fuse(1, "gdn_qkv_conv_silu (Q8_K S4 IQ4NL) vs gemv+conv+copy+silu");
+    check_gdn_conv_fuse(2, "gdn_qkv_conv_silu (Q8_0 S8+offset) vs gemv+conv+copy+silu");
+    check_gdn_conv_fuse(3, "gdn_qkv_conv_silu (S2) vs s2_gemv_q8+conv+copy+silu");
     if (bench) run_bench();
     std::printf(g_fail ? "fusions_parity: %d failures\n" : "fusions_parity: 0 failures\n", g_fail);
     return g_fail ? 1 : 0;
