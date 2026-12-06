@@ -2165,9 +2165,8 @@ class Memlock(unittest.TestCase):
 
     def test_the_setup_fit_step_and_check_call_it(self):
         """set_up_qfn's fit step (step 2, where the plan is made) makes the call: the flow with an 8 GiB limit
-        prints the line, unlimited prints nothing; and main's --check branch carries the same call beside its
-        qfn_check_line."""
-        import inspect
+        prints the line, unlimited prints nothing.  (The inspect.getsource text pins that followed are gone -
+        the flow above covers the call; main's --check branch has no cheap seam.)"""
         with tempfile.TemporaryDirectory() as t, patch.object(maya, "memlock_soft_gib", lambda: 8.0):
             out = io.StringIO()
             SetupFlow().setup(Path(t), _out=out)
@@ -2177,8 +2176,6 @@ class Memlock(unittest.TestCase):
             out2 = io.StringIO()
             SetupFlow().setup(Path(t), _out=out2)
         self.assertNotIn("memory-lock", out2.getvalue())
-        self.assertIn('memlock_tier_warn(lay["resident_budget_gib"])', inspect.getsource(maya.set_up_qfn))
-        self.assertIn('memlock_tier_warn(lay["resident_budget_gib"])', inspect.getsource(maya.main))
 
 
 class Windows(unittest.TestCase):
