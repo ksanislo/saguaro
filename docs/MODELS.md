@@ -427,7 +427,7 @@ the 35B splits its layers across the cards when one card does not hold its exper
   the resident window and the buffers on the smallest card) and a full conversation's pinned K/V fits in the RAM the
   CPU's experts, the n-gram table and 8 GB leave - 1M on one T4 with 64 GB of RAM. Linux, NVIDIA (one GPU or a split
   across up to four for the 35B) or one AMD GPU. On a Mac the 35B runs on QFN's Metal engine, the same `saguaro-qfn`
-  as Qwen3.8-Flash-Next (see [METAL.md](METAL.md#qwen4)).
+  as Qwen3.8-Flash-Next, to its 1M with the K/V grown on demand in unified memory (see [METAL.md](METAL.md#qwen4)).
 - **Saved conversations:** every turn is written to the model's `var/sessions` in the background (`--session-dir`,
   QFN's names and limits), a conversation another request displaces parks in RAM (`--conversation-cache-mib auto`,
   not below 1024 tokens), and a prompt read stops at the turn boundary to keep a restore point - the next turn goes on
