@@ -386,6 +386,18 @@ public:
     /// DMTP (before init): the taps are SGLang's "post_next_hc_mix" instead: for a layer L below the last, the attention mix
     /// (the hyper-connection read's output) of layer L + 1; for the last layer, the final mixer's output (the head's input).
     void set_taps_mix(const std::vector<int>& layers) { tap_req_ = layers; tap_mix_ = true; }
+    /// LAYER SPLIT (PLAN-bl36): on a split every stage's verifier captures the taps its layers produce into its own
+    /// tap_dev() ([max_t][owned][n_embd], tap_split.hpp's mapping) and copies them peer to peer into the gatherer's
+    /// staging (`gather_dev`, on `gather_dev_id` - the last stage's card, the drafter's) with every window, the
+    /// hand-off's rule; without peer access the engine refuses DMTP on the split at setup.  `chain_idx` is this
+    /// stage's place in the chain (0 first); a stage whose `gather_dev` is itself (the gatherer) reads the staging
+    /// through tap_dev() (set_taps_gather_self).  The drafter reads tap_dev() before dm.draft, after the chain's
+    /// own hand-offs have ordered the copies.  Set before init, on every stage.
+    void set_taps_gather(const float* gather_dev, int gather_dev_id, int chain_idx) {
+        tap_gather_ = gather_dev; tap_gather_dev_ = gather_dev_id; tap_chain_idx_ = chain_idx;
+    }
+    /// The gatherer's own stage: it reads the staging through tap_dev() (no copy of its own rows).
+    void set_taps_gather_self() { tap_gather_self_ = true; }
     const float* tap_dev() const { return tap_dev_; }
     bool tapping() const { return tap_on_; }
 
@@ -747,8 +759,23 @@ private:
     std::vector<int> tap_mslot_;
     int tap_final_ = -1;                          ///< set_taps_mix: the final mixer's slot
     float* tap_dev_ = nullptr;                    ///< [max_t][n_taps][n_embd]
+    int64_t tap_stride_ = 0;                      ///< tap_dev_'s row stride: n_taps x n_embd (whole) or owned x n_embd (a split stage)
     float* tap_scratch_ = nullptr;                ///< one row's streams, [hc][n_embd]
     float* h_tap_ = nullptr;     float* m_tap_ = nullptr;       ///< the mapped copy of tap_dev_
+    // PLAN-bl36 (the layer split's taps): a split stage's verifier captures the taps its layers produce into its
+    // own tap_dev_ ([max_t][owned][n_embd], tap_slot_ / tap_mslot_ / tap_final_ at the owned slots) and copies
+    // them into the gatherer's staging (tap_gather_, on tap_gather_dev_) with every window, peer to peer where
+    // this GPU can reach that card (the hand-off's rule; without it the engine refuses DMTP on the split at
+    // setup).  The gatherer (the drafter's stage) keeps the full set; the drafter reads tap_dev() before dm.draft,
+    // after the chain's own hand-offs have ordered the copies.  Set before init (set_taps_gather).
+    const float* tap_gather_ = nullptr;
+    int tap_gather_dev_ = -1;
+    int tap_chain_idx_ = -1;                      ///< this stage's place in the chain (0 = the first stage)
+    bool tap_gather_self_ = false;                ///< set_taps_gather_self: the gatherer reads the staging through tap_dev()
+    int64_t tap_gather_stride_ = 0;               ///< tap_gather_'s row stride: n_taps x n_embd (the gatherer's layout)
+    bool tap_whole_ = false;                      ///< this stage owns every tap (one card, or the gatherer): no copy
+    bool tap_p2p_ = true;
+    std::vector<int> tap_owned_;                  ///< the taps this stage captures (global slots, owned order)
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
     uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags

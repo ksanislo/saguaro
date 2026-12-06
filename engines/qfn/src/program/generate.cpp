@@ -10780,6 +10780,16 @@ int main(int argc, char** argv) {
         int dev0 = 0;
         (void) cudaGetDevice(&dev0);
         auto stage_dev = [&](int st) { return st == 0 ? dev0 : stages[(size_t) st - 1]->dev; };
+        // PLAN-bl36: can this card reach that one peer to peer (the DMTP split's tap copies need it)?
+        auto p2p_ok = [&](int w, int r) {
+            if (w == r) return true;
+            int can = 0;
+            if (cudaDeviceCanAccessPeer(&can, w, r) != cudaSuccess || can == 0) return false;
+            const strata::core::OnDevice on(w);
+            const cudaError_t e = cudaDeviceEnablePeerAccess(r, 0);
+            (void) cudaGetLastError();
+            return e == cudaSuccess || e == cudaErrorPeerAccessAlreadyEnabled;
+        };
         auto p2p_handoff = [&](int b, size_t bytes) -> float* {   // boundary b: stage b writes, stage b + 1 reads
             if (!p2p_asked || split_same || (size_t) b + 1 > stages.size()) return nullptr;
             const int w = stage_dev(b), r = stage_dev(b + 1);
@@ -10808,6 +10818,16 @@ int main(int argc, char** argv) {
                          how.c_str(), (double) bytes / 1024.0);
             return p;
         };
+#if defined(SAGUARO_HAVE_DFLASH2)
+        // PLAN-bl36: DMTP on the layer split - the drafter lives on the last stage's card (it holds the head), so
+        // every stage's verifier captures the taps its layers produce (tap_split.hpp) into its own staging and
+        // copies them peer to peer into the gather staging (dm_tap_gather_, allocated where the split's verifiers
+        // are configured, so the pointer is known before they init).  The drafter's graphs are captured against
+        // it (dm.prepare below); refused where the split cannot hand taps peer to peer or the verifier's taps are
+        // otherwise unavailable (the checks below end the request with the reason).
+        bool dm_split = false;
+        float* dm_tap_gather = nullptr;
+#endif
         if (n_stages > 1) {
             // pipelined slot groups write their rows at hbase = group * rows-per-group, so with more than
             // kVerifyMaxT slots in groups the hand-off holds one row per slot (otherwise kVerifyMaxT, as before)
@@ -10853,6 +10873,38 @@ int main(int argc, char** argv) {
                 }
             split_drive.base = &drive;
             split_drive.n = n_stages;
+#if defined(SAGUARO_HAVE_DFLASH2)
+            // PLAN-bl36: DMTP on the split - the gather staging the last stage's card holds and every stage's
+            // verifier copies into (see the declaration above).
+            const int ver_t = batch_mtp ? strata::kernels::kVerifyMaxT
+                                        : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT));
+            dm_split = use_dm && multi_gpu && !split_same && !pipe && n_stages > 1 && !mtp_first;
+            if (dm_split) {
+                // the tap copies ride the peer link (the hand-off's rule): every stage must reach the drafter's card
+                for (int st = 0; st + 1 < n_stages && dm_split; ++st)
+                    if (!p2p_ok(stage_dev(st), stages.back()->dev)) {
+                        std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: CUDA%d cannot reach "
+                                             "CUDA%d peer to peer (the tap copies need it); the MTP drafts instead\n",
+                                     stage_dev(st), stages.back()->dev);
+                        dm_split = false;
+                        use_dm = false;
+                        break;
+                    }
+            }
+            if (dm_split) {
+                const int64_t nt = (int64_t) dm.tap_layers().size();
+                if (cudaMalloc((void**) &dm_tap_gather, (size_t) ver_t * (size_t) nt * (size_t) g.n_embd * 4) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    std::fprintf(stderr, "saguaro serve: --draft dmtp on the layer split: the tap gather staging does not fit\n");
+                    return 1;
+                }
+                for (int st = 0; st < n_stages; ++st) {
+                    stage_ver(st).set_taps_mix(dm.tap_layers());
+                    stage_ver(st).set_taps_gather(dm_tap_gather, stages.back()->dev, st);
+                    if (st == n_stages - 1) stage_ver(st).set_taps_gather_self();   // the gatherer reads the staging through tap_dev()
+                }
+            }
+#endif
             for (int st = 0; st < n_stages; ++st) {
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
@@ -10992,8 +11044,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro serve: --draft dmtp: the verifier keeps no taps here; the MTP drafts instead\n");
             use_dm = false;
         }
+        // PLAN-bl36: on the split the drafter reads the gather staging every stage's verifier copies into (the
+        // last stage's card), not the first stage's own tap_dev()
+        const float* dm_taps_dev = (dm_split && use_dm) ? dm_tap_gather : ver.tap_dev();
         if (use_dm && (!dm.bind(wt, mtp.draft_head_weights(), mtp.draft_head_type(), mtp.draft_head_rows(), mtp.draft_head_vocab(), err) ||
-                       !dm.prepare(ver.tap_dev(), err))) {
+                       !dm.prepare(dm_taps_dev, err))) {
             std::fprintf(stderr, "saguaro serve: --draft dmtp: %s. The MTP drafts instead.\n", err.c_str());
             use_dm = false;
         }
@@ -23670,6 +23725,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                         ssp.set_taps_mix(dm.tap_layers(), tap_first, tap_cap);
                         ssp.set_taps_gather(stages.back()->sp.tap_dev(), stages.back()->dev);
                     }
+                    // the prompt path's tap copies ride the peer link too (the hand-off's rule); where a stage
+                    // cannot reach the drafter's card the read ends with the reason (the verify path refused the
+                    // same split at setup, so this only fires when the two probes disagree)
+                    for (size_t i = 0; i + 1 < stages.size(); ++i) {
+                        int can = 0;
+                        if (cudaDeviceCanAccessPeer(&can, stages[i]->dev, stages.back()->dev) != cudaSuccess || can == 0) {
+                            e = "the layer split's DMTP taps need peer access to the drafter's card";
+                            return false;
+                        }
+                    }
                 }
             }
 #endif
@@ -25268,7 +25333,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), 0.0f);
                     int32_t dd[strata::core::DmtpDrafter::kTail];
                     float pp[strata::core::DmtpDrafter::kTail];
-                    if (drafted) drafted = dm.draft(ver.tap_dev(), a + 1, p, outv[(size_t) a], drafts[0], mtp.head_input(), dd, pp, err);
+                    if (drafted) drafted = dm.draft(dm_taps_dev, a + 1, p, outv[(size_t) a], drafts[0], mtp.head_input(), dd, pp, err);
                     for (size_t i = 1; drafted && i < drafts.size() && i <= (size_t) strata::core::DmtpDrafter::kTail; ++i) {
                         drafts[i] = dd[i - 1];
                         dprob[i] = pp[i - 1];
