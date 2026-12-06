@@ -8564,6 +8564,34 @@ def ds4_ram_installer(a) -> dict:
             **({"ram_budget_menu": rb[1]} if rb[1] is not None else {})}
 
 
+# SAGUARO_DS4_EP: static expert-parallel decode (the engine's ep_reserve, src/ds4/ds4_model.cu) - the setup writes it
+# where the engine's own preconditions hold, so a stock --setup on a multi-GPU box no longer misses what mangonel ran
+# by hand.  What the engine refuses at the load is said here before a config carries it into a start that cannot run:
+# a non-GGUF pack (EP reads a GGUF's MXFP4 experts), the helper GPU (SAGUARO_DS4_HELPER), uneven tensor parallel
+# (SAGUARO_DS4_TP_GGUF_UNEVEN), the recent slots (SAGUARO_DS4_RECENT above 0) and one card (EP pairs cards).  The
+# expert room a partner's pool takes (SAGUARO_DS4_EP_SHARE of the card's expert room) stays the engine's own check at
+# the load - the free VRAM there is the setup's to guess.  AMD: the EP path builds for HIP (the HIP-compat check is
+# green on it) but was never measured on an AMD card - and the module warm EP forces is a no-op there, its kernel
+# interposer CUDA-only - so the setup leaves EP off on AMD, opt-in through the config's env as before.
+DS4_EP_REFUSALS = ("SAGUARO_DS4_HELPER", "SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT")
+
+
+def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:
+    """SAGUARO_DS4_EP_PAIRS for the cards this setup chooses when the engine's own EP preconditions hold (the comment
+    above), else None - the setup writes no SAGUARO_DS4_EP then.  The pairs are the cards in turn, as the engine
+    numbers them (the server's CUDA_VISIBLE_DEVICES is the config's "gpu" list, so 0 .. n-1): "0:1,2:3" on four,
+    "0:1" on two, an odd last card left without a partner (the engine skips a device no pair names)."""
+    if hip or not gguf:
+        return None
+    gpus = pc.get("gpus") or []
+    if len(gpus) < 2:
+        return None
+    for k in DS4_EP_REFUSALS:                      # (the engine refuses EP beside these; a config carrying one
+        if env.get(k) not in (None, "", "0"):      #  would not start - EP is not written onto it)
+            return None
+    return ",".join(f"{i}:{i + 1}" for i in range(0, len(gpus) - 1, 2))
+
+
 def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", vision: bool | None = None) -> Path:
     """saguaro-ds4.json and run-saguaro-ds4.sh (an install from before 1.2.2: maya-ds4.json, found either way).  A
@@ -8638,6 +8666,12 @@ def write_config_ds4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
             cfg[k] = old[k]
             kept.append(k)
     env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    ep = ds4_ep_pairs(pc, quant not in DS4_EXL3, hip, env)   # (the engine's own EP preconditions: the rule's comment)
+    if ep is not None:
+        env["SAGUARO_DS4_EP"] = "1"
+        env["SAGUARO_DS4_EP_PAIRS"] = ep
+        ok(f"expert-parallel decode: the cards paired {ep} (SAGUARO_DS4_EP=1, SAGUARO_DS4_EP_PAIRS; each card keeps a "
+           f"pool of its partner's layers' hottest CPU-lane experts for decode - SAGUARO_DS4_EP=0 turns it off)")
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # kept conversations: the engine keeps a displaced conversation aside and in its slot folder by default
@@ -8992,6 +9026,12 @@ def write_config_ernie(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Pa
             cfg[k] = old[k]
             kept.append(k)
     env = merge_env(ds4_ram_env(old.get("env"), a), parse_env(a.env))   # (--env KEY= drops a key the config before carries)
+    ep = ds4_ep_pairs(pc, True, hip, env)   # (ERNIE's pack is a GGUF's: the engine's own EP preconditions, the rule's comment)
+    if ep is not None:
+        env["SAGUARO_DS4_EP"] = "1"
+        env["SAGUARO_DS4_EP_PAIRS"] = ep
+        ok(f"expert-parallel decode: the cards paired {ep} (SAGUARO_DS4_EP=1, SAGUARO_DS4_EP_PAIRS; each card keeps a "
+           f"pool of its partner's layers' hottest CPU-lane experts for decode - SAGUARO_DS4_EP=0 turns it off)")
     if rmark is not None:
         rmark[0](env, *rmark[1:])
     # the same kept-conversations machinery as the DeepSeek configs (SAGUARO_DS4_SLOT_KEEP=0 turns it off): one
