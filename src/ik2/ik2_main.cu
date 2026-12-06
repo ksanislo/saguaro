@@ -22,6 +22,7 @@
 // STOP); --serve-ik2 the older @-line one.  --dump: each layer's output (blk.L.out) and the log-probabilities of every
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (SAGUARO_IK2_*): docs/SETTINGS.md.
+#include "ik2_convs.hpp"   // (bl12: the parked conversations and their folder - the table, the file's read and write)
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_draft_key.hpp"
@@ -14229,15 +14230,8 @@ int main(int argc, char** argv) {
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
         // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
         // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
-        struct Snap {
-            int pos = -1;
-            int slot = 0;              // (--parallel: the conversation's)
-            std::vector<float> h;      // every visit's four conv histories, one after the other
-            std::vector<float> last;   // the logits after its last token (a snapshot at a prompt's end: the same prompt again)
-            std::vector<std::vector<uint8_t>> kv_k, kv_v;   // a windowed visit's last `window` rows
-            std::vector<std::vector<uint8_t>> kv_ks, kv_vs; // (SAGUARO_IK2_KV=q4: their scales)
-            std::vector<uint8_t> dr;   // (SAGUARO_IK2_DRAFT_SNAP_RINGS: the drafter's windowed context rings)
-        };
+        // (bl12: the struct itself lives in ik2_convs.hpp, with the kept conversations' table)
+        using ik2::convs::Snap;
         // SAGUARO_IK2_DRAFT_SNAP_RINGS=1 (with DRAFT_SNAP): a snapshot keeps the drafter's rings too - a turn read from a
         // snapshot then drafts from the context a whole read would have given it (not the dropped continuation's rows)
         const bool snap_rings = drafter && getenv("SAGUARO_IK2_DRAFT_SNAP_RINGS") && std::atoi(getenv("SAGUARO_IK2_DRAFT_SNAP_RINGS"));
@@ -14324,28 +14318,9 @@ int main(int argc, char** argv) {
         //   0: none written): the folder's real use at most, held under the disk's 16 GB floor, room
         //   made before each write, the oldest first, never the conversation in the cache (session_cap.hpp);
         //   SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
-        struct Conv {
-            std::vector<int> hist;
-            std::vector<uint64_t> sig;
-            std::vector<Snap> snaps;                     // (one at hist.size(): where it was left)
-            std::vector<std::vector<uint8_t>> fk, fv;    // a visit without a window: its rows [0, hist.size())
-            uint64_t used = 0;
-            bool dirty = true;                           // (not in the folder as it is)
-            std::string file;                            // (its file there, if any)
-            bool loaded = true;                          // (false: only the file's head is read - hist, sig, the snapshots' places)
-            std::vector<std::pair<int, bool>> points;    // (a file's snapshots: position, with logits)
-            size_t bytes() const {
-                size_t b = 0;
-                for (const auto& v : fk) b += 2 * v.size();
-                for (const auto& sn : snaps) {
-                    b += sn.h.size() * 4 + sn.last.size() * 4;
-                    for (const auto& v : sn.kv_k) b += 2 * v.size();
-                }
-                return b;
-            }
-        };
-        std::vector<Conv> parked;
-        uint64_t conv_clock = 0;
+        // (bl12: the struct itself lives in ik2_convs.hpp - its payload in a shared ConvPayload a write job
+        //  can own without copying it - with the folder file's read and write and the table below)
+        using ik2::convs::Conv;
         bool read_kept = false;   // (P125l review fix 1: the conversation in the cache ENDS at a read STOPped
         //  between its chunk passes - the cancelled read's keep below set it, cleared whenever a request changes
         //  the conversation. Only such a conversation is a kept read a different one arrived for; a re-sent
@@ -14360,6 +14335,8 @@ int main(int argc, char** argv) {
         const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
         const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 0);   // (auto: the disk decides)
+        // (bl12: the folder write goes on a writer's queue, never on the serve thread; 0: synchronous, as before)
+        const bool slot_bg = !getenv("SAGUARO_IK2_SLOT_BG") || std::atoi(getenv("SAGUARO_IK2_SLOT_BG")) != 0;
         auto say = [&](const std::string& m) {
             std::fprintf(stderr, "saguaro ik2 sessions: %s\n", m.c_str());
             if (serve_maya) std::printf("NOTE sessions: %s\n", m.c_str()), std::fflush(stdout);
@@ -14372,218 +14349,34 @@ int main(int argc, char** argv) {
                    (g_kv_fp8 ? "fp8" : "f16") + "|" + std::to_string(M.V.size()) + "|" + std::to_string(KD) + "|" +
                    std::to_string(C) + "|" + std::to_string(c.window) + "|v1";
         }();
-        constexpr uint64_t kConvMagic = 0x31564e4f43324b49ull;   // "IK2CONV1"
-        bool slot_on = false;
+        // (bl12: the folder file's read and write live in ik2_convs.hpp - write_conv_file is the pure
+        //  write, usable off-thread and polling a cancel flag between blocks; read_conv the head or the
+        //  whole; the serve-thread commit - the file's name, the clean mark - rides Table)
+        ik2::convs::ConvOpts copts;
+        copts.dir = slot_dir, copts.ident = slot_ident, copts.snap_h = snap_h, copts.n_visits = M.V.size();
+        copts.slot_min = slot_min, copts.slot_cap = slot_cap, copts.keep_n = keep_n, copts.keep_gb = keep_gb;
+        copts.keep_free = maya::session_cap::keep_free_setting();
+        copts.days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
+        copts.bg = slot_bg;
+        // (bl12 step 2: the table - the parked conversations, the folder's scan and trim, and, with
+        //  SAGUARO_IK2_SLOT_BG on, the BgWriter that takes a conversation out of host memory on its own
+        //  thread.  The scan that used to stand here is Table::load_folder)
+        ik2::convs::Table tbl(copts, say);
+        auto& parked = tbl.parked;
         std::string act_file;   // (the folder's file the conversation in the cache came from)
-        maya::session_cap::Folder slot_folder;
         // saved conversations' disk reads off the serve thread (maya/program/restore.hpp, QFN's SessionDir read
         // ported); the parse and the rows into the model stay on this thread
         maya::restore::Restores restores;
-        // room for `need` bytes in the folder (session_cap.hpp): its files not touched longest go, never act_file nor
-        // `keep`; false (+ why): it does not fit and nothing went.  A kept conversation whose file went: in host
-        // memory, written again when it leaves; only in the folder, its entry loses the file (reap_gone drops it -
-        // not here, a caller may hold a reference into `parked`)
-        auto folder_room = [&](uint64_t need, const std::string& keep, std::string* why) -> bool {
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            std::vector<std::vector<std::string>> files;
-            std::vector<uint64_t> rec;
-            std::vector<bool> busy;
-            for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                if (de.path().extension() != ".ik2c") continue;
-                const std::string p = de.path().string();
-                std::error_code tc;
-                files.push_back({p});
-                rec.push_back((uint64_t) fs::last_write_time(de.path(), tc).time_since_epoch().count());
-                // (a file whose read is in flight or landed is in use too: restore.hpp's reader holds it)
-                busy.push_back(p == act_file || p == keep || restores.in_flight(p) || restores.landed(p));
-            }
-            const maya::session_cap::Plan plan = slot_folder.plan(need, files, rec, busy);
-            if (!plan.fits) {
-                if (why != nullptr) *why = plan.why;
-                return false;
-            }
-            for (size_t i : plan.drop) {
-                fs::remove(files[i][0], ec);
-                for (Conv& cv : parked)
-                    if (cv.file == files[i][0]) {
-                        cv.file.clear();
-                        if (cv.loaded) cv.dirty = true;
-                    }
-            }
-            return true;
-        };
-        auto reap_gone = [&]() {   // (kept only in the folder, and its file went)
-            for (size_t j = parked.size(); j-- > 0;)
-                if (!parked[j].loaded && parked[j].file.empty()) parked.erase(parked.begin() + (ptrdiff_t) j);
-        };
-        // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
-        // snapshots and the rows; written under a temporary name first
-        auto conv_write = [&](Conv& cv) -> bool {
-            namespace fs = std::filesystem;
-            uint64_t hsh = 1469598103934665603ull;
-            for (int x : cv.hist) hsh = (hsh ^ (uint32_t) x) * 1099511628211ull;
-            char nm[64];
-            std::snprintf(nm, sizeof nm, "conv-%016llx.ik2c", (unsigned long long) hsh);
-            const std::string path = (fs::path(slot_dir) / nm).string(), tmp = path + ".tmp";
-            {   // (room before the write: the rows and snapshots, the head's tokens, signatures and places)
-                std::string why;
-                const uint64_t need = (uint64_t) cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8 +
-                                      cv.snaps.size() * 64 + slot_ident.size() + 4096;
-                if (!folder_room(need, "", &why)) {
-                    say("a conversation not saved: " + why);
-                    return false;
-                }
-            }
-            const maya::exit_save::Timed timed;   // (this run's write rate: the exit's estimate)
-            FILE* f = std::fopen(tmp.c_str(), "wb");
-            if (!f) return false;
-            bool ok = true;
-            auto w = [&](const void* p, size_t n) { ok = ok && (n == 0 || std::fwrite(p, 1, n, f) == n); };
-            auto w64 = [&](uint64_t v) { w(&v, 8); };
-            w64(kConvMagic), w64(slot_ident.size()), w(slot_ident.data(), slot_ident.size());
-            w64(cv.hist.size()), w(cv.hist.data(), cv.hist.size() * 4);
-            w64(cv.sig.size()), w(cv.sig.data(), cv.sig.size() * 8);
-            w64(cv.snaps.size());
-            for (const auto& sn : cv.snaps) w64((uint64_t) sn.pos), w64(sn.last.empty() ? 0 : 1);
-            for (const auto& sn : cv.snaps) {
-                w64(sn.h.size()), w(sn.h.data(), sn.h.size() * 4);
-                w64(sn.last.size()), w(sn.last.data(), sn.last.size() * 4);
-                w64(sn.kv_k.size());
-                for (size_t l = 0; l < sn.kv_k.size(); ++l) {
-                    w64(sn.kv_k[l].size()), w(sn.kv_k[l].data(), sn.kv_k[l].size());
-                    w(sn.kv_v[l].data(), sn.kv_v[l].size());
-                }
-            }
-            w64(cv.fk.size());
-            for (size_t l = 0; l < cv.fk.size(); ++l) {
-                w64(cv.fk[l].size()), w(cv.fk[l].data(), cv.fk[l].size());
-                w(cv.fv[l].data(), cv.fv[l].size());
-            }
-            w64(kConvMagic);
-            ok = (std::fclose(f) == 0) && ok;
-            std::error_code ec;
-            if (!ok) {
-                fs::remove(tmp, ec);
-                return false;
-            }
-            fs::rename(tmp, path, ec);
-            if (ec) return false;
-            timed.done(cv.bytes());
-            if (!cv.file.empty() && cv.file != path) fs::remove(cv.file, ec);   // (its shorter self)
-            cv.file = path, cv.dirty = false;
-            return true;
-        };
-        // head: the tokens and the snapshots' places alone (what a request is matched against).  `bytes`: the file
-        // already in RAM (moved from), parsed through a memory stream; null: the file opened here.
-        auto conv_read = [&](const std::string& path, Conv& cv, bool head,
-                             std::vector<uint8_t>* bytes = nullptr) -> bool {
-            std::vector<uint8_t> image;   // (the memory stream's buffer: it must outlive f)
-            if (bytes != nullptr) image = std::move(*bytes);
-            FILE* f = bytes != nullptr ? maya::restore::open_bytes(image) : std::fopen(path.c_str(), "rb");
-            if (!f) return false;
-            bool ok = true;
-            auto r = [&](void* p, size_t n) { ok = ok && (n == 0 || std::fread(p, 1, n, f) == n); };
-            auto r64 = [&]() {
-                uint64_t v = 0;
-                r(&v, 8);
-                return v;
-            };
-            const uint64_t lim = 1ull << 34;
-            auto vec = [&](auto& v, uint64_t n) {
-                if (n > lim) ok = false;
-                if (ok) v.resize(n), r(v.data(), n * sizeof(v[0]));
-            };
-            if (r64() != kConvMagic) ok = false;
-            std::string id;
-            vec(id, r64());
-            ok = ok && id == slot_ident;
-            if (ok) vec(cv.hist, r64());
-            if (ok) vec(cv.sig, r64());
-            const uint64_t ns = ok ? r64() : 0;
-            ok = ok && ns <= 4096 && !cv.hist.empty();
-            cv.points.clear();
-            for (uint64_t i = 0; ok && i < ns; ++i) {
-                const uint64_t pos = r64(), hl = r64();
-                cv.points.push_back({(int) pos, hl != 0});
-            }
-            if (ok && !head) {
-                cv.snaps.assign(ns, Snap{});
-                for (uint64_t i = 0; ok && i < ns; ++i) {
-                    Snap& sn = cv.snaps[i];
-                    sn.pos = cv.points[i].first;
-                    vec(sn.h, r64());
-                    vec(sn.last, r64());
-                    const uint64_t nl = r64();
-                    ok = ok && nl <= 65536;
-                    if (ok) sn.kv_k.resize(nl), sn.kv_v.resize(nl);
-                    for (uint64_t l = 0; ok && l < nl; ++l) {
-                        const uint64_t n = r64();
-                        vec(sn.kv_k[l], n), vec(sn.kv_v[l], n);
-                    }
-                    ok = ok && sn.h.size() == snap_h;
-                }
-                const uint64_t nf = ok ? r64() : 0;
-                ok = ok && nf == M.V.size();
-                if (ok) cv.fk.resize(nf), cv.fv.resize(nf);
-                for (uint64_t l = 0; ok && l < nf; ++l) {
-                    const uint64_t n = r64();
-                    vec(cv.fk[l], n), vec(cv.fv[l], n);
-                }
-                ok = ok && r64() == kConvMagic;
-            }
-            std::fclose(f);
-            cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
-            return ok;
-        };
+        // (the folder's room planning never removes the cache's file, nor one whose read is in flight or landed)
+        tbl.in_use = [&](const std::string& p) { return p == act_file || restores.in_flight(p) || restores.landed(p); };
+        if (!slot_dir.empty()) tbl.load_folder();
         // (unpark's read: the worker's, waited for here - the request waits for its own; Windows reads inline)
         auto conv_read_async = [&](const std::string& path, Conv& cv, bool head) -> bool {
-            if constexpr (!maya::restore::kMemStream) return conv_read(path, cv, head);
+            if constexpr (!maya::restore::kMemStream) return ik2::convs::read_conv(copts, path, cv, head);
             std::vector<uint8_t> bytes;
             std::string err;
-            return restores.take(path, bytes, err) && conv_read(path, cv, head, &bytes);
+            return restores.take(path, bytes, err) && ik2::convs::read_conv(copts, path, cv, head, &bytes);
         };
-        auto folder_trim = [&]() {   // the folder under its cap (session_cap.hpp); entries left without a file go
-            (void) folder_room(0, "", nullptr);
-            reap_gone();
-        };
-        if (!slot_dir.empty()) {
-            namespace fs = std::filesystem;
-            std::error_code ec;
-            fs::create_directories(slot_dir, ec);
-            if (!fs::is_directory(slot_dir, ec)) {
-                say("folder " + slot_dir + " not usable: conversations are not saved");
-            } else {
-                slot_on = slot_cap != maya::session_cap::kNone;   // (SAGUARO_IK2_SLOT_GB=0: nothing is written)
-                maya::session_cap::Folder::Options fo;
-                fo.dir = slot_dir;
-                fo.max_bytes = slot_cap;
-                fo.keep_free = maya::session_cap::keep_free_setting();
-                fo.setting = "SAGUARO_IK2_SLOT_GB";
-                fo.log = [&](const std::string& m) { say(m); };
-                slot_folder = maya::session_cap::Folder(fo);
-                const double days = getenv("SAGUARO_IK2_SLOT_DAYS") ? std::atof(getenv("SAGUARO_IK2_SLOT_DAYS")) : 7.0;
-                int n = 0;
-                for (const auto& de : fs::directory_iterator(slot_dir, ec)) {
-                    if (de.path().extension() == ".tmp") {
-                        fs::remove(de.path(), ec);
-                        continue;
-                    }
-                    if (de.path().extension() != ".ik2c") continue;
-                    const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
-                                                                     fs::last_write_time(de.path(), ec)).count() / 86400.0;
-                    Conv cv;
-                    if (age > days || !conv_read(de.path().string(), cv, true)) {   // (old, or another model's or format's)
-                        fs::remove(de.path(), ec);
-                        continue;
-                    }
-                    parked.push_back(std::move(cv));
-                    ++n;
-                }
-                folder_trim();
-                say("folder " + slot_dir + ": " + std::to_string(n) + " saved conversation(s)");
-            }
-        }
         // the rows [0, n) of the visits without a window, to or from host memory.  Coming back (save: false) it may
         // write past the committed start step of an elastic K / V - a conversation kept before, or read from the
         // folder after a restart - so its chunks are committed first (a3).  0: done (copied, or nothing to commit);
@@ -14591,8 +14384,10 @@ int main(int argc, char** argv) {
         //  cache can cause, which the caller fails the request on; the older reasons to give up on a kept
         //  conversation live in unpark and still cost only the from-scratch re-read
         auto full_rows = [&](Conv& cv, int n, bool save) -> int {
-            if (save) cv.fk.assign(M.V.size(), {}), cv.fv.assign(M.V.size(), {});
-            else {
+            if (save) {
+                if (!cv.payload) cv.payload = std::make_shared<ik2::convs::ConvPayload>();
+                cv.payload->fk.assign(M.V.size(), {}), cv.payload->fv.assign(M.V.size(), {});
+            } else {
                 lend_back(M, n + 1);   // (KV lending: the experts lent below n given back before the rows land)
                 std::string gerr;
                 if (!kv_grow(M, n, gerr, serve_maya)) {
@@ -14601,6 +14396,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            if (!cv.payload) die("a kept conversation has no rows");
+            auto& pl = *cv.payload;
             // (the mortar card batch 8's rule one function later: a cudaMemcpy whose device operand is a range's
             //  VA is taken for a host-memory copy by this ROCm's runtime - a memmove over a device-only VA, signal
             //  11 - and the park's DtoH read of the elastic K / V was still one: the full visits' bases are
@@ -14626,19 +14423,19 @@ int main(int argc, char** argv) {
                 if (ringed(Ly)) continue;
                 use_dev(Ly.dev);
                 const size_t b = (size_t) n * row_b;
-                if (save) cv.fk[l].resize(b), cv.fv[l].resize(b);
-                if (cv.fk[l].size() < b) die("a kept conversation's rows are short");
+                if (save) pl.fk[l].resize(b), pl.fv[l].resize(b);
+                if (pl.fk[l].size() < b) die("a kept conversation's rows are short");
                 uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                 uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
                 if (staged_out && !Ly.sliding) {   // (the range's K / V: only the full visits hold it, the sliding
                     k::copy_span(stage, dk, b, g_s);   //  ones are plain VRAM even on an elastic start)
                     k::copy_span(stage + b, dv, b, g_s);
                     CU(cudaStreamSynchronize(g_s));   // (the staging is the next visit's destination now)
-                    std::memcpy(cv.fk[l].data(), stage, b), std::memcpy(cv.fv[l].data(), stage + b, b);
+                    std::memcpy(pl.fk[l].data(), stage, b), std::memcpy(pl.fv[l].data(), stage + b, b);
                 } else {
                     const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                    CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
-                    CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) pl.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) pl.fk[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) pl.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) pl.fv[l].data(), b, dir, g_s));
                 }
             }
             if (stage) cudaFreeHost(stage);
@@ -14675,32 +14472,6 @@ int main(int argc, char** argv) {
             hist_sig.clear();
             last.clear();
         };
-        auto trim_parked = [&]() {   // the kept conversations within their count and memory: the least recent leave
-            for (;;) {
-                reap_gone();
-                int n = 0, lru = -1;
-                size_t b = 0;
-                for (int j = 0; j < (int) parked.size(); ++j) {
-                    if (!parked[j].loaded) continue;
-                    ++n, b += parked[j].bytes();
-                    if (lru < 0 || parked[j].used < parked[lru].used) lru = j;
-                }
-                if (lru < 0 || (n <= keep_n && (double) b <= keep_gb * 1073741824.0)) return;
-                Conv& cv = parked[lru];
-                bool kept = false;
-                if (slot_on && cv.hist.size() >= slot_min && (!cv.dirty || conv_write(cv))) {   // (its head stays: the file is it)
-                    cv.points.clear();
-                    for (const auto& sn : cv.snaps) cv.points.push_back({sn.pos, !sn.last.empty()});
-                    cv.snaps.clear(), cv.fk.clear(), cv.fv.clear(), cv.snaps.shrink_to_fit();
-                    cv.loaded = false, kept = true;
-                    say("a conversation of " + std::to_string(cv.hist.size()) + " tokens went to the folder");
-                }
-                if (!kept) {
-                    say("a conversation of " + std::to_string(cv.hist.size()) + " tokens was dropped");
-                    parked.erase(parked.begin() + lru);
-                }
-            }
-        };
         // the conversation in the cache set aside as it stands (a snapshot at its end, its rows); the cache's rows
         // stay as they are
         auto park_active = [&]() {
@@ -14716,17 +14487,25 @@ int main(int argc, char** argv) {
                 snap_copy(sn, true);
             }
             Conv cv;
+            cv.payload = std::make_shared<ik2::convs::ConvPayload>();
             for (auto& sn : snaps)
-                if (sn.pos >= 0) cv.snaps.push_back(std::move(sn));
+                if (sn.pos >= 0) cv.payload->snaps.push_back(std::move(sn));
             full_rows(cv, (int) hist.size(), true);
-            cv.hist = hist, cv.sig = hist_sig, cv.used = ++conv_clock, cv.file = act_file;
+            cv.hist = hist, cv.sig = hist_sig, cv.used = tbl.tick(), cv.file = act_file;
             say("a conversation of " + std::to_string(hist.size()) + " tokens set aside (" +
                 std::to_string(cv.bytes() >> 20) + " MiB, " + std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
+            // (bl12 step 3: a superseding park - a kept conversation of this same start still on its way to
+            //  the folder has its write claimed before this entry takes over from it)
+            for (auto& w : parked)
+                if (w.writing && (w.hist == cv.hist ||
+                                  (cv.hist.size() > w.hist.size() &&
+                                   std::equal(w.hist.begin(), w.hist.end(), cv.hist.begin()))))
+                    tbl.claim_writing(w);
             parked.push_back(std::move(cv));
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
             act_file.clear();
-            trim_parked();
+            tbl.trim_parked();
         };
         // a kept conversation into the cache: the whole of it (it leaves the kept ones), or its start up to a
         // snapshot at `upto` (it stays kept: the request goes another way from there).  0: in the cache;
@@ -14736,6 +14515,9 @@ int main(int argc, char** argv) {
         // which fails the request
         auto unpark = [&](int j, int upto) -> int {
             const double tp = now();
+            // (bl12 step 3: a write of it in flight is dropped or stopped and waited for - the payload is in
+            //  RAM either way, so there is no read)
+            if (parked[j].writing) tbl.claim_writing(parked[j]);
             if (!parked[j].loaded) {
                 Conv cv;
                 if (!conv_read_async(parked[j].file, cv, false)) {
@@ -14750,21 +14532,21 @@ int main(int argc, char** argv) {
             const bool whole = upto < 0;
             const int n = whole ? (int) cv.hist.size() : upto;
             int at = -1;
-            for (int i = 0; i < (int) cv.snaps.size(); ++i)
-                if (cv.snaps[i].pos == n) at = i;
+            for (int i = 0; i < (int) cv.payload->snaps.size(); ++i)
+                if (cv.payload->snaps[i].pos == n) at = i;
             if (at < 0) return -1;
             const int fr = full_rows(cv, n, false);       // (a3: its rows land past the committed start step only
             if (fr) return fr;                            //  if that stretch of the K / V could be committed)
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
             if (whole) {   // (its snapshots: the latest ones that fit)
-                std::sort(cv.snaps.begin(), cv.snaps.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
-                for (size_t i = 0; i < cv.snaps.size() && i < (size_t) n_snaps; ++i) snaps[snap_next++] = std::move(cv.snaps[i]);
+                std::sort(cv.payload->snaps.begin(), cv.payload->snaps.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
+                for (size_t i = 0; i < cv.payload->snaps.size() && i < (size_t) n_snaps; ++i) snaps[snap_next++] = std::move(cv.payload->snaps[i]);
                 snap_next %= n_snaps;
                 at = 0;
                 snap_copy(snaps[0], false);
             } else {
-                snaps[0] = cv.snaps[at];
+                snaps[0] = cv.payload->snaps[at];
                 snap_next = 1 % n_snaps;
                 snap_copy(snaps[0], false);
             }
@@ -14777,7 +14559,7 @@ int main(int argc, char** argv) {
                 (whole ? "back in the cache" : "taken up to token " + std::to_string(n)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
             if (whole) parked.erase(parked.begin() + j);
-            else cv.used = ++conv_clock;
+            else cv.used = tbl.tick();
             return 0;
         };
         auto parse_ints = [](const std::string& t) {
@@ -15577,6 +15359,7 @@ int main(int argc, char** argv) {
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
+            tbl.drain();   // (bl12: the finished background saves, applied before this request's own work)
             std::istringstream in(line);
             std::string cmd, stops_s, ids_s, emb_path;
             int max_new = 0, top_k = 0, spec_key = 0;
@@ -15708,7 +15491,7 @@ int main(int argc, char** argv) {
                 const auto act_pts = points_of(snaps);
                 int r_best = reach(hist, hist_sig, act_pts, true), j_best = -1;
                 for (int j = 0; j < (int) parked.size(); ++j) {
-                    const int r = reach(parked[j].hist, parked[j].sig, parked[j].loaded ? points_of(parked[j].snaps) : parked[j].points, false);
+                    const int r = reach(parked[j].hist, parked[j].sig, parked[j].loaded ? points_of(parked[j].payload->snaps) : parked[j].points, false);
                     if (r > r_best) r_best = r, j_best = j;
                 }
                 if (r_best == 0) {   // a new conversation
@@ -15717,9 +15500,9 @@ int main(int argc, char** argv) {
                 } else if (j_best >= 0) {
                     read_kept = false;   // (a kept conversation back in the cache: a read it had kept there gets
                     //  today's rollback if yet another conversation arrives before its own request comes back)
-                    const auto pts = parked[j_best].loaded ? points_of(parked[j_best].snaps) : parked[j_best].points;
+                    const auto pts = parked[j_best].loaded ? points_of(parked[j_best].payload->snaps) : parked[j_best].points;
                     const bool fork = r_best < (int) parked[j_best].hist.size() && later_turn(pts, r_best);
-                    parked[j_best].used = ++conv_clock;
+                    parked[j_best].used = tbl.tick();
                     const std::vector<int> key = parked[j_best].hist;
                     if (!hist.empty()) park_active();
                     reset();
@@ -16270,29 +16053,29 @@ int main(int argc, char** argv) {
             busy = false;
             g_wd_busy = false;
         }
-        if (slot_on) {   // the engine ends: the conversations worth it go to the folder
+        if (tbl.on()) {   // the engine ends: the conversations worth it go to the folder
             park_active();
             // (A2 item 2: the exit's estimate - what is left to write over this run's write rate - said to the
-            //  server, which waits that long instead of its fixed 50 s; past it no new file is started)
-            std::vector<Conv*> todo;
+            //  server, which waits that long instead of its fixed 50 s.  bl12 step 4: every conversation worth it is
+            //  submitted - as the trim submits them - and the writer gets until the estimate's deadline to finish
+            //  them; what the deadline leaves is dropped, so the exit is never blocked by a slow write)
+            size_t todo = 0;
             uint64_t est = 0;
             for (auto& cv : parked)
                 if (cv.loaded && cv.dirty && cv.hist.size() >= slot_min) {
-                    todo.push_back(&cv);
+                    ++todo;
                     est += cv.bytes() + cv.hist.size() * 4 + cv.sig.size() * 8;
                 }
-            maya::exit_save::Exit ex("saguaro ik2 sessions", est, todo.size(), serve_maya ? stdout : nullptr);
-            int n = 0;
-            for (Conv* cv : todo) {
-                if (!ex.time_left()) {
-                    ex.skipped();
-                    continue;
-                }
-                if (conv_write(*cv)) ++n;
-            }
-            ex.finish((size_t) n);
-            folder_trim();
-            say(std::to_string(n) + " conversation(s) saved");
+            maya::exit_save::Exit ex("saguaro ik2 sessions", tbl.writes() ? est : 0, tbl.writes() ? todo : 0,
+                                     serve_maya ? stdout : nullptr);
+            const auto wd = tbl.save_all(std::chrono::steady_clock::now() +
+                                         std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                             std::chrono::duration<double>(ex.budget())));
+            for (int k = 0; k < wd.second; ++k) ex.skipped();
+            ex.finish((size_t) wd.first);
+            tbl.folder_trim();
+            say(std::to_string(wd.first) + " conversation(s) saved" +
+                (wd.second ? ", " + std::to_string(wd.second) + " dropped" : ""));
         }
         g_offs.lane.reset();   // (the CPU lane's thread polls mapped memory: stopped before the driver goes)
         std::fflush(stdout);

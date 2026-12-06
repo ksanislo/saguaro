@@ -1,0 +1,272 @@
+// The serve loop's kept conversations and their folder (src/ik2/ik2_convs.hpp, bl12): the round trip through
+// the file, ram -> writing -> folder (the trim submits, the drain applies "went to the folder"), unpark while
+// a write is in flight (the claim, the payload still in RAM), trim while a write is in flight (the entry is
+// no longer counted, the trim moves on), the synchronous write over the held cap, and the engine end's
+// save_all.  Pure C++, no CUDA, no engine: tiny payloads, the writer's own thread, total under 5 s.
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
+#include "ik2_convs.hpp"
+
+#include <cassert>
+#include <chrono>
+#include <cstdio>
+#include <filesystem>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using ik2::convs::Conv;
+using ik2::convs::ConvOpts;
+using ik2::convs::ConvPayload;
+using ik2::convs::Table;
+
+namespace {
+
+// Poll `f` once a millisecond until it is true or `limit` seconds pass: the writer thread's beats, never a
+// fixed sleep that would flake on a loaded machine.
+template <class F>
+bool within(double limit_s, F f) {
+    const auto t0 = std::chrono::steady_clock::now();
+    while (!f()) {
+        if (std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() > limit_s) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return true;
+}
+
+// A log collector that is safe from both threads (the engine's say may fire on the writer's thread too:
+// BgWriter's own lines do).
+struct Lines {
+    mutable std::mutex mu;
+    mutable std::vector<std::string> v;
+    void operator()(const std::string& s) const {
+        std::lock_guard<std::mutex> lk(mu);
+        v.push_back(s);
+    }
+    bool has(const char* what) const {
+        std::lock_guard<std::mutex> lk(mu);
+        for (const std::string& s : v)
+            if (s.find(what) != std::string::npos) return true;
+        return false;
+    }
+};
+
+ConvOpts opts_for(const std::string& dir) {
+    ConvOpts o;
+    o.dir = dir;
+    o.ident = "ik2_convs_test|1|f16|1|8|16|0|v1";
+    o.snap_h = 0;      // the snapshots' h stays empty: the read checks it against this
+    o.n_visits = 1;    // one visit without a window, its rows below
+    o.slot_min = 1;    // every conversation here is worth saving
+    o.slot_cap = (uint64_t) 64 << 30;
+    o.keep_n = 0;      // nothing kept: the first trim sends the least recent away
+    o.keep_gb = 8.0;
+    o.bg = true;
+    return o;
+}
+
+// A kept conversation: `n` tokens, two snapshots (the second with logits), one visit's rows.
+Conv make_conv(std::vector<int> hist, uint64_t used) {
+    Conv cv;
+    cv.hist = std::move(hist);
+    cv.sig.assign(cv.hist.size(), 0);
+    cv.payload = std::make_shared<ConvPayload>();
+    ConvPayload& pl = *cv.payload;
+    pl.snaps.push_back({});
+    pl.snaps[0].pos = 2;
+    pl.snaps.push_back({});
+    pl.snaps[1].pos = (int) cv.hist.size();
+    pl.snaps[1].last.push_back(0.5f);
+    pl.fk.assign(1, std::vector<uint8_t>(8, 1));
+    pl.fv.assign(1, std::vector<uint8_t>(8, 2));
+    cv.used = used;
+    return cv;
+}
+
+// Drain until the table stops holding a background write's result (or `limit` seconds pass).
+template <class T>
+bool drained(T& tbl, double limit_s = 5.0) {
+    return within(limit_s, [&] {
+        tbl.drain();   // (announcing: the "went to the folder" line is part of the path under test)
+        for (const auto& cv : tbl.parked)
+            if (cv.writing) return false;
+        return true;
+    });
+}
+
+}  // namespace
+
+int main() {
+    namespace fs = std::filesystem;
+    const fs::path dir = fs::current_path() / "ik2_convs_test_folder";
+    fs::remove_all(dir);
+    assert(fs::create_directories(dir));
+
+    // 1. the round trip: write_conv_file then read_conv (head and whole) gives the same bytes back, and the
+    //    previous file goes with the rename (its shorter self)
+    {
+        Lines lines;
+        ConvOpts o = opts_for(dir.string());
+        Conv cv = make_conv({1, 2, 3, 4, 5, 6, 7, 8}, 1);
+        std::atomic<bool> none{false};
+        assert(ik2::convs::write_conv_file(o, cv.hist, cv.sig, *cv.payload, "", none));
+        const std::string path = ik2::convs::conv_path(o.dir, cv.hist);
+        assert(fs::exists(path));
+        Conv back;
+        assert(ik2::convs::read_conv(o, path, back, false));
+        assert(back.hist == cv.hist && back.sig == cv.sig);
+        assert(back.points.size() == 2 && back.points[0].first == 2 && !back.points[0].second);
+        assert(back.points[1].first == 8 && back.points[1].second);
+        assert(back.payload->snaps.size() == 2 && back.payload->snaps[1].last.size() == 1);
+        assert(back.payload->fk == cv.payload->fk && back.payload->fv == cv.payload->fv);
+        assert(back.loaded && !back.dirty && back.file == path);
+        Conv head;
+        assert(ik2::convs::read_conv(o, path, head, true));   // (the head: what a request is matched against)
+        assert(head.hist == cv.hist && head.points.size() == 2 && !head.loaded && !head.payload);
+        // (the shorter self: an older file of the same conversation goes after the rename)
+        const std::string older = (dir / "conv-older-self.ik2c").string();
+        {
+            FILE* f = std::fopen(older.c_str(), "wb");
+            assert(f);
+            std::fwrite("x", 1, 1, f);
+            std::fclose(f);
+        }
+        Conv cv2 = cv;
+        cv2.file = older;
+        assert(ik2::convs::write_conv_file(o, cv2.hist, cv2.sig, *cv2.payload, older, none));
+        assert(!fs::exists(older));
+        // (a cancelled write leaves nothing behind: no file, no temporary)
+        std::atomic<bool> cancel{true};
+        assert(!ik2::convs::write_conv_file(o, cv.hist, cv.sig, *cv.payload, "", cancel));
+        assert(!fs::exists(path + ".tmp"));
+        fs::remove(path);
+        (void) lines;
+    }
+
+    // 2. ram -> writing -> folder: the trim submits the LRU conversation (it becomes 'writing', its payload
+    //    stays in RAM), the drain applies the success path - the points, the payload cleared, loaded = false,
+    //    "went to the folder" - and the file reads back
+    {
+        Lines lines;
+        Table tbl(opts_for(dir.string()), [&lines](const std::string& s) { lines(s); });
+        assert(tbl.on());
+        tbl.parked.push_back(make_conv({10, 11, 12, 13, 14, 15, 16, 17}, 1));
+        tbl.trim_parked();
+        assert(tbl.parked.size() == 1);
+        assert(tbl.parked[0].writing && tbl.parked[0].loaded && tbl.parked[0].payload);   // (on its way)
+        assert(drained(tbl));
+        assert(!tbl.parked[0].writing && !tbl.parked[0].loaded && !tbl.parked[0].payload);
+        assert(tbl.parked[0].points.size() == 2 && tbl.parked[0].points[1].second);
+        assert(!tbl.parked[0].dirty && !tbl.parked[0].file.empty());
+        assert(fs::exists(tbl.parked[0].file));
+        assert(lines.has("went to the folder"));
+        Conv back;
+        assert(ik2::convs::read_conv(tbl.opts(), tbl.parked[0].file, back, false));
+        assert(back.hist == tbl.parked[0].hist && back.payload->fk[0] == std::vector<uint8_t>(8, 1));
+    }
+
+    // 3. unpark while writing: the claim drops or stops the write and waits for it; the payload is in RAM
+    //    either way (no read), and a write that had finished ok leaves the file complete
+    {
+        Lines lines;
+        Table tbl(opts_for(dir.string()), [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({20, 21, 22, 23, 24, 25, 26, 27}, 1));
+        tbl.trim_parked();
+        assert(tbl.parked[0].writing);
+        const bool complete = tbl.claim_writing(tbl.parked[0]);
+        assert(!tbl.parked[0].writing);
+        assert(tbl.parked[0].loaded && tbl.parked[0].payload);   // (the rows are still here: unpark uses them)
+        assert(!tbl.claim_writing(tbl.parked[0]));               // (claimed once: it stands down)
+        if (complete) {   // (the write had finished ok before the claim: the file is it)
+            assert(!tbl.parked[0].dirty);
+            Conv back;
+            assert(ik2::convs::read_conv(tbl.opts(), tbl.parked[0].file, back, false));
+            assert(back.hist == tbl.parked[0].hist);
+        } else {   // (dropped or cancelled: the payload in RAM is all there is - and it is whole)
+            assert(tbl.parked[0].payload->fk.size() == 1);
+        }
+        assert(drained(tbl));   // (a claimed write reports nothing: the drain has nothing to apply)
+        assert(tbl.parked.size() == 1 && tbl.parked[0].loaded);
+        (void) lines;
+    }
+
+    // 4. trim while writing: with one kept, the trim submits the LRU one and moves on - the 'writing' entry
+    //    is no longer counted, so the next conversation stays; both results apply when drained
+    {
+        Lines lines;
+        ConvOpts o = opts_for(dir.string());
+        o.keep_n = 1;
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({30, 31, 32, 33, 34, 35, 36, 37}, 1));
+        tbl.parked.push_back(make_conv({40, 41, 42, 43, 44, 45, 46, 47}, 2));
+        tbl.trim_parked();
+        assert(tbl.parked.size() == 2);
+        int writing_j = -1;
+        for (int j = 0; j < 2; ++j)
+            if (tbl.parked[j].writing) writing_j = j;
+        assert(writing_j >= 0);   // (the LRU one is on its way ...)
+        for (int j = 0; j < 2; ++j)
+            if (j != writing_j) assert(tbl.parked[j].loaded);   // (... and the other stays kept: the trim moved on)
+        assert(drained(tbl));
+        assert(!tbl.parked[writing_j].loaded && fs::exists(tbl.parked[writing_j].file));
+        assert(tbl.parked[writing_j == 0 ? 1 : 0].loaded);   // (the kept one: still in RAM, untouched)
+        assert(lines.has("went to the folder"));
+    }
+
+    // 5. over the held cap the write is synchronous, as today: a refused submit falls through to the
+    //    serve-thread write (SAGUARO_IK2_KEEP_GB is the writer's cap; here a hair over nothing)
+    {
+        Lines lines;
+        ConvOpts o = opts_for(dir.string());
+        o.keep_gb = 1e-9;   // (a 1-byte held cap: every submit is refused)
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({50, 51, 52, 53, 54, 55, 56, 57}, 1));
+        tbl.trim_parked();
+        assert(!tbl.parked[0].writing);   // (never on the writer's queue)
+        assert(!tbl.parked[0].loaded && !tbl.parked[0].payload);
+        assert(fs::exists(tbl.parked[0].file));
+        assert(lines.has("went to the folder"));
+        (void) lines;
+    }
+
+    // 6. the engine end: save_all submits every conversation worth it, flushes within the deadline and
+    //    counts - written here, none dropped; a conversation too short to be worth saving is neither
+    {
+        Lines lines;
+        Table tbl(opts_for(dir.string()), [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({60, 61, 62, 63, 64, 65, 66, 67}, 1));
+        tbl.parked.push_back(make_conv({70, 71, 72, 73, 74, 75, 76, 77}, 2));
+        const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        assert(wd.first == 2 && wd.second == 0);
+        for (const auto& cv : tbl.parked)
+            assert(!cv.loaded && fs::exists(cv.file));
+        ConvOpts o = tbl.opts();
+        o.slot_min = 100;   // (a conversation below it is not worth saving: left as it is, counted as neither)
+        Table tbl2(o, [&lines](const std::string& s) { lines(s); });
+        tbl2.parked.push_back(make_conv({80, 81}, 1));
+        const auto wd2 = tbl2.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        assert(wd2.first == 0 && wd2.second == 0);
+        assert(tbl2.parked[0].loaded);
+        (void) lines;
+    }
+
+    // 7. SAGUARO_IK2_SLOT_BG=0: synchronous as before bl12 - no 'writing' ever, the trim's write is the
+    //    serve thread's
+    {
+        Lines lines;
+        ConvOpts o = opts_for(dir.string());
+        o.bg = false;
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        tbl.parked.push_back(make_conv({90, 91, 92, 93, 94, 95, 96, 97}, 1));
+        tbl.trim_parked();
+        assert(!tbl.parked[0].writing && !tbl.parked[0].loaded);
+        assert(fs::exists(tbl.parked[0].file));
+        assert(lines.has("went to the folder"));
+    }
+
+    fs::remove_all(dir);
+    std::printf("ik2_convs_test: ok\n");
+    return 0;
+}
