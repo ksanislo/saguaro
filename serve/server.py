@@ -6194,6 +6194,17 @@ class Service:
         rows += [(f"maya:engine_{k}", "counter" if k in self.PROM_STAT_COUNTERS else "gauge", h, stat[k])
                  for k, h in self.PROM_STAT.items()
                  if isinstance(stat.get(k), (int, float)) and not isinstance(stat.get(k), bool)]
+        # PLAN-bl31: the staged host-RAM pressure response's stage - the engine's INFO ram_pressure_stage= line
+        # (its 1 Hz monitor, on change only), folded into the engine's facts like park_pinned_mib's and carried
+        # by /metrics' engine section under the same name.  0 calm; 1 the conversation cache holds its growth;
+        # 2 its oldest on-disk park has left RAM; 3 the PLE row cache has shrunk; 4 the expert RAM tier has
+        # returned its lent slots.  Absent while the engine says nothing (an older build, or SAGUARO_RAM_PRESSURE=0).
+        rp_stage = (getattr(self.engine, "info", {}) or {}).get("ram_pressure_stage")
+        if isinstance(rp_stage, (int, float)) and not isinstance(rp_stage, bool):
+            rows.append(("saguaro_ram_pressure_stage", "gauge",
+                         "Host-RAM pressure response stage: 0 calm, 1 conversation cache holds its growth, "
+                         "2 its oldest on-disk park dropped, 3 PLE row cache shrunk, 4 lent RAM-tier slots returned",
+                         rp_stage))
         for category, values in (("cache", self.responses.stats()), ("jobs", self.response_jobs.stats())):
             gauges = {"entries", "blocks", "bytes", "inflight_bytes", "peak_inflight_bytes", "max_entries",
                       "max_bytes", "ttl_s", "records", "running", "queued", "event_bytes", "readers"}

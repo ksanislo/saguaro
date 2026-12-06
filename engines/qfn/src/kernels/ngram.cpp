@@ -476,6 +476,19 @@ PleIo PleTable::mode() const { return impl_->mode; }
 uint64_t PleTable::rows() const { return impl_->n_rows; }
 uint64_t PleTable::bytes_read() const { return impl_->bytes_read; }
 
+uint64_t PleTable::row_cache_rows() const {
+    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return 0;
+    return impl_->reader.cache_capacity();
+}
+
+bool PleTable::shrink_row_cache(uint64_t rows) {
+    std::lock_guard<std::recursive_mutex> lk(impl_->mu);
+    if (impl_->mode != PleIo::Direct || !impl_->reader.is_open()) return false;
+    return impl_->reader.shrink_cache(rows);
+}
+
+uint32_t PleTable::row_bytes() const { return impl_->rb; }
+
 void PleTable::read_row(uint32_t row, float* out160) const {
     std::lock_guard<std::recursive_mutex> lk(impl_->mu);
     if (impl_->mode == PleIo::Direct && impl_->reader.is_open()) {

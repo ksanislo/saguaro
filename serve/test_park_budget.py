@@ -77,6 +77,42 @@ class ParkRamFacts(unittest.TestCase):
         self.assertNotIn("park_pinned_mib", eng)            # (no share: the page keeps its low-RAM line to itself)
 
 
+class RamPressureStage(unittest.TestCase):
+    """PLAN-bl31 (QEngine survey idea 2): the engine's staged host-RAM pressure response says its stage as an
+    INFO line (INFO ram_pressure_stage=N, from its 1 Hz monitor, on change only - the monitor thread and the
+    stages themselves are the engine's, tested there); the batch driver's queue folds an INFO after READY into
+    the engine's facts and never into a request, /metrics' engine section carries the stage, and
+    /metrics/prometheus exports it as the saguaro_ram_pressure_stage gauge.  Fake engines only."""
+
+    def test_an_info_after_ready_joins_the_engine_facts(self):
+        info = {"park_free_mib": 11776}
+        q = _VlenLines(queue.Queue(), info)
+        q.put("INFO ram_pressure_stage=2")
+        self.assertEqual(info, {"park_free_mib": 11776, "ram_pressure_stage": 2})
+        self.assertTrue(q.empty())                          # (a fact, never a request's line)
+        q.put("INFO ram_pressure_stage=0")                  # (the calm's recovery updates it in place)
+        self.assertEqual(info["ram_pressure_stage"], 0)
+
+    def test_metrics_carries_the_stage(self):
+        fake = FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))],
+                          info={"kv_bytes_token": KBT, "kv_resident": 0, "ram_pressure_stage": 4})
+        eng = service(fake).metrics()["engine"]
+        self.assertEqual(eng["ram_pressure_stage"], 4)       # (the top stage: the lent RAM-tier slots are back)
+
+    def test_prometheus_carries_the_gauge(self):
+        fake = FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))],
+                          info={"kv_bytes_token": KBT, "kv_resident": 0, "ram_pressure_stage": 3})
+        text = service(fake).prometheus()
+        self.assertIn("# TYPE saguaro_ram_pressure_stage gauge", text)
+        self.assertIn("saguaro_ram_pressure_stage 3", text)
+
+    def test_an_engine_that_says_nothing_reports_nothing(self):
+        fake = FakeEngine(batch=8, vram=[gpu_map.parse(park_line(park_budget=90 * KBT))])
+        eng = service(fake).metrics()["engine"]
+        self.assertNotIn("ram_pressure_stage", eng)          # (an older build, or SAGUARO_RAM_PRESSURE=0)
+        self.assertNotIn("saguaro_ram_pressure_stage", service(fake).prometheus())
+
+
 class Notes(unittest.TestCase):
     def text(self, **f):
         return QE.session_event_text({k: str(v) for k, v in f.items()}, {"files": 3})

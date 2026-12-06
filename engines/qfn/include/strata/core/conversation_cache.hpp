@@ -318,6 +318,13 @@ public:
     /// what is parked: nothing more is admitted then, and the serve loop releases entries (never from here).
     void set_budget(size_t bytes) { budget_ = bytes; budget_live_ = bytes; }
     size_t budget() const { return budget_; }
+    /// PLAN-bl31 (RAM pressure stage 1): hold growth - while the host is under memory pressure the cache admits
+    /// no new park (put refuses) and retains no K/V (retain passes), so what is parked is what the engine holds.
+    /// The entries already parked stay (stage 2 drops the oldest on-disk ones); the hold lifts with the stage.
+    /// An atomic: the serve loop's pressure tick sets it from the monitor thread's published stage, and the
+    /// park sites read it - the same cross-thread shape as budget_live()/size_live() above.
+    void set_hold_growth(bool on) { hold_growth_ = on; }
+    bool hold_growth() const { return hold_growth_.load(); }
     /// The budget and the number of parked conversations as they stand, from another thread (the VRAM lines).
     size_t budget_live() const { return budget_live_.load(); }
     size_t size_live() const { return size_live_.load(); }
@@ -360,8 +367,11 @@ public:
     // An external (read-only) K/V - a file-mapping view or an adoption alias - is refused outright: it is never a
     // reuse prefix a later park can continue into, and dropping it (rather than storing it to be copied on the next
     // capture) keeps the reused bytes honestly owned end to end.
+    // PLAN-bl31 stage 1 (hold growth): while the hold stands nothing new is retained - the K/V already retained
+    // stays (it is what it is, and take_reuse_for still validates it against the conversation it is offered to).
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
                 std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+        if (hold_growth_) return;
         reuse_ = {};
         if (external_kv(kv)) return;
         for (const auto& k : stage_kv)
@@ -620,7 +630,10 @@ public:
     }
 
     /// `now`: the caller's clock (Info::parked_at).  `on_disk`: the image came from its session file.
+    /// PLAN-bl31 stage 1 (hold growth): while the hold stands a park is refused (false, as any other refusal -
+    /// the caller spills the conversation to its session file or lets it go uncached).
     bool put(SavedConversation&& image, size_t held = 0, double now = 0.0, bool on_disk = false) {
+        if (hold_growth_) return false;
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
         drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
@@ -661,6 +674,7 @@ private:
     size_t budget_ = 0, slots_ = 0, evictions_ = 0, superseded_ = 0, borrowed_ = 0, released_ = 0;
     bool on_ = false;   // a budget was given at the start (enabled() does not flip when the shared pool is full)
     std::atomic<size_t> budget_live_{0}, size_live_{0};   // read by the beat thread (the VRAM lines)
+    std::atomic<bool> hold_growth_{false};   // PLAN-bl31 stage 1: the serve loop's pressure tick sets it, put()/retain() read it
     std::deque<double> stamps_;             // entries_[i]: when it was parked
     std::deque<uint8_t> disk_;              // entries_[i]: known to be on disk when it was put
     // (PLAN-context-panel) an atomic: the parked bytes leave this cache's thread only to be read by the beat

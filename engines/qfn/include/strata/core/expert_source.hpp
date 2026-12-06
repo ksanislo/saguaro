@@ -797,6 +797,13 @@ public:
     uint64_t locked_bytes() const { return complement_locked_; }
     /// Lend-region slots whose experts the compact copy holds (the last ones of the cache).
     int64_t resident_lent_slots() const { return complement_lent_slots_; }
+    /// PLAN-bl31 (RAM pressure stage 4): the copy's BASE bytes - the experts that are not in any lend region:
+    /// with a budget, the ranked resident set (the setup's --resident-budget-gib kept them by profile rank,
+    /// hottest first at the arena's head); without one, every expert no GPU slot holds.  Stage 4's give-back
+    /// runs relieve_ram_floor with this as its floor, so the experts the setup ranked resident are never
+    /// trimmed - only the lend region's RAM copies are returned (their experts read from the pack again, the
+    /// #1389 cost the startup line warns about).  0 with no copy, and while a pin is being built.
+    uint64_t resident_base_bytes() const { return complement_base_bytes_; }
 
     // ---- the resident RAM mode and the adaptive tier.  A swap puts `in` (held here) into a GPU slot and evicts
     // `out` (held only by that slot).  Before the slot is overwritten the caller copies it back into an exchange
@@ -1259,6 +1266,7 @@ private:
     bool complement_ready_ = false;
     uint64_t complement_locked_ = 0;          ///< bytes held in the working set (pin refused)
     int64_t complement_lent_slots_ = 0;
+    uint64_t complement_base_bytes_ = 0;      // PLAN-bl31: the non-lend (ranked resident) experts' bytes - stage 4's floor
     // PLAN-p125y: the give-way's trimmed slots (relieve_ram_floor) and the take-back's memory of them
     // (restore_resident).  `complement_trims_` is under complement_mu_; the atomic count is the lock-free
     // mirror has_trims() reads, as complement_ready_ is for the other readers.

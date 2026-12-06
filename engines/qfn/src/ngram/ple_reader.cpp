@@ -552,4 +552,16 @@ void PleReader::reset_stats() {
 uint64_t PleReader::cache_capacity() const { return impl_->cache.sets * WAYS; }
 uint64_t PleReader::cache_size() const { return impl_->cache.used; }
 
+bool PleReader::shrink_cache(uint64_t rows) {
+    Impl& m = *impl_;
+    // The same lock discipline as issue()/reset_stats(): the worker owns the cache in threaded mode (it holds
+    // mu across its completions), the caller's thread owns everything without it.
+    std::unique_lock<std::mutex> lk(m.mu, std::defer_lock);
+    if (m.threaded) lk.lock();
+    const uint64_t cap = m.cache.sets * WAYS;
+    if (cap == 0 || rows >= cap) return false;
+    m.cache.init(rows, m.row_bytes);   // cleared and re-bounded: the old vectors go back to the OS
+    return true;
+}
+
 }  // namespace strata::ngram

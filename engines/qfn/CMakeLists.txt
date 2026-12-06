@@ -199,6 +199,17 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(vram_giveway_test src/core/vram_giveway_test.cpp)
   target_include_directories(vram_giveway_test PRIVATE include)
   add_test(NAME vram_giveway_test COMMAND vram_giveway_test)
+  # PLAN-bl31: the staged host-RAM pressure response - the pure stage decision (pressure_stage) and the stage
+  # actions that run on a CPU-only cache where the cache class allows: the conversation cache's hold and
+  # oldest-on-disk drop, the PLE row cache's shrink (the reader against a synthetic table, CPU and a temp
+  # file).  The expert tier's stage-4 relief needs a pinned complement (cudaHostAlloc, a device sync): that
+  # half is the manager's card test, not this module.
+  add_executable(host_pressure_test src/core/host_pressure_test.cpp src/ngram/ple_reader.cpp
+                 src/platform/direct_file.cpp)
+  target_include_directories(host_pressure_test PRIVATE include)
+  target_link_libraries(host_pressure_test PRIVATE Threads::Threads)
+  add_test(NAME host_pressure_test COMMAND host_pressure_test)
+  set_tests_properties(host_pressure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
   # P124e: the streamed host K/V's growth sizing (header-only, CPU)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)
