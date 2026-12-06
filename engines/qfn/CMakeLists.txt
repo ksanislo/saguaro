@@ -537,6 +537,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
   add_library(strata_kernels STATIC src/kernels/cuda/dequant_s2.cu src/kernels/cuda/s2_gemv.cu
                           src/kernels/cuda/s_gemv.cu
                           src/kernels/cuda/s_gemv_pair.cu
+                          src/kernels/cuda/gdn_conv_fuse.cu
                           src/kernels/cuda/s2_gemv_quads.cu
                           src/kernels/cuda/s2_gemv_fast.cu
                           src/kernels/cuda/router_top10.cu
@@ -1700,6 +1701,11 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(bf16_bits_test src/kernels/bf16_bits_test.cpp)
   target_include_directories(bf16_bits_test PRIVATE include)
   add_test(NAME bf16_bits_test COMMAND bf16_bits_test)
+  # the conv+SiLU expressions gdn_conv_fuse.cu shares with its epilogue, against transcriptions of the
+  # standalone kernels: tap order, slide direction, double-precision silu (header-only, CPU)
+  add_executable(gdn_conv_fuse_test src/kernels/gdn_conv_fuse_test.cpp)
+  target_include_directories(gdn_conv_fuse_test PRIVATE include)
+  add_test(NAME gdn_conv_fuse_test COMMAND gdn_conv_fuse_test)
   # the batch window's row layout (a slot's group of proposed rows, the layer split's hand-off capacity; header-only, CPU)
   add_executable(batch_rows_test tests/core/batch_rows_test.cpp)
   target_include_directories(batch_rows_test PRIVATE include)

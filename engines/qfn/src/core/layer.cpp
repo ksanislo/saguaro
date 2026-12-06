@@ -24,6 +24,7 @@
 #include "strata/kernels/split_copy.hpp"
 #include "strata/kernels/quantize_act.hpp"
 #include "strata/kernels/fuse_decode.hpp"
+#include "strata/kernels/gdn_conv_fuse.hpp"
 #include "strata/kernels/rope.hpp"
 #include "strata/kernels/yarn_step.hpp"
 #include "strata/kernels/router_top10.hpp"
@@ -294,17 +295,32 @@ st_begin(layer, 8, stream);
     }
     st_end(layer, 8, stream);
 // ---- 2. qkv = wqkv @ x, with the activation THIS layer's `attn_qkv` asks for
-st_begin(layer, 9, stream);    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;    st_end(layer, 9, stream);
-// ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
-//         `ref/gdn.py` L262 says and what makes the split a reshape rather than a copy.
-st_begin(layer, 10, stream);
+st_begin(layer, 9, stream);
 // Plan v0.3 P3: under the native contract, conv + SiLU + both L2 norms are one kernel, and alpha/beta with their
 // epilogues another (`fused_gdn.hpp`).
 const bool fused_pre = g_fused_gdn && native_gdn_enabled() && native_bf16_projections && g.ssm_d_conv == 4 &&
                        g.ssm_state_size == 128;
+// qe5 (idea 6 of the QEngine survey): SAGUARO_GDN_CONV_FUSE=1 moves the LEGACY path's causal conv + SiLU
+// into the qkv in-projection's epilogue - one launch where there were three, BITWISE the unfused sequence
+// (`gdn_conv_fuse.cu`; `fusions_parity` checks it on a card, `gdn_conv_fuse_test` pins the expressions on a
+// CPU).  The fused kernel declines a form or shape outside its contract and returns false, and the sequence
+// below runs as before; the native and fused_pre paths keep their kernels.
+const bool conv_fused = !fused_pre && !native_gdn_enabled() && !w_qkv->native_data &&
+                        strata::kernels::gdn_conv_fuse() &&
+                        strata::kernels::gdn_qkv_conv_silu(b.x_q8_0, b.x_q8k, f_qkv, p_qkv.codes, p_qkv.scales,
+                                                           p_qkv.offset, b.h, g.n_embd, C, b.conv_state,
+                                                           conv_kernel, g.ssm_d_conv, stream);
+if (!conv_fused) {
+    if (!gemv_quantized(*w_qkv, p_qkv, f_qkv, b.x_q8_0, b.x_q8k, b.qkv, g.n_embd, C,
+                        v.name("attn_qkv.weight"), stream, err, mixed)) return false;
+}
+st_end(layer, 9, stream);
+// ---- 3. conv, then SiLU on the WHOLE conv output - before the q|k|v split, which is what
+//         `ref/gdn.py` L262 says and what makes the split a reshape rather than a copy.
+st_begin(layer, 10, stream);
 if (fused_pre) {
     fused_gdn_conv_l2(b.conv_state, b.qkv, conv_kernel, b.h, (int) C, (int) (2 * g.ssm_k_heads), RMS_EPS, stream);
-} else
+} else if (!conv_fused)
 try {
     if (native_gdn_enabled()) native_gdn_conv_silu(b.conv_state, b.qkv, conv_kernel, b.conv_out, b.h, C, g.ssm_d_conv, stream);
     else {
