@@ -22,6 +22,7 @@
 // STOP); --serve-ik2 the older @-line one.  --dump: each layer's output (blk.L.out) and the log-probabilities of every
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (SAGUARO_IK2_*): docs/SETTINGS.md.
+#include "ik2_convs.hpp"   // (bl12: the parked conversations and their folder - the table, the file's read and write)
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_draft_key.hpp"
@@ -14214,15 +14215,8 @@ int main(int argc, char** argv) {
         // request's prompt (before its generation): an agent's next turn usually agrees with the last one up to
         // there and no further (the model's own reply comes back re-rendered, its thinking dropped), so the state
         // goes back to that point instead of the start. Full-layer KV needs nothing: positions rewrite cleanly.
-        struct Snap {
-            int pos = -1;
-            int slot = 0;              // (--parallel: the conversation's)
-            std::vector<float> h;      // every visit's four conv histories, one after the other
-            std::vector<float> last;   // the logits after its last token (a snapshot at a prompt's end: the same prompt again)
-            std::vector<std::vector<uint8_t>> kv_k, kv_v;   // a windowed visit's last `window` rows
-            std::vector<std::vector<uint8_t>> kv_ks, kv_vs; // (SAGUARO_IK2_KV=q4: their scales)
-            std::vector<uint8_t> dr;   // (SAGUARO_IK2_DRAFT_SNAP_RINGS: the drafter's windowed context rings)
-        };
+        // (bl12: the struct itself lives in ik2_convs.hpp, with the kept conversations' table)
+        using ik2::convs::Snap;
         // SAGUARO_IK2_DRAFT_SNAP_RINGS=1 (with DRAFT_SNAP): a snapshot keeps the drafter's rings too - a turn read from a
         // snapshot then drafts from the context a whole read would have given it (not the dropped continuation's rows)
         const bool snap_rings = drafter && getenv("SAGUARO_IK2_DRAFT_SNAP_RINGS") && std::atoi(getenv("SAGUARO_IK2_DRAFT_SNAP_RINGS"));
@@ -14306,26 +14300,9 @@ int main(int argc, char** argv) {
         //   they leave host memory and when the engine ends, and read back from - across restarts.
         //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64): the
         //   folder's size at most (the oldest go first); SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
-        struct Conv {
-            std::vector<int> hist;
-            std::vector<uint64_t> sig;
-            std::vector<Snap> snaps;                     // (one at hist.size(): where it was left)
-            std::vector<std::vector<uint8_t>> fk, fv;    // a visit without a window: its rows [0, hist.size())
-            uint64_t used = 0;
-            bool dirty = true;                           // (not in the folder as it is)
-            std::string file;                            // (its file there, if any)
-            bool loaded = true;                          // (false: only the file's head is read - hist, sig, the snapshots' places)
-            std::vector<std::pair<int, bool>> points;    // (a file's snapshots: position, with logits)
-            size_t bytes() const {
-                size_t b = 0;
-                for (const auto& v : fk) b += 2 * v.size();
-                for (const auto& sn : snaps) {
-                    b += sn.h.size() * 4 + sn.last.size() * 4;
-                    for (const auto& v : sn.kv_k) b += 2 * v.size();
-                }
-                return b;
-            }
-        };
+        // (bl12: the struct itself lives in ik2_convs.hpp - its payload in a shared ConvPayload a write job
+        //  can own without copying it - with the folder file's read and write and, next, the table)
+        using ik2::convs::Conv;
         std::vector<Conv> parked;
         uint64_t conv_clock = 0;
         bool read_kept = false;   // (P125l review fix 1: the conversation in the cache ENDS at a read STOPped
@@ -14354,111 +14331,20 @@ int main(int argc, char** argv) {
                    (g_kv_fp8 ? "fp8" : "f16") + "|" + std::to_string(M.V.size()) + "|" + std::to_string(KD) + "|" +
                    std::to_string(C) + "|" + std::to_string(c.window) + "|v1";
         }();
-        constexpr uint64_t kConvMagic = 0x31564e4f43324b49ull;   // "IK2CONV1"
         bool slot_on = false;
+        // (bl12 step 1: the folder file's read and write live in ik2_convs.hpp - write_conv_file is the
+        //  pure write, usable off-thread and polling a cancel flag between blocks; read_conv the head or
+        //  the whole.  What stays here is the serve-thread commit: the file's name and the clean mark)
+        ik2::convs::ConvOpts copts;
+        copts.dir = slot_dir, copts.ident = slot_ident, copts.snap_h = snap_h, copts.n_visits = M.V.size();
         // a conversation's file: the head (identity, tokens, pictures' hashes, the snapshots' places), then the
         // snapshots and the rows; written under a temporary name first
         auto conv_write = [&](Conv& cv) -> bool {
-            namespace fs = std::filesystem;
-            uint64_t hsh = 1469598103934665603ull;
-            for (int x : cv.hist) hsh = (hsh ^ (uint32_t) x) * 1099511628211ull;
-            char nm[64];
-            std::snprintf(nm, sizeof nm, "conv-%016llx.ik2c", (unsigned long long) hsh);
-            const std::string path = (fs::path(slot_dir) / nm).string(), tmp = path + ".tmp";
-            FILE* f = std::fopen(tmp.c_str(), "wb");
-            if (!f) return false;
-            bool ok = true;
-            auto w = [&](const void* p, size_t n) { ok = ok && (n == 0 || std::fwrite(p, 1, n, f) == n); };
-            auto w64 = [&](uint64_t v) { w(&v, 8); };
-            w64(kConvMagic), w64(slot_ident.size()), w(slot_ident.data(), slot_ident.size());
-            w64(cv.hist.size()), w(cv.hist.data(), cv.hist.size() * 4);
-            w64(cv.sig.size()), w(cv.sig.data(), cv.sig.size() * 8);
-            w64(cv.snaps.size());
-            for (const auto& sn : cv.snaps) w64((uint64_t) sn.pos), w64(sn.last.empty() ? 0 : 1);
-            for (const auto& sn : cv.snaps) {
-                w64(sn.h.size()), w(sn.h.data(), sn.h.size() * 4);
-                w64(sn.last.size()), w(sn.last.data(), sn.last.size() * 4);
-                w64(sn.kv_k.size());
-                for (size_t l = 0; l < sn.kv_k.size(); ++l) {
-                    w64(sn.kv_k[l].size()), w(sn.kv_k[l].data(), sn.kv_k[l].size());
-                    w(sn.kv_v[l].data(), sn.kv_v[l].size());
-                }
-            }
-            w64(cv.fk.size());
-            for (size_t l = 0; l < cv.fk.size(); ++l) {
-                w64(cv.fk[l].size()), w(cv.fk[l].data(), cv.fk[l].size());
-                w(cv.fv[l].data(), cv.fv[l].size());
-            }
-            w64(kConvMagic);
-            ok = (std::fclose(f) == 0) && ok;
-            std::error_code ec;
-            if (!ok) {
-                fs::remove(tmp, ec);
-                return false;
-            }
-            fs::rename(tmp, path, ec);
-            if (ec) return false;
-            if (!cv.file.empty() && cv.file != path) fs::remove(cv.file, ec);   // (its shorter self)
-            cv.file = path, cv.dirty = false;
+            if (!cv.payload) return false;
+            std::atomic<bool> none{false};
+            if (!ik2::convs::write_conv_file(copts, cv.hist, cv.sig, *cv.payload, cv.file, none)) return false;
+            cv.file = ik2::convs::conv_path(slot_dir, cv.hist), cv.dirty = false;
             return true;
-        };
-        // head: the tokens and the snapshots' places alone (what a request is matched against)
-        auto conv_read = [&](const std::string& path, Conv& cv, bool head) -> bool {
-            FILE* f = std::fopen(path.c_str(), "rb");
-            if (!f) return false;
-            bool ok = true;
-            auto r = [&](void* p, size_t n) { ok = ok && (n == 0 || std::fread(p, 1, n, f) == n); };
-            auto r64 = [&]() {
-                uint64_t v = 0;
-                r(&v, 8);
-                return v;
-            };
-            const uint64_t lim = 1ull << 34;
-            auto vec = [&](auto& v, uint64_t n) {
-                if (n > lim) ok = false;
-                if (ok) v.resize(n), r(v.data(), n * sizeof(v[0]));
-            };
-            if (r64() != kConvMagic) ok = false;
-            std::string id;
-            vec(id, r64());
-            ok = ok && id == slot_ident;
-            if (ok) vec(cv.hist, r64());
-            if (ok) vec(cv.sig, r64());
-            const uint64_t ns = ok ? r64() : 0;
-            ok = ok && ns <= 4096 && !cv.hist.empty();
-            cv.points.clear();
-            for (uint64_t i = 0; ok && i < ns; ++i) {
-                const uint64_t pos = r64(), hl = r64();
-                cv.points.push_back({(int) pos, hl != 0});
-            }
-            if (ok && !head) {
-                cv.snaps.assign(ns, Snap{});
-                for (uint64_t i = 0; ok && i < ns; ++i) {
-                    Snap& sn = cv.snaps[i];
-                    sn.pos = cv.points[i].first;
-                    vec(sn.h, r64());
-                    vec(sn.last, r64());
-                    const uint64_t nl = r64();
-                    ok = ok && nl <= 65536;
-                    if (ok) sn.kv_k.resize(nl), sn.kv_v.resize(nl);
-                    for (uint64_t l = 0; ok && l < nl; ++l) {
-                        const uint64_t n = r64();
-                        vec(sn.kv_k[l], n), vec(sn.kv_v[l], n);
-                    }
-                    ok = ok && sn.h.size() == snap_h;
-                }
-                const uint64_t nf = ok ? r64() : 0;
-                ok = ok && nf == M.V.size();
-                if (ok) cv.fk.resize(nf), cv.fv.resize(nf);
-                for (uint64_t l = 0; ok && l < nf; ++l) {
-                    const uint64_t n = r64();
-                    vec(cv.fk[l], n), vec(cv.fv[l], n);
-                }
-                ok = ok && r64() == kConvMagic;
-            }
-            std::fclose(f);
-            cv.file = path, cv.dirty = false, cv.loaded = ok && !head;
-            return ok;
         };
         auto folder_trim = [&]() {   // the folder under its size: the files not touched longest go
             namespace fs = std::filesystem;
@@ -14500,7 +14386,7 @@ int main(int argc, char** argv) {
                     const double age = std::chrono::duration<double>(fs::file_time_type::clock::now() -
                                                                      fs::last_write_time(de.path(), ec)).count() / 86400.0;
                     Conv cv;
-                    if (age > days || !conv_read(de.path().string(), cv, true)) {   // (old, or another model's or format's)
+                    if (age > days || !ik2::convs::read_conv(copts, de.path().string(), cv, true)) {   // (old, or another model's or format's)
                         fs::remove(de.path(), ec);
                         continue;
                     }
@@ -14518,8 +14404,10 @@ int main(int argc, char** argv) {
         //  cache can cause, which the caller fails the request on; the older reasons to give up on a kept
         //  conversation live in unpark and still cost only the from-scratch re-read
         auto full_rows = [&](Conv& cv, int n, bool save) -> int {
-            if (save) cv.fk.assign(M.V.size(), {}), cv.fv.assign(M.V.size(), {});
-            else {
+            if (save) {
+                if (!cv.payload) cv.payload = std::make_shared<ik2::convs::ConvPayload>();
+                cv.payload->fk.assign(M.V.size(), {}), cv.payload->fv.assign(M.V.size(), {});
+            } else {
                 lend_back(M, n + 1);   // (KV lending: the experts lent below n given back before the rows land)
                 std::string gerr;
                 if (!kv_grow(M, n, gerr, serve_maya)) {
@@ -14528,6 +14416,8 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
+            if (!cv.payload) die("a kept conversation has no rows");
+            auto& pl = *cv.payload;
             // (the mortar card batch 8's rule one function later: a cudaMemcpy whose device operand is a range's
             //  VA is taken for a host-memory copy by this ROCm's runtime - a memmove over a device-only VA, signal
             //  11 - and the park's DtoH read of the elastic K / V was still one: the full visits' bases are
@@ -14553,19 +14443,19 @@ int main(int argc, char** argv) {
                 if (ringed(Ly)) continue;
                 use_dev(Ly.dev);
                 const size_t b = (size_t) n * row_b;
-                if (save) cv.fk[l].resize(b), cv.fv[l].resize(b);
-                if (cv.fk[l].size() < b) die("a kept conversation's rows are short");
+                if (save) pl.fk[l].resize(b), pl.fv[l].resize(b);
+                if (pl.fk[l].size() < b) die("a kept conversation's rows are short");
                 uint8_t* dk = g_kv_fp8 ? Ly.kc8 : (uint8_t*) Ly.kc;
                 uint8_t* dv = g_kv_fp8 ? Ly.vc8 : (uint8_t*) Ly.vc;
                 if (staged_out && !Ly.sliding) {   // (the range's K / V: only the full visits hold it, the sliding
                     k::copy_span(stage, dk, b, g_s);   //  ones are plain VRAM even on an elastic start)
                     k::copy_span(stage + b, dv, b, g_s);
                     CU(cudaStreamSynchronize(g_s));   // (the staging is the next visit's destination now)
-                    std::memcpy(cv.fk[l].data(), stage, b), std::memcpy(cv.fv[l].data(), stage + b, b);
+                    std::memcpy(pl.fk[l].data(), stage, b), std::memcpy(pl.fv[l].data(), stage + b, b);
                 } else {
                     const cudaMemcpyKind dir = save ? cudaMemcpyDeviceToHost : cudaMemcpyHostToDevice;
-                    CU(cudaMemcpyAsync(save ? (void*) cv.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) cv.fk[l].data(), b, dir, g_s));
-                    CU(cudaMemcpyAsync(save ? (void*) cv.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) cv.fv[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) pl.fk[l].data() : (void*) dk, save ? (void*) dk : (void*) pl.fk[l].data(), b, dir, g_s));
+                    CU(cudaMemcpyAsync(save ? (void*) pl.fv[l].data() : (void*) dv, save ? (void*) dv : (void*) pl.fv[l].data(), b, dir, g_s));
                 }
             }
             if (stage) cudaFreeHost(stage);
@@ -14617,8 +14507,8 @@ int main(int argc, char** argv) {
                 bool kept = false;
                 if (slot_on && cv.hist.size() >= slot_min && (!cv.dirty || conv_write(cv))) {   // (its head stays: the file is it)
                     cv.points.clear();
-                    for (const auto& sn : cv.snaps) cv.points.push_back({sn.pos, !sn.last.empty()});
-                    cv.snaps.clear(), cv.fk.clear(), cv.fv.clear(), cv.snaps.shrink_to_fit();
+                    for (const auto& sn : cv.payload->snaps) cv.points.push_back({sn.pos, !sn.last.empty()});
+                    cv.payload.reset();
                     cv.loaded = false, kept = true;
                     say("a conversation of " + std::to_string(cv.hist.size()) + " tokens went to the folder");
                 }
@@ -14643,8 +14533,9 @@ int main(int argc, char** argv) {
                 snap_copy(sn, true);
             }
             Conv cv;
+            cv.payload = std::make_shared<ik2::convs::ConvPayload>();
             for (auto& sn : snaps)
-                if (sn.pos >= 0) cv.snaps.push_back(std::move(sn));
+                if (sn.pos >= 0) cv.payload->snaps.push_back(std::move(sn));
             full_rows(cv, (int) hist.size(), true);
             cv.hist = hist, cv.sig = hist_sig, cv.used = ++conv_clock, cv.file = act_file;
             say("a conversation of " + std::to_string(hist.size()) + " tokens set aside (" +
@@ -14665,7 +14556,7 @@ int main(int argc, char** argv) {
             const double tp = now();
             if (!parked[j].loaded) {
                 Conv cv;
-                if (!conv_read(parked[j].file, cv, false)) {
+                if (!ik2::convs::read_conv(copts, parked[j].file, cv, false)) {
                     say("a saved conversation could not be read: " + parked[j].file);
                     parked.erase(parked.begin() + j);
                     return -1;
@@ -14677,21 +14568,21 @@ int main(int argc, char** argv) {
             const bool whole = upto < 0;
             const int n = whole ? (int) cv.hist.size() : upto;
             int at = -1;
-            for (int i = 0; i < (int) cv.snaps.size(); ++i)
-                if (cv.snaps[i].pos == n) at = i;
+            for (int i = 0; i < (int) cv.payload->snaps.size(); ++i)
+                if (cv.payload->snaps[i].pos == n) at = i;
             if (at < 0) return -1;
             const int fr = full_rows(cv, n, false);       // (a3: its rows land past the committed start step only
             if (fr) return fr;                            //  if that stretch of the K / V could be committed)
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
             if (whole) {   // (its snapshots: the latest ones that fit)
-                std::sort(cv.snaps.begin(), cv.snaps.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
-                for (size_t i = 0; i < cv.snaps.size() && i < (size_t) n_snaps; ++i) snaps[snap_next++] = std::move(cv.snaps[i]);
+                std::sort(cv.payload->snaps.begin(), cv.payload->snaps.end(), [](const Snap& x, const Snap& y) { return x.pos > y.pos; });
+                for (size_t i = 0; i < cv.payload->snaps.size() && i < (size_t) n_snaps; ++i) snaps[snap_next++] = std::move(cv.payload->snaps[i]);
                 snap_next %= n_snaps;
                 at = 0;
                 snap_copy(snaps[0], false);
             } else {
-                snaps[0] = cv.snaps[at];
+                snaps[0] = cv.payload->snaps[at];
                 snap_next = 1 % n_snaps;
                 snap_copy(snaps[0], false);
             }
@@ -15625,7 +15516,7 @@ int main(int argc, char** argv) {
                 const auto act_pts = points_of(snaps);
                 int r_best = reach(hist, hist_sig, act_pts, true), j_best = -1;
                 for (int j = 0; j < (int) parked.size(); ++j) {
-                    const int r = reach(parked[j].hist, parked[j].sig, parked[j].loaded ? points_of(parked[j].snaps) : parked[j].points, false);
+                    const int r = reach(parked[j].hist, parked[j].sig, parked[j].loaded ? points_of(parked[j].payload->snaps) : parked[j].points, false);
                     if (r > r_best) r_best = r, j_best = j;
                 }
                 if (r_best == 0) {   // a new conversation
@@ -15634,7 +15525,7 @@ int main(int argc, char** argv) {
                 } else if (j_best >= 0) {
                     read_kept = false;   // (a kept conversation back in the cache: a read it had kept there gets
                     //  today's rollback if yet another conversation arrives before its own request comes back)
-                    const auto pts = parked[j_best].loaded ? points_of(parked[j_best].snaps) : parked[j_best].points;
+                    const auto pts = parked[j_best].loaded ? points_of(parked[j_best].payload->snaps) : parked[j_best].points;
                     const bool fork = r_best < (int) parked[j_best].hist.size() && later_turn(pts, r_best);
                     parked[j_best].used = ++conv_clock;
                     const std::vector<int> key = parked[j_best].hist;
