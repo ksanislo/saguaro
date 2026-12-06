@@ -24,6 +24,7 @@
 // seams.  Settings (SAGUARO_IK2_*): docs/SETTINGS.md.
 #include "ik2_convs.hpp"   // (bl12: the parked conversations and their folder - the table, the file's read and write)
 #include "ik2_block.hpp"  // (the Pascal block path's keep-or-off decision as a helper: tests/ik2_block_test.cpp)
+#include "ik2_conf_window.hpp"   // (the drafting window by the drafter's probability: the pure decision, tests/ik2_conf_window_test.cpp)
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_draft_key.hpp"
@@ -2146,8 +2147,12 @@ void drafter_set_f_rnn(ik2::draft::Drafter* d, const float* taps, int ld, int ro
     g_drem.cp_valid = true;
 }
 void drafter_propose(ik2::draft::Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows,
-                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr) {
-    if (g_drem.dev < 0) return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise);
+                     int n_vocab, int* out, int proposals = ik2::draft::kBlock - 1, const ik2::draft::Noise* noise = nullptr,
+                     float* conf = nullptr) {
+    if (g_drem.dev < 0)
+        return ik2::draft::propose(d, anchor, anchor_h, P, lm_f16, n_rows, n_vocab, out, proposals, noise, conf);
+    if (conf)
+        for (int j = 0; j < proposals; ++j) conf[j] = -1.0f;   // (a drafter on another GPU: none)
     if (pf1_peer()) {
         if (g_drem.cp_valid) CU(cudaStreamWaitEvent(g_s, g_drem.ev_cp, 0));   // (the drafter has finished with the anchor before)
         CU(cudaMemcpyPeerAsync(g_drem.anchor, g_drem.dev, anchor_h, 0, (size_t) g_drem.C * sizeof(float), g_s));
@@ -8716,8 +8721,11 @@ struct SpecCtl {
     // first one (code: 0.78 the first, 0.8 .. 0.9 each one after), which one acceptance for every position (a
     // geometric window) undervalues - it chose windows of 3 where 5 gave 5% more.  So: the kept share by position
     // (pa / pn: of the drafts reached - every one before them kept - the ones kept; decayed counts over priors).
-    // SAGUARO_IK2_DRAFT_POLICY=geo: one acceptance for all positions, as before.
-    bool by_pos = !(getenv("SAGUARO_IK2_DRAFT_POLICY") && std::string(getenv("SAGUARO_IK2_DRAFT_POLICY")) == "geo");
+    // SAGUARO_IK2_DRAFT_POLICY=geo: one acceptance for all positions, as before.  =prob: the window from the
+    // drafter's own probability of each draft (the conf block below), a start beginning with the rule by position.
+    const char* policy = getenv("SAGUARO_IK2_DRAFT_POLICY");
+    bool by_pos = !(policy && std::string(policy) == "geo");
+    bool conf_policy = policy && std::string(policy) == "prob";
     double pn[kBlockMax] = {3, 3, 3, 3, 3, 3, 3, 3}, pa[kBlockMax] = {2.1, 2.25, 2.4, 2.4, 2.4, 2.55, 2.55, 2.55};
     double pos_decay = getenv("SAGUARO_IK2_DRAFT_POS_DECAY") ? atof(getenv("SAGUARO_IK2_DRAFT_POS_DECAY")) : 0.9;
     double expect(int b) const {   // the tokens a window of b gives: the anchor's next and the drafts kept before a miss
@@ -8736,7 +8744,7 @@ struct SpecCtl {
         int best = 1;
         double vb = 1.0 / c_plain;
         for (int b = 2; b <= bmax; ++b) {
-            const double v = expect(b) / c[b];
+            const double v = expect(b) / wc(b);
             if (v > vb) vb = v, best = b;
         }
         looked = false;
@@ -8754,17 +8762,30 @@ struct SpecCtl {
         if (fresh_plain > 0) {   // (a depth's first plain tokens: the gate's alone - the widths' estimate as before)
             p_now = fresh_plain == kFreshPlain ? t : std::min(p_now, t), --fresh_plain;
         } else {
+            if (conf_on && !plain_meas && !warm) {   // (the first one measured: this PC's, and the widths not measured yet by its ratio)
+                plain_meas = true;
+                for (int b = 2; b <= kBlockMax; ++b)
+                    if (seen[b] < 2) c[b] = prior[b] * t / prior[1];
+                c_plain = t;
+            }
             c_plain = 0.9 * c_plain + 0.1 * t;
             p_now = p_now > 0 ? 0.7 * p_now + 0.3 * t : t;
         }
         ++plain, ++plain_run;
     }
-    void took_spec(int B, int acc, double t) {
-        took_width(B, t);
+    // (td, cf, s: the drafter's seconds of the step, its probability of each draft and the request's kind - given
+    //  where the drafter reports them: the record of the rule by confidence learns from these windows too, see `warm`)
+    void took_spec(int B, int acc, double t, double td = 0, const float* cf = nullptr, int s = 0) {
+        took_width(B, split ? std::max(t - td, 0.0) : t);
         measured(B, acc, t);
         S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
         for (int j = 0; j + 1 < B && j <= acc; ++j)   // (draft j was reached: the j before it were kept)
             pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+        if (cf && B >= 2 && cf[0] >= 0) {
+            if (td > 0) note_draft(td);
+            lam_add(acc + 1, t);
+            crec.judged(B, acc, cf, s);
+        }
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         plain_run = 0;
         if (backoff) gap = looked && !pays(kBlockMax) ? std::min(128, gap * 2) : probe;
@@ -8789,6 +8810,9 @@ struct SpecCtl {
     uint64_t pauses = 0;
     void begin(int P) {
         lost = false, mt = mT = mn = 0, look = probe, n_wide = 0;
+        // (the rests: each request's own - the text before it says little about this one)
+        conf_net = 0, conf_back = conf_wait = 0;
+        tr_t = tr_T = tr_lt = tr_lT = 0, tr_hold = tr_level = 0;
         if (!gate || !adapt) return;
         if (depth0 >= 0 && P <= depth0 + depth0 / 4 + 4096 && P >= depth0 - depth0 / 5 - 4096) return;
         depth0 = P, fresh_plain = kFreshPlain, calib = P >= kDeep;
@@ -8866,7 +8890,7 @@ struct SpecCtl {
         if (use_model) {
             const int bm = choose(room);
             if (bm >= 2) {
-                const double v = expect(bm) / c[bm];
+                const double v = expect(bm) / wc(bm);
                 if (src == 0 || v > vb || plain_run >= (backoff ? gap : probe)) vb = v, B = bm, src = 1;
             }
         }
@@ -8879,6 +8903,139 @@ struct SpecCtl {
         ++l_steps, l_drafted += B - 1, l_accepted += acc;
         measured(B, acc, t);
         plain_run = 0;
+    }
+    // The width from the drafter's own probability of each draft (SAGUARO_IK2_DRAFT_POLICY=prob): a draft is kept
+    // about as often as the drafter was sure of it, so a step's drafts say how many are worth a window slot - the
+    // chance each is kept from the record of the drafts reached, by confidence bin and position (decayed counts;
+    // before any record the drafter's probability itself), greedy and sampled requests apart (the record and the
+    // decision: ik2_conf_window.hpp, tested on the CPU).  The window then ends where the next draft's expected
+    // token no longer pays its slot's time at the rate the answer runs at (choose_conf).
+    // The start (SAGUARO_IK2_DRAFT_START: 1 the start below, 0 the rule from a start's first token).  Before any
+    // record the rule takes the drafter's own probability, which says more than the model then keeps, and it pays
+    // the drafter's step before it knows a window's worth: where that step costs about a plain token the first
+    // answers after a start ran slower than under the rule by position.  So a start runs the rule by position with
+    // the costs it always started from, the record learning from that rule's own windows (the drafter reports its
+    // probabilities either way), and the rule takes over - greedy and sampled requests each on their own record -
+    // once the record outweighs the drafter's word: SAGUARO_IK2_DRAFT_LEARN judged drafts (16: four times the
+    // weight q() gives the drafter's own probability) in every confidence bin that holds a tenth of the judged
+    // drafts or more.  Counts of the record alone: a PC whose drafter is followed at every step is there within
+    // some tens of steps, one that drafts little stays with the rule by position for as long.  At the handover the
+    // costs become the rule's: the plain token as measured, the windows without the drafter's step (split), the
+    // widths not measured yet by the measured ones' ratio.
+    // Not on AMD: there the rule was measured from a start's first token and found right (a PC bound by its
+    // memory bus, the drafter's step a fraction of its plain token).
+    static_assert(ik2::kConfMaxW == kBlockMax, "the rule's widest window is the engine's");
+    bool conf_on = conf_policy && !(getenv("SAGUARO_IK2_DRAFT_CONF") && !atoi(getenv("SAGUARO_IK2_DRAFT_CONF")));
+    ik2::ConfRecord crec;
+    double c_draft = 0;   // (a step's drafting, seconds)
+    bool plain_meas = false;
+#ifdef MAYA_USE_HIP
+    static constexpr bool kWarmStart = false;
+#else
+    static constexpr bool kWarmStart = true;
+#endif
+    bool warm = getenv("SAGUARO_IK2_DRAFT_START") ? atoi(getenv("SAGUARO_IK2_DRAFT_START")) != 0 : kWarmStart;
+    double learn = getenv("SAGUARO_IK2_DRAFT_LEARN") ? std::max(0.0, atof(getenv("SAGUARO_IK2_DRAFT_LEARN"))) : 16.0;
+    bool live[2] = {false, false};   // (the rule runs: greedy, sampled)
+    bool split = false;              // (c[]: the windows alone - a window of the rule by position adds the drafter's step)
+    double wc(int b) const { return split ? c[b] + c_draft : c[b]; }
+    bool learned(int s) const { return crec.learned(s, learn); }
+    // (a step of a request of kind s: true where the rule chooses it)
+    bool conf_live(int s) {
+        if (!conf_on) return false;
+        if (live[s]) return true;
+        if (warm && !learned(s)) return false;
+        live[s] = true;
+        if (!warm || split) return true;   // (no other start, or the costs are the rule's already)
+        split = plain_meas = true;
+        if (p_now > 0) c_plain = p_now;
+        double r = 0;
+        int n = 0;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] >= 2) c[b] = std::max(c[b] - c_draft, 0.25 * c[b]), r += c[b] / prior[b], ++n;
+        for (int b = 2; b <= kBlockMax; ++b)
+            if (seen[b] < 2) c[b] = n ? prior[b] * r / n : prior[b] * c_plain / prior[1];
+        return true;
+    }
+    // (the width that gives the most tokens over the answer's own recent rate L: expected tokens - L x its time -
+    //  a step is worth what it adds at the rate the answer runs at, not its own ratio alone)
+    double lam_t = 0, lam_T = 0;
+    void lam_add(double tokens, double secs) { lam_t = 0.98 * lam_t + tokens, lam_T = 0.98 * lam_T + secs; }
+    double lam() const { return lam_t > 8 && lam_T > 0 ? std::max(lam_t / lam_T, 1.0 / c_plain) : 1.0 / c_plain; }
+    void note_draft(double td) { c_draft = c_draft > 0 ? 0.9 * c_draft + 0.1 * td : td; }
+    int choose_conf(int K, const float* cf, int s) {   // K drafts with their confidences: the width (1: plain)
+        return ik2::conf_choose(K, cf, crec, s, c, c_plain, lam());
+    }
+    void took_conf(int B, int acc, double tw, double td, const float* cf, int s) {
+        took_width(B, tw);
+        measured(B, acc, tw + td);
+        lam_add(acc + 1, tw + td);
+        conf_result((acc + 1) * c_plain - (tw + td));
+        S = decay * S + acc, F = decay * F + (acc < B - 1 ? 1 : 0);
+        for (int j = 0; j + 1 < B && j <= acc; ++j)   // (draft j was reached: the j before it were kept)
+            pn[j] = pos_decay * pn[j] + 1.0, pa[j] = pos_decay * pa[j] + (j < acc ? 1.0 : 0.0);
+        crec.judged(B, acc, cf, s);
+        ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
+        plain_run = 0;
+        if (backoff) gap = looked && !pays(kBlockMax) ? std::min(128, gap * 2) : probe;
+        looked = false;
+    }
+    // (the drafter's step is not free - on a PC bound by its memory bus a quarter of a token - so after drafts
+    //  while the recent drafts lose time on balance it rests after one that lost: 1, 2, 4 .. plain tokens,
+    //  SAGUARO_IK2_DRAFT_REST the most (0, the default: never - on a Radeon 8065S the rests lost more windows than
+    //  they saved).  The balance is over about thirty drafting steps (conf_net: the seconds a drafting step saved
+    //  against plain tokens, no window: minus its own time - decayed): text the drafter follows stays above zero
+    //  through a few lost windows; plain prose sits clearly below - a sixth of a drafting step's time and more.
+    //  A step that won halves the rest, a balance back above zero ends it.  Text the drafter follows - code, lists,
+    //  a long document's words - drafts at every step as before)
+    int conf_back = 0, conf_wait = 0;
+    double conf_net = 0;
+    int conf_rest = getenv("SAGUARO_IK2_DRAFT_REST") ? std::max(0, atoi(getenv("SAGUARO_IK2_DRAFT_REST"))) : 0;
+    void conf_result(double net) {   // net: the seconds the step saved against plain tokens
+        // (the balance over about thirty drafting steps: text the drafter follows stays above zero through a
+        //  few lost windows; plain prose sits clearly below - a sixth of a drafting step's time and more)
+        conf_net = 0.97 * conf_net + 0.03 * net;
+        if (conf_net >= -0.15 * c_draft || conf_rest == 0 || c_draft <= 0.05 * c_plain) conf_back = 0;
+        else if (net > 0) conf_back /= 2;
+        else conf_back = std::min(std::max(1, conf_back * 2), conf_rest);
+        conf_wait = conf_back;
+    }
+    // (the rests: plain tokens)
+    bool conf_skip() {
+        if (conf_wait > 0) return --conf_wait, true;
+        return false;
+    }
+    // (SAGUARO_IK2_DRAFT_TRUST=1, off by default: the drafting judged by what the answer really ran at - every step, the
+    //  drafter's steps that gave no window included - against plain tokens: over a stretch of kTrustN tokens and
+    //  over the request's longer run (decayed, about seventy tokens).  Where both ran slower than plain tokens the
+    //  drafter rests kTrustRest plain tokens, four times as long after each further stretch that lost, a stretch
+    //  that clearly paid one level back.  Text the drafter follows on the whole never rests - one poor stretch in
+    //  it is not a reason (the first try rested on those: a thinking answer lost 14%).  Each request starts clean.
+    //  The decision only: the tokens are the same)
+    static constexpr int kTrustN = 12, kTrustRest = 48;
+    int trust_on = getenv("SAGUARO_IK2_DRAFT_TRUST") ? atoi(getenv("SAGUARO_IK2_DRAFT_TRUST")) : 0;
+    double tr_t = 0, tr_T = 0, tr_lt = 0, tr_lT = 0;
+    int tr_hold = 0, tr_level = 0;
+    uint64_t tr_rests = 0, tr_rested = 0;
+    bool trust_skip() {
+        if (tr_hold <= 0) return false;
+        --tr_hold, ++tr_rested;
+        return true;
+    }
+    void trust_add(double tokens, double secs) {
+        if (!trust_on || c_plain <= 0 || secs <= 0) return;
+        tr_t += tokens, tr_T += secs;
+        tr_lt = 0.98 * tr_lt + tokens, tr_lT = 0.98 * tr_lT + secs;
+        if (tr_t < kTrustN) return;
+        const double gain = tr_t * c_plain / tr_T;   // (above 1: the stretch beat plain tokens)
+        const double run = tr_lt * c_plain / tr_lT;  // (... the longer run)
+        if (gain < 1.0 && run < 1.0 && tr_lt >= 20.0) {
+            tr_hold = std::min(kTrustRest << (2 * tr_level), 768), tr_level = std::min(tr_level + 1, 2);
+            ++tr_rests;
+        } else if (gain > 1.05 && tr_level > 0) {
+            --tr_level;
+        }
+        tr_t = tr_T = 0;
     }
     uint64_t offered() const { return drafted + l_drafted; }
     uint64_t kept() const { return accepted + l_accepted; }
@@ -8960,32 +9117,47 @@ double row_kl(const float* a, const float* b, int n) {
     return std::max(0.0, kl);
 }
 
+// The drafter's K drafts after the anchor at position P (dr) and its probability of each (cf; -1 where the drafter
+// gives none).  t_draft: the drafter's seconds added to it.
+void spec_drafts(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int K, const SampleCfg& sc, int* dr,
+                 float* cf, double* t_draft) {
+    const Config& c = M.c;
+    const double t0 = now();
+    static float *raw = nullptr, *anchor_h = nullptr;
+    if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
+    embed_row(M, anchor, raw, anchor_h);
+    ik2::draft::Noise nz;
+    // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
+    //  SAGUARO_IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
+    static const double couple_t = getenv("SAGUARO_IK2_DRAFT_COUPLE_T") ? std::atof(getenv("SAGUARO_IK2_DRAFT_COUPLE_T")) : 1.0;
+    nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
+    drafter_propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, K,
+                    sc.temp > 0 && g_draft_couple ? &nz : nullptr, cf);
+    if (t_draft) *t_draft += now() - t0;
+    g_sp_draft += now() - t0;
+}
+
 // One speculative step: the anchor (the last chosen token, not run yet) at position P, B - 1 drafts after it, the B
 // verified as one window.  next: the tokens chosen after the anchor - the accepted drafts and the target's own next
 // token (the last: not run yet, the next step's anchor), cut after a stop token.  The anchor and next but its last
 // are then in the cache, the convs' histories taken back to them and the drafter's context written for them.
-// given: the B - 1 drafts from elsewhere (the prompt lookup's), else the drafter's.  t_draft: the drafter's seconds.
+// given: the B - 1 drafts from elsewhere (the prompt lookup's, or the drafter's made before the width was chosen -
+// spec_drafts), else the drafter's.  t_draft: the drafter's seconds.  given_cf: the given drafts' probabilities
+// (the record of the rule by confidence).  cf_out: the probabilities of the drafts made here, -1 where the
+// drafter gives none.
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
                const std::vector<int>& stops, std::vector<int>& next, const int* given = nullptr,
-               double* t_draft = nullptr) {
+               double* t_draft = nullptr, const float* given_cf = nullptr, float* cf_out = nullptr) {
     const Config& c = M.c;
     int dr[kBlockMax];
+    float cf[kBlockMax];
+    for (int j = 0; j < kBlockMax; ++j) cf[j] = given_cf ? given_cf[j] : -1.0f;
     if (given) {
         for (int j = 0; j + 1 < B; ++j) dr[j] = given[j];
     } else {
-        const double t0 = now();
-        static float *raw = nullptr, *anchor_h = nullptr;
-        if (!raw) raw = dalloc<float>(c.C), anchor_h = dalloc<float>(c.C);
-        embed_row(M, anchor, raw, anchor_h);
-        ik2::draft::Noise nz;
-        // (the drafter is less sure than the model where the model is sure: its logits over a share of the temperature,
-        //  SAGUARO_IK2_DRAFT_COUPLE_T, so that its draws stay on the model's token there - any draft leaves the model's draw exact)
-        static const double couple_t = getenv("SAGUARO_IK2_DRAFT_COUPLE_T") ? std::atof(getenv("SAGUARO_IK2_DRAFT_COUPLE_T")) : 1.0;
-        nz.salt = sc.salt, nz.inv_temp = sc.temp > 0 ? (float) (1.0 / (sc.temp * couple_t)) : 0.0f, nz.cap = c.logit_cap;
-        drafter_propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1,
-                            sc.temp > 0 && g_draft_couple ? &nz : nullptr);
-        if (t_draft) *t_draft += now() - t0;
-        g_sp_draft += now() - t0;
+        spec_drafts(M, drafter, anchor, P, B - 1, sc, dr, cf, t_draft);
+        if (cf_out)
+            for (int j = 0; j < kBlockMax; ++j) cf_out[j] = cf[j];
     }
     const double t_sp0 = now();
     double t_sp1 = t_sp0;
@@ -9659,6 +9831,42 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         g_img.at(pos0) < 0) {
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out);
         return;
+    }
+    // (SAGUARO_IK2_PFX_WIN=1, off by default: a prompt of 2 .. 96 tokens through the verify windows, 8 tokens a
+    //  window - a window's rows are the one-token path's to the bit, its dense weights read once for its tokens.
+    //  On a PC bound by its memory bus the chunk path below reads such a prompt no faster than it decodes: 48
+    //  tokens 5.1 s on a Radeon 8065S.  The drafter's taps: a window leaves its own in rows 0 .. n - 1, moved
+    //  here to the chunk's rows)
+    static const int pfx_win = getenv("SAGUARO_IK2_PFX_WIN") ? std::atoi(getenv("SAGUARO_IK2_PFX_WIN")) : 0;
+    if (pfx_win && T >= 2 && T <= 96 && !all_logits && (g_fast || g_off_dynamic) && g_block && g_block_exact &&
+        dump.empty() && !g_prof && !g_rec && !g_trace && g_pop.empty() && (!g_taps || T + kBlockMax <= g_taps_ld) &&
+        !M.V.empty() && M.V[0].rec_old[0] && M.V[0].rec_x[0]) {
+        bool img = false;
+        for (int t = 0; t < T; ++t) img = img || g_img.at(pos0 + t) >= 0;
+        if (!img) {
+            OutMode om = out_mode;
+            if (om == OutMode::kCand) om = OutMode::kLogits, g_cand.n = -1;   // (as below: the logits)
+            const int ntap = g_final_tap + 1;
+            const size_t pl = (size_t) g_taps_ld * C;
+            for (int a = 0; a < T; a += kBlockMax) {
+                const int n = std::min(kBlockMax, T - a);
+                const bool last = a + n >= T;
+                std::vector<float> lo;
+                std::vector<int> am;
+                fast_block(M, tok + a, n, pos0 + a, last ? om : OutMode::kNone, lo, &am);
+                if (g_taps && T > kBlockMax)   // (the first window's rows wait past the chunk's)
+                    for (int tp = 0; tp < ntap; ++tp)
+                        CU(cudaMemcpyAsync(g_taps + tp * pl + (size_t) (a ? a : T) * C, g_taps + tp * pl,
+                                           (size_t) n * C * 4, cudaMemcpyDeviceToDevice, g_s));
+                if (last && om == OutMode::kArgmax) argmax_out->assign(1, am.back());
+                if (last && om == OutMode::kLogits) logits_out.insert(logits_out.end(), lo.end() - c.n_vocab, lo.end());
+            }
+            if (g_taps && T > kBlockMax)
+                for (int tp = 0; tp < ntap; ++tp)
+                    CU(cudaMemcpyAsync(g_taps + tp * pl, g_taps + tp * pl + (size_t) T * C, (size_t) kBlockMax * C * 4,
+                                       cudaMemcpyDeviceToDevice, g_s));
+            return;
+        }
     }
     wl_back(M);   // (the work buffers' rows are this chunk's)
     if (T > 1 && !(T <= 8 && g_group && g_group_attn)) kv_swing(M, true, pos0);
@@ -15839,6 +16047,7 @@ int main(int argc, char** argv) {
         sctl.wmax = getenv("SAGUARO_IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("SAGUARO_IK2_DRAFT_WIDTH")), 2, kBlockMax) : kBlockMax;
         sctl.adapt = !(getenv("SAGUARO_IK2_DRAFT_ADAPT") && !atoi(getenv("SAGUARO_IK2_DRAFT_ADAPT")));
         sctl.use_model = drafter != nullptr, sctl.use_lookup = g_lookup;
+        sctl.conf_on = sctl.conf_on && sctl.adapt && drafter && g_drem.dev < 0 && ik2::draft::gives_conf(drafter);
         static maya::spec::SuffixDrafter lk;   // (the prompt lookup: a request's tokens so far)
         while (next_line(line)) {
             tbl.drain();   // (bl12: the finished background saves, applied before this request's own work)
@@ -16409,6 +16618,10 @@ int main(int argc, char** argv) {
                 // (the step: a plain token, or a window of the drafter's or the prompt lookup's drafts)
                 int B = 1, src = 0;
                 int32_t ld[kBlockMax];
+                int c_dr[kBlockMax];
+                float c_cf[kBlockMax];
+                bool c_given = false;
+                double c_td = 0;
                 if (req_spec) {
                     const int room = std::min({max_new - i - 1, ctx - (int) hist.size(), req_wmax});
                     const int lroom = sctl.lk_match ? std::min({max_new - i - 1, ctx - (int) hist.size(), sctl.lk_wmax})
@@ -16418,6 +16631,23 @@ int main(int argc, char** argv) {
                     src = sctl.pick(sctl.lk_match ? std::max(room, lroom) : room, k, B);
                     if (src != 2 && B > room) B = room;
                     if (src == 1 && !drafter) src = 0, B = 1;
+                    // (the drafter's drafts first, the width from how sure it is of each: the rule by the
+                    //  drafter's probability, SAGUARO_IK2_DRAFT_POLICY=prob)
+                    if (src != 2 && room >= 2 && !sctl.held() && !sctl.calib && sctl.conf_live(temp > 0 ? 1 : 0)) {
+                        if (sctl.conf_skip() || sctl.trust_skip()) {   // (the drafter rests: a plain token)
+                            B = 1, src = 0;
+                        } else {
+                            const int K = std::min({room, sctl.wmax, kBlockMax}) - 1;
+                            SampleCfg sc0;
+                            sc0.temp = temp, sc0.salt = req_salt;
+                            const double t0 = now();
+                            spec_drafts(M, drafter, tok, (int) hist.size(), K, sc0, c_dr, c_cf, &req_draft_s);
+                            c_td = now() - t0;
+                            sctl.note_draft(c_td);
+                            B = sctl.choose_conf(K, c_cf, temp > 0 ? 1 : 0), src = B >= 2 ? 1 : 0, c_given = true;
+                            if (B < 2) sctl.conf_result(-c_td);   // (the step that drafted and gave no window)
+                        }
+                    }
                 }
                 if (B >= 2) {
                     SampleCfg sc;
@@ -16426,14 +16656,21 @@ int main(int argc, char** argv) {
                     const double ts = now(), draft_s0 = req_draft_s;
                     int given[kBlockMax];
                     for (int j = 0; j + 1 < B; ++j) given[j] = ld[j];
-                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next, src == 2 ? given : nullptr,
-                              &req_draft_s);
+                    float own_cf[kBlockMax];   // (the rule by position: its drafts' probabilities, for the record)
+                    for (int j = 0; j < kBlockMax; ++j) own_cf[j] = -1.0f;
+                    spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next,
+                              src == 2 ? given : c_given ? c_dr : nullptr, &req_draft_s,
+                              c_given && src != 2 ? c_cf : nullptr, own_cf);
                     CU(cudaStreamSynchronize(g_s));
                     const double tw = now() - ts;
                     req_verify_s += tw, ++req_rounds;
                     sctl.took_verify(B, tw - (req_draft_s - draft_s0));
-                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw);
-                    else sctl.took_spec(B, (int) next.size() - 1, tw);
+                    if (src == 2) sctl.took_lookup(B, (int) next.size() - 1, tw), sctl.lam_add((double) next.size(), tw);
+                    else if (c_given) {
+                        sctl.took_conf(B, (int) next.size() - 1, tw, c_td, c_cf, temp > 0 ? 1 : 0);
+                        sctl.trust_add((double) next.size(), tw + c_td);
+                    } else sctl.took_spec(B, (int) next.size() - 1, tw, req_draft_s - draft_s0,
+                                          sctl.conf_on ? own_cf : nullptr, temp > 0 ? 1 : 0);
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -16474,7 +16711,10 @@ int main(int argc, char** argv) {
                 }
                 if (req_spec) {
                     CU(cudaStreamSynchronize(g_s));
-                    sctl.took_plain(now() - tp0);
+                    const double dt = now() - tp0;
+                    sctl.took_plain(dt);
+                    sctl.lam_add(1.0, dt + c_td);   // (the drafter's step that gave no window is charged to the rate)
+                    if (c_td > 0) sctl.trust_add(1.0, dt + c_td);   // (... and judged by what the answer ran at)
                 }
                 hist.push_back(tok);
             }

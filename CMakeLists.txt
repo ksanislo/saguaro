@@ -1553,6 +1553,9 @@ int main() {
     add_executable(ik2_plan_test tests/ik2_plan_test.cpp)
     # (the Pascal block path's keep-or-off decision: every GPU a real Pascal, the exact window, the switch, no GPU)
     add_executable(ik2_block_test tests/ik2_block_test.cpp)
+    # (the drafting window by the drafter's probability: the pure decision - the drafts' probabilities and the record
+    #  of the judged give the width, no GPU)
+    add_executable(ik2_conf_window_test tests/ik2_conf_window_test.cpp)
     if(NOT _ik2_hip)
     # (the offload path's exact lane: the GPU's rows against the CPU's forms bit for bit; the staging plan, the fetch)
     add_executable(ik2_off_test tests/ik2_off_test.cu ${_ik2_lane_sources})

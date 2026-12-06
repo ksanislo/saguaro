@@ -61,7 +61,11 @@ struct Noise {
     float inv_temp = 0.0f, cap = 30.0f;
 };
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals = kBlock - 1, const Noise* noise = nullptr);
+             int* out, int proposals = kBlock - 1, const Noise* noise = nullptr, float* conf_out = nullptr);
+/// propose's conf_out is the drafter's probability of each draft (the int8 fold, SAGUARO_IK2_DRAFT_CONF not 0),
+/// else -1.  The probability of the draft the drafter took: its softmax over the vocabulary (a sampled draft: of the
+/// logits over the temperature, the token's noise taken off again).
+bool gives_conf(const Drafter* d);
 /// The base logits through the target's head kept as planar Q8_0 (int8 [n_rows][C], FP16 scales [n_rows][C / 32]):
 /// propose's lm_f16 is not read then (the FP16 copy is fold()'s only).
 void set_head_q8(Drafter* d, const int8_t* q8, const uint16_t* q8d);

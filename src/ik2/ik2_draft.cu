@@ -395,6 +395,9 @@ struct Drafter {
     __half* x16;
     int *pos, *ctx_pos, *toks;
     int* h_out = nullptr;   // pinned host [kBlock - 1]
+    // (SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h pinned)
+    float *conf = nullptr, *conf_h = nullptr;
+    bool want_conf = false;
     // a step's launches as a recorded CUDA graph, one a draft count (a GGUF drafter - no cuBLAS call in it): the
     // block's position and anchor go through par (pinned par_h copied in by the graph), the attention reads them there
     int* par = nullptr;     // device [8]: P, anchor, the noise's salt (2), the bits of 1 / temperature
@@ -859,6 +862,16 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
     d->x16 = dalloc<__half>((kBlock - 1) * (size_t) C);
     d->pos = dalloc<int>(T), d->ctx_pos = dalloc<int>(kMixRows), d->toks = dalloc<int>(kBlock);
     cu(cudaHostAlloc(&d->h_out, (kBlock - 1) * sizeof(int), cudaHostAllocDefault), "h_out");
+    d->conf = dalloc<float>(kBlock);
+    cu(cudaHostAlloc(&d->conf_h, kBlock * sizeof(float), cudaHostAllocDefault), "conf_h");
+    // (SAGUARO_IK2_DRAFT_CONF, the int8 fold: the drafter's probability of each draft - conf on the device, conf_h
+    //  pinned.  Only the rule by probability reads them (SAGUARO_IK2_DRAFT_POLICY=prob): off otherwise, the drafts'
+    //  step not paying for a record that does not run)
+    {
+        const char* pol = getenv("SAGUARO_IK2_DRAFT_POLICY");
+        d->want_conf = pol && std::string(pol) == "prob" &&
+                       !(getenv("SAGUARO_IK2_DRAFT_CONF") && !atoi(getenv("SAGUARO_IK2_DRAFT_CONF")));
+    }
     d->par = dalloc<int>(8);
     cu(cudaHostAlloc(&d->par_h, 8 * sizeof(int), cudaHostAllocDefault), "par_h");
     std::memset(d->par_h, 0, 8 * sizeof(int));
@@ -1062,18 +1075,20 @@ void propose_launches(Drafter* d, int anchor, const float* anchor_h, int P, cons
         } else if (d->fold_q) {
             MAYA_LAUNCH(1, 256, d->s, scale_rows_kernel)(d->latent, d->fold_sc, d->R, d->fold_xs);
             k::argmax_gemv_i8(d->fold_q, n_rows, d->fold_xs, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
-                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap);
+                              d->toks + t + 1, d->s, d->par, t + 1, d->noise_cap, d->want_conf ? d->conf + t : nullptr);
         } else {
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
         }
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
+    if (d->want_conf && d->fold_q && !d->shortlist)
+        cu(cudaMemcpyAsync(d->conf_h, d->conf, proposals * 4, cudaMemcpyDeviceToHost, d->s), "conf");
 }
 }  // namespace
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
-             int* out, int proposals, const Noise* noise) {
+             int* out, int proposals, const Noise* noise, float* conf_out) {
     const double t_p0 = pnow();
     {   // (the launches' parameters, read on the device: the block's position and anchor, the sampled drafts' noise)
         d->par_h[0] = P, d->par_h[1] = anchor;
@@ -1109,9 +1124,12 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
     cu(cudaStreamSynchronize(d->s), "propose");
     g_prop_submit += t_p1 - t_p0, g_prop_wait += pnow() - t_p1, ++g_prop_n;
     std::memcpy(out, d->h_out, proposals * sizeof(int));
+    if (conf_out)
+        for (int j = 0; j < proposals; ++j) conf_out[j] = gives_conf(d) ? d->conf_h[j] : -1.0f;
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
+bool gives_conf(const Drafter* d) { return d->want_conf && d->fold_q && !d->shortlist; }
 size_t ring_bytes(const Drafter* d) {
     size_t b = 0;
     for (const auto& l : d->L)
@@ -1141,6 +1159,7 @@ void destroy(Drafter* d) {
         if (g) cudaGraphExecDestroy(g);
     for (void* p : d->mem) cudaFree(p);
     if (d->h_out) cudaFreeHost(d->h_out);
+    if (d->conf_h) cudaFreeHost(d->conf_h);
     if (d->par_h) cudaFreeHost(d->par_h);
     delete d;
 }
