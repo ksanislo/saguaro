@@ -609,7 +609,9 @@ sm_75 forms, a one-card expert cache, two cards by layers) is replaced by it. Wh
   gate_up (our one-T4 quant's IQ3_XXS / IQ4_XS);
 - saved conversations and rewind snapshots in the serve loop (`SAGUARO_IK2_SLOT_DIR`, `SAGUARO_IK2_KEEP`, ...);
   under `--parallel` each slot's conversation is saved to the folder before its slot is overwritten (unless the same
-  conversation or another slot continues it) and when the engine ends - a solo start reads the files back;
+  conversation or another slot continues it) and when the engine ends - the files are read back at a start: a solo
+  start restores them, and under `--parallel` a request that continues a saved conversation reads it back into its
+  slot;
 - the serve / Monitor wiring, the setup's layouts and this page's measurements;
 - on AMD the ik2 sources build with `-ffp-contract=on` (clang's default `fast` fused `moe_combine_conv`'s sums unlike
   the window's kernels, so every window was a few 1e-3 off and drafting - the prompt lookup included - changed greedy
