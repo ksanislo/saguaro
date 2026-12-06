@@ -8567,7 +8567,8 @@ def ds4_ram_installer(a) -> dict:
 # SAGUARO_DS4_EP: static expert-parallel decode (the engine's ep_reserve, src/ds4/ds4_model.cu) - the setup writes it
 # where the engine's own preconditions hold, so a stock --setup on a multi-GPU box no longer misses what mangonel ran
 # by hand.  What the engine refuses at the load is said here before a config carries it into a start that cannot run:
-# a non-GGUF pack (EP reads a GGUF's MXFP4 experts), the helper GPU (SAGUARO_DS4_HELPER), uneven tensor parallel
+# a non-GGUF pack (EP reads a GGUF's MXFP4 experts), the helper GPU (SAGUARO_DS4_HELPER at any index: its "0" is a
+# GPU, not off - the engine refuses EP beside any configured helper), uneven tensor parallel
 # (SAGUARO_DS4_TP_GGUF_UNEVEN), the recent slots (SAGUARO_DS4_RECENT above 0) and one card (EP pairs cards).  The
 # expert room a partner's pool takes (SAGUARO_DS4_EP_SHARE of the card's expert room) stays the engine's own check at
 # the load - the free VRAM there is the setup's to guess.  AMD: the EP path builds for HIP (the HIP-compat check is
@@ -8587,8 +8588,9 @@ def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:
     if len(gpus) < 2:
         return None
     for k in DS4_EP_REFUSALS:                      # (the engine refuses EP beside these; a config carrying one
-        if env.get(k) not in (None, "", "0"):      #  would not start - EP is not written onto it)
-            return None
+        off = (None, "") if k == "SAGUARO_DS4_HELPER" else (None, "", "0")   # (the helper's "0" is a GPU index -
+        if env.get(k) not in off:                  #  a helper at index 0 - not off: ep_reserve refuses EP beside
+            return None                            #  any configured helper, helper_id >= 0)
     return ",".join(f"{i}:{i + 1}" for i in range(0, len(gpus) - 1, 2))
 
 

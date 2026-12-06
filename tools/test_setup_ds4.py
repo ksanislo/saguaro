@@ -455,8 +455,8 @@ class Config(unittest.TestCase):
 class ExpertParallel(unittest.TestCase):
     """SAGUARO_DS4_EP - the setup writes it (and SAGUARO_DS4_EP_PAIRS for the cards it chooses) where the engine's
     own EP preconditions hold (src/ds4's ep_reserve): a GGUF pack, two or more cards to pair, and none of the
-    switches EP refuses at the load on (SAGUARO_DS4_HELPER, SAGUARO_DS4_TP_GGUF_UNEVEN, SAGUARO_DS4_RECENT above
-    0) in the config's env.  The expert room the partner pools take stays the engine's own load-time check - the
+    switches EP refuses at the load on (SAGUARO_DS4_HELPER at any index, SAGUARO_DS4_TP_GGUF_UNEVEN, SAGUARO_DS4_RECENT
+    above 0) in the config's env.  The expert room the partner pools take stays the engine's own load-time check - the
     free VRAM there is the setup's to guess.  AMD: the engine's EP path builds for HIP (the HIP-compat check is
     green on it) but it has never been measured on an AMD card - the 12-03 figures are 4x T4 - and the module warm
     EP forces is a no-op on HIP, its kernel interposer CUDA-only - so the setup leaves EP off on AMD, opt-in
@@ -525,13 +525,26 @@ class ExpertParallel(unittest.TestCase):
             self.assertIsNone(self.ep(self.write(n_gpus=4, quant=q)), q)
 
     def test_what_the_engine_refuses(self):
-        """A config's env carrying a switch EP refuses at the load - the helper GPU, uneven tensor parallel, the
-        recent slots above 0 - from the config before or from --env, gets no EP written onto it; an off value (0)
-        does not refuse."""
-        for k, v in (("SAGUARO_DS4_HELPER", "2"), ("SAGUARO_DS4_TP_GGUF_UNEVEN", "1"), ("SAGUARO_DS4_RECENT", "32")):
-            self.assertIsNone(self.ep(self.write(old={"args": [], "env": {k: v}})), k)
-            self.assertIsNone(self.ep(self.write(env=[f"{k}={v}"])), k)
+        """A config's env carrying a switch EP refuses at the load - the helper GPU at any index (its 0 is a GPU,
+        not off: the engine refuses EP beside any configured helper), uneven tensor parallel, the recent slots above
+        0 - from the config before or from --env, gets no EP written onto it; an off value (0) does not refuse for
+        the two the engine reads 0 as off."""
+        for k, v in (("SAGUARO_DS4_HELPER", "2"), ("SAGUARO_DS4_HELPER", "0"),
+                     ("SAGUARO_DS4_TP_GGUF_UNEVEN", "1"), ("SAGUARO_DS4_RECENT", "32")):
+            self.assertIsNone(self.ep(self.write(old={"args": [], "env": {k: v}})), (k, v))
+            self.assertIsNone(self.ep(self.write(env=[f"{k}={v}"])), (k, v))
+        for k in ("SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT"):
             self.assertEqual(self.ep(self.write(old={"args": [], "env": {k: "0"}})), "1", k)
+
+    def test_the_helper_at_index_0(self):
+        """The helper GPU at index 0 with the layer GPUs elsewhere (--gpus 1,2,3 carrying SAGUARO_DS4_HELPER=0 and
+        its pool): a legal shape the engine refuses EP beside - it refuses beside any configured helper (helper_id
+        >= 0) - so the setup writes no EP; the helper's 0 is a GPU index, not the off value the other two switches
+        read."""
+        pc = {"gpus": [{"index": i} for i in (1, 2, 3)]}
+        env = {"SAGUARO_DS4_HELPER": "0", "SAGUARO_DS4_HELPER_GB": "8", "SAGUARO_DS4_WARM_CAP_GB": "4"}
+        self.assertIsNone(maya.ds4_ep_pairs(pc, True, False, env))
+        self.assertEqual(maya.ds4_ep_pairs(pc, True, False, {}), "0:1")
 
     def test_setup_again_re_pairs_the_cards_chosen_now(self):
         """A setup again writes the pairs of the cards it chooses now: the config before's 0:1,2:3 (four cards)
