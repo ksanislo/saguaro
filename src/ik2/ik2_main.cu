@@ -15247,6 +15247,7 @@ int main(int argc, char** argv) {
                     Snap& sn = snaps[snap_next];
                     snap_next = (snap_next + 1) % (int) snaps.size();
                     sn.pos = (int) S.hist.size(), sn.slot = r.slot;
+                    sn.last.clear();
                     bind_slot(M, r.slot);
                     snap_copy(sn, true);
                 }
