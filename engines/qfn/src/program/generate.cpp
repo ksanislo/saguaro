@@ -10622,8 +10622,10 @@ int main(int argc, char** argv) {
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
         // SAGUARO_ROUTE_RESIDENT_MTP=1 (EXPERIMENTAL, with SAGUARO_ROUTE_RESIDENT=<margin>; changes the output): the MTP
-        // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU)
-        if (use_mtp && stages.empty() && thits.d_res != nullptr && std::getenv("SAGUARO_ROUTE_RESIDENT") != nullptr &&
+        // draft's router gets the same residency bias, with the last layer's residency row as its table (single GPU).
+        // Off under --repeatable (bl33): the mode keeps the router's picks as they are.
+        if (use_mtp && stages.empty() && thits.d_res != nullptr && !strata::program::repeatable() &&
+            std::getenv("SAGUARO_ROUTE_RESIDENT") != nullptr &&
             std::getenv("SAGUARO_ROUTE_RESIDENT_MTP") != nullptr && std::atoi(std::getenv("SAGUARO_ROUTE_RESIDENT_MTP")) != 0) {
             const float margin = (float) std::atof(std::getenv("SAGUARO_ROUTE_RESIDENT"));
             int lo = 6, hi = 9;
