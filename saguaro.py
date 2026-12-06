@@ -11083,9 +11083,12 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     #  over 4 T4 (opus-pathb-perf): the 1536-token pipe 8K read 6.1 -> 3.6 s
     t4 = QF.sm75_only(cards)
     cpu = qfn_cpu_info()
-    if dmtp is not None and split:                 # (DMTP runs on one card: a split drafts with the MTP alone)
-        warn("the DMTP drafter runs on one card; this layer split drafts with the MTP alone")
-        dmtp = None
+    if dmtp is not None and split:
+        # (bl36: DMTP runs on a layer split too - every stage captures the taps its layers produce and they are
+        #  gathered to the drafter's card, the last stage's.  The engine checks the cards' peer access at start and
+        #  falls back to the MTP's own window (--spec 3) where a stage cannot reach the drafter's card.)
+        ok("drafting: the DMTP block drafter on this layer split gathers its taps to the last card "
+           "(the engine falls back to the MTP where the cards lack peer access)")
     args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.7"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
