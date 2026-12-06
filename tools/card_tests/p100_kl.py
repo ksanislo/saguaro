@@ -7,7 +7,8 @@ and one with them on (the default on a P100), compared row by row: KL(ref || tes
 
 --floor: a second run of the reference arm; the run-to-run spread of the engine itself (expert placement rounds
 differently between runs).  With it the verdict is PASS when the mean KL stays within --bar-ratio x the floor's
-(or below 1e-3 nats), else CHECK.  Rows: the file's own header (int32 rows, int32 vocab), then FP32 rows.
+(or below 1e-3 nats), else CHECK.  Rows: the file's own header (int32 vocab, then int32 rows — the engine's
+generate.cpp order, same as tools/qwen4/crosscheck.py), then FP32 rows.
 """
 from __future__ import annotations
 
@@ -18,7 +19,7 @@ import numpy as np
 
 
 def load(path: str) -> np.ndarray:
-    rows, vocab = (int(x) for x in np.fromfile(path, dtype="<i4", count=2))
+    vocab, rows = (int(x) for x in np.fromfile(path, dtype="<i4", count=2))
     return np.fromfile(path, dtype="<f4", offset=8).reshape(rows, vocab).astype(np.float64)
 
 
