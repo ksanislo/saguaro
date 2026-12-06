@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.3 (release candidate rc3, 2026-12-05)
+### Saguaro 1.3.3 (2026-12-05)
 
 - **No thinking limit by default.** A model now reasons until it ends its own reasoning; the old default closed it at 32768 tokens and forced the answer, which made for worse answers on hard questions (and long context is the aim). A config still at the old 32768 moves to no limit on the next setup or switch; a budget you set (the settings' Thinking budget field) stays, and GLM Maya-XS keeps its 8192 (it thinks past 32K and never answers without one). A request's tiny `max_tokens` (1024 or fewer, a title) still keeps room for the answer.
 - **Fixed: Qwen3.8 / Qwen4 could stall at "finishing the chunk" when several long prompts arrived together on a multi-GPU split** (seen on 4x T4 at start-up bursts, also in 1.2.8; the engine caught it after 60 s and restarted). A prompt read growing its FP16 conversion buffer freed the old one with `cudaFree`, which waits for the whole GPU while a decode window on it waits for the host - a deadlock over the driver's lock. The buffers are now reserved at their largest before any window runs, and an outgrown one is retired and freed at a quiet point; a GPU test (`gemm_grow_beside_spin_test`) checks a read beside a spinning window.
