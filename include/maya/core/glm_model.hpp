@@ -1227,6 +1227,12 @@ public:
     // captured in prefill_begin while it is bound - the decode may bind another meanwhile), or the bound sequence's
     // before any read (the load's pricing, kv_stage_bytes_'s own stream).  Null: not streamed
     const KvStream* pf_kv() const;
+    // (bl1) the sequence a prompt read holds: the View's sequence while a read is in flight (prefill_begin fills
+    // the View on every part, prefill_finish - and a failed begin - clears it), -1 when no read is in flight.
+    // While a read runs on a sequence (the Reader's, beside the decode), its state, its elastic backing and its
+    // KV stream must not be given back (seq_release) or parked under it: the read writes them from its View while
+    // the decode binds other sequences
+    int pf_hold_seq() const;
     // the pinned host bytes a part's prompt path takes at its start (the token rows and the disk landing ring) and the
     // residual rows a part that hands on adds - this part's sizes
     struct PinnedPrompt {

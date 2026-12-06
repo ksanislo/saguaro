@@ -1641,6 +1641,12 @@ const Glm5Model::KvStream* Glm5Model::pf_kv() const {
     return pf_ != nullptr && pf_->v.kv != nullptr ? pf_->v.kv : kv_;
 }
 
+// (bl1) the sequence a prompt read holds: the View's sequence while the read is in flight, -1 otherwise (a failed
+// begin resets every part's View, and prefill_finish clears it)
+int Glm5Model::pf_hold_seq() const {
+    return pf_ != nullptr && pf_->v.state != nullptr ? pf_->v.seq : -1;
+}
+
 std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage, int64_t score_pools) const {
     const PrefillState* S = pf_;
     // (the stage a chunk is priced with: the first sequence's, the longest context's one-layer copy capped at

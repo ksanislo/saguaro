@@ -992,6 +992,15 @@ bool Glm5Model::seq_can_grow(int s, int64_t tokens) const {
 
 // the caller has nothing of s in flight; its state from the context-sized caches on is gone (reset or reload it)
 void Glm5Model::seq_release(int s, bool all) {
+    // (bl1) a prompt read in flight on s holds it: the Reader writes s's state, its elastic backing and its KV
+    // stream from its View while the decode binds other sequences, and the give-back below (kv_unpin, the
+    // unbacking) would unmap memory under the read.  The scheduler's choosers already skip a reading request's
+    // context (it is busy from its admission to its end); this is the same rule at the engine's door - the
+    // release waits for the read (prefill_finish).  A refusal: the caller's room stays unfound and it falls
+    // through to its next answer (another context's memory, the expert pool's slots, or the request ends)
+    if (s >= 0)
+        for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
+            if (m->pf_hold_seq() == s) return;
     // P125g (give-back): sequence s's pinned host latent copy goes back with its context - on every platform (the
     // host copy grows granule-wise everywhere, and since G20 the elastic VRAM mechanism does too, CUDA's and
     // ROCm's alike, where the build has the virtual memory API).
