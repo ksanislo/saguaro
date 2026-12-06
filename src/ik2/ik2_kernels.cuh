@@ -146,7 +146,7 @@ bool attn_flash_available();
 /// Can the current GPU take it for these expert types (all NVFP4 or all Q8_0; or gate and up of one type and down of
 /// its own among those and IQ2_XXS / IQ2_XS / IQ1_S / IQ1_M with one of the IQ types there - SAGUARO_IK2_RDNA_IQ=0: not
 /// these) and widths (SAGUARO_IK2_RDNA_MOE=0: no)?
-/// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already - the tests' reference)
+/// (kRdnaF16Rows as experts_rdna_gu / _down's type: rows that are FP16 already)
 constexpr int kRdnaF16Rows = -16;
 bool experts_rdna_available(int ty_gate, int ty_up, int ty_down, int C, int F);
 /// The rows a tile holds in the launches that follow, for a layer whose rows make n32 tiles of up to 32 rows or n64

@@ -17,7 +17,7 @@ namespace {
 
 constexpr int kRmBM = 32, kRmBN = 128, kRmBK = 64, kRmLd = kRmBK + 8;   // (row pad: the lanes' rows on other banks)
 
-// (the tests' reference: rows that are FP16 already - decode_f16's - through the same products)
+// (rows that are FP16 already - decode_f16's - through the same products)
 constexpr int kRmF16 = kRdnaF16Rows;
 template <int TY>
 constexpr int rm_nw = TY == kRmF16 ? 32 : 17;   // (the words a thread holds for its row's next 64 values)
