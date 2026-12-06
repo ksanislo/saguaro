@@ -1,6 +1,7 @@
 // src/kernels/cuda/dflash2.cu - the small kernels of the DFlash2 drafter.  See include/strata/kernels/dflash2.hpp.
 #include "strata/kernels/dflash2.hpp"
 
+#include "strata/kernels/df2_head_q4.hpp"
 #include "strata/kernels/dp4a.hpp"
 
 #include <cuda_fp16.h>
@@ -789,6 +790,32 @@ void df2_select(const float* hp, const float* unary, const int32_t* tok, const u
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream) {
     tap_rows_kernel<<<dim3((unsigned) ((n_embd + 255) / 256), rows), 256, 0, (cudaStream_t) stream>>>(R, out, out_stride, n_embd, hc);
     check("tap_rows");
+}
+
+// ---- SAGUARO_DF2_HEAD_Q4: the gathered draft head re-quantized to Q4_0 (include/strata/kernels/df2_head_q4.hpp)
+// One thread per 32-value group: the group is de-quantized from the head's format and written as one Q4_0 block.
+// Runs once at bind (core/dflash2.cpp); the arithmetic is the header's, which df2_head_q4_test pins against ggml.
+__global__ void head_q4_kernel(const uint8_t* __restrict__ src, int src_type, int64_t total, df2_q4_block* __restrict__ out) {
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= total) return;
+    float x[32];
+    if (src_type == 8) {   // Q8_0: one 34-byte block per group, contiguous over the whole gathered head
+        df2_dq_q8_0_block(src + (size_t) b * 34, x);
+    } else {               // Q6_K: 8 groups per 256-value, 210-byte superblock
+        df2_dq_q6_k_group(src + (size_t) (b / 8) * 210, (int) (b % 8), x);
+    }
+    df2_q4_block y;
+    df2_quant_q4_0_block(x, &y);
+    out[b] = y;
+}
+
+void df2_head_requant_q4(int src_type, const void* src, int64_t rows, int n_in, void* out, void* stream) {
+    if ((src_type != 8 && src_type != 14) || rows <= 0 || n_in <= 0 || n_in % 256 != 0)
+        throw std::invalid_argument("df2_head_requant_q4: the head's format or shape is not Q8_0/Q6_K over a multiple of 256");
+    const int64_t total = rows * (n_in / 32);
+    head_q4_kernel<<<(unsigned) ((total + 127) / 128), 128, 0, (cudaStream_t) stream>>>(
+        static_cast<const uint8_t*>(src), src_type, total, static_cast<df2_q4_block*>(out));
+    check("head_q4");
 }
 
 }  // namespace strata::kernels
