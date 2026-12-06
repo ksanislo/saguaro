@@ -874,6 +874,21 @@ FAMILY_SHOWN = {"glm": "GLM-5.3-Flash", "deepseek": DS4, "minimax": MM3, "qfn": 
                 "hy4": HY4_SHOWN,
                 "ling": LING_SHOWN,
                 "ik2": IK2_SHOWN, "ernie": ERNIE}
+# (bl26: what a card can run instead, for the setup's per-card line and its refusal - the families' floors: the same
+#  MIN_CC constants check_pc gates on, no hand list of their own.  MiniMax's and Hy4's engines have no Pascal kernels
+#  (tensor-core only, MM3_MIN_CC / MM3_GGUF_MIN_CC / HY4F.MIN_CC at 70), so a Pascal card asked for one is named
+#  these instead of "too old"; DeepSeek's and Ling's floors are 6.1 - a Tesla P40 / GTX 10 runs them, a P100 (6.0)
+#  does not - and GLM's and Inkling 2 Mini's are 6.0, every Pascal card.)
+CC_FLOORS = (("glm", MIN_CC), ("deepseek", DS4_MIN_CC), ("qfn", QF.MIN_CC), ("qwen4", QF.MIN_CC),
+             ("ik2", IK2F.MIN_CC), ("ling", LINGF.MIN_CC))
+
+
+def pascal_alternatives(cc: int) -> str:
+    """The models a card of compute capability cc runs, in words (bl26): every family of CC_FLOORS whose floor is
+    <= cc, shown as the model list shows them.  A Pascal card asked for an engine with no Pascal kernels (MiniMax's,
+    Hy4's) is told these instead of "too old (this model needs compute capability 7.0 or newer)"."""
+    runs = [FAMILY_SHOWN[f] for f, floor in CC_FLOORS if floor <= cc]
+    return ", ".join(runs) if runs else "none of Saguaro's models (every engine here needs compute capability 6.0 or newer)"
 # The models a backend has no engine for in this version (family_unavailable): the model list marks them, the setup
 # stops on them. Take one out when its engine builds and runs there - and update docs/AMD_SAGUARO.md's table with it.
 NO_ENGINE = {
@@ -2285,10 +2300,21 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                                                #  chosen cards below)
     say("  NVIDIA GPUs:")
     for g in found:
-        say(f"    {gpu_label(g)} - " + ("can be used" if int(g["arch"]) >= max(min_cc, VALIDATED_CC) else
-                                       "can be used (Pascal: supported, outside the validated tier)"
-                                       if int(g["arch"]) >= min_cc else
-                                       f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"))
+        cc = int(g["arch"])
+        if cc >= max(min_cc, VALIDATED_CC):
+            line = "can be used"
+        elif cc >= min_cc:
+            line = "can be used (Pascal: supported, outside the validated tier)"
+        elif 60 <= cc < 70 and min_cc > 61:
+            # (bl26: an engine with no Pascal kernels at all - MiniMax's, Hy4's: tensor-core only - says what this
+            #  card runs instead of "too old"; the same card is first class for the models named here.  A card below
+            #  every engine's minimum, and the 6.0-only refusals of the 6.1 floors (DeepSeek's, Ling's), keep the
+            #  plain "too old" line.)
+            line = (f"not supported for {FAMILY_SHOWN.get(family, family)}: its engine has no Pascal kernels "
+                    f"(tensor-core only); on this card: {pascal_alternatives(cc)}")
+        else:
+            line = f"too old (this model needs compute capability {min_cc / 10:.1f} or newer)"
+        say(f"    {gpu_label(g)} - " + line)
     chosen = choose_gpus(a, found, min_cc, family)
     if family == "ik2":                                # (the cards picked: 8 GB or more each)
         why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0])
