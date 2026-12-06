@@ -394,6 +394,13 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(bg_writer_test PRIVATE Threads::Threads)
   add_test(NAME bg_writer_test COMMAND bg_writer_test)
+  # saguaro-ik2's kept conversations and their folder (src/ik2/ik2_convs.hpp, bl12): the file's round trip,
+  # ram -> writing -> folder, unpark and trim while a write is in flight, the synchronous write over the
+  # held cap, the engine end's save_all (host code only, no GPU, no CUDA - as the tests above)
+  add_executable(ik2_convs_test tests/ik2_convs_test.cpp)
+  target_include_directories(ik2_convs_test PRIVATE include src/ik2)
+  target_link_libraries(ik2_convs_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME ik2_convs_test COMMAND ik2_convs_test)
   # maya-ds4's restore points: the one a prompt goes back to, the ones a read keeps (marks= / shared=), the cases
   add_executable(ds4_marks_test tests/ds4_marks_test.cpp)
   target_link_libraries(ds4_marks_test PRIVATE maya_warnings)
