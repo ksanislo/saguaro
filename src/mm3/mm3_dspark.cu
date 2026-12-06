@@ -434,13 +434,18 @@ struct Draft::Impl {
         anc_busy = true;
         row(anchor, anc);
         prof.start(s);
-        // (bl4) the window truncated to the valid run (a restore without a section marks it empty:
-        // reset()): window_attn then never reads a ring row that was never written - the drafts are
-        // weak until `window` new positions were read, not wrong (the target verifies them)
+        // (bl4) the window truncated to the valid run, where a restore or a reset can leave rows below
+        // it unwritten: fill_from > 0 (a restore's nonzero run start - the clamp keeps lo[t] at the run's
+        // first position, never below it), or the run empty (fill_from > P: reset(), or a restore whose
+        // rows end before - both attention kernels emit 0 on an empty key range, so the drafts are weak,
+        // not wrong, until `window` new positions were read; the target verifies them).  A run from
+        // position 0 keeps the full window as the base passed it: truncating there would set lo[t] = t
+        // instead of 0 and drop the run's own first rows from every draft row's attention - on every
+        // conversation under `window` positions, save or no save.
         int w = g.window;
         if (fill_from > P)
             w = 0;
-        else {
+        else if (fill_from > 0) {
             const long long room = (long long) P - fill_from + 1;
             if (room < (long long) w) w = (int) room;
         }
