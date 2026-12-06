@@ -7,6 +7,7 @@
 // argument here, and the byte sizes are one rule for both.  bl4: a loaded DSpark drafter stays in
 // (its ring rows ride the file's trailing "dspark" section); --tp stays out.
 #include <algorithm>
+#include <cstdint>
 #include <cstdio>
 #include <string>
 
@@ -63,6 +64,43 @@ int main() {
                             walk += std::min<size_t>(4096, n - a) * rb;
                 CHECK(walk == state_file_bytes(r, n, layers));
             }
+
+    // the trailing "dspark" section (bl4): the header round-trips through its 40 bytes, and the
+    // section's size is the header plus every draft layer's K and V rows - a row is kv = n_kv * hd
+    // BF16 values, rows in position order.  `rows` is what the save actually wrote (min(n, window)
+    // in the ordinary case, less when the drafter's valid run is shorter), so the size follows the
+    // header, not the window
+    using mm3::DsparkSection;
+    using mm3::kDsparkMagic;
+    using mm3::kDsparkHeaderBytes;
+    DsparkSection s{kDsparkMagic, 4096, 8 * 128, 3, 4096};
+    std::uint8_t hb[kDsparkHeaderBytes];
+    mm3::dspark_header_put(s, hb);
+    DsparkSection r{};
+    mm3::dspark_header_get(hb, r);
+    CHECK(r.magic == s.magic && r.window == s.window && r.kv == s.kv && r.layers == s.layers && r.rows == s.rows);
+    CHECK(mm3::dspark_header_ok(r));
+    CHECK(mm3::dspark_section_bytes(r) == kDsparkHeaderBytes + 3ull * 2 * 4096ull * (8ull * 128) * 2);
+    s.rows = 100;   // a shorter valid run: the same header, fewer rows
+    mm3::dspark_header_put(s, hb);
+    mm3::dspark_header_get(hb, r);
+    CHECK(mm3::dspark_header_ok(r));
+    CHECK(mm3::dspark_section_bytes(r) == kDsparkHeaderBytes + 3ull * 2 * 100ull * (8ull * 128) * 2);
+
+    // refusals: not a section this codec wrote (an old file's bytes, a short read), or numbers no
+    // draft's geometry and no conversation can hold - the restore then marks the window empty
+    const DsparkSection good{kDsparkMagic, 4096, 1024, 3, 4096};
+    CHECK(mm3::dspark_header_ok(good));
+    DsparkSection bad{};   // all zeroes
+    CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.magic = kDsparkMagic + 1;       CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.window = 0;                     CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.window = (1ull << 24) + 1;      CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.kv = 0;                         CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.kv = (1ull << 20) + 1;          CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.layers = 0;                     CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.layers = (1ull << 16) + 1;      CHECK(!mm3::dspark_header_ok(bad));
+    bad = good; bad.rows = 4097;                    CHECK(!mm3::dspark_header_ok(bad));   // rows > window
 
     std::printf("mm3_state_gate_test: ok\n");
     return 0;

@@ -303,9 +303,14 @@ The MiniMax-M3.1-Flash engine (saguaro-mm3), our proof-of-concept profile on May
    same).
 6. **Saved conversations.** Why: llama-swap unloads the model between chats; a 25.7K read costs ~60 s of re-read.
    Where: the slot store in `src/mm3/mm3_main.cpp:389`/`:584`, the rule in `src/mm3/mm3_state_gate.hpp`
-   (`Model::state_ok` / `state_refusal` in `mm3_model.hpp`), the rows of both layouts in `mm3_model.cu`.
+   (`Model::state_ok` / `state_refusal` in `mm3_model.hpp`), the rows of both layouts in `mm3_model.cu`, the
+   draft's ring rows in `src/mm3/mm3_dspark.cu`.
    Switch and default: `SAGUARO_MM3_SLOT_DIR=/opt/llm/var/<model>/sessions` with `SAGUARO_MM3_SLOT_GB` /
-   `_MIN` / `_DAYS`; off when unset, and refused (a note, not silence) with `--tp` or a DSpark drafter loaded.
+   `_MIN` / `_DAYS`; off when unset, and refused (a note, not silence) with `--tp`. Since bl4 a run with the
+   DSpark drafter loaded saves too: the draft's ring rows ride the file's trailing "dspark" section (a 40-byte
+   header, then the rows in position order, placed at their positions by the run that reads them); a file saved
+   without the drafter, or an old file with no section, restores with the window reset - the drafts are weak
+   until `window` new positions were read, not wrong, the target verifies them.
    Both cache layouts and every conversation: the resident layout (no KV streaming, and `--parallel`'s per
    sequence caches) writes and reads the same bytes as the streamed one, so files cross between them.
    Since S7 the set-aside runs off the serve thread (parity item 11): the state is copied into a block of a pool
