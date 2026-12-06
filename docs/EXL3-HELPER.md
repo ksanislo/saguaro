@@ -13,8 +13,7 @@ arithmetic, so bitwise output equivalence is not guaranteed.
 
 ## Selecting a helper and its budget
 
-The native executable accepts the `DS4_*` names below; Saguaro's public settings
-use the corresponding `SAGUARO_DS4_*` names. GPU IDs are visible IDs printed at
+The engine reads the `SAGUARO_DS4_*` names below (no bare `DS4_*` form). GPU IDs are visible IDs printed at
 startup, after any visibility filtering. Budgets are explicit decimal GB;
 there is no default GPU or pool size.
 
@@ -22,8 +21,8 @@ For a dedicated helper, choose a visible GPU outside the target's `--gpus`
 selection. For example, with target GPUs 0 and 1 and helper GPU 2:
 
 ```sh
-DS4_HELPER=2 DS4_HELPER_GB="$helper_gb" DS4_HELPER_EXL3=1 \
-DS4_WARM_CAP_GB="$host_warm_gb" \
+SAGUARO_DS4_HELPER=2 SAGUARO_DS4_HELPER_GB="$helper_gb" SAGUARO_DS4_HELPER_EXL3=1 \
+SAGUARO_DS4_WARM_CAP_GB="$host_warm_gb" \
 saguaro-ds4 --pack /path/to/pack --gpus 0,1 --tp 2
 ```
 
@@ -38,9 +37,9 @@ also select GPU 2 and give its target group zero layers. Set `target_layers`
 to the model's number of target layers (40 for the measured Flash model):
 
 ```sh
-DS4_SPLIT="$target_layers,0" DS4_DRAFT_GPU=2 \
-DS4_HELPER=2 DS4_HELPER_GB="$helper_gb" DS4_HELPER_EXL3=1 DS4_HELPER_SHARED=1 \
-DS4_WARM_CAP_GB="$host_warm_gb" \
+SAGUARO_DS4_SPLIT="$target_layers,0" SAGUARO_DS4_DRAFT_GPU=2 \
+SAGUARO_DS4_HELPER=2 SAGUARO_DS4_HELPER_GB="$helper_gb" SAGUARO_DS4_HELPER_EXL3=1 SAGUARO_DS4_HELPER_SHARED=1 \
+SAGUARO_DS4_WARM_CAP_GB="$host_warm_gb" \
 saguaro-ds4 --pack /path/to/pack --gpus 0,1,2 --tp 2 --dspark on
 ```
 
@@ -56,20 +55,20 @@ The measured three-R9700 configuration used `target_layers=40`, `helper_gb=20`
 and `host_warm_gb=200`. These are benchmark settings, not new defaults or
 universal recommendations. CPU worker count is independently configurable.
 That configuration explicitly disables the recent-expert
-cache with `DS4_RECENT=0`. The engine otherwise defaults to 32 recent slots on
+cache with `SAGUARO_DS4_RECENT=0`. The engine otherwise defaults to 32 recent slots on
 eligible layers. That changes the primary/helper partition, RAM use, and copy
 traffic; treat it as a separate tuning choice. Do not omit the setting when
 reproducing the reported helper measurements.
 
-Leave all helper settings unset to disable this feature. `DS4_HELPER_EXL3=1` is
+Leave all helper settings unset to disable this feature. `SAGUARO_DS4_HELPER_EXL3=1` is
 required for EXL3. Mixed-format EXL3 layers are not selected for the helper.
 The existing exclusive GGUF helper configuration remains available.
-Upstream's dynamic helper slots (`DS4_HELPER_RECENT`) currently read GGUF
+Upstream's dynamic helper slots (`SAGUARO_DS4_HELPER_RECENT`) currently read GGUF
 weights. EXL3 helpers use the static pool; a nonzero recent-slot count is
 rejected at load rather than passed to the GGUF fill path.
 
 CPU backing copies of helper experts are retained for fallback. This can
-increase host RAM compared with the original placement. `DS4_WARM_CAP_GB`
+increase host RAM compared with the original placement. `SAGUARO_DS4_WARM_CAP_GB`
 controls warm copies in mmap mode; it does not cap all host allocations when
 `--mmap-experts off` is used.
 
@@ -80,7 +79,7 @@ execution, not predictive prefetching. Inspect `helper`, `helper_fb`,
 
 ## Validation
 
-`DS4_HELPER_CHECK=1` reads back each uploaded helper expert and compares all
+`SAGUARO_DS4_HELPER_CHECK=1` reads back each uploaded helper expert and compares all
 bytes. Before decode, it checks each represented EXL3 format against CPU
 execution, compares grouped versus per-token GPU execution bitwise, and forces
 the CPU fallback path with and without an existing CPU contribution. It uses

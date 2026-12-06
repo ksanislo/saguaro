@@ -533,9 +533,9 @@ class KeptConversations(unittest.TestCase):
         self.assertEqual(env["SAGUARO_GLM_SLOT_KEEP"], "1")
 
     def test_shared_folder_of_setups_before_becomes_this_installs(self):
-        env = {"HY4_SLOT_DIR": str(self.model / "var" / "slots")}
-        maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "HY4_SLOT_DIR")
-        self.assertEqual(env, {"HY4_SLOT_DIR": str(self.mine())})
+        env = {"SAGUARO_HY4_SLOT_DIR": str(self.model / "var" / "slots")}
+        maya.kept_conversations(SimpleNamespace(), env, self.model, {}, "SAGUARO_HY4_SLOT_DIR")
+        self.assertEqual(env, {"SAGUARO_HY4_SLOT_DIR": str(self.mine())})
 
     def test_session_saves_off_writes_none(self):
         env = {"SAGUARO_IK2_SLOT_DIR": str(self.mine())}   # (a setup before wrote it)

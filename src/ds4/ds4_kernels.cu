@@ -3939,7 +3939,7 @@ bool pdl_on() {
     return false;
 #else
     static const bool env = [] {
-        const char* v = std::getenv("DS4_PDL");
+        const char* v = std::getenv("SAGUARO_DS4_PDL");
         return v == nullptr || std::atoi(v) != 0;
     }();
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
@@ -4245,8 +4245,8 @@ static bool gemv_f32_rows_tt(const TW* W, const float* x, int n, int k, int T, f
 }
 // DS4_ROUTER_T / DS4_ROUTER_RW: the prompt's (T > kWin) tokens a block and rows a warp (8 and 1: the kernel as it was)
 static void router_rows_env(int& tt, int& rw) {
-    static const int t_env = std::getenv("DS4_ROUTER_T") ? std::atoi(std::getenv("DS4_ROUTER_T")) : kGemvT;
-    static const int r_env = std::getenv("DS4_ROUTER_RW") ? std::atoi(std::getenv("DS4_ROUTER_RW")) : 1;
+    static const int t_env = std::getenv("SAGUARO_DS4_ROUTER_T") ? std::atoi(std::getenv("SAGUARO_DS4_ROUTER_T")) : kGemvT;
+    static const int r_env = std::getenv("SAGUARO_DS4_ROUTER_RW") ? std::atoi(std::getenv("SAGUARO_DS4_ROUTER_RW")) : 1;
     static std::atomic<bool> said{false};
     tt = t_env, rw = r_env;
     if ((tt != kGemvT || rw != 1) && !said.exchange(true)) {
@@ -4264,7 +4264,7 @@ static void gemv_f32_t(const TW* W, const float* x, int n, int k, int T, float* 
     // once per kGemvT tokens).  The same bits either way.  Unset or 1: the rows kernel for every T > 1; 0: the
     // one-token kernel for every T
     static const int rows_env = [] {
-        const char* v = std::getenv("DS4_ROUTER_ROWS");
+        const char* v = std::getenv("SAGUARO_DS4_ROUTER_ROWS");
         return v != nullptr ? std::atoi(v) : 1;
     }();
     if (T == 1 || (T > 0 && (rows_env == 0 || (rows_env == 2 && T <= kWin))))
@@ -4352,7 +4352,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
     // HIP: on by default on gfx11 (RDNA 3; gfx12 / RDNA 4 opt-in with DS4_INDEX_TC_GFX12=1; other archs keep the CUDA
     // cores' kernel), DS4_INDEX_TC=0 turns it off
     static const int tc_env = [] {
-        const char* e = std::getenv("DS4_INDEX_TC");
+        const char* e = std::getenv("SAGUARO_DS4_INDEX_TC");
         return e == nullptr ? -1 : std::atoi(e) != 0 ? 1 : 0;
     }();
 #if defined(MAYA_USE_HIP)
@@ -4364,7 +4364,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
 #else
     static const bool tc_ok = tc_env == 1;
 #endif
-    static const int tc75 = std::getenv("DS4_INDEX_TC_SM75") != nullptr ? std::atoi(std::getenv("DS4_INDEX_TC_SM75")) : 0;
+    static const int tc75 = std::getenv("SAGUARO_DS4_INDEX_TC_SM75") != nullptr ? std::atoi(std::getenv("SAGUARO_DS4_INDEX_TC_SM75")) : 0;
     if (tc && (tc_ok || tc75 > 0) && kfmt == kKvFp4p) {   // (the tensor cores: a block a tile, looping)
         static std::atomic<uint64_t> opted{0}, capable{0}, sm75{0};   // (capable: 8.0+ (7.5 opted), CUDA, attributes set)
         static int sms[64] = {}, occ[64][7] = {};   // (occ: blocks an SM by QT - 1 on a T4's 64 KB for QT >= 2)
@@ -4407,7 +4407,7 @@ void index_score(const float* q, const float* w, const void* k, int heads, int h
             (void) minor;
             cudaDeviceProp p{};   // (RDNA 3/4: the same kernel on its WMMAs - its shared memory below 64 KB, no attribute)
             // (RDNA 4 / gfx12: opt-in, DS4_INDEX_TC_GFX12=1 - its own _gfx12 WMMA path; off it keeps the portable kernel)
-            const char* g12 = std::getenv("DS4_INDEX_TC_GFX12");
+            const char* g12 = std::getenv("SAGUARO_DS4_INDEX_TC_GFX12");
             const bool gfx12_on = g12 && std::atoi(g12) == 1;
             if (cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                 (std::strncmp(p.gcnArchName, "gfx11", 5) == 0 || (gfx12_on && std::strncmp(p.gcnArchName, "gfx12", 5) == 0))) {
@@ -5019,7 +5019,7 @@ __global__ void __launch_bounds__(kV7Threads, 1) sparse_attn_v7t4_kernel(const f
 // sparse_attn_v7_kernel's device: compute capability 7.x (V100, RTX 20) on CUDA, unless DS4_ATTN_V7=0
 static bool attn_v7_now() {
 #if !defined(MAYA_USE_HIP)
-    static const bool off = std::getenv("DS4_ATTN_V7") != nullptr && std::atoi(std::getenv("DS4_ATTN_V7")) == 0;
+    static const bool off = std::getenv("SAGUARO_DS4_ATTN_V7") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_ATTN_V7")) == 0;
     static std::atomic<int> known[64];
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -5043,7 +5043,7 @@ static bool attn_v7_now() {
 // sparse_attn_v7t4_kernel's device: compute capability 7.x where v7's 93 KB does not fit (T4), DS4_ATTN_V7_T4=1 (opt-in)
 static bool attn_v7t4_now() {
 #if !defined(MAYA_USE_HIP)
-    static const bool on = std::getenv("DS4_ATTN_V7_T4") != nullptr && std::atoi(std::getenv("DS4_ATTN_V7_T4")) != 0;
+    static const bool on = std::getenv("SAGUARO_DS4_ATTN_V7_T4") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_ATTN_V7_T4")) != 0;
     static std::atomic<int> known[64];
     int dev = 0;
     if (!on || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -5066,7 +5066,7 @@ static bool attn_v7t4_now() {
 
 static bool attn_wmma_now() {
 #if defined(MAYA_USE_HIP)
-    static const bool off = std::getenv("DS4_ATTN_WMMA") != nullptr && std::atoi(std::getenv("DS4_ATTN_WMMA")) == 0;
+    static const bool off = std::getenv("SAGUARO_DS4_ATTN_WMMA") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_ATTN_WMMA")) == 0;
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -5089,7 +5089,7 @@ static bool attn_wmma_now() {
 // first yes a line on stderr)
 static bool attn_mma_now() {
 #if !defined(MAYA_USE_HIP)
-    static const bool off = std::getenv("DS4_ATTN_MMA") != nullptr && std::atoi(std::getenv("DS4_ATTN_MMA")) == 0;
+    static const bool off = std::getenv("SAGUARO_DS4_ATTN_MMA") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_ATTN_MMA")) == 0;
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -5114,7 +5114,7 @@ static int g_attn_gh = -1;
 void set_attn_gh(int g) { g_attn_gh = g; }
 static int attn_gh(int heads, int T) {
     if (g_attn_gh < 0) {
-        const char* v = std::getenv("DS4_ATTN_GH");
+        const char* v = std::getenv("SAGUARO_DS4_ATTN_GH");
         const int x = v != nullptr ? std::atoi(v) : 1;
         g_attn_gh = x == 1 || x == 2 || x == 4 || x == 8 ? x : 1;
     }
@@ -5212,7 +5212,7 @@ void sparse_attn(const float* q, const uint16_t* win, const void* ckv, const int
     const dim3 grid(heads / G, T);
     const uint8_t* c = (const uint8_t*) ckv;
 #if defined(MAYA_USE_HIP)
-    const char* swizzle = std::getenv("DS4_HIP_ATTN_SWIZZLE");
+    const char* swizzle = std::getenv("SAGUARO_DS4_HIP_ATTN_SWIZZLE");
     if (swizzle && std::atoi(swizzle) == 1) {
         if (G == 8) pdl_launch(sparse_attn_packed_kernel<8, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
         else if (G == 4) pdl_launch(sparse_attn_packed_kernel<4, true>, grid, kThreads, 0, s, q, win, c, sel, sel_stride, a, sink, heads, scale, out);
@@ -5365,7 +5365,7 @@ void xfer_put(const Xfer& x, unsigned* flag, unsigned seq, unsigned* cnt, cudaSt
 void win_submit(cudaStream_t s) {
 #if defined(_WIN32)
     static const bool on = [] {
-        const char* v = std::getenv("DS4_WIN_SUBMIT");
+        const char* v = std::getenv("SAGUARO_DS4_WIN_SUBMIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (on) {
@@ -5384,7 +5384,7 @@ void xfer_get(const Xfer& x, const unsigned* flag, unsigned seq, cudaStream_t s)
     // DS4_XFER_WAIT1=1: one 32-thread block spins on the flag, then the copy - the 64 spinning blocks otherwise sit on
     // every SM of a card waiting for its hand-off, and another stream's kernels there (DS4_READ_HELP) never start
     static const bool wait1 = [] {
-        const char* v = std::getenv("DS4_XFER_WAIT1");
+        const char* v = std::getenv("SAGUARO_DS4_XFER_WAIT1");
         return v != nullptr && std::atoi(v) != 0;
     }();
     if (wait1 || g_xfer_wait1.load(std::memory_order_relaxed)) {
@@ -5417,7 +5417,7 @@ void allreduce(float* x, int n, const ArGroup& a, int mi, unsigned seq, unsigned
     }
     if (a.nm > 2 && a.sums != nullptr && a.bflags != nullptr) {   // (the reduce-scatter: ar_rs_kernel)
         static const bool f16 = [] {
-            const char* e = std::getenv("DS4_AR_F16");
+            const char* e = std::getenv("SAGUARO_DS4_AR_F16");
             return e == nullptr || std::atoi(e) != 0;   // (on unless DS4_AR_F16=0)
         }();
         const int n4 = n / 4;
@@ -5484,7 +5484,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
     // the H2D side by the SMs up to 4 members (16K-token prompt on 9 GPUs, --tp 4: 743 -> 785 tok/s), the copy
     // engine past that (--tp 8: 719 by the copy engine, 676 by the SMs); DS4_AR_ZC=0 / 1 / 2.. sets the most members
     static const int zc_max = [] {
-        const char* e = std::getenv("DS4_AR_ZC");
+        const char* e = std::getenv("SAGUARO_DS4_AR_ZC");
         return e != nullptr ? std::atoi(e) : 4;
     }();
     if (nm <= std::min(8, zc_max) && aux != nullptr && aux->s2 != nullptr) {
@@ -5565,7 +5565,7 @@ void allreduce_dma(float* x, int n, const ArGroup& a, int mi, unsigned seq, void
 // ---------------------------------------------------------------- the host-summed all-reduce
 int ar_host_pieces() {
     static const int n = [] {
-        const char* e = std::getenv("DS4_AR_HOST_PIECES");
+        const char* e = std::getenv("SAGUARO_DS4_AR_HOST_PIECES");
         return std::max(1, std::min(kArBlocks, e != nullptr ? std::atoi(e) : 4));
     }();
     return n;
@@ -5690,7 +5690,7 @@ HostReducer::HostReducer(const ArGroup& a, const std::vector<int>& devs, size_t 
     for (size_t m = 0; m < devs.size(); ++m) p_->rows.push_back((uint16_t*) numa_pinned(p_->bytes, nodes[m]));
     p_->sums = (uint16_t*) numa_pinned(p_->bytes, sum_node);
     std::vector<int> cpus;   // (DS4_AR_HOST_PIN=1: pinned to the physical cores, both nodes interleaved)
-    if (const char* pe = std::getenv("DS4_AR_HOST_PIN"); pe != nullptr && std::atoi(pe) != 0)
+    if (const char* pe = std::getenv("SAGUARO_DS4_AR_HOST_PIN"); pe != nullptr && std::atoi(pe) != 0)
         for (int c = 0; c < (int) std::thread::hardware_concurrency() / 2; ++c) cpus.push_back(c);
     p_->pool = std::make_unique<Pool>(std::max(0, threads - 1), cpus, 2000);
     p_->th = std::thread([this] { p_->loop(); });
@@ -5710,7 +5710,7 @@ HostReducer::~HostReducer() {
     }
     p_->cv.notify_all();
     if (p_->th.joinable()) p_->th.join();
-    if (std::getenv("DS4_AR_HOST_STATS") != nullptr)
+    if (std::getenv("SAGUARO_DS4_AR_HOST_STATS") != nullptr)
         std::fprintf(stderr, "host all-reduce: %ld pieces summed, waiting %.1f ms, summing %.1f ms\n", p_->n_sums,
                      p_->t_wait, p_->t_sum);
     for (uint16_t* r : p_->rows)
@@ -5732,7 +5732,7 @@ namespace {
 using WaitValue32 = CUresult (*)(CUstream, CUdeviceptr, cuuint32_t, unsigned int);
 WaitValue32 ar_wait_fn() {
     static const WaitValue32 f = []() -> WaitValue32 {
-        const char* e = std::getenv("DS4_AR_BACK_DMA");   // (opt-in, 1: a 5+ member group we have not run yet)
+        const char* e = std::getenv("SAGUARO_DS4_AR_BACK_DMA");   // (opt-in, 1: a 5+ member group we have not run yet)
         if (e == nullptr || std::atoi(e) == 0) return nullptr;
 #if CUDART_VERSION >= 12050
         void* fp = nullptr;

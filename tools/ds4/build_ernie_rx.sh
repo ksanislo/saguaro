@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds libmaya_ds4_ernie_rx.so: maya-ds4's ERNIE-5.5 expert executor for an AMD helper GPU (HIP), loaded by the engine
-# with DS4_ERNIE_RX=<this library> (DS4_ERNIE_RX_DEVICE=<HIP ordinal>, DS4_ERNIE_RX_MIB=<budget>).
+# with SAGUARO_DS4_ERNIE_RX=<this library> (SAGUARO_DS4_ERNIE_RX_DEVICE=<HIP ordinal>, SAGUARO_DS4_ERNIE_RX_MIB=<budget>).
 # usage: HIP_ARCH=gfx1031 tools/ds4/build_ernie_rx.sh /absolute/output/dir     (hipcc from PATH or HIPCC=...)
 set -euo pipefail
 out=$(mkdir -p "$1" && cd "$1" && pwd)

@@ -599,7 +599,7 @@ void mv_heads_bench() {
         int type, k, n, H;
     };
     std::vector<Shape> shapes;
-    if (const char* e = std::getenv("HY4_MV_BENCH_SHAPES")) {
+    if (const char* e = std::getenv("SAGUARO_HY4_MV_BENCH_SHAPES")) {
         std::string all(e);
         size_t at = 0;
         while (at < all.size()) {
@@ -755,14 +755,14 @@ int main() {
         std::printf("hy4_experts_test: no GPU, skipped\n");
         return 0;
     }
-    if (std::getenv("HY4_MV_BENCH")) {
+    if (std::getenv("SAGUARO_HY4_MV_BENCH")) {
         mv_heads_bench();
         std::printf("hy4_experts_test (mv_heads bench): %s\n", fails ? "FAILED" : "ok");
         return fails ? 1 : 0;
     }
     std::mt19937 rng(7);
     // HY4_EXPERTS_K=N: the K-quants' forms alone, N draws (two builds' bits side by side: the minimum term's rounding)
-    if (const char* e = std::getenv("HY4_EXPERTS_K")) {
+    if (const char* e = std::getenv("SAGUARO_HY4_EXPERTS_K")) {
         for (int rep = 0; rep < std::atoi(e); ++rep)
             for (int ty : {iq::kQ4_K, iq::kQ5_K}) {
                 for (int F : {512, 1536}) run_case(ty, iq::kQ6_K, 24, 1, rng, F, false);

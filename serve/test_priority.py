@@ -1301,7 +1301,7 @@ class ReadsPreempt(Env):
 
 
 # a saguaro-ds4-shaped fake LINE engine for the quiet-reader race (P124z, the card's rc2 shape): a long
-# prompt's read says its FIRST PP line and then NOTHING for FAKE_READ_QUIET seconds - what DS4_READER does
+# prompt's read says its FIRST PP line and then NOTHING for FAKE_READ_QUIET seconds - what SAGUARO_DS4_READER does
 # while a running answer holds the cards (src/ds4/ds4_main.cpp:2149: the reader's pieces wait between the
 # answer's rounds, and it emits no line of ours while it waits) - then reads on chunk by chunk.
 # READY ... stop [multi=n] [keepread] (P124u: the keepread word is the truth): with it a STOP'd read KEEPS
@@ -1392,7 +1392,7 @@ reader()
 class QuietReadsPreempt(Env):
     """P124z (the card's rc2 failure, mangonel 11-27): a fresh LOW prompt read beside a short NORMAL
     request at a cut, on a line engine whose reader goes QUIET between its chunks - saguaro-ds4 with
-    DS4_READER on hands its cards to the running answer and says nothing of the read while it waits.
+    SAGUARO_DS4_READER on hands its cards to the running answer and says nothing of the read while it waits.
     The read's preemption decides on the request loop's ticks (serve/server.py:6021), and the loop
     slept in the engine-line wait: a 10 s keep-alive poll (serve/server.py:2161 solo, :2392 multi).
     When the normal request fits a free place and is gone inside one silence (rc2: ~2.5 s running,

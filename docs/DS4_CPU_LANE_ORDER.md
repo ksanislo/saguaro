@@ -11,7 +11,7 @@ The setting is off by default. With no list, behavior is unchanged. With a list:
 - It applies to one CPU-lane part. It does not assign workers between NUMA parts.
 - It changes worker affinity only, not the arithmetic, expert placement, routing or draft settings.
 
-The engine logs `ds4: CPU lane order: DS4_CPU_LANE_CPUS (...)` when the option is active.
+The engine logs `ds4: CPU lane order: SAGUARO_DS4_CPU_LANE_CPUS (...)` when the option is active.
 
 ## Example: eight L3 groups of four cores
 

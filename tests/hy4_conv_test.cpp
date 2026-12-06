@@ -224,7 +224,7 @@ int displace_area() {
     CHECK(save_on_displace(2921, 3050, 3052, 256, false));   // (from + 128 = 3049 < 3050: worth it)
     CHECK(!save_on_displace(2922, 3050, 3052, 256, false));  // (from + 128 = 3050: the request continues it - no save)
     CHECK(!save_on_displace(0, 0, 0, 256, false));           // (nothing in the caches)
-    CHECK(save_on_displace(0, 300, 300, 1, false));          // (HY4_SLOT_MIN=1: slot_keep_test's small folders)
+    CHECK(save_on_displace(0, 300, 300, 1, false));          // (SAGUARO_HY4_SLOT_MIN=1: slot_keep_test's small folders)
     // against the serve loop's condition straight, over the card's shapes and random ones: equality held where
     // it holds, and the drafter's stale rows (end ahead) are taken while an end behind is still refused
     std::mt19937 rng(1802);

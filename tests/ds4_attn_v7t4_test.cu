@@ -55,7 +55,7 @@ int main(int argc, char** argv) {
     const int heads = 64, d = 512, R = 4, kcap = 512, n_ckv = 4096;
     const float scale = 1.0f / std::sqrt((float) d);
     const bool time_only = argc > 1 && std::strcmp(argv[1], "--time") == 0;
-    setenv("DS4_ATTN_V7_T4", "1", 1);
+    setenv("SAGUARO_DS4_ATTN_V7_T4", "1", 1);
     cudaDeviceProp p{};
     CK(cudaGetDeviceProperties(&p, 0));
     std::printf("device %s sm_%d%d\n", p.name, p.major, p.minor);

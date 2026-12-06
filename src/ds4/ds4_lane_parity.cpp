@@ -497,7 +497,7 @@ void pick_form() {
 #if defined(PAR_X86)
     init_ksx();
     const char* f = std::getenv("SAGUARO_DS4_LANE_PARITY_SCALAR");
-    if (f == nullptr) f = std::getenv("DS4_LANE_PARITY_SCALAR");
+    if (f == nullptr) f = std::getenv("SAGUARO_DS4_LANE_PARITY_SCALAR");
     if ((f != nullptr && std::atoi(f) != 0) || !cpu_avx2()) return;
     std::mt19937 rng(0x644u);
     bool same = true;

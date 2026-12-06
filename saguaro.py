@@ -660,7 +660,7 @@ ERNIE_QUANTS = Q.ERNIE_QUANTS                          # ernie-xs / ernie-s / er
 ERNIE_ALIAS = "ernie"
 ERNIE_MEMORY_GB = {"ernie-xs": 65.0, "ernie-s": 81.0, "ernie-m": 127.0}   # VRAM + RAM holding each (docs/ERNIE55.md)
 # elastic conversation caches since 1.2.6 (E2): at load the K/V costs the same pool whatever --max-context says,
-# a conversation takes expert room as it grows past it (DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
+# a conversation takes expert room as it grows past it (SAGUARO_DS4_ELASTIC_CONV, DeepSeek's own rule); the compressed
 # layers run the pack's YaRN, the six MLA layers plain RoPE measured to 128K - sizes past the model's trained
 # reach are extrapolation, said plainly in docs/ERNIE55.md
 ERNIE_CONTEXTS = [32768, 65536, 131072, 262144, 524288, 1048576]
@@ -3772,8 +3772,11 @@ def do_update(a) -> int:
         # is checked and rebuilt as saguaro-qfn (else an all-Qwen4 install rebuilt nothing, and a supervised start
         # never compiles)
         reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
-        if reader or one:
+        bare = migrate_engine_env_names(cfg)
+        if reader or one or bare:
             p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            if bare:
+                ok(f"{p.name}: its engine settings are named SAGUARO_DS4_* / SAGUARO_HY4_* now")
             if one:
                 ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
             if reader:
@@ -5034,8 +5037,14 @@ def parse_env(items) -> dict:
         k, sep, v = it.partition("=")
         if not sep or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", k):
             fail(f"--env takes KEY=VALUE, e.g. --env SAGUARO_GLM_RAM_HEADROOM_GB=4, not {it!r}")
+        if BARE_ENGINE_ENV.fullmatch(k):              # (DeepSeek's / Hy4's names before 1.3.x: the engines read
+            warn(f"--env {k}: renamed SAGUARO_{k} - the engine reads only that name now")   #  only SAGUARO_*)
+            k = "SAGUARO_" + k
         env[k] = v if v else ENV_DROP                 # (one setting, one name; an empty value drops the key)
     return env
+
+
+BARE_ENGINE_ENV = re.compile(r"(?:DS4|HY4)_[A-Z0-9_]+")   # (renamed SAGUARO_DS4_* / SAGUARO_HY4_* in 1.3.x)
 
 
 def merge_env(*layers) -> dict:
@@ -5045,6 +5054,8 @@ def merge_env(*layers) -> dict:
     out = {}
     for layer in layers:
         for k, v in (layer or {}).items():
+            if BARE_ENGINE_ENV.fullmatch(str(k)):      # (an old config's bare DS4_X / HY4_X: its SAGUARO_ name, so a
+                k = "SAGUARO_" + str(k)                #  setup again keeps one key, not a dead twin)
             if v is ENV_DROP:
                 out.pop(k, None)
             else:
@@ -6212,6 +6223,7 @@ def server_command(cfg_path: Path, a) -> tuple:
     rename_programs()
     renamed = fix_config_names(cfg)                    # (v1.1.16's names: the programs)
     old_env = migrate_env_names(cfg)                   # (a config of the old setting names: rewritten to SAGUARO_*)
+    old_env = migrate_engine_env_names(cfg) or old_env   # (DS4_* / HY4_* in its env: SAGUARO_DS4_* / SAGUARO_HY4_*)
     cyber = migrate_cyber_frost(cfg)                   # (CYBER-FROST moved to saguaro-qfn: its old-engine config)
     moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
     reader = migrate_qwen4_mac_vision(cfg)             # (the Mac's vision-qfn moved to build-vision-qfn)
@@ -8800,7 +8812,7 @@ def ernie_kv_gb(ctx: int) -> float:
 def ernie_recommended_context(vram: float, ram: float, need: float, parallel: int = 1) -> int:
     """The context the setup recommends for ERNIE on this PC: the largest of those offered whose worst-case
     caches fit in what VRAM + RAM hold beyond the quant's files - else its smallest.  The caches are elastic
-    (DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
+    (SAGUARO_DS4_ELASTIC_CONV): a conversation takes them from the expert room as it writes, so the figure is what a
     context this long can cost when it is full, not what its start costs.  parallel: --parallel's conversations,
     each its own (the ERNIE path takes one - the argument keeps the shape of DeepSeek's)."""
     total = vram + ram
@@ -8915,8 +8927,8 @@ def set_up_ernie(a, prev: dict, quant: str | None = None) -> Path | None:
     step(7, "images (the vision tower)")                   # 7
     ok("skipped: ERNIE-5.5-Flash-Preview reads text only (no vision tower in its GGUFs)")
     cfg_path = write_config_ernie(a, pc, meta, pack, ctx, models, d, quant)   # 8
-    ok(f"the DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
-       f"({ME} --engine-env DS4_ERNIE_RX=1 DS4_ERNIE_RX_DEVICE=<index>)")
+    ok(f"the SAGUARO_DS4_ERNIE_RX side card (docs/ERNIE55.md): opt-in - an AMD card reading experts beside the NVIDIA one "
+       f"({ME} --engine-env SAGUARO_DS4_ERNIE_RX=1 SAGUARO_DS4_ERNIE_RX_DEVICE=<index>)")
     return cfg_path
 
 
@@ -12055,11 +12067,11 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
             kept.append(k)
     env = merge_env(lay["env"], old.get("env"))
     if not S.cpu_info()[1]:                            # (the CPU lane's 4-bit expert copies need AVX2)
-        env.setdefault("HY4_Q4X", "0")
+        env.setdefault("SAGUARO_HY4_Q4X", "0")
     env = merge_env(env, parse_env(a.env))             # (--env KEY= drops a key any layer before it carries)
     if rmark is not None:
         rmark[0](env, *rmark[1:])
-    kept_conversations(a, env, d, old, "HY4_SLOT_DIR")
+    kept_conversations(a, env, d, old, "SAGUARO_HY4_SLOT_DIR")
     if env:
         cfg["env"] = env
     if a.host:
@@ -13493,6 +13505,27 @@ def migrate_env_names(cfg: dict) -> bool:
     return done
 
 
+def migrate_engine_env_names(cfg: dict) -> bool:
+    """A config's "env" with DeepSeek's / ERNIE's / Hy4's bare DS4_X / HY4_X (the engines read only SAGUARO_DS4_X /
+    SAGUARO_HY4_X since 1.3.x): each becomes SAGUARO_<its name>, a SAGUARO_ twin already there keeping its value (the
+    engines read it first before).  True when it changed."""
+    e = cfg.get("env")
+    if not isinstance(e, dict):
+        return False
+    bare = BARE_ENGINE_ENV
+    if not any(bare.fullmatch(str(k)) for k in e):
+        return False
+    out = {}
+    for k, v in e.items():
+        if not bare.fullmatch(str(k)):
+            out[k] = v
+    for k, v in e.items():
+        if bare.fullmatch(str(k)):
+            out.setdefault("SAGUARO_" + str(k), v)
+    cfg["env"] = out
+    return True
+
+
 RETIRED_QWEN4_MAC = "saguaro-qwen4-metal"    # (Qwen4's Mac engine until 1.3.0: QFN's saguaro-qfn replaced it)
 
 
@@ -13772,7 +13805,7 @@ def main() -> int:
                          "programs (default 700), kept in the config")
     ap.add_argument("--mmap-experts", choices=["auto", "on", "off"],
                     help="DeepSeek: the experts VRAM does not hold - read in place from the files (auto, the default), "
-                         "or off: copied into RAM (with DS4_REQUIRE_ALL_RAM=1 all of them); kept in the config")
+                         "or off: copied into RAM (with SAGUARO_DS4_REQUIRE_ALL_RAM=1 all of them); kept in the config")
     ap.add_argument("--port", type=int, help="the dashboard's and the API's port (default 8080)")
     ap.add_argument("--host", help="where the server listens: 127.0.0.1 = this machine only (default), 0.0.0.0 = also "
                                    "other devices on your network (set --api-key too)")

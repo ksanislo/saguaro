@@ -41,12 +41,12 @@ Baidu's own encoder, `serve/ernie55_encoding.py`) and tool calls work as for the
 DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are off for this model.
 
 - **Contexts up to 1M on elastic caches**: the caches cost what a conversation writes, not what `--max-context`
-  says (§4, `DS4_ELASTIC_CONV`): a pool a card (`DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
-  rows as it grows and the conversation takes expert slots past it (`DS4_ELASTIC_TAKE`), giving them back when it
+  says (§4, `SAGUARO_DS4_ELASTIC_CONV`): a pool a card (`SAGUARO_DS4_ELASTIC_BUDGET_MB`, 256 by default) backs a conversation's
+  rows as it grows and the conversation takes expert slots past it (`SAGUARO_DS4_ELASTIC_TAKE`), giving them back when it
   ends - a `--max-context 1048576` start holds the same VRAM as a 32K one. Upstream measured everything at 128K
   (§5, §6); past the model's trained reach (its `ds4.txt`, shown by the Models page) the compressed layers
   extrapolate on the pack's YaRN and the six plain-RoPE MLA layers extrapolate too - unmeasured quality.
-- **128K on a 12 GB card**: the head is held as Q8_0 (`DS4_ERNIE_HEAD_Q8=0`: BF16), which leaves the chunked
+- **128K on a 12 GB card**: the head is held as Q8_0 (`SAGUARO_DS4_ERNIE_HEAD_Q8=0`: BF16), which leaves the chunked
   prompt path its buffers beside a 128K conversation's caches (~1.1 GB).
 - **The elastic rule is a card test**: `python3 tools/mem_vs_ctx.py saguaro-ernie55.json --contexts 32768,1048576`
   starts the same model at both ceilings and holds when RSS, pinned RAM and GPU used differ by less than
@@ -57,15 +57,15 @@ DSpark drafter, the n-gram lookup drafter, `--threads` and tensor parallel are o
   MLA layers' latent caches and indexer keys beside V4.1's state, so an agent's short side requests (a title, a
   summary) no longer make its next turn read the whole prompt again (a 3091-token conversation taken back from RAM:
   18 new tokens read in 0.6 s instead of ~10 s).
-- **Short prompts**: `DS4_CHUNK_MIN=128` takes prompts from 128 tokens through the chunked path (below 512 they run in
+- **Short prompts**: `SAGUARO_DS4_CHUNK_MIN=128` takes prompts from 128 tokens through the chunked path (below 512 they run in
   windows of 16 by default, ~33 tok/s here).
 
 ### An AMD card beside the NVIDIA one (Linux, opt-in)
 
-`DS4_ERNIE_RX` loads an expert executor built for the AMD GPU's own runtime (`libmaya_ds4_ernie_rx.so`, from
+`SAGUARO_DS4_ERNIE_RX` loads an expert executor built for the AMD GPU's own runtime (`libmaya_ds4_ernie_rx.so`, from
 `src/ds4/ds4_ernie_rx.cu` with the engine's own expert kernels; `HIP_ARCH=gfx1031 tools/ds4/build_ernie_rx.sh <dir>`
 with ROCm's `hipcc`). At load it takes the CPU lane's most-routed experts by the pack's profile into the card's
-memory (`DS4_ERNIE_RX_MIB`, 9216 by default; `DS4_ERNIE_RX_DEVICE`, its HIP ordinal, 0), the layers whose gate and up
+memory (`SAGUARO_DS4_ERNIE_RX_MIB`, 9216 by default; `SAGUARO_DS4_ERNIE_RX_DEVICE`, its HIP ordinal, 0), the layers whose gate and up
 differ in type excepted; a decoded token's picks it holds are computed there, side by side with the CPU lane (its
 calls on a thread of their own), and the sum added into the lane's. A failure on the card: its experts on the CPU lane
 from then on. Prompts are not helped (the chunked path's). The run's environment needs the ROCm libraries
@@ -86,8 +86,8 @@ windows, `layer_chunk_ernie` for chunked prompts):
 | Head | the mHC head mix, then the logits' multimax | `head_ernie` (the head as Q8_0) |
 
 Prompts: chunks of up to `--prefill-chunk` tokens (a token's ten picks as two rows of five, so the V4.1 paths' eight
-picks a row stay as they are); `DS4_ERNIE_CHUNKS=0` reads them in windows of 16 instead. Decode does not wait for the
-GPU at each layer's end (`DS4_ERNIE_SYNC=1` does, as a check).
+picks a row stay as they are); `SAGUARO_DS4_ERNIE_CHUNKS=0` reads them in windows of 16 instead. Decode does not wait for the
+GPU at each layer's end (`SAGUARO_DS4_ERNIE_SYNC=1` does, as a check).
 
 ## 4. Context, caches and RoPE
 
@@ -97,7 +97,7 @@ layers a latent row (kv_lora 512 + RoPE 64, FP16 = 1152 B) and the indexer's key
 plus each compressed layer's own FP4 source row every 128th position (a few tens of
 bytes a position with the 37 sources together). A 1M conversation is ~8.9 GB of caches; `--max-context`
 is only the ceiling, and the caches take the engine's elastic conversation pool
-(`DS4_ELASTIC_CONV`, the same as DeepSeek's): reservations of the conversation's length
+(`SAGUARO_DS4_ELASTIC_CONV`, the same as DeepSeek's): reservations of the conversation's length
 in address space, VRAM-backed as it writes, expert slots taken for it when it outgrows
 the pool and given back when the conversation ends. (E1 merged the ERNIE path with these
 caches allocated whole at load, sized by `--max-context` - 8.9 GB of VRAM at 1M before

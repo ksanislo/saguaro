@@ -123,7 +123,7 @@ std::vector<float> q8_round(const float* x, int k) {
 // value of the largest magnitude, the first one; iscale = -127 / max; q = min(127, round-half-even(iscale x)), the
 // product rounded to F32 first; d = 1 / iscale), or q8_round's per 32 with DS4_IQ_Q8K=0 or k not a multiple of 256
 std::vector<float> act_round(const float* x, int k) {
-    const char* on = std::getenv("DS4_IQ_Q8K");
+    const char* on = std::getenv("SAGUARO_DS4_IQ_Q8K");
     if ((on != nullptr && std::atoi(on) == 0) || k % 256 != 0) return q8_round(x, k);
     std::vector<float> v(k, 0.0f);
     for (int b = 0; b < k / 256; ++b) {
@@ -2238,7 +2238,7 @@ void test_kv_pack(cudaStream_t s) {
         {
             int dev = 0;
             cudaDeviceProp p{};
-            const char* v7 = std::getenv("DS4_ATTN_V7");
+            const char* v7 = std::getenv("SAGUARO_DS4_ATTN_V7");
             fp16_slabs = cudaGetDevice(&dev) == cudaSuccess && cudaGetDeviceProperties(&p, dev) == cudaSuccess &&
                          p.major == 7 && !(v7 != nullptr && std::atoi(v7) == 0);
         }
@@ -2340,7 +2340,7 @@ void test_kv_pack(cudaStream_t s) {
         // Keep the broad-range quantization fixture above; the extra shapes below use bounded KV values.
         // Its 2^20 spikes can make tiny dot-product differences flip a saturated softmax's winning row.
         // DS4_ATTN_TEST_EXTREME=1 reproduces that numerical stress with the same queries and error limits.
-        const bool extreme = std::getenv("DS4_ATTN_TEST_EXTREME") != nullptr;
+        const bool extreme = std::getenv("SAGUARO_DS4_ATTN_TEST_EXTREME") != nullptr;
         if (!extreme) {
             for (float& v : xc) v = std::ldexp(v, -20);
             for (float& v : xw) v = std::ldexp(v, -20);
@@ -2631,7 +2631,7 @@ void test_q8k(cudaStream_t s) {
     std::printf("%-44s %s  %zu of %d values / scales differ\n", "q8k: the GPU's Q8_K = the CPU lane's", bad ? "FAIL" : "ok  ",
                 bad, rows * k + rows * k / 32);
     cudaFree(dx), cudaFree(dq), cudaFree(dd);
-    const char* on = std::getenv("DS4_IQ_Q8K");
+    const char* on = std::getenv("SAGUARO_DS4_IQ_Q8K");
     for (const auto& pr : kQPairs) {
         const int D = 1024, F = 512;
         const float lim = 10.0f;
@@ -3071,7 +3071,7 @@ void test_ar2(int da, int db, int rows) {
     const size_t nmax = (size_t) rows * D;
     // DS4_AR_P2P=1: the buffers in the first device's memory, the second reaching them by peer access (as the
     // engine's gmap); =2: in the second's
-    const int p2p = std::getenv("DS4_AR_P2P") != nullptr ? std::atoi(std::getenv("DS4_AR_P2P")) : 0;
+    const int p2p = std::getenv("SAGUARO_DS4_AR_P2P") != nullptr ? std::atoi(std::getenv("SAGUARO_DS4_AR_P2P")) : 0;
     auto hm = [&](size_t bytes) {
         void* v = nullptr;
         if (p2p == 0) {
@@ -3304,9 +3304,9 @@ int main(int argc, char** argv) {
     if (argc >= 2 && std::strcmp(argv[1], "--devices") == 0) {   // every GPU, each one's default stream and its own
         // (plain launches on the legacy default stream, unless DS4_PDL says otherwise)
 #ifdef _WIN32
-        if (std::getenv("DS4_PDL") == nullptr) _putenv_s("DS4_PDL", "0");
+        if (std::getenv("SAGUARO_DS4_PDL") == nullptr) _putenv_s("SAGUARO_DS4_PDL", "0");
 #else
-        setenv("DS4_PDL", "0", 0);
+        setenv("SAGUARO_DS4_PDL", "0", 0);
 #endif
         test_devices();
         if (gg::launch_errors() != 0) {

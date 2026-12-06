@@ -416,7 +416,7 @@ template <typename W>
 void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int ncol, float* y, size_t ldy, float alpha,
           cudaStream_t s) {
     if (ncol <= 0 || n <= 0) return;
-    static const bool old = std::getenv("HY4_GEMV_OLD") != nullptr;
+    static const bool old = std::getenv("SAGUARO_HY4_GEMV_OLD") != nullptr;
     const bool v4 = !old && n >= 128 && k % 128 == 0 && ld % 8 == 0 && ldx % 4 == 0 && ((uintptr_t) w & 15) == 0 &&
                     ((uintptr_t) x & 15) == 0;
 #if defined(MAYA_USE_HIP)
@@ -434,10 +434,10 @@ void gemv(const W* w, size_t ld, int k, int n, const float* x, size_t ldx, int n
         const dim3 b(256), g1((unsigned) ((n + 7) / 8), 1);
         // (5 and 6 columns: their own instances - a window of 5 tokens paid for the 8-column one's code; a column's
         //  sums are the same lanes' in the same order whatever the instance.  HY4_GEMV56=0: as before)
-        static const bool nc56 = !(std::getenv("HY4_GEMV56") && std::getenv("HY4_GEMV56")[0] == '0');
+        static const bool nc56 = !(std::getenv("SAGUARO_HY4_GEMV56") && std::getenv("SAGUARO_HY4_GEMV56")[0] == '0');
 #if !defined(MAYA_USE_HIP)
         // (gemv4a_kernel: 4 steps' loads together up to 4 columns, 3 with more - the registers; HY4_GEMV_AHEAD=0: as before)
-        static const bool ahead = !(std::getenv("HY4_GEMV_AHEAD") && std::getenv("HY4_GEMV_AHEAD")[0] == '0');
+        static const bool ahead = !(std::getenv("SAGUARO_HY4_GEMV_AHEAD") && std::getenv("SAGUARO_HY4_GEMV_AHEAD")[0] == '0');
         if (ahead && nc56) {
             if (ncol == 1) gemv4a_kernel<W, 1, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
             else if (ncol == 2) gemv4a_kernel<W, 2, 4><<<g1, b, 0, s>>>(w, ld, k, n, x, ldx, ncol, y, ldy, alpha);
@@ -3149,7 +3149,7 @@ bool rmsnorm(const float* x, size_t ldx, int rows, int n, const float* w, float 
              Q8Out q8) {
     if (rows <= 0) return false;
     if (n % 32 != 0) q8 = Q8Out{};
-    static const int ahead = !(std::getenv("HY4_RMS_AHEAD") && std::atoi(std::getenv("HY4_RMS_AHEAD")) == 0);   // (=0: as before)
+    static const int ahead = !(std::getenv("SAGUARO_HY4_RMS_AHEAD") && std::atoi(std::getenv("SAGUARO_HY4_RMS_AHEAD")) == 0);   // (=0: as before)
     rms_kernel<<<rows, 256, 0, s>>>(x, ldx, n, w, eps, y, ldy, q8, ahead);
     check("rmsnorm");
     return q8.q != nullptr;
@@ -3172,7 +3172,7 @@ bool hc_pre(const float* x, int T, int hc, int E, const float* fn, const float* 
     }
     if (E % 32 != 0) q8 = Q8Out{};
     // (HY4_HC_ONE=1: one launch, the last block of a token finishing it - measured no faster: the launches queue ahead)
-    static const bool two = std::getenv("HY4_HC_ONE") == nullptr;
+    static const bool two = std::getenv("SAGUARO_HY4_HC_ONE") == nullptr;
     unsigned* cnt = two || fn_by_element || E > 256 * 12 ? nullptr : hc_cnt_buf(T);
     if (cnt) {
         hc_pre1_kernel<<<dim3(kHcBlocks, (unsigned) T), 256, 0, s>>>(x, hc, E, fn, part, cnt, scale, base, eps, hc_eps,
@@ -3261,7 +3261,7 @@ namespace {
 int attn_heads_a_block() {
 #if defined(MAYA_USE_HIP)
     static const int hb = [] {
-        const char* e = std::getenv("HY4_ATTN_HB");
+        const char* e = std::getenv("SAGUARO_HY4_ATTN_HB");
         const int v = e ? std::atoi(e) : 32;
         return v == 8 || v == 16 ? v : 32;
     }();
@@ -3276,7 +3276,7 @@ bool attn_tc_on() {
 #if defined(MAYA_USE_HIP)
     return false;
 #else
-    static const bool off = !(std::getenv("HY4_ATTN_TC") != nullptr && std::atoi(std::getenv("HY4_ATTN_TC")) != 0);
+    static const bool off = !(std::getenv("SAGUARO_HY4_ATTN_TC") != nullptr && std::atoi(std::getenv("SAGUARO_HY4_ATTN_TC")) != 0);
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (off || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -3312,7 +3312,7 @@ void attention(const float* q, int T, int H, int kv_lora, int n_rot, const uint1
     const int hb = attn_heads_a_block();
     // (8 heads a block - NVIDIA, or HY4_ATTN_HB=8 on AMD: attn2_kernel, attn_kernel's sums in fewer loads; HY4_ATTN_OLD:
     //  attn_kernel, as before.  16 / 32 - AMD: attn_kernel over that many heads.  The same bits every way)
-    static const bool old = std::getenv("HY4_ATTN_OLD") != nullptr;
+    static const bool old = std::getenv("SAGUARO_HY4_ATTN_OLD") != nullptr;
     const dim3 grid((unsigned) nchunk, (unsigned) ((H + hb - 1) / hb), (unsigned) T);
     if (hb == 32) {
         if (q8) attn_kernel<true, 32><<<grid, 1024, 0, s>>>(q, H, cache, ring, keys, ldk, lo, nk, scale, nchunk, kc, ws, rb);
@@ -3345,7 +3345,7 @@ bool attn_flash(const float* q, int T, int H, int kv_lora, int n_rot, const uint
     (void) nk, (void) pos, (void) window, (void) scale, (void) sinks, (void) out, (void) s, (void) q8;
     return false;
 #else
-    static const bool off = !(std::getenv("HY4_ATTN_FLASH") && std::atoi(std::getenv("HY4_ATTN_FLASH")) != 0);
+    static const bool off = !(std::getenv("SAGUARO_HY4_ATTN_FLASH") && std::atoi(std::getenv("SAGUARO_HY4_ATTN_FLASH")) != 0);
     if (off || T <= 0 || kv_lora != 512 || n_rot != 64 || H % 32 != 0) return false;
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
@@ -3376,7 +3376,7 @@ bool attn_wmma_on() {
 #if defined(MAYA_USE_HIP)
     // (the device's arch once a device: gfx11 - RDNA 3 / 3.5 - by default; gfx12 only with HY4_ATTN_WMMA=1, not
     //  measured there; HY4_ATTN_WMMA=0 off everywhere)
-    static const int env = std::getenv("HY4_ATTN_WMMA") ? std::atoi(std::getenv("HY4_ATTN_WMMA")) : -1;
+    static const int env = std::getenv("SAGUARO_HY4_ATTN_WMMA") ? std::atoi(std::getenv("SAGUARO_HY4_ATTN_WMMA")) : -1;
     static std::atomic<int> known[64];   // 0: not asked yet, 1: no, 2: yes
     int dev = 0;
     if (env == 0 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return false;
@@ -3398,7 +3398,7 @@ bool attention_wmma(const float* q, int T, int H, int kv_lora, int n_rot, const 
                     cudaStream_t s, bool q8) {
     if (T <= 0 || kv_lora != 512 || n_rot != 64 || keys == nullptr || H % 16 != 0 || !attn_wmma_on()) return false;
     // G: the groups of 16 heads a block sharing a staged tile - 2 where the heads come in 32s (HY4_ATTN_WMMA_G=1: one)
-    static const int g1 = std::getenv("HY4_ATTN_WMMA_G") ? std::atoi(std::getenv("HY4_ATTN_WMMA_G")) : 0;
+    static const int g1 = std::getenv("SAGUARO_HY4_ATTN_WMMA_G") ? std::atoi(std::getenv("SAGUARO_HY4_ATTN_WMMA_G")) : 0;
     const int G = H % 32 == 0 && g1 != 1 ? 2 : 1;
     const int rb = q8 ? (int) kv_q8_row_bytes(kv_lora, n_rot) : 0;
     const dim3 grid((unsigned) (H / (16 * G)), (unsigned) T);
@@ -3440,8 +3440,8 @@ void router(const float* logits, int T, int n_exp, const float* bias, int n_used
         g_err.fetch_add(1);
         return;
     }
-    static const bool sort = std::getenv("HY4_ROUTER_SORT") != nullptr;   // (the block-wide sort: the earlier kernel)
-    static const bool warp = std::getenv("HY4_ROUTER_WARP") != nullptr;   // (the one-warp picks)
+    static const bool sort = std::getenv("SAGUARO_HY4_ROUTER_SORT") != nullptr;   // (the block-wide sort: the earlier kernel)
+    static const bool warp = std::getenv("SAGUARO_HY4_ROUTER_WARP") != nullptr;   // (the one-warp picks)
     if (!sort && !warp && n_exp <= 512 && n_used <= 16)
         router_bitonic_kernel<<<(unsigned) T, 512, 0, s>>>(logits, n_exp, bias, n_used, norm ? 1 : 0, scale, ids, w);
     else if (!sort && n_exp <= 512 && n_used <= 32)
@@ -3455,8 +3455,8 @@ void router(const float* logits, int T, int n_exp, const float* bias, int n_used
 void group_experts(const int* ids, int T, int n_used, int n_exp, const uint8_t* base, size_t stride,
                    unsigned long long* grp_ptr, int* grp_start, int* grp_ent, int* n_groups, cudaStream_t s,
                    const int* slot, float* w, const unsigned long long* eptr, const int* who) {
-    static const bool serial = std::getenv("HY4_GROUP_SERIAL") != nullptr;   // (the earlier one-thread sort)
-    static const bool par2 = !(std::getenv("HY4_GROUP_PAR2") && std::getenv("HY4_GROUP_PAR2")[0] == '0');   // (=0: group_par_kernel)
+    static const bool serial = std::getenv("SAGUARO_HY4_GROUP_SERIAL") != nullptr;   // (the earlier one-thread sort)
+    static const bool par2 = !(std::getenv("SAGUARO_HY4_GROUP_PAR2") && std::getenv("SAGUARO_HY4_GROUP_PAR2")[0] == '0');   // (=0: group_par_kernel)
     if (!serial && par2 && n_exp <= 1024 && T * n_used <= 16 * 16)
         group_par2_kernel<<<1, 1024, 0, s>>>(ids, T, n_used, n_exp, base, stride, grp_ptr, grp_start, grp_ent, n_groups,
                                              slot, w, eptr, who);
@@ -3677,7 +3677,7 @@ void ix_score(const float* q, const float* wt, int T, int heads, int dim, const 
 bool ix_score_wmma(const float* q, const float* wt, int T, int heads, int dim, const float* pooled, const int* pos,
                    int kpool, int n_pool, float* score, size_t ld, cudaStream_t s, bool f16) {
     // (HY4_IX_WMMA=0: ix_score's own kernel; the device as attention_wmma's)
-    static const bool off = std::getenv("HY4_IX_WMMA") != nullptr && std::atoi(std::getenv("HY4_IX_WMMA")) == 0;
+    static const bool off = std::getenv("SAGUARO_HY4_IX_WMMA") != nullptr && std::atoi(std::getenv("SAGUARO_HY4_IX_WMMA")) == 0;
     if (off || T <= 0 || heads != 16 || dim != 128 || !attn_wmma_on()) return false;
     if (n_pool <= 0) return true;
     const dim3 grid((unsigned) ((n_pool + kIxPB - 1) / kIxPB), (unsigned) ((T + 7) / 8));
@@ -3724,7 +3724,7 @@ void attn_softmax(const float* S, size_t ldS, int T, int H, int nkr, int k0, con
                   cudaStream_t s, int nv) {
     if (T <= 0) return;
     if (nv < 0) nv = nkr;
-    static const bool warp_off = !(std::getenv("HY4_SOFTMAX_WARP") && std::atoi(std::getenv("HY4_SOFTMAX_WARP")) != 0);
+    static const bool warp_off = !(std::getenv("SAGUARO_HY4_SOFTMAX_WARP") && std::atoi(std::getenv("SAGUARO_HY4_SOFTMAX_WARP")) != 0);
     const int R = T * H;
     const dim3 gw((unsigned) ((R + 7) / 8));
 #define SW_(N) attn_softmax_warp_kernel<N><<<gw, 256, 0, s>>>(S, ldS, R, H, nkr, k0, pos, window, mask, ldm, scale, sinks, \
@@ -4040,7 +4040,7 @@ __global__ void set_flag_kernel(unsigned* flag, unsigned v) {
 void submit(cudaStream_t s) {
 #if defined(_WIN32) && defined(MAYA_USE_HIP)
     static const bool on = [] {
-        const char* v = std::getenv("HY4_WIN_SUBMIT");
+        const char* v = std::getenv("SAGUARO_HY4_WIN_SUBMIT");
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (on) {
@@ -4059,7 +4059,7 @@ constexpr size_t kViaKernel = 64 * 1024;
 //  four each.  More blocks read a window's sum more slowly: 8 blocks about 1% slower over four prompts on eight RTX
 //  5060 Ti; fewer than a token's 3 read one token's sum 5% slower.  HY4_PULL_BLOCKS: another count)
 static size_t pull_blocks() {
-    static const size_t v = std::getenv("HY4_PULL_BLOCKS") ? (size_t) std::atoll(std::getenv("HY4_PULL_BLOCKS")) : 3;
+    static const size_t v = std::getenv("SAGUARO_HY4_PULL_BLOCKS") ? (size_t) std::atoll(std::getenv("SAGUARO_HY4_PULL_BLOCKS")) : 3;
     return std::max<size_t>(1, v);
 }
 void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned* flag, unsigned v, cudaStream_t s,
@@ -4085,7 +4085,7 @@ void publish(const float* src, float* dst, size_t n, unsigned* counter, unsigned
     const size_t n4 = n / 4;
     // (3 blocks at most, as the read-back's: a window's partial went out on up to 16 - measured equal or about 1%
     //  slower on eight RTX 5060 Ti.  HY4_PUB_BLOCKS: another count)
-    static const size_t pub_blocks = std::getenv("HY4_PUB_BLOCKS") ? (size_t) std::atoll(std::getenv("HY4_PUB_BLOCKS")) : 3;
+    static const size_t pub_blocks = std::getenv("SAGUARO_HY4_PUB_BLOCKS") ? (size_t) std::atoll(std::getenv("SAGUARO_HY4_PUB_BLOCKS")) : 3;
     const int blocks = (int) std::max<size_t>(1, std::min<size_t>(std::max<size_t>(1, pub_blocks), (n4 + 255) / 256));
     publish_kernel<<<blocks, 256, 0, s>>>((const float4*) src, (float4*) dst, n4, counter, flag, v, (const float4*) plus);
     check("publish");
@@ -4211,7 +4211,7 @@ unsigned wait_timeouts() {
 }
 
 void top1(const float* row, int n, float* out, cudaStream_t s) {
-    static const bool one = std::getenv("HY4_TOP1_ONE") != nullptr;   // (the earlier one-block kernel)
+    static const bool one = std::getenv("SAGUARO_HY4_TOP1_ONE") != nullptr;   // (the earlier one-block kernel)
     if (one) {
         top1_kernel<<<1, 1024, 0, s>>>(row, n, out);
     } else {

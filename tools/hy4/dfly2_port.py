@@ -1,5 +1,5 @@
 """tools/hy4/dfly2_port.py - our NumPy port of the drafter's public description, for checking saguaro-hy4's --dfly2 pass
-against a dump (HY4_DFLY_DUMP).
+against a dump (SAGUARO_HY4_DFLY_DUMP).
 
     python tools/hy4/dfly2_port.py --drafter FILE.gguf --dump DIR [--model-gguf SHARD ...] [--q8-inputs]
                                    [--block-rows own|dump] [--from-dump] [--rope-base 1e7] [--head NAME]
@@ -686,7 +686,7 @@ def selftest() -> int:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="our NumPy port of the drafter's public description: saguaro-hy4's --dfly2 "
-                                             "pass checked against a dump (HY4_DFLY_DUMP)")
+                                             "pass checked against a dump (SAGUARO_HY4_DFLY_DUMP)")
     ap.add_argument("--drafter", help="the DFly2 drafter's GGUF")
     ap.add_argument("--dump", help="the engine's dump folder of one draft round")
     ap.add_argument("--model-gguf", nargs="+", help="the model's shards (token_embd.weight and the head: the port's "

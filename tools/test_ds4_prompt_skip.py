@@ -31,7 +31,7 @@ struct Chunk { bool flow = false; };
 struct Model {
     struct { int nl = 40; std::vector<int> ratios; } g;
     int chunk = 4096, mode = 1;
-    bool tp_on = false;   // (DS4_YOCO_TP)
+    bool tp_on = false;   // (SAGUARO_DS4_YOCO_TP)
     std::vector<Layer> L;
     Chunk streamed{true};
     std::vector<Chunk*> chunks;
@@ -84,33 +84,33 @@ int main() {
         tp.chunks.push_back(&tp.streamed);
         check(tp, -1, "tensor parallel, flow");
     }
-    // DS4_YOCO_TP: one tensor-parallel group holding every trunk layer keeps the skip on the flow too
+    // SAGUARO_DS4_YOCO_TP: one tensor-parallel group holding every trunk layer keeps the skip on the flow too
     {
         Model tp;
         for (auto& l : tp.L) l.nm = 2;
         tp.chunks.push_back(&tp.streamed);
-        check(tp, -1, "tensor-parallel group, flow, DS4_YOCO_TP off");
+        check(tp, -1, "tensor-parallel group, flow, SAGUARO_DS4_YOCO_TP off");
         tp.tp_on = true;
-        check(tp, 20, "tensor-parallel group, flow, DS4_YOCO_TP");
+        check(tp, 20, "tensor-parallel group, flow, SAGUARO_DS4_YOCO_TP");
         tp.chunks.clear();
-        check(tp, 20, "tensor-parallel group, no flow, DS4_YOCO_TP");
+        check(tp, 20, "tensor-parallel group, no flow, SAGUARO_DS4_YOCO_TP");
         Model two;
         two.tp_on = true;
         for (auto& l : two.L) l.nm = 2;
         for (int i = 30; i < 40; ++i) two.L[(size_t)i].grp = 1, two.L[(size_t)i].dev = 2;
         two.chunks.push_back(&two.streamed);
-        check(two, -1, "two tensor-parallel groups, flow, DS4_YOCO_TP");
+        check(two, -1, "two tensor-parallel groups, flow, SAGUARO_DS4_YOCO_TP");
         Model mixed;
         mixed.tp_on = true;
         mixed.L[5].nm = 2;
         mixed.chunks.push_back(&mixed.streamed);
-        check(mixed, -1, "one layer a group's, flow, DS4_YOCO_TP");
+        check(mixed, -1, "one layer a group's, flow, SAGUARO_DS4_YOCO_TP");
         Model eg;
         eg.tp_on = true;
         for (auto& l : eg.L) l.nm = 2;
         eg.L[25].eg = 0;
         eg.chunks.push_back(&eg.streamed);
-        check(eg, -1, "tensor-parallel group, Engram layer in the suffix, DS4_YOCO_TP");
+        check(eg, -1, "tensor-parallel group, Engram layer in the suffix, SAGUARO_DS4_YOCO_TP");
     }
     Model engram_one; engram_one.L[25].eg = 0; check(engram_one, 20, "Engram layer, one GPU");
     Model engram_split; engram_split.L[25].eg = 0;

@@ -764,16 +764,16 @@ struct Held {
     uint64_t hash;
 };
 
-// ---- saved conversations (HY4_SLOT_DIR; the conv2 file of hy4_conv.hpp): the conversation in the caches is written
-// to the folder when a request that does not continue it would drop it (it is at least HY4_SLOT_MIN tokens, 256) and
+// ---- saved conversations (SAGUARO_HY4_SLOT_DIR; the conv2 file of hy4_conv.hpp): the conversation in the caches is written
+// to the folder when a request that does not continue it would drop it (it is at least SAGUARO_HY4_SLOT_MIN tokens, 256) and
 // when the engine ends (QUIT: the server's unload), and a request whose prompt continues a saved one (or an earlier
 // point of it its ring rows still reach) further than the caches do reads it back instead of reading those tokens
 // again - between chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and
 // .meta (this model's identity, the tokens), written under temporary names first; a newer save of a conversation
-// removes its older, shorter ones.  The folder's real use is kept under HY4_SLOT_GB (auto by default: the disk
+// removes its older, shorter ones.  The folder's real use is kept under SAGUARO_HY4_SLOT_GB (auto by default: the disk
 // decides - the folder's use plus the free space less the 16 GB floor; a number still caps, 0 is off) and
 // the disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp); older than
-// HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
+// SAGUARO_HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
 // KV streaming, KV spill and a loaded drafter save too (H5): the file holds the rows by position and the drafter's
 // mark; a start of either layout reads the other's file.  A drafter that ends an answer with rejected drafts' rows
 // left in the caches does not refuse the save either: the conversation is its rows up to its own length
@@ -823,9 +823,9 @@ struct SlotStore {
         namespace fs = std::filesystem;
         ident = id;
         dir = d;
-        if (const char* v = std::getenv("HY4_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
-        cap = maya::session_cap::cap_setting(std::getenv("HY4_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
-        const double days = std::getenv("HY4_SLOT_DAYS") ? std::atof(std::getenv("HY4_SLOT_DAYS")) : 7.0;
+        if (const char* v = std::getenv("SAGUARO_HY4_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
+        cap = maya::session_cap::cap_setting(std::getenv("SAGUARO_HY4_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
+        const double days = std::getenv("SAGUARO_HY4_SLOT_DAYS") ? std::atof(std::getenv("SAGUARO_HY4_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);
         if (!fs::is_directory(dir, ec)) {
@@ -838,7 +838,7 @@ struct SlotStore {
             fo.dir = dir.string();
             fo.max_bytes = cap;
             fo.keep_free = maya::session_cap::keep_free_setting();
-            fo.setting = "HY4_SLOT_GB";
+            fo.setting = "SAGUARO_HY4_SLOT_GB";
             fo.log = [](const std::string& m) { note(m); };
             folder = maya::session_cap::Folder(fo);
         }
@@ -912,7 +912,7 @@ struct SlotStore {
         if (!on || state.size() < min_tokens) return false;
         for (const Slot& x : slots)
             if (prefix_of(state, x.toks)) return false;   // (already there, or a longer save of it)
-        return !folder.off();   // (HY4_SLOT_GB=0: nothing is written)
+        return !folder.off();   // (SAGUARO_HY4_SLOT_GB=0: nothing is written)
     }
     void save(hy4::Model& m, const std::vector<int>& state) {
         if (!would_save(state)) return;
@@ -1030,7 +1030,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     SlotStore slots;
     // (H5: the file is the conversation's positions, not the start's layout - KV streaming, KV spill and the
     //  drafter's rows ride it, so nothing left in the caches is a reason to leave a conversation unsaved)
-    if (const char* sd = std::getenv("HY4_SLOT_DIR"); sd != nullptr && *sd) slots.open(sd, m.state_id() + " pack=" + pack);
+    if (const char* sd = std::getenv("SAGUARO_HY4_SLOT_DIR"); sd != nullptr && *sd) slots.open(sd, m.state_id() + " pack=" + pack);
     // (#1026: a start that came out short of its VRAM reserve - the server starts the engine once more, which keeps
     //  what this one measured free beside it)
     if (const int short_mib = m.late_check(true); short_mib > 0) std::printf("INFO reserve_short=%d\n", short_mib);
@@ -1170,7 +1170,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         //  parallel, other sums than a token's - so the two differ in the last bits and a greedy answer can part.
         //  Every layout - one GPU, the layer split, tensor parallel; HY4_LAST_ALONE=0: none)
         static const bool last_alone = [] {
-            const char* e = std::getenv("HY4_LAST_ALONE");
+            const char* e = std::getenv("SAGUARO_HY4_LAST_ALONE");
             return !(e && *e && std::atoi(e) == 0);
         }();
         const bool alone = r.ids.size() - from > 1 && last_alone;
@@ -1467,7 +1467,7 @@ int bench_lane(const std::string& pack_dir, int il, int n_exp_call, int n_tok) {
         std::printf("lane nodes %d; experts' gate pages: node0 %d, node1 %d, other %d, unknown %d\n", probe.nodes(),
                     hist[0], hist[1], hist[2], hist[3]);
     }
-    if (const char* q4 = std::getenv("HY4_BENCH_Q4X"); q4 && std::atoi(q4) != 0) {   // (every expert's 4-bit copy)
+    if (const char* q4 = std::getenv("SAGUARO_HY4_BENCH_Q4X"); q4 && std::atoi(q4) != 0) {   // (every expert's 4-bit copy)
         if (!ex.q4x_can()) {
             std::fprintf(stderr, "HY4_BENCH_Q4X: this layer's experts have no 4-bit form here\n");
             return 1;
@@ -1486,12 +1486,12 @@ int bench_lane(const std::string& pack_dir, int il, int n_exp_call, int n_tok) {
     // picked at random (the weights from memory), and one small set every call (the weights in the CPU's caches) -
     // the gap is what the memory costs.  The sum printed is the first call's output bits (two builds compared by it)
     const int logical = std::max(1u, std::thread::hardware_concurrency());
-    const int gap_us = std::getenv("HY4_BENCH_GAP_US") ? std::atoi(std::getenv("HY4_BENCH_GAP_US")) : 0;   // (a pause before each call)
+    const int gap_us = std::getenv("SAGUARO_HY4_BENCH_GAP_US") ? std::atoi(std::getenv("SAGUARO_HY4_BENCH_GAP_US")) : 0;   // (a pause before each call)
     const int phys = (int) hy4::Lane(-1).threads() + 1;
     std::vector<int> counts;
     for (int c = 1; c < phys; c *= 2) counts.push_back(c);
     for (int c : {phys - 2, phys, phys + phys / 2, logical}) counts.push_back(c);
-    if (const char* hc = std::getenv("HY4_BENCH_THREADS")) {   // (these thread counts only: "1,6")
+    if (const char* hc = std::getenv("SAGUARO_HY4_BENCH_THREADS")) {   // (these thread counts only: "1,6")
         counts.clear();
         std::stringstream ss(hc);
         for (std::string v; std::getline(ss, v, ',');) counts.push_back(std::atoi(v.c_str()));
@@ -1738,7 +1738,7 @@ bool trial_text(const hy4::Options& o, TrialText& tx) {
         return v && *v ? std::max(1, std::atoi(v)) : d;
     };
     std::vector<int> text;
-    if (const char* path = std::getenv("HY4_MEASURE_IDS")) {   // (its '#' lines: a comment)
+    if (const char* path = std::getenv("SAGUARO_HY4_MEASURE_IDS")) {   // (its '#' lines: a comment)
         std::ifstream f(path);
         for (std::string line; f && std::getline(f, line);)
             if (!line.empty() && line[0] != '#')
@@ -1748,7 +1748,7 @@ bool trial_text(const hy4::Options& o, TrialText& tx) {
     tx.n = text.size();
     // (HY4_DRAFT_IDS - the server's: requests in the model's chat template, a line each - answered in place of the
     //  text's slices: the drafts hold as in real use, not as in a document's continuation)
-    if (const char* dp = std::getenv("HY4_DRAFT_IDS")) {
+    if (const char* dp = std::getenv("SAGUARO_HY4_DRAFT_IDS")) {
         std::ifstream f(dp);
         for (std::string line; f && std::getline(f, line);)
             if (!line.empty() && line[0] != '#') {
@@ -1756,14 +1756,14 @@ bool trial_text(const hy4::Options& o, TrialText& tx) {
                 if (p.size() >= 8) tx.prompts.push_back(std::move(p));
             }
         if (!tx.prompts.empty()) {   // (192 tokens in all, as the text's: the same choice as 384 on every PC tried)
-            tx.gen = std::max(8, envi("HY4_DRAFT_TOKENS", 192) / (int) tx.prompts.size());
+            tx.gen = std::max(8, envi("SAGUARO_HY4_DRAFT_TOKENS", 192) / (int) tx.prompts.size());
             for (const auto& p : tx.prompts)
                 if (o.max_ctx < (int64_t) p.size() + tx.gen + 64) tx.prompts.clear();
             if (!tx.prompts.empty()) return true;
         }
     }
-    const int rounds = envi("HY4_DRAFT_ROUNDS", 3), P = envi("HY4_DRAFT_PROMPT", 512);
-    tx.gen = std::max(8, envi("HY4_DRAFT_TOKENS", 192) / rounds);
+    const int rounds = envi("SAGUARO_HY4_DRAFT_ROUNDS", 3), P = envi("SAGUARO_HY4_DRAFT_PROMPT", 512);
+    tx.gen = std::max(8, envi("SAGUARO_HY4_DRAFT_TOKENS", 192) / rounds);
     if ((int64_t) text.size() < 4LL * P || o.max_ctx < P + tx.gen + 64) return false;
     for (int r = 0; r < rounds; ++r) {
         const size_t at = (size_t) ((double) text.size() * (2 * r + 1) / (2.0 * rounds)) - (size_t) P / 2;
@@ -1882,7 +1882,7 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
     static const char* id[3] = {"none", "mtp", "dfly2"};
     static const char* said[3] = {"no drafting", "the MTP block", "the DFly2 drafter"};
     const double tie = [] {
-        const char* v = std::getenv("HY4_DRAFT_TIE");
+        const char* v = std::getenv("SAGUARO_HY4_DRAFT_TIE");
         return v && *v ? std::max(0.0, std::atof(v)) : 0.02;
     }();
     const bool on = how == "on";
@@ -1910,7 +1910,7 @@ bool pick_drafting(hy4::Options& o, const std::string& how, const std::string& a
         return true;
     }
     const std::string file = hy4::draft_file(o), key = hy4::draft_key(o);
-    const char* again = std::getenv("HY4_DRAFT_MEASURE");
+    const char* again = std::getenv("SAGUARO_HY4_DRAFT_MEASURE");
     if (!file.empty() && !(again && std::atoi(again) != 0)) {
         const std::string v = line_get(file, key);   // "<none> <mtp> <dfly2> tok/s <date>" (0: not loadable, -1: not
         double tps[3] = {0, 0, 0};                   //  measured)
