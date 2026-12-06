@@ -137,8 +137,24 @@ public:
         s.wpath.clear();
         s.state = SlotState::ram;
     }
-    // erase a row (the caller claims a writing slot's key first and removes a disk slot's files)
+    // erase a row (the caller claims a writing slot's key first and removes a disk slot's files).  The rows
+    // after it move down one: an index held across a drop names another slot - re-find it (index_of)
     void drop(size_t i) { slots_.erase(slots_.begin() + (long) i); }
+    // The row whose slot-clock stamp is `used` (unique: every add and take stamps a fresh one); SIZE_MAX: gone.
+    // What a caller holding an index across something that may drop rows (the folder's room plan) re-finds it by
+    size_t index_of(uint64_t used) const {
+        for (size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i].used == used) return i;
+        return SIZE_MAX;
+    }
+    // The RAM copies of the slots whose folder write is in flight: bytes the folder will take that are not on
+    // disk yet (the room plan for the next write counts them)
+    uint64_t writing_bytes() const {
+        uint64_t total = 0;
+        for (const SlotRec& s : slots_)
+            if (s.state == SlotState::writing && s.data) total += s.data->size();
+        return total;
+    }
 
 private:
     std::vector<SlotRec> slots_;

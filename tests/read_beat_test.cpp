@@ -146,6 +146,17 @@ static void test_belt_per_rid() {   // (--parallel: two rids' reads interleaved 
     if (ls.size() == 3) EXPECT(field(ls[2], "rid") == 1 && field(ls[2], "done") == 500, "rid 1's belt held: done=500");
 }
 
+static void test_same_rid_next_read() {   // (solo: every request is rid 0; a next read of the same size starts over)
+    maya::program::ReadBeat b;
+    const std::string out = capture([&] {
+        b.beat(0, 800, 1000, 0, 900.0);
+        std::this_thread::sleep_for(std::chrono::milliseconds(240));
+        b.beat(0, 100, 1000, 0, 50.0);   // (the next request's read: its clock is back near 0)
+    });
+    const auto ls = lines_of(out);
+    EXPECT(ls.size() == 2 && field(ls[1], "done") == 100, "a new read of the same rid and size: done=100");
+}
+
 static void test_rids_bounded() {   // (a long run's rids: the oldest are forgotten, a new one still prints at once)
     maya::program::ReadBeat b;
     const std::string out = capture([&] {
@@ -166,6 +177,7 @@ int main() {
     test_rate_limit_per_rid();
     test_belt();
     test_belt_per_rid();
+    test_same_rid_next_read();
     test_rids_bounded();
     test_warm_run_no_line();
     if (g_fail) {

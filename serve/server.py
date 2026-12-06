@@ -2256,6 +2256,13 @@ class StrataEngine:
                 pass
         return new, ms
 
+    def _rhb_reset(self, rid):
+        """A request starts on `rid`: its read-beat belt (_rhb) starts over - a solo engine's beats all carry rid=0, so
+        a new request whose read has the same `new` as the last one must not keep the last one's done=."""
+        belt = getattr(self, "_rhb_belt", None)
+        if belt is not None:
+            belt.pop(rid, None)
+
     def _rhb(self, line):
         """`RHB rid=<rid|0> stage=read done=<n> new=<n> reused=<n> pass=<i>/<n> ms=<ms> stage_ms=<ms>
         pos0=<p> chunk=<c>` (PLAN-pa10): the non-QFN engines' live read beat - the same line QFN's driver parses
@@ -2519,6 +2526,7 @@ class StrataEngine:
         # an image request takes the same sampling keys as text (#75: it used to decode greedily whatever was asked)
         head = f"GENI {int(max_new)}{self.gen_keys(sampling or {})} {embeddings}" if embeddings else \
             f"GEN {int(max_new)}{self.gen_keys(sampling or {})}"
+        self._rhb_reset(0)                            # (a solo engine's beats carry rid=0: this read's belt starts over)
         try:
             self.proc.stdin.write(f"{head} {','.join(str(int(t)) for t in ids)}\n")
             self.proc.stdin.flush()
@@ -2770,6 +2778,7 @@ class StrataEngine:
         self._tls.own_pp = None
         keys = self.gen_keys(sampling or {}) + f" rid={rid}"
         head = f"GENI {int(max_new)}{keys} {embeddings}" if embeddings else f"GEN {int(max_new)}{keys}"
+        self._rhb_reset(rid)
         done = False
         try:
             try:

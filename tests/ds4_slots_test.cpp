@@ -288,6 +288,28 @@ int main() {
         assert(t.ram_bytes() == 0);
     }
 
+    // int-134 review: the room plan before a write drops disk slots - one BELOW the slot being written moves it
+    // down a row, so the engine re-finds it by its stamp (index_of) instead of keeping the index; and the bytes of
+    // the writes in flight count toward the room (writing_bytes)
+    {
+        SlotTable t;
+        SlotRec d = make_slot(1, "old disk one");
+        d.path = (dir / "d.bin").string();
+        d.data.reset();
+        d.state = SlotState::disk;
+        t.add(std::move(d));                                  // row 0: the folder's LRU, the room plan's victim
+        t.add(make_slot(2, "writing"));                       // row 1
+        t.mark_writing(1, 77, (dir / "w.bin").string());
+        size_t i = t.add(make_slot(3, "the one to write"));   // row 2: the cap loop's pick
+        assert(t.writing_bytes() == std::string("writing").size());
+        const uint64_t stamp = t.slots()[i].used;
+        t.drop(0);                                            // (slot_room dropped the disk slot below it)
+        assert(t.slots()[i - 1].used == stamp && (i >= t.size() || t.slots()[i].used != stamp));
+        i = t.index_of(stamp);
+        assert(i == 1 && t.slots()[i].data && t.slots()[i].used == 3);   // re-found: its data, not a null deref
+        assert(t.index_of(1) == SIZE_MAX);                    // the dropped one is gone
+    }
+
     std::printf("ds4_slots_test: OK\n");
     return 0;
 }

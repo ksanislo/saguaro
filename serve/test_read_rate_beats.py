@@ -131,6 +131,9 @@ class RhbParse(FakeEngineMixin, unittest.TestCase):
         self.assertEqual(fresh["done"], 300)            # a new read (another new=): the belt starts over
         other = eng._rhb("RHB rid=1 stage=read done=100 new=1000 reused=0 pass=0/0 ms=100 stage_ms=0 pos0=-1 chunk=0")
         self.assertEqual(other["done"], 100)            # another rid keeps its own belt
+        eng._rhb_reset(0)                               # a request starts on rid 0 (a solo engine's next one)
+        nxt = eng._rhb("RHB rid=0 stage=read done=100 new=2000 reused=0 pass=0/0 ms=50 stage_ms=0 pos0=-1 chunk=0")
+        self.assertEqual(nxt["done"], 100)              # the same size of read: its belt started over
 
     def test_malformed_is_none(self):
         eng = self.engine()

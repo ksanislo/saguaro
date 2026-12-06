@@ -1286,17 +1286,23 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     while (in.next(line)) {
         slots.poll();   // (bl13: the finished background writes' outcomes, before the next command's saves and reads)
         if (line == "QUIT") {
-            if (slots.on && held.empty() && slots.would_save(state)) {   // (the next start reads on)
+            const bool save_it = slots.on && held.empty() && slots.would_save(state);   // (the next start reads on)
+            if (save_it || slots.bg_held() > 0) {
                 // (A2 item 2: the exit's estimate - the rows by position plus a margin for the drafter's and the
                 //  file's own, and the background writes still queued - said to the server, which waits that long
-                //  instead of its fixed 50 s)
-                maya::exit_save::Exit ex("hy4 sessions", (uint64_t) state.size() * m.kv_bytes_token() + (64ull << 20) +
-                                                             slots.bg_held(), 1);
-                slots.save(m, state);
-                slots.flush_exit(ex.budget());   // (bl13: the queued writes land within the estimate, or are dropped)
-                ex.finish(1);
+                //  instead of its fixed 50 s; the queued writes get what is left of it after the save, then are
+                //  dropped)
+                const auto t0 = std::chrono::steady_clock::now();
+                maya::exit_save::Exit ex("hy4 sessions",
+                                         (save_it ? (uint64_t) state.size() * m.kv_bytes_token() + (64ull << 20) : 0) +
+                                             slots.bg_held(),
+                                         save_it ? 1 : 0);
+                if (save_it) slots.save(m, state);
+                const double used = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                slots.flush_exit(std::max(1.0, ex.budget() - used));
+                ex.finish(save_it ? 1 : 0);
             }
-            slots.flush_exit();   // (bl13: no save above - the queued writes get 45 s to land; past it the exit goes on)
+            slots.flush_exit();   // (bl13: a no-op after the one above; else nothing was queued)
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {

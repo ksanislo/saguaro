@@ -342,8 +342,9 @@ public:
         }
         for (size_t i : plan.drop) {
             const std::string& gone = files[i][0];
-            for (Conv& cv : parked)   // (a write still replacing this file is claimed before the file goes)
-                if (cv.writing && cv.file == gone) claim_writing(cv);
+            for (Conv& cv : parked)   // (a write still replacing this file, or writing it - its new name -
+                                      //  is claimed before the file goes, so a just-renamed file is not lost unclaimed)
+                if (cv.writing && (cv.file == gone || conv_path(o_.dir, cv.hist) == gone)) claim_writing(cv);
             fs::remove(gone, ec);
             for (Conv& cv : parked)
                 if (cv.file == gone) {
@@ -492,9 +493,23 @@ public:
     // A conversation that is not kept (bl15: a --parallel slot's, saved before its slot is overwritten and at
     // QUIT): room made, then written on the caller's thread.  False: not written (no room, writes off, the
     // write failed)
+    // The written conversation's head joins `parked` (int-134 review: so a --parallel read-back finds it in the
+    // same run) - in the place of a head of the same file, else at the end: no row is erased, so a caller's
+    // index into `parked` stays valid.
     bool save_now(Conv& cv) {
-        if (!writes() || !room_for(cv)) return false;
-        return write_conv(cv);
+        if (!writes() || !room_for(cv) || !write_conv(cv)) return false;
+        Conv head;
+        head.hist = cv.hist, head.sig = cv.sig, head.used = cv.used, head.file = cv.file;
+        head.dirty = false, head.loaded = false;
+        if (cv.payload)
+            for (const auto& sn : cv.payload->snaps) head.points.push_back({sn.pos, !sn.last.empty()});
+        for (Conv& p : parked)
+            if (!p.loaded && !p.writing && p.file == head.file) {
+                p = std::move(head);
+                return true;
+            }
+        parked.push_back(std::move(head));
+        return true;
     }
 
     std::vector<Conv> parked;

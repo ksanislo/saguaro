@@ -47,10 +47,11 @@ class ReadBeat {
             it->second.t = now - std::chrono::seconds(1);   // (a new rid's first beat is never held back)
         }
         Read& r = it->second;
-        if (r.newn != newn) {   // a new read of this rid: its belt starts over
-            r.newn = newn;
+        if (r.newn != newn || ms < r.ms) {   // a new read of this rid (another `new`, or its clock started over - a
+            r.newn = newn;                   //  solo engine's next request is rid 0 again): its belt starts over
             r.done = 0;
         }
+        r.ms = ms;
         if (done > r.done) r.done = done;
         if (std::chrono::duration<double, std::milli>(now - r.t).count() < 230.0) return;
         r.t = now;
@@ -66,6 +67,7 @@ class ReadBeat {
     struct Read {
         std::chrono::steady_clock::time_point t;   // its last line's time
         long long newn = -1, done = 0;             // the read's new tokens, and its belted done=
+        double ms = 0.0;                           // its last beat's read time (it only grows within one read)
     };
     static constexpr size_t kKeep = 64;
     std::mutex mu_;

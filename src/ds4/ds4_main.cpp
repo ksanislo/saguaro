@@ -1240,14 +1240,24 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     //  cap loop's until the BgWriter takes it); false: not written - the caller drops the slot, as today
     // room before the write (session_cap.hpp: the folder's real use under its cap and the disk's floor; the state's
     // bytes and its .meta), on the serve thread: false (+ a note) - it does not fit and is not written
-    const auto slot_room_for = [&](size_t i) -> bool {
+    // room before the write (session_cap.hpp: the folder's real use under its cap and the disk's floor; the state's
+    // bytes and its .meta, plus the writes still in flight - their files are not on disk yet), on the serve thread:
+    // false (+ a note) - it does not fit and is not written.  The room plan may drop disk slots, rows below `i`
+    // among them: `i` is re-found by the slot's stamp afterwards (int-134 review: a stale index named another slot)
+    const auto slot_room_for = [&](size_t& i) -> bool {
         const maya::ds4::SlotRec& s = slot_table.slots()[i];
+        const uint64_t stamp = s.used;
+        const uint64_t need = s.data->size() + s.tokens.size() * 4 + 65536 + slot_table.writing_bytes();
         std::string why;
-        if (slot_room(s.data->size() + s.tokens.size() * 4 + 65536, "", &why)) return true;
+        const bool ok = slot_room(need, "", &why);
+        i = slot_table.index_of(stamp);   // (a RAM slot is never a room candidate: it is still there)
+        if (ok) return true;
         std::fprintf(stderr, "saguaro ds4 slots: the conversation is not written - %s\n", why.c_str());
         return false;
     };
-    const auto slot_write_sync = [&](size_t i) -> bool {
+    // a RAM slot into the folder on this thread; false: not written - `i` then still names the slot (the caller
+    // drops it)
+    const auto slot_write_sync = [&](size_t& i) -> bool {
         if (!slot_room_for(i)) return false;
         const maya::ds4::SlotRec& s = slot_table.slots()[i];
         const std::string path = slot_next_path();
@@ -1263,7 +1273,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     //  is never resubmitted.  SAGUARO_DS4_SLOT_BG=0, a refusal (the held cap, the writer ending) or no writer:
     //  today's synchronous write on this thread, its false dropping the slot as today)
     const auto slot_submit = [&](size_t i) {
-        if (!slot_room_for(i)) {   // (no room even after the folder's LRU went: dropped, as a failed write is)
+        if (!slot_room_for(i)) {   // (i re-found after the room plan)   // (no room even after the folder's LRU went: dropped, as a failed write is)
             slot_drop(i);
             return;
         }
@@ -3811,9 +3821,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             written = slot_drain();
         } else {
             while (true) {   // (SAGUARO_DS4_SLOT_BG=0: today's synchronous write on this thread, as before bl11)
-                const size_t i = slot_table.lru_ram();
+                size_t i = slot_table.lru_ram();
                 if (i == SIZE_MAX) break;
-                if (slot_write_sync(i)) ++written;
+                if (slot_write_sync(i)) ++written;   // (i re-found after the room plan)
                 else slot_drop(i);   // (its state could not be written: there is nothing more to do at the engine's end)
             }
         }
