@@ -9,7 +9,7 @@
 # memory.peak of the slice is cumulative across runs: stop lowmem.slice between scenarios.
 MODE=$1; shift
 if [ "$MODE" = setup ]; then
-  mkdir -p $HOME/scratch/lowmem/out-$NAME
+  NAME=$1; RAM=$2; VRAM=$3; cd $HOME/scratch/lowmem/inst; mkdir -p $HOME/scratch/lowmem/out-$NAME
   SAGUARO_SIM_RAM_GB=$RAM SAGUARO_SIM_VRAM_GB=$VRAM timeout 100 ./saguaro.sh --setup --yes --plain --no-start --no-speed-calibration --models-dir $HOME/scratch/int134-setup-models > $HOME/scratch/lowmem/out-$NAME/setup.log 2>&1
   echo rc=$?
 exit; fi
