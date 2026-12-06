@@ -975,7 +975,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // not match its file, or unused for SAGUARO_DS4_SLOT_DAYS (7) days, is removed at start.  SAGUARO_DS4_SLOT_CAP (4) is
     // the conversations kept in RAM; past it the least recently used is written to the folder and read back from there
     // (RAM first, the folder past the cap), and the engine's end writes the ones in RAM to the folder, so the next run
-    // reads on from them.  SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
+    // reads on from them.  (bl11: the folder write goes to a background writer - include/maya/program/bg_writer.hpp,
+    // one per engine - not the serve thread: the slot keeps its RAM copy, counted in RAM until the write's result is
+    // drained at the top of each request and after each slot_put; a slot whose write is in flight is never
+    // resubmitted, and a take or a drop claims its key first so a conversation taken back is never written.  The
+    // state rules live in src/ds4/ds4_slots.hpp, unit tested on a CPU by tests/ds4_slots_test.cpp.)
+    // SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  SAGUARO_DS4_SLOT_GB
     // (16) caps the folder's .bin files: at start, and after every write, the folder's least recently used conversation
@@ -1011,7 +1016,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     //  src/ds4/ds4_slots.hpp, unit tested on a CPU by tests/ds4_slots_test.cpp; the folder write goes to the
     //  BgWriter below - slot_bgw, made beside the folder's setup - instead of the serve thread)
     maya::ds4::SlotTable slot_table;
-    uint64_t slot_clock = 0, slot_seq = 0;
+    uint64_t slot_clock = 0, slot_seq = 0, slot_wkey = 0;   // (slot_wkey: the BgWriter's key counter, bl11)
     const std::string slot_identity = m.slot_identity();
     constexpr uint64_t kMetaMagic = 0x334154454d345344ull;   // "DS4META3" (little endian)
     const auto note = [&](const std::string& msg) {
@@ -1224,6 +1229,49 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         slot_commit(i, path);
         return true;
     };
+    // (bl11 step 2: the slot's folder write goes to the BgWriter instead of this thread - the cap loop submits
+    //  the LRU slot that leaves RAM.  The slot keeps its RAM copy (it still counts in RAM and in the budget) and
+    //  is marked writing until slot_drain commits the write's result; the cap loop skips writing slots, so one
+    //  is never resubmitted.  Refused (the held cap, or the writer ending) or no writer: today's synchronous
+    //  write on this thread, its false dropping the slot as today)
+    const auto slot_submit = [&](size_t i) {
+        const maya::ds4::SlotRec& s = slot_table.slots()[i];
+        const std::string path = slot_next_path();
+        const auto job = slot_write_job(s.data, s.tokens, s.cks, s.pics, path);
+        if (slot_bgw != nullptr) {
+            const uint64_t key = ++slot_wkey;
+            maya::program::BgWriter::Job j;
+            j.key = key;
+            j.bytes = s.data->size();
+            j.write = job;
+            if (slot_bgw->submit(std::move(j))) {
+                slot_table.mark_writing(i, key, path);
+                return;
+            }
+        }
+        std::atomic<bool> no_cancel{false};
+        if (job(no_cancel)) slot_commit(i, path);
+        else slot_drop(i);
+    };
+    // (bl11: the background writes' results, drained on the serve thread - at the top of each request and after
+    //  each slot_put: a finished write commits its slot (its RAM copy goes, the folder's cap runs, the VRAM lines
+    //  follow); a failed one drops the slot, as the synchronous write's false did.  A slot taken back or dropped
+    //  in between has no key to find - claim forgot it - and its Result is skipped)
+    const auto slot_drain = [&]() {
+        if (slot_bgw == nullptr) return;
+        std::vector<maya::program::BgWriter::Result> res;
+        slot_bgw->drain_done(res);
+        for (const auto& r : res) {
+            const size_t i = slot_table.find_writing(r.key);
+            if (i == SIZE_MAX) continue;
+            const std::string path = slot_table.slots()[i].wpath;
+            if (r.ok) {
+                std::fprintf(stderr, "saguaro ds4 slots: wrote a conversation to %s (%.1f s)\n", path.c_str(), r.s);
+                slot_commit(i, path);
+            } else
+                slot_drop(i);
+        }
+    };
     // the conversation in the model into a slot (the state is lost otherwise: another one takes the model)
     const auto slot_put = [&](const char* why) {
         if (slot_max <= 0) return;
@@ -1263,9 +1311,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             slot_table.count(ram, disk);
             const bool over_bytes = slot_ram_budget > 0 && ram > 1 && slot_table.ram_bytes() > slot_ram_budget;
             if (ram <= slot_max && !over_bytes) break;
-            const size_t lru = slot_table.lru_ram();
+            const size_t lru = slot_table.lru_ram();   // (writing slots are skipped: their write is in flight)
             if (lru == SIZE_MAX) break;
-            if (!slot_write_sync(lru)) slot_drop(lru);
+            slot_submit(lru);
         }
         int ram = 0, disk = 0;
         slot_table.count(ram, disk);
@@ -1281,6 +1329,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             note(msg);
         }
         slot_publish();   // (PLAN-context-panel: the parked bytes moved - the VRAM lines follow)
+        slot_drain();     // (bl11: the writes' results that already ended commit here, as the plan asks - after
+                          //  each slot_put, and at the top of each request (prompt_begin))
     };
     // the kept conversation this prompt shares the most of - past `floor` tokens, what the model itself can go back
     // to - back in the model: the tokens it covers (0: none).  A conversation the prompt continues whole comes back
@@ -1529,6 +1579,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             slot_trim("");   // (the folder over SAGUARO_DS4_SLOT_GB: the least recently used conversation goes first)
         }
     }
+    // (bl11: one background writer per engine - the folder writes of the slots that leave RAM go to it instead of
+    //  the serve thread (slot_submit).  delay_s 0: DS4 writes only the LRU slot that leaves RAM, so the delay's
+    //  "a conversation taken back at once is never written" window does not apply here; no held cap: the
+    //  engine's own RAM budget decides.  `say` may fire on the writer thread: it only prints, never calls back
+    //  into the writer)
+    if (slot_max > 0) {
+        maya::program::BgWriter::Options bo;
+        bo.delay_s = 0;
+        bo.say = [](const std::string& msg) { std::fprintf(stderr, "saguaro ds4 slots: %s\n", msg.c_str()); };
+        slot_bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
+    }
     if (slot_max > 0 && slot_ram_budget > 0) {
         char msg[256];
         std::snprintf(msg, sizeof msg, "RAM conversation budget: %s (LRU states spill to the folder; one RAM slot is always kept)",
@@ -1682,6 +1743,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     }();
     maya::ds4::TailCost tail_cost;
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
+        slot_drain();   // (bl11: the background writes that ended commit before this request's state is touched)
         const double t0 = now_ms();
         P.t0 = t0;
         P.v0 = maya::core::vram_mark(g_vram_gpus);
