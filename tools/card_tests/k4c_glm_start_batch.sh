@@ -201,7 +201,9 @@ except Exception:
             echo "-- the SAGUARO_GLM_VMM_DEBUG reservation lines --"
             grep -E 'reservation of|SAGUARO_GLM_VMM_DEBUG' "$elog" 2>/dev/null || echo "(none)"
             echo "-- refused / sync / hip lines --"
-            grep -iE 'refus|hip [0-9]|hipDeviceSynchronize|error' "$elog" 2>/dev/null | tail -20 || echo "(none)"
+            local refused
+            refused=$(grep -iE 'refus|hip [0-9]|hipDeviceSynchronize|error' "$elog" 2>/dev/null | tail -20)
+            if [ -n "$refused" ]; then echo "$refused"; else echo "(none)"; fi
             echo "-- the log tail --"
             tail -15 "$elog" 2>/dev/null
         } > "$OUT/evidence_${arm}_$i.txt"
