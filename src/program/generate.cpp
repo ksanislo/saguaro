@@ -2927,7 +2927,8 @@ static int glm_pack_generate(const Options& o) {
     // of its own (prefill_begin's background: the prompt's stream, its own copy of the sequence's layout), and the
     // others go on decoding; its last token and the snapshot follow on this thread (reader_finish).  One at a time:
     // a request that arrives meanwhile waits in `pending`.  SAGUARO_GLM_PREFILL_FG=1: the prompt stops the others, as
-    // before (and with --kv-streaming, whose host copies follow the bound sequence)
+    // before - and so does --kv-streaming without SAGUARO_GLM_BESIDE_STREAM (the read's host copies follow the bound
+    // sequence; the switch gives the read the sequence's own, bl1)
     struct Reader {
         Gen* g = nullptr;
         std::thread th;

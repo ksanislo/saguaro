@@ -21,6 +21,7 @@
 
 #include "maya/artifact/gguf_reader.hpp"
 #include "maya/core/glm_dflash.hpp"
+#include "maya/core/glm_env.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
 #include "maya/kernels/exl3.hpp"
 #include "maya/kernels/sampler.hpp"
@@ -1286,11 +1287,15 @@ public:
     /// the bound sequence's layout and lends (false with `err` empty: no prompt path for these n tokens - the token
     /// path), prefill_run reads, finish returns and moves that sequence's position.  begin and finish on the
     /// decode's thread with nothing in flight.
-    /// a prompt can be read beside the decode (prefill_begin's background): not with --kv-streaming, whose host
-    /// copies and maps follow the bound sequence
+    /// a prompt can be read beside the decode (prefill_begin's background): with --kv-streaming the read takes the
+    /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
+    /// binding another sequence mid-read no longer writes into the wrong stream - allowed with
+    /// SAGUARO_GLM_BESIDE_STREAM=1 (default 0 until the card proof; bl2 turns it on).  Without the switch, as
+    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence
     bool prefill_beside_ok() const {
+        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", false);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
-            if (m->kv_ != nullptr) return false;
+            if (m->kv_ != nullptr && !beside) return false;
         return true;
     }
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
