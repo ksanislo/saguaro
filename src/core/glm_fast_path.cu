@@ -26,6 +26,7 @@
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 #include "maya/platform/env_switch.hpp"
+#include "maya/platform/give_back.hpp"
 #include "maya/platform/idle_gate.hpp"
 
 #include "ggml.h"
@@ -887,6 +888,43 @@ static void pin_free(void* p, size_t bytes) {
     g_pin_held -= (int64_t) bytes;
 }
 constexpr size_t kPinRoom = (size_t) 512 << 20;   // what a tier leaves pinnable above it (the driver's own buffers)
+
+// SAGUARO_GLM_GIVE_BACK=1 (shared-mode-134 S3, opt-in): the RAM tier pinned in pieces, the last idle piece freed under
+// memory pressure and pinned again once RAM is free (give_back.hpp). Unset: none of it - no thread, the pinning as before.
+static bool glm_gb_on() {
+    static const bool on = [] { const char* v = getenv("SAGUARO_GLM_GIVE_BACK"); return v != nullptr && std::atoi(v) != 0; }();
+    return on;
+}
+struct GlmGiveBack {   // (one watcher for every part: it sets what the boundaries do, they do it)
+    std::atomic<int64_t> held{0}, give{0}, chunk{0};
+    std::atomic<bool> grow{false}, quit{false};
+    std::atomic<double> free_gb{-1.0}, psi{-1.0};
+    std::thread th;
+    void start() {
+        if (th.joinable()) return;
+        th = std::thread([this] {
+            namespace gb = maya::platform::give_back;
+            while (!quit.load()) {
+                const gb::Reading r = gb::read_now();
+                const gb::Step st = gb::decide(r, gb::Rule{}, (uint64_t) std::max<int64_t>(0, held.load()),
+                                               (uint64_t) std::max<int64_t>(1, chunk.load()));
+                free_gb.store(r.avail ? (double) *r.avail / 1073741824.0 : -1.0);
+                psi.store(r.psi10 ? *r.psi10 : -1.0);
+                give.store((int64_t) st.give);
+                if (st.grow_ok) grow.store(true);
+                for (int i = 0; i < 10 && !quit.load(); ++i) std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            }
+        });
+    }
+    ~GlmGiveBack() {
+        quit.store(true);
+        if (th.joinable()) th.join();
+    }
+};
+static GlmGiveBack& glm_gb() {
+    static GlmGiveBack g;
+    return g;
+}
 
 // How much more pins now, up to `limit` bytes: probes of 1 GB, then of 256 MB, until one is refused (freed again).
 // Measured at a pinning cap's first refusal, it sizes the tier's classes from there on: the steps down (3%, then 12%)
@@ -2301,7 +2339,7 @@ bool Glm5Model::fast_setup(std::string& err) {
 #ifdef _WIN32
                                                                           : 1024;
 #else
-                                                                          : 0;
+                                                                          : glm_gb_on() ? 1024 : 0;
 #endif
         const auto pin_tier = [&](FastState::RamClass& R, int64_t n) -> void* {
             if (R.per_part <= 0) {
@@ -2373,7 +2411,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                         rl = {R.stride, F->L[(size_t) il2].gu_bytes, F->L[(size_t) il2].down_off, F->L[(size_t) il2].blob};
                         break;
                     }
-                if ((p = numa_pinned((size_t) n * R.stride, rl.gu > 0 ? &rl : nullptr,
+                if (!glm_gb_on() && (p = numa_pinned((size_t) n * R.stride, rl.gu > 0 ? &rl : nullptr,
                                      split_load_ != nullptr ? n_parts_ : 1)) != nullptr) {   // (over every socket: numa_pinned)
                     R.registered = true;
                     R.per_part = 0;   // (one mapping)
@@ -2474,6 +2512,23 @@ bool Glm5Model::fast_setup(std::string& err) {
         for (auto& R : F->rc) ram_slots += R.n;
         std::fprintf(stderr, "glm fast: CUDA%d RAM tier %.2f GB pinned, %lld slots\n", dev_,
                      (double) F->ram_bytes / 1073741824.0, (long long) ram_slots);
+        if (glm_gb_on() && !F->ram_resident && !staging_only) {   // (the parts vectors never grow past this: no realloc
+            int64_t piece = 0;                                     //  under the read-ahead threads)
+            for (auto& R : F->rc) {
+                F->gb_full.push_back(R.n);
+                if (R.per_part > 0) {
+                    R.parts.reserve(((size_t) R.n + (size_t) R.per_part - 1) / (size_t) R.per_part);
+                    piece = std::max(piece, (int64_t) R.per_part * (int64_t) R.stride);
+                }
+            }
+            auto& GB = glm_gb();
+            GB.held += (int64_t) F->ram_bytes;
+            if (piece > GB.chunk.load()) GB.chunk.store(piece);
+            GB.start();
+            std::fprintf(stderr, "glm fast: CUDA%d RAM tier gives back under memory pressure (SAGUARO_GLM_GIVE_BACK=1): "
+                                 "pieces of up to %.2f GB, below 4 GB free or at PSI 10, again once 8 GB is free\n",
+                         dev_, (double) piece / 1073741824.0);
+        }
         if (F->ram_resident) {
             if (balanced_ram)
                 std::fprintf(stderr, "glm fast: CUDA%d RAM-resident mode: mandatory lending/spares reserved; "
@@ -7249,6 +7304,76 @@ bool Glm5Model::fast_boundary(std::string& err) {
         }
     }
     flush();
+    // SAGUARO_GLM_GIVE_BACK=1: one piece a boundary - the last idle one freed (its experts to the SSD, the tables told and
+    // every stream idle first), or one pinned again; never beside a prompt read, never under 16 slots a class
+    if (ok && glm_gb_on() && !F->gb_full.empty() && !F->pf_bg.load(std::memory_order_acquire)) {
+        auto& GB = glm_gb();
+        if (GB.give.load() > 0) {
+            int bc = -1;
+            for (size_t c = 0; c < F->rc.size(); ++c) {
+                const auto& R = F->rc[c];
+                if (R.per_part <= 0 || R.parts.size() < 2) continue;
+                const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part;
+                bool idle = s0 >= 16;
+                for (size_t s = s0; s < (size_t) R.n && idle; ++s)
+                    idle = R.st[s] == FastState::kRFree || R.st[s] == FastState::kRHold;
+                if (idle && (bc < 0 || R.stride > F->rc[(size_t) bc].stride)) bc = (int) c;
+            }
+            if (bc >= 0) {
+                auto& R = F->rc[(size_t) bc];
+                const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part, bytes = ((size_t) R.n - s0) * R.stride;
+                int out = 0;
+                for (size_t s = s0; s < (size_t) R.n; ++s) {
+                    const int key = R.key[s];
+                    if (R.st[s] == FastState::kRHold && key >= 0) {
+                        upd(F->rtab_key(key), 0ull);
+                        if (F->ram_of[(size_t) key] == (int) s) F->ram_of[(size_t) key] = -1;
+                        ++out;
+                    }
+                    R.key[s] = -1;
+                    R.st[s] = FastState::kRFree;
+                }
+                flush();
+                if (ok) ok = glmfast::cuda_ok(cudaDeviceSynchronize(), "glm give-back sync", err);
+                if (!ok) return false;
+                pin_free(R.parts.back(), bytes);
+                R.parts.pop_back();
+                R.n = (int) s0;
+                R.key.resize(s0);
+                R.st.resize(s0);
+                R.tick.resize(s0);
+                F->ram_bytes -= bytes;
+                GB.held -= (int64_t) bytes;
+                GB.give.store(std::max<int64_t>(0, GB.give.load() - (int64_t) bytes));
+                std::fprintf(stderr, "glm fast: CUDA%d RAM tier gave back %.2f GB (class %d, %d experts to the SSD; "
+                                     "%.1f GB free, PSI %.1f) - %.2f GB pinned now\n", dev_, (double) bytes / 1073741824.0,
+                             bc, out, GB.free_gb.load(), GB.psi.load(), (double) F->ram_bytes / 1073741824.0);
+            }
+        } else if (GB.grow.exchange(false)) {
+            for (size_t c = 0; c < F->rc.size(); ++c) {
+                auto& R = F->rc[c];
+                if (R.per_part <= 0 || R.n >= F->gb_full[c]) continue;
+                const size_t s0 = (size_t) R.n, k = std::min((size_t) R.per_part, (size_t) F->gb_full[c] - s0);
+                void* q = nullptr;
+                if (pin_alloc(&q, k * R.stride, cudaHostAllocPortable) != cudaSuccess) {
+                    cudaGetLastError();
+                    break;
+                }
+                R.parts.push_back((uint8_t*) q);
+                R.n = (int) (s0 + k);
+                R.key.resize((size_t) R.n, -1);
+                R.st.resize((size_t) R.n, FastState::kRFree);
+                R.tick.resize((size_t) R.n, 0);
+                for (size_t s = s0; s < (size_t) R.n; ++s) F->rload[c][s].store(0);
+                F->ram_bytes += k * R.stride;
+                GB.held += (int64_t) (k * R.stride);
+                std::fprintf(stderr, "glm fast: CUDA%d RAM tier grew back %.2f GB (class %zu; %.1f GB free) - %.2f GB "
+                                     "pinned now\n", dev_, (double) (k * R.stride) / 1073741824.0, c, GB.free_gb.load(),
+                             (double) F->ram_bytes / 1073741824.0);
+                break;
+            }
+        }
+    }
     if (ok && !fast_helper_adapt(err)) return false;
     // SAGUARO_GLM_TIER_VERIFY=1 (debug, off by default): the tables as the next token's routes find them, the device's
     // read back (the flush above ended with the stream idle) and checked against the host's - glm_fast_state.hpp
