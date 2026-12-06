@@ -12663,9 +12663,10 @@ uint64_t Model::state_bytes(int64_t n) const {
     const Impl& x = *m;
     if (n <= 0 || n > x.end) return 0;
     // (state_save's arithmetic summed instead of written: the magic and the header, every layer's blocks - the
-    //  sliding-window layers' ring rows [lo, n), every other layout n rows (the gathered stream's valid span and
-    //  its zero span, the MTP block's mark and its zero span, the plain rows - the mark cuts neither total) -
-    //  the pooled keys of the groups below n (or their zeros), the value | gate ring rows [lo, n) - then the
+    //  sliding-window layers' ring rows [lo, n) and nothing else (save_layer returns after the ring: no pooled
+    //  keys, no value | gate ring), every other layout n rows (the gathered stream's valid span and its zero
+    //  span, the MTP block's mark and its zero span, the plain rows - the mark cuts neither total) plus the
+    //  pooled keys of the groups below n (or their zeros) and the value | gate ring rows [lo, n) - then the
     //  drafter's own block once, and the head ring)
     const int64_t lo = std::min(n, conv::save_lo(x.ring_lo, x.end, x.ring));
     const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
@@ -12673,8 +12674,10 @@ uint64_t Model::state_bytes(int64_t n) const {
     uint64_t b = 8 + sizeof(int64_t) * (size_t) conv::kHeaderWords;
     auto add_layer = [&](const Layer& l) {
         b += l.swa ? (uint64_t) (n - lo) * rb : (uint64_t) n * rb;
-        b += pool_n;
-        b += (uint64_t) (n - lo) * 2 * D * pb;
+        if (!l.swa) {   // (a swa layer's file section is its ring rows alone - save_layer returns after them)
+            b += pool_n;
+            b += (uint64_t) (n - lo) * 2 * D * pb;
+        }
     };
     const std::vector<Layer>& Ls = x.tp > 1 ? x.TL[0] : x.L;
     for (int il = 0; il < x.g.n_layer; ++il) add_layer(Ls[(size_t) il]);
