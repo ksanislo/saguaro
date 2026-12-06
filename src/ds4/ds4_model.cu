@@ -19,6 +19,7 @@
 #include "ds4_draft_placement.hpp"
 #include "ds4_win_shared.hpp"
 #include "ds4_elastic.hpp"
+#include "ds4_take_fmt.hpp"   // (PLAN-bl21: which expert formats the elastic take may move out of VRAM)
 
 #include "ds4_gguf.cuh"
 #if defined(MAYA_USE_HIP)
@@ -1871,11 +1872,14 @@ struct Model::Impl {
     // el_take_refusal checks: this runs at el_open, before place_experts ever fills one - the n_cls clause above
     // rejects mixed layers here anyway)
     bool el_layers_ok() const {
+        static_assert(maya::ds4::kElFmtMXFP4 == gg::kFmtMXFP4, "ds4_take_fmt.hpp's kElFmtMXFP4 must match gg::kFmtMXFP4");
         if (!el_take_env()) return false;
         for (const Layer& l : L) {
             if (l.mtp) continue;   // (the drafter's rings and rows are small and stay whole)
             if (l.n_exp == 0) continue;   // (no experts to move: a dense layer says nothing about the take)
-            if (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4) return false;
+            // (PLAN-bl21: a native EXL3 layer takes only where the CPU lane can compute it - exl3_cpu_available(),
+            // true on any x86, the scalar loop on an AVX1 host; false on the portable build)
+            if (l.nm != 1 || l.n_cls != 1 || !el_take_fmt_ok(l.lay.fmt, kc::exl3_cpu_available())) return false;
         }
         return true;
     }
@@ -1885,7 +1889,23 @@ struct Model::Impl {
         if (el_tried) return el.get();
         el_tried = true;
         const int asked = el_env();
-        if (asked == 0 || o.seqs < 1 || (asked < 0 && !el_layers_ok())) return nullptr;
+        if (asked == 0 || o.seqs < 1) return nullptr;
+        if (asked < 0 && !el_layers_ok()) {
+            // (PLAN-bl21: an EXL3 pack on a host whose CPU lane has no EXL3 kernels cannot take - the whole context
+            // stays.  Say why once; a TP or mixed layer's refusal is as silent as it always was, and DS4_ELASTIC_TAKE=0
+            // is the user's own off, not a reason to print)
+            if (el_take_env()) {
+                for (const Layer& l : L) {
+                    if (l.mtp || l.n_exp == 0 || l.nm != 1 || l.n_cls != 1) continue;
+                    if (l.lay.fmt != gg::kFmtMXFP4 && !kc::exl3_cpu_available()) {
+                        std::fprintf(stderr, "saguaro ds4: elastic KV: an EXL3 layer's experts have no CPU-lane reader "
+                                             "on this host (a non-x86 build) - every conversation's KV allocated whole\n");
+                        break;
+                    }
+                }
+            }
+            return nullptr;
+        }
         std::vector<int> ids;
         for (const Dev& d : devs) ids.push_back(d.id);
         el = std::make_unique<elastic::Pool>();
@@ -10968,13 +10988,15 @@ struct Model::Impl {
     // (place_experts, a lending card's tail) why device di cannot give (empty: it can)
     std::string el_take_refusal(size_t di, const Chunk& c) const {
         if (el == nullptr || el_rmax.size() <= di || el_rmax[di] == 0) return "no take room asked";
-        if (c.tp_lend || c.x3_lend) return "a tensor-parallel or EXL3 lender";
-        if (recent_n > 0) return "DS4_RECENT's slots";
+        // (PLAN-bl21: an EXL3 lender (x3_lend) gives the pool granules of its cache's recent slots through the same
+        // take; a tensor-parallel lender still does not - bl20's TP take is not in this tree)
+        if (c.tp_lend && !c.x3_lend) return "a tensor-parallel lender";
+        if (recent_n > 0 && !c.x3_lend) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
         for (const Layer& l : L)
             if (l.dev == (int) di && !l.mtp && l.n_exp > 0 &&
-                (l.nm != 1 || l.n_cls != 1 || l.lay.fmt != gg::kFmtMXFP4 || !l.maddr.empty()))
-                return "layer " + std::to_string(l.il) + " is not a one-GPU GGUF layer";
+                (l.nm != 1 || l.n_cls != 1 || !el_take_fmt_ok(l.lay.fmt, kc::exl3_cpu_available()) || !l.maddr.empty()))
+                return "layer " + std::to_string(l.il) + " is not a one-GPU takeable layer";
         return "";
     }
     static uint64_t el_hash(const uint8_t* p, size_t n) {
@@ -11236,6 +11258,7 @@ struct Model::Impl {
             uint8_t* st = el_stash_at(di, a);
             for (Layer& l : L) {
                 if (l.dev != (int) di || l.mtp || l.n_main >= l.n_slots) continue;
+                if (l.lay.fmt != gg::kFmtMXFP4) continue;   // (PLAN-bl21: only MXFP4 takes here yet; an EXL3 layer's granules come through its RAM copy in the next step)
                 const size_t u = align256(unit(l)), base = (size_t) (l.xbase - d.tail);
                 for (int sl = l.n_main; sl < l.n_slots; ++sl) {
                     const size_t off = base + (size_t) (sl - l.n_main) * d.tail_step;

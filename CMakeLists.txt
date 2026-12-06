@@ -399,6 +399,11 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_ep_test tests/ds4_ep_test.cpp)
   target_link_libraries(ds4_ep_test PRIVATE maya_warnings)
   add_test(NAME ds4_ep_test COMMAND ds4_ep_test)
+  # the elastic take's format rule (PLAN-bl21): which expert formats (a GGUF's MXFP4, native EXL3) may move out of
+  # VRAM given the CPU lane's EXL3 kernels (src/ds4/ds4_take_fmt.hpp; no GPU, no CUDA - as the line above)
+  add_executable(ds4_take_fmt_test tests/ds4_take_fmt_test.cpp)
+  target_link_libraries(ds4_take_fmt_test PRIVATE maya_warnings)
+  add_test(NAME ds4_take_fmt_test COMMAND ds4_take_fmt_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
