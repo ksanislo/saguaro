@@ -10,6 +10,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <string>
+#include <vector>
 
 #include "mm3_state_gate.hpp"
 
@@ -64,6 +65,40 @@ int main() {
                             walk += std::min<size_t>(4096, n - a) * rb;
                 CHECK(walk == state_file_bytes(r, n, layers));
             }
+
+    // (bl5) the tensor-parallel head order: the .bin's full rows (every KV head, the members' shards back
+    // to back in member order) and the members' shards of them - member m holds the global heads
+    // [m*mkv, (m+1)*mkv).  A gather after a scatter is the identity, and head h's bytes land in member
+    // h/mkv at local head h%mkv - the one rule mm3_tp.cu's save and load share, so a file written under
+    // --tp restores on a layer-split start and the reverse.
+    {
+        using mm3::tp_gather_row;
+        using mm3::tp_scatter_row;
+        using mm3::tp_shard_at;
+        using mm3::tp_shard_bytes;
+        CHECK(tp_shard_bytes(4, 128) == 512);
+        CHECK(tp_shard_at(3, 4, 128) == 3 * 512);
+        for (int t : {1, 2, 4})
+            for (int mkv : {1, 4})
+                for (size_t cb : {8u, 128u, 256u}) {
+                    const size_t rb = (size_t) t * mkv * cb;
+                    std::vector<std::uint8_t> row(rb), back(rb);
+                    std::vector<std::vector<std::uint8_t>> shards(
+                        (size_t) t, std::vector<std::uint8_t>(tp_shard_bytes(mkv, cb)));
+                    for (size_t i = 0; i < rb; ++i) row[i] = (std::uint8_t) (i * 31 + 7);
+                    std::vector<std::uint8_t*> ptrs((size_t) t);
+                    for (int m = 0; m < t; ++m) ptrs[m] = shards[m].data();
+                    tp_scatter_row(ptrs.data(), row.data(), t, mkv, cb);
+                    // head h's cb bytes at h*cb of the full row sit in member h/mkv at local head h%mkv
+                    for (int h = 0; h < t * mkv; ++h)
+                        for (size_t b = 0; b < cb; ++b)
+                            CHECK(shards[h / mkv][(size_t) (h % mkv) * cb + b] == row[(size_t) h * cb + b]);
+                    // and the gather puts the row back, whole: scatter then gather is the identity
+                    for (int m = 0; m < t; ++m) ptrs[m] = shards[m].data();
+                    tp_gather_row(back.data(), ptrs.data(), t, mkv, cb);
+                    CHECK(back == row);
+                }
+    }
 
     // the trailing "dspark" section (bl4): the header round-trips through its 40 bytes, and the
     // section's size is the header plus every draft layer's K and V rows - a row is kv = n_kv * hd

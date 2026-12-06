@@ -56,6 +56,34 @@ inline std::size_t state_file_bytes(const StateRows& r, std::size_t n, std::size
     return state_layer_bytes(r, n) * layers;
 }
 
+// ---- (bl5) the tensor-parallel head order.  The .bin's rows hold every layer's ALL n_kv KV heads per
+// position (the layer-split path's caches do); a --tp run's caches hold them cut over the group's
+// members - member m the global heads [m*mkv, (m+1)*mkv) (mkv = n_kv / t: the cut upload_slice makes
+// of k_proj / v_proj), its cache rows [rows][mkv][cb], cb one head's bytes of the array.  The gather /
+// scatter helpers below move one position's rows between the file's full rows and the members'
+// shards - the one rule the --tp path's save and load share (mm3_tp.cu), so a file written under
+// --tp restores on a layer-split start and the reverse.  Host-only, pinned in the test below.
+
+/// the bytes of one member's shard of a row: mkv heads of cb bytes each.
+inline std::size_t tp_shard_bytes(int mkv, std::size_t cb) { return (std::size_t) mkv * cb; }
+
+/// the offset of member m's shard within a full row: the members' shards sit back to back in member
+/// order, member m's at m * mkv * cb.
+inline std::size_t tp_shard_at(int m, int mkv, std::size_t cb) {
+    return (std::size_t) m * tp_shard_bytes(mkv, cb);
+}
+
+/// gather one position's full row - every KV head, the t members' shards back to back in member order
+/// (src[m]: that member's shard of mkv * cb bytes) - into dst.
+inline void tp_gather_row(std::uint8_t* dst, std::uint8_t* const* src, int t, int mkv, std::size_t cb) {
+    for (int m = 0; m < t; ++m) std::memcpy(dst + tp_shard_at(m, mkv, cb), src[m], tp_shard_bytes(mkv, cb));
+}
+
+/// the reverse: one position's full row from the file scattered back into the t members' shards.
+inline void tp_scatter_row(std::uint8_t* const* dst, const std::uint8_t* src, int t, int mkv, std::size_t cb) {
+    for (int m = 0; m < t; ++m) std::memcpy(dst[m], src + tp_shard_at(m, mkv, cb), tp_shard_bytes(mkv, cb));
+}
+
 // ---- (bl4) the trailing "dspark" section: the DSpark drafter's ring rows, after the target's
 // layers.  A 40-byte header - five u64s in the host's order, as MetaFmt's fields are - then the
 // rows: per draft layer K's rows in position order, then V's; a row is kv = n_kv * hd BF16 values.
