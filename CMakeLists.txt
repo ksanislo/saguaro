@@ -462,6 +462,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_take_fmt_test tests/ds4_take_fmt_test.cpp)
   target_link_libraries(ds4_take_fmt_test PRIVATE maya_warnings)
   add_test(NAME ds4_take_fmt_test COMMAND ds4_take_fmt_test)
+  # saguaro-ds4's elastic pool's HIP port arithmetic: the 2 MiB allocation step a grow asks the driver for (hy4's
+  # G15) and the whole-backed-prefix grant range (hy4's G16), against the shapes grow / release / tail take /
+  # tail take-back produce (src/ds4/ds4_elastic_hip.hpp; no GPU, no CUDA - as the line above)
+  add_executable(ds4_elastic_test tests/ds4_elastic_test.cpp)
+  target_link_libraries(ds4_elastic_test PRIVATE maya_warnings)
+  add_test(NAME ds4_elastic_test COMMAND ds4_elastic_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
@@ -990,6 +996,47 @@ int main() {
     if(MAYA_ENABLE_HIP)
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_peer_calibrate.cu)
       target_link_libraries(maya-ds4 PRIVATE maya_mmq)
+    endif()
+    if(MAYA_ENABLE_HIP)   # (PLAN-bl22-ds4-elastic-hip: the elastic pool (src/ds4/ds4_elastic.hpp over
+                          #  src/ds4/ds4_elastic_hip.hpp) grows the conversations' KV on hipMemAddressReserve /
+                          #  hipMemCreate / hipMemMap / hipMemSetAccess when this ROCm ships them, as saguaro-hy4's,
+                          #  saguaro-ik2's, saguaro-ling's and saguaro-glm's growing caches do; where a piece is
+                          #  missing the pool keeps refusing and every conversation's KV is allocated whole, as it
+                          #  always was on AMD - el_open's NOTE is the one message)
+      set(_ds4_hip_vmm OFF)
+      if(TARGET hip::host)
+        include(CheckCXXSourceCompiles)
+        get_target_property(_ds4_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
+        if(NOT _ds4_hip_inc OR _ds4_hip_inc MATCHES "NOTFOUND")
+          set(_ds4_hip_inc)
+        endif()
+        set(_ds4_req_inc "${CMAKE_REQUIRED_INCLUDES}")
+        set(_ds4_req_libs "${CMAKE_REQUIRED_LIBRARIES}")
+        set(CMAKE_REQUIRED_INCLUDES "${_ds4_hip_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES hip::host)
+        check_cxx_source_compiles("
+#include <hip/hip_runtime.h>
+int main() {
+    hipMemAllocationProp p{};
+    p.type = hipMemAllocationTypePinned; p.location.type = hipMemLocationTypeDevice; p.location.id = 0;
+    size_t g = 0; hipMemGetAllocationGranularity(&g, &p, hipMemAllocationGranularityRecommended);
+    hipDeviceptr_t d = 0; hipMemGenericAllocationHandle_t h = 0; int vm = 0;
+    hipDeviceGetAttribute(&vm, hipDeviceAttributeVirtualMemoryManagementSupported, 0);
+    hipMemAddressReserve(&d, g, 0, 0, 0); hipMemCreate(&h, g, &p, 0); hipMemMap(d, g, 0, h, 0);
+    hipMemAccessDesc a{}; a.location.type = hipMemLocationTypeDevice; a.location.id = 0;
+    a.flags = hipMemAccessFlagsProtReadWrite; hipMemSetAccess(d, g, &a, 1);
+    hipMemUnmap(d, g); hipMemRelease(h); hipMemAddressFree(d, g); return vm;
+}" DS4_HIP_HAS_VMM)
+        set(CMAKE_REQUIRED_INCLUDES "${_ds4_req_inc}")
+        set(CMAKE_REQUIRED_LIBRARIES "${_ds4_req_libs}")
+        set(_ds4_hip_vmm ${DS4_HIP_HAS_VMM})
+      endif()
+      if(_ds4_hip_vmm)
+        target_compile_definitions(maya-ds4 PRIVATE SAGUARO_DS4_HIP_VMM=1)
+        message(STATUS "Saguaro: saguaro-ds4 grows its conversations' KV on HIP virtual memory")
+      else()
+        message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ds4 keeps its conversations' KV whole")
+      endif()
     endif()
     if(NOT WIN32)   # mmap / mbind (NUMA)
       add_executable(ds4_cpu_bench tests/ds4_cpu_bench.cpp)

@@ -25485,9 +25485,10 @@ struct Model::Impl {
     // an MLA layer's caches by position: with the elastic pool (DS4_ELASTIC_CONV, the same one the compressed
     // sources' rows live in) they are conversation 0's reservations of the whole context - address space at load,
     // granules backed as the conversation writes them, expert slots taken for it and given back as for ckv/ik -
-    // and a whole-context buffer without it (HIP has no virtual memory, and where no card's tail can lend the pool
-    // the caches stand whole, as before).  Reservations are conversation 0's own: the ERNIE path runs --parallel 1
-    // (ernie_supported), so there are no others to point the layers' rows at.
+    // and a whole-context buffer without it (no virtual memory on the cards' drivers - CUDA's without the
+    // attribute, HIP's whose ROCm ships no hipMemCreate / hipMemMap or whose cards' drivers say no - and where
+    // no card's tail can lend the pool the caches stand whole, as before).  Reservations are conversation 0's own:
+    // the ERNIE path runs --parallel 1 (ernie_supported), so there are no others to point the layers' rows at.
     bool mla_cache_alloc(Dev& d, Layer& l, std::string& err, bool whole = false) {
         const size_t cap = (size_t) o.max_context + 64;
         elastic::Pool* pool = whole ? nullptr : el_open();
