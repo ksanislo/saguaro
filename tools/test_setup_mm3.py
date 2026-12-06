@@ -491,5 +491,34 @@ class Gguf(unittest.TestCase):
             self.assertFalse((d / ix.replace(".bin", ".gguf")).exists())
 
 
+class PascalCard(unittest.TestCase):
+    """bl26: a Tesla P40 (cc 61) PC asked for MiniMax is told the engine has no Pascal kernels (tensor-core only)
+    and what the card runs instead - not "too old (this model needs compute capability 7.0 or newer)" - and the
+    refusal carries the same alternatives line in its hint."""
+
+    ALTS = ("GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, Qwen3.8-Flash-Next (saguaro-qfn), "
+            "Qwen4 (saguaro-qfn), Inkling 2 Mini, Ling-3.2-air")
+
+    def test_p40(self):
+        p40 = {"index": 0, "name": "Tesla P40", "arch": "61", "vram_gb": 24.0, "driver": "580.0"}
+        said, failed = [], []
+
+        def fail(msg, hint=None, **kw):
+            failed.append((msg, hint))
+            raise SystemExit(1)
+
+        with patch.object(maya, "fail", fail), patch.object(maya, "step", lambda *a: None), \
+                patch.object(maya, "say", said.append), patch.object(maya, "warn", lambda *a: None), \
+                patch.object(maya.S, "gpus", return_value=[p40]), patch.object(maya.S, "is_wsl", return_value=False):
+            with self.assertRaises(SystemExit):
+                maya.check_pc(args(model=maya.MM3), "minimax")
+        text = "\n".join(map(str, said))
+        self.assertIn("GPU 0 (Tesla P40, 24 GB) - not supported for MiniMax-M3.1-Flash: its engine has no Pascal "
+                      f"kernels (tensor-core only); on this card: {self.ALTS}", text)
+        self.assertNotIn("too old", text)
+        self.assertEqual([m for m, _ in failed], ["none of the GPUs can run this model"])
+        self.assertIn(f"; on this card: {self.ALTS}", failed[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()
