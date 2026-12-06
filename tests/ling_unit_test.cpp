@@ -14,6 +14,9 @@
 //  12. the prefix rule's tie and pictures filter again + restore_snapshot_ram_bytes (the byte-budgeted cache)
 //  13. the --parallel conversation pick: which idle conversation a waiting prompt binds, and whether its state
 //      continues the prompt or stands set aside (ling_conv_pick.hpp, the multi serve loop's admit)
+//  14. bl14's push-then-evict-while-writing: the cache + BgWriter pattern at the header level (a fake write
+//      fn) - eviction while the write runs frees the cache's hold only, the over-budget point's job holds the
+//      only reference, a failed write drains ok=false (maya/program/bg_writer.hpp)
 #include "ling_conv_pick.hpp"
 #include "ling_dense.hpp"
 #include "ling_drafting.hpp"
@@ -24,11 +27,14 @@
 #include "ling_serve_wire.hpp"
 #include "ling_sys.hpp"
 
+#include "maya/program/bg_writer.hpp"
+
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -36,6 +42,7 @@
 #include <filesystem>
 #include <fstream>
 #include <memory>
+#include <mutex>
 #include <numeric>
 #include <string>
 #include <thread>
@@ -1038,6 +1045,133 @@ static void test_deepest_prefix_snap_rule() {
     std::printf("PASS test_deepest_prefix_snap_rule\n");
 }
 
+// bl14: the serve loop's push-then-evict-while-writing, at the header level - a fake write fn (no model, no
+// disk), the real BgWriter and the real hash / RAM-byte helpers: a point pushed to the cache and handed to
+// the writer's queue, then evicted WHILE its write runs - the job shares the snapshot (the cache's eviction
+// frees the cache's hold only), the write reads its data intact, and the drained Result reports how it went.
+// Then the over-budget shape: a point over the RAM budget is written then not kept - the job holds the only
+// reference until written (the weak_ptr is alive while the write runs, expires once the writer is gone).
+// And a failed write drains ok=false - what the serve thread's "ling restore: skipping save" message keys on.
+static void test_push_evict_while_writing() {
+    namespace S = ling::sys;
+    using Snap = S::RestoreSnapshotData;
+    using maya::program::BgWriter;
+    const auto ex = make_test_expect(8192, 0);
+    const std::vector<int> toks{1, 2, 3, 4};
+    auto make_snap = [&toks] {
+        auto sp = std::make_shared<Snap>();
+        sp->tokens = toks;
+        sp->pics = {{0, 7}};
+        return sp;
+    };
+    // each phase's own gate: its write fn waits on it, the test opens it once the check it guards is done
+    std::mutex gmu1, gmu2;
+    std::condition_variable gcv1, gcv2;
+    bool go1 = false, go2 = false;
+    std::atomic<bool> started{false};
+    std::atomic<bool> data_ok{false};
+    auto wait_started = [](std::atomic<bool>& f) {
+        const auto t0 = std::chrono::steady_clock::now();
+        while (!f.load() && std::chrono::steady_clock::now() - t0 < std::chrono::seconds(10))
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return f.load();
+    };
+
+    std::weak_ptr<const Snap> wk1, wk2;
+    {
+        BgWriter::Options bo;
+        bo.delay_s = 0.0;   // written as soon as the writer gets to it (the test's own timing drives the rest)
+        BgWriter w(std::move(bo));
+
+        // 1. push, then evict while the write runs: the job shares the snapshot, the cache's eviction frees
+        //    the cache's hold only - snap_ram comes back with the entry, the write reads its data intact
+        auto sp1 = make_snap();
+        wk1 = sp1;
+        const uint64_t nb1 = S::restore_snapshot_ram_bytes(*sp1);
+        const uint64_t key1 = S::restore_snapshot_hash(*sp1, ex.key);
+        std::deque<std::shared_ptr<const Snap>> snaps;
+        uint64_t snap_ram = 0;
+        snaps.push_back(sp1);
+        snap_ram += nb1;
+        BgWriter::Job job1;
+        job1.key = key1;
+        job1.bytes = nb1;
+        job1.write = [sp1, &gmu1, &gcv1, &go1, &started, &data_ok, toks](const std::atomic<bool>& cancel) -> bool {
+            if (cancel.load(std::memory_order_relaxed)) return false;
+            started.store(true);
+            std::unique_lock<std::mutex> lk(gmu1);
+            gcv1.wait(lk, [&] { return go1; });
+            data_ok.store(sp1->tokens == toks && sp1->pics.size() == 1);
+            return true;
+        };
+        EXPECT(w.submit(std::move(job1)), "the pushed point's write queues");
+        EXPECT(wait_started(started), "the write started (the queue ran)");
+        EXPECT(w.held_bytes() == nb1, "the writer holds the point's bytes while it writes");
+        EXPECT(!snaps.empty() && snap_ram == nb1, "the cache holds the point, its bytes accounted");
+        snap_ram -= S::restore_snapshot_ram_bytes(*snaps.front());
+        snaps.pop_front();
+        EXPECT(snaps.empty() && snap_ram == 0, "the eviction: the cache is empty, its RAM accounted back");
+        sp1.reset();   // (the cache's hold is gone and the local goes: the job's capture is the only one left)
+        EXPECT(!wk1.expired(), "the evicted point lives on: the job holds it (the write's own reference)");
+        {   // open the gate: the write finishes, reading its data intact
+            std::lock_guard<std::mutex> lk(gmu1);
+            go1 = true;
+        }
+        gcv1.notify_all();
+        w.wait(key1);
+        std::vector<BgWriter::Result> rs;
+        w.drain_done(rs);
+        EXPECT(rs.size() == 1 && rs[0].key == key1 && rs[0].ok, "the write drained ok under its key");
+        EXPECT(data_ok.load(), "the write read the snapshot intact after the cache evicted it");
+        EXPECT(w.held_bytes() == 0, "the writer's hold ended with the write");
+
+        // 2. over the RAM budget: written then not kept - never pushed to the cache, the job holds the only
+        //    reference until written (the weak_ptr is alive while the write runs)
+        auto sp2 = make_snap();
+        wk2 = sp2;
+        const uint64_t key2 = key1 + 1;
+        std::atomic<bool> started2{false}, data_ok2{false};
+        BgWriter::Job job2;
+        job2.key = key2;
+        job2.bytes = S::restore_snapshot_ram_bytes(*sp2);
+        job2.write = [sp2, &gmu2, &gcv2, &go2, &started2, &data_ok2, toks](const std::atomic<bool>& cancel) -> bool {
+            if (cancel.load(std::memory_order_relaxed)) return false;
+            started2.store(true);
+            std::unique_lock<std::mutex> lk(gmu2);
+            gcv2.wait(lk, [&] { return go2; });
+            data_ok2.store(sp2->tokens == toks);
+            return true;
+        };
+        EXPECT(w.submit(std::move(job2)), "the over-budget point's write queues");
+        EXPECT(wait_started(started2), "the over-budget write started");
+        sp2.reset();   // (the local goes: the job's capture is the only strong reference now)
+        EXPECT(!wk2.expired(), "the over-budget point's only reference is the job's");
+        {
+            std::lock_guard<std::mutex> lk(gmu2);
+            go2 = true;
+        }
+        gcv2.notify_all();
+        w.wait(key2);
+        rs.clear();   // (drain_done appends: each phase reads only its own result)
+        w.drain_done(rs);
+        EXPECT(rs.size() == 1 && rs[0].key == key2 && rs[0].ok, "the over-budget write drained ok");
+        EXPECT(data_ok2.load(), "the over-budget write read its snapshot intact (nothing else held it)");
+
+        // 3. a failed write reports ok=false: the serve thread's "skipping save" message keys on it
+        const uint64_t key3 = key1 + 2;
+        BgWriter::Job job3;
+        job3.key = key3;
+        job3.write = [](const std::atomic<bool>&) -> bool { return false; };
+        EXPECT(w.submit(std::move(job3)), "the failing write queues");
+        w.wait(key3);
+        rs.clear();   // (drain_done appends: each phase reads only its own result)
+        w.drain_done(rs);
+        EXPECT(rs.size() == 1 && rs[0].key == key3 && !rs[0].ok, "the failed write drains with ok=false");
+    }   // (the writer is gone - its destructor flushed (nothing left) and joined: its holds went with it)
+    EXPECT(wk1.expired() && wk2.expired(), "the job's holds ended with the writer: the snapshots are gone");
+    std::printf("PASS test_push_evict_while_writing\n");
+}
+
 static void test_elastic_kv_reservation_covers_drafter() {
     namespace X = ling::elastic;
     // The 12-02 T4 smoke (LF1) and its card rerun at 03:35: Ling-3.2-air Maya-S IQ2_XXS on 4x T4, 42L = 35 KDA +
@@ -1195,6 +1329,7 @@ int main() {
     test_serve_wire_control_lines();
     test_conv_pick_rule();
     test_deepest_prefix_snap_rule();
+    test_push_evict_while_writing();
     test_elastic_kv_reservation_covers_drafter();
     test_hip_alloc_step();
     test_elastic_kv_reservation_per_conversation();
