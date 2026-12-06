@@ -293,6 +293,7 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
+        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))
@@ -324,6 +325,7 @@ int main() {
         tbl.parked.push_back(big({220, 221, 222}, 3));
         const auto wd = tbl.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
         assert(!lines.has("not saved"));   // (no save refused: room made each time)
+        assert(lines.has("removed to stay under the folder's cap"));   // (the eviction says so)
         int files = 0;
         uint64_t bytes = 0;
         for (const auto& de : fs::directory_iterator(d8))

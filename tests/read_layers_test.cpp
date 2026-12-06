@@ -110,6 +110,35 @@ int main() {
         EXPECT(d.size() >= 2, "beats on the split");
         for (size_t i = 1; i < d.size(); ++i) EXPECT(d[i] >= d[i - 1], "never walks back");
     }
+    // int-134 card round 6: a piece / pass / segment starts a fresh read scope at its start (chunk_end) - the stages
+    // that have not ticked yet count at that floor, so every chunk after the first moves too (DeepSeek's 4-card
+    // pipeline and Inkling --tp beat only chunk 1 before: the unreported stages counted at 0, below the floor)
+    {
+        maya::program::ReadBeat beat;
+        double ms = 0.0;
+        const std::string out = capture([&] {
+            for (int k = 1; k < 4; ++k) {   // chunks 2, 3, 4 of 8192 tokens, a fresh scope each, 4 stages of 10 layers
+                RL::Beats b(beat, 3, 0, 32768, 40, [&] { return ms; });
+                b.chunk_end((int64_t) k * 8192);
+                for (int pass = 1; pass <= 10; pass += 3) {
+                    ms += 250.0;
+                    RL::tick(0, (int64_t) k * 8192, pass, 10, 8192);   // (the head stage alone ticks so far)
+                    pause_beat();
+                }
+            }
+        });
+        const auto d = dones(out);
+        EXPECT(d.size() >= 9, "beats inside chunks 2-4");
+        bool moved_inside = true;
+        for (int k = 1; k < 4; ++k) {
+            const long floor = 8192L * k;
+            int above = 0;
+            for (long v : d)
+                if (v > floor && v < floor + 8192) ++above;
+            if (above == 0) moved_inside = false;
+        }
+        EXPECT(moved_inside, "each later chunk moves above its floor before it ends");
+    }
     // the Scope ends with the read: ticks after it print nothing, and a nested read gives the outer one back
     {
         maya::program::ReadBeat beat;

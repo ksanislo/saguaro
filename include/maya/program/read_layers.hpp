@@ -204,37 +204,75 @@ private:
 class Beats {
 public:
     Beats(ReadBeat& beat, long long rid, int64_t reused, int64_t upto, int64_t layers, std::function<double()> ms)
-        : beat_(beat), rid_(rid), reused_(reused), upto_(upto), ms_(std::move(ms)),
+        : beat_(beat), rid_(rid), reused_(reused), upto_(upto), total_(std::max<int64_t>(1, layers)),
+          floor_(reused), ms_(std::move(ms)),
           scope_([this](int64_t lb, int64_t pos0, int64_t pass, int64_t passes, int64_t chunk) {
-              rp_.report(lb, pos0, pass, passes, chunk);
-              if (chunk > 0) chunk_.store(chunk, std::memory_order_relaxed);
+              {
+                  std::lock_guard<std::mutex> lk(mu_);
+                  Card& c = cards_[lb];
+                  c.p0 = pos0, c.pass = pass, c.passes = std::max<int64_t>(1, passes), c.chunk = chunk;
+                  if (chunk > 0) chunk_ = chunk;
+              }
               emit_();
-          }) {
-        rp_.reset(reused, upto, layers);
-    }
+          }) {}
+    // a chunk every card has passed ends at `pos` (the engine's own progress point), or a piece starts there
     void chunk_end(int64_t pos) {
-        rp_.report_full(pos);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            floor_ = std::max(floor_, std::min(pos, upto_));
+        }
         emit_();
     }
-    int64_t done() const { return rp_.done(); }
+    int64_t done() {
+        std::lock_guard<std::mutex> lk(mu_);
+        return figure_();
+    }
 
 private:
+    struct Card {
+        int64_t p0 = 0, pass = 0, passes = 1, chunk = 0;
+    };
+    // The tokens every layer has read, weighted over the layers (QFN's ReadProgress idea, int-134 card round 6): each
+    // card that reported counts its layers at the position it has passed (its chunk start, plus its passes' share of
+    // the chunk); the layers of the cards that have not reported yet - a fresh read's other stages, a piece's
+    // first beats - count at the floor (the last full chunk end, or the piece's start), never at 0: a figure that
+    // dropped the unreported stages to 0 sat below the floor for every chunk after the first (only chunk 1 moved).
+    int64_t figure_() {
+        int64_t known = 0;
+        double sum = 0.0;
+        for (const auto& [lb, c] : cards_) {
+            (void) lb;
+            const double at = (double) c.p0 + (c.chunk > 0 ? (double) c.chunk * (double) c.pass / (double) c.passes : 0.0);
+            sum += (double) c.passes * std::max<double>((double) floor_, std::min<double>(at, (double) upto_));
+            known += c.passes;
+        }
+        const int64_t total = std::max(total_, known);
+        sum += (double) (total - known) * (double) floor_;
+        const int64_t now = std::max<int64_t>(floor_, (int64_t) (sum / (double) total)) - reused_;
+        best_ = std::max(best_, std::min<int64_t>(now, upto_ - reused_));
+        return best_;
+    }
     // (the line names the chunk size (chunk=) with pos0=-1: the server's restart gate reads the unit's size from it
     //  - a chunk-end PP line a little below the beats' cross-card figure is the engine running behind its own share,
     //  not a restarted read (int-134 card: GLM's chunk-end spikes) - while pos0=-1 adds no share of its own, the
     //  figure already holds it)
     void emit_() {
-        const int64_t d = rp_.done();
+        int64_t d, ch;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            d = figure_();
+            ch = chunk_;
+        }
         if (d > 0)
             beat_.beat(rid_, (long long) d, (long long) (upto_ - reused_), (long long) reused_, ms_(), 0.0, -1LL,
-                       (long long) chunk_.load(std::memory_order_relaxed));
+                       (long long) ch);
     }
     ReadBeat& beat_;
     long long rid_;
-    int64_t reused_, upto_;
+    int64_t reused_, upto_, total_, floor_, best_ = 0, chunk_ = 0;
     std::function<double()> ms_;
-    ReadProgress rp_;
-    std::atomic<int64_t> chunk_{0};   // (the last chunk size a tick named)
+    std::mutex mu_;
+    std::map<int64_t, Card> cards_;   // stage (its first layer) -> its latest host point
     Scope scope_;   // (last: installed once the rest is built, removed first)
 };
 

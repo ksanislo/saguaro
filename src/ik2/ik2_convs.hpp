@@ -357,6 +357,12 @@ public:
                     if (cv.loaded) cv.dirty = true;
                 }
         }
+        if (!plan.drop.empty() && say_) {   // (int-134 card: an eviction says so, as GLM's)
+            char gbs[32];
+            std::snprintf(gbs, sizeof gbs, "%.2f GB", (double) plan.cap / 1e9);
+            say_(std::to_string(plan.drop.size()) + " least recently used conversation(s) removed to stay under the "
+                 "folder's cap (" + gbs + ")");
+        }
         return true;
     }
     void reap_gone() {   // (kept only in the folder, and its file went)

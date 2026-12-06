@@ -15559,7 +15559,7 @@ int main(int argc, char** argv) {
                     const double f0 = now();   // (read_ms=: this pass alone - the PP parity fields, a2 §4 "S",
                     {   // (int-134: the live beat within the pass - the visits tick, read_layers.hpp)
                         maya::program::read_layers::Beats pass_beats(
-                            read_beat, r.rid, (int64_t) r.cached, (int64_t) r.ids.size(), (int64_t) M.V.size(),
+                            read_beat, r.rid, (int64_t) r.cached, (int64_t) r.ids.size(), (int64_t) M.c.n_visit,
                             [&] { return r.read_ms + (now() - f0) * 1e3; });
                         pass_beats.chunk_end((int64_t) r.p0);   // (this pass starts there)
                         forward(M, r.ids.data() + r.p0, n, (int) r.p0, false,
@@ -16004,7 +16004,7 @@ int main(int argc, char** argv) {
             std::unique_ptr<maya::program::read_layers::Beats> layer_beats;
             if (serve_maya && L < ids.size())
                 layer_beats = std::make_unique<maya::program::read_layers::Beats>(
-                    read_beat, 0, (int64_t) L, (int64_t) ids.size(), (int64_t) M.V.size(),
+                    read_beat, 0, (int64_t) L, (int64_t) ids.size(), (int64_t) M.c.n_visit,
                     [&] { return (now() - t0) * 1e3; });
             if (L < ids.size()) {
                 const int T_sup = g_dev[0].W.T_sup;
