@@ -10,6 +10,16 @@ import ram_budget as RB  # noqa: E402
 import saguaro as maya  # noqa: E402
 
 
+class SmallMenu(unittest.TestCase):
+    def test_16gb_gets_an_8gb_line_never_recommended(self):
+        self.assertEqual(RB.choices(16, 8, 13.5, 12), [8.0, 12.0, 13.5])
+        self.assertEqual(RB.recommended(16, 8, 13.5, 12), 12.0)
+        self.assertEqual(RB.menu(16, 8, 13.5, lambda g: "x", {"kind": "arg"}, min_rec=12)["recommended"], 12.0)
+
+    def test_others_unchanged(self):
+        self.assertEqual(RB.choices(32, 12, 21.4, 12), RB.choices(32, 12, 21.4))
+
+
 class Rule(unittest.TestCase):
     def test_asked(self):
         self.assertTrue(RB.asked(32, 17))           # (a 32 GB laptop, Qwen4 resident: asked)

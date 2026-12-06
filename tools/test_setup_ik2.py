@@ -372,8 +372,8 @@ class Picker(unittest.TestCase):
             self.assertIn("recommended for this PC", got["rows"][maya.FAMILIES.index("qfn")][1])
 
     def test_recommended_where_no_qfn_quant_runs(self):
-        """... and on a PC under every QFN quant's minimum it is the recommendation again (12 GB card, 13 GB RAM)."""
-        fam, got = self.rows([t4(0, 12.0)], ram=13.0)
+        """... and on a PC under every QFN quant's minimum it is the recommendation again (12 GB card, 8 GB RAM)."""
+        fam, got = self.rows([t4(0, 12.0)], ram=8.0)
         self.assertEqual(fam, "ik2")
         label, note, about = got["rows"][maya.FAMILIES.index("ik2")]
         self.assertEqual((label, note), ("Inkling 2 Mini", "recommended for this PC"))
@@ -389,9 +389,9 @@ class Picker(unittest.TestCase):
         self.assertEqual(self.rows([t4()], prev)[0], "glm")
 
     def test_no_recommendation_elsewhere(self):
-        self.assertIsNone(maya.family_fit([], 64))
-        self.assertIsNone(maya.family_fit([t4(i) for i in range(3)], 64))
-        self.assertIsNone(maya.family_fit([t4(0, 48, "89", "RTX 6000 Ada")], 64))
+        self.assertIsNone(maya.family_fit([], 96))
+        self.assertIsNone(maya.family_fit([t4(i) for i in range(3)], 96))
+        self.assertIsNone(maya.family_fit([t4(0, 48, "89", "RTX 6000 Ada")], 96))
         self.assertIsNone(maya.family_fit([t4(i) for i in range(4)], 2))      # (no memory for Hy4's Maya-S)
 
     def test_gpus(self):

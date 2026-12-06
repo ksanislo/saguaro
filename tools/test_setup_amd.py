@@ -90,9 +90,16 @@ class Picker(unittest.TestCase):
         self.assertEqual(self.pick([t4(0), t4(1)], 251.0, "cuda")[0], "qfn")   # (P124o: QFN first on one or two)
         self.assertEqual(self.pick([t4(i) for i in range(4)], 251.0, "cuda")[0], "hy4")   # (the four-card pick stays)
 
-    def test_family_fit_small_ram_qwen4(self):
-        self.assertEqual(maya.family_fit([rx9070()], 32.0, "hip"), "qwen4")   # (32 GB: Qwen4, not a 111 GB model)
-        self.assertEqual(maya.family_fit([rx9070()], 64.0, "hip"), "qwen4")
+    def test_family_fit_qwen4_unless_large(self):
+        fit = maya.family_fit
+        for ram in (16.0, 32.0, 64.0):                                  # (not large-scale: Qwen4, every class of cards)
+            self.assertEqual(fit([rx9070()], ram, "hip"), "qwen4")
+            self.assertEqual(fit([t4()], ram, "cuda"), "qwen4")
+            self.assertEqual(fit([t4(i) for i in range(4)], ram, "cuda"), "qwen4")
+        self.assertEqual(fit([t4()], 12.0, "cuda"), "qwen4")             # (under 15 GB: the SSD-read quant runs: Qwen4)
+        self.assertNotEqual(fit([t4()], 8.0, "cuda"), "qwen4")           # (8 GB: no quant runs: the old fallback)
+        self.assertEqual(fit([rx9070()], 96.0, "hip"), "qfn")            # (mortar's 96 GB + 16 GB keeps its pick)
+        self.assertEqual(fit([t4(i) for i in range(4)], 251.0, "cuda"), "hy4")   # (mangonel keeps its pick)
 
     def test_family_fit(self):
         with patch.object(maya, "mem_gb", return_value=(92.0, 86.0)), patch.object(maya, "WIN", False):
@@ -103,7 +110,7 @@ class Picker(unittest.TestCase):
             self.assertEqual(maya.family_fit([t4(i) for i in range(4)], 251.0, "cuda"), "hy4")   #  line; NVIDIA's
             self.assertIsNone(maya.family_fit([], 92.0, "hip"))                                  #  four pick stays)
             self.assertEqual(maya.family_fit([t4()], 92.0), "qfn")
-            self.assertEqual(maya.family_fit([t4()], 13.0), "ik2")   # (under every QFN minimum: Inkling still)
+            self.assertEqual(maya.family_fit([t4()], 8.0), "ik2")   # (under every Qwen4 / QFN minimum: Inkling still)
 
     def test_unavailable(self):
         with patch.object(maya, "WIN", False):

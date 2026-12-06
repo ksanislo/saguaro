@@ -1212,7 +1212,7 @@ def choose(question: str, intro: list, options: list, default: int, yes: bool, o
 
 
 def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_of, what: str = "",
-                    old: dict | None = None) -> float | None:
+                    old: dict | None = None, min_rec: float = 0.0) -> float | None:
     """"How much RAM can Saguaro use?" (tools/ram_budget.py's rule and words): the GiB the model may hold, from
     --ram-budget-gib or the menu; None where it is not asked (a big-RAM box: dedicated, as before). floor_gib: the
     least the engine runs with; top_gib: all it would hold as a dedicated box; speed_of(gib): the engine's words for
@@ -1227,8 +1227,8 @@ def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_o
             warn(f"--ram-budget-gib {want:g}: {what or 'the model'} runs with {RB.shown(floor_gib)} to "
                  f"{RB.shown(top_gib)}; {RB.shown(got)} taken")
         return got
-    cs = RB.choices(ram_gib, floor_gib, top_gib)
-    rec = RB.recommended(ram_gib, floor_gib, top_gib)
+    cs = RB.choices(ram_gib, floor_gib, top_gib, min_rec)
+    rec = RB.recommended(ram_gib, floor_gib, top_gib, min_rec)
     opts = [(RB.label(c, speed_of(c), c == rec, i == len(cs) - 1, i == 0), None, None) for i, c in enumerate(cs)]
     dflt = rec
     if old:   # (an update keeps what this install runs with: its answer, else all of it)
@@ -1295,6 +1295,9 @@ def glm_metal_budget(a, quant: str, ctx: int, ram: float, old: dict):
 # engine's own resident headroom, generate.cpp: 4 GiB) is --resident-budget-gib - the tier that gives memory back
 QFN_RAM_HELD_GIB = 4.0
 QFN_RAM_TIER_FLOOR_GIB = 8.0                       # (qfn_fit's least tier)
+QFN_RAM_TIER_FLOOR_GIB_SMALL = 4.0                 # (a 16 GB PC's extra, slower line: Ken 12-06)
+QFN_SMALL_RAM_GIB = 16.5
+QFN_SMALL_SLOWER = " - slower"
 
 
 def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: dict):
@@ -1305,12 +1308,16 @@ def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: di
     if full <= QFN_RAM_TIER_FLOOR_GIB:   # (a small RAM part, Qwen4-35B-A3B's spill: nothing to choose below the least tier)
         return None, None, None
     held, top = QFN_RAM_HELD_GIB, QFN_RAM_HELD_GIB + full
-    floor = held + min(QFN_RAM_TIER_FLOOR_GIB, full)
-    speed = lambda g: "the whole RAM tier, as on a dedicated PC" if g >= top - 0.05 else \
-        f"{min(100.0, (g - held) / max(experts_gib, full) * 100):.0f}% of the experts in RAM, the rest read from the SSD"  # noqa: E731
-    budget = ram_budget_step(a, ram, floor, top, speed, what, old)
+    rec_min = held + min(QFN_RAM_TIER_FLOOR_GIB, full)   # (the least the layout recommends)
+    floor = held + min(QFN_RAM_TIER_FLOOR_GIB_SMALL, full) if ram <= QFN_SMALL_RAM_GIB else rec_min   # (16 GB PCs: 8 GB too)
+    def speed(g):
+        if g >= top - 0.05:
+            return "the whole RAM tier, as on a dedicated PC"
+        words = f"{min(100.0, (g - held) / max(experts_gib, full) * 100):.0f}% of the experts in RAM, the rest read from the SSD"
+        return words + (QFN_SMALL_SLOWER if g < rec_min - 0.05 else "")
+    budget = ram_budget_step(a, ram, floor, top, speed, what, old, rec_min)
     menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--resident-budget-gib", "held": held,
-                                            "top": None if tier is None else str(tier)}) \
+                                            "top": None if tier is None else str(tier)}, min_rec=rec_min) \
         if RB.asked(ram, top) or budget is not None else None
     below = budget is not None and budget < top - 0.05
     return (int(budget - held) if below else None), menu, (budget if below else None)
@@ -11898,7 +11905,8 @@ HY4_AMD_RECOMMENDED = False
 
 
 def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
-    """The model the setup recommends for a PC's cards when no model was set up before: P124o - on lower-end
+    """The model the setup recommends for a PC's cards when no model was set up before: Qwen4 on any PC of 64 GB of RAM
+    or less where one of its quants runs (see the first rule below); P124o - on lower-end
     hardware (all cards 24 GB or less: the line GLM's own Maya-S24 note uses) Qwen3.8-Flash-Next first, its largest
     quant that runs (qfn_recommended_quant, the setup's own fit check; the Strata ladder UD-Q4_K_XL > IQ3_S > Coder
     IQ1_M) - on NVIDIA one or two cards, on AMD its one GPU, and only where the QFN engine exists for the backend;
@@ -11910,9 +11918,14 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     for the bigger PCs as before)."""
     if not cards:
         return None
-    if (15 <= ram_gb <= RB.ASK_RAM_MAX_GIB and Q4F.released() and not family_unavailable("qwen4", backend)
-            and len(cards) <= (1 if backend == "hip" else 2)):
-        return "qwen4"       # (a PC the RAM question asks about: the model that runs beside other apps, as on a Mac)
+    if 0 < ram_gb <= RB.ASK_RAM_MAX_GIB and Q4F.released() and not family_unavailable("qwen4", backend):
+        # Ken 12-06: Qwen4 is the default of every PC that is not large-scale - 64 GB of RAM or less (the RAM question's
+        # range, whatever the cards) - where one of its quants runs at all (experts from the SSD included, said loudly
+        # by the fit); the 65 GB+ PCs keep the picks below (mortar's 96 GB + 16 GB: Qwen3.8; four T4s + 250 GB: Hy4/GLM)
+        key, vram = Q4F.released()[0], [float(g.get("vram_gb") or 0) for g in Q4F.best_cards(cards, len(cards))]
+        best = Q4F.best_quant(key, vram, ram_gb, backend)
+        if best and Q4F.fit(key, best, vram, ram_gb, backend)["runs"]:
+            return "qwen4"
     small = all(float(g.get("vram_gb") or 0) < 24 for g in cards)
     vram = sum(float(g.get("vram_gb") or 0) for g in cards)
     if (not family_unavailable("qfn", backend)
