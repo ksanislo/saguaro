@@ -976,7 +976,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     // reads on from them.  SAGUARO_DS4_SLOT_RAM_GB (0, off) additionally caps their bytes in RAM after each save: the
     // incoming state is serialized first (the peak can exceed the cap), then the least recently used spills to the
     // folder, with one RAM conversation kept even when it alone is over the cap.  SAGUARO_DS4_SLOT_GB
-    // (16; auto: the disk decides) caps the folder's real use (every file, session_cap.hpp), held under the disk's
+    // (auto by default: the disk decides - the folder's use plus the free space less the 16 GB floor; a number still
+    // caps, 0 is off) caps the folder's real use (every file, session_cap.hpp), held under the disk's
     // 16 GB floor: at start, and before every write, the folder's least recently used conversations are removed to
     // make room; a write that does not fit even then is refused (the conversation is read again when it comes back).
     // SAGUARO_DS4_SLOT_MIN (1024) is the shortest conversation set aside (a
@@ -990,7 +991,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     int slot_max = slot_keep ? std::max(0, (int) env_num("SAGUARO_DS4_SLOT_CAP", 4)) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_DS4_SLOT_MIN", 1024));
     const double slot_days = env_num("SAGUARO_DS4_SLOT_DAYS", 7);
-    const uint64_t slot_budget = maya::session_cap::cap_setting(std::getenv("SAGUARO_DS4_SLOT_GB"), 16);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(std::getenv("SAGUARO_DS4_SLOT_GB"), 0);   // (auto: the disk decides)
     maya::session_cap::Folder slot_folder;   // (set with slot_dir below)
     const uint64_t slot_ram_budget = [] {
         const char* k = "SAGUARO_DS4_SLOT_RAM_GB", *v = std::getenv(k);

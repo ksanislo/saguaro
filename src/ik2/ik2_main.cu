@@ -14319,8 +14319,9 @@ int main(int argc, char** argv) {
         //   SAGUARO_IK2_KEEP (4): conversations kept in host memory (0: none - a new conversation drops the old one);
         //   SAGUARO_IK2_KEEP_GB (8): their host memory at most; SAGUARO_IK2_SLOT_DIR: a folder they are saved in when
         //   they leave host memory and when the engine ends, and read back from - across restarts.
-        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (64; auto:
-        //   the disk decides; 0: none written): the folder's real use at most, held under the disk's 16 GB floor, room
+        //   SAGUARO_IK2_SLOT_MIN (1024): tokens a conversation has to be worth saving; SAGUARO_IK2_SLOT_GB (auto by
+        //   default: the disk decides - the folder's use plus the free space less the 16 GB floor; a number still caps;
+        //   0: none written): the folder's real use at most, held under the disk's 16 GB floor, room
         //   made before each write, the oldest first, never the conversation in the cache (session_cap.hpp);
         //   SAGUARO_IK2_SLOT_DAYS (7): older files are removed at start.
         struct Conv {
@@ -14358,7 +14359,7 @@ int main(int argc, char** argv) {
         const double keep_gb = getenv("SAGUARO_IK2_KEEP_GB") ? std::atof(getenv("SAGUARO_IK2_KEEP_GB")) : 8.0;
         const std::string slot_dir = conv_ok && getenv("SAGUARO_IK2_SLOT_DIR") ? getenv("SAGUARO_IK2_SLOT_DIR") : "";
         const size_t slot_min = (size_t) std::max(1, getenv("SAGUARO_IK2_SLOT_MIN") ? std::atoi(getenv("SAGUARO_IK2_SLOT_MIN")) : 1024);
-        const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 64);
+        const uint64_t slot_cap = maya::session_cap::cap_setting(getenv("SAGUARO_IK2_SLOT_GB"), 0);   // (auto: the disk decides)
         auto say = [&](const std::string& m) {
             std::fprintf(stderr, "saguaro ik2 sessions: %s\n", m.c_str());
             if (serve_maya) std::printf("NOTE sessions: %s\n", m.c_str()), std::fflush(stdout);

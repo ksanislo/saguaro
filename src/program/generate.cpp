@@ -1397,7 +1397,8 @@ static int glm_pack_generate(const Options& o) {
     // it does continue (slot_load) - chats, and an agent's side requests, that interleave no longer re-read each
     // other's prompts.  SAGUARO_GLM_SLOTS=<n> files (default 4, 0 off), for conversations of SAGUARO_GLM_SLOT_MIN tokens
     // or more (1024), in SAGUARO_GLM_SLOT_DIR (default <pack>/slots, emptied at start), the folder's real use at most
-    // SAGUARO_GLM_SLOT_GB (16; auto: the disk decides) held under the disk's 16 GB floor, room made before each write
+    // SAGUARO_GLM_SLOT_GB (auto by default: the disk decides - the folder's use plus the free space less the 16 GB
+    // floor; a number still caps, 0 is off) held under the disk's 16 GB floor, room made before each write
     // (session_cap.hpp).  A conversation with pictures is set aside too: its slot keeps img_hash() of
     // them and is taken back only by a prompt with the same pictures at the same places.  Or the slots
     // live in RAM and nothing reaches the disk: SAGUARO_GLM_SLOT_RAM_GB (0, off) caps their bytes there - the states
@@ -1432,7 +1433,7 @@ static int glm_pack_generate(const Options& o) {
     const auto env_num = [](const char* k, double d) { const char* v = getenv(k); return v ? std::atof(v) : d; };
     int slot_max = model.fast() && getenv("SAGUARO_GLM_NO_REUSE") == nullptr ? (int) env_num("SAGUARO_GLM_SLOTS", 4) : 0;
     const size_t slot_min = (size_t) std::max(1.0, env_num("SAGUARO_GLM_SLOT_MIN", 1024));
-    const uint64_t slot_budget = maya::session_cap::cap_setting(getenv("SAGUARO_GLM_SLOT_GB"), 16);
+    const uint64_t slot_budget = maya::session_cap::cap_setting(getenv("SAGUARO_GLM_SLOT_GB"), 0);   // (auto: the disk decides)
     maya::session_cap::Folder slot_folder;   // (the disk slots' folder and its cap: set with slot_dir below)
     maya::session_cap::Rate slot_rate;       // (bytes a token of the last slot: the room made before the next one)
     // slots in RAM: the conversation's state is parked in a host buffer instead of a file.  The cap moves to RAM too

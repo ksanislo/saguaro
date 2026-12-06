@@ -770,7 +770,8 @@ struct Held {
 // point of it its ring rows still reach) further than the caches do reads it back instead of reading those tokens
 // again - between chats, across model swaps and restarts.  A conversation: conv-<hash>.bin (Model::state_save) and
 // .meta (this model's identity, the tokens), written under temporary names first; a newer save of a conversation
-// removes its older, shorter ones.  The folder's real use is kept under HY4_SLOT_GB (64; auto: the disk decides) and
+// removes its older, shorter ones.  The folder's real use is kept under HY4_SLOT_GB (auto by default: the disk
+// decides - the folder's use plus the free space less the 16 GB floor; a number still caps, 0 is off) and
 // the disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp); older than
 // HY4_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not saved.
 // KV streaming, KV spill and a loaded drafter save too (H5): the file holds the rows by position and the drafter's
@@ -823,7 +824,7 @@ struct SlotStore {
         ident = id;
         dir = d;
         if (const char* v = std::getenv("HY4_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
-        cap = maya::session_cap::cap_setting(std::getenv("HY4_SLOT_GB"), 64);   // (GiB, auto: the disk decides, 0: none)
+        cap = maya::session_cap::cap_setting(std::getenv("HY4_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
         const double days = std::getenv("HY4_SLOT_DAYS") ? std::atof(std::getenv("HY4_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);

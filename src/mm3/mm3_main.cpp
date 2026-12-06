@@ -442,8 +442,9 @@ struct Lookup {
 // written under temporary names first; a newer save of a conversation removes its older, shorter ones.  The
 // streamed and the resident layout write the same bytes, so a conversation saved by --kv-streaming continues after a
 // start that runs it in VRAM (and under --parallel, where every conversation has its own cache, saved and read back
-// into the sequence that takes it).  The folder's real use is kept under SAGUARO_MM3_SLOT_GB (64; auto: the disk
-// decides) and the disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp);
+// into the sequence that takes it).  The folder's real use is kept under SAGUARO_MM3_SLOT_GB (auto by default: the
+// disk decides - the folder's use plus the free space less the 16 GB floor; a number still caps, 0 is off) and the
+// disk's 16 GB floor, room made before each save, least recently used first out (session_cap.hpp);
 // older than SAGUARO_MM3_SLOT_DAYS (7) days: removed at start.  Conversations with pictures are not
 // saved.
 struct SlotStore {
@@ -510,7 +511,7 @@ struct SlotStore {
         fmt = mm3::MetaFmt(id);
         dir = d;
         if (const char* v = ::mm3::env("MM3_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
-        cap = maya::session_cap::cap_setting(::mm3::env("MM3_SLOT_GB"), 64);   // (GiB, auto: the disk decides, 0: none)
+        cap = maya::session_cap::cap_setting(::mm3::env("MM3_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
         const double days = ::mm3::env("MM3_SLOT_DAYS") ? std::atof(::mm3::env("MM3_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);
