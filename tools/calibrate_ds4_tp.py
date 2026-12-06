@@ -5,7 +5,9 @@ serves, and the setup only guesses them:
   --tp           how many GPUs of one kind split each layer (tensor parallel; the groups are runs of that many equal
                  GPUs, the rest alone - or, the number of GPUs, one group of all of them).  More members decode faster
                  (9 GPUs, 2.9 bits: --tp 2 103 tok/s, 4 139, 8 151) but read a long prompt slower (37K tokens: 908,
-                 760, 607 tok/s - fewer pipeline stages for its chunks); the setup writes --tp 2.
+                 760, 607 tok/s - fewer pipeline stages for its chunks); the setup writes --tp 2.  ERNIE-5.5's config
+                 is the exception: the engine's preflight forces --tp 1 (one GPU a layer), so its sweep is the
+                 config's own --tp alone (measure()).
   --cpu-threads  the CPU lane's threads: the experts VRAM does not hold are computed there, from RAM, and past the
                  memory's bandwidth more threads only wait.
 Both are fixed when the engine starts, so every setting tried is an engine start of its own (minutes: the experts are
@@ -34,6 +36,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))
 import calibrate_glm as CAL  # noqa: E402  the prompts, the measuring session, the engine's start and stop
+import maya_quants as MQ     # noqa: E402  ERNIE-5.5's installer record (ernie_key): the engine forces its --tp to 1
 
 MIN_GAIN = 0.05                          # a setting must beat the config's own by this much (separate starts: noisier)
 CONFIRM_BELOW = 0.15                     # ... and one that wins by less than this is started again beside it
@@ -243,10 +246,20 @@ def measure(cfg: dict, vram: list[float], short, long_ids, start_engine, say=pri
     args0 = list(cfg.get("args") or [])
     own_tp = int(arg(args0, "--tp") or 2)   # (the engine's default)
     own_threads = arg(args0, "--cpu-threads")
-    tps = tp_candidates(vram)
-    if own_tp not in tps:
-        tps = [own_tp] + tps
-    tps = [own_tp] + [t for t in tps if t != own_tp]   # (the config's own first: the baseline)
+    if MQ.ernie_key(cfg):
+        # (ERNIE-5.5: the engine's preflight turns every --tp down to 1 - one GPU a layer (ernie_supported,
+        #  ds4_model.cu; docs/ERNIE55.md: tensor parallel is off for this model) - so another --tp is a start of
+        #  the model that measures the config's own setting again: minutes of load for a reading of it.  The
+        #  sweep is the config's own --tp alone; the CPU threads are still measured (ernie_supported forces
+        #  --threads off, not the CPU lane's count).)
+        tps = [own_tp]
+        say(f"  ERNIE-5.5: the engine forces --tp 1 at its preflight (one GPU a layer): the tensor parallel "
+            f"sweep is this config's own --tp {own_tp} alone")
+    else:
+        tps = tp_candidates(vram)
+        if own_tp not in tps:
+            tps = [own_tp] + tps
+        tps = [own_tp] + [t for t in tps if t != own_tp]   # (the config's own first: the baseline)
     with_ = lambda tp, w: apply(args0, {"--tp": tp, "--cpu-threads": w})   # noqa: E731
     failed: dict[str, str] = {}
 
