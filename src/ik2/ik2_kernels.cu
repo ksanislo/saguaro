@@ -7793,6 +7793,7 @@ static void need_class(int cls, const char* what) {
 }
 #ifdef MAYA_USE_HIP
 #include "ik2_rdna.inc"   // (AMD: the matrix-core kernels)
+#include "ik2_rdna_iq.inc"   // (AMD: a token's and a window's IQ1_S / IQ2_XXS experts, the generic rows to the bit)
 #endif
 
 void rms(const float* x, const float* w, int rows, int D, float eps, float* y, cudaStream_t s) {
@@ -8707,6 +8708,9 @@ void launch_experts_down(const uint8_t* const* blob, int S, int ty_down, size_t 
 #if !defined(MAYA_USE_HIP)
     if (launch_iq_down(blob, S, ty_down, off_down, h, C, F, y, s)) return;
 #endif
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for IQ1_S / IQ2_XXS rows, the generic rows to the bit)
+    if (rq_down(blob, nullptr, nullptr, S, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
     if (sf_any(ty_down)) experts_down_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
         blob, ty_down, off_down, h, C, F, mv_row_bytes(ty_down, F), y, cls, want); else experts_down_kernel<WARPS, ROWS><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(
@@ -8842,6 +8846,11 @@ void launch_experts_gate_up_swiglu(const uint8_t* const* blob, const int* tok, i
                                    int h_ld = 0, const int* cls = nullptr, int want = 0) {
 #if !defined(MAYA_USE_HIP)
     if (launch_iq_gu(blob, tok, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, orow, h_ld > 0 ? h_ld : F, s))
+        return;
+#endif
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for IQ1_S / IQ2_XXS rows, the generic rows to the bit)
+    if (rq_gu(blob, nullptr, tok, nullptr, orow, S, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h,
+              h_ld > 0 ? h_ld : F, s))
         return;
 #endif
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) S);
@@ -9821,6 +9830,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
                                 int ty_gate, int ty_up, size_t eb0, const float* x, int C, int F, const float* sg,
                                 const float* su, float gcap, float ucap, uint16_t* h, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for a window's IQ1_S / IQ2_XXS groups, the generic rows to the bit)
+    if (rq_gu(blob, n, tok, row, nullptr, G, ty_gate, ty_up, eb0, x, C, F, sg, su, gcap, ucap, h, F, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((F + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     if (sf_any(ty_gate)) experts_gate_up_swiglu_mem_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(C) * 4, s>>>(
@@ -9833,6 +9845,9 @@ void experts_gate_up_swiglu_mem(const uint8_t* const* blob, const int* n, const 
 void experts_down_mem(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
                       const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
     if (G <= 0) return;
+#ifdef MAYA_USE_HIP   // (AMD: ik2_rdna_iq.inc's kernels for a window's IQ1_S / IQ2_XXS groups, the generic rows to the bit)
+    if (rq_down(blob, n, row, G, ty_down, off_down, h, C, F, y, s)) return;
+#endif
     constexpr int WARPS = 4, ROWS = 2;
     const dim3 g((unsigned) ((C + WARPS * ROWS - 1) / (WARPS * ROWS)), (unsigned) G);
     if (sf_any(ty_down)) experts_down_mem_kernel<WARPS, ROWS, true><<<g, WARPS * 32, xp_floats(F) * 4, s>>>(blob, n, row, ty_down, off_down, h, C,
