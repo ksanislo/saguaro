@@ -1224,7 +1224,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     //  to the server first (include/maya/program/exit_save.hpp), which waits that long instead of its fixed 50 s)
     auto exit_save_snaps = [&]() {
         if (rdir.empty() || (snaps.empty() && (bgw == nullptr || bgw->held_bytes() == 0))) return;
-        std::vector<std::shared_ptr<ling::Model::KdaSnapshot>> todo;
+        std::vector<std::shared_ptr<const ling::Model::KdaSnapshot>> todo;
         uint64_t est = bgw != nullptr ? bgw->held_bytes() : 0;   // (bl14: the writes still queued go first)
         for (size_t i = 0; i < snaps.size(); ++i) {
             const auto& sp = snaps[i];
