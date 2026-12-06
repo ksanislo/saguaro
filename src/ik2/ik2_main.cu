@@ -15540,6 +15540,53 @@ int main(int argc, char** argv) {
                 g_wd_busy = !act.empty();
                 std::fflush(stdout);
             }
+            // (bl15: the engine ends - the slots' conversations go to the folder, as the solo path's do: every free
+            //  slot with at least SAGUARO_IK2_SLOT_MIN tokens, and the busy ones - the requests QUIT ended mid-flight -
+            //  up to the last position a snapshot of SAGUARO_IK2_SLOT_MIN tokens or more marks (past such a position
+            //  the slot holds rows no snapshot backs; nothing consistent is saved there and the slot is said so).
+            //  The server gives the engine SAGUARO_ENGINE_QUIT_S (50 s) to end: saving stops past 40 s and says so)
+            if (slot_on) {
+                const double tq = now();
+                int saved = 0, skipped = 0;
+                bool over = false;
+                for (int s = 0; s < g_par; ++s) {
+                    SlotH& S = sh[s];
+                    if (S.hist.size() < slot_min) continue;
+                    if (now() - tq > 40.0) {
+                        over = true;
+                        break;
+                    }
+                    bind_slot(M, s);
+                    if (S.busy) {
+                        int best = -1;
+                        for (int i = 0; i < (int) snaps.size(); ++i)
+                            if (snaps[i].slot == s && snaps[i].pos >= 0 && snaps[i].pos <= (int) S.hist.size() &&
+                                (best < 0 || snaps[i].pos > snaps[best].pos))
+                                best = i;
+                        if (best < 0 || snaps[best].pos < (int) slot_min) {
+                            say("slot " + std::to_string(s) + " was busy when the engine ended and no snapshot of " +
+                                std::to_string(slot_min) + " tokens or more marks what it holds: not saved");
+                            ++skipped;
+                            continue;
+                        }
+                        if (!slot_to_conv(s, snaps[best].pos)) {
+                            say("slot " + std::to_string(s) + "'s conversation could not be saved to the folder");
+                            ++skipped;
+                            continue;
+                        }
+                    } else if (!slot_to_conv(s, -1)) {
+                        say("a conversation of " + std::to_string(S.hist.size()) + " tokens in slot " +
+                            std::to_string(s) + " could not be saved to the folder");
+                        ++skipped;
+                        continue;
+                    }
+                    ++saved;
+                }
+                folder_trim();
+                say(std::to_string(saved) + " conversation(s) saved" +
+                    (skipped ? ", " + std::to_string(skipped) + " not saved" : "") +
+                    (over ? " - saving stopped past 40 s, the rest are not saved" : ""));
+            }
             g_offs.lane.reset();
             std::fflush(stdout);
             std::_Exit(0);   // (QUIT: out at once - the OS frees the pinned runs and the driver's state; a full teardown took >30 s)
