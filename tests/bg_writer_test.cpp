@@ -308,6 +308,31 @@ int main() {
         assert(runs.load() == 3);
     }
 
+    // 12. wait()'s urge is not lost: a job queued under a 5 s delay is written NOW, so wait() returns well
+    //     under the delay (regression for the missing notify: a writer parked in cv_.wait_until holds the
+    //     ORIGINAL due, so urge_locked's p.due rewrite alone never starts the write - without the notify in
+    //     wait() this blocks for delay_s + write time).  The sleep lets the writer park on the 5 s due first:
+    //     without it the writer may still wake from submit's notify only after wait() rewrote the due, which
+    //     hides the bug in a race the test would not reliably catch.
+    {
+        BgWriter::Options o;
+        o.delay_s = 5.0;
+        BgWriter w(std::move(o));
+        std::atomic<int> runs{0};
+        assert(w.submit(make_job(14, 2, [&](const std::atomic<bool>&) {
+                            ++runs;
+                            return true;
+                        })));
+        assert(w.state(14) == State::queued);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));   // the writer is parked on the 5 s due
+        const auto t0 = std::chrono::steady_clock::now();
+        w.wait(14);
+        const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        assert(runs.load() == 1);
+        assert(s < 2.0);   // urged: the write started now, not at the 5 s due
+        assert(w.state(14) == State::yes);
+    }
+
     std::printf("bg_writer_test: OK\n");
     return 0;
 }

@@ -231,6 +231,11 @@ public:
     void wait(uint64_t key) {
         std::unique_lock<std::mutex> lk(mu_);
         urge_locked([&](const Pending& p) { return p.job.key == key; });
+        // the writer may be parked in cv_.wait_until with the ORIGINAL due captured - rewriting p.due does
+        // not wake it, so the urge is lost and the write still waits out the delay (the common path: an idle
+        // writer).  Notify it now, like every other mutator does (QFN's expedite ends with notify_all,
+        // session_dir.cpp:302); notifying under the lock is fine - cv_.wait below releases it.
+        cv_.notify_all();
         cv_.wait(lk, [&] {
             if (writing_ && writing_key_ == key) return false;
             for (const Pending& p : jobs_)
