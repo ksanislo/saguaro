@@ -87,7 +87,9 @@ class EveryEngine(unittest.TestCase):
             text = (root / src).read_text(encoding="utf-8")
             self.assertIn('#include "maya/program/exit_save.hpp"', text, src)
             self.assertIn("maya::exit_save::Exit ex(", text, src)
-            self.assertTrue("exit_save::Timed" in text or "exit_save::rate().note(" in text, src)
+            # (Inkling's writes live in its kept-conversations table since bl12: src/ik2/ik2_convs.hpp)
+            writes = text + ((root / "src/ik2/ik2_convs.hpp").read_text(encoding="utf-8") if "ik2" in src else "")
+            self.assertTrue("exit_save::Timed" in writes or "exit_save::rate().note(" in writes, src)
 
 
 if __name__ == "__main__":
