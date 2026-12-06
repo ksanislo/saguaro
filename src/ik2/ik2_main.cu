@@ -15270,7 +15270,7 @@ int main(int argc, char** argv) {
                         if (i != s) others.push_back(&sh[i].hist);
                     if (slot_on && S.hist.size() >= slot_min &&
                         maya::program::slot_persist_wanted(!S.hist.empty(), L == S.hist.size(), S.hist, r.ids, others)) {
-                        if (slot_to_conv(s))
+                        if (slot_to_conv(s, -1))
                             say("a conversation of " + std::to_string(S.hist.size()) +
                                 " tokens saved to the folder before its slot was overwritten");
                         else
