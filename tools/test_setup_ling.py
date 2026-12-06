@@ -10,6 +10,7 @@ serve/model_pull.py catalog rows for Ling yet (that file diverged; the page's do
 from __future__ import annotations
 
 import contextlib
+import io
 import hashlib
 import json
 import sys
@@ -522,6 +523,24 @@ class Steps(unittest.TestCase):
         self.assertNotIn("restore_dir", inst)
         self.assertEqual(Q.config_label(c1), "Ling-3.2-air · Maya-S")
         self.assertEqual(Q.model_defaults(c1), (c1["sampling"], c1["reasoning_effort"]))
+
+    def test_the_ram_answer_is_the_cap(self):
+        """shared-mode-134 S1: a 64 GB PC, one 24 GB card, a 60 GiB model - a 16 GB answer caps the RAM tier at
+        14 GiB (--ram-cap-gib), over a cap the config before wrote; a model the cards hold is not asked."""
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 24.0, "cc": 86}]}
+        with contextlib.redirect_stdout(io.StringIO()):
+            rb = maya.ling_ram_question(args(ram_budget_gib=16, yes=True), pc, 64.0, [24.0], 60.0, {})
+            self.assertEqual(maya.ling_ram_question(args(yes=True), pc, 64.0, [24.0], 20.0, {}), (None, None, None))
+        self.assertEqual(rb[0], 14.0)
+        self.assertEqual(rb[1]["recipe"]["flag"], "--ram-cap-gib")
+        _, c1 = self.write(args())
+        c1["args"] += ["--ram-cap-gib", "30"]
+        (self.root / "repo" / "saguaro-ling-3.2-air-maya-s.json").write_text(json.dumps(c1), encoding="utf-8")
+        _, c2 = self.write(args(ling_rb=rb))
+        ar = c2["args"]
+        self.assertEqual(ar.count("--ram-cap-gib"), 1)
+        self.assertEqual(ar[ar.index("--ram-cap-gib") + 1], "14")
+        self.assertEqual(c2["installer"]["ram_budget_gib"], 16)
 
     def test_a_setup_again_keeps_the_users_choices(self):
         _, c1 = self.write(args(port=8099))

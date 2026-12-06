@@ -5839,6 +5839,59 @@ int split_unpin_plan(Model& M, const std::vector<double>& value) {
     return n;
 #endif
 }
+// SAGUARO_IK2_RAM_GB (GiB, shared-mode-134): the most RAM the experts no GPU holds may take. The coldest past it are
+// kept out of RAM as split_unpin_plan's are (nopin), never pinned later (g_ram_out), and copied in from the files' mapping
+// when picked - the page cache, which the system takes back first. The cache path runs (the GPU cannot fetch file pages).
+size_t g_ram_cap_b = 0, g_ram_held_b = 0;   // (0: no cap; the experts' bytes in RAM under it, hot swaps' copies too)
+std::vector<char> g_ram_out;
+int ram_cap_plan(Model& M, const std::vector<double>& value) {
+    const char* v = getenv("SAGUARO_IK2_RAM_GB");
+    if (!v || !*v) return 0;
+#if defined(_WIN32) || defined(MAYA_USE_HIP)
+    (void) M, (void) value;
+    std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB is for NVIDIA on Linux for now - ignored\n");
+    return 0;
+#else
+    if (g_pool) die("SAGUARO_IK2_RAM_GB with the CPU lane (SAGUARO_IK2_CPU=1): the lane reads every expert from RAM");
+    const Config& c = M.c;
+    const int E = c.E, nE = c.n_layer * E;
+    const size_t cap = (size_t) (std::max(0.0, std::atof(v)) * 1073741824.0);
+    size_t all = 0;
+    std::vector<int> cand;
+    for (int i = 0; i < nE; ++i)
+        if (!M.L[(size_t) i / E].nopin[(size_t) (i % E)]) all += M.L[(size_t) i / E].slot_bytes, cand.push_back(i);
+    g_ram_cap_b = std::max<size_t>(cap, 1);
+    g_ram_held_b = std::min(all, cap);
+    if (all <= cap) {
+        std::printf("RAM cap %.1f GiB (SAGUARO_IK2_RAM_GB): the experts no GPU holds (%.1f GiB) fit under it\n",
+                    cap / 1073741824.0, all / 1073741824.0);
+        return 0;
+    }
+    auto val = [&](int i) { return value.empty() ? 1.0 : value[(size_t) i] + 1.0; };
+    if (g_tier_rank.size() == (size_t) nE)   // (the hottest kept: the tier's order, else picks a byte)
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) { return g_tier_rank[a] < g_tier_rank[b]; });
+    else
+        std::stable_sort(cand.begin(), cand.end(), [&](int a, int b) {
+            return val(a) / (double) M.L[a / E].slot_bytes > val(b) / (double) M.L[b / E].slot_bytes;
+        });
+    g_ram_out.assign((size_t) nE, 0);
+    size_t kept = 0, out = 0;
+    int n = 0;
+    for (int i : cand) {
+        Layer& Ly = M.L[(size_t) i / E];
+        if (kept + Ly.slot_bytes <= cap) {
+            kept += Ly.slot_bytes;
+            continue;
+        }
+        Ly.nopin[(size_t) (i % E)] = 1, g_ram_out[(size_t) i] = 1, out += Ly.slot_bytes, ++n;
+    }
+    g_ram_held_b = kept;
+    std::printf("RAM cap %.1f GiB (SAGUARO_IK2_RAM_GB): %d experts (%.1f GiB) read from the files when picked, %.1f GiB "
+                "of them in RAM - the cache path\n", cap / 1073741824.0, n, out / 1073741824.0, kept / 1073741824.0);
+    std::fflush(stdout);
+    return n;
+#endif
+}
 bool two_setup_one(Model& M, ExpertCache& EC, const std::vector<int>& cand, const std::vector<double>& value, int p,
                    int cls0, bool whole_gib, double& v_got, size_t reserve) {
     const Config& c = M.c;
@@ -10869,6 +10922,8 @@ void hot_round(const Model& M, bool heat) {
     long long tot = 0;
     const long long av = hot_mem_avail(&tot);
     g_hot.ram_left = av > 0 && tot > 0 ? std::max(0LL, av - tot / 10) : 0;
+    if (g_ram_cap_b)   // (SAGUARO_IK2_RAM_GB: the swaps' new copies within the cap too)
+        g_hot.ram_left = std::min(g_hot.ram_left, (long long) g_ram_cap_b - (long long) std::min(g_ram_held_b, g_ram_cap_b));
     std::vector<std::tuple<float, int, int>> pl;
     std::vector<int> ram, res;
     auto deal = [&](const std::vector<float>& S) {   // (a group's swaps: its most picked in RAM for its least picked in VRAM)
@@ -11005,6 +11060,7 @@ bool hot_pin_copy(Model& M, int key, const uint8_t* slot) {
     if (Ly.hotpin.empty()) Ly.hotpin.assign((size_t) c.E, 0);
     Ly.hotpin[(size_t) e] = 1;
     g_hot.ram_left -= (long long) (b > a ? b - a : 0);
+    g_ram_held_b += b > a ? b - a : 0;
     ++g_hot.n_host;
     return true;
 #endif
@@ -11081,6 +11137,7 @@ void split_pin_rest(Model& M, ExpertCache& EC) {
         const Layer& Ly = M.L[(size_t) i / E];
         if (Ly.nopin.empty() || !Ly.nopin[(size_t) (i % E)] || EC.loc[(size_t) i] >= 0) continue;
         if (g_two.on && !g_held.empty() && g_held[(size_t) i]) continue;
+        if (!g_ram_out.empty() && g_ram_out[(size_t) i]) continue;   // (SAGUARO_IK2_RAM_GB's: stay in the files)
         rest.push_back(i), need += Ly.slot_bytes;
     }
     if (rest.empty()) return;
@@ -11141,6 +11198,7 @@ size_t hot_do(Model& M, size_t n) {
                     continue;
                 }
                 g_hot.ram_left -= (long long) pb;
+                g_ram_held_b += pb;
             }
             dst = (uint8_t*) pt[(size_t) cd];
             CU(cudaSetDevice(T.dev));
@@ -13633,6 +13691,7 @@ int main(int argc, char** argv) {
             // (the split's share out of RAM where it does not fit - only where the split has yet to be set up:
             //  #1381's early one marked its own experts above and two_setup will not run a second time)
             g_split_unpin = two_early_done ? 0 : split_unpin_plan(M, off_value);
+            const int ram_capped = ram_cap_plan(M, off_value);
 #ifndef _WIN32
             {   // (the RAM for them checked first: a PC short of it told so in one line, not ended by the system)
                 size_t need = 0;
@@ -13847,7 +13906,7 @@ int main(int argc, char** argv) {
             for (auto& t : th) t.join();
             if (fails) die("the offload path: the experts the tier does not hold are not mapped for the GPU (SAGUARO_IK2_OFF=0 "
                            "runs the cache path)");
-            const bool part = left_b.load() > 0;   // (some of them in plain RAM: the cache path, below)
+            const bool part = left_b.load() > 0 || ram_capped > 0;   // (some in plain RAM or the files: the cache path)
             double anon = 0;
 #ifdef _WIN32
             {   // (the process's private commit - what it takes of the RAM and the page file)
@@ -13878,7 +13937,7 @@ int main(int argc, char** argv) {
                 const char* room_e = getenv("SAGUARO_IK2_PIN_ROOM_MB");
                 const size_t room = (size_t) (std::max(0.0, room_e && *room_e ? std::atof(room_e) : 1024.0) * 1048576.0);
                 size_t freed = 0, kept = 0;
-                while (freed < room && !pin.runs.empty()) {
+                while (left_b.load() > 0 && freed < room && !pin.runs.empty()) {   // (a cap alone refused nothing)
                     cudaHostUnregister(pin.runs.back().first);
                     freed += pin.runs.back().second;
                     pin.runs.pop_back();
@@ -13886,8 +13945,10 @@ int main(int argc, char** argv) {
                 for (const auto& r : pin.runs) kept += r.second;
                 for (const auto& P : EC.pools)   // (the cache path's least: a layer's every expert in its pool at once)
                     if (P.n_active < std::min(c.E, P.n_layers * c.E))
-                        die("the offload path: the system would not lock the experts in RAM for the GPU, and the VRAM "
-                            "tier is too small for the cache path instead (more free RAM, or a smaller --max-context)");
+                        die(ram_capped ? "SAGUARO_IK2_RAM_GB: the VRAM tier is too small for the cache path the cap needs "
+                                         "(a larger cap, or a smaller --max-context)"
+                                       : "the offload path: the system would not lock the experts in RAM for the GPU, and the VRAM "
+                                         "tier is too small for the cache path instead (more free RAM, or a smaller --max-context)");
                 for (auto* v : {&g_offs.stage, &g_offs.wstage}) {   // (the offload path's staging: not used now)
                     for (auto& st : *v) cudaFree(st.data), cudaFree(st.tag), cudaFree(st.used), cudaFree(st.hand);
                     v->clear();
@@ -13900,10 +13961,11 @@ int main(int argc, char** argv) {
                 g_offs.keep = false;
                 g_off_draft = false;
                 off_cache = true;
-                std::printf("NOTE saguaro ik2: the system would not lock all the experts the VRAM tier does not hold for the "
-                            "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
-                            "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
-                            (pinned.load() + left_b.load()) / 1073741824.0);
+                if (left_b.load() > 0)
+                    std::printf("NOTE saguaro ik2: the system would not lock all the experts the VRAM tier does not hold for the "
+                                "GPU: %.1f of their %.1f GiB pinned, the rest in plain RAM - the cache path copies them in "
+                                "(slower than the offload path; more free RAM pins more)\n", kept / 1073741824.0,
+                                (pinned.load() + left_b.load()) / 1073741824.0);
                 std::printf("experts: %.1f GiB in RAM, read in %.1f s; the engine's RAM %.1f GiB in all\n",
                             (pinned.load() + left_b.load()) / 1073741824.0, now() - tp0, anon);
             } else {

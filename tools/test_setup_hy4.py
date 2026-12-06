@@ -533,5 +533,35 @@ class HotSeed(unittest.TestCase):
         for size in ("XS", "S", "M", "L"):                     # (shipped)
             self.assertTrue((ROOT / "data" / "hy4-hot-seed" / f"hy4-expert-hot-Hy4-Flash-Maya-{size}.bin").is_file())
 
+
+class PascalCard(unittest.TestCase):
+    """bl26: a Tesla P40 (cc 61) PC asked for Hy4-Flash is told the engine has no Pascal kernels (tensor-core only -
+    its WMMA kernels trap on Pascal, hy4_fit.MIN_CC 70) and what the card runs instead, not "too old"; the refusal
+    carries the same alternatives line in its hint."""
+
+    ALTS = ("GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, Qwen3.8-Flash-Next (saguaro-qfn), "
+            "Qwen4 (saguaro-qfn), Inkling 2 Mini, Ling-3.2-air")
+
+    def test_p40(self):
+        p40 = {"index": 0, "name": "Tesla P40", "arch": "61", "vram_gb": 24.0, "driver": "580.0"}
+        said, failed = [], []
+
+        def fail(msg, hint=None, **kw):
+            failed.append((msg, hint))
+            raise SystemExit(1)
+
+        with patch.object(maya, "fail", fail), patch.object(maya, "step", lambda *a: None), \
+                patch.object(maya, "say", said.append), patch.object(maya, "warn", lambda *a: None), \
+                patch.object(maya.S, "gpus", return_value=[p40]), patch.object(maya.S, "is_wsl", return_value=False):
+            with self.assertRaises(SystemExit):
+                maya.check_pc(args(model="hy4-flash-maya-s"), "hy4")
+        text = "\n".join(map(str, said))
+        self.assertIn("GPU 0 (Tesla P40, 24 GB) - not supported for Hy4-Flash: its engine has no Pascal kernels "
+                      f"(tensor-core only); on this card: {self.ALTS}", text)
+        self.assertNotIn("too old", text)
+        self.assertEqual([m for m, _ in failed], ["none of the GPUs can run this model"])
+        self.assertIn(f"; on this card: {self.ALTS}", failed[0][1])
+
+
 if __name__ == "__main__":
     unittest.main()

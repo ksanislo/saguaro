@@ -745,6 +745,7 @@ struct Glm5Model::FastState {
                                 // kRLoad (a LOOKAHEAD read, maybe still in flight: rload says; rtab once it landed)
     };
     std::vector<RamClass> rc;
+    std::vector<int> gb_full;    // SAGUARO_GLM_GIVE_BACK: each class's slots at the load (a grow-back's ceiling); empty: off
     std::vector<int> layer_rc;   // layer -> RAM class
     std::vector<int> ram_of;     // key -> slot in its class, -1
     // SAGUARO_GLM_TIER_DIAG=1 (debug): how each expert last left the tiers (0 never held, 1 dropped from VRAM, 2 evicted

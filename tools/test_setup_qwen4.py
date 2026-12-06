@@ -595,6 +595,27 @@ class Setup(unittest.TestCase):
         for k, v in {**maya.QF.SPLIT_ENV, **maya.QF.PASCAL_ENV}.items():
             self.assertEqual(env.get(k), v, k)
 
+    def test_the_ram_answer_is_the_tier(self):
+        """shared-mode-134 S1: a RAM answer under all of it pins the experts outside VRAM in a --resident-budget-gib
+        tier (its menu kept for the web page); none written when not asked."""
+        menu = {"recipe": {"kind": "arg", "flag": "--resident-budget-gib", "held": 4.0, "top": None}}
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, qwen4_rb=(8, menu, 12.0))
+        a = cfg["args"]
+        self.assertEqual(a[a.index("--resident-budget-gib") + 1], "8")
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 12.0)
+        self.assertEqual(cfg["installer"]["ram_budget_menu"], menu)
+        _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1)
+        self.assertNotIn("--resident-budget-gib", cfg["args"])
+        self.assertNotIn("ram_budget_menu", cfg["installer"])
+
+    def test_the_ram_question_skips_a_small_spill(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(maya.qfn_ram_question(args(yes=True), 32.0, 5.0, None, "Qwen4", {}), (None, None, None))
+            tier, menu, budget = maya.qfn_ram_question(args(yes=True), 32.0, 20.0, None, "Qwen4", {})
+        self.assertEqual(budget, 12.0)                                  # (the largest step under 40% of 32 GB)
+        self.assertEqual(tier, 8)
+        self.assertIsNone(menu["recipe"]["top"])                       # (all of it: the page cache, no flag)
+
     def test_parallel_default_from_ram(self):
         """issue #2: a 2x T4 split with 252 GB of RAM and no --parallel got one answer at a time; now 8."""
         with mock.patch.object(maya, "mem_gb", return_value=(252.0, 240.0)):
