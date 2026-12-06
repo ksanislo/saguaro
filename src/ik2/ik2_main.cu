@@ -42,6 +42,7 @@
 #endif
 #include "maya/kernels/cpu/pool.hpp"
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/slot_persist.hpp"   // (bl15: which slot's conversation is saved before its slot is overwritten)
 // the commit and the release this binary was built from (cmake/build_id.cmake, at every build): --drafting auto's key
 #if __has_include("maya_build_id.h")
 #include "maya_build_id.h"
@@ -15150,7 +15151,7 @@ int main(int argc, char** argv) {
             //  buffer, the sliding layers' rings are the slot's own), so the slot's device state is only read,
             //  never written.  false: nothing saved (no snapshot marks `upto`, or the write failed) - the caller
             //  says so; the SAGUARO_IK2_SLOT_MIN gate stands over the whole conversation at the call sites)
-            [[maybe_unused]] auto slot_to_conv = [&](int s, int upto) -> bool {
+            auto slot_to_conv = [&](int s, int upto) -> bool {
                 bind_slot(M, s);
                 SlotH& S = sh[s];
                 const int n = upto < 0 ? (int) S.hist.size() : upto;
@@ -15256,6 +15257,26 @@ int main(int argc, char** argv) {
                         if (snaps[i].slot == s && snaps[i].pos >= 0 && snaps[i].pos <= (int) L &&
                             snaps[i].pos < (int) r.ids.size() && (best < 0 || snaps[i].pos > snaps[best].pos))
                             best = i;
+                    // (bl15: before the slot is overwritten - the rollback below the held end or the reset - the
+                    //  held conversation goes to the folder when the rule says it is worth it (SAGUARO_IK2_SLOT_MIN
+                    //  and up) and nothing else holds it: from_this_slot is the request's prompt starting with the
+                    //  whole held conversation (the same prompt re-sent with its last logits gone - it re-reads the
+                    //  tail the rollback drops, so nothing is lost), and another slot's history continuing the held
+                    //  one means the conversation lives on there.  A STOP / PAUSE saves nothing: only the overwrite
+                    //  and QUIT do)
+                    std::vector<const std::vector<int>*> others;
+                    others.reserve((size_t) g_par > 1 ? (size_t) g_par - 1 : 0);
+                    for (int i = 0; i < g_par; ++i)
+                        if (i != s) others.push_back(&sh[i].hist);
+                    if (slot_on && S.hist.size() >= slot_min &&
+                        maya::program::slot_persist_wanted(!S.hist.empty(), L == S.hist.size(), S.hist, r.ids, others)) {
+                        if (slot_to_conv(s))
+                            say("a conversation of " + std::to_string(S.hist.size()) +
+                                " tokens saved to the folder before its slot was overwritten");
+                        else
+                            say("a conversation of " + std::to_string(S.hist.size()) +
+                                " tokens could not be saved to the folder before its slot was overwritten");
+                    }
                     if (L == S.hist.size() && L == r.ids.size() && !S.last.empty()) {
                         // (the same tokens again: the last logits answer)
                     } else if (best >= 0) {
