@@ -33,6 +33,7 @@
 
 #include <atomic>
 #include <limits>
+#include <new>
 #include <cublas_v2.h>
 #if defined(__linux__)
 #include <unistd.h>
@@ -12496,6 +12497,30 @@ std::string Model::state_id() const {
 }
 
 bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
+    return state_save(n, [&](const void* src, size_t bytes) {
+        if (std::fwrite(src, 1, bytes, f) != bytes) {
+            err = "the file";
+            return false;
+        }
+        return true;
+    }, err);
+}
+
+bool Model::state_save(int64_t n, std::vector<uint8_t>& out, std::string& err) {
+    return state_save(n, [&](const void* src, size_t bytes) {
+        try {
+            const uint8_t* b = (const uint8_t*) src;
+            out.insert(out.end(), b, b + bytes);
+        } catch (const std::bad_alloc&) {
+            out.clear();
+            err = "the RAM the capture needs";
+            return false;
+        }
+        return true;
+    }, err);
+}
+
+bool Model::state_save(int64_t n, const std::function<bool(const void*, size_t)>& write, std::string& err) {
     Impl& x = *m;
     // (n below x.end: the drafter's rejected drafts' rows stand in the caches past the conversation - end tracks
     //  the rows the last verification forward read, the conversation ends at its last real token - and the file
@@ -12523,10 +12548,7 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
     //  without ever having loaded the block's Layer)
     const int64_t fl = x.M.mtp ? (conv::kFlagMtp | (x.M.swa ? conv::kFlagMtpSwa : 0)) : 0;
     const int64_t hd[conv::kHeaderWords] = {n, lo, (int64_t) x.g.n_layer, fl, md};
-    if (std::fwrite(conv::kMagic, 1, 8, f) != 8 || std::fwrite(hd, sizeof hd, 1, f) != 1) {
-        err = "the file";
-        return false;
-    }
+    if (!write(conv::kMagic, 8) || !write(hd, sizeof hd)) return false;
     std::vector<uint8_t> buf(kStateChunk);
     auto put = [&](const void* src, size_t bytes) -> bool {
         for (size_t a = 0; a < bytes; a += kStateChunk) {
@@ -12536,20 +12558,14 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
                 err = "a copy from the GPU";
                 return false;
             }
-            if (std::fwrite(buf.data(), 1, c, f) != c) {
-                err = "the file";
-                return false;
-            }
+            if (!write(buf.data(), c)) return false;
         }
         return true;
     };
     auto put_host = [&](const void* src, size_t bytes) -> bool {   // (the pinned rows: the host's own memory)
         for (size_t a = 0; a < bytes; a += kStateChunk) {
             const size_t c = std::min(kStateChunk, bytes - a);
-            if (std::fwrite((const uint8_t*) src + a, 1, c, f) != c) {
-                err = "the file";
-                return false;
-            }
+            if (!write((const uint8_t*) src + a, c)) return false;
         }
         return true;
     };
@@ -12568,10 +12584,7 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
         std::memset(buf.data(), 0, std::min(kStateChunk, bytes));
         for (size_t a = 0; a < bytes; a += kStateChunk) {
             const size_t c = std::min(kStateChunk, bytes - a);
-            if (std::fwrite(buf.data(), 1, c, f) != c) {
-                err = "the file";
-                return false;
-            }
+            if (!write(buf.data(), c)) return false;
         }
         return true;
     };
@@ -12607,7 +12620,7 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
             if (src == conv::RowSrc::Ram) {
                 if (!put_host((const uint8_t*) l.hrows + (size_t) (p % l.hres) * rb, (size_t) k * rb)) return false;
             } else if (!x.sp_file.read(run.data(), (size_t) k * rb, x.sp_off(l.region, p)) ||
-                       std::fwrite(run.data(), 1, (size_t) k * rb, f) != (size_t) k * rb) {
+                       !write(run.data(), (size_t) k * rb)) {
                 err = "a read from the spill drive";
                 return false;
             }
@@ -12644,6 +12657,30 @@ bool Model::state_save(int64_t n, std::FILE* f, std::string& err) {
     }
     cudaSetDevice(x.G[(size_t) x.head_gpu].dev);
     return !x.hring || put_ring(x.hring, (size_t) x.g.n_embd * 4, x.ring);   // (the trunk's states the MTP block reads)
+}
+
+uint64_t Model::state_bytes(int64_t n) const {
+    const Impl& x = *m;
+    if (n <= 0 || n > x.end) return 0;
+    // (state_save's arithmetic summed instead of written: the magic and the header, every layer's blocks - the
+    //  sliding-window layers' ring rows [lo, n), every other layout n rows (the gathered stream's valid span and
+    //  its zero span, the MTP block's mark and its zero span, the plain rows - the mark cuts neither total) -
+    //  the pooled keys of the groups below n (or their zeros), the value | gate ring rows [lo, n) - then the
+    //  drafter's own block once, and the head ring)
+    const int64_t lo = std::min(n, conv::save_lo(x.ring_lo, x.end, x.ring));
+    const size_t rb = x.kv_rb(), D = (size_t) x.g.ix_dim, pb = x.pool_b();
+    const size_t pool_n = (size_t) (n / x.g.ix_kpool) * D * pb;
+    uint64_t b = 8 + sizeof(int64_t) * (size_t) conv::kHeaderWords;
+    auto add_layer = [&](const Layer& l) {
+        b += l.swa ? (uint64_t) (n - lo) * rb : (uint64_t) n * rb;
+        b += pool_n;
+        b += (uint64_t) (n - lo) * 2 * D * pb;
+    };
+    const std::vector<Layer>& Ls = x.tp > 1 ? x.TL[0] : x.L;
+    for (int il = 0; il < x.g.n_layer; ++il) add_layer(Ls[(size_t) il]);
+    if (x.M.mtp) add_layer(x.M);
+    if (x.hring) b += (uint64_t) (n - lo) * (size_t) x.g.n_embd * 4;
+    return b;
 }
 
 bool Model::state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file, const int* ids) {
