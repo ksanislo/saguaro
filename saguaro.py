@@ -12633,6 +12633,31 @@ def ik2_fit_user_flags(a, args: list, lay: dict, ctx: int) -> list:
     return said
 
 
+# Inkling 2 on NVIDIA (Linux): the RAM answer less what the process holds is SAGUARO_IK2_RAM_GB, the cap on the experts no
+# GPU holds - the rest read from the files when picked (the cache path)
+IK2_RAM_HELD_GIB = 2.0                             # (the process beside the experts; the card proof sizes it)
+IK2_RAM_TIER_FLOOR_GIB = 8.0
+
+
+def ik2_ram_question(a, pc: dict, lay: dict, ex: float, ram: float, old: dict):
+    """"How much RAM can Saguaro use?" for Inkling 2 on NVIDIA (ram_budget_step): (SAGUARO_IK2_RAM_GB to write or None,
+    the menu kept in the config or None, the answer GiB or None). Not asked: every expert in VRAM, AMD / Intel, Windows."""
+    if pc.get("backend") in ("hip", "intel") or WIN or lay.get("path") in (None, "resident"):
+        return None, None, None
+    spill = max(float(ex) - sum(float(g.get("vram_gb") or 0) for g in lay["gpus"]), 0.0)
+    if spill <= IK2_RAM_TIER_FLOOR_GIB:
+        return None, None, None
+    held = IK2_RAM_HELD_GIB
+    top, floor = held + spill, held + IK2_RAM_TIER_FLOOR_GIB
+    speed = lambda g: "every expert the cards do not hold in RAM" if g >= top - 0.05 else \
+        f"{min(100.0, (g - held) / spill * 100):.0f}% of the experts outside VRAM in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, IK2_SHOWN, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "SAGUARO_IK2_RAM_GB", "held": held}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (round(budget - held, 1) if below else None), menu, (budget if below else None)
+
+
 def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, models: Path, d: Path, lay: dict,
                      vision: dict | None = None, drafter: Path | None = None, prev: dict | None = None,
                      quant: str = Q.IK2_QUANT) -> Path:
@@ -12687,6 +12712,11 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
             env.setdefault(k, v)
     for k in IK2F.LAYOUT_ENV - set(lay_env):          # (another layout's settings are not kept: a big card, two cards)
         env.pop(k, None)
+    rb = getattr(a, "ik2_rb", None) or (None, None, None)
+    if rb[1] is not None:                              # (asked: the answer replaces the cap the config before had)
+        env.pop("SAGUARO_IK2_RAM_GB", None)
+    if rb[0] is not None:
+        env["SAGUARO_IK2_RAM_GB"] = f"{rb[0]:g}"
     env = merge_env(env, parse_env(a.env))             # (the user's own --env wins; KEY= drops a key)
     if env:
         cfg["env"] = env
@@ -12699,6 +12729,8 @@ def write_config_ik2(a, pc: dict, meta: dict, gguf: Path, tok: Path, ctx: int, m
     cfg["log"] = str(cfg_path.with_suffix(".log"))
     cfg["installer"] = {**inst, "models_dir": str(models), "model_dir": str(d), "cards": len(pc["gpus"]),
                         "measured": bool(lay.get("measured")), "setup_args": setup_args,
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
@@ -12778,6 +12810,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
               else ""))
     if word == "does not fit":
         fail(line, "a smaller context (--context), or more RAM")
+    a.ik2_rb = ik2_ram_question(a, pc, lay, ex, ram, prev if config_family(prev or {}) == "ik2" else {})
     ok(f"model folder: {d}")
     llama = tools_step(a)                              # 3
     meta = build_step(a, pc, llama, IK2_TARGET)        # 4

@@ -447,6 +447,29 @@ class Steps(unittest.TestCase):
             path = maya.write_config_ik2(a or args(), pc, {}, gguf, tok, ctx, self.root / "models", d, lay, vision)
         return path, json.loads(path.read_text(encoding="utf-8"))
 
+    def test_the_ram_answer_is_the_cap(self):
+        """shared-mode-134 S2: one 16 GB card (the offload path), 64 GB of RAM, 60 GiB of experts - a 16 GB answer caps the experts no GPU
+        holds at 14 GiB (SAGUARO_IK2_RAM_GB), over the cap the config before had; every expert in VRAM: not asked."""
+        d, gguf = self.files()
+        tok = self.tok(d)
+        pc = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 16.0, "arch": 86, "name": "RTX"}]}
+        lay = F.layout(pc["gpus"], 1)
+        with patch.object(maya, "WIN", False):
+            rb = maya.ik2_ram_question(args(ram_budget_gib=16, yes=True), pc, lay, 60.0, 64.0, {})   # (a Small-sized GGUF)
+            big = {"backend": "cuda", "gpus": [{"index": 0, "vram_gb": 96.0, "arch": 120, "name": "RTX PRO"}]}
+            self.assertEqual(maya.ik2_ram_question(args(yes=True), big, F.layout(big["gpus"], 1), F.EXPERTS_GIB, 64.0,
+                                                   {}), (None, None, None))
+        self.assertEqual(rb[0], 14.0)
+        self.assertEqual(rb[1]["recipe"], {"kind": "env", "name": "SAGUARO_IK2_RAM_GB", "held": 2.0})
+        p, cfg = self.write(pc, gguf, tok, 32768, d)
+        cfg.setdefault("env", {})["SAGUARO_IK2_RAM_GB"] = "30"
+        p.write_text(json.dumps(cfg), encoding="utf-8")
+        _, cfg = self.write(pc, gguf, tok, 32768, d, a=args(ik2_rb=rb))
+        self.assertEqual(cfg["env"]["SAGUARO_IK2_RAM_GB"], "14")
+        self.assertEqual(cfg["installer"]["ram_budget_gib"], 16)
+        c = maya.RB.apply_to(cfg, cfg["installer"]["ram_budget_menu"]["top"])
+        self.assertNotIn("SAGUARO_IK2_RAM_GB", c["env"])
+
     def test_tokenizer_with_its_own_template(self):
         d, gguf = self.files()
         seen = []
