@@ -20,11 +20,13 @@
 #include <cstdint>
 #include <cstdio>
 #include <deque>
+#include <filesystem>
 #include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <string>
 #include <thread>
 #include <utility>
@@ -173,6 +175,16 @@ public:
         std::lock_guard<std::mutex> lk(mu_);
         return q_.size() + live_.size();
     }
+    /// The paths of the reads posted and not yet reaped or taken (in flight): what a byte cap counts as
+    /// read-ahead beside the landed bytes.
+    std::vector<std::string> live_paths() const {
+        std::lock_guard<std::mutex> lk(mu_);
+        std::vector<std::string> out;
+        out.reserve(live_.size());
+        for (const auto& f : live_)
+            out.push_back(f->path);
+        return out;
+    }
     /// Until nothing is queued or running (and its notify has run).
     void flush() {
         std::unique_lock<std::mutex> lk(mu_);
@@ -223,19 +235,38 @@ private:
 };
 
 /// An engine's restores: the worker plus the landed bytes by file until a request takes them.  Serve thread
-/// only, except the Pool's own thread.
+/// only, except the Pool's own thread.  A byte cap (`set_cap`) bounds the read-ahead - the landed bytes plus the
+/// reads in flight - so a run that wants many conversations at once does not read them all into RAM past its budget:
+/// past the cap `want` posts no new read (the request is serialized - it reads its own file when it runs), and a
+/// refused read is posted again once room frees (a taken or dropped one, or a failed read).  0 (the default) = no
+/// cap, every want posted as before.
 class Restores {
 public:
     Pool pool;
 
+    /// The read-ahead byte cap: the landed bytes (`fetched_`) plus the reads in flight at most.  0 = no cap.
+    void set_cap(uint64_t b) { cap_ = b; }
+    uint64_t cap() const { return cap_; }
+    /// The landed read-ahead bytes held now (the in-flight reads' files are not in it; `read_ahead` counts both).
+    uint64_t held() const { return held_; }
+
     /// The landed bytes for this file are here.
     bool landed(const std::string& path) const { return fetched_.count(path) != 0; }
     bool in_flight(const std::string& path) const { return pool.in_flight(path); }
+    /// True while this path's read was refused for the cap: not posted, posted again once read-ahead drops under it.
+    bool cap_blocked(const std::string& path) const { return cap_blocked_.count(path) != 0; }
     /// A request that will want this file: its read posted unless landed or in flight.  True: the request
-    /// must wait for it (defer); false: its bytes are here.
+    /// must wait for it (defer); false: its bytes are here.  Past the cap the read is not posted (the path is
+    /// marked cap-blocked and posted when room frees), and the request still waits for it.
     bool want(const std::string& path) {
         if (landed(path)) return false;
-        if (!pool.in_flight(path)) pool.post(path);
+        if (!pool.in_flight(path)) {
+            if (cap_ && read_ahead() >= cap_) {   // (read-ahead at the cap: this read is not posted now)
+                cap_blocked_.insert(path);
+                return true;
+            }
+            pool.post(path);
+        }
         return true;
     }
     /// The file's bytes for the request that loads them: the landed ones, else the read in flight (posted if
@@ -243,8 +274,10 @@ public:
     bool take(const std::string& path, std::vector<uint8_t>& out, std::string& err) {
         const auto it = fetched_.find(path);
         if (it != fetched_.end()) {
+            held_ -= it->second.size();
             out = std::move(it->second);
             fetched_.erase(it);
+            repost_blocked();
             return true;
         }
         auto f = pool.find(path);
@@ -259,7 +292,14 @@ public:
         return true;
     }
     /// The slot whose file this is went: its landed bytes go with it.
-    void forget(const std::string& path) { fetched_.erase(path); }
+    void forget(const std::string& path) {
+        const auto it = fetched_.find(path);
+        if (it != fetched_.end()) {
+            held_ -= it->second.size();
+            fetched_.erase(it);
+        }
+        repost_blocked();
+    }
 
     /// The landed reads applied on the serve thread: bytes kept by file while `kept(path)` (the slot still
     /// stands), a failed read's slot gone through `drop(path)`, each said through `note(line)`.  The count of
@@ -273,6 +313,7 @@ public:
                 char msg[200];
                 std::snprintf(msg, sizeof msg, "read a saved conversation's file (%.2f GB in %.1f s; off the serve thread)",
                               (double) f->bytes.size() / 1e9, f->secs);
+                held_ += f->bytes.size();
                 fetched_[f->path] = std::move(f->bytes);
                 note(std::string(msg));
             } else {
@@ -281,11 +322,38 @@ public:
                 drop(f->path);
             }
         }
+        repost_blocked();
         return done.size();
     }
 
 private:
+    /// The read-ahead bytes: the landed ones plus the reads in flight's files (best effort - a file that cannot
+    /// be stat'd counts as nothing).
+    uint64_t read_ahead() const {
+        uint64_t b = held_;
+        for (const auto& p : pool.live_paths()) {
+            std::error_code ec;
+            const auto s = std::filesystem::file_size(p, ec);
+            if (!ec && s > 0) b += (uint64_t) s;
+        }
+        return b;
+    }
+    /// Post the reads the cap refused once the read-ahead is under it again.
+    void repost_blocked() {
+        if (!cap_) return;
+        for (auto it = cap_blocked_.begin(); it != cap_blocked_.end();) {
+            if (!landed(*it) && !pool.in_flight(*it) && read_ahead() < cap_) {
+                pool.post(*it);
+                it = cap_blocked_.erase(it);
+            } else
+                ++it;
+        }
+    }
+
     std::map<std::string, std::vector<uint8_t>> fetched_;
+    std::set<std::string> cap_blocked_;
+    uint64_t cap_ = 0;
+    uint64_t held_ = 0;
 };
 
 /// Requests set aside while their conversation's file is read (out of the engine's waiting queue, so it is not
@@ -297,10 +365,12 @@ public:
     bool empty() const { return items_.empty(); }
     size_t size() const { return items_.size(); }
     /// Each item whose read is no longer in flight (landed, or failed and its slot gone) to `back`, in order.
+    /// An item whose read the byte cap refused (not posted; `Restores::cap_blocked`) stays set aside until the
+    /// cap posts it again - it is not "done", only waiting for room.
     template <class Back>
     void release(const Restores& r, Back&& back) {
         for (auto it = items_.begin(); it != items_.end();) {
-            if (!r.in_flight(it->first)) {
+            if (!r.in_flight(it->first) && !r.cap_blocked(it->first)) {
                 back(std::move(it->second));
                 it = items_.erase(it);
             } else

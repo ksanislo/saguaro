@@ -282,6 +282,56 @@ static void test_engine_flow(const Engine& e) {
     }
 }
 
+/// The read-ahead byte cap (Restores::set_cap): past it `want` posts no new read (the path is cap-blocked),
+/// the landed bytes stay under the cap, a refused read is posted again once a taken one frees room, and a
+/// cap-blocked request stays set aside (Deferred::release does not release it) until the cap posts its read.
+static void test_read_ahead_cap(const Engine& e) {
+    Restores r;
+    set_reader(r.pool, e, read_file);
+    const std::vector<uint8_t> big(2048, 7);
+    const std::string f1 = write_file("cap1.bin", big), f2 = write_file("cap2.bin", big),
+                      f3 = write_file("cap3.bin", big);
+    const uint64_t fsz = big.size();
+    r.set_cap(fsz * 2);   // (two files fit; a third would not)
+    std::set<std::string> slots = {f1, f2, f3};
+    const auto land = [&] {
+        return r.land([&](const std::string& p) { return slots.count(p) != 0; },
+                      [&](const std::string& p) {
+                          slots.erase(p);
+                      },
+                      [&](const std::string&) {});
+    };
+    Deferred<std::string> deferred;
+    std::vector<std::string> waiting;
+    EXPECT(r.want(f1) && r.in_flight(f1), "f1's read posted under the cap");
+    EXPECT(r.want(f2) && r.in_flight(f2), "f2's read posted, read-ahead still under the cap");
+    EXPECT(r.held() == 0, "nothing landed yet");
+    EXPECT(r.want(f3) && r.cap_blocked(f3) && !r.in_flight(f3), "f3 refused: read-ahead at the cap, the read not posted");
+    EXPECT(!r.cap_blocked(f1) && !r.cap_blocked(f2), "the posted reads are not blocked");
+    deferred.add(f1, "GEN a");
+    deferred.add(f2, "GEN b");
+    deferred.add(f3, "GEN c");
+    r.pool.flush();
+    EXPECT(land() == 2, "the two posted reads land");
+    EXPECT(r.landed(f1) && r.landed(f2) && !r.landed(f3), "f1, f2 kept; f3 never read");
+    EXPECT(r.held() == fsz * 2, "the landed read-ahead is at the cap, not past it");
+    EXPECT(r.cap_blocked(f3), "f3 still blocked: the landed read-ahead fills the cap");
+    deferred.release(r, [&](std::string l) { waiting.push_back(l); });
+    EXPECT(waiting.size() == 2 && deferred.size() == 1, "a and b released; c stays set aside (its read was refused)");
+    EXPECT(waiting[0] == "GEN a" && waiting[1] == "GEN b", "the released ones in order");
+    std::vector<uint8_t> got;
+    std::string err;
+    EXPECT(r.take(f1, got, err) && got == big, "f1's bytes taken");
+    EXPECT(r.held() == fsz, "taking f1 freed its landed bytes");
+    EXPECT(r.in_flight(f3) && !r.cap_blocked(f3), "the freed room posted f3's read again (serialized)");
+    deferred.release(r, [&](std::string l) { waiting.push_back(l); });
+    EXPECT(waiting.size() == 2, "c not released yet: its read is in flight, not landed");
+    r.pool.flush();
+    EXPECT(land() == 1 && r.landed(f3), "f3 lands once its read is posted and done");
+    deferred.release(r, [&](std::string l) { waiting.push_back(l); });
+    EXPECT(waiting.size() == 3 && deferred.empty(), "c released once its read landed");
+}
+
 int main() {
     std::error_code ec;
     g_dir = fs::current_path() / "restore_test-tmp";
@@ -301,6 +351,7 @@ int main() {
         test_wait_any(e);
         test_destructor_drains(e);
         test_engine_flow(e);
+        test_read_ahead_cap(e);
     }
     fs::remove_all(g_dir, ec);
     if (g_fail == 0) std::printf("restore_test: ok (%zu engines)\n", sizeof kEngines / sizeof kEngines[0]);
