@@ -14472,6 +14472,13 @@ int main(int argc, char** argv) {
             cv.hist = hist, cv.sig = hist_sig, cv.used = tbl.tick(), cv.file = act_file;
             say("a conversation of " + std::to_string(hist.size()) + " tokens set aside (" +
                 std::to_string(cv.bytes() >> 20) + " MiB, " + std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
+            // (bl12 step 3: a superseding park - a kept conversation of this same start still on its way to
+            //  the folder has its write claimed before this entry takes over from it)
+            for (auto& w : parked)
+                if (w.writing && (w.hist == cv.hist ||
+                                  (cv.hist.size() > w.hist.size() &&
+                                   std::equal(w.hist.begin(), w.hist.end(), cv.hist.begin()))))
+                    tbl.claim_writing(w);
             parked.push_back(std::move(cv));
             snaps.assign(n_snaps, Snap{});
             snap_next = 0;
@@ -14486,6 +14493,9 @@ int main(int argc, char** argv) {
         // which fails the request
         auto unpark = [&](int j, int upto) -> int {
             const double tp = now();
+            // (bl12 step 3: a write of it in flight is dropped or stopped and waited for - the payload is in
+            //  RAM either way, so there is no read)
+            if (parked[j].writing) tbl.claim_writing(parked[j]);
             if (!parked[j].loaded) {
                 Conv cv;
                 if (!ik2::convs::read_conv(copts, parked[j].file, cv, false)) {
