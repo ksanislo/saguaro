@@ -485,6 +485,11 @@ if(MAYA_BUILD_TESTS)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)
    target_include_directories(mm3_state_gate_test PRIVATE src/mm3)
    add_test(NAME mm3_state_gate_test COMMAND mm3_state_gate_test)
+   # bl1 (GLM: a long prompt read BESIDE running answers also under --kv-streaming): the beside-read gate's decision
+   # core - a part's truth table and the split's walk (include/maya/core/glm_beside_stream.hpp; no GPU)
+   add_executable(glm_beside_stream_test tests/glm_beside_stream_test.cpp)
+   target_include_directories(glm_beside_stream_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+   add_test(NAME glm_beside_stream_test COMMAND glm_beside_stream_test)
   # saguaro-ik2's offload tier: whole layers by visits a byte, the pools sized in that order, the decode mode's
   # estimate (src/ik2/ik2_tier.hpp; no GPU)
   add_executable(ik2_tier_test tests/ik2_tier_test.cpp)
