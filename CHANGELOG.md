@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.3 (unreleased)
 
+- **Fixed: Qwen3.8 / Qwen4 could stall at "finishing the chunk" when several long prompts arrived together on a multi-GPU split** (seen on 4x T4 at start-up bursts, also in 1.2.8; the engine caught it after 60 s and restarted). A prompt read growing its FP16 conversion buffer freed the old one with `cudaFree`, which waits for the whole GPU while a decode window on it waits for the host - a deadlock over the driver's lock. The buffers are now reserved at their largest before any window runs, and an outgrown one is retired and freed at a quiet point; a GPU test (`gemm_grow_beside_spin_test`) checks a read beside a spinning window.
 - **The setup writes what mangonel runs by hand (U2):** Qwen3.8-Flash-Next gets 1M context where the elastic K/V makes it free, GLM a real context instead of 32K, and two Inkling card pairs get a config each.
 - **A conversation saved as a session log comes back mapped, not read whole (F5):** a 100K-token switch-back under RAM pressure 198.6 s -> 1.4 s (Mac); every platform reads only what it needs beyond the mapped K/V.
 - **Mac: Qwen4 to 1M context with elastic K/V (F1).** The K/V grows with the conversation; when memory runs short the streamed expert arena gives way (and takes the room back after), and on a Mac a park bigger than a 16th of the RAM is saved straight to disk from the GPU instead of RAM (a 240K-token conversation: swap 10 GB -> 2-6 GB; back in 3.1 s).
