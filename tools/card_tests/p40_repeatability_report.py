@@ -148,9 +148,9 @@ def render(runs: list, ref: str = "C") -> str:
                 same += 1
             rm = ref_major.get(p)
             if rm:
-                differ, _d = vs_reference(recs, {"sha": rm[0], "text": rm[1]})
+                differ, dfirst = vs_reference(recs, {"sha": rm[0], "text": rm[1]})
             else:
-                differ = "-"
+                differ = dfirst = "-"
             tok = ",".join(str(t) if t is not None else "?" for t in v["tokens"])
             lines.append("%-5s %-7s %-5d %-10s %-9d %-11s %-12s %-13s %s" % (
                 arm, p, v["n"],
@@ -158,7 +158,7 @@ def render(runs: list, ref: str = "C") -> str:
                 v["distinct"],
                 v["first_diff"] if v["first_diff"] is not None else "-",
                 differ,
-                (cell_vs_first(recs, rm) if rm else "-"),
+                "-" if dfirst is None else dfirst,
                 tok))
         identical_by_arm[arm] = (same, total)
     lines.append("")
@@ -170,19 +170,11 @@ def render(runs: list, ref: str = "C") -> str:
     lines.append("notes: \"identical\" is every recorded run's answer sha equal; \"first-diff\" is the first")
     lines.append("differing character of the first non-majority answer against the majority's (the API carries no")
     lines.append("token ids, so a character position is the proxy for the token position - exact wherever the")
-    lines.append("runs' token counts are equal); \"vs-%s\" compares every run against the reference arm's" % ref)
-    lines.append("majority answer.  A cell with fewer runs than the batch asked for is a resumed or interrupted")
-    lines.append("batch's: its figures cover the runs the line holds.")
+    lines.append("runs' token counts are equal); \"vs-%s differ\" counts the cell's runs whose answer differs" % ref)
+    lines.append("from the reference arm's majority answer, \"vs-%s first\" the first differing character any of" % ref)
+    lines.append("them shows against it.  A cell with fewer runs than the batch asked for is a resumed or")
+    lines.append("interrupted batch's: its figures cover the runs the line holds.")
     return "\n".join(lines)
-
-
-def cell_vs_first(recs: list, rm) -> str:
-    """The first differing position of the cell's FIRST run against the reference majority (one figure the
-    table can carry per row without a second scan)."""
-    if not recs or rm is None:
-        return "-"
-    d = first_difference(recs[0].get("text", ""), rm[1])
-    return "-" if d is None else d
 
 
 def main(argv=None) -> int:
