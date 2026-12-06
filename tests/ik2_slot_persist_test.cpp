@@ -1,12 +1,15 @@
 // tests/ik2_slot_persist_test.cpp - include/maya/program/slot_persist.hpp: which --parallel slot conversation
 // SAGUARO_IK2_SLOT_DIR saves before its slot is overwritten (the rule QFN's slot_persist_test.cpp pins for
-// --session-dir with --batch, on Inkling 2's vector<int> token lists), no GPU.
+// --session-dir with --batch, on Inkling 2's vector<int> token lists), and how far a folder's saved conversation
+// continues a request (bl16's read-back join, slot_head_join), no GPU.
 #include "maya/program/slot_persist.hpp"
 
 #include <cstdint>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
+using maya::program::slot_head_join;
 using maya::program::slot_ids_continue;
 using maya::program::slot_persist_wanted;
 
@@ -44,6 +47,44 @@ int main() {
     CHECK(slot_persist_wanted(true, false, q, qb, std::vector<const std::vector<int32_t>*>{}));
     CHECK(!slot_persist_wanted(true, false, q, q_more, std::vector<const std::vector<int32_t>*>{}));
     CHECK(!slot_persist_wanted(true, false, q, qb, std::vector<const std::vector<int32_t>*>{&q_more}));
+
+    // ---- bl16: slot_head_join - how far a folder head (hist / sig / the snapshots' places) continues a request:
+    // the whole conversation when the prompt goes past it, else the latest snapshot place at or before the shared
+    // start that leaves a token to run; 0 when the join does not pass min_join
+    const std::vector<int> h10{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+    const std::vector<uint64_t> z0, z10(10, 0);
+    const std::vector<std::pair<int, bool>> pts{{3, false}, {6, false}, {10, true}};
+    std::vector<int> ids12 = h10;
+    ids12.push_back(11), ids12.push_back(12);
+    std::vector<uint64_t> z12(12, 0);
+    // the request goes past the whole conversation: the join is its end - unless it does not pass min_join
+    CHECK(slot_head_join(h10, z10, pts, ids12, z12, 5) == 10);
+    CHECK(slot_head_join(h10, z10, pts, ids12, z12, 10) == 0);
+    CHECK(slot_head_join(h10, z10, pts, ids12, z12, 9) == 10);
+    // the request diverges inside: the latest place at or before the shared start that leaves a token to run
+    const std::vector<int> ids6{1, 2, 3, 9, 9, 9};
+    CHECK(slot_head_join(h10, z10, pts, ids6, std::vector<uint64_t>(6, 0), 2) == 3);
+    // a place past the shared start does not count, with or without logits
+    const std::vector<int> ids4{1, 2, 3, 4, 9, 9};
+    CHECK(slot_head_join(h10, z10, {{3, false}, {6, true}}, ids4, std::vector<uint64_t>(6, 0), 2) == 3);
+    // the request ends exactly at the conversation: only a place carrying logits answers it (the same tokens
+    // re-sent); a place without them leaves the head out and the request re-reads its tail over its slot's state
+    CHECK(slot_head_join(h10, z10, {{10, true}}, h10, std::vector<uint64_t>(10, 0), 2) == 10);
+    CHECK(slot_head_join(h10, z10, {{10, false}}, h10, std::vector<uint64_t>(10, 0), 2) == 0);
+    // a picture row's hash mismatching cuts the shared start: the tokens alone do not continue it
+    std::vector<uint64_t> z12m = z12;
+    z12m[2] = 7;
+    CHECK(slot_head_join(h10, z10, pts, ids12, z12m, 2) == 0);
+    // an empty head continues nothing
+    CHECK(slot_head_join(none, z0, {}, ids12, z12, 2) == 0);
+    // (bl16's admit: the folder head longer than every slot's own state is the one read back - its join past the
+    //  slots' best (here 6) wins the comparison admit makes with it; a join AT the slots' best does not)
+    const size_t bestL = 6;
+    const std::vector<int> ids6b{1, 2, 3, 4, 5, 6, 9, 9};
+    const size_t j_at = slot_head_join(h10, z10, pts, ids6b, std::vector<uint64_t>(8, 0), 2);
+    const size_t j_past = slot_head_join(h10, z10, pts, ids12, z12, 2);
+    CHECK(j_at == 6 && j_past == 10);
+    CHECK(!(j_at > bestL) && (j_past > bestL));
 
     if (fails == 0) std::printf("ik2_slot_persist_test: ok\n");
     return fails == 0 ? 0 : 1;
