@@ -22,7 +22,8 @@ GIB = 1 << 30
 CATALOG = Path(os.path.dirname(os.path.abspath(__file__))) / "qwen4" / "models.json"
 KV_BYTES_LAYER = QF.KV_BYTES // 12                    # int8 K/V a token per full-attention (QSA) layer (Flash-Next's)
 KV_RESIDENT = QF.KV_RESIDENT
-# the runtime driver's K/V (engines/qfn/src/qwen35/q36_engine.cu Engine::kv_layout): int8 rows with a float scale per 64
+# Qwen4's K/V as the fit sizes it - the layout the compiled engine streams too (default_context's rule; the q36
+# runtime driver it was measured on is removed, 1.3.0): int8 rows with a float scale per 64
 # values, a record per attention layer (and the MTP block) per cell - K and V of every KV head, the QSA indexer's raw
 # key - plus a pooled fp32 block key per idx_block cells.  Backed as a conversation fills (CUDA / HIP virtual memory):
 # the load keeps room for min(context, KV_SHARE of the card) cells, the rest of the card is the experts'.
@@ -206,7 +207,8 @@ def kv_gib(key: str, tokens: int) -> float:
 
 
 def runtime_kv_bytes(key: str, mtp: bool = True) -> tuple:
-    """The runtime driver's K/V bytes a context cell: (the records - per attention layer and the MTP block's: K and V
+    """The K/V bytes a context cell as the fit sizes them (the layout above; the compiled engine streams it the
+    same way): (the records - per attention layer and the MTP block's: K and V
     int8 codes, their scales, the indexer key and its scales, 16-byte aligned -, the pooled keys' share)."""
     g = {**RUNTIME_KV_GEOMETRY, **(model(key).get("geometry") or {})}
     hkv, hd, d, r = (int(g["num_key_value_heads"]), int(g["head_dim"]), int(g["index_key_dim"]),
@@ -241,10 +243,11 @@ def runtime_kv_ram_gib(key: str, ctx: int) -> float:
 
 def default_context(key: str, cards: list, path: str | None = None, quant: str | None = None,
                     ram_gb: float | None = None) -> int:
-    """The setup's context for the runtime driver on these cards (VRAM in GB) and RAM: the largest of
+    """The setup's context for Qwen4 on these cards (VRAM in GB) and RAM: the largest of
     RUNTIME_CONTEXTS whose VRAM K/V fits in KV_SHARE of the smallest card and whose spilled K/V fits in the RAM the
     experts on the CPU and RAM_HEADROOM_GIB leave - 1M on one T4 with 64 GB - else the catalog's
-    largest context that does (a dense model: beside all of its weights).  The compiled path streams its K/V the same
+    largest context that does (a dense model: beside all of its weights).  The compiled path - the one that runs
+    since the q36 runtime driver's removal (1.3.0) - streams its K/V the same
     way, so the same rule holds there (1.3.0: it used the catalog's 64K)."""
     cat = catalog()
     if not cards:          # (both engine paths stream the K/V: the newest 32K cells in VRAM, the older grown in RAM)
@@ -278,7 +281,9 @@ def path_of(key: str, path: str | None = None) -> str:
 
 
 def runtime(key: str, path: str | None = None) -> bool:
-    """The engine's runtime path (the q36 driver): no pack, no drafter, no pictures."""
+    """The engine path is the runtime one: the catalog's classification for a file the engine has not judged yet
+    ("auto" counts as runtime until the file is there - path_of), the more limited of the two, so fit()'s figures
+    size on it.  The q36 driver it named is removed (1.3.0; --print-path refuses a runtime file now)."""
     return path_of(key, path) == "runtime"
 
 
@@ -289,7 +294,8 @@ def max_cards(key: str, path: str | None = None) -> int:
 
 def print_path(exe, gguf) -> dict:
     """saguaro-qfn --print-path <gguf>: {"path": compiled|runtime|refused, "row", "reason", "dims"}; a file it
-    refuses (exit 1) says so in "path" - and an engine without the flag reads {"path": None, "reason": ...}."""
+    refuses (exit 1) says so in "path" - and an engine without the flag reads {"path": None, "reason": ...}.
+    Since 1.3.0 the build has no runtime driver, so a runtime choice comes back "refused" naming it."""
     import subprocess
     try:
         r = subprocess.run([str(exe), "--print-path", str(gguf)], capture_output=True, text=True, timeout=300)
@@ -354,7 +360,7 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     ctx = ctx or catalog()["default_context"]   # (the quant menu's basis; the setup's context is default_context's)
     dense = w * dense_fraction(key)
     small = min(cards)
-    # the runtime driver's K/V grows as filled: a MoE keeps room for its hold (the experts get the rest), a dense
+    # the runtime path's K/V grows as filled: a MoE keeps room for its hold (the experts get the rest), a dense
     # model needs at least a KV_RESIDENT span beside its weights (default_context sizes its context)
     kv = runtime_kv_gib(key, ctx) if runtime(key, path) else kv_gib(key, min(ctx, KV_RESIDENT))
     need = dense / n + kv / n + ACTIVATIONS_GIB + RESERVE_GIB

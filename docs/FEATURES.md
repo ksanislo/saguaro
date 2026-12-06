@@ -16,8 +16,11 @@ Every `yes` cites a commit (short hash) or a CHANGELOG version/section. Rows tag
 behaviour every engine should have — the product contract; rows tagged **[model]** are model-specific (why is given).
 Backends: CUDA (NVIDIA), HIP (AMD), plus the per-arch tiers (Turing sm_75, Volta sm_70, Pascal sm_60/61) and Metal (Mac).
 
-**Engines (columns).** QFN (Qwen3.8-Flash-Next, `engines/qfn` compiled path), Qwen4 (the q36 runtime driver,
-`engines/qfn/src/qwen35`), GLM (`saguaro-glm`, `src/core`), DeepSeek (`saguaro-ds4`, `src/ds4`), MiniMax
+**Engines (columns).** QFN (Qwen3.8-Flash-Next, `engines/qfn` compiled path), Qwen4 (Qwen4-35B-A3B — on this same
+compiled engine since 1.3.0: `d9fb15b53` removed the q36 runtime driver `engines/qfn/src/qwen35` the column's
+`SAGUARO_Q36_*` cells cite and `4d9f70d28` runs both models on `saguaro-qfn`, CHANGELOG 1.3.2; those cells are the
+removed driver's record, and Qwen4's current features are the compiled engine's), GLM (`saguaro-glm`, `src/core`),
+DeepSeek (`saguaro-ds4`, `src/ds4`), MiniMax
 (`saguaro-mm3`, `src/mm3`), Hy4 (`saguaro-hy4`, `src/hy4`), Inkling (`saguaro-ik2`, `src/ik2`), Ling
 (`saguaro-ling`, `src/ling`) — and the Metal (Mac) builds of each where they exist, in their own table below.
 
@@ -529,15 +532,19 @@ version/section; `?` means unsure — the whole list is at the end of this secti
 | **[contract]** Pascal (sm_60/61) | yes a supported tier since 1.2.5 `ea4fe0ecc`, P40 twins `88f467e67`/`9e1109d50`/`0da6b67b0`, setup builds for a P40 by itself (1.2.13) | ? (1.2.13's Pascal row is the setup's; the q36 kernels ?) | ? | ? | ? | ? | ? | yes sm_61 device pass `f5d46e50c` (L5) |
 | **[contract]** AMD / HIP | yes experimental `4307a88f5`, hip_compat `c2edfb3d4`, RDNA warp sums `988154c68` | ? | yes HIP, MFMA twin `d4b8712b5`, RDNA recommended (v1.1.75 section) | yes HIP build `90f9c1d8d`, RDNA4 FP8 prefill `bf6e269f8`, Strix/Gorgon +5% (v1.1.46) | yes extensive AMD work `153e3874f`, `3eecd96cb`, `f36918cd1` | yes AMD elastic default `3cc532d49`, RX 9070 XT | yes from 12 GB (v1.1.75 section), RDNA matrix cores `63d708f74`/`ccea415e0` | yes on AMD under Linux `0322d362e`, RX 7000/9000 decode `d0969995a` |
 | **[contract]** Windows | yes (server + engine; `SAGUARO_NO_LARGEPAGES`' MEM_LARGE_PAGES path) | ? | yes RAM tier's pinning cap under Windows' budget `717085e01` | yes in-place memory trim settings reach the engine (v1.1.46 `#728`) | yes `SAGUARO_MM3_WIN_SUBMIT` (SETTINGS) | yes vision BF16 packs `070e0d2c4` | yes native MSVC, CUDA 13 `0486c9f5c` | yes OS layer's Windows paths `9187bcc4e` |
-| **[contract]** Metal (Mac) | yes `engines/qfn/metal` (table below) | yes `src/metal/qwen4` (table below) | yes `src/metal` (experimental; table below) | no — NVIDIA/AMD only for now (METAL.md) | no (METAL.md) | no (METAL.md) | yes `saguaro-ik2-metal` (table below) | no (not offered; METAL.md) |
+| **[contract]** Metal (Mac) | yes `engines/qfn/metal` (table below) | yes `engines/qfn/metal` — QFN's Metal engine (table below; its own `src/metal/qwen4` retired 1.3.0) | yes `src/metal` (experimental; table below) | no — NVIDIA/AMD only for now (METAL.md) | no (METAL.md) | no (METAL.md) | yes `saguaro-ik2-metal` (table below) | no (not offered; METAL.md) |
 
 ### Metal (Mac) builds
 
 From [METAL.md](METAL.md) and the release notes (1.2.13, 1.2.14):
 
+*The Qwen4 column's rows below the Engine one are the retired `src/metal/qwen4` engine's (1.2.13/1.2.14): Qwen4-35B-A3B
+on the Mac runs on QFN's Metal engine since 1.3.0 (`4d9f70d28`), and those cells have not been re-audited against
+METAL.md's Qwen4 section - which is the current description.*
+
 | | QFN Metal | Qwen4 Metal | GLM Metal | Inkling Metal |
 |---|---|---|---|---|
-| Engine | `engines/qfn/metal` (`312f0320e`, `e98b488d8`) | `src/metal/qwen4`, `saguaro-qwen4-metal`, llama.cpp pin `59b716523` (METAL.md) | `src/metal` (`glm_metal.cpp`), experimental (METAL.md) | `saguaro-ik2-metal` (1.2.13/1.2.14) |
+| Engine | `engines/qfn/metal` (`312f0320e`, `e98b488d8`) | `engines/qfn/metal` — the same compiled engine as QFN Metal (`saguaro-qwen4-metal` retired 1.3.0, METAL.md) | `src/metal` (`glm_metal.cpp`), experimental (METAL.md) | `saguaro-ik2-metal` (1.2.13/1.2.14) |
 | Models offered | the two streaming quants (gsq-iq3_s, ud-q4_k_xl) | qwen4-35b-a3b | GLM-5.3-Flash | Inkling 2 Mini |
 | Context | 16384-262144 (the trained context; no elastic YaRN on the Mac yet — METAL.md) | menu from the fit; K/V grows in steps 32K/64K/128K… with its own expert placement (METAL.md) | stops at 131072 (METAL.md) | ? |
 | Pictures | no tower yet (METAL.md) | yes, vision-qfn against the Metal libllama with mtmd (1.2.13) | yes `vision-glm`, on the GPU (METAL.md) | ? |
@@ -716,8 +723,9 @@ matrix cells above, and its gaps ranked by the hurt to 100K+ agent fleets are it
     *Reference:* one entry in `PARALLEL_FAMILIES` (`saguaro.py:2523`), once the owner confirms which side is current
     (a4 open question). *Estimate:* 1-2 h. *Impact:* low-medium — a working configuration is refused at setup.
 25. **Metal coverage: DeepSeek, MiniMax, Hy4, Ling have no Mac build** — declared out of scope "for now"
-    (METAL.md), and the setup stops with that reason. *Reference:* the four existing Metal engines
-    (`engines/qfn/metal`, `src/metal/qwen4`, `src/metal`, `saguaro-ik2-metal`). *Estimate:* 40+ h each — this is a
+    (METAL.md), and the setup stops with that reason. *Reference:* the existing Metal engines
+    (`engines/qfn/metal` — Flash-Next and Qwen4 on one since 1.3.0 -, `src/metal`, `saguaro-ik2-metal`).
+    *Estimate:* 40+ h each — this is a
     per-engine port, not a feature. *Impact:* scope decision, not a defect; listed so it is a decision, not an
     accident.
 26. **Verification debt (no code known to be missing, no card run owed):** Ling past the trained 262144 — offered
@@ -728,6 +736,10 @@ matrix cells above, and its gaps ranked by the hurt to 100K+ agent fleets are it
     past those points are extrapolation until run.
 
 ### Qwen4 vs QFN — the live comparison, summarised
+
+*Historical — the q36 runtime driver this compared was removed in 1.3.0 (`d9fb15b53`) and Qwen4-35B-A3B runs on the
+compiled engine since (`4d9f70d28`, CHANGELOG 1.3.2: one `saguaro-qfn` for both models, the same tokens bit for
+bit), so the comparison below is the removed driver's record; Qwen4's features now are the compiled engine's.*
 
 Qwen4 (the q36 runtime driver) already has, against the QFN reference: batch decode + drafting in batch
 (`eadbc7d7e`), pipelined reads across cards (1.2.14), decode twins reading beside (1.2.16), live read rate
