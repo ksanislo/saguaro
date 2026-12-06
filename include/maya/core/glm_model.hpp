@@ -20,6 +20,7 @@
 #pragma once
 
 #include "maya/artifact/gguf_reader.hpp"
+#include "maya/core/glm_beside_stream.hpp"
 #include "maya/core/glm_dflash.hpp"
 #include "maya/core/glm_env.hpp"
 #include "maya/kernels/cpu/native_expert.hpp"
@@ -1291,11 +1292,12 @@ public:
     /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
     /// binding another sequence mid-read no longer writes into the wrong stream - allowed with
     /// SAGUARO_GLM_BESIDE_STREAM=1 (default 0 until the card proof; bl2 turns it on).  Without the switch, as
-    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence
+    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence.
+    /// The rule alone is maya/core/glm_beside_stream.hpp (host-tested); the switch is read here
     bool prefill_beside_ok() const {
         static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", false);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
-            if (m->kv_ != nullptr && !beside) return false;
+            if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
         return true;
     }
     bool prefill_begin(int64_t n, int32_t next_token, bool background, std::string& err);
