@@ -44,6 +44,7 @@
 #include "ds4_prefill_stats.hpp"
 #include "ds4_prompt_mem.hpp"
 #include "ds4_read_group.hpp"        // (SAGUARO_DS4_READ_GROUP: the layer-major chunk groups - the order and the byte maths)
+#include "ds4_reader_pin.hpp"        // (SAGUARO_DS4_READER_PIN: the prompt path's readers on the GPU's own NUMA node)
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
@@ -5732,6 +5733,9 @@ struct Model::Impl {
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
                 // 17-token prompt from the page cache: 2.5-2.7 s on the flow, 1.3-1.6 s in the group's windows)
                 const bool flow_tp = std::getenv("SAGUARO_DS4_FLOW_TP") != nullptr && std::atoi(std::getenv("SAGUARO_DS4_FLOW_TP")) != 0;
+                // (SAGUARO_DS4_READER_PIN, on by default: each GPU's readers pinned on its own NUMA node's cores)
+                const char* rp = std::getenv("SAGUARO_DS4_READER_PIN");
+                const bool reader_pin = rp == nullptr || std::atoi(rp) != 0;
                 for (size_t di = 0; di < chunks.size(); ++di) {
                     auto& cp = chunks[di];
                     if (cp == nullptr || cp->ring == nullptr) continue;
@@ -5753,7 +5757,18 @@ struct Model::Impl {
                         cp->stage_stride = std::max(cp->stage_stride, flow_stride());
                     cp->S = cp->ring_n;
                     if (!halloc(cp->stage, (size_t) cp->S * cp->stage_stride, err, ns_node(devs[di]))) return false;
-                    cp->readers = std::make_unique<Pool>(n_readers - 1, std::vector<int>{}, 50);
+                    // the flow's readers pinned on the GPU's own node (a host of two nodes or more: left where the OS
+                    // put them before, they drifted across sockets - the staged bytes and the arena part they feed on
+                    // the GPU's node.  The decode lanes have their own per-node pools; this is the prompt path's)
+                    std::vector<int> reader_cpus;
+                    if (reader_pin) {
+                        const int gn = dev_numa_node(devs[di].id);
+                        reader_cpus = reader_node_cpus(core_threads, gn);
+                        if (!reader_cpus.empty())
+                            std::fprintf(stderr, "ds4 readers: CUDA%d pinned to node %d (%zu cores)\n", devs[di].id, gn,
+                                         reader_cpus.size());
+                    }
+                    cp->readers = std::make_unique<Pool>(n_readers - 1, reader_cpus, 50);
                     if (!fl) continue;
                     cudaSetDevice(devs[di].id);
                     cp->flow = true;
