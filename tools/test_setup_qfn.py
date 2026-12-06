@@ -1151,6 +1151,13 @@ class Offered(unittest.TestCase):
     def test_ram_tier(self):
         self.assertEqual(maya.qfn_ram_budget(91.7), 71)
         self.assertEqual(maya.qfn_ram_budget(20.0), 8)
+        # bl30: the setup's estimate goes through the host-RAM plan (the engine's own order and rules); on every
+        # layout the setup lays out, the plan is the tier as resident_budget_gib has always laid it
+        p = maya.QF.host_ram_plan(91.7, "ud-q4_k_xl")
+        self.assertFalse(p["over"])
+        self.assertEqual(p["tier"], maya.QF.resident_budget_gib(91.7, "ud-q4_k_xl"))
+        lay = maya.QF.plan([{"index": 0, "name": "GPU", "vram_gb": 16.0, "arch": 75}], 91.7, "ud-q4_k_xl")
+        self.assertEqual(lay["resident_budget_gib"], p["tier"])      # (plan()'s budget IS the plan's tier)
 
     def test_qfn_fit_contexts_stay_offered_by_the_setup(self):
         for ctx in (maya.QF.DEFAULT_CONTEXT, maya.QF.SPLIT_CONTEXT, maya.QF.SCALED_CONTEXT):
