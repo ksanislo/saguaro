@@ -3343,7 +3343,9 @@ void test_window_launches() {
                            : "q8_tile, a window's tokens = a token a launch, to the bit (11 tokens)", same);
         cudaFree(dq), cudaFree(dd), cudaFree(dx), cudaFree(y), cudaFree(y1);
     }
-    {   // argmax_gemv_i8: the best token of base + bias + W . xs, and with a sampled draft's noise
+    {   // argmax_gemv_i8: the best token of base + bias + W . xs, with a sampled draft's noise, and the
+        //  probability of the token taken (conf: its softmax over the logits the score reads, the noise taken
+        //  off again - the drafter's probability for the window rule, SAGUARO_IK2_DRAFT_POLICY=prob)
         const int R = 256, ld = 4104, n = 4099;
         std::vector<int8_t> w((size_t) R * ld);
         for (auto& v : w) v = (int8_t) (rng() & 0xFF);
@@ -3354,29 +3356,43 @@ void test_window_launches() {
         float *dxs = dev(xs), *dbase = dev(base);
         uint16_t* dbias = dev(bias);
         int* dout = dev_n<int>(1);
+        float* dconf = dev_n<float>(1);
         const uint64_t salt = 0x1234567890abcdefull;
         const float inv_t = 1.25f, cap = 30.0f;
         std::vector<int> par = {100, 0, (int) (uint32_t) salt, (int) (uint32_t) (salt >> 32), 0, 0, 0, 0};
         std::memcpy(&par[4], &inv_t, 4);
         int* dpar = dev(par);
         for (int noisy = 0; noisy < 2; ++noisy) {
-            k::argmax_gemv_i8(dw, ld, dxs, dbase, dbias, R, n, dout, 0, noisy ? dpar : nullptr, 3, cap);
+            k::argmax_gemv_i8(dw, ld, dxs, dbase, dbias, R, n, dout, 0, noisy ? dpar : nullptr, 3, cap, dconf);
             const int got = host(dout, 1)[0];
-            double best = -1e300, second = -1e300;
+            double best = -1e300, second = -1e300, m = -1e300, s = 0;
             int at = -1;
+            std::vector<double> lt(n);
             for (int v = 0; v < n; ++v) {
                 double a = 0;
                 for (int r = 0; r < R; ++r) a += (double) w[(size_t) r * ld + v] * xs[r];
                 a += (double) base[v] + h2f_host(bias[v]);
-                if (noisy) a = (double) cap * std::tanh(a / cap) * inv_t + k::gumbel_noise(salt, 103, v);
+                if (noisy) {
+                    lt[v] = (double) cap * std::tanh(a / cap) * inv_t;
+                    a = lt[v] + k::gumbel_noise(salt, 103, v);
+                } else lt[v] = a;
+                if (lt[v] > m) s = s * std::exp(m - lt[v]) + 1.0, m = lt[v];
+                else s += std::exp(lt[v] - m);
                 if (a > best) second = best, best = a, at = v;
                 else if (a > second) second = a;
             }
             // (the host's sums are doubles: the same token unless the two best are within the kernels' rounding)
             expect_true(noisy ? "argmax_gemv_i8 with a sampled draft's noise" : "argmax_gemv_i8",
                         got == at || best - second < 1e-3);
+            // (the probability of the token taken against the host's doubles - the kernels' partials are floats;
+            //  where a near-tie flipped the token there is no single probability to hold)
+            const double want = at >= 0 ? std::min(1.0, std::exp(lt[at] - m) / s) : 0.0;
+            const double gotc = host(dconf, 1)[0];
+            expect_true(noisy ? "argmax_gemv_i8 with conf, a sampled draft's probability"
+                              : "argmax_gemv_i8 with conf, the greedy probability",
+                        got != at || std::fabs(gotc - want) < 1e-3);
         }
-        cudaFree(dw), cudaFree(dxs), cudaFree(dbase), cudaFree(dbias), cudaFree(dout), cudaFree(dpar);
+        cudaFree(dw), cudaFree(dxs), cudaFree(dbase), cudaFree(dbias), cudaFree(dout), cudaFree(dconf), cudaFree(dpar);
     }
 }
 
