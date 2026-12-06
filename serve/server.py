@@ -4216,14 +4216,16 @@ class Service:
 
     def capabilities(self) -> dict:
         """What this engine does, for the web app and clients (the same keys for every engine): logprobs (how many
-        alternatives, 0: none), images, conversations at once, the engine's kind."""
+        alternatives, 0: none), images, conversations at once, the engine's kind, and whether it runs in bl33's
+        repeatable testing mode (the same prompt gives the same tokens on every start)."""
         info = getattr(self.engine, "info", None) or {}
         top = info.get("logprobs")
         return {"engine": getattr(self, "engine_kind", None) or "maya",
                 "logprobs": top if isinstance(top, int) else 0,
                 "images": self.vision is not None,
                 "parallel": max(1, int(getattr(self.engine, "multi", 0) or 1)),
-                "max_context": getattr(self.engine, "max_context", None)}
+                "max_context": getattr(self.engine, "max_context", None),
+                "repeatable": bool(getattr(self.engine, "repeatable", False))}
 
     def render_ids(self, messages, tools, kwargs, suffix="") -> list[int]:
         """The template rendered for `messages` and `tools` (+ `suffix`, text the server appends to the prompt) and

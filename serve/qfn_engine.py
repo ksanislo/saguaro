@@ -885,6 +885,8 @@ class StrataEngine:
     gpu_busy = None                      # #1317: () -> bool, "the GPU is working" (the telemetry's reading); a GPU at work is not frozen
     last_err = None                      # #997: an ERR that was its last stdout line (death_note says it)
     batch = 0                            # --batch: the engine's batch slots (0: one request at a time)
+    repeatable = False                   # --repeatable: bl33's testing mode - the same prompt gives the same tokens on
+                                         # every start (the engine pins the knobs an answer would otherwise depend on)
 
     # `last`: the figures of the engine's last DONE line.  With batch slots several requests run at once, each on its
     # own thread, so each one reads its own request's figures (Service.run records them); one at a time, the one dict.
@@ -908,6 +910,7 @@ class StrataEngine:
                  env: dict | None = None, lazy: bool = False, cpus: list[int] | None = None, _attempt: int = 0):
         self.spawn = (exe, list(args), cwd, log, env, False, cpus)   # to start it again after it died (issue #27)
         self.session_save_reclaim = '--session-save-reclaim' in args
+        self.repeatable = '--repeatable' in args           # bl33: the engine's testing mode (the server's /health says it)
         paths = {k: v for k, v in zip(args, args[1:]) if k in ("--native", "--pack")}
         self.model_path = paths.get("--native") or paths.get("--pack", "pack/full")
         self.log_path = log
@@ -3821,15 +3824,35 @@ def engine_args(cfg: dict) -> list[str]:
         seg = cfg.get("vram_segment_mib")
         if isinstance(seg, int) and not isinstance(seg, bool) and seg > 0 and "--vram-segment-mib" not in args:
             args += ["--vram-segment-mib", str(seg)]
+    args += repeatable_args(cfg, args)
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
     return learned_profile_args(cfg, args)
+
+def repeatable_args(cfg: dict, args: list[str]) -> list[str]:
+    """bl33 (opt-in): "repeatable": true in the config - the engine's --repeatable TESTING mode: it pins the knobs a
+    greedy answer would otherwise depend on (static residency, no adaptive tier, no PCIe reads, a fixed prompt chunk,
+    no batch slots), so the same prompt gives the same tokens on every start.  Production is unchanged (off unless
+    asked).  "parallel" is not passed on (the mode runs one request at a time); a setting the engine itself refuses
+    (--adapt-every, --adapt-async, --expert-profile-save, --pcie-frac, --prefill auto, --prefill-pipe auto, --batch)
+    fails the start with the engine's own message naming it - never overridden here."""
+    if cfg.get("repeatable") is not True or "--repeatable" in args:
+        return []
+    print('[saguaro] "repeatable": true - the engine runs the repeatable testing mode (the same prompt gives the '
+          "same tokens on every start)", flush=True)
+    return ["--repeatable"]
 
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
+    if cfg.get("repeatable") is True:      # bl33: the repeatable mode runs one request at a time - "parallel" is not passed on
+        n = cfg.get("parallel")
+        if isinstance(n, int) and not isinstance(n, bool) and n > 1:
+            print(f'[saguaro] "parallel": {n} - ignored under "repeatable": true (the engine runs one request at a '
+                  "time, so the same prompt gives the same tokens on every start)", flush=True)
+        return []
     if "--batch" in args or "--slots" in args:
         return []
     n = cfg.get("parallel")

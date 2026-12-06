@@ -211,3 +211,19 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
   `SAGUARO_NO_PRESET`.
 - **Dead switches**: `SAGUARO_BATCH_READS_OVERTAKE` and `SAGUARO_PARK_STAGING_MIB` are read nowhere - a config
   that carries them can drop them.
+
+## 6. Repeatable mode (testing)
+
+`--repeatable` on the Qwen engine (`SAGUARO_REPEATABLE=1`, or `"repeatable": true` in the config) is an opt-in
+TESTING mode, not a production setting: it pins the knobs a greedy answer would otherwise depend on run to run -
+static residency (no adaptive tier, no warm-up swaps), `--pcie-frac 0` (the CPU computes every missed expert, so
+nothing depends on where an expert happened to sit), a fixed prompt chunk and pipe, no batch slots - so the same
+prompt gives the same tokens on every start of the same build on the same machine. A setting that conflicts with the
+mode (`--adapt-every`, `--adapt-async`, `--expert-profile-save`, `--pcie-frac`, `--prefill auto`,
+`--prefill-pipe auto`, `--batch`) is refused with the engine's message naming it, exit 2: the mode never silently
+overrides what you asked for. The start prints its pins in one line (`--repeatable (level 1): chunk ... pcie 0 adapt
+off elastic-give off batch 0`), `/health`'s `capabilities.repeatable` says whether an engine runs the mode, and
+`"parallel"` is not passed on under it (one request at a time). Production is unchanged - off unless asked - and the
+mode is level 1 of the repeatability plan: identical answers across starts, not across builds, drivers or machines
+([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)'s `SAGUARO_REPEATABLE` row, and the
+[Repeatable answers](SETTINGS.md#repeatable-answers) section for what parts answers otherwise).
