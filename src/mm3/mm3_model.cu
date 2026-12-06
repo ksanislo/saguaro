@@ -4993,14 +4993,18 @@ bool Model::state_ok() const {
     // (M2: the cache layout is not asked - the streamed rows are taken from the host copy the ring streams
     //  from, the resident ones (--kv-streaming off, and every --parallel conversation) from the VRAM caches;
     //  the .bin's rows are the same bytes either way.  bl4: the drafter is not asked either - its ring rows
-    //  ride the file's trailing "dspark" section.  What is asked: not the tensor-parallel engine, whose
-    //  caches live in mm3_tp.cu's body)
-    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr);
+    //  ride the file's trailing "dspark" section.  bl5: nor is the tensor-parallel engine - its caches live
+    //  in mm3_tp.cu's body, and its state_save / state_load gather the members' head shards into the same
+    //  rows; state_id forwards there too, so the folder's identity says nothing about which path wrote it)
+    return (tpe != nullptr || !p->L.empty()) && mm3::state_ok_rule();
 }
-std::string Model::state_refusal() const {   // (asked where state_ok() said no: --tp is the whole story)
-    return mm3::state_refusal_note(tpe != nullptr);
+std::string Model::state_refusal() const {   // (asked where state_ok() said no: no engine says no now - bl5)
+    return mm3::state_refusal_note();
 }
 std::string Model::state_id() const {
+    if (tpe)   // (bl5: the tensor-parallel path's caches - the same string a layer-split run of the same
+               //  pack and cache formats writes, so the two restore each other's files; mm3_tp.cu)
+        return tpe->state_id();
     const auto& g = p->g;
     return "mm3-state-1 layers=" + std::to_string(g.n_layers) + " kv=" + std::to_string(g.n_kv) + " ix=" +
            std::to_string(g.ix_dim) + " kf=" + std::to_string(p->o.kv_k) + " vf=" + std::to_string(p->o.kv_v) +
@@ -5035,6 +5039,9 @@ bool rows_io_dev(std::FILE* f, uint8_t* dev, size_t n, size_t rb, bool save, siz
 }
 }  // namespace
 bool Model::state_save(int n, std::FILE* f, std::string& err) {
+    if (tpe)   // (bl5: --tp's caches live in TpEngine's body - p was never loaded, so its settings are not
+               //  this run's to check; the members' head shards are gathered into the same rows there)
+        return tpe->state_save(n, f, err);
     if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
         err = "saved conversations: not with this model's settings";
         return false;
@@ -5097,6 +5104,9 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
     return true;
 }
 bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
+    if (tpe)   // (bl5: --tp's caches live in TpEngine's body - the file's full rows are scattered back
+               //  into the members' head shards there; p was never loaded, so its settings are not checked)
+        return tpe->state_load(n, f, err, n_file);
     if (n_file < n) n_file = n;
     const size_t sk = (size_t) (n_file - n);   // (the file's rows past the n read: skipped)
     if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
@@ -5220,12 +5230,15 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
 // needed - park_end waits for every copy it queued, so a pooled buffer is never freed or handed to the next park
 // while a queued copy may still write it (the host-memory rule P125z's QFN fault taught).
 size_t Model::park_bytes(int n) const {
-    if (tpe || p->L.empty() || n <= 0) return 0;
+    if (tpe) return tpe->park_bytes(n);   // (bl5: --tp's image is the TpEngine's - the same bytes its
+                                          //  state_save writes, the members' head shards gathered)
+    if (p->L.empty() || n <= 0) return 0;
     // (bl4) the draft's section rides the image too (the same bytes state_save appends after the
     // layers' rows), so a parked conversation restores with its drafter's window intact
     return p->kv_row_all() * (size_t) n * p->L.size() + (p->draftm ? p->draftm->state_bytes(n) : 0);
 }
 int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
+    if (tpe) return tpe->park_begin(n, dst, bytes, err);   // (bl5: as state_save - the job is the TpEngine's)
     if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
         err = "saved conversations: not with this model's settings";
         return -1;
@@ -5327,7 +5340,7 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     return id;
 }
 bool Model::park_capture(int id, std::string& err) {
-    if (tpe) return false;
+    if (tpe) return tpe->park_capture(id, err);   // (bl5: the job is the TpEngine's - its members' rows)
     auto& I = *p;
     if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
         err = "park: no such job";
@@ -5458,7 +5471,7 @@ bool Model::park_capture(int id, std::string& err) {
     return ok;
 }
 bool Model::park_write(int id, std::FILE* f, std::string& err) {
-    if (tpe) return false;
+    if (tpe) return tpe->park_write(id, f, err);   // (bl5: the job is the TpEngine's)
     auto& I = *p;
     if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) {
         err = "park: no such job";
@@ -5472,7 +5485,11 @@ bool Model::park_write(int id, std::FILE* f, std::string& err) {
     return true;
 }
 void Model::park_end(int id) {
-    if (tpe || p->D.empty()) return;
+    if (tpe) {
+        tpe->park_end(id);   // (bl5: the job is the TpEngine's)
+        return;
+    }
+    if (p->D.empty()) return;
     auto& I = *p;
     if (id < 0 || id >= (int) I.park_jobs.size() || !I.park_jobs[(size_t) id].live.load(std::memory_order_acquire)) return;
     int prev = 0;

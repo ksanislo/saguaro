@@ -10,13 +10,14 @@
 // --parallel it is per conversation: every sequence's cache is set aside as it is displaced and read
 // back into a sequence whose prompt continues it.
 //
-// Left out on purpose: the tensor-parallel path only (the caches live in the --tp engine's own body,
-// which carries no state_save).  The DSpark drafter no longer stands in the way (bl4): its ring rows
-// ride the file's trailing "dspark" section (below), placed at their positions by the run that reads
-// them - a restored conversation drafts against its own rows, and a file saved without the drafter
-// restores with the window reset (the drafts are weak until `window` new positions were read, not
-// wrong - the target verifies them); --parallel runs without the drafter anyway, the load turns it
-// off with a NOTE.
+// The tensor-parallel path saves too (bl5): its caches live in the --tp engine's own body, whose
+// state_save / state_load gather the members' head shards into these same rows (mm3_tp.cu), so a file
+// written under --tp restores on a layer-split start and the reverse.  The DSpark drafter no longer
+// stands in the way (bl4): its ring rows ride the file's trailing "dspark" section (below), placed at
+// their positions by the run that reads them - a restored conversation drafts against its own rows,
+// and a file saved without the drafter restores with the window reset (the drafts are weak until
+// `window` new positions were read, not wrong - the target verifies them); --parallel runs without the
+// drafter anyway, the load turns it off with a NOTE.
 //
 // Host-only on purpose - tests/mm3_state_gate_test.cpp pins the rule, the notes and the sizes without a card.
 #pragma once
@@ -29,15 +30,15 @@
 
 namespace mm3 {
 
-/// whether this loaded engine saves and restores conversations: not the tensor-parallel path (bl4:
-/// the drafter is not asked - its ring rows ride the file's trailing "dspark" section).
-inline bool state_ok_rule(bool tp) { return !tp; }
+/// whether this loaded engine saves and restores conversations: every engine does now - the layouts are
+/// not asked (above), the drafter is not asked (bl4: its ring rows ride the file's trailing "dspark"
+/// section), and the tensor-parallel path carries state_save / state_load of its own (bl5: TpEngine
+/// gathers the members' head shards into these same rows, mm3_tp.cu).
+inline bool state_ok_rule() { return true; }
 
 /// the engine's own words when it may not ("" when it may): SAGUARO_MM3_SLOT_DIR is ignored, and why.
-inline std::string state_refusal_note(bool tp) {
-    if (tp) return "the tensor-parallel path (--tp) does not save conversations (SAGUARO_MM3_SLOT_DIR ignored)";
-    return "";
-}
+/// No engine refuses now (bl5), so the words are empty - the shape stays for the caller's sake.
+inline std::string state_refusal_note() { return ""; }
 
 /// One layer's per-position file rows: K's codes, K's scales (0: a BF16 K has none), V's codes, V's
 /// scales and the index keys - the .bin's order within a layer, and the park image's order alike

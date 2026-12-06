@@ -5,7 +5,8 @@
 // more - the streamed layout takes its rows from the host copy, the resident one (no KV streaming, and
 // every conversation under --parallel) from the VRAM caches - so neither `streamed` nor `seqs` is an
 // argument here, and the byte sizes are one rule for both.  bl4: a loaded DSpark drafter stays in
-// (its ring rows ride the file's trailing "dspark" section); --tp stays out.
+// (its ring rows ride the file's trailing "dspark" section).  bl5: --tp stays in too - TpEngine carries
+// state_save / state_load of its own, the members' head shards gathered into these same rows.
 #include <algorithm>
 #include <cstdint>
 #include <cstdio>
@@ -23,16 +24,14 @@ int main() {
     using mm3::state_layer_bytes;
     using mm3::state_file_bytes;
 
-    // the rule: the layouts are not asked - streamed and resident, solo and --parallel, all save;
-    // so is a run with the drafter loaded (bl4: its ring rows ride the file's trailing section) -
-    // only the tensor-parallel path does not save
-    CHECK(state_ok_rule(false));
-    CHECK(!state_ok_rule(true));
+    // the rule: the layouts are not asked - streamed and resident, solo and --parallel, all save; so is
+    // a run with the drafter loaded (bl4: its ring rows ride the file's trailing section); and so is the
+    // tensor-parallel path (bl5: TpEngine carries state_save / state_load of its own, the members'
+    // head shards gathered into these same rows) - no engine refuses now
+    CHECK(state_ok_rule());
 
-    // the notes: no word where saves stand; a refusal says the setting is ignored, and --tp leads
-    CHECK(state_refusal_note(false).empty());
-    CHECK(state_refusal_note(true).find("SAGUARO_MM3_SLOT_DIR ignored") != std::string::npos);
-    CHECK(state_refusal_note(true).find("--tp") != std::string::npos);
+    // the notes: no word where saves stand - no engine refuses now (bl5), so the note is empty
+    CHECK(state_refusal_note().empty());
 
     // the sizes: one layer's rows are kcb + ksb + vcb + vsb + icb a position (a BF16 format has no
     // scales), the conversation n positions of it, the file every layer's - the streamed and the
