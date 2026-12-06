@@ -2106,10 +2106,13 @@ def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
         return choose_qwen4_gpus(a, usable)      # (Qwen4's own fit, not QFN's - issue #4: its cards were picked by
                                                  #  QFN's one-big-card rule, a 2x Tesla P40 box on GPU 0 alone)
     if not usable:
-        fail("none of the GPUs can run this model",
-             f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
-             ("Volta and newer are the validated tier; Pascal - Tesla P40 / P100, GTX 10 - runs on its own kernels)"
-              if min_cc < 80 else "RTX 30 / A100 and newer)"))
+        hint = (f"it needs an NVIDIA GPU of compute capability {min_cc / 10:.1f} or newer (" +
+                ("Volta and newer are the validated tier; Pascal - Tesla P40 / P100, GTX 10 - runs on its own kernels)"
+                 if min_cc < 80 else "RTX 30 / A100 and newer)"))
+        pascals = [int(g["arch"]) for g in found if 60 <= int(g["arch"]) < 70]
+        if pascals:   # (bl26: the refusal carries the same alternatives line the card's own line gets)
+            hint += f"; on this card: {pascal_alternatives(max(pascals))}"
+        fail("none of the GPUs can run this model", hint)
     best = sorted(usable, key=lambda g: (-round(g["vram_gb"]), g["index"]))
     if len(best) == 1:
         return best
