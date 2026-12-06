@@ -15139,6 +15139,42 @@ int main(int argc, char** argv) {
                     if (sn.slot == s) sn.pos = -1;
                 sh[s].hist.clear(), sh[s].sig.clear(), sh[s].last.clear();
             };
+            // (bl15: a slot's conversation as a Conv for the folder - what park_active builds for the host keeping,
+            //  from the slot's own state, and WITHOUT disturbing it: the request that follows may roll back to a
+            //  snapshot of this slot, so the ring's snapshots are COPIED out (their pos <= n only) and an end
+            //  snapshot is taken off the ring when none marks the end.  upto < 0: the slot's whole conversation
+            //  (a free slot at QUIT); upto >= 0: only up to that position, which a snapshot must mark - a slot a
+            //  request was still on holds rows past what its history says, and past a snapshot-marked position
+            //  nothing is consistent to save (a busy slot at QUIT).  full_rows and snap_copy read the BOUND slot
+            //  (bind_slot swaps the visits' pointers; the full layers' rows sit at the slot's offset of the one
+            //  buffer, the sliding layers' rings are the slot's own), so the slot's device state is only read,
+            //  never written.  false: nothing saved (no snapshot marks `upto`, or the write failed) - the caller
+            //  says so; the SAGUARO_IK2_SLOT_MIN gate stands over the whole conversation at the call sites)
+            [[maybe_unused]] auto slot_to_conv = [&](int s, int upto) -> bool {
+                bind_slot(M, s);
+                SlotH& S = sh[s];
+                const int n = upto < 0 ? (int) S.hist.size() : upto;
+                if (n <= 0) return false;
+                Conv cv;
+                bool have_end = false;
+                for (const auto& sn : snaps)
+                    if (sn.slot == s && sn.pos >= 0 && sn.pos <= n) {
+                        if (sn.pos == n) have_end = true;
+                        cv.snaps.push_back(sn);
+                    }
+                if (!have_end) {
+                    if (upto >= 0) return false;
+                    Snap end;
+                    end.pos = n, end.slot = s;
+                    snap_copy(end, true);
+                    cv.snaps.push_back(std::move(end));
+                }
+                if (full_rows(cv, n, true)) return false;
+                cv.hist.assign(S.hist.begin(), S.hist.begin() + n);
+                cv.sig.assign(S.sig.begin(), S.sig.begin() + std::min<size_t>((size_t) n, S.sig.size()));
+                cv.used = ++conv_clock;
+                return conv_write(cv);
+            };
             auto sample = [&](Req& r, std::vector<std::pair<float, int>>& cd) -> int {   // (as the one-at-a-time loop's)
                 const int kk = std::min((int) cd.size(), r.top_k > 0 ? std::min(r.top_k, kCandK) : kCandK);
                 std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
