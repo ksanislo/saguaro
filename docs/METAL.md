@@ -20,16 +20,44 @@ YaRN switch is NVIDIA / AMD only, so the Mac menu stops at the trained context u
 window's K/V is backed lazily as a conversation grows, so a longer context costs only what a conversation reads.
 
 <a id="qwen4"></a>Qwen4-35B-A3B runs on the Mac on QFN's Metal engine (`engines/qfn/metal`), the same `saguaro-qfn`
-(in `build-metal/qfn`) that runs Qwen3.8-Flash-Next: it reads the model's sizes from the GGUF at load. It runs over
-QFN's pack of the first shard. The engine holds shard 1 and its
-window's whole-context K/V from the start (about 20.6 GiB of the working set at 128K, 22.2 at 256K with UD-IQ3_XXS).
-When every expert fits in Metal's share of the memory they stay resident (`SAGUARO_METAL_STREAM=0`); otherwise - or
-when shard 1 is bigger than one Metal buffer, UD-Q4_K_XL on 32 GB - the experts are streamed from the SSD into an arena
-of what Metal's share leaves (`SAGUARO_METAL_STREAM=1`, `SAGUARO_METAL_ARENA_GB`), which learns the Mac's routing into
-the model's expert profile. The arena needs at least 4 GiB: where the quant and context leave less, the setup turns
-the pictures off if that frees enough, else it stops and names a smaller context or quant.
-`./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context: on a 32 GB Mac UD-IQ3_XXS at
-256K with pictures, every expert resident; UD-Q4_K_XL streams, pictures on or off.
+(in `build-metal/qfn`) that runs Qwen3.8-Flash-Next: one engine for both models, which reads the model's sizes from the
+GGUF at load. It runs over QFN's pack of the first shard. When every expert fits in Metal's share of the memory they
+stay resident (`SAGUARO_METAL_STREAM=0`); otherwise - or when shard 1 is bigger than one Metal buffer, UD-Q4_K_XL on
+32 GB - the experts are streamed from the SSD into an arena of what Metal's share leaves (`SAGUARO_METAL_STREAM=1`,
+`SAGUARO_METAL_ARENA_GB`), which learns the Mac's routing into the model's expert profile. The arena needs at least
+4 GiB: where the quant leaves less, the setup turns the pictures off if that frees enough, else it stops and names a
+smaller quant. `./saguaro.sh --setup --backend metal --model qwen4-35b-a3b` picks the quant and context: on a 32 GB Mac
+UD-IQ3_XXS with pictures, every expert resident; UD-Q4_K_XL streams, pictures on or off.
+
+**Context (Qwen4): 32K to 1M, 1M recommended.** The window's int8 K/V starts at 32768 cells (0.4 GB) and grows with
+the conversation in 65536-cell steps (13.3 KB a cell: 3.5 GB at 256K, 13.9 GB at 1M), then gives back its cells past
+65536 when a shorter conversation comes next, so every context costs the same at load. Each request gets the room the
+Mac has then: the engine leaves macOS 7 GiB (15% of the RAM on a bigger Mac) beside what it holds, and a prompt that
+does not fit is refused with a message, an answer that runs out of room shortened. On a 32 GB M2 Max, UD-Q4_K_XL
+streamed (a 14.4 GB arena) read a 240K-token document in 505 s (about 476 tokens/s), the K/V grown from 32K to 262K.
+With every expert resident (UD-IQ3_XXS) there is no arena to make room, so the longest read is what the RAM left
+beside the model holds.
+
+**Memory when a conversation outgrows it (Qwen4, streamed):** a request that needs more RAM than is left first takes
+back the pooled park blocks, then the expert arena gives way - its coldest slots (counted by what is really in RAM:
+macOS compresses or swaps cold ones) are freed from the arena's end, at least a size class's minimum kept - and decode
+reads more experts from the SSD meanwhile (`the expert arena gave way: X GB of RAM (N slots)` in the log). When the
+K/V shrinks again, or a later request fits, the arena grows back, toward its configured size as macOS has the memory
+(`the expert arena grew back`). On the M2 Max, a follow-up to the 240K conversation after a short other chat: the
+arena gave 8.0 GB (14.4 -> 6.4 GB), the conversation came back from disk and answered in 5.9-7.2 s, and the arena grew
+back to 11.0 GB once the short chat trimmed the K/V; swap 2.0 GB at the start, 5.8-7.2 GB at the peak, 2.1-2.2 GB after.
+
+**Saving conversations on a Mac:** the RAM is the GPU's too, so a conversation's snapshot bigger than a 16th of it
+(2 GiB on 32 GB: a 240K-token Qwen4 conversation is 3.2 GB) is not parked in RAM but saved to disk straight from the
+GPU (`skip parking (... over a 16th of this Mac's RAM: saved to disk instead)`; 4.1 s for that 240K one). Before
+this rule the same run swapped 7-10.6 GB. A conversation saved as a session log (`.sessionlog`) comes back mapped,
+its K/V pages straight to the GPU, not read whole into RAM: a 109,740-token switch-back under RAM pressure read its
+file in 1.4 s and answered in 5.1 s, where it re-read the whole conversation for 198.6 s before; the 240K one read
+back in 3.1 s. `--conversation-cache-read-min-free-mib` (512) is the RAM floor of that read.
+
+**Memory sizing (Qwen4, streamed):** the setup sizes the arena to leave 4 GiB of RAM beside it for the K/V and the
+saves, with the 7 GiB for macOS on top: 13.4 GiB (14.4 GB) on a 32 GB Mac with pictures, UD-Q4_K_XL. On a quiet M2 Max
+32 GB that kept 1.8 GB free through a 40K read.
 
 **Pictures (Qwen4):** with the mmproj (`mmproj-F16.gguf`, 0.9 GB, downloaded by the setup unless `--no-vision`) the setup
 builds QFN's picture reader, `vision-qfn` (`engines/qfn/tools/vision` with ggml's Metal backend, in `build-vision-qfn`),
@@ -40,10 +68,9 @@ draft a step from the MTP block inside the model file (`blk.40`). On an M2 Max 3
 prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.7 against 16.9. `--drafting off` at
 setup leaves it out.
 
-A config from before 1.3.0 that runs the earlier Mac engine (`saguaro-qwen4-metal`) is set up again on
-`saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 or 1.3.1 config that names
-`build-metal/qfn-qwen4/saguaro-qfn-qwen4` (QFN's engine compiled for Qwen4's sizes alone) is pointed at `build-metal/qfn/saguaro-qfn` (on NVIDIA and AMD likewise:
-`build/qfn-qwen4` and `build-hip/qfn-qwen4` become `build/qfn` and `build-hip/qfn`).
+A config that names an earlier Qwen4 engine - `saguaro-qwen4-metal` (before 1.3.0) or `saguaro-qfn-qwen4`
+(1.3.0 and 1.3.1) - is set up again on `build-metal/qfn/saguaro-qfn` at its next start, its context, port and model
+files kept.
 
 <a id="inkling"></a>Inkling 2 Mini runs on the Mac on its own engine, `saguaro-ik2-metal` (`src/ik2/metal`): Metal kernels
 of its own (compiled when the engine starts) over unsloth's UD-Q4_K_XL GGUF, mapped whole into Metal's share of the
