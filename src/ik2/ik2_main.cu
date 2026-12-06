@@ -5845,15 +5845,14 @@ int split_unpin_plan(Model& M, const std::vector<double>& value) {
 // when picked - the page cache, which the system takes back first. The cache path runs (the GPU cannot fetch file pages).
 size_t g_ram_cap_b = 0, g_ram_held_b = 0;   // (0: no cap; the experts' bytes in RAM under it, hot swaps' copies too)
 std::vector<char> g_ram_out;
+bool ram_cap_set() { const char* v = getenv("SAGUARO_IK2_RAM_GB"); return v && *v; }
 int ram_cap_plan(Model& M, const std::vector<double>& value) {
     const char* v = getenv("SAGUARO_IK2_RAM_GB");
     if (!v || !*v) return 0;
 #if defined(_WIN32) || defined(MAYA_USE_HIP)
     (void) M, (void) value;
-    std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB is for NVIDIA on Linux for now - ignored\n");
     return 0;
 #else
-    if (g_pool) die("SAGUARO_IK2_RAM_GB with the CPU lane (SAGUARO_IK2_CPU=1): the lane reads every expert from RAM");
     const Config& c = M.c;
     const int E = c.E, nE = c.n_layer * E;
     const size_t cap = (size_t) (std::max(0.0, std::atof(v)) * 1073741824.0);
@@ -11787,6 +11786,8 @@ int main(int argc, char** argv) {
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - SAGUARO_IK2_CPU=1 to try it)
     if (getenv("SAGUARO_IK2_CPU") && std::atoi(getenv("SAGUARO_IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
+    if (g_pool && ram_cap_set())
+        die("SAGUARO_IK2_RAM_GB with the CPU lane (SAGUARO_IK2_CPU=1): the lane reads every expert from RAM");
     if (getenv("SAGUARO_IK2_UP_MS")) g_t_up = std::atof(getenv("SAGUARO_IK2_UP_MS")) * 1e-3;
     g_cpu_lazy = !getenv("SAGUARO_IK2_CPU_LAZY") || std::atoi(getenv("SAGUARO_IK2_CPU_LAZY"));
     if (n_gpu > 1 && getenv("SAGUARO_IK2_DENSE")) die("SAGUARO_IK2_DENSE with --gpus > 1");
@@ -12101,6 +12102,14 @@ int main(int argc, char** argv) {
         //  answers - on by default on one GPU; SAGUARO_IK2_OFF_DYNAMIC=0: the fixed tier, =1 on two GPUs too)
         const char* dyn_env = getenv("SAGUARO_IK2_OFF_DYNAMIC");
         g_off_dynamic = g_off_want && (dyn_env && *dyn_env ? std::atoi(dyn_env) != 0 : !g_two.want);
+#if !defined(_WIN32) && !defined(MAYA_USE_HIP)
+        // (SAGUARO_IK2_RAM_GB: the dynamic cache pins every expert at the load; the cap needs the fixed tier's late pins)
+        if (g_off_dynamic && ram_cap_set() && !(dyn_env && *dyn_env)) {
+            g_off_dynamic = false;
+            std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB - the fixed VRAM tier instead of the dynamic GPU cache (it "
+                        "pins every expert; same bits, SAGUARO_IK2_OFF_DYNAMIC=1 keeps it and ignores the cap)\n");
+        }
+#endif
 #ifdef MAYA_USE_HIP   // (AMD: the offload path where the experts do not fit - checked on an RX 9070 XT, gfx1201)
         if (g_off_want && off_set != 1)
             std::printf("NOTE saguaro ik2: AMD - the offload path (checked on RDNA 4, gfx1201; SAGUARO_IK2_OFF=0: the "
@@ -12752,6 +12761,22 @@ int main(int argc, char** argv) {
         pin_later = g_offs.tab = true;
 #endif
     if (S.sv) pin_later = false;   // (a Strata pack's experts are re-laid as they are read: no file mapping to copy from)
+#if defined(_WIN32) || defined(MAYA_USE_HIP)
+    if (ram_cap_set()) {
+        const char* why = "it is for NVIDIA on Linux for now";
+#else
+    if (ram_cap_set() && !pin_later) {   // (the cap is applied only where the experts no GPU holds are pinned late)
+        const char* why = !g_off_want ? (g_fast_want ? "every expert is in VRAM, none in RAM"
+                                                     : "the cache path (SAGUARO_IK2_OFF=0) pins every expert")
+                        : S.sv ? "a Strata pack's experts are read whole into RAM"
+                        : host_mmap ? "the experts are read where the files are mapped (SAGUARO_IK2_HOST=mmap)"
+                        : g_off_dynamic ? "the dynamic GPU cache pins every expert (SAGUARO_IK2_OFF_DYNAMIC=1)"
+                        : "every expert is pinned at the load (SAGUARO_IK2_PIN_ALL / TIER_MIN / ALLOC=hostalloc, "
+                          "or no host registration)";
+#endif
+        std::printf("NOTE saguaro ik2: SAGUARO_IK2_RAM_GB is ignored: %s\n", why);
+        std::fflush(stdout);
+    }
     if (host_mmap) {
         if (g_pool) die("SAGUARO_IK2_HOST=mmap with the CPU lane");
         if (g_off_want) die("SAGUARO_IK2_HOST=mmap with the offload path (it reads pinned host memory: SAGUARO_IK2_OFF=0)");

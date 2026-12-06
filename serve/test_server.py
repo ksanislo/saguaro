@@ -2786,6 +2786,16 @@ class VisionFootprint(unittest.TestCase):
         self.assertIn("--measure", run.call_args[0][0])
 
 
+class VisionQwen4Args(unittest.TestCase):
+    def test_min_tokens(self):
+        """Qwen4 on a Mac (vision-qfn resident): the config's min_tokens (64, its processor's) reaches the reader."""
+        from serve.server import Vision
+        v = Vision({"exe": "vision-qfn", "mmproj": "mm.gguf", "model": "m.gguf", "gpu": True, "max_tokens": 1024,
+                    "no_pad_resize": True, "min_tokens": 64}, start=False)
+        self.assertEqual(v.args[-4:], ["1024", "--no-pad-resize", "--min-tokens", "64"])
+        self.assertNotIn("--min-tokens", Vision({"exe": "x", "mmproj": "y"}, start=False).args)
+
+
 class VisionRoomOnDemand(unittest.TestCase):
     """Inkling 2's encoder (its engine lends no memory): started when a picture arrives - on the GPU while its free
     memory holds the encoder, else on the CPU with no GPU visible - and ended once the request's pictures are read."""

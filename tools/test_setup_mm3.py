@@ -249,6 +249,21 @@ class Config(unittest.TestCase):
         a = self.write(args(no_vision=True))["args"]
         self.assertEqual(a[a.index("--vision") + 1], "off")
 
+    def test_the_ram_answer_caps_the_pool(self):
+        """shared-mode-134 S3d: three 16 GB cards, 64 GB of RAM, ~130 GB of MiniMax - a 24 GB answer caps the pinned pool at
+        22 GiB = 23.6 GB (SAGUARO_MM3_RAM_GB), over the cap the config before had; the top drops it; all in VRAM: not asked."""
+        pc = {"gpus": [{"index": i, "vram_gb": 16.0} for i in range(3)]}
+        rb = maya.mm3_ram_question(args(ram_budget_gib=24), pc, 130.0, 64.0, "MiniMax", {})
+        self.assertEqual(maya.mm3_ram_question(args(), pc, 52.0, 64.0, "MiniMax", {}), (None, None, None))
+        self.assertEqual(rb[0], 23.6)
+        self.assertEqual(rb[1]["recipe"], {"kind": "env", "name": "SAGUARO_MM3_RAM_GB", "held": 2.0, "gb": True})
+        c = self.write(args(mm3_rb=rb), old={"env": {"SAGUARO_MM3_RAM_GB": "40"}})
+        self.assertEqual(c["env"]["SAGUARO_MM3_RAM_GB"], "23.6")
+        self.assertEqual(c["installer"]["ram_budget_gib"], 24)
+        self.assertEqual(maya.RB.apply_to(c, 16)["env"]["SAGUARO_MM3_RAM_GB"], "15.0")
+        self.assertNotIn("SAGUARO_MM3_RAM_GB", maya.RB.apply_to(c, c["installer"]["ram_budget_menu"]["top"])["env"])
+        self.assertNotIn("SAGUARO_MM3_RAM_GB", self.write(args(), old={"env": {}}).get("env", {}))   # (unset: inert)
+
     def test_parallel_written_kept_and_given_back(self):
         """--parallel N is written and kept by a setup again; with N above 1 a new config does not ask for KV streaming
         (the engine runs each conversation's cache in VRAM), and --parallel 1 brings it back."""

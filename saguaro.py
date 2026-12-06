@@ -9440,6 +9440,27 @@ def mm3_pack_step(a, d: Path, files: list, gguf: bool = False, companions: Path 
     return pack
 
 
+MM3_RAM_HELD_GIB = 2.0                             # (the process beside the pinned pool; the card proof sizes it)
+MM3_RAM_POOL_FLOOR_GIB = 8.0
+
+
+def mm3_ram_question(a, pc: dict, need: float, ram: float, name: str, old: dict):
+    """"How much RAM can Saguaro use?" for MiniMax (ram_budget_step): (SAGUARO_MM3_RAM_GB to write or None, the menu
+    kept in the config or None, the answer GiB or None). Not asked where the experts outside VRAM are few (8 GB or less)."""
+    spill = max(float(need) - sum(float(g.get("vram_gb") or 0) for g in pc["gpus"]), 0.0)
+    if spill <= MM3_RAM_POOL_FLOOR_GIB:
+        return None, None, None
+    held = MM3_RAM_HELD_GIB
+    top, floor = held + spill, held + MM3_RAM_POOL_FLOOR_GIB
+    speed = lambda g: "every expert the cards do not hold in RAM" if g >= top - 0.05 else \
+        f"{min(100.0, (g - held) / spill * 100):.0f}% of the experts outside VRAM in RAM, the rest read from the SSD"  # noqa: E731
+    budget = ram_budget_step(a, ram, floor, top, speed, name, old)
+    menu = RB.menu(ram, floor, top, speed, {"kind": "env", "name": "SAGUARO_MM3_RAM_GB", "held": held, "gb": True}) \
+        if RB.asked(ram, top) or budget is not None else None
+    below = budget is not None and budget < top - 0.05
+    return (round((budget - held) * 2 ** 30 / 1e9, 1) if below else None), menu, (budget if below else None)
+
+
 def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path, d: Path,
                      quant: str = "exl3", own: bool = False) -> Path:
     """saguaro-mm3.json and run-saguaro-mm3.sh (a Saguaro GGUF quant: saguaro-minimax-maya-xs.json -
@@ -9538,6 +9559,11 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
         rmark[0](env, *rmark[1:])
     kept_conversations(a, env, d, old, "SAGUARO_MM3_SLOT_DIR",
                        note="; under --tp or with DSpark drafting the engine keeps none and says so")
+    rb = getattr(a, "mm3_rb", None) or (None, None, None)
+    if rb[1] is not None:                              # (asked: the answer replaces the cap the config before had)
+        env.pop("SAGUARO_MM3_RAM_GB", None)
+    if rb[0] is not None:
+        env["SAGUARO_MM3_RAM_GB"] = f"{rb[0]:g}"
     if env:
         cfg["env"] = env
     if a.host:
@@ -9550,6 +9576,8 @@ def write_config_mm3(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
     cfg["installer"] = {"family": "minimax", "models_dir": str(models),
                         "quant": MM3 if quant == "exl3" else MM3_QUANTS[quant], "mm3_quant": quant,
                         "model_dir": str(d), **({"own": True} if own else {}),
+                        **({"ram_budget_gib": rb[2]} if rb[2] is not None else {}),
+                        **({"ram_budget_menu": rb[1]} if rb[1] is not None else {}),
                         "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     ok(f"config: {cfg_path}")
@@ -9605,6 +9633,7 @@ def set_up_mm3(a, prev: dict) -> Path | None:
     ok(f"context: {ctx} tokens" + (" (recommended for this PC's memory)" if ctx == rec else "") +
        (f", for each of {par} conversations at once (--parallel)" if par > 1 else ""))
     mm3_context_notes(ctx, vram, total, fmt, need, par, apu)
+    a.mm3_rb = mm3_ram_question(a, pc, need, total, name, prev if config_family(prev or {}) == "minimax" else {})
     models = models_folder(a, inst)
     d = mm3_dir(a, models, prev, quant)
     ok(f"model folder: {d}")
@@ -11059,6 +11088,7 @@ def qwen4_engine_path(m: str, files: list, exe: Path | None = None) -> dict:
 
 
 QWEN4_VISION_GPU_TOKENS = 1024
+QWEN4_VISION_MIN_TOKENS = 64   # (Qwen4's processor: shortest_edge 65536 pixels = 64 tokens; mtmd's Qwen-VL default is 8)
 
 
 def qwen4_vision_step(a, pc: dict, meta: dict, llama: Path, mmproj: Path | None) -> Path | None:
@@ -11194,7 +11224,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if vexe is not None and mmproj is not None:
         # (no_pad_resize: Qwen4's pictures stretched to the smart_resize size, as the HF processor does)
         cvision = {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True, **QFN_VISION,
-                   "no_pad_resize": True}
+                   "no_pad_resize": True, "min_tokens": QWEN4_VISION_MIN_TOKENS}
         if par < 2 and (hip or len(cards) > 1):
             warn("pictures: off on this layout - the engine lends the picture reader room from its batch slots "
                  "(answers at once: 2 or more) or from a --vram-elastic expert cache on one NVIDIA card, and this "
@@ -11346,7 +11376,7 @@ def qwen4_mac_vision_block(vexe: Path, mmproj: Path, files: list) -> dict:
     """The Mac config's "vision" entry: vision-qfn resident on the GPU (Metal) with the mmproj, the first shard for its
     vocabulary; up to 1024 picture tokens (a 2048 x 2048 warm-up held 1.15 GB on an M2 Max, Q4F.METAL_VISION_GIB)."""
     return {"exe": str(vexe), "mmproj": str(mmproj), "model": str(files[0]), "gpu": True,
-            "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True}
+            "max_tokens": QWEN4_VISION_GPU_TOKENS, "no_pad_resize": True, "min_tokens": QWEN4_VISION_MIN_TOKENS}
 
 
 def qwen4_mac_pictures(a, pc: dict, meta: dict, llama: Path, d: Path, m: str) -> tuple:

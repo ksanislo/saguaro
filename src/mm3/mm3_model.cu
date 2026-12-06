@@ -2932,6 +2932,9 @@ struct Model::Impl {
             std::stable_sort(cand.begin(), cand.end(), [](const Cand& a, const Cand& b) { return a.n > b.n; });
             const double avail = (double) os::ram_avail();   // (the page cache counts: the mapped files can be read again)
             double budget = avail > 0 ? avail - ram_headroom() : (double) total;
+            // (SAGUARO_MM3_RAM_GB: the setup's "How much RAM can Saguaro use?" - the pool at most this many GB)
+            if (const char* c = ::mm3::env("MM3_RAM_GB"); c != nullptr && std::atof(c) > 0)
+                budget = std::min(budget, std::atof(c) * 1e9);
             size_t want = 0, nw = 0;
             for (; nw < cand.size(); ++nw) {
                 const size_t b = L[(size_t) cand[nw].li].blob;

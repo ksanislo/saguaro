@@ -824,6 +824,16 @@ class Event:
 THINK_END = "</think>"
 CALL_START = "<tool_call>"
 CALL_END = "</tool_call>"
+# Qwen4's <tool_call> / </tool_call> are control tokens: the server writes those tokens as these marks (private-use
+# characters no text carries), so only the model's own call tokens open and close a call; a mark left over goes out
+# as the tag's text (unmark)
+CALL_MARK, CALL_MARK_END = "\ue0f0", "\ue0f1"
+
+
+def unmark(text: str) -> str:
+    """Text with the call marks back as the tags they stand for."""
+    return text.replace(CALL_MARK, CALL_START).replace(CALL_MARK_END, CALL_END) if "\ue0f0" in text or \
+        "\ue0f1" in text else text
 FUNC_START = "<function="                       # Qwen's form: <function=NAME><parameter=P>V</parameter>...</function>
 ARG_KEY, ARG_KEY_END = "<arg_key>", "</arg_key>"   # GLM's form: NAME<arg_key>K</arg_key><arg_value>V</arg_value>...
 ARG_VAL, ARG_VAL_END = "<arg_value>", "</arg_value>"
@@ -1640,8 +1650,13 @@ class OutputParser:
     def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
                  dsml: bool = False, strict_tools: bool = False, single_tool: bool = False, minimax: bool = False,
                  token_only_end: bool = False, inkling: bool = False, ernie: bool = False,
-                 inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False):
+                 inkling_note: bool = False, quoted_think_end: bool = False, reject_tool_protocol: bool = False,
+                 call_marks: bool = False):
         self.state = "reasoning" if thinking else "content"
+        # call_marks (Qwen4): a call opens and closes only at the marks the server writes for the model's call tokens
+        # (CALL_MARK) - a <tool_call> written as text, prose about tool calling, stays text
+        self.call_marks = call_marks
+        self.call_start, self.call_end = (CALL_MARK, CALL_MARK_END) if call_marks else (CALL_START, CALL_END)
         # token_only_end: the vocabulary has the end of thinking as a token (DeepSeek's), so only that token closes the
         # reasoning - the text "</think>" in it does not (a model that quotes the tag while it talks about it, as in
         # the server's own code, would have its reasoning cut there and spill into the answer).  The server closes it
@@ -1721,7 +1736,7 @@ class OutputParser:
         """... and a held segment went out as the reasoning (another model message followed it)."""
         return isinstance(self.dsml, InklingRewriter) and self.dsml.noted
 
-    def release(self) -> list[Event]:
+    def _release_raw(self) -> list[Event]:
         """A held segment (holding) goes out now, as the answer's text - where the server ends or judges the answer
         before finish() (the loop guard's stop, an engine error).  [] when nothing is held."""
         if self.finished or not self.holding:
@@ -1959,7 +1974,7 @@ class OutputParser:
                     best = max(best, n)
         return best
 
-    def close_reasoning(self) -> list[Event]:
+    def _close_reasoning_raw(self) -> list[Event]:
         """The model's end-of-thinking token arrived: the reasoning ends there (token_only_end parsers; a text template
         closes its own through the text).  Returns the events this close makes, if any."""
         if self.state != "reasoning" or self.finished:
@@ -1970,7 +1985,7 @@ class OutputParser:
         self.fence, self.line, self.ticks = "", "", 0
         return out
 
-    def feed(self, delta: str) -> list[Event]:
+    def _feed_raw(self, delta: str) -> list[Event]:
         if self.finished:
             return []
         if self.dsml is not None:
@@ -2027,7 +2042,7 @@ class OutputParser:
                         return out
                     self.buf, self.lead = stripped, False
                 m = self.buf.find(THINK_AGAIN)
-                if m >= 0 and CALL_START not in self.buf[:m]:
+                if m >= 0 and self.call_start not in self.buf[:m]:
                     # MiniMax thinks again after an answer part: what follows is reasoning until its next </think>
                     text = self.buf[:m].rstrip("\n")
                     if text:
@@ -2040,7 +2055,7 @@ class OutputParser:
                     # call) ends the late thinking: it is dropped, and a "late_close" event tells the server that the
                     # answer's text so far was thinking (a whole reply moves it there; a stream already sent it)
                     k = self.buf.find(THINK_END)
-                    c = self.buf.find(CALL_START)
+                    c = self.buf.find(self.call_start)
                     if k >= 0 and (c < 0 or k < c):
                         snap = (self.fence, self.line, self.ticks)
                         self._track(self.buf[:k])
@@ -2056,12 +2071,12 @@ class OutputParser:
                         out.append(Event("content", self._track(self.buf[:k + len(THINK_END)])))
                         self.buf = self.buf[k + len(THINK_END):]
                         continue
-                i = self.buf.find(CALL_START)
+                i = self.buf.find(self.call_start)
                 if i < 0:
                     # Hold a partial tag AND the newlines before it: if a tool call follows, they are dropped,
                     # so emitting them early would make streamed and whole outputs differ.
-                    j = len(self.buf) - self._hold(self.buf, (CALL_START, THINK_END) if self.late_close
-                                                   else (CALL_START,))
+                    j = len(self.buf) - self._hold(self.buf, (self.call_start, THINK_END) if self.late_close
+                                                   else (self.call_start,))
                     while j > 0 and self.buf[j - 1] == "\n":
                         j -= 1
                     if j > 0:
@@ -2073,11 +2088,11 @@ class OutputParser:
                 # whole outputs agree; one at the top level, mid-sentence too, is a call as before.
                 snap = (self.fence, self.line, self.ticks)
                 self._track(self.buf[:i])
-                in_code = self._in_code()
+                in_code = self._in_code() and not self.call_marks   # (a mark is always the model's own token)
                 self.fence, self.line, self.ticks = snap
                 if in_code:
-                    out.append(Event("content", self._track(self.buf[:i + len(CALL_START)])))
-                    self.buf = self.buf[i + len(CALL_START):]
+                    out.append(Event("content", self._track(self.buf[:i + len(self.call_start)])))
+                    self.buf = self.buf[i + len(self.call_start):]
                     continue
                 if self.dsml is not None:
                     prefix = self.buf[:i]
@@ -2087,17 +2102,17 @@ class OutputParser:
                         out.append(Event("content", self._track(prefix)))
                 elif i and self.buf[:i].strip():
                     out.append(Event("content", self._track(self.buf[:i].rstrip("\n"))))
-                self.buf = self.buf[i + len(CALL_START):]
+                self.buf = self.buf[i + len(self.call_start):]
                 self.state = "call"
                 self._call_resume = 0
                 self.late_close = False   # (#1286: a call came first - a later </think> is not the thinking's)
             else:
                 # the body accumulates in buf until the call closes, so searching from 0 every
                 # delta is O(body) per token.  In call state buf only grows, and a failed search over
-                # L chars rules out every start position up to L - len(CALL_END): resume there.
-                i = self.buf.find(CALL_END, self._call_resume)
+                # L chars rules out every start position up to L - len(self.call_end): resume there.
+                i = self.buf.find(self.call_end, self._call_resume)
                 if i < 0:
-                    self._call_resume = max(0, len(self.buf) - len(CALL_END) + 1)
+                    self._call_resume = max(0, len(self.buf) - len(self.call_end) + 1)
                 complete = True
                 if self.stream_tools:
                     if i >= 0:
@@ -2116,7 +2131,7 @@ class OutputParser:
                 if i < 0:
                     return out
                 body = self.buf[:i]
-                self.buf = self.buf[i + len(CALL_END):]
+                self.buf = self.buf[i + len(self.call_end):]
                 try:
                     call = parse_tool_call(body, self.schemas.get(call_name(body)))
                 except MalformedToolCall as e:
@@ -2131,7 +2146,7 @@ class OutputParser:
                         self.buf = rest
                         out.append(Event("tool_call", call=self.scall, complete=False))
                     else:
-                        out.append(Event("content", self._track(CALL_START + body + CALL_END)))
+                        out.append(Event("content", self._track(self.call_start + body + self.call_end)))
                     self._reset_scan()
                     self.state, self.lead = "content", True
                     continue
@@ -2146,7 +2161,7 @@ class OutputParser:
                     self.buf, self.finished = "", True
                     return out
 
-    def finish(self) -> list[Event]:
+    def _finish_raw(self) -> list[Event]:
         """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
         if self.finished:
             return []
@@ -2169,7 +2184,32 @@ class OutputParser:
                 self.buf = ""
                 return out
             kind = {"reasoning": "reasoning", "content": "content"}.get(self.state, "content")
-            text = self.buf if self.state != "call" else CALL_START + self.buf
+            text = self.buf if self.state != "call" else self.call_start + self.buf
             out.append(Event(kind, text))
             self.buf = ""
         return out
+
+    def _shown(self, events: list[Event]) -> list[Event]:
+        """call_marks: a mark left in the reasoning or the answer (a call token while thinking, a call that did not
+        parse) goes out as the tag's text."""
+        if self.call_marks:
+            for ev in events:
+                if ev.kind in ("content", "reasoning") and ev.text:
+                    ev.text = unmark(ev.text)
+        return events
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._shown(self._feed_raw(delta))
+
+    def finish(self) -> list[Event]:
+        """End of generation: flush whatever is held (an unterminated tool call is returned as content)."""
+        return self._shown(self._finish_raw())
+
+    def release(self) -> list[Event]:
+        """A held segment goes out now, as the answer's text ([] when nothing is held)."""
+        return self._shown(self._release_raw())
+
+    def close_reasoning(self) -> list[Event]:
+        """The model's end-of-thinking token arrived: the reasoning ends there."""
+        return self._shown(self._close_reasoning_raw())
+

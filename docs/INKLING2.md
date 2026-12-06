@@ -453,7 +453,7 @@ the rest read and pinned - an 8 GB card's tier is 2.6 GiB of RAM the PC does not
 only part of the RAM for the GPU) the runs are pinned in pieces as far as it allows, and the engine starts on the cache
 path with the rest in plain RAM - slower, a NOTE says so (`SAGUARO_IK2_PIN_CAP_GB`). On a shared PC `SAGUARO_IK2_RAM_GB` (the setup's RAM
 question) caps the experts held in RAM: the most-picked stay, the rest are copied in from the mapped files when picked
-(the cache path, one line at the load says how many). The PC needs the model in RAM and VRAM together (about
+(the cache path on the fixed tier - the dynamic GPU cache pins every expert; one line at the load says how many). The PC needs the model in RAM and VRAM together (about
 24 GB, e.g. 16 GB of RAM with an 8 GB card; no SSD tier): the setup refuses less in one line. Drafting stays off on
 the offload path (its window runs only where every expert is in VRAM; a NOTE says so).
 

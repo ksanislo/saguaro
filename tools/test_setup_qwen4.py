@@ -651,6 +651,7 @@ class Setup(unittest.TestCase):
         self.assertIn("--vision", cfg["args"])
         self.assertNotIn("vram_elastic", cfg)
         self.assertTrue(cfg["vision"]["no_pad_resize"])                  # (every Qwen4: --no-pad-resize)
+        self.assertEqual(cfg["vision"]["min_tokens"], 64)               # (Qwen4's processor minimum)
         _, cfg, _ = self.write("35b-a3b", "ud-q4_k_xl", 1, pictures=True)
         self.assertTrue(cfg.get("vram_elastic"))
         self.assertGreater(cfg["vision"]["elastic_mib"], maya.QFN_VISION["elastic_mib"])
@@ -1263,7 +1264,7 @@ class Metal(unittest.TestCase):
         self.assertEqual(cfg["args"][-3:-1], ["--mtp", str(s1)])     # (IQ3_XXS at 128K drafts with pictures on)
         self.assertNotIn("--beside-gib", cfg["args"])
         self.assertEqual(cfg["vision"], {"exe": str(t / "vision-qfn"), "mmproj": str(mm), "model": str(s1), "gpu": True,
-                                         "max_tokens": 1024, "no_pad_resize": True})
+                                         "max_tokens": 1024, "no_pad_resize": True, "min_tokens": 64})
         self.assertEqual(cfg["installer"]["mmproj"], str(mm))
         self.assertEqual(builds[0].args[1]["backend"], "metal")
         self.assertIn("pictures: ON - vision-qfn", out)
