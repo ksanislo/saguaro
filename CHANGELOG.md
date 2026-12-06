@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.4 (unreleased)
 
+- **Mac: Inkling 2 Mini to 1M context with elastic K/V.** The K/V grows with the conversation (a short chat at 64K: 3.06 -> 0.91 GB; 1M loads at 0.91 GB instead of failing); the setup offers the sizes whose filled cache fits the Mac (128K on 32 GB, 512K on 64 GB, 1M on 96 GB+) and recommends the largest. A 113K-token needle read answers right, matching CUDA.
 - **Mac: two conversations at once by default (Qwen4).** The setup asks how many answer together, 1 to 3 (default 2; a config's own value is kept); each gets its own K/V and state, and drafting runs while one conversation is alone. M2 Max 32 GB: two unrelated conversations 64.5 tokens/s together with the experts resident (56 for one alone), 46.7 streamed (about 35 alone); each answer is the same as it is alone.
 
 ### Saguaro 1.3.3 (unreleased)
