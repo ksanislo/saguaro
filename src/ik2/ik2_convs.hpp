@@ -374,6 +374,7 @@ public:
         std::vector<maya::program::BgWriter::Result> rs;
         bgw_->drain_done(rs);
         for (const auto& r : rs) {
+            bgw_->forget(r.key);   // (drained: its "finished ok" mark is not kept for the engine's life)
             int j = -1;
             for (int q = 0; q < (int) parked.size(); ++q)
                 if (parked[q].writing && conv_hash(parked[q].hist) == r.key) { j = q; break; }

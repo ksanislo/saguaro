@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <cstdio>
 #include <string>
@@ -191,6 +192,14 @@ public:
     /// file must match.
     std::string state_id() const;
     bool state_save(int64_t n, std::FILE* f, std::string& err);
+    /// The same file's bytes into RAM instead of a file (hy4_main's SlotStore background saves, bl13): the
+    /// serve thread's capture is D2H only, the writer thread writes what the capture holds - the bytes are
+    /// state_save's FILE* path's, in the same order.  false: the capture stopped (err says why); `out` may
+    /// hold a part of the file then (the caller frees it).
+    bool state_save(int64_t n, std::vector<uint8_t>& out, std::string& err);
+    /// The bytes state_save would write for n positions - the same arithmetic, no copy: the caller knows the
+    /// size before it captures (0: n is not a length the caches hold).
+    uint64_t state_bytes(int64_t n) const;
     bool state_load(int64_t n, std::FILE* f, std::string& err, int64_t n_file, const int* ids);
 
     int vocab() const;
@@ -246,6 +255,10 @@ public:
 private:
     struct Impl;
     std::unique_ptr<Impl> m;
+
+    /// state_save's one sink (bl13): `write` takes the file's next block of bytes - the FILE* path fwrites
+    /// them, the RAM capture appends them - and sets `err` when a block fails; the save stops at its false.
+    bool state_save(int64_t n, const std::function<bool(const void*, size_t)>& write, std::string& err);
 
 public:
     /// (AMD, card batch 13) the iq light sets' scratch is made at the warm-up, after the plan placed everything:

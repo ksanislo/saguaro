@@ -569,10 +569,12 @@ disagrees, this table wins.
 written; `claim` drops a queued write and cancels a running one at its next block; `urge`/`wait`; a held-bytes
 cap that refuses a submit over it, so the caller writes synchronously instead of blowing up RAM;
 `flush_until` + `drop_queued` at exit; `drain_done` for the engines whose slot tables are serve-thread-only;
-unit test `tests/bg_writer_test.cpp`, CPU-only). Which engines use it today: **QFN** only — its own
-`SessionDir` writer, the reference this helper was ported from. DS4, IK2, Hy4 and Ling still write their saves
-inline on the serve thread (the "Saves written in the background" row above) and adopt `BgWriter` in bl11-bl14
-(MM3/GLM after); no engine setting exists yet — each engine adds its own when it adopts.
+unit test `tests/bg_writer_test.cpp`, CPU-only). Which engines use it today: **QFN** — its own `SessionDir`
+writer, the reference this helper was ported from — and **Hy4** (bl13: `SAGUARO_HY4_SLOT_BG_GB`, 8 GB default,
+0 off — a displaced conversation of up to that size is captured to RAM on the serve thread and written on the
+helper's thread, the read-back waits the write out; a larger one is still written in line as before). DS4, IK2
+and Ling still write their saves inline on the serve thread (the "Saves written in the background" row above)
+and adopt `BgWriter` in bl11-bl14 (MM3/GLM after); each engine adds its own setting when it adopts.
 
 ### Metal (Mac) builds
 

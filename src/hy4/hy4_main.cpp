@@ -121,6 +121,7 @@
 #include "maya/program/exit_save.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
+#include "maya/program/bg_writer.hpp"
 
 namespace {
 
@@ -778,11 +779,19 @@ struct Held {
 // mark; a start of either layout reads the other's file.  A drafter that ends an answer with rejected drafts' rows
 // left in the caches does not refuse the save either: the conversation is its rows up to its own length
 // (conv::save_on_displace, Model::state_save).  (maya-mm3's SlotStore.)
+// (bl13) A displaced conversation of up to SAGUARO_HY4_SLOT_BG_GB (8 GB, 0: off) is captured to RAM on the serve
+// thread - D2H only, Model::state_save's std::vector overload - and written to the folder by the shared BgWriter's
+// thread (include/maya/program/bg_writer.hpp): the serve thread goes on with the request instead of waiting for the
+// disk.  The slot stands in the table with its file being written ('writing'): a read-back of it waits the write
+// out (BgWriter::wait), a drop or a trim of it claims the write first.  A larger conversation is written in line,
+// as before, said once why.  The engine's end (QUIT) gives the queued writes 45 s to land, then goes on without
+// them.  The slot tables stay serve-thread-only: the writer's outcomes are polled (poll()) between requests.
 struct SlotStore {
     struct Slot {
         std::string bin;
         std::vector<int> toks;
         uint64_t bytes = 0;
+        bool writing = false;   // (bl13: its background write is queued or running - load waits it out, drop claims it)
     };
     std::filesystem::path dir;
     std::string ident;
@@ -792,6 +801,12 @@ struct SlotStore {
     bool on = false;
     maya::session_cap::Folder folder;   // (the cap on the folder's real use, the disk's floor: session_cap.hpp)
     maya::session_cap::Rate rate;       // (bytes a token of the last save: the room made before the next one)
+    // (bl13) the most a save may be to go to the writer's thread, and the RAM the queued and running writes hold
+    // together (BgWriter's cap); 0: off - every save is written in line, as before
+    uint64_t bg_gb = 8ull << 30;
+    std::unique_ptr<maya::program::BgWriter> bg;
+    bool bg_big_noted = false;   // (a conversation over bg_gb said once, not at every save)
+    bool exit_flushed = false;   // (flush_exit ran - QUIT's call or the loop's end: the destructor's flush stays bounded)
     static constexpr uint64_t kMagic = 0x3154415453345948ull;   // "HY4STAT1"
     static uint64_t fnv(const std::vector<int>& t) {
         uint64_t h = 1469598103934665603ull;
@@ -802,6 +817,12 @@ struct SlotStore {
         return h;
     }
     static void note(const std::string& m) {
+        // (bl13 review's observation 4: BgWriter's `say` may fire on the writer thread with the writer's lock
+        //  held, beside the serve thread's own notes - one note's stderr line and its stdout NOTE line are one
+        //  unit, so two threads' notes cannot interleave between the two.  note() never calls back into the
+        //  BgWriter, so the order is always the writer's mu_ -> this one, never the reverse)
+        static std::mutex mu;
+        const std::lock_guard<std::mutex> lk(mu);
         std::fprintf(stderr, "saguaro hy4 sessions: %s\n", m.c_str());
         std::printf("NOTE sessions: %s\n", m.c_str());
         std::fflush(stdout);
@@ -825,6 +846,10 @@ struct SlotStore {
         dir = d;
         if (const char* v = std::getenv("SAGUARO_HY4_SLOT_MIN")) min_tokens = (size_t) std::max(1, std::atoi(v));
         cap = maya::session_cap::cap_setting(std::getenv("SAGUARO_HY4_SLOT_GB"), 0);   // (auto: the disk decides, a number caps, 0: none)
+        if (const char* v = std::getenv("SAGUARO_HY4_SLOT_BG_GB")) {   // (bl13: 0 - off, every save in line)
+            const double gb = std::atof(v);
+            bg_gb = gb > 0.0 ? (uint64_t) (gb * 1073741824.0) : 0;
+        }
         const double days = std::getenv("SAGUARO_HY4_SLOT_DAYS") ? std::atof(std::getenv("SAGUARO_HY4_SLOT_DAYS")) : 7.0;
         std::error_code ec;
         fs::create_directories(dir, ec);
@@ -841,6 +866,12 @@ struct SlotStore {
             fo.setting = "SAGUARO_HY4_SLOT_GB";
             fo.log = [](const std::string& m) { note(m); };
             folder = maya::session_cap::Folder(fo);
+        }
+        if (bg_gb != 0) {
+            maya::program::BgWriter::Options bo;
+            bo.max_held_bytes = bg_gb;   // (the RAM the queued and running writes hold together; a submit past it
+            bo.say = [](const std::string& msg) { note(msg); };   //  is refused and the save goes in line, as before)
+            bg = std::make_unique<maya::program::BgWriter>(std::move(bo));
         }
         for (const auto& de : fs::directory_iterator(dir, ec)) {
             const std::string pth = de.path().string();
@@ -866,9 +897,14 @@ struct SlotStore {
         note("folder " + dir.string() + ": " + std::to_string(slots.size()) + " saved conversation(s)");
     }
     void drop(size_t i) {
+        if (slots[i].writing && bg != nullptr)   // (bl13: take the write back - a queued one is dropped, a running
+            bg->claim(fnv(slots[i].toks));       //  one stopped at its next block; the key is forgotten either way)
         std::error_code ec;
+        const std::string meta = slots[i].bin.substr(0, slots[i].bin.size() - 4) + ".meta";
         std::filesystem::remove(slots[i].bin, ec);
-        std::filesystem::remove(slots[i].bin.substr(0, slots[i].bin.size() - 4) + ".meta", ec);
+        std::filesystem::remove(meta, ec);
+        std::filesystem::remove(slots[i].bin + ".tmp", ec);   // (a stopped write's part: the folder scan at a
+        std::filesystem::remove(meta + ".tmp", ec);           //  start removes those too)
         slots.erase(slots.begin() + (long) i);
     }
     /// room for `need` bytes in the folder (session_cap.hpp: its real use under the cap and the disk's floor), the
@@ -882,7 +918,7 @@ struct SlotStore {
             std::error_code ec;
             files.push_back({x.bin, x.bin.substr(0, x.bin.size() - 4) + ".meta"});
             rec.push_back((uint64_t) fs::last_write_time(x.bin, ec).time_since_epoch().count());
-            busy.push_back(x.bin == keep);
+            busy.push_back(x.bin == keep || x.writing);   // (bl13: a write in flight - its file is not there yet)
         }
         const maya::session_cap::Plan p = folder.plan(need, files, rec, busy);
         if (!p.fits) {
@@ -906,6 +942,63 @@ struct SlotStore {
     static bool prefix_of(const std::vector<int>& a, const std::vector<int>& b) {   // a is a prefix of b
         return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
     }
+    // (bl13) the background job's write, on the writer's thread: the captured bytes to .bin.tmp, the tokens'
+    //  .meta.tmp, both renamed over their names - the save() code's file half, off the serve thread.  A stopped
+    //  write (a claim, or the exit's drop_queued) leaves no part of itself behind; the cancel is seen between
+    //  the blocks, so a running write stops at its next one.  false: the file is not complete.
+    static bool write_file(const std::string& bin, const std::string& meta, const std::string& ident_c,
+                           const std::vector<int>& toks, const std::vector<uint8_t>& cap,
+                           const std::atomic<bool>& cancel) {
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const std::string bin_tmp = bin + ".tmp", meta_tmp = meta + ".tmp";
+        struct Part {   // (a stopped or failed write leaves no part of itself behind)
+            const std::string& a;
+            const std::string& b;
+            bool done = false;
+            ~Part() {
+                if (!done) {
+                    std::error_code e;
+                    std::filesystem::remove(a, e);
+                    std::filesystem::remove(b, e);
+                }
+            }
+        } part{bin_tmp, meta_tmp};
+        std::FILE* f = std::fopen(bin_tmp.c_str(), "wb");
+        if (f == nullptr) return false;
+        bool ok = true;
+        const size_t chunk = (size_t) 32 << 20;
+        for (size_t a = 0; a < cap.size(); a += chunk) {
+            if (cancel.load(std::memory_order_relaxed)) { ok = false; break; }
+            const size_t c = std::min(chunk, cap.size() - a);
+            if (std::fwrite(cap.data() + a, 1, c, f) != c) { ok = false; break; }
+        }
+        if (std::fclose(f) != 0) ok = false;
+        if (ok) {
+            std::ofstream mf(meta_tmp, std::ios::binary | std::ios::trunc);
+            const uint64_t il = ident_c.size(), nt = toks.size();
+            mf.write((const char*) &kMagic, 8);
+            mf.write((const char*) &il, 8);
+            mf.write(ident_c.data(), (std::streamsize) il);
+            mf.write((const char*) &nt, 8);
+            mf.write((const char*) toks.data(), (std::streamsize) (nt * 4));
+            mf.write((const char*) &kMagic, 8);
+            mf.close();
+            ok = !mf.fail();
+        }
+        if (ok) {
+            ec.clear();
+            fs::rename(bin_tmp, bin, ec);
+            ok = !ec;
+            ec.clear();
+            if (ok) {
+                fs::rename(meta_tmp, meta, ec);
+                ok = !ec;
+            }
+        }
+        part.done = ok;
+        return ok;
+    }
     // the conversation in the cache (state, n tokens) to the folder
     /// save() would write `state` (on, long enough, not already there)
     bool would_save(const std::vector<int>& state) const {
@@ -921,10 +1014,58 @@ struct SlotStore {
         char nm[64];
         std::snprintf(nm, sizeof nm, "conv-%016llx", (unsigned long long) fnv(state));
         const std::string bin = (dir / (std::string(nm) + ".bin")).string(), meta = (dir / (std::string(nm) + ".meta")).string();
+        const uint64_t bytes = m.state_bytes((int64_t) state.size());
         std::string err;
-        if (!room(rate.guess(state.size()), "", &err)) {   // (room before the write: its size as the last save's rate)
+        // (room before the write: its size - state_bytes, or as the last save's rate - plus the background writes
+        //  still held in RAM, whose files are not on disk yet)
+        if (!room((bytes != 0 ? bytes : rate.guess(state.size())) + bg_held(), "", &err)) {
             note("a conversation not saved: " + err);
             return;
+        }
+        // (bl13: a conversation of up to SAGUARO_HY4_SLOT_BG_GB, with room in the writer's hold, is captured to
+        //  RAM here - D2H only - and the writer's thread writes it: the serve thread goes on with the request.
+        //  A larger one is written in line, as before, said once why)
+        if (bg_gb != 0 && bytes != 0 && bytes <= bg_gb && bg != nullptr && bg->held_bytes() + bytes <= bg_gb) {
+            std::vector<uint8_t> cap;
+            if (m.state_save((int64_t) state.size(), cap, err)) {
+                const uint64_t cap_n = cap.size();
+                const std::string ident_c = ident;
+                maya::program::BgWriter::Job job;
+                job.key = fnv(state);
+                job.bytes = cap_n;
+                job.write = [bin, meta, ident_c, state, cap = std::move(cap)](const std::atomic<bool>& cancel) {
+                    const maya::exit_save::Timed tw;   // (this run's write rate: the exit's estimate)
+                    const bool ok = write_file(bin, meta, ident_c, state, cap, cancel);
+                    if (ok) tw.done(cap.size());
+                    return ok;
+                };
+                if (bg->submit(std::move(job))) {
+                    rate.learn(cap_n, state.size());
+                    Slot sl;
+                    sl.bin = bin;
+                    sl.toks = state;
+                    sl.bytes = cap_n;
+                    sl.writing = true;
+                    slots.push_back(std::move(sl));
+                    char msg[160];
+                    std::snprintf(msg, sizeof msg, "saving a conversation of %zu tokens (%.2f GB) in the background",
+                                  state.size(), (double) cap_n / 1e9);
+                    note(msg);
+                    return;
+                }
+                // (refused: the writer's hold is full - written in line below, as before)
+            } else {
+                note("a conversation not saved: " + (err.empty() ? std::string("the RAM") : err));
+                return;
+            }
+        } else if (bg_gb != 0 && bytes > bg_gb && !bg_big_noted) {
+            bg_big_noted = true;
+            char msg[192];
+            std::snprintf(msg, sizeof msg,
+                          "a conversation of %.2f GB is over SAGUARO_HY4_SLOT_BG_GB (%.2f GB): saved in line, the "
+                          "serve thread waiting for the write (said once)",
+                          (double) bytes / 1e9, (double) bg_gb / 1e9);
+            note(msg);
         }
         {
             std::FILE* f = std::fopen((bin + ".tmp").c_str(), "wb");
@@ -981,6 +1122,15 @@ struct SlotStore {
         if (best < 0) return 0;
         const double t0 = now();
         Slot& sl = slots[(size_t) best];
+        // (bl13: a slot whose background write is still queued or running is waited out - urged, then blocked
+        //  until its file is complete or failed; the wait goes into the note below)
+        const bool was_writing = sl.writing;
+        double waited = 0.0;
+        if (was_writing && bg != nullptr) {
+            const double w0 = now();
+            bg->wait(fnv(sl.toks));
+            waited = now() - w0;
+        }
         std::string err;
         std::FILE* f = std::fopen(sl.bin.c_str(), "rb");
         const bool ok = f != nullptr && m.state_load((int64_t) bl, f, err, (int64_t) sl.toks.size(), sl.toks.data());
@@ -994,10 +1144,73 @@ struct SlotStore {
         std::error_code ec;
         std::filesystem::last_write_time(sl.bin, std::filesystem::file_time_type::clock::now(), ec);   // (recently used)
         state.assign(sl.toks.begin(), sl.toks.begin() + (long) bl);
-        char msg[160];
-        std::snprintf(msg, sizeof msg, "read back a saved conversation of %zu tokens in %.1f s", state.size(), now() - t0);
+        char msg[192];
+        if (was_writing)
+            std::snprintf(msg, sizeof msg,
+                          "read back a saved conversation of %zu tokens in %.1f s (%.1f s of it the background "
+                          "write landing)",
+                          state.size(), now() - t0, waited);
+        else
+            std::snprintf(msg, sizeof msg, "read back a saved conversation of %zu tokens in %.1f s", state.size(),
+                          now() - t0);
         note(msg);
         return 1;
+    }
+    // (bl13) the serve thread takes the finished background writes' outcomes: a completed save's slot goes
+    //  'writing' -> done and its older, shorter saves go as they do after an in-line save (and the folder is
+    //  trimmed); a failed one's slot is removed - its file never landed.  A slot gone in the meantime (trimmed
+    //  or dropped while its write ran) is skipped.
+    void poll() {
+        if (bg == nullptr) return;
+        std::vector<maya::program::BgWriter::Result> rs;
+        bg->drain_done(rs);
+        for (const auto& r : rs) {
+            bg->forget(r.key);   // (drained: its "finished ok" mark is not kept for the engine's life)
+            size_t i = (size_t) -1;
+            for (size_t q = 0; q < slots.size(); ++q)
+                if (fnv(slots[q].toks) == r.key) { i = q; break; }
+            if (i == (size_t) -1) continue;
+            if (!r.ok) {
+                note("a conversation not saved: its background write failed");
+                drop(i);
+                continue;
+            }
+            slots[i].writing = false;
+            const std::vector<int> toks = slots[i].toks;
+            const std::string bin = slots[i].bin;
+            const uint64_t bytes = slots[i].bytes;
+            for (size_t q = slots.size(); q-- > 0;) {   // (its older, shorter saves - the slot itself excepted)
+                if (q == i) continue;
+                if (prefix_of(slots[q].toks, toks)) {
+                    drop(q);
+                    if (q < i) --i;
+                }
+            }
+            trim(bin);
+            char msg[192];
+            std::snprintf(msg, sizeof msg,
+                          "saved a conversation of %zu tokens (%.2f GB) in %.1f s (in the background)", toks.size(),
+                          (double) bytes / 1e9, r.s);
+            note(msg);
+        }
+    }
+    // (bl13) the engine's end (QUIT): every queued background write is written now and waited for, up to 45 s
+    //  (the exit budget task raises the limit later); past the deadline the queued writes are dropped - what is
+    //  on disk stays what the last write left - so the exit is never blocked by them.  Idempotent (bl13 review's
+    //  observation 6): the serve loop's end runs it on every exit path too - a broken pipe ends the loop without
+    //  QUIT, and BgWriter's destructor would otherwise flush the queue with no time bound
+    uint64_t bg_held() const { return bg != nullptr ? bg->held_bytes() : 0; }
+    void flush_exit(double budget_s = 45.0) {
+        if (bg == nullptr || exit_flushed) return;
+        exit_flushed = true;
+        const auto deadline = std::chrono::steady_clock::now() +
+                              std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                  std::chrono::duration<double>(budget_s));
+        if (!bg->flush_until(deadline, "exit")) {
+            bg->drop_queued();
+            note("the exit's background saves ran out of time: dropped - what is on disk is what the last write "
+                 "left");
+        }
     }
 };
 
@@ -1071,14 +1284,19 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::fflush(stdout);
     };
     while (in.next(line)) {
+        slots.poll();   // (bl13: the finished background writes' outcomes, before the next command's saves and reads)
         if (line == "QUIT") {
             if (slots.on && held.empty() && slots.would_save(state)) {   // (the next start reads on)
                 // (A2 item 2: the exit's estimate - the rows by position plus a margin for the drafter's and the
-                //  file's own - said to the server, which waits that long instead of its fixed 50 s)
-                maya::exit_save::Exit ex("hy4 sessions", (uint64_t) state.size() * m.kv_bytes_token() + (64ull << 20), 1);
+                //  file's own, and the background writes still queued - said to the server, which waits that long
+                //  instead of its fixed 50 s)
+                maya::exit_save::Exit ex("hy4 sessions", (uint64_t) state.size() * m.kv_bytes_token() + (64ull << 20) +
+                                                             slots.bg_held(), 1);
                 slots.save(m, state);
+                slots.flush_exit(ex.budget());   // (bl13: the queued writes land within the estimate, or are dropped)
                 ex.finish(1);
             }
+            slots.flush_exit();   // (bl13: no save above - the queued writes get 45 s to land; past it the exit goes on)
             break;
         }
         if (line.rfind("GEN ", 0) != 0 && line.rfind("GENI ", 0) != 0) {
@@ -1411,6 +1629,10 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
                      t2 > t1 ? 1000.0 * (double) produced / (t2 - t1) : 0.0);
         if (const std::string sr = m.stream_report(); !sr.empty()) std::fprintf(stderr, "saguaro hy4 serve: streamed: %s\n", sr.c_str());
     }
+    // (bl13 review's observation 6: the loop can end without QUIT - a broken pipe - and BgWriter's destructor
+    //  would then flush the queued writes with no time bound; flush_exit() is the bound (45 s, then drop_queued)
+    //  and is idempotent, so every exit path gets it: QUIT's own call has run it, and this is a no-op then)
+    slots.flush_exit();
     return 0;
 }
 
