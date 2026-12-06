@@ -511,6 +511,10 @@ void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, float v_inv_scale,
                         const float* proj, int d_rel, int extent, int window, float* scratch, float* out,
                         cudaStream_t s);
+/// attn_combine_kernel's job for a window's T queries' partials (attn_decode_f16_at's scratch a query's: part
+/// [T][H][P][130], sink [T][H]): out [T][H][128] in one launch - each query's rows the one-token combine's to the
+/// bit (v_inv_scale 1, as attn_decode_f16_at's).
+void attn_combine_rows(const float* sink, const float* part, int H, int P, int T, float* out, cudaStream_t s);
 
 /// One token's attention on the tensor cores - for long contexts, where the scalar attn_decode is bound by its
 /// arithmetic; this one reads at the memory's speed, an FP8 cache too.  q16 [H][128]: the clipped q in FP16;

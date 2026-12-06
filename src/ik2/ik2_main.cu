@@ -23,12 +23,16 @@
 // prompt position, F32 raw files ([T][C], [T][n_vocab]) - what tools/ik2_compare.py holds against ref/inkling2.py's
 // seams.  Settings (SAGUARO_IK2_*): docs/SETTINGS.md.
 #include "ik2_convs.hpp"   // (bl12: the parked conversations and their folder - the table, the file's read and write)
+#include "ik2_block.hpp"  // (the Pascal block path's keep-or-off decision as a helper: tests/ik2_block_test.cpp)
 #include "ik2_cpu.hpp"
 #include "ik2_draft.hpp"
 #include "ik2_draft_key.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_lane.hpp"
 #include "ik2_off.cuh"
+#ifdef SAGUARO_IK2_PASCAL
+#include "ik2_pascal.cuh"  // (Pascal's token-path and verify-window kernels: k::arch_class 60)
+#endif
 #include "ik2_tier.hpp"  // (the VRAM tier's order: upstream v1.1.85, two_setup's cand-sort)
 #include "ik2_plan.hpp"   // (the load-time sizing decision as helpers: the committed start step vs the ceiling)
 #include "ik2_vmm.hpp"    // (P125o a2 / a3: the elastic K / V as an address range with chunks of VRAM behind it)
@@ -7308,6 +7312,27 @@ bool win_by_picks(const Layer& Ly) {
 }
 // a window's groups' experts (blob / n / tok / row [S][GM], x [T][C]): h [S][F] and y [S][Cy] (Cy rows of down at
 // off_down; F rows of gate | up at blob, up at eb0) - on device d's pick arrays set (set 0 whole, 1 parts)
+#ifdef SAGUARO_IK2_PASCAL
+// (Pascal: the window's rows with the one-token kernels' sums - a group's weights read once for its members
+//  (k::pascal::*_block).  Each half taken where the one-token path's dispatch runs the pascal kernels for it
+//  (experts_on, and Q8's own switch); gu / down left as they are otherwise: the caller runs the generic window
+//  kernels - the one-token path's where those are the bit-exact ones)
+static void win_experts_pascal(const Layer& Ly, const Config& c, const uint8_t* const* blob, const int* n,
+                               const int* tok, const int* row, int S, size_t eb0, int F, const float* x,
+                               const float* sg, const float* su, uint16_t* h16, size_t off_down, const uint16_t* hin,
+                               int Cy, float* y32, cudaStream_t s, bool& gu, bool& down) {
+    if (!k::pascal::block_on() || !k::pascal::experts_on()) return;
+    if (gu && k::pascal::gate_up_swiglu_block(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su,
+                                              c.gate_cap, c.up_cap, h16, s))
+        gu = false;
+    if (down && k::pascal::down_block(blob, n, row, S, Ly.ty[2], off_down, hin, Cy, c.F, y32, s))
+        down = false;
+}
+#else
+static void win_experts_pascal(const Layer&, const Config&, const uint8_t* const*, const int*, const int*, const int*,
+                               int, size_t, int, const float*, const float*, const float*, uint16_t*, size_t,
+                               const uint16_t*, int, float*, cudaStream_t, bool&, bool&) {}
+#endif
 void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t* const* blob, const int* n, const int* tok,
                  const int* row, int S, size_t eb0, int F, const float* x, const float* sg, const float* su,
                  uint16_t* h16, size_t off_down, const uint16_t* hin, int Cy, float* y32, cudaStream_t s, bool gu,
@@ -7325,6 +7350,8 @@ void win_experts(const Layer& Ly, const Config& c, int d, int set, const uint8_t
         }
         return;
     }
+    win_experts_pascal(Ly, c, blob, n, tok, row, S, eb0, F, x, sg, su, h16, off_down, hin, Cy, y32, s, gu, down);
+    if (!gu && !down) return;
     if (gu)
         k::experts_gate_up_swiglu_mem(blob, n, tok, row, S, Ly.ty[0], Ly.ty[1], eb0, x, c.C, F, sg, su, c.gate_cap,
                                       c.up_cap, h16, s);
@@ -7420,9 +7447,14 @@ static void two_run_win_experts(const Layer& Ly, const Config& c, TwoGpu& G, int
                             c.up_cap, G.h16, G.s);
         k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], c.C, c.F, G.h16, G.y32, G.s);
     } else {
-        k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
-                                      G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
-        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
+        bool gu = true, dn = true;
+        win_experts_pascal(Ly, c, G.wblob, G.wn, G.wtok, G.wrow, S, Ly.eb[0], c.F, G.wx, G.sg, G.su, G.h16,
+                           Ly.eb[0] + Ly.eb[1], G.h16, c.C, G.y32, G.s, gu, dn);
+        if (gu)
+            k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, c.C, c.F,
+                                          G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
+        if (dn)
+            k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, c.C, c.F, G.y32, G.s);
     }
 }
 void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
@@ -7448,9 +7480,14 @@ void two_send_win(const Model& M, int l, Work& W, int T, bool tc, TwoGpu& G) {
                             c.up_cap, G.h16, G.s);
         k::experts_block_down(G.wblob, G.wn, G.wrow, S, Ly.eb[0] + Ly.eb[1], C, c.F, G.h16, G.y32, G.s);
     } else {
-        k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, C, c.F, G.sg,
-                                      G.su, c.gate_cap, c.up_cap, G.h16, G.s);
-        k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, C, c.F, G.y32, G.s);
+        bool gu = true, dn = true;
+        win_experts_pascal(Ly, c, G.wblob, G.wn, G.wtok, G.wrow, S, Ly.eb[0], c.F, G.wx, G.sg, G.su, G.h16,
+                           Ly.eb[0] + Ly.eb[1], G.h16, C, G.y32, G.s, gu, dn);
+        if (gu)
+            k::experts_gate_up_swiglu_mem(G.wblob, G.wn, G.wtok, G.wrow, S, Ly.ty[0], Ly.ty[1], Ly.eb[0], G.wx, C, c.F,
+                                          G.sg, G.su, c.gate_cap, c.up_cap, G.h16, G.s);
+        if (dn)
+            k::experts_down_mem(G.wblob, G.wn, G.wrow, S, Ly.ty[2], Ly.eb[0] + Ly.eb[1], G.h16, C, c.F, G.y32, G.s);
     }
     CU(cudaEventRecord(G.ev_y, G.s));
 #if defined(_WIN32)
@@ -7788,6 +7825,26 @@ void fast_block_launches(Model& M, Work& W, int T, OutMode out_mode) {
                 }
                 if (!toks) die("the block path: the tokens' attention was not launched");
             }
+#ifdef SAGUARO_IK2_PASCAL
+            // (Pascal: the window's queries in one split launch - each block the one-token kernel's, a key's K and V
+            //  read once for its KV head's G query heads - then the combines as one launch (attn_combine_rows) and
+            //  the gates as a token's: every query attn_decode_f16_at's to the bit.  The token at a time below where
+            //  it does not take the case (SAGUARO_IK2_PASCAL_BLOCK / _ATTN = 0, another KV format))
+            if (!toks && !mma && !g_kv_q4 && !g_kv_fp8 && (size_t) T * c.H * P * 130 <= W.lg_cap &&
+                k::pascal::block_on() && k::pascal::attn_on()) {
+                k::prep_qkv_r_f16_block(q_p, q_ld, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, r_ld, Ly.r_clip, T,
+                                        c.H, c.KV, c.D, c.d_rel, c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding,
+                                        c.alpha, c.n_floor, wcap, nullptr, g_s, Ly.sink16, W.xq, C, W.sink);
+                if (k::pascal::attn_split_f16_block(q_p, q_ld, r_p, r_ld, Ly.kc, Ly.vc, ring, c.H, c.KV, W.pos, T, P,
+                                                    qk_scale, Ly.rel_proj, c.d_rel, window, extent, W.lg, W.sink, W.o,
+                                                    g_s)) {
+                    for (int t = 0; t < T; ++t)
+                        k::gate_mul_f16(W.o + (size_t) t * HD, gate_p + (size_t) t * gate_ld, (size_t) HD,
+                                        W.x16 + (size_t) t * HD, true, g_s);
+                    toks = true;
+                }
+            }
+#endif
             for (int t = 0; t < T && !toks; ++t) {
                 float *qt = q_p + (size_t) t * q_ld, *rt = r_p + (size_t) t * r_ld, *ot = W.o + (size_t) t * HD;
                 const float* gt = gate_p + (size_t) t * gate_ld;
@@ -10785,7 +10842,8 @@ void check_preview(int n_gpu, bool serve) {
         if (p.major < 6) refuse(gpu + " is too old: saguaro-ik2 needs an NVIDIA GPU of sm_60 (Pascal) or newer");
         if (p.major == 6) {   // (Pascal: second-class support - no tensor cores, k::arch_class 60's scalar kernels)
             std::printf("NOTE saguaro ik2: %s is a Pascal GPU (second-class support): no tensor cores, so a token's "
-                        "attention and experts run on the scalar kernels, prompts on cuBLAS, and drafting is off\n", gpu.c_str());
+                        "attention and experts run on the scalar kernels, prompts on cuBLAS, and drafting runs on the "
+                        "verify window's own kernels (SAGUARO_IK2_PASCAL_BLOCK=0: off)\n", gpu.c_str());
             std::fflush(stdout);
         }
 #endif
@@ -11838,10 +11896,19 @@ int main(int argc, char** argv) {
     // shared memory than a Turing SM has).  Drafting needs a verify window with the token path's own arithmetic: the
     // window's experts and attention go through each class's token kernels (Volta: experts_block_*'s mma.m8n8k4 twins,
     // the attention a token at a time; Turing: Ampere's window kernels on its mma16816), checked to the bit - so it
-    // drafts there as on Ampere, and --drafting auto measures whether it is the faster one.
+    // drafts there as on Ampere, and --drafting auto measures whether it is the faster one.  Pascal (sm_6x) has its
+    // own window kernels too (k::pascal::*_block: a group's weights read once for its members, the one-token sums'
+    // order kept) on a machine of real Pascals only - SAGUARO_IK2_PASCAL_BLOCK=0: drafting off, as before them.
     {
         int cls = 80;
-        for (int d = 0; d < n_gpu; ++d) use_dev(d), cls = std::min(cls, k::arch_class());
+        bool p60 = true;
+        for (int d = 0; d < n_gpu; ++d) {
+            use_dev(d);
+            cls = std::min(cls, k::arch_class());
+#ifdef SAGUARO_IK2_PASCAL
+            p60 = p60 && k::pascal::gpu_here();
+#endif
+        }
         use_dev(0);
         if (cls < 75) g_flash = false;   // (Turing: the fused prompt attention's one-tile form; SAGUARO_IK2_FLASH_TURING=1 switches it to upstream PR #1233's layouts)
         if (cls < 80 && !getenv("SAGUARO_IK2_GRP")) g_grp = false;   // (the grouped batch prefill: sm_80 on, above)
@@ -11849,14 +11916,25 @@ int main(int argc, char** argv) {
                  !(getenv("SAGUARO_IK2_PA70") && !std::atoi(getenv("SAGUARO_IK2_PA70")));
         if (cls == 75) g_pa70_min = 16384;   // (Turing, SAGUARO_IK2_PA70_TURING=1: even with the cuBLAS path at ~16K, ahead above)
         if (getenv("SAGUARO_IK2_PA70_MIN")) g_pa70_min = std::max(0, std::atoi(getenv("SAGUARO_IK2_PA70_MIN")));
-        if (cls < 70) g_block = false;   // (Volta and Turing: their own window kernels, the token path's to the bit)
+        // (Pascal: the window's own kernels on a machine of real Pascals only - a newer GPU beside a P40's is not one;
+        //  Volta and Turing: their own window kernels, the token path's to the bit.  No Pascal kernels in this build:
+        //  the switch reads off, so the window goes off on Pascal as it did before them)
+#ifdef SAGUARO_IK2_PASCAL
+        const bool pascal_block = ik2block::keep_block_pascal(cls, p60, g_block_exact, k::pascal::block_on());
+        const bool win_off = ik2block::window_off(cls, p60, g_block_exact, k::pascal::block_on());
+#else
+        const bool pascal_block = ik2block::keep_block_pascal(cls, p60, g_block_exact, false);
+        const bool win_off = ik2block::window_off(cls, p60, g_block_exact, false);
+#endif
+        if (cls < 70 && !pascal_block) g_block = false;
         if (cls < 70) g_attn_mma = 0;   // (Pascal: no tensor cores - a token's attention on the scalar kernels)
         g_draft_force = getenv("SAGUARO_IK2_DRAFT_FORCE") ? std::atoi(getenv("SAGUARO_IK2_DRAFT_FORCE")) : 0;
         // (Pascal: no window kernels; Volta: the exact window only - SAGUARO_IK2_BLOCK_EXACT=0's tiles need Turing's mma)
-        if ((cls < 70 || (cls == 70 && !g_block_exact)) && (!draft_path.empty() || g_lookup)) {
+        if (win_off && (!draft_path.empty() || g_lookup)) {
             if (cls < 70)
                 std::printf("NOTE saguaro ik2: drafting off - on this GPU (sm_%d class) the verify window does not have "
-                            "the one-token path's kernels, so it would change the answers; plain decoding\n", cls);
+                            "the one-token path's kernels (SAGUARO_IK2_PASCAL_BLOCK=0, SAGUARO_IK2_BLOCK_EXACT=0, or a "
+                            "newer GPU beside this one); plain decoding\n", cls);
             else
                 std::printf("NOTE saguaro ik2: drafting off - SAGUARO_IK2_BLOCK_EXACT=0's verify window needs Turing or "
                             "newer (this GPU: sm_70 class); plain decoding\n");

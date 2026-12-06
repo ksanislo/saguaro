@@ -97,13 +97,13 @@ __device__ __forceinline__ void fill_f16(const uint16_t* h, int K, float* xs) {
 }
 
 // a warp's RG rows of NS sub-blocks each (rows[k], NVFP4): lane l takes units l, l + 32, ... (unit u: row u / NS,
-// sub-block u % NS), all its loads first
+// sub-block u % NS), all its loads first - the window's kernels hold them for their members' rows (rows_sum)
 template <int NS, int RG>
-__device__ __forceinline__ void rows_dot(const uint8_t* const (&rows)[RG], const float* xs, float (&acc)[RG]) {
+__device__ __forceinline__ void rows_load(const uint8_t* const (&rows)[RG], uint32_t (&sc)[RG * NS / 32],
+                                          uint32_t (&q0)[RG * NS / 32], uint32_t (&q1)[RG * NS / 32]) {
     constexpr int NI = RG * NS / 32;
     static_assert(RG * NS % 32 == 0, "a warp's units: a multiple of 32");
     const int lane = threadIdx.x & 31;
-    uint32_t sc[NI], q0[NI], q1[NI];
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
         const int u = lane + 32 * i, rg = u / NS, sub = u - rg * NS;
@@ -116,6 +116,13 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const (&rows)[RG], const
         q0[i] = __ldg((const uint32_t*) (b + 4 + (sub & 3) * 8));
         q1[i] = __ldg((const uint32_t*) (b + 8 + (sub & 3) * 8));
     }
+}
+// ... then summed against the input in shared memory: a window member's x through it is rows_dot's
+template <int NS, int RG>
+__device__ __forceinline__ void rows_sum(uint32_t (&sc)[RG * NS / 32], uint32_t (&q0)[RG * NS / 32],
+                                         uint32_t (&q1)[RG * NS / 32], const float* xs, float (&acc)[RG]) {
+    constexpr int NI = RG * NS / 32;
+    const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int k = 0; k < RG; ++k) acc[k] = 0.0f;
 #pragma unroll
@@ -134,6 +141,13 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const (&rows)[RG], const
     for (int k = 0; k < RG; ++k) acc[k] = wsum(acc[k]);
 }
 
+template <int NS, int RG>
+__device__ __forceinline__ void rows_dot(const uint8_t* const (&rows)[RG], const float* xs, float (&acc)[RG]) {
+    uint32_t sc[RG * NS / 32], q0[RG * NS / 32], q1[RG * NS / 32];
+    rows_load<NS, RG>(rows, sc, q0, q1);
+    rows_sum<NS, RG>(sc, q0, q1, xs, acc);
+}
+
 __device__ __forceinline__ float q8_dot4(uint32_t w, float4 x) {
     return (float) (int8_t) (w & 0xFFu) * x.x + (float) (int8_t) ((w >> 8) & 0xFFu) * x.y +
            (float) (int8_t) ((w >> 16) & 0xFFu) * x.z + (float) (int8_t) (w >> 24) * x.w;
@@ -144,11 +158,10 @@ __device__ __forceinline__ float q8_dot4(uint32_t w, float4 x) {
 // block at 2 mod 4 ends 2 bytes into its last word: the read never leaves the aligned word holding the block's last
 // byte, so never a page or an allocation - those are 256-byte aligned.)
 template <int NB, int RG>
-__device__ __forceinline__ void rows_dot_q8(const uint8_t* const (&rows)[RG], const float* xs, float (&acc)[RG]) {
+__device__ __forceinline__ void rows_load_q8(const uint8_t* const (&rows)[RG], uint32_t (&w)[RG * NB / 32][9]) {
     constexpr int NI = RG * NB / 32;
     static_assert(RG * NB % 32 == 0, "a warp's units: a multiple of 32");
     const int lane = threadIdx.x & 31;
-    uint32_t w[NI][9];
 #pragma unroll
     for (int i = 0; i < NI; ++i) {
         const int u = lane + 32 * i, rg = u / NB, b = u - rg * NB;
@@ -161,6 +174,13 @@ __device__ __forceinline__ void rows_dot_q8(const uint8_t* const (&rows)[RG], co
 #pragma unroll
         for (int j = 0; j < 9; ++j) w[i][j] = __ldg(a + j);
     }
+}
+// ... then taken apart against the input in shared memory: a window member's h through it is rows_dot_q8's
+template <int NB, int RG>
+__device__ __forceinline__ void rows_sum_q8(uint32_t (&w)[RG * NB / 32][9], const uint8_t* const (&rows)[RG],
+                                            const float* xs, float (&acc)[RG]) {
+    constexpr int NI = RG * NB / 32;
+    const int lane = threadIdx.x & 31;
 #pragma unroll
     for (int k = 0; k < RG; ++k) acc[k] = 0.0f;
 #pragma unroll
@@ -184,6 +204,13 @@ __device__ __forceinline__ void rows_dot_q8(const uint8_t* const (&rows)[RG], co
     }
 #pragma unroll
     for (int k = 0; k < RG; ++k) acc[k] = wsum(acc[k]);
+}
+
+template <int NB, int RG>
+__device__ __forceinline__ void rows_dot_q8(const uint8_t* const (&rows)[RG], const float* xs, float (&acc)[RG]) {
+    uint32_t w[RG * NB / 32][9];
+    rows_load_q8<NB, RG>(rows, w);
+    rows_sum_q8<NB, RG>(w, rows, xs, acc);
 }
 
 // Q8_0 experts: gate | up of two rows a warp (r, r + 1: 4 rows of 72 blocks), down 8 rows of 36 blocks
@@ -307,6 +334,149 @@ down_kernel(const uint8_t* const* blob, size_t off_down, const uint16_t* h, int 
         if (lane < RG) {
             const float v = lane == 0 ? a[0] : lane == 1 ? a[1] : lane == 2 ? a[2] : a[3];
             y[(size_t) s * C + r0 + lane] = v;
+        }
+    }
+}
+
+// The verify window's experts (experts_gate_up_swiglu_mem_kernel / experts_down_mem_kernel's groups: n <= kGroupMax
+// members, each its token's x - or h - row through the S=1 kernels' row dots): a warp's rows' weights read once for
+// all of them, a member's input through shared memory a row at a time (the S=1 kernels' fill), so every member's row
+// is the S=1 kernel's to the bit.  A warp past the last row takes no part in the sums but keeps its share of the
+// group's syncs.
+template <int NS, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+gate_up_swiglu_block_kernel(const uint8_t* const* blob, const int* n_g, const int* tok_g, const int* row_g, size_t eb0,
+                            const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
+                            uint16_t* h) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    constexpr size_t RB = (size_t) NS / 4 * 36;
+    extern __shared__ float4 xs4[];
+    float* xs = (float*) xs4;
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;   // (two GPUs: a group the other GPU runs)
+    const int r = blockIdx.x * WARPS + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    const uint8_t* bg = blob[grp];
+    const uint8_t* const rows[2] = {bg + (size_t) min(r, F - 1) * RB, bg + eb0 + (size_t) min(r, F - 1) * RB};
+    uint32_t sc[2 * NS / 32], q0[2 * NS / 32], q1[2 * NS / 32];
+    if (r < F) rows_load<NS, 2>(rows, sc, q0, q1);   // (an overhang warp's: never read)
+    for (int m = 0; m < n; ++m) {
+        if (m) __syncthreads();
+        fill_f32(x + (size_t) tok_g[grp * kGroupMax + m] * C, C, xs);
+        __syncthreads();
+        if (r < F) {
+            const int slot = row_g[grp * kGroupMax + m];
+            const float sgs = sg ? sg[slot] : 1.0f, sus = su ? su[slot] : 1.0f;
+            float a[2];
+            rows_sum<NS, 2>(sc, q0, q1, xs, a);
+            if (lane == 0) {
+                const float g = a[0] * sgs, u = a[1] * sus;
+                const float v = gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap);
+                h[(size_t) slot * F + r] = f2h(v);
+            }
+        }
+    }
+}
+// Q8_0's (gate_up_swiglu_q8_kernel's rows: a warp gate and up of r and of r1 = min(r + 1, F - 1))
+template <int NB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+gate_up_swiglu_block_q8_kernel(const uint8_t* const* blob, const int* n_g, const int* tok_g, const int* row_g, size_t eb0,
+                               const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap,
+                               uint16_t* h) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    constexpr size_t RB = (size_t) NB * 34;
+    extern __shared__ float4 xs4[];
+    float* xs = (float*) xs4;
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int r = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * 2, lane = threadIdx.x & 31;
+    const int r1 = min(r + 1, F - 1), rc = min(r, F - 1);
+    const uint8_t* bg = blob[grp];
+    const uint8_t* const rows[4] = {bg + (size_t) rc * RB, bg + eb0 + (size_t) rc * RB, bg + (size_t) r1 * RB,
+                                    bg + eb0 + (size_t) r1 * RB};
+    uint32_t w[4 * NB / 32][9];
+    if (r < F) rows_load_q8<NB, 4>(rows, w);
+    for (int m = 0; m < n; ++m) {
+        if (m) __syncthreads();
+        fill_f32(x + (size_t) tok_g[grp * kGroupMax + m] * C, C, xs);
+        __syncthreads();
+        if (r < F) {
+            const int slot = row_g[grp * kGroupMax + m];
+            const float sgs = sg ? sg[slot] : 1.0f, sus = su ? su[slot] : 1.0f;
+            float a[4];
+            rows_sum_q8<NB, 4>(w, rows, xs, a);
+            if (lane < 2 && r + lane < F) {
+                const float g = (lane ? a[2] : a[0]) * sgs, u = (lane ? a[3] : a[1]) * sus;
+                const float v = gcap * tanhf(g / gcap) * (1.0f / (1.0f + expf(-g))) * ucap * tanhf(u / ucap);
+                h[(size_t) slot * F + r + lane] = f2h(v);
+            }
+        }
+    }
+}
+// The verify window's down (down_kernel's rows: a warp RG = 4 rows; the entry's C a multiple of 4)
+template <int NS, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+down_block_kernel(const uint8_t* const* blob, const int* n_g, const int* row_g, size_t off_down, const uint16_t* h,
+                  int C, int F, float* y) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    constexpr int RG = 4;
+    constexpr size_t RB = (size_t) NS / 4 * 36;
+    extern __shared__ float4 xs4[];
+    float* xs = (float*) xs4;
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int r0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * RG, lane = threadIdx.x & 31;
+    const uint8_t* w = blob[grp] + off_down;
+    const uint8_t* const rows[RG] = {w + (size_t) r0 * RB, w + (size_t) (r0 + 1) * RB, w + (size_t) (r0 + 2) * RB,
+                                     w + (size_t) (r0 + 3) * RB};
+    uint32_t sc[RG * NS / 32], q0[RG * NS / 32], q1[RG * NS / 32];
+    if (r0 < C) rows_load<NS, RG>(rows, sc, q0, q1);
+    for (int m = 0; m < n; ++m) {
+        if (m) __syncthreads();
+        const int slot = row_g[grp * kGroupMax + m];
+        fill_f16(h + (size_t) slot * F, F, xs);
+        __syncthreads();
+        if (r0 < C) {
+            float a[RG];
+            rows_sum<NS, RG>(sc, q0, q1, xs, a);
+            if (lane < RG) {
+                const float v = lane == 0 ? a[0] : lane == 1 ? a[1] : lane == 2 ? a[2] : a[3];
+                y[(size_t) slot * C + r0 + lane] = v;
+            }
+        }
+    }
+}
+// Q8_0's (down_q8_kernel's rows: a warp RG = 8 rows, the last group's clamped to C - 1)
+template <int NB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+down_block_q8_kernel(const uint8_t* const* blob, const int* n_g, const int* row_g, size_t off_down, const uint16_t* h,
+                     int C, int F, float* y) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    constexpr int RG = 8;
+    constexpr size_t RB = (size_t) NB * 34;
+    extern __shared__ float4 xs4[];
+    float* xs = (float*) xs4;
+    const int grp = blockIdx.y, n = n_g[grp];
+    if (n <= 0 || (uintptr_t) blob[grp] <= 1u) return;
+    const int r0 = (blockIdx.x * WARPS + (threadIdx.x >> 5)) * RG, lane = threadIdx.x & 31;
+    const uint8_t* w = blob[grp] + off_down;
+    const uint8_t* rows[RG];
+#pragma unroll
+    for (int k = 0; k < RG; ++k) rows[k] = w + (size_t) min(r0 + k, C - 1) * RB;
+    uint32_t wq[RG * NB / 32][9];
+    if (r0 < C) rows_load_q8<NB, RG>(rows, wq);
+    for (int m = 0; m < n; ++m) {
+        if (m) __syncthreads();
+        const int slot = row_g[grp * kGroupMax + m];
+        fill_f16(h + (size_t) slot * F, F, xs);
+        __syncthreads();
+        if (r0 < C) {
+            float a[RG];
+            rows_sum_q8<NB, RG>(wq, rows, xs, a);
+            float v = a[0];
+#pragma unroll
+            for (int k = 1; k < RG; ++k)
+                if (lane == k) v = a[k];
+            if (lane < RG && r0 + lane < C) y[(size_t) slot * C + r0 + lane] = v;
         }
     }
 }
@@ -493,6 +663,87 @@ attn_gqa_kernel(const float* q, const float* r, const uint16_t* kc, const uint16
     (void) H;
 }
 
+// ... the window's T queries (a grid z a query: its position from pos[t], its q and r rows q_ld / r_ld apart, its
+// partials [T][H][P][130] for attn_combine_rows): attn_gqa_kernel's body with the query's offsets - each query's
+// partials its one-token launch's to the bit.  (The two kernels' arithmetic must stay alike: the window's parity is
+// against the one-token launch's.)
+template <int G, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32)
+attn_gqa_block_kernel(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                      int kv_cap, int Hkv, const int* pos_d, float qk_scale, const float* proj, int d_rel, int extent,
+                      int window, float* part) {
+    if (IK2P_STUB) __trap();   // (never launched on sm_70+: pascal_gpu() - a launch there is a bug)
+    __shared__ float sm_m[WARPS][G], sm_s[WARPS][G];
+    __shared__ __align__(16) float sm_o[WARPS][G][128];
+    const int t = blockIdx.z;
+    const int qpos = pos_d[t], k0 = window < (1 << 30) ? max(0, qpos - window + 1) : 0, nk = qpos + 1 - k0;
+    const int g = blockIdx.x, p = blockIdx.y, P = gridDim.y, H = Hkv * G, KD = Hkv * 128;
+    const int len = (nk + P - 1) / P, j0 = p * len, j1 = min(nk, j0 + len);
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5, o = lane * 4;
+    const float* qp = q + (size_t) t * q_ld, *rp = r + (size_t) t * r_ld;
+    float4 q4[G];
+    float rl[G], m[G], sum[G];
+    float4 acc[G];
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        const int hh = g * G + h;
+        q4[h] = __ldg((const float4*) (qp + (size_t) hh * 128 + o));
+        rl[h] = lane < d_rel ? __ldg(rp + (size_t) hh * d_rel + lane) : 0.0f;
+        m[h] = -INFINITY, sum[h] = 0.0f, acc[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    }
+    for (int j = j0 + warp; j < j1; j += WARPS) {
+        const int pos = k0 + j, dist = qpos - pos;
+        if (dist < 0 || dist >= window) continue;
+        const size_t off = (size_t) (kv_cap > 0 ? pos % kv_cap : pos) * KD + (size_t) g * 128 + o;
+        const uint2 ku = __ldg((const uint2*) (kc + off)), vu = __ldg((const uint2*) (vc + off));
+        const float pr = dist < extent && lane < d_rel ? __ldg(proj + (size_t) dist * d_rel + lane) : 0.0f;
+        const float2 k01 = u32_to_f2(ku.x), k23 = u32_to_f2(ku.y);
+        float a[G];
+#pragma unroll
+        for (int h = 0; h < G; ++h)
+            a[h] = (q4[h].x * k01.x + q4[h].y * k01.y + q4[h].z * k23.x + q4[h].w * k23.y) * qk_scale + rl[h] * pr;
+#pragma unroll
+        for (int s = 16; s > 0; s >>= 1)
+#pragma unroll
+            for (int h = 0; h < G; ++h) a[h] += __shfl_xor_sync(0xffffffffu, a[h], s);
+        const float2 v01 = u32_to_f2(vu.x), v23 = u32_to_f2(vu.y);
+#pragma unroll
+        for (int h = 0; h < G; ++h) {
+            if (!(a[h] > -INFINITY)) continue;   // (attn_split_kernel's guard: a key no head may see)
+            const float mn = fmaxf(m[h], a[h]);
+            const float al = m[h] == -INFINITY ? 0.0f : expf(m[h] - mn), be = expf(a[h] - mn);
+            m[h] = mn, sum[h] = sum[h] * al + be;
+            acc[h].x = acc[h].x * al + v01.x * be, acc[h].y = acc[h].y * al + v01.y * be;
+            acc[h].z = acc[h].z * al + v23.x * be, acc[h].w = acc[h].w * al + v23.y * be;
+        }
+    }
+#pragma unroll
+    for (int h = 0; h < G; ++h) {
+        if (lane == 0) sm_m[warp][h] = m[h], sm_s[warp][h] = sum[h];
+        *(float4*) &sm_o[warp][h][o] = acc[h];
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < G * 128; i += WARPS * 32) {
+        const int h = i >> 7, d = i & 127;
+        float M = -INFINITY;
+#pragma unroll
+        for (int w = 0; w < WARPS; ++w) M = fmaxf(M, sm_m[w][h]);
+        float sm = 0.0f, ov = 0.0f;
+        if (M > -INFINITY) {
+#pragma unroll
+            for (int w = 0; w < WARPS; ++w) {
+                if (sm_m[w][h] == -INFINITY) continue;
+                const float f = expf(sm_m[w][h] - M);
+                sm += sm_s[w][h] * f, ov += sm_o[w][h][d] * f;
+            }
+        }
+        float* pp = part + ((size_t) (t * H + g * G + h) * P + p) * 130;
+        if (d == 0) pp[0] = M, pp[1] = sm;
+        pp[2 + d] = ov;
+    }
+    (void) H;
+}
+
 }  // namespace
 
 static bool split_off() {   // (SAGUARO_IK2_PASCAL_Q8_SPLIT=0: a warp a row everywhere - the bench's comparison)
@@ -534,6 +785,11 @@ bool q8_on() {
     static const bool on = env_on("SAGUARO_IK2_PASCAL_Q8");
     return on && pascal_gpu();
 }
+bool block_on() {   // (the verify window's kernels: SAGUARO_IK2_PASCAL_BLOCK=0 - drafting off, as before them)
+    static const bool on = env_on("SAGUARO_IK2_PASCAL_BLOCK");
+    return on && pascal_gpu();
+}
+bool gpu_here() { return pascal_gpu(); }
 bool gate_up_swiglu(const uint8_t* const* blob, const int* tok, int S, int ty_gate, int ty_up, size_t eb0,
                     const float* x, int C, int F, const float* sg, const float* su, float gcap, float ucap, uint16_t* h,
                     const int* orow, int h_ld, const int* cls, int want, cudaStream_t s) {
@@ -569,6 +825,43 @@ bool down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const
     return true;
 }
 
+bool gate_up_swiglu_block(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
+                          int ty_up, size_t eb0, const float* x, int C, int F, const float* sg, const float* su,
+                          float gcap, float ucap, uint16_t* h, cudaStream_t s) {
+    if (ty_gate != ty_up || (ty_gate != kNVFP4 && ty_gate != kQ8_0) || C != 2304 || ((uintptr_t) x & 15)) return false;
+    if (G <= 0) return true;
+    if (ty_gate == kQ8_0) {
+        if (!q8_experts_on()) return false;
+        const dim3 g((unsigned) ((F + 7) / 8), (unsigned) G);   // (4 warps, 2 rows each)
+        gate_up_swiglu_block_q8_kernel<72, 4><<<g, 128, xp_floats(C) * 4, s>>>(blob, n, tok, row, eb0, x, C, F, sg, su,
+                                                                               gcap, ucap, h);
+        check("gate_up_swiglu_block_q8");
+        return true;
+    }
+    const dim3 g((unsigned) ((F + 3) / 4), (unsigned) G);   // (4 warps, a row each)
+    gate_up_swiglu_block_kernel<144, 4><<<g, 128, xp_floats(C) * 4, s>>>(blob, n, tok, row, eb0, x, C, F, sg, su, gcap,
+                                                                         ucap, h);
+    check("gate_up_swiglu_block");
+    return true;
+}
+
+bool down_block(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
+                const uint16_t* h, int C, int F, float* y, cudaStream_t s) {
+    if ((ty_down != kNVFP4 && ty_down != kQ8_0) || F != 1152 || C % 4 || ((uintptr_t) h & 7)) return false;
+    if (G <= 0) return true;
+    if (ty_down == kQ8_0) {
+        if (!q8_experts_on()) return false;
+        const dim3 g((unsigned) ((C + 31) / 32), (unsigned) G);   // (4 warps, 8 rows each)
+        down_block_q8_kernel<36, 4><<<g, 128, xp_floats(F) * 4, s>>>(blob, n, row, off_down, h, C, F, y);
+        check("down_block_q8");
+        return true;
+    }
+    const dim3 g((unsigned) ((C + 15) / 16), (unsigned) G);   // (4 warps, 4 rows each)
+    down_block_kernel<72, 4><<<g, 128, xp_floats(F) * 4, s>>>(blob, n, row, off_down, h, C, F, y);
+    check("down_block");
+    return true;
+}
+
 bool mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, const MvAlt& a0, const MvAlt& a1, cudaStream_t s) {
     if (((uintptr_t) q & 7) || (((uintptr_t) x | (uintptr_t) a0.x | (uintptr_t) a1.x) & 15)) return false;
@@ -601,6 +894,22 @@ bool attn_split_f16(const float* q, const float* r, const uint16_t* kc, const ui
     else attn_gqa_kernel<3, 4><<<dim3((unsigned) Hkv, (unsigned) P), 128, 0, s>>>(
         q, r, kc, vc, kv_cap, Hkv, qk_scale, proj, d_rel, extent, window, part, pos);
     check("attn_split_f16");
+    return true;
+}
+
+bool attn_split_f16_block(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                          int kv_cap, int H, int Hkv, const int* pos, int T, int P, float qk_scale, const float* proj,
+                          int d_rel, int window, int extent, float* part, const float* sink, float* out,
+                          cudaStream_t s) {
+    if (Hkv <= 0 || H != 3 * Hkv || d_rel > 32 || T <= 0 || P <= 0) return false;
+    if ((((uintptr_t) q | (uintptr_t) kc | (uintptr_t) vc) & 15) || (q_ld & 3)) return false;
+    // (the sliding layers' few splits: 8 warps a block, the keys' loads more in flight - as attn_split_f16's)
+    if (P <= 32) attn_gqa_block_kernel<3, 8><<<dim3((unsigned) Hkv, (unsigned) P, (unsigned) T), 256, 0, s>>>(
+        q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, pos, qk_scale, proj, d_rel, extent, window, part);
+    else attn_gqa_block_kernel<3, 4><<<dim3((unsigned) Hkv, (unsigned) P, (unsigned) T), 128, 0, s>>>(
+        q, q_ld, r, r_ld, kc, vc, kv_cap, Hkv, pos, qk_scale, proj, d_rel, extent, window, part);
+    check("attn_split_f16_block (split)");
+    k::attn_combine_rows(sink, part, H, P, T, out, s);
     return true;
 }
 

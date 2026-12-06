@@ -275,5 +275,136 @@ int main() {
                         (double) m.N * m.K * 1.0625 / t / 1e6, t_q0[j] / t, e);
         }
     }
+    {   // the verify window's kernels (k::pascal::*_block) against the window's generic ones (experts_*_mem): a
+        // group's weights read once for its members instead of once a row.  Run by hand on a P40.
+        const int G = 32, T = 8, S = 256, GM = k::kGroupMax;
+        std::vector<const uint8_t*> hblob(G);
+        std::vector<int> hn(G), htok((size_t) G * GM, 0), hrow((size_t) G * GM, 0);
+        int slot_run = 0;
+        for (int gi = 0; gi < G; ++gi) {
+            hblob[gi] = dblob + (size_t) (rng() % E) * eb;
+            hn[gi] = 1 + (int) (rng() % 4);   // (1..4 members a group)
+            for (int m = 0; m < hn[gi]; ++m) {
+                htok[gi * GM + m] = (int) (rng() % T);
+                hrow[gi * GM + m] = slot_run++ % S;   // (distinct slots: the groups' rows stay disjoint)
+            }
+        }
+        std::vector<float> hxw((size_t) T * C), hsgw(S, 0.02f), hsuw(S, 0.02f);
+        for (auto& v : hxw) v = nd(rng);
+        std::vector<uint16_t> hh((size_t) S * F);
+        for (auto& v : hh) {
+            const __half h = __float2half(nd(rng));
+            std::memcpy(&v, &h, 2);
+        }
+        const uint8_t** dblob_g;
+        int *dng, *dtok_g, *drow_g;
+        float *dxw, *dsgw, *dsuw, *dyw0, *dyw1;
+        uint16_t *dhw0, *dhw1;
+        CU(cudaMalloc(&dblob_g, G * sizeof(void*)));
+        CU(cudaMemcpy(dblob_g, hblob.data(), G * sizeof(void*), cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dng, G * 4));
+        CU(cudaMemcpy(dng, hn.data(), G * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dtok_g, (size_t) G * GM * 4));
+        CU(cudaMemcpy(dtok_g, htok.data(), (size_t) G * GM * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&drow_g, (size_t) G * GM * 4));
+        CU(cudaMemcpy(drow_g, hrow.data(), (size_t) G * GM * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dxw, (size_t) T * C * 4));
+        CU(cudaMemcpy(dxw, hxw.data(), (size_t) T * C * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dsgw, S * 4));
+        CU(cudaMemcpy(dsgw, hsgw.data(), S * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dsuw, S * 4));
+        CU(cudaMemcpy(dsuw, hsuw.data(), S * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dhw0, (size_t) S * F * 2));
+        CU(cudaMalloc(&dhw1, (size_t) S * F * 2));
+        CU(cudaMalloc(&dyw0, (size_t) S * C * 4));
+        CU(cudaMalloc(&dyw1, (size_t) S * C * 4));
+        CU(cudaMemcpy(dh0, hh.data(), (size_t) S * F * 2, cudaMemcpyHostToDevice));   // (down's input h; dh0 above)
+        const double w_gu_bytes = (double) slot_run * (eb0 + eb1), w_dn_bytes = (double) slot_run * ebd;
+        const float t_wgu0 = timed([&](int) {
+            k::experts_gate_up_swiglu_mem(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0, dxw, C, F, dsgw,
+                                          dsuw, 4.0f, 25.0f, dhw0, 0);
+        });
+        const float t_wdn0 = timed([&](int) {
+            k::experts_down_mem(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw0, 0);
+        });
+        const bool b_gu = k::pascal::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0,
+                                                          dxw, C, F, dsgw, dsuw, 4.0f, 25.0f, dhw1, 0);
+        const bool b_dn = k::pascal::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
+        const float t_wgu = timed([&](int) {
+            k::pascal::gate_up_swiglu_block(dblob_g, dng, dtok_g, drow_g, G, k::kNVFP4, k::kNVFP4, eb0, dxw, C, F, dsgw,
+                                            dsuw, 4.0f, 25.0f, dhw1, 0);
+        });
+        const float t_wdn = timed([&](int) {
+            k::pascal::down_block(dblob_g, dng, drow_g, G, k::kNVFP4, eb0 + eb1, dh0, C, F, dyw1, 0);
+        });
+        std::printf("window generic  gate_up %.1f us %.0f GB/s | down %.1f us %.0f GB/s\n", t_wgu0 * 1e3,
+                    w_gu_bytes / t_wgu0 / 1e6, t_wdn0 * 1e3, w_dn_bytes / t_wdn0 / 1e6);
+        std::printf("window pascal   gate_up %.1f us %.0f GB/s (x%.2f, %s) | down %.1f us %.0f GB/s (x%.2f, %s)\n",
+                    t_wgu * 1e3, w_gu_bytes / t_wgu / 1e6, t_wgu0 / t_wgu, b_gu ? "taken" : "not taken", t_wdn * 1e3,
+                    w_dn_bytes / t_wdn / 1e6, b_dn ? "taken" : "not taken");
+        for (void* p : {(void*) dblob_g, (void*) dng, (void*) dtok_g, (void*) drow_g, (void*) dxw, (void*) dsgw,
+                        (void*) dsuw, (void*) dhw0, (void*) dhw1, (void*) dyw0, (void*) dyw1})
+            CU(cudaFree(p));
+    }
+    {   // the window's attention (k::pascal::attn_split_f16_block) against attn_decode_f16_at a token at a time
+        const int H = 24, Hkv = 8, D = 128, d_rel = 16, extent = 1024, qpos0 = 3000, T = 8;
+        const int window = 1 << 30, cap = 0, P = 128, rows = qpos0 + T, q_ld = H * D, r_ld = H * d_rel;
+        std::vector<uint16_t> hkc((size_t) rows * Hkv * D), hvc(hkc.size());
+        for (auto& v : hkc) {
+            const __half h = __float2half(nd(rng));
+            std::memcpy(&v, &h, 2);
+        }
+        for (auto& v : hvc) {
+            const __half h = __float2half(nd(rng));
+            std::memcpy(&v, &h, 2);
+        }
+        std::vector<float> hqw((size_t) T * q_ld), hrw((size_t) T * r_ld), hsink((size_t) T * H),
+            hpj((size_t) extent * d_rel);
+        for (auto& v : hqw) v = nd(rng);
+        for (auto& v : hrw) v = nd(rng);
+        for (auto& v : hsink) v = nd(rng);
+        for (auto& v : hpj) v = nd(rng);
+        std::vector<int> hpos(T);
+        for (int t = 0; t < T; ++t) hpos[t] = qpos0 + t;
+        uint16_t *dkc, *dvc;
+        float *dqw, *drw, *dsink, *dpj, *scr, *scr_blk, *o0, *o1;
+        int* dpos;
+        CU(cudaMalloc(&dkc, hkc.size() * 2));
+        CU(cudaMemcpy(dkc, hkc.data(), hkc.size() * 2, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dvc, hvc.size() * 2));
+        CU(cudaMemcpy(dvc, hvc.data(), hvc.size() * 2, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dqw, (size_t) T * q_ld * 4));
+        CU(cudaMemcpy(dqw, hqw.data(), (size_t) T * q_ld * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&drw, (size_t) T * r_ld * 4));
+        CU(cudaMemcpy(drw, hrw.data(), (size_t) T * r_ld * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dsink, (size_t) T * H * 4));
+        CU(cudaMemcpy(dsink, hsink.data(), (size_t) T * H * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dpj, (size_t) extent * d_rel * 4));
+        CU(cudaMemcpy(dpj, hpj.data(), (size_t) extent * d_rel * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&dpos, T * 4));
+        CU(cudaMemcpy(dpos, hpos.data(), T * 4, cudaMemcpyHostToDevice));
+        CU(cudaMalloc(&scr, (size_t) H * P * 130 * 4));
+        CU(cudaMalloc(&scr_blk, (size_t) T * H * P * 130 * 4));
+        CU(cudaMalloc(&o0, (size_t) T * H * D * 4));
+        CU(cudaMalloc(&o1, (size_t) T * H * D * 4));
+        const float qk = 0.0883883f;
+        const float t_a0 = timed([&](int) {
+            for (int t = 0; t < T; ++t)
+                k::attn_decode_f16_at(dqw + (size_t) t * q_ld, drw + (size_t) t * r_ld, dsink + (size_t) t * H, dkc, dvc,
+                                      cap, H, Hkv, dpos + t, P, qk, dpj, d_rel, extent, window, scr,
+                                      o0 + (size_t) t * H * D, 0);
+        });
+        const bool b_a = k::pascal::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
+                                                         dpj, d_rel, window, extent, scr_blk, dsink, o1, 0);
+        const float t_a = timed([&](int) {
+            k::pascal::attn_split_f16_block(dqw, q_ld, drw, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk, dpj, d_rel,
+                                            window, extent, scr_blk, dsink, o1, 0);
+        });
+        std::printf("window attn     per-token %.1f us | block %.1f us (x%.2f, %s)\n", t_a0 * 1e3, t_a * 1e3, t_a0 / t_a,
+                    b_a ? "taken" : "not taken");
+        for (void* p : {(void*) dkc, (void*) dvc, (void*) dqw, (void*) drw, (void*) dsink, (void*) dpj, (void*) dpos,
+                        (void*) scr, (void*) scr_blk, (void*) o0, (void*) o1})
+            CU(cudaFree(p));
+    }
     return 0;
 }

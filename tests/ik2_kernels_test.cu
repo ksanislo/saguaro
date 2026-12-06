@@ -3637,6 +3637,145 @@ void test_pascal() {
             CU(cudaFree(p));
     }
 }
+
+// the verify window's kernels (k::pascal::*_block) against the one-token entries' (gate_up_swiglu, down,
+// attn_decode_f16_at) at Inkling-2-Mini's sizes, bit for bit: a group's members' rows are the S=1 kernel's rows and a
+// window's queries are the one-token attention's, so the window drafts with the token path's own arithmetic.  Run on
+// a real Pascal GPU with the default switches (as test_pascal); the Q8_0 experts' case needs SAGUARO_IK2_PASCAL_Q8_EXPERTS.
+void expect_bits(const char* what, const void* got, const void* want, size_t n, size_t es) {
+    size_t bad = 0, at = 0;
+    for (size_t i = 0; i < n; ++i)
+        if (std::memcmp((const char*) got + i * es, (const char*) want + i * es, es)) {
+            if (!bad) at = i;
+            ++bad;
+        }
+    if (bad) {
+        ++g_fail;
+        std::printf("FAIL %-44s %zu of %zu off (first at %zu)\n", what, bad, n, at);
+    } else {
+        std::printf("ok   %-44s %zu values, bit for bit\n", what, n);
+    }
+}
+
+void test_pascal_window() {
+    for (const int ty : {k::kNVFP4, k::kQ8_0}) {
+        const char* tn = ty == k::kNVFP4 ? "NVFP4" : "Q8_0";
+        char what[96];
+        constexpr int C = 2304, F = 1152, E = 5, G = 4, S = 12, T = 16;
+        const auto g = rand_blocks(ty, (size_t) E * F * C), u = rand_blocks(ty, (size_t) E * F * C),
+                   dn = rand_blocks(ty, (size_t) E * C * F);
+        const size_t eb0 = g.size() / E, eb1 = u.size() / E, eb2 = dn.size() / E, slot_b = eb0 + eb1 + eb2;
+        std::vector<uint8_t> pool(slot_b * E);
+        for (int e = 0; e < E; ++e) {
+            std::memcpy(pool.data() + e * slot_b, g.data() + e * eb0, eb0);
+            std::memcpy(pool.data() + e * slot_b + eb0, u.data() + e * eb1, eb1);
+            std::memcpy(pool.data() + e * slot_b + eb0 + eb1, dn.data() + e * eb2, eb2);
+        }
+        uint8_t* dpool = dev(pool);
+        // the window's groups: one member, a full group, an overhang, and one the other GPU runs (n 0, skipped)
+        const int pick[G] = {0, 2, 4, 1}, ng[G] = {1, k::kGroupMax, 3, 0};
+        std::vector<const uint8_t*> blobs(G);
+        for (int gi = 0; gi < G; ++gi) blobs[gi] = ng[gi] == 0 ? (const uint8_t*) 1 : dpool + pick[gi] * slot_b;
+        const uint8_t** dblobs = dev(blobs);
+        std::vector<int> ng_d(G), tok_d((size_t) G * k::kGroupMax, 0), row_d((size_t) G * k::kGroupMax, 0);
+        int slot_run = 0;   // (every member its own slot: the groups' h / y rows stay disjoint)
+        for (int gi = 0; gi < G; ++gi) {
+            ng_d[gi] = ng[gi];
+            for (int m = 0; m < ng[gi]; ++m) {
+                tok_d[gi * k::kGroupMax + m] = (int) (rng() % T);
+                row_d[gi * k::kGroupMax + m] = slot_run++;
+            }
+        }
+        const auto x = fvec((size_t) T * C, 1.0f);
+        std::vector<float> sg(S), su(S);
+        for (int s = 0; s < S; ++s) sg[s] = 0.3f + 0.05f * s, su[s] = 0.5f - 0.03f * s;
+        float *dx = dev(x), *dsg = dev(sg), *dsu = dev(su);
+        int *dng = dev(ng_d), *dtok = dev(tok_d), *drow = dev(row_d);
+        std::vector<uint16_t> hin((size_t) S * F);
+        for (auto& v : hin) v = f2h_host(frand(3.0f));
+        auto* dh = dev(hin);
+        auto* dh_ref = dev_n<uint16_t>((size_t) S * F), *dh_blk = dev_n<uint16_t>((size_t) S * F);
+        auto* dy_ref = dev_n<float>((size_t) S * C), *dy_blk = dev_n<float>((size_t) S * C);
+        const float gcap = 4.0f, ucap = 25.0f;
+        // the reference: each group's members one at a time through the S=1 entries (their own slot's scales)
+        const uint8_t** db1 = dev_n<const uint8_t*>(1);
+        int *dtok1 = dev_n<int>(1), *drow1 = dev_n<int>(1);
+        float *dsg1 = dev_n<float>(1), *dsu1 = dev_n<float>(1);
+        bool took = true;
+        for (int gi = 0; gi < G; ++gi) {
+            if (ng[gi] == 0) continue;
+            for (int m = 0; m < ng[gi]; ++m) {
+                const int sl = row_d[gi * k::kGroupMax + m], tk = tok_d[gi * k::kGroupMax + m];
+                const float sgv = sg[sl], suv = su[sl];
+                CU(cudaMemcpy(db1, &blobs[gi], sizeof(blobs[gi]), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(dtok1, &tk, sizeof(tk), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(drow1, &sl, sizeof(sl), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(dsg1, &sgv, sizeof(sgv), cudaMemcpyHostToDevice));
+                CU(cudaMemcpy(dsu1, &suv, sizeof(suv), cudaMemcpyHostToDevice));
+                took &= k::pascal::gate_up_swiglu(db1, dtok1, 1, ty, ty, eb0, dx, C, F, dsg1, dsu1, gcap, ucap, dh_ref,
+                                                  drow1, F, nullptr, 0, 0);
+                took &= k::pascal::down(db1, 1, ty, eb0 + eb1, dh + (size_t) sl * F, C, F, dy_ref + (size_t) sl * C,
+                                        nullptr, 0, 0);
+            }
+        }
+        std::snprintf(what, sizeof what, "pascal window: the S=1 entries take %s", tn);
+        expect_true(what, took);
+        // the window's kernels: a group's rows in one launch
+        std::snprintf(what, sizeof what, "pascal window: gate_up_swiglu_block takes %s", tn);
+        const bool gu_took = k::pascal::gate_up_swiglu_block(dblobs, dng, dtok, drow, G, ty, ty, eb0, dx, C, F, dsg, dsu,
+                                                             gcap, ucap, dh_blk, 0);
+        expect_true(what, gu_took);
+        std::snprintf(what, sizeof what, "pascal window: down_block takes %s", tn);
+        expect_true(what, k::pascal::down_block(dblobs, dng, drow, G, ty, eb0 + eb1, dh, C, F, dy_blk, 0));
+        const auto h_ref = host(dh_ref, (size_t) S * F), h_blk = host(dh_blk, (size_t) S * F);
+        expect_bits(ty == k::kNVFP4 ? "pascal window: gate_up_swiglu_block (FP16 h)" : "pascal window: gate_up_swiglu_block_q8 (FP16 h)",
+                    h_blk.data(), h_ref.data(), (size_t) S * F, 2);
+        const auto y_ref = host(dy_ref, (size_t) S * C), y_blk = host(dy_blk, (size_t) S * C);
+        expect_bits(ty == k::kNVFP4 ? "pascal window: down_block (F32 y)" : "pascal window: down_block_q8 (F32 y)",
+                    y_blk.data(), y_ref.data(), (size_t) S * C, 4);
+        for (void* p : {(void*) dpool, (void*) dblobs, (void*) dx, (void*) dng, (void*) dtok, (void*) drow, (void*) dsg,
+                        (void*) dsu, (void*) dh, (void*) dh_ref, (void*) dh_blk, (void*) dy_ref, (void*) dy_blk,
+                        (void*) db1, (void*) dtok1, (void*) drow1, (void*) dsg1, (void*) dsu1})
+            CU(cudaFree(p));
+    }
+    {   // a window's queries: the block split + combine against attn_decode_f16_at's per token, bit for bit
+        const int H = 24, Hkv = 8, D = 128, d_rel = 16, extent = 1024, qpos0 = 3000, T = 5;
+        for (const bool sliding : {false, true}) {
+            const int window = sliding ? 1024 : (1 << 30), cap = sliding ? 3072 : 0;
+            const int P = sliding ? 16 : 128;
+            const int rows = sliding ? cap : qpos0 + T;
+            std::vector<uint16_t> kc((size_t) rows * Hkv * D), vc(kc.size());
+            for (auto& v : kc) v = f2h_host(frand(1.0f));
+            for (auto& v : vc) v = f2h_host(frand(1.0f));
+            const int q_ld = H * D, r_ld = H * d_rel;
+            auto qv = fvec((size_t) T * q_ld, 1.0f), rv = fvec((size_t) T * r_ld, 1.0f),
+               sink = fvec((size_t) T * H, 1.0f);
+            auto proj = fvec((size_t) extent * d_rel, 0.5f);
+            std::vector<int> pos(T);
+            for (int t = 0; t < T; ++t) pos[t] = qpos0 + t;
+            uint16_t *dkc = dev(kc), *dvc = dev(vc);
+            float *dq = dev(qv), *dr = dev(rv), *dsink = dev(sink), *dpj = dev(proj);
+            int* dpos = dev(pos);
+            float *scr = dev_n<float>((size_t) H * P * 130);
+            float *scr_blk = dev_n<float>((size_t) T * H * P * 130);
+            float *o_ref = dev_n<float>((size_t) T * H * D), *o_blk = dev_n<float>((size_t) T * H * D);
+            const float qk = 0.0883883f;
+            for (int t = 0; t < T; ++t)
+                k::attn_decode_f16_at(dq + (size_t) t * q_ld, dr + (size_t) t * r_ld, dsink + (size_t) t * H, dkc, dvc,
+                                      cap, H, Hkv, dpos + t, P, qk, dpj, d_rel, extent, window, scr,
+                                      o_ref + (size_t) t * H * D, 0);
+            const char* an = sliding ? "pascal window: attn_split_f16_block (sliding)"
+                                     : "pascal window: attn_split_f16_block (full)";
+            expect_true(an, k::pascal::attn_split_f16_block(dq, q_ld, dr, r_ld, dkc, dvc, cap, H, Hkv, dpos, T, P, qk,
+                                                            dpj, d_rel, window, extent, scr_blk, dsink, o_blk, 0));
+            const auto a_ref = host(o_ref, (size_t) T * H * D), a_blk = host(o_blk, (size_t) T * H * D);
+            expect_bits(an, a_blk.data(), a_ref.data(), (size_t) T * H * D, 4);
+            for (void* p : {(void*) dkc, (void*) dvc, (void*) dq, (void*) dr, (void*) dsink, (void*) dpj, (void*) dpos,
+                            (void*) scr, (void*) scr_blk, (void*) o_ref, (void*) o_blk})
+                CU(cudaFree(p));
+        }
+    }
+}
 #endif
 
 int main() {
@@ -3685,13 +3824,16 @@ int main() {
     test_experts_rdna();
 #endif
 #ifdef SAGUARO_IK2_PASCAL
-    if (k::pascal::experts_on() && k::pascal::q8_on() && k::pascal::attn_on()) test_pascal();   // (a real Pascal GPU)
-    else std::printf("--   pascal: the sm_6x kernels (sm_%d, class %d here)\n", p.major * 10 + p.minor, k::arch_class());
+    if (k::pascal::experts_on() && k::pascal::q8_on() && k::pascal::attn_on()) {
+        test_pascal();
+        test_pascal_window();   // (a real Pascal GPU: the verify window's kernels against the token path's, to the bit)
+    } else std::printf("--   pascal: the sm_6x kernels (sm_%d, class %d here)\n", p.major * 10 + p.minor, k::arch_class());
 #endif
 #ifdef SAGUARO_IK2_PASCAL
-    // (Pascal: no verify window - drafting off - and the token path's kernels are ik2_pascal.cu's, which the window's
-    //  generic kernels are not held to)
-    if (k::pascal::experts_on()) std::printf("--   window_exact: the verify window (Pascal: drafting off)\n");
+    // (Pascal: the verify window runs on ik2_pascal.cu's block kernels - test_pascal_window holds them to the token
+    //  path's - not the window's generic kernels, which test_window_exact is for)
+    if (k::pascal::experts_on())
+        std::printf("--   window_exact: the verify window (Pascal: its own block kernels - test_pascal_window above)\n");
     else
 #endif
     if (k::arch_class() < 70)   // (the sm_60 class, a Pascal GPU or SAGUARO_IK2_ARCH=60: no verify window - drafting off)
