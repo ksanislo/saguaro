@@ -571,8 +571,15 @@ hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2
 experts in three launches straight from their blocks (`SAGUARO_IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
 memory (`SAGUARO_IK2_RDNA_FLASH=0`: off); the other FP16 GEMMs take hipBLASLt's kernel measured once per shape, kept in
 Saguaro's `var/<GGUF name>-lt-picks.txt` (the server sets `SAGUARO_IK2_LT_STORE`; an older `lt-picks.txt` beside the
-GGUF is copied there first; run by hand, the engine keeps them beside the GGUF). Tokens take the scalar expert kernels
-(`SAGUARO_IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order) but are not CUDA's bits.
+GGUF is copied there first; run by hand, the engine keeps them beside the GGUF). A token's and a verify window's IQ1_S,
+IQ2_XXS and NVFP4 experts take row kernels of AMD's own (`src/ik2/ik2_rdna_iq.inc`: a wave's rows, a step's inputs read
+once for them, a group's decoded values shared by its members; `SAGUARO_IK2_RDNA_IQ=0`: off, `SAGUARO_IK2_RDNA_NV=0`:
+NVFP4 off) and the drafter's Q8_0 products a kernel of their own (`SAGUARO_IK2_DRAFT_Q8COLS=0`: q8_tile).
+`tests/ik2_rdna_iq_test.cu` holds NVFP4 and Q8_0 to the generic kernels' bits; IQ1_S and IQ2_XXS have no generic case
+on this tree (`row_dot`'s type switch ends in `decode_value`, which has no case for them either, so their generic rows
+are zeros) - the test runs those on the AMD kernels and says so rather than comparing. Other expert types take the
+scalar expert kernels (`SAGUARO_IK2_EXPERT_MMA=1`: the mma layout). Answers repeat on a GPU (every sum in a fixed order)
+but are not CUDA's bits.
 The engine refuses an AMD GPU older than RDNA 3 at its start; on an APU (Strix / Gorgon Halo) it counts the RAM the
 system has available, less max(8 GiB, 10%), as the GPU's room. AMD keeps every expert in the GPU's memory where the
 file fits, else it takes the offload path as on NVIDIA, from 12 GB (upstream v1.1.75; 16 GB checked here on an RX 9070 XT,
