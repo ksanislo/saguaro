@@ -9284,6 +9284,11 @@ void attn_decode_f16_at(const float* q, const float* r, const float* sink, const
     attn_combine_kernel<<<dim3(H, 1), 128, 0, s>>>(sink, scratch, H, P, 1.0f, out);
     check("attn_decode_f16_at (combine)");
 }
+void attn_combine_rows(const float* sink, const float* part, int H, int P, int T, float* out, cudaStream_t s) {
+    if (T <= 0 || P <= 0 || H <= 0) return;
+    attn_combine_kernel<<<dim3((unsigned) H, (unsigned) T), 128, 0, s>>>(sink, part, H, P, 1.0f, out);
+    check("attn_combine_rows");
+}
 void attn_decode_fp8_at(const float* q, const float* r, const float* sink, const uint8_t* kc, const uint8_t* vc,
                         int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, float v_inv_scale,
                         const float* proj, int d_rel, int extent, int window, float* scratch, float* out,

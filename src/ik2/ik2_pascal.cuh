@@ -2,7 +2,8 @@
 // 1/64 rate there, so the token path's mat-vecs get kernels of their own in FP32 (the generic scalar kernels reach
 // ~55-65 % of what a P40 reads with ECC on, ~255 GB/s).  Every entry returns false where it does not take the case
 // (the caller then runs the generic kernel).  NVIDIA only; each path has a switch (SAGUARO_IK2_PASCAL_EXPERTS / _Q8
-// / _ATTN = 0: off).
+// / _ATTN = 0: off).  The verify window's kernels (*_block: the one-token kernels' rows for a window's members, a
+// group's weights read once for them) have their own switch (SAGUARO_IK2_PASCAL_BLOCK = 0: off - drafting off).
 #pragma once
 
 #include "ik2_kernels.cuh"
@@ -16,6 +17,11 @@ namespace ik2::k::pascal {
 bool experts_on();
 bool q8_on();
 bool attn_on();
+/// the verify window's kernels on this GPU (SAGUARO_IK2_PASCAL_BLOCK, on by default)
+bool block_on();
+/// (the window's init: this GPU a real Pascal one - compute capability 6.x by its own attributes, not arch_class()'s
+///  alone, which SAGUARO_IK2_ARCH=60 lowers on newer GPUs for tests)
+bool gpu_here();
 
 /// experts_gate_up_swiglu's job (same arguments, same h): NVFP4 or Q8_0 gate and up at C 2304 (Inkling-2-Mini's
 /// width); false otherwise.
@@ -29,11 +35,27 @@ bool down(const uint8_t* const* blob, int S, int ty_down, size_t off_down, const
 bool mv_q8p_conv(const int8_t* q, const uint16_t* d, int N, int K, const float* x, float* y, const MvConv& c0,
                  const MvConv& c1, const MvAlt& a0, const MvAlt& a1, cudaStream_t s);
 
-
 /// attn_decode_f16_at's split launch (the same partials for attn_combine): G = 3 query heads a KV head (Inkling's 24
 /// on 8); false otherwise.
 bool attn_split_f16(const float* q, const float* r, const uint16_t* kc, const uint16_t* vc, int kv_cap, int H, int Hkv,
                     const int* pos, int P, float qk_scale, const float* proj, int d_rel, int window, int extent,
                     float* part, cudaStream_t s);
+
+/// experts_gate_up_swiglu_mem's job for a window's groups (blob / n / tok / row [S][kGroupMax], x [T][C]): h [S][F]
+/// - each member's rows gate_up_swiglu's to the bit, a group's weights read once for its members; false otherwise.
+bool gate_up_swiglu_block(const uint8_t* const* blob, const int* n, const int* tok, const int* row, int G, int ty_gate,
+                          int ty_up, size_t eb0, const float* x, int C, int F, const float* sg, const float* su,
+                          float gcap, float ucap, uint16_t* h, cudaStream_t s);
+/// experts_down_mem's job for a window's groups: y [S][Cy] - each member's rows down's to the bit; false otherwise.
+bool down_block(const uint8_t* const* blob, const int* n, const int* row, int G, int ty_down, size_t off_down,
+                const uint16_t* h, int C, int F, float* y, cudaStream_t s);
+
+/// attn_decode_f16_at's job for a window's T queries (q rows q_ld apart, r rows r_ld, sink [T][H], pos [T] on the
+/// device): each query's output attn_decode_f16_at's to the bit - the split in one launch (a block a KV head and its
+/// G query heads of one query), then the combines as one; false otherwise.
+bool attn_split_f16_block(const float* q, int q_ld, const float* r, int r_ld, const uint16_t* kc, const uint16_t* vc,
+                          int kv_cap, int H, int Hkv, const int* pos, int T, int P, float qk_scale, const float* proj,
+                          int d_rel, int window, int extent, float* part, const float* sink, float* out,
+                          cudaStream_t s);
 
 }  // namespace ik2::k::pascal
