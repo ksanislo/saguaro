@@ -8569,12 +8569,13 @@ def ds4_ram_installer(a) -> dict:
 # by hand.  What the engine refuses at the load is said here before a config carries it into a start that cannot run:
 # a non-GGUF pack (EP reads a GGUF's MXFP4 experts), the helper GPU (SAGUARO_DS4_HELPER at any index: its "0" is a
 # GPU, not off - the engine refuses EP beside any configured helper), uneven tensor parallel
-# (SAGUARO_DS4_TP_GGUF_UNEVEN), the recent slots (SAGUARO_DS4_RECENT above 0) and one card (EP pairs cards).  The
+# (SAGUARO_DS4_TP_GGUF_UNEVEN), the recent slots (SAGUARO_DS4_RECENT above 0, or the 32 SAGUARO_DS4_LAND defaults
+# them to on a GGUF) and one card (EP pairs cards).  The
 # expert room a partner's pool takes (SAGUARO_DS4_EP_SHARE of the card's expert room) stays the engine's own check at
 # the load - the free VRAM there is the setup's to guess.  AMD: the EP path builds for HIP (the HIP-compat check is
 # green on it) but was never measured on an AMD card - and the module warm EP forces is a no-op there, its kernel
 # interposer CUDA-only - so the setup leaves EP off on AMD, opt-in through the config's env as before.
-DS4_EP_REFUSALS = ("SAGUARO_DS4_HELPER", "SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT")
+DS4_EP_REFUSALS = ("SAGUARO_DS4_HELPER", "SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT", "SAGUARO_DS4_LAND")
 
 
 def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:

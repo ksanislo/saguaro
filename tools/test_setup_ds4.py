@@ -456,11 +456,11 @@ class ExpertParallel(unittest.TestCase):
     """SAGUARO_DS4_EP - the setup writes it (and SAGUARO_DS4_EP_PAIRS for the cards it chooses) where the engine's
     own EP preconditions hold (src/ds4's ep_reserve): a GGUF pack, two or more cards to pair, and none of the
     switches EP refuses at the load on (SAGUARO_DS4_HELPER at any index, SAGUARO_DS4_TP_GGUF_UNEVEN, SAGUARO_DS4_RECENT
-    above 0) in the config's env.  The expert room the partner pools take stays the engine's own load-time check - the
-    free VRAM there is the setup's to guess.  AMD: the engine's EP path builds for HIP (the HIP-compat check is
-    green on it) but it has never been measured on an AMD card - the 12-03 figures are 4x T4 - and the module warm
-    EP forces is a no-op on HIP, its kernel interposer CUDA-only - so the setup leaves EP off on AMD, opt-in
-    through the config's env as before."""
+    above 0, SAGUARO_DS4_LAND - which defaults the recent slots on a GGUF) in the config's env.  The expert room the
+    partner pools take stays the engine's own load-time check - the free VRAM there is the setup's to guess.  AMD: the
+    engine's EP path builds for HIP (the HIP-compat check is green on it) but it has never been measured on an AMD
+    card - the 12-03 figures are 4x T4 - and the module warm EP forces is a no-op on HIP, its kernel interposer
+    CUDA-only - so the setup leaves EP off on AMD, opt-in through the config's env as before."""
 
     T4 = {"name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}
 
@@ -527,13 +527,13 @@ class ExpertParallel(unittest.TestCase):
     def test_what_the_engine_refuses(self):
         """A config's env carrying a switch EP refuses at the load - the helper GPU at any index (its 0 is a GPU,
         not off: the engine refuses EP beside any configured helper), uneven tensor parallel, the recent slots above
-        0 - from the config before or from --env, gets no EP written onto it; an off value (0) does not refuse for
-        the two the engine reads 0 as off."""
+        0 or the 32 SAGUARO_DS4_LAND defaults them to on a GGUF - from the config before or from --env, gets no EP
+        written onto it; an off value (0) does not refuse for the three the engine reads 0 as off."""
         for k, v in (("SAGUARO_DS4_HELPER", "2"), ("SAGUARO_DS4_HELPER", "0"),
-                     ("SAGUARO_DS4_TP_GGUF_UNEVEN", "1"), ("SAGUARO_DS4_RECENT", "32")):
+                     ("SAGUARO_DS4_TP_GGUF_UNEVEN", "1"), ("SAGUARO_DS4_RECENT", "32"), ("SAGUARO_DS4_LAND", "1")):
             self.assertIsNone(self.ep(self.write(old={"args": [], "env": {k: v}})), (k, v))
             self.assertIsNone(self.ep(self.write(env=[f"{k}={v}"])), (k, v))
-        for k in ("SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT"):
+        for k in ("SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT", "SAGUARO_DS4_LAND"):
             self.assertEqual(self.ep(self.write(old={"args": [], "env": {k: "0"}})), "1", k)
 
     def test_the_helper_at_index_0(self):
