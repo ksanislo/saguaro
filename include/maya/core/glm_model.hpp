@@ -1290,12 +1290,12 @@ public:
     /// decode's thread with nothing in flight.
     /// a prompt can be read beside the decode (prefill_begin's background): with --kv-streaming the read takes the
     /// sequence's own host copy and residency maps into its View (PrefillState::View's kv, bl1), so the decode
-    /// binding another sequence mid-read no longer writes into the wrong stream - allowed with
-    /// SAGUARO_GLM_BESIDE_STREAM=1 (default 0 until the card proof; bl2 turns it on).  Without the switch, as
-    /// before, a streamed model's prompt is not read beside: its host copies and maps follow the bound sequence.
+    /// binding another sequence mid-read no longer writes into the wrong stream - on by default (bl2; the default
+    /// lives here, in the engine, as the house rule asks): SAGUARO_GLM_BESIDE_STREAM=0 opts out, and then, as
+    /// before, a streamed model's prompt is not read beside - its host copies and maps follow the bound sequence.
     /// The rule alone is maya/core/glm_beside_stream.hpp (host-tested); the switch is read here
     bool prefill_beside_ok() const {
-        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", false);
+        static const bool beside = maya::glmenv::env_flag("SAGUARO_GLM_BESIDE_STREAM", true);
         for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             if (!beside_part_ok(m->kv_ != nullptr, beside)) return false;
         return true;
