@@ -33,7 +33,9 @@ bool mapped(size_t bytes, void** h, void** d) {
     return cudaHostGetDevicePointer(d, *h, 0) == cudaSuccess;
 }
 
+constexpr int GGML_Q4_0 = 2;
 constexpr int GGML_Q8_0 = 8;
+constexpr int GGML_Q6_K = 14;
 
 }  // namespace
 
@@ -330,9 +332,58 @@ bool Dflash2Drafter::bind(const WeightTable& wt, const NativeHead* head, const s
         hw = dhead_;
         head_rows = (int64_t) vocab.size();
     }
-    if (!bind_raw(embed, hw, head->type(), head_rows, vocab, err)) return false;
-    std::fprintf(stderr, "saguaro dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
-                 (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+    // SAGUARO_DF2_HEAD_Q4=1 (opt-in; the P100-kernels survey's idea 6): the gathered head's rows are re-quantized to
+    // Q4_0 on the device (18 bytes per 32 values against Q8_0's 34) and native_mmvq reads them as Q4_0 - about half
+    // the head's VRAM, the survey's 84.1 -> 44.5 MiB being about 16-20 more expert slots on a 16 GB card.  The
+    // drafter only proposes, so the output stays exact; acceptance is the card measurement.  Only the gathered head
+    // (a draft vocabulary file given) is re-quantized - the target's own head is not the drafter's to touch.
+    int head_type = head->type();
+    uint64_t head_q4_bytes = 0;
+    static const bool head_q4 = [] { const char* e = std::getenv("SAGUARO_DF2_HEAD_Q4"); return e != nullptr && e[0] == '1'; }();
+    if (head_q4 && dhead_ == nullptr) {
+        std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_HEAD_Q4=1 refused: no draft vocabulary file, so the head is the target's own (left as it is)\n");
+    } else if (head_q4) {
+        const int src_type = head->type();
+        if (src_type == GGML_Q4_0) {
+            std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_HEAD_Q4=1: the gathered head is already Q4_0 (left as it is)\n");
+        } else if ((src_type != GGML_Q8_0 && src_type != GGML_Q6_K) || N_ % 256 != 0) {
+            std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_HEAD_Q4=1 refused: the head's type %d is not Q8_0/Q6_K (left as it is)\n", src_type);
+        } else {
+            const uint64_t old_bytes = (uint64_t) head_rows * (uint64_t) row_bytes;
+            const uint64_t new_bytes = (uint64_t) head_rows * (uint64_t) (N_ / 32) * 18;
+            uint8_t* q4 = nullptr;
+            if (cudaMalloc((void**) &q4, (size_t) new_bytes) != cudaSuccess) {
+                std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_HEAD_Q4=1 refused: the Q4_0 head (%.1f MiB) does not fit (left as it is)\n",
+                             (double) new_bytes / 1048576.0);
+            } else {
+                try {
+                    kernels::df2_head_requant_q4(src_type, dhead_, head_rows, N_, q4, nullptr);
+                    cudaError_t e = cudaGetLastError();
+                    if (e == cudaSuccess) e = cudaDeviceSynchronize();
+                    if (e != cudaSuccess) throw std::runtime_error(cudaGetErrorString(e));
+                    vram_ -= old_bytes;
+                    cudaFree(dhead_);
+                    dhead_ = q4;
+                    vram_ += new_bytes;
+                    hw = dhead_;
+                    head_type = GGML_Q4_0;
+                    head_q4_bytes = new_bytes;
+                } catch (const std::exception& ex) {
+                    cudaFree(q4);
+                    std::fprintf(stderr, "saguaro dflash2: SAGUARO_DF2_HEAD_Q4=1 refused: %s (the head is left as it is)\n", ex.what());
+                }
+            }
+        }
+    }
+    if (!bind_raw(embed, hw, head_type, head_rows, vocab, err)) return false;
+    if (head_q4_bytes) {
+        std::fprintf(stderr, "saguaro dflash2: %lld-token draft head re-quantized to Q4_0: %.1f -> %.1f MiB, drafter %.0f MiB of VRAM\n",
+                     (long long) n_dvocab_, (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) head_q4_bytes / 1048576.0,
+                     (double) vram_ / 1048576.0);
+    } else {
+        std::fprintf(stderr, "saguaro dflash2: %lld-token draft head (%.1f MiB), drafter %.0f MiB of VRAM\n", (long long) n_dvocab_,
+                     (double) (n_dvocab_ * row_bytes) / 1048576.0, (double) vram_ / 1048576.0);
+    }
     return true;
 }
 

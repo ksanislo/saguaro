@@ -95,4 +95,10 @@ void df2_tap_gr(const float* R, int64_t R_stride, const float* bo, int64_t bo_st
 /// out[r][:n_embd] = the mean of the hc streams of row r of R ([rows][hc][n_embd]) written to out + r * out_stride (a tap slot).
 void df2_tap_rows(const float* R, float* out, int64_t out_stride, int64_t n_embd, int hc, int rows, void* stream);
 
+/// SAGUARO_DF2_HEAD_Q4 (opt-in; core/dflash2.cpp's bind): the gathered draft head's `rows` rows of `n_in` values, in
+/// GGUF blocks of `src_type` (Q8_0 = 8, Q6_K = 14), re-quantized to Q4_0 blocks (18 bytes per 32 values, contiguous,
+/// row-major) at `out` - ggml's quantize_row_q4_0 bits (include/strata/kernels/df2_head_q4.hpp; df2_head_q4_test
+/// pins them against ggml).  `n_in` a multiple of 256; anything else throws.  One launch, async on `stream`.
+void df2_head_requant_q4(int src_type, const void* src, int64_t rows, int n_in, void* out, void* stream);
+
 }  // namespace strata::kernels
