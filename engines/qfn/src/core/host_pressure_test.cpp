@@ -5,17 +5,23 @@
 // complement (cudaHostAlloc, a device sync): that half is the manager's card test, not this module.
 //
 // Synthetic samples only: no /proc is read here (the readers take paths, and the decision takes structs).
-// CPU only, no model, no GPU.  Run: ./host_pressure_test
+// CPU only, no model, no GPU.  Run: ./host_pressure_test   (exit 77: no direct reads on this box - the PLE
+// arm skips; the decision and cache arms still ran, and still fail the module on any check of their own)
 #include "strata/core/host_pressure.hpp"
+#include "strata/core/conversation_cache.hpp"
+#include "strata/ngram/ple_reader.hpp"
 
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <string>
+#include <vector>
 
 using namespace strata::core;
 namespace hp = strata::core::host_pressure;
+namespace ng = strata::ngram;
 
 namespace {
 int checks = 0;
@@ -58,6 +64,29 @@ std::string write_temp(const std::string& name, const std::string& text) {
     f << text;
     f.close();
     return p.string();
+}
+// A parked image, the shape conversation_cache_test uses: a few tokens and a little running state.
+SavedConversation image(std::initializer_list<int32_t> ids) {
+    SavedConversation s;
+    s.live.ids = ids;
+    s.live.gdn.resize(64, 7);
+    s.cvec = true;
+    return s;
+}
+// A synthetic PLE table for the shrink arm: ple_reader_test's own shape - a 192-byte header (the real shard's
+// data offset, so rows are misaligned the same way) and rows that encode their own index.
+constexpr uint64_t PLE_HEADER = 192;
+bool write_ple_table(const std::string& path, uint32_t rows, uint32_t rb) {
+    std::ofstream f(path, std::ios::binary);
+    std::vector<uint8_t> head(PLE_HEADER, 0xAB);
+    f.write((const char*) head.data(), (std::streamsize) head.size());
+    std::vector<uint8_t> r(rb);
+    for (uint32_t i = 0; i < rows; ++i) {
+        for (uint32_t b = 0; b < rb; ++b) r[b] = (uint8_t) ((i * 2654435761u + b * 97u) >> 7);
+        std::memcpy(r.data(), &i, 4);
+        f.write((const char*) r.data(), rb);
+    }
+    return (bool) f;
 }
 }  // namespace
 
@@ -189,6 +218,109 @@ int main() {
         const std::string p5 = write_temp("host_pressure_test_vmstat_prefix", "pswpin_fast 5\npswpin 12\n");
         check(hp::read_pswpin(p5) && *hp::read_pswpin(p5) == 12, "a longer key sharing the prefix is not the counter");
         std::filesystem::remove(p5);
+    }
+
+    // ---- stage 1's hold on the conversation cache (the cache class allows: it is header-only, CPU) ----
+    {
+        ConversationCache cache(64 << 20, 4);
+        check(cache.enabled() && !cache.hold_growth(), "the cache starts holding nothing");
+        check(cache.put(image({1, 2, 3}), 0, 0.0), "a park lands while the hold is off");
+        std::vector<ConversationKv> kv1(1);
+        cache.retain(std::move(kv1), 100);
+        check(cache.retained_tokens() == 100, "a retain lands while the hold is off");
+        cache.set_hold_growth(true);
+        check(cache.hold_growth(), "the hold is set (the pressure tick's stage 1)");
+        check(!cache.put(image({4, 5, 6}), 0, 0.0), "stage 1: a park is refused while the hold stands");
+        check(cache.size() == 1 && cache.bytes() > 0, "the refused park did not enter, and the held one stays");
+        std::vector<ConversationKv> kv2(1);
+        cache.retain(std::move(kv2), 200);
+        check(cache.retained_tokens() == 100, "stage 1: a retain is refused while the hold stands (the old one stays)");
+        cache.set_hold_growth(false);
+        check(!cache.hold_growth(), "the hold lifts with the stage");
+        check(cache.put(image({7, 8, 9}), 0, 0.0), "the hold lifted: parks land again");
+        std::vector<ConversationKv> kv3(1);
+        cache.retain(std::move(kv3), 300);
+        check(cache.retained_tokens() == 300, "the hold lifted: retains land again");
+    }
+
+    // ---- stage 2's drop: the oldest on-disk park, the kept and the paused never (the cache class allows) ----
+    {
+        ConversationCache cache(64 << 20, 8);
+        check(cache.put(image({1}), 0, 0.0, false), "park 1 (not on disk)");
+        check(cache.put(image({2}), 0, 1.0, true), "park 2 (on disk)");
+        check(cache.put(image({3}), 0, 2.0, true), "park 3 (on disk, newer)");
+        SavedConversation pinned_img = image({4});
+        ConversationCheckpoint cp;
+        cp.pinned = true;
+        cp.ids = {4};
+        pinned_img.checkpoints.push_back(cp);
+        check(cache.put(std::move(pinned_img), 0, 3.0, true), "park 4 (on disk, holds a pinned shared prefix)");
+        // the stage-2 selector's shape, on the cache's own list (entries_of adds the folder's view and the
+        // pause on top of it - both existing, tested code; the selection itself is this loop)
+        const auto entries = cache.list();   // least recently active first
+        check(entries.size() == 4, "all four parks are listed");
+        uint64_t victim = 0;
+        for (const auto& e : entries)
+            if (e.on_disk && !e.keep) { victim = e.serial; break; }
+        check(victim == entries[1].serial, "the oldest on-disk, not-kept entry is park 2 (park 1 is not on disk)");
+        check(cache.drop(victim), "the victim drops");
+        check(cache.size() == 3, "the cache holds three after the drop");
+        bool saw_keep = false;
+        for (const auto& e : cache.list())
+            if (e.keep) saw_keep = true;
+        check(saw_keep, "the pinned entry is marked kept");
+        uint64_t kept_serial = 0;
+        for (const auto& e : cache.list())
+            if (e.keep) kept_serial = e.serial;
+        check(!cache.drop(kept_serial), "drop refuses the kept (pinned) entry: stage 2 never takes it");
+        // and with nothing on disk there is no victim: the serve loop's stage refuses (the sdir == nullptr
+        // line) - here the selector simply finds none
+        ConversationCache cache2(64 << 20, 4);
+        cache2.put(image({9}), 0, 0.0, false);
+        bool any = false;
+        for (const auto& e : cache2.list())
+            if (e.on_disk && !e.keep) any = true;
+        check(!any, "a cache with no on-disk entry offers no victim (the stage is refused, nothing dropped)");
+    }
+
+    // ---- stage 3's shrink on the PLE row cache (the reader class allows: CPU and a temp file) ----
+    {
+        const std::string path =
+            (std::filesystem::temp_directory_path() / "host_pressure_test_ple.table").string();
+        constexpr uint32_t kRows = 20000, kRB = ng::ROW_BYTES;
+        check(write_ple_table(path, kRows, kRB), "the synthetic table is written");
+        for (bool threaded : {true, false}) {   // the worker-thread arm (the lock discipline) and the caller's arm
+            ng::PleReader rd;
+            std::string err;
+            if (!rd.open(path, PLE_HEADER, kRows, 16, 100000, err, threaded)) {
+                // no O_DIRECT here (a container's tmp, some filesystems): the arm skips, as ple_reader's own
+                // stress test skips (77) - the decision and cache arms above already ran
+                std::fprintf(stderr, "host_pressure_test: no direct reads here (%s); the PLE arm skips\n", err.c_str());
+                std::filesystem::remove(path);
+                return 77;
+            }
+            check(rd.cache_capacity() == 100000, "the row cache opens at its bound");
+            uint32_t rows16[16];
+            for (int i = 0; i < 16; ++i) rows16[i] = (uint32_t) (i * 997);
+            std::vector<uint8_t> out((size_t) 16 * kRB);
+            std::string err2;
+            auto rd_ticket = rd.issue(rows16, 16, out.data());
+            check(rd.collect(rd_ticket, err2), "the rows read before the shrink");
+            check(rd.cache_size() == 16, "the reads filled the row cache");
+            check(rd.shrink_cache(8192), "the shrink to 8192 rows takes");
+            check(rd.cache_capacity() == 8192, "the bound is the new one");
+            check(rd.cache_size() == 0, "the shrink cleared the cache");
+            check(!rd.shrink_cache(8192), "shrinking to the same size is refused");
+            check(!rd.shrink_cache(16384), "growing back is refused (the calm's refills are reads, not a grow)");
+            // the bytes are the same after the shrink: a row the cache no longer holds is read from the file
+            std::vector<uint8_t> out2((size_t) 16 * kRB);
+            auto t2 = rd.issue(rows16, 16, out2.data());
+            check(rd.collect(t2, err2), "the rows read after the shrink");
+            check(out == out2, "the shrink changed no byte: the same rows come back");
+            check(rd.cache_size() == 16, "the reads refilled the shrunk cache up to its new bound");
+            rd.close();
+        }
+        std::filesystem::remove(path);
     }
 
     std::printf("host_pressure_test: %d checks passed\n", checks);

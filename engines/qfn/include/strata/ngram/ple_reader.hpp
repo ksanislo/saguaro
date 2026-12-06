@@ -91,6 +91,11 @@ public:
     void reset_stats();
     uint64_t cache_capacity() const;
     uint64_t cache_size() const;
+    /// PLAN-bl31 (RAM pressure stage 3): shrink the row cache to `rows` rows - the cache is cleared and bounded
+    /// smaller, and the bytes it held go back to the OS (its vectors sit far above the allocator's mmap
+    /// threshold).  The cache refills from reads up to the new bound; no read changes or fails.  False when
+    /// there is no cache to shrink (capacity 0: Mmap mode, a 0-row cache, or closed) or `rows` is not smaller.
+    bool shrink_cache(uint64_t rows);
 
 private:
     struct Impl;

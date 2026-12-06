@@ -209,6 +209,14 @@ public:
     uint64_t rows() const;
     /// "IQ4_NL" or "F8_E4M3" (a GGUF from tools/ple_fp8_pack.py: type I8, strata.ple.format = f8_e4m3).
     const char* format() const;
+    /// PLAN-bl31 (RAM pressure stage 3): the Direct mode row cache's bound, in rows - 0 when there is no row
+    /// cache (Mmap mode, closed, or a 0-row cache: nothing to shrink).
+    uint64_t row_cache_rows() const;
+    /// Shrink the row cache to `rows` rows: it clears, its bytes go back to the OS, and reads refill it up to
+    /// the new bound (no read changes or fails).  False when there is no row cache or `rows` is not smaller.
+    bool shrink_row_cache(uint64_t rows);
+    /// One row's size in the file (90 IQ4_NL, 110 Q5_0, 160 FP8) - what the row cache's rows are worth.
+    uint32_t row_bytes() const;
 
     /// 16 row indices -> 2560 floats.  The gathered rows are flattened HEAD-SLOWEST: row h's 160 values
     /// occupy `out[h*160, (h+1)*160)`, which is what `ggml_get_rows` does and what makes the result a plain

@@ -1603,6 +1603,7 @@ void FileExpertSource::close() {
     complement_ready_ = false;
     complement_locked_ = 0;
     complement_lent_slots_ = 0;
+    complement_base_bytes_ = 0;   // (PLAN-bl31: stage 4's floor dies with the arena)
     complement_trims_.clear();   // (P125y: the give-way's trimmed places die with the arena)
     complement_trim_n_.store(0, std::memory_order_relaxed);
     complement_pin_pref_ = 0;
@@ -3879,6 +3880,10 @@ bool FileExpertSource::pin_cache_complement(
     uint64_t bytes = 0;
     if (!detail::make_cache_complement_plan(n_layers_, n_expert_, layer_blob_bytes_, primary_gpu_pairs,
                                             additional_gpu_pairs, offsets, bytes, err)) return false;
+    // PLAN-bl31 (RAM pressure stage 4's floor): the experts no GPU slot holds - the copy's base.  The budget
+    // path below narrows it to the ranked set it keeps; the unbudgeted lend rebuild adds the lend region's
+    // copies ON TOP of it, so the base never moves here.
+    complement_base_bytes_ = bytes;
 #if defined(_WIN32)
     // #467: the GPU cache's pre-fill touched its experts through the mapping (~19 GiB on a 24 GB card), and Windows
     // counts those file pages in this process's working set, not as available: a 32 GB PC read 0.44 GiB here
@@ -3947,6 +3952,11 @@ bool FileExpertSource::pin_cache_complement(
         std::fprintf(stderr, "FileExpertSource: RAM budget %.2f GiB: %lld of the %.2f GiB of experts the GPU cache does "
                              "not hold, by profile rank; the rest are read from the files\n",
                      (double) budget_bytes / 1073741824.0, (long long) held, (double) bytes / 1073741824.0);
+        // PLAN-bl31: with a budget the copy's base is the RANKED set (the experts the setup kept by profile
+        // rank, hottest first at the arena's head) - stage 4's give-back floor never trims below it, so the
+        // ranked residents are never touched; the lend region's copies (the loop below, and the split stages'
+        // regions) sit above it and are what stage 4 returns.
+        complement_base_bytes_ = at;
         // The prompt path's lend region under a budget.  Until now a budget turned the loan off (`lend_from_slot = -1`
         // below), so every lent slot's expert was read from the pack during every prompt chunk and again when the slot
         // was refilled after the prompt - even with room left in the budget.  Measured on an RX 6900 XT 16 GB with
