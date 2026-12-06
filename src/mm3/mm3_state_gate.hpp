@@ -10,26 +10,32 @@
 // --parallel it is per conversation: every sequence's cache is set aside as it is displaced and read
 // back into a sequence whose prompt continues it.
 //
-// Left out on purpose: the tensor-parallel path (the caches live in the --tp engine's own body, which
-// carries no state_save) and a run that loaded the DSpark drafter (a file covers the target's caches
-// alone - a restored conversation would leave the drafter drafting against some other conversation's
-// rows; --parallel runs without the drafter anyway, the load turns it off with a NOTE).
+// Left out on purpose: the tensor-parallel path only (the caches live in the --tp engine's own body,
+// which carries no state_save).  The DSpark drafter no longer stands in the way (bl4): its ring rows
+// ride the file's trailing "dspark" section (below), placed at their positions by the run that reads
+// them - a restored conversation drafts against its own rows, and a file saved without the drafter
+// restores with the window reset (the drafts are weak until `window` new positions were read, not
+// wrong - the target verifies them); --parallel runs without the drafter anyway, the load turns it
+// off with a NOTE.
 //
 // Host-only on purpose - tests/mm3_state_gate_test.cpp pins the rule, the notes and the sizes without a card.
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <string>
 
 namespace mm3 {
 
-/// whether this loaded engine saves and restores conversations: neither --tp nor the drafter loaded.
-inline bool state_ok_rule(bool tp, bool drafter) { return !tp && !drafter; }
+/// whether this loaded engine saves and restores conversations: not the tensor-parallel path (bl4:
+/// the drafter is not asked - its ring rows ride the file's trailing "dspark" section).
+inline bool state_ok_rule(bool tp) { return !tp; }
 
 /// the engine's own words when it may not ("" when it may): SAGUARO_MM3_SLOT_DIR is ignored, and why.
-inline std::string state_refusal_note(bool tp, bool drafter) {
+inline std::string state_refusal_note(bool tp) {
     if (tp) return "the tensor-parallel path (--tp) does not save conversations (SAGUARO_MM3_SLOT_DIR ignored)";
-    if (drafter) return "conversations are not saved with the DSpark drafter loaded (SAGUARO_MM3_SLOT_DIR ignored)";
     return "";
 }
 
@@ -48,6 +54,49 @@ inline std::size_t state_layer_bytes(const StateRows& r, std::size_t n) { return
 /// the bytes of a conversation's .bin (and of its park's staged image): every layer's rows, back to back.
 inline std::size_t state_file_bytes(const StateRows& r, std::size_t n, std::size_t layers) {
     return state_layer_bytes(r, n) * layers;
+}
+
+// ---- (bl4) the trailing "dspark" section: the DSpark drafter's ring rows, after the target's
+// layers.  A 40-byte header - five u64s in the host's order, as MetaFmt's fields are - then the
+// rows: per draft layer K's rows in position order, then V's; a row is kv = n_kv * hd BF16 values.
+// Position order, not ring order: a file restores on a ring of another size (the rows are placed at
+// pos % ring by the run that reads them).  `rows` is what the save actually wrote: min(n, window)
+// in the ordinary case, less when the drafter's valid run is shorter - a restore without a section
+// marks the window empty (Draft::reset), and rows never written are another conversation's bytes,
+// which are not saved.  An old file (no section) and a file whose section this draft's geometry
+// does not match restore with the window reset; a section on a run without the drafter is never
+// reached - the target's rows end the read and the caller closes the file.
+struct DsparkSection {
+    std::uint64_t magic = 0, window = 0, kv = 0, layers = 0, rows = 0;
+};
+
+inline constexpr std::uint64_t kDsparkMagic = 0x314b505344334d4dull;   // "MM3DSPK1"
+inline constexpr std::size_t kDsparkHeaderBytes = 40;
+
+/// the header's bytes into `at` (kDsparkHeaderBytes of room).
+inline void dspark_header_put(const DsparkSection& s, std::uint8_t* at) {
+    const std::uint64_t f[5] = {s.magic, s.window, s.kv, s.layers, s.rows};
+    for (int i = 0; i < 5; ++i) std::memcpy(at + 8 * i, &f[i], 8);
+}
+/// the header's bytes from `at` - no validation; dspark_header_ok says whether they are one.
+inline void dspark_header_get(const std::uint8_t* at, DsparkSection& s) {
+    std::uint64_t f[5];
+    for (int i = 0; i < 5; ++i) std::memcpy(&f[i], at + 8 * i, 8);
+    s.magic = f[0];
+    s.window = f[1];
+    s.kv = f[2];
+    s.layers = f[3];
+    s.rows = f[4];
+}
+/// whether a header read back is one this codec wrote with numbers a run can hold (the magic, and
+/// every field within what a draft's geometry and a conversation can reach).
+inline bool dspark_header_ok(const DsparkSection& s) {
+    return s.magic == kDsparkMagic && s.window > 0 && s.window <= (1ull << 24) && s.kv > 0 && s.kv <= (1ull << 20) &&
+           s.layers > 0 && s.layers <= (1ull << 16) && s.rows <= s.window;
+}
+/// the section's bytes for a header: the header, then the rows (layers * 2 * rows * kv BF16 values).
+inline std::size_t dspark_section_bytes(const DsparkSection& s) {
+    return kDsparkHeaderBytes + (std::size_t) s.layers * 2 * (std::size_t) s.rows * (std::size_t) s.kv * 2;
 }
 
 }  // namespace mm3

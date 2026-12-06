@@ -545,6 +545,13 @@ struct Model::Impl {
         uint8_t* dst = nullptr;
         size_t bytes = 0;
         std::vector<ParkPlan> plans;   // (the layers' plans, capacity L.size() from the first park: reused every one)
+        // (bl4) the draft's section, planned by park_begin into the image right after the layers' rows -
+        // the same bytes state_save appends: the header's bytes staged here, and the ring's runs (device
+        // -> image, in the image's order) the worker copies behind the head GPU's gate.  dsec_dst null:
+        // this park has no draft.
+        std::array<uint8_t, kDsparkHeaderBytes> dhdr{};
+        uint8_t* dsec_dst = nullptr;
+        std::vector<DsparkSeg> dsegs;
         // one entry per GPU (the D order): this slot's own copy stream and its two events, made at its first park
         // and kept for the next - `gate` is recorded on d.s by park_begin, `done` ends the job's own copies.  A job's
         // CUDA objects are touched by the serve thread only through d.s (its own queue) and by one worker otherwise,
@@ -556,7 +563,8 @@ struct Model::Impl {
         ParkJob& operator=(const ParkJob&) = delete;
         ParkJob(ParkJob&& o) noexcept   // (only the vector's first sizing needs it; the slots never move after)
             : live(o.live.load(std::memory_order_relaxed)), n(o.n), dst(o.dst), bytes(o.bytes),
-              plans(std::move(o.plans)), park_s(std::move(o.park_s)), gate(std::move(o.gate)), done(std::move(o.done)) {}
+              plans(std::move(o.plans)), dhdr(o.dhdr), dsec_dst(o.dsec_dst), dsegs(std::move(o.dsegs)),
+              park_s(std::move(o.park_s)), gate(std::move(o.gate)), done(std::move(o.done)) {}
     };
     std::vector<ParkJob> park_jobs;   // (sized at the first park, then never reallocated: no allocation per park)
     std::vector<uint16_t> ic_scratch;   // (state_save / state_load's index-key rows: grown, not allocated per call)
@@ -4987,12 +4995,13 @@ bool Model::load(const Options& o_in, std::string& err) {
 bool Model::state_ok() const {
     // (M2: the cache layout is not asked - the streamed rows are taken from the host copy the ring streams
     //  from, the resident ones (--kv-streaming off, and every --parallel conversation) from the VRAM caches;
-    //  the .bin's rows are the same bytes either way.  What is asked: not the tensor-parallel engine, whose
-    //  caches live in mm3_tp.cu's body, and no DSpark drafter loaded (a file covers the target's caches alone))
-    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr, p->draftm != nullptr);
+    //  the .bin's rows are the same bytes either way.  bl4: the drafter is not asked either - its ring rows
+    //  ride the file's trailing "dspark" section.  What is asked: not the tensor-parallel engine, whose
+    //  caches live in mm3_tp.cu's body)
+    return !p->L.empty() && mm3::state_ok_rule(tpe != nullptr);
 }
-std::string Model::state_refusal() const {   // (asked where state_ok() said no: which of the two it was)
-    return mm3::state_refusal_note(tpe != nullptr, p->draftm != nullptr);
+std::string Model::state_refusal() const {   // (asked where state_ok() said no: --tp is the whole story)
+    return mm3::state_refusal_note(tpe != nullptr);
 }
 std::string Model::state_id() const {
     const auto& g = p->g;
@@ -5078,6 +5087,13 @@ bool Model::state_save(int n, std::FILE* f, std::string& err) {
         if (cudaMemcpy(ic, l.ic, nv * 2, cudaMemcpyDeviceToHost) != cudaSuccess ||
             std::fwrite(ic, 2, icn, f) != icn) {
             err = "saved conversations: the index keys not written";
+            return false;
+        }
+    }
+    if (I.draftm) {   // (bl4) the trailing "dspark" section: the drafter's ring rows for the last
+                      // min(n, window) positions - the same bytes park_begin stages into a park image
+        if (!I.draftm->state_save(n, f, err)) {
+            err = "saved conversations: " + err;
             return false;
         }
     }
@@ -5176,6 +5192,29 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
             return false;
         }
     }
+    if (I.draftm) {   // (bl4) the trailing section, when the file has one: its rows are placed at their
+                      // positions and mark the draft's valid run.  An old file (no section - the read ends
+                      // with the layers' rows), a short one, or one whose section is not the loaded draft's
+                      // resets the window: propose() then drafts from what context() feeds it again.  A file
+                      // WITH a section on a run without the drafter is never reached - the target's rows
+                      // end the read and the caller closes the file.
+        uint8_t hdr[kDsparkHeaderBytes];
+        DsparkSection hs{};
+        const bool sec = std::fread(hdr, 1, sizeof hdr, f) == sizeof hdr;
+        if (sec) dspark_header_get(hdr, hs);
+        const auto& dg = I.draftm->geo();
+        // (the window too: a file saved by a pack with a larger sliding_window would otherwise give
+        //  state_load an m_use past this run's ring - ring_runs assumes m <= ring, so the second run's
+        //  rows would read / write past the kc / vc allocation; a mismatch resets the window instead)
+        if (sec && dspark_header_ok(hs) && hs.layers == (uint64_t) dg.n_layers &&
+            hs.kv == (uint64_t) dg.n_kv * dg.hd && hs.window == (uint64_t) dg.window) {
+            if (!I.draftm->state_load(n, n_file, hs, f, err)) {
+                err = "saved conversations: " + err;
+                return false;
+            }
+        } else
+            I.draftm->reset();
+    }
     return true;
 }
 
@@ -5188,7 +5227,9 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
 // while a queued copy may still write it (the host-memory rule P125z's QFN fault taught).
 size_t Model::park_bytes(int n) const {
     if (tpe || p->L.empty() || n <= 0) return 0;
-    return p->kv_row_all() * (size_t) n * p->L.size();
+    // (bl4) the draft's section rides the image too (the same bytes state_save appends after the
+    // layers' rows), so a parked conversation restores with its drafter's window intact
+    return p->kv_row_all() * (size_t) n * p->L.size() + (p->draftm ? p->draftm->state_bytes(n) : 0);
 }
 int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     if (!state_ok() || n <= 0 || n > p->o.max_ctx) {
@@ -5249,6 +5290,15 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
         at += pl.rows * (pl.kcb + pl.ksb + pl.vcb + pl.vsb) + pl.icb;
         j.plans.push_back(pl);
     }
+    // (bl4) the draft's section: planned into the image right after the layers' rows - the same bytes
+    // state_save appends (the header's bytes staged in the job, the ring's runs copied by the worker
+    // behind the head GPU's gate)
+    j.dsec_dst = nullptr;
+    j.dsegs.clear();
+    if (I.draftm) {
+        I.draftm->park_state(n, at, j.dhdr, j.dsegs);
+        j.dsec_dst = at;
+    }
     // the gate: what the parked caches could still be written by is in each GPU's queue at this point - the park
     // waits for that alone (a cudaDeviceSynchronize would wait for the conversations still decoding beside it)
     int prev = 0;
@@ -5259,6 +5309,8 @@ int Model::park_begin(int n, uint8_t* dst, size_t bytes, std::string& err) {
     const auto bail = [&](const std::string& why) {
         cudaSetDevice(prev);
         j.plans.clear();   // (live was never set: the slot is still nobody's)
+        j.dsegs.clear();
+        j.dsec_dst = nullptr;
         err = why;
         return -1;
     };
@@ -5369,6 +5421,36 @@ bool Model::park_capture(int id, std::string& err) {
             break;
         }
     }
+    // (bl4) the draft's section: the header's bytes, then the ring's runs out of the head GPU's VRAM on this
+    // job's stream for it behind its gate - the gate above already waited, so the runs are stable.  The done
+    // event is recorded again after them, so the wait below covers every copy of the job.
+    if (ok && j.dsec_dst != nullptr) {
+        const size_t di = (size_t) I.head_dev;
+        std::memcpy(j.dsec_dst, j.dhdr.data(), j.dhdr.size());
+        if (di >= j.park_s.size() || j.park_s[di] == nullptr || di >= j.gate.size() || j.gate[di] == nullptr) {
+            (void) cudaGetLastError();
+            err = "park: the draft's GPU has no park stream";
+            ok = false;
+        } else if (cudaStreamWaitEvent(j.park_s[di], j.gate[di], 0) != cudaSuccess) {
+            (void) cudaGetLastError();
+            err = "park: the park stream did not follow the gate";
+            ok = false;
+        } else {
+            for (const DsparkSeg& sg : j.dsegs) {
+                if (cudaMemcpyAsync(sg.dst, sg.src, sg.bytes, cudaMemcpyDeviceToHost, j.park_s[di]) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    err = "park: the draft's ring did not come out of VRAM";
+                    ok = false;
+                    break;
+                }
+            }
+            if (ok && cudaEventRecord(j.done[di], j.park_s[di]) != cudaSuccess) {
+                (void) cudaGetLastError();
+                err = "park: the draft's copy event did not start";
+                ok = false;
+            }
+        }
+    }
     // (3) the copies are waited for here: when this returns, no queued copy reads the rows it copied (the serve loop
     // may write over that conversation again) and none writes the buffer (so it can be written out, freed, reused)
     for (size_t di = 0; di < I.D.size(); ++di) {
@@ -5416,6 +5498,9 @@ void Model::park_end(int id) {
     j.dst = nullptr;
     j.bytes = 0;
     j.plans.clear();
+    j.dsegs.clear();   // (and the draft's section: the next park_begin resets them anyway - cleared here so a
+                       //  dead job holds no pointers, the way it holds no plans)
+    j.dsec_dst = nullptr;
     j.live.store(false, std::memory_order_release);   // (last: the slot reads free only once it is wholly empty, so
                                                       //  a park_begin beside this worker cannot take a half-torn job)
 }
