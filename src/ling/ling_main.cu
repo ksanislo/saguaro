@@ -1148,6 +1148,15 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // budget is written then not kept today (its synchronous write holds it on the stack), and the job holds
     // the only reference to it until written, exactly as the plan asks; the queue's depth is what the cut
     // marks' push rate and the write speed decide, as QFN leaves it to the disk.
+    //
+    // ORDER (bl14 step 3), read before touching the restore folder's cap: this writer thread is the ONLY one
+    // running enforce_restore_dir_cap (ling_restore.hpp) while serving - every .lingrp write goes through it,
+    // and the save's cap pass (save_restore_file -> enforce_restore_dir_cap, twice: before and after the
+    // rename) runs there and nowhere else.  The startup disk load above (load_restore_disk ->
+    // load_restore_dir, whose own cap pass is the other enforce_restore_dir_cap caller) ran BEFORE this
+    // writer existed - the two never overlap, and that ordering is what keeps the cap's delete-a-file pass
+    // from racing a write's.  A later lazy-restore task (the Ling refresh's item 3) must claim / serialize
+    // its reads through this same writer, not open a second one.
     std::unique_ptr<maya::program::BgWriter> bgw;
     if (!rdir.empty()) {
         maya::program::BgWriter::Options bo;
