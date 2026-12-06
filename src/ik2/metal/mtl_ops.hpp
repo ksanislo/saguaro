@@ -34,14 +34,14 @@ public:
         mv_blocks_ = P("ik2_mv_blocks"), mv1_blocks_ = P("ik2_mv1_blocks"), mv_f16_ = P("ik2_mv_f16"), mv1_f16_ = P("ik2_mv1_f16"), mv_f16_rows_ = P("ik2_mv_f16_rows"),
         mv1_blocks_t_ = P("ik2_mv1_blocks_t"), mv1_f16_t_ = P("ik2_mv1_f16_t"), emb_ = P("ik2_emb_rows"), rms_ = P("ik2_rms");
         softcap_ = P("ik2_softcap"), gate_mul_ = P("ik2_gate_mul"), copy_ = P("ik2_copy"), argmax_ = P("ik2_argmax");
-        l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write");
-        attn_split_ = P("ik2_attn_split"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
+        l2clip_ = P("ik2_l2clip"), kv_write_ = P("ik2_kv_write"), kv_write8_ = P("ik2_kv_write_8");
+        attn_split_ = P("ik2_attn_split"), attn_split8_ = P("ik2_attn_split_8"), attn_comb_ = P("ik2_attn_combine"), conv4_ = P("ik2_conv4");
         attn_res_ = P("ik2_attn_res"), lg_g_ = P("ik2_loop_gate_g"), lg_y_ = P("ik2_loop_gate_y");
         route_ = P("ik2_route"), gate_up_ = P("ik2_experts_gate_up"), down_ = P("ik2_experts_down");
         gate_up_grp_ = P("ik2_experts_gate_up_grp"), down_grp_ = P("ik2_experts_down_grp");
         mm64_ = P("ik2_mm64"), map_ = P("ik2_moe_map"), gu64_ = P("ik2_mm64_gate_up"), dn64_ = P("ik2_mm64_down");
         gu64nv_ = P("ik2_mm64_gate_up_nv"), dn64nv_ = P("ik2_mm64_down_nv");
-        attn_mma_ = P("ik2_attn_mma"), conv4p_ = P("ik2_conv4p"), conv4h_ = P("ik2_conv4_hist"), moe_sum_ = P("ik2_moe_sum");
+        attn_mma_ = P("ik2_attn_mma"), attn_mma8_ = P("ik2_attn_mma_8"), conv4p_ = P("ik2_conv4p"), conv4h_ = P("ik2_conv4_hist"), moe_sum_ = P("ik2_moe_sum");
         lg_n_ = P("ik2_loop_gate_n"), lg_g8_ = P("ik2_loop_gate_g8"), lg_y8_ = P("ik2_loop_gate_y8");
         tiles_ = !std::getenv("SAGUARO_IK2_METAL_NO_TILES");
         combine_ = P("ik2_moe_combine_conv");
@@ -89,6 +89,7 @@ public:
         return r;
     }
 
+    bool kv8_ok() const override { return true; }
     Buf alloc_lazy(size_t bytes) override {
         auto b = std::make_unique<mtl::Buffer>(ctx_.alloc_lazy(bytes ? bytes : 16));
         Buf r;
@@ -184,8 +185,8 @@ public:
         const ClipA ar{T * H, H, d_rel, rel_clip, alpha, n_floor, pos0, log_scale ? 1 : 0, r_clip.nil() ? 0 : 1};
         go(l2clip_, 0x2, {V(ar), B(r), B(r_clip.nil() ? dummy_ : r_clip)}, (uint32_t) (T * H + 7) / 8, 256);
         if (KV > 32) die("kv_write: more than 32 K/V heads");
-        struct { int KV, D, pos0, ring; float th, eps; } ak{KV, D, pos0, kv_cap, qk_clip, eps};
-        go(kv_write_, 0x18, {V(ak), B(k_in), B(v_in), B(kc), B(vc)}, (uint32_t) T, (uint32_t) KV * 32);
+        struct { int KV, D, pos0, ring; float th, eps, ksc, vsc; } ak{KV, D, pos0, kv_cap, qk_clip, eps, kv8_k, kv8_v};
+        go(kv8_k > 0 ? kv_write8_ : kv_write_, 0x18, {V(ak), B(k_in), B(v_in), B(kc), B(vc)}, (uint32_t) T, (uint32_t) KV * 32);
     }
     void attention(const Buf& q, const Buf& r, const Buf& proj, const Buf& sink, const Buf& kc, const Buf& vc,
                    int kv_cap, int H, int Hkv, int D, int d_rel, int pos0, int T, float qk_scale, int extent,
@@ -193,9 +194,9 @@ public:
         if (D > 128 || D % 4 || d_rel > 128 || d_rel % 4)
             die("attention: the head and relative widths must be multiples of 4, at most 128");
         if (T >= 16 && D == 128 && d_rel == 16) {   // (a chunk: 32 queries a threadgroup on the matrices)
-            struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
-                H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, 0, 1, qk_scale};
-            go(attn_mma_, 0x80, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(sink), B(out)}, (uint32_t) (T + 31) / 32, 128,
+            struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale, kinv, vinv; } a{
+                H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, 0, 1, qk_scale, kv8_k > 0 ? 1 / kv8_k : 1, kv8_v > 0 ? 1 / kv8_v : 1};
+            go(kv8_k > 0 ? attn_mma8_ : attn_mma_, 0x80, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(sink), B(out)}, (uint32_t) (T + 31) / 32, 128,
                (uint32_t) H);
             return;
         }
@@ -205,9 +206,10 @@ public:
         const int nz = std::max(1, std::min(nsplit, (nk_max + 63) / 64)), chunk = 0;
         const size_t need = (size_t) T * H * nsplit * (D + 2) * 4;
         if (part_.nil() || part_.bytes < need) part_ = alloc(std::max(need, (size_t) H * kMaxSplit * (D + 2) * 4));
-        struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; } a{
-            H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit, qk_scale};
-        go(attn_split_, 0x40, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(part_)}, (uint32_t) H, 128, (uint32_t) T,
+        struct { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale, kinv, vinv; } a{
+            H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit, qk_scale, kv8_k > 0 ? 1 / kv8_k : 1,
+            kv8_v > 0 ? 1 / kv8_v : 1};
+        go(kv8_k > 0 ? attn_split8_ : attn_split_, 0x40, {V(a), B(q), B(r), B(proj), B(kc), B(vc), B(part_)}, (uint32_t) H, 128, (uint32_t) T,
            (uint32_t) nz);
         go(attn_comb_, 0x8, {V(a), B(part_), B(sink), B(out)}, (uint32_t) H, (uint32_t) D, (uint32_t) T);
     }
@@ -418,7 +420,7 @@ private:
     const bool few_rows_ = std::getenv("SAGUARO_IK2_METAL_FEW_ROWS") != nullptr;
     const bool fast_tiles_ = !std::getenv("SAGUARO_IK2_DRAFT_TILES") || std::atoi(std::getenv("SAGUARO_IK2_DRAFT_TILES"));
     const bool serial_ = std::getenv("SAGUARO_IK2_METAL_SERIAL") != nullptr;   // (debug: every dispatch in order)
-    mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, mv_f16_rows_, mv1_blocks_t_, mv1_f16_t_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_;
+    mtl::Pipeline mv_blocks_, mv_f16_, mv1_f16_, mv_f16_rows_, mv1_blocks_t_, mv1_f16_t_, emb_, rms_, softcap_, gate_mul_, copy_, argmax_, l2clip_, kv_write_, kv_write8_, attn_split8_, attn_mma8_;
     mtl::Pipeline attn_split_, attn_comb_, conv4_, attn_res_, lg_g_, lg_y_, route_, gate_up_, down_, combine_;
     mtl::Pipeline gate_up_grp_, down_grp_, mv1_blocks_, mm64_, map_, gu64_, dn64_, gu64nv_, dn64nv_, attn_mma_;
     mtl::Pipeline conv4p_, conv4h_, moe_sum_, lg_n_, lg_g8_, lg_y8_;

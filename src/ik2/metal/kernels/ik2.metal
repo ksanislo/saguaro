@@ -425,12 +425,33 @@ kernel void ik2_l2clip(constant ClipArgs& a [[buffer(0)]], device float* x [[buf
     for (int d = lane; d < a.D; d += 32) xr[d] = xr[d] * (a.has_sc ? sc[g * a.D + d] : 1.0f) * f;
 }
 
-// k's clip and v's weightless RMS into the cache as FP16: a threadgroup a token (slot (pos0 + t) % ring, ring 0: the
+// The cache's element: FP16, or E4M3 (SAGUARO_IK2_KV=fp8, as CUDA's: x * scale rounded to nearest even, saturating at
+// 448; read back exactly as half, then / scale - a power of two)
+inline uchar e4m3_of(float v) {
+    const uint u = as_type<uint>(v), ax = u & 0x7FFFFFFFu;
+    const uchar sign = (uchar) ((u >> 24) & 0x80u);
+    if (ax > 0x7F800000u) return sign | 0x7Fu;
+    if (ax >= 0x43E00000u) return sign | 0x7Eu;
+    if (ax < 0x3C800000u) return sign | (uchar) (as_type<uint>(as_type<float>(ax) + 16384.0f) - 0x46800000u);
+    const uint lsb = (ax >> 20) & 1u;
+    return sign | (uchar) (((ax + 0x7FFFFu + lsb) >> 20) - (120u << 3));
+}
+inline half e4m3_h(uchar q) { return as_type<half>((ushort) (((q & 0x7Fu) << 7) | ((q & 0x80u) << 8))) * 256.0h; }
+inline void kv_put(device half* p, float x, float) { *p = (half) x; }
+inline void kv_put(device uchar* p, float x, float sc) { *p = e4m3_of(x * sc); }
+inline half4 kv_h4(device const half* p, ulong off, half) { return *(device const half4*) (p + off); }
+inline half4 kv_h4(device const uchar* p, ulong off, half inv) {
+    const uchar4 b = *(device const uchar4*) (p + off);
+    return half4(e4m3_h(b.x), e4m3_h(b.y), e4m3_h(b.z), e4m3_h(b.w)) * inv;
+}
+
+// k's clip and v's weightless RMS into the cache: a threadgroup a token (slot (pos0 + t) % ring, ring 0: the
 // position itself), a simdgroup a K / V head
-struct KvArgs { int KV, D, pos0, ring; float th, eps; };
-kernel void ik2_kv_write(constant KvArgs& a [[buffer(0)]], device const float* k [[buffer(1)]], device const float* v [[buffer(2)]],
-                         device half* kc [[buffer(3)]], device half* vc [[buffer(4)]], uint t [[threadgroup_position_in_grid]],
-                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+struct KvArgs { int KV, D, pos0, ring; float th, eps, ksc, vsc; };
+#define IK2_KV_WRITE_ARGS(C) constant KvArgs& a [[buffer(0)]], device const float* k [[buffer(1)]], \
+    device const float* v [[buffer(2)]], device C* kc [[buffer(3)]], device C* vc [[buffer(4)]], \
+    uint t [[threadgroup_position_in_grid]], ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+template <typename C> kernel void ik2_kv_write_t(IK2_KV_WRITE_ARGS(C)) {
     if (sg >= a.KV) return;
     const int pos = a.pos0 + (int) t, slot = a.ring > 0 ? pos % a.ring : pos;
     device const float* kp = k + ((ulong) t * a.KV + sg) * a.D;
@@ -440,21 +461,23 @@ kernel void ik2_kv_write(constant KvArgs& a [[buffer(0)]], device const float* k
     sk = simd_sum(sk);
     sv = simd_sum(sv);
     const float f = min(1.0f, a.th / (sqrt(sk) + 1e-6f)), rs = 1.0f / sqrt(sv / (float) a.D + a.eps);
-    device half* kd = kc + ((ulong) slot * a.KV + sg) * a.D;
-    device half* vd = vc + ((ulong) slot * a.KV + sg) * a.D;
-    for (int d = lane; d < a.D; d += 32) kd[d] = (half) (kp[d] * f), vd[d] = (half) (vp[d] * rs);
+    device C* kd = kc + ((ulong) slot * a.KV + sg) * a.D;
+    device C* vd = vc + ((ulong) slot * a.KV + sg) * a.D;
+    for (int d = lane; d < a.D; d += 32) kv_put(kd + d, kp[d] * f, a.ksc), kv_put(vd + d, vp[d] * rs, a.vsc);
 }
+template [[host_name("ik2_kv_write")]] kernel void ik2_kv_write_t<half>(IK2_KV_WRITE_ARGS(half));
+template [[host_name("ik2_kv_write_8")]] kernel void ik2_kv_write_t<uchar>(IK2_KV_WRITE_ARGS(uchar));
 
 // The attention, split over the keys: a threadgroup (4 simdgroups, 4 dims a lane, D <= 128) per (head, token, split)
 // keeps an online softmax of its keys; ik2_attn_combine merges the splits with the sink.  Query t at pos0 + t reads
 // keys lo .. pos (lo = pos - window + 1, at least 0); the relative bias r[t][h] . proj[dist] rides the q . k sum
 // (lanes below d_rel / 4 hold r's dims).  part: [T][H][nsplit][D + 2].
-struct AttnArgs { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale; };
-kernel void ik2_attn_split(constant AttnArgs& a [[buffer(0)]], device const float* q [[buffer(1)]],
-                           device const float* r [[buffer(2)]], device const float* proj [[buffer(3)]],
-                           device const half* kc [[buffer(4)]], device const half* vc [[buffer(5)]],
-                           device float* part [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]],
-                           ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+struct AttnArgs { int H, Hkv, D, d_rel, pos0, T, kv_cap, extent, window, chunk, nsplit; float qk_scale, kinv, vinv; };
+#define IK2_ATTN_SPLIT_ARGS(C) constant AttnArgs& a [[buffer(0)]], device const float* q [[buffer(1)]], \
+    device const float* r [[buffer(2)]], device const float* proj [[buffer(3)]], device const C* kc [[buffer(4)]], \
+    device const C* vc [[buffer(5)]], device float* part [[buffer(6)]], uint3 tg [[threadgroup_position_in_grid]], \
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+template <typename C> kernel void ik2_attn_split_t(IK2_ATTN_SPLIT_ARGS(C)) {
     threadgroup float shm[4], shl[4];
     threadgroup float4 sha[4][32];
     const int h = (int) tg.x, t = (int) tg.y, s = (int) tg.z, g = h / (a.H / a.Hkv);
@@ -472,13 +495,13 @@ kernel void ik2_attn_split(constant AttnArgs& a [[buffer(0)]], device const floa
         const int kpos = lo + j, dist = qpos - kpos;
         const int slot = a.kv_cap > 0 ? kpos % a.kv_cap : kpos;
         const ulong off = ((ulong) slot * a.Hkv + g) * a.D + (on ? lane * 4 : 0);
-        const float4 kv = on ? float4(*(device const half4*) (kc + off)) : float4(0.0f);
+        const float4 kv = on ? float4(kv_h4(kc, off, (half) a.kinv)) : float4(0.0f);
         float part_ = dot(qv, kv);
         if (ron && dist < a.extent) part_ += dot(rv, *(device const float4*) (proj + (ulong) dist * a.d_rel + lane * 4));
         const float lg = simd_sum(part_);
         const float mn = max(m, lg);
         const float c = exp(m - mn), p = exp(lg - mn);
-        const float4 vv = on ? float4(*(device const half4*) (vc + off)) : float4(0.0f);
+        const float4 vv = on ? float4(kv_h4(vc, off, (half) a.vinv)) : float4(0.0f);
         acc = acc * c + p * vv;
         l = l * c + p;
         m = mn;
@@ -501,6 +524,8 @@ kernel void ik2_attn_split(constant AttnArgs& a [[buffer(0)]], device const floa
         if (lane == 0) p[0] = M, p[1] = L;
     }
 }
+template [[host_name("ik2_attn_split")]] kernel void ik2_attn_split_t<half>(IK2_ATTN_SPLIT_ARGS(half));
+template [[host_name("ik2_attn_split_8")]] kernel void ik2_attn_split_t<uchar>(IK2_ATTN_SPLIT_ARGS(uchar));
 // grid (H, T), D threads: out[t][h][D] = the splits merged, the sink (value 0) in the denominator
 kernel void ik2_attn_combine(constant AttnArgs& a [[buffer(0)]], device const float* part [[buffer(1)]],
                              device const float* sink [[buffer(2)]], device float* out [[buffer(3)]],
@@ -1180,12 +1205,12 @@ kernel void ik2_mm64_down(IK2_DOWN_ARGS) {
 // time through threadgroup memory: S = q . K^T (q pre-scaled) on the matrices, the relative bias, the window and the
 // causal mask per element, an online softmax that starts from the sink (its logit in, its value 0), O = c O + P V.
 // D = 128, d_rel = 16 (Inkling 2's widths); grid (ceil(T / 32), H).
-kernel void ik2_attn_mma(constant AttnArgs& a [[buffer(0)]], device const float* q [[buffer(1)]],
-                         device const float* r [[buffer(2)]], device const float* proj [[buffer(3)]],
-                         device const half* kc [[buffer(4)]], device const half* vc [[buffer(5)]],
-                         device const float* sink [[buffer(6)]], device float* out [[buffer(7)]],
-                         uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]],
-                         ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]) {
+#define IK2_ATTN_MMA_ARGS(C) constant AttnArgs& a [[buffer(0)]], device const float* q [[buffer(1)]], \
+    device const float* r [[buffer(2)]], device const float* proj [[buffer(3)]], device const C* kc [[buffer(4)]], \
+    device const C* vc [[buffer(5)]], device const float* sink [[buffer(6)]], device float* out [[buffer(7)]], \
+    uint2 tg [[threadgroup_position_in_grid]], ushort tid [[thread_index_in_threadgroup]], \
+    ushort sg [[simdgroup_index_in_threadgroup]], ushort lane [[thread_index_in_simdgroup]]
+template <typename C> kernel void ik2_attn_mma_t(IK2_ATTN_MMA_ARGS(C)) {
     constexpr int D = 128, NK = 16, KQ = NK / 4;
     threadgroup half kv[2 * NK * D];          // K block [key][D], V block
     threadgroup float stage[32 * D];          // q [32][D] (pre-scaled), at the end O
@@ -1221,9 +1246,7 @@ kernel void ik2_attn_mma(constant AttnArgs& a [[buffer(0)]], device const float*
             if (kpos <= kmax) {
                 const int slot = a.kv_cap > 0 ? kpos % a.kv_cap : kpos;
                 const ulong off = ((ulong) slot * a.Hkv + g) * D + part * 16;
-                device const half4* kp = (device const half4*) (kc + off);
-                device const half4* vp = (device const half4*) (vc + off);
-                for (int i = 0; i < 4; ++i) kd[i] = kp[i], vd[i] = vp[i];
+                for (int i = 0; i < 4; ++i) kd[i] = kv_h4(kc, off + 4 * i, (half) a.kinv), vd[i] = kv_h4(vc, off + 4 * i, (half) a.vinv);
             } else {
                 for (int i = 0; i < 4; ++i) kd[i] = half4(0.0h), vd[i] = half4(0.0h);
             }
@@ -1308,6 +1331,8 @@ kernel void ik2_attn_mma(constant AttnArgs& a [[buffer(0)]], device const float*
         if (rw < nq) out[((ulong) (t0 + rw) * a.H + h) * D + d] = stage[i] / ss[rw / 8][rw % 8];
     }
 }
+template [[host_name("ik2_attn_mma")]] kernel void ik2_attn_mma_t<half>(IK2_ATTN_MMA_ARGS(half));
+template [[host_name("ik2_attn_mma_8")]] kernel void ik2_attn_mma_t<uchar>(IK2_ATTN_MMA_ARGS(uchar));
 
 
 // ---------------------------------------------------------------- the drafter (ik2_metal_draft.hpp; mref's drafter section)
