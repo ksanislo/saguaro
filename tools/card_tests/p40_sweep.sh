@@ -927,15 +927,17 @@ def smi(field):
     return [n.strip() for n in out.stdout.splitlines()]
 names = smi("name")
 for i in idx:
-    if i >= len(names):
+    if i < 0 or i >= len(names):
         sys.exit("nvidia-smi has no card %d (it lists %d)" % (i, len(names)))
 caps = []
 try:
     caps = smi("compute_cap")     # an older driver may not answer it: the name check below then carries the guard
 except SystemExit:
     caps = []
-for pos, i in enumerate(idx):
-    cap = caps[pos] if pos < len(caps) else ""
+for i in idx:
+    cap = caps[i] if i < len(caps) else ""    # caps is nvidia-smi's FULL per-physical-card list: card i's own
+                                              # capability is caps[i], never the position in the config's gpu list
+                                              # (a non-prefix list like [0,2] would otherwise read another card's cap)
     if cap and not cap.startswith("6."):
         sys.exit("card %d is compute capability %s, not sm_6x: a split sweep is all-sm_6x (P40 / P100 / GTX 10)"
                  % (i, cap))
