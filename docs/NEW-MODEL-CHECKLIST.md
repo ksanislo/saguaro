@@ -65,7 +65,8 @@ chats while real 100K-250K agent contexts got 35-150 tok/s and minutes-long stal
 ## 5. Drafting
 
 - [ ] Drafting alone, in a batch, across a split; draft head limited to the likely vocabulary; drafts per step by
-  measured cost; identical text vs no drafting (or the documented near-tie floor on Metal).
+  measured cost; near-identical text vs no drafting (a near-tie can differ - [USING.md](USING.md); identical text is
+  the gate only where the window is exact, INKLING2.md's).
 - [ ] Any third-party drafter: license checked before it ships; opt-in if none is declared.
 
 ## 6. Server, setup and tooling

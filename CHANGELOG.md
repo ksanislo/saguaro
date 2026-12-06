@@ -82,6 +82,12 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   is off; with `--kv-streaming` the ring's clock is copied to the cards only when it moved (no change to answers).
 - **A saved picture conversation is bound to its picture reader (F4):** on GLM and the Mac's Qwen4 a conversation that holds
   pictures is not continued after the mmproj file changes (it is read again, one log line says why); text-only ones stay reusable.
+- **Docs: drafting is not bit-identical to plain greedy (ruling 12-05):** drafting proposes, the verify step decides, and
+  the verify window's width shifts the logits, so near-ties can flip with drafting on (measured 12-05: 1 token in 200
+  differed with native MTP and 4 in 200 with DeepSeek's MTP, all at near-ties). Stated plainly once in docs/USING.md -
+  for repeatable answers turn drafting off and keep the experts in VRAM (`SAGUARO_ELASTIC_SLOTS_GIVE=0`); the pages that
+  claimed drafting gives "the same answers" / is "exact" are corrected (SETTINGS, METAL, FEATURES, MODELS, TUNING,
+  DGX_SPARK, AMD_SAGUARO, INKLING2, INKLING2-MINI, NEW-MODEL-CHECKLIST, DIVERGENCE).
 
 ### Saguaro 1.3.1 (2026-12-05)
 

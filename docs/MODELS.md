@@ -113,7 +113,8 @@ here yet - [docs/AMD_SAGUARO.md](AMD_SAGUARO.md)).
   (`--kv-streaming on`; `./saguaro.sh --setup` adds it to an existing config), so the VRAM holds more experts - at 512K
   on an RTX 3090, prompts 4-9x faster and decode +5%; 1M context fits one 3090 ([how](SETTINGS.md)).
 - **Faster answers with a DFlash2 drafter:** `./saguaro.sh --setup --draft dflash2` (NVIDIA RTX 30 / A100 and newer,
-  and one AMD Ryzen AI Max APU) downloads a small drafter that drafts up to 7 tokens a round and gives the same answers
+  and one AMD Ryzen AI Max APU) downloads a small drafter that drafts up to 7 tokens a round and gives near-identical
+  answers (a near-tie can differ - [USING.md](USING.md))
   - Maya-L +44% on nine GPUs and +12% on two (against the MTP block), +19% on one RTX 3090, +9% on a Radeon 8060S
   with unsloth's UD-IQ2_XXS ([how](SETTINGS.md#drafting-with-dflash2)). How much
   it gains depends on the PC: on one GPU that reads much of the model from RAM it is often slower. So a
@@ -307,8 +308,8 @@ RDNA 3 / 4 GPUs of 12 GB or more. Tool calls, five thinking levels, pictures; on
 (several at once where one GPU holds every expert; four more kept aside in RAM). Drafting with the model's own drafter
 (0.4 GB) is on by default with one Tesla T4 and with every expert on an AMD GPU: on a 15-request coding / agent /
 chat mix about +9 % writing speed on one T4 (UD-Q4_K_XL; answers may differ at near-ties), +4..+5 % on one T4 with the
-one-T4 quant and +11 % on an RX 9070 XT with it (the same answers); off on an AMD card that keeps experts in RAM
-(measured slower there) and on two cards.
+one-T4 quant and +11 % on an RX 9070 XT with it (bit-identical in the measured runs); off on an AMD card that keeps
+experts in RAM (measured slower there) and on two cards.
 The install, the settings and the limits: **[INKLING2-MINI.md](INKLING2-MINI.md)**; the engine itself:
 [INKLING2.md](INKLING2.md).
 

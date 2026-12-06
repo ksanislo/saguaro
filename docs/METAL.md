@@ -123,11 +123,12 @@ for seconds). Close other large programs before starting Saguaro for the most ex
 ## Drafting
 
 Decoding drafts a few tokens ahead and checks them in one pass of the model (a verify window), so each pass over the
-weights can write several tokens. The drafts never change the answer: every row of the window is picked exactly as
-plain decoding picks it (the same sampler, the same seed counter, the same penalties), and the tokens after the first
-draft the model would not have written are dropped, the recurrent state rolled back to that row.
-A window's rows are not the same bits as single tokens, though (within 4.9e-6 of them, below): ggml-metal picks its
-matrix kernel by the column count, so where two tokens nearly tie, a window of another length can pick the other one.
+weights can write several tokens. Drafting proposes, the verify step decides: every row of the window is picked with
+the same sampler, the same seed counter and the same penalties as plain decoding, and the tokens after the first draft
+the model would not have written are dropped, the recurrent state rolled back to that row. The answers are
+near-identical to plain decoding's, not bit-identical: a window's rows are not the same bits as single tokens
+(within 4.9e-6 of them, below) - ggml-metal picks its matrix kernel by the column count, so where two tokens nearly
+tie, a window of another length can pick the other one ([USING.md](USING.md)).
 The MTP draft length adapts to measured timing and is kept across requests, so the same greedy request can take
 another path the second time (a prefix-cache hit after a cold prompt, say). `SAGUARO_GLM_MTP_FIXED=N` fixes the length;
 `spec=1` (or `SAGUARO_GLM_MTP_DECODE=0`) decodes one token at a time.

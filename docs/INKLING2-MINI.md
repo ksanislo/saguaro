@@ -30,8 +30,8 @@ Back to [the models](MODELS.md) and the [README](../README.md). How the engine w
 The two T4 rows and the RX 9070 XT row were measured here. The others are upstream Project Maya's layouts (measured
 there on RTX 3090s, V100s and a Radeon 8065S, see [INKLING2.md](INKLING2.md) section 8). Drafting (Ken 11-23, measured in logs/saguaro/REPORT-ik2-draft-gain.md; the setup writes `--drafting on`): on with one
 T4 - the UD-Q4_K_XL expert cache with the rounding-level verify window (+8.6 %; answers can differ from drafting off at
-near-ties, KL 5e-5), the one-T4 quant resident with the exact window (+4..+5 %, the same answers); on with every expert
-on an AMD GPU (+11 %, the same answers); off on two cards (the engine does not draft on the split yet), on an AMD card's
+near-ties, KL 5e-5), the one-T4 quant resident with the exact window (+4..+5 %, bit-identical in the measured runs);
+on with every expert on an AMD GPU (+11 %, bit-identical in the measured runs); off on two cards (the engine does not draft on the split yet), on an AMD card's
 offload path (measured slower) and on Pascal. Volta, Ampere and newer: `--drafting auto` (measured once on the PC).
 Where the drafter's room does not fit beside the model the setup does not fetch it and the prompt lookup drafts alone.
 Each of the engine's drafting switches stays a `SAGUARO_IK2_*` setting (INKLING2.md).
