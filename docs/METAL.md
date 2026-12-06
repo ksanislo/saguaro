@@ -95,8 +95,9 @@ an M2 Max 32 GB:
   swapping.
 - Qwen3.8-Flash-Next (its arena): GSQ-RCO IQ3_S beside an 8 GB app, 12 GB about 8 tokens/s, 16 GB 11, 18.4 GB 12.5;
   UD-Q4_K_XL with no other app, 13.5 GB about 4.8, 16 GB 6, 18.4 GB 6.9.
-- GLM-5.3-Flash (its expert pool, `--expert-gb`, at least about 6.9 GB): beside an 8 GB app the pool gave memory back
-  to that floor at every amount, about 2.4 tokens/s.
+- GLM-5.3-Flash (its expert pool, `--expert-gb`, at least about 6.9 GB): with no other app 16 GB about 2.4 tokens/s,
+  19.3 GB 2.7 (the SSD's reads bound it); beside an 8 GB app the pool gave memory back to that floor at every amount,
+  about 2.4.
 
 Inkling 2 Mini holds the whole model and has no smaller setting.
 

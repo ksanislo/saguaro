@@ -153,9 +153,9 @@ GLM_METAL_DENSE_GB = {"Maya-S24": 5.8}             # (other quants: Q6_K attenti
 GLM_METAL_DENSE_DEFAULT_GB = 7.3
 GLM_METAL_STATE_GB_32K = 1.96
 GLM_METAL_POOL_FLOOR_GB = 6.9   # (the least slots a ubatch needs: every expert of a layer group - Maya-S v2: 880 slots)
-# (pool GiB, decode tok/s): Maya-S v2, M2 Max 32 GB, 32K, beside an 8 GB app - macOS's pressure took each pool to its
-# floor (6.9 / 8.7 / 10.5 GB asked: all ~2.4); with no other app: not measured yet
-GLM_METAL_SPEED = ((6.4, 2.4), (8.1, 2.4), (9.8, 2.5))
+# (pool GiB, decode tok/s): Maya-S v2, M2 Max 32 GB, 32K, no other app: 16 GB 2.4, 19.3 GB 2.7 (the SSD's reads bound
+# it); beside an 8 GB app macOS's pressure took each pool to its floor: ~2.4 at every amount
+GLM_METAL_SPEED = ((6.4, 2.4), (9.8, 2.7))
 DEFAULT_CONTEXT = 32768
 # KV streaming, on in every config (--kv-streaming on): the attention layers' latent cache lives in RAM and 32768
 # positions of each layer in VRAM (--kv-resident N, beside it, sets another window) - from a context above that (a
