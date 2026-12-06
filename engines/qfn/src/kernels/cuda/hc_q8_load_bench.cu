@@ -387,7 +387,7 @@ void run_T(const ShapeBufs& b, int iters, bool check, int& failures) {
             }
             bool same = std::memcmp(out[0].data(), out[1].data(), out[0].size() * 4) == 0 &&
                         std::memcmp(part[0].data(), part[1].data(), part[0].size() * 4) == 0 &&
-                        std::memcmp(ssg[0].data(), ssg[0].data(), ssg[0].size() * 4) == 0;
+                        std::memcmp(ssg[0].data(), ssg[1].data(), ssg[0].size() * 4) == 0;
             std::printf("%s T %d apply %d | old vs new: %s\n", name, T, apply, same ? "bitwise equal" : "DIFFERS");
             if (!same) ++failures;
         }
