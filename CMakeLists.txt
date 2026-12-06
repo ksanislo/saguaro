@@ -1385,9 +1385,18 @@ int main() {
     add_executable(strata_fmt_gpu_test tests/strata_fmt_gpu_test.cu)
     target_link_libraries(strata_fmt_gpu_test PRIVATE ik2_kernels strata_fmt)
     set(_ik2_targets ik2_kernels saguaro-ik2 ik2_kernels_test strata_fmt_gpu_test)
+    # (the probe's exact dot comparison is a special build: RQ_PROBE=1 compiles experts_rdna_iq_probe into
+    #  ik2_kernels and the test's probe block in, and the test runs it under IK2_RQ_PROBE=1.  OFF by default -
+    #  the standard ik2_rdna_iq_test is the generic bit-compare and carries no probe, so this changes nothing
+    #  unless a build asks for it)
+    option(IK2_RDNA_IQ_PROBE "Build ik2_kernels and ik2_rdna_iq_test with -DRQ_PROBE=1 (the probe's exact dot comparison; run the test with IK2_RQ_PROBE=1)" OFF)
     if(_ik2_hip)   # (AMD: ik2_rdna_iq.inc's IQ1_S / IQ2_XXS expert kernels against the generic ones)
       add_executable(ik2_rdna_iq_test tests/ik2_rdna_iq_test.cu)
       target_link_libraries(ik2_rdna_iq_test PRIVATE ik2_kernels)
+      if(IK2_RDNA_IQ_PROBE)
+        target_compile_definitions(ik2_kernels PRIVATE RQ_PROBE=1)
+        target_compile_definitions(ik2_rdna_iq_test PRIVATE RQ_PROBE=1)
+      endif()
       add_test(NAME ik2_rdna_iq_test COMMAND ik2_rdna_iq_test)
       set_tests_properties(ik2_rdna_iq_test PROPERTIES TIMEOUT 900)
       list(APPEND _ik2_targets ik2_rdna_iq_test)

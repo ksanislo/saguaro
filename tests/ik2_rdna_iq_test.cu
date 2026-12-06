@@ -3,8 +3,9 @@
 // last layers Q8_0) sizes: a token's picks (experts_gate_up_swiglu / experts_down) and a verify window's groups
 // (experts_gate_up_swiglu_mem / experts_down_mem), every pairing of the two types of a set for gate / up / down.
 // IK2_RQ_SET=0: the Small set only, 1: the Mini set only.  IK2_RQ_TIME=1: also the time of each (ms a launch pair, old
-// and new alternated).  IK2_RQ_PROBE=1 (a build with -DRQ_PROBE=1): a pick's dots as floats against the generic
-// row_dot_pair's.
+// and new alternated).  IK2_RQ_PROBE=1 (a build with -DRQ_PROBE=1 - cmake -DIK2_RDNA_IQ_PROBE=ON): a pick's dots
+// as floats against the generic row_dot_pair's; for IQ1_S / IQ2_XXS the generic reference is zero, so the probe
+// prints the new kernels' dots and does not fail on them (there is no generic case to hold to).
 // (On this tree the generic kernels have no case of their own for IQ1_S / IQ2_XXS - row_dot's type switch ends in
 //  decode_value, which has no case for them either - so their rows are zeros and no reference here: a pairing of
 //  those two types runs the AMD kernels and says so instead of comparing.  IK2_RQ_ALL=1: compare anyway.  NVFP4 and
@@ -74,6 +75,8 @@ static void fill_blocks(int type, uint8_t* p, size_t n_values) {
     }
 }
 
+static bool generic_rows(int ty);   // (defined below the probe block: does a type have a generic row to hold to?)
+
 #ifdef RQ_PROBE
 namespace ik2 { namespace k {
 void experts_rdna_iq_probe(const uint8_t* wg, const uint8_t* wu, int ty, const float* x, int C, int F, float sgs,
@@ -95,12 +98,16 @@ static size_t probe_rows(int ty, const uint8_t* dblob, size_t bg, const float* d
         dho += ha[i] != hr[i];
         if (!(hr[i] & 0x7FFF)) ++z[a[2 * i] * sg < -88.8f][a[2 * i + 1] * su > 0][hr[i] >> 15];
     }
-    std::printf("    probe: dots %zu of %zu differ; a copy of the generic SwiGLU: %zu of %d h differ; the generic zeros "
+    // (this tree's generic row_dot has no case for IQ1_S / IQ2_XXS: the probe's "old" reference is a row of zeros,
+    //  so every dot differs by construction - the known-missing generic case, not a kernel error.  For those types
+    //  the dot count is not a failure; the new kernels' dots are still printed for inspection.)
+    const bool gen = generic_rows(ty);
+    std::printf("    probe: dots %zu of %zu differ%s; a copy of the generic SwiGLU: %zu of %d h differ; the generic zeros "
                 "(+ / -): sigmoid 0, u <= 0: %d / %d, u > 0: %d / %d; else u <= 0: %d / %d, u > 0: %d / %d\n",
-                d, a.size(), dho, F, z[1][0][0], z[1][0][1], z[1][1][0], z[1][1][1], z[0][0][0], z[0][0][1], z[0][1][0],
-                z[0][1][1]);
+                d, a.size(), gen ? "" : " (this type has no generic case - its reference is zero)", dho, F,
+                z[1][0][0], z[1][0][1], z[1][1][0], z[1][1][1], z[0][0][0], z[0][0][1], z[0][1][0], z[0][1][1]);
     for (void* p : {(void*) oo, (void*) on, (void*) ho}) CU(cudaFree(p));
-    return d;
+    return gen ? d : 0;
 }
 #endif
 
