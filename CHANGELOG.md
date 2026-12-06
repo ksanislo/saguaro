@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.3 (unreleased)
 
+- **Mac: Qwen4 to 1M context with elastic K/V (F1).** The K/V grows with the conversation; when memory runs short the streamed expert arena gives way (and takes the room back after), and on a Mac a park bigger than a 16th of the RAM is saved straight to disk from the GPU instead of RAM (a 240K-token conversation: swap 10 GB -> 2-6 GB; back in 3.1 s).
 - **Fixed: Inkling 2 Mini crashed at 64K context on a 16 GB AMD card** after its K/V grew (the BLAS workspace and AMD expert rows were not reserved); it now keeps room for them, or fails the request with a message instead of crashing (IK3).
 ### Saguaro 1.3.2 (2026-12-05)
 
