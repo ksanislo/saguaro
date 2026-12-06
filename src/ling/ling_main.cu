@@ -23,6 +23,7 @@
 #include "ds4_watchdog.hpp"
 
 #include "maya/platform/fatal_trace.hpp"
+#include "maya/program/bg_writer.hpp"
 
 #include "hy4_kernels.cuh"
 
@@ -1141,6 +1142,41 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::vector<int> live_tokens;
     std::vector<std::pair<int64_t, uint64_t>> live_pics;
 
+    // The background disk writer (bl14): a persisting point's .lingrp write runs on this writer thread's queue
+    // (include/maya/program/bg_writer.hpp, QFN's SessionDir writer's rules), never on the serve thread - the
+    // follow-up request's first token does not wait for the write.  No held-bytes cap: a point over the RAM
+    // budget is written then not kept today (its synchronous write holds it on the stack), and the job holds
+    // the only reference to it until written, exactly as the plan asks; the queue's depth is what the cut
+    // marks' push rate and the write speed decide, as QFN leaves it to the disk.
+    std::unique_ptr<maya::program::BgWriter> bgw;
+    if (!rdir.empty()) {
+        maya::program::BgWriter::Options bo;
+        bo.say = [](const std::string& m) { std::fprintf(stderr, "ling restore: %s\n", m.c_str()); };
+        bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
+    }
+    // A submitted write's error text, by the job's key (the snapshot's file hash): the drained Result carries
+    // no text, so the writer's write fn fills the slot it failed on and the serve thread reads it here.
+    std::unordered_map<uint64_t, std::shared_ptr<std::string>> bg_errs;
+    // The drained outcomes (bl14), on the serve thread: a failed write says so with today's message -
+    // "ling restore: skipping save" - and a finished one just gives its error slot back.  A write the exit
+    // dropped or a claim cancelled reports nothing (bg_writer.hpp: cancelled writes are silent).
+    auto bg_drain = [&] {
+        if (bgw == nullptr) return;
+        std::vector<maya::program::BgWriter::Result> rs;
+        bgw->drain_done(rs);
+        for (const auto& r : rs) {
+            std::string err;
+            auto it = bg_errs.find(r.key);
+            if (it != bg_errs.end()) {
+                err = *it->second;
+                bg_errs.erase(it);
+            }
+            if (r.ok) continue;
+            std::fprintf(stderr, "ling restore: skipping save: %s\n",
+                         err.empty() ? "the background write failed" : err.c_str());
+        }
+    };
+
     // The prefix rule (pics matching too) and the deepest-prefix scan both live in ling_restore.hpp now, unit-
     // tested without a model by tests/ling_unit_test.cpp: the same rule for the reuse loop below and for where
     // a cut read stands when its state is kept, deepest wins and a tie goes to the newest snapshot.
@@ -1154,16 +1190,43 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         ling::Model::KdaSnapshot sp_val;
         model.save_kda_snapshot(sp_val, toks, pics, persist_disk || !rdir.empty());
         auto sp = std::make_shared<ling::Model::KdaSnapshot>(std::move(sp_val));
+        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(*sp);
         if (persist_disk && !rdir.empty()) {
-            std::string serr;
-            if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
-                std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+            // bl14: the write goes on the writer thread's queue, keyed by the file's own hash - the job shares
+            // sp, so the cache below may evict this entry while the write runs (a snapshot over the RAM budget
+            // is written then not kept, as today: the job then holds the only reference until written).  The
+            // failure message rides the drained Result's key back to the serve thread (bg_drain below); a
+            // refused submit (the held cap) writes synchronously, as before.
+            bool queued = false;
+            if (bgw != nullptr) {
+                const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
+                auto serr = std::make_shared<std::string>();
+                ling::Model* const mp = &model;
+                maya::program::BgWriter::Job job;
+                job.key = key;
+                job.bytes = nb;
+                job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
+                    if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
+                    std::string err;
+                    if (!mp->save_restore_disk(*sp, dir, err)) {
+                        *serr = err;
+                        return false;
+                    }
+                    return true;
+                };
+                queued = bgw->submit(std::move(job));
+                if (queued) bg_errs[key] = std::move(serr);
+            }
+            if (!queued) {
+                std::string serr;
+                if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
+                    std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+                }
             }
         }
         // The byte budget over the count: hold the cache within the measured headroom however deep its snapshots
         // go (the oldest give way first; a snapshot bigger than the whole budget is not held in memory at all -
         // it stays on disk where it was just written, and shallower points keep working).
-        const uint64_t nb = ling::sys::restore_snapshot_ram_bytes(*sp);
         if (snap_budget > 0 && nb > snap_budget) {
             if (!snap_budget_said) {
                 snap_budget_said = true;
@@ -1896,6 +1959,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
         int rc = 0;
         std::string mline;
         while (!g_sig_quit.load()) {
+            bg_drain();   // (bl14: the finished background writes' outcomes, said on the serve thread)
             size_t guard = 0;
             std::string l;
             while (guard++ < 64 && in.next_now(l)) {   // (a queued STOP / PAUSE / GEN outranks another turn)
@@ -1958,6 +2022,7 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     std::string line;
 
     while (!g_sig_quit.load() && in.next(line)) {
+        bg_drain();   // (bl14: the finished background writes' outcomes, said on the serve thread)
         if (line == "QUIT") break;
         if (line == "VLEND") {
             size_t mib = 0;
