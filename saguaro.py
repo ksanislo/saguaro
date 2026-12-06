@@ -1079,6 +1079,49 @@ def zfs_arc_gb(path: str = "/proc/spl/kstat/zfs/arcstats") -> float:
 
 
 def mem_gb() -> tuple:
+    """(total, available) RAM in GiB; SAGUARO_SIM_RAM_GB=<n> (a test switch) shows a machine with n GB."""
+    total, avail = _mem_gb_real()
+    sim = sim_gb("SAGUARO_SIM_RAM_GB")
+    return (total, avail) if sim is None else (sim, max(0.0, sim - (total - avail)))
+
+
+def sim_gb(name: str):
+    """The test switch `name` as GB, or None; says once that it is on."""
+    try:
+        n = float(os.environ.get(name) or "")
+    except ValueError:
+        return None
+    if name not in _SIM_SAID:
+        _SIM_SAID.add(name)
+        print(f"[test switch] {name}={n:g}: simulating a machine with {n:g} GB of {'VRAM a card' if 'VRAM' in name else 'RAM'}",
+              file=sys.stderr)
+    return n
+
+
+_SIM_SAID: set = set()
+
+
+def _cap_vram(found):
+    n = sim_gb("SAGUARO_SIM_VRAM_GB")
+    for g in found or []:
+        if n is not None and g.get("vram_gb"):
+            g["vram_gb"] = min(g["vram_gb"], n)
+    return found
+
+
+def _wrap_gpus():
+    for name in ("gpus", "amd_gpus"):
+        f = getattr(S, name)
+        if not getattr(f, "_sim", False):
+            g = (lambda f: lambda *a, **k: _cap_vram(f(*a, **k)))(f)
+            g._sim = True
+            setattr(S, name, g)
+
+
+_wrap_gpus()
+
+
+def _mem_gb_real() -> tuple:
     """(total, available) RAM in GiB - the engine sizes its RAM tier from MemAvailable and ZFS's reclaimable ARC (on
     Windows ullAvailPhys)."""
     if WIN:

@@ -2582,3 +2582,10 @@ the env beats the run config at the start and the switch at runtime, and a toggl
 reason, nothing saved; the switch off - the default - is the same no.  Right after the switch goes on the Savings
 line still says "built-in prices" - nothing waits for the network - and from the first fetch's answer on it says
 "OpenRouter, <date>".
+
+## Test switches: a small machine on a big one
+
+`SAGUARO_SIM_RAM_GB=<n>` makes the setup see a machine with n GB of RAM (what the machine already uses still counts
+against it), and `SAGUARO_SIM_VRAM_GB=<n>` caps every detected GPU at n GB. They change only what the setup believes;
+to make the engine live by it too, run it in a memory cgroup (`systemd-run --user --scope -p MemoryMax=<n>G`) and
+hold the rest of the VRAM from another process (`tools/card_tests/lowmem_sim.sh`). A line on stderr says when one is on.
