@@ -64,6 +64,28 @@ struct DraftProf {
                          ms[0] / n, ms[1] / n, ms[2] / n);
     }
 };
+
+// (bl4) the ring's runs of the `m` positions starting at p0: at most two - the ring's end, then its
+// start (m <= window < ring, so a span wraps at most once).  The section's rows are written and
+// placed in POSITION order; a run is what the device copies move at a time (contiguous ring rows).
+struct RingRuns {
+    size_t row0[2] = {0, 0}, rows[2] = {0, 0};
+    int n = 0;
+};
+RingRuns ring_runs(size_t ring, size_t p0, size_t m) {
+    RingRuns r;
+    const size_t start = p0 % ring;
+    const size_t l1 = std::min(m, ring - start);
+    r.row0[0] = start;
+    r.rows[0] = l1;
+    r.n = 1;
+    if (m > l1) {
+        r.row0[1] = 0;
+        r.rows[1] = m - l1;
+        r.n = 2;
+    }
+    return r;
+}
 }
 
 struct Draft::Impl {
@@ -112,6 +134,14 @@ struct Draft::Impl {
     k::QRow* qh = nullptr;   // (mapped) a sampled proposal's distributions, a row a position
     DraftProf prof;
     bool anc_busy = false;   // a proposal enqueued that may still read anc (one that failed before its own wait)
+    // (bl4) the valid context run [fill_from, fill_to]: every position in it has its ring rows
+    // written (context_finish extends it, a feed that does not continue it - a new conversation from
+    // position 0, a restore's first read - starts a new one, reset() empties it, state_load sets it).
+    // propose() truncates its window to the run so window_attn never reads a row never written, and
+    // state_save's span never covers one (its bytes would be another conversation's, or malloc's).
+    static constexpr long long kNoRun = 1LL << 62;
+    long long fill_from = kNoRun, fill_to = kNoRun - 1;
+    std::vector<uint8_t> sbuf;   // (bl4) state_save / state_load's rows between the device and the file
 
     ~Impl() {
         cudaSetDevice(dev);
@@ -373,6 +403,19 @@ struct Draft::Impl {
             k::qk_norm_rope(nullptr, kk, vv, nullptr, l.kn1, pos, n, 0, g.n_kv, g.hd, g.n_rot, inv, g.eps, l.kc,
                             l.vc, s, ring);
         }
+        // (bl4) the valid run: every position fed gets its ring rows written here.  A feed that does
+        // not continue the run (a new conversation from position 0, a restore's first read) starts a
+        // new one; the run is never capped - propose()'s window is what truncates it.
+        if (n > 0) {
+            const long long last = (long long) pos0 + n - 1;
+            if (pos0 > fill_to + 1 || last < fill_from) {
+                fill_from = pos0;
+                fill_to = last;
+            } else {
+                if (pos0 < fill_from) fill_from = pos0;
+                if (last > fill_to) fill_to = last;
+            }
+        }
         return true;
     }
 
@@ -391,7 +434,17 @@ struct Draft::Impl {
         anc_busy = true;
         row(anchor, anc);
         prof.start(s);
-        k::draft_block(anc, maskf, D, B, P, g.window, h, pos, lo, s);
+        // (bl4) the window truncated to the valid run (a restore without a section marks it empty:
+        // reset()): window_attn then never reads a ring row that was never written - the drafts are
+        // weak until `window` new positions were read, not wrong (the target verifies them)
+        int w = g.window;
+        if (fill_from > P)
+            w = 0;
+        else {
+            const long long room = (long long) P - fill_from + 1;
+            if (room < (long long) w) w = (int) room;
+        }
+        k::draft_block(anc, maskf, D, B, P, w, h, pos, lo, s);
         const float scale = 1.0f / std::sqrt((float) g.hd);
         for (auto& l : L) {
             k::rms(h, l.in1, B, D, g.eps, xn, nullptr, s);
@@ -463,6 +516,144 @@ struct Draft::Impl {
         }
         return true;
     }
+
+    // ---- (bl4) the conversation's state: the ring rows of the last min(n, window) positions
+    // (the section's codec is mm3_state_gate.hpp's; the rows go in position order, K's then V's per
+    // layer, so a file restores on a ring of another size - pos % ring only places them)
+    DsparkSection section_hdr(int n, size_t& p0, size_t& m) const {
+        DsparkSection s{};
+        s.magic = kDsparkMagic;
+        s.window = (uint64_t) g.window;
+        s.kv = (uint64_t) g.n_kv * g.hd;
+        s.layers = (uint64_t) g.n_layers;
+        m = state_span(n, p0);
+        s.rows = m;
+        return s;
+    }
+    // the rows the section holds for a conversation of n positions: the last min(n, window), less
+    // any the valid run does not cover - a row never written is another conversation's (or
+    // malloc's) bytes, and saving it would mark them valid on the run that reads them back
+    size_t state_span(int n, size_t& p0) const {
+        p0 = 0;
+        if (n <= 0 || fill_to < fill_from) return 0;
+        const size_t want = std::min<size_t>((size_t) n, (size_t) g.window);
+        const long long lo = std::max<long long>((long long) n - (long long) want, fill_from);
+        const long long hi = std::min<long long>((long long) n - 1, fill_to);
+        if (hi < lo) return 0;
+        p0 = (size_t) lo;
+        return (size_t) (hi - lo + 1);
+    }
+    bool state_save(int n, std::FILE* f, std::string& err) {
+        size_t p0 = 0, m = 0;
+        const DsparkSection s = section_hdr(n, p0, m);
+        uint8_t hdr[kDsparkHeaderBytes];
+        dspark_header_put(s, hdr);
+        if (std::fwrite(hdr, 1, sizeof hdr, f) != sizeof hdr) {
+            err = "dspark: the section's header not written";
+            return false;
+        }
+        if (m == 0) return true;
+        const size_t KV = (size_t) g.n_kv * g.hd, rb = KV * 2;   // a ring row: kv BF16 values
+        cudaSetDevice(dev);
+        const RingRuns rr = ring_runs((size_t) ring, p0, m);
+        sbuf.resize(2 * m * rb);
+        for (int i = 0; i < g.n_layers; ++i) {
+            const auto& l = L[(size_t) i];
+            uint8_t* at = sbuf.data();
+            for (int which = 0; which < 2; ++which) {   // K's rows, then V's, in position order
+                const uint8_t* src = which == 0 ? (const uint8_t*) l.kc : (const uint8_t*) l.vc;
+                for (int r = 0; r < rr.n; ++r) {
+                    if (cudaMemcpy(at, src + rr.row0[r] * rb, rr.rows[r] * rb, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                        err = "dspark: the ring's rows did not come out of VRAM";
+                        return false;
+                    }
+                    at += rr.rows[r] * rb;
+                }
+            }
+            if (std::fwrite(sbuf.data(), 1, 2 * m * rb, f) != 2 * m * rb) {
+                err = "dspark: the section's rows not written";
+                return false;
+            }
+        }
+        return true;
+    }
+    size_t state_bytes(int n) const {
+        size_t p0 = 0, m = 0;
+        return dspark_section_bytes(section_hdr(n, p0, m));
+    }
+    bool state_load(int n, int file_rows, const DsparkSection& hs, std::FILE* f, std::string& err) {
+        const size_t KV = (size_t) g.n_kv * g.hd, rb = KV * 2;
+        if (hs.layers != (uint64_t) g.n_layers || hs.kv != KV) {
+            err = "dspark: the section is not this draft's (layers " + std::to_string(hs.layers) + ", kv " +
+                  std::to_string(hs.kv) + ")";
+            return false;
+        }
+        const size_t m_file = (size_t) hs.rows;   // the section's rows: positions [file_rows - m_file, file_rows)
+        if (file_rows < 0 || m_file > (size_t) file_rows) {
+            err = "dspark: the section's rows do not fit the file";
+            return false;
+        }
+        const long long pos0 = (long long) file_rows - (long long) m_file;
+        const size_t m_use = std::min<size_t>(m_file, (size_t) std::max<long long>(0, (long long) n - pos0));
+        if (m_use == 0) {   // (the state ends where the section's rows begin or before: none placed, the run empty)
+            fill_from = n;
+            fill_to = (long long) n - 1;
+            return true;
+        }
+        cudaSetDevice(dev);
+        const RingRuns rr = ring_runs((size_t) ring, (size_t) pos0, m_use);
+        sbuf.resize(2 * m_use * rb);
+        const size_t m_skip = m_file - m_use;   // the rows for positions >= n: read past, not placed
+        for (int i = 0; i < g.n_layers; ++i) {
+            auto& l = L[(size_t) i];
+            for (int which = 0; which < 2; ++which) {
+                if (std::fread(sbuf.data(), 1, m_use * rb, f) != m_use * rb) {
+                    err = "dspark: the section's rows not read";
+                    return false;
+                }
+                uint8_t* dst = which == 0 ? (uint8_t*) l.kc : (uint8_t*) l.vc;
+                uint8_t* at = sbuf.data();
+                for (int r = 0; r < rr.n; ++r) {
+                    if (cudaMemcpy(dst + rr.row0[r] * rb, at, rr.rows[r] * rb, cudaMemcpyHostToDevice) != cudaSuccess) {
+                        err = "dspark: the section's rows not placed";
+                        return false;
+                    }
+                    at += rr.rows[r] * rb;
+                }
+                if (m_skip && fseeko(f, (off_t) (m_skip * rb), SEEK_CUR) != 0) {
+                    err = "dspark: the section's rows not skipped";
+                    return false;
+                }
+            }
+        }
+        fill_from = pos0;
+        fill_to = pos0 + (long long) m_use - 1;
+        return true;
+    }
+    void reset() {
+        fill_from = kNoRun;
+        fill_to = kNoRun - 1;
+    }
+    void park_state(int n, uint8_t* at, std::array<uint8_t, kDsparkHeaderBytes>& hdr, std::vector<DsparkSeg>& segs) {
+        size_t p0 = 0, m = 0;
+        const DsparkSection s = section_hdr(n, p0, m);
+        dspark_header_put(s, hdr.data());
+        segs.clear();
+        if (m == 0) return;
+        const size_t KV = (size_t) g.n_kv * g.hd, rb = KV * 2;
+        const RingRuns rr = ring_runs((size_t) ring, p0, m);
+        uint8_t* dst = at + kDsparkHeaderBytes;
+        for (int i = 0; i < g.n_layers; ++i) {
+            const auto& l = L[(size_t) i];
+            for (int which = 0; which < 2; ++which) {
+                const uint8_t* src = which == 0 ? (const uint8_t*) l.kc : (const uint8_t*) l.vc;
+                for (int r = 0; r < rr.n; ++r) {
+                    segs.push_back(DsparkSeg{src + rr.row0[r] * rb, dst, rr.rows[r] * rb});
+                    dst += rr.rows[r] * rb;
+                }
+            }
+        }
+    }
 };
 
 Draft::Draft() : p(new Impl) {}
@@ -493,6 +684,15 @@ bool Draft::propose_sampled(int anchor, int pos, int n, const k::SampleArgs& sa,
     return p->propose(anchor, pos, n, drafts, conf, &sa, u.data(), &q, err);
 }
 size_t Draft::bytes() const { return p->bytes; }
+size_t Draft::state_bytes(int n) const { return p->state_bytes(n); }
+bool Draft::state_save(int n, std::FILE* f, std::string& err) { return p->state_save(n, f, err); }
+bool Draft::state_load(int n, int file_rows, const DsparkSection& hdr, std::FILE* f, std::string& err) {
+    return p->state_load(n, file_rows, hdr, f, err);
+}
+void Draft::reset() { p->reset(); }
+void Draft::park_state(int n, uint8_t* at, std::array<uint8_t, kDsparkHeaderBytes>& hdr, std::vector<DsparkSeg>& segs) {
+    p->park_state(n, at, hdr, segs);
+}
 
 size_t Draft::plan_bytes(const Pack& pk, int max_rows) {
     // (Impl::load's alloc() calls, in its order - keep the two alike)
