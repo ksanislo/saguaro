@@ -37,6 +37,7 @@
 #include "ds4_model.hpp"
 #include "ds4_packinfo.hpp"
 #include "ds4_slots.hpp"
+#include "ds4_pipe_sched.hpp"
 #include "ds4_serve_wire.hpp"
 #include "ds4_watchdog.hpp"
 #include "maya/platform/saguaro_env.hpp"
@@ -2563,6 +2564,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             bool cut_paused = false;   // a PAUSE, not a STOP, ended its answer (finish_act's note says which)
             bool reading = false;   // its prompt is being read, a piece a turn
             bool ended = false;     // it ended while its prompt was read (its DONE written)
+            bool inflight = false;  // its token is in a pipelined step in flight (SAGUARO_DS4_PIPE)
+            bool held = false;      // its token written, its step taken at the next round (the two groups evened)
             unsigned long long counter = 0;   // (its own: its picks the same alone or beside others)
             int tok = -1;                     // written next, not fed yet
             std::vector<int> got;             // a round's tokens still to write, the last first
@@ -2713,7 +2716,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         std::fprintf(stderr,
                      "saguaro ds4 serve: %d conversations at once (--parallel): GEN needs rid=<id>; STOP <rid>, PAUSE <rid>\n",
                      nseq);
+        std::function<void()> pipe_drain_fn;   // (set below: the pipelined steps in flight, done before the model is used)
         const auto bind = [&](int s) {
+            if (pipe_drain_fn) pipe_drain_fn();
             const int b = m.seq_bound();
             if (s == b) return;
             held_of[(size_t) b] = std::move(held);
@@ -3052,6 +3057,70 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 beat();
             }
         };
+        // SAGUARO_DS4_PIPE=1 (Model::pipe_ready: a layer split): several conversations' plain rounds as two groups in
+        // flight - a round submits the conversations ready for their next token as one group, then waits for the other
+        // group's step (submitted the round before) and picks its tokens, so one group's later layers run on the later
+        // GPU while the other's earlier ones run on the first.  From SAGUARO_DS4_PIPE_MIN conversations (4: with fewer,
+        // DSpark's drafts fit a round); not with logprobs or a logit_bias (their rows go up on the head's own stream).
+        // Drained - every group's step waited for and its tokens picked - before anything else uses the model (bind).
+        struct PipeGroup {
+            int slot = 0;
+            std::vector<Act*> acts;
+            std::vector<char> closing;
+        };
+        std::deque<PipeGroup> pipe_q;   // in flight, oldest first (two at most)
+        const int pipe_min = [] {
+            const char* v = ds4_env("DS4_PIPE_MIN");
+            const int x = v != nullptr ? std::atoi(v) : 0;
+            return std::max(2, x > 0 ? x : 4);
+        }();
+        const auto pipe_put = [&](const std::vector<Act*>& grp) -> bool {
+            PipeGroup pg;
+            pg.slot = pipe_q.empty() ? 0 : pipe_q.back().slot ^ 1;
+            std::vector<int> sv, tv;
+            for (Act* a : grp) {
+                sv.push_back(a->seq);
+                tv.push_back(a->tok);
+                pg.closing.push_back(close_think(*a) ? 1 : 0);
+            }
+            if (!m.pipe_submit(pg.slot, sv.data(), tv.data(), (int) grp.size(), err)) {
+                std::fprintf(stderr, "saguaro ds4: %s\n", err.c_str());
+                for (Act* a : grp) {
+                    a->finish = "cancel";
+                    a->done = true;
+                }
+                return false;
+            }
+            for (Act* a : grp) a->inflight = true;
+            pg.acts = grp;
+            pipe_q.push_back(std::move(pg));
+            return true;
+        };
+        const auto pipe_take = [&] {   // the oldest group in flight: its step waited for, each row's token picked
+            PipeGroup pg = std::move(pipe_q.front());
+            pipe_q.pop_front();
+            const bool ok = m.pipe_complete(pg.slot, err);
+            if (!ok) std::fprintf(stderr, "saguaro ds4: %s\n", err.c_str());
+            for (size_t i = 0; i < pg.acts.size(); ++i) {
+                Act& a = *pg.acts[i];
+                a.inflight = false;
+                if (!ok) {
+                    a.finish = "cancel";
+                    a.done = true;
+                    continue;
+                }
+                penalties(a.r);
+                m.set_logprobs(a.r.logprobs, pg.closing[i] ? a.r.think_end : -1);
+                a.tok = m.pipe_sample(pg.slot, (int) i, a.r.temperature, a.r.top_p, a.r.top_k, a.r.min_p, a.r.seed,
+                                      a.counter++);
+                if (pg.closing[i]) a.tok = a.r.think_end;
+                a.cool = false;
+            }
+        };
+        const auto pipe_drain = [&] {
+            while (!pipe_q.empty()) pipe_take();
+        };
+        pipe_drain_fn = pipe_drain;
         // each running request writes its next token; those whose next one the model must make go below (with
         // several running, a round's tokens all at once: every one then needs the model in the same step, so
         // their rounds go through it together)
@@ -3077,7 +3146,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 return v != nullptr ? std::atoll(v) : 0LL;
             }();
             static bool dbg_take_done = false;
-            if (m.elastic() && dbg_take > 0 && !dbg_take_done && bg == nullptr)
+            // (SAGUARO_DS4_PIPE: a group in flight - the take / give-way below move experts and reset conversations
+            //  on quiet cards; this round's rows are backed at their submit instead (Model::pipe_submit's el_cover))
+            if (m.elastic() && dbg_take > 0 && !dbg_take_done && bg == nullptr && pipe_q.empty())
                 for (const auto& x : acts)
                     if (!x->reading && !x->done && m.seq_backed(x->seq) > dbg_take) {
                         dbg_take_done = true;
@@ -3129,10 +3200,12 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 bg_stalled = std::none_of(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) {
                     return !x->reading && !x->done && !x->el_wait;
                 });
-            if (m.elastic() && bg == nullptr)
+            // (SAGUARO_DS4_PIPE: skipped while a group is in flight - its take / give-way below need quiet cards;
+            //  the round's rows are backed at their submit instead, and a short pool then ends them at the submit)
+            if (m.elastic() && bg == nullptr && pipe_q.empty())
                 for (size_t i = 0; i < acts.size(); ++i) {
                     Act& a = *acts[i];
-                    if (a.reading || a.done) continue;
+                    if (a.reading || a.done || a.inflight) continue;   // (in flight: at its next round, drained)
                     bool armed = dbg_gw > 0 && !dbg_gw_done.count(a.r.rid) &&
                                  std::count_if(acts.begin(), acts.end(), [](const std::unique_ptr<Act>& x) {
                                      return !x->reading && !x->done;
@@ -3152,7 +3225,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     while (!a.done && !room()) {
                         Act* v = &a;
                         for (size_t j = acts.size(); j-- > i + 1;)
-                            if (!acts[j]->reading && !acts[j]->done) {
+                            if (!acts[j]->reading && !acts[j]->done && !acts[j]->inflight) {
                                 v = acts[j].get();
                                 break;
                             }
@@ -3229,7 +3302,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             } after_round_{bg_after};
             for (auto& ap : acts) {
                 Act& a = *ap;
-                if (a.reading || a.done || a.el_wait) continue;
+                if (a.reading || a.done || a.el_wait || a.inflight) continue;   // (in flight: its token at its round)
+                if (a.held) {   // (its token written last round: its step now)
+                    a.held = false;
+                    if (in.stopped(a.r.rid)) {
+                        a.finish = "cancel";
+                        a.done = true;
+                    } else
+                        need.push_back(&a);
+                    continue;
+                }
                 for (;;) {
                     if (in.stopped(a.r.rid)) {
                         a.finish = "cancel";
@@ -3277,6 +3359,42 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 std::printf("%s\n", st.c_str());
             }
             std::fflush(stdout);
+            // pipelined rounds (SAGUARO_DS4_PIPE, above): this round's ready conversations submitted, the older group
+            // taken - or, not pipelined (the model refuses, too few at once, a logprobs / logit_bias request running,
+            // or a background read beside), any group in flight drained first and the round as it would be
+            size_t in_air = 0;
+            for (const PipeGroup& pg : pipe_q) in_air += pg.acts.size();
+            bool pipe_ok = need.size() + in_air >= (size_t) pipe_min && m.pipe_ready() && bg == nullptr;
+            for (size_t i = 0; pipe_ok && i < acts.size(); ++i) {
+                const Act& a = *acts[i];
+                if (!a.reading && !a.done && (a.r.logprobs >= 0 || !a.r.bias.empty())) pipe_ok = false;
+            }
+            const maya::ds4::PipeAction pa =
+                maya::ds4::pipe_action(need.size(), in_air, pipe_q.empty() ? 0 : pipe_q.front().acts.size(), pipe_min,
+                                       pipe_ok, m.pipe_tick_due());
+            if (pa != maya::ds4::PipeAction::kDrain) {
+                if (pa == maya::ds4::PipeAction::kTick) {   // (the expert cache's tick: with none in flight - then two even groups again)
+                    for (Act* a : need) a->held = true;
+                    pipe_drain();
+                    m.pipe_tick();
+                } else if (pa == maya::ds4::PipeAction::kHold) {
+                    // (far fewer ready than in flight: they wait for that group - both then go as even halves)
+                    for (Act* a : need) a->held = true;
+                    pipe_take();
+                } else if (pa == maya::ds4::PipeAction::kSplit) {   // (none in flight: the ready ones as two groups)
+                    const size_t h = need.size() / 2;
+                    const std::vector<Act*> ga(need.begin(), need.begin() + (long) h);
+                    const std::vector<Act*> gb(need.begin() + (long) h, need.end());
+                    if (pipe_put(ga) && pipe_put(gb)) pipe_take();
+                    else pipe_drain();
+                } else {   // (kSubmit: this round's ready ones, then the older group's step - its later layers ran
+                           //  beside this round's earlier ones)
+                    if (need.empty() || pipe_put(need)) pipe_take();
+                    else pipe_drain();
+                }
+                return;
+            }
+            pipe_drain();   // (not pipelined: any group in flight first)
             if (need.size() == 1) {   // alone (or the last of several still running): its rounds, as with one conversation
                 Act& a = *need[0];
                 bind(a.seq);
@@ -3519,6 +3637,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // (bg_end).  STOP, ERR and the first token are read_turn's own, inside the gate
         std::function<void()> bg_point, bg_end;
         const auto bg_start = [&](Act* a) {
+            pipe_drain();   // (SAGUARO_DS4_PIPE: a background read never starts beside a group in flight - the reader
+                            //  thread's runs and bind()s then find the model's steps all done)
             bg = a;
             a->bg = true;
             bg_stalled = false;

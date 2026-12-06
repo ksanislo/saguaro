@@ -472,6 +472,12 @@ if(MAYA_BUILD_TESTS)
   add_executable(ds4_elastic_test tests/ds4_elastic_test.cpp)
   target_link_libraries(ds4_elastic_test PRIVATE maya_warnings)
   add_test(NAME ds4_elastic_test COMMAND ds4_elastic_test)
+  # the pipelined decode's round decisions (SAGUARO_DS4_PIPE, bl41; upstream 1c39385e1): the two-group scheduler's
+  # action for every shape of a round - the minimum's bar, the tick's precedence, the hold, the split, the submit
+  # (src/ds4/ds4_pipe_sched.hpp; no GPU, no CUDA - as the line above)
+  add_executable(ds4_pipe_sched_test tests/ds4_pipe_sched_test.cpp)
+  target_link_libraries(ds4_pipe_sched_test PRIVATE maya_warnings)
+  add_test(NAME ds4_pipe_sched_test COMMAND ds4_pipe_sched_test)
   # maya-mm3 --serve's control lines: STOP / STOP <rid> / PAUSE / PAUSE keep / PAUSE <rid> [keep] / WRAP, the one
   # pure rule the stdin reader calls (src/mm3/mm3_serve_wire.hpp; no GPU, no CUDA - as tests/ling_unit_test.cpp's
   # pause part, buildable on the tests.yml g++ line)
