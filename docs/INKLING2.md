@@ -627,6 +627,10 @@ our switches; logs/saguaro/REPORT-ik2-draft-gain.md). Each is set only where the
 | Ampere and newer, Volta | as upstream (`--drafting auto`), `DRAFT_SNAP` | - | - |
 | Pascal; two GPUs (split); `--tp`; `--parallel 2` | off | - | - |
 
+The two "bit-identical" cells are the exact window's property: every window row is the one-token path's own arithmetic
+at any width (the window check below; `SAGUARO_IK2_WINDOW_CHECK`). A window that is not exact - the rounding-level one
+above, or another engine's verify window - can differ at near-ties with drafting on ([USING.md](USING.md)).
+
 **Drafting on the T4s and the RX 9070 XT, before v1.1.75's drafting** (2026-11-22, exact window, the BF16 drafter). Greedy, six requests (code, prose, chat) of 400
 tokens, drafting off / on interleaved; every on-run's answers bit-equal to off (window check: every row the one-token
 path's to the bit, on the T4 and, with the build fix above, on the RX 9070 XT):

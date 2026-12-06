@@ -563,8 +563,8 @@ since 1.3.x - Strata's own server and the generator that extracted the driver fr
     20 GiB (`RAM_SPARE_GB = 20`) is the setup's default; the tuned hipBLASLt table is **not** shipped.
     Gain: RAM tier 72 vs 64 GiB: decode +32 %, 8K read +20 % (ref/PERF-LEDGER.md:866-867); the hipBLASLt table is
     +12 % on 8K reads (ref/reports/REPORT-qfn-amd.md:180) but makes two loads differ, and gfx1151's decode table is -13 % on gfx1201
-    (ref/reports/REPORT-qfn-amd.md:169). Exact (the lane_xor warp sums are bit-for-bit; drafting on vs off gives
-    identical greedy tokens).
+    (ref/reports/REPORT-qfn-amd.md:169). Exact (the lane_xor warp sums are bit-for-bit; drafting on vs off gave
+    identical greedy tokens in the measured runs - a near-tie can differ with drafting on, [USING.md](USING.md)).
 14. **Pascal (Tesla P40): exact FP32 dense GEMMs and packed Q8_0 rows, offered by the setup.** Where:
     `dense_f32_on()` in `engines/qfn/src/prefill/gemm.cu`, the rows in `src/kernels/cuda/native_mmvq.cu`
     (`q8_sm60.cuh`), the env class in `tools/qfn_fit.py` (`PASCAL_ENV`, `PASCAL_ENV_QUANT`).

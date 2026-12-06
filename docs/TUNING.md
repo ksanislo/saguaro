@@ -71,7 +71,7 @@ clocks for any layer split - the "Pin the clocks" item above; the setup says so.
 - **What it does** (4x Tesla T4, UD-Q4_K_XL, clocks locked; CHANGELOG 1.3.0): one chat 92 tok/s with drafting, 4 chats
   +30 % and 8 chats +64 % over the earlier engine, a 64K-token prompt read 17.6 s (2.4x faster), an 8K read 1.5x.
 - **Drafting** uses the model file's own MTP block (`--mtp <the model file>`, built at load in ~5 s): ~89 % of the
-  drafts accepted, the same answer as without drafting.
+  drafts accepted, near-identical answers (a near-tie can differ - [USING.md](USING.md)).
 - The earlier Qwen4 engine's `SAGUARO_Q36_*` settings and its split flags are gone with it (1.3.0); a config that still
   carries them is moved to the compiled engine at its next start.
 
