@@ -90,6 +90,10 @@ class Picker(unittest.TestCase):
         self.assertEqual(self.pick([t4(0), t4(1)], 251.0, "cuda")[0], "qfn")   # (P124o: QFN first on one or two)
         self.assertEqual(self.pick([t4(i) for i in range(4)], 251.0, "cuda")[0], "hy4")   # (the four-card pick stays)
 
+    def test_family_fit_small_ram_qwen4(self):
+        self.assertEqual(maya.family_fit([rx9070()], 32.0, "hip"), "qwen4")   # (32 GB: Qwen4, not a 111 GB model)
+        self.assertEqual(maya.family_fit([rx9070()], 64.0, "hip"), "qwen4")
+
     def test_family_fit(self):
         with patch.object(maya, "mem_gb", return_value=(92.0, 86.0)), patch.object(maya, "WIN", False):
             self.assertEqual(maya.family_fit([rx9070()], 92.0, "hip"), "qfn")   # (P124o: QFN first, its one AMD GPU)

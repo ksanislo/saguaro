@@ -11910,6 +11910,9 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     for the bigger PCs as before)."""
     if not cards:
         return None
+    if (15 <= ram_gb <= RB.ASK_RAM_MAX_GIB and Q4F.released() and not family_unavailable("qwen4", backend)
+            and len(cards) <= (1 if backend == "hip" else 2)):
+        return "qwen4"       # (a PC the RAM question asks about: the model that runs beside other apps, as on a Mac)
     small = all(float(g.get("vram_gb") or 0) < 24 for g in cards)
     vram = sum(float(g.get("vram_gb") or 0) for g in cards)
     if (not family_unavailable("qfn", backend)
