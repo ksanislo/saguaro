@@ -9619,12 +9619,12 @@ std::vector<std::pair<float*, int64_t>> slot_dsa_runs(const Glm5Geometry& g, boo
     return r;
 }
 
-// SAGUARO_GLM_SLOT_FAST=1 (default off): a slot's state moves for all parts at once (a thread a part), through pinned
-// memory (a cached host image, or a double buffer a part when the image is pageable), and a disk slot's file is
-// written by a background thread (temporary name, renamed when whole; a reader of that slot waits for it).  The same
-// bytes move: only who copies them, and when, changes.
+// SAGUARO_GLM_SLOT_FAST (on by default; =0 opts out): a slot's state moves for all parts at once (a thread a part),
+// through pinned memory (a cached host image, or a double buffer a part when the image is pageable), and a disk slot's
+// file is written by a background thread (temporary name, renamed when whole; a reader of that slot waits for it).
+// The same bytes move: only who copies them, and when, changes.
 bool slot_fast_on() {
-    static const bool on = [] { const char* v = getenv("SAGUARO_GLM_SLOT_FAST"); return v != nullptr && std::atoi(v) != 0; }();
+    static const bool on = [] { const char* v = getenv("SAGUARO_GLM_SLOT_FAST"); return v == nullptr || std::atoi(v) != 0; }();
     return on;
 }
 
@@ -9637,6 +9637,9 @@ struct HostBuf {
 std::mutex g_pin_mu;
 std::vector<HostBuf> g_pin_free;
 size_t g_pin_total = 0;
+// images that fell back to malloc where the pin failed (WSL's ~1 GB cap, HIP): silent, counted - the fast save's line
+// names the count once any has happened (slot_save_bg below)
+std::atomic<uint64_t> g_pin_fb = 0;
 HostBuf hostbuf_get(size_t bytes) {
     static const size_t cap = (size_t) std::max(0.0, getenv("SAGUARO_GLM_SLOT_FAST_PIN_MB")
                                                          ? std::atof(getenv("SAGUARO_GLM_SLOT_FAST_PIN_MB")) : 4096.0) << 20;
@@ -9663,9 +9666,10 @@ HostBuf hostbuf_get(size_t bytes) {
                 g_pin_total += bytes;
                 return {(uint8_t*) p, bytes, true};
             }
-            cudaGetLastError();
+            cudaGetLastError();   // (the pin failed - WSL's ~1 GB cap, HIP: the malloc below, silent but counted)
         }
     }
+    ++g_pin_fb;
     return {(uint8_t*) std::malloc(bytes), bytes, false};
 }
 void hostbuf_put(const HostBuf& b) {
@@ -9837,7 +9841,9 @@ struct SlotWriter {
     std::thread th;
     bool stop = false;
     // a save's turn to take an image of `bytes`: while the pending images and it exceed SAGUARO_GLM_SLOT_FAST_QUEUE_MB
-    // (8192), wait for the writer (an empty queue always admits one); the seconds waited
+    // (8192), wait for the writer (an empty queue always admits one); the seconds waited.  At exit the queue holds at
+    // most this plus the image in flight: ~8 s to write at ~1 GB/s, inside the server's 50 s quit (SAGUARO_ENGINE_QUIT_S,
+    // serve/server.py) - slot_flush below waits for it, and a failed write is reported (generate.cpp's slot_reap)
     double admit(size_t bytes) {
         static const size_t cap = (size_t) std::max(0.0, getenv("SAGUARO_GLM_SLOT_FAST_QUEUE_MB")
                                                              ? std::atof(getenv("SAGUARO_GLM_SLOT_FAST_QUEUE_MB")) : 8192.0) << 20;
@@ -10071,10 +10077,13 @@ uint64_t Glm5Model::slot_save_bg(const std::string& tmp, const std::string& path
     j->after = after;
     const bool pinned = j->buf.pinned;
     slot_writer().push(std::move(j));
+    std::string how = pinned ? "pinned image" : "pageable image, double-buffered";
+    if (const uint64_t fb = g_pin_fb.load())
+        how += "; " + std::to_string(fb) + " malloc'd where the pin failed";
     std::fprintf(stderr, "glm slots: fast save VRAM free MiB before%s, after%s\n", vb.c_str(), vram_free_mib(devs).c_str());
     std::fprintf(stderr, "glm slots: fast save %lld positions, %.2f GB - parts copied at once in %.0f ms (%s), queue wait "
                  "%.0f ms, %.0f ms in all; the file is written in the background\n", (long long) snap_pos_, bytes / 1e9,
-                 ms, pinned ? "pinned image" : "pageable image, double-buffered", waited * 1000.0,
+                 ms, how.c_str(), waited * 1000.0,
                  std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     return bytes;
 }

@@ -298,8 +298,9 @@ public:
     /// state and the snapshot; false + err on a mismatch or a truncated buffer.
     uint64_t slot_save(std::vector<uint8_t>& data, std::string& err);
     bool slot_load(const std::vector<uint8_t>& data, int64_t n_pos, std::string& err);
-    /// SAGUARO_GLM_SLOT_FAST=1: slot_save's bytes copied out of every part at once into a host image, then written to
-    /// `tmp` by a background thread, renamed to `path` when whole and after(bytes) run there (false: path removed).
+    /// SAGUARO_GLM_SLOT_FAST (on by default; 0 = off): slot_save's bytes copied out of every part at once into a host
+    /// image, then written to `tmp` by a background thread, renamed to `path` when whole and after(bytes) run there
+    /// (false: path removed).
     /// The bytes, or 0 + err (nothing queued).  slot_load(path) waits for that write; slot_cancel drops it (a write
     /// under way: its file removed when it ends); slot_flush waits for every write queued (logged when it waited).
     /// Queued images are capped at SAGUARO_GLM_SLOT_FAST_QUEUE_MB (8192): a save past it waits for the writer.
