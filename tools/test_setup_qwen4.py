@@ -1126,9 +1126,11 @@ class Metal(unittest.TestCase):
             self.assertIn("--setup", f.call_args.args[1])
 
     def compiled_cfg(self, t: Path, quant: str, context: int, env: dict | None = None, mmproj: Path | None = None,
-                     ram: float = 32.0, cli_env: list | None = None, **kw) -> tuple:
+                     ram: float = 32.0, cli_env: list | None = None, asked: bool = False, prev: dict | None = None,
+                     **kw) -> tuple:
         """set_up_qwen4_mac: the engine build, pack, --print-path and the picture reader's build mocked.
-        `env` sets the process environment; `cli_env` is the setup's own --env (a KEY=VALUE list)."""
+        `env` sets the process environment; `cli_env` is the setup's own --env (a KEY=VALUE list); `asked`: the RAM
+        question asked (else a dedicated box, as before it); `prev`: the config the setup starts from."""
         shard1 = t / f"Qwen4-35B-A3B-{quant.upper()}-00001-of-00002.gguf"
         shard2 = t / f"Qwen4-35B-A3B-{quant.upper()}-00002-of-00002.gguf"
         pc = {"backend": "metal", "gpus": [{"index": 0, "name": "Apple M2 Max", "vram_gb": 0.85 * ram}]}
@@ -1149,13 +1151,37 @@ class Metal(unittest.TestCase):
                 mock.patch.object(maya, "qwen4_pack_step", return_value=t / "pack") as pack, \
                 mock.patch.object(maya.CN, "locate", side_effect=lambda root, stem: t / f"{stem}.json"), \
                 mock.patch.object(maya, "write_run_script", return_value=t / "run.sh"), \
+                mock.patch.object(maya.RB, "asked", return_value=asked), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             p = maya.set_up_qwen4_mac(args(backend="metal", models_dir=str(t), qwen4_quant=quant, context=context,
                                            env=cli_env or [], **kw),
-                                      {}, pc)
+                                      prev or {}, pc)
         self.calls = (build.call_args_list, path.call_args_list, pack.call_args_list)
         self.reader_builds = mbuild.call_args_list
         return json.loads(Path(p).read_text()), out.getvalue(), shard1, shard2
+
+    def test_ram_budget(self):
+        """Shared-machine mode (1.3.4): a 32 GB Mac is asked "How much RAM can Saguaro use?"; Enter (--yes) on a fresh
+        setup takes the recommended 12 GB - the experts streamed into an arena of what is left beside the dense part;
+        --ram-budget-gib answers it; an earlier config without an answer stays as it was (all of it, resident)."""
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, out, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, asked=True)
+            self.assertEqual(cfg["env"]["SAGUARO_METAL_STREAM"], "1")
+            self.assertEqual(cfg["installer"]["ram_budget_gib"], 12)
+            held = maya.QWEN4_COMPILED_METAL_DENSE_GIB + maya.QWEN4_COMPILED_METAL_FIXED_GIB
+            self.assertAlmostEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), (12 - held) * 2 ** 30 / 1e9, delta=0.06)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, ram_budget_gib=16)
+            self.assertEqual(cfg["installer"]["ram_budget_gib"], 16)   # (the flag answers even where it is not asked)
+            self.assertAlmostEqual(float(cfg["env"]["SAGUARO_METAL_ARENA_GB"]), (16 - held) * 2 ** 30 / 1e9, delta=0.06)
+        with tempfile.TemporaryDirectory() as t:
+            t = Path(t)
+            cfg, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144)
+            cfg2, _, _, _ = self.compiled_cfg(t, "ud-iq3_xxs", 262144, asked=True)   # (an update of that install)
+            self.assertEqual(cfg2["env"]["SAGUARO_METAL_STREAM"], "0")
+            self.assertNotIn("ram_budget_gib", cfg2["installer"])
 
     def test_compiled_path_config(self):
         """Qwen4-35B-A3B on a Mac: saguaro-qfn (built as QFN_TARGET), QFN's pack of shard 1

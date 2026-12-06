@@ -112,6 +112,7 @@ import ik2_fit as IK2F  # noqa: E402  Inkling 2 Mini: one card or two
 import ling_fit as LINGF  # noqa: E402  Ling-3.2-air: the fit planner (the Models page reads the same one)
 import qfn_fit as QF  # noqa: E402  Qwen3.8-Flash-Next on NVIDIA: the fit, the context and the layer split
 import qwen4_fit as Q4F  # noqa: E402  the Qwen4 family on saguaro-qfn: its catalog and memory fit
+import ram_budget as RB  # noqa: E402  "How much RAM can Saguaro use?": the shared question's rule and words
 
 WIN = S.WIN
 ME = "START-SAGUARO.bat" if WIN else "./saguaro.sh"      # how this is started, for the messages
@@ -1134,6 +1135,36 @@ def choose(question: str, intro: list, options: list, default: int, yes: bool, o
     for line in outro:
         say("     " + line)
     return int(ask(question, [str(i) for i in range(1, len(options) + 1)], str(default + 1), yes)) - 1
+
+
+def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_of, what: str = "",
+                    old: dict | None = None) -> float | None:
+    """"How much RAM can Saguaro use?" (tools/ram_budget.py's rule and words): the GiB the model may hold, from
+    --ram-budget-gib or the menu; None where it is not asked (a big-RAM box: dedicated, as before). floor_gib: the
+    least the engine runs with; top_gib: all it would hold as a dedicated box; speed_of(gib): the engine's words for
+    that amount's speed. An answer under floor_gib is raised to it, over top_gib lowered (said). old: this model's
+    earlier config - Enter keeps its answer (one written before the question: all of it, a dedicated box as it was)."""
+    want = getattr(a, "ram_budget_gib", None)
+    if want is None and not RB.asked(ram_gib, top_gib):
+        return None
+    if want is not None:
+        got = min(max(float(want), floor_gib), top_gib)
+        if abs(got - float(want)) > 0.05:
+            warn(f"--ram-budget-gib {want:g}: {what or 'the model'} runs with {RB.shown(floor_gib)} to "
+                 f"{RB.shown(top_gib)}; {RB.shown(got)} taken")
+        return got
+    cs = RB.choices(ram_gib, floor_gib, top_gib)
+    rec = RB.recommended(ram_gib, floor_gib, top_gib)
+    opts = [(RB.label(c, speed_of(c), c == rec, i == len(cs) - 1, i == 0), None, None) for i, c in enumerate(cs)]
+    dflt = rec
+    if old:   # (an update keeps what this install runs with: its answer, else all of it)
+        was = (old.get("installer") or {}).get("ram_budget_gib")
+        dflt = min(cs, key=lambda c: abs(c - float(was))) if isinstance(was, (int, float)) else cs[-1]
+    pick = choose("RAM for Saguaro?", [f"How much of this computer's {RB.shown(ram_gib)} of memory can Saguaro use? "
+                                       "The rest stays free for your other apps (browser, editor);",
+                                       "what does not fit is read from the SSD, a little slower. ./saguaro.sh --setup "
+                                       "asks again."], opts, cs.index(dflt), a.yes)
+    return cs[pick]
 
 
 def gpu_label(g) -> str:
@@ -11099,6 +11130,17 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
         warn(f"pictures: off - streaming the experts needs at least {QWEN4_COMPILED_METAL_ARENA_MIN_GIB:.0f} GiB of the "
              f"GPU's memory, and beside the picture reader this Mac leaves {max(arena, 0):.1f}")
         pics, arena = False, bare
+    # "How much RAM can Saguaro use?" (ram_budget_step: where the RAM is small next to the model): less than all the model
+    # holds streams the experts, into an arena of what the answer leaves beside the dense weights and the fixed buffers
+    held = QWEN4_COMPILED_METAL_DENSE_GIB + QWEN4_COMPILED_METAL_FIXED_GIB + (Q4F.METAL_VISION_GIB if pics else 0.0)
+    top = held + arena if stream else qwen4_compiled_metal_gib(m, q) + (Q4F.METAL_VISION_GIB if pics else 0.0)
+    budget = ram_budget_step(a, ram, held + QWEN4_COMPILED_METAL_ARENA_FLOOR_GIB, top,
+                             lambda g: qwen4_mac_speed(g - held, g >= top - 0.05 and not stream), Q.shown("qwen4", f"{m}-{q}"),
+                             qwen4_mac_old(prev, m, q))
+    if budget is not None and budget < top - 0.05:
+        stream, arena = True, budget - held
+    elif budget is not None:
+        budget = None   # (all of it: a dedicated box, nothing to write)
     if stream:   # (streamed, the MTP block's experts stay in memory: M2 Max UD-IQ3_XXS 4 GB arena 31.7 tok/s drafted, 16.9 not)
         draft = bool(e.get("drafting")) and getattr(a, "drafting", None) != "off" and not qwen4_mtp_separate(m, q)
     models = models_folder(a, inst)
@@ -11106,7 +11148,8 @@ def set_up_qwen4_mac(a, prev: dict, pc: dict) -> Path | None:
     ok(f"model folder: {d}")
     # (the arena without the reader: it comes off once the reader is there, step 8)
     return set_up_qwen4_compiled_metal(a, prev, pc, m, q, ctx, models, d, draft=draft, pics=pics,
-                                       arena=None if arena is None else arena + (Q4F.METAL_VISION_GIB if pics else 0.0))
+                                       arena=None if arena is None else arena + (Q4F.METAL_VISION_GIB if pics else 0.0),
+                                       budget=budget)
 
 
 def write_flat_profile(path: Path, n_layers: int, n_expert: int, slots: int = 64) -> None:
@@ -11134,6 +11177,32 @@ QWEN4_COMPILED_METAL_ARENA_SPARE_GIB = 1.0       # (left in Metal's share beside
 QWEN4_COMPILED_METAL_RAM_KEEP_GIB = 7.0          # (the RAM macOS keeps: the engine's arena_keep, 15% of the RAM at least)
 QWEN4_COMPILED_METAL_RAM_SPARE_GIB = 4.0         # (RAM beside the arena: K/V, the save floor; M2 Max 32 GB at 4.0 kept 1.8 GB free on a 40K read)
 QWEN4_COMPILED_METAL_ARENA_MIN_GIB = 4.0         # (M2 Max, UD-IQ3_XXS with a 4 GB arena: 84% of lookups hit, 31.7 tok/s drafted)
+QWEN4_COMPILED_METAL_ARENA_FLOOR_GIB = 1.5       # (the least arena a RAM budget picks: the engine runs from 1 GB, slowly)
+# decode speed by the streamed arena (GiB) and resident: M2 Max 32 GB, UD-IQ3_XXS, text, one conversation beside a 12 GB
+# load (budgets 8 / 12 / 16 GB: story + code 19 / 38 / 46 tok/s, resident 55; a 5.6K prompt's first token ~12 s in each;
+# no swap-out in any)
+QWEN4_COMPILED_METAL_SPEED = ((1.5, 19.0), (5.2, 38.0), (8.9, 46.0))
+QWEN4_COMPILED_METAL_SPEED_RESIDENT = 55.0
+
+
+def qwen4_mac_old(prev: dict, m: str, q: str) -> dict:
+    """This model's earlier Mac config (its file, else the one the setup started from when it is Qwen4's); {} if none."""
+    old = read_json(CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal"))
+    return old or (prev if Q.qwen4_key(prev or {}) else {}) or {}
+
+
+def qwen4_mac_speed(arena: float, resident: bool) -> str:
+    """The RAM menu's words for a Qwen4 Mac budget: the measured decode speed at that arena (QWEN4_COMPILED_METAL_SPEED,
+    between its points), or resident."""
+    if resident:
+        return f"about {QWEN4_COMPILED_METAL_SPEED_RESIDENT:.0f} tokens/s, the whole model in memory"
+    pts = QWEN4_COMPILED_METAL_SPEED
+    x = min(max(arena, pts[0][0]), pts[-1][0])
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if x <= x1:
+            v = y0 + (y1 - y0) * (x - x0) / (x1 - x0)
+            break
+    return f"about {v:.0f} tokens/s, the rest read from the SSD"
 QWEN4_COMPILED_METAL_MAX_BUFFER = 0.585          # (maxBufferLength / RAM, M2 Max 32 GB: 20.1 GB; UD-Q4_K_XL's 24.7 GB shard 1
                                                  #  keeps its downs 13 GB from its gates, too far apart to be split)
 
@@ -11188,7 +11257,8 @@ def qwen4_compiled_metal_arena_gib(ws: float, ram: float, pics: bool) -> float:
 
 
 def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: int, models: Path, d: Path,
-                                draft: bool = False, pics: bool = False, arena: float | None = None) -> Path | None:
+                                draft: bool = False, pics: bool = False, arena: float | None = None,
+                                budget: float | None = None) -> Path | None:
     """The compiled Qwen4 path on a Mac, steps 3-9: QFN's Metal engine (build-metal/qfn/saguaro-qfn, the one
     Qwen3.8-Flash-Next runs on), the files, QFN's pack of shard 1 (iq_pack --compat-bf16), the config:
     QFN's Metal arguments with every expert resident (SAGUARO_METAL_STREAM=0), or with `arena` GiB the experts
@@ -11274,6 +11344,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     cfg["installer"] = {**inst2, "quant": e["quants"][q]["type"], "qwen4_path": "compiled",
                         **({"mmproj": str(mmproj)} if mmproj is not None else {}),
                         **({"arena_gb": arena_gb} if arena_gb else {}),
+                        **({"ram_budget_gib": budget} if budget is not None else {}),
                         "models_dir": str(models), "model_dir": str(d),
                         "files_dir": str(files[0].parent), "written": time.strftime("%Y-%m-%d %H:%M")}
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
@@ -13498,6 +13569,9 @@ def main() -> int:
     ap.add_argument("--gpus", help=f"split the model's layers across these GPUs (up to {MAX_GPUS}), e.g. 0,1 or "
                                    "0,1,2,3")
     ap.add_argument("--context", type=int, help=f"context length in tokens (default {DEFAULT_CONTEXT})")
+    ap.add_argument("--ram-budget-gib", type=float, metavar="N",
+                    help="answers the setup's \"How much RAM can Saguaro use?\" (asked where the RAM is small next to "
+                         "the model): the model holds at most N GB of RAM, the rest is read from the SSD")
     ap.add_argument("--parallel", type=int, choices=range(1, 33), metavar="N",
                     help="answer up to N requests at once (default 1, kept in the config): they are decoded together, "
                          "more tokens per second in all; each extra conversation keeps its own context in VRAM, which "

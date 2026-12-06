@@ -1,0 +1,66 @@
+"""tools/test_ram_budget.py - the setup's "How much RAM can Saguaro use?" (tools/ram_budget.py, saguaro.py's ram_budget_step)."""
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import ram_budget as RB  # noqa: E402
+import saguaro as maya  # noqa: E402
+
+
+class Rule(unittest.TestCase):
+    def test_asked(self):
+        self.assertTrue(RB.asked(32, 17))           # (a 32 GB laptop, Qwen4 resident: asked)
+        self.assertTrue(RB.asked(64, 10))           # (64 GB or less: asked whatever the model)
+        self.assertFalse(RB.asked(128, 40))         # (a big box, the model under half its RAM: dedicated, not asked)
+        self.assertTrue(RB.asked(128, 80))          # (the model's RAM part over half: asked)
+        self.assertFalse(RB.asked(32, 0))           # (nothing in RAM: nothing to ask)
+
+    def test_choices(self):
+        self.assertEqual(RB.choices(32, 6.5, 17), [6.5, 8, 12, 17])     # (16 is within 1.5 GB of the top: the top stands for it)
+        self.assertEqual(RB.choices(32, 4, 24), [4, 6, 8, 12, 16, 24])
+        self.assertEqual(RB.choices(16, 3, 40), [3, 4, 6, 8, 12, 16])   # (never more than the RAM)
+        self.assertEqual(RB.choices(32, 20, 20), [20])                  # (floor = top: one line)
+
+    def test_recommended(self):
+        self.assertEqual(RB.recommended(32, 6.5, 17), 12)    # (about 40% of the RAM)
+        self.assertEqual(RB.recommended(32, 14, 20), 14)     # (the floor where 40% is under it)
+        self.assertEqual(RB.recommended(64, 10, 40), 24)
+
+    def test_label(self):
+        self.assertEqual(RB.label(12, "about 40 tokens/s", True, False, False), "12 GB - about 40 tokens/s (recommended)")
+        self.assertEqual(RB.label(17, "about 55 tokens/s", False, True, False),
+                         "17 GB - about 55 tokens/s (fastest, little left for other apps)")
+        self.assertEqual(RB.label(6.5, "about 20 tokens/s", False, False, True),
+                         "6.5 GB - about 20 tokens/s (leaves the most for your other apps)")
+
+
+class Step(unittest.TestCase):
+    class A:
+        yes = True
+        ram_budget_gib = None
+
+    def test_not_asked(self):
+        self.assertIsNone(maya.ram_budget_step(self.A(), 128, 10, 40, lambda g: ""))
+
+    def test_menu_default(self):
+        with patch.object(maya, "choose", return_value=2) as ch:
+            got = maya.ram_budget_step(self.A(), 32, 6.5, 17, lambda g: f"{g:.0f}")
+        self.assertEqual(got, 12)
+        self.assertEqual(ch.call_args.args[3], 2)                  # (Enter: the recommended line)
+        self.assertIn("(recommended)", ch.call_args.args[2][2][0])
+
+    def test_flag(self):
+        a = self.A()
+        a.ram_budget_gib = 10
+        self.assertEqual(maya.ram_budget_step(a, 128, 6.5, 17, lambda g: ""), 10)   # (the flag answers even unasked)
+        a.ram_budget_gib = 2
+        with patch.object(maya, "warn") as w:
+            self.assertEqual(maya.ram_budget_step(a, 32, 6.5, 17, lambda g: ""), 6.5)   # (raised to the floor, said)
+        self.assertIn("6.5 GB to 17 GB", w.call_args.args[0])
+
+
+if __name__ == "__main__":
+    unittest.main()
