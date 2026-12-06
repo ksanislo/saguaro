@@ -452,6 +452,115 @@ class Config(unittest.TestCase):
         self.assertNotIn("--ssd-cache", c["args"])
 
 
+class ExpertParallel(unittest.TestCase):
+    """SAGUARO_DS4_EP - the setup writes it (and SAGUARO_DS4_EP_PAIRS for the cards it chooses) where the engine's
+    own EP preconditions hold (src/ds4's ep_reserve): a GGUF pack, two or more cards to pair, and none of the
+    switches EP refuses at the load on (SAGUARO_DS4_HELPER, SAGUARO_DS4_TP_GGUF_UNEVEN, SAGUARO_DS4_RECENT above
+    0) in the config's env.  The expert room the partner pools take stays the engine's own load-time check - the
+    free VRAM there is the setup's to guess.  AMD: the engine's EP path builds for HIP (the HIP-compat check is
+    green on it) but it has never been measured on an AMD card - the 12-03 figures are 4x T4 - and the module warm
+    EP forces is a no-op on HIP, its kernel interposer CUDA-only - so the setup leaves EP off on AMD, opt-in
+    through the config's env as before."""
+
+    T4 = {"name": "Tesla T4", "vram_gb": 15.0, "arch": "75"}
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.patches = [patch.object(maya, "ROOT", self.root), patch.object(maya, "say", lambda *a: None),
+                        patch.object(maya, "ok", lambda *a: None), patch.object(maya, "step", lambda *a: None)] + \
+            fake_pc(self.root)
+        for p in self.patches:
+            p.start()
+
+    def tearDown(self):
+        for p in self.patches:
+            p.stop()
+
+    def write(self, n_gpus=4, quant="gguf-q8", backend="cuda", old=None, env=None, ernie=False):
+        for name in ("maya-ds4.json", "maya-ernie55.json", "saguaro-ds4.json", "saguaro-ernie55.json"):
+            (self.root / name).unlink(missing_ok=True)   # (each call a fresh setup unless it names the config before)
+        if old is not None:
+            (self.root / ("maya-ernie55.json" if ernie else "maya-ds4.json")).write_text(json.dumps(old))
+        pc = {"backend": backend, "gpus": [dict(self.T4, index=i) for i in range(n_gpus)]}
+        if ernie:
+            p = maya.write_config_ernie(args(env=env or []), pc, {}, Path("/m/E/maya-ds4"), 65536,
+                                        Path("/models"), Path("/m/E"), quant)
+        else:
+            p = maya.write_config_ds4(args(env=env or []), pc, {}, Path("/m/G/maya-ds4"), 65536,
+                                      Path("/models"), Path("/m/G"), quant)
+        return json.loads(p.read_text())
+
+    def ep(self, c):
+        return (c.get("env") or {}).get("SAGUARO_DS4_EP")
+
+    def test_four_t4(self):
+        """4x T4, a GGUF quant: EP on, the cards paired as the engine numbers them (0:1,2:3 - the server's
+        CUDA_VISIBLE_DEVICES is the config's gpu list, so the engine's CUDA ids are 0 .. n-1)."""
+        c = self.write(n_gpus=4)
+        self.assertEqual((self.ep(c), c["env"]["SAGUARO_DS4_EP_PAIRS"]), ("1", "0:1,2:3"))
+
+    def test_two_t4(self):
+        """2x T4: EP on, one pair - the engine's default pairs (0:1,2:3) would not fit two cards, so the setup
+        writes the pairs of the cards it chooses."""
+        c = self.write(n_gpus=2)
+        self.assertEqual((self.ep(c), c["env"]["SAGUARO_DS4_EP_PAIRS"]), ("1", "0:1"))
+
+    def test_one_card(self):
+        """One card: no partner to pair - no EP (EP's pairs name devices the engine must have)."""
+        c = self.write(n_gpus=1)
+        self.assertIsNone(self.ep(c))
+        self.assertNotIn("SAGUARO_DS4_EP_PAIRS", c.get("env") or {})
+
+    def test_amd(self):
+        """AMD: the setup writes no EP.  The engine's EP path builds for HIP (the HIP-compat check is green on it)
+        but it has never been measured on an AMD card, and the module warm EP forces is a no-op on HIP (its kernel
+        interposer is CUDA-only) - EP stays opt-in there through the config's env."""
+        c = self.write(n_gpus=4, backend="hip")
+        self.assertIsNone(self.ep(c))
+        self.assertNotIn("SAGUARO_DS4_EP_PAIRS", c.get("env") or {})
+
+    def test_exl3_is_not_a_gguf(self):
+        """The EXL3 quants are not GGUF packs: the engine refuses EP beside them, so the setup writes no EP."""
+        for q in ("exl3", "exl3-3.5"):
+            self.assertIsNone(self.ep(self.write(n_gpus=4, quant=q)), q)
+
+    def test_what_the_engine_refuses(self):
+        """A config's env carrying a switch EP refuses at the load - the helper GPU, uneven tensor parallel, the
+        recent slots above 0 - from the config before or from --env, gets no EP written onto it; an off value (0)
+        does not refuse."""
+        for k, v in (("SAGUARO_DS4_HELPER", "2"), ("SAGUARO_DS4_TP_GGUF_UNEVEN", "1"), ("SAGUARO_DS4_RECENT", "32")):
+            self.assertIsNone(self.ep(self.write(old={"args": [], "env": {k: v}})), k)
+            self.assertIsNone(self.ep(self.write(env=[f"{k}={v}"])), k)
+            self.assertEqual(self.ep(self.write(old={"args": [], "env": {k: "0"}})), "1", k)
+
+    def test_setup_again_re_pairs_the_cards_chosen_now(self):
+        """A setup again writes the pairs of the cards it chooses now: the config before's 0:1,2:3 (four cards)
+        becomes 0:1 on two - the old pairs would not fit - and an EP=0 the config before carried by hand is the
+        setup's decision now."""
+        old = {"args": ["--pack", "/old/maya-ds4", "--max-context", "65536", "--tp", "2"], "gpu": [0, 1, 2, 3],
+               "env": {"SAGUARO_DS4_EP": "1", "SAGUARO_DS4_EP_PAIRS": "0:1,2:3"}}
+        c = self.write(n_gpus=2, old=old)
+        self.assertEqual((self.ep(c), c["env"]["SAGUARO_DS4_EP_PAIRS"]), ("1", "0:1"))
+        old["env"] = {"SAGUARO_DS4_EP": "0"}
+        c = self.write(n_gpus=4, old=old)
+        self.assertEqual(self.ep(c), "1")
+
+    def test_odd_cards_pair_in_turn(self):
+        """An odd card count pairs the cards in turn and leaves the last without a partner (the engine skips a
+        device no pair names); the rule itself on the counts the setup reaches."""
+        self.assertEqual(maya.ds4_ep_pairs({"gpus": [{"index": i} for i in range(3)]}, True, False, {}), "0:1")
+        self.assertEqual(maya.ds4_ep_pairs({"gpus": [{"index": i} for i in range(5)]}, True, False, {}), "0:1,2:3")
+        c = self.write(n_gpus=3)
+        self.assertEqual(c["env"]["SAGUARO_DS4_EP_PAIRS"], "0:1")
+
+    def test_ernie(self):
+        """ERNIE's pack is a GGUF's and its setup forces --tp 1 (one GPU a layer): the same rule writes EP there -
+        two or more cards pair, one card does not."""
+        c = self.write(n_gpus=2, quant="ernie-s", ernie=True)
+        self.assertEqual((self.ep(c), c["env"]["SAGUARO_DS4_EP_PAIRS"]), ("1", "0:1"))
+        self.assertIsNone(self.ep(self.write(n_gpus=1, quant="ernie-s", ernie=True)))
+
+
 class Calibrate(unittest.TestCase):
     """./saguaro.sh --calibrate on a DeepSeek config: tools/calibrate_ds4_tp.py's result into the config and the store."""
 
