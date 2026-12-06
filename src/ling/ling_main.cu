@@ -1157,11 +1157,16 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
     // writer existed - the two never overlap, and that ordering is what keeps the cap's delete-a-file pass
     // from racing a write's.  A later lazy-restore task (the Ling refresh's item 3) must claim / serialize
     // its reads through this same writer, not open a second one.
+    // SAGUARO_LING_RESTORE_BG (bl14): 1 (the default) writes the points on the writer thread; 0 = the
+    // synchronous write as before - the serve thread waits for the .lingrp write (push_snap's fallback).
+    const char* rbg = std::getenv("SAGUARO_LING_RESTORE_BG");
+    const bool restore_bg = rbg == nullptr || std::strcmp(rbg, "0") != 0;
     std::unique_ptr<maya::program::BgWriter> bgw;
-    if (!rdir.empty()) {
+    if (restore_bg && !rdir.empty()) {
         maya::program::BgWriter::Options bo;
         bo.say = [](const std::string& m) { std::fprintf(stderr, "ling restore: %s\n", m.c_str()); };
         bgw = std::make_unique<maya::program::BgWriter>(std::move(bo));
+        std::fprintf(stderr, "ling restore: disk writes run on the background writer (SAGUARO_LING_RESTORE_BG)\n");
     }
     // A submitted write's error text, by the job's key (the snapshot's file hash): the drained Result carries
     // no text, so the writer's write fn fills the slot it failed on and the serve thread reads it here.
