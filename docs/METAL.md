@@ -40,6 +40,13 @@ draft a step from the MTP block inside the model file (`blk.40`). On an M2 Max 3
 prose, code and thinking against 54.6 undrafted; streamed with a 4 GB arena, 31.7 against 16.9. `--drafting off` at
 setup leaves it out.
 
+**Answers at once (Qwen4):** the setup asks how many conversations decode together, 1 to 3 (default 1; `--parallel N`
+answers it), and writes it as the config's `"parallel"` (the engine's `--batch N`). Each conversation beyond the first
+gets a batch slot with its own K/V and state (0.4 GB at the start, growing with the conversation); MTP drafts only
+while one conversation runs. M2 Max 32 GB, UD-IQ3_XXS, two unrelated conversations at once: 64.5 tokens/s together
+with every expert resident (56 for one alone, drafted), 46.7 streamed (about 35 alone); each answer is the same as
+it is alone.
+
 A config from before 1.3.0 that runs the earlier Mac engine (`saguaro-qwen4-metal`) is set up again on
 `saguaro-qfn` at its next start, its context, port and model files kept. A 1.3.0 or 1.3.1 config that names
 `build-metal/qfn-qwen4/saguaro-qfn-qwen4` (QFN's engine compiled for Qwen4's sizes alone) is pointed at `build-metal/qfn/saguaro-qfn` (on NVIDIA and AMD likewise:

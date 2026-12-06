@@ -91,6 +91,10 @@ bool window_init(void* w, const strata::core::ModelGeometry& g, strata::core::Se
 bool window_run(void* w, int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
 bool window_commit(void* w, int n_keep, std::string& err);
 bool window_copy_logits(void* w, int t, float* host);
+bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err);
+bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+                     std::string& err);
+bool window_commit_rows(void* w, std::string& err);
 }  // namespace strata::metal_engine
 #endif
 
@@ -3855,6 +3859,12 @@ bool Verifier::init_slots(const std::vector<SessionState*>& slots, std::string& 
             return false;
         }
     }
+#if defined(SAGUARO_GPU_METAL)
+    // the window keeps a slot per session (its own K/V and running state): no device staging here
+    slots_ = slots;
+    slot_sp_.assign(slots.size(), sampling_);
+    return strata::metal_engine::window_init_slots(metal_, slots, err);
+#endif
     const strata::kernels::QsaShapes s = shapes_of(*g_);
     // the commit record of a slot: kept count, last row, the rows' cells, then (per-slot positions) their blocks' (t, h, w)
     cb_ = 2 + (int64_t) max_t_ * (strata::kernels::slot_rope_enabled() ? 4 : 1);
@@ -4342,6 +4352,21 @@ bool Verifier::run_slots(int S, const int32_t* tokens, const int64_t* pos, PoolM
 
 bool Verifier::run_slot_rows(const int* rows, int S, const int32_t* tokens, const int64_t* pos, PoolMultiFn pool,
                              void* user, int32_t* out, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    // one window over the slots' rows, each row its slot's own K/V and state (greedy picks, as the solo window's)
+    (void) pool; (void) user;
+    if (S < 1 || S > 8) { err = "verify: batch window size out of range"; return false; }
+    last_batch_ = true;
+    last_t_ = S;
+    for (int t = 0; t < S; ++t) {
+        last_rows_[t] = rows[t];
+        last_pos_b_[t] = pos[t];
+        last_tokens_[t] = tokens[t];
+    }
+    if (!strata::metal_engine::window_run_rows(metal_, rows, S, tokens, pos, out, err)) return false;
+    ++windows;
+    return true;
+#endif
     using namespace strata::kernels;
     const OnDevice on_device(device_);
     const ModelGeometry& g = *g_;
@@ -4464,6 +4489,12 @@ bool Verifier::commit_slots(std::string& err) {
 }
 
 bool Verifier::commit_slot_prefixes(const int* keep, std::string& err) {
+#if defined(SAGUARO_GPU_METAL)
+    if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
+    for (int t = 0; t < last_t_; ++t)   // (a slot's one row is in its state already: it is kept)
+        if (keep[last_rows_[t]] != 1) { err = "verify: a Metal batch slot keeps its one row"; return false; }
+    return strata::metal_engine::window_commit_rows(metal_, err);
+#endif
     const OnDevice on_device(device_);
     if (!last_batch_ || last_t_ < 1) { err = "verify: commit_slots without a batch window"; return false; }
     const int S = last_t_;

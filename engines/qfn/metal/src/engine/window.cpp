@@ -138,6 +138,10 @@ public:
               int64_t max_cells, std::string& err);
     bool run(int T, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, std::string& err);
     bool commit(int n_keep, std::string& err);
+    // --batch: a window of rows from several slots (`slot[t]`: row t's batch slot, a slot's rows consecutive, one row
+    // a slot: each keeps its row), and the commit of their rows (the PLE history, the n-gram's last tokens)
+    bool run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err);
+    bool commit_rows(std::string& err);
     bool finish(int Tn, const int32_t* tokens, int64_t pos0, bool head, int32_t* out, double t0);
     bool copy_logits(int t, float* host) const;
     int64_t vocab() const { return n_vocab_; }
@@ -383,8 +387,13 @@ private:
         std::vector<mtl::Dispatch> ds;
         std::vector<int> cuts;                  // SSD streaming: the segment ends (one per layer, before its experts)
         std::vector<std::pair<int, int>> qsa;   // (dispatch, kind): 0 QsaArgs n_tok = T, 1 the merge (MAXT), 2 the scores
+        std::vector<int> qsa_grp;               // a batch window's: the row group of each QSA record
     };
     std::map<int, Cached> wcache_;
+    std::map<std::string, Cached> bcache_;      // batch windows by their groups' (slot, rows, hp, selection)
+    std::vector<Slot*> bslot_;                  // --batch slot b's state (add_slots)
+    std::vector<Grp> last_groups_;              // the last batch window's groups (commit_rows)
+    void flush_fold(Slot* x);                   // a slot's pending GDN fold run now (before a batch window or a save)
     std::vector<std::pair<int, int>>* rec_ = nullptr;
     // ---- SSD streaming (stream.h): the dense weights in W_, the routed experts in the arena
     std::unique_ptr<ExpertStream> st_;
@@ -1806,6 +1815,171 @@ bool Window::checkpoint_restore(const strata::core::ConversationCheckpoint& c, s
     return true;
 }
 
+// --batch: the slots of the server's batch sessions, after slot 0 (the main conversation); their K/V starts at the
+// first capacity and grows with each conversation as slot 0's does
+bool Window::add_slots(const std::vector<strata::core::SessionState*>& ss, std::string& err) {
+    bslot_.clear();
+    for (strata::core::SessionState* x : ss) {
+        Slot* y = slot_of(x);
+        if (y == nullptr) {
+            if ((int) slots_.size() >= kMaxSlots) {
+                err = "metal window: at most " + std::to_string(kMaxSlots - 1) + " batch slots";
+                return false;
+            }
+            y = slot_alloc(x);
+        }
+        bslot_.push_back(y);
+    }
+    std::fprintf(stderr, "strata metal: batch windows of up to %zu conversations beside the main one\n", bslot_.size());
+    return true;
+}
+
+void Window::flush_fold(Slot* x) {
+    if (x->pend_fold <= 0) return;
+    Slot* was = s_;
+    s_ = x;
+    std::vector<mtl::Dispatch> ds;
+    nb_ = false;
+    fold(ds, x->pend_fold, 1 - x->hp);
+    cx_->run_graph(ds);
+    x->pend_fold = 0;
+    s_ = was;
+}
+
+bool Window::run_rows(const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out, std::string& err) {
+    mtp_src_ = nullptr;
+    if (S < 1 || S > MAXT) { err = "metal window: batch window size out of range"; return false; }
+    std::vector<Grp> gs;
+    for (int t = 0; t < S;) {
+        const int b = slot[t];
+        if (b < 0 || (size_t) b >= bslot_.size()) { err = "metal window: no such batch slot"; return false; }
+        int n = 1;
+        while (t + n < S && slot[t + n] == b) ++n;
+        // (one row a slot: its window commits the row in the step - a slot's drafts would need the folds per slot)
+        if (n != 1) { err = "metal window: a batch slot takes one row a window here (no per-slot drafting on Metal)"; return false; }
+        for (const Grp& g : gs)
+            if (g.s == bslot_[(size_t) b]) { err = "metal window: a batch slot's rows must be consecutive"; return false; }
+        gs.push_back(Grp{bslot_[(size_t) b], t, n, pos[t]});
+        t += n;
+    }
+    for (const Grp& g : gs) {
+        if (g.pos0 < 0 || g.pos0 + g.n + 1 >= max_cells_) { err = "metal window: the window runs past the context"; return false; }
+        Slot* was = s_;
+        s_ = g.s;
+        kv_fit(g.pos0 + g.n + 1);
+        s_ = was;
+        flush_fold(g.s);
+    }
+    const double t0 = now_ms();
+    const gguf::Tensor& te = T("token_embd.weight");
+    const size_t rb = ref::row_bytes(te.type, N);
+    for (int t = 0; t < S; ++t) {
+        if (tokens[t] < 0 || tokens[t] >= n_vocab_) { err = "metal window: token " + std::to_string(tokens[t]) + " out of range"; return false; }
+        float* r = R_.as<float>() + (size_t) t * HC * N;
+        ref::dequant(te.type, (const uint8_t*) W_.ptr + te.offset + (size_t) tokens[t] * rb, r, N);
+        for (int c = 1; c < HC; ++c) std::memcpy(r + (size_t) c * N, r, (size_t) N * 4);
+    }
+    if (ple_on_) {   // each row's n-gram from its own conversation's last tokens (the constants: the main session's, as CUDA's)
+        uint32_t rows[MAXT * strata::kernels::PLE_N_HEADS];
+        for (const Grp& g : gs) {
+            strata::core::SessionState& ss = *g.s->ss;
+            int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
+            for (int t = g.row0; t < g.row0 + g.n; ++t) {
+                strata::kernels::ngram_rows(&tokens[t], prev, 1, slots_[0]->ss->ple.consts, rows + t * strata::kernels::PLE_N_HEADS);
+                prev[0] = prev[1];
+                prev[1] = tokens[t];
+            }
+        }
+        if (!slots_[0]->ss->ple.table->gather_batch(rows, (size_t) S, emb_.as<float>(), err)) return false;
+    }
+    tp_pre_ = now_ms();
+    // the selection: a group within the budget reads the identity cell list in its rows, one past it writes its own
+    bool any_sel = false, any_id = false;
+    std::string key = "S" + std::to_string(S);
+    for (const Grp& g : gs) {
+        const bool sel = !(fuse_ && g.pos0 + g.n <= 2051);
+        any_sel = any_sel || sel;
+        any_id = any_id || !sel;
+        int ix = 0;
+        for (size_t i = 0; i < slots_.size(); ++i)
+            if (slots_[i].get() == g.s) ix = (int) i;
+        key += "|" + std::to_string(ix) + ":" + std::to_string(g.n) + ":" + std::to_string(g.s->hp) + ":" + (sel ? "s" : "i");
+    }
+    if (any_id && qdirty_) {
+        for (int t = 0; t < MAXT; ++t)
+            for (int c = 0; c < 2051; ++c) qids_.as<int>()[t * 2051 + c] = c;
+        qdirty_ = false;
+    }
+    if (any_sel) qdirty_ = true;
+    win_head_ = true;
+    auto hit = bcache_.find(key);
+    Cached* cw = nullptr;
+    if (hit != bcache_.end()) {
+        cw = &hit->second;
+        for (size_t q = 0; q < cw->qsa.size(); ++q) {
+            const auto [i, kind] = cw->qsa[q];
+            const Grp& g = gs[(size_t) cw->qsa_grp[q]];
+            mtl::Dispatch& d = cw->ds[(size_t) i];
+            QsaArgs a{(uint32_t) g.pos0, 0, (uint32_t) g.s->cap, (uint32_t) (kind == 1 ? MAXT : g.n), eps_,
+                      kind == 1 ? (uint32_t) g.row0 : 0u};
+            mtl::Arg* qa = nullptr;
+            for (auto& x : d.args)
+                if (!x.bytes.empty()) qa = &x;
+            std::memcpy(qa->bytes.data(), &a, sizeof a);
+            if (kind == 2) d.grid[0] = (uint32_t) (((g.pos0 + g.n) / 4 + 1 + 7) / 8);
+        }
+    } else {
+        if (stream_ && !st_->ready() && !stream_arena(err)) return false;
+        cw = &bcache_[key];
+        rec_ = &cw->qsa;
+        recg_ = &cw->qsa_grp;
+        cuts_ = stream_ ? &cw->cuts : nullptr;
+        cur_inj_ = 0;
+        encode(cw->ds, S, true, gs, 0);
+        rec_ = nullptr;
+        recg_ = nullptr;
+        cuts_ = nullptr;
+    }
+    seg_T_ = S;
+    const double r0 = now_ms();
+    last_gpu_ms_ = 1000.0 * run_ds(*cw);
+    tp_rg_ = now_ms() - r0;
+    last_n_disp_ = (int) cw->ds.size();
+    ++win_n_[S];
+    win_ms_[S] += now_ms() - t0;
+    win_gpu_[S] += last_gpu_ms_;
+    for (const Grp& g : gs) g.s->hp = 1 - g.s->hp;   // (each group's one row committed in its step)
+    for (int t = 0; t < S; ++t) {
+        out[t] = tokout_.as<int32_t>()[t];
+        last_tokens_[t] = tokens[t];
+    }
+    last_T_ = 0;   // (no solo commit follows a batch window)
+    last_groups_ = gs;
+    return true;
+}
+
+bool Window::commit_rows(std::string& err) {
+    if (last_groups_.empty()) { err = "metal window: commit_rows without a batch window"; return false; }
+    using namespace strata::kernels;
+    for (const Grp& g : last_groups_) {
+        strata::core::SessionState& ss = *g.s->ss;
+        for (int t = g.row0; t < g.row0 + g.n; ++t) {
+            if (ple_on_) {
+                const float* norm = normW_.as<float>() + (size_t) t * NG_HC_DIM;
+                for (int c = 0; c < NG_HC_DIM; ++c) {
+                    float* col = g.s->pleHist.as<float>() + (size_t) c * NG_HIST;
+                    for (int r = 0; r + 1 < NG_HIST; ++r) col[r] = col[r + 1];
+                    col[NG_HIST - 1] = norm[c];
+                }
+            }
+            ss.ple_prev[0] = ss.ple_prev[1];
+            ss.ple_prev[1] = last_tokens_[t];
+        }
+    }
+    last_groups_.clear();
+    return true;
+}
+
 bool Window::commit(int n_keep, std::string& err) {
     if (n_keep < 1 || n_keep > last_T_) { err = "metal window: commit count out of range"; return false; }
     using namespace strata::kernels;
@@ -3040,6 +3214,7 @@ void Window::kv_resize(int64_t cap) {
         if (pb_.C > 0) re(pb_.scores, 4 * (size_t) pb_.C * SB, 0);
         if (pg_) re(pg_->scores, 4 * (size_t) pg_->MT * SB, 0);
         shared_cap_ = want;
+        bcache_.clear();   // (a batch window binds its groups' score rows at offsets of the old stride)
     }
     std::fprintf(stderr, "strata metal: the K/V%s %s to %lld cells (%.2f GB with the tables) in %.0f ms\n",
                  slots_.size() > 1 ? (main ? " (slot 0)" : " (a batch slot)") : "", cap > old ? "grew" : "gave back its cells past",
@@ -3275,6 +3450,15 @@ bool window_commit(void* w, int n_keep, std::string& err) {
     return ok;
 }
 bool window_copy_logits(void* w, int t, float* host) { return ((Window*) w)->copy_logits(t, host); }
+// --batch (Verifier::init_slots / run_slot_rows / commit_slot_prefixes on Metal): a slot per batch session
+bool window_init_slots(void* w, const std::vector<strata::core::SessionState*>& ss, std::string& err) {
+    return ((Window*) w)->add_slots(ss, err);
+}
+bool window_run_rows(void* w, const int* slot, int S, const int32_t* tokens, const int64_t* pos, int32_t* out,
+                     std::string& err) {
+    return ((Window*) w)->run_rows(slot, S, tokens, pos, out, err);
+}
+bool window_commit_rows(void* w, std::string& err) { return ((Window*) w)->commit_rows(err); }
 
 // the MTP hook (src/core/mtp.cpp under SAGUARO_GPU_METAL): the drafter lives beside the decode window it reads
 namespace {
