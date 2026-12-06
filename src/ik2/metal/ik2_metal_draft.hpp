@@ -84,8 +84,9 @@ public:
             l.wo = mat(b + "attn_output.weight"), l.wkc = mat(b + "attn_k_ctx.weight"), l.wvc = mat(b + "attn_v_ctx.weight");
             l.wg = mat(b + "ffn_gate.weight"), l.wu = mat(b + "ffn_up.weight"), l.wd = mat(b + "ffn_down.weight");
             if (!err.empty()) return false;
-            l.cap = l.local ? std::min(ctx, 2048) : cap_;
-            l.kc = ops.alloc((size_t) l.cap * KD * 2), l.vc = ops.alloc((size_t) l.cap * KD * 2);
+            l.cap = l.local ? std::min(ctx, 2048) : std::min(cap_, kKvFirst);   // (a global layer grows in steps to cap_)
+            l.kc = l.local ? ops.alloc((size_t) l.cap * KD * 2) : ops.alloc_lazy((size_t) l.cap * KD * 2);
+            l.vc = l.local ? ops.alloc((size_t) l.cap * KD * 2) : ops.alloc_lazy((size_t) l.cap * KD * 2);
             bytes_ += (size_t) l.cap * KD * 4;
         }
         norm_ = vec("output_norm.weight", C), mk_dflare_ = vec("dspark_norm.weight", C);
@@ -161,8 +162,16 @@ public:
     void write_context(const Buf& taps, size_t tap_stride, int r0, int m, int pos0) {
         Ops& ops = *ops_;
         const int KD = KV_ * 128;
+        bool synced = false;
         for (size_t li = 0; li < L_.size(); ++li) {
             Layer& l = L_[li];
+            if (!l.local && pos0 + m > l.cap && l.cap < cap_) {   // a global layer's K/V grown, its written rows carried over
+                if (!synced) ops.sync(), synced = true;
+                const int cap = std::min(cap_, (pos0 + m + kKvStep - 1) / kKvStep * kKvStep);
+                kv_regrow(ops, l.kc, (size_t) cap * KD * 2, (size_t) std::min(pos0, l.cap) * KD * 2);
+                kv_regrow(ops, l.vc, (size_t) cap * KD * 2, (size_t) std::min(pos0, l.cap) * KD * 2);
+                l.cap = cap;
+            }
             for (int a = 0; a < m;) {
                 const int n = std::min(kMix, m - a);
                 ops.mix_rms(Buf::sub(taps, (size_t) (r0 + a) * C_ * 4), 4, tap_stride, n, C_,

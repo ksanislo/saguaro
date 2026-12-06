@@ -142,6 +142,8 @@ struct MoeArgs {
 struct Ops {
     virtual ~Ops() = default;
     virtual Buf alloc(size_t bytes) = 0;                 // zeroed
+    virtual Buf alloc_lazy(size_t bytes) { return alloc(bytes); }   // zeroed; Metal backs its pages as they are written
+    virtual void free_lazy(const Buf&) {}                // an alloc_lazy buffer given back (a K/V that grew past it)
     virtual void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) = 0;
     virtual void rms(const Buf& x, const Buf& w, int rows, int D, float eps, const Buf& y) = 0;
     virtual void mv_blocks(int ty, const Buf& W, int N, int K, const Buf& x, const Buf& y, int T) = 0;
@@ -398,6 +400,7 @@ struct VisitSt {
     Buf rec[4][4];            // (drafting) the last 4 recorded forwards: the four convs' histories before, then the inputs
 };
 
+constexpr int kKvFirst = 32768, kKvStep = 65536;   // the no-window K/V's first capacity and growth step (cells), as Qwen4's
 constexpr int kWin = 8;     // the widest verify window (the anchor and 7 drafts)
 constexpr int kRecSets = 4; // recorded forwards kept: trim_to() goes back into any of them
 
@@ -464,6 +467,7 @@ private:
     Ik2Config c_;
     Ops* ops_ = nullptr;
     int ctx_ = 0, chunk_ = 1, pos_ = 0, last_T_ = 1;
+    void kv_fit(int cells);
     const uint8_t *embd_ = nullptr, *outw_ = nullptr;
     int tyembd_ = 0, tyoutw_ = 0;
     std::vector<LayerW> L_;
@@ -702,9 +706,10 @@ inline bool Engine::load(gguf::File& f, const Ik2Config& c, int ctx, Ops& ops, s
         else Vi.l = v - (c.n_pass - 1) * n_core;
         const bool sl = c.sliding[(size_t) Vi.l] != 0;
         // (a chunk - or a verify window - writes its keys before its queries read)
-        Vi.cap = sl ? std::min(ctx, c.window + std::max(chunk_, kWin)) : ctx;
-        Vi.kc = ops.alloc((size_t) Vi.cap * KD * 2);
-        Vi.vc = ops.alloc((size_t) Vi.cap * KD * 2);
+        Vi.cap = sl ? std::min(ctx, c.window + std::max(chunk_, kWin)) : std::min(ctx, kKvFirst);
+        // (the no-window visits' caches: lazily backed, grown in steps by kv_fit as the conversation reaches them)
+        Vi.kc = sl ? ops.alloc((size_t) Vi.cap * KD * 2) : ops.alloc_lazy((size_t) Vi.cap * KD * 2);
+        Vi.vc = sl ? ops.alloc((size_t) Vi.cap * KD * 2) : ops.alloc_lazy((size_t) Vi.cap * KD * 2);
         Vi.h_k = ops.alloc(3 * KD * 4);
         Vi.h_v = ops.alloc(3 * KD * 4);
         Vi.h_attn = ops.alloc(3 * C * 4);
@@ -826,8 +831,33 @@ inline bool Engine::trim_to(int p) {
     return false;
 }
 
+// a lazily backed K/V buffer regrown to `bytes`, its first `keep` bytes carried over
+inline void kv_regrow(Ops& ops, Buf& b, size_t bytes, size_t keep) {
+    Buf n = ops.alloc_lazy(bytes);
+    std::memcpy(n.p, b.p, std::min(keep, b.bytes));
+    ops.free_lazy(b);
+    b = n;
+}
+
+// the no-window visits' K/V grown (in kKvStep cells) to hold `cells` positions; the written ones carried over
+inline void Engine::kv_fit(int cells) {
+    const size_t KD = (size_t) KD_;
+    bool synced = false;
+    for (int v = 0; v < c_.n_visit; ++v) {
+        VisitSt& Vi = V_[(size_t) v];
+        if (c_.sliding[(size_t) Vi.l] || cells <= Vi.cap || Vi.cap >= ctx_) continue;
+        if (!synced) ops_->sync(), synced = true;   // (every queued write into the old buffers has landed)
+        const int cap = std::min(ctx_, (cells + kKvStep - 1) / kKvStep * kKvStep);
+        kv_regrow(*ops_, Vi.kc, (size_t) cap * KD * 2, (size_t) pos_ * KD * 2);
+        kv_regrow(*ops_, Vi.vc, (size_t) cap * KD * 2, (size_t) pos_ * KD * 2);
+        Vi.cap = cap;
+    }
+    if (synced) std::fprintf(stderr, "ik2-metal: the K/V grew to %d cells\n", std::min(ctx_, (cells + kKvStep - 1) / kKvStep * kKvStep));
+}
+
 inline void Engine::forward(const int* ids, int T, bool rec) {
     Ops& ops = *ops_;
+    kv_fit(pos_ + T);
     rec = rec && draft_ && T <= kWin;
     fh_rows_ = 0;
     int rs = 0;

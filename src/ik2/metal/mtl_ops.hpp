@@ -89,6 +89,23 @@ public:
         return r;
     }
 
+    Buf alloc_lazy(size_t bytes) override {
+        auto b = std::make_unique<mtl::Buffer>(ctx_.alloc_lazy(bytes ? bytes : 16));
+        Buf r;
+        r.p = b->as<uint8_t>();
+        r.bytes = bytes;
+        r.dev = b->handle;
+        add(r.p, bytes ? bytes : 16, std::move(b));
+        return r;
+    }
+
+    void free_lazy(const Buf& b) override {
+        auto it = reg_.find((uintptr_t) b.p);
+        if (it == reg_.end()) die("free_lazy: a buffer that was not registered");
+        ctx_.free_lazy(*it->second.buf);
+        reg_.erase(it);
+    }
+
     void emb_rows(int ty, const Buf& embd, const int* ids, int T, int K, const Buf& y) override {
         for (int t0 = 0; t0 < T; t0 += 1000) {   // (the ids ride inline: at most 4 KB a dispatch)
             const int n = std::min(1000, T - t0);
