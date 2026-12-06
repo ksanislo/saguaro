@@ -546,6 +546,15 @@ class ExpertParallel(unittest.TestCase):
         self.assertIsNone(maya.ds4_ep_pairs(pc, True, False, env))
         self.assertEqual(maya.ds4_ep_pairs(pc, True, False, {}), "0:1")
 
+    def test_a_hand_edited_config_env_value(self):
+        """A hand-edited config carrying a JSON int: the server str()s the config's env into the engine's, so the
+        rule reads it the same - 0 for the three the engine reads 0 as off does not refuse (EP written), and the
+        helper's 0 is still a GPU index (no EP)."""
+        for k in ("SAGUARO_DS4_TP_GGUF_UNEVEN", "SAGUARO_DS4_RECENT", "SAGUARO_DS4_LAND"):
+            self.assertEqual(self.ep(self.write(old={"args": [], "env": {k: 0}})), "1", k)
+        self.assertIsNone(self.ep(self.write(old={"args": [], "env": {"SAGUARO_DS4_HELPER": 0}})))
+        self.assertIsNone(self.ep(self.write(old={"args": [], "env": {"SAGUARO_DS4_RECENT": 32}})))
+
     def test_setup_again_re_pairs_the_cards_chosen_now(self):
         """A setup again writes the pairs of the cards it chooses now: the config before's 0:1,2:3 (four cards)
         becomes 0:1 on two - the old pairs would not fit - and an EP=0 the config before carried by hand is the

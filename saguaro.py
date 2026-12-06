@@ -8590,8 +8590,9 @@ def ds4_ep_pairs(pc: dict, gguf: bool, hip: bool, env: dict) -> str | None:
         return None
     for k in DS4_EP_REFUSALS:                      # (the engine refuses EP beside these; a config carrying one
         off = (None, "") if k == "SAGUARO_DS4_HELPER" else (None, "", "0")   # (the helper's "0" is a GPU index -
-        if env.get(k) not in off:                  #  a helper at index 0 - not off: ep_reserve refuses EP beside
-            return None                            #  any configured helper, helper_id >= 0)
+        v = env.get(k)                             #  a helper at index 0 - not off: ep_reserve refuses EP beside
+        if v is not None and str(v) not in off:    #  any configured helper, helper_id >= 0.  The server str()s the
+            return None                            #  config's env into the engine's, so the rule reads it the same)
     return ",".join(f"{i}:{i + 1}" for i in range(0, len(gpus) - 1, 2))
 
 
