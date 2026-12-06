@@ -5550,9 +5550,12 @@ struct Model::Impl {
         // from.  Where none can, and the run only took the default, the caches stand as they always did: plain buffers
         // of the whole context (a conversation that outgrew a pool nothing could grow would have nowhere to go)
         if (el != nullptr) {
+            // (bl20 step 4: a tensor-parallel group's tail is a granule source too once its members give as one -
+            //  el_group_take_refusal's shape checks; the take room el_fill settles later, as on one GPU)
             bool can_take = false;
             for (size_t di = 0; di < chunks.size(); ++di)
-                if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->tp_lend && !chunks[di]->x3_lend)
+                if (chunks[di] != nullptr && chunks[di]->borrow && !chunks[di]->x3_lend &&
+                    (!chunks[di]->tp_lend || el_group_take_refusal(di, false).empty()))
                     can_take = true;
             if (!can_take && el_env() < 0) {
                 std::fprintf(stderr, "saguaro ds4: elastic KV: no card's expert tail can give the pool granules (no "
@@ -11039,7 +11042,7 @@ struct Model::Impl {
     // lender of the group, none an EXL3 one, the group's layers GGUF MXFP4 with no mixed class, and the members
     // splitting evenly - their tails laying out identically, so one granule index given on each covers the same
     // experts everywhere (ds4_elastic_group.hpp)
-    std::string el_group_take_refusal(size_t di) const {
+    std::string el_group_take_refusal(size_t di, bool require_room = true) const {
         if (el == nullptr) return "no take room asked";
         int gi = -1;
         for (size_t g = 0; g < groups.size(); ++g)
@@ -11052,7 +11055,7 @@ struct Model::Impl {
             if ((size_t) m >= chunks.size() || chunks[(size_t) m] == nullptr || !chunks[(size_t) m]->tp_lend)
                 return "a member does not lend the prompt path";
             if (chunks[(size_t) m]->x3_lend) return "an EXL3 lender";
-            if (el_rmax.size() <= (size_t) m || el_rmax[(size_t) m] == 0) return "no take room asked";
+            if (require_room && (el_rmax.size() <= (size_t) m || el_rmax[(size_t) m] == 0)) return "no take room asked";
         }
         if (recent_n > 0) return "DS4_RECENT's slots";
         if (copy_swap) return "DS4_COPY_SWAP";
