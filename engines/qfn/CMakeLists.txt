@@ -395,6 +395,13 @@ if(SAGUARO_BUILD_TESTS)
   target_include_directories(tuning_header_arch_family_test PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src/prefill")
   add_test(NAME tuning_header_arch_family_test COMMAND tuning_header_arch_family_test)
 
+  # SAGUARO_GEMM_AUTOTUNE: the first-start autotune's table - the fingerprint gate, the atomic save, the
+  # write-once merge, the nearest-bucket lookup, the variant tokens, the sweep's shape list (synthetic files:
+  # no model, no GPU)
+  add_executable(gemm_autotune_test tests/prefill/gemm_autotune_test.cpp)
+  target_include_directories(gemm_autotune_test PRIVATE include)
+  add_test(NAME gemm_autotune_test COMMAND gemm_autotune_test)
+
   # the auto layer split's minimum stage size (#1616): header-only rule, no GPU
   add_executable(split_rules_test tests/program/split_rules_test.cpp)
   target_include_directories(split_rules_test PRIVATE include)
