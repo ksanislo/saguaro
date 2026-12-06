@@ -72,7 +72,8 @@ HOSTS = {
     "mortar": {"desc": "RX 9070 XT (HIP)",
                "note": "mortar RX 9070 XT (HIP)", "said": "mortar"},
     "paul": {"desc": "Tesla P40 (sm_61, CUDA 12 - the toolkit that broke 1.2.14's build)",
-             "note": "Paul's Tesla P40 (CUDA 12)", "said": "Paul's box"},
+             "note": "Paul's Tesla P40 (CUDA 12)", "said": "Paul's box",
+             "run_as": "llm"},   # (the installs there belong to the service user: the steps run as it)
     "mac": {"desc": "Apple Silicon (Metal)",
             "note": "Mac M2 Max (Metal)", "said": "the Mac"},
 }
@@ -404,10 +405,17 @@ def release_plan(ref: str, latest: dict) -> tuple:
 
 
 # ------------------------------------------------------------------------------------------------ the run
+def remote_shell(host: str) -> list:
+    """The host's shell for a step: `bash -s`, or as the host's run_as user (`sudo -n -u USER -H bash -s`) where the
+    installs belong to a service user (Paul's box: llm - as the login user the build's configure is refused)."""
+    user = HOSTS.get(host, {}).get("run_as")
+    return ["sudo", "-n", "-u", user, "-H", "bash", "-s"] if user else ["bash", "-s"]
+
+
 def ssh_run(host: str, script: str) -> tuple:
-    """One step over ssh: the script on stdin, `bash -s` on the host.  The only function that touches ssh - the
-    tests never call it.  Returns (exit code, output); ssh's own errors come back as 255."""
-    p = subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, "bash", "-s"],
+    """One step over ssh: the script on stdin, the host's shell (remote_shell).  The only function that touches ssh -
+    the tests never call it.  Returns (exit code, output); ssh's own errors come back as 255."""
+    p = subprocess.run(["ssh", "-o", "ConnectTimeout=10", host, *remote_shell(host)],
                        input=script, text=True, capture_output=True)
     return p.returncode, (p.stdout or "") + (p.stderr or "")
 
@@ -516,7 +524,7 @@ def main(argv=None) -> int:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
         print(f"beta install: {a.beta} - production and its ports are never touched")
         for name, script in steps:
-            print(f"\n--- {name} ---   (ssh {a.host} bash -s)")
+            print(f"\n--- {name} ---   (ssh {a.host} {' '.join(remote_shell(a.host))})")
             print(script.rstrip("\n"))
         return 0
     return run_host(a.host, a.ref, a, path)

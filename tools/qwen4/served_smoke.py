@@ -121,10 +121,7 @@ def check_parallel(port: int):
     return ok, f"{out[0]!r} | {out[1]!r} in {time.time() - t0:.1f} s"
 
 
-def check_drafting(port: int, logs: list):
-    r = chat(port, ask("List the first ten prime numbers, separated by commas, and nothing else."), max_tokens=256,
-             **THINK_OFF)
-    text = r["choices"][0]["message"].get("content") or ""
+def _draft_counts(logs: list) -> list:
     import re
     acc = []
     for f in logs:
@@ -132,6 +129,20 @@ def check_drafting(port: int, logs: list):
             acc += re.findall(r"drafts accepted (\d+) of (\d+)", pathlib.Path(f).read_text(errors="replace"))
         except OSError:
             pass
+    return acc
+
+
+def check_drafting(port: int, logs: list):
+    before = len(_draft_counts(logs))
+    r = chat(port, ask("List the first ten prime numbers, separated by commas, and nothing else."), max_tokens=256,
+             **THINK_OFF)
+    text = r["choices"][0]["message"].get("content") or ""
+    # (the request's own line: the server writes it just after the answer - waited for, not an earlier request's)
+    acc, t_end = _draft_counts(logs), time.time() + 10
+    while len(acc) <= before and time.time() < t_end:
+        time.sleep(0.2)
+        acc = _draft_counts(logs)
+    acc = acc[before:]
     a, o = (int(acc[-1][0]), int(acc[-1][1])) if acc else (0, 0)
     ok = "2, 3, 5, 7, 11, 13, 17, 19, 23, 29" in text.replace("\n", " ") and o > 0
     return ok, f"{text[:80]!r}; drafts accepted {a} of {o} ({100.0 * a / o if o else 0:.0f}%)"

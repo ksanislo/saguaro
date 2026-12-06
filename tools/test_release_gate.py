@@ -471,5 +471,15 @@ class MainModes(unittest.TestCase):
             self.assertIn("no gate runs recorded yet", out)
 
 
+
+
+class RunAs(unittest.TestCase):
+    def test_paul_runs_as_the_service_user(self):
+        self.assertEqual(RG.remote_shell("paul"), ["sudo", "-n", "-u", "llm", "-H", "bash", "-s"])
+
+    def test_the_others_run_as_the_login(self):
+        for h in ("mangonel", "mortar", "mac"):
+            self.assertEqual(RG.remote_shell(h), ["bash", "-s"])
+
 if __name__ == "__main__":
     unittest.main()
