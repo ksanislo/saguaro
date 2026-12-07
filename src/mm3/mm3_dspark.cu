@@ -11,6 +11,7 @@
 #include <cstring>
 
 #include "mm3_kernels.cuh"
+#include "mm3_os.hpp"   // (seek_cur: a 64-bit skip on every OS)
 
 namespace mm3 {
 namespace x3 = maya::mm3::exl3;
@@ -631,7 +632,7 @@ struct Draft::Impl {
                     }
                     at += rr.rows[r] * rb;
                 }
-                if (m_skip && fseeko(f, (off_t) (m_skip * rb), SEEK_CUR) != 0) {
+                if (m_skip && mm3::os::seek_cur(f, (uint64_t) (m_skip * rb)) != 0) {
                     err = "dspark: the section's rows not skipped";
                     return false;
                 }

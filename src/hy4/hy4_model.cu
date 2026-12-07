@@ -953,6 +953,10 @@ struct Model::Impl {
             slice % 4096 != 0)
             return nullptr;
         const size_t bytes = slice * nodes.size();
+#if defined(_WIN32)   // (no per-node pages there - one socket assumed, as the NUMA binds: the caller's cudaHostAlloc)
+        (void) bytes;
+        return nullptr;
+#else
         void* p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) return nullptr;
         for (size_t j = 0; j < nodes.size(); ++j) {
@@ -967,6 +971,7 @@ struct Model::Impl {
         }
         tp_reg.emplace_back(p, bytes);
         return p;
+#endif
     }
     unsigned *tp_fout = nullptr, *tp_fin = nullptr, *tp_fx = nullptr;
     // the output head over the members and the head's GPU (the plan's choice: head_tp): member j the vocabulary's rows
@@ -1494,9 +1499,13 @@ struct Model::Impl {
                         (void*) tp_ixw, (void*) tp_ixf})
             if (p && std::none_of(tp_reg.begin(), tp_reg.end(), [p](const auto& r) { return r.first == p; }))
                 cudaFreeHost(p);
-        for (const auto& [p, b] : tp_reg) {
+        for (const auto& [p, b] : tp_reg) {   // (empty on Windows: host_split makes none there)
             cudaHostUnregister(p);
+#if !defined(_WIN32)
             munmap(p, b);
+#else
+            (void) b;
+#endif
         }
     }
 
