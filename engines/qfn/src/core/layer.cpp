@@ -12,6 +12,7 @@
 #include "strata/core/vmm_grow.hpp"
 #include "strata/core/pin_budget.hpp"
 #include "strata/platform/numa.hpp"
+#include "strata/platform/address_range.hpp"   // the elastic host copies' reserve / commit / give-back (Windows too)
 #include "strata/core/native_dense.hpp"
 #include "strata/core/native_head.hpp"
 #include "strata/kernels/bf16_bits.hpp"
@@ -684,7 +685,14 @@ uint8_t* kv_host_alloc(uint64_t bytes) {
 //    share one pointer across separate registrations - so each array is ONE registered prefix and every grow/trim
 //    re-registers it whole and rewrites the state's host pointers (the chunked pinned allocations step 3 asks for:
 //    the arrays are the chunks, no copy is ever mid-prefix).  Growth works in this mode too.
-#ifndef _WIN32
+// (the VRAM-follow state is not host memory: on every OS)
+bool g_vram_main = false;   // qsa_set_vram_elastic_main: their VRAM pools and pooled keys in slot pools too
+// P124e (round 4, manager card test): qsa_set_vram_elastic - the VRAM half of the host-elastic rule (see the header).
+// Scoped exactly like g_host_main / g_host_slot: on around the conversation holders' states at load, off again after,
+// so a state built anywhere else (the CLI path, every pinned-whole fallback) is carved as today, byte for byte.
+bool g_vram_follow = false;
+std::atomic<bool> g_dev_failed{false};    // P124e: the last qsa_follow_grow ran out of VRAM (qsa_dev_pin_failed)
+std::atomic<bool> g_follow_live{true};    // P124e: off once the load decided to back the context state whole
 struct HostPool {
     uint8_t* base = nullptr;
     uint64_t total = 0;
@@ -713,31 +721,24 @@ bool g_host_main = false;   // qsa_set_host_elastic_main: the solo sessions' str
 bool g_host_slot = false;   // qsa_set_host_elastic_slots: the --serve --batch slot states' host copies too
                             // (P124e manager card test: the slots and their drafters must pin the small start at
                             // load and grow with their conversations, whatever the VRAM ring does)
-bool g_vram_main = false;   // qsa_set_vram_elastic_main: their VRAM pools and pooled keys in slot pools too
-// P124e (round 4, manager card test): qsa_set_vram_elastic - the VRAM half of the host-elastic rule (see the header).
-// Scoped exactly like g_host_main / g_host_slot: on around the conversation holders' states at load, off again after,
-// so a state built anywhere else (the CLI path, every pinned-whole fallback) is carved as today, byte for byte.
-bool g_vram_follow = false;
 bool g_host_prefix = false;   // host_elastic_on's decision: prefix mode instead of pieces (see above)
 std::atomic<bool> g_host_failed{false};   // qsa_host_pin_failed: the last qsa_host_grow ran out of RAM
-std::atomic<bool> g_dev_failed{false};    // P124e: the last qsa_follow_grow ran out of VRAM (qsa_dev_pin_failed)
-std::atomic<bool> g_follow_live{true};    // P124e: off once the load decided to back the context state whole
 // Does registering one step's piece answer cudaHostGetDevicePointer with the piece's own address?  That is what the
 // kernels' one-pointer-per-array arithmetic needs; the attribute is a promise, this is the proof (HIP: unsupported
 // attribute, flat VA nonetheless, P124e on mortar's RX 9070 XT).
 bool probe_registered_page_address() {
-    void* m = mmap(nullptr, (size_t) (2 * kHostPiece), PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) { (void) cudaGetLastError(); return false; }
+    void* m = strata::platform::reserve_range(2 * kHostPiece);
+    if (m == nullptr) { (void) cudaGetLastError(); return false; }
     uint8_t* a = (uint8_t*) (((uintptr_t) m + kHostPiece - 1) / kHostPiece * kHostPiece);
     bool ok = false;
-    if (cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
+    if (strata::platform::commit_range(a, kHostPiece) &&
+        cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped) == cudaSuccess) {
         void* d = nullptr;
         ok = cudaHostGetDevicePointer(&d, a, 0) == cudaSuccess && d == (void*) a;
         (void) cudaHostUnregister(a);
     }
     (void) cudaGetLastError();
-    munmap(m, (size_t) (2 * kHostPiece));
+    strata::platform::release_range(m, 2 * kHostPiece);
     return ok;
 }
 bool host_elastic_on() {
@@ -824,10 +825,9 @@ int32_t host_pool_make(const std::vector<uint64_t>& per, int64_t pages, int64_t 
         pool->d.push_back(nullptr);
         pool->total += ((uint64_t) pages * b + kHostPiece - 1) / kHostPiece * kHostPiece;
     }
-    // (an extra piece to align the base: mmap gives page alignment only)
-    void* m = mmap(nullptr, (size_t) (pool->total + kHostPiece), PROT_READ | PROT_WRITE,
-                   MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
-    if (m == MAP_FAILED) return -1;
+    // (an extra piece to align the base: mmap gives page alignment only, VirtualAlloc 64 KiB)
+    void* m = strata::platform::reserve_range(pool->total + kHostPiece);
+    if (m == nullptr) return -1;
     pool->base = (uint8_t*) (((uintptr_t) m + kHostPiece - 1) / kHostPiece * kHostPiece);
     if (const int node = strata::core::numa_place_current_node(); node >= 0)   // SAGUARO_NUMA_PLACE: the stage's node
         (void) strata::platform::numa_bind(pool->base, (size_t) pool->total, node, strata::platform::numa_place_mode() == 2);
@@ -878,7 +878,7 @@ void host_unpin_locked(HostPool& p, int64_t pages) {
             va_log("unpin", p.dev, (uint64_t) (uintptr_t) a, kHostPiece, "kv host piece");   // (SAGUARO_DEBUG_VA)
             host_ring_record(p, strata::core::host_ring::kUnpin, (uint64_t) (uintptr_t) a, kHostPiece, 0,
                              "kv host piece");   // (P125z2 ring: silent, no I/O)
-            (void) madvise(a, (size_t) kHostPiece, MADV_DONTNEED);
+            strata::platform::discard_range(a, kHostPiece);
             g_kv_host_bytes -= kHostPiece;
         }
     }
@@ -957,7 +957,7 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                                     // the unregister and BEFORE any re-registration covers it again
             const uint64_t lo = kv_host_prefix_bytes(pages, p.per[i], 4096);
             const uint64_t hi = kv_host_prefix_bytes(old_backed, p.per[i], 4096);
-            if (hi > lo) (void) madvise(p.base + p.off[i] + lo, (size_t) (hi - lo), MADV_DONTNEED);
+            if (hi > lo) strata::platform::discard_range(p.base + p.off[i] + lo, hi - lo);
         }
     }
     if (pages <= 0) {   // nothing registered: say so in `backed` too, or a later grow to the old size would
@@ -975,7 +975,24 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         uint8_t* at = p.base + p.off[i];
         const uint64_t bytes = kv_host_prefix_bytes(pages, p.per[i], 4096);
         void* d = nullptr;
-        const cudaError_t e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        cudaError_t e;
+        if (!strata::platform::commit_range(at, bytes)) {
+            e = cudaErrorMemoryAllocation;   // (Windows: commit first)
+        } else {
+            e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(_WIN32)
+            // (nit: a committed range whose registration was refused keeps its commit charge until it is decommitted -
+            // give it back here or the pressure monitor reads RAM the run no longer uses; Linux commits nothing.
+            // Only THIS attempt's own new tail: the head [at, at + kv_host_prefix_bytes(old_backed, ...)) was
+            // committed before this call and holds the conversation's live K/V - the walk-down below re-registers
+            // it and its data must survive; a trim commits no new charge, and old_backed == 0 (the first pin)
+            // degenerates to the whole fresh range, which is right)
+            if (e != cudaSuccess) {
+                const uint64_t head = kv_host_prefix_bytes(old_backed, p.per[i], 4096);
+                if (bytes > head) strata::platform::discard_range(at + head, bytes - head);
+            }
+#endif
+        }
         const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
         if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
             nd[i] = (uint8_t*) d;
@@ -1034,7 +1051,15 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                 uint8_t* at = p.base + p.off[i];
                 void* d = nullptr;
                 const uint64_t bytes = kv_host_prefix_bytes(pg, p.per[i], 4096);
-                const cudaError_t e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                cudaError_t e;
+                if (!strata::platform::commit_range(at, bytes)) {
+                    e = cudaErrorMemoryAllocation;
+                } else {
+                    e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                    // (no Windows give-back here, unlike the grow loop above: pg is always at or below the call's
+                    // start size, so this commit_range adds no new charge - the range is the old prefix's, already
+                    // committed and holding the conversation's live K/V, which a discard would decommit)
+                }
                 const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
                 if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
                     rd[i] = (uint8_t*) d;
@@ -1103,7 +1128,6 @@ int64_t pieces_backed_cells(const HostPool& p) {
         pg = std::min(pg, p.per[i] > 0 ? (int64_t) ((uint64_t) p.pinned[i] * kHostPiece / p.per[i]) : (int64_t) 0);
     return pg * p.page_size;
 }
-#endif
 // P124e: Linux lets a pin succeed while ANY RAM is left, so the reactive relief below (on a refused pin) came too
 // late: a 546K conversation pinned +8 GiB, the 68 GiB expert tier kept all of it and the box swapped.  Before a grow
 // pins `bytes`, the RAM it leaves must stay above SAGUARO_HOST_GROW_RESERVE_MIB (default 10240: the 2560 MiB guard
@@ -1147,7 +1171,6 @@ bool qsa_host_write_covers(const QsaState& st, int64_t end_cell) {
     return false;
 }
 bool qsa_host_grow(const QsaState& st, int64_t cells) {
-#ifndef _WIN32
     if (st.host_elastic < 0) return true;
     std::lock_guard<std::mutex> lk(g_host_mu);
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
@@ -1221,8 +1244,15 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                 uint8_t* a = p.base + p.off[i] + (uint64_t) p.pinned[i] * kHostPiece;
                 void* d = nullptr;
                 const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + kHostPiece > host_cap();
-                const cudaError_t e = capped ? cudaErrorMemoryAllocation
-                                             : cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                cudaError_t e;
+                if (capped || !strata::platform::commit_range(a, kHostPiece)) {
+                    e = cudaErrorMemoryAllocation;
+                } else {
+                    e = cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(_WIN32)
+                    if (e != cudaSuccess) strata::platform::discard_range(a, kHostPiece);   // (nit: the refused piece's commit charge back - the give-back below only walks pinned pieces)
+#endif
+                }
                 const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, a, 0) : e;
                 if (e != cudaSuccess || e2 != cudaSuccess || d != (void*) a) {
                     why = e != cudaSuccess ? e : (e2 != cudaSuccess ? e2 : cudaErrorUnknown);   // (d != a: no alias)
@@ -1272,7 +1302,7 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                 uint8_t* q = p.base + p.off[j] + (uint64_t) (p.pinned[j] - 1) * kHostPiece;
                 (void) cudaHostUnregister(q);
                 va_log("unpin", p.dev, (uint64_t) (uintptr_t) q, kHostPiece, "kv host piece (give-back)");   // (SAGUARO_DEBUG_VA)
-                (void) madvise(q, (size_t) kHostPiece, MADV_DONTNEED);
+                strata::platform::discard_range(q, kHostPiece);
                 g_kv_host_bytes -= kHostPiece;
             }
         (void) cudaGetLastError();
@@ -1285,13 +1315,8 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                              "for K/V in all)\n", err.c_str(), (double) g_kv_host_bytes.load() / 1073741824.0);
         return false;
     }
-#else
-    (void) st; (void) cells;
-    return true;
-#endif
 }
 uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
-#ifndef _WIN32
     if (st.host_elastic < 0) return 0;
     std::lock_guard<std::mutex> lk(g_host_mu);
     HostPool& p = *g_host_pools[(size_t) st.host_elastic];
@@ -1337,13 +1362,8 @@ uint64_t qsa_host_trim(const QsaState& st, int64_t cells) {
     p.gate.backed.store(pieces_backed_cells(p), std::memory_order_release);
     strata::core::host_gate_unlock(p.gate, /*bump=*/true);
     return before - g_kv_host_bytes.load();
-#else
-    (void) st; (void) cells;
-    return 0;
-#endif
 }
 uint64_t qsa_host_backed_bytes(const QsaState& st) {
-#ifndef _WIN32
     if (st.host_elastic < 0) return 0;
     std::lock_guard<std::mutex> lk(g_host_mu);
     const HostPool& p = *g_host_pools[(size_t) st.host_elastic];
@@ -1351,20 +1371,11 @@ uint64_t qsa_host_backed_bytes(const QsaState& st) {
     uint64_t n = 0;
     for (const int64_t k : p.pinned) n += (uint64_t) k * kHostPiece;
     return n;
-#else
-    (void) st;
-    return 0;
-#endif
 }
 bool qsa_host_elastic_prefix() {
-#ifndef _WIN32
     return host_prefix_mode();   // (makes the mode decision on first use, as every other elastic entry does)
-#else
-    return false;   // (elastic host copies are not made on Windows: its states pin whole)
-#endif
 }
 int64_t qsa_host_backed_cells(const QsaState& st) {
-#ifndef _WIN32
     if (st.host_elastic < 0) return -1;   // pinned whole: there is no "backed so far"
     std::lock_guard<std::mutex> lk(g_host_mu);
     const HostPool& p = *g_host_pools[(size_t) st.host_elastic];
@@ -1375,17 +1386,9 @@ int64_t qsa_host_backed_cells(const QsaState& st) {
         for (size_t i = 0; i < p.per.size(); ++i)
             pages = std::min(pages, p.per[i] > 0 ? (int64_t) ((uint64_t) p.pinned[i] * kHostPiece / p.per[i]) : (int64_t) 0);
     return pages * p.page_size;
-#else
-    (void) st;
-    return -1;
-#endif
 }
 int64_t qsa_host_step_cells() {
-#ifndef _WIN32
     return host_step_pages(4) * 4;   // (the streamed copy's page is 4 cells, as qsa_host_grow's `page_size`)
-#else
-    return std::numeric_limits<int64_t>::max();   // (nothing elastic: nothing past the start step)
-#endif
 }
 
 namespace {
@@ -1999,7 +2002,7 @@ const char* qsa_vram_follow_why() {
     if (!strata::core::vmm_available()) return strata::core::vmm_reason();
     return nullptr;
 #else
-    return "Windows (the rule is POSIX-only, like the host half)";
+    return "Windows (the VRAM half needs virtual memory, not ported there yet; the host half is)";
 #endif
 }
 bool qsa_vram_follow_active() {
@@ -2241,15 +2244,11 @@ uint64_t qsa_kv_host_reserved_bytes() { return g_kv_host_reserved.load(); }
 // has reached), so this is the RAM the next step may pin before the conversation gets there.  The P124x
 // resident-budget margin counts qsa_kv_host_bytes() + this, never the reserved ceiling.
 uint64_t qsa_kv_host_step_bytes() {
-#ifndef _WIN32
     std::lock_guard<std::mutex> lk(g_host_mu);
     uint64_t s = 0;
     for (const auto& p : g_host_pools)
         s += (uint64_t) p->unit * std::accumulate(p->per.begin(), p->per.end(), (uint64_t) 0);
     return s;
-#else
-    return 0;   // no elastic host copies (the Windows path pins whole): the backed bytes are the commit
-#endif
 }
 uint64_t qsa_kv_bytes_per_cell(const ModelGeometry& g) {
     // the same arrays qsa_state_init carves (kv_per_slot's order), per page over the K/V dtype's codes and scales
@@ -2270,25 +2269,13 @@ void qsa_set_vram_elastic(bool on) {
 #endif
 }
 bool qsa_host_pin_failed() {
-#ifndef _WIN32
     return g_host_failed.load();
-#else
-    return false;
-#endif
 }
 void qsa_set_host_elastic_main(bool on) {
-#ifndef _WIN32
     g_host_main = on;
-#else
-    (void) on;
-#endif
 }
 void qsa_set_host_elastic_slots(bool on) {
-#ifndef _WIN32
     g_host_slot = on;
-#else
-    (void) on;
-#endif
 }
 
 namespace {
@@ -2930,7 +2917,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // KV streaming: the authoritative K/V of every cell, pinned and device-mapped, in the identity layout
     st.host = strata::kernels::KvHostPools{};
     uint8_t* hel[4] = {};   // SAGUARO_KV_HOST_ELASTIC: an elastic slot's host arrays, addresses only until pinned
-#ifndef _WIN32
     // P124e (manager card test, 11-26): `g_host_slot` extends this to the --batch slots' states too - the slots'
     // "own rule" used to be the VRAM rule (`slot_G`), which left every slot and slot drafter pinning its host K/V
     // for the whole --max-context at load while only the solo session grew (262144: 6.18 GiB pinned for them,
@@ -2938,7 +2924,6 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // given back on park/reset/end, ring carved or elastic alike.
     if (((p.mode == 1 && (slot_G > 0 || g_host_main || g_host_slot)) || (p.mode == 2 && host_elastic)) && host_elastic_on())
         st.host_elastic = host_pool_make(kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8), pages, s.page_size, hel, st);
-#endif
     if (st.host_elastic >= 0) {   // (kv_per_slot's order, as the carve below)
         if (st.kv_hybrid) { st.host.k_q = (int8_t*) hel[0]; st.host.k_scale = (uint16_t*) hel[1]; st.host.v_q4 = hel[2]; }
         else if (st.kv_q4) { st.host.k_q4 = hel[0]; st.host.v_q4 = hel[1]; }

@@ -160,6 +160,9 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include <windows.h>
 #include <psapi.h>
 #include <io.h>
+#undef small   // rpcndr.h's `#define small char` and minwindef.h's far / near: this file has locals of those names
+#undef far
+#undef near
 #else
 #include <unistd.h>
 #include <cerrno>
@@ -14374,7 +14377,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (psi) s.psi_some10 = strata::core::park::psi_some10(psi);
                 }
                 strata::core::detail::HostMemory hm;
-                if (strata::core::detail::host_available_memory(hm)) s.available = hm.available;
+                // (Windows has no PSI or pswpin: the RAM free and the commit left - RAM + page file, what refuses a
+                //  pin there - decide; elsewhere hm.commit is ~0 and this is MemAvailable as before)
+                if (strata::core::detail::host_available_memory(hm)) s.available = std::min(hm.available, hm.commit);
                 s.pswpin = hp::read_pswpin();
                 s.pswpin_prev = rp_pswpin_prev;
                 rp_pswpin_prev = s.pswpin;

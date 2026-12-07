@@ -1,12 +1,9 @@
-# Every push to main and saguaro/dev, and on demand: the QFN engine (engines/qfn) compiled on Windows - the way the
-# Windows setup builds it (saguaro.py's compile_engine builds engines/qfn through the top project, -DSAGUARO_QFN=ON;
-# since U4 tools/qfn/build.sh is a thin wrapper over tools/build.py, which calls that same path - this job's own
-# line below stays the minimal standalone one: SAGUARO_ENABLE_CUDA=ON, CMAKE_CUDA_ARCHITECTURES
-# 75 - the sm_75 floor the measured T4 build - and the AVX floor) - plus the Python tools suite. MSVC and CMake/Ninja
+# Every push to main and saguaro/dev, and on demand: the QFN engine (engines/qfn) and saguaro-hy4 compiled on Windows
+# the way the Windows setup builds them (saguaro.py's compile_engine: the top project, -DSAGUARO_QFN=ON, sm_75 - the
+# measured T4 floor) - plus the Python tools suite. MSVC and CMake/Ninja
 # come from the runner image, CUDA 12.8 from Jimver's action (the version docs/WINDOWS.md names for Windows; it caches
 # the toolkit install itself). The runner has NO GPU and nothing may touch one: --help exits in the argument parser
-# before any device call (macos.yml's qfn-metal job relies on the same), and strata-q36 with no arguments prints its
-# usage (q36_engine.cu's run()) before any CUDA call. The GPU parity tests stay on the maintainers' cards
+# before any device call (macos.yml's qfn-metal job relies on the same). The GPU parity tests stay on the maintainers' cards
 # (CONTRIBUTING.md), as they are for every workflow here.
 name: windows
 
@@ -66,30 +63,32 @@ jobs:
         run: |
           python -m venv "$RUNNER_TEMP/venv"
           "$RUNNER_TEMP/venv/Scripts/python.exe" -m pip install --quiet numpy jinja2 regex pyyaml tqdm psutil 'jsonschema>=4.18,<5'
-      # the setup's own options, standalone (tools/qfn/build.sh minus its tests/MMQ-tab extras: the point is
-      # compiling strata and strata-q36 for sm_75 with the AVX floor, which is all the Windows build does). MSVC
-      # needs no vcvars call: CMake finds the runner image's VS 2022 itself and passes cl to nvcc.
-      - name: Configure engines/qfn
+      # MSVC's environment for Ninja (cl.exe, link.exe and the SDK on PATH), as the setup's build-saguaro.bat gets it from
+      # vcvars64.bat
+      - uses: ilammy/msvc-dev-cmd@v1
+      # the setup's own configure (saguaro.py compile_engine): the top project with -DSAGUARO_QFN=ON, which builds
+      # engines/qfn as its external project (<build>/qfn/saguaro-qfn.exe + strata_kq*.dll; on Windows with the AVX2
+      # floor and no test programs - CMakeLists.txt's saguaro-qfn block), and saguaro-hy4 beside it (the CMake target
+      # maya-hy4) - the two engines the Windows setup offers since 1.3.5 besides GLM / DeepSeek / MiniMax
+      - name: Configure (the setup's line)
         shell: bash
         run: >-
-          cmake -S engines/qfn -B build-qfn -G Ninja -DCMAKE_BUILD_TYPE=Release
-          -DCMAKE_CUDA_ARCHITECTURES=75 -DSAGUARO_ENABLE_CUDA=ON -DSAGUARO_ISA_FLOOR=avx
-          -DSAGUARO_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+          -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=75 -DMAYA_NATIVE_EXPERTS=ON -DMAYA_BUILD_TESTS=OFF
+          -DMAYA_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+          -DSAGUARO_QFN=ON -DSAGUARO_QFN_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
       # -j 3, not ninja's default of cpu+2 (= 6 on the 4-core runner): nvcc and ptxas take 2-4 GB each on the big
       # kernels (saguaro.py's compile_engine caps its jobs the same way, at RAM / 4 GB), and 6 would OOM the 16 GB.
-      - name: Build strata (saguaro-qfn) and strata-q36
+      - name: Build saguaro-qfn and saguaro-hy4
         shell: bash
-        run: cmake --build build-qfn --target strata strata-q36 -j 3
-      # linked and loadable: the engine's --help (usage text, exit in the option loop) and strata-q36's usage (no
-      # --model -> "saguaro q36: --model is required", exit 2) - both return before any device call, and loading the
-      # CUDA DLLs needs no driver. A missing DLL or link error is exactly what this catches.
+        run: cmake --build build --target saguaro-qfn maya-hy4 -j 3
+      # linked and loadable: each engine's --help exits in its option parser before any device call, and loading the
+      # CUDA DLLs needs no driver. A missing DLL or a link error is exactly what this catches.
       - name: The engines load and answer (no GPU touched)
         shell: bash
         run: |
-          ./build-qfn/saguaro-qfn.exe --help > /dev/null
-          rc=0
-          ./build-qfn/strata-q36.exe > /dev/null 2>&1 || rc=$?
-          [ "$rc" = 2 ] || { echo "::error::strata-q36 exited $rc, expected 2 (its usage with no --model)"; exit 1; }
+          ./build/qfn/saguaro-qfn.exe --help > /dev/null
+          ./build/saguaro-hy4.exe --help > /dev/null
       # the installer and tools suite, as tests.yml runs it - with no GPU visible. It has never run on Windows: it
       # gates once a green run here proves it does. Until then its failure is a warning, not a red workflow (the
       # compile check above is the point of this file).

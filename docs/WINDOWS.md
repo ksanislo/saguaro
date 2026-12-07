@@ -6,8 +6,9 @@ The same installer sets Saguaro up natively on Windows 10/11 (64-bit), and the e
 encoder compile there with Visual Studio 2022 and CUDA 12.8 (CUDA 13 works for RTX 20 and newer). Saguaro is developed
 and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built with CUDA 13.4 (the speed table above,
 [#63](https://github.com/mw00/project-maya/issues/63)). Tell us how it runs on yours. GitHub Actions compiles the QFN
-engine here on every push to `main` and `saguaro/dev` ([windows.yml](../.github/workflows/windows.yml): VS 2022, CUDA
-12.8, sm_75 - compile only, no GPU on the runner).
+engine and saguaro-hy4 here on every push to `main` and `saguaro/dev` when Actions is on
+([windows.yml](../.github/workflows/windows.yml): VS 2022, CUDA 12.8, sm_75 - compile only, no GPU on the runner).
+Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy4-flash-on-windows).
 
 1. Install once:
    - The NVIDIA driver and [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
@@ -75,3 +76,29 @@ engine here on every push to `main` and `saguaro/dev` ([windows.yml](../.github/
   ([docs/AMD_SAGUARO.md](AMD_SAGUARO.md#windows)).
   `tools\hip\build_maya_windows.bat` builds it by hand (an RX 7900 XTX,
   [#54](https://github.com/mw00/project-maya/pull/54)).
+
+## Qwen4, Qwen3.8-Flash-Next and Hy4-Flash on Windows
+
+Since 1.3.5 the setup builds `saguaro-qfn` (Qwen4-35B-A3B and Qwen3.8-Flash-Next, `engines/qfn`) and `saguaro-hy4`
+(Hy4-Flash) on Windows too, for NVIDIA (CUDA 12.8 + VS 2022, sm_75 and newer) and for AMD (the HIP SDK, as GLM's
+engine above). They are **written for Windows, not yet built or run on a Windows PC**: the sources are syntax-checked
+for Windows from Linux (`tools/win_syntax_check.py`, against the MSVC and Windows SDK headers, CUDA and HIP host
+code), but no Windows build or run has happened yet, and the setup says so once. Tell us how they run.
+
+```bat
+START-SAGUARO.bat --backend hip --gpu 0 --setup --model qwen4-35b-a3b
+START-SAGUARO.bat --setup --model qwen3.8-flash-next
+START-SAGUARO.bat --setup --model hy4-flash-maya-s
+```
+
+What differs from Linux:
+- **Memory.** Windows pins against its commit limit (RAM + page file), not the RAM alone: the expert RAM tier is
+  locked (VirtualLock) where the driver will not register it, and a conversation's K/V host copy grows as it is
+  used (address space reserved, pages committed and registered step by step - `SAGUARO_KV_HOST_ELASTIC=0` pins the
+  whole context at load instead). The memory-pressure response reads the free RAM and the commit left (Linux also
+  reads PSI and swap-ins). The GPU-side K/V growth (virtual memory) stays Linux-only: on Windows the card's context
+  state is carved at load.
+- **Saved conversations** are whole files (as `SAGUARO_SESSION_APPEND=0` on Linux): the appending log is Linux-only.
+- **CPU threads**: the expert pool is pinned to cores as on Linux; the helper threads and the NUMA placement are not
+  (one socket assumed).
+- The engine's test programs are not built on Windows.

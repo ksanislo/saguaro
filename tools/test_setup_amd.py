@@ -119,17 +119,19 @@ class Picker(unittest.TestCase):
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only", maya.family_unavailable("deepseek", "metal"))
-        with patch.object(maya, "WIN", True):
-            self.assertIn("Linux only", maya.family_unavailable("hy4", "cuda"))
-            self.assertIn("Linux only", maya.family_unavailable("hy4", "hip"))   # (the HIP build is Linux's too)
+        with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-hy4 is written for Windows - offered, not yet built or run
+            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  on a Windows PC; saguaro-ik2 does not build there yet)
+            self.assertIsNone(maya.family_unavailable("hy4", "hip"))
+            self.assertIn("Linux only", maya.family_unavailable("ik2", "cuda"))
+            self.assertIn("Linux only", maya.family_unavailable("ik2", "hip"))
 
     def test_check_pc_refusal_is_not_a_fix_list(self):
         # (G11: on AMD check_pc("hy4") runs on to the PC check - the HIP card rules are check_hip_pc's; the early,
-        #  plain refusal stays where the engine really is not there: Windows)
+        #  plain refusal stays where the engine really is not there: Inkling 2 Mini on Windows, 1.3.5)
         a = SimpleNamespace(backend="hip", gpu=None, gpus=None, check=True, yes=True)
         with patch.object(maya.S, "amd_gpus", side_effect=AssertionError("refused before any GPU is read")), \
                 patch.object(maya, "WIN", True):
-            text, stopped = output(lambda: maya.check_pc(a, "hy4"))
+            text, stopped = output(lambda: maya.check_pc(a, "ik2"))
         self.assertTrue(stopped)
         self.assertIn("Linux only", text)
         self.assertIn("not supported on this PC's GPU yet", text)

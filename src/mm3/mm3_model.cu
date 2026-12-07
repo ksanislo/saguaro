@@ -5015,7 +5015,7 @@ bool rows_io(std::FILE* f, uint8_t* host, size_t n, size_t rb, bool save, size_t
     const size_t b = n * rb;
     if (b == 0) return true;
     if (save) return std::fwrite(host, 1, b, f) == b;
-    return std::fread(host, 1, b, f) == b && (skip == 0 || fseeko(f, (off_t) (skip * rb), SEEK_CUR) == 0);
+    return std::fread(host, 1, b, f) == b && (skip == 0 || os::seek_cur(f, (uint64_t) (skip * rb)) == 0);
 }
 // (M2, the resident layout) the same for a VRAM cache array, position-chunked through `scratch`: the file's
 // rows of one array stay contiguous, the bus carries one chunk at a time - a conversation of 262K positions
@@ -5034,7 +5034,7 @@ bool rows_io_dev(std::FILE* f, uint8_t* dev, size_t n, size_t rb, bool save, siz
             if (cudaMemcpy(dev + a * rb, scratch, m * rb, cudaMemcpyHostToDevice) != cudaSuccess) return false;
         }
     }
-    return save || skip == 0 || fseeko(f, (off_t) (skip * rb), SEEK_CUR) == 0;
+    return save || skip == 0 || os::seek_cur(f, (uint64_t) (skip * rb)) == 0;
 }
 }  // namespace
 bool Model::state_save(int n, std::FILE* f, std::string& err) {
@@ -5149,7 +5149,7 @@ bool Model::state_load(int n, std::FILE* f, std::string& err, int n_file) {
             }
         }
         if (std::fread(ic, 2, icn, f) != icn ||
-            (sk && fseeko(f, (off_t) (sk * (size_t) I.g.ix_dim * 2), SEEK_CUR) != 0)) {
+            (sk && os::seek_cur(f, (uint64_t) (sk * (size_t) I.g.ix_dim * 2)) != 0)) {
             err = "saved conversations: a read failed";
             return false;
         }

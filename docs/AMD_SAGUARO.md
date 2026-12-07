@@ -408,6 +408,11 @@ pack and the dashboard are the same as on an NVIDIA PC.
    START-SAGUARO.bat --backend hip --gpu 0 --setup --model glm-maya-l
    ```
 
+   Qwen4-35B-A3B / Qwen3.8-Flash-Next (`saguaro-qfn`) and Hy4-Flash (`saguaro-hy4`) are offered here too since 1.3.5 -
+   written for Windows, not yet built or run on a Windows PC ([WINDOWS.md](WINDOWS.md#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)):
+   `START-SAGUARO.bat --backend hip --gpu 0 --setup --model qwen4-35b-a3b`.  Inkling 2 Mini and Ling are not built
+   for AMD on Windows yet.
+
 The setup takes the ROCm it finds first: `ROCM_PATH`, TheRock's `rocm-sdk` (`ROCM_VENV`, Saguaro's `.venv` or PATH), AMD's
 HIP SDK (`HIP_PATH`, else the newest in `C:\Program Files\AMD\ROCm`). With none it offers AMD's ROCm SDK wheels in
 Saguaro's `.venv` (pip, from `repo.amd.com/rocm/whl-multi-arch`: `rocm[libraries,devel,device-<arch>]==7.14.1`, the first
