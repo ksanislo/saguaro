@@ -18,11 +18,15 @@
 #include <array>
 #include <string>
 
+#include "strata/kernels/verify_kernels.hpp"
+
 namespace strata::spec {
 
 class DraftPolicy {
 public:
-    static constexpr int kMaxT = 8;
+    // burst-b1: the tables reach the wide verify window's cap (kVerifyWideMaxT, SAGUARO_BURST_WIDE); the
+    // engine's construction passes at most kVerifyMaxT while the switch is off, so the default is unchanged.
+    static constexpr int kMaxT = strata::kernels::kVerifyWideMaxT;
     static constexpr int kBuckets = 4;
     static constexpr int kCtxBuckets = 3;   // SAGUARO_SPEC_COST: row costs per context length (< 6K, < 24K, longer)
 
@@ -79,7 +83,8 @@ public:
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
     /// BURST-A (SAGUARO_BURST_EDIT): the streak trigger.  Back-to-back FULL lookup windows (t at the policy's
-    /// cap - 8 rows, kVerifyMaxT, in the engine's construction) with no MTP draft in between mark a copy
+    /// cap - 8 rows, kVerifyMaxT, in the engine's construction; 16 with SAGUARO_BURST_WIDE on) with no MTP
+    /// draft in between mark a copy
     /// burst: `kBurstStreak` of them in a row make `burst_active()` true, and the engine raises the suffix
     /// drafter's burst-edit re-lock (strata/spec/suffix_drafter.hpp) while it is.  An MTP window, a partial
     /// lookup window or a chained window (its MTP drafts) ends the streak.  The switch changes no pick -
