@@ -306,6 +306,26 @@ class OneLedgerPerInstall(unittest.TestCase):
         self.assertEqual(SV.tokens(me["bands"]), {"input": 1000, "cached": 0, "output": 500, "requests": 1})
         self.assertEqual(me["since"], 1.0)
 
+    def test_migrated_entries_keep_their_model_so_they_stay_priced(self):
+        # (1.3.3's migrate() copied only the name fields: every entry but the running model's lost "model", priced None -
+        # a Mac's $5.90 of saved value read $0.00004; 12-06)
+        self.old_file(self.root / "configs" / SV.FILE, {
+            "glm.json": {"since": 1.0, "model": "glm-5.3-flash", "quant": "Maya-M", "bands": self.bands(base=(1000, 0, 500))},
+            "ds4.json": {"since": 1.0, "model": "deepseek-v4.1-flash", "quant": "UD-Q8_K_XL",
+                         "bands": self.bands(base=(2000, 0, 0))}})
+        with mock.patch.object(SV, "ROOT", self.root):
+            SV.migrate(self.state, self.root / "saguaro-qwen4.json", "qwen4-35b-a3b", "UD-Q4_K_XL")
+        led = SV.Ledger(self.state, SV.entry_key("qwen4-35b-a3b", "UD-Q4_K_XL"), "qwen4-35b-a3b", "UD-Q4_K_XL",
+                        prices=self.book)
+        for key, model in ((SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash"),
+                           (SV.entry_key("deepseek-v4.1-flash", "UD-Q8_K_XL"), "deepseek-v4.1-flash")):
+            self.assertEqual(led.doc["models"][key]["model"], model)
+
+    def test_an_already_migrated_entry_without_model_is_priced_by_its_key(self):
+        self.assertEqual(SV.entry_model("glm-5.3-flash|Maya-M", {}), "glm-5.3-flash")
+        self.assertEqual(SV.entry_model("qwen4-35b-a3b", {}), "qwen4-35b-a3b")
+        self.assertEqual(SV.entry_model("x|y", {"model": "glm-5.3-flash"}), "glm-5.3-flash")
+
     def test_two_configs_share_one_ledger(self):
         a = SV.Ledger(self.state, SV.entry_key("glm-5.3-flash", "Maya-M"), "glm-5.3-flash", "Maya-M", prices=self.book)
         a.add(1000, 0, 500, now=TUE_OFF)

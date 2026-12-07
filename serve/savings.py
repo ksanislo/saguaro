@@ -70,6 +70,12 @@ def ledger_path(config: Path | None = None, env=None) -> Path | None:
     return Path(v).expanduser() if v else state_path()
 
 
+def entry_model(key: str, e: dict) -> str | None:
+    """The model an entry is priced by: its own "model", else its key's model part (ledgers folded by 1.3.3's migrate()
+    lost the field on every entry but the running one's)."""
+    return e.get("model") or (str(key).split("|", 1)[0] or None)
+
+
 def entry_key(model, quant=None) -> str:
     """A ledger entry's key: the model + quant it counts ("deepseek-v4.1-flash|UD-Q8_K_XL", the model alone when it
     has no quant) - not a config's file name, so a model keeps one entry across renames, folders and installs'
@@ -570,6 +576,10 @@ def migrate(path, config: Path | None = None, model=None, quant=None) -> list:
                 for f in ("name_pretty", "name_quant"):     # (the page's name fields: the first entry that has them)
                     if e.get(f) and not me.get(f):
                         me[f] = e[f]
+                if not me.get("model"):                     # (what the entry is priced by: lost here before 1.3.4-rc2)
+                    me["model"] = model if dst == run_key else e.get("model")
+                    if (quant if dst == run_key else e.get("quant")):
+                        me["quant"] = quant if dst == run_key else e.get("quant")
                 folded.append(k)
             for mk, pv in (d.get("prices") or {}).items():
                 doc.setdefault("prices", {}).setdefault(mk, pv)
@@ -731,7 +741,7 @@ class Ledger:
     def price_list(self) -> list:
         """Every model counted here (and the running one) with its prices and the built-in ones (Settings)."""
         seen = []
-        for m in [self.model] + [x.get("model") for x in self.doc["models"].values()] + list(self.doc["prices"]):
+        for m in [self.model] + [entry_model(k, x) for k, x in self.doc["models"].items()] + list(self.doc["prices"]):
             if m and m not in seen:
                 seen.append(m)
         out = []
@@ -785,9 +795,9 @@ class Ledger:
     def summary(self) -> dict:
         """The sidebar's line (GET /metrics, every second): the total saved and this start's."""
         with self.lock:
-            total = sum(cost(m.get("bands") or {}, self.price(m.get("model"))) or 0.0
-                        for m in self.doc["models"].values())
-            priced = any(self.price(m.get("model")) for m in self.doc["models"].values())
+            total = sum(cost(m.get("bands") or {}, self.price(entry_model(k, m))) or 0.0
+                        for k, m in self.doc["models"].items())
+            priced = any(self.price(entry_model(k, m)) for k, m in self.doc["models"].items())
             return {"usd": round(total, 6), "start_usd": round(cost(self.start, self.ref) or 0.0, 6), "priced": priced}
 
     def report(self) -> dict:
@@ -798,12 +808,12 @@ class Ledger:
         with self.lock:
             models, total, refs = [], 0.0, {}
             for key, m in self.doc["models"].items():
-                ref = self.price(m.get("model"))
+                ref = self.price(entry_model(key, m))
                 usd = cost(m.get("bands") or {}, ref)
                 total += usd or 0.0
                 if ref is not None:
-                    refs[m.get("model")] = ref
-                models.append({"key": key, "model": m.get("model"), "quant": m.get("quant"), "since": m.get("since"),
+                    refs[entry_model(key, m)] = ref
+                models.append({"key": key, "model": entry_model(key, m), "quant": m.get("quant"), "since": m.get("since"),
                                "running": key == self.key, "tokens": tokens(m.get("bands") or {}),
                                "usd": None if usd is None else round(usd, 6),
                                **({"model_name_pretty": m["name_pretty"], "model_quant": m.get("name_quant") or ""}
