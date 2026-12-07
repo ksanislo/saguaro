@@ -95,7 +95,7 @@ each with its own runtime entry-point lookup, its own Range/Pool class and its o
 | src/mm3/mm3_kv_host_growth.hpp:24 `kvh_step_up`, :33 `kvh_grow_pos`, :41 `kvh_trim_pos`, :51 `kvh_trim_bound` vs engines/qfn/include/strata/core/kv_host_growth.hpp | the streamed host K/V growth arithmetic | mm3 vs QFN | mm3's header says it is "QFN's kv_host_growth.hpp rule for this engine" - a deliberate re-statement, positions-vs-pages units. |
 | src/hy4/hy4_elastic.hpp:31 `host_step_cells`, :60 `host_granule`, :66 `host_store_bytes`, :73 `host_store_bytes_ring`, :80 `host_slot_span` | the host-side (granule_arena) growth arithmetic | hy4 | Same family as QFN's kv_host_growth + mm3's kvh_*. |
 | src/ling/ling_elastic.hpp:18 `align_up`, :36 `Region`, :49 `mla_pair`, :67 `Span`, :73 `reserve_span`, :100 `MultiSpan`, :115 `reserve_span_multi` | the reservation LAYOUT arithmetic (regions, spans, multi-conversation) | ling | Unique layout maths; the others grow one flat range. |
-| `hip_alloc_step` x5: src/core/glm_memory.hpp:416, src/hy4/hy4_elastic.hpp:108, src/ling/ling_elastic.hpp:29, src/ds4/ds4_elastic_hip.hpp:21 (+ QFN's chunk step in vmm.cpp) | the gfx1201 fix: 2 MiB floor over the driver's reported minimum (a 4 KiB minimum driver refuses sub-MiB grows) | GLM, hy4, ling, DS4, QFN | **Five copies of one 6-line function** (the comments all cross-reference each other). 1.4: one. |
+| `hip_alloc_step` x4 literal copies + QFN's inline equivalent: src/core/glm_memory.hpp:416 (`glm_hip_alloc_step`), src/hy4/hy4_elastic.hpp:108, src/ling/ling_elastic.hpp:29, src/ds4/ds4_elastic_hip.hpp:21 (+ QFN's 2 MiB-floor rounding inline in vmm.cpp:319-321, not a named function) | the gfx1201 fix: 2 MiB floor over the driver's reported minimum (a 4 KiB minimum driver refuses sub-MiB grows) | GLM, hy4, ling, DS4, QFN | **Four copies of one 6-line function plus QFN's inline equivalent** (the comments all cross-reference each other). 1.4: one. |
 | CMake probes: CMakeLists.txt:873-902 (GLM_HIP_HAS_VMM), :1048-1077 (DS4_HIP_HAS_VMM), :1238-1267 (HY4_HIP_HAS_VMM), :1498-1528 (IK2_HIP_HAS_VMM), :1672-1701 (LING_HIP_HAS_VMM) -> SAGUARO_*_HIP_VMM defines | build-time "does this ROCm ship hipMemCreate" checks, five times | GLM, DS4, hy4, ik2, ling | **Machine-specific at build time - exactly what 1.4 removes.** QFN already proves runtime detection works (vmm.cpp). 1.4: one runtime probe in the shared VMM layer, no per-engine CMake checks. |
 
 ## F. Supporting platform services (maya::platform vs strata twin, and the rest)
@@ -128,7 +128,8 @@ each with its own runtime entry-point lookup, its own Range/Pool class and its o
    differing entry lookup, Range semantics (grow-at-end vs unit-commit vs pool), error reporting (only strata's
    `vmm_last_error` names the failing call), HIP support (mm3 has none; ik2/ling/ds4/hy4/glm gate it behind FIVE
    CMake probes; strata detects at runtime).
-5. **`hip_alloc_step` x5** with identical 2 MiB-floor logic and cross-referencing comments.
+5. **`hip_alloc_step` x4** (plus QFN's inline equivalent in vmm.cpp:319-321) with identical 2 MiB-floor logic
+   and cross-referencing comments.
 6. **Pin-alloc: no wrapper at all** - ds4/hy4/ik2/mm3/ling call cudaHostAlloc/cudaHostRegister directly (306
    comment-stripped occurrences between them) while GLM and QFN have PinnedArena twins of each other.
 7. **Three cpulist parsers** (aux_cpus.hpp:52 strict, numa_cpus.cpp:16 lenient, ling_sys.hpp:208 lenient).
