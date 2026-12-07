@@ -3908,12 +3908,13 @@ def clear_aside(aside: Path | None, name: str) -> None:
         return
     if not file_in_use(aside):
         try:
-            aside.unlink()
+            aside.unlink(missing_ok=True)      # (gone already - a concurrent --update's doing - is not an error)
             return
         except OSError:
-            pass                               # (lost a race to whatever holds it: said below either way)
-    warn(f"{name}: the file from before ({aside.name}) is still in use - it goes when the process holding it "
-         "exits, or with the next --update")
+            pass                               # (lost a race to whatever holds it: rechecked below)
+    if aside.exists():                         # (the recheck: "still in use" is only said of a file that is there)
+        warn(f"{name}: the file from before ({aside.name}) is still in use - it goes when the process holding it "
+             "exits, or with the next --update")
 
 
 def do_update(a) -> int:
