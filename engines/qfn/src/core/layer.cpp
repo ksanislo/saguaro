@@ -2420,6 +2420,7 @@ int64_t kv_window_shrink_slots(const QsaState& st, int64_t target_slots) {
         target_slots = std::min<int64_t>(target_slots, live_slots);
     }
     if (target_slots >= live_slots) return 0;   // nothing to give
+    const auto t0 = std::chrono::steady_clock::now();
     const strata::core::OnDevice on(dev);
     if (strata::core::device_sync() != cudaSuccess) (void) cudaGetLastError();   // step 1: quiesce + sync
     // step 3: evict before unmap - the evicted slots' blocks go back to "not resident" (one small kernel).
@@ -2451,6 +2452,14 @@ int64_t kv_window_shrink_slots(const QsaState& st, int64_t target_slots) {
     const int32_t live = (int32_t) target_slots;
     if (cudaMemcpy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess)
         (void) cudaGetLastError();
+    // one line per shrink (design 3.5 step 5, design 4's logging): cells, MiB, to whom, the milliseconds -
+    // the grow line's shape.  Said even when the tail freed no whole chunk (the live count still moved down).
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::fprintf(stderr, "saguaro: the resident window shrank to %lld cells (%.1f MiB, -%.1f MiB) in %.1f ms - "
+                         "%lld chunks back to the slot budget, %lld to the driver\n",
+                 (long long) (target_slots * page_size), (double) kvw_mapped_bytes(target_slots, per, G) / 1048576.0,
+                 (double) ((uint64_t) unmapped.size() * G) / 1048576.0, ms, (long long) budget_return,
+                 (long long) ((int64_t) unmapped.size() - budget_return));
     return (int64_t) unmapped.size() * (int64_t) G;
 }
 }  // namespace
