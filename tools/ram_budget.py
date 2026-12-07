@@ -20,7 +20,7 @@ def asked(ram_gib: float, tier_gib: float) -> bool:
     return tier_gib > 0 and (ram_gib <= ASK_RAM_MAX_GIB or tier_gib > ASK_TIER_SHARE * ram_gib)
 
 
-def choices(ram_gib: float, floor_gib: float, top_gib: float) -> list:
+def choices(ram_gib: float, floor_gib: float, top_gib: float, extra: float = 0.0, bare: float = 0.0) -> list:
     """The menu's amounts (GiB, rising): STEPS_GIB between floor_gib (the least the model runs with) and top_gib (the
     most that helps it: all it would hold as a dedicated box), then top_gib itself. Never more than the RAM."""
     top = min(float(top_gib), float(ram_gib))
@@ -28,14 +28,21 @@ def choices(ram_gib: float, floor_gib: float, top_gib: float) -> list:
     out = [float(s) for s in STEPS_GIB if floor <= s < top - 1.5]   # (none within 1.5 GB of the top: it stands for them)
     if not out or out[0] - floor > 0.5:
         out.insert(0, floor)
-    return out + [top] if top - out[-1] > 0.5 else out
+    out = out + [top] if top - out[-1] > 0.5 else out
+    if extra and floor < extra < top - 0.5 and all(abs(extra - c) > 0.5 for c in out):   # (a line that must be there)
+        out = sorted(out + [float(extra)])
+    if bare and 0 < bare < out[0] - 0.5:   # (the least the model runs in at all: every expert read from the disk)
+        out.insert(0, float(bare))
+    return out
 
 
-def recommended(ram_gib: float, floor_gib: float, top_gib: float) -> float:
-    """The amount Enter takes: the menu's largest at or under SHARED_SHARE of the RAM (its smallest where none is)."""
-    cs = choices(ram_gib, floor_gib, top_gib)
-    fit = [c for c in cs if c <= SHARED_SHARE * ram_gib + 0.5]
-    return fit[-1] if fit else cs[0]
+def recommended(ram_gib: float, floor_gib: float, top_gib: float, min_rec: float = 0.0, bare: float = 0.0) -> float:
+    """The amount Enter takes: the menu's largest at or under SHARED_SHARE of the RAM (its smallest where none is).
+    min_rec: amounts under it are on the menu by choice, never the recommendation."""
+    cs = choices(ram_gib, floor_gib, top_gib, min_rec, bare)
+    ok = [c for c in cs if c >= min_rec - 0.05] or cs
+    fit = [c for c in ok if c <= SHARED_SHARE * ram_gib + 0.5]
+    return fit[-1] if fit else ok[0]
 
 
 def shown(gib: float) -> str:
@@ -64,14 +71,15 @@ def label(gib: float, speed: str, rec: bool, top: bool, least: bool) -> str:
 #                                             "gb": True writes it in GB (GLM on a Mac: --expert-gb)
 #   {"kind": "env", "name": N, "held": GiB}   an environment variable N = the pick less `held` (dropped at the top);
 #                                             "gb": True writes it in GB (DeepSeek: SAGUARO_DS4_COPY_GB)
-def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False) -> dict:
+def menu(ram_gib: float, floor_gib: float, top_gib: float, speed_of, recipe: dict, resident_top: bool = False,
+         min_rec: float = 0.0, bare: float = 0.0) -> dict:
     """What installer["ram_budget_menu"] keeps: the amounts, their lines (as the setup showed them), the recommended
     one, the top (all of it) and the recipe."""
-    cs = choices(ram_gib, floor_gib, top_gib)
-    rec = recommended(ram_gib, floor_gib, top_gib)
+    cs = choices(ram_gib, floor_gib, top_gib, min_rec, bare)
+    rec = recommended(ram_gib, floor_gib, top_gib, min_rec, bare)
     return {"choices": cs, "labels": [label(c, speed_of(c), c == rec, i == len(cs) - 1, i == 0) for i, c in enumerate(cs)],
             "recommended": rec, "top": cs[-1], "ram_gib": round(float(ram_gib), 1), "recipe": dict(recipe),
-            "resident_top": bool(resident_top)}
+            "resident_top": bool(resident_top), "bare": float(bare)}
 
 
 def apply_to(cfg: dict, gib: float) -> dict:
@@ -104,7 +112,9 @@ def apply_to(cfg: dict, gib: float) -> dict:
         while f in args[:-1]:
             i = args.index(f)
             del args[i:i + 2]
-        if not top:
+        if not top and m.get("bare") and pick <= float(m["bare"]) + 0.05:
+            args += [f, "0.01"]    # (the bare minimum: no expert kept in RAM, all read from the disk)
+        elif not top:
             args += [f, f"{(pick - held) * 2 ** 30 / 1e9:.1f}" if r.get("gb") else f"{pick - held:g}"]
         elif r.get("top") is not None:
             args += [f, str(r["top"])]

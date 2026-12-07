@@ -257,7 +257,7 @@ class Fit(unittest.TestCase):
 
     def test_best_quant(self):
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 96), "ud-q4_k_xl")   # (the default: larger only by choice)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")   # (16 GB of RAM: all on the card)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq3_xxs")   # (16 GB of RAM: the quality floor, never under IQ3_XXS)
 
     def test_layer_split(self):
         self.assertIsNone(F.layer_split("35b-a3b", [{"vram_gb": 15}]))
@@ -271,6 +271,22 @@ class Fit(unittest.TestCase):
         for h in F.HARDWARE:
             self.assertIn(h, t.splitlines()[0])
         self.assertIn("Qwen4-35B-A3B Q8_0", t)
+
+
+class QualityFloor(unittest.TestCase):
+    def test_never_recommends_under_iq3_xxs_where_it_runs(self):
+        for card, ram in ((8.0, 16), (8.0, 12), (8.0, 10), (6.0, 16), (6.0, 12), (8.0, 32), (12.0, 16)):
+            self.assertEqual(F.best_quant("35b-a3b", [card], ram), "ud-iq3_xxs", (card, ram))
+
+    def test_above_the_floor_the_page_cache_decides(self):
+        self.assertEqual(F.best_quant("35b-a3b", [16.0], 32), "ud-q4_k_xl")   # (9.4 GiB of SSD share fits the spare cache)
+        self.assertEqual(F.best_quant("35b-a3b", [16.0], 16), "ud-iq3_xxs")   # (it would not)
+        self.assertEqual(F.best_quant("35b-a3b", [24.0], 64), "ud-q4_k_xl")
+
+    def test_menu_notes(self):
+        self.assertIn("weakest", F.quality_note("35b-a3b", "ud-iq1_m"))
+        self.assertIn("weaker", F.quality_note("35b-a3b", "ud-iq2_m"))
+        self.assertEqual(F.quality_note("35b-a3b", "ud-iq3_xxs"), "")
 
 
 class Ladder(unittest.TestCase):
@@ -307,8 +323,8 @@ class Ladder(unittest.TestCase):
         self.assertEqual(F.best_quant("35b-a3b", [24.0], 32), "ud-q4_k_xl")        # (a Tesla P40)
         self.assertEqual(F.best_quant("35b-a3b", [15.0], 32), "ud-q4_k_xl")        # (RAM short of 1M's pinned K/V:
                                                                                      #  the default still holds at 256K)
-        self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq1_m")           # (nothing holds: the smallest)
-        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq2_xxs")        # (whole on the card: int8 K/V)
+        self.assertEqual(F.best_quant("35b-a3b", [7.6], 16), "ud-iq3_xxs")         # (nothing holds: not the smallest, the quality floor)
+        self.assertEqual(F.best_quant("35b-a3b", [15.0], 16), "ud-iq3_xxs")        # (the quality floor: not the IQ2 that fits whole)
         self.assertEqual(F.best_quant("35b-a3b", [0.85 * 32], 32, "metal"), "ud-iq3_xxs")   # (a 32 GB M2 Max: all on the GPU)
         self.assertEqual(F.best_quant("35b-a3b", [0.85 * 64], 64, "metal"), "ud-q4_k_xl")
         self.assertEqual(F.metal_context("35b-a3b", "ud-iq3_xxs", 0.85 * 32, 32), 262144)

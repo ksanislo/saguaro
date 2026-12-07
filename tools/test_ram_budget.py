@@ -10,6 +10,42 @@ import ram_budget as RB  # noqa: E402
 import saguaro as maya  # noqa: E402
 
 
+class SmallMenu(unittest.TestCase):
+    def test_16gb_gets_an_8gb_line_never_recommended(self):
+        self.assertEqual(RB.choices(16, 8, 13.5, 12), [8.0, 12.0, 13.5])
+        self.assertEqual(RB.recommended(16, 8, 13.5, 12), 12.0)
+        self.assertEqual(RB.menu(16, 8, 13.5, lambda g: "x", {"kind": "arg"}, min_rec=12)["recommended"], 12.0)
+
+    def test_others_unchanged(self):
+        self.assertEqual(RB.choices(32, 12, 21.4, 12), RB.choices(32, 12, 21.4))
+
+
+class BareMinimum(unittest.TestCase):
+    def test_bare_line_below_the_smallest(self):
+        self.assertEqual(RB.choices(16, 8, 13.5, 12, 6.0), [6.0, 8.0, 12.0, 13.5])
+        self.assertEqual(RB.choices(32, 12, 21.4, 12, 6.0), [6.0, 12.0, 16.0, 21.4])
+        self.assertEqual(RB.recommended(16, 8, 13.5, 12, 6.0), 12.0)      # (never the recommendation)
+        self.assertEqual(RB.choices(32, 12, 21.4, 12, 11.8), RB.choices(32, 12, 21.4, 12))   # (not below: no line)
+
+    def test_apply_writes_the_least_tier(self):
+        m = RB.menu(32, 12, 21.4, lambda g: "x", {"kind": "arg", "flag": "--resident-budget-gib", "held": 4.0, "top": None},
+                    min_rec=12, bare=6.0)
+        cfg = {"args": ["--max-context", "65536"], "installer": {"ram_budget_menu": m}}
+        RB.apply_to(cfg, 6.0)
+        self.assertEqual(cfg["args"][-2:], ["--resident-budget-gib", "0.01"])
+        RB.apply_to(cfg, 16.0)
+        self.assertEqual(cfg["args"][-2:], ["--resident-budget-gib", "12"])
+
+    def test_floors_and_the_pc_minimum(self):
+        import qwen4_fit as Q4
+        self.assertEqual(Q4.engine_floor_gib("ud-q4_k_xl", 65536), 6.0)
+        self.assertEqual(Q4.engine_floor_gib("ud-q4_k_xl", 262144), 12.0)
+        self.assertEqual(Q4.min_ram_gib("ud-q4_k_xl"), 10.0)
+        k = Q4.released()[0]
+        self.assertFalse(Q4.fit(k, "ud-iq1_m", [8.0], 8.0, "cuda")["runs"])    # (8 GB PC: under the 10 GB the floor + OS ask)
+        self.assertTrue(Q4.fit(k, "ud-iq1_m", [8.0], 10.0, "cuda")["runs"])
+
+
 class Rule(unittest.TestCase):
     def test_asked(self):
         self.assertTrue(RB.asked(32, 17))           # (a 32 GB laptop, Qwen4 resident: asked)

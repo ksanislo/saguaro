@@ -1188,7 +1188,7 @@ class TheRecommendation(unittest.TestCase):
 
     def test_a_one_tesla_p40_24gb_gets_qfn(self):
         p40 = [self.nv(name="Tesla P40", cc="61", gb=24.0)]
-        self.assertEqual(maya.family_fit(p40, 64.0), "qfn")        # (24 GB is a lower-end card too: the model
+        self.assertEqual(maya.family_fit(p40, 96.0), "qfn")        # (24 GB is a lower-end card too: the model
                                                                    #  question used to default to GLM with no note)
         self.assertEqual(maya.qfn_recommended_quant(p40, 64.0), "ud-q4_k_xl")
 
@@ -1207,13 +1207,13 @@ class TheRecommendation(unittest.TestCase):
 
     def test_e_one_12gb_card_gets_qfn(self):
         one = [self.nv(name="GeForce RTX 2060", gb=12.0)]
-        self.assertEqual(maya.family_fit(one, 32.0), "qfn")        # (runs slowly under the measured layout: v1.2.1-B)
+        self.assertEqual(maya.family_fit(one, 96.0), "qfn")        # (runs slowly under the measured layout: v1.2.1-B)
         self.assertEqual(maya.qfn_recommended_quant(one, 32.0), "ud-q4_k_xl")
 
     def test_no_qfn_quant_runs_still_gets_inkling(self):
         one = [self.nv(name="GeForce RTX 2060", gb=12.0)]
         self.assertIsNone(maya.qfn_recommended_quant(one, 13.0))   # (13 GB of RAM is under every quant's minimum)
-        self.assertEqual(maya.family_fit(one, 13.0), "ik2")        # (Inkling: offered, and the pick where QFN is out)
+        self.assertEqual(maya.family_fit(one, 13.0), "qwen4")      # (Qwen4 runs there, its SSD-read quant; Inkling only under that)
 
     def test_the_ladder_is_the_largest_that_runs(self):
         g8 = [self.nv(name="GeForce GTX 1660", gb=8.0)]
@@ -1225,8 +1225,8 @@ class TheRecommendation(unittest.TestCase):
     def test_bigger_pcs_keep_their_recommendation(self):
         # (GLM / DS4 / MM3 territory: no small-card recommendation, the question keeps its GLM default;
         #  AMD with two cards stays GLM's - Inkling and QFN both run on its one GPU there)
-        self.assertIsNone(maya.family_fit([self.nv(name="RTX 6000 Ada", cc="89", gb=48.0)], 64.0))
-        self.assertIsNone(maya.family_fit([self.nv(i) for i in range(3)], 64.0))
+        self.assertIsNone(maya.family_fit([self.nv(name="RTX 6000 Ada", cc="89", gb=48.0)], 96.0))
+        self.assertIsNone(maya.family_fit([self.nv(i) for i in range(3)], 96.0))
         self.assertEqual(maya.family_fit([self.xt(), self.xt(1)], 96.0, "hip"), "glm")
 
     def test_the_quant_menu_recommends_and_defaults_to_the_largest_that_runs(self):
