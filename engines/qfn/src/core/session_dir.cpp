@@ -195,7 +195,12 @@ void SessionDir::open() {
             continue;
         }
         const auto ft = de.last_write_time(ec);
+#if defined(_MSC_VER)   // (MSVC's file_clock has no to_sys: C++20's clock_cast)
+        e.used = std::chrono::time_point_cast<std::chrono::system_clock::duration>(
+            std::chrono::clock_cast<std::chrono::system_clock>(ft));
+#else
         e.used = std::chrono::time_point_cast<std::chrono::system_clock::duration>(std::chrono::file_clock::to_sys(ft));
+#endif
         found.emplace_back(ft, std::move(e));
     }
     std::sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
