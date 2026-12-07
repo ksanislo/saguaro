@@ -14292,7 +14292,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 vram_line(primary_device, wt.report().arena_bytes + native_dense.allocated_bytes() +
                           (native_head.loaded() ? native_head.weight_bytes() : 0),
                           strata::core::session_bytes(g, o.max_context, K, 0, hi0) +
-                          (bslot_ss.empty() ? (uint64_t) 0 : slot_state(primary_device, 0, hi0, bslot_ss[0].size())),
+                          (bslot_ss.empty() ? (uint64_t) 0 : slot_state(primary_device, 0, hi0, bslot_ss[0].size())) +
+                          strata::core::qsa_window_mapped_bytes(primary_device),   // SAGUARO_KV_RESIDENT_ELASTIC: the window's K/V pools
                           kv_host ? kv_host_solo : 0, mtp_on(primary_device), (uint64_t) xcache.bytes(),
                           (int64_t) xcache.slots(), 0, (int64_t) (hi0 < 0 ? g.n_layers : hi0) - 1, host_room);
                 for (size_t i = 0; i < stages.size(); ++i) {
@@ -14301,7 +14302,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                               (st.head.loaded() ? st.head.weight_bytes() : 0),
                               strata::core::session_bytes(g, o.max_context, K, st.lb, st.le) +
                               (bslot_ss.size() > i + 1 ? slot_state(st.dev, st.lb, st.le, bslot_ss[i + 1].size())
-                                                       : (uint64_t) 0),
+                                                       : (uint64_t) 0) +
+                              strata::core::qsa_window_mapped_bytes(st.dev),   // SAGUARO_KV_RESIDENT_ELASTIC: the window's K/V pools
                               0, mtp_on(st.dev), (uint64_t) st.cache.bytes(), (int64_t) st.cache.slots(),
                               st.lb, st.le - 1, host_room);
                 }
@@ -14515,6 +14517,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                        nullptr, (size_t) -1);
             const bool vl_kv_host = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
             const bool vl_kv_grow = strata::core::qsa_kv_elastic();
+            const bool vl_kv_win = strata::core::qsa_kv_resident_elastic();   // SAGUARO_KV_RESIDENT_ELASTIC: the window's bytes move the line
             const int64_t vl_ctx = o.max_context;
             // 1.2.4-pre crash (mangonel, the fatal-signal stack): vl_split runs on VramLive's BEAT THREAD, and walking
             // bslot_ss's SessionStates there raced the serve thread that parks / restores / frees them (SIGSEGV in
@@ -14526,6 +14529,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (c.eslot && c.slot < g_vl_slot_backed.size()) kv += g_vl_slot_backed[c.slot].load(std::memory_order_relaxed);
                 if (c.slot == 0 && vl_kv_grow)   // (--kv-grow: the solo K/V keeps what the cache gave up for it)
                     kv = kv - strata::core::qsa_kv_elastic_full_bytes() + strata::core::qsa_kv_elastic_mapped_bytes();
+                if (vl_kv_win)   // SAGUARO_KV_RESIDENT_ELASTIC: the resident window's K/V pools (its carve excludes them)
+                    kv += strata::core::qsa_window_mapped_bytes(c.dev);
                 pool = c.xc != nullptr ? vl_mapped(*c.xc) : c.pool0;
                 kvram = c.slot == 0 && vl_kv_host ? strata::core::qsa_kv_host_bytes() : 0;
             };

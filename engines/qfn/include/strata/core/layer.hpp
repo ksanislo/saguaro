@@ -370,6 +370,9 @@ bool qsa_window_settle(const QsaState& st, int64_t conv_cells);
 int64_t qsa_window_device(const QsaState& st);
 int64_t qsa_window_trim(const QsaState& st, int64_t cells);
 int64_t qsa_window_give(const QsaState& st, uint64_t ask_bytes, uint64_t step_bytes);
+/// The card's resident-window VRAM now (SAGUARO_KV_RESIDENT_ELASTIC): every window state on `dev`, mapped bytes.
+/// The Monitor's per-card line accounts it in its `kv=` term; 0 when the switch is off.
+uint64_t qsa_window_mapped_bytes(int dev);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// The K/V bytes of ONE position in one QSA layer at the K/V dtype in use (the pool arrays: codes and scales;

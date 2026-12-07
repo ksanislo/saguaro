@@ -2461,6 +2461,14 @@ int64_t qsa_window_device(const QsaState& st) {
     return g_windows[(size_t) st.win_elastic]->dev;
 }
 
+uint64_t qsa_window_mapped_bytes(int dev) {   // the card's resident-window VRAM (every window state on it)
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    uint64_t n = 0;
+    for (const auto& w : g_windows)
+        if (w->dev == dev) n += (uint64_t) w->range.mapped_count() * w->range.granularity();
+    return n;
+}
+
 int64_t qsa_window_trim(const QsaState& st, int64_t cells) {
     if (st.win_elastic < 0) return 0;
     int64_t floor_slots, page_size, live = 0;
