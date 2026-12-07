@@ -1300,10 +1300,10 @@ static void mmvq_columns(int ggml_type, const void* weights, const void* x_q8_1,
 // a wider window's rows run in groups of kFusedGrMaxT, each group one call - every token's outputs are
 // bitwise the single read's (the contract), so the window's result is unchanged.  `a` holds `n` rows' args;
 // `xn` the scratch, xn_row floats per row.  n <= kFusedGrMaxT: one call, as before.
-static void fused_gr_read_rows(const FusedGrArgs* a, int n, float* xn, int64_t xn_row, void* stream) {
+static void fused_gr_read_rows(const strata::kernels::FusedGrArgs* a, int n, float* xn, int64_t xn_row, void* stream) {
     for (int c0 = 0; c0 < n; c0 += strata::kernels::kFusedGrMaxT) {
         const int m = n - c0 < strata::kernels::kFusedGrMaxT ? n - c0 : strata::kernels::kFusedGrMaxT;
-        FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
+        strata::kernels::FusedGrArgs fa[strata::kernels::kFusedGrMaxT];
         for (int i = 0; i < m; ++i) fa[i] = a[c0 + i];
         strata::kernels::fused_gr_read_multi(fa, m, xn + (size_t) c0 * xn_row, stream);
     }

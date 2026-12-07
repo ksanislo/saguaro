@@ -679,9 +679,9 @@ private:
     // [level]: the graphs bake the session's RoPE level (the indexer's position base, SAGUARO_YARN_ELASTIC): a set per level
     // burst-b1: the second index is the window size 0..kVerifyGraphSlots-1 (kVerifyMaxT with the switch off,
     // kVerifyWideMaxT with SAGUARO_BURST_WIDE on)
-    cudaGraphExec_t exec_[2][kVerifyGraphSlots] = {};
-    cudaGraphExec_t exec_nr_[2][kVerifyGraphSlots] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][kVerifyGraphSlots] = {}, launched_nr_[2][kVerifyGraphSlots] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    cudaGraphExec_t exec_[2][strata::kernels::kVerifyGraphSlots] = {};
+    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[2][strata::kernels::kVerifyGraphSlots] = {}, launched_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int lv() const;   ///< the level of the session the solo graphs run on (0 plain, 1 YaRN)
     // fork 34a35db (SAGUARO_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
