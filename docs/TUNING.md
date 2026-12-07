@@ -218,12 +218,16 @@ The config's `"parallel"` (QFN: the server passes it as `--batch N`; MiniMax: `-
 TESTING mode, not a production setting: it pins the knobs a greedy answer would otherwise depend on run to run -
 static residency (no adaptive tier, no warm-up swaps), `--pcie-frac 0` (the CPU computes every missed expert, so
 nothing depends on where an expert happened to sit), a fixed prompt chunk and pipe, no batch slots - so the same
-prompt gives the same tokens on every start of the same build on the same machine. A setting that conflicts with the
-mode (`--adapt-every`, `--adapt-async`, `--expert-profile-save`, `--pcie-frac`, `--prefill auto`,
-`--prefill-pipe auto`, `--batch`) is refused with the engine's message naming it, exit 2: the mode never silently
-overrides what you asked for. The start prints its pins in one line (`--repeatable (level 1): chunk ... pcie 0 adapt
-off elastic-give off batch 0`), `/health`'s `capabilities.repeatable` says whether an engine runs the mode, and
-`"parallel"` is not passed on under it (one request at a time). Production is unchanged - off unless asked - and the
+prompt gives the same tokens on every start of the same build on the same machine. Both entry points are read the
+same way. Under the mode the server keeps the settings the engine refuses but a config carries anyway out of the args
+it hands the engine, saying each: `--batch` / `--slots` above 0 (the `"parallel"` key's) and `--adapt-every` are left
+out (the mode pins batch 0 and static residency, and the engine refuses `--adapt-every` beside `--repeatable` even at
+0), and `--prefill auto` becomes a fixed `--prefill 2048` (the engine's own fallback chunk; the auto form is sized
+from the lendable VRAM and varies run to run). The settings not named here (`--adapt-async`, `--expert-profile-save`,
+`--pcie-frac`, `--prefill-pipe auto`) are still refused with the engine's message naming it, exit 2: the mode never
+silently overrides what you asked for. The start prints its pins in one line (`--repeatable (level 1): chunk ... pcie
+0 adapt off elastic-give off batch 0`), `/health`'s `capabilities.repeatable` says whether an engine runs the mode,
+and `"parallel"` is not passed on under it (one request at a time). Production is unchanged - off unless asked - and the
 mode is level 1 of the repeatability plan: identical answers across starts, not across builds, drivers or machines
 ([SETTINGS.md](SETTINGS.md#qwen38-flash-next-saguaro-qfn)'s `SAGUARO_REPEATABLE` row, and the
 [Repeatable answers](SETTINGS.md#repeatable-answers) section for what parts answers otherwise).
