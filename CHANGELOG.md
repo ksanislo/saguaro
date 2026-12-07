@@ -22,6 +22,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.3.5 (unreleased)
 
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
+- **Qwen4: the draft floor (`--spec-min-p`) moves 0.7 -> 0.5.** Measured on a 9070 XT (Dec 7 MTP layer, sampled coding prompts, thinking on, 10x700 tok per arm, interleaved twice): 0.7 mean 112.9 tok/s (78% of the drafts kept), 0.5 117.1 (+3.7%, 66-68%), 0.3 117.6 (+4.2%, 56-59%, 50% more drafts offered) - 0.5 takes nearly all the gain with a third fewer wasted drafts. The setup writes 0.5; an existing Qwen4 config whose `--spec-min-p` is exactly the old default (0.7) moves at its next start or `--update` (its old copy kept as `.bak`), a hand-set value stays. Qwen3.8-Flash-Next and CYBER-FROST stay 0.7 (not measured).
 
 ### Saguaro 1.3.4 (2026-12-06)
 

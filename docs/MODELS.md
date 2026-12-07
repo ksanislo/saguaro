@@ -456,7 +456,7 @@ the 35B splits its layers across the cards when one card does not hold its exper
   1.0, top_p 0.95, top_k 20); with thinking off Qwen recommends temperature 0.7, top_p 0.8, presence_penalty 1.5 - set
   those in the chat settings, the server does not switch sampling by thinking mode.
 - **Drafting and pictures:** the engine drafts with QFN's MTP drafter, built at load from the MTP block inside every
-  unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.7`); ggml-org's Q8_0 has none, so for it the
+  unsloth quant (blk.40, `--mtp <shard 1>`, beside `--spec 3 --spec-min-p 0.5`); ggml-org's Q8_0 has none, so for it the
   setup downloads the drafter's own file (`MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf`, 2 GB, `--mtp FILE`). Every backend drafts.
   `--drafting off` leaves it out. Pictures are on: the setup downloads the vision tower (`mmproj-F16.gguf`, 0.9 GB) and
   builds the picture reader (vision-qfn) as for Qwen3.8-Flash-Next; the engine lends it room from its batch slots
