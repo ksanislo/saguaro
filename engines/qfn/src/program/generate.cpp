@@ -14858,6 +14858,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return std::string(t);
         };
+        // ui-drafts-kept2: one per-answer completion line for a batch slot - the solo path's "saguaro serve:" line's
+        // batch counterpart, written where the slot's BDONE goes out: what the answer generated, its decode ms and
+        // tok/s, and the drafts its windows kept of those offered ("drafts accepted A of O"), so a log can compare
+        // drafting before/after a change.  The BDONE line itself is unchanged (the server reads it); a slot that
+        // generated no token has no decode to compare and gets no line.
+        auto bdone_say = [&](int b, const char* fin, double ms) {
+            const BSlot& sl = bs[(size_t) b];
+            if (sl.produced <= 0) return;
+            std::fprintf(stderr, "saguaro batch: slot %d's answer done (%s): %lld generated in %.1f ms (%.1f tok/s), "
+                                 "drafts accepted %lld of %lld\n",
+                         b, fin, (long long) sl.produced, ms, ms > 0 ? 1000.0 * (double) sl.produced / ms : 0.0,
+                         (long long) sl.draft_acc, (long long) sl.draft_off);
+        };
         // the Monitor's STAT line while the batch windows run (the same format the maya engines print and the server's
         // tiers parser reads): at most once a second, over what was decoded since the last line - the engine-wide
         // expert-cache hits / lookups and the MTP drafts the windows offered and kept
@@ -16052,8 +16065,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                              : vram ? "no VRAM is left for its context, and the card's expert cache has given all it can (SAGUARO_KV_VRAM_ELASTIC)"
                                     : "the slot budget has no room to grow (SAGUARO_ELASTIC_SLOTS_MIB)");
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
-            std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, ram ? "ram" : vram ? "vram" : "length",
-                        ms, bdone_stats(b).c_str());
+            const char* fin = ram ? "ram" : vram ? "vram" : "length";
+            std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms, bdone_stats(b).c_str());
+            bdone_say(b, fin, ms);
             std::fflush(stdout);
             sl.active = false;
             sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
@@ -16296,6 +16310,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             std::fprintf(stderr, "saguaro batch: SAGUARO_YARN_ELASTIC: slot %d ends at %lld tokens: %s\n", b, (long long) sl.p, why);
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
             std::printf("BDONE %d %lld length %.1f%s\n", b, (long long) sl.produced, ms, bdone_stats(b).c_str());
+            bdone_say(b, "length", ms);
             std::fflush(stdout);
             sl.active = false;
             sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
@@ -16417,6 +16432,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld vram %.1f%s\n", active[a], (long long) sl.produced, ms,
                                 bdone_stats(active[a]).c_str());
+                    bdone_say(active[a], "vram", ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.draft_ready = false;
@@ -16483,6 +16499,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f%s\n", b, (long long) sl.produced, ms,
                                 bdone_stats(b).c_str());
+                    bdone_say(b, "nonfinite", ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -16502,6 +16519,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms,
                                     bdone_stats(b).c_str());
+                        bdone_say(b, fin, ms);
                         sl.active = false;
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
                         break;
@@ -16894,6 +16912,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (fin != nullptr) {
                 const double tms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                 std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, tms, bdone_stats(b).c_str());
+                bdone_say(b, fin, tms);
                 sl.active = false;
                 sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
             } else {
@@ -16969,6 +16988,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                     std::printf("BDONE %d %lld nonfinite %.1f%s\n", b, (long long) sl.produced, ms,
                                 bdone_stats(b).c_str());
+                    bdone_say(b, "nonfinite", ms);
                     sl.active = false;
                     sl.cached = false;
                     sl.checks.clear();
@@ -16991,6 +17011,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", b, (long long) sl.produced, fin, ms,
                                     bdone_stats(b).c_str());
+                        bdone_say(b, fin, ms);
                         sl.active = false;
                         // (its deferred commit is queued on every stage ahead of anything that reads the slot)
                         sl.cached = o.prompt_cache > 0 && !sl.img && !sl.tainted;
@@ -17172,6 +17193,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                              why.c_str());
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                 std::printf("BDONE %d %lld vram %.1f%s\n", b, (long long) sl.produced, ms, bdone_stats(b).c_str());
+                bdone_say(b, "vram", ms);
                 sl.active = false;
                 sl.cached = false;
                 sl.draft_ready = false;
@@ -17247,6 +17269,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld nonfinite %.1f%s\n", gm(gi, t), (long long) sl.produced, ms,
                                     bdone_stats(gm(gi, t)).c_str());
+                        bdone_say(gm(gi, t), "nonfinite", ms);
                         sl.active = false;
                         sl.cached = false;
                         sl.checks.clear();
@@ -17268,6 +17291,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         const double ms = std::chrono::duration<double, std::milli>(Clock::now() - sl.t0).count();
                         std::printf("BDONE %d %lld %s %.1f%s\n", gm(gi, t), (long long) sl.produced, fin, ms,
                                     bdone_stats(gm(gi, t)).c_str());
+                        bdone_say(gm(gi, t), fin, ms);
                         sl.active = false;
                         // a pipelined slot is a cache again (#857: a request left alone in its slot goes back to the solo path with its
                         // drafts): its state is final once its last window has left the last stage.  A later group window whose pad
