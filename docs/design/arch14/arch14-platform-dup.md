@@ -14,7 +14,7 @@ changed for this inventory.
 | DeepSeek-V4.1-Flash (`maya-ds4`) | `src/ds4` | `maya::platform` (partial), `maya::ds4::os` (ds4_os.hpp - its own full OS layer), `ds4_elastic*`, `ds4_peer_vmm` |
 | MiniMax-M3.1-Flash (`maya-mm3`) | `src/mm3` | `mm3::os` (mm3_os.hpp, wraps ds4_os.hpp), `mm3::vmm` (mm3_vmm.hpp), `mm3_kv_host_growth` |
 | Hy4-Flash (`maya-hy4` / `saguaro-hy4`) | `src/hy4` | `maya::platform` (partial), **mm3_os.hpp (cross-use)**, `granule_arena.hpp`, `hy4_elastic`, `hy4_spill`, VMM inline in `hy4_model.cu` |
-| Inkling 2 Mini (`saguaro-ik2` / `maya-ik2`) | `src/ik2` | `maya::platform` (fatal_trace only), `ik2::vmm` (ik2_vmm.hpp), 72 `cudaHost*` call sites in `ik2_main.cu` |
+| Inkling 2 Mini (`saguaro-ik2` / `maya-ik2`) | `src/ik2` | `maya::platform` (fatal_trace only), `ik2::vmm` (ik2_vmm.hpp), 135 `cudaHost*` occurrences (73 lines) in `ik2_main.cu` |
 | Ling-3.2-air (`saguaro-ling` / `maya-ling`) | `src/ling` | `maya::platform` (partial), `ling::sys` (ling_sys.hpp, wraps ds4_os.hpp), `ling::vmm` (ling_vmm.hpp), `ling_elastic` |
 | Qwen4-35B-A3B (`strata`, engines/qfn) | `engines/qfn` | `strata::platform` (the twin), `strata::core` (pinned, vmm, vmm_grow, kv_host_growth, address_range, aux_cpus, numa, numa_cpus) |
 | Metal (`maya-metal`) | `src/metal`, `engines/qfn/metal` | `maya::platform/env_switch` (main tree), strata platform stubs (QFN's Metal build) |
@@ -34,7 +34,7 @@ changed for this inventory.
 | src/mm3/mm3_os.hpp:42 `ram_avail` | MemAvailable **and** the tightest cgroup v2 limit on the path to the root | mm3, hy4 (hy4_pack.hpp includes mm3_os.hpp) | Diverges from give_back.hpp:73 (a different cgroup walk, min-of-path vs single file). |
 | engines/qfn/src/core/pinned.cu + engines/qfn/include/strata/core/pinned.hpp:49 `PinnedArena` | QFN's pinned expert arena (cudaHostRegister pool, UMA no-register flag :39) | QFN | Twin of include/maya/core/pinned.hpp:25 `PinnedArena` (GLM) - same name, same job, separate code; strata's adds PadMap (:159) and the UMA flag. |
 | src/core/pinned.cu (maya::core) | GLM's pinned expert arena; uses maya `lock_resident` | GLM | 9 cudaHost* sites here vs 10 in QFN's twin. |
-| cudaHostAlloc / cudaHostRegister call sites (no wrapper): ds4_model.cu (63), hy4_model.cu (74), ik2_main.cu (72), mm3_model.cu (36), ling_model.cu (7) | each engine pins its own pools/staging with raw driver calls | DS4, hy4, ik2, mm3, ling | **The biggest pin-alloc duplication: five engines, no shared wrapper.** 1.4: one `platform::pinned` arena API (reserve/register/give-back) over these. |
+| cudaHostAlloc / cudaHostRegister call sites (no wrapper), comment-stripped occurrences: ds4_model.cu (64), hy4_model.cu (63), ik2_main.cu (135), mm3_model.cu (27), ling_model.cu (17) - 306 between them | each engine pins its own pools/staging with raw driver calls | DS4, hy4, ik2, mm3, ling | **The biggest pin-alloc duplication: five engines, no shared wrapper.** 1.4: one `platform::pinned` arena API (reserve/register/give-back) over these. |
 
 ## B. Host address space: mmap, reserve, commit, discard
 
@@ -129,8 +129,8 @@ each with its own runtime entry-point lookup, its own Range/Pool class and its o
    `vmm_last_error` names the failing call), HIP support (mm3 has none; ik2/ling/ds4/hy4/glm gate it behind FIVE
    CMake probes; strata detects at runtime).
 5. **`hip_alloc_step` x5** with identical 2 MiB-floor logic and cross-referencing comments.
-6. **Pin-alloc: no wrapper at all** - ds4/hy4/ik2/mm3/ling call cudaHostAlloc/cudaHostRegister directly (252 call
-   sites between them) while GLM and QFN have PinnedArena twins of each other.
+6. **Pin-alloc: no wrapper at all** - ds4/hy4/ik2/mm3/ling call cudaHostAlloc/cudaHostRegister directly (306
+   comment-stripped occurrences between them) while GLM and QFN have PinnedArena twins of each other.
 7. **Three cpulist parsers** (aux_cpus.hpp:52 strict, numa_cpus.cpp:16 lenient, ling_sys.hpp:208 lenient).
 8. **Topology discovery x3** (ds4 `node_core_threads`, ling `detect_cpu_topology`, strata `aux_cpus::read_topology`),
    **affinity APIs x4** (ds4 single-CPU, strata pin_this_thread/pin_current_thread+sweep, ling node-set, mm3
