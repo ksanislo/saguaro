@@ -663,7 +663,7 @@ gates F32 (0.14 GiB). 16.4 GiB in all - more than one T4's 15.6, so:
 - **Two T4s**: the split - the first card on the offload path (dense weights, the K / V cache, every prompt, its tier),
   the second with the next experts: at 131,072 with the FP16 cache every expert is on the two cards
   (`tools/ik2_fit.py` `plan_two`). `--parallel` is not taken on two cards (the engine says so).
-- **The one-T4 quant** (`configs/Inkling-2-Mini-T4-NVFP4-IQ3_XXS.1card.json`: 11.45 GiB of experts, lower quality - KL
+- **The one-T4 quant** (11.45 GiB of experts, lower quality - KL
   0.012 against UD-Q4_K_XL) keeps
   every expert resident on one T4 at 32,768 - the resident path, where `--parallel` runs.
 
