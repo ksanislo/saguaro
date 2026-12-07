@@ -33,7 +33,7 @@ git clone https://github.com/ksanislo/saguaro.git && cd saguaro
 ./saguaro.sh          # checks the PC, fetches the model files, builds, starts
 ```
 
-Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat`. Options: [setup guide](docs/SETUP.md).
+Then open **http://127.0.0.1:8080**. Windows: `START-SAGUARO.bat` ([Windows guide](docs/WINDOWS.md)). Options: [setup guide](docs/SETUP.md).
 
 ## Tested on
 
