@@ -30,7 +30,9 @@ No source files were touched. No builds. No GPU runs.
 
 None. The plan is inventory-only ("No code changes, no builds, no GPU runs"), so there is no code to test and
 no test module is named by the plan. I ran only read-only searches (grep/find/diff/wc) and `git` to assemble
-the inventory; every file:line citation in the doc was checked against the tree before committing.
+the inventory. The large majority of file:line citations were checked against the tree before committing, but
+the self-verification was partial, not exhaustive: a follow-up review found a handful of inaccurate counts and
+line numbers, all since fixed (see FIX-REPORT.md).
 
 ## GPU tests left to the manager
 
@@ -64,10 +66,11 @@ notes that five engines gate HIP virtual memory behind configure-time CMake prob
 ## Notes for the next step (1.4 rework)
 
 - The drift list (doc section "Where the copies have actually diverged") is the work queue: items 4 (VMM) and
-  6 (pin-alloc, 252 raw cudaHost* call sites across five engines) are the largest.
+  6 (pin-alloc, 306 comment-stripped cudaHost* occurrences across five engines) are the largest.
 - "Nothing machine-specific at build time" concretely means: delete the five `SAGUARO_*_HIP_VMM` CMake probes
   and the `gfx12_platform_defaults.hpp` build-time switch, and move both to runtime detection (QFN already
   proves the runtime path works).
 
 The report is force-added past the shared info/exclude that names REPORT-*.md - the house way, per the
-branch's history. The PLAN file is left uncommitted; scratch/ was not needed; no attribution lines.
+branch's history. The PLAN file is left uncommitted; scratch/ was not needed for the original task (the
+follow-up review fixes used it); no attribution lines.
