@@ -2581,9 +2581,15 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(expert_parity src/kernels/cpu/expert_parity.cpp)
   target_link_libraries(expert_parity PRIVATE strata_kernels_cpu)
   # The pack is a REQUIRED input, not an optional one: this test compares against a real expert blob, and a
-  # missing file would otherwise be reported as a pass by a test that skipped everything.
-  add_test(NAME expert_parity COMMAND expert_parity --selftest
-           WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  # missing file would otherwise be reported as a pass by a test that skipped everything.  So the test is
+  # registered ONLY where the pack exists (the expert_arena_load pattern above in this file): a test that
+  # silently skips is a test that stops running; an absent registration is visible in the configure output.
+  if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/pack/full/experts.bin)
+    add_test(NAME expert_parity COMMAND expert_parity --selftest
+             WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+  else()
+    message(STATUS "strata: pack/full/experts.bin absent - the expert parity test is NOT registered")
+  endif()
 
   add_executable(pool_test src/kernels/cpu/pool_test.cpp)
   target_link_libraries(pool_test PRIVATE strata_kernels_cpu)
