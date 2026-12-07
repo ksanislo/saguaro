@@ -22,6 +22,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.3.5 (unreleased)
 
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
+- **Qwen4-35B-A3B uses the MTP draft layer Unsloth updated on Dec 7.** Unsloth re-uploaded the GGUFs with the updated MTP block built into every quant's shard 1 (the same sizes, new bytes in the MTP block only); new setups download it (the catalog pins the re-upload), and `--update` grafts it into existing installs: only the changed bytes (0.5-1.7 GB of a 10-40 GB shard) are downloaded, the file on disk is checked to be the previous release and the patched one to be the current release (sha256, both), the block is patched in place and read back (a port of Unsloth's own `MTP/graft_mtp.py`, Apache-2.0, credited in NOTICE.md). Saved conversations survive the graft - it touches nothing the engine fingerprints; the one quant whose MTP is a separate file (Q8_0) has that file re-downloaded whole, and the update says its saved conversations are dropped. Mortar (RX 9070 XT, same engine, only `--mtp` changed, interleaved): median decode 105.0 -> 113.0 / 109.6 tokens/s.
 
 ### Saguaro 1.3.4 (2026-12-06)
 

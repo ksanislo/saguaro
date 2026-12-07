@@ -3917,6 +3917,37 @@ def clear_aside(aside: Path | None, name: str) -> None:
              "exits, or with the next --update")
 
 
+def graft_qwen4_models(paths: list) -> None:
+    """--update's model step (Qwen4-35B-A3B's updated MTP block, tools/qwen4_graft.py - a port of Unsloth's
+    MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF, Apache-2.0, credited in NOTICE.md): every Qwen4 config's
+    model files - the --native shard set and the --mtp file - are checked against the two published releases.  A
+    file that is the previous release's (revision 85a51187) gets the updated blk.40 grafted into it (only those
+    bytes are downloaded, sha256-checked, patched in place, read back); the standalone MTP drafter file (ggml-org's
+    Q8_0, the one quant whose model file carries no block) is re-downloaded whole; a file already current is left
+    alone; one that matches neither release (hand-made, another quant source) is left with the re-download command;
+    offline keeps the file from before and says so.  Nothing here touches the engine or the server, and a failure
+    is said, not fatal: the code update itself happened."""
+    import qwen4_graft as QG
+    found = []
+    for p in paths:
+        cfg = read_json(p)
+        if not cfg or not Q.qwen4_key(cfg):
+            continue
+        args = cfg.get("args") or []
+        native = flag_value(args, "--native")
+        if native:
+            found += shard_set(Path(native))
+        mtp = flag_value(args, "--mtp")
+        if mtp and mtp.endswith(".gguf"):
+            found.append(Path(mtp))
+    todo = list(dict.fromkeys(str(f) for f in found))
+    if not todo:
+        return
+    say("Qwen4-35B-A3B's model files (the updated MTP block):")
+    for s in todo:
+        QG.graft_model_file(Path(s), say=say)
+
+
 def do_update(a) -> int:
     """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
@@ -4100,6 +4131,7 @@ def do_update(a) -> int:
             skipped.append(p)
             continue
         ok(f"{p.name}: engine " + ("rebuilt" if rebuilt else "already up to date"))
+    graft_qwen4_models(paths)
     say()
     ok(f"Saguaro {now} ({ref}): {len(paths) - len(failed) - len(skipped)}/{len(paths)} configs current (engine, and "
        f"the picture reader where one is installed)" +
@@ -4235,32 +4267,36 @@ def quant_of(first: Path) -> str:
     return m.group(1) if m else first.parent.name
 
 
-def sha256_ok(path: Path, want) -> bool:
-    """`want`: the published sha256, or a list of them - a file published again with only its header changed (v1.0.28:
-    the architecture spelled as llama.cpp spells it) keeps the earlier download valid."""
+def sha256_ok(path: Path, want):
+    """The published sha256 the file's matches, or None - `want`: the published sha256, or a list of them - a file
+    published again with only its header changed (v1.0.28: the architecture spelled as llama.cpp spells it) keeps the
+    earlier download valid.  (The matched one, not just True: the VERIFIED record below keeps it, and the Qwen4 MTP
+    graft's fast path reads it back.)"""
     import hashlib
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for b in iter(lambda: f.read(64 << 20), b""):
             h.update(b)
-    return h.hexdigest() in [w.lower() for w in ([want] if isinstance(want, str) else want)]
+    got = h.hexdigest()
+    return got if got in [w.lower() for w in ([want] if isinstance(want, str) else want)] else None
 
 
-VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size and time
+VERIFIED = ".maya-verified.json"                   # in a model folder: the files whose sha256 matched, by size, time and the sha
 
 
 def sha256_checked(path: Path, want) -> bool:
-    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size and modification time, and not
-    read again until either changes."""
+    """sha256_ok, read once: a file that matched is remembered (VERIFIED) with its size, modification time and the
+    sha256 it matched, and not read again until either changes."""
     book = read_json(path.parent / VERIFIED)
     st = path.stat()
     seen = book.get(path.name) or {}
     if seen.get("size") == st.st_size and seen.get("mtime_ns") == st.st_mtime_ns:
         return True
     say(f"  checking {path.name}'s sha256 ...")
-    if not sha256_ok(path, want):
+    matched = sha256_ok(path, want)
+    if matched is None:
         return False
-    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns}
+    book[path.name] = {"size": st.st_size, "mtime_ns": st.st_mtime_ns, "sha256": matched}
     try:
         (path.parent / VERIFIED).write_text(json.dumps(book, indent=1), encoding="utf-8")
     except OSError:
