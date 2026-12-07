@@ -171,6 +171,7 @@ def main(argv=None) -> int:
     sdk = a.xwin / "sdk" / "include"
     res = subprocess.run([a.clang, "-print-resource-dir"], capture_output=True, text=True).stdout.strip()
     sysinc = [Path(res) / "include", a.xwin / "crt" / "include", sdk / "ucrt", sdk / "um", sdk / "shared"]
+    stub_td = None
     if a.cuda and not a.hip:
         sysinc.append(a.cuda / "include")
         # headers a trimmed toolkit (the pip redistributables: no cuRAND, no profiler API) lacks: clang's CUDA wrapper
@@ -181,7 +182,8 @@ def main(argv=None) -> int:
                                         "extern \"C\" cudaError_t cudaProfilerStop(void);\n"}
         missing = {k: v for k, v in stubs.items() if not (a.cuda / "include" / k).exists()}
         if missing:
-            stub = Path(tempfile.mkdtemp(prefix="winsyn-"))
+            stub_td = tempfile.TemporaryDirectory(prefix="winsyn-")
+            stub = Path(stub_td.name)
             for k, v in missing.items():
                 (stub / k).write_text(v)
             sysinc.append(stub)
@@ -194,11 +196,15 @@ def main(argv=None) -> int:
         return f, r.returncode, r.stderr
 
     bad = 0
-    with cf.ThreadPoolExecutor(a.j) as ex:
-        for f, rc, err in ex.map(one, want):
-            if rc:
-                bad += 1
-                print(f"FAIL {f}\n{err}")
+    try:
+        with cf.ThreadPoolExecutor(a.j) as ex:
+            for f, rc, err in ex.map(one, want):
+                if rc:
+                    bad += 1
+                    print(f"FAIL {f}\n{err}")
+    finally:
+        if stub_td:
+            stub_td.cleanup()   # (the stub headers' dir: every check has run with it by now)
     print(f"{len(want) - bad}/{len(want)} files compile for x86_64-pc-windows-msvc")
     return 1 if bad else 0
 
