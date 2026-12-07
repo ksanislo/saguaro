@@ -141,6 +141,13 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   `SAGUARO_IQ_NE56`, `SAGUARO_IQ_DN_RW4`, `SAGUARO_IQ_Q8_WIDE`,
   `SAGUARO_IQ_MV_RW` (on with AMD gfx1100: the attention heads' short Q8_0 / Q6_K rows packed 2 or 4 to a warp, the
   same sums; `0`: one row a warp, `1`: on with any GPU); off: `SAGUARO_HY4_MTP_Q4K`, `SAGUARO_HY4_LOGIT_HASH` (debugging).
+- **The `--tp 2` kernels are faster (upstream #1310, #1312; on, `0`: the one-block kernels, the same bits):** the
+  RMS norm and the hyper-connection's finish run over more of the GPU for a few rows - a row's (a token's) one block
+  was one SM's work. `SAGUARO_HY4_RMS_SPLIT`: the RMS norm of up to 32 rows of 1024 to 4096 values (a decode's
+  window) sums a row's squares in the kernel's own order over eight warps (pass one), then scales and rounds the row
+  as before (pass two); needs `SAGUARO_HY4_RMS_AHEAD` (on). `SAGUARO_HY4_HC_SPLIT`: the hyper-connection's finish
+  makes a token's sums in the kernel's own order over four blocks of four warps (pass one), then norms the row and
+  rounds it to int8 as before (pass two). The same products and sums in the same order: the same bits.
 - **VRAM reserve held for the whole run (#1026):** with `--reserve-gb` given, what a start and its requests allocate
   after the plan is measured and kept free beside the reserve from the next start on (the pack's `vram-late.txt`);
   `SAGUARO_HY4_LATE_MB=<MiB>` fixes the figure (`0`: the reserve alone), `SAGUARO_HY4_LATE_FILE` names another file.
