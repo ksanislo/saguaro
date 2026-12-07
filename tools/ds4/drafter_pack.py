@@ -166,6 +166,13 @@ def requant(d: pathlib.Path, name: str, experts: str, dense: str, lib: str, jobs
     return 0
 
 
+def default_lib() -> str:
+    """(--requant) libggml-base from a ~/llama.cpp build: ggml-base.dll on Windows (llama.cpp's CMake names it
+    without the lib prefix there), libggml-base.so elsewhere."""
+    name = "ggml-base.dll" if sys.platform == "win32" else "libggml-base.so"
+    return str(pathlib.Path(f"~/llama.cpp/build/bin/{name}").expanduser())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dir", required=True, help="the folder with the drafter's three shards")
@@ -173,7 +180,7 @@ def main() -> int:
                     help="from dspark.bin there: dspark-NAME.bin with --experts / --dense types (ggml's quantizers)")
     ap.add_argument("--experts", default="IQ4_XS", help="(--requant) the routed experts' type, or keep")
     ap.add_argument("--dense", default="Q8_0", help="(--requant) the dense matrices' type, or keep")
-    ap.add_argument("--lib", default=str(pathlib.Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()),
+    ap.add_argument("--lib", default=default_lib(),
                     help="(--requant) libggml-base")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--out", help="(--requant) the folder to write to (default: --dir)")

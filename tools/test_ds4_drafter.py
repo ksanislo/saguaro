@@ -7,6 +7,7 @@ and the speed calibration's choice (tools/calibrate_ds4.py: stand-in engines).
 from __future__ import annotations
 
 import json
+import shutil
 import struct
 import sys
 import tempfile
@@ -132,6 +133,32 @@ class Geometry(unittest.TestCase):
             DP.main()
         self.assertEqual(json.loads((d / "dspark.json").read_text())["config"],
                          {"dspark_block_size": 5, "dspark_noise_token_id": 128799})
+
+
+class RequantLib(unittest.TestCase):
+    """--requant's --lib default names llama.cpp's build's own library: ggml-base.dll on Windows (its CMake drops
+    the lib prefix there), libggml-base.so elsewhere - and main() hands it to requant()."""
+
+    def test_linux_default(self):
+        self.assertEqual(DP.default_lib(), str(Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()))
+
+    def test_windows_default(self):
+        with patch("sys.platform", "win32"):
+            self.assertEqual(DP.default_lib(), str(Path("~/llama.cpp/build/bin/ggml-base.dll").expanduser()))
+
+    def test_main_wires_the_default(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, ignore_errors=True)
+        got = {}
+
+        def fake(d_, name, experts, dense, lib, jobs, out=None):
+            got["lib"] = lib
+            return 0
+
+        with patch.object(DP, "requant", fake), \
+                patch.object(sys, "argv", ["drafter_pack.py", "--dir", str(d), "--requant", "x"]):
+            DP.main()
+        self.assertEqual(got["lib"], DP.default_lib())
 
 
 class Calibration(unittest.TestCase):
