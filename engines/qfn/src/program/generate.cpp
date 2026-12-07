@@ -21181,7 +21181,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // qe4: while the VRAM give-way is pressed (a card under its trigger with its cache at its floor - every
             // byte the cache can give is given), the park bar drops from eidle_s to gw_park_s: a kept slot idle this
             // long parks its conversation and its slot VRAM goes to the budget, where the next giveway round gives it
-            // to the driver.  0 s parks any kept slot on the first tick under pressure (SAGUARO_VRAM_GIVEWAY_PARK_S).
+            // to the driver.  0 s parks any kept slot under pressure after one more 500 ms tick of continuity - the
+            // first tick of a kept stretch is skipped, not idle yet (SAGUARO_VRAM_GIVEWAY_PARK_S).
             const double bar = gw_press ? gw_park_s : eidle_s;
             for (size_t b = 0; b < bs.size(); ++b) {
                 const BSlot& sl = bs[b];

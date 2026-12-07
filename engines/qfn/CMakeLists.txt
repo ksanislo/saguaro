@@ -1812,7 +1812,8 @@ if(SAGUARO_BUILD_TESTS OR SAGUARO_BUILD_CONVERSATION_TESTS)
   target_include_directories(slot_idle_test PRIVATE include)
   add_test(NAME slot_idle_test COMMAND slot_idle_test)
   # qe1: the pressure-adaptive idle reclaim's decision - the fast wait (SAGUARO_ELASTIC_IDLE_FAST_S) while another
-  # conversation decodes and the expert cache is short of slots, the timer else, never the moving slot (header-only, CPU)
+  # conversation decodes and the expert cache is short of slots, the timer else, never the moving slot; the last
+  # section is the qe1 x qe4 shape (the give-way's park bar at 0, header-only, CPU)
   add_executable(idle_reclaim_test src/program/idle_reclaim_test.cpp)
   target_include_directories(idle_reclaim_test PRIVATE include)
   add_test(NAME idle_reclaim_test COMMAND idle_reclaim_test)
