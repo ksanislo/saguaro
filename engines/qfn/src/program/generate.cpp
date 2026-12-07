@@ -142,6 +142,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/vlen_pause.hpp"
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
+#include "strata/program/stall_watch.hpp"   // PLAN-no-hard-stalls step 2: the batch stall detector's policy
 #include "strata/program/admit_reuse.hpp"
 #include "strata/program/br_gate.hpp"
 #include "strata/program/repeatable.hpp"
@@ -500,6 +501,43 @@ bool refill_blocking() {
 }
 
 using Clock = std::chrono::steady_clock;
+
+// PLAN-no-hard-stalls step 2: the batch stall detector.  A hard stall is a stretch where NO batch window ran while
+// slots were decoding - every slot decoding nothing for seconds because one operation on the serve loop held it.  The
+// engine wraps each operation that can hold the loop in a BatchStallPhase (a scope guard naming it); on its way out the
+// guard asks the watch whether the gap since the last batch window has passed SAGUARO_STALL_WARN_MS (default 1500 ms)
+// while slots were decoding, and if so says one line naming the operation that held the loop:
+//     saguaro batch: stall <N> ms: <the step that held the loop>
+// so every future stall names its cause in the log instead of leaving a silent gap (mangonel 12-07 11:42:32: a 6.2 s
+// all-card-idle gap no line explained).  The first wrapped operation whose exit leaves the gap over the bar is the one
+// that held it (the ones before it exited under the bar); one line per stall, quiet until the next window resets it.
+// Exact and cheap (a couple of clock reads per operation): it never changes a token.  SAGUARO_STALL_WARN_MS=0: off.
+struct BatchStallWatch {
+    int64_t warn_ms = strata::program::stall_warn_ms(std::getenv("SAGUARO_STALL_WARN_MS"));
+    Clock::time_point last_window{};
+    bool armed = false;    ///< a batch window has completed (before the first, the gap is meaningless)
+    bool said = false;     ///< this stall was already named (one line per stall)
+    std::function<bool()> decoding;   ///< whether slots were decoding; null until the slots exist (nothing to stall)
+    /// A batch window completed: the gap and the one-line latch reset.
+    void window_done(Clock::time_point t) { last_window = t; armed = true; said = false; }
+    /// A wrapped operation is on its way out: say the line if a stall is due now.
+    void check(const char* phase) {
+        if (warn_ms <= 0 || !armed) return;   // (off, or no window has run yet: the gap means nothing)
+        const bool dec = decoding ? decoding() : false;
+        const double gap = std::chrono::duration<double, std::milli>(Clock::now() - last_window).count();
+        if (strata::program::stall_due(gap, dec, said, warn_ms)) {
+            said = true;
+            std::fprintf(stderr, "saguaro batch: stall %.0f ms: %s\n", gap, phase);
+            std::fflush(stderr);
+        }
+    }
+};
+struct BatchStallPhase {   // the scope guard: names the operation that holds the loop on its way out
+    BatchStallWatch& w;
+    const char* phase;
+    explicit BatchStallPhase(BatchStallWatch& watch, const char* name) : w(watch), phase(name) {}
+    ~BatchStallPhase() { w.check(phase); }
+};
 
 // --pipeline-windows: every STRATA_PIPELINE_* test and tuning variable (THETA, FORCE_MISS, SWITCH, LOG, TRACE, DOOM_SKIP,
 // LOOKUP_PON, PRESTAGE, AGREE, SNAP_OVERLAP, SPEC_DEPTH) is read only with SAGUARO_PIPELINE_DEBUG=1; without it the
@@ -11486,6 +11524,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         CheckpointPool ckpt_pool(ckpt_pool_env() || slot_ckpt_move_env());
         uint64_t check_clock = 0;   // the checkpoints' LRU clock; creation and every use advance it
         int64_t tail_ckpt_len = -1;   // --prompt-cache-tail: the length of the one tail checkpoint alive (-1 = none)
+        // PLAN-no-hard-stalls step 2: the batch stall detector's state.  `decoding` is wired once the slots and the
+        // pipeline groups exist (below, after pg); until then it is null and check() treats the engine as not decoding.
+        BatchStallWatch stall_watch;
+        if (stall_watch.warn_ms > 0)
+            std::fprintf(stderr, "saguaro batch: stall detector on: a batch window that has not run for %lld ms while "
+                                 "slots decode is said as 'saguaro batch: stall N ms: <the step>' (SAGUARO_STALL_WARN_MS)\n",
+                         (long long) stall_watch.warn_ms);
         // SAGUARO_CACHE_MESSAGE_BOUNDARY: checkpoints marked msg_tail (a batch slot's message checkpoint, handed back or
         // restored from a park) - the last becomes the chain's one tail checkpoint, as the solo path's as_tail one
         auto adopt_msg_tail = [&](std::vector<ConvCheckpoint>& cs) {
@@ -11792,6 +11837,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return out;
         };
         auto spill_from = [&](const ParkFrom& f) {
+            BatchStallPhase _stp(stall_watch, "spill a conversation to disk");   // PLAN-no-hard-stalls: phase marker
             if (!sdir || f.ids.empty()) return;
             std::string e;
             try {
@@ -11872,6 +11918,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         static const bool turn_save_on = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE"); return v == nullptr || std::atoi(v) != 0; }();
         static const bool turn_save_verify = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
         auto turn_capture = [&](const ParkFrom& f, TurnHold& h, const std::string& label) -> bool {
+            BatchStallPhase _stp(stall_watch, "turn save capture");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || f.ids.empty()) return false;
             // P125j: a conversation whose read is paused between two layers has session cells only half
             // written past the pause; a file for it could not hold the saved rows, so it is never saved.
@@ -11985,6 +12032,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             spill_from(ParkFrom{live, live_imgs, checks, cvec_cached, -1});
         };
         auto park_body = [&](const ParkFrom& f, size_t held) -> bool {
+            BatchStallPhase _stp(stall_watch, "park a conversation");   // PLAN-no-hard-stalls: phase marker
             if (f.ids.empty()) return true;
             auto spill = [&]() { if (f.slot < 0) spill_current(); else spill_from(f); };
             // " (batch slot N)" after a slot's lines; the main sessions' lines as they were
@@ -13095,6 +13143,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         int64_t lazy_windows = 0;   // the windows that ran before the last copies landed (the trace)
         double lazy_wait_ms = 0.0;  // ...and the time a wait for them took
         auto lazy_land = [&](bool wait, std::string& e) -> bool {
+            BatchStallPhase _stp(stall_watch, "lazy expert refill landing");   // PLAN-no-hard-stalls: phase marker
             if (lazy_fly.empty()) return true;
             const auto tw = Clock::now();
             bool landed = false;
@@ -14994,6 +15043,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return v != nullptr && v[0] != '\0' && v[0] != '0';
         }();
         auto direct_slot_copy = [&](bool into_slot, int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            BatchStallPhase _stp(stall_watch, "direct slot copy");   // PLAN-no-hard-stalls: phase marker
             const int64_t upto = (int64_t) ids.size();
             auto sync_all = [&]() {
                 bool ok = true;
@@ -15498,6 +15548,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // back first what that does not need: only with no window in flight.  `quiet(k)`: card k may give now.
         // 0: backed; 1: no memory; 2: card k's cache could give but is busy (try again when it is quiet)
         auto slot_fit = [&](int b, int64_t need, bool trim, const std::function<bool(size_t)>& quiet) -> int {
+            BatchStallPhase _stp(stall_watch, "elastic slot grow");   // PLAN-no-hard-stalls: phase marker
             const int64_t target = strata::core::slot_grow_target(need, eslot_step, o.max_context);
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
                 strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
@@ -15832,6 +15883,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // here; the serve thread alone touches this state and writes these lines.
         const std::thread::id vlen_thread = std::this_thread::get_id();
         auto vlen_tick = [&]() {
+            BatchStallPhase _stp(stall_watch, "VLEND/VRECLAIM step");   // PLAN-no-hard-stalls: phase marker
             const bool fresh = in_shared->vlen_cmd.load(std::memory_order_acquire) != 0;
             if (!fresh && !vlen_pending && !vlen_reclaim_pending) return;   // (the fast path, as before)
             if (std::this_thread::get_id() != vlen_thread) return;   // (an allocation hook may settle a card too)
@@ -15908,6 +15960,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 (void) strata::core::qsa_slot_budget_add(vdev, (uint64_t) std::min(room, holes) * G);
         };
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
+            BatchStallPhase _stp(stall_watch, "elastic idle settle");   // PLAN-no-hard-stalls: phase marker
             // (1.3.0 fix: with no elastic slots but the give path on - the context's VRAM-follow state, e.g. one 16 GB
             // card at 1M context - CUDA0's settle still runs for a pending VLEND / VRECLAIM, or no VLENT ever came)
             const bool vlen_work = vlen_pending || vlen_reclaim_pending ||
@@ -15948,6 +16001,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::function<void(int, const char*)> kv_check_hook;   // SAGUARO_KV_VERIFY (debug; set below)
         std::function<void(int, const char*)> slot_drop_save;   // --session-dir: a kept conversation saved before it is dropped
         auto slot_admit_fit = [&](int b, int64_t upto, std::string& e, int keep = -1) -> bool {
+            BatchStallPhase _stp(stall_watch, "admission's slot fit");   // PLAN-no-hard-stalls: phase marker
             if (!efit_on) return true;   // (P124e: elastic VRAM ring OR elastic host copies - the slots' memory follows
                                          // their conversations in both kinds; pinned-whole slots keep the old fast return)
             for (size_t k = 0; k < bslot_ss.size(); ++k) {
@@ -16021,6 +16075,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // 0: backed; 2: wait for a busy card (the caller tries again later); 1: it ended
         bool ram_short = false;   // a slot waits for RAM an idle conversation can give once nothing is in flight
         auto slot_grow_or_end = [&](int b, int64_t need, const std::function<bool(size_t)>& quiet) -> int {
+            BatchStallPhase _stp(stall_watch, "slot grow or end");   // PLAN-no-hard-stalls: phase marker
             BSlot& sl = bs[(size_t) b];
             bool backed = true;
             for (const auto& v : bslot_ss) {   // P124e: behind in EITHER half (ring or host copy) and the window would
@@ -16060,6 +16115,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 1;
         };
         auto copy_to_slot = [&](int b, const std::vector<int32_t>& ids, std::string& e) -> bool {
+            BatchStallPhase _stp(stall_watch, "copy a conversation into a slot");   // PLAN-no-hard-stalls: phase marker
             const int64_t upto = (int64_t) ids.size();
             if (!slot_admit_fit(b, upto, e)) return false;
             if (slot_copy_direct) {
@@ -16162,6 +16218,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // leaving them stale would only cost draft acceptances).  The caller fitted the target for its prompt first:
         // the copies refuse a destination that is not backed for `upto`.
         auto copy_slot_into = [&](int from, int to, const ConvCheckpoint* at, std::string& e) -> bool {
+            BatchStallPhase _stp(stall_watch, "copy a slot's state into a slot");   // PLAN-no-hard-stalls: phase marker
             const std::vector<int32_t>& src_ids = bs[(size_t) from].ids;
             const int64_t upto = at != nullptr ? (int64_t) at->ids.size() : (int64_t) src_ids.size();
             if (upto < 1) { e = "the slot holds nothing of this prompt"; return false; }
@@ -16427,6 +16484,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 return true;
             }
             const Clock::time_point w1 = Clock::now();
+            stall_watch.window_done(w1);   // PLAN-no-hard-stalls: this batch window ran - the stall detector's gap resets
             // The adaptive VRAM tier, as the solo loop runs it: every --adapt-every windows, on a thread beside the commit and
             // the drafts.  Every stage's window has finished here (run_slot_rows synchronised each stage's stream), and
             // nothing in flight reads the cache slots a swap overwrites; the swapped-in experts are landed (apply_pending)
@@ -16771,6 +16829,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         auto gm = [&](int gi, int t) { return gmem[(size_t) (gi * GS + t)]; };
         int64_t pipe_tick = 0, rr = 0;
         auto pipe_inflight = [&] { for (const PGroup& x : pg) if (x.inflight || x.drafting) return true; return false; };
+        // PLAN-no-hard-stalls step 2: the stall detector's "slots were decoding" - a slot active, or a pipelined group
+        // in flight.  Wired here, once the slots and the groups exist; before this the watch treats the engine as idle.
+        stall_watch.decoding = [&] {
+            for (const BSlot& b : bs) if (b.active) return true;
+            return pipe_inflight();
+        };
         int64_t pm_prop = 0, pm_acc = 0;   // SAGUARO_PIPED_MTP: drafts verified, accepted
         int64_t pm_wins = 0, pm_rowsum = 0, pm_drafts_n = 0;
         double pm_win_ms = 0.0, pm_draft_ms = 0.0;   // launch -> verdict per window; verdict -> drafts landed
@@ -17228,6 +17292,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     ++bt_windows;
                     ++wins_done;
+                    stall_watch.window_done(Clock::now());   // PLAN-no-hard-stalls: this group's window ran
                     G.inflight = false;
                     // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
                     if (drive.d.pf != nullptr)
@@ -17286,6 +17351,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 ++bt_windows;
                 ++wins_done;
+                stall_watch.window_done(Clock::now());   // PLAN-no-hard-stalls: this group's window ran
                 G.inflight = false;
                 // X2b (the prefetch's solo gate): the group's conversations stop decoding with its last stage
                 if (drive.d.pf != nullptr)
@@ -17559,6 +17625,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             return true;
         };
         auto pipe_drain = [&]() -> bool {
+            BatchStallPhase _stp(stall_watch, "pipeline drain");   // PLAN-no-hard-stalls: phase marker
             while (pipe_inflight())
                 if (!pump(false)) return false;
             return true;
@@ -17620,6 +17687,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
                                 const char* why, bool ram = false, bool light = false, bool turn = false) -> bool {
+            BatchStallPhase _stp(stall_watch, "save a slot's conversation");   // PLAN-no-hard-stalls: phase marker
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
             std::vector<const std::vector<int32_t>*> others;   // the slots saved in their turn (at exit: the kept ones)
@@ -17807,6 +17875,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_REFILL_SERIAL=1: stage after stage, as 0.1.30/0.1.31.
         static const bool refill_serial = std::getenv("SAGUARO_REFILL_SERIAL") != nullptr;
         auto refill = [&](std::string& e) -> bool {
+            BatchStallPhase _stp(stall_watch, "expert cache refill");   // PLAN-no-hard-stalls: phase marker
             const auto t_rf = Clock::now();
             int64_t n_lent = 0, n_parts = 0;
             for (PfPart& p : pf_parts)
@@ -17929,6 +17998,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // `rses` (P124q): the read's session per participant (index = pf_parts index), null entries: the main one
         auto lend = [&](int64_t tokens, std::string& e, int64_t exact, int64_t reach = 0,
                         const std::vector<const strata::core::SessionState*>* rses = nullptr) -> bool {
+            BatchStallPhase _stp(stall_watch, "expert cache lend");   // PLAN-no-hard-stalls: phase marker
             seg_lend = 0;
             if (pf_parts.empty()) return true;                     // its own buffers: nothing to lend
             const auto t_ln = Clock::now();
@@ -18724,6 +18794,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         // a job's first step (main thread): refused (BRE, done), or the slot set up to be read into
         auto adm_prepare = [&](AdmJob& j) -> AdmEnd {
+            BatchStallPhase _stp(stall_watch, "admission prepare");   // PLAN-no-hard-stalls: phase marker
             const int b = j.r.slot;
             BSlot& sl = bs[(size_t) b];
             j.n = (int64_t) j.r.ids.size();
@@ -18923,6 +18994,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // read (on with) a job beside the slots: done (the slot decodes, or BRA 0 / BRE said), paused (a shorter one
         // was taken out of line: adm_short), fatal (the engine cannot go on)
         auto adm_read = [&](AdmJob& j) -> AdmEnd {
+            BatchStallPhase _stp(stall_watch, "admission prompt read");   // PLAN-no-hard-stalls: phase marker
             const int b = j.r.slot;
             BSlot& sl = bs[(size_t) b];
             const int64_t n = j.n;
@@ -20852,6 +20924,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (stage < rp_applied) rp_applied = stage;   // (a backed-off stage fires its action again on re-entry)
         };
         auto park_tick = [&]() {
+            BatchStallPhase _stp(stall_watch, "park tick");   // PLAN-no-hard-stalls: phase marker
             if (park_busy) return;
             const auto now = Clock::now();
             if (now - park_last < std::chrono::milliseconds(1000)) return;
@@ -21075,6 +21148,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_TURN_SAVE: an idle slot whose conversation moved on since its last capture is saved where it sits
         // (persist_slot's checks; beside groups in flight only where it can sync its own streams).
         auto turn_tick = [&]() {
+            BatchStallPhase _stp(stall_watch, "turn save tick");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || bs.empty()) return;
             if (conc_serving || in_prompt_read || share_live || cy_held_n > 0 || adm_active) return;
             const bool flying = pipe_inflight();
@@ -21151,6 +21225,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                          (long long) p.upto, bad ? (" (first: array " + std::to_string(first / 5) + " part " + std::to_string(first % 5) + ")").c_str() : "");
         };
         auto kv_verify_tick = [&]() {   // (idle slots: taken once the pipeline is quiet)
+            BatchStallPhase _stp(stall_watch, "KV verify tick");   // PLAN-no-hard-stalls: phase marker
             if (!kv_verify_on || conc_serving || in_prompt_read || share_live || cy_held_n > 0 || adm_active || pipe_inflight()) return;
             for (size_t b = 0; b < bs.size(); ++b)
                 if (!bs[b].active && !bs[b].reading && !bs[b].partial && bs[b].cached && !adm_queued[b]) kv_print_take((int) b, bs[b].ids);
@@ -21167,6 +21242,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 else if (live_ok) kv_print_check(-1, live, at);
             };
         auto eidle_tick = [&]() -> bool {
+            BatchStallPhase _stp(stall_watch, "elastic idle tick");   // PLAN-no-hard-stalls: phase marker
             if (!strata::program::vlen_pause::idle_ticks(eidle_on, give_on)) return true;
             vlen_consume();   // review 4: a lend the stdin reader took is pending here too (the idle path runs the step)
             if ((vlen_pending || vlen_reclaim_pending) && !conc_serving && !in_prompt_read && !share_live &&
