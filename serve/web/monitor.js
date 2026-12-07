@@ -204,8 +204,10 @@ function Throughput({m}) {
   const pSub = readingN ? `${fmt(readingN)} chat${readingN === 1 ? "" : "s"}` : `last ${last && last.prefill_tok_s != null ? fmt(last.prefill_tok_s) : "–"}`;
   const dn = spec.state === "none" || !spec.name || spec.name === "off" ? "" : drafterName(spec.name);
   const specVal = spec.state === "kept" ? fmt(spec.pct, 0) : spec.state === "off" ? "off" : "–";
+  // (ui-drafts-kept2: the label is short - "Drafts kept · MTP" was clipped at the KPI width - and the whole
+  //  explanation lives in the tooltip: which path drafts, and why a dash can mean nothing drafted yet)
   const specTip = spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
+    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet - MTP drafts on its own for a single chat, but in a batch only while a piped MTP group runs (a few chats at once) or a lookup window fires, so most seconds draft nothing and the figure keeps the running share.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
   return html`<section class="card card--wide" aria-label="Throughput">
     <div class="speeds">
       <div class="speed" title=${dTitle}><span class="lbl"><i class="key key--line"></i>Decode · tok/s</span>
@@ -227,7 +229,7 @@ function Throughput({m}) {
         <span class="kval"><span class="slot">${ms == null ? "–" : fmt(ms, 1)}</span><span class="u">ms</span></span></div>
       <div class="kpi" title="Share of the routed experts already in VRAM while the answer is written, live from the engine's STAT line, else the last answer's"><span class="lbl">VRAM hit</span>
         <span class="kval"><span class="slot">${hit == null ? "–" : fmt(hit, 1)}</span><span class="u">%</span></span></div>
-      <div class="kpi" title=${specTip}><span class="lbl">Drafts kept${dn ? ` · ${dn}` : ""}</span>
+      <div class="kpi" title=${specTip}><span class="lbl">Kept${dn ? ` · ${dn}` : ""}</span>
         <span class="kval"><span class="slot">${specVal}</span>${spec.state === "kept" ? html`<span class="u">%</span>` : null}</span></div>
       <div class="kpi" title="Requests this server has answered since it started"><span class="lbl">Requests</span>
         <span class="kval"><span class="slot">${m.totals && m.totals.requests != null ? fmt(m.totals.requests) : "–"}</span></span></div>
