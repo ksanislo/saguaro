@@ -10,7 +10,10 @@ release gate reads off a card run:
   worst / verdict   - PASS when no gap is over the gate, FAIL naming the worst over-gap and the step that held it;
                       a run with no stalls PASSes; the gate bar is exclusive (a gap exactly at it passes);
   report            - carries every detector line whatever the verdict, so a PASS still says what happened between
-                      windows and a FAIL names the step.
+                      windows and a FAIL names the step;
+  run_verdict       - the card run's whole verdict: the stall verdict weighed with the workload's own health - a
+                      run with workload errors, no completed turn or a failed restart FAILs whatever the detector
+                      said (a degenerate run proves nothing: the detector said nothing because no work ran).
 
 Run: /opt/llm/saguaro/.venv/bin/python tools/card_tests/test_stall_gate.py
 """
@@ -105,6 +108,45 @@ class TestReport(unittest.TestCase):
         rep = SG.report([], 2000.0)
         self.assertIn("PASS", rep)
         self.assertIn("said nothing", rep)
+
+
+class TestRunVerdict(unittest.TestCase):
+    """The card run's whole verdict (REVIEW-RESULT finding 2): the stall verdict weighed with the workload's own
+    health - a run that did not run clean must not PASS on a detector that said nothing because no work ran."""
+
+    def test_clean_run_passes(self):
+        ok, why = SG.run_verdict([], 48, [], 2000.0)
+        self.assertTrue(ok)
+        self.assertIn("never stalled", why)
+
+    def test_stall_over_gate_fails(self):
+        ok, why = SG.run_verdict([], 48, [SG.Stall(6200.0, "turn save capture", 3)], 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("6200", why)
+
+    def test_under_gate_stalls_pass_when_the_workload_ran(self):
+        ok, _ = SG.run_verdict([], 48, [SG.Stall(1600.0, "park tick", 3)], 2000.0)
+        self.assertTrue(ok)
+
+    def test_agent_errors_fail_a_run_that_would_otherwise_pass(self):
+        ok, why = SG.run_verdict(["agent 3: HTTP 400 from the server: context too long"], 47, [], 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("workload error", why)
+
+    def test_no_completed_turn_fails(self):
+        ok, why = SG.run_verdict([], 0, [], 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("no turn completed", why)
+
+    def test_restart_error_fails(self):
+        ok, why = SG.run_verdict(["restart: the server died while loading"], 48, [], 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("restart", why)
+
+    def test_degenerate_run_is_void_not_a_pass(self):
+        # the shape finding 2 names: every agent fails instantly, zero detector lines - the old verdict PASSed this
+        ok, _ = SG.run_verdict([f"agent {i}: connection refused" for i in range(16)], 0, [], 2000.0)
+        self.assertFalse(ok)
 
 
 if __name__ == "__main__":

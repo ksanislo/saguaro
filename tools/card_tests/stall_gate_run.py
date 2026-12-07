@@ -16,7 +16,9 @@ agent-like workload the gate is about and then reads the engine's stall detector
 
 The engine's stall detector (SAGUARO_STALL_WARN_MS, set below the gate so the 1.5-2 s gaps a PASS tolerates are seen
 too) names every all-slot gap as it happens; this run reads those lines off the engine log and hands them to
-stall_gate, which FAILS the run if any gap is over GATE_MS (2 s) and always prints them.
+stall_gate, which FAILS the run if any gap is over GATE_MS (2 s) and always prints them.  The run's verdict also
+weighs the workload's own health (stall_gate.run_verdict): a run that did not run clean - a failed turn, no
+completed turn, a failed restart - FAILs whatever the detector said, because a degenerate run proves nothing.
 
     SAGUARO_TEST_EXE=scratch/build-no-hard-stalls/qfn/saguaro-qfn \\
       python tools/card_tests/stall_gate_run.py --out scratch/stall-gate-card
@@ -77,15 +79,17 @@ def ask_turn(port: int, slot_msgs: list, max_tokens: int, timeout: int) -> list:
 
 
 def agent(slot: int, port: int, turns: int, pause_min: float, pause_max: float, big: list | None,
-          timeout: int, stop: threading.Event, errors: list) -> None:
+          timeout: int, stop: threading.Event, errors: list, done: list) -> None:
     """One agent's run: `turns` turns with a random 3-120 s pause between them.  `big` (when set for this slot) is
-    the ~90K conversation it reads on its first turn - the long conversation rejoining a busy batch."""
+    the ~90K conversation it reads on its first turn - the long conversation rejoining a busy batch.  `done` takes
+    one entry per COMPLETED turn (the verdict needs to know the workload actually ran)."""
     try:
         msgs = list(big) if big is not None else [{"role": "user", "content": f"agent {slot}: say hello briefly."}]
         for t in range(turns):
             if stop.is_set():
                 return
             msgs = ask_turn(port, msgs, 64, timeout)
+            done.append(1)
             if t + 1 < turns:
                 pause = random.uniform(pause_min, pause_max)
                 # sleep in slices so a stop is honoured quickly
@@ -147,6 +151,7 @@ def main(argv: list[str] | None = None) -> int:
 
     srv = CR.CardServer(cfg_path, a.port, out)
     errors: list[str] = []
+    done: list = []                      # one entry per completed turn: the verdict needs the workload to have run
     stop = threading.Event()
     # the exe it started is printed (cardrun's lesson: a PASS must never read as the install's engine passing)
     print(f"stall gate: starting the test copy on :{a.port} (exe {test.get('exe') or '(the config carries none)'}, "
@@ -169,7 +174,7 @@ def main(argv: list[str] | None = None) -> int:
         for s in range(n_agents):
             t = threading.Thread(target=agent,
                                  args=(s, a.port, a.turns, 3.0, 120.0, big if s == 0 else None,
-                                       a.timeout, stop, errors),
+                                       a.timeout, stop, errors, done),
                                  daemon=True)
             ths.append(t)
         for t in ths:
@@ -189,16 +194,20 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         srv.stop()
 
-    # the verdict: the detector's lines off this run's engine log
+    # the verdict: the detector's lines off this run's engine log, weighed with the workload's own health - a run
+    # that did not run clean (failed turns, no completed turn, a failed restart) FAILs whatever the detector said,
+    # because a degenerate run proves nothing (REVIEW-RESULT finding 2)
     log = srv.read_engine_log()
     stalls = SG.parse_stall_lines(log)
     print(SG.report(stalls, a.gate_ms))
     if errors:
-        print("stall gate: run errors (the workload, not the verdict):")
+        print("stall gate: run errors:")
         for e in errors[:20]:
             print(f"stall gate:   {e}")
-    ok, _ = SG.verdict(stalls, a.gate_ms)
-    return 0 if ok and not any(e.startswith("restart") for e in errors) else 1
+    ok, why = SG.run_verdict(errors, len(done), stalls, a.gate_ms)
+    if not ok:
+        print(f"stall gate: FAIL - {why}")
+    return 0 if ok else 1
 
 
 if __name__ == "__main__":

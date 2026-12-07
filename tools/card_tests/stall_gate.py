@@ -16,6 +16,10 @@ itself (tools/card_tests/stall_gate.sh) starts the server, drives the workload a
 report carries the detector's lines whatever the verdict, so a PASS still says what the engine was doing between
 windows and a FAIL names the step that held the loop.
 
+run_verdict() weighs the card run's whole verdict: the stall verdict AND the workload's own health - a run that
+did not run clean (failed turns, no completed turn, a failed restart) FAILs whatever the detector said, because a
+degenerate run proves nothing (a PASS there would be about a load that never ran).
+
 The detector's own bar (SAGUARO_STALL_WARN_MS, default 1500 ms) sits BELOW the gate's 2 s bar, so every gap the gate
 would fail on is one the detector said; the driver may lower the detector's bar still to see the 1.5-2 s gaps a PASS
 tolerates.  A gap the detector did not say is a gap this analysis cannot see - the detector is the measurement.
@@ -104,6 +108,30 @@ def report(stalls: list[Stall], gate_ms: float = GATE_MS_DEFAULT) -> str:
     else:
         lines.append("stall gate:   (the detector said nothing: no batch window was held over its bar while slots decoded)")
     return "\n".join(lines)
+
+
+def run_verdict(errors: list[str], turns_done: int, stalls: list[Stall],
+                gate_ms: float = GATE_MS_DEFAULT) -> tuple[bool, str]:
+    """PASS / FAIL for the card run AS A WHOLE: the stall verdict plus the workload's own health.
+
+    A run whose workload did not run clean proves nothing: a stall verdict on a degenerate run (every request
+    failed, no turn completed) is void - the detector said nothing because no work ran, not because nothing
+    stalled (REVIEW-RESULT finding 2).  FAIL when the stall verdict fails, when the restart itself failed, when
+    any workload error is recorded (any error that is not the restart's own), or when no turn completed."""
+    ok, why = verdict(stalls, gate_ms)
+    if not ok:
+        return False, why
+    restart = [e for e in errors if e.startswith("restart")]
+    workload = [e for e in errors if not e.startswith("restart")]
+    if restart:
+        return False, f"the mid-run restart failed: {restart[0]}"
+    if workload:
+        return False, (f"{len(workload)} workload error(s) - the run did not execute as intended, so its stall "
+                       f"verdict is void: {workload[0]}")
+    if turns_done <= 0:
+        return False, ("no turn completed - the workload never ran, so the stall verdict does not cover a run "
+                       "that did no work")
+    return True, why
 
 
 def main(argv: list[str] | None = None) -> int:
