@@ -14,4 +14,11 @@ parser, S_K / SF4 / Q8_ROW decode arithmetic and Inkling name map (engine/src/ar
 engine/src/inkling2/ink_json.h, ink_gguf_loader.h, engine/src/quant/sk_codecs.cpp; MIT License, Copyright (c) 2026
 Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hugging Face are Apache 2.0.
 
+PLE reader robustness (engines/qfn/src/ngram/ple_reader.cpp and its selftest): ported from Basalt
+(https://github.com/jesdga95/basalt, MIT License, Copyright (c) 2026 Jesús Gulfo), commit ce7c648a's PLE reader
+fixes - the row cache inserts with a single lookup, a row straddling two pages is planned as one slice per page so
+its second page coalesces with the rows starting there and is read once, `open`'s table-size check is in difference
+form and cannot wrap 64 bits, and the I/O worker naps until a fault-injected completion is due (no busy spin) and
+unwinds in-flight tickets if the read wait ever ends early.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
