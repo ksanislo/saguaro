@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.4 (unreleased)
+### Saguaro 1.3.4 (release candidate rc1, 2026-12-06)
 
 - **The P40 switch sweep runs on a split (issue #4).** `tools/card_tests/p40_sweep.sh` takes a layer-split config of Pascal cards, sets every arm's value explicitly (its "off" arm used to unset a switch that is now on by default, so it measured "on" twice), and has a Qwen4 switch list beside Flash-Next's.
 - **Qwen4: a small picture gets at least 64 tokens,** as Qwen4's own image processor gives it (it got as few as 8 before); large pictures are unchanged.
