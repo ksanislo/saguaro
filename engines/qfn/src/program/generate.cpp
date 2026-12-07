@@ -17913,7 +17913,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                         // for it): the empty stream list is all there is to wait for
                         ConvStreams streams;
                         ConvSyncScope scope(true, &streams);
-                        ok = takeover_restore(*jp);
+                        try {
+                            ok = takeover_restore(*jp);
+                        } catch (const std::exception& x) {
+                            jp->err = std::string("the slot restore failed: ") + x.what();
+                            ok = false;
+                        } catch (...) {
+                            jp->err = "the slot restore failed";
+                            ok = false;
+                        }
                     }
                     jp->state.store(ok ? 2 : 3, std::memory_order_release);
                     takeover_wake.store(true, std::memory_order_release);

@@ -162,7 +162,8 @@ SAGUARO_TEST_EXE overridable).
 4. The interactions the switch turns on: a BYIELD giving way into the admit slot mid-read (the
    pregrow stops, the copy is the serial one); a BSTOP during a take-in (the slot ends at its first
    window after landing - the restore is not cancelled); QUIT during a take-in (the teardown lands
-   it); a failed restore (BADM 0 - hard to trigger; reviewed, not run).
+   it); a failed restore (BADM 0 - the worker's restore is under a try/catch so an exception lands
+   BADM 0 too, never std::terminate; hard to trigger, reviewed not run).
 5. The RAM pressure lines on mangonel: which signal the stage lines name (PSI / available / swap-in),
    and the engine's cgroup limit if it runs containerised.
 6. Only when 1-2 pass: flip SAGUARO_SLOT_TAKEOVER's default ON (the plan's rule).
