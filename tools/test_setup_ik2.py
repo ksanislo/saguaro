@@ -295,7 +295,7 @@ class Fit(unittest.TestCase):
         self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
         self.assertIn("RDNA 3, 3.5 or 4", F.unsupported("hip", False, 0, [amd("gfx1030", 16)]))
         self.assertIn("one GPU", F.unsupported("hip", False, 2, []))
-        self.assertIn("Linux only", F.unsupported("hip", True, 0, []))
+        self.assertIsNone(F.unsupported("hip", True, 0, []))   # (1.3.6: offered on Windows - no early refusal)
         ud = F.amd_layout(amd("gfx1201", 15.9))
         self.assertEqual((ud["path"], ud["context"], ud["env"]), ("offload", 32768, {"SAGUARO_IK2_RESERVE_MB": "1024"}))
         q = F.amd_layout(amd("gfx1201", 15.9), 11.45)
@@ -333,8 +333,7 @@ class Fit(unittest.TestCase):
                 self.assertIn(f'"{key}"', src, key)
 
     def test_refusals(self):
-        cases = [("cuda", True, 0, [t4()], "Linux only"),
-                 ("cuda", False, 3, [t4()], "one or two NVIDIA GPUs"),
+        cases = [("cuda", False, 3, [t4()], "one or two NVIDIA GPUs"),
                  ("cuda", False, 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
                  ("cuda", False, 0, [card(6)], "8 GB of VRAM or more"),
                  ("cuda", False, 2, [card(24), card(6, 1)], "8 GB of VRAM or more on each")]
@@ -417,9 +416,8 @@ class Picker(unittest.TestCase):
                 patch.object(maya, "WIN", False):
             self.assertIn("one or two NVIDIA GPUs", refusal(lambda: maya.check_pc(args(gpus="0,1,2"), "ik2")))
             self.assertIn("on AMD runs on one GPU", refusal(lambda: maya.check_pc(args(backend="hip", gpus="0,1"), "ik2")))
-        with patch.object(maya, "WIN", True):
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(), "ik2")))
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "ik2")))
+        # (1.3.6: saguaro-ik2 is offered on Windows now - check_pc runs on to the PC check instead of an early
+        #  "Linux only" refusal; test_setup_amd's test_unavailable covers family_unavailable returning None there)
 
 
 class Steps(unittest.TestCase):

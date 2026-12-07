@@ -5,7 +5,7 @@ engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal 
 not yet built or run on a Windows PC); pictures too.
 Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: written for it, not yet
 built or run on a Windows PC).  Inkling 2 Mini (--model inkling-2-mini; one or two
-16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
+16 GB cards): Linux (Windows: written for it, not yet built or run on a Windows PC), NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
 GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: run on a Radeon PRO V620, on no other
@@ -12098,8 +12098,8 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
 
 def windows_being_tested(shown: str, engine: str) -> None:
     """Windows: an engine written for Windows (CUDA, the AMD HIP SDK) but not yet built or run on a Windows PC -
-    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until a Windows
-    PC has built and run it (docs/WINDOWS.md)."""
+    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5, saguaro-ik2 since 1.3.6 - one warning at its
+    setup until a Windows PC has built and run it (docs/WINDOWS.md)."""
     if WIN:
         warn(f"{shown} on Windows: its engine, {engine}, is written for Windows, not yet built or run on a Windows "
              "PC - the sources are syntax-checked for Windows from Linux, but no Windows build or Windows run has "
@@ -12112,8 +12112,6 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
-    if WIN and family == "ik2":   # (saguaro-ik2 is not built on Windows: CMakeLists.txt's ik2 block - 1.3.6)
-        return f"{IK2_SHOWN} runs on Linux only for now (not on Windows yet)"
     return None
 
 
@@ -12135,7 +12133,8 @@ def ik2_about() -> str:
     gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 18 GB"
     # (TODO: the T4 speeds are the previous engine's - our v1.1.72 port - until the v1.1.74-based one is measured)
     return (f"thinkingmachines' Inkling-2-Mini (26B, a looped MoE: 8 of 128 experts a token) on its own engine, in "
-            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux, NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
+            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux (Windows: written for it, not yet built or run on a Windows PC), "
+            "NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
             "(Pascal - a Tesla P40, GTX 10 - second-class; the experts a card does not hold stay in RAM), or an AMD RDNA 3 / 4 GPU with 12 GB or more. The "
             "model for one or two 16 GB cards where Qwen3.8-Flash-Next does not run: one Tesla T4 writes about "
             "40 tok/s (a 32K context, part of the experts "
@@ -13041,7 +13040,7 @@ def ik2_amd_room(g: dict) -> float:
 
 
 def set_up_ik2(a, prev: dict) -> Path | None:
-    """Inkling 2 Mini's steps 1-8: the PC (Linux; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
+    """Inkling 2 Mini's steps 1-8: the PC (Linux, Windows written for but not yet built or run there; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
     or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more - the offload path where the file does not fit), the layout for them and the context, the
     engine (build/saguaro-ik2), the file (pinned, resumable, sha256-checked - or a GGUF of your own in --model-dir),
     the drafter where drafting runs, the tokenizer with the model's own template, the pictures, the config."""
@@ -13050,6 +13049,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     pc = check_pc(a, "ik2")                            # 1
+    windows_being_tested(IK2_SHOWN, IK2_TARGET)
     if pc.get("backend") == "metal":
         return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)

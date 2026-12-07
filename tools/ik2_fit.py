@@ -354,8 +354,6 @@ def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_g
         if gpus_asked > 1:
             return "Inkling 2 Mini on Intel runs on one GPU for now: pick one (--gpu N)"
         return None
-    if windows:
-        return "Inkling 2 Mini runs on Linux only for now (its engine is not built on Windows here yet)"
     if backend == "hip":
         if gpus_asked > 1:
             return "Inkling 2 Mini on AMD runs on one GPU for now: pick one (--gpu N)"
