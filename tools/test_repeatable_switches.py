@@ -66,6 +66,8 @@ REVIEW: dict[str, str] = {
     "SAGUARO_ROUTE_RESIDENT": 'forced off: the same re-pick (turbo_repick_on)',
     "SAGUARO_ROUTE_RESIDENT_MTP": "forced off: the MTP draft's router residency bias - it changes the output (generate.cpp)",
     "SAGUARO_SLOT_ADMIT_MULTI": 'inert: no slots for admitted reads to go beside',
+    "SAGUARO_SOLO_IN_PLACE": 'inert: it implies --batch-mtp, which needs --batch 2 or more - repeatable pins batch '
+                             '0, so no slots exist and the gate turns it off ("it needs --batch 2 or more")',
     "SAGUARO_SPEC_ADAPT_EVERY": 'inert: the dflash2 warm-up block is gated on adapt_every > 0, pinned 0',
     "SAGUARO_SPEC_ADAPT_SM86": 'inert: sm_86 only sets the two above, whose block is skipped',
     "SAGUARO_SPEC_ADAPT_WARM": 'inert: the warm-up block is gated on adapt_every > 0',
@@ -297,6 +299,9 @@ NEUTRAL: frozenset[str] = frozenset({
     "SAGUARO_KV_PREFETCH",
     "SAGUARO_KV_PREFIX_KEEP",
        "SAGUARO_KV_RELIEF_GRACE_MS",
+    "SAGUARO_KV_RESIDENT_ELASTIC",
+    "SAGUARO_KV_RESIDENT_ELASTIC_MAX",
+    "SAGUARO_KV_RESIDENT_ELASTIC_STEP",
     "SAGUARO_KV_RING_OFF",
     "SAGUARO_KV_ROT",
        "SAGUARO_KV_STAGE_OWN",
