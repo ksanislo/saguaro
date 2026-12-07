@@ -9,12 +9,16 @@ and measured on Linux; on Windows 11 a user runs Maya-L on an RTX 4090, built wi
 engine, its picture reader vision-qfn, saguaro-glm, saguaro-ds4 and saguaro-mm3 here on every push to `main` and
 `saguaro/dev` when Actions is on
 ([windows.yml](../.github/workflows/windows.yml): VS 2022, CUDA 12.8, sm_75 - compile only, no GPU on the runner).
-Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy4-flash-on-windows).
+Qwen4, Qwen3.8-Flash-Next and Hy4-Flash are offered since 1.3.5 as source builds - written for Windows, not yet
+built or run on a Windows PC ([below](#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)).
 
 1. Install once:
    - The NVIDIA driver and [CUDA Toolkit 12.8](https://developer.nvidia.com/cuda-12-8-0-download-archive).
      CUDA 13 also works for RTX 20 and newer; V100 needs CUDA 12.x. The CUDA version shown by `nvidia-smi` is the
      driver's capability, not proof that the toolkit (`nvcc`) is installed.
+   - On an AMD GPU instead: [AMD's HIP SDK for Windows](https://www.amd.com/en/developer/resources/rocm-hub/hip-sdk.html),
+     or nothing - with none found the setup offers AMD's ROCm SDK wheels in its `.venv`
+     ([AMD_SAGUARO.md](AMD_SAGUARO.md#windows)).
    - [Visual Studio **2022** Build Tools](https://aka.ms/vs/17/release/vs_BuildTools.exe), with
      **Desktop development with C++**, **MSVC v143 - VS 2022 C++ x64/x86 build tools** and a **Windows 10 or 11 SDK**.
      The full Visual Studio IDE is optional. **VS 2026 Build Tools work too with CUDA 13.2 or newer** - which
@@ -103,3 +107,40 @@ What differs from Linux:
 - **CPU threads**: the expert pool is pinned to cores as on Linux; the helper threads and the NUMA placement are not
   (one socket assumed).
 - The engine's test programs are not built on Windows.
+
+## Updating
+
+The dashboard's **About** says when a new version is out, and its **Update** button does it: Saguaro downloads the
+new code, stops and starts again by itself, compiles only the engine files that changed and loads the same model
+again - the model is not downloaded again, and your settings stay
+([SETUP.md](SETUP.md#next-time-and-updating)).
+
+By hand, stop Saguaro first (Ctrl+C in its window, or close the window - [below](#known-limits)), then either
+
+```powershell
+git pull
+.\START-SAGUARO.bat
+```
+
+```powershell
+.\START-SAGUARO.bat --update
+.\START-SAGUARO.bat
+```
+
+`git pull` moves the checkout, and `START-SAGUARO.bat` recompiles only what changed and starts. (A folder from the
+source zip has no git: download the new release into a new folder and set it up there.) `--update` moves the
+checkout itself (default: the latest release tag; `--ref <tag|branch|commit>` for another) and rebuilds the engines
+of every installed config whose source changed; it never starts a server, so start Saguaro afterwards as usual - it
+is the update path for an install a supervisor starts
+([SETUP.md](SETUP.md#running-under-llama-swap--systemd)). A build that fails leaves the engine from before in place
+and exits non-zero.
+
+## Known limits
+
+- **Stop Saguaro before updating by hand.** Windows keeps the files a running program holds locked, so an update
+  that rebuilds while the server is up cannot replace the engine that is running - the files are in use. The
+  dashboard's Update button stops and restarts Saguaro itself, so it needs nothing by hand.
+- **Not a service.** Saguaro is not installed as a Windows service and does not start at boot: run
+  `START-SAGUARO.bat` (in a terminal, or by double-click), and the server and the engine end with it - Ctrl+C, or
+  closing the window, stops them (the engine keeps its conversations where there is time for that). A Linux box can
+  run Saguaro under systemd instead ([SETUP.md](SETUP.md#running-saguaro-as-a-systemd-service)).
