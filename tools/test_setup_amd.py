@@ -119,8 +119,8 @@ class Picker(unittest.TestCase):
             self.assertIsNone(maya.family_unavailable("ik2", "hip"))
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIn("GLM-5.3-Flash, Qwen3.8-Flash-Next, Qwen4 and Inkling 2 Mini only", maya.family_unavailable("deepseek", "metal"))
-        with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-hy4 builds for Windows - offered, being tested;
-            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  saguaro-ik2 does not build there yet)
+        with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-hy4 is written for Windows - offered, not yet built or run
+            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))          #  on a Windows PC; saguaro-ik2 does not build there yet)
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))
             self.assertIn("Linux only", maya.family_unavailable("ik2", "cuda"))
             self.assertIn("Linux only", maya.family_unavailable("ik2", "hip"))
