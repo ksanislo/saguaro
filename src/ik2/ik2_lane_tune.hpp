@@ -27,7 +27,7 @@ constexpr int kLtWaitMax = 1500;
 
 struct LaneTune {
     bool on = false;
-    int pick = 0, maxn = 0, active = 0, logi = 0, load_pick = 0;   // (sizes: lane threads)
+    int pick = 0, maxn = 0, active = 0, logi = 0, phys = 0, load_pick = 0;   // (sizes: lane threads)
     std::vector<int> ladder;                // the sizes a trial may try on this PC, ascending
     std::vector<int> cand;                  // a trial's sizes still in it, ascending (empty: no trial)
     std::vector<std::vector<double>> val;   // each one's block value by round, seconds a token
