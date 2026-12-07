@@ -47,6 +47,25 @@ def chat(port: int, messages: list, **kw) -> dict:
         return json.loads(r.read())
 
 
+def cards_held() -> str:
+    """Other processes' VRAM (nvidia-smi), '' when none or no nvidia-smi: a smoke beside a live engine runs short of VRAM."""
+    try:
+        out = subprocess.run(["nvidia-smi", "--query-compute-apps=pid,process_name,used_memory", "--format=csv,noheader"],
+                             capture_output=True, text=True, timeout=20).stdout
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return "; ".join(l.strip() for l in out.splitlines() if l.strip())
+
+
+def load_failure(server_out: str) -> str:
+    """The server's 'failed to load' verdict with the engine's reason lines, '' while it is still loading."""
+    if "the model failed to load" not in server_out:
+        return ""
+    why = [l.strip() for l in server_out.splitlines()
+           if "do not fit" in l or "too little free VRAM" in l or "failed to load" in l]
+    return " | ".join(why[-3:])
+
+
 def ask(q: str) -> list:
     return [{"role": "user", "content": q}]
 
@@ -177,6 +196,8 @@ def main() -> int:
     if a.dry_run:
         return 0
     cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+    if held := cards_held():
+        print(f"NOTE other processes hold VRAM on the cards (the smoke wants them free): {held}", flush=True)
     log = open(work / "server.out", "w")
     p = subprocess.Popen(server, cwd=str(root), stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     results = []
@@ -192,6 +213,9 @@ def main() -> int:
                         break
             except (urllib.error.URLError, OSError):
                 pass
+            if why := load_failure((work / "server.out").read_text(encoding="utf-8", errors="replace")):
+                print(f"FAIL load: {why}; see {work / 'server.out'}")
+                return 1
             if time.time() - t0 > a.load_timeout:
                 print(f"FAIL load: not ready in {a.load_timeout:.0f} s; see {work / 'server.out'}")
                 return 1
