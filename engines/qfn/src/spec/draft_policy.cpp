@@ -161,6 +161,9 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         last_[bk_][t] = rounds_;
     }
     rounds_ += 1.0;
+    // burst-a: the streak trigger - a full lookup window (the policy's cap, 8 rows in the engine) with no MTP
+    // draft in between keeps the streak, anything else ends it
+    if (burst_edit_) burst_streak_ = (lookup && t >= max_t_) ? burst_streak_ + 1 : 0;
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
@@ -257,6 +260,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
+    if (burst_edit_) burst_streak_ = 0;   // burst-a: a chained window carries the MTP's drafts - the streak ends
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
