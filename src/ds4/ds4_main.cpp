@@ -5070,18 +5070,27 @@ std::string shipped_profile(const char* argv0) {
 
 }  // namespace
 
+// setenv(name, value, 0) on every OS: MSVC has no setenv (_putenv_s, only while the name is unset)
+static void env_default(const char* name, const char* value) {
+#if defined(_WIN32)
+    if (std::getenv(name) == nullptr) _putenv_s(name, value);
+#else
+    setenv(name, value, 0);
+#endif
+}
+
 int main(int argc, char** argv) {
     // a fatal signal prints the stack to the engine log before the default action (G1, 1.2.5; QFN's 3b94f71dc)
     maya::platform::install_fatal_trace();
     // DS4_MODULE_WARM=1: lazy loading with this binary's kernels loaded at each device's start (Impl): cuBLAS's sm_75
     // kernels (~125 MB a card) then load only as used - that much more VRAM for experts than EAGER below
-    if (maya::ds4::module_warm_on() && std::getenv("CUDA_MODULE_LOADING") == nullptr) setenv("CUDA_MODULE_LOADING", "LAZY", 0);
+    if (maya::ds4::module_warm_on() && std::getenv("CUDA_MODULE_LOADING") == nullptr) env_default("CUDA_MODULE_LOADING", "LAZY");
     // DS4_READ_HELP: every kernel loaded at CUDA's start - a lazy first launch on a card waits for the card while it
     // spins on a hand-off that waits for the launching thread (two threads in cuLaunchKernel, the read stopped; 11-09)
     if (const char* rh = std::getenv("SAGUARO_DS4_READ_HELP"); rh != nullptr && rh[0] != '\0' && std::getenv("CUDA_MODULE_LOADING") == nullptr)
-        setenv("CUDA_MODULE_LOADING", "EAGER", 0);
+        env_default("CUDA_MODULE_LOADING", "EAGER");
     if (const char* rh = std::getenv("SAGUARO_DS4_READ_HELP"); rh != nullptr && rh[0] != '\0')
-        setenv("SAGUARO_DS4_XFER_WAIT1", "1", 0);   // (the helper's kernels need SMs beside a card's hand-off waits)
+        env_default("SAGUARO_DS4_XFER_WAIT1", "1");   // (the helper's kernels need SMs beside a card's hand-off waits)
 #if defined(__linux__)
     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
     // then takes hinting faults - the launch thread hundreds a second, the CPU lane's workers on their shared scratch,

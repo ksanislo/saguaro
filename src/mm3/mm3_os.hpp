@@ -100,6 +100,15 @@ inline long read_stdin(char* buf, size_t n) {
 #endif
 }
 
+/// fseek past `bytes` from where `f` is, 64-bit on every OS (MSVC has no fseeko / off_t - hy4_model.cu's skip); 0: done.
+inline int seek_cur(std::FILE* f, uint64_t bytes) {
+#if defined(_WIN32)
+    return _fseeki64(f, (long long) bytes, SEEK_CUR);
+#else
+    return fseeko(f, (off_t) bytes, SEEK_CUR);
+#endif
+}
+
 /// A whole file mapped read-only (nullptr: it could not be; bytes its size).
 inline const uint8_t* map_file(const std::string& path, size_t& bytes) {
     bytes = 0;
