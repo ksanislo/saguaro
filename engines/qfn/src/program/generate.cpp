@@ -15068,6 +15068,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return r;
         };
+        // ---- PLAN-slot-takeover-stall: SAGUARO_SLOT_TAKEOVER - the handoff of a finished prompt read into its
+        // --batch slot ran whole on the serve thread with the batch windows stopped for it (the 12-07 stall: a
+        // 97K read's slot took ~4 s - the slot's pinned host copy grown in steps while the read ran, the cards'
+        // expert caches giving one card at a time, the solo -> slot copy).  With the switch on the host copies
+        // grow in the background while the read runs (the read knows the final size), the cards give in
+        // parallel, and the copy into the slot rides a worker thread while the windows keep running - the slot
+        // joining the batch when its copy lands.  The same bytes are pinned, given and copied, only earlier and
+        // off the batch thread; the manager's card script (scratch/slot-takeover/run.sh) measures the gap before
+        // and after, and the switch stays OFF until that passes (the plan: default ON only if exact).
+        static const bool slot_takeover_on = [] {
+            const char* v = std::getenv("SAGUARO_SLOT_TAKEOVER");
+            return v != nullptr && v[0] != '\0' && v[0] != '0';
+        }();
         // ---- SAGUARO_ELASTIC_SLOTS_GIVE: per card, the expert cache gives the slot budget whole chunks from the slots
         // just below its prompt loan when the slots need them, and takes them back when the slots let them go (kvg_ensure
         // and kvg_trim, for one stage's cache, its layers and its own residency table).  Only on a quiet card: no window
@@ -23442,6 +23455,53 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the request ends with `YIELDED <slot> <tokens>` + DONE cancel, and the server sends it again later: it
             // continues from the slot with the same chunks.  #656's cooperative preemption, with a slot as the park.
             int64_t req_chunk = 0, req_chunk_len = 0;   // the DONE line's chunk=: the longest batched segment's first chunk
+            // PLAN-slot-takeover-stall: the admit slot's pinned host copies grow in the background while this
+            // request's read runs (slot_takeover_on, started below before the cuts): the handoff's fit finds them
+            // already backed instead of growing them here with the other slots waiting.  The slot is this request's
+            // alone meanwhile (elastic_idle, ram_reclaim and the admissions' drop loops all skip admit_slot); the
+            // thread is joined before anything else fits the slot - the handoff, a BYIELD's give-way - and on every
+            // way out of this request (the destructor, at the request's scope end).  A grow is a pin: pieces mode
+            // registers new pieces (no device wait), prefix mode re-registers the prefix (its own device sync, as
+            // the read's own ahead-fits already do beside the windows).  The slice keeps each g_host_mu hold short
+            // so the read's own fits are not kept waiting behind a whole conversation's pinning.
+            struct SlotPregrow {
+                std::atomic<bool> stop{false};
+                std::thread th;
+                int slot = -1;
+                ~SlotPregrow() { finish(); }
+                SlotPregrow() = default;
+                SlotPregrow(const SlotPregrow&) = delete;
+                SlotPregrow& operator=(const SlotPregrow&) = delete;
+                void finish() {
+                    stop.store(true, std::memory_order_release);
+                    if (th.joinable()) th.join();
+                    th = std::thread();
+                }
+            };
+            SlotPregrow slot_pregrow;
+            auto slot_pregrow_start = [&](int b, int64_t target_cells) {
+                if (slot_pregrow.slot >= 0 || b < 0 || target_cells <= 0) return;
+                slot_pregrow.slot = b;
+                slot_pregrow.stop.store(false, std::memory_order_release);
+                slot_pregrow.th = std::thread([&, b, target_cells] {
+                    const int64_t slice = std::max<int64_t>(eslot_step / 2, 1024);
+                    while (!slot_pregrow.stop.load(std::memory_order_acquire)) {
+                        bool done = true;
+                        for (size_t k = 0; k < bslot_ss.size(); ++k) {
+                            strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                            if (!strata::core::session_host_elastic(u)) continue;
+                            const int64_t hc = strata::core::session_host_backed_cells(u);
+                            if (hc < 0 || hc >= target_cells) continue;   // pinned whole, or far enough already
+                            done = false;
+                            const int64_t next = std::min(target_cells, hc + slice);
+                            const strata::core::OnDevice on_k(eslot_dev(k));
+                            if (!strata::core::session_host_fit(u, next)) { done = true; break; }
+                        }
+                        if (done) break;
+                        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                    }
+                });
+            };
             auto read_part = [&](int64_t a0, int64_t b0, std::string& e) -> bool {
                 // --prefill-pipe on a layer split: the segment's chunk is planned ONCE, on its whole length (or taken
                 // from the read it goes on from: resume_plan), and every run of it reads in that chunk (force_chunk) -
@@ -23593,6 +23653,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const bool can = ys < (int) bs.size() && !bs[(size_t) ys].active &&
                                      (admit_slot < 0 || ys == admit_slot) && req_imgs.empty() && o.prompt_cache > 0 &&
                                      b0 - q > std::max<int64_t>(C_read, o.short_read);
+                    // PLAN-slot-takeover-stall: the give-way fits this slot (the part read is copied into it),
+                    // and when that slot is the admit slot the background host-copy grow of it stops first -
+                    // one session is not fitted from two threads.
+                    if (can && ys == admit_slot) slot_pregrow.finish();
                     std::string ye;
                     const auto ty = Clock::now();
                     std::vector<int32_t> pre(ids.begin(), ids.begin() + q);
@@ -24290,6 +24354,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::sort(cuts.begin(), cuts.end());   // the skipped -1s first, n - 1 still last
             }
             int64_t at = read_from;
+            // PLAN-slot-takeover-stall: the admit slot's pinned host copies start growing in the background now -
+            // the read knows the final size (n), and the handoff's fit will find them already backed instead of
+            // growing them here with the other slots waiting.  Joined at the handoff / a give-way / the request's end.
+            if (slot_takeover_on && admit_slot >= 0 && efit_on)
+                slot_pregrow_start(admit_slot, strata::core::slot_grow_target(n + 2, eslot_step, o.max_context));
             // SAGUARO_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
@@ -26257,8 +26326,16 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (admit_slot >= 0) {   // --batch: BADM <slot> <1 = continues in the batch windows | 0 = done>
                 bool cont = !cancelled && produced_n == 1 && admit_max_new > 1 && std::strcmp(finish, "length") == 0 &&
                             (int64_t) live.size() == p;
+                // PLAN-slot-takeover-stall: the background host-copy grow of this slot stops here - the handoff
+                // fits and copies the same sessions, and one session is not fitted from two threads.
+                slot_pregrow.finish();
                 const auto tc0 = Clock::now();
                 if (cont) persist_slot(admit_slot, slot_source == admit_slot, live, false, "it takes another conversation");
+                // PLAN-slot-takeover-stall: the handoff's phases get their own numbers (the 12-07 stall was the
+                // whole of it on this thread with the batch windows stopped: the slot's pinned host copy grown in
+                // steps, the cards' expert caches giving one by one, the solo -> slot copy - and "copied in" alone
+                // could not say which of them the log's gap was)
+                const auto tc_p = Clock::now();
                 bool adm_ram = false;   // (BADM <slot> 0 ram: the solo session still holds it)
                 if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", err.c_str());
@@ -26399,8 +26476,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                         });
                     }
                     const auto tc4 = Clock::now();
-                    std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms)%s\n", admit_slot,
+                    std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms: persist %.1f, "
+                                 "fit+copy %.1f, setup %.1f)%s\n", admit_slot,
                                  (long long) live.size(), std::chrono::duration<double, std::milli>(tc4 - tc0).count(),
+                                 std::chrono::duration<double, std::milli>(tc_p - tc0).count(),
+                                 std::chrono::duration<double, std::milli>(tc1 - tc_p).count(),
+                                 std::chrono::duration<double, std::milli>(tc4 - tc1).count(),
                                  grid_copied > 0
                                      ? (" with " + std::to_string(grid_copied) + " grid checkpoint(s) (" +
                                         (strata::core::checkpoint_spread_tokens() > 0 ? "SAGUARO_CKPT_SPREAD"
