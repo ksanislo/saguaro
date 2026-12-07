@@ -3,6 +3,7 @@
 #include "strata/prefill/gemm_autotune.hpp"
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/core/compiled_geo.hpp"
+#include "strata/program/repeatable.hpp"
 #if defined(SAGUARO_PREFILL_MMQ) && defined(__HIPCC__)
 #include "strata/prefill/moe_mmq.hpp"
 #endif
@@ -235,6 +236,10 @@ AutotuneState& autotune_state() {
 
 bool autotune_switch() {
     static const bool on = [] {
+        // bl33 --repeatable: the sweep's candidates are not bit-identical (hipBLASLt solutions against the plain
+        // call; cuBLAS's BF16 call against the FP16 tensor-core route on 7.0-7.4) and its timing picks the winner -
+        // the mode keeps the default routes (the table's home stays set but unused)
+        if (strata::program::repeatable()) return false;
         const char* v = std::getenv("SAGUARO_GEMM_AUTOTUNE");
         return v != nullptr && v[0] == '1';
     }();
