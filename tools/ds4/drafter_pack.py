@@ -158,6 +158,8 @@ def requant(d: pathlib.Path, name: str, experts: str, dense: str, lib: str, jobs
                 entries.append([t, odt, off, q.nbytes, shape])
                 off += q.nbytes
                 prev = role
+    del raw   # (dspark.bin's read mapping: released before the .part moves over dspark-<name>.bin - on Windows
+              # an open memmap holds its file, so nothing of the source may still be mapped at a replace)
     (o / ("dspark-%s.bin.part" % name)).replace(o / ("dspark-%s.bin" % name))
     (o / ("dspark-%s.json" % name)).write_text(json.dumps({"from": "dspark.bin", "experts": experts, "dense": dense,
                                                           "tensors": entries,

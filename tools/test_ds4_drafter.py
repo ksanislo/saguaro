@@ -137,10 +137,12 @@ class Geometry(unittest.TestCase):
 
 class RequantLib(unittest.TestCase):
     """--requant's --lib default names llama.cpp's build's own library: ggml-base.dll on Windows (its CMake drops
-    the lib prefix there), libggml-base.so elsewhere - and main() hands it to requant()."""
+    the lib prefix there), libggml-base.so elsewhere - and main() hands it to requant().  Both sides run on any
+    host (the Windows side with sys.platform patched to win32, the other with it patched to linux; windows.yml
+    discovers this file on a Windows PC too), so neither asserts on the host's own platform."""
 
     def test_linux_default(self):
-        with patch("sys.platform", "linux"):      # (windows.yml discovers this file on a Windows PC too)
+        with patch("sys.platform", "linux"):
             self.assertEqual(DP.default_lib(), str(Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()))
 
     def test_windows_default(self):

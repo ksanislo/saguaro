@@ -1,8 +1,10 @@
-"""tools/test_qwen4_dayone.py - the day-one tool's build program names: Windows' CMake build appends .exe, so
---engine's default and quantize_bin() must ask for saguaro-qfn.exe / llama-quantize.exe there and the bare names
-everywhere else (tools/qwen4_dayone.py's exe(), engine_default(), quantize_bin()).  Both sides run on any host -
-the Windows side with sys.platform patched to win32, the other with it patched to linux (the plan's technique;
-windows.yml discovers these tests on a Windows PC too) - so neither asserts on the host's own platform.
+"""tools/test_qwen4_dayone.py - the day-one tool's Windows-side file handling: its build program names (Windows'
+CMake build appends .exe, so --engine's default and quantize_bin() must ask for saguaro-qfn.exe /
+llama-quantize.exe there and the bare names everywhere else - tools/qwen4_dayone.py's exe(), engine_default(),
+quantize_bin()) and Plan.run's stdin (the curl --config token line goes to the child as bytes, so no OS
+translates its newlines).  Both sides run on any host - the Windows side with sys.platform patched to win32, the
+other with it patched to linux (the plan's technique; windows.yml discovers these tests on a Windows PC too) - so
+neither asserts on the host's own platform.
 
     python -m unittest tools.test_qwen4_dayone -v
 """
@@ -78,6 +80,23 @@ class QuantizeBin(unittest.TestCase):
             self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize")
         with patch("sys.platform", "win32"):
             self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize.exe")
+
+
+class PlanRun(unittest.TestCase):
+    def test_stdin_goes_as_bytes_unchanged(self):
+        with patch.object(QD.subprocess, "run") as run:
+            QD.Plan(False).run(["curl", "x"], stdin='header = "Authorization: Bearer t"\n')
+        self.assertEqual(run.call_args.kwargs["input"], b'header = "Authorization: Bearer t"\n')
+
+    def test_no_stdin_passes_none(self):
+        with patch.object(QD.subprocess, "run") as run:
+            QD.Plan(False).run(["curl", "x"])
+        self.assertIsNone(run.call_args.kwargs["input"])
+
+    def test_dry_run_runs_nothing(self):
+        with patch.object(QD.subprocess, "run") as run:
+            QD.Plan(True).run(["curl", "x"], stdin="a\n")
+        run.assert_not_called()
 
 
 if __name__ == "__main__":
