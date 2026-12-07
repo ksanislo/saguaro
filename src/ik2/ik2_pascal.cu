@@ -780,8 +780,8 @@ attn_gqa_rows_kernel(const float* q, int q_ld, const float* r, int r_ld, const u
 #pragma unroll
         for (int h = 0; h < G; ++h) {
             const int hh = g * G + h;
-            q4[t][h] = __ldg((const float4*) (q + ((size_t) t * q_ld + hh) * 128 + o));
-            rl[t][h] = lane < d_rel ? __ldg(r + ((size_t) t * r_ld + hh) * d_rel + lane) : 0.0f;
+            q4[t][h] = __ldg((const float4*) (q + (size_t) t * q_ld + (size_t) hh * 128 + o));
+            rl[t][h] = lane < d_rel ? __ldg(r + (size_t) t * r_ld + (size_t) hh * d_rel + lane) : 0.0f;
             m[t][h] = -INFINITY, sum[t][h] = 0.0f, acc[t][h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
         }
     }
