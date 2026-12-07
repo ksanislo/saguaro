@@ -393,6 +393,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_read_test tests/program/batch_read_test.cpp)
   target_include_directories(batch_read_test PRIVATE include)
   add_test(NAME batch_read_test COMMAND batch_read_test)
+  # PLAN-slot-takeover-stall: the slot takeover's pure policy - a burst's take-in budget and the background
+  # host-copy grow's target (header-only, CPU; the takeover's threads, pins and copies are the manager's card test)
+  add_executable(slot_takeover_test tests/program/slot_takeover_test.cpp)
+  target_include_directories(slot_takeover_test PRIVATE include)
+  add_test(NAME slot_takeover_test COMMAND slot_takeover_test)
   # why --batch is off, the Mac refusal included (batch_gate.hpp, MP2 / audit B8): header-only rule, no GPU
   add_executable(batch_gate_test tests/program/batch_gate_test.cpp)
   target_include_directories(batch_gate_test PRIVATE include)

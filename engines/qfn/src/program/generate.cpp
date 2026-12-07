@@ -116,6 +116,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/batch_read.hpp"
 #include "strata/program/batch_gate.hpp"
 #include "strata/program/slot_persist.hpp"
+#include "strata/program/slot_takeover.hpp"   // PLAN-slot-takeover-stall: the takeover's take-in budget + grow target
 #include "strata/program/session_opts.hpp"
 #include "strata/program/stage_cores.hpp"
 #include "strata/program/logits_selection.hpp"
@@ -15010,10 +15011,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<std::unique_ptr<TakeoverJob>> takeover_queue;   // the burst's waiting take-ins (FIFO)
         std::vector<std::unique_ptr<TakeoverJob>> takeover_busy;    // the ones their worker runs (up to the budget)
         std::atomic<bool> takeover_wake{false};   // a worker landed or a job was queued: the idle waits wake
-        const int takeover_budget = [] {
-            const char* v = std::getenv("SAGUARO_SLOT_TAKEOVER_BUDGET");
-            return std::max(1, v != nullptr ? std::atoi(v) : 1);
-        }();
+        const int takeover_budget = strata::program::slot_takeover::budget_from_env_text(
+            std::getenv("SAGUARO_SLOT_TAKEOVER_BUDGET"));
         auto takeover_pending = [&] { return !takeover_queue.empty() || !takeover_busy.empty(); };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
@@ -17926,7 +17925,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                 it = takeover_busy.erase(it);
                 if (!ok) return false;
             }
-            while (!takeover_queue.empty() && (int) takeover_busy.size() < takeover_budget) {
+            // the burst's budget (the pure policy, slot_takeover.hpp): as many queued take-ins as the
+            // budget's room start now, the rest wait for a worker to land
+            for (int s = strata::program::slot_takeover::take_ins_to_start((int) takeover_queue.size(),
+                                                                           (int) takeover_busy.size(),
+                                                                           takeover_budget);
+                 s > 0; --s) {
                 takeover_busy.push_back(std::move(takeover_queue.front()));
                 takeover_queue.erase(takeover_queue.begin());
                 launch(takeover_busy.back());
@@ -24668,7 +24672,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             // the read knows the final size (n), and the handoff's fit will find them already backed instead of
             // growing them here with the other slots waiting.  Joined at the handoff / a give-way / the request's end.
             if (slot_takeover_on && admit_slot >= 0 && efit_on)
-                slot_pregrow_start(admit_slot, strata::core::slot_grow_target(n + 2, eslot_step, o.max_context));
+                slot_pregrow_start(admit_slot,
+                                   strata::program::slot_takeover::pregrow_target(n, eslot_step, o.max_context));
             // SAGUARO_ADMIT_MERGE_FIRST: the last part, when it goes through the windows, leaves its last tokens (up to
             // max_t with the last prompt token) to the first window, which starts at merge_at (-1: the first window
             // holds the last prompt token alone).  Only where every window row is the same in any window: a batch
