@@ -76,13 +76,31 @@ struct KvStreamMap {
 };
 
 inline constexpr int kKvCtlInts = 16;   ///< [0] epoch [1] hand [2] misses [3] overflow; u64 at [4] misses, [6] lookups, [8] calls
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md 3.2): the live slot count of an elastic
+/// resident window.  The host writes it (one 4-byte copy) on a quiet card AFTER the chunks a grow maps or
+/// BEFORE the chunks a shrink drops; the resolve sweep and the reset slot loop read it and fall back to the
+/// carved `n_slots` when it is 0, so a graph captured without the switch - and every existing call site -
+/// behaves exactly as today.  Ints 10-15 are free (the u64 counters take 4-9); kv_stream_reset PRESERVES
+/// this int (the window keeps its size across a reset), so the state init zeroes the whole ctl array.
+inline constexpr int kKvCtlLiveSlots = 10;
 /// Bytes of the map's arrays besides the page table (which the state already has): 5 per-slot ints + ctl.
 inline uint64_t kv_stream_map_bytes(int64_t n_slots) { return (uint64_t) n_slots * 4 * 5 + kKvCtlInts * 4; }
 
 /// Every block evicted: page table all -1, slots free, counters zero.  `n_blocks`: the page table entries to
 /// clear - P124e: an elastic (VMM-backed) page table is only written where it is mapped; the entries past it are
 /// -1 by the fill every fresh chunk gets, and nothing reads an entry before its block is live.  -1: all of them.
+/// The slot loop runs to the LIVE slot count (ctl[kKvCtlLiveSlots], falling back to n_slots), so an elastic
+/// window's grown slots are cleared too; ctl[kKvCtlLiveSlots] itself is PRESERVED (the window keeps its size
+/// across a reset), which is why the state init zeroes the whole ctl array first.
 void kv_stream_reset(const KvStreamMap& m, void* stream, int64_t n_blocks = -1);
+
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md 3.5): evict page slots [lo, hi) BEFORE their
+/// chunks are unmapped - every slot's block goes back to "not resident" (page_table[slot_block[sl]] = -1) and
+/// the slot is freed (slot_block -1, stamp -1, ref 0).  The host copy is authoritative, nothing goes stale, and
+/// the next resolve re-stages each evicted block as a miss.  Not capturable (the shrink runs on a quiet card,
+/// outside the captured graphs); the eviction re-points before VmmRange::unmap, since a chunk unmapped under a
+/// read faults it.
+void kv_stream_release(const KvStreamMap& m, int64_t lo, int64_t hi, void* stream);
 
 /// Make every block named by the selections of `n_q` queries resident (ids [n_q][cap], width from
 /// steps[q * kStepCount + kStepWidth]). Capturable. `n_slots` must hold the distinct blocks of one call

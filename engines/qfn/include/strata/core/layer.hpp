@@ -260,6 +260,11 @@ struct QsaState {
     /// indexer keys) live in a FOLLOW pool (qsa_set_vram_elastic): addresses for the whole context, VRAM for the
     /// start step, grown with the conversation by qsa_follow_grow - its index in layer.cpp's pool registry; -1: carved.
     int32_t follow_elastic = -1;
+    /// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): this streamed state's K/V pool arrays live in a
+    /// VmmRange sized for the window's ceiling (max_cells), mapped for the start step and grown/shrunk with the
+    /// conversation and the giveway band by qsa_window_grow / qsa_window_shrink - its index in layer.cpp's window
+    /// registry; -1: the window is carved as today (the switch off, a card without VMM, or not a streamed state).
+    int32_t win_elastic = -1;
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -328,6 +333,46 @@ int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): the elastic resident window's switch.  A
+/// streamed state's K/V pool arrays get addresses for the window's CEILING (min(--max-context,
+/// SAGUARO_KV_RESIDENT_ELASTIC_MAX)) in a VmmRange of their own, physical VRAM only for the start step
+/// (--kv-resident, the window as today), and the window grows into free VRAM / gives it back behind the
+/// giveway band as the conversation and the card move.  generate.cpp gates it (--kv-resident > 0, serve
+/// mode, a card that does VMM) and falls back to today's window with one line saying why; off (the
+/// default) the window is the load-time constant byte for byte.  Set before sizing and initializing the
+/// session (qsa_state_bytes prices the over-carve once it is on).
+void qsa_set_kv_resident_elastic(bool on);
+bool qsa_kv_resident_elastic();
+/// The window's logical step in cells (SAGUARO_KV_RESIDENT_ELASTIC_STEP, default 8192) and its ceiling in
+/// cells (SAGUARO_KV_RESIDENT_ELASTIC_MAX, 0: none past --max-context).
+int64_t qsa_kv_resident_elastic_step();
+int64_t qsa_kv_resident_elastic_cap();
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md 3.4): the resident window's GROW.  The chunks a
+/// grow needs are taken and held before the map (vmm_grow.hpp's order), from the card's slot budget's spare, then
+/// fresh VRAM while free stays above the paging floor + the band (`qsa_set_kv_window_band`, generate.cpp's one
+/// giveway band), then the card's relief (the expert cache's give) at the first refusal; ctl[10] is written after
+/// the chunks are mapped.  The grow is SOFT: a refusal leaves the window as it is (the conversation decodes with
+/// the window it has, exactly as today).  `qsa_window_grow` rounds `cells` up to a whole step (the fit's ask);
+/// `qsa_window_grow_at` takes an explicit target; `qsa_window_settle` is the settle's one-step-per-round rule.
+/// `fresh_cap_chunks` < 0: sample free VRAM and cap the fresh source at the floor + band.
+void qsa_set_kv_window_band(uint64_t band_bytes);
+int64_t qsa_window_live_cells(const QsaState& st);   // -1: not a window state
+bool qsa_window_grow(const QsaState& st, int64_t cells, int64_t fresh_cap_chunks = -1);
+bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_cap_chunks = -1);
+bool qsa_window_settle(const QsaState& st, int64_t conv_cells);
+/// SAGUARO_KV_RESIDENT_ELASTIC (design 3.5): the resident window's SHRINK.  `qsa_window_trim` trims to `cells`
+/// (floored at the window's floor) - the fit's trim and an idle park's path; `qsa_window_give` gives back up to
+/// `ask_bytes` (capped by `step_bytes` and by what is mapped) - the giveway / cache-pressure triggers.  Both
+/// evict from the TAIL (the window is a mapped prefix - the captured clock sweep claims any slot below ctl[10],
+/// so a hole would fault the copy kernel), hand the budget's chunks back to the budget and the rest to the
+/// driver, and write ctl[10] down.  They return the bytes freed and are SOFT (a shrink never fails its caller).
+/// `qsa_window_device` is the window's card (-1: none).
+int64_t qsa_window_device(const QsaState& st);
+int64_t qsa_window_trim(const QsaState& st, int64_t cells);
+int64_t qsa_window_give(const QsaState& st, uint64_t ask_bytes, uint64_t step_bytes);
+/// The card's resident-window VRAM now (SAGUARO_KV_RESIDENT_ELASTIC): every window state on `dev`, mapped bytes.
+/// The Monitor's per-card line accounts it in its `kv=` term; 0 when the switch is off.
+uint64_t qsa_window_mapped_bytes(int dev);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// The K/V bytes of ONE position in one QSA layer at the K/V dtype in use (the pool arrays: codes and scales;

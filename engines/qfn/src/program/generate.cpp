@@ -6164,6 +6164,33 @@ int main(int argc, char** argv) {
         // ... and their VRAM pools and pooled keys grow too, under the elastic slots (they draw on the same budget)
         const bool vram_main = o.serve && o.batch > 0 && elastic_slots_mode() == 2 && host_vram_main_env();
         strata::core::qsa_set_vram_elastic_main(vram_main && strata::core::vmm_available(primary_device));
+        // SAGUARO_KV_RESIDENT_ELASTIC (default off; docs/design/kv-vram-elastic.md): the streamed state's resident
+        // K/V window grows into free VRAM and gives it back, behind the giveway band.  On requires --kv-resident
+        // N > 0 (streaming - with N = 0 the whole K/V is in VRAM and --kv-grow is that machine), serve mode (the
+        // solo session and the --batch slot sessions; the CLI single-shot path carves as today, the
+        // qsa_set_vram_elastic scoping rule above), and a card that does VMM.  It falls back to today's window
+        // with one line saying why (the vmm_reason pattern).  Set before the carves below so session_bytes prices
+        // the over-carve; per state, qsa_state_init re-checks VMM on the state's own card.
+        {
+            const char* ev = std::getenv("SAGUARO_KV_RESIDENT_ELASTIC");
+            const bool asked = ev != nullptr && ev[0] != '\0' && ev[0] != '0';
+            const char* why = nullptr;
+            if (asked) {
+                why = o.kv_resident <= 0
+                          ? "--kv-resident keeps every cell in VRAM (the window has nothing to grow; --kv-grow is that machine)"
+                      : !o.serve
+                          ? "not serve mode (the CLI single-shot path carves the window as today)"
+                      : !strata::core::vmm_available()
+                          ? strata::core::vmm_reason()
+                          : nullptr;
+            }
+            const bool on = asked && why == nullptr;
+            strata::core::qsa_set_kv_resident_elastic(on);
+            if (asked)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_KV_RESIDENT_ELASTIC: %s\n",
+                             on ? "ENGAGED - the resident K/V window grows into free VRAM and gives it back"
+                                : why);
+        }
         // P124e (round 5, manager card): every load-time device allocation of the conversation holders is accounted
         // by name (the load's table before the expert cache sizes itself prints them with the delta the card charged).
         const uint64_t solo_carve = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
@@ -14292,7 +14319,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 vram_line(primary_device, wt.report().arena_bytes + native_dense.allocated_bytes() +
                           (native_head.loaded() ? native_head.weight_bytes() : 0),
                           strata::core::session_bytes(g, o.max_context, K, 0, hi0) +
-                          (bslot_ss.empty() ? (uint64_t) 0 : slot_state(primary_device, 0, hi0, bslot_ss[0].size())),
+                          (bslot_ss.empty() ? (uint64_t) 0 : slot_state(primary_device, 0, hi0, bslot_ss[0].size())) +
+                          strata::core::qsa_window_mapped_bytes(primary_device),   // SAGUARO_KV_RESIDENT_ELASTIC: the window's K/V pools
                           kv_host ? kv_host_solo : 0, mtp_on(primary_device), (uint64_t) xcache.bytes(),
                           (int64_t) xcache.slots(), 0, (int64_t) (hi0 < 0 ? g.n_layers : hi0) - 1, host_room);
                 for (size_t i = 0; i < stages.size(); ++i) {
@@ -14301,7 +14329,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                               (st.head.loaded() ? st.head.weight_bytes() : 0),
                               strata::core::session_bytes(g, o.max_context, K, st.lb, st.le) +
                               (bslot_ss.size() > i + 1 ? slot_state(st.dev, st.lb, st.le, bslot_ss[i + 1].size())
-                                                       : (uint64_t) 0),
+                                                       : (uint64_t) 0) +
+                              strata::core::qsa_window_mapped_bytes(st.dev),   // SAGUARO_KV_RESIDENT_ELASTIC: the window's K/V pools
                               0, mtp_on(st.dev), (uint64_t) st.cache.bytes(), (int64_t) st.cache.slots(),
                               st.lb, st.le - 1, host_room);
                 }
@@ -14515,6 +14544,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                        nullptr, (size_t) -1);
             const bool vl_kv_host = g.n_qsa_layers() > 0 && ss.qsa_states[ss.qsa_primary()].kv_mode == 1;
             const bool vl_kv_grow = strata::core::qsa_kv_elastic();
+            const bool vl_kv_win = strata::core::qsa_kv_resident_elastic();   // SAGUARO_KV_RESIDENT_ELASTIC: the window's bytes move the line
             const int64_t vl_ctx = o.max_context;
             // 1.2.4-pre crash (mangonel, the fatal-signal stack): vl_split runs on VramLive's BEAT THREAD, and walking
             // bslot_ss's SessionStates there raced the serve thread that parks / restores / frees them (SIGSEGV in
@@ -14526,6 +14556,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (c.eslot && c.slot < g_vl_slot_backed.size()) kv += g_vl_slot_backed[c.slot].load(std::memory_order_relaxed);
                 if (c.slot == 0 && vl_kv_grow)   // (--kv-grow: the solo K/V keeps what the cache gave up for it)
                     kv = kv - strata::core::qsa_kv_elastic_full_bytes() + strata::core::qsa_kv_elastic_mapped_bytes();
+                if (vl_kv_win)   // SAGUARO_KV_RESIDENT_ELASTIC: the resident window's K/V pools (its carve excludes them)
+                    kv += strata::core::qsa_window_mapped_bytes(c.dev);
                 pool = c.xc != nullptr ? vl_mapped(*c.xc) : c.pool0;
                 kvram = c.slot == 0 && vl_kv_host ? strata::core::qsa_kv_host_bytes() : 0;
             };
@@ -15647,6 +15679,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             gw_lim.band_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_BAND_MIB", 512) << 20;
             gw_lim.step_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_STEP_MIB", 256) << 20;
         }
+        // SAGUARO_KV_RESIDENT_ELASTIC: the window's fresh-VRAM cap keeps this ONE band above the paging floor
+        // (design 4: the window, the cache and the slots hysteresis on one band and cannot chase each other).
+        strata::core::qsa_set_kv_window_band(gw_lim.band_bytes);
         const double gw_park_s = [] {
             const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY_PARK_S");
             const double s = v != nullptr ? std::atof(v) : 0.0;
@@ -15934,6 +15969,70 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (room > 0 && fr <= budget_keep(0, made) + slots_low_water(0))
                 (void) strata::core::qsa_slot_budget_add(vdev, (uint64_t) std::min(room, holes) * G);
         };
+        // SAGUARO_KV_RESIDENT_ELASTIC: one round of the resident window on card k, on the same quiet settles as the
+        // give path (design 3.4 trigger 1).  Per streamed state whose conversation has outgrown its window, ask for
+        // ONE step more while free VRAM stays above the giveway band top - the band IS the hysteresis (a grow at the
+        // band top is never chased by a sample at the band top).  The shrink half runs first - the window's give-back
+        // under the giveway trigger and the cache's short hold (design 3.5 triggers 1-2, below) - then the grow
+        // half.  Soft: a refused round leaves the window as it is, exactly as today.
+        // One round per CARD, not per slot-session column: the card count is 1 + stages.size() whether --batch
+        // carved the slot sessions (bslot_ss, the same count) or not - solo serve, or --batch that could not fit
+        // two slots (bslot_ss cleared): design 4 covers "the solo session AND the --batch slot sessions", and the
+        // solo session is card 0's (the k == 0 -> &ss below).  Sized from bslot_ss alone the guard would skip
+        // every card in solo mode, silently killing the settle and both pressure-shrink triggers there.
+        std::vector<Clock::time_point> kvw_seen(1 + stages.size());
+        auto kv_window_step = [&](size_t k) {
+            if (!strata::core::qsa_kv_resident_elastic() || k >= kvw_seen.size()) return;
+            const auto now = Clock::now();
+            if (now - kvw_seen[k] < std::chrono::seconds(1)) return;
+            kvw_seen[k] = now;
+            const strata::core::OnDevice on_k(eslot_dev(k));
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            // The card's sessions: its stage's solo session and its slot sessions.  (bslot_ss is empty without
+            // --batch's slot sessions - or when they could not fit and were cleared - so the column is guarded.)
+            std::vector<strata::core::SessionState*> us;
+            if (k == 0) us.push_back(&ss);
+            else if (k - 1 < stages.size()) us.push_back(&stages[k - 1]->ss);
+            if (k < bslot_ss.size())
+                for (size_t b = 0; b < bslot_ss[k].size(); ++b) us.push_back(bslot_ss[k][b].get());
+            // The SHRINK triggers (design 3.5): the giveway trigger (free VRAM under the trigger means another
+            // process took the card - the window gives back BEFORE the cache gives to the driver, it is
+            // performance-only while the cache's chunks are experts the decode is waiting for) and the cache's
+            // short hold (it holds under 90% of its slots).  Bounded by the step a round; the window is the FIRST
+            // to give (design 3.6's priority rule).  A round that gives does not also grow.
+            bool shrink = fb < gw_lim.below_bytes;
+            if (!shrink && give_on && k < gv.size()) {
+                const Give& v = gv[k];
+                const int64_t held = v.lo + (v.cache->slots() - v.top);
+                shrink = strata::program::cache_short(held, v.cache->slots());
+            }
+            if (shrink) {
+                uint64_t give_budget = gw_lim.step_bytes;
+                for (auto* u : us)
+                    for (int64_t j = 0; u->qsa_states != nullptr && j < u->qsa_alloc && give_budget > 0; ++j) {
+                        strata::core::QsaState& st = u->qsa_states[u->qsa_ord0 + j];
+                        if (st.win_elastic < 0) continue;
+                        const uint64_t gave = strata::core::qsa_window_give(st, give_budget, give_budget);
+                        give_budget = give_budget > gave ? give_budget - gave : 0;
+                    }
+                return;
+            }
+            // The GROW trigger (design 3.4 trigger 1): only above the band top (the band IS the hysteresis - a
+            // grow at the band top is never chased by a sample at the band top), one step a round.
+            if (fb <= strata::core::vram_giveway::band_top(gw_lim)) return;
+            for (auto* u : us) {
+                int64_t conv = u->slot_cells >= 0 ? u->slot_cells : -1;
+                if (conv < 0) {
+                    const int64_t hc = strata::core::session_host_backed_cells(*u);
+                    if (hc >= 0 && hc != std::numeric_limits<int64_t>::max()) conv = hc;
+                }
+                if (conv < 0) continue;
+                conv = std::min(conv, u->max_cells);
+                for (int64_t j = 0; u->qsa_states != nullptr && j < u->qsa_alloc; ++j)
+                    (void) strata::core::qsa_window_settle(u->qsa_states[u->qsa_ord0 + j], conv);
+            }
+        };
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
             // (1.3.0 fix: with no elastic slots but the give path on - the context's VRAM-follow state, e.g. one 16 GB
             // card at 1M context - CUDA0's settle still runs for a pending VLEND / VRECLAIM, or no VLENT ever came)
@@ -15952,6 +16051,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 (void) strata::core::session_slot_fit(u, keep, true);
                 if (!keeps) strata::core::session_zero(u, g, nullptr, nullptr);   // its K/V map named page slots given back
             }
+            // SAGUARO_KV_RESIDENT_ELASTIC: the window grows into free VRAM on the quiet settle - BEFORE the give
+            // path, so the window is the first to give and the last to take (design 3.6's priority rule).
+            if (may_give) kv_window_step(k);
             if (!give_on) return;
             int64_t fr = 0, made = 0;
             strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, &made);
