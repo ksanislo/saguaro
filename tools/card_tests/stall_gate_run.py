@@ -130,8 +130,11 @@ def main(argv: list[str] | None = None) -> int:
                 slots = int(args[args.index("--batch") + 1])
             except (ValueError, IndexError):
                 pass
-    # the test copy: its own log/session/port/exe, the detector's bar set below the gate, --batch = slots
-    test = CR.test_config(cfg, out, a.port)
+    # the test copy: its own log/session/port/exe, the detector's bar set below the gate, --batch = slots.
+    # SAGUARO_TEST_EXE names the candidate engine (the shape p40_repeatability.py / dflash_vs_mtp.py use): without
+    # it the run would silently measure the INSTALLED engine, and the gate could never pass or fail this branch.
+    exe = CR.test_exe(cfg)
+    test = CR.test_config(cfg, out, a.port, exe=exe)
     targs = test.setdefault("args", [])
     if "--batch" in targs:
         targs[targs.index("--batch") + 1] = str(slots)
@@ -145,8 +148,9 @@ def main(argv: list[str] | None = None) -> int:
     srv = CR.CardServer(cfg_path, a.port, out)
     errors: list[str] = []
     stop = threading.Event()
-    print(f"stall gate: starting the test copy on :{a.port} ({slots} slots, detector bar {a.warn_ms} ms, "
-          f"gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
+    # the exe it started is printed (cardrun's lesson: a PASS must never read as the install's engine passing)
+    print(f"stall gate: starting the test copy on :{a.port} (exe {test.get('exe') or '(the config carries none)'}, "
+          f"{slots} slots, detector bar {a.warn_ms} ms, gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
     try:
         srv.start()
         srv.wait_ready()
