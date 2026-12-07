@@ -8,7 +8,7 @@ streaming (`--kv-resident`). The MTP/DMTP drafter's ring (a streamed state with 
 ## 1. What KV streaming does today, and where the window is fixed
 
 A streamed QSA layer keeps its AUTHORITATIVE K/V in pinned, device-mapped host memory
-(`include/strata/kernels/kv_stream.hpp:1-21`). VRAM holds a pool of `n_slots` pages (one page =
+(`engines/qfn/include/strata/kernels/kv_stream.hpp:1-21`). VRAM holds a pool of `n_slots` pages (one page =
 `page_size` = 4 cells = one indexer block; 4,224 B in int8, 2,304 B in q4_0, 3,264 B in K8V4 -
 `kv_stream.cu:208-216`, `kv_q8.hpp:22-26`, `kv_q4.hpp:33-37`), and the page table is a RESIDENCY
 MAP. After the indexer selects a token's cells (Qwen4: `idx_top_k` = 2048, `idx_block` = 4 -
@@ -49,7 +49,7 @@ answers 22-34% slower (tuner's never-pick list, `tune_knobs.py:164`); raising 32
 The engine has five growth machines; the window needs no new kind of machinery, only a new customer
 of them:
 
-- **VMM** (`include/strata/core/vmm.hpp`): an address range reserved once, physical memory mapped
+- **VMM** (`engines/qfn/include/strata/core/vmm.hpp`): an address range reserved once, physical memory mapped
   and unmapped in the device's granularity (2 MiB on CUDA/HIP; `vmm_granularity`, `vmm_available`,
   `vmm_reason` says which cards do and why not). Every captured graph and stored pointer stays valid
   because no address ever moves.
@@ -74,7 +74,7 @@ of them:
   (`safe_floor_mib`, 512 Linux / 1024 Windows). `idle_reclaim.hpp` (qe1) - an idle slot gives its
   VRAM back on a PRESSURE-following wait while the expert cache is short (`cache_short`, 90%); the
   moving conversation is never the one that gives way. `host_pressure.hpp` (PLAN-bl31) - the 1 Hz
-  RAM-pressure beat. `VramLive` (`strata/program/vram_live.hpp`) - the per-card VRAM fingerprint
+  RAM-pressure beat. `VramLive` (`engines/qfn/include/strata/program/vram_live.hpp`) - the per-card VRAM fingerprint
   report. `slot_give_guard.hpp` (SAGUARO_DEBUG_SLOT_GUARD) - the live loan/region snapshot every
   give path is checked against.
 - **The host half**: `SAGUARO_KV_HOST_ELASTIC` (`layer.cpp:675-782`) pins the host copy as the
