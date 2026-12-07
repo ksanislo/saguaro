@@ -267,9 +267,10 @@ class Steps(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_windows_nvidia_passes_step_one_amd_refused(self):
-        """A Windows PC with an NVIDIA card goes on to step 2 (no "Linux only" refusal); AMD on Windows is refused
-        in one line before anything."""
+    def test_windows_nvidia_passes_step_one_amd_unsupported_refused(self):
+        """A Windows PC with an NVIDIA card goes on to step 2; an AMD card saguaro-ling has no kernels for is refused
+        in one line.  (1.3.6 lifted the blanket "AMD on Windows runs on Linux only" refusal - a valid RDNA 3 / 3.5 / 4
+        card on Windows is offered, as under Linux; this hip card has no arch, so the card rule refuses it.)"""
         class Step2(Exception):
             pass
 
@@ -598,10 +599,12 @@ class Steps(unittest.TestCase):
                 mock.patch.object(maya, "build_step", build), self.assertRaises(Built):
             maya.set_up_ling(args(backend="hip", ling_quant="maya-s", models_dir=str(self.root)), {})
         self.assertEqual(seen, {"family": "ling", "build": ("hip", "saguaro-ling")})
-        # on Windows an AMD PC is refused in one line, before anything is built
+        # on Windows an AMD PC is offered too (1.3.6): the same card rules, and step 4 compiles saguaro-ling for it -
+        # written for Windows, not yet built or run on a Windows PC
         with mock.patch.object(maya, "check_pc", check), mock.patch.object(maya, "WIN", True), \
                 mock.patch.object(maya, "mem_gb", lambda: (64.0, 50.0)), \
-                mock.patch.object(maya, "build_step", build), self.assertRaises(SystemExit):
+                mock.patch.object(maya, "tools_step", return_value=Path("/llama")), \
+                mock.patch.object(maya, "build_step", build), self.assertRaises(Built):
             maya.set_up_ling(args(backend="hip", ling_quant="maya-s"), {})
 
     def test_amd_config_keeps_room_free(self):
