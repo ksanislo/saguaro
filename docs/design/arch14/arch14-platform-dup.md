@@ -42,7 +42,7 @@ changed for this inventory.
 | --- | --- | --- | --- |
 | src/ds4/ds4_os.hpp:313 `map_ro`, :330 `unmap`, :307 `view_of_fd` | read-only file mapping (MAP_PRIVATE), an fd->view cache so two maps of one file share, MADV_DONTNEED variants | DS4, mm3 (mm3_os.hpp:113 `map_file`), ling (ling_sys.hpp DirectGgufReader reads) | The only file-mapping layer with a view cache. |
 | include/maya/core/granule_arena.hpp:61 `GranuleArena` (open :70, ensure :115, release :145, close :163; reserve_ :175 mmap MAP_NORESERVE, back_ :194, unback_ :205, unmap_ :184) | reserved address range, pages backed (cudaHostRegister'd) per granule as written; thread-safe gate (:49) | GLM (glm_fast_state.hpp; glm_model.cu:969 kv_stream_make), hy4 (hy4_model.cu:4241 kv_host_rows, hy4_elastic.hpp) | The host-side granule pattern. |
-| engines/qfn/include/strata/platform/address_range.hpp:31 `reserve_range`, :39 `release_range`, :48 `commit_range`, :60 `discard_range` | the SAME four calls as granule_arena's reserve_/back_/unback_/unmap_ (its header says so), standalone, used by QFN layer.cpp:696 HostPool (reserve_range :730,:829; commit_range :734,:979,:1055; discard_range :881,:960,:992; release_range :741) | QFN | **Copy-paste twin of granule_arena's primitives.** 1.4: one `platform::arena` (reserve/commit/discard/release) + one granule wrapper on top. |
+| engines/qfn/include/strata/platform/address_range.hpp:25 `reserve_range`, :35 `release_range`, :46 `commit_range`, :56 `discard_range` | the SAME four calls as granule_arena's reserve_/back_/unback_/unmap_ (its header says so), standalone, used by QFN layer.cpp:696 HostPool (reserve_range :730,:829; commit_range :734,:979,:1055; discard_range :881,:960,:992; release_range :741) | QFN | **Copy-paste twin of granule_arena's primitives.** 1.4: one `platform::arena` (reserve/commit/discard/release) + one granule wrapper on top. |
 | src/mm3/mm3_os.hpp:130 `drop_mapped` | drop whole pages of a read-only file mapping after copying (MADV_DONTNEED + MADV_PAGEOUT / VirtualUnlock) | mm3, hy4 | Same idea as C below's `drop_copied_pages` and ds4's `release_copied_cache` - three copies, three page-size policies (hardcoded 4096 vs sysconf vs GetSystemInfo). |
 | src/ling/ling_sys.hpp:71 `drop_copied_pages` | same, returns the bytes handed back, sysconf page size, GetLastError check on Windows | ling | Diverges from mm3's: return value, page-size source, oomd note. |
 | src/ds4/ds4_os.hpp:410 `release_copied_cache`, :350 `unlock_range` | same idea for DS4's mapped GGUF (fd-based) | DS4 | Third copy; fd-keyed instead of pointer-keyed. |
@@ -123,7 +123,7 @@ each with its own runtime entry-point lookup, its own Range/Pool class and its o
 2. **maya's DirectFile is unused in the main tree** (only tests/platform/direct_file_async.cpp builds it); the
    PLE reader that uses it is QFN-only (engines/qfn/src/ngram/ple_reader.cpp).
 3. **granule_arena.hpp's four primitives vs strata address_range.hpp's four** - same mmap/VirtualAlloc calls,
-   two code bases (granule_arena.hpp:175-215 vs address_range.hpp:31-63).
+   two code bases (granule_arena.hpp:175-215 vs address_range.hpp:25-62).
 4. **VMM: seven wrappers** (glm_multi.cu, mm3_vmm, ling_vmm, ik2_vmm, ds4_elastic, ds4_peer_vmm, strata vmm) -
    differing entry lookup, Range semantics (grow-at-end vs unit-commit vs pool), error reporting (only strata's
    `vmm_last_error` names the failing call), HIP support (mm3 has none; ik2/ling/ds4/hy4/glm gate it behind FIVE
