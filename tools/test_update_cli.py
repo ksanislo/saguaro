@@ -437,6 +437,7 @@ class UpdateWithAPictureReader(unittest.TestCase):
         self.assertFalse(list(self.inst.root.rglob("*.update-prev")))
 
 
+@unittest.skipUnless(HAVE_GIT, "git is not installed")
 class UpdateWithAnEngineInUse(unittest.TestCase):
     """(H: the stock update path on Windows - START-SAGUARO.bat --update: a running engine .exe cannot be
     replaced in place there, though it can be renamed, so --update moves the one from before aside
@@ -570,6 +571,90 @@ class UpdateWithAnEngineInUse(unittest.TestCase):
         self.assertEqual(vexe.read_text(), "reader-before")            # (the reader from before is back at its place)
         self.assertFalse(self.aside_of(vexe).exists())
         self.assertEqual(built, ["maya"])                              # (the engine still rebuilt)
+
+    def test_a_reader_that_cannot_be_moved_aside_undoes_the_engines_move(self):
+        """(the reader-refusal undo: the engine's move is undone by the rename and the config is left exactly
+        as the update found it - the one piece of the rule no other test touches)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",), ext=".exe")
+        vexe = inst.root / "build-vision" / "bin" / "vision-glm.exe"
+        vexe.parent.mkdir(parents=True)
+        vexe.write_text("reader-before")
+        cfg = json.loads(inst.configs["glm"].read_text())
+        cfg["vision"] = {"exe": str(vexe)}
+        inst.configs["glm"].write_text(json.dumps(cfg))
+        built = []
+        exe = inst.exe["glm"]
+        real_replace = os.replace
+
+        def refuse_reader_aside(src, dst, *a, **kw):
+            if str(dst) == str(self.aside_of(vexe)):
+                raise PermissionError(13, "Access is denied.")         # (Windows: even the reader's rename is refused)
+            return real_replace(src, dst, *a, **kw)
+
+        with patch.object(SG.os, "replace", side_effect=refuse_reader_aside):
+            rc, warns, oks = self.run_win(inst, {str(exe), str(self.aside_of(exe)),
+                                                 str(vexe), str(self.aside_of(vexe))}, built)
+        self.assertEqual(rc, 1)
+        self.assertTrue(any("picture reader" in w and "could not be moved aside" in w for w in warns), warns)
+        self.assertEqual(exe.read_text(), "engine-glm-before")         # (the engine's move is undone ...)
+        self.assertFalse(self.aside_of(exe).exists())
+        self.assertEqual(vexe.read_text(), "reader-before")            #  ... and the reader is untouched
+        self.assertFalse(self.aside_of(vexe).exists())
+        self.assertEqual(built, [])                                    # (nothing was built: the config failed at its start)
+        self.assertFalse(list(inst.build.glob("*.update-prev")))       # (the engine's backup copy went with it)
+
+    def test_a_failed_engine_build_puts_the_moved_aside_reader_back(self):
+        """(the engine-phase rollback with a reader in the config: the reader from before, moved aside because
+        a process ran it, goes back by the rename and its copy goes)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",), ext=".exe")
+        vexe = inst.root / "build-vision" / "bin" / "vision-glm.exe"
+        vexe.parent.mkdir(parents=True)
+        vexe.write_text("reader-before")
+        cfg = json.loads(inst.configs["glm"].read_text())
+        cfg["vision"] = {"exe": str(vexe)}
+        inst.configs["glm"].write_text(json.dumps(cfg))
+        built = []
+        exe = inst.exe["glm"]
+        rc, warns, oks = self.run_win(inst, {str(exe), str(self.aside_of(exe)),
+                                             str(vexe), str(self.aside_of(vexe))}, built, fail=True)
+        self.assertEqual(rc, 1)
+        self.assertEqual(exe.read_text(), "engine-glm-before")         # (the engine from before is back in place ...)
+        self.assertFalse(self.aside_of(exe).exists())
+        self.assertEqual(vexe.read_text(), "reader-before")            #  ... and the reader from before, moved aside,
+        self.assertFalse(self.aside_of(vexe).exists())                 #  is back by the rename too
+        self.assertEqual(inst.stamp_meta()["src"], "old")              # (the stamp goes back with the engine)
+        self.assertFalse(list(inst.build.glob("*.update-prev")))       # (both copies went)
+        self.assertFalse(list((inst.root / "build-vision").glob("*.update-prev")))
+
+    def test_a_failed_reader_build_puts_the_reader_from_before_back(self):
+        """(the vision-phase failure after a successful engine build: the engine stays, and the reader from
+        before - moved aside because a process ran it - goes back by the rename a running .exe allows)"""
+        inst = FakeInstall(self.tmp / "prod", models=("glm",), ext=".exe")
+        vexe = inst.root / "build-vision" / "bin" / "vision-glm.exe"
+        vexe.parent.mkdir(parents=True)
+        vexe.write_text("reader-before")
+        cfg = json.loads(inst.configs["glm"].read_text())
+        cfg["vision"] = {"exe": str(vexe)}
+        inst.configs["glm"].write_text(json.dumps(cfg))
+        built = []
+        exe = inst.exe["glm"]
+
+        def compile_reader_fails(pc, meta_, llama, src):
+            return False                                               # (the reader's build fails)
+
+        with patch.object(SG, "compile_vision", side_effect=compile_reader_fails):
+            rc, warns, oks = self.run_win(inst, {str(exe), str(self.aside_of(exe)),
+                                                 str(vexe), str(self.aside_of(vexe))}, built)
+        self.assertEqual(rc, 1)
+        self.assertEqual(built, ["maya"])                              # (the engine built and stays)
+        self.assertEqual(exe.read_text(), "engine-maya-after")
+        self.assertEqual(self.aside_of(exe).read_text(), "engine-glm-before")   # (the running one kept its file ...)
+        self.assertEqual(vexe.read_text(), "reader-before")            #  ... and the reader from before is back
+        self.assertFalse(self.aside_of(vexe).exists())
+        self.assertTrue(any("picture reader from before is back in place" in w for w in warns), warns)
+        self.assertTrue(any("still in use" in w for w in warns), warns)         # (the engine's aside, said and left)
+        self.assertFalse(list(inst.build.glob("*.update-prev")))
+        self.assertFalse(list((inst.root / "build-vision").glob("*.update-prev")))
 
     def test_a_leftover_aside_is_cleared_when_nothing_holds_it(self):
         """(the next --update clears the file from before an interrupted (or warned) one left: an aside a
