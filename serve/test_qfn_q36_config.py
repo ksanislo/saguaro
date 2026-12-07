@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import os
 import unittest
 from unittest import mock
 
@@ -18,7 +19,18 @@ def cfg(**kw):
     return base
 
 
-class Q36Config(unittest.TestCase):
+class CleanRepeatableEnv(unittest.TestCase):
+    """Isolates SAGUARO_REPEATABLE from this process: with the switch set in the shell, parallel_args returns []
+    under the mode and these modules' --batch assertions would fail (the mode itself is tested in
+    serve.test_qfn_repeatable)."""
+    def setUp(self):
+        self._env = mock.patch.dict(os.environ, {}, clear=False)
+        self._env.start()
+        self.addCleanup(self._env.stop)
+        os.environ.pop("SAGUARO_REPEATABLE", None)
+
+
+class Q36Config(CleanRepeatableEnv):
     def test_parallel_becomes_batch(self):
         a = engine_args(cfg(parallel=4))
         self.assertEqual(a[a.index("--batch") + 1], "4")
@@ -44,7 +56,7 @@ class Q36Config(unittest.TestCase):
         self.assertEqual(parallel_args(c, c["args"]), [])
 
 
-class Qwen4SplitConfig(unittest.TestCase):
+class Qwen4SplitConfig(CleanRepeatableEnv):
     """A dense Qwen4 over several cards: the runtime driver's own --split-gpus, never the compiled engine's --layer-split."""
     def test_split_gpus_is_not_a_layer_split(self):
         c = cfg(arch="qwen4exp", gpu=[0, 1], args=["--native", "/m/Qwen4-27B-Q4_K_M.gguf", "--split-gpus", "2"])
