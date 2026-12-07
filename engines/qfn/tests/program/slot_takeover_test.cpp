@@ -27,6 +27,14 @@ int main() {
     check(budget_from_env_text("nonsense") == 1, "nonsense: one (atoi's 0, floored)");
     check(budget_from_env_text("2x") == 2, "a leading number is the budget (atoi's rule)");
 
+    // ---- the queue's cap: the waiters a burst may leave holding their saved images ----------------
+    check(queue_cap_from_env_text(nullptr) == 4, "unset: four waiters");
+    check(queue_cap_from_env_text("") == 4, "empty: four");
+    check(queue_cap_from_env_text("0") == 4, "zero: four (the cap's floor is the default, not none)");
+    check(queue_cap_from_env_text("-2") == 4, "negative: four");
+    check(queue_cap_from_env_text("1") == 1, "one waiter: the handoffs serialise past it");
+    check(queue_cap_from_env_text("16") == 16, "sixteen waiters");
+
     // ---- how many of a burst's queued take-ins start now ----------------------------------------
     check(take_ins_to_start(0, 0, 1) == 0, "nothing queued: nothing starts");
     check(take_ins_to_start(3, 0, 1) == 1, "one worker free: one of three starts");

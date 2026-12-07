@@ -29,6 +29,17 @@ inline int take_ins_to_start(int queued, int running, int budget) {
     return std::max(0, std::min(queued, std::max(0, budget) - running));
 }
 
+/// SAGUARO_SLOT_TAKEOVER_QUEUE's value: the most take-ins that may wait for a worker at once (default 4;
+/// unset, 0 or nonsense is that default).  A queued job holds its saved images - plain host memory, a
+/// long conversation's share of the K/V - until its restore lands, so a deep queue would pin that memory
+/// per waiter; past the cap the handoff runs the serial copy (the old whole-on-this-thread path) instead
+/// of queueing.  The budget above is the workers' side of the same burst; this is the waiters'.
+inline int queue_cap_from_env_text(const char* v) {
+    if (v == nullptr) return 4;
+    const int n = std::atoi(v);
+    return n > 0 ? n : 4;
+}
+
 /// The cells the admit slot's background host-copy grow aims at.  The handoff copies the conversation
 /// the slot will take - the prompt's n tokens plus the first token (n + 1 ids) - and its fit always
 /// covers one cell past what it copies (slot_admit_fit fits `upto + 1`), rounded to a whole growth step

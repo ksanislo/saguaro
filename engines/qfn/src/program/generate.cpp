@@ -15013,6 +15013,10 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::atomic<bool> takeover_wake{false};   // a worker landed or a job was queued: the idle waits wake
         const int takeover_budget = strata::program::slot_takeover::budget_from_env_text(
             std::getenv("SAGUARO_SLOT_TAKEOVER_BUDGET"));
+        // a queued job holds its saved images until its restore lands: past the cap a handoff runs the serial
+        // copy instead of queueing (slot_takeover.hpp's rule; the burst's memory stays bounded)
+        const int takeover_queue_cap = strata::program::slot_takeover::queue_cap_from_env_text(
+            std::getenv("SAGUARO_SLOT_TAKEOVER_QUEUE"));
         auto takeover_pending = [&] { return !takeover_queue.empty() || !takeover_busy.empty(); };
         // the session a request just left behind (its prompt) -> slot b's sessions, on every stage
         // the main sessions and the slot sessions of a stage live on the same device and are carved alike, so
@@ -26659,7 +26663,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // active, its BADM - when its restore lands (takeover_tick).  Without the switch: as before.
                 bool takeover = false;
                 std::unique_ptr<TakeoverJob> takeover_job;
-                if (cont && slot_takeover_on) {
+                // (a full queue runs the serial copy below: a waiting job holds its saved images until its
+                // restore lands - the cap's rule, slot_takeover.hpp)
+                if (cont && slot_takeover_on && (int) takeover_queue.size() < takeover_queue_cap) {
                     const int b = admit_slot;
                     std::string se;
                     // (the groups in flight land first: the fit's gives and the save's syncs then run on drained
