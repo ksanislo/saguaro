@@ -97,6 +97,7 @@ class RepeatableEnvSwitch(unittest.TestCase):
         self.assertTrue(repeatable_env_on("-1"))
         self.assertTrue(repeatable_env_on("+1"))
         self.assertTrue(repeatable_env_on(" 1"))
+        self.assertFalse(repeatable_env_on("１"))    # a fullwidth digit: C's atoi stops at it (off), so \d is ASCII-only here
 
     def test_off_when_the_switch_is_absent_or_zero(self):
         for value in (None, "", "0", "abc"):

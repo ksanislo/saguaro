@@ -3842,7 +3842,7 @@ def repeatable_env_on(value) -> bool:
     the args (repeatable_sanitize)."""
     if value is None:
         return False
-    m = re.match(r"\s*[+-]?\d+", str(value))
+    m = re.match(r"\s*[+-]?\d+", str(value), re.ASCII)   # atoi stops at the first non-ASCII digit; \d alone would read Unicode digits the engine reads as off
     return m is not None and int(m.group()) != 0
 
 def repeatable_on(cfg: dict) -> bool:
