@@ -26,7 +26,7 @@ this project's hardware.
 
 | | |
 | --- | --- |
-| **GPU** | NVIDIA - compute capability 7.0 or newer, not on Pascal (Tesla P40 / P100, GTX 10): the engine's kernels are tensor-core only, there are no Pascal kernels (on a Pascal card the setup names the models it runs instead) - or AMD (HIP), Linux (Windows: built, being tested) (one RX 9070 XT with 96 GB of RAM ran Maya-S at 17.3 tok/s writing, ~445 reading - [below](#limits)); the setup recommends it on four equal NVIDIA cards. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache - has to fit in VRAM: about 10 GB, and the same whatever context you pick: past the elastic start step (a 32K step of positions) the context costs nothing at the load, its rows and the indexer's pools grow with what a conversation writes. The experts fill the rest and the others run on the CPU. |
+| **GPU** | NVIDIA - compute capability 7.0 or newer, not on Pascal (Tesla P40 / P100, GTX 10): the engine's kernels are tensor-core only, there are no Pascal kernels (on a Pascal card the setup names the models it runs instead) - or AMD (HIP), Linux (Windows: written for it, not yet built or run on a Windows PC) (one RX 9070 XT with 96 GB of RAM ran Maya-S at 17.3 tok/s writing, ~445 reading - [below](#limits)); the setup recommends it on four equal NVIDIA cards. Four equal 16 GB cards (four Tesla T4s) are what it was measured on. Everything that is not a routed expert - attention, the head, the cache - has to fit in VRAM: about 10 GB, and the same whatever context you pick: past the elastic start step (a 32K step of positions) the context costs nothing at the load, its rows and the indexer's pools grow with what a conversation writes. The experts fill the rest and the others run on the CPU. |
 | **RAM** | Enough for VRAM + RAM to reach the size's figure above (Maya-S: 64 GB), plus the system's own. |
 | **Disk** | An NVMe SSD with 117 GB for Maya-S (trunk, table, vision tower). The table is read on every token: no spinning disk. |
 
@@ -205,8 +205,8 @@ a smaller prompt chunk that leaves more VRAM to the experts (32.5).
   card's next run checks; `saguaro.py`'s `HY4_AMD_RECOMMENDED` is the one line that turns on the four-equal-cards
   recommendation after that - [AMD_SAGUARO.md](AMD_SAGUARO.md#what-runs-on-amd)). The vision tower picks FP16 GEMMs by
   itself on gfx906 / RDNA 1-2 (no BF16 matrix math); BF16 stays on RDNA 3 / 3.5 / 4 and newer CDNA.
-  Windows: built since 1.3.5 (CUDA and the AMD HIP SDK; the setup offers it with a "being tested" note until a
-  Windows PC has run it - [WINDOWS.md](WINDOWS.md#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)). Mac: not built.
+  Windows: offered since 1.3.5 (CUDA and the AMD HIP SDK) but written for Windows, not yet built or run on a Windows
+  PC - the setup says so once at setup ([WINDOWS.md](WINDOWS.md#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)). Mac: not built.
 
 ## Running it by hand or under a proxy
 

@@ -246,16 +246,16 @@ class Picker(unittest.TestCase):
                      "LICENSE.hy4-flash", "one conversation"):
             self.assertIn(part, about)
 
-    def test_windows_offered_being_tested(self):
+    def test_windows_offered_not_yet_built(self):
         # (G11: on AMD there is no early refusal - saguaro-hy4 builds for HIP and check_pc("hy4") runs on to the
-        #  HIP PC check (tools/test_setup_amd.py covers that path); 1.3.5: on Windows too, with the being-tested note)
+        #  HIP PC check (tools/test_setup_amd.py covers that path); 1.3.5: on Windows too, with the not-yet-built note)
         with patch.object(maya, "WIN", True):
             self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
             self.assertIsNone(maya.family_unavailable("hy4", "hip"))
             said = []
             with patch.object(maya, "warn", said.append):
                 maya.windows_being_tested(maya.HY4_SHOWN, "saguaro-hy4")
-        self.assertIn("saguaro-hy4, is built for Windows and being tested", said[0])
+        self.assertIn("saguaro-hy4, is written for Windows, not yet built or run on a Windows PC", said[0])
 
 
 class Steps(unittest.TestCase):

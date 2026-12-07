@@ -81,9 +81,9 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
 
 Since 1.3.5 the setup builds `saguaro-qfn` (Qwen4-35B-A3B and Qwen3.8-Flash-Next, `engines/qfn`) and `saguaro-hy4`
 (Hy4-Flash) on Windows too, for NVIDIA (CUDA 12.8 + VS 2022, sm_75 and newer) and for AMD (the HIP SDK, as GLM's
-engine above). They are **built for Windows and being tested**: the sources compile for Windows (checked from Linux
-with `tools/win_syntax_check.py` against the MSVC and Windows SDK headers, CUDA and HIP host code), but a Windows PC
-has not run them yet, and the setup says so once. Tell us how they run.
+engine above). They are **written for Windows, not yet built or run on a Windows PC**: the sources are syntax-checked
+for Windows from Linux (`tools/win_syntax_check.py`, against the MSVC and Windows SDK headers, CUDA and HIP host
+code), but no Windows build or run has happened yet, and the setup says so once. Tell us how they run.
 
 ```bat
 START-SAGUARO.bat --backend hip --gpu 0 --setup --model qwen4-35b-a3b

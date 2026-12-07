@@ -2313,10 +2313,10 @@ class Memlock(unittest.TestCase):
 
 
 class Windows(unittest.TestCase):
-    def test_qfn_and_qwen4_offered_there_with_the_being_tested_note(self):
+    def test_qfn_and_qwen4_offered_there_with_the_not_yet_built_note(self):
         with patch.object(maya, "WIN", True):
-            # (engines/qfn and saguaro-hy4 build for Windows - CUDA and the HIP SDK - since 1.3.5: offered, one warning;
-            #  Inkling 2 Mini is not built there yet)
+            # (engines/qfn and saguaro-hy4 are written for Windows - CUDA and the HIP SDK - since 1.3.5: offered, one
+            #  warning;  Inkling 2 Mini is not built there yet)
             for fam in ("qfn", "qwen4", "hy4"):
                 self.assertIsNone(maya.family_unavailable(fam, "cuda"))
                 self.assertIsNone(maya.family_unavailable(fam, "hip"))
@@ -2324,7 +2324,7 @@ class Windows(unittest.TestCase):
             with contextlib.redirect_stdout(out), patch.object(maya.S, "UI", None):
                 maya.windows_being_tested(maya.QWEN4_SHOWN, maya.Q.QFN_ENGINE)
             self.assertIn("Linux only", maya.family_unavailable("ik2", "cuda"))
-        self.assertIn("built for Windows and being tested", out.getvalue())
+        self.assertIn("written for Windows, not yet built or run on a Windows PC", out.getvalue())
         with patch.object(maya, "WIN", False):
             out = io.StringIO()
             with contextlib.redirect_stdout(out), patch.object(maya.S, "UI", None):

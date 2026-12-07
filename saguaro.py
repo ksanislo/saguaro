@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """Saguaro - set up and start GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.8-Flash-Next
 (CYBER-FROST is a quant of it), Hy4-Flash or Inkling 2 Mini on your own GPU(s).  Qwen3.8-Flash-Next runs on its own
-engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux (Windows: built, being
-tested); pictures too.
-Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: built, being tested).  Inkling 2 Mini (--model inkling-2-mini; one or two
+engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux (Windows: written for it,
+not yet built or run on a Windows PC); pictures too.
+Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: written for it, not yet
+built or run on a Windows PC).  Inkling 2 Mini (--model inkling-2-mini; one or two
 16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
@@ -12093,13 +12094,13 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
 
 
 def windows_being_tested(shown: str, engine: str) -> None:
-    """Windows: an engine built for Windows (CUDA, the AMD HIP SDK) but not yet run on a Windows PC - saguaro-qfn
-    (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until the real-hardware test
-    passes (docs/WINDOWS.md)."""
+    """Windows: an engine written for Windows (CUDA, the AMD HIP SDK) but not yet built or run on a Windows PC -
+    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until a Windows
+    PC has built and run it (docs/WINDOWS.md)."""
     if WIN:
-        warn(f"{shown} on Windows: its engine, {engine}, is built for Windows and being tested - it compiles for "
-             "Windows from this source, but the first runs on a Windows PC are still under way; report what you see "
-             "(docs/WINDOWS.md)")
+        warn(f"{shown} on Windows: its engine, {engine}, is written for Windows, not yet built or run on a Windows "
+             "PC - the sources are syntax-checked for Windows from Linux, but no Windows build or Windows run has "
+             "happened yet; the first build and the first runs are still ahead; report what you see (docs/WINDOWS.md)")
 
 
 def family_unavailable(family: str, backend: str | None) -> str | None:
@@ -12117,7 +12118,8 @@ def hy4_about(here: str = "") -> str:
     """The setup's model row for Hy4-Flash."""
     return ("Tencent's Hy4-Flash (a 512-expert MoE with an n-gram table, 16 experts a token) on its own engine, in "
             "Project Maya's GGUF quants (Hy4-Flash-Maya-XS to -Maya-L; Maya-S: 117 GB of files, about 68 GB of VRAM "
-            f"and RAM together{here}); on NVIDIA and on AMD (HIP), Linux (Windows: built, being tested) - on an RX 9070 XT one card runs Maya-S "
+            f"and RAM together{here}); on NVIDIA and on AMD (HIP), Linux (Windows: written for it, not yet built or "
+            "run on a Windows PC) - on an RX 9070 XT one card runs Maya-S "
             "with most experts in RAM at 17.3 tok/s writing, 445 reading. Made for four cards: on 4x Tesla T4 Maya-S "
             "writes about 32 tok/s and reads prompts at about 590 tok/s (GPU clocks locked); fewer NVIDIA cards run "
             "it with most experts on the CPU, not measured there; tool calls, thinking on or off, one conversation "
@@ -12408,7 +12410,8 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_hy4(a, prev: dict) -> Path | None:
-    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD; Linux, Windows being tested), the layout for its cards and the context, the engine
+    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD; Linux, Windows written for but not yet built or run
+    there), the layout for its cards and the context, the engine
     (build/saguaro-hy4), the files (pinned, resumable, sha256-checked), the pack, the config."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []

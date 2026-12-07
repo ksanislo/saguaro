@@ -408,8 +408,8 @@ pack and the dashboard are the same as on an NVIDIA PC.
    START-SAGUARO.bat --backend hip --gpu 0 --setup --model glm-maya-l
    ```
 
-   Qwen4-35B-A3B / Qwen3.8-Flash-Next (`saguaro-qfn`) and Hy4-Flash (`saguaro-hy4`) build here too since 1.3.5 -
-   built for Windows and being tested ([WINDOWS.md](WINDOWS.md#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)):
+   Qwen4-35B-A3B / Qwen3.8-Flash-Next (`saguaro-qfn`) and Hy4-Flash (`saguaro-hy4`) are offered here too since 1.3.5 -
+   written for Windows, not yet built or run on a Windows PC ([WINDOWS.md](WINDOWS.md#qwen4-qwen38-flash-next-and-hy4-flash-on-windows)):
    `START-SAGUARO.bat --backend hip --gpu 0 --setup --model qwen4-35b-a3b`.  Inkling 2 Mini and Ling are not built
    for AMD on Windows yet.
 
