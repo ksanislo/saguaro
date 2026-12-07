@@ -140,7 +140,8 @@ class RequantLib(unittest.TestCase):
     the lib prefix there), libggml-base.so elsewhere - and main() hands it to requant()."""
 
     def test_linux_default(self):
-        self.assertEqual(DP.default_lib(), str(Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()))
+        with patch("sys.platform", "linux"):      # (windows.yml discovers this file on a Windows PC too)
+            self.assertEqual(DP.default_lib(), str(Path("~/llama.cpp/build/bin/libggml-base.so").expanduser()))
 
     def test_windows_default(self):
         with patch("sys.platform", "win32"):

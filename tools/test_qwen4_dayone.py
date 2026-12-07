@@ -1,7 +1,8 @@
 """tools/test_qwen4_dayone.py - the day-one tool's build program names: Windows' CMake build appends .exe, so
 --engine's default and quantize_bin() must ask for saguaro-qfn.exe / llama-quantize.exe there and the bare names
-everywhere else (tools/qwen4_dayone.py's exe(), engine_default(), quantize_bin()).  The Windows side runs here with
-sys.platform patched to win32; the Linux side is the real platform.
+everywhere else (tools/qwen4_dayone.py's exe(), engine_default(), quantize_bin()).  Both sides run on any host -
+the Windows side with sys.platform patched to win32, the other with it patched to linux (the plan's technique;
+windows.yml discovers these tests on a Windows PC too) - so neither asserts on the host's own platform.
 
     python -m unittest tools.test_qwen4_dayone -v
 """
@@ -21,8 +22,9 @@ import qwen4_dayone as QD  # noqa: E402
 
 class Exe(unittest.TestCase):
     def test_bare_name_off_windows(self):
-        self.assertEqual(QD.exe("saguaro-qfn"), "saguaro-qfn")
-        self.assertEqual(QD.exe("llama-quantize"), "llama-quantize")
+        with patch("sys.platform", "linux"):
+            self.assertEqual(QD.exe("saguaro-qfn"), "saguaro-qfn")
+            self.assertEqual(QD.exe("llama-quantize"), "llama-quantize")
 
     def test_dot_exe_on_windows(self):
         with patch("sys.platform", "win32"):
@@ -32,7 +34,8 @@ class Exe(unittest.TestCase):
 
 class EngineDefault(unittest.TestCase):
     def test_default_is_the_bare_engine_off_windows(self):
-        self.assertEqual(QD.engine_default(), str(QD.ROOT / "build" / "qfn" / "saguaro-qfn"))
+        with patch("sys.platform", "linux"):
+            self.assertEqual(QD.engine_default(), str(QD.ROOT / "build" / "qfn" / "saguaro-qfn"))
 
     def test_default_is_the_exe_on_windows(self):
         with patch("sys.platform", "win32"):
@@ -52,11 +55,13 @@ class QuantizeBin(unittest.TestCase):
 
     def test_finds_the_build_qwen4_one(self):
         self._put("build-qwen4/bin/llama-quantize")
-        self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize")
+        with patch("sys.platform", "linux"):
+            self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize")
 
     def test_finds_the_build_one_when_build_qwen4_has_none(self):
         p = self._put("build/bin/llama-quantize")
-        self.assertEqual(QD.quantize_bin(self.d), p)
+        with patch("sys.platform", "linux"):
+            self.assertEqual(QD.quantize_bin(self.d), p)
 
     def test_windows_finds_the_exe(self):
         self._put("build-qwen4/bin/llama-quantize.exe")
@@ -69,7 +74,8 @@ class QuantizeBin(unittest.TestCase):
             self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize.exe")
 
     def test_falls_back_to_build_qwen4_with_nothing_there(self):
-        self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize")
+        with patch("sys.platform", "linux"):
+            self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize")
         with patch("sys.platform", "win32"):
             self.assertEqual(QD.quantize_bin(self.d), self.d / "build-qwen4" / "bin" / "llama-quantize.exe")
 
