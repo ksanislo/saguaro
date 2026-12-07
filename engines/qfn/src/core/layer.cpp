@@ -7,6 +7,7 @@
 #include "strata/core/host_ring.hpp"   // P125z2: the silent host-range event ring (pins, unpins, bound failures)
 #include "strata/core/kv_host_growth.hpp"
 #include "strata/core/kv_resident_elastic.hpp"   // SAGUARO_KV_RESIDENT_ELASTIC: the window's pure sizing arithmetic
+#include "strata/core/vram_policy.hpp"           // the card's paging floor (the window's fresh-VRAM cap)
 #include "strata/core/layer.hpp"
 #include "strata/core/on_device.hpp"
 #include "strata/core/slot_sizing.hpp"
@@ -1619,9 +1620,13 @@ struct KvWindow {
     int64_t max_slots = 0;    // the ceiling: the reserved addresses
     int64_t live_slots = 0;   // mapped now (the ctl[10] value)
     int64_t page_size = 0;
+    KvWindowLimits lim;       // the window's shape (start/floor/max/step cells), for the grow/settle targets
 };
 std::vector<std::unique_ptr<KvWindow>> g_windows;
 std::mutex g_win_mu;
+// The giveway band's width (bytes) the window's fresh-VRAM cap keeps above the paging floor - generate.cpp sets
+// it from the ONE giveway band (gw_lim.band_bytes), so the window, the cache and the slots hysteresis together.
+std::atomic<uint64_t> g_win_band_b{512ull << 20};
 
 /// The window's pool-array layout: each array at a chunk boundary of the range, sized for `max_slots` slots.
 /// Returns the range's bytes.  (The ElasticPool layout, layer.cpp's mode-0 treatment, extended to the window.)
@@ -2214,6 +2219,171 @@ int64_t scores_need_locked(const ScoresPool& sp, int64_t cells) {
     return need;
 }
 }  // namespace
+
+// ---- SAGUARO_KV_RESIDENT_ELASTIC: the resident window's GROW (docs/design/kv-vram-elastic.md 3.4).  The window
+// grows into free VRAM and gives it back; the grow is the "into" half.  The chunks a grow needs are TAKEN and HELD
+// before any mapping is tried (vmm_grow.hpp's order - the room first, the map only with the room in hand), from the
+// design's sources in order: the card's slot budget's spare, fresh VRAM while free stays above the paging floor +
+// the giveway band, then the card's relief (the expert cache's give path) at the first refusal.  ctl[10] is written
+// AFTER the chunks are mapped (design 3.2).  The grow is SOFT: a refusal leaves the window as it is - the
+// conversation decodes with the window it has, exactly as today (design 3.6: the correctness arrays are backed
+// first, the window is performance).
+void qsa_set_kv_window_band(uint64_t band_bytes) { g_win_band_b.store(band_bytes, std::memory_order_relaxed); }
+
+int64_t qsa_window_live_cells(const QsaState& st) {
+    if (st.win_elastic < 0) return -1;
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+    return w.live_slots * w.page_size;
+}
+
+bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_cap_chunks) {
+    if (st.win_elastic < 0) return true;
+    int64_t target_slots = 0, live_slots = 0, page_size = 0;
+    uint64_t G = 0;
+    int dev = -1;
+    std::vector<uint64_t> per;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        G = w.range.granularity();
+        if (G == 0) return true;
+        dev = w.dev;
+        per = w.per_slot;
+        page_size = w.page_size;
+        live_slots = w.live_slots;
+        target_slots = std::min<int64_t>(w.max_slots, kvw_slots(target_cells, page_size));
+        target_slots = std::max<int64_t>(target_slots, live_slots);   // a grow never shrinks
+    }
+    if (target_slots <= live_slots) return true;
+    int64_t need = 0;
+    for (const uint64_t b : per) need += kvw_grow_chunks(live_slots, target_slots, b, G);
+    if (need == 0) return true;   // the tail chunk already holds the target's slots
+    // The room, taken and held BEFORE the map - NO layer lock is carried into it (the relief's give path takes the
+    // slot budget's lock; vmm_grow.hpp's order).  The budget's spare first, then fresh VRAM while free stays above
+    // the floor + band, then the relief (the cache's give) at the first refusal.
+    const strata::core::OnDevice on(dev);
+    size_t fb = 0, tb = 0;
+    if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return false; }
+    int64_t fresh_left = fresh_cap_chunks;
+    if (fresh_left < 0) {   // auto: fresh while free stays above the paging floor + the band
+        const uint64_t keep = ((uint64_t) strata::core::vram::safe_floor_mib() << 20) +
+                              g_win_band_b.load(std::memory_order_relaxed);
+        fresh_left = fb > keep ? (int64_t) ((fb - keep) / G) : 0;
+    }
+    bool relief_asked = false;
+    std::vector<strata::core::VmmChunk> got;
+    strata::core::VmmRoomStat room;
+    int64_t from_pool = 0;
+    const auto t0 = std::chrono::steady_clock::now();
+    const bool ok_room = strata::core::vmm_grow_room_pooled(
+        need, G,
+        [&](int64_t want, std::vector<strata::core::VmmChunk>& out) {
+            return strata::core::qsa_slot_budget_take(dev, want, out);
+        },
+        [&] {
+            const bool pre = !relief_asked;
+            if (pre && fresh_left <= 0) return (strata::core::VmmChunk) 0;   // the fresh cap: refuse until the relief is asked
+            const strata::core::VmmChunk h = strata::core::vmm_chunk_new(dev);
+            if (h != 0 && pre) --fresh_left;
+            return h;
+        },
+        [&](uint64_t bytes) { relief_asked = true; return vram_relief(dev, bytes); },
+        true, got, room, &from_pool);
+    if (!ok_room) {
+        for (size_t i = 0; i < got.size(); ++i) {
+            if ((int64_t) i < from_pool) strata::core::qsa_slot_budget_give(dev, got[i]);
+            else strata::core::vmm_chunk_free(got[i]);
+        }
+        return false;   // soft: the window stays as it is
+    }
+    size_t gi = 0;
+    bool mapped = true;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        const strata::core::OnDevice on2(dev);
+        for (size_t a = 0; a < w.off.size() && mapped; ++a) {
+            const int64_t c0 = (int64_t) (w.off[a] / G);
+            const int64_t c1 = c0 + kvw_chunks(target_slots, per[a], G);
+            std::vector<int64_t> fresh;
+            for (int64_t c = c0; c < c1; ++c)
+                if (!w.range.mapped(c)) fresh.push_back(c);
+            if (fresh.empty()) continue;
+            if (!w.range.map_range(c0, c1, [&] { return strata::core::take_grown_chunk(got, gi); })) {
+                for (const int64_t c : fresh)   // what landed stays landed; the refused array's fresh is given back
+                    if (const strata::core::VmmChunk h = w.range.unmap(c)) strata::core::vmm_chunk_free(h);
+                mapped = false;
+                break;
+            }
+            for (const int64_t c : fresh) {   // a chunk that held another customer's cells is zeroed, as a new session is
+                if (cudaMemsetAsync(w.range.base() + (uint64_t) c * G, 0, (size_t) G, nullptr) != cudaSuccess) {
+                    (void) cudaGetLastError();
+                    for (const int64_t cc : fresh)
+                        if (const strata::core::VmmChunk h = w.range.unmap(cc)) strata::core::vmm_chunk_free(h);
+                    mapped = false;
+                    break;
+                }
+            }
+        }
+        if (mapped) {
+            // ctl[10] up, AFTER the chunks are mapped (design 3.2): one 4-byte copy on a quiet card.  A failure here
+            // is not fatal (the kernels fall back to m.n_slots) but is said.
+            const int32_t live = (int32_t) target_slots;
+            if (cudaMemcpy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                (void) cudaGetLastError();
+                std::fprintf(stderr, "saguaro: the resident window's ctl[%d] write failed; the window stays at its carved size\n",
+                             strata::kernels::kKvCtlLiveSlots);
+            }
+            w.live_slots = target_slots;
+        }
+    }
+    for (size_t i = gi; i < got.size(); ++i) {   // (what the map never took)
+        if ((int64_t) i < from_pool) strata::core::qsa_slot_budget_give(dev, got[i]);
+        else strata::core::vmm_chunk_free(got[i]);
+    }
+    if (!mapped) return false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    const int64_t from_cache = room.relief_got / (int64_t) G;
+    const int64_t from_fresh = room.made - from_cache;
+    const uint64_t gained = kvw_mapped_bytes(target_slots, per, G) - kvw_mapped_bytes(live_slots, per, G);
+    std::fprintf(stderr, "saguaro: the resident window grew to %lld cells (%.1f MiB, +%.1f MiB) in %.1f ms - "
+                         "%lld chunks from the slot budget, %lld from the expert cache's give, %lld fresh VRAM\n",
+                 (long long) (target_slots * page_size), (double) kvw_mapped_bytes(target_slots, per, G) / 1048576.0,
+                 (double) gained / 1048576.0, ms, (long long) from_pool, (long long) from_cache, (long long) from_fresh);
+    return true;
+}
+
+bool qsa_window_grow(const QsaState& st, int64_t cells, int64_t fresh_cap_chunks) {
+    if (st.win_elastic < 0) return true;
+    int64_t live = 0, target = 0;
+    KvWindowLimits lim;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        lim = w.lim;
+        live = w.live_slots * w.page_size;
+        target = kvw_grow_target(cells, live, lim);
+    }
+    if (target <= live) return true;
+    return qsa_window_grow_at(st, target, fresh_cap_chunks);
+}
+
+bool qsa_window_settle(const QsaState& st, int64_t conv_cells) {
+    if (st.win_elastic < 0) return true;
+    int64_t live = 0;
+    KvWindowLimits lim;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        lim = w.lim;
+        live = w.live_slots * w.page_size;
+    }
+    if (conv_cells <= live) return true;
+    const int64_t target = kvw_settle_target(live, conv_cells, lim);   // at most one step a round (the band is the hysteresis)
+    if (target <= live) return true;
+    return qsa_window_grow_at(st, target, -1);
+}
 
 // The scratch's addresses, before qsa_buffers_init carves the arena around it (which skips what lives here).
 // -1: not made (the caller carves the scratch whole, as it always did).
@@ -2847,7 +3017,8 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
     // chain below carves / pools them exactly as today, byte for byte.  The residency map's five arrays are
     // over-carved for win_slots further down (and filled -1 / -1 / 0).
     const bool win = g_kv_win_elastic && p.mode == 1 && strata::core::vmm_available();
-    const int64_t win_slots = win ? kvw_slots(kv_window_limits(max_cells).max_cells, s.page_size) : p.slots;
+    const KvWindowLimits win_lim = win ? kv_window_limits(max_cells) : KvWindowLimits();
+    const int64_t win_slots = win ? kvw_slots(win_lim.max_cells, s.page_size) : p.slots;
     std::unique_ptr<KvWindow> wpool;
     if (win) {
         wpool = std::make_unique<KvWindow>();
@@ -2855,6 +3026,7 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         wpool->n_slots = p.slots;
         wpool->max_slots = win_slots;
         wpool->live_slots = p.slots;
+        wpool->lim = win_lim;
         const std::vector<uint64_t> wper = kv_per_slot(s, st.kv_hybrid, st.kv_q4, st.kv_int8);
         const uint64_t wG = strata::core::vmm_granularity();
         const uint64_t wbytes = kv_window_layout(*wpool, wper, win_slots, wG);

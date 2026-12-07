@@ -347,6 +347,19 @@ bool qsa_kv_resident_elastic();
 /// cells (SAGUARO_KV_RESIDENT_ELASTIC_MAX, 0: none past --max-context).
 int64_t qsa_kv_resident_elastic_step();
 int64_t qsa_kv_resident_elastic_cap();
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md 3.4): the resident window's GROW.  The chunks a
+/// grow needs are taken and held before the map (vmm_grow.hpp's order), from the card's slot budget's spare, then
+/// fresh VRAM while free stays above the paging floor + the band (`qsa_set_kv_window_band`, generate.cpp's one
+/// giveway band), then the card's relief (the expert cache's give) at the first refusal; ctl[10] is written after
+/// the chunks are mapped.  The grow is SOFT: a refusal leaves the window as it is (the conversation decodes with
+/// the window it has, exactly as today).  `qsa_window_grow` rounds `cells` up to a whole step (the fit's ask);
+/// `qsa_window_grow_at` takes an explicit target; `qsa_window_settle` is the settle's one-step-per-round rule.
+/// `fresh_cap_chunks` < 0: sample free VRAM and cap the fresh source at the floor + band.
+void qsa_set_kv_window_band(uint64_t band_bytes);
+int64_t qsa_window_live_cells(const QsaState& st);   // -1: not a window state
+bool qsa_window_grow(const QsaState& st, int64_t cells, int64_t fresh_cap_chunks = -1);
+bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_cap_chunks = -1);
+bool qsa_window_settle(const QsaState& st, int64_t conv_cells);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// The K/V bytes of ONE position in one QSA layer at the K/V dtype in use (the pool arrays: codes and scales;

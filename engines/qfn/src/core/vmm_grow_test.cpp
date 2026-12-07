@@ -274,6 +274,40 @@ int main() {
         check(f.count("budget") == 0 && f.count("make") == 0 && f.count("give") == 0,
               "no budget, no driver, no relief for a grow of nothing");
     }
+    // The window as a THIRD customer (docs/design/kv-vram-elastic.md 3.4): the resident window's grow takes the
+    // card's slot budget's spare first, then fresh VRAM while free stays above the floor + band (the window's
+    // fresh cap on the driver's make), then the relief (the expert cache's give) at the first refusal - the same
+    // pooled order the rope grow runs, with the window's fresh cap.  The order the chunk sources answer in.
+    {
+        Fake f;
+        f.budget_ = 2;
+        f.free_ = 4;
+        f.relief_ = 3;
+        std::vector<GrowChunk> got;
+        VmmRoomStat st;
+        int64_t from_pool = -1;
+        int64_t fresh_left = 1;   // the window's fresh cap: one fresh chunk before the relief is asked
+        bool relief_asked = false;
+        const bool ok = vmm_grow_room_pooled(
+            5, G,
+            [&](int64_t want, std::vector<GrowChunk>& out) { return f.budget(want, out); },
+            [&] {
+                const bool pre = !relief_asked;
+                if (pre && fresh_left <= 0) return (GrowChunk) 0;   // the cap: refuse until the relief is asked
+                const GrowChunk h = f.make();
+                if (h != 0 && pre) --fresh_left;
+                return h;
+            },
+            [&](uint64_t bytes) { relief_asked = true; return f.give_way(bytes); },
+            true, got, st, &from_pool);
+        if (ok) f.map(got);   // the window maps once the room is in hand
+        check(ok && got.size() == 5 && from_pool == 2,
+              "the window takes the budget's 2, then fresh, then the cache's give (5 chunks, 2 from the pool)");
+        check(f.index("budget") < f.index("make") && f.index("make") < f.index("give") && f.index("give") < f.index("map"),
+              "the window's order: the budget's spare, fresh VRAM, the cache gives way, THEN the map");
+        check(st.relief_ask == 2 * G && st.relief_got == 2 * G,
+              "the relief is asked once for the shortfall after the budget and fresh (5-2-1), and gives it");
+    }
 
     // THE WORDING: the failure line says the driver's error, the bytes asked, the free memory and the cache -
     // never "no error" (the old cudaGetLastError() line), never RAM for a VRAM failure.

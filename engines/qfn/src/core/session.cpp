@@ -212,6 +212,15 @@ int64_t session_backed_cells(const SessionState& s) {
     return std::min(n, s.max_cells);
 }
 
+// SAGUARO_KV_RESIDENT_ELASTIC: the resident window's fit - SOFT, and called AFTER the correctness arrays are
+// backed (design 3.6's priority rule): a refused window grow leaves the conversation decoding with the window it
+// has, exactly as today.  The settle's round (generate.cpp's kv_window_step) is the backstop for a conversation
+// the fits did not reach.  The drafter's ring (host_follow, mode 2) is not the window's - out of scope.
+static void session_window_fit(const SessionState& s, int64_t cells) {
+    for (int64_t j = 0; s.qsa_states != nullptr && j < s.qsa_alloc; ++j)
+        (void) qsa_window_grow(s.qsa_states[s.qsa_ord0 + j], cells);
+}
+
 bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     if (s.slot_cells < 0) {
         // P124e (manager card test, 11-26): not an elastic-VRAM slot (SAGUARO_ELASTIC_SLOTS off, or no VMM on the
@@ -268,6 +277,7 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     if (s.host_follow != nullptr &&
         (!qsa_follow_grow(*s.host_follow, cells) || !qsa_host_grow(*s.host_follow, cells))) return false;
     s.slot_cells = std::max(s.slot_cells, cells);
+    session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
     return true;
 }
 
@@ -289,6 +299,7 @@ bool session_host_fit(SessionState& s, int64_t cells) {
         const QsaState& p0 = s.qsa_states[s.qsa_ord0];
         if (!qsa_rope_grow(p0, cells) || (s.rope_level && !qsa_rope_yarn_fit(p0, cells))) return false;
     }
+    session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
     return true;
 }
 
@@ -321,9 +332,11 @@ bool session_vram_fit(SessionState& s, int64_t cells, int64_t rope_cells) {
     // table at the YaRN switch (0.75 GiB at load's accounting) - the rows past `rope_cells` arrive as the
     // conversation reaches them, chunk by chunk, from the fits that track its position.
     rope_cells = rope_cells <= 0 ? cells : std::min(std::max(rope_cells, (int64_t) 1), cells);
-    return (sts.empty() || (qsa_rope_grow(*sts[0], rope_cells) &&
+    const bool ok = (sts.empty() || (qsa_rope_grow(*sts[0], rope_cells) &&
                             (!s.rope_level || qsa_rope_yarn_fit(*sts[0], rope_cells)))) &&
            qsa_slots_grow(sts, cells);
+    if (ok) session_window_fit(s, cells);   // SAGUARO_KV_RESIDENT_ELASTIC: soft, after the correctness arrays (design 3.6)
+    return ok;
 }
 
 int64_t session_vram_need(const SessionState& s, int64_t cells, int64_t rope_cells) {

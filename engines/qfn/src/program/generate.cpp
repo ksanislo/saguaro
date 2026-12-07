@@ -15647,6 +15647,9 @@ vs.d_skip_usage = gs.d_skip_usage;
             gw_lim.band_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_BAND_MIB", 512) << 20;
             gw_lim.step_bytes = (uint64_t) env_mib("SAGUARO_VRAM_GIVEWAY_STEP_MIB", 256) << 20;
         }
+        // SAGUARO_KV_RESIDENT_ELASTIC: the window's fresh-VRAM cap keeps this ONE band above the paging floor
+        // (design 4: the window, the cache and the slots hysteresis on one band and cannot chase each other).
+        strata::core::qsa_set_kv_window_band(gw_lim.band_bytes);
         const double gw_park_s = [] {
             const char* v = std::getenv("SAGUARO_VRAM_GIVEWAY_PARK_S");
             const double s = v != nullptr ? std::atof(v) : 0.0;
@@ -15934,6 +15937,37 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (room > 0 && fr <= budget_keep(0, made) + slots_low_water(0))
                 (void) strata::core::qsa_slot_budget_add(vdev, (uint64_t) std::min(room, holes) * G);
         };
+        // SAGUARO_KV_RESIDENT_ELASTIC: one round of the resident window on card k, on the same quiet settles as the
+        // give path (design 3.4 trigger 1).  Per streamed state whose conversation has outgrown its window, ask for
+        // ONE step more while free VRAM stays above the giveway band top - the band IS the hysteresis (a grow at the
+        // band top is never chased by a sample at the band top).  The window's give-back under the trigger and the
+        // other shrink triggers are the shrink driver's; this is the grow half.  Soft: a refused round leaves the
+        // window as it is, exactly as today.
+        std::vector<Clock::time_point> kvw_seen(bslot_ss.size());
+        auto kv_window_step = [&](size_t k) {
+            if (!strata::core::qsa_kv_resident_elastic() || k >= kvw_seen.size()) return;
+            const auto now = Clock::now();
+            if (now - kvw_seen[k] < std::chrono::seconds(1)) return;
+            kvw_seen[k] = now;
+            const strata::core::OnDevice on_k(eslot_dev(k));
+            size_t fb = 0, tb = 0;
+            if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
+            if (fb <= strata::core::vram_giveway::band_top(gw_lim)) return;   // the band is the hysteresis
+            auto win_round = [&](strata::core::SessionState& u) {
+                int64_t conv = u.slot_cells >= 0 ? u.slot_cells : -1;
+                if (conv < 0) {
+                    const int64_t hc = strata::core::session_host_backed_cells(u);
+                    if (hc >= 0 && hc != std::numeric_limits<int64_t>::max()) conv = hc;
+                }
+                if (conv < 0) return;
+                conv = std::min(conv, u.max_cells);
+                for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
+                    (void) strata::core::qsa_window_settle(u.qsa_states[u.qsa_ord0 + j], conv);
+            };
+            if (k == 0) win_round(ss);
+            else if (k - 1 < stages.size()) win_round(stages[k - 1]->ss);
+            for (size_t b = 0; b < bslot_ss[k].size(); ++b) win_round(*bslot_ss[k][b]);
+        };
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
             // (1.3.0 fix: with no elastic slots but the give path on - the context's VRAM-follow state, e.g. one 16 GB
             // card at 1M context - CUDA0's settle still runs for a pending VLEND / VRECLAIM, or no VLENT ever came)
@@ -15952,6 +15986,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 (void) strata::core::session_slot_fit(u, keep, true);
                 if (!keeps) strata::core::session_zero(u, g, nullptr, nullptr);   // its K/V map named page slots given back
             }
+            // SAGUARO_KV_RESIDENT_ELASTIC: the window grows into free VRAM on the quiet settle - BEFORE the give
+            // path, so the window is the first to give and the last to take (design 3.6's priority rule).
+            if (may_give) kv_window_step(k);
             if (!give_on) return;
             int64_t fr = 0, made = 0;
             strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, &made);
