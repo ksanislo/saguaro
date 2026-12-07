@@ -776,6 +776,11 @@ Server::~Server() {
                             hist_[i].n, hist_[i].sum / (double) hist_[i].n, hist_[i].gu / (double) hist_[i].n, hist_[i].max);
 }
 int Server::threads() const { return lane_->threads() + 1; }
+void Server::set_active(int n) { lane_->set_active(n - 1); }
+int Server::active() const { return lane_->active() + 1; }
+int logical_cpus() { return hy4::Lane::cpus(); }
+bool cpu_times(double& all_us, double& self_us) { return hy4::cpu_times(all_us, self_us); }
+bool cpu_times_own(double& all_us, double& self_us, bool& exact) { return hy4::cpu_times_own(all_us, self_us, exact); }
 double Server::us_expert(int fmt) const { return us_[fmt & 1].load(); }
 
 void Server::compute(int layer, const int* e, const float* sg, const float* su, int n, const float* xin, float* y) {
