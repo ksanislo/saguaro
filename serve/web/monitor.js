@@ -207,7 +207,7 @@ function Throughput({m}) {
   // (ui-drafts-kept2: the label is short - "Drafts kept · MTP" was clipped at the KPI width - and the whole
   //  explanation lives in the tooltip: which path drafts, and why a dash can mean nothing drafted yet)
   const specTip = spec.state === "off" ? "No drafter is running for this answer: every token comes from a full model step"
-    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's. A dash: nothing drafted yet - MTP drafts on its own for a single chat, but in a batch only while a piped MTP group runs (a few chats at once) or a lookup window fires, so most seconds draft nothing and the figure keeps the running share.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
+    : `Drafting: a small drafter proposes tokens and the full model checks them. Shown: the drafts the model kept of those offered, live while an answer is written, else the last answer's - or, when that answer offered none, the engine's totals since it started. A dash: nothing drafted yet - MTP drafts on its own for a single chat, but in a batch only while a piped MTP group runs (a few chats at once) or a lookup window fires, so most seconds draft nothing and the figure keeps the running share.${spec.state === "kept" && spec.detail ? ` This answer: ${spec.detail}.` : ""}`;
   return html`<section class="card card--wide" aria-label="Throughput">
     <div class="speeds">
       <div class="speed" title=${dTitle}><span class="lbl"><i class="key key--line"></i>Decode · tok/s</span>
