@@ -463,7 +463,7 @@ CUDA 12.0: the kernels test and the T4 quant resident, 2026-11-23); Turing (sm_7
 (sm_100 / sm_120) compile-checked only; Windows run on an RTX 3050 8 GB (@cobra91's MSVC port, its VRAM as CUDA gets it
 measured by the setup). Elsewhere `saguaro-ik2` stops at the start with one line saying why (under
 `--serve` also as a `NOTE` the server prints): no NVIDIA GPU, a GPU older than sm_60 (Maxwell and before), a build with no kernels for the GPU's arch, less than 7 GiB of VRAM,
-`--gpus 3` or more, AMD on Windows. `SAGUARO_IK2_UNSUPPORTED=1` runs it anyway where it can run at all: the older two-GPU
+`--gpus 3` or more. `SAGUARO_IK2_UNSUPPORTED=1` runs it anyway where it can run at all: the older two-GPU
 modes (`SAGUARO_IK2_EP=1` or `SAGUARO_IK2_TP=1`, section 6) - untested here.
 
 **Two NVIDIA GPUs** (`--gpus 2`, Linux; the setup offers it where two cards can be used, the larger first): where the
@@ -482,8 +482,8 @@ the driver). Drafting is off on two cards (a NOTE; not checked against plain
 decoding there yet). Measured on 2x V100 (FP16 cache, 32K context, a 2K prompt): two 12 GB cards (emulated) 78.7
 tok/s answers / 1186 tok/s prompts, two 8 GB cards 46.3 / 935 (one 8 GB card: 15.0 / 927). The prompts stream the
 second card's experts from RAM, so they run at the offload path's speed. On Windows the setup offers one card (two
-are untested there). CMake skips `saguaro-ik2` without a CUDA arch of 70 or more in the list (`-DMAYA_IK2_WINDOWS=OFF`:
-not on Windows).
+are untested there). CMake skips `saguaro-ik2` without a CUDA arch of 60 or more in the list (Pascal: the FP32 kernels
+of its own).
 
 **Long prompts on Turing and two cards (upstream PR #1233; all opt-in, the defaults and their answers unchanged).** Our sm_75 builds
 already run the fused prompt attention in a one-tile layout; upstream added two further Turing layouts to pick:
@@ -565,7 +565,8 @@ Measured on RTX 2080 Ti 22 GB cards (modded, turing-unlock active, 250 W, PCIe 3
 other quants not measured), 262,144 context, drafting off, greedy, one request, prompts of 3,887 / 33,707 / 115,237 tokens; the "no bridge"
 row is the same cards with the peer copies switched off (`SAGUARO_IK2_PF_HOST=1 SAGUARO_IK2_HOST_STAGE=1`):
 
-**AMD (HIP, Linux).** A HIP build has `saguaro-ik2` for every arch of its list (not for AMD on Windows yet). The kernels
+**AMD (HIP).** A HIP build has `saguaro-ik2` for every arch of its list (Linux; Windows: written for it, not yet built
+or run on a Windows PC). The kernels
 written for `mma.sync` / `ldmatrix` / `cp.async` run through AMD versions that keep their fragment layouts; the prompt's
 hot paths have kernels of their own on RDNA 3 / 3.5 / 4's matrix cores (`src/ik2/ik2_rdna.inc`): a layer's routed
 experts in three launches straight from their blocks (`SAGUARO_IK2_RDNA_MOE=0`: off) and the fused attention in 24 KB of shared
