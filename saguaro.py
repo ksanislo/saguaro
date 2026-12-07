@@ -818,7 +818,7 @@ def qfn_vision_exe(hip: bool) -> Path:
 # vision tower's mmproj), packed by tools/hy4/pack_gguf.py.  NVIDIA on Linux; measured on 4x Tesla T4 (hy4_fit.py)
 HY4 = Q.MODEL["hy4"]                               # "Hy4-Flash" (its id: the installer record, --model)
 HY4_SHOWN = Q.SHOWN["hy4"]
-HY4_EXE = BUILD / "saguaro-hy4"
+HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows, as EXE / DS4_EXE / MM3_EXE / qfn_exe(): windows.yml builds and runs build/saguaro-hy4.exe)
 HY4_TARGET = "maya-hy4"                            # (the CMake target keeps its old name; the program is saguaro-hy4)
 HY4_MANIFEST = ROOT / "tools" / "hy4" / "download.json"
 HY4_PACK_TOOLS = ("tools/hy4/pack_gguf.py", "tools/ds4/pack_gguf.py", "tools/strata_tokenizer.py")
@@ -1411,7 +1411,8 @@ def select_build_backend(backend: str) -> None:
     EXE = BUILD / ("maya-metal" if backend == "metal" else "saguaro-glm.exe" if WIN else "saguaro-glm")
     DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
     MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
-    HY4_EXE, IK2_EXE = BUILD / "saguaro-hy4", BUILD / "saguaro-ik2"
+    HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows: saguaro-hy4 is built and offered there - 1.3.5; IK2 is refused on Windows, Ling is another family's)
+    IK2_EXE = BUILD / "saguaro-ik2"
     LING_EXE = BUILD / "saguaro-ling"
     STAMP = BUILD / "MAYA-BUILD.json"
 
