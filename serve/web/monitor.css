@@ -93,6 +93,9 @@
 .kpis { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--st-line); margin: 0 -22px -20px; }
 .kpi { padding: 12px 22px 14px; display: flex; flex-direction: column; gap: 3px; min-width: 0; }
 .kpi + .kpi { border-left: 1px solid var(--st-line); }
+/* (ui-drafts-kept2: a KPI label is text alone - as a block its .lbl overflow ellipsises instead of clipping the
+   last letter when a long drafter name widens the tile's label; the icon labels elsewhere keep their flex) */
+.kpi .lbl { display: block; }
 .kval { font-size: var(--st-fs-xl); font-weight: 600; letter-spacing: -.01em; white-space: nowrap; }
 .kval .slot { min-width: 3.6ch; }
 .stat__label { font-size: var(--st-fs-sm); color: var(--st-ink-muted); }

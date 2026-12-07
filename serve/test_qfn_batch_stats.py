@@ -124,6 +124,22 @@ class ParseStat(unittest.TestCase):
         self.assertEqual(len(e.stat_history), 2)
         self.assertEqual(e.stat_history[0]["vram_hit"], 0.91)
 
+    def test_the_running_totals_sum_the_per_window_deltas(self):
+        # ui-drafts-kept2: the engine's draft_acc / draft_off are deltas since its previous STAT line, and a batch
+        # second without drafts reads 0 / 0 - the driver sums them into draft_acc_run / draft_off_run over the
+        # window draft_run_since (the first line's time), so the Monitor's kept share never blanks between them.
+        e = StrataEngine("missing-executable", [], lazy=True)
+        e._parse_stat("STAT draft_acc=4 draft_off=9")
+        self.assertEqual((e.stat["draft_acc_run"], e.stat["draft_off_run"]), (4.0, 9.0))
+        since = e.stat["draft_run_since"]
+        e._parse_stat("STAT draft_acc=0 draft_off=0")              # (a second without drafts: the totals stand)
+        self.assertEqual((e.stat["draft_acc_run"], e.stat["draft_off_run"]), (4.0, 9.0))
+        e._parse_stat("STAT draft_acc=6 draft_off=10")
+        self.assertEqual((e.stat["draft_acc_run"], e.stat["draft_off_run"]), (10.0, 19.0))
+        self.assertEqual(e.stat["draft_run_since"], since)         # (the window they cover: the first line's time)
+        e._parse_stat("STAT vram_hit=0.5")                         # (a line without the fields: the totals stand)
+        self.assertEqual((e.stat["draft_acc_run"], e.stat["draft_off_run"]), (10.0, 19.0))
+
 
 class FakeBatchEngine(unittest.TestCase):
     def setUp(self):
@@ -152,6 +168,15 @@ class FakeBatchEngine(unittest.TestCase):
         self.assertEqual(self.engine.stat["vram_hit"], 0.91)    # the last window's STAT line
         self.assertEqual(self.engine.stat["draft_acc"], 3.0)
         self.assertGreaterEqual(len(self.engine.stat_history), 3)
+
+    def test_the_stat_running_totals_sum_every_window(self):
+        # ui-drafts-kept2: the start line's 0/0 plus the three window lines (1/2, 2/4, 3/6) total 6 / 12 on the
+        # driver's running totals, carried on the last reading with the window's first time.
+        run_bgen(self.engine, [65, 66, 67, 68, 69], 4)
+        st = self.engine.stat
+        self.assertEqual((st["draft_acc_run"], st["draft_off_run"]), (6.0, 12.0))
+        self.assertIsInstance(st["draft_run_since"], float)
+        self.assertLessEqual(st["draft_run_since"], st["time"])
 
 
 class FakeBatchEngineOld(unittest.TestCase):
