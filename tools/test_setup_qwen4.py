@@ -1574,7 +1574,8 @@ class DayOne(unittest.TestCase):
         cmd, kw = run.call_args[0][0], run.call_args[1]
         self.assertEqual(run.call_count, 1)                            # (README.md is not wanted)
         self.assertNotIn("hf_secret_value", " ".join(cmd) + out.getvalue())
-        self.assertIn("hf_secret_value", kw["input"])
+        self.assertIsInstance(kw["input"], bytes)                      # (Plan.run's stdin goes as bytes: no OS translates it)
+        self.assertIn(b"hf_secret_value", kw["input"])
 
     def test_llama_check(self):
         with tempfile.TemporaryDirectory() as t:
