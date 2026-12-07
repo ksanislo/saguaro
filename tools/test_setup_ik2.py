@@ -438,6 +438,28 @@ class Picker(unittest.TestCase):
         # (1.3.6: saguaro-ik2 is offered on Windows now - check_pc runs on to the PC check instead of an early
         #  "Linux only" refusal; test_setup_amd's test_unavailable covers family_unavailable returning None there)
 
+    def test_windows_offered_not_yet_built(self):
+        # (1.3.6: offered on Windows, with the one-time warning - the shared text, as qfn's and hy4's tests pin;
+        #  family_unavailable returning None there is test_setup_amd's test_unavailable)
+        with patch.object(maya, "WIN", True):
+            self.assertIsNone(maya.family_unavailable("ik2", "cuda"))
+            self.assertIsNone(maya.family_unavailable("ik2", "hip"))
+            said = []
+            with patch.object(maya, "warn", said.append):
+                maya.windows_being_tested(maya.IK2_SHOWN, maya.IK2_TARGET)
+        self.assertIn("saguaro-ik2, is written for Windows, not yet built or run on a Windows PC", said[0])
+
+    def test_set_up_ik2_says_the_being_tested_warning(self):
+        """set_up_ik2 makes the call right after check_pc, as set_up_qfn and set_up_hy4 do - pinned by stopping the
+        flow there (the metal branch's stub returns at once)."""
+        said = []
+        with patch.object(maya, "check_pc", lambda a, fam: {"backend": "metal"}), \
+                patch.object(maya, "set_up_ik2_metal", lambda *a, **k: None), \
+                patch.object(maya, "windows_being_tested", lambda *x: said.append(x)), \
+                patch.object(maya, "WIN", True):
+            self.assertIsNone(maya.set_up_ik2(args(), {}))
+        self.assertEqual(said, [(maya.IK2_SHOWN, maya.IK2_TARGET)])
+
 
 class Steps(unittest.TestCase):
     def setUp(self):
