@@ -203,6 +203,13 @@ public:
     // anything (the index and the images' tokens only): for a caller deciding where a request goes (a batch slot's
     // admission takes the path that fetches only when this beats what the slots hold).
     int64_t best_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& imgs, bool cvec) const;
+    // Whether the conversation `ids` is already saved at exactly this state: the folder's file that `track` names
+    // (or, when the track has no path yet, any file of the folder) holds these ids, this steering mode, and no more.
+    // A park of a conversation this returns true for writes nothing - its file is already there, turn save or not.
+    bool already_saved(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>& ids,
+                       const std::vector<ConversationImageKey>& imgs, bool cvec) const;
+    // Whether a turn save for `track` is still queued or being written (the writer has not landed it yet).
+    bool turn_in_flight(const std::shared_ptr<SessionTurnTrack>& track) const;
     // F10: queue the file a request's prompt continues for the reader pool (the stdin reader calls this when a
     // text GEN/BGEN line arrives, so several returning conversations' files read together while the serve loop is
     // still on another request).  nullptr when the folder has no reader pool (fetch_threads 0) or the ids are

@@ -742,6 +742,29 @@ int64_t SessionDir::best_tokens(const std::vector<int32_t>& ids, const std::vect
     return t;
 }
 
+bool SessionDir::already_saved(const std::shared_ptr<SessionTurnTrack>& track, const std::vector<int32_t>& ids,
+                               const std::vector<ConversationImageKey>& imgs, bool cvec) const {
+    if (ids.empty()) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    const std::string path = track ? track->path : std::string();
+    for (const auto& e : entries_) {
+        if (!path.empty() && e.path != path) continue;
+        if (e.peek.cvec != cvec) continue;
+        if (e.peek.live.ids != ids) continue;
+        if (e.peek.live.imgs != imgs) continue;
+        return true;
+    }
+    return false;
+}
+
+bool SessionDir::turn_in_flight(const std::shared_ptr<SessionTurnTrack>& track) const {
+    if (!track) return false;
+    std::lock_guard<std::mutex> lk(mu_);
+    for (const auto& j : turn_jobs_)
+        if (j.track == track) return true;
+    return false;
+}
+
 // F10: the reader pool (submit_fetch / take_fetch_job / fetch_loop).  A returning conversation's file is read on a
 // pool thread while the serve loop is still on another request, so several returning files read together on the
 // NVMe instead of one behind the serve loop's work.  The bytes are the ones fetch() would read: fetch_run is
