@@ -395,7 +395,7 @@ class Ladder(unittest.TestCase):
         self.assertAlmostEqual(ent["download_gb"], (10948032 + 42619392576 + 6373625248) / 1e9, places=6)
         self.assertIn("ggml-org/Qwen4-35B-A3B-GGUF/resolve/06c1bf24df22f0045948928730f4ac8169a81f30/"
                       "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf", maya.file_url(ent, "Qwen4-35B-A3B-Q8_0-00002-of-00003.gguf"))
-        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/742bc191ff171a5678cc369d5d82436612426e23/UD-Q4_K_XL/",
+        self.assertIn("unsloth/Qwen4-35B-A3B-GGUF/resolve/400b9113d44de8dfb8541a690aebbeaf8f597d3b/UD-Q4_K_XL/",
                       maya.file_url(maya.qwen4_entry("35b-a3b", "quant", "ud-q4_k_xl"),
                                     "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"))
 
