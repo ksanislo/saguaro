@@ -84,7 +84,10 @@ cleanup() {
     if [ "$DRY" = 0 ]; then for p in $(port_pids); do kill "$p" 2>/dev/null || true; done; fi
     [ "$STOPPED_PROD" = 1 ] && [ "$DRY" = 0 ] && sudo -n systemctl start saguaro 2>/dev/null || true
     if [ -n "$CLAIM_LINE" ] && [ "$DRY" = 0 ] && [ -f "$STATUS" ]; then
-        grep -vxF "$CLAIM_LINE" "$STATUS" > "$STATUS.k4c.$$" && cat "$STATUS.k4c.$$" > "$STATUS" && rm -f "$STATUS.k4c.$$"
+        local grc=0
+        grep -vxF "$CLAIM_LINE" "$STATUS" > "$STATUS.k4c.$$" || grc=$?
+        if [ "$grc" -le 1 ]; then cat "$STATUS.k4c.$$" > "$STATUS" || true; fi
+        rm -f "$STATUS.k4c.$$"
     fi
     true
 }
@@ -274,7 +277,10 @@ sudo -n systemctl start saguaro
 STOPPED_PROD=0
 echo "production restarted"
 
-grep -vxF "$CLAIM_LINE" "$STATUS" > "$STATUS.k4c.$$" && cat "$STATUS.k4c.$$" > "$STATUS" && rm -f "$STATUS.k4c.$$"
+grc=0
+grep -vxF "$CLAIM_LINE" "$STATUS" > "$STATUS.k4c.$$" || grc=$?
+if [ "$grc" -le 1 ]; then cat "$STATUS.k4c.$$" > "$STATUS" || true; fi
+rm -f "$STATUS.k4c.$$"
 CLAIM_LINE=""
 echo "CLAIM removed"
 
