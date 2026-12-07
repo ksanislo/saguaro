@@ -2569,6 +2569,13 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     endif()
   endforeach()
   set(_qfn_isa -DSAGUARO_ISA_FLOOR=avx)   # (the T4 box's Ivy Bridge)
+  set(_qfn_tests -DSAGUARO_BUILD_TESTS=ON -DSAGUARO_BUILD_CONVERSATION_TESTS=ON)
+  if(WIN32)
+    # (Windows: engines/qfn's default AVX2 floor with its run-time AVX-512 checks, as the other Windows engines; its
+    #  test programs are Linux-only (fork, /proc, sched_setaffinity) and the setup never runs them)
+    set(_qfn_isa)
+    set(_qfn_tests -DSAGUARO_BUILD_TESTS=OFF -DSAGUARO_BUILD_CONVERSATION_TESTS=OFF)
+  endif()
   set(_qfn_extra)
   # (U4: the host compiler the outer build was given (--host-compiler, or the setup's pick) goes to the sub-build
   #  on every arch list, as tools/qfn/build.sh always passed it: before, the T4 path left engines/qfn's nvcc on
@@ -2605,8 +2612,8 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     CMAKE_GENERATOR ${_qfn_gen}
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make_arg}
                -DCMAKE_CUDA_COMPILER=${CMAKE_CUDA_COMPILER} -DCMAKE_CUDA_ARCHITECTURES=${_qfn_archs}
-               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} -DSAGUARO_BUILD_TESTS=ON
-               -DSAGUARO_BUILD_CONVERSATION_TESTS=ON -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
+               -DSAGUARO_ENABLE_CUDA=ON ${_qfn_isa} ${_qfn_tests}
+               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} -DSAGUARO_MMQ_TAB=ON
                -DSAGUARO_MMQ_TAB_TYPES= "-DSAGUARO_MMQ_TAB_KQ_TYPES=q4_k$<SEMICOLON>q5_k$<SEMICOLON>q5_1$<SEMICOLON>q6_k$<SEMICOLON>q8_0"
                ${_qfn_extra}
     BUILD_COMMAND ${_qfn_build}
@@ -2621,6 +2628,18 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
   include(ExternalProject)
   string(REPLACE ";" "$<SEMICOLON>" _saguaro_qfn_hip_archs "${CMAKE_HIP_ARCHITECTURES}")
   string(REPLACE ";" "$<SEMICOLON>" _saguaro_qfn_prefix "${CMAKE_PREFIX_PATH}")
+  set(_qfn_hip_extra)
+  if(WIN32)
+    # (Windows, the HIP SDK: CMake refuses to mix cl.exe with Clang HIP, so the sub-build takes this build's
+    #  compilers - the setup's ROCm clang - and its ROCm root and device-library flags, as the setup handed them here)
+    list(APPEND _qfn_hip_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER} -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+    if(CMAKE_HIP_COMPILER_ROCM_ROOT)
+      list(APPEND _qfn_hip_extra -DCMAKE_HIP_COMPILER_ROCM_ROOT=${CMAKE_HIP_COMPILER_ROCM_ROOT})
+    endif()
+    if(CMAKE_HIP_FLAGS)
+      list(APPEND _qfn_hip_extra "-DCMAKE_HIP_FLAGS=${CMAKE_HIP_FLAGS}")
+    endif()
+  endif()
   ExternalProject_Add(qfn_engine
     SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/engines/qfn
     BINARY_DIR ${CMAKE_CURRENT_BINARY_DIR}/qfn
@@ -2628,7 +2647,7 @@ elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)
     CMAKE_ARGS -DCMAKE_BUILD_TYPE=Release ${_qfn_make} -DCMAKE_HIP_COMPILER=${CMAKE_HIP_COMPILER}
                -DCMAKE_HIP_ARCHITECTURES=${_saguaro_qfn_hip_archs} -DCMAKE_PREFIX_PATH=${_saguaro_qfn_prefix}
                -DSAGUARO_ENABLE_HIP=ON -DSAGUARO_PREFILL_MMQ=ON -DSAGUARO_BUILD_TESTS=${MAYA_BUILD_TESTS}
-               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR}
+               -DSAGUARO_GGML_DIR=${SAGUARO_QFN_GGML_DIR} ${_qfn_hip_extra}
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata
     INSTALL_COMMAND ""
     BUILD_ALWAYS ON)
