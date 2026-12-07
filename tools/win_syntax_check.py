@@ -37,7 +37,7 @@ REPO = Path(__file__).resolve().parents[1]
 QFN = REPO / "engines" / "qfn"
 COMPAT = REPO / "include" / "maya" / "hip_compat"
 QFN_TARGETS = ("saguaro-qfn", "strata_kq", "strata_kq_tab")
-# engines/qfn's HIP strata_mmq (its CMakeLists.txt, SAGUARO_PREFILL_MMQ on HIP: ggml's HIP vendor header, no shims;
+# engines/qfn's HIP prompt-MMQ library (its CMakeLists.txt, SAGUARO_PREFILL_MMQ on HIP: ggml's HIP vendor header, no shims;
 # moe_fused*/moe_f16_kq* also see the compat dir) and the files only its CUDA targets compile
 QFN_HIP_GGML = {"moe_mmq.cu", "ggml_cuda_host.cu", "moe_fused.cu", "moe_fused_iq.cu", "moe_fused_iq_qwen4.cu",
                 "moe_f16_kq.cu", "moe_f16_kq_qwen4.cu"}
@@ -115,7 +115,8 @@ def hip_flags(f: str, arch: str, rocm: Path) -> list:
                 out += [f"-I{COMPAT}"]
             return out
         out += ["-DSAGUARO_USE_HIP=1", f"-I{COMPAT}", f"-I{QFN / 'include'}"]
-        for h in (QFN / "include/strata/hip_qfn_pre.h", COMPAT / "cuda_runtime.h", QFN / "include/strata/hip_qfn_post.h"):
+        for h in (REPO / "engines/qfn/include/strata/hip_qfn_pre.h", COMPAT / "cuda_runtime.h",
+                  REPO / "engines/qfn/include/strata/hip_qfn_post.h"):
             out += ["-include", str(h)]
         return out
     if r in MAYA_HIP_GGML or "/strata-ggml-cuda/" in f:   # (ggml-cuda's own sources, copied into the build dir)
