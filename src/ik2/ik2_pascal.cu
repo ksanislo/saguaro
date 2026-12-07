@@ -1038,7 +1038,7 @@ bool attn_split_rows_f16(const float* q, int q_ld, const float* r, int r_ld, con
                          int kv_cap, int H, int Hkv, const int* pos, int P, float qk_scale, const float* proj,
                          int d_rel, int window, int extent, int R, float* part, cudaStream_t s) {
     if (Hkv <= 0 || H != 3 * Hkv || d_rel > 32 || R < 1 || R > 4 || P < 1 ||
-        (((uintptr_t) q | (uintptr_t) kc | (uintptr_t) vc) & 15))
+        (((uintptr_t) q | (uintptr_t) kc | (uintptr_t) vc) & 15) || (q_ld & 3))
         return false;
     const dim3 g((unsigned) Hkv, (unsigned) P);
     // (the warps' rule as attn_split_f16's, where the partials fit: 8 warps' R x G x 128 floats over the 48 KB -
