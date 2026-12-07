@@ -19,7 +19,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 - **Credits:** built on Project Maya ([mw00/project-maya](https://github.com/mw00/project-maya)) and Strata (MIT) -
    see NOTICE.md. Everything below the next section is upstream Project Maya history.
 
-### Saguaro 1.3.4 (release candidate rc1, 2026-12-06)
+### Saguaro 1.3.4 (release candidate rc2, 2026-12-06)
 
 - **Fixed: the saved-value total dropped to the running model's alone after an update moved the savings ledger** (1.3.3's move kept every model's tokens but not which model they were, so they priced at nothing - a Mac's $5.90 read $0.00004). The move now keeps it, and ledgers already moved are priced by their entry's model again.
 - **The P40 switch sweep runs on a split (issue #4).** `tools/card_tests/p40_sweep.sh` takes a layer-split config of Pascal cards, sets every arm's value explicitly (its "off" arm used to unset a switch that is now on by default, so it measured "on" twice), and has a Qwen4 switch list beside Flash-Next's.
