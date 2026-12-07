@@ -14,4 +14,9 @@ parser, S_K / SF4 / Q8_ROW decode arithmetic and Inkling name map (engine/src/ar
 engine/src/inkling2/ink_json.h, ink_gguf_loader.h, engine/src/quant/sk_codecs.cpp; MIT License, Copyright (c) 2026
 Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hugging Face are Apache 2.0.
 
+Basalt: the suffix drafter's 8-gram index, dirty reset and incremental sync in src/spec/suffix_drafter.cpp and
+include/maya/spec/suffix_drafter.hpp (with src/spec/suffix_drafter_test.cpp's unit tests) are ported from Basalt
+(MIT License, Copyright (c) 2026 Jesús Gulfo - https://github.com/jesdga95/basalt, commits 97bf1f16, d7558e4e and
+f790236b).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
