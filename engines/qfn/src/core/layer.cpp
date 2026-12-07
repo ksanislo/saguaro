@@ -975,8 +975,17 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
         uint8_t* at = p.base + p.off[i];
         const uint64_t bytes = kv_host_prefix_bytes(pages, p.per[i], 4096);
         void* d = nullptr;
-        const cudaError_t e = !strata::platform::commit_range(at, bytes) ? cudaErrorMemoryAllocation   // (Windows: commit first)
-                              : cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+        cudaError_t e;
+        if (!strata::platform::commit_range(at, bytes)) {
+            e = cudaErrorMemoryAllocation;   // (Windows: commit first)
+        } else {
+            e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(_WIN32)
+            // (nit: a committed range whose registration was refused keeps its commit charge until it is decommitted -
+            // give it back here or the pressure monitor reads RAM the run no longer uses; Linux commits nothing)
+            if (e != cudaSuccess) strata::platform::discard_range(at, bytes);
+#endif
+        }
         const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
         if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
             nd[i] = (uint8_t*) d;
@@ -1035,8 +1044,15 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                 uint8_t* at = p.base + p.off[i];
                 void* d = nullptr;
                 const uint64_t bytes = kv_host_prefix_bytes(pg, p.per[i], 4096);
-                const cudaError_t e = !strata::platform::commit_range(at, bytes) ? cudaErrorMemoryAllocation
-                                      : cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                cudaError_t e;
+                if (!strata::platform::commit_range(at, bytes)) {
+                    e = cudaErrorMemoryAllocation;
+                } else {
+                    e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(_WIN32)
+                    if (e != cudaSuccess) strata::platform::discard_range(at, bytes);   // (nit: the refused range's commit charge back)
+#endif
+                }
                 const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
                 if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
                     rd[i] = (uint8_t*) d;
@@ -1221,8 +1237,15 @@ bool qsa_host_grow(const QsaState& st, int64_t cells) {
                 uint8_t* a = p.base + p.off[i] + (uint64_t) p.pinned[i] * kHostPiece;
                 void* d = nullptr;
                 const bool capped = host_cap() > 0 && g_kv_host_bytes.load() + kHostPiece > host_cap();
-                const cudaError_t e = capped || !strata::platform::commit_range(a, kHostPiece) ? cudaErrorMemoryAllocation
-                                             : cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped);
+                cudaError_t e;
+                if (capped || !strata::platform::commit_range(a, kHostPiece)) {
+                    e = cudaErrorMemoryAllocation;
+                } else {
+                    e = cudaHostRegister(a, (size_t) kHostPiece, cudaHostRegisterPortable | cudaHostRegisterMapped);
+#if defined(_WIN32)
+                    if (e != cudaSuccess) strata::platform::discard_range(a, kHostPiece);   // (nit: the refused piece's commit charge back - the give-back below only walks pinned pieces)
+#endif
+                }
                 const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, a, 0) : e;
                 if (e != cudaSuccess || e2 != cudaSuccess || d != (void*) a) {
                     why = e != cudaSuccess ? e : (e2 != cudaSuccess ? e2 : cudaErrorUnknown);   // (d != a: no alias)
