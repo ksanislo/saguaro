@@ -259,7 +259,13 @@ pattern, `vmm.hpp:35-38`):
 
 Knobs: `SAGUARO_KV_RESIDENT_ELASTIC_STEP` (cells, default 8192); the giveway band and trigger are
 REUSED (`SAGUARO_VRAM_GIVEWAY_MIB` / `_BAND_MIB` / `_STEP_MIB`) so the window, the cache and the
-slots hysteresis on one band and cannot chase each other across three lines;
+slots hysteresis on one band and cannot chase each other across three lines.  With
+`SAGUARO_VRAM_GIVEWAY` off, `gw_lim` keeps the struct's defaults (512 MiB trigger / 512 MiB band /
+256 MiB step, `vram_giveway.hpp:34-45` - it is filled from the env only under the switch,
+`generate.cpp:15676-15681`), so the window hystereses on those: there is no priority inversion (with
+giveway off the cache gives nothing, so the window cannot give before it) and every give is soft with
+the host copy authoritative - but the card check should know the window runs on the defaults in that
+configuration;
 `SAGUARO_KV_RESIDENT_ELASTIC_MAX` (cells, default 0 = no cap past `--max-context`) for a card check
 that wants a ceiling. It is distinct from `SAGUARO_KV_VRAM_ELASTIC` (the follow rule for the
 context-scaled arrays, on by default, `docs/SETTINGS.md:2288`) and from `--kv-grow` /
