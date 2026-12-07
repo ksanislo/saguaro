@@ -164,4 +164,36 @@ inline int64_t min_spare(const std::vector<int64_t>& cuts, int64_t n_layers, con
     return lo;
 }
 
+// ---- qfn-prompt-reserve (1.3.5): the loan floor a layer split's stage cache is checked against, and the
+// reservation the prompt path takes on a card whose cache would come out below it.  With borrowing (pf_borrow)
+// the stage caches are sized with no room held for the prompt path (split_pf_mib = 0), so a cache can come out
+// below the loan floor - the slots a chunk's buffers need, plus the 128 a loan keeps (serve's `fits_one` rule,
+// the same floor the single-GPU sizing holds with #496's min_slots) - and then the lend scan, which reaches
+// down to 256 tokens, returns 0, every stage falls back to buffers nothing reserved, and the engine dies in
+// prompt-path init ("device buffers ... do not fit").  The floor is checked at 256 tokens, the bottom of the
+// lend scan: a cache below it cannot lend any chunk the scan reaches.  The reservation covers 512 tokens, the
+// bottom of kStepChunks - the smallest chunk serve's own-buffer check and init must afford - plus that check's
+// headroom.
+
+/// The slots a chunk's prompt buffers (`need_bytes`) take in a cache whose slots average `avg_slot_bytes`
+/// bytes; -1 when the average is not a size (an empty cache).
+inline int64_t loan_slots(int64_t need_bytes, int64_t avg_slot_bytes) {
+    if (avg_slot_bytes <= 0) return -1;
+    return (need_bytes + avg_slot_bytes - 1) / avg_slot_bytes;
+}
+
+/// True when a cache of `slots` slots cannot lend a chunk whose buffers are `need_bytes`: the loan plus the 128
+/// slots a loan must keep do not fit in it (`fits_one`'s rule: k <= 0 || k + 128 > slots).
+inline bool below_loan_floor(int64_t slots, int64_t need_bytes, int64_t avg_slot_bytes) {
+    const int64_t k = loan_slots(need_bytes, avg_slot_bytes);
+    return k <= 0 || k + 128 > slots;
+}
+
+/// The bytes a card holds back for the prompt path's own buffers when its cache cannot lend: the buffers
+/// themselves plus the headroom serve's `own_fits` asks for (a chunk that fits to the last MiB leaves the GEMM
+/// libraries nothing to launch with).
+inline int64_t prompt_reserve_bytes(int64_t need_bytes, int64_t headroom_bytes) {
+    return need_bytes + headroom_bytes;
+}
+
 }  // namespace strata::program::split_rules
