@@ -20,10 +20,11 @@ sys.path.insert(0, str(HERE))
 import crosscheck  # noqa: E402
 import make_synthetic as ms  # noqa: E402
 
-# engines/qfn's reader under a name of its own: on sys.path as "gguf_reader" it shadowed tools/gguf_reader.py for
-# the rest of the suite (saguaro.incomplete's header_end)
+# engines/qfn's reader (qfn_gguf_reader.py, its own name since the clash with tools/gguf_reader.py ended): loaded by
+# file location, so engines/qfn/tools never goes on sys.path - its other modules (iq_pack.py, strata_tokenizer.py)
+# would shadow the tools' ones for the rest of the suite
 _spec = importlib.util.spec_from_file_location("qfn_gguf_reader",
-                                               HERE.parents[1] / "engines" / "qfn" / "tools" / "gguf_reader.py")
+                                               HERE.parents[1] / "engines" / "qfn" / "tools" / "qfn_gguf_reader.py")
 _qfn_reader = sys.modules["qfn_gguf_reader"] = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(_qfn_reader)
 GGUFFile = _qfn_reader.GGUFFile

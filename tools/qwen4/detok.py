@@ -8,7 +8,7 @@ import pathlib
 import sys
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[2] / "engines" / "qfn" / "tools"))
-from gguf_reader import GGUFFile  # noqa: E402
+from qfn_gguf_reader import GGUFFile  # noqa: E402
 
 
 def byte_decoder() -> dict:
