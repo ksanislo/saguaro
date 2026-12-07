@@ -226,6 +226,14 @@ static void session_window_fit(const SessionState& s, int64_t cells) {
 // budget's free list first, design 3.5 step 4) until the budget can meet the slots' need, so qsa_slots_grow
 // can retry.  Best effort - the caller retries and answers false if the budget is still short.  A no-op when
 // no state has a window (the switch off): byte-identical to today.
+// The design 3.6 freeze (the window FROZEN while a prompt chunk is being read on its card, and a shrink
+// waiting for it) is NOT applied here, on purpose: this give IS the budget-shortfall emergency the freeze
+// yields to - 3.6's priority rule says the window's chunks go first so the correctness arrays get backed,
+// and a quiet-card gate would refuse the very fit that needs the memory.  It is safe mid-read all the same:
+// kv_window_shrink_slots device_syncs before the evict and before the unmap, the serve thread is the only
+// kernel launcher, and the host copy is authoritative (a re-staged miss is always correct).  The design is
+// internally tensioned here (3.6's freeze vs 3.5 trigger 3's emergency give); this implementation sides
+// with the emergency give, and card-check 7c (the prompt-loan freeze) is where the trade is watched.
 static void session_window_give_for_budget(const SessionState& s, int64_t cells) {
     std::vector<const QsaState*> sts;
     int dev = -1;
@@ -299,7 +307,7 @@ bool session_slot_fit(SessionState& s, int64_t cells, bool trim) {
     if (!qsa_slots_grow(sts, cells)) {
         // SAGUARO_KV_RESIDENT_ELASTIC: a budget shortfall for the correctness arrays takes the window's chunks
         // FIRST (design 3.6): give them back to the budget and retry once.  Off (the default): exactly today's
-        // behaviour - one grow, no retry.
+        // behaviour - one grow, no retry.  (No quiet-card gate here, on purpose - see session_window_give_for_budget.)
         if (!qsa_kv_resident_elastic()) return false;
         session_window_give_for_budget(s, cells);
         if (!qsa_slots_grow(sts, cells)) return false;
