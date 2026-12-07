@@ -454,6 +454,12 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(resident_policy_test tests/program/resident_policy_test.cpp)
   target_include_directories(resident_policy_test PRIVATE include)
   add_test(NAME resident_policy_test COMMAND resident_policy_test)
+  # PLAN-kv-elastic-vram: the resident K/V as the lowest-priority borrower of the elastic pool
+  # (kv_elastic_vram.hpp) - the grow/shrink bounds, the longest-active-first order and split, the rate-limit
+  # gate: header-only, no GPU
+  add_executable(kv_elastic_vram_test tests/program/kv_elastic_vram_test.cpp)
+  target_include_directories(kv_elastic_vram_test PRIVATE include)
+  add_test(NAME kv_elastic_vram_test COMMAND kv_elastic_vram_test)
   # P124x (b): the VRAM floor the ROCm expert cache sizes against (vram_policy.hpp): header-only, no GPU
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
