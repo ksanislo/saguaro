@@ -1463,8 +1463,9 @@ int main() {
       message(STATUS "Saguaro: saguaro-ik2 not built - it needs sm_60 or newer, arch ${_maya_archs}")
     endif()
   endif()
-  # (AMD: HIP on Linux through include/maya/hip_compat as the other engines - RDNA's prompt attention and experts on
-  #  its matrix cores, the prompt's GEMMs on hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
+  # (AMD: HIP through include/maya/hip_compat as the other engines - Linux and Windows (Windows: written for it, not
+  #  yet built or run on a Windows PC); RDNA's prompt attention and experts on its matrix cores, the prompt's GEMMs on
+  #  hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
   set(_ik2_hip OFF)
   if(MAYA_ENABLE_HIP)
     set(_ik2_hip ON)
