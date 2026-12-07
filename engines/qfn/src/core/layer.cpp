@@ -982,8 +982,15 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
             e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
 #if defined(_WIN32)
             // (nit: a committed range whose registration was refused keeps its commit charge until it is decommitted -
-            // give it back here or the pressure monitor reads RAM the run no longer uses; Linux commits nothing)
-            if (e != cudaSuccess) strata::platform::discard_range(at, bytes);
+            // give it back here or the pressure monitor reads RAM the run no longer uses; Linux commits nothing.
+            // Only THIS attempt's own new tail: the head [at, at + kv_host_prefix_bytes(old_backed, ...)) was
+            // committed before this call and holds the conversation's live K/V - the walk-down below re-registers
+            // it and its data must survive; a trim commits no new charge, and old_backed == 0 (the first pin)
+            // degenerates to the whole fresh range, which is right)
+            if (e != cudaSuccess) {
+                const uint64_t head = kv_host_prefix_bytes(old_backed, p.per[i], 4096);
+                if (bytes > head) strata::platform::discard_range(at + head, bytes - head);
+            }
 #endif
         }
         const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
@@ -1049,9 +1056,9 @@ uint64_t host_prefix_reregister_locked(HostPool& p, int64_t pages, bool& ok, boo
                     e = cudaErrorMemoryAllocation;
                 } else {
                     e = cudaHostRegister(at, (size_t) bytes, cudaHostRegisterPortable | cudaHostRegisterMapped);
-#if defined(_WIN32)
-                    if (e != cudaSuccess) strata::platform::discard_range(at, bytes);   // (nit: the refused range's commit charge back)
-#endif
+                    // (no Windows give-back here, unlike the grow loop above: pg is always at or below the call's
+                    // start size, so this commit_range adds no new charge - the range is the old prefix's, already
+                    // committed and holding the conversation's live K/V, which a discard would decommit)
                 }
                 const cudaError_t e2 = e == cudaSuccess ? cudaHostGetDevicePointer(&d, at, 0) : e;
                 if (e == cudaSuccess && e2 == cudaSuccess && d != nullptr) {
