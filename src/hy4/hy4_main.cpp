@@ -109,6 +109,10 @@
 #include <random>
 #include <thread>
 
+#if defined(_WIN32)
+#include <process.h>   // (_get_pgmptr: this program's own path, self_exe; the POSIX readlink arrives via mm3_os.hpp)
+#endif
+
 #include "hy4_kernels.cuh"
 #include "hy4_lane.hpp"
 #include "hy4_model.hpp"
