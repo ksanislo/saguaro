@@ -109,12 +109,21 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--turns", type=int, default=int(os.environ.get("TURNS", "3")), help="turns per agent")
     ap.add_argument("--gate-ms", type=float, default=SG.GATE_MS_DEFAULT)
     ap.add_argument("--warn-ms", type=int, default=int(os.environ.get("STALL_WARN_MS", "1000")),
-                    help="the engine detector's bar (set below the gate so the tolerated gaps are seen)")
+                    help="the engine detector's bar (set below the gate so the tolerated gaps are seen; "
+                         "clamped to the gate's when above it)")
     ap.add_argument("--big-tokens", type=int, default=int(os.environ.get("BIG_TOKENS", "90000")))
     ap.add_argument("--restart-at", type=float, default=float(os.environ.get("RESTART_AT", "0.5")),
                     help="restart the engine once this fraction of the way through the turns (0: never)")
     ap.add_argument("--timeout", type=int, default=1800)
     a = ap.parse_args(argv)
+
+    # the detector's bar must sit at or below the gate's, or a gap over the gate is one the detector never said and
+    # the analysis cannot see (REVIEW-RESULT finding 3 - a run with STALL_WARN_MS over the gate would PASS by
+    # blindness): clamp it; the engine parses SAGUARO_STALL_WARN_MS as whole ms
+    warn_ms = int(min(a.warn_ms, a.gate_ms))
+    if warn_ms != a.warn_ms:
+        print(f"stall gate: --warn-ms {a.warn_ms} is above the {a.gate_ms:.0f} ms gate: clamped to {warn_ms} ms "
+              "(a gap the gate fails must be one the detector said)")
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
@@ -145,7 +154,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         targs += ["--batch", str(slots)]
     env = test.setdefault("env", {})
-    env["SAGUARO_STALL_WARN_MS"] = str(a.warn_ms)
+    env["SAGUARO_STALL_WARN_MS"] = str(warn_ms)
     cfg_path = out / "config.json"
     cfg_path.write_text(json.dumps(test, indent=2), encoding="utf-8")
 
@@ -155,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
     stop = threading.Event()
     # the exe it started is printed (cardrun's lesson: a PASS must never read as the install's engine passing)
     print(f"stall gate: starting the test copy on :{a.port} (exe {test.get('exe') or '(the config carries none)'}, "
-          f"{slots} slots, detector bar {a.warn_ms} ms, gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
+          f"{slots} slots, detector bar {warn_ms} ms, gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
     try:
         srv.start()
         srv.wait_ready()
