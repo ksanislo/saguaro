@@ -40,6 +40,27 @@ public:
     size_t size() const { return hist_.size(); }
     const std::vector<int32_t>& history() const { return hist_; }
 
+    // burst-a (SAGUARO_BURST_EDIT, default off): burst-edit lookup - the forward cursor with a re-lock bonus
+    // (DankAttn's BurstEdit idea as the plan's design A gives it; no DankAttn code is ported).  The drafter
+    // remembers where its last proposal's match ended (`cursor_`); after an edit the unchanged text that
+    // resumes matches just past that position, and while the streak gate is up those candidates score a
+    // +`kRelockBonus` within `kRelockWindow` tokens, so the lookup re-locks onto the unchanged text instead
+    // of a stale match.  A much longer match still wins (the bonus is not a veto), and a candidate that is
+    // not a real match (below min_match) is never lifted by it.  Off, or with the gate down: propose() is
+    // exactly as before - the switch only reorders candidates, and verify keeps the output either way.
+    static constexpr int kRelockWindow = 512;
+    static constexpr int kRelockBonus = 16;
+
+    /// The switch; turning it off disarms the cursor.
+    void set_burst_edit(bool on) { burst_edit_ = on; if (!on) cursor_ = -1; }
+    bool burst_edit() const { return burst_edit_; }
+    /// The streak gate (DraftPolicy::burst_active() - back-to-back full lookup windows): the re-lock bonus
+    /// is consulted only while it is up.  The cursor keeps its place across gaps.
+    void set_burst_active(bool on) { burst_active_ = on; }
+    bool burst_active() const { return burst_edit_ && burst_active_; }
+    /// The history end of the last locked match (-1 = none yet).
+    long long cursor() const { return cursor_; }
+
 private:
     struct Slot {
         uint64_t key = 0;             // trigram hash + 1 (0 = empty)
@@ -54,6 +75,9 @@ private:
     std::vector<Slot> table_;
     size_t mask_ = 0;
     int last_match_ = 0;
+    bool burst_edit_ = false;
+    bool burst_active_ = false;
+    long long cursor_ = -1;   // burst-a: the history end of the last locked match
 };
 
 }  // namespace strata::spec

@@ -176,6 +176,148 @@ void unit_tests() {
         check(bad == 0, "randomized proposals are real continuations within bounds");
         check(proposals > 1000, "randomized test exercised proposals");
     }
+    {   // burst-a: the forward cursor's re-lock.  The history holds an older occurrence of the current
+        // suffix's tail (5 tokens shared, at p1 = 5) and a newer one (4 shared, at p2), the cursor locked on
+        // p1 in a first proposal; with the streak gate up the newer candidate's +16 re-lock bonus re-locks
+        // the lookup onto it (the unchanged text past an edit), with the gate down or the switch off the
+        // older, longer match still wins - exactly as before.
+        auto build = [](int filler) {
+            std::vector<int32_t> v;
+            for (int32_t t : {99, 11, 12, 13, 14, 15}) v.push_back(t);   // the older occurrence, p1 = 5
+            for (int i = 0; i < filler; ++i) v.push_back(200 + i);       // unique filler: no other candidates
+            for (int32_t t : {98, 12, 13, 14, 15}) v.push_back(t);       // the newer occurrence
+            return v;
+        };
+        auto run = [&](int filler, bool on, bool gate, int32_t* out, int max_k) {
+            std::memset(out, 0, 16 * sizeof(int32_t));
+            SuffixDrafter d(3, 64, 4096);
+            if (on) { d.set_burst_edit(true); d.set_burst_active(gate); }
+            const std::vector<int32_t> v = build(filler);
+            d.append(v.data(), v.size());
+            d.propose(8, out);                       // phase 1: lock the cursor on the older occurrence
+            const int32_t hunk[] = {97};             // phase 2: the edit - novel tokens, then the text resumes
+            d.append(hunk, 1);
+            const int32_t tail[] = {11, 12, 13, 14, 15};
+            d.append(tail, 5);
+            d.propose(max_k, out);
+            return d.cursor();
+        };
+        {   // the gate up: the re-lock takes the newer, shorter match (out[0] is the edit's first token)
+            int32_t on_out[16] = {};
+            run(10, true, true, on_out, 8);
+            check(on_out[0] == 97, "burst: the re-lock bonus takes the unchanged text past the edit");
+        }
+        {   // the gate down: the older, longer match wins, as it always did
+            int32_t off_out[16] = {};
+            run(10, true, false, off_out, 8);
+            check(off_out[0] == 200, "burst: with the streak gate down the older match still wins");
+            int32_t sw_out[16] = {};
+            run(10, false, false, sw_out, 8);
+            check(std::memcmp(off_out, sw_out, sizeof(off_out)) == 0,
+                  "burst: the switch off is byte-identical to the gate down");
+        }
+        {   // the cursor follows the lock, and the window's far edge: filler+5 tokens past the cursor
+            // (512: inside, the bonus; 513: outside, no bonus)
+            int32_t in_out[16] = {}, out_out[16] = {};
+            const long long c1 = run(507, true, true, in_out, 8);
+            const long long c2 = run(508, true, true, out_out, 8);
+            check(c1 > 0 && in_out[0] == 97, "burst: a candidate kRelockWindow past the cursor re-locks");
+            check(c2 > 0 && out_out[0] == 200, "burst: one past the window the bonus is not given");
+        }
+        {   // a much longer older match outranks the bonus (21 shared tokens vs 4 + 16)
+            SuffixDrafter d(3, 64, 4096);
+            d.set_burst_edit(true);
+            d.set_burst_active(true);
+            std::vector<int32_t> v;
+            v.push_back(99);
+            v.push_back(96);
+            for (int i = 20; i <= 35; ++i) v.push_back(i);
+            for (int32_t t : {11, 12, 13, 14, 15}) v.push_back(t);   // the older occurrence ends here
+            for (int i = 0; i < 10; ++i) v.push_back(200 + i);
+            for (int32_t t : {98, 12, 13, 14, 15}) v.push_back(t);   // the newer one, len 4
+            d.append(v.data(), v.size());
+            int32_t out[32] = {};
+            d.propose(8, out);                       // phase 1: the cursor locks on the older occurrence
+            const int32_t hunk[] = {97};
+            d.append(hunk, 1);
+            for (int i = 20; i <= 35; ++i) d.append(i);
+            const int32_t tail[] = {11, 12, 13, 14, 15};
+            d.append(tail, 5);
+            const int k = d.propose(8, out);
+            check(d.last_match() == 21 && k > 0 && out[0] == 200,
+                  "burst: a match 16+ longer than the newer one still wins");
+        }
+        {   // reset() disarms the cursor; turning the switch off disarms it too
+            SuffixDrafter d(3, 32, 256);
+            d.set_burst_edit(true);
+            d.set_burst_active(true);
+            const std::vector<int32_t> doc = {10, 11, 12, 13, 14, 15, 10, 11, 12};
+            d.append(doc.data(), doc.size());
+            int32_t out[4];
+            check(d.propose(3, out) > 0 && d.cursor() >= 0, "burst: the cursor locks on the first proposal");
+            d.reset();
+            check(d.cursor() == -1, "burst: reset() disarms the cursor");
+            d.append(doc.data(), doc.size());
+            d.propose(3, out);
+            d.set_burst_edit(false);
+            check(d.cursor() == -1 && !d.burst_edit(), "burst: the switch off disarms the cursor");
+        }
+        {   // randomized: with the gate down the switch changes nothing; with it up every proposal is still
+            // a real earlier continuation (the soundness invariant, edited histories included)
+            uint64_t rng = 0x9E3779B97F4A7C15ull;
+            auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+            long bad = 0, compared = 0, edits = 0;
+            for (int round = 0; round < 100; ++round) {
+                const int vocab = 3 + (int) (next() % 8);
+                SuffixDrafter off(3, 24, 4096), on(3, 24, 4096);
+                on.set_burst_edit(true);
+                std::vector<int32_t> hist;
+                for (int step = 0; step < 200; ++step) {
+                    int32_t t;
+                    if (hist.size() > 8 && (next() % 4) == 0) {   // an edit: novel tokens, then a resume
+                        ++edits;
+                        t = (int32_t) (vocab + 100 + (int) (next() % 50));
+                        hist.push_back(t);
+                        off.append(t);
+                        on.append(t);
+                        const int32_t resume[3] = {hist[hist.size() - 4 - (size_t) (next() % 3)],
+                                                   hist[hist.size() - 3], hist[hist.size() - 2]};
+                        // the resume repeats a recent stretch, so the re-lock has candidates to find
+                        for (int32_t r : resume) { hist.push_back(r); off.append(r); on.append(r); }
+                        continue;
+                    }
+                    t = hist.size() > 8 && (next() % 3) == 0 ? hist[hist.size() - 1 - (size_t) (next() % 8)]
+                                                             : (int32_t) (next() % (uint64_t) vocab);
+                    hist.push_back(t);
+                    off.append(t);
+                    on.append(t);
+                    on.set_burst_active((next() % 3) == 0);
+                    int32_t o1[8] = {}, o2[8] = {};
+                    const int k1 = off.propose(5, o1);
+                    const int k2 = on.propose(5, o2);
+                    if (!on.burst_active()) {   // the gate down: byte-identical to the switch off
+                        ++compared;
+                        if (k1 != k2 || std::memcmp(o1, o2, sizeof(o1)) != 0
+                            || off.last_match() != on.last_match()) ++bad;
+                    } else if (k2 > 0) {
+                        const int m = on.last_match();
+                        if (m < 3) ++bad;
+                        bool found = false;
+                        for (size_t p = 0; p + 1 < hist.size() && !found; ++p) {
+                            bool match = true;
+                            for (int x = 0; x < k2 && match; ++x) {
+                                const size_t at = p + 1 + (size_t) x;
+                                match = at < hist.size() && hist[at] == o2[x];
+                            }
+                            found = match;
+                        }
+                        if (!found) ++bad;
+                    }
+                }
+            }
+            check(bad == 0 && compared > 500 && edits > 50, "burst: randomized gate-down identity and re-lock soundness");
+        }
+    }
     std::printf("suffix_drafter unit tests: %s\n", g_fail ? "FAILED" : "OK");
 }
 }  // namespace
