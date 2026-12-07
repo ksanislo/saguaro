@@ -30,7 +30,8 @@ channel - a production install never sees an rc. `tools/release_gate.py` **refus
 commit with no passing rc**.
 
 The candidate (a branch or an rc tag) is installed/updated with the STOCK commands into `/opt/llm/saguaro-beta` -
-a second install beside production, which the gate never touches, nor its ports - on every test host:
+a second install beside production (around the steps that load a model production is stopped and ALWAYS restored,
+but the gate never writes into it, nor uses its ports) - on every test host:
 
 | Host | What it is |
 |---|---|
@@ -56,6 +57,18 @@ Each host, in order:
    (`tools/qwen4/vision_smoke.py --config <the run config> --saves`),
 7. for the engines that changed, a short load run (`--load`: `tools/parity_load.py --steady-s 120`, SKIP where the
    tree has no such tool).
+
+**Production comes off the cards before the model steps** (the plan gate-prod-stop: 1.3.4's mangonel rc1 and
+mortar rc2 failed served-smoke because production was loaded beside the beta engine). Around served-smoke,
+restart-saves and the load step, per host: the cards are claimed (a `CLAIM release-gate: <ref> <date>` line in the
+host's `/tmp/gpu-status`, removed after), production is stopped - mangonel: `sudo -n systemctl stop llama-swap`
+(with `/tmp/mangonel.hold` holding its agents), mortar: the `saguaro` service, stopped only if it was active,
+Paul's box: ONLY its production Qwen4 server process (SIGTERM, once its own log shows no request for 5 min; never
+llama-swap's unload API; `/tmp/paul.hold` on mangonel holds the agents) - and it is ALWAYS restored (a trap
+EXIT, however the step ends; llama-swap reloads Paul's pinned model on demand afterwards). Before a model step, a
+card whose VRAM another process holds mostly fails the step naming it; on Paul's box GPU 1 is re-checked right
+before the step (llama-swap may reload for an in-flight request: stopped once more, else the host is AWAY with
+the reason). The Mac runs its own gate locally: unchanged. `--dry-run` prints all of it.
 
 Only when every available host passes (Away hosts, below): tag, release, then update production with the same commands.
 
