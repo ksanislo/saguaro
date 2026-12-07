@@ -1,8 +1,9 @@
 """tools/release_gate.py - the deployment gate (docs/RELEASE-CHECKS.md): a real stock deployment of the candidate
 on the four test hosts before any release.  Every release - hotfixes included - starts as a prerelease
 (vX.Y.Z-rcN, VERSION X.Y.Z-rcN, `gh release create --prerelease`); this tool deploys it with the STOCK commands
-into the beta install (/opt/llm/saguaro-beta - a second install beside production, which the gate never touches,
-nor its ports), runs the gate's per-host steps over ssh, and records a PASS / FAIL / AWAY table.
+into the beta install (/opt/llm/saguaro-beta - a second install beside production: around the steps that load a
+model production is stopped and ALWAYS restored - the plan gate-prod-stop - but the gate never writes into the
+production install, nor uses its ports), runs the gate's per-host steps over ssh, and records a PASS / FAIL / AWAY table.
 
     python tools/release_gate.py <host> <ref> [--dry-run]        # the gate's steps on one host, over ssh
     python tools/release_gate.py <host> <ref> --away "reason"    # record the host AWAY, run nothing
@@ -31,6 +32,20 @@ Each host, in order (each step's exit code is its verdict; a FAIL stops the host
                 next turn read from disk
   load          (--load only, for the engines that changed) tools/parity_load.py --steady-s <n>
 
+Around the steps that load a model - served-smoke, restart-saves and the load step (1.3.4: its mangonel rc1 and
+mortar rc2 failed served-smoke because production was loaded beside the beta engine; Paul had to stop his Qwen4
+by hand) - the gate clears production off the cards first, per host: a CLAIM line in the host's /tmp/gpu-status
+(removed after), the host's agents held, production stopped, and ALWAYS restored (a trap EXIT - the script's
+try/finally).  mangonel: `sudo -n systemctl stop llama-swap` / start, /tmp/mangonel.hold;  mortar: the saguaro
+service, stopped only if it was active and started only if it was;  Paul's box: ONLY its production Qwen4 server
+process (`serve/server.py ... saguaro-qwen4-35b-a3b-ud-q4_k_xl.json`, SIGTERM, wait), once its own log shows no
+request for 5 min (llama-swap's journal does NOT log requests), never llama-swap's unload API, and the agents
+held with /tmp/paul.hold on mangonel (llama-swap reloads the pinned model on demand afterwards);  the Mac runs
+its own gate locally: unchanged.  Before a model step, a card whose VRAM another process holds mostly is a FAIL
+naming it (served_smoke.py already NOTEs it; the gate fails).  On Paul's box GPU 1 is re-checked right before
+the step - llama-swap may reload at once for an in-flight request: stopped once more, else the host is AWAY with
+the reason (the step's exit 254).
+
 The gate passes when the rc passed on EVERY host that is available to run it: the table records each host as
 PASS / FAIL / AWAY with the reason (unreachable, on hold by its owner, hardware down).  A reachable host that was
 not run is a FAIL, not AWAY - --release refuses while any host has no recorded run - and at least one host must
@@ -42,7 +57,7 @@ updates its code and runs the checks.  The served-smoke and restart-saves steps 
 (--config, or its most recently used saguaro-*.json) on the gate's own port.
 
 Exit code: 0 a PASS or a recorded AWAY, 1 a FAIL, 2 nothing ran (unknown host, the production
-install as --beta, an unreachable host, or --release refused).
+install as --beta, an unreachable host, a step's own AWAY - its exit 254 - or --release refused).
 The pure parts (the steps' command generation, the table, the release plan) need no ssh and no GPU:
 tools/test_release_gate.py.
 """
@@ -78,12 +93,27 @@ HOSTS = {
             "note": "Mac M2 Max (Metal)", "said": "the Mac"},
 }
 
+# The steps that load the model (the plan gate-prod-stop): around them the gate claims the cards, stops
+# production and ALWAYS restores it.  The Mac runs its own gate locally: never wrapped.
+MODEL_STEPS = ("served-smoke", "restart-saves", "load")
+STATUS_FILE = "/tmp/gpu-status"    # the host's card log: one CLAIM line per run, removed after
+AWAY_RC = 254                      # a step's "cannot run here now" verdict: the host is recorded AWAY with the script's reason
+# Paul's box: production is the Qwen4 server llama-swap pins (ttl 0 - it never unloads by itself).
+P40_LOG = "/opt/llm/saguaro/saguaro-qwen4-35b-a3b-ud-q4_k_xl.log"   # the server's own log: the requests are its lines (llama-swap's journal does NOT log requests)
+P40_CFG = "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+# The hold that keeps the agents off during Paul's box's model steps: the agents that manage Paul's box run
+# on mangonel (the plan: /tmp/paul.hold on mangonel), so the gate touches and removes it over ssh to mangonel
+# around each of those steps (run_host).  mangonel's own hold (/tmp/mangonel.hold) is inside its step's script.
+PAUL_HOLD = ("mangonel", "/tmp/paul.hold")
+
 
 # ------------------------------------------------------------------------------------------------ the steps
 def steps_for(host: str, ref: str, a) -> list:
     """(name, shell script) per step, in the order the gate runs them - the pure command generation the tests pin.
     Every script stays inside the beta install (a.beta) and on the gate's own ports: production and its ports are
-    never named.  A step's exit code is its verdict."""
+    never named - except the per-host prod-clear blocks around the model steps (the plan gate-prod-stop), which
+    name only what the plan gives (Paul's log, the production server's command line).  A step's exit code is its
+    verdict; a step's exit 254 (AWAY_RC) is the host's AWAY with the script's reason."""
     beta = shlex.quote(a.beta)
     steps = [("update", _step_update(ref, beta)),
              ("build-log", _step_build_log(beta)),
@@ -94,7 +124,184 @@ def steps_for(host: str, ref: str, a) -> list:
              ("restart-saves", _step_restart_saves(beta, a))]
     if a.load:
         steps.append(("load", _step_load(beta, a)))
-    return steps
+    return [(name, _clear_around(host, ref, name, script)) for name, script in steps]
+
+
+# ------------------------------------------------------------------ clearing production off the cards (gate-prod-stop)
+def _clear_around(host: str, ref: str, name: str, script: str) -> str:
+    """The plan (gate-prod-stop): around the steps that load a model the gate claims the cards, stops production
+    and ALWAYS restores it.  The Mac is never wrapped (it runs its own gate locally)."""
+    if host == "mac" or name not in MODEL_STEPS:
+        return script
+    return _prod_wrap(host, ref) + script
+
+
+def _prod_wrap(host: str, ref: str) -> str:
+    """The block before a model step: claim the cards (a CLAIM line in the host's /tmp/gpu-status, removed after),
+    hold the host's agents, stop production, and check the cards are clear.  A trap EXIT restores all of it - the
+    script's try/finally: however the step ends (pass, fail, or its own AWAY), production is back and the claim
+    is gone."""
+    return (_claim_block(ref)
+            + _restore_block(host)
+            + _hold_block(host)
+            + _stop_block(host)
+            + (_paul_recheck() if host == "paul" else "")
+            + _vram_block())
+
+
+def _claim_block(ref: str) -> str:
+    """The claim: one line in the host's /tmp/gpu-status (the repo's convention - tools/ik2/claim.sh writes the
+    same kind), removed by the trap after the step.  The ref is assigned plain (shlex.quote) and read back with
+    $GATE_REF, so its text is never re-parsed."""
+    return (f"GATE_REF={shlex.quote(ref)}\n"
+            + 'GATE_CLAIM="CLAIM release-gate: $GATE_REF $(date \'+%Y-%m-%d %H:%M:%S %Z\')"\n'
+            + f"touch {STATUS_FILE}\n"
+            + f'echo "$GATE_CLAIM" >> {STATUS_FILE}\n')
+
+
+def _claim_release() -> str:
+    """Our CLAIM line out again (the claim.sh pattern: the exact line, through a temp file)."""
+    return (f'grep -vxF "$GATE_CLAIM" {STATUS_FILE} > {STATUS_FILE}.gate.$$ 2>/dev/null\n'
+            f'cat {STATUS_FILE}.gate.$$ > {STATUS_FILE}\n'
+            f'rm -f {STATUS_FILE}.gate.$$\n')
+
+
+def _restore_block(host: str) -> str:
+    """The trap EXIT's restore, per host - production back (mangonel: always; mortar: only if it was active;
+    Paul: nothing to do, llama-swap reloads the pinned Qwen4 on demand), the hold out, the claim out."""
+    if host == "mangonel":
+        return ("gate_restore() {\n"
+                '  sudo -n systemctl start llama-swap 2>/dev/null || echo "NOTE: llama-swap was not started again"\n'
+                "  rm -f /tmp/mangonel.hold\n"
+                + _claim_release() + "}\n"
+                "trap gate_restore EXIT\n")
+    if host == "mortar":
+        return ("gate_restore() {\n"
+                '  if [ "$GATE_WAS_ACTIVE" = 1 ]; then\n'
+                '    sudo -n systemctl start saguaro 2>/dev/null || echo "NOTE: the saguaro service was not started again"\n'
+                "  fi\n"
+                + _claim_release() + "}\n"
+                "trap gate_restore EXIT\n")
+    return ("gate_restore() {\n"
+            + _claim_release() + "}\n"
+            "trap gate_restore EXIT\n")
+
+
+def _hold_block(host: str) -> str:
+    """The agents held while the cards are the gate's.  mangonel's agent is local (/tmp/mangonel.hold); Paul's
+    box's agents run on mangonel and the gate holds them itself over ssh (PAUL_HOLD, run_host); mortar's plan
+    names no hold."""
+    if host == "mangonel":
+        return ("# hold the local agents while the cards are the gate's\n"
+                "touch /tmp/mangonel.hold\n")
+    return ""
+
+
+def _stop_block(host: str) -> str:
+    """Production stopped, per host - the plan's ways, never anything else's."""
+    if host == "mangonel":
+        return ('sudo -n systemctl stop llama-swap || { echo "could not stop llama-swap (sudo -n refused?)"; exit 1; }\n')
+    if host == "mortar":
+        return ('GATE_WAS_ACTIVE=""\n'
+                "if sudo -n systemctl is-active --quiet saguaro; then GATE_WAS_ACTIVE=1; fi\n"
+                'if [ -n "$GATE_WAS_ACTIVE" ]; then\n'
+                '  sudo -n systemctl stop saguaro || { echo "could not stop the saguaro service (sudo -n refused?)"; exit 1; }\n'
+                "fi\n")
+    # Paul: ONLY the production Qwen4 server process (never llama-swap's unload API), and only once its own
+    # log shows no request for 5 min - a log still being written may mean a request in flight.
+    return (f"P40_LOG={P40_LOG}\nP40_CFG={P40_CFG}\n"
+            "# no request in the server's own log for 5 min (llama-swap's journal does NOT log requests);\n"
+            "# a log still being written may mean a request in flight: wait it out, then AWAY, never cut one\n"
+            "quiet=''\n"
+            "for _ in $(seq 1 40); do\n"
+            '  if [ ! -f "$P40_LOG" ] || [ -z "$(find "$P40_LOG" -mmin -5 2>/dev/null)" ]; then quiet=1; break; fi\n'
+            "  sleep 15\n"
+            "done\n"
+            'if [ -z "$quiet" ]; then\n'
+            '  echo "AWAY: production Qwen4\'s log ($P40_LOG) was still being written - a request may be running; not stopped"\n'
+            f"  exit {AWAY_RC}\n"
+            "fi\n"
+            "# stop ONLY the production Qwen4 server process (SIGTERM, wait); the gate's own beta install is\n"
+            "# excluded by name, and llama-swap's unload API is never touched\n"
+            "p40_stop() {\n"
+            "  pids=''\n"
+            '  for p in $(pgrep -f "serve/server.py.*$P40_CFG" 2>/dev/null || true); do\n'
+            "    tr '\\0' ' ' < \"/proc/$p/cmdline\" 2>/dev/null | grep -q saguaro-beta && continue\n"
+            '    pids="$pids $p"\n'
+            "  done\n"
+            '  [ -n "$pids" ] || return 1\n'
+            '  echo "stopping production Qwen4:$pids (SIGTERM, waiting)"\n'
+            "  kill $pids 2>/dev/null\n"
+            "  for _ in $(seq 1 45); do\n"
+            "    alive=''\n"
+            "    for p in $pids; do\n"
+            '      kill -0 "$p" 2>/dev/null && alive="$alive $p"\n'
+            "    done\n"
+            '    [ -z "$alive" ] && return 0\n'
+            "    sleep 2\n"
+            "  done\n"
+            "  kill -9 $pids 2>/dev/null\n"
+            "  sleep 3\n"
+            "  for p in $pids; do\n"
+            '    kill -0 "$p" 2>/dev/null && return 1\n'
+            "  done\n"
+            "  return 0\n"
+            "}\n"
+            'p40_stop || { echo "could not stop the production Qwen4 server process"; exit 1; }\n')
+
+
+def _paul_recheck() -> str:
+    """Right before the step: GPU 1's VRAM - llama-swap may have reloaded production at once for an in-flight
+    request (the plan).  Loaded: stop once more; still loaded: the host is AWAY with the reason."""
+    return ("# llama-swap may have reloaded production for an in-flight request: GPU 1's VRAM, right\n"
+            "# before the step; back: stop once more; still there: AWAY with the reason\n"
+            "p40_gpu1_used() {\n"
+            "  nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits -i 1 2>/dev/null | head -1 | tr -d ' '\n"
+            "}\n"
+            "used=$(p40_gpu1_used)\n"
+            "case \"$used\" in ''|*[!0-9]*) used=0;; esac\n"
+            "if [ \"$used\" -gt 1024 ]; then\n"
+            '  echo "GPU 1 shows ${used} MiB used - production was likely reloaded (an in-flight request); stopping it once more"\n'
+            "  p40_stop || true\n"
+            "  used=$(p40_gpu1_used)\n"
+            "  case \"$used\" in ''|*[!0-9]*) used=0;; esac\n"
+            "  if [ \"$used\" -gt 1024 ]; then\n"
+            '    echo "AWAY: GPU 1 still shows ${used} MiB after one more stop - production Qwen4 will not stay off the cards"\n'
+            f"    exit {AWAY_RC}\n"
+            "  fi\n"
+            "fi\n")
+
+
+def _vram_block() -> str:
+    """The cards are the gate's now: a process holding most of a card's VRAM is a fail-fast, naming it (the
+    plan; served_smoke.py already NOTEs it - the gate does not merely note it).  nvidia-smi where there is one,
+    rocm-smi on the AMD box; neither here is a NOTE, not a verdict."""
+    return ("# the cards are the gate's now: another process holding most of a card's VRAM fails the step,\n"
+            "# naming it (served_smoke.py already NOTEs it; the gate fails fast)\n"
+            "if ! command -v nvidia-smi >/dev/null 2>&1 && ! command -v rocm-smi >/dev/null 2>&1; then\n"
+            '  echo "NOTE: no nvidia-smi/rocm-smi here: the VRAM check could not run"\n'
+            "fi\n"
+            "gate_vram_held() {\n"
+            "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
+            "    nvidia-smi --query-gpu=index,memory.used,memory.total --format=csv,noheader,nounits 2>/dev/null |\n"
+            "      awk -F', *' '$2+0 > ($3+0)/2 { print \"GPU \" $1 \": \" $2 \" MiB used of \" $3 \" MiB\" }'\n"
+            "  elif command -v rocm-smi >/dev/null 2>&1; then\n"
+            "    rocm-smi --showmeminfo vram --csv 2>/dev/null | awk -F', *' '\n"
+            "      NR==1 { for (i = 1; i <= NF; i++) { if ($i ~ /Used/ && $i ~ /Memory/) used = i; else if ($i ~ /Memory/) tot = i }; next }\n"
+            "      tot && used && $(used)+0 > $(tot)+0/2 { print \"GPU \" $1 \": \" $(used) \" MiB used of \" $(tot) \" MiB\" }'\n"
+            "  fi\n"
+            "}\n"
+            "held=$(gate_vram_held)\n"
+            'if [ -n "$held" ]; then\n'
+            '  echo "the cards are not clear: another process holds most of a card\'s VRAM:"\n'
+            '  echo "$held"\n'
+            "  if command -v nvidia-smi >/dev/null 2>&1; then\n"
+            "    nvidia-smi --query-compute-apps=pid,process_name,used_memory --format=csv,noheader 2>/dev/null || true\n"
+            "  else\n"
+            "    rocm-smi --showpidgpus 2>/dev/null | head -20 || true\n"
+            "  fi\n"
+            "  exit 1\n"
+            "fi\n")
 
 
 def _step_update(ref: str, beta: str) -> str:
@@ -428,12 +635,30 @@ def now() -> str:
 
 def run_host(host: str, ref: str, a, path: Path) -> int:
     """The host's run: each step over ssh until one FAILs (its output's tail is the reason); an unreachable host
-    (ssh's own error, 255) is recorded AWAY, not FAIL.  Returns the exit code."""
+    (ssh's own error, 255) is recorded AWAY, not FAIL; a step's own AWAY (its exit 254, the plan's GPU-1 reload
+    that will not stay off) is recorded AWAY with the script's reason.  Around Paul's box's model steps the
+    agents are held with /tmp/paul.hold on mangonel (the plan: the agents that manage it run there).  Returns
+    the exit code."""
     steps = steps_for(host, ref, a)
     results, failed, tail = {}, None, ""
     for name, script in steps:
         print(f"--- {name} ({host}: {ref}) ---", flush=True)
-        rc, out = ssh_run(host, script)
+        hold = PAUL_HOLD if (host == "paul" and name in MODEL_STEPS) else None
+        if hold:
+            rc_h, out_h = ssh_run(hold[0], f"touch {hold[1]}")
+            if rc_h != 0:
+                print(f"NOTE: could not hold the agents ({hold[1]} on {hold[0]}): {out_h.strip()}")
+        try:
+            rc, out = ssh_run(host, script)
+        finally:
+            if hold:
+                ssh_run(hold[0], f"rm -f {hold[1]}")
+        if rc == AWAY_RC:
+            why = out.strip().splitlines()[-1] if out.strip() else "the step refused to run here"
+            record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY",
+                          "reason": why, "steps": results})
+            print(f"AWAY {host}: {why}")
+            return 2
         if rc == 255:
             why = out.strip().splitlines()[-1] if out.strip() else "ssh could not reach the host"
             record(path, {"ts": now(), "ref": ref, "host": host, "verdict": "AWAY",
@@ -524,7 +749,17 @@ def main(argv=None) -> int:
     steps = steps_for(a.host, a.ref, a)
     if a.dry_run:
         print(f"the gate on {a.host} ({HOSTS[a.host]['desc']}): {a.ref}")
-        print(f"beta install: {a.beta} - production and its ports are never touched")
+        print(f"beta install: {a.beta} - the gate never writes into the production install, nor uses its ports")
+        if a.host != "mac":
+            print("around the model steps (served-smoke, restart-saves, load): the cards are claimed "
+                  f"(a CLAIM line in the host's {STATUS_FILE}, removed after), production is stopped "
+                  "(mangonel: llama-swap; mortar: the saguaro service, only if it was active; "
+                  "Paul's box: ONLY its production Qwen4 server process, once its own log shows no request "
+                  "for 5 min) and ALWAYS restored; a card whose VRAM another process holds mostly is a "
+                  "FAIL naming it")
+        if a.host == "paul":
+            print("Paul's box's agents are held for its model steps: /tmp/paul.hold on mangonel, "
+                  "touched and removed around each of them")
         for name, script in steps:
             print(f"\n--- {name} ---   (ssh {a.host} {' '.join(remote_shell(a.host))})")
             print(script.rstrip("\n"))
