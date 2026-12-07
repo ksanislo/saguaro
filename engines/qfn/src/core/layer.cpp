@@ -3550,7 +3550,14 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
 void qsa_state_zero(const QsaState& st, const ModelGeometry& g, void* stream) {
     const QsaShapes s = qsa_shapes(g);
     cudaStream_t cs = (cudaStream_t) stream;
-    // an elastic state zeroes what is mapped (the rest is zeroed when it is mapped)
+    // An elastic state zeroes what is mapped (the rest is zeroed when it is mapped).  With the resident window
+    // on (SAGUARO_KV_RESIDENT_ELASTIC) the K/V pool arrays live in the window's VmmRange, not the slot pool,
+    // so live_slots below is the START (st.n_slots) and the K/V memsets cover [0, n_slots) only: the window's
+    // grown slots keep the previous conversation's K/V across session_zero.  That is safe - kv_stream_reset
+    // clears the slot metadata over the full live range (ctl[10]), the page table is reset whole (every block
+    // a miss, re-staged from the authoritative host copy) and the copy kernel overwrites a victim slot's data
+    // before any read - stale data is never read.  Zeroing the grown window here would memset it whole at
+    // every new conversation, the work the window exists to avoid.
     int64_t live_slots = st.kv_elastic >= 0 ? pool_slots_mapped(*g_pools[(size_t) st.kv_elastic]) : st.n_slots;
     int64_t pooled_rows = st.idx_pooled_rows;
     int64_t table_pages = st.n_pages;   // P124e: a follow pool's page table is written only where it is mapped
