@@ -3832,30 +3832,113 @@ def engine_args(cfg: dict) -> list[str]:
     args += repeatable_args(cfg, args)
     args += parallel_args(cfg, args)
     args += pool_cores_args(cfg, args)
-    return learned_profile_args(cfg, args)
+    args = learned_profile_args(cfg, args)
+    return repeatable_sanitize(cfg, args)
+
+def repeatable_env_on(value) -> bool:
+    """The engine's SAGUARO_REPEATABLE switch rule (strata/program/repeatable.hpp's repeatable_env): set and non-zero
+    - a leading integer as C's atoi reads it, anything else 0 (off).  serve reads the switch the same way the engine
+    does, so it knows the mode the engine will run and keeps the settings the engine refuses beside the mode out of
+    the args (repeatable_sanitize)."""
+    if value is None:
+        return False
+    m = re.match(r"\s*[+-]?\d+", str(value))
+    return m is not None and int(m.group()) != 0
+
+def repeatable_on(cfg: dict) -> bool:
+    """bl33's --repeatable TESTING mode is on - by the config's "repeatable": true, or by SAGUARO_REPEATABLE set and
+    non-zero in this process's environment (the engine reads the same switch off its own environment, which
+    child_env fills from os.environ plus the config's "env", so the config's value wins as it does for the engine).
+    Both are the documented ways to turn the mode on; serve honours each the same way."""
+    if cfg.get("repeatable") is True:
+        return True
+    env = cfg.get("env") or {}
+    value = env.get("SAGUARO_REPEATABLE")
+    if value is None:
+        value = os.environ.get("SAGUARO_REPEATABLE")
+    return repeatable_env_on(value)
 
 def repeatable_args(cfg: dict, args: list[str]) -> list[str]:
-    """bl33 (opt-in): "repeatable": true in the config - the engine's --repeatable TESTING mode: it pins the knobs a
-    greedy answer would otherwise depend on (static residency, no adaptive tier, no PCIe reads, a fixed prompt chunk,
-    no batch slots), so the same prompt gives the same tokens on every start.  Production is unchanged (off unless
-    asked).  "parallel" is not passed on (the mode runs one request at a time); a setting the engine itself refuses
-    (--adapt-every, --adapt-async, --expert-profile-save, --pcie-frac, --prefill auto, --prefill-pipe auto, --batch)
-    fails the start with the engine's own message naming it - never overridden here."""
-    if cfg.get("repeatable") is not True or "--repeatable" in args:
+    """bl33 (opt-in): the engine's --repeatable TESTING mode, on by the config's "repeatable": true OR
+    SAGUARO_REPEATABLE=1 in the environment (int-134b: the env switch is the engine's own, read the same way).  The
+    mode pins the knobs a greedy answer would otherwise depend on (static residency, no adaptive tier, no PCIe reads,
+    a fixed prompt chunk, no batch slots), so the same prompt gives the same tokens on every start.  Production is
+    unchanged (off unless asked).  "parallel" is not passed on (the mode runs one request at a time); the settings
+    the engine refuses beside the mode that a config carries anyway are kept out of the args repeatable_sanitize
+    builds - each said, never silently dropped."""
+    if "--repeatable" in args:
         return []
-    print('[saguaro] "repeatable": true - the engine runs the repeatable testing mode (the same prompt gives the '
-          "same tokens on every start)", flush=True)
+    if cfg.get("repeatable") is True:
+        print('[saguaro] "repeatable": true - the engine runs the repeatable testing mode (the same prompt gives the '
+              "same tokens on every start)", flush=True)
+    elif repeatable_on(cfg):
+        print("[saguaro] SAGUARO_REPEATABLE is set - the engine runs the repeatable testing mode (the same prompt "
+              "gives the same tokens on every start)", flush=True)
+    else:
+        return []
     return ["--repeatable"]
+
+REPEATABLE_PREFILL = "2048"   # the fixed --prefill a config's auto form becomes under the mode: the engine's own
+                              # fallback chunk (generate.cpp's "nothing to lend" 2048), fixed and small enough for any card
+def repeatable_sanitize(cfg: dict, args: list[str]) -> list[str]:
+    """int-134b: under the mode the engine refuses an explicitly conflicting setting (exit 2, naming it), and the
+    documented entry points must start on a config that carries those settings anyway - a setup run writes
+    --prefill auto, "parallel" writes --batch, a hand config may carry --adapt-every.  So serve keeps them out of the
+    args it hands the engine, saying each so (the mode never silently overrides): --batch / --slots above 0 and
+    --adapt-every are left out (the mode pins batch 0 and static residency, and the engine refuses --adapt-every
+    beside --repeatable even at 0), and an auto --prefill becomes a fixed --prefill 2048 (the auto chunk is sized
+    from the lendable VRAM and varies run to run; 2048 is the engine's own fixed fallback).  The engine still refuses
+    the settings this does not name (--adapt-async, --expert-profile-save, --pcie-frac, --prefill-pipe auto) by its
+    own message - bl33's design, left as it is."""
+    if not repeatable_on(cfg):
+        return args
+    out: list[str] = []
+    dropped: list[str] = []
+    i = 0
+    prefill_fixed = False
+    while i < len(args):
+        a = args[i]
+        if a in ("--batch", "--slots") and i + 1 < len(args) and _leading_int(args[i + 1]) > 0:
+            dropped.append(f"{a} {args[i + 1]}")
+            i += 2
+            continue
+        if a == "--adapt-every" and i + 1 < len(args):
+            dropped.append(f"{a} {args[i + 1]}")
+            i += 2
+            continue
+        if a == "--prefill" and i + 1 < len(args):
+            v = args[i + 1]
+            if v == "auto" or v.startswith("auto:"):
+                out += ["--prefill", REPEATABLE_PREFILL]
+                prefill_fixed = True
+                i += 2
+                continue
+        out.append(a)
+        i += 1
+    if dropped:
+        print("[saguaro] under the repeatable mode, left out of the engine args: " + ", ".join(dropped)
+              + " (the mode pins batch 0 and static residency; the engine refuses them beside --repeatable)",
+              flush=True)
+    if prefill_fixed:
+        print(f"[saguaro] under the repeatable mode, --prefill auto becomes --prefill {REPEATABLE_PREFILL} (the auto "
+              "chunk is sized from the lendable VRAM and varies run to run; the mode needs a fixed chunk)", flush=True)
+    return out
+
+def _leading_int(value: str) -> int:
+    """C's atoi: the leading integer of a string, 0 when there is none (the engine reads --batch / --slots this way)."""
+    m = re.match(r"\s*[+-]?\d+", str(value))
+    return int(m.group()) if m else 0
 
 PARALLEL_MAX = 8      # the engine's batch window holds at most 8 rows (kVerifyMaxT); --batch-mtp waves more through it
 def parallel_args(cfg: dict, args: list[str]) -> list[str]:
     """#465 (opt-in): "parallel": N in the config - up to N requests decode together in the engine's batch slots
     (--batch N); more wait their turn.  1 or absent: one request at a time, as before.  A value the engine cannot use
     is said and passed on: the engine warns and adjusts (recommend, never force)."""
-    if cfg.get("repeatable") is True:      # bl33: the repeatable mode runs one request at a time - "parallel" is not passed on
+    if repeatable_on(cfg):      # bl33: the repeatable mode runs one request at a time - "parallel" is not passed on
         n = cfg.get("parallel")
         if isinstance(n, int) and not isinstance(n, bool) and n > 1:
-            print(f'[saguaro] "parallel": {n} - ignored under "repeatable": true (the engine runs one request at a '
+            src = '"repeatable": true' if cfg.get("repeatable") is True else "SAGUARO_REPEATABLE"
+            print(f'[saguaro] "parallel": {n} - ignored under {src} (the engine runs one request at a '
                   "time, so the same prompt gives the same tokens on every start)", flush=True)
         return []
     if "--batch" in args or "--slots" in args:
