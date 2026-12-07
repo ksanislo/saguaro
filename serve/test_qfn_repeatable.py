@@ -121,6 +121,26 @@ class RepeatableEnvSwitch(unittest.TestCase):
             self.assertFalse(repeatable_on({}))
             self.assertTrue(repeatable_on({"env": {"SAGUARO_REPEATABLE": "1"}}))
 
+    def test_config_true_with_a_zero_env_switch_still_runs_the_mode(self):
+        # the engine reads the env only when the --repeatable flag is absent (generate.cpp), and the flag is what the
+        # config's "repeatable": true becomes - so config-true beats SAGUARO_REPEATABLE=0, in serve and in the engine
+        with mock.patch.dict(os.environ, {"SAGUARO_REPEATABLE": "0"}):
+            self.assertTrue(repeatable_on({"repeatable": True}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(repeatable_args({"repeatable": True}, []), ["--repeatable"])
+            self.assertIn('"repeatable": true', buf.getvalue())
+
+    def test_config_false_with_the_env_switch_on_still_runs_the_mode(self):
+        # the engine turns the mode on from its own environment anyway (child_env fills it from os.environ), so
+        # config-false + SAGUARO_REPEATABLE=1 runs the mode and serve passes the flag - both entry points agree
+        with mock.patch.dict(os.environ, {"SAGUARO_REPEATABLE": "1"}):
+            self.assertTrue(repeatable_on({"repeatable": False}))
+            buf = io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                self.assertEqual(repeatable_args({"repeatable": False}, []), ["--repeatable"])
+            self.assertIn("SAGUARO_REPEATABLE", buf.getvalue())
+
     def test_env_switch_adds_the_flag_and_says_so(self):
         with mock.patch.dict(os.environ, {"SAGUARO_REPEATABLE": "1"}):
             buf = io.StringIO()
