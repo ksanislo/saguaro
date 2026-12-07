@@ -12,7 +12,8 @@ agent-like workload the gate is about and then reads the engine's stall detector
   * one ~90K-token prompt read (BIG_TOKENS): a long conversation rejoining a busy batch (the CASE 12-07 shape, the
     plan's 197K case scaled to the rig's context);
   * one engine restart mid-run (RESTART_AT, a fraction of the turns): every agent comes back in a burst and each
-    re-admission blocks the batch in turn - the reload/restart stall the plan names.
+    re-admission blocks the batch in turn - the reload/restart stall the plan names.  An agent whose turn is in
+    flight (or due) when the engine stops retries the same turn until the engine is back, so the burst happens;
 
 The engine's stall detector (SAGUARO_STALL_WARN_MS, set below the gate so the 1.5-2 s gaps a PASS tolerates are seen
 too) names every all-slot gap as it happens; this run reads those lines off the engine log and hands them to
@@ -21,12 +22,13 @@ weighs the workload's own health (stall_gate.run_verdict): a run that did not ru
 completed turn, a failed restart - FAILs whatever the detector said, because a degenerate run proves nothing.
 
     SAGUARO_TEST_EXE=scratch/build-no-hard-stalls/qfn/saguaro-qfn \\
-      python tools/card_tests/stall_gate_run.py --out scratch/stall-gate-card
+      python tools/card_tests/stall_gate_run.py saguaro-<model>.json --out scratch/stall-gate-card
 
-What it needs: the model set up (a saguaro-<model>.json here), the cards free (the harness's claim), and the port
-free.  Everything it writes lands under --out; the install's config, log and sessions are only read.  The workload
-is deliberately simple and its timings configurable - the manager tunes it on the card (a conversation that answers
-in one token gives the pauses nothing to overlap); the verdict is the detector's, not this script's.
+What it needs: the model set up (name its saguaro-<model>.json, or the newest one in the repo root is used), the
+cards free (the harness's claim), and the port free.  Everything it writes lands under --out; the install's config,
+log and sessions are only read.  The workload is deliberately simple and its timings configurable - the manager
+tunes it on the card (a conversation that answers in one token gives the pauses nothing to overlap); the verdict is
+the detector's, weighed with the workload's own health, not this script's.
 """
 from __future__ import annotations
 
@@ -78,6 +80,37 @@ def ask_turn(port: int, slot_msgs: list, max_tokens: int, timeout: int) -> list:
     return slot_msgs + [{"role": "assistant", "content": text}]
 
 
+# the restart window: an agent whose turn fails while the engine is down for the mid-run restart retries the same
+# turn every _RESTART_RETRY_S seconds for up to _RESTART_RETRIES tries - long enough to cover the restart's stop
+# plus a model load (CardServer.wait_ready waits up to 1200 s)
+_RESTART_RETRIES = 240          # 240 * 5 s = 20 min
+_RESTART_RETRY_S = 5.0
+
+
+def ask_turn_across_restart(port: int, slot_msgs: list, max_tokens: int, timeout: int,
+                            stop: threading.Event) -> list:
+    """One agent turn, retried while the engine is down for the mid-run restart.
+
+    A turn that fails WITHOUT an HTTP answer (the engine stopped: connection refused / reset, a truncated body)
+    retries the same turn until the engine answers again or the budget runs out - that is the re-admission burst
+    the plan's item 3 is about (every agent comes back and each re-admission blocks the batch in turn).  Without
+    it the restart ends every agent thread and no agent ever returns (REVIEW-RESULT finding 6).  A turn the server
+    ANSWERED with an HTTP error (a 400: the prompt does not fit) is a real workload failure: said once, not retried
+    - the run's verdict fails on it (stall_gate.run_verdict).  A timeout is not retried either: the engine is up
+    and silent, which is the stall this gate is about, not the restart."""
+    for attempt in range(_RESTART_RETRIES + 1):
+        try:
+            return ask_turn(port, slot_msgs, max_tokens, timeout)
+        except RuntimeError:
+            raise                                   # the server answered (an HTTP error): a real failure
+        except TimeoutError:
+            raise                                   # the engine is up and silent: a stall, not the restart
+        except Exception:
+            if stop.is_set() or attempt == _RESTART_RETRIES:
+                raise
+            time.sleep(_RESTART_RETRY_S)
+
+
 def agent(slot: int, port: int, turns: int, pause_min: float, pause_max: float, big: list | None,
           timeout: int, stop: threading.Event, errors: list, done: list) -> None:
     """One agent's run: `turns` turns with a random 3-120 s pause between them.  `big` (when set for this slot) is
@@ -88,7 +121,7 @@ def agent(slot: int, port: int, turns: int, pause_min: float, pause_max: float, 
         for t in range(turns):
             if stop.is_set():
                 return
-            msgs = ask_turn(port, msgs, 64, timeout)
+            msgs = ask_turn_across_restart(port, msgs, 64, timeout, stop)
             done.append(1)
             if t + 1 < turns:
                 pause = random.uniform(pause_min, pause_max)
@@ -102,6 +135,9 @@ def agent(slot: int, port: int, turns: int, pause_min: float, pause_max: float, 
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="stall_gate_run.py", description=__doc__.splitlines()[0])
+    ap.add_argument("config", nargs="?", default=None,
+                    help="the run config JSON (the shape every other card tool takes; default: the newest "
+                         "saguaro-<model>.json in the repo root)")
     ap.add_argument("--out", default="scratch/stall-gate-card", help="where this run writes (logs, sessions)")
     ap.add_argument("--port", type=int, default=int(os.environ.get("PORT", "8094")))
     ap.add_argument("--slots", type=int, default=int(os.environ.get("SLOTS", "0")),
@@ -127,11 +163,19 @@ def main(argv: list[str] | None = None) -> int:
 
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
-    cfg_src = next((Path(p) for p in sorted(ROOT.glob("saguaro-*.json"),
-                                            key=lambda p: p.stat().st_mtime, reverse=True)), None)
-    if cfg_src is None:
-        print("no saguaro-<model>.json in the repo root: set the model up first", file=sys.stderr)
-        return 2
+    if a.config:
+        cfg_src = Path(a.config)
+        if not cfg_src.is_file():
+            print(f"stall gate: no such config: {cfg_src}", file=sys.stderr)
+            return 2
+    else:
+        # no config named: the newest saguaro-<model>.json in the repo root (naming one avoids a stale/newest
+        # mix-up running the wrong model silently - REVIEW-RESULT finding 6)
+        cfg_src = next((Path(p) for p in sorted(ROOT.glob("saguaro-*.json"),
+                                                key=lambda p: p.stat().st_mtime, reverse=True)), None)
+        if cfg_src is None:
+            print("no saguaro-<model>.json in the repo root: set the model up first", file=sys.stderr)
+            return 2
     cfg = json.loads(cfg_src.read_text(encoding="utf-8"))
 
     slots = a.slots
@@ -150,7 +194,11 @@ def main(argv: list[str] | None = None) -> int:
     test = CR.test_config(cfg, out, a.port, exe=exe)
     targs = test.setdefault("args", [])
     if "--batch" in targs:
-        targs[targs.index("--batch") + 1] = str(slots)
+        i = targs.index("--batch") + 1
+        if i < len(targs):                # cardrun's --session-dir lesson: a bare --batch at the end gets its
+            targs[i] = str(slots)         # value here; it must not IndexError
+        else:
+            targs.append(str(slots))
     else:
         targs += ["--batch", str(slots)]
     env = test.setdefault("env", {})
@@ -162,9 +210,11 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     done: list = []                      # one entry per completed turn: the verdict needs the workload to have run
     stop = threading.Event()
-    # the exe it started is printed (cardrun's lesson: a PASS must never read as the install's engine passing)
-    print(f"stall gate: starting the test copy on :{a.port} (exe {test.get('exe') or '(the config carries none)'}, "
-          f"{slots} slots, detector bar {warn_ms} ms, gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
+    # the config and the exe it started are printed (cardrun's lesson: a PASS must never read as the install's
+    # engine passing, nor as a model nobody named)
+    print(f"stall gate: config {cfg_src}; starting the test copy on :{a.port} "
+          f"(exe {test.get('exe') or '(the config carries none)'}, {slots} slots, detector bar {warn_ms} ms, "
+          f"gate {a.gate_ms:.0f} ms); engine log {srv.engine_log}")
     try:
         srv.start()
         srv.wait_ready()
@@ -197,6 +247,7 @@ def main(argv: list[str] | None = None) -> int:
                     srv.restart()
                 except Exception as e:
                     errors.append(f"restart: {e}")
+                    stop.set()          # the engine is not coming back: let the agents out of their retries
         for t in ths:
             t.join(timeout=a.timeout)
             stop.set()
