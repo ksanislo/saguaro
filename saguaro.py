@@ -3779,17 +3779,19 @@ def vision_stamp_current(vmeta: dict, src: str, meta: dict, pc: dict, qfn: bool 
         and (not qfn or vmeta.get("backend") == pc.get("backend"))
 
 
-def refresh_vision(cfg: dict) -> bool:
+def refresh_vision(cfg: dict, moved_aside: bool = False) -> bool:
     """--update: the config's picture reader whose source changed (vision-glm in build-vision, vision-qfn in
     build-vision-qfn): compiled again when it is installed and stale.  A config without pictures, or a reader that
     was never built here, is left alone - the setup builds those.  False when the reader's source changed and its
     build did not compile: do_update then fails the run, as it does for the engine's build (docs/SETUP.md promises a
-    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled."""
+    failed build exits non-zero); True otherwise - nothing to do, already current, or compiled.  moved_aside: the
+    reader's file was moved aside by do_update because a process ran it (Windows' file-in-use rule) - it is missing
+    from its place, but it IS installed, so the check and the rebuild still run."""
     vis = cfg.get("vision")
     if not isinstance(vis, dict) or not vis.get("exe"):
         return True
     vexe = Path(str(vis["exe"]))
-    if not vexe.exists():
+    if not vexe.exists() and not moved_aside:
         return True
     meta = read_json(STAMP)
     if not meta:
@@ -3860,6 +3862,60 @@ def checkout_ref(ref: str | None) -> str:
     return ref
 
 
+def file_in_use(p: Path) -> bool:
+    """True when a process holds the file against replacing it.  Linux never says so: a running program's file
+    is replaced fine there (the running process keeps its own inode).  Windows does: a running .exe - or one
+    another process holds - cannot be replaced in place, though it CAN still be renamed, which is the update's
+    rule for it (aside_if_in_use).  The probe is a write-open: Windows refuses one on a file a process runs or
+    holds, every system accepts one on a free file."""
+    if not WIN or not p.is_file():
+        return False
+    try:
+        with open(p, "ab"):
+            return False
+    except OSError:
+        return True
+
+
+def aside_if_in_use(p: Path) -> tuple[Path, Path | None, str | None]:
+    """The file a build must replace, and where the one from before lives: `p` itself on Linux (and on Windows
+    when nothing holds it), or `p` moved aside to `<p>.update-running` when a process runs it - a running .exe
+    can be renamed while it runs but not replaced, so the build writes the new file at p's place and the running
+    process keeps its file until the supervisor restarts it.  A leftover aside from an interrupted --update goes
+    first when nothing holds it.  Returns (the file from before, the aside it was moved to - None when it stays
+    at p - or why even the rename was refused: another process holds p, and the server running it has to stop)."""
+    leftover = p.with_name(p.name + ".update-running")
+    if WIN and leftover.exists() and not file_in_use(leftover):
+        try:
+            leftover.unlink()                  # (the previous --update's file from before: nothing holds it)
+        except OSError:
+            pass                               # (lost a race to whatever holds it: the rename says so if it matters)
+    if not WIN or not file_in_use(p):
+        return p, None, None
+    try:
+        os.replace(p, leftover)
+    except OSError as e:
+        return p, None, e.strerror or str(e)
+    return leftover, leftover, None
+
+
+def clear_aside(aside: Path | None, name: str) -> None:
+    """The file from before, moved aside because a process ran it (Windows' file-in-use rule): removed when
+    nothing holds it any more.  When a process still runs it, it is said and left - it goes when that process
+    exits, or with the next --update, which clears a leftover aside then (aside_if_in_use).  Linux never has
+    one (file_in_use is False for every file there), so this is a no-op."""
+    if aside is None:
+        return
+    if not file_in_use(aside):
+        try:
+            aside.unlink()
+            return
+        except OSError:
+            pass                               # (lost a race to whatever holds it: said below either way)
+    warn(f"{name}: the file from before ({aside.name}) is still in use - it goes when the process holding it "
+         "exits, or with the next --update")
+
+
 def do_update(a) -> int:
     """./saguaro.sh --update [--ref TAG|BRANCH|COMMIT] [--config ...] [--configs-dir DIR] - the stock update path
     for an install a supervisor starts (llama-swap, systemd): move this checkout to the ref (default: the latest
@@ -3867,7 +3923,9 @@ def do_update(a) -> int:
     - in this install's own build dirs, and never starting a server (the supervisor restarts it).  A build that
     fails leaves the engine from before in place - its copy is kept beside it and restored, and the build stamp goes
     back with it, so an install is never left with a stamp that says the new source is built over an engine that is
-    not - and the exit code says so."""
+    not - and the exit code says so.  On Windows a running engine .exe cannot be replaced (though it can be
+    renamed): the one from before is moved aside and the new engine is built at the config's path, so an update
+    never has to stop the server it updates under (H)."""
     running = _git(ROOT, "rev-parse", "HEAD").stdout.strip()
     ref = checkout_ref(a.ref)
     now = _git(ROOT, "rev-parse", "--short", "HEAD").stdout.strip() or "?"
@@ -3930,27 +3988,49 @@ def do_update(a) -> int:
                                                                         #  found no stamp there and silently
                                                                         #  did nothing on every non-CUDA host)
         exe = Path(str(cfg.get("exe") or "")).resolve()               # (the file refresh_engine rebuilds, whatever
+        # (H: the file-in-use rule - on Windows a running engine .exe cannot be replaced, though it can be
+        #  renamed: the one from before moves aside, the build writes the new engine at the config's path, and
+        #  the running one keeps its file until the supervisor restarts it.  Linux replaces a running file's
+        #  bytes fine: aside_if_in_use returns the file itself there and nothing ever moves)
+        old, aside, why = aside_if_in_use(exe)
+        if why:
+            warn(f"{p.name}: its engine ({exe}) is in use and could not be moved aside ({why}): stop the server "
+                 f"that runs it, then run {ME} --update again")
+            failed.append(p)
+            continue
         stamp_before = STAMP.read_bytes() if STAMP.exists() else None      #  the config's exe says: a relative or
-        exe_before = exe.read_bytes() if exe.is_file() else None             #  symlinked path must back the same
+        exe_before = old.read_bytes() if old.is_file() else None             #  symlinked path must back the same
         backup = None                                                      #  file the build swaps)
         if exe_before is not None:                            # the engine from before, kept beside it: a failed
-            backup = exe.with_name(exe.name + ".update-prev")    # build must leave it in place (#805's rule); a
+            backup = old.with_name(old.name + ".update-prev")    # build must leave it in place (#805's rule); a
             backup.unlink(missing_ok=True)                        # leftover of an interrupted --update goes first
-            shutil.copy2(exe, backup)
+            shutil.copy2(old, backup)
         vis = cfg.get("vision")
         vexe = Path(str(vis["exe"])).resolve() if isinstance(vis, dict) and vis.get("exe") else None
+        vold, vaside = vexe, None
         vbackup = None
         if vexe is not None and vexe.is_file():                # (the reader from before, kept as the engine's: a
-            vbackup = vexe.with_name(vexe.name + ".update-prev")   #  failed build must leave it in place too; a
+            vold, vaside, why = aside_if_in_use(vexe)          #  failed build must leave it in place too; the
+            if why:                                            #  resident encoder is a running .exe on Windows as
+                warn(f"{p.name}: its picture reader ({vexe}) is in use and could not be moved aside ({why}): stop "
+                     f"the server that runs it, then run {ME} --update again")
+                if backup is not None:                         #  well: this config is not updated, and the engine's
+                    backup.unlink(missing_ok=True)             #  move - if one happened - is undone, so the config
+                if aside is not None:                          #  is left exactly as the update found it
+                    os.replace(aside, exe)
+                failed.append(p)
+                continue
+            vbackup = vold.with_name(vold.name + ".update-prev")   # (the reader from before, kept beside it)
             vbackup.unlink(missing_ok=True)                    #  leftover of an interrupted --update goes first
-            shutil.copy2(vexe, vbackup)                        #  (L2: as the engine's copy above does)
+            shutil.copy2(vold, vbackup)                        #  (L2: as the engine's copy above does)
         say(f"{p.name}: checking the engine ...")
         phase, broken, unchecked = "engine", False, None
         try:
             unchecked = refresh_engine(cfg)
             phase = "vision"                                  # (the engine is current now - built or was already,
-            if not refresh_vision(cfg):                       #  and the stamp says so: a reader whose build fails
-                broken = True                                 #  leaves both as the one consistent state they are)
+            if not refresh_vision(cfg, moved_aside=vaside is not None):   #  and the stamp says so: a reader whose
+                broken = True                                 #  build fails leaves both as the one consistent state
+                                                              #  they are)
         except SystemExit:                                    # (a fail() in the build: its reason is above)
             broken = True
         except Exception as e:                                # (a bug is not a build failure: name it, else the
@@ -3960,30 +4040,58 @@ def do_update(a) -> int:
             if phase == "engine":
                 if backup is not None:
                     if exe_before is not None:
-                        os.replace(backup, exe)
+                        if aside is not None and not exe.exists():
+                            os.replace(aside, exe)            # (the engine from before IS the file moved aside
+                            aside = None                       #  because a process ran it: the rename a running
+                            backup.unlink(missing_ok=True)    #  .exe allows puts it back, and the copy it was
+                            backup = None                      #  kept as then goes)
+                        else:
+                            os.replace(backup, exe)
+                            backup = None
                         warn(f"{p.name}: the engine from before is back in place ({exe})")
                     else:
                         backup.unlink(missing_ok=True)
-                    backup = None
+                        backup = None
                 if stamp_before is not None:                  # (H2: the stamp goes back with the engine - a new
                     STAMP.write_bytes(stamp_before)           #  stamp over the old engine, or the old over a new,
                 elif STAMP.exists():                          #  would call this install up to date forever, and
                     STAMP.unlink()                            #  both staleness checks compare only the stamp)
-                if vbackup is not None:                       # (the reader was never reached: its copy goes)
+                if vaside is not None and not vexe.exists():  # (the reader from before, moved aside because a
+                    os.replace(vaside, vexe)                  #  process ran it: the update never reached it, so
+                    vaside = None                             #  its file goes back and its copy goes)
+                if vbackup is not None:
                     vbackup.unlink(missing_ok=True)
             else:
                 if backup is not None:                        # (the engine was built and stays; only the reader
                     backup.unlink(missing_ok=True)            #  goes back to the one from before)
                 if vbackup is not None:
-                    os.replace(vbackup, vexe)
+                    if vaside is not None and not vexe.exists():
+                        os.replace(vaside, vexe)              # (the reader from before, moved aside because a
+                        vaside = None                         #  process ran it: back by the rename a running
+                        vbackup.unlink(missing_ok=True)       #  .exe allows; the copy it was kept as goes)
+                    else:
+                        os.replace(vbackup, vexe)
                     warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
                     vbackup = None
+            clear_aside(aside, p.name)                        # (the files from before, moved aside because a
+            clear_aside(vaside, p.name)                       #  process ran them: gone when nothing holds them)
             failed.append(p)
             continue
+        # (nothing was built at a moved-aside file's place - the engine or the reader was already up to date:
+        #  the one from before, which a process ran, goes back to its own place by the rename a running
+        #  .exe allows; the failed build's rollback above restores them the same way, never over a running one)
+        if aside is not None and not exe.exists():
+            os.replace(aside, exe)
+            aside = None
+        if vaside is not None and not vexe.exists():
+            os.replace(vaside, vexe)
+            vaside = None
         if backup is not None:
             backup.unlink(missing_ok=True)
         if vbackup is not None:
             vbackup.unlink(missing_ok=True)
+        clear_aside(aside, p.name)
+        clear_aside(vaside, p.name)
         rebuilt = (STAMP.read_bytes() if STAMP.exists() else None) != stamp_before or \
             (exe.is_file() and exe.read_bytes() != exe_before)
         if unchecked and not rebuilt:
