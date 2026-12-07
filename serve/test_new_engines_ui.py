@@ -819,6 +819,15 @@ console.log(JSON.stringify({
         self.assertEqual(got["one"], "Set up for 1 GPU (a layout not measured yet)")
         self.assertEqual(got["plain"], "")
 
+    def test_the_card_names_the_engine_backend(self):
+        """A model card's about line names its engine's backend (backendLabel): CUDA, HIP on AMD, Metal on a Mac -
+        a config naming no backend reads as CUDA, as serve/models.py's listing sends it."""
+        got = self.node("""
+const mp = await import(web + "/models.js");
+console.log(JSON.stringify({cuda: mp.backendLabel("cuda"), hip: mp.backendLabel("hip"),
+                            metal: mp.backendLabel("metal"), none: mp.backendLabel(undefined)}));""")
+        self.assertEqual(got, {"cuda": "CUDA", "hip": "HIP", "metal": "Metal", "none": "CUDA"})
+
     def test_the_qfn_settings_card_renders(self):
         """fieldsOf dispatches family "qfn" to qfnFields (models.js) - the card reads its KV list (QFN_KV) and
         must not throw on a missing declaration (T8a review finding 1: node --check never runs the code)."""

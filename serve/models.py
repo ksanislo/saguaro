@@ -225,11 +225,19 @@ def pack_of(cfg: dict) -> Path | None:
 
 
 def model_file_of(cfg: dict) -> Path | None:
-    """Inkling 2's GGUF (saguaro-ik2 reads it in place: --model, no pack) or Ling-3.2-air's (--gguf, the file or the
-    first shard of its set; -m is the engine's own short form of --model)."""
+    """Inkling 2's GGUF (saguaro-ik2 reads it in place: --model, no pack), Ling-3.2-air's (--gguf, the file or the
+    first shard of its set; -m is the engine's own short form of --model) or, on a Mac, GLM-5.3-Flash's (maya-metal
+    reads the GGUF files in place: --gguf, no pack)."""
     args = cfg.get("args") or []
-    p = flag(args, "--model") if family(cfg) == "ik2" else \
-        (flag(args, "--gguf") or flag(args, "-m")) if family(cfg) == "ling" else None
+    fam = family(cfg)
+    if fam == "ik2":
+        p = flag(args, "--model")
+    elif fam == "ling":
+        p = flag(args, "--gguf") or flag(args, "-m")
+    elif fam == "glm" and cfg.get("backend") == "metal":
+        p = flag(args, "--gguf")
+    else:
+        p = None
     return Path(p) if p else None
 
 
@@ -1093,6 +1101,13 @@ def missing(cfg: dict) -> str | None:
             return f"its model file is not on this PC ({gguf})"
         if not tok or not (Path(tok) / "vocab.json").is_file():
             return f"its tokenizer folder is not on this PC ({tok})"
+        return None
+    if family(cfg) == "glm" and cfg.get("backend") == "metal":
+        gguf = model_file_of(cfg)
+        if not cfg.get("exe") or gguf is None:
+            return "its engine or model file is not set"
+        if not gguf.is_file():
+            return f"its model file is not on this PC ({gguf})"
         return None
     pack = pack_of(cfg)
     if not cfg.get("exe") or pack is None:
