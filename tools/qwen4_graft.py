@@ -274,8 +274,8 @@ def graft_file(path: Path, repo_path: str, old_sha: str, new_sha: str, fetch=htt
         head = f.read(CHUNK)
     try:
         header_end, lo, hi = mtp_range(head, size)
-    except ValueError as e:
-        raise GraftRefused(f"{path.name}: {e}") from e
+    except (ValueError, struct.error) as e:      # (a short or hand-made file: the table will not walk)
+        raise GraftRefused(f"{path.name}: not the GGUF this graft expects ({e})") from e
     hi = hi if hi is not None else size
     if not (0 <= lo < hi <= size):
         raise GraftRefused(f"{path.name}: the blk.40 range [{lo}, {hi}) is not inside the file - it is not the "
