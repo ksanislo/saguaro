@@ -183,7 +183,7 @@ def main() -> int:
     ap.add_argument("--experts", default="IQ4_XS", help="(--requant) the routed experts' type, or keep")
     ap.add_argument("--dense", default="Q8_0", help="(--requant) the dense matrices' type, or keep")
     ap.add_argument("--lib", default=default_lib(),
-                    help="(--requant) libggml-base")
+                    help="(--requant) ggml-base: libggml-base.so, or ggml-base.dll on Windows")
     ap.add_argument("--jobs", type=int, default=8)
     ap.add_argument("--out", help="(--requant) the folder to write to (default: --dir)")
     a = ap.parse_args()
