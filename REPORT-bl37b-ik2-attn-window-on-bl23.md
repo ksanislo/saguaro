@@ -50,10 +50,14 @@ one-pass rows kernel beside - never in place of - bl23's block kernel. `k::pasca
 (`k::pascal::block_on() && k::pascal::attn_on()`) and after the shared `prep_qkv_r_f16_block`, the window takes bl37's
 pass when `T <= 4` and `attn_rows_on()` and `k::pascal::attn_split_rows_f16(...)` takes the case - then one
 `k::attn_combine_rows` over the rows joins the partials and the rows' `gate_mul_f16` runs as before. bl23's
-`attn_split_f16_block` runs unchanged wherever the rows kernel declines: `T` above 4 (the rows kernel's bound; the
-window runs to 8), `H != 3 x Hkv`, `d_rel` above 32, the alignments, the scratch too small, or the switch off (the
-default). Same inputs (`q_p / q_ld`, `r_p / r_ld`, `Ly.kc / Ly.vc`, `ring`, `W.pos`, `W.lg`, `W.sink`), same output
-(`W.o [T][H][128]`), so the A/B's two arms differ in the attention's arithmetic alone.
+`attn_split_f16_block` is never replaced, and with the switch off (the default) or the rows kernel declining `T` above 4
+(the rows kernel's bound; the window runs to 8) it is the path taken exactly as before. Two precisions (REVIEW-RESULT
+finding 3): in the `H != 3 x Hkv` / `d_rel` above 32 / alignment cases the block kernel carries the same refusals
+(`src/ik2/ik2_pascal.cu:1025-1026`), so there it is *called* as ever but then declines and the per-token loop runs
+(unchanged behaviour either way); and a too-small scratch (`T * c.H * P * 130 <= W.lg_cap`, `src/ik2/ik2_main.cu:7895`)
+skips the whole Pascal gate - both kernels - before either is reached. Same inputs (`q_p / q_ld`, `r_p / r_ld`,
+`Ly.kc / Ly.vc`, `ring`, `W.pos`, `W.lg`, `W.sink`), same output (`W.o [T][H][128]`), so the A/B's two arms differ in
+the attention's arithmetic alone.
 
 **Why one pass can win.** bl23's block kernel gives each block one token's KV head's G query heads; a window of `T` rows
 therefore reads the same keys `T` times (a grid-z a row). bl37's rows kernel makes a block a KV head and a split of the
