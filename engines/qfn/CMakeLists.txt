@@ -214,6 +214,12 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)
   add_test(NAME kv_host_growth_test COMMAND kv_host_growth_test)
+  # docs/design/kv-vram-elastic.md: the elastic resident window's grow/shrink bookkeeping - start/step/floor/
+  # ceiling, the whole-step grow target, the chunk counts, the over-carve, the giveway band's asks, the tail
+  # shrink target and the coldness order (header-only, CPU; the slot_sizing_test / kv_host_growth_test pattern)
+  add_executable(kv_resident_elastic_test src/core/kv_resident_elastic_test.cpp)
+  target_include_directories(kv_resident_elastic_test PRIVATE include)
+  add_test(NAME kv_resident_elastic_test COMMAND kv_resident_elastic_test)
   # P124e (round 6): the device-state grow's order (give way before the map) and its failure line (header-only, CPU)
   add_executable(vmm_grow_test src/core/vmm_grow_test.cpp)
   target_include_directories(vmm_grow_test PRIVATE include)
