@@ -5409,9 +5409,13 @@ int main(int argc, char** argv) {
     // SAGUARO_GEMM_AUTOTUNE: the autotune table's home is the same - beside the expert profile (gemm.cu loads
     // it at the prefill's init, fingerprint-gated, and a first start measures this card's GEMM winners into it)
     if (const char* autotune = std::getenv("SAGUARO_GEMM_AUTOTUNE"); autotune != nullptr && autotune[0] == '1') {
+#ifdef SAGUARO_GPU_METAL   // (the GEMM autotune is the CUDA / HIP prefill's: off on a Mac)
+        std::fprintf(stderr, "NOTE saguaro: SAGUARO_GEMM_AUTOTUNE is CUDA / HIP only - off on Metal\n");
+#else
         const std::string& prof = !o.expert_profile_save.empty() ? o.expert_profile_save : o.expert_profile;
         strata::prefill::gemm_autotune_set_table_path(
             strata::prefill::gemm_autotune::beside_profile(prof, "gemm-autotune.txt"));
+#endif
     }
     const int64_t split_pf_mib =
         (o.prefill_chunk > 0 && !pf_borrow) ? 160 + (o.prefill_chunk * 680) / 1024 + split_ring_mib : 0;

@@ -169,6 +169,15 @@ class ServedSmokeStep(unittest.TestCase):
     def test_the_port_knob(self):
         self.assertIn("--port 8123", steps(port=8123)["served-smoke"])
 
+    def test_a_failed_load_ends_the_wait_with_the_engine_reason(self):
+        sys.path.insert(0, str(ROOT / "tools" / "qwen4"))
+        import served_smoke as SS   # noqa: E402
+        self.assertEqual(SS.load_failure("[saguaro] still starting (119 s) - please wait ..."), "")
+        why = SS.load_failure("x CUDA1 prompt path: prefill: device buffers for a chunk of 512 tokens do not fit (3 of 15944 MiB)\n"
+                              "[saguaro] the model failed to load: the engine exited before it was ready\n")
+        self.assertIn("do not fit", why)
+        self.assertIn("failed to load", why)
+
 class MonitorStep(unittest.TestCase):
     def test_the_cli_and_the_config_resolution(self):
         s = steps()["monitor"]

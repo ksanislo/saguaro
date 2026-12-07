@@ -13,6 +13,7 @@
 #include "strata/kernels/s_gemv.hpp"
 
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 
 namespace strata::kernels {
@@ -20,6 +21,11 @@ namespace strata::kernels {
 inline bool gdn_conv_fuse() {
     static const bool on = [] {
         const char* e = std::getenv("SAGUARO_GDN_CONV_FUSE");
+#ifdef SAGUARO_GPU_METAL   // (the fused kernel is CUDA / HIP only: off on a Mac)
+        if (e != nullptr && e[0] == '1')
+            std::fprintf(stderr, "NOTE saguaro: SAGUARO_GDN_CONV_FUSE is CUDA / HIP only - off on Metal\n");
+        return false;
+#endif
         return e != nullptr && e[0] == '1';
     }();
     return on;

@@ -188,6 +188,10 @@ inline int g_router_splitk() {
     static const int v = [] {
         const char* e = std::getenv("SAGUARO_ROUTER_SPLITK");
         const int n = e != nullptr ? std::atoi(e) : 0;
+#ifdef SAGUARO_GPU_METAL   // (the split-K kernels are CUDA / HIP only: off on a Mac)
+        if (n != 0) std::fprintf(stderr, "NOTE saguaro: SAGUARO_ROUTER_SPLITK is CUDA / HIP only - off on Metal\n");
+        return 0;
+#endif
         return n == 2 || n == 4 ? n : 0;
     }();
     return v;
@@ -196,6 +200,10 @@ inline int g_gdnab_splitk() {
     static const int v = [] {
         const char* e = std::getenv("SAGUARO_GDNAB_SPLITK");
         const int n = e != nullptr ? std::atoi(e) : 0;
+#ifdef SAGUARO_GPU_METAL   // (the split-K kernels are CUDA / HIP only: off on a Mac)
+        if (n != 0) std::fprintf(stderr, "NOTE saguaro: SAGUARO_GDNAB_SPLITK is CUDA / HIP only - off on Metal\n");
+        return 0;
+#endif
         return n == 2 || n == 4 ? n : 0;
     }();
     return v;
