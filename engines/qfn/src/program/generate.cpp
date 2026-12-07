@@ -15262,14 +15262,19 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return true;
         };
-        // card k's cache gives its budget at least `need` chunks (fewer when it is at its floor); the card is quiet
-        auto give = [&](size_t k, int64_t need) -> int64_t {
+        // card k's cache gives its budget at least `need` chunks (fewer when it is at its floor); the card is quiet.
+        // PLAN-slot-takeover-stall (a): the body is split from the apply so several cards' bodies can run at once
+        // (give_parallel, one thread per card, after ONE apply_pending on the serve thread): `deferred` collects the
+        // evicted experts' prefetches instead of issuing them (the expert source recycles the buffers it hands out,
+        // one thread at a time - the serve thread issues them after the join); null: issued here, as every serial
+        // give did.  What the bodies share is per card only: their own cache, VMM range, residency rows and budget;
+        // the pending-swap apply and the prefetches are the two shared pieces, and both stay on the serve thread.
+        auto give_body = [&](size_t k, int64_t need, std::vector<int32_t>* deferred) -> int64_t {
             Give& v = gv[k];
             strata::core::ExpertCache& xc = *v.cache;
             strata::core::VmmRange& r = *xc.vmm_range();
             const uint64_t G = r.granularity();
             const strata::core::OnDevice on(v.dev);
-            apply_pending(true);   // a swap still copying could write a slot given up here
             if (strata::core::device_sync() != cudaSuccess) return 0;
             std::vector<strata::core::GiveLoan> s_loans;   // (SAGUARO_DEBUG_SLOT_GUARD)
             std::vector<strata::core::GiveRegion> s_regions;
@@ -15363,7 +15368,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         strata::core::qsa_slot_budget_give(v.dev, h);
                         ++given;
                     }
-            for (const int32_t i : out) srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+            if (deferred != nullptr)
+                deferred->insert(deferred->end(), out.begin(), out.end());
+            else
+                for (const int32_t i : out) srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
             ++v.gives;
             v.moved += moved;
             std::fprintf(stderr, "saguaro batch: elastic slots: CUDA%d's expert cache gives %lld MiB to the slots or the "
@@ -15372,6 +15380,52 @@ vs.d_skip_usage = gs.d_skip_usage;
                          v.dev, (long long) (given * (int64_t) G >> 20), (long long) gave, (long long) moved,
                          (long long) (v.lo + (xc.slots() - v.top)), (long long) xc.slots());
             return given;
+        };
+        // card k's cache gives its budget at least `need` chunks (fewer when it is at its floor); the card is quiet
+        auto give = [&](size_t k, int64_t need) -> int64_t {
+            apply_pending(true);   // a swap still copying could write a slot given up here
+            return give_body(k, need, nullptr);
+        };
+        // PLAN-slot-takeover-stall (a): the cards' elastic gives in parallel (SAGUARO_SLOT_TAKEOVER), one thread
+        // per card - the 12-07 11:40 log ran them card by card on the serve thread (0.3-0.6 s each, ~1.5-2 s for
+        // four).  Called from the admission's fit for the slot it is fitting: each card that is short of budget
+        // chunks for its target gives its own cache's room, the cards' own state only (their cache, VMM range,
+        // residency rows, budget); the two shared pieces stay on this thread - one apply_pending before the
+        // threads (a swap still copying could write a slot given up here) and the evicted experts' prefetches
+        // after the join.  An over-give self-corrects (the settle takes the surplus back); an under-give costs
+        // nothing: the serial slot_fit that follows gives what is still short, as today.  The debug guard's
+        // crossing check is per handout and this runs beside no window: it keeps the serial path.
+        auto give_parallel = [&](int b, int64_t need_cells) {
+            if (!give_on || gv.size() < 2 || strata::core::slot_give_guard_on()) return;
+            const int64_t target = strata::core::slot_grow_target(need_cells, eslot_step, o.max_context);
+            std::vector<std::pair<size_t, int64_t>> needs;
+            for (size_t k = 0; k < gv.size() && k < bslot_ss.size(); ++k) {
+                strata::core::SessionState& u = *bslot_ss[k][(size_t) b];
+                if (u.slot_cells < 0) continue;   // host copies only: no VRAM budget to give
+                const int64_t hc = strata::core::session_host_backed_cells(u);
+                if (need_cells <= u.slot_cells && (hc < 0 || need_cells <= hc)) continue;   // already backed
+                int64_t fr = 0;
+                strata::core::qsa_slot_budget_chunks(eslot_dev(k), &fr, nullptr);
+                const int64_t need = strata::core::session_slot_need(u, target) - fr;
+                if (need > 0 && gv[k].lo > give_floor) needs.push_back({k, need});
+            }
+            if (needs.size() < 2) return;   // none, or one card: the serial slot_fit gives it
+            apply_pending(true);
+            std::vector<std::vector<int32_t>> deferred(needs.size());
+            std::vector<int64_t> given(needs.size(), 0);
+            std::vector<std::thread> th;
+            th.reserve(needs.size());
+            for (size_t t = 0; t < needs.size(); ++t)
+                th.emplace_back([&, t] { given[t] = give_body(needs[t].first, needs[t].second, &deferred[t]); });
+            for (auto& x : th) x.join();
+            int64_t total = 0;
+            for (size_t t = 0; t < needs.size(); ++t) {
+                total += given[t];
+                for (const int32_t i : deferred[t])
+                    srcp->prefetch((int64_t) i / g.n_expert, (int64_t) i % g.n_expert);
+            }
+            std::fprintf(stderr, "saguaro batch: SAGUARO_SLOT_TAKEOVER: slot %d's %zu cards' expert caches gave "
+                                 "%lld chunks in parallel\n", b, needs.size(), (long long) total);
         };
         // card k's cache takes up to `n` free budget chunks back and refills the slots they complete with its layers'
         // hottest experts the card does not hold; the card is quiet and nothing of its cache is lent
@@ -15967,6 +16021,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                 const strata::core::OnDevice on_k(eslot_dev(k));
                 if (strata::core::device_sync() != cudaSuccess) { e = "elastic slots: device sync failed"; return false; }
             }
+            // PLAN-slot-takeover-stall (a): the cards' gives in parallel before the serial fit (SAGUARO_SLOT_TAKEOVER):
+            // the fit that follows then finds the budget fed and gives nothing (or only what a card still lacks).
+            if (slot_takeover_on) give_parallel(b, upto + 1);
             bool ok = slot_fit(b, upto + 1, true, all_quiet) == 0;
             for (int pass = 0; !ok && pass < 2; ++pass)
                 for (int j = 0; !ok && j < (int) bs.size(); ++j) {
