@@ -129,7 +129,8 @@ def agent(slot: int, port: int, turns: int, pause_min: float, pause_max: float, 
                 deadline = time.monotonic() + pause
                 while time.monotonic() < deadline and not stop.is_set():
                     time.sleep(min(0.5, deadline - time.monotonic()))
-    except Exception as e:  # a turn that fails is recorded, not fatal: the gate reads the engine's log, not this
+    except Exception as e:  # a turn that fails is recorded here and FAILs the run's verdict
+        # (stall_gate.run_verdict: a run that did not run clean proves nothing); this thread ends cleanly
         errors.append(f"agent {slot}: {e}")
 
 
