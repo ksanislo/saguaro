@@ -2,6 +2,8 @@
 
 Done 12-07. Base: saguaro/dev (ec20e9978). Branch: saguaro/q1-ui-drafts-kept2. No GPU was run; every test below is
 CPU-only (mock/fake engines, node). Engine C++ is untouched — the engine's STAT behaviour is exactly as it was.
+(That last claim covered only the three steps this run carried out: the plan's ADDED section needed an engine
+change, which this run did not make and did not flag here — see the addendum at the end.)
 
 ## What changed
 
@@ -101,3 +103,28 @@ zero-draft seconds instead of flashing to "-"); that is the only check that need
 4. The 1024–1150px-with-sidebar-open KPI strip (all labels ellipsised) predates this task and was left alone; if
    Ken wants that range fixed, it is a layout change for the whole strip (e.g. the 1-column breakpoint raised, or
    the sidebar auto-closing earlier), not this tile.
+
+## Addendum (12-07, after the review) — the plan's ADDED section
+
+The review (REVIEW-RESULT.md, verdict FIX-FIRST) found that the plan's ADDED section (PLAN-ui-drafts-kept2.md:8-9,
+Ken 12-07 — batch slots must report their drafts per answer) was not implemented by the run above and was not
+acknowledged anywhere in this report. The gap is now closed; FIX-REPORT.md maps every finding to what was changed
+(or why not). In short:
+
+- The per-answer completion line for batch slots now exists (commit f52720432): a `bdone_say` line (generate.cpp,
+  beside every BDONE) carrying the answer's generated tokens, decode ms, tok/s and "drafts accepted A of O" from
+  the slot's own counters. The BDONE line itself is unchanged (the server reads it) and no token behaviour changed.
+- The review's finding 1 (piped MTP group drafts never reach the slot's counters) does not reproduce: the piped
+  group's verdict path (`pm_verdict`, generate.cpp:16952-16953 now) already adds every window's drafts to the
+  slot's counters beside the STAT totals. The review's line references (25369-25370 / 25868 then) are the SOLO
+  loop's STAT feeds, guarded by `if (o.batch == 0)` — they never run in a batch, and a solo request has no slot;
+  its figures ride on its DONE line. Evidence in FIX-REPORT.md.
+- The moved-turn serve line (generate.cpp:26517 now) keeps its wording — the driver's ENGINE_REQUEST regex
+  (serve/qfn_engine.py:420) and a test fixture pin it — but the answer's real "drafts accepted A of O" is now on
+  the completion line written when the slot finishes its answer, which is what the plan asked for.
+- Nits 5 and 6 (the `stat_run` comment, the tooltip's idle wording) are fixed; nit 7 (the report committed against
+  the plan's rule) is for the manager to decide — see FIX-REPORT.md.
+
+No GPU was run for the addendum either; the two test modules the plan names were re-run (9 + 102, OK) and the
+changed C++ translation unit was compile-checked host-side. The GPU tests left to the manager are listed in
+FIX-REPORT.md.
