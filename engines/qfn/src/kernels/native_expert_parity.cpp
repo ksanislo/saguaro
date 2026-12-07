@@ -3,6 +3,7 @@
 //     build/native_expert_parity <shard.gguf> [layer ...]     real rows (a split model's shards are found by name)
 //     build/native_expert_parity --synthetic GU/DOWN ...      random weights quantized by ggml (e.g. q4_K/q5_1)
 //     build/native_expert_parity --q5_1-min                   the Q5_1 min term on crafted activations
+//     build/native_expert_parity --q5_0-offset                the Q5_0 -16 offset vs a float64 reference
 //     (the CPU-only checks of the trellis kernels, AVX2 / AVX-512 / scalar, are in tq_cpu_parity)
 //
 // (a) float reference: ggml's own dequantizer (`to_float`) and a float SwiGLU expert, (b) the CPU path
@@ -603,6 +604,86 @@ int check_q5_1_min(cudaStream_t s) {
                 "(largest per-block sum shift %.3g)  %s\n", e_q, e_s, shift, ok ? "ok" : "FAIL");
     return ok ? 0 : 1;
 }
+// The Q5_0 -16 offset (basalt f8cefca6).  The offset used to multiply the q8_1 block's float sum (`ds.y`, the sum of
+// the ORIGINAL activations); the ported kernel takes it against the sum of the QUANTIZED activations the codes meet
+// (the dp4a chain's own sumu, as Q5_1's min term does), so the offset and the codes see the same activation.  A
+// float64 reference gives both: the new dot is the dequantized weights dotted with d * qs exactly, the old one is
+// that minus 16 * sum of blocks of d5 * (ds.y - d8 * sum(qs)).  The crafted blocks store, per block, a same-sign gap
+// between the two sums, so the per-block offsets add instead of cancelling and the two references separate.
+int check_q5_0_offset(cudaStream_t s) {
+    constexpr int n = 640, rows = 64, nb = n / 32;
+    ggml_cpu_init();   // the fp16 tables the reference's conversions use
+    std::mt19937 rng(6);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::uniform_int_distribution<int> qd(-127, 127);
+    std::vector<float> w((size_t) rows * n);
+    for (auto& v : w) v = nd(rng);
+    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q5_0, n);
+    std::vector<uint8_t> wq((size_t) rows * row_bytes);
+    ggml_quantize_chunk(GGML_TYPE_Q5_0, w.data(), wq.data(), 0, rows, n, nullptr);
+    // the GPU: crafted q8_1 blocks (not the quantizer's), then iq_mmvq on Q5_0
+    struct Q81 { ggml_fp16_t d, s; int8_t qs[32]; };   // ggml's block_q8_1: {d, s} halves, 32 codes
+    static_assert(sizeof(Q81) == 36, "block_q8_1 layout");
+    const float gap = 0.25f;
+    std::vector<Q81> xq(nb);
+    for (int b = 0; b < nb; ++b) {
+        xq[b].d = ggml_fp32_to_fp16(0.01f + 0.001f * (float) b);
+        int sq = 0;
+        for (int i = 0; i < 32; ++i) { xq[b].qs[i] = (int8_t) qd(rng); sq += xq[b].qs[i]; }
+        xq[b].s = ggml_fp32_to_fp16((float) ggml_fp16_to_fp32(xq[b].d) * (float) sq + gap);
+    }
+    void *dw = nullptr, *dxq = nullptr;
+    float* dy = nullptr;
+    cudaMalloc(&dw, wq.size());
+    cudaMalloc(&dxq, xq.size());
+    cudaMalloc((void**) &dy, rows * 4);
+    cudaMemcpy(dw, wq.data(), wq.size(), cudaMemcpyHostToDevice);
+    cudaMemcpy(dxq, xq.data(), xq.size(), cudaMemcpyHostToDevice);
+    strata::kernels::iq_mmvq(GGML_TYPE_Q5_0, dw, dxq, dy, n, rows, 1, s);
+    cudaStreamSynchronize(s);
+    std::vector<float> gpu(rows);
+    cudaMemcpy(gpu.data(), dy, rows * 4, cudaMemcpyDeviceToHost);
+    cudaFree(dw); cudaFree(dxq); cudaFree(dy);
+    // float64 references from the stored blocks: w = (code - 16) * d5, x = d8 * qs per value
+    struct Q50 { ggml_fp16_t d; uint8_t qh[4]; uint8_t qs[16]; };   // ggml's block_q5_0: d, 32 high bits, 16 low pairs
+    static_assert(sizeof(Q50) == 22, "block_q5_0 layout");
+    std::vector<float> ref_q(rows, 0.f), ref_ds(rows, 0.f);
+    std::vector<double> shift(nb, 0.0);
+    double shift_max = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        int sq = 0;
+        for (int i = 0; i < 32; ++i) sq += xq[b].qs[i];
+        shift[b] = (double) ggml_fp16_to_fp32(xq[b].s) - (double) ggml_fp16_to_fp32(xq[b].d) * (double) sq;
+        shift_max = (std::max)(shift_max, std::fabs(shift[b]));
+    }
+    for (int r = 0; r < rows; ++r) {
+        const Q50* wrow = (const Q50*) (wq.data() + (size_t) r * row_bytes);
+        double qq = 0.0, corr = 0.0;
+        for (int b = 0; b < nb; ++b) {
+            const double d5 = (double) ggml_fp16_to_fp32(wrow[b].d);
+            const double d8 = (double) ggml_fp16_to_fp32(xq[b].d);
+            corr += d5 * shift[b];
+            uint32_t qh;
+            std::memcpy(&qh, wrow[b].qh, sizeof(qh));
+            for (int i = 0; i < 32; ++i) {
+                const int lo = (wrow[b].qs[i & 15] >> (4 * (i >> 4))) & 0x0f;   // weights 0-15: the low nibble, 16-31: the high
+                const int code = lo | (int) (((qh >> i) & 1) << 4);
+                qq += ((double) code - 16.0) * d5 * d8 * (double) xq[b].qs[i];
+            }
+        }
+        ref_q[r] = (float) qq;
+        ref_ds[r] = (float) (qq - 16.0 * corr);
+    }
+    const double e_q = rel(gpu, ref_q), e_s = rel(gpu, ref_ds);
+    // the reference is exact in float64 and the kernel's chain is exact integers up to the final fp32 product, so
+    // e_q is the kernel's own rounding; the old offset differs by 16 * sum(d5 * shift), which the gap makes large
+    const bool ok = e_q < 1e-5 && e_s > 10 * e_q && shift_max > 0.0;
+    std::printf("q5_0 offset row 0: GPU %.6g, double reference %.6g, old kernel (ds.y offset) %.6g\n", gpu[0], ref_q[0],
+                ref_ds[0]);
+    std::printf("q5_0 offset GPU vs the double reference: rel %.2e; vs the old offset: rel %.2e (largest per-block sum "
+                "gap %.3g)  %s\n", e_q, e_s, shift_max, ok ? "ok" : "FAIL");
+    return ok ? 0 : 1;
+}
 // #290: the BF16 token embedding (--embd-gguf) - iq_embed_rows and iq_dequant_f32 on a random BF16 table against
 // the exact widening (bits << 16), every bit; rows gathered out of order, with repeats
 int check_bf16_embd(cudaStream_t s) {
@@ -816,6 +897,7 @@ int main(int argc, char** argv) {
                              "       native_expert_parity --synthetic GU/DOWN ...   (ggml type names, e.g. q4_K/q5_1)\n"
                              "       native_expert_parity --synthetic-hadamard GU/DOWN ...   (the same, Hadamard-folded: APR)\n"
                              "       native_expert_parity --q5_1-min\n"
+                             "       native_expert_parity --q5_0-offset\n"
                              "       native_expert_parity --bf16-embd\n"
                              "       native_expert_parity --load-check <pack> <model.gguf>  (start-up checks, no GPU load)\n"
                              "       native_expert_parity --gguf-embd <model.gguf> [rows]   (token_embd rows vs to_float)\n"
@@ -843,6 +925,8 @@ int main(int argc, char** argv) {
         failures += check_gguf_ple(argv[2], argc > 3 ? std::atoi(argv[3]) : 20);
     } else if (mode == "--q5_1-min") {
         failures += check_q5_1_min(s);
+    } else if (mode == "--q5_0-offset") {
+        failures += check_q5_0_offset(s);
     } else if (mode == "--bf16-embd") {
         failures += check_bf16_embd(s);
     } else if (mode == "--synthetic" || mode == "--synthetic-hadamard") {

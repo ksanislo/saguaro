@@ -2424,6 +2424,8 @@ if(SAGUARO_NATIVE_EXPERTS)
         set_tests_properties(native_expert_parity_${_name} PROPERTIES TIMEOUT 120)
       endforeach()
       add_test(NAME native_expert_parity_q5_1_min COMMAND native_expert_parity --q5_1-min)
+      # basalt f8cefca6: the Q5_0 -16 offset against the quantized activations, vs a float64 reference
+      add_test(NAME native_expert_parity_q5_0_offset COMMAND native_expert_parity --q5_0-offset)
       # APR: the trellis expert types and the Hadamard activation rotation, when ggml comes from the agention fork
       # (the only tree with these types; marked by its ggml-cuda/tq.cuh)
       if(SAGUARO_GGML_DIR AND EXISTS "${SAGUARO_GGML_DIR}/ggml/src/ggml-cuda/tq.cuh")
