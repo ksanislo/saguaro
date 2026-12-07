@@ -279,9 +279,10 @@ int64_t elastic_slots_env(const char* name, int64_t dflt) {
 // SAGUARO_ELASTIC_IDLE=1 (with SAGUARO_ELASTIC_SLOTS=1 and _GIVE=1): the slot budget made at load is only each slot's first
 // cell plus SAGUARO_ELASTIC_IDLE_SPARE_MIB (default 64); the rest comes from the expert cache as the slots grow, and a slot
 // idle for SAGUARO_ELASTIC_IDLE_S seconds (default 120) parks its conversation and gives its VRAM back to the expert cache.
-// qe1 (the k5 survey's idea 1): with SAGUARO_ELASTIC_IDLE_FAST_S (default 2, 0: off) the wait follows the pressure - while
-// another conversation decodes and the expert cache holds under 90% of its slots, an idle slot gives way after that many
-// seconds instead of the timer (idle_reclaim.hpp); the moving conversation never gives way
+// qe1 (the k5 survey's idea 1): with SAGUARO_ELASTIC_IDLE_FAST_S (1.3.5: default 0 - off, the timer alone; 1.3.4's
+// 2 s default evicted agent slots in their tool-call gaps) the wait follows the pressure - while another conversation
+// decodes and the expert cache holds under 90% of its slots, an idle slot gives way after that many seconds instead
+// of the timer (idle_reclaim.hpp); the moving conversation never gives way
 bool elastic_idle_env() {
     static const bool on = [] {
         const char* v = std::getenv("SAGUARO_ELASTIC_IDLE");
@@ -295,12 +296,10 @@ double elastic_idle_seconds() {
     const double s = v != nullptr ? std::atof(v) : 0.0;
     return s > 0.0 ? s : 120.0;
 }
-// qe1: the fast wait under expert-cache pressure (SAGUARO_ELASTIC_IDLE_FAST_S); 0 or below: off, the timer alone
+// qe1: the fast wait under expert-cache pressure (SAGUARO_ELASTIC_IDLE_FAST_S); 0 or below: off, the timer alone.
+// 1.3.5 (eidle-nonblocking): the default is 0 (idle_reclaim.hpp's idle_fast_seconds) - unset means the timer alone
 double elastic_idle_fast_seconds() {
-    const char* v = std::getenv("SAGUARO_ELASTIC_IDLE_FAST_S");
-    if (v == nullptr) return 2.0;
-    const double s = std::atof(v);
-    return s > 0.0 ? s : 0.0;
+    return strata::program::idle_fast_seconds(std::getenv("SAGUARO_ELASTIC_IDLE_FAST_S"));
 }
 
 // SAGUARO_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
