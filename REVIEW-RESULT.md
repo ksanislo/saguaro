@@ -1,193 +1,214 @@
-# REVIEW-RESULT bl47 - ik2 AMD prompt kernels (diff 52b91c6c8..HEAD vs PLAN/REPORT-bl47-ik2-amd-prompt-kernels.md)
+# REVIEW-RESULT bl47 (second review) - ik2 AMD prompt kernels (diff 52b91c6c8..459d7af9a vs PLAN/REPORT/FIX-REPORT)
 
-**Verdict: FIX-FIRST** - one blocking finding: the branch's new `ik2_rdna_iq_test` compares the rq/rg kernels
-against generic kernels that in **this** tree decode IQ1_S / IQ2_XXS as zero, so the test cannot pass on a card
-as written, the plan's card batch (the branch's verification) is blocked at its step 2, and the token/window
-IQ kernels' "the generic kernels' rows to the bit" claim is false against this tree. The kernels themselves
-read sound (they faithfully reproduce the generic decode this tree had at 1b0946ef4, before merge 8e8a9178d
-dropped the IQ cases); the fix belongs on the test's reference side. Everything else below is LOW/NIT.
+**Verdict: MERGE-WITH-NITS** - the first review's single HIGH (H1: the iq test's generic reference decoded
+IQ1_S / IQ2_XXS as zero, blocking the plan's card batch) is fixed by 7948a44fa and verified here field by
+field; L1/L3/N1 are fixed (40ad9704d, ecdf9699e); M1's root cause is removed for the two in-scope types;
+L2 is dispositioned as a reporting note with the corrected command recorded. What remains is LOW/NIT:
+pre-existing zero decodes for IQ2_XS / IQ1_M outside H1's scope, the on-card-only unaligned-load check,
+one leftover cosmetic warning, and test-hygiene notes - none blocking, and the plan's card batch (the
+manager's, below) is the merge gate either way.
 
-Scope: the five code commits 7aff491fb, 810660de0, 800c4dc8f, cd834df12, 124fb3063 plus the report commit
-c79be165a (2635 insertions over 13 files + the REPORT). Read-only review; nothing but this file written.
+Scope: the full diff 52b91c6c8..HEAD - the five code commits 7aff491fb / 810660de0 / 800c4dc8f /
+cd834df12 / 124fb3063, the report c79be165a, the first review 740a6329c, the three fix commits 7948a44fa /
+40ad9704d / ecdf9699e and FIX-REPORT 459d7af9a (3199 insertions over 16 files). Read-only review; nothing
+but this file written. The first review's port-fidelity and kernel-arithmetic traces (its "Checks that
+passed") were re-spot-checked rather than redone; the fix commits were audited in full.
 
-## HIGH
+## The first review's findings - status
 
-**H1 - `tests/ik2_rdna_iq_test.cu`'s reference does not decode IQ1_S / IQ2_XXS in this tree; the test fails on
-every card, and the equivalence the prerequisite commits are built on does not hold here.**
+**H1 (HIGH, was FIX-FIRST) - FIXED, verified (7948a44fa, src/ik2/ik2_kernels.cu, 108+/1-).**
 
-- The test's "old" side runs the generic kernels with the rq/rg hooks off
-  (`tests/ik2_rdna_iq_test.cu:186-189`, `:209-216`, `:238-247`: `experts_rdna_iq_set(0)` then
-  `experts_gate_up_swiglu` / `experts_down` / `experts_gate_up_swiglu_mem` / `experts_down_mem` /
-  `experts_gate_up_swiglu_g` / `experts_down_g`), and the "new" side the same entry points with the hooks on.
-- In this tree those generic kernels return **zero** rows for IQ1_S (19) / IQ2_XXS (16): `row_dot_2`
-  (`src/ik2/ik2_kernels.cu:3546`) has no branch for them (its branches: NVFP4, Q8_0, Q6_K, Q5_K, Q4_K, Q5_0,
-  IQ4_NL, IQ3_XXS/IQ4_XS, strata - `:3549-3776`) and falls through to `decode_value` at `:3781` (the same
-  happens in `row_dot` `:3537` and `row_dot_multi` `:4580`); `decode_value` (`:2986-3088`) has no case for
-  these types and returns `0.0f` (`:3087`). So h_old / y_old are all-zero while the rq/rg kernels decode real
-  values from the test's random blocks -> every one of the 8 type combos reports differences and the test
-  exits 1 (`:305-306`); the report's expected line ("ik2_rdna_iq_test: every row the generic kernels' bits",
-  REPORT:132) is unreachable, and the ctest target the branch registers (CMakeLists.txt:1389-1393) would fail.
-- Root cause, pre-existing: the decode cases existed at 38f1b77fd (decode_value's IQ2_XXS/IQ2_XS/IQ1_S/IQ1_M
-  at :3015/:3027/:3067/:3078, row_dot's sub-block branches at :3284/:3297/:3311) and merge **8e8a9178d** (u85,
-  an ancestor of this branch's base 52b91c6c8 - 0 occurrences of `type == kIQ2_XXS` at the base) dropped them
-  from decode_value and row_dot. The port (810660de0) and the test were written against upstream's generic
-  kernels, which do decode these types; the claims that ride on it are false for this tree:
-  `src/ik2/ik2_rdna_iq.inc:2-4` ("the generic kernels' rows to the bit"), `src/ik2/ik2_rdna_rg.inc:3-11`
-  ("The generic group kernels ... every value goes through decode_value on its own" - that decode_value yields
-  0.0f here), `docs/SETTINGS.md:288-289`, REPORT:21-26 and the commit messages of 810660de0/800c4dc8f.
-- The kernels themselves read sound, so the fix is on the reference side: `rg_val`
-  (`src/ik2/ik2_rdna_rg.inc:43-57`) reproduces the dropped decode_value expressions line for line (checked
-  against 38f1b77fd:3015-3026/3067-3077: the dl/db/delta forms, the grid index `(q>>8l)&0xFF | ((hh>>3l)&7)<<8`,
-  the sign bits `iq_signs8((aux>>7l)&127)`, the block byte layouts 50/66), and `rq_sub`
-  (`src/ik2/ik2_rdna_iq.inc:93-137`) mirrors the IqFast arithmetic that was verified on-card against the
-  then-generic kernels at 1b0946ef4. Either restore the IQ1_S/IQ2_XXS decode cases (decode_value + row_dot -
-  note that also changes the decode_f16/decode_f32 paths and would fix M1 below, so it is an engine-side
-  change with its own reach) or re-anchor the test against a valid reference (e.g. the IqFast kernels compiled
-  for HIP, or a host-side decode) - and then correct the claims/SETTINGS rows to what is actually compared.
-- Behaviour note the report does not state: with the hooks' defaults ON, AMD token/window IQ layers change
-  from zero rows (broken) to real values - a de-facto fix, but REPORT's open question 4 covers only the
-  prompt path; and with `SAGUARO_IK2_RDNA_IQ_ROWS=0` the "off" state restores the zero rows, not a working
-  decode (byte-identical to pre-bl47, which is what the review bar asks, but worth saying).
+- `decode_value`'s `kIQ2_XXS` / `kIQ1_S` cases (`ik2_kernels.cu:3097-3119`, before the `return 0.0f` at
+  `:3120`) are verbatim from this tree's own `38f1b77fd` (scratch/ik_kernels_38f1b77fd.cu:3015-3026 /
+  :3067-3077: the 66/50-byte block layouts, `aux` from q[4..7], the `(aux >> 28)` scale, `iq_signs8`
+  signs, the grid index `(q>>8l)&0xFF | ((hh>>3l)&7)<<8`, the `dl`/`delta` forms). The template wrapper
+  (`template <bool PK>`, `:2995-2996`) dispatches Strata/qf types only at the head, so the cases apply
+  identically on every call path: row_dot/row_dot_2's fall-through, row_dot_multi (`:4686-4693`) and the
+  host decode_f16/f32 (`:6268`/`:6272`/`:9659`).
+- The sub32 helpers (`sub32_type` `:3399-3401`, `iq1_dot4` `:3403-3408`, `Iq1Sub`/`iq1_sub` `:3410-3418`,
+  `iq1_group` `:3420-3425`, `sub32_dot` `:3427-3457`) match `1b0946ef4`
+  (scratch/ik_kernels_1b0946ef4.cu:3239-3300) with the documented narrowing (IQ1_S only; the `s1` bool,
+  the IQ1_M path and `iq1m_d` dropped - the commit message says so). The `row_dot` (`:3628-3633`) and
+  `row_dot_2` (`:3873-3879`) sub-block branches are the `1b0946ef4` loops verbatim (lane l sums sb = l,
+  l+32, ..; `load_xv8(xs + sb * 36, xv)`), placed where upstream placed them.
+- Reachability and branch order checked: no earlier branch shadows IQ1_S / IQ2_XXS (row_dot's chain:
+  NVFP4, Q8_0, Q6_K, Q5_K, Q5_0, IQ4_NL, Q4_K, IQ3_XXS/IQ4_XS, then sub32 at `:3628`; `sf_chunk_type`
+  `:3378-3384` is Strata-only, no overlap); `row_dot_pair` delegates to `row_dot_2` (`:3903`), so one
+  branch covers the gate/up pairs; `row_dot_multi` / `row_dot_pair_multi` keep the per-value
+  `decode_value` fall-through (`:4686-4693`, `:4842-4845`) - the rg kernels' reference path, as the commit
+  claims.
+- Per-value weight identity re-derived independently (the FIX-REPORT's "checked field by field"): IQ1_S's
+  grid nibble mapping agrees - `iq1_g` (`:2941-2947`) puts values 0-3 in the four bytes' low nibbles and
+  4-7 in their high ones, and `iq1_dot4`'s byte strides (`n`, `n >> 8`, `n >> 16`, `n >> 24`, then the
+  `n >> 4` family) pair exactly value 8l+j with input 8l+j for j = 0..7 (`xv[2l]` = values 8l+0..3,
+  `xv[2l+1]` = 8l+4..7; `xp(i) = (i>>5)*36 + (i&31)` at `:3137` is padding, not a permutation); IQ2_XXS's
+  grid word / sign / scale expressions agree across `decode_value`, `sub32_dot` (`sdot4_u8` low/high words,
+  `sg >> 4`), `rg_val` (src/ik2/ik2_rdna_rg.inc:43-57, `2 * idx + (j >> 2)` word view) and `rq_sub`
+  (src/ik2/ik2_rdna_iq.inc:93-137, `w[j]` low then high nibbles, `sg = s7 | (popcount & 1) << 7` =
+  `iq_signs8`). The only differences are the summation factorisations (dl / db outside the sum in
+  sub32_dot/rq vs per-value in decode_value/rg) - exactly the rq (sub-block) vs rg (per-value) split the
+  kernel headers state, and what the on-card iq test adjudicates.
+- `iq1_g` follows the `IK2X_DEVICE` split (src/ik2/ik2_exact.h:30-34); both table sides exist
+  (src/ik2/ik2_iq_tables.h's ik2_iq::dev/host; third_party/ggml/ggml-common.h:1135 host uint64
+  iq1s_grid / :1650 device uint32 iq1s_grid_gpu). `iq2xxs_grid_at`'s widened guard
+  (`ik2_kernels.cu:2926`, `__CUDA_ARCH__ || __HIP_DEVICE_COMPILE__`) is CUDA-neutral and fixes a latent
+  HIP-only bug: before it, HIP device compilation fell to the host table - the .inc callers
+  (ik2_rdna.inc:115, ik2_rdna_pf.inc:162) would have read a non-device array. `ld4u` / `ld2u` carry CUDA
+  and HIP implementations (`:3200-3217`), so `iq1_sub` compiles on both backends.
+- The plan's CUDA sm_75 gate re-run here at HEAD (forced full recompile of ik2_kernels.cu - the `.o` and
+  `libik2_kernels.a` deleted - then `nice -n 19 ninja ik2_kernels saguaro-ik2`): **rc 0, both link**; the
+  only warnings are the file's four pre-existing unused-symbol ones (kFaRawQ4 / q2_dot4 / iq2xs_grid_at /
+  fp4_dot4; log scratch/r2-h1-recheck.log) - matching the FIX-REPORT, and confirming three of the first
+  review's four N4 warnings retired (ld4u / ld2u / iq2xxs_grid_at now referenced; iq2xs_grid_at stays,
+  IQ2_XS out of scope).
+- Scope honesty checked: IQ2_XS / IQ1_M / IQ2_S / IQ3_S cases were NOT restored (38f1b77fd had them; the
+  commit says they stay out) - see L-a below. The iq test's "old" side (`tests/ik2_rdna_iq_test.cu:186-189`
+  `experts_rdna_iq_set(0)` then the generic entry points) now decodes real values for the two types it
+  exercises, so the test's comparison and the "the generic kernels' rows to the bit" claims
+  (ik2_rdna_iq.inc:2-4, ik2_rdna_rg.inc:3-11, docs/SETTINGS.md:289-290, REPORT:21-26) hold for this tree.
 
-## MEDIUM (pre-existing; corroborates H1 - not bl47's)
+**M1 (MEDIUM, pre-existing) - root cause removed for IQ1_S / IQ2_XXS; the residue is L-a below.** The
+review's H1 note that the restore "would fix M1" is borne out for the two in-scope types; not run here
+(needs a GPU) - it joins the manager's list (item 5).
 
-**M1 - `tests/ik2_kernels_test.cu`'s IQ window section should fail on CUDA at HEAD.** `test_window_exact`
-(`:2786`, called at `:3649`/`:3700` for sm_70+) compares the window kernels (generic -> zero for IQ, per H1's
-dispatch reading) against the one-token kernels (IQ2_XXS/IQ2_XS gate/up through `launch_iq_gu` -> IqFast ->
-real values at C=2304, which satisfies `iq_fast_fits`; all four IQ downs through `launch_iq_down`) for
-IQ2_XXS/IQ2_XS/IQ1_S/IQ1_M at `:2848-3053`, with the unconditional `expect_true(name, h_same && y_same)` at
-`:3053`. Pre-existing since 8e8a9178d; not run here (needs a GPU). Recorded because it corroborates H1's root
-cause, because the manager should not mistake an `ik2_kernels_test` IQ failure for a bl47 regression, and
-because whether any shipping model path (Inkling 2 Small is the IQ model; Mini is NVFP4) currently reaches a
-zero decode on CUDA/AMD is worth a separate look.
+**L1 - FIXED (40ad9704d).** The `SAGUARO_IK2_RDNA_IQ` row is in (docs/SETTINGS.md:288, between RDNA_AT
+and RDNA_IQ_ROWS), accurate: the gate is `experts_rdna_available`'s `iq_on` at ik2_rdna.inc:564 (verified
+the line reference; `=0` restores the dense-only gate at `:568-570`), and the row distinguishes it from
+the per-kernel IQ_ROWS / RG switches.
 
-## LOW
+**L2 - dispositioned, accepted.** No REPORT edit; FIX-REPORT:113-132 records that the rdna-off arm
+(REPORT:149-151) is not fully off for an IQ-type model and gives the corrected command (add
+`SAGUARO_IK2_RDNA_IQ=0` to the off arm and `--arm iq-off:SAGUARO_IK2_RDNA_IQ=0` to the kl.py arms). The
+named model is Mini (NVFP4), unaffected; the correction is on record for the manager.
 
-**L1 - `SAGUARO_IK2_RDNA_IQ` is undocumented.** The new switch at `src/ik2/ik2_rdna.inc:564` (added by
-7aff491fb; 0 occurrences at the base) gates whether `experts_rdna_available` accepts IQ types at all - i.e.
-whether AMD IQ prompt layers take the RDNA expert path (REPORT's open question 4, an intentional AMD-only
-behaviour change). It has no `docs/SETTINGS.md` row among the six added (`:285-290` cover PF / PF_Q / AT /
-IQ_ROWS / RG / WIN_PROF) and appears nowhere in docs/; the plan asks for SETTINGS.md rows for the switches.
+**L3 - FIXED (40ad9704d).** docs/SETTINGS.md:287 now reads "12 / 13 / 16: 2 / 3 / 6 heads of a K / V head
+a block (a measurement; only these shapes are implemented, any other falls back to the one-head kernel)" -
+matching `attn_flash_rdna_g`'s switch (src/ik2/ik2_rdna_at.inc:206-212: rb 1/2/3/6 launched, `default:
+return false`), verified.
 
-**L2 - the report's rdna-off A/B arm is not fully off for IQ-type models.** REPORT:149-151 sets
-`SAGUARO_IK2_RDNA_PF=0 AT=0 IQ_ROWS=0` but not `SAGUARO_IK2_RDNA_IQ=0`; with the new gate
-(`ik2_rdna.inc:568-570`, on by default) IQ prompt layers still take the branch's new RDNA IQ decode (old
-kernel) in that arm, so for an IQ model (Small) "rdna-off is the pre-bl47 AMD behaviour ... or none for IQ
-types" (REPORT:152-153) does not hold. No effect on the named model (Inkling 2 Mini is NVFP4 -
-`tests/ik2_rdna_pf_test.cu:204/:214`); add `SAGUARO_IK2_RDNA_IQ=0` to the off arm (and the kl.py arms,
-REPORT:157-160) if Small is ever the A/B model.
+**N1 - FIXED (ecdf9699e).** Comment-only: "the tests' reference" dropped from both places
+(ik2_kernels.cuh:149, ik2_rdna.inc:20); the constant, its alias and the dispatch cases are untouched
+(verified the diff is two comment lines). Covered by my ik2_kernels.cu recompile (it includes both files).
 
-**L3 - the `SAGUARO_IK2_RDNA_AT` row overstates the multi-head shapes.** `docs/SETTINGS.md:287` says
-"10 + n: n heads of a K / V head a block"; only n in {2, 3, 6} (modes 12/13/16) are implemented -
-`attn_flash_rdna_g`'s switch (`src/ik2/ik2_rdna_at.inc:206-212`) returns false for any other rb and silently
-falls back to the one-head kernel. The REPORT's wording (REPORT:48-49: "12 / 13 / 16: 2 / 3 / 6 heads a
-block") is accurate.
+**N2 - closed by H1, residue is N-c below.** The generic decode is now an independent anchor: the iq test
+compares rq/rg against it on a card, and the expressions agree across rm_store_w / rp_store_blk / rq_sub /
+rg_val (re-verified above), so the RDNA IQ decode is anchored transitively even though the pf test's own
+IQ cases remain internal-consistency.
 
-## NITS
+**N3 - recorded, unchanged (N-a below).** **N4 - three of four retired by H1; the residue is N-b below.**
 
-**N1 - `kRdnaF16Rows` is dead in this branch.** Declared `src/ik2/ik2_kernels.cuh:150` ("the tests'
-reference") with launch cases (`ik2_rdna.inc:584`, `ik2_rdna_pf.inc:244`), but no test uses it - the
-FP16-rows test that used it was among f5ced7d03's unported "tests' 302 lines" (REPORT:17-18). Harmless; the
-comment overstates.
+## Remaining findings
 
-**N2 - the pf test's IQ cases are self-referential.** `tests/ik2_rdna_pf_test.cu:162-197` compares the pf
-kernel (rp_store_blk) against the old `experts_rdna_kernel`'s IQ decode (rm_store_w) - both added by this
-branch (7aff491fb); the tree has no independent anchor for the RDNA IQ decode (the generic path decodes zero
-per H1; `decode_f16_iq_kernel` covers only IQ3_XXS/IQ4_XS, `ik2_kernels.cu:6007-6046`). The NVFP4/Q8_0 cases
-are anchored (the old kernel predates the branch and was verified before). The printed "the old kernel: %.1f%%
-of h nonzero" sanity line (`:180-181`) is not asserted. If both new decodes share a common-mode error the test
-passes while the engine is wrong - H1's fix (a valid reference) or an upstream cross-check closes this.
+### LOW
 
-**N3 - `rp_load_blk`'s 16-byte unaligned reads.** `src/ik2/ik2_rdna_pf.inc:34-38` memcpy's 16 bytes at any
-address (rows sit at any alignment - the test puts experts at odd addresses, `ik2_rdna_pf_test.cu:87/:96`);
-`ld4u`'s comment (`ik2_kernels.cu:3167`) claims gfx10+ "read a word wherever it lies", which is about 32-bit
-words - whether a 128-bit load is safe unaligned on gfx1201 is not established in-tree. The on-card pf test
-would catch a fault; recorded only.
+**L-a (pre-existing, not bl47's) - IQ2_XS / IQ1_M (and IQ2_S / IQ3_S) still decode to zero through the
+generic kernels.** `decode_value` has no case for them and falls to `return 0.0f`
+(ik2_kernels.cu:3120); `1b0946ef4`'s sub32_dot handled IQ2_XS / IQ2_S / IQ3_S / IQ1_M too, and H1
+deliberately restored only the two types the branch's kernels and tests exercise (the commit message says
+so; FIX-REPORT:53-54, :89-91 are honest about it). Consequence for the manager: `ik2_kernels_test`'s IQ
+window section (tests/ik2_kernels_test.cu:2848-3053, `expect_true` at :3053) should now pass for IQ1_S /
+IQ2_XXS but may still fail for IQ2_XS / IQ1_M on CUDA - the one-token side takes IqFast (real values),
+the window side the zero-decoding generic kernels. Pre-existing since 8e8a9178d (the first review's M1);
+a red there is not a bl47 regression. Restoring the other types is a separate engine change this branch
+should not carry (no test anchor in-tree for them).
 
-**N4 - four new unused-function warnings in the CUDA build** (`ld4u`/`ld2u`/`iq2xxs_grid_at`/`iq2xs_grid_at`,
-`ik2_kernels.cu:2926-2940`/`:3166-3184`; only the HIP-only .inc files use them) - disclosed at REPORT:90-93
-and REPORT:189-191, left as upstream wrote them; the file already carries the same kind. Acceptable.
+**L-b (reporting note, dispositioned) - the REPORT's rdna-off A/B arm is not fully off for IQ-type
+models.** REPORT:149-151 omits `SAGUARO_IK2_RDNA_IQ=0`; with the gate on by default (ik2_rdna.inc:564-570)
+IQ prompt layers still take the branch's RDNA IQ decode (old kernel) in that arm. FIX-REPORT:125-132
+records the corrected command; Mini (NVFP4) is unaffected. No action against the branch - carried here so
+the manager applies the correction if Small is ever the A/B model.
 
-## Checks that passed
+### NITS
 
-- **Feature OFF / byte-identical paths.** All six dispatch hooks stand under `#ifdef MAYA_USE_HIP`
-  (`ik2_kernels.cu:8712`, `:8798`, `:8855`, `:8899`, `:9840`, `:9855`) -> the CUDA dispatch is untouched and
+**N-a - `rp_load_blk`'s 16-byte unaligned reads (first review's N3, unchanged).**
+src/ik2/ik2_rdna_pf.inc:34-38 memcpy's 16 bytes at any address (rows sit at any alignment; the test puts
+experts at odd addresses, tests/ik2_rdna_pf_test.cu:87/:96); whether a 128-bit load is safe unaligned on
+gfx1201 is not established in-tree (`ld4u`'s comment, ik2_kernels.cu:3201, is about 32-bit words). No
+host-side check exists; the manager's on-card pf run is the fault check. Upstream shipped the same code.
+
+**N-b - one leftover unused-function warning in the CUDA build**: `iq2xs_grid_at`
+(ik2_kernels.cu:2932-2939; verified in my rebuild log - the only N4 warning left). Pre-existing class
+(the file carries kFaRawQ4 / q2_dot4 / fp4_dot4 beside it), disclosed at REPORT:89-93 / REPORT:189-191.
+Cosmetic; wrapping it in a guard would diverge from upstream for nothing.
+
+**N-c - pf-test hygiene residue (first review's N2 tail).** The pf test's IQ cases compare the two RDNA
+decodes against each other (tests/ik2_rdna_pf_test.cu:162-197, rp_store_blk vs rm_store_w - both from
+7aff491fb); the independent anchor now comes from the iq test against the restored generic decode, but the
+"the old kernel: %.1f%% of h nonzero" sanity line (`:180-181`) is still unasserted. A diagnostic print,
+not a correctness claim; asserting it would be new test logic.
+
+**N-d (informational - the H1 fix's behaviour reach, accepted).** The restore changes the generic decode
+of IQ1_S / IQ2_XXS from zeros to real values on every backend, CUDA included (decode_value
+ik2_kernels.cu:3097-3119, row_dot :3628-3633, row_dot_2 :3873-3879, row_dot_multi's fall-through
+:4686-4693, the host decode_f16/f32). This is the engine-side change the first review mandated as its
+first-listed option ("note that also changes the decode_f16/decode_f32 paths ... an engine-side change
+with its own reach", REVIEW-RESULT at 740a6329c's H1), it restores the pre-8e8a9178d upstream expressions
+verbatim, and FIX-REPORT:198-213 documents it. It is not a breach of the feature-OFF bar: the bar guards
+the branch's RDNA feature (still fully gated - see the checks), while this repairs a pre-existing bug the
+merge 8e8a9178d introduced; any shipping path that reached the zero decode was producing garbage weights,
+so the change is strictly a fix. The manager's engine A/B and the CUDA ik2_kernels_test run cover it.
+
+## Checks that passed (re-audit of the full diff at HEAD)
+
+- **Feature OFF / byte-identical paths.** The six dispatch hooks stand under `#ifdef MAYA_USE_HIP`
+  (ik2_kernels.cu:8818 launch_experts_down, :8904 experts_down_g, :8961 launch_experts_gate_up_swiglu,
+  :9005 experts_gate_up_swiglu_g, :9946 experts_gate_up_swiglu_mem, :9961 experts_down_mem - the line
+  numbers moved from the first review's only because H1 inserted code above them) -> the CUDA dispatch and
   the Intel/generic builds take the old branches. `SAGUARO_IK2_RDNA_PF=0` -> `rp_run` false
-  (`ik2_rdna_pf.inc:262`) -> the old kernel, and `experts_rdna_tile_rows` returns 32 (`:281`) -> the tile
-  construction is the pre-bl47 one; `SAGUARO_IK2_RDNA_PF=1` keeps 32-row tiles on the pf kernel.
-  `SAGUARO_IK2_RDNA_AT=0` -> `attn_flash_rdna_g` false (`ik2_rdna_at.inc:201`) -> the one-head kernel
-  (`ik2_rdna.inc:489-495` falls through). `IQ_ROWS=0` / `RG=0` -> `rq_on`/`rg_on` false
-  (`ik2_rdna_iq.inc:404-411`, `ik2_rdna_rg.inc:224-227`) -> the generic kernels. The ik2_main.cu WIN_PROF code
-  is inert by default (`g_wprof` off -> `wp_lap` returns at `ik2_main.cu:7593`; the graph condition at `:8060`
-  behaves as before when off). `SAGUARO_IK2_RDNA_IQ=0` restores the old dense-only `experts_rdna_available`
-  gate (`ik2_rdna.inc:564-570`). The CUDA build excludes every .inc (the includes sit under MAYA_USE_HIP,
-  `ik2_kernels.cu:7795-7797`); the only CUDA-compiled additions are the four unused helpers (N4), the .cuh
-  declarations, and the WIN_PROF/tile-row code - the tile-row hunks are inside the existing MAYA_USE_HIP
-  blocks (`ik2_main.cu:3452`, `:3540`).
-- **CUDA sm_75 build (the plan's gate), re-run here at HEAD:** incremental
-  `nice -n 19 ninja -C scratch/build-cuda-sm75 -j 8 ik2_kernels saguaro-ik2` - rc 0, `saguaro-ik2` linked;
-  the warnings shown are the file's pre-existing unused-function set (split_lane_* etc.), none from the new
-  code in ik2_main.cu. (ik2_kernels.cu was already up to date from the coder's run; its four new warnings are
-  N4, disclosed.)
-- **Port fidelity against the worktree's own upstream records (scratch/up-*.diff):** `ik2_rdna_iq.inc` is
-  upstream d5f94bc20's file modulo the SAGUARO_* renames plus the trailing `#include "ik2_rdna_rg.inc"` (which
-  upstream 8e4b419ed adds at the same place); `ik2_rdna_rg.inc` is 8e4b419ed's modulo renames;
-  `ik2_rdna_at.inc` is 03657457a's modulo two renames; pf.inc's 4e8ad1025 hunks (rp_mode clamp 3, the PF_Q
-  rule, the tile_rows comment) match the port; run_prefill_moe's tile-row hunks match 1f6789d82 verbatim; the
-  WIN_PROF graph-bypass hunk matches 4e8ad1025 (renamed); and the pf test's inherited broken printf really
-  carried a literal newline upstream (scratch/up_pf_test_v1.cu:292-293) - the port's single-line fix matches
-  the report's description. No un-renamed `IK2_*` getenv names in the new code.
-- **Kernel arithmetic (read-through, no GPU).** The pf kernel's G=1/G=2, sm (nrows<=16), ng=0/1/2 cases were
-  traced against the old `experts_rdna_kernel` (`ik2_rdna.inc:198-283`): the same Xs/Ws values per element,
-  the same wmma accumulation order per output, the same SwiGLU expression (`ik2_rdna_pf.inc:212-214` vs
-  `ik2_rdna.inc:264-266`); the 16-row shared-group case only moves which wave computes which columns - each
-  output element is still one wave's, in its order. The tiles buffers are sized for 32-row tiles
-  (`ik2_main.cu:3181`) and 64-row tiles are never more numerous; `g_rp_tr` is set by `experts_rdna_tile_rows`
-  immediately before the tile build and the launches, single-threaded. Static shared memory fits (worst case
-  G=2 + IQ1_S grid: 35,840 B; the at kernel at RB=6: 43,520 B). The at kernel is the one-head kernel's line
-  for line except the bias add - new `__builtin_fmaf(bv[j][i], kLog2e, v)` (`ik2_rdna_at.inc:143`) vs old
-  `v += brow[dist] * kLog2e` (`ik2_rdna.inc:421`) - and this tree compiles ik2_kernels.cu with
-  `-ffp-contract=on` under HIP (CMakeLists.txt:1371-1374), so the old line contracts to the same FMA; the at
-  test pins it on a card either way. The IQ grid/delta/sign expressions in rm_store_w / rp_store_blk / rq_sub /
-  rg_val agree with each other and with ggml's table semantics (iq1s_grid_gpu 2048 entries, NGRID_IQ1S=2048,
-  third_party/ggml/ggml-common.h:1131/1650; the 8/25/43 grid bytes of IQ2_XXS match rm_lut3's three products).
-- **The at test really exercises the change:** its reference is the pre-existing `attn_flash_rdna_kernel`
-  (mode 0 -> the hook returns false), it compares every split's partials and the combined output, and it has a
-  non-vacuity gate (`tests/ik2_rdna_at_test.cu:192`: 90% of outputs finite and nonzero) - unlike the iq test,
-  its baseline is valid.
-- **Locks / threads / stdout.** No new locks, no nested acquires, no new threads. The new globals
-  (g_rp_set/g_rp_tr, g_rq_on, g_ra_set, g_wprof/g_wp*) are touched only from the engine's single
-  block/prefill path - the same single-threaded assumption the existing g_s/g_graph state rides on. The
-  WIN_PROF summary is one `fprintf` to stderr per line (`ik2_main.cu:8083-8088`), every 25 windows - no
-  interleaving.
-- **Generated files.** `serve/qfn_engine.py` is untouched (absent from the diff), as the report states.
-- **Paths / secrets.** No absolute paths or secrets in the code diff; the REPORT's card-batch commands name
-  /opt/rocm and a placeholder llama.cpp dir for the manager's mortar host - deliberate, not code.
-- **CMake.** The three test targets sit under `if(_ik2_hip)` with `add_test` + `TIMEOUT 900`
-  (CMakeLists.txt:1388-1406), in the existing ik2 block beside ik2_kernels_test; they are not in a CUDA
-  build, as the report says.
-- **Commit hygiene.** Five code commits + one report commit, one per plan step / prerequisite, no attribution
-  trailers; the REPORT commit (c79be165a) follows the house force-add convention for REPORT-*.md (checked
-  across earlier branches' history), the PLAN file stays uncommitted per the plan's rule.
+  (ik2_rdna_pf.inc:262) and `experts_rdna_tile_rows` returns 32 (`:281`) -> the pre-bl47 tile
+  construction; `PF=1` keeps 32-row tiles on the pf kernel; `PF=3` forces 64 (a measurement).
+  `SAGUARO_IK2_RDNA_AT=0` -> the one-head kernel; only rb 1/2/3/6 implemented, anything else falls back
+  (ik2_rdna_at.inc:206-212). `IQ_ROWS=0` / `RG=0` -> the generic kernels. `WIN_PROF` inert by default
+  (`g_wprof` off at ik2_main.cu:7589, `wp_lap` returns at :7593, the graph condition at :8060 behaves as
+  before when off). `SAGUARO_IK2_RDNA_IQ=0` restores the dense-only gate (ik2_rdna.inc:564-570). The CUDA
+  build excludes every .inc (the includes sit under MAYA_USE_HIP); the CUDA-compiled additions are the
+  helpers, the .cuh declarations and the WIN_PROF/tile-row code (inside the existing MAYA_USE_HIP blocks)
+  - plus the H1 decode restore, which is the accepted engine-side change N-d.
+- **CUDA sm_75 build (the plan's gate), re-run here at HEAD:** forced full recompile of ik2_kernels.cu +
+  `nice -n 19 ninja -j 8 ik2_kernels saguaro-ik2` in scratch/build-cuda-sm75 - rc 0, `libik2_kernels.a`
+  and `saguaro-ik2` link, four pre-existing unused-symbol warnings only (scratch/r2-h1-recheck.log). The
+  earlier incremental pass in the same dir also relinked clean.
+- **Locks / threads / stdout.** The fix commits add no locks, no threads, no globals, no I/O. The branch's
+  new globals (g_rp_set/g_rp_tr, g_rq_on, g_ra_set, g_wprof/g_wp*) are touched only from the engine's
+  single block/prefill path (the first review's reading, unchanged); the WIN_PROF summary is one stderr
+  `fprintf` per line every 25 windows (ik2_main.cu:8081-8086) - no interleaving.
+- **Generated files.** serve/qfn_engine.py untouched (serve/ absent from the diff), as the report states.
+- **Paths / secrets.** No absolute path or secret in the code diff (grep over src/ tests/ CMakeLists.txt
+  docs/ of the whole diff: clean); /opt/rocm and the placeholder llama.cpp dir appear only in the
+  REPORT/FIX-REPORT card-batch commands for the manager's host - deliberate documentation, not code.
+- **Tests really exercise the change.** The three test files compare each new kernel against a reference
+  that predates the branch (pf: the old `experts_rdna_kernel`; at: the one-head
+  `attn_flash_rdna_kernel`, plus a non-vacuity gate at tests/ik2_rdna_at_test.cu:192; iq: the generic
+  kernels - a valid reference only after H1, which is why H1 was the blocker). The CMake targets sit under
+  `if(_ik2_hip)` with `add_test` + `TIMEOUT 900` (CMakeLists.txt:1388-1406) and are not in a CUDA build.
+- **Commit hygiene.** The three fix commits carry no attribution trailers (verified with git show); one
+  commit per finding, each message naming the finding and its reach; the PLAN file stays uncommitted
+  (untracked); REVIEW-RESULT.md / FIX-REPORT.md follow the house force-add convention for the task's own
+  report files.
 
 ## Tests run here (CPU-only, one at a time)
 
-- The plan's CUDA sm_75 build gate: incremental ninja at HEAD in scratch/build-cuda-sm75 - rc 0 (above).
-- The plan's HIP build + the three tests compiling cannot run on this host (no ROCm/hipcc, as the report
-  states); the report's standalone nvcc compiles of the three test files stand as the coder's claim.
-- No pytest module: the plan names none (the report says the same; tools/test_settings_doc.py is left to the
-  manager's taste). No GPU binary of any kind was run.
+- The plan's CUDA sm_75 build gate at HEAD: forced full recompile of ik2_kernels.cu + link of
+  libik2_kernels.a and saguaro-ik2 - rc 0 (above).
+- The plan's HIP build and the three tests compiling cannot run on this host (no ROCm/hipcc - the report
+  and FIX-REPORT say the same); the coder's standalone nvcc compiles of the three test files stand as
+  their claim, and H1's changed file is covered by the recompile above.
+- No pytest module: the plan names none. No GPU binary of any kind was run; nothing outside the worktree
+  touched; temp files under scratch/ only (r2-h1.diff, r2-h1-recheck.log).
 
-## GPU tests left to the manager (the report's card batch, with this review's corrections)
+## GPU tests left to the manager (the plan's card batch, with this review's corrections)
 
-1. The HIP gfx1201 build of ik2_kernels + saguaro-ik2 + the three test targets (REPORT:120-126).
-2. `ik2_rdna_pf_test` and `ik2_rdna_at_test` on the card - their references are valid; expected lines
-   REPORT:133-134. The pf test's IQ cases carry N2 (self-referential) - a green run does not by itself anchor
-   the RDNA IQ decode against anything outside the branch.
-3. `ik2_rdna_iq_test` - **expected to fail as it stands (H1)**; resolve the reference question first, then
-   re-run. Do not read a red run here as a kernel bug.
-4. The engine A/B (8K/32K reads, greedy 256 identical, else KL) - for an IQ-type model add
-   `SAGUARO_IK2_RDNA_IQ=0` to the off arm (L2); for Mini (NVFP4) the report's arms are fine.
-5. `ik2_kernels_test` on CUDA - its IQ window section is expected to fail pre-existing (M1); not a bl47
-   regression.
-6. The real HIP syntax check on a ROCm host (REPORT:165) and the optional WIN_PROF measurement run.
+1. The HIP gfx1201 build of ik2_kernels + saguaro-ik2 + the three test targets (REPORT:120-126) - the
+   first real compile of the four .inc files, the three tests and the H1-restored decode in this tree.
+2. `ik2_rdna_iq_test` on the card - with the generic reference restored it should now pass (expected line
+   REPORT:132); do not read a red run as a kernel bug without checking the reference first
+   (FIX-REPORT:241-243).
+3. `ik2_rdna_pf_test` and `ik2_rdna_at_test` on the card (expected lines REPORT:133-134); the pf run is
+   also N-a's fault check (the unaligned 16-byte reads at odd addresses) - a fault there is a real finding.
+4. The engine A/B - 8K / 32K read tok/s on vs =0, greedy 256 identical, else KL (REPORT:144-160); for an
+   IQ-type model (Small) add `SAGUARO_IK2_RDNA_IQ=0` to the off arm and the matching kl.py arm (L-b; the
+   corrected command is FIX-REPORT:125-132). For Mini (NVFP4) the report's arms stand.
+5. `ik2_kernels_test` on CUDA - its IQ window section should now pass for IQ1_S / IQ2_XXS (H1) but may
+   still fail for IQ2_XS / IQ1_M, pre-existing (L-a); not a bl47 regression.
+6. The real HIP syntax check on a ROCm host (REPORT:163-168) and the optional WIN_PROF / timing runs
+   (REPORT:136-143: SAGUARO_IK2_RQ_TIME / RP_TIME / RP_SHAPE / RP_DENSE / RA_TIME, SAGUARO_IK2_WIN_PROF).
