@@ -704,7 +704,7 @@ MM3_MANIFEST = ROOT / "tools" / "mm3" / "download.json"
 MM3_PACK_TOOLS = ("tools/mm3/pack.py", "tools/mm3/st.py", "tools/strata_tokenizer.py", "tools/mm3/chat_template.jinja")
 MM3_DIR = "MiniMax-M3.1-Flash-EXL3-3.5bpw"
 # Where its EXL3 quant is offered: NVIDIA from V100 (cc 7.0 = MM3_MIN_CC) and AMD, Linux and Windows once maya-mm3
-# builds and runs there - MM3_ALL_PLATFORMS, the one switch (on; Windows has no gate of its own since 1.3.5).  Off: RTX 30 / A100 or
+# builds and runs there - MM3_ALL_PLATFORMS, the one switch.  Until then: Linux, RTX 30 / A100 or
 # newer (validated on sm_86 and sm_120); SAGUARO_MM3_MIN_CC=70 takes a V100 for testing.  AMD (HIP): too, as GLM's EXL3
 # quants there - maya-mm3's EXL3 kernels take the shared exl3.cu's HIP paths.  (Its reach used to be said as "everywhere
 # DeepSeek's EXL3 runs"; DeepSeek moved onto Pascal 6.1 in 1.2.8 (P3) - MiniMax's kernels are not audited
@@ -2328,6 +2328,9 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     step(1, "checking this PC")
     ds4 = family == "deepseek"
     mm3 = family == "minimax"
+    if mm3 and WIN and not MM3_ALL_PLATFORMS:
+        fail(f"{MM3}'s engine (maya-mm3) runs on Linux only for now (its Windows build is on the way)",
+             f"set it up on a Linux PC with an NVIDIA GPU ({mm3_gpus()})")
     if family == "qfn" and family_unavailable("qfn", a.backend):   # (said before anything is built or downloaded)
         fail(family_unavailable("qfn", a.backend), "it runs on a Linux PC: on AMD one RDNA 3 / 4 GPU, on NVIDIA "
              "one card or up to four equal ones splitting the layers - the layout it was measured on has 16 GB "
