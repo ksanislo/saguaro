@@ -790,6 +790,7 @@ class Setup(unittest.TestCase):
             self.assertIn(flag, a)
         self.assertEqual(a[a.index("--kv") + 1], "int8")
         self.assertEqual(a[a.index("--spec") + 1], "3")                 # (a native pack needs --spec T >= 2)
+        self.assertEqual(a[a.index("--spec-min-p") + 1], "0.5")         # (the measured draft floor: +3.7% over 0.7)
         self.assertNotIn("--prefill-pipe", a)                            # (one card: no split)
         _, cfg4, _ = self.write("35b-a3b", "ud-q4_k_xl", 4)
         if cfg4.get("layer_split"):
@@ -821,13 +822,43 @@ class Setup(unittest.TestCase):
 
     def test_write_config_compiled_drafter(self):
         """Path B drafts as Qwen3.8-Flash-Next: QFN's MTP drafter, built at load from Qwen4's blk.40 (--mtp <GGUF>), with
-        --spec 3 --spec-min-p 0.7, on one card, on the layer split and on AMD; no drafter: no --mtp."""
+        --spec 3 --spec-min-p 0.5, on one card, on the layer split and on AMD; no drafter: no --mtp."""
         for n, be in ((1, "cuda"), (4, "cuda"), (1, "hip")):
             _, cfg, gguf = self.write("35b-a3b", "ud-q4_k_xl", n, backend=be, drafter=True)
             a = cfg["args"]
             self.assertEqual(a[a.index("--mtp") + 1], str(gguf))
-            self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.7"])
+            self.assertEqual(a[a.index("--spec") + 1: a.index("--spec") + 4], ["3", "--spec-min-p", "0.5"])
             self.assertEqual(cfg["installer"]["drafter"], str(gguf))
+
+    def test_spec_min_p_config_is_moved(self):
+        """The draft floor 0.7 -> 0.5 at the start's migration: a Qwen4 config whose --spec-min-p is exactly the old
+        setup default (0.7) moves to 0.5, its old copy kept beside it as .bak; a hand-set value (0.6), no flag at all,
+        Qwen3.8-Flash-Next's and CYBER-FROST's configs (0.7, not measured) are left alone; once moved, nothing more
+        to do."""
+        inst = {"family": "qfn", "qwen4_model": "35b-a3b", "qwen4_quant": "ud-q4_k_xl"}
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t) / "saguaro-qwen4-35b-a3b-ud-q4_k_xl.json"
+            cfg = {"args": ["--spec", "3", "--spec-min-p", "0.7"], "installer": inst}
+            p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
+            self.assertTrue(maya.migrate_qwen4_spec_min_p(cfg, p))
+            self.assertEqual(cfg["args"][cfg["args"].index("--spec-min-p") + 1], "0.5")
+            baks = [f for f in Path(t).iterdir() if f.name != p.name]
+            self.assertEqual(len(baks), 1)                                # (the old copy, kept beside it)
+            self.assertIn("-pre-spec-min-p", baks[0].name)
+            self.assertIn("0.7", baks[0].read_text(encoding="utf-8"))
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(cfg, p))       # (idempotent)
+            hand = {"args": ["--spec-min-p", "0.6"], "installer": inst}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(hand))
+            self.assertEqual(hand["args"][1], "0.6")
+            bare = {"args": ["--spec", "3"], "installer": inst}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(bare))
+            flash = {"args": ["--spec", "3", "--spec-min-p", "0.7"],
+                     "installer": {"family": "qfn", "qwen_quant": "ud-q4_k_xl"}}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(flash))
+            self.assertEqual(flash["args"][3], "0.7")
+            cyber = {"args": ["--spec-min-p", "0.7"], "installer": {"family": "qfn", "qwen_quant": "q5_k_m"}}
+            self.assertFalse(maya.migrate_qwen4_spec_min_p(cyber))
+            self.assertEqual(cyber["args"][1], "0.7")
 
     def test_session_saves(self):
         """--session-saves on|evict|off (issue #6) in the compiled config: evict as SAGUARO_TURN_SAVE=0 in the env,
