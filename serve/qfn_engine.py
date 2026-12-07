@@ -1526,8 +1526,8 @@ class StrataEngine:
             except ValueError:
                 st[k] = v
         st["time"] = time.time()
-        run = getattr(self, "stat_run", None)          # (kept across an engine restart: it totals what the
-        if run is None:                                #  server has seen, and the sums survive a new process)
+        run = getattr(self, "stat_run", None)          # (kept across an engine restart - restart() re-inits this
+        if run is None:                                #  same instance - though a new server process starts fresh)
             run = self.stat_run = {"acc": 0.0, "off": 0.0, "since": st["time"]}
         for key, tot in (("draft_acc", "acc"), ("draft_off", "off")):
             try:
