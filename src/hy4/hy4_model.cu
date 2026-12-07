@@ -953,7 +953,8 @@ struct Model::Impl {
             slice % 4096 != 0)
             return nullptr;
         const size_t bytes = slice * nodes.size();
-#if defined(_WIN32)   // (no per-node pages there - one socket assumed, as the NUMA binds: the caller's cudaHostAlloc)
+#if defined(_WIN32)   // (no per-node pages there - one socket assumed, as the NUMA binds: the caller refuses with
+                      //  SAGUARO_HY4_TP_PART_NODES=1 instead of falling back to its cudaHostAlloc)
         (void) bytes;
         return nullptr;
 #else
