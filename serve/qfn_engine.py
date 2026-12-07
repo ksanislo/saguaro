@@ -1509,7 +1509,15 @@ class StrataEngine:
 
     def _parse_stat(self, line):
         """`STAT key=value ...` (the engine while its batch windows run, at most once a second): the live expert-tier
-        counters for the Monitor, kept like the GLM driver does - the latest reading and a recent history."""
+        counters for the Monitor, kept like the GLM driver does - the latest reading and a recent history.
+
+        ui-drafts-kept2: the engine reports draft_acc / draft_off as the DELTAS of its batch windows since its
+        previous STAT line (its window resets with each line, about once a second), and in a batch MTP drafts only
+        while a piped MTP group runs or a lookup window fires - so most seconds read 0 / 0 and the Monitor's
+        Speculation tile blanked to "-" between the seconds that drafted.  The deltas are therefore also summed
+        here into a running total (draft_acc_run / draft_off_run, over the window draft_run_since: the first STAT
+        line this engine has printed) and carried on every reading, so the tile shows the cumulative kept share
+        and a 0 second never blanks it."""
         st = {}
         for kv in line.split()[1:]:
             k, _, v = kv.partition("=")
@@ -1518,6 +1526,15 @@ class StrataEngine:
             except ValueError:
                 st[k] = v
         st["time"] = time.time()
+        run = getattr(self, "stat_run", None)          # (kept across an engine restart: it totals what the
+        if run is None:                                #  server has seen, and the sums survive a new process)
+            run = self.stat_run = {"acc": 0.0, "off": 0.0, "since": st["time"]}
+        for key, tot in (("draft_acc", "acc"), ("draft_off", "off")):
+            try:
+                run[tot] += float(st.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        st["draft_acc_run"], st["draft_off_run"], st["draft_run_since"] = run["acc"], run["off"], run["since"]
         self.stat = st
         hist = getattr(self, "stat_history", None)
         if hist is None:
