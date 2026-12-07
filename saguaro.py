@@ -10894,7 +10894,8 @@ def qwen4_quant_row(m: str, q: str, vram: list, ram: float, backend: str, defaul
     bits = Q4F.quant_bytes(m, q) * 8 / (e["params_b"] * 1e9)
     quality = f"KLD {spec['kld']}" if spec.get("kld") else f"~{bits:.1f} bits a weight"
     label = f"{spec['type']} - {qwen4_download_gb(m, q):.1f} GB download, " + \
-        (f"for {card} GB cards" if card else "the most accurate, experts beside the card in RAM") + f" ({quality})"
+        (f"for {card} GB cards" if card else "the most accurate, experts beside the card in RAM") + f" ({quality})" \
+        + (f" - {Q4F.quality_note(m, q)}" if Q4F.quality_note(m, q) else "")
     note = "recommended" if default else "all of it on this card" if f.get("where") == "vram" else \
         None if f["runs"] else "does not fit here"
     return label, note, f["why"]
@@ -11301,6 +11302,9 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     ok(f"model: {Q.shown('qwen4', f'{m}-{q}')} - {f['why']}")
     if f["where"] == "ssd":
         warn("most experts are read from the SSD as they route here: expect slow answers")
+    if Q4F.quality_note(m, q):
+        warn(f"{Q4F.model(m)['quants'][q]['type']} is one of the smallest sizes ({Q4F.quality_note(m, q)}): answers will be "
+             "noticeably worse than UD-IQ3_XXS's or UD-Q4_K_XL's - pick a larger one if this PC can run it")
     ok("pictures: " + ("off (--no-vision)" if getattr(a, "no_vision", False) else
                        "on (the picture tower, mmproj-F16, is downloaded with the model)" if e.get("pictures") else
                        "not for this model yet") +

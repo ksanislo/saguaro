@@ -40,6 +40,10 @@ ENGINE_FLOOR_GIB = {"default": (6.0, 12.0)}
 OS_ALLOWANCE_GIB = 4.0         # (the OS, a desktop and an editor beside the engine)
 
 
+QUALITY_FLOOR_QUANT = "ud-iq3_xxs"
+SSD_CACHE_RATIO = 1.0         # (the SSD share must fit the spare page cache: a share beyond it keeps reading the disk)
+
+
 def engine_floor_gib(quant: str, ctx: int = 65536) -> float:
     lo, hi = ENGINE_FLOOR_GIB.get(quant) or ENGINE_FLOOR_GIB["default"]
     t = min(1.0, max(0.0, (ctx - 65536) / (262144 - 65536)))
@@ -569,14 +573,41 @@ def ladder_default(key: str, cards: list, ram_gb: float, backend: str = "cuda") 
     if ram_holds(key, d, cards, ram_gb, backend):
         return d
     rows = sorted(offered(key), key=lambda q: quant_bytes(key, q), reverse=True)
+    floor0 = quant_bytes(key, QUALITY_FLOOR_QUANT)
     for q in rows:
-        if ram_holds(key, q, cards, ram_gb, backend):
+        if quant_bytes(key, q) >= floor0 - 1 and ram_holds(key, q, cards, ram_gb, backend):
+            return q
+    # QUALITY FLOOR (Ken 12-06: the super low quants answer noticeably worse whatever their tok/s): the largest quant up to the
+    # default from UD-IQ3_XXS up whose SSD share is at most SSD_CACHE_RATIO times the page cache the PC can spare
+    # (RAM - the engine's 64K floor - the OS allowance); else UD-IQ3_XXS itself if it runs at all.  The IQ2 rows come
+    # only where IQ3_XXS cannot run, UD-IQ1_M last (quality_note says so).
+    top = quant_bytes(key, d)
+    floor = quant_bytes(key, QUALITY_FLOOR_QUANT)
+    good = [q for q in rows if floor <= quant_bytes(key, q) <= top]
+    spare = max(0.0, ram_gb - engine_floor_gib(d) - OS_ALLOWANCE_GIB)
+    for q in good:
+        f = fit(key, q, cards, ram_gb, backend)
+        if f["runs"] and f.get("spill_gib", 0.0) <= SSD_CACHE_RATIO * spare:
+            return q
+    for q in reversed(good):
+        if fit(key, q, cards, ram_gb, backend)["runs"]:
+            return q
+    for q in rows:                                     # (IQ3_XXS cannot run: the IQ2 rows, then UD-IQ1_M last)
+        if quant_bytes(key, q) < floor0 - 1 and ram_holds(key, q, cards, ram_gb, backend):
             return q
     whole = [q for q in rows if fit(key, q, cards, ram_gb, backend)["where"] == "vram"]   # (all of it on the card)
     if whole:
         return whole[0]
     runs = [q for q in rows if fit(key, q, cards, ram_gb, backend)["runs"]]
     return runs[-1] if runs else d
+
+
+def quality_note(key: str, quant: str) -> str:
+    """The quant menu's plain words on the speed / quality trade (the sizes under UD-IQ3_XXS answer noticeably worse)."""
+    b = quant_bytes(key, quant)
+    if b < quant_bytes(key, QUALITY_FLOOR_QUANT) - 1:
+        return "fastest, weakest answers" if b < 12 * GIB else "faster, weaker answers"
+    return ""
 
 
 def best_quant(key: str, cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
