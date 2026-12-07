@@ -833,7 +833,7 @@ HY4_MODEL_NAME = "hy4-flash"
 # RAM: the offload path), or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (the same: ik2_fit.py)
 IK2 = Q.MODEL["ik2"]                               # "Inkling-2-Mini"
 IK2_SHOWN = Q.SHOWN["ik2"]
-IK2_EXE = BUILD / "saguaro-ik2"
+IK2_EXE = BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")   # (.exe on Windows, as EXE / DS4_EXE / MM3_EXE / qfn_exe(): the build lands build/saguaro-ik2.exe there)
 IK2_TARGET = "saguaro-ik2"
 IK2_MANIFEST = ROOT / "tools" / "ik2" / "download.json"
 IK2_TEMPLATE = ROOT / "tools" / "ik2" / "chat_template.jinja"
@@ -1411,7 +1411,7 @@ def select_build_backend(backend: str) -> None:
     EXE = BUILD / ("maya-metal" if backend == "metal" else "saguaro-glm.exe" if WIN else "saguaro-glm")
     DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
     MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
-    HY4_EXE, IK2_EXE = BUILD / "saguaro-hy4", BUILD / "saguaro-ik2"
+    HY4_EXE, IK2_EXE = BUILD / "saguaro-hy4", BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")
     LING_EXE = BUILD / "saguaro-ling"
     STAMP = BUILD / "MAYA-BUILD.json"
 

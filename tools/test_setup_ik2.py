@@ -64,7 +64,26 @@ class Names(unittest.TestCase):
         self.assertEqual((maya.IK2, maya.IK2_SHOWN, maya.IK2_MODEL_NAME),
                          ("Inkling-2-Mini", "Inkling 2 Mini", "inkling-2-mini"))
         self.assertIn("ik2", maya.FAMILIES)
-        self.assertEqual(maya.IK2_EXE.name, "saguaro-ik2")
+        self.assertEqual(maya.IK2_EXE.name, "saguaro-ik2.exe" if maya.WIN else "saguaro-ik2")
+
+    def test_the_engine_path_derives_exe_on_windows(self):
+        """saguaro-ik2 builds as build/saguaro-ik2.exe on Windows (MSVC and the HIP SDK's clang-cl both append it, as
+        windows.yml's saguaro-hy4.exe does for the sibling), and set_up_ik2's "the engine was not built" gate checks
+        IK2_EXE.exists() - so IK2_EXE, like EXE / DS4_EXE / MM3_EXE / qfn_exe(), has to carry the .exe there, or the
+        offered Windows setup stops on an engine it has just compiled, writes a config naming a file that does not
+        exist and misses build_step's already-compiled shortcut."""
+        saved = {n: getattr(maya, n) for n in ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE",
+                                               "IK2_EXE", "LING_EXE")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)              # (select_build_backend writes module globals: nothing leaks onward)
+        with tempfile.TemporaryDirectory() as root:
+            for win, name in ((True, "saguaro-ik2.exe"), (False, "saguaro-ik2")):
+                with patch.object(maya, "ROOT", Path(root)), patch.object(maya, "WIN", win):
+                    maya.select_build_backend("cuda")
+                    self.assertEqual(maya.IK2_EXE, Path(root) / "build" / name)
 
     def test_model_option(self):
         a = args(model="inkling-2-mini")
