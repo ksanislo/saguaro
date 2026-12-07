@@ -68,6 +68,8 @@ int main() {
         check(kvw_grow_target(32769, 32768, l) == 40960, "one cell past the window asks for a whole step");
         check(kvw_grow_target(30000, 32768, l) == 32768, "a grow never shrinks (below what it holds)");
         check(kvw_grow_target(1 << 20, 32768, l) == 262144, "the target never passes the ceiling");
+        check(kvw_grow_target(1, 20480, l) == 20480, "a conversation that fits a non-step-aligned window asks for nothing (the live window is never rounded up past it)");
+        check(kvw_grow_target(20481, 20480, l) == 24576, "one cell past a non-step-aligned window grows to the whole step past it");
     }
     {   // the settle's one-step rule
         const KvWindowLimits l = kvw_limits(32768, MIN_CELLS, 262144, 0, 8192);

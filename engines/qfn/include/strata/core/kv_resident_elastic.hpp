@@ -69,12 +69,17 @@ inline int64_t kvw_slots(int64_t cells, int64_t page_size) {
 
 /// The grow's whole-step target for a conversation that reached `need` cells (the kvg.step rule,
 /// generate.cpp's kvg_ensure): `need` rounded UP to a whole step, capped at the window's ceiling and
-/// never below what the window already holds (a grow never shrinks).  `live_cells` <= 0: no floor.
+/// never below what the window already holds (a grow never shrinks).  A conversation that FITS what the
+/// window already holds asks for nothing: the window keeps exactly what it holds - a live window that
+/// is not step-aligned (after a tail shrink to an arbitrary slot target, or a --kv-resident that is
+/// not a multiple of the step) is never rounded UP past what was asked (design 3.3: the window never
+/// exceeds the conversation's own cells).  `live_cells` <= 0: no floor.
 inline int64_t kvw_grow_target(int64_t need_cells, int64_t live_cells, const KvWindowLimits& l) {
-    int64_t want = std::min(std::max(need_cells, (int64_t) 1), l.max_cells);
-    want = std::max(want, live_cells);
-    if (l.step_cells > 0) want = (want + l.step_cells - 1) / l.step_cells * l.step_cells;
-    return std::min(want, l.max_cells);
+    const int64_t want = std::min(std::max(need_cells, (int64_t) 1), l.max_cells);
+    if (want <= live_cells) return live_cells;   // the conversation fits: no grow, and no rounding up past it
+    int64_t t = std::max(want, live_cells);
+    if (l.step_cells > 0) t = (t + l.step_cells - 1) / l.step_cells * l.step_cells;
+    return std::min(t, l.max_cells);
 }
 
 /// The settle's one-step rule (design 3.4 trigger 1): a round asks for at most ONE step past the live
