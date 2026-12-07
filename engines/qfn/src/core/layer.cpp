@@ -693,6 +693,14 @@ bool g_vram_main = false;   // qsa_set_vram_elastic_main: their VRAM pools and p
 bool g_vram_follow = false;
 std::atomic<bool> g_dev_failed{false};    // P124e: the last qsa_follow_grow ran out of VRAM (qsa_dev_pin_failed)
 std::atomic<bool> g_follow_live{true};    // P124e: off once the load decided to back the context state whole
+// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): the streamed state's resident K/V window
+// grows into free VRAM and gives it back, behind the giveway band.  Default off; off (or a card that
+// cannot do VMM, or --kv-resident 0) the window is the load-time constant exactly as today, byte for byte.
+// Scoped like g_vram_follow: on around the conversation holders' states at load, so a state built anywhere
+// else (the CLI single-shot path, every fallback) is carved as today.
+bool g_kv_win_elastic = false;
+int64_t g_kv_win_step = 8192;   // SAGUARO_KV_RESIDENT_ELASTIC_STEP: the logical step in cells (the kvg.step precedent)
+int64_t g_kv_win_cap = 0;       // SAGUARO_KV_RESIDENT_ELASTIC_MAX: a ceiling in cells (0: none past --max-context)
 struct HostPool {
     uint8_t* base = nullptr;
     uint64_t total = 0;
@@ -2237,6 +2245,20 @@ uint64_t qsa_scores_backed_bytes(int32_t i) {
 void qsa_set_kv_resident(int64_t cells) { g_kv_resident = cells > 0 ? cells : 0; }
 int64_t qsa_kv_resident() { return g_kv_resident; }
 int64_t qsa_kv_resident_min() { return 20480; }
+// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): the elastic resident window's switch.
+// generate.cpp gates it (--kv-resident > 0, serve mode, a card that does VMM) and the step/cap knobs are
+// read here; off (the default) the window is the load-time constant exactly as today, byte for byte.  Set
+// before sizing and initializing the session - the over-carve is priced by qsa_state_bytes once it is on.
+void qsa_set_kv_resident_elastic(bool on) {
+    g_kv_win_elastic = on;
+    if (const char* v = std::getenv("SAGUARO_KV_RESIDENT_ELASTIC_STEP"); v != nullptr && std::atoll(v) > 0)
+        g_kv_win_step = std::atoll(v);
+    if (const char* v = std::getenv("SAGUARO_KV_RESIDENT_ELASTIC_MAX"); v != nullptr && std::atoll(v) > 0)
+        g_kv_win_cap = std::atoll(v);
+}
+bool qsa_kv_resident_elastic() { return g_kv_win_elastic; }
+int64_t qsa_kv_resident_elastic_step() { return g_kv_win_step; }
+int64_t qsa_kv_resident_elastic_cap() { return g_kv_win_cap; }
 uint64_t qsa_kv_host_bytes() { return g_kv_host_bytes.load(); }
 uint64_t qsa_kv_host_reserved_bytes() { return g_kv_host_reserved.load(); }
 // P124e (round 12, manager card A): one growth step across every elastic host copy, in bytes - the lead

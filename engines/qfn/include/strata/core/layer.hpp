@@ -260,6 +260,11 @@ struct QsaState {
     /// indexer keys) live in a FOLLOW pool (qsa_set_vram_elastic): addresses for the whole context, VRAM for the
     /// start step, grown with the conversation by qsa_follow_grow - its index in layer.cpp's pool registry; -1: carved.
     int32_t follow_elastic = -1;
+    /// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): this streamed state's K/V pool arrays live in a
+    /// VmmRange sized for the window's ceiling (max_cells), mapped for the start step and grown/shrunk with the
+    /// conversation and the giveway band by qsa_window_grow / qsa_window_shrink - its index in layer.cpp's window
+    /// registry; -1: the window is carved as today (the switch off, a card without VMM, or not a streamed state).
+    int32_t win_elastic = -1;
     strata::kernels::KvHostPools host;
     strata::kernels::KvStreamMap map;
     int64_t idx_pooled_rows = 0;     ///< rows of `idx_pooled` (a ring, which has no indexer, keeps 2)
@@ -328,6 +333,20 @@ int64_t qsa_kv_resident();
 /// The fewest resident cells a streamed layer may have: one verify window's selections (8 queries x 2,051 cells
 /// in whole blocks) must fit at once, with room to spare.
 int64_t qsa_kv_resident_min();
+/// SAGUARO_KV_RESIDENT_ELASTIC (docs/design/kv-vram-elastic.md): the elastic resident window's switch.  A
+/// streamed state's K/V pool arrays get addresses for the window's CEILING (min(--max-context,
+/// SAGUARO_KV_RESIDENT_ELASTIC_MAX)) in a VmmRange of their own, physical VRAM only for the start step
+/// (--kv-resident, the window as today), and the window grows into free VRAM / gives it back behind the
+/// giveway band as the conversation and the card move.  generate.cpp gates it (--kv-resident > 0, serve
+/// mode, a card that does VMM) and falls back to today's window with one line saying why; off (the
+/// default) the window is the load-time constant byte for byte.  Set before sizing and initializing the
+/// session (qsa_state_bytes prices the over-carve once it is on).
+void qsa_set_kv_resident_elastic(bool on);
+bool qsa_kv_resident_elastic();
+/// The window's logical step in cells (SAGUARO_KV_RESIDENT_ELASTIC_STEP, default 8192) and its ceiling in
+/// cells (SAGUARO_KV_RESIDENT_ELASTIC_MAX, 0: none past --max-context).
+int64_t qsa_kv_resident_elastic_step();
+int64_t qsa_kv_resident_elastic_cap();
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// The K/V bytes of ONE position in one QSA layer at the K/V dtype in use (the pool arrays: codes and scales;

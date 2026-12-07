@@ -6162,6 +6162,33 @@ int main(int argc, char** argv) {
         // ... and their VRAM pools and pooled keys grow too, under the elastic slots (they draw on the same budget)
         const bool vram_main = o.serve && o.batch > 0 && elastic_slots_mode() == 2 && host_vram_main_env();
         strata::core::qsa_set_vram_elastic_main(vram_main && strata::core::vmm_available(primary_device));
+        // SAGUARO_KV_RESIDENT_ELASTIC (default off; docs/design/kv-vram-elastic.md): the streamed state's resident
+        // K/V window grows into free VRAM and gives it back, behind the giveway band.  On requires --kv-resident
+        // N > 0 (streaming - with N = 0 the whole K/V is in VRAM and --kv-grow is that machine), serve mode (the
+        // solo session and the --batch slot sessions; the CLI single-shot path carves as today, the
+        // qsa_set_vram_elastic scoping rule above), and a card that does VMM.  It falls back to today's window
+        // with one line saying why (the vmm_reason pattern).  Set before the carves below so session_bytes prices
+        // the over-carve; per state, qsa_state_init re-checks VMM on the state's own card.
+        {
+            const char* ev = std::getenv("SAGUARO_KV_RESIDENT_ELASTIC");
+            const bool asked = ev != nullptr && ev[0] != '\0' && ev[0] != '0';
+            const char* why = nullptr;
+            if (asked) {
+                why = o.kv_resident <= 0
+                          ? "--kv-resident keeps every cell in VRAM (the window has nothing to grow; --kv-grow is that machine)"
+                      : !o.serve
+                          ? "not serve mode (the CLI single-shot path carves the window as today)"
+                      : !strata::core::vmm_available()
+                          ? strata::core::vmm_reason()
+                          : nullptr;
+            }
+            const bool on = asked && why == nullptr;
+            strata::core::qsa_set_kv_resident_elastic(on);
+            if (asked)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_KV_RESIDENT_ELASTIC: %s\n",
+                             on ? "ENGAGED - the resident K/V window grows into free VRAM and gives it back"
+                                : why);
+        }
         // P124e (round 5, manager card): every load-time device allocation of the conversation holders is accounted
         // by name (the load's table before the expert cache sizes itself prints them with the delta the card charged).
         const uint64_t solo_carve = strata::core::session_bytes(g, o.max_context, K, 0, hi0);
