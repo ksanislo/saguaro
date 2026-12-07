@@ -2300,7 +2300,9 @@ bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_
     }
     size_t gi = 0;
     bool mapped = true;
-    {
+    std::vector<strata::core::VmmChunk> refused;   // the refused array's unmapped chunks, given back below OUTSIDE
+    int64_t refused_budget = 0;                    // the window lock - the budget's free list first, the rest to
+    {                                              // the driver (qsa_slots_grow's rule; the leaf rule's order)
         std::lock_guard<std::mutex> lk(g_win_mu);
         KvWindow& w = *g_windows[(size_t) st.win_elastic];
         const strata::core::OnDevice on2(dev);
@@ -2311,17 +2313,28 @@ bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_
             for (int64_t c = c0; c < c1; ++c)
                 if (!w.range.mapped(c)) fresh.push_back(c);
             if (fresh.empty()) continue;
+            // The map takes got's chunks in order, so the chunks it mapped are got's front ones at these
+            // positions: the first min(from_pool, ...) of them are the budget's - on a refusal those go back to
+            // the budget's free list, not to the driver (the budget's capacity must not leak on a refused map;
+            // qsa_slots_grow's rule, and the leftover loop below's).  (The one chunk map_range itself refused -
+            // its take's handle, a map of an already-created chunk failing - the driver has back already; at
+            // most one per failed grow, and the VA is reserved whole, so this is the rarest of the rare.)
+            const int64_t gi0 = (int64_t) gi;
             if (!w.range.map_range(c0, c1, [&] { return strata::core::take_grown_chunk(got, gi); })) {
+                int64_t m = 0;
+                for (const int64_t c : fresh) m += w.range.mapped(c) ? 1 : 0;
+                refused_budget = std::max<int64_t>(0, std::min(from_pool, gi0 + m) - gi0);
                 for (const int64_t c : fresh)   // what landed stays landed; the refused array's fresh is given back
-                    if (const strata::core::VmmChunk h = w.range.unmap(c)) strata::core::vmm_chunk_free(h);
+                    if (const strata::core::VmmChunk h = w.range.unmap(c)) refused.push_back(h);
                 mapped = false;
                 break;
             }
             for (const int64_t c : fresh) {   // a chunk that held another customer's cells is zeroed, as a new session is
                 if (cudaMemsetAsync(w.range.base() + (uint64_t) c * G, 0, (size_t) G, nullptr) != cudaSuccess) {
                     (void) cudaGetLastError();
+                    refused_budget = std::max<int64_t>(0, std::min(from_pool, (int64_t) gi) - gi0);
                     for (const int64_t cc : fresh)
-                        if (const strata::core::VmmChunk h = w.range.unmap(cc)) strata::core::vmm_chunk_free(h);
+                        if (const strata::core::VmmChunk h = w.range.unmap(cc)) refused.push_back(h);
                     mapped = false;
                     break;
                 }
@@ -2337,8 +2350,17 @@ bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_
                              strata::kernels::kKvCtlLiveSlots);
             }
             w.live_slots = target_slots;
-            w.budget_held += from_pool;   // the budget's chunks are the window's to give back first (design 3.5 step 4)
+            // Only the budget's chunks the map ACTUALLY took are the window's to give back first (design 3.5 step
+            // 4): what the map never took went back to the budget below, and counting it here would drift the
+            // shrink's budget_return into handing the budget fresh chunks that were never its.
+            w.budget_held += std::min<int64_t>(from_pool, (int64_t) gi);
         }
+    }
+    // The refused array's chunks: the budget's back to the budget's free list, the rest to the driver.  Outside
+    // the window lock (qsa_slot_budget_give takes the budget's lock - no layer lock is carried into it).
+    for (size_t i = 0; i < refused.size(); ++i) {
+        if ((int64_t) i < refused_budget) strata::core::qsa_slot_budget_give(dev, refused[i]);
+        else strata::core::vmm_chunk_free(refused[i]);
     }
     for (size_t i = gi; i < got.size(); ++i) {   // (what the map never took)
         if ((int64_t) i < from_pool) strata::core::qsa_slot_budget_give(dev, got[i]);
