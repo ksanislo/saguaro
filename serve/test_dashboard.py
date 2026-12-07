@@ -1080,6 +1080,52 @@ console.log(JSON.stringify(out));""")
         self.assertEqual(got["last"]["text"], "50% (600 of 1,200)")
         self.assertEqual(got["oldServer"]["state"], "none")
 
+    def test_speculation_keeps_the_running_totals_across_a_zero_second(self):
+        # ui-drafts-kept2: QFN's STAT draft_acc / draft_off are the deltas of one ~1 s window and a batch second
+        # without drafts reads 0 / 0 - the tile flashed a % then returned to "-".  The driver's running totals
+        # (draft_acc_run / draft_off_run) keep it stable: an alternating 0 / non-0 second never blanks it, nothing
+        # drafted at all stays an explicit dash, and an idle tile whose last answer offered 0 falls back to them.
+        got = self.node("""
+const now = 1000;
+const eng = (modes) => ({speculation: modes});
+const live = (o) => ({state: "generating", elapsed_s: 5, ...o});
+const stat = (o) => ({now: {time: now - 1, ...o}});
+const v = (m) => sv.speculationView(m, now);
+const out = {
+  // (the window seconds alternate 0 / non-0: the running totals hold the share both seconds)
+  zeroSecond: v({engine: eng(["MTP"]), live: live({}),
+                 tiers: stat({draft_acc: 0, draft_off: 0, draft_acc_run: 124, draft_off_run: 200}), requests: []}),
+  keptSecond: v({engine: eng(["MTP"]), live: live({}),
+                 tiers: stat({draft_acc: 50, draft_off: 80, draft_acc_run: 124, draft_off_run: 200}), requests: []}),
+  // (the running totals win over the window's own delta - the 0 second must not blank)
+  runWins: v({engine: eng(["MTP"]), live: live({}),
+              tiers: stat({draft_acc: 0, draft_off: 0, draft_acc_run: 7, draft_off_run: 10}), requests: []}),
+  // (nothing drafted at all: an explicit dash, never a made-up 0%)
+  never: v({engine: eng(["MTP"]), live: live({}), tiers: stat({draft_acc_run: 0, draft_off_run: 0}), requests: []}),
+  neverOld: v({engine: eng(["MTP"]), live: live({}), requests: []}),
+  // (idle: the last answer offered nothing (its BDONE's 0) - the running totals still speak)
+  idleZeroRun: v({engine: eng(["MTP"]), live: {state: "idle"},
+                  tiers: stat({draft_acc_run: 30, draft_off_run: 50}),
+                  requests: [{drafts_offered: 0, drafts_accepted: 0}]}),
+  idleZeroNone: v({engine: eng(["MTP"]), live: {state: "idle"},
+                   tiers: stat({draft_acc_run: 0, draft_off_run: 0}),
+                   requests: [{drafts_offered: 0, drafts_accepted: 0}]}),
+  idleZeroNoTiers: v({engine: eng(["MTP"]), live: {state: "idle"},
+                      requests: [{drafts_offered: 0, drafts_accepted: 0}]}),
+  // (idle: the last answer's own figures still win when they are not 0)
+  idleLast: v({engine: eng(["MTP"]), live: {state: "idle"},
+               tiers: stat({draft_acc_run: 30, draft_off_run: 50}),
+               requests: [{drafts_offered: 1200, drafts_accepted: 600}]}),
+};
+console.log(JSON.stringify(out));""")
+        for k in ("zeroSecond", "keptSecond"):                                    # (stable across the alternating seconds)
+            self.assertEqual((got[k]["state"], got[k]["text"], got[k]["name"]), ("kept", "62% (124 of 200)", "MTP"), k)
+        self.assertEqual((got["runWins"]["state"], got["runWins"]["text"]), ("kept", "70% (7 of 10)"))
+        for k in ("never", "neverOld", "idleZeroNone", "idleZeroNoTiers"):        # (nothing drafted: the explicit dash)
+            self.assertEqual((got[k]["state"], got[k]["text"]), ("waiting", "\u2014"), k)
+        self.assertEqual((got["idleZeroRun"]["state"], got["idleZeroRun"]["text"]), ("kept", "60% (30 of 50)"))
+        self.assertEqual(got["idleLast"]["text"], "50% (600 of 1,200)")           # (the last answer's own, not 0: it stands)
+
     def test_experts_on_the_ssd_have_their_bytes_like_the_other_tiers(self):
         got = self.node("""
 const n = {vram_used: 300, ram_used: 500, vram_gb: 12.5, ram_gb: 20.25, disk_gb: 31.4};
