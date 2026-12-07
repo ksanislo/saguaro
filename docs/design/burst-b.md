@@ -18,10 +18,15 @@ Sources and their limits:
   rules; the design is written from the plan's own enumeration of the pieces plus the code. Flagged
   again in the report's open questions.
 - Base: `saguaro/dev` with `saguaro/q1-burst-a` merged (this branch).
-- Model shape throughout: Qwen4-35B-A3B, `strata::geo::ModelGeometry` defaults
-  (`engines/qfn/include/strata/core/geometry.hpp:25-59`): `n_embd 2560`, `n_layers 48`,
-  `qsa_interval 4` → **12 QSA (attention) layers, 36 GDN layers**, `n_head 24`, `n_head_kv 2`,
-  `head_dim 256`, `idx_top_k 2048`, `idx_block 4`, `hc 4`, `n_expert 512`, `n_expert_used 10`.
+- Model shape throughout: Qwen4-35B-A3B as shipped — `qwen4_35b_a3b()`
+  (`engines/qfn/include/strata/core/geometry.hpp:86-106`) and the kernels' compile-time
+  `geo::Shape<true>` (`engines/qfn/include/strata/core/kernel_geo.hpp:14-41`): `n_embd 2048`,
+  `n_layers 40`, `qsa_interval 4` → **10 QSA (attention) layers, 30 GDN layers**, `n_head 16`,
+  `n_head_kv 2` (G = 8 query heads per KV head, `kernel_geo.hpp:19,28`), `head_dim 256`, indexer
+  4 × 128 with `idx_top_k 2048` / `idx_block 4` (the defaults; Qwen4 does not override them),
+  `hc 4`, `ssm_v_heads 32`, `ssm_value_dim 4096`, `ssm_conv_channels 8192`, `n_expert 256`,
+  `n_expert_used 8`, `n_ff 512`. The struct defaults at `geometry.hpp:25-59` are Flash-Next's
+  (2560/48/24/512) — one binary runs both shapes, selected at load (`select_geometry`).
 
 ---
 
@@ -86,25 +91,27 @@ Read off the code, no card. QSA is **sparse**: a query attends only to its selec
 selection width saturates.
 
 - Selection width per row: `qsa_selection_width(n_kv, s) = min(n_kv, idx_top_k + idx_block - 1)
-  = min(n_kv, 2051)` (`engines/qfn/include/strata/kernels/qsa.hpp:133-136`, geometry `:111-112`).
-  At 100K context (`n_kv = 100000 ≥ 2051`) every row selects **2051 cells**. The kernel reads
-  `n_ids = step[kStepWidth] = 2051` cells per row (`qsa_decode_attn.cu:172`, `:176`).
+  = min(n_kv, 2051)` (`engines/qfn/include/strata/kernels/qsa.hpp:133-136`; Qwen4's `idx_top_k 2048`
+  / `idx_block 4` are the `geometry.hpp:46-47` defaults, which `qsa_real_shapes()` at `qsa.hpp:109-117`
+  mirrors). At 100K context (`n_kv = 100000 ≥ 2051`) every row selects **2051 cells**. The kernel
+  reads `n_ids = step[kStepWidth] = 2051` cells per row (`qsa_decode_attn.cu:172`, `:176`).
 - Bytes per selected cell (default **fp16** KV, `KV_MODE 0`): the cell is read by one block per KV
   head (`n_head_kv = 2`), each reading that head's K (`head_dim 256`) for scoring and V (`256`) for
-  the value → `2 heads × (256 K + 256 V) × 2 B = 2048 B/cell`.
+  the value → `2 heads × (256 K + 256 V) × 2 B = 2048 B/cell`. (Shape-independent: `kNKV 2` /
+  `kHD 256` are shared by both compiled shapes, `compiled_geo.hpp:36-37`.)
 - Per row, per QSA layer: `2051 × 2048 = 4,200,448 B ≈ 4.006 MiB`.
 - Reads are **per row** (§1), so a `T`-row window reads `T` times that, per QSA layer; the model has
-  12 QSA layers.
+  **10** QSA layers (40 layers, interval 4).
 
-| T (rows) | per row | per QSA layer (T rows) | whole window (×12 layers) |
+| T (rows) | per row | per QSA layer (T rows) | whole window (×10 layers) |
 | ---: | ---: | ---: | ---: |
-| 8  | 4.006 MiB | 32.05 MiB | 384.6 MiB |
-| 16 | 4.006 MiB | 64.09 MiB | 769.1 MiB |
-| 32 | 4.006 MiB | 128.19 MiB | 1.50 GiB |
-| 64 | 4.006 MiB | 256.38 MiB | 3.00 GiB |
+| 8  | 4.006 MiB | 32.05 MiB | 320.5 MiB |
+| 16 | 4.006 MiB | 64.09 MiB | 640.9 MiB |
+| 32 | 4.006 MiB | 128.19 MiB | 1.25 GiB |
+| 64 | 4.006 MiB | 256.38 MiB | 2.50 GiB |
 
-(Exact bytes: per row 4,200,448; per layer `T × 4,200,448`; window `12 × T × 4,200,448`. T=64 window
-= 3,225,944,064 B.)
+(Exact bytes: per row 4,200,448; per layer `T × 4,200,448`; window `10 × T × 4,200,448`. T=64 window
+= 2,688,286,720 B.)
 
 Reading the table:
 
@@ -278,7 +285,7 @@ switch classified in the repeatable-switch list (`tools/test_repeatable_switches
 ### 3.7 The multi-query exact attention kernel (the read fix)
 
 Because §1 shows the reads are per row, a wide window's attention is the piece that must change to
-make T=64 affordable: at T=64 the window issues 3.0 GiB of K/V reads (§2) where the rows' selections
+make T=64 affordable: at T=64 the window issues 2.5 GiB of K/V reads (§2) where the rows' selections
 overlap heavily. The fix is a **multi-query exact attention kernel** that reads each selected cell's
 K/V **once** and computes its score and value contribution for **every row that selected it**.
 
@@ -303,11 +310,12 @@ Shape of it:
    union cell's K once (scoring) and V once (value), and for each cell loops the rows in that cell's
    row-list, scoring against that row's query and folding `w[row][cell] × V[cell]` into that row's
    accumulator. The query tile is the constraint: one row's queries for a KV head are `G × HD` floats
-   (`sq[G][HD]`, `qsa_decode_attn.cu:169`; G is 8 or 12, `:29-30`, `:121`), so a block can hold a few
-   rows' queries in shared memory (T4/sm_75 is 64 KB/SM) — rows are processed in subgroups whose
-   query tiles fit, each subgroup pass reading the union chunk's K/V once. K/V global reads drop from
-   `T × 2051` cells to `|union|` cells per (window, KV head); for consecutive positions with heavy
-   overlap `|union| ≪ T × 2051`, and the saving grows with T.
+   (`sq[G][HD]`, `qsa_decode_attn.cu:169`; G is 8 on Qwen4 — 16 heads / 2 KV heads,
+   `kernel_geo.hpp:19,28` — and 12 on Flash-Next, `:29-30`, `:121`), so an 8 KB query tile on Qwen4
+   means a block can hold several rows' queries in shared memory (T4/sm_75 is 64 KB/SM) — rows are
+   processed in subgroups whose query tiles fit, each subgroup pass reading the union chunk's K/V
+   once. K/V global reads drop from `T × 2051` cells to `|union|` cells per (window, KV head); for
+   consecutive positions with heavy overlap `|union| ≪ T × 2051`, and the saving grows with T.
 3. **Merge unchanged.** The per-row partials feed the existing merge; no change there.
 
 The honest limit: this is a real kernel, not a wrap. It must be written for each KV mode (fp16/int8/
@@ -325,28 +333,29 @@ exact.
 
 The window's device arena is carved once at `init` sized by `max_t` (`verify.cpp:1023-1052`), so it
 grows linearly with the widest T the verifier is initialised for. The dominant per-token terms
-(Qwen4, fp32 buffers, at 100K context where `max_blocks_ ≈ 25002`, `verify.cpp:870`):
+(Qwen4's shape — `n_embd 2048`, 30 GDN layers, `C 8192`, `ZV 4096`, `n_head 16`, K=8 experts used —
+fp32 buffers, at 100K context where `max_blocks_ ≈ 25002`, `verify.cpp:870`):
 
 | term (per token) | bytes/token | note |
 | --- | ---: | --- |
-| `qkv_L_` + `h_L_` (GDN conv in/out) | 2,949,120 | `2 × 36 × 10240 × 4` — the dominant term |
-| `attn_scratch_` (chunked-attention partials) | 817,600 | `qsa_decode_attn_scratch_floats(2051) × 4`, `verify.cpp:871` |
-| `parts_` + `hit_out_` + `h_ymiss_` (expert combine) | 307,200 | `3 × 10 × 2560 × 4` |
-| `qfull_`+`qcur_`+`attn_`+`attn32_` | 122,880 | attention row buffers |
+| `qkv_L_` + `h_L_` (GDN conv in/out) | 1,966,080 | `2 × 30 × 8192 × 4` — the dominant term (1.875 MiB) |
+| `attn_scratch_` (chunked-attention partials) | 545,152 | `(33 chunks × 16 heads × 258 + 64) × 4`, `verify.cpp:871` |
+| `parts_` + `hit_out_` + `h_ymiss_` (expert combine) | 196,608 | `3 × 8 × 2048 × 4` |
+| `qfull_`+`qcur_`+`attn_`+`attn32_` | 81,920 | `(16×512 + 3×16×256) × 4` |
 | `scores_` (block scores) | 100,008 | `max_blocks_ × 4`, scales with context |
-| `R_` + `xn_` (residual / hyper-connections) | 81,920 | `2 × 4 × 2560 × 4` |
-| `z_`+`y_`+`y_dummy_` (GDN recurrence) | 73,728 | `3 × 6144 × 4` |
-| PLE/emb/mixed/bo/shared | 51,200 | `5 × 2560 × 4` |
-| q8_1 images (`xq_`,`sh_xq_`,`xil_`) | ~27,648 | already T-column |
-| `gate_L_`+`beta_L_`, `sel_`, `idx_raw_L_`+`qidx_`, `kcur_`+`vcur_`, misc | ~38,000 | |
-| **total** | **≈ 4.57 MB/token ≈ 4.36 MiB/token** | |
+| `R_` + `xn_` (residual / hyper-connections) | 65,536 | `2 × 4 × 2048 × 4` |
+| `z_`+`y_`+`y_dummy_` (GDN recurrence) | 49,152 | `3 × 4096 × 4` |
+| PLE/emb/mixed/bo/shared | 40,960 | `5 × 2048 × 4` |
+| q8_1 images (`xq_`,`sh_xq_`,`xil_`) | ~18,432 | `max_in 4096`, already T-column |
+| `gate_L_`+`beta_L_`, `sel_`, `idx_raw_L_`+`qidx_`, `kcur_`+`vcur_`, `logits_`, misc | ~29,600 | |
+| **total** | **≈ 3.09 MB/token ≈ 2.95 MiB/token** | |
 
 | T | window arena (device) |
 | ---: | ---: |
-| 8  | ≈ 35 MiB |
-| 16 | ≈ 70 MiB |
-| 32 | ≈ 139 MiB |
-| 64 | ≈ 279 MiB |
+| 8  | ≈ 24 MiB |
+| 16 | ≈ 47 MiB |
+| 32 | ≈ 94 MiB |
+| 64 | ≈ 189 MiB |
 
 On top of the arena:
 
@@ -360,9 +369,9 @@ On top of the arena:
 
 Context on a 16 GB card (T4 sm_75 / RX 9070 XT gfx12): Qwen4-35B-A3B UD-Q4_K_XL already runs on 1-2×
 T4 16 GB with its experts in RAM (`docs/SPEEDS.md`), so the GPU holds the dense weights + active
-experts + the KV cache + the window arena. The KV cache at 100K fp16 is ≈ `12 × 100000 × 2048 B
-≈ 2.3 GiB` (plus the indexer's pooled keys, ≈ 77 MiB). Against that, the **incremental** VRAM of a
-wide window is the arena delta — ≈ 244 MiB from T=8 to T=64 — plus any extra graphs. That is
+experts + the KV cache + the window arena. The KV cache at 100K fp16 is ≈ `10 × 100000 × 2048 B
+≈ 1.9 GiB` (plus the indexer's pooled keys, fp32, ≈ 122 MiB). Against that, the **incremental** VRAM
+of a wide window is the arena delta — ≈ 165 MiB from T=8 to T=64 — plus any extra graphs. That is
 affordable on 16 GB *if* the KV/weights budget leaves the headroom; the binding constraints are the
 per-graph memory and the capture-time spike, which the existing eviction path is built to absorb. The
 arena itself is not the obstacle; §3.7's read cost (and §2's linear-in-T bytes) are the reason a wide
