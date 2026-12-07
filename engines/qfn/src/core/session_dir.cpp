@@ -111,7 +111,12 @@ SessionDirCap session_dir_cap(uint64_t fixed_bytes, bool have_disk, uint64_t fre
     return c;
 }
 
-SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) { preload_limits_.admit_mapped = nullptr; }
+SessionDir::SessionDir(Options o) : o_(std::move(o)), preload_limits_(o_.limits) {
+    preload_limits_.admit_mapped = nullptr;
+    // SAGUARO_CKPT_LIVE_REUSE (session_log.hpp): a checkpoint state the file already holds as its previous live
+    // state is reused instead of written again - off by default (save-write-volume: ~118 MB of state per turn)
+    if (const char* v = std::getenv("SAGUARO_CKPT_LIVE_REUSE")) o_.log_format.checkpoint_live_reuse = std::atoi(v) != 0;
+}
 
 SessionDir::~SessionDir() {
     {

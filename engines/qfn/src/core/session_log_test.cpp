@@ -299,6 +299,37 @@ int main() {
         check(compacted && !st.appended && st.garbage_bytes == 0, "the file was rewritten whole");
         check(st.file_bytes < biggest && st.file_bytes < whole + 4096, "and is its named size again");
     }
+    {   // SAGUARO_CKPT_LIVE_REUSE: the newest checkpoint's state IS the file's previous live state (the tokens before
+        // the newest message start are the previous turn's whole conversation, and its end state is that checkpoint's
+        // state) - under a different key, so the chunk hashes never match and it is written again without the switch.
+        // The bytes are compared: less than a full match writes what it writes today.
+        SessionLogOptions on = lo;
+        on.checkpoint_live_reuse = true;
+        const SavedConversation a = conv(1000, 9);
+        SavedConversation b = conv(1200, 20);
+        b.checkpoints.back().gdn = a.live.gdn;
+        b.checkpoints.back().ple = a.live.ple;
+        b.checkpoints.back().tails = a.live.tails;
+        b.checkpoints.back().dead = a.live.dead;
+        b.checkpoints.back().block_pos = a.live.block_pos;
+        const uint64_t ck_state = b.checkpoints.back().gdn.size() + b.checkpoints.back().ple.size() +
+                                  b.checkpoints.back().tails.size() + b.checkpoints.back().dead.size() +
+                                  b.checkpoints.back().block_pos.size();
+        check(session_log_save(path("lr1"), a, id, st, err, wo, nullptr, lo), "a is written");
+        check(session_log_save(path("lr2"), a, id, st, err, wo, nullptr, lo), "a is written");
+        check(session_log_save(path("lr3"), a, id, st, err, wo, nullptr, on), "a is written");
+        check(session_log_save(path("lr1"), b, id, st, err, wo, nullptr, on) && st.appended && reads_as(path("lr1"), b),
+              "b is appended, its checkpoint reusing the live state it is made of");
+        const uint64_t reused_on = st.reused_bytes, written_on = st.written_bytes;
+        check(session_log_save(path("lr2"), b, id, st, err, wo, nullptr, lo) && reads_as(path("lr2"), b),
+              "b is appended without the switch");
+        check(reused_on >= ck_state && st.reused_bytes < ck_state && written_on < st.written_bytes,
+              "with the switch the checkpoint state is left in place, without it written again");
+        const SavedConversation c = conv(1100, 30);   // a checkpoint that is its own state, not the file's live state
+        check(session_log_save(path("lr3"), c, id, st, err, wo, nullptr, on) && st.appended && reads_as(path("lr3"), c),
+              "a checkpoint that is not the live state is appended");
+        check(st.reused_bytes < ck_state, "and nothing of it is reused");
+    }
     {   // an old-format session file is not a session log, and stays readable as what it is
         const SavedConversation a = conv(1000, 9);
         size_t n = 0;
