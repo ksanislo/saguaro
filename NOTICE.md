@@ -17,4 +17,10 @@ Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hug
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
+Qwen4-35B-A3B's MTP graft, tools/qwen4_graft.py (the model step of --update, saguaro.py's graft_qwen4_models), ports
+MTP/graft_mtp.py from unsloth/Qwen4-35B-A3B-GGUF (Unsloth; the repository's license, Apache License 2.0 -
+https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF): the byte-range patch's logic (the GGUF header walk to the
+blk.40 range, the ranged download, the two sha256 checks, the in-place patch and its read-back), adapted to this
+project's catalog, tables and records.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
