@@ -73,6 +73,12 @@ bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
 
 /// The bench only: the AMD latency-hidden kernels on (1) or off (0); -1 = SAGUARO_GR_FAST.
 void fused_gr_set_fast(int on);
+/// SAGUARO_HC_Q8_COALESCED's switch, pushed into the current card's g_q8_coal device symbol once, at engine init
+/// (Verifier::init calls it next to fused_gr_check) - never from a launch path: a cudaMemcpyToSymbol inside a graph
+/// capture fails on HIP ("operation would make the legacy stream depend on a capturing blocking stream").  The off
+/// path (the default) copies nothing, so the Q8 read's 2-byte path - what the T4 box runs - is untouched; per device
+/// and idempotent, so a layer split's stages each get their own card's symbol.
+void q8_coal_init();
 /// The multi read's variants (#315; not main's opt-in SAGUARO_GR_V3 read, which sums in another order), all computing
 /// every output with the plain read's operations in its order, so bitwise the plain read's and the single-token
 /// read's: plain (0.1.31's default: the norm one block per token, the down projection on 41 blocks), split (the norm

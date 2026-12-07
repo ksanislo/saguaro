@@ -1635,19 +1635,13 @@ static_assert(LR % (WARPS * Q8_RPW) == 0 && Q8_KC % 128 == 0 && LR <= 3 * 128, "
 // warp reads 4 consecutive Q8_0 blocks as 34 aligned u32 words and redistributes by shuffles, instead of
 // the per-lane 2-byte reads below.  Byte-identical outputs (the same values in the same registers, the
 // same dot and sum order); wave64 keeps the 2-byte path (the absolute-lane shuffles assume a 32-lane warp).
-// The kernels cannot getenv, so launch_q8_t pushes the switch into g_q8_coal once (s2_gemv_fast.cu's pattern).
+// The kernels cannot getenv, so the engine pushes the switch into g_q8_coal once at init - q8_coal_init, below
+// (outside the anonymous namespace, exported through STRATA_FUSED_GR_API).  Verifier::init calls it next to
+// fused_gr_check, OUTSIDE any graph capture: bl38 had it lazy in launch_q8_t, and a cudaMemcpyToSymbol inside a
+// capture fails on HIP ("operation would make the legacy stream depend on a capturing blocking stream") - the
+// int-134b card A/B's first chat request on the 9070 XT died there, at the switch's default 0.
 __device__ int g_q8_coal = 0;
 __device__ __forceinline__ bool q8_coalesced() { return g_q8_coal != 0; }
-void q8_coal_init() {
-    static const int done = [] {
-        const char* v = std::getenv("SAGUARO_HC_Q8_COALESCED");
-        const int val = (v != nullptr && v[0] == '1') ? 1 : 0;
-        const cudaError_t e = cudaMemcpyToSymbol(g_q8_coal, &val, sizeof(val));
-        if (e != cudaSuccess) std::fprintf(stderr, "q8_coal_init: cudaMemcpyToSymbol failed: %s\n", cudaGetErrorString(e));
-        return 0;
-    }();
-    (void) done;
-}
 // the coalesced read's 4-block windows start at a 4-byte-aligned base: the allocation is, and so are the
 // row and chunk strides ((D / 32) * 34, (Q8_KC / 32) * 34, (LR / 32) * 34) and 136 * s - each a multiple
 // of 4 exactly when D, Q8_KC and LR are multiples of 64 (Q8_KC's comes from the static_assert above)
@@ -2252,7 +2246,9 @@ __global__ void __launch_bounds__(THREADS) gr_up_q8_fast_kernel(GrMulti m, const
 
 template <int T> void launch_q8_t(const GrMulti& m, float* part, float* ssg, cudaStream_t st, unsigned long long* stamp_buf,
                                   int stamp_i0) {
-    q8_coal_init();
+    // SAGUARO_HC_Q8_COALESCED is NOT pushed here: q8_coal_init runs at engine init (Verifier::init), never from a
+    // launch path - a cudaMemcpyToSymbol inside a graph capture fails on HIP.  g_q8_coal's device default (0) is
+    // what the kernels read until then, so the off path is the 2-byte read exactly as bl38 shipped it.
     static const bool ts = [] { const char* v = std::getenv("SAGUARO_TSUM"); return v && v[0] == '1'; }();
     if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, (void*) st);
     if (ts) gr_down_q8_fast_kernel<T, 4><<<dim3(LR / (WARPS * 4) + 1, Q8_NKC), THREADS, 0, st>>>(m, part, ssg);
@@ -2304,6 +2300,28 @@ static bool gr_fast() {
 int g_gr_fast = -1;
 #endif
 void fused_gr_set_fast(int on) { g_gr_fast = on; }
+
+// SAGUARO_HC_Q8_COALESCED's switch, pushed into this card's g_q8_coal once, at engine init: Verifier::init calls
+// it next to fused_gr_check, outside any graph capture.  It must not run from a launch path - bl38 had it lazy in
+// launch_q8_t, and a cudaMemcpyToSymbol inside a graph capture fails on HIP ("operation would make the legacy
+// stream depend on a capturing blocking stream"), which is what killed the int-134b card A/B's first chat request
+// on the 9070 XT, at the switch's default 0.  The off path copies nothing: g_q8_coal's device default is already
+// 0, so a card that has not asked for the coalesced read (the T4 box among them) runs exactly the kernels it ran
+// before, byte for byte.  Per device (a layer split's stages each run the read on their own card) and idempotent.
+void q8_coal_init() {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    static bool done[64] = {};
+    if (done[dev]) return;
+    done[dev] = true;
+    const char* v = std::getenv("SAGUARO_HC_Q8_COALESCED");
+    if (v == nullptr || v[0] != '1') return;   // off (the default): the symbol stays 0, no copy at all
+    const int val = 1;
+    const cudaError_t e = cudaMemcpyToSymbol(g_q8_coal, &val, sizeof(val));
+    if (e != cudaSuccess)
+        std::fprintf(stderr, "q8_coal_init: cudaMemcpyToSymbol failed: %s\n", cudaGetErrorString(e));
+}
 
 bool fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
                          int stamp_i0) {
@@ -3162,6 +3180,7 @@ bool fused_gr_read_persist(const FusedGrArgs*, int, void*) { return false; }
     KGX(bool, fused_gr_read_multi, (const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream,                    \
                                   unsigned long long* stamp_buf, int stamp_i0), (a, n_tok, xn_scratch, stream, stamp_buf, stamp_i0)) \
     KGX(void, fused_gr_set_fast, (int on), (on))                                                                         \
+    KGX(void, q8_coal_init, (), ())                                                                                      \
     KGX(void, fused_gr_check, (), ())                                                                                    \
     KGX(int, fused_gr_variant, (), ())                                                                                   \
     KGX(void, fused_gr_persist_init, (), ())                                                                             \

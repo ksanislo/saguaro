@@ -811,6 +811,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     cudaGetDevice(&device_);   // a layer split's stage on another GPU: its streams, graphs and buffers live there
     rr_stats_ = route_resident_cfg().stats_on(device_);   // SAGUARO_ROUTE_RESIDENT: this GPU's counters, outside graph capture
     strata::kernels::fused_gr_check();   // once per card: which bitwise-equal hyper-connection read runs there
+    strata::kernels::q8_coal_init();   // SAGUARO_HC_Q8_COALESCED into this card's g_q8_coal, once per card, OUTSIDE any graph capture (bl38 had it lazy in launch_q8_t; a cudaMemcpyToSymbol inside a capture fails on HIP)
     strata::kernels::fused_gr_persist_init();   // opt-in SAGUARO_HC_PERSIST=1 (HIP)
     wt_ = &wt;
     g_ = &g;
