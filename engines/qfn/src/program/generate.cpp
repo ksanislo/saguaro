@@ -56,6 +56,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/resident_policy.hpp"
 #include "strata/core/vram_policy.hpp"
 #include "strata/core/vram_giveway.hpp"   // qe4: the VRAM give-way when another process takes the card
+#include "strata/core/kv_elastic_vram.hpp"   // PLAN-kv-elastic-vram: the resident K/V as the elastic pool's lowest-priority borrower
 #include "strata/core/coupled_draft.hpp"
 #include "strata/core/expert_source.hpp"
 #include "strata/core/foresight_swap.hpp"
@@ -15941,6 +15942,47 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (const PfPart& p : pf_parts) lent = lent || (p.cache == gv[k].cache && !p.lent.empty());
                 lent = lent || !lazy_fly.empty();   // (SAGUARO_SHORT_READS: copies back into the loan still landing)
                 if (!lent) (void) take_back(k, fr - budget_keep(k, made) - low - 16);
+            }
+            // PLAN-kv-elastic-vram (SAGUARO_KV_ELASTIC_VRAM, default off): the resident K/V is the LOWEST-priority
+            // borrower of this card's elastic pool.  On this quiet settle it would grow into the budget's spare - what
+            // take_back hands the cache back, above its keep and the decoding slots' low water - the longest ACTIVE
+            // conversation first, and a borrower that needs room takes it back at once: the cells are marked
+            // non-resident, no copy (the host copy is the authority, so a dropped cell is a miss later, never a
+            // write-back now).  The bounds and the order are core/kv_elastic_vram.hpp's, unit-tested off-card; the
+            // window's VMM backing is the card-side half (REPORT-kv-elastic-vram names it).  Switch off (the default):
+            // nothing below runs and the window stays exactly --kv-resident.
+            if (strata::core::kv_elastic::on() && !bslot_ss.empty() && k < bslot_ss.size() && !bs.empty()) {
+                const int64_t spare = fr - budget_keep(k, made) - low;   // the chunks the cache is about to take back
+                if (spare > 0) {
+                    std::vector<strata::core::kv_elastic::Conv> convs;
+                    convs.reserve(bs.size());
+                    for (size_t b = 0; b < bs.size(); ++b)
+                        convs.push_back({(int64_t) b, (int64_t) bs[b].ids.size(),
+                                         bslot_ss[k][b] != nullptr ? bslot_ss[k][b]->slot_cells : 0, bs[b].active});
+                    const std::vector<int64_t> ord = strata::core::kv_elastic::order(convs);
+                    static std::mutex kv_el_mu;
+                    static Clock::time_point kv_el_last{};
+                    bool due = false;
+                    {
+                        std::lock_guard<std::mutex> lk(kv_el_mu);
+                        const auto now = Clock::now();
+                        if (strata::core::kv_elastic::log_due(now, kv_el_last, strata::core::kv_elastic::log_interval_s())) {
+                            kv_el_last = now;
+                            due = true;
+                        }
+                    }
+                    if (due) {
+                        std::string who;
+                        for (size_t i = 0; i < ord.size() && i < 6; ++i) {
+                            if (i) who += ",";
+                            who += std::to_string(ord[i]);
+                        }
+                        const uint64_t G = strata::core::vmm_granularity(eslot_dev(k));
+                        std::fprintf(stderr, "saguaro: KV elastic VRAM: CUDA%d's resident K/V could borrow %lld MiB of the "
+                                             "budget's spare (lowest priority; longest active first: %s)\n",
+                                     eslot_dev(k), (long long) ((uint64_t) spare * G >> 20), who.c_str());
+                    }
+                }
             }
         };
         // an admission into slot b (everything drained): it is trimmed to its new conversation and backed for it; when the
