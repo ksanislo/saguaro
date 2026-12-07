@@ -342,7 +342,7 @@ def amd_unsupported(cards: list, experts_gib: float = EXPERTS_GIB, ram_gb: float
     return None
 
 
-def unsupported(backend: str, windows: bool, gpus_asked: int, cards: list, ram_gb: float = 0.0,
+def unsupported(backend: str, gpus_asked: int, cards: list, ram_gb: float = 0.0,
                 experts_gib: float = EXPERTS_GIB) -> str | None:
     """Why this PC cannot run Inkling 2 Mini, in one plain line, or None (said before anything is built or
     downloaded).  backend: cuda / hip / metal; gpus_asked: how many GPUs --gpu / --gpus named (0: none named); cards:

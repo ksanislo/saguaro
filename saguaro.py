@@ -2265,7 +2265,7 @@ def ik2_gpus_asked(a) -> int:
 def choose_ik2_gpus(a, usable: list) -> list:
     """Inkling 2 Mini's cards: one where the largest holds every expert, else two where the PC has them (the split:
     the larger first), else one with the offload path - asked when both are possible (ik2_fit.layout)."""
-    why = IK2F.unsupported("cuda", WIN, 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
+    why = IK2F.unsupported("cuda", 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
     if why:
         fail(why, f"a card with 8 GB or more of VRAM runs it; {ME} --check lists this PC's")
     best = IK2F.layout(usable)
@@ -2339,7 +2339,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "qwen4" and family_unavailable("qwen4", a.backend):   # (said before anything is built)
         fail(family_unavailable("qwen4", a.backend), "it runs on a Linux PC with NVIDIA or AMD GPUs", end=NOT_HERE)
     if family in ("hy4", "ik2"):   # (said before anything is built or downloaded)
-        why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), []) if family == "ik2" else \
+        why = IK2F.unsupported(a.backend, ik2_gpus_asked(a), []) if family == "ik2" else \
             family_unavailable(family, a.backend)
         if why:
             fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
@@ -2397,7 +2397,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     if family == "ik2":                                # (no card new or large enough, or too little RAM: one line first)
-        why = IK2F.unsupported("cuda", WIN, 0, found, mem_gb()[0])
+        why = IK2F.unsupported("cuda", 0, found, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                        # (v1.2.1-B: cards under the measured 16 GB run,
@@ -2428,7 +2428,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         say(f"    {gpu_label(g)} - " + line)
     chosen = choose_gpus(a, found, min_cc, family)
     if family == "ik2":                                # (the cards picked: 8 GB or more each)
-        why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0])
+        why = IK2F.unsupported("cuda", len(chosen), chosen, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                # (the cards picked: above the true minimum - --gpus can
@@ -13062,7 +13062,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if amd:   # (every expert in the GPU's memory where the file fits, else the offload path)
         g = pc["gpus"][0]
         room = ik2_amd_room(g)
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
+        why = IK2F.unsupported("hip", len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
         if why:
             fail(why, "a smaller quant of your own: --model-dir FOLDER with its GGUF" if local is None else
                  "a GPU with more memory")
@@ -13071,7 +13071,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         gpus = [dict(g, arch=75) for g in pc["gpus"]] if intel else pc["gpus"]   # (Arc card: the fit plans by its
         lay = IK2F.layout(gpus, len(gpus), experts_gib=ex)                       #  VRAM, as on a Turing-class card)
         if lay is None or len(lay["gpus"]) != len(pc["gpus"]):
-            fail(IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
+            fail(IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
                  f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used (one card is "
                  "faster there)", "pick the cards with --gpu N or --gpus A,B")
     step(2, "your choices")                            # 2
@@ -14457,13 +14457,13 @@ def main() -> int:
         if fam == "ik2":                               # (what the setup would write for these cards)
             if pc.get("backend") == "hip":
                 g = dict(pc["gpus"][0], vram_gb=ik2_amd_room(pc["gpus"][0]))
-                why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0])
+                why = IK2F.unsupported("hip", len(pc["gpus"]), [g], mem_gb()[0])
                 lay = None if why else IK2F.amd_layout(g)
             elif pc.get("backend") == "intel":
                 lay = IK2F.layout([dict(g, arch=75) for g in pc["gpus"]], len(pc["gpus"]))   # (Arc card: the fit
                 why = None                            #  plans by its VRAM, as on a Turing-class card)
             else:
-                why = IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0])
+                why = IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0])
                 lay = IK2F.layout(pc["gpus"], len(pc["gpus"]))
             if why or lay is None or len(lay["gpus"]) != len(pc["gpus"]):
                 fail(why or f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used",

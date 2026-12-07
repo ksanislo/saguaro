@@ -306,15 +306,15 @@ class Fit(unittest.TestCase):
         """AMD as NVIDIA (checked on an RX 9070 XT): every expert in VRAM where the file fits, else the offload path -
         UD-Q4_K_XL on 16 GB offloads, our one-T4 quant (11.45 GiB) stays resident with 1 GiB kept beside it; RDNA 3 / 4
         with 12 GB or more (upstream v1.1.75), Linux, one GPU; under it the RAM must hold the experts the card does not."""
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1100", 24)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1201", 15.9)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1101", 12)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 32.0))
-        self.assertIn("12 GB", F.unsupported("hip", False, 1, [amd("gfx1102", 8)]))
-        self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
-        self.assertIn("RDNA 3, 3.5 or 4", F.unsupported("hip", False, 0, [amd("gfx1030", 16)]))
-        self.assertIn("one GPU", F.unsupported("hip", False, 2, []))
-        self.assertIsNone(F.unsupported("hip", True, 0, []))   # (1.3.6: offered on Windows - no early refusal)
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1100", 24)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1201", 15.9)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1101", 12)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1101", 12)], 32.0))
+        self.assertIn("12 GB", F.unsupported("hip", 1, [amd("gfx1102", 8)]))
+        self.assertIn("RAM and VRAM together", F.unsupported("hip", 1, [amd("gfx1101", 12)], 8.0))
+        self.assertIn("RDNA 3, 3.5 or 4", F.unsupported("hip", 0, [amd("gfx1030", 16)]))
+        self.assertIn("one GPU", F.unsupported("hip", 2, []))
+        self.assertIsNone(F.unsupported("hip", 0, []))   # (1.3.6: offered on Windows too - unsupported() branches on no platform)
         ud = F.amd_layout(amd("gfx1201", 15.9))
         self.assertEqual((ud["path"], ud["context"], ud["env"]), ("offload", 32768, {"SAGUARO_IK2_RESERVE_MB": "1024"}))
         q = F.amd_layout(amd("gfx1201", 15.9), 11.45)
@@ -352,18 +352,18 @@ class Fit(unittest.TestCase):
                 self.assertIn(f'"{key}"', src, key)
 
     def test_refusals(self):
-        cases = [("cuda", False, 3, [t4()], "one or two NVIDIA GPUs"),
-                 ("cuda", False, 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
-                 ("cuda", False, 0, [card(6)], "8 GB of VRAM or more"),
-                 ("cuda", False, 2, [card(24), card(6, 1)], "8 GB of VRAM or more on each")]
-        for backend, win, asked, cards, part in cases:
-            why = F.unsupported(backend, win, asked, cards)
-            self.assertIn(part, why or "", (backend, win))
+        cases = [("cuda", 3, [t4()], "one or two NVIDIA GPUs"),
+                 ("cuda", 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
+                 ("cuda", 0, [card(6)], "8 GB of VRAM or more"),
+                 ("cuda", 2, [card(24), card(6, 1)], "8 GB of VRAM or more on each")]
+        for backend, asked, cards, part in cases:
+            why = F.unsupported(backend, asked, cards)
+            self.assertIn(part, why or "", backend)
             self.assertNotIn("\n", why)
         for cards in ([t4()], [card(8)], [t4(0, 32, "70", "Tesla V100")], [t4(0, 24, "61", "Tesla P40")], [card(12), t4(1)], []):
-            self.assertIsNone(F.unsupported("cuda", False, 1, cards))
-        self.assertIn("RAM and VRAM together", F.unsupported("cuda", False, 1, [card(8)], ram_gb=12.0))
-        self.assertIsNone(F.unsupported("cuda", False, 1, [card(8)], ram_gb=15.4))
+            self.assertIsNone(F.unsupported("cuda", 1, cards))
+        self.assertIn("RAM and VRAM together", F.unsupported("cuda", 1, [card(8)], ram_gb=12.0))
+        self.assertIsNone(F.unsupported("cuda", 1, [card(8)], ram_gb=15.4))
         self.assertIsNone(F.layout([card(6)]))
 
 
@@ -1119,9 +1119,9 @@ class Metal(unittest.TestCase):
 
     def test_gate(self):
         with patch.object(F, "METAL_READY", False):
-            self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", False, 0, []))
+            self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", 0, []))
         with patch.object(F, "METAL_READY", True):
-            self.assertIsNone(F.unsupported("metal", False, 0, []))
+            self.assertIsNone(F.unsupported("metal", 0, []))
 
     DRAFTER = {"files": ["dspark-Inkling-2-Mini-Q8_0.gguf"], "sha256": {"dspark-Inkling-2-Mini-Q8_0.gguf": "0" * 64},
                "download_gb": 0.5}
