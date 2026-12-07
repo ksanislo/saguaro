@@ -61,10 +61,14 @@ class Plan:
         self.lines.append(text)
 
     def run(self, cmd: list, stdin: str | None = None, cwd: Path | None = None):
+        """One step, run or (dry-run) printed.  stdin goes to the child as UTF-8 bytes, never in text mode:
+        Windows would translate its newlines there (curl's --config reads the token's header line off stdin),
+        and the bytes are the same on every OS."""
         shown = " ".join(shlex.quote(str(c)) for c in cmd)
         self.say(("  would run: " if self.dry else "  running: ") + shown)
         if not self.dry:
-            subprocess.run([str(c) for c in cmd], input=stdin, text=True, check=True, cwd=cwd)
+            subprocess.run([str(c) for c in cmd],
+                           input=None if stdin is None else stdin.encode("utf-8"), check=True, cwd=cwd)
 
 
 def token() -> str | None:
