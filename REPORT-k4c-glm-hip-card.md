@@ -51,9 +51,12 @@ batch builds from there, not from this branch.
   `evidence_<arm>_<n>.txt`; the summary the plan's report asks for — starts OK / hung per build, the
   reservation lines, the dmesg counts before/after — lands in `summary.txt` (and `summary.tsv`). PASS is
   10/10 fixed starts OK with no `hip 700` in a fixed log; a control that starts clean is flagged loudly
-  (it would undermine the wall reading). An EXIT trap restarts production and removes the `CLAIM` on any
-   failure or interrupt; a missing `CFG`/exe fails closed (rc 2, the named message) before the card is
-   touched, and a failed service stop exits under `set -e` with systemctl's own rc but still fails closed
+   (it would undermine the wall reading). An EXIT trap restarts production and removes the `CLAIM` on any
+   failure or interrupt (every fallible cleanup step is `|| true`-guarded, so one failure cannot skip the
+   claim removal or the restart); a missing `CFG`/exe fails closed (rc 2, the named message — or rc 1 with
+   the same named message when the variable is unset entirely, which the `${CFG:?}`/`${FIXED_EXE:?}` guards
+   catch first; both fail closed before the claim and `OUT`) before the card is touched, and a failed
+   service stop exits under `set -e` with systemctl's own rc but still fails closed
    (the trap removes the `CLAIM`, production was never touched). `--dry-run` validates the config surgery
    and prints the plan without claiming, starting or stopping anything.
 - `REPORT-k4c-glm-hip-card.md` — this report (force-added past the ambient `REPORT-*.md` exclude, the
