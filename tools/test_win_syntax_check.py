@@ -1,11 +1,16 @@
 """tools/win_syntax_check.py: the clang command lines it builds for the Windows cross check (CUDA host, .cu host side,
-HIP host side for engines/qfn and the top project), the files the AMD build skips, and - with SAGUARO_WIN_SYNTAX set to
-"<xwin splat dir>:<clang>" - a live check of a small source against the MSVC headers (skipped without).
+HIP host side for engines/qfn and the top project), the files the AMD build skips, which files a bare run, --all,
+--targets or the FILE arguments (a directory: everything under it) pick from any project's compile database, and -
+with SAGUARO_WIN_SYNTAX set to "<xwin splat dir>:<clang>" - a live check of a small source against the MSVC headers
+(skipped without).
 
     python -m unittest tools.test_win_syntax_check -v
 """
+import contextlib
+import io
 import json
 import os
+import shutil
 import sys
 import tempfile
 import unittest
@@ -73,12 +78,43 @@ class Commands(unittest.TestCase):
         self.assertIn("-DMAYA_USE_HIP=1", c)
         self.assertIn('-DMAYA_HIP_ARCHS="gfx1100"', c)
         self.assertIn(str(W.COMPAT / "cuda_runtime.h"), c)
+        # (tools/hip_syntax_check.py's command(): the IQ experts' define and the ggml header dir ride along)
+        self.assertIn("-DMAYA_NATIVE_EXPERTS=1", c)
+        self.assertIn(f"-I{REPO / 'third_party' / 'ggml'}", c)
 
     def test_hip_skips_cuda_only_files(self):
         self.assertTrue(W.hip_skipped(str(REPO / "engines/qfn/src/prefill/mmq_kq_lib.cu")))
         self.assertTrue(W.hip_skipped("/b/mmq_tab_kq/mmq-tab-q4_k.cu"))
         self.assertTrue(W.hip_skipped(str(REPO / "src/kernels/peer_probe.cu")))
         self.assertFalse(W.hip_skipped(str(REPO / "engines/qfn/src/core/layer.cpp")))
+
+
+class Selection(unittest.TestCase):
+    def test_default_targets_per_project(self):
+        self.assertEqual(W.default_targets({"/b/engines/qfn/src/core/layer.cpp": None}), W.QFN_TARGETS)
+        self.assertEqual(W.default_targets({"/b/src/hy4/hy4_model.cu": None}), W.TOP_TARGETS)
+
+    def test_chosen_names_files_and_expands_directories(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "src" / "sub").mkdir(parents=True)
+            (root / "tests").mkdir()
+            by = {str(root / "src/a.cpp"): None, str(root / "src/sub/b.cu"): None, str(root / "tests/c.cpp"): None}
+            self.assertEqual(W.chosen(by, [str(root / "src")], None, None),
+                             {str(root / "src/a.cpp"), str(root / "src/sub/b.cu")})
+            self.assertEqual(W.chosen(by, [str(root / "src/a.cpp")], None, None), {str(root / "src/a.cpp")})
+
+    @unittest.skipUnless(shutil.which("ninja"), "ninja not on PATH")
+    def test_target_sources_reads_ninja_and_says_unknown_targets(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            (root / "src").mkdir()
+            Path(t, "build.ninja").write_text("rule cc\n  command = touch $out\nbuild x.cpp.o: cc src/x.cpp\n")
+            self.assertEqual(W.target_sources(root, ["x.cpp.o"]), {str((root / "src/x.cpp").resolve())})
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                self.assertEqual(W.target_sources(root, ["nosuch"]), set())
+            self.assertIn("nosuch", err.getvalue())
 
 
 @unittest.skipUnless(os.environ.get("SAGUARO_WIN_SYNTAX"), "SAGUARO_WIN_SYNTAX=<xwin dir>:<clang> not set")
