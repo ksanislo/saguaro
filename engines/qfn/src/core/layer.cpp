@@ -3056,6 +3056,10 @@ uint64_t qsa_state_init(const ModelGeometry& g, int64_t max_cells, void* base, Q
         for (int64_t i = 0; i < pages; ++i) tab[(size_t) i] = (int32_t) i;
         cudaMemcpy(st.page_table, tab.data(), tab.size() * 4, cudaMemcpyHostToDevice);
     } else if (p.mode == 1) {
+        // kv_stream_reset now PRESERVES ctl[kKvCtlLiveSlots] (the elastic window's live slot count), so the
+        // control array is zeroed here: the carved arena is not guaranteed zeroed, and a state that never
+        // engages the switch must read ctl[10] = 0 - the kernels then fall back to m.n_slots, exactly as today.
+        cudaMemsetAsync(st.map.ctl, 0, (size_t) strata::kernels::kKvCtlInts * 4, nullptr);
         strata::kernels::kv_stream_reset(st.map, nullptr, pt_f ? 0 : pages);
     } else {
         strata::kernels::kv_ring_table(st.page_table, pt_f ? 0 : pages, p.slots, nullptr);

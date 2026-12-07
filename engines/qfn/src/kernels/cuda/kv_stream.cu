@@ -116,8 +116,10 @@ __global__ void __launch_bounds__(RT) resolve_kernel(KvStreamMap m, const int32_
     if (lookups > 0) atomicAdd(&s_lookups, lookups);   // (#783, stuchapin909) most threads see none: skip the shared atomic
     __syncthreads();
     // 2. one victim per miss: a clock sweep from the hand. A slot this call uses (stamp == epoch) is never taken;
-    //    a referenced one loses its bit as the hand passes it and is taken on the next pass.
-    const int need = s_nmiss, n = (int) m.n_slots;
+    //    a referenced one loses its bit as the hand passes it and is taken on the next pass.  The sweep's bound is
+    //    the LIVE slot count (SAGUARO_KV_RESIDENT_ELASTIC): ctl[kKvCtlLiveSlots] when the host wrote it (the window
+    //    grew), the carved m.n_slots when it is 0 - a graph captured without the switch sweeps exactly as today.
+    const int need = s_nmiss, n = (int) (m.ctl[kKvCtlLiveSlots] > 0 ? m.ctl[kKvCtlLiveSlots] : m.n_slots);
     int hand = m.ctl[1], got = 0;
     for (int scanned = 0; got < need && scanned < 3 * n; scanned += RT) {
         const int j = (int) (((long long) hand + threadIdx.x) % n);
@@ -180,15 +182,34 @@ __global__ void copy_kernel(KvStreamMap m, Runs r) {
 }
 
 __global__ void reset_kernel(KvStreamMap m, long long table_blocks) {
+    // The live slot count (SAGUARO_KV_RESIDENT_ELASTIC), read BEFORE the ctl zeroing below: an elastic window's
+    // grown slots are cleared too.  ctl[kKvCtlLiveSlots] is preserved (the window keeps its size across a reset),
+    // so this read never races the zeroing (which skips that int) and only the host - on a quiet card - writes it.
+    const long long live = m.ctl[kKvCtlLiveSlots] > 0 ? m.ctl[kKvCtlLiveSlots] : m.n_slots;
     const long long lim = table_blocks < 0 ? m.n_blocks : table_blocks;
     const long long i0 = (long long) blockIdx.x * blockDim.x + threadIdx.x, st = (long long) gridDim.x * blockDim.x;
     for (long long i = i0; i < lim; i += st) m.page_table[i] = -1;
-    for (long long i = i0; i < m.n_slots; i += st) {
+    for (long long i = i0; i < live; i += st) {
         m.slot_block[i] = -1;
         m.slot_stamp[i] = -1;
         m.slot_ref[i] = 0;
     }
-    if (i0 < kKvCtlInts) m.ctl[i0] = 0;
+    if (i0 < kKvCtlInts && i0 != kKvCtlLiveSlots) m.ctl[i0] = 0;
+}
+
+// SAGUARO_KV_RESIDENT_ELASTIC: evict page slots [lo, hi) before their chunks are unmapped (docs/design/
+// kv-vram-elastic.md 3.5).  Each slot's block goes back to "not resident" (the host copy is authoritative, so
+// nothing goes stale and the next resolve re-stages it as a miss) and the slot is freed.  One block per chunk
+// of slots (grid-stride), like ring_fill_kernel.
+__global__ void release_kernel(KvStreamMap m, long long lo, long long hi) {
+    for (long long i = lo + (long long) blockIdx.x * blockDim.x + threadIdx.x; i < hi;
+         i += (long long) gridDim.x * blockDim.x) {
+        const long long b = m.slot_block[i];
+        if (b >= 0) m.page_table[b] = -1;
+        m.slot_block[i] = -1;
+        m.slot_stamp[i] = -1;
+        m.slot_ref[i] = 0;
+    }
 }
 
 __global__ void ring_kernel(int32_t* table, long long n_blocks, long long n_slots) {
@@ -218,6 +239,12 @@ uint64_t kv_block_bytes(const QsaShapes& s, int fmt) {
 void kv_stream_reset(const KvStreamMap& m, void* stream, int64_t n_blocks) {
     reset_kernel<<<128, 256, 0, (cudaStream_t) stream>>>(m, (long long) n_blocks);
     check("reset");
+}
+
+void kv_stream_release(const KvStreamMap& m, int64_t lo, int64_t hi, void* stream) {
+    if (hi <= lo) return;
+    release_kernel<<<64, 256, 0, (cudaStream_t) stream>>>(m, (long long) lo, (long long) hi);
+    check("release");
 }
 
 void kv_stream_resolve(const KvStreamMap& m, const QsaAttnPools& slots, const KvHostPools& host, int fmt,
