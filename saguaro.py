@@ -1212,7 +1212,7 @@ def choose(question: str, intro: list, options: list, default: int, yes: bool, o
 
 
 def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_of, what: str = "",
-                    old: dict | None = None, min_rec: float = 0.0) -> float | None:
+                    old: dict | None = None, min_rec: float = 0.0, bare: float = 0.0) -> float | None:
     """"How much RAM can Saguaro use?" (tools/ram_budget.py's rule and words): the GiB the model may hold, from
     --ram-budget-gib or the menu; None where it is not asked (a big-RAM box: dedicated, as before). floor_gib: the
     least the engine runs with; top_gib: all it would hold as a dedicated box; speed_of(gib): the engine's words for
@@ -1222,13 +1222,13 @@ def ram_budget_step(a, ram_gib: float, floor_gib: float, top_gib: float, speed_o
     if want is None and not RB.asked(ram_gib, top_gib):
         return None
     if want is not None:
-        got = min(max(float(want), floor_gib), top_gib)
+        got = min(max(float(want), bare or floor_gib), top_gib)
         if abs(got - float(want)) > 0.05:
             warn(f"--ram-budget-gib {want:g}: {what or 'the model'} runs with {RB.shown(floor_gib)} to "
                  f"{RB.shown(top_gib)}; {RB.shown(got)} taken")
         return got
-    cs = RB.choices(ram_gib, floor_gib, top_gib, min_rec)
-    rec = RB.recommended(ram_gib, floor_gib, top_gib, min_rec)
+    cs = RB.choices(ram_gib, floor_gib, top_gib, min_rec, bare)
+    rec = RB.recommended(ram_gib, floor_gib, top_gib, min_rec, bare)
     opts = [(RB.label(c, speed_of(c), c == rec, i == len(cs) - 1, i == 0), None, None) for i, c in enumerate(cs)]
     dflt = rec
     if old:   # (an update keeps what this install runs with: its answer, else all of it)
@@ -1297,10 +1297,11 @@ QFN_RAM_HELD_GIB = 4.0
 QFN_RAM_TIER_FLOOR_GIB = 8.0                       # (qfn_fit's least tier)
 QFN_RAM_TIER_FLOOR_GIB_SMALL = 4.0                 # (a 16 GB PC's extra, slower line: Ken 12-06)
 QFN_SMALL_RAM_GIB = 16.5
+QFN_BARE_WORDS = "slowest - experts read from the disk (up to a 64K context)"
 QFN_SMALL_SLOWER = " - slower: measured 0-25% on a fast SSD, more on a slow one"
 
 
-def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: dict):
+def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: dict, bare: float = 0.0):
     """"How much RAM can Saguaro use?" for saguaro-qfn on NVIDIA / AMD (ram_budget_step): (the tier GiB to write or
     None for the layout's own, the menu kept in the config or None, the answer GiB or None). tier: the layout's --resident-budget-gib (None:
     the experts all in the page cache / one arena)."""
@@ -1311,15 +1312,19 @@ def qfn_ram_question(a, ram: float, experts_gib: float, tier, what: str, old: di
     rec_min = held + min(QFN_RAM_TIER_FLOOR_GIB, full)   # (the least the layout recommends)
     floor = held + min(QFN_RAM_TIER_FLOOR_GIB_SMALL, full) if ram <= QFN_SMALL_RAM_GIB else rec_min   # (16 GB PCs: 8 GB too)
     def speed(g):
+        if bare and g <= bare + 0.05:
+            return QFN_BARE_WORDS
         if g >= top - 0.05:
             return "the whole RAM tier, as on a dedicated PC"
         words = f"{min(100.0, (g - held) / max(experts_gib, full) * 100):.0f}% of the experts in RAM, the rest read from the SSD"
         return words + (QFN_SMALL_SLOWER if g < rec_min - 0.05 else "")
-    budget = ram_budget_step(a, ram, floor, top, speed, what, old, rec_min)
+    budget = ram_budget_step(a, ram, floor, top, speed, what, old, rec_min, bare)
     menu = RB.menu(ram, floor, top, speed, {"kind": "arg", "flag": "--resident-budget-gib", "held": held,
-                                            "top": None if tier is None else str(tier)}, min_rec=rec_min) \
+                                            "top": None if tier is None else str(tier)}, min_rec=rec_min, bare=bare) \
         if RB.asked(ram, top) or budget is not None else None
     below = budget is not None and budget < top - 0.05
+    if bare and budget is not None and budget <= bare + 0.05:
+        return "0.01", menu, budget            # (the bare minimum: the engine's least tier, every expert from the disk)
     return (int(budget - held) if below else None), menu, (budget if below else None)
 
 
@@ -11313,8 +11318,16 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     # (the experts outside VRAM: one arena of them all; a smaller RAM answer caps them in a --resident-budget-gib tier)
     spill = Q4F.fit(m, q, ctx_cards, ram, pc.get("backend") or "cuda", ctx=ctx).get("spill_gib") or 0.0
     stem = f"{Q.config_stem('qwen4', f'{m}-{q}')}{'-hip' if hip else ''}"
+    if ram < Q4F.min_ram_gib(q, ctx):    # (measured floors, LOWMEM-SIM.md ROUND 3: the engine's least at this context + the OS)
+        warn(f"a {context_label(ctx)} context fills about {Q4F.min_ram_gib(q, ctx) - Q4F.OS_ALLOWANCE_GIB:.0f} GB of this PC's "
+             f"{ram:.0f} GB with the model's least RAM tier (and {Q4F.OS_ALLOWANCE_GIB:.0f} GB left to the system): "
+             "expect swapping or the engine stopped for lack of memory - a shorter context or more RAM")
     a.qwen4_rb = qfn_ram_question(a, ram, spill, None, Q.shown("qwen4", f"{m}-{q}"),
-                                  read_json(CN.locate(ROOT, stem)) or (prev if Q.qwen4_key(prev or {}) else {}))
+                                  read_json(CN.locate(ROOT, stem)) or (prev if Q.qwen4_key(prev or {}) else {}),
+                                  bare=Q4F.engine_floor_gib(q))
+    if a.qwen4_rb[0] == "0.01" and ctx > 65536:   # (the bare-minimum RAM holds a 64K context, measured)
+        warn(f"the bare-minimum RAM holds a 64K context: {context_label(ctx)} lowered to 64K")
+        ctx = 65536
     models = models_folder(a, inst)
     d = models / e["name"]
     ok(f"model folder: {d}")

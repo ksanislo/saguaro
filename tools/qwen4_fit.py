@@ -32,6 +32,23 @@ RESERVE_GIB = QF.RESERVE_GIB
 RAM_SPARE_GB = QF.RAM_SPARE_GB
 RAM_SYSTEM_GIB = QF.RAM_SYSTEM_GIB
 MAX_GROUP = QF.MAX_GROUP
+# The least RAM the engine runs in (--resident-budget-gib 0.01: every expert read from the disk), measured on mortar
+# (RX 9070 XT, 12-06; tools/card_tests/lowmem_sim.sh, logs plans/q1/shared-mode-134/LOWMEM-SIM.md ROUND 3): a memory limit of N
+# GiB for the whole engine, a context FILLED to ~62K / ~250K tokens (a needle read back), a 200-token answer, then a 1 GiB
+# neighbour - no OOM kill.  Each: (floor at 64K, at 256K); between them in proportion to the context.
+ENGINE_FLOOR_GIB = {"default": (6.0, 12.0)}
+OS_ALLOWANCE_GIB = 4.0         # (the OS, a desktop and an editor beside the engine)
+
+
+def engine_floor_gib(quant: str, ctx: int = 65536) -> float:
+    lo, hi = ENGINE_FLOOR_GIB.get(quant) or ENGINE_FLOOR_GIB["default"]
+    t = min(1.0, max(0.0, (ctx - 65536) / (262144 - 65536)))
+    return lo + (hi - lo) * t
+
+
+def min_ram_gib(quant: str, ctx: int = 65536) -> float:
+    """The PC's RAM the setup accepts for `quant` at `ctx`: the engine's floor and the OS allowance."""
+    return engine_floor_gib(quant, ctx) + OS_ALLOWANCE_GIB
 EMBED_B = 248320 * 2048 * 2 / 1e9                     # (Qwen3.5's vocabulary, in and out, at hidden 2048)
 # the machines Saguaro is tested on (README's columns) and the ones the briefing names: cards, RAM, backend
 HARDWARE = {
@@ -318,9 +335,10 @@ def fit(key: str, quant: str, cards: list, ram_gb: float, backend: str = "cuda",
     room = sum(c - need for c in cards)
     eg = engram_gib(key, quant)
     tier = max(0.0, ram_gb - RAM_SPARE_GB)
-    if ram_gb and ram_gb < dense + RAM_SYSTEM_GIB:
+    least = min_ram_gib(quant)       # (the 64K floor: the least that runs at all, measured; a longer context asks the menu)
+    if ram_gb and ram_gb < least:
         return {**out, "runs": False, "where": None,
-                "why": f"{name} needs at least {dense + RAM_SYSTEM_GIB:.0f} GB of RAM ({ram_gb:.0f} here)"}
+                "why": f"{name} needs at least {least:.0f} GB of RAM ({ram_gb:.0f} here)"}
     out["spill_gib"] = round(max(0.0, experts - room), 2)   # (experts computed on the CPU from RAM)
     left = tier - max(0.0, experts - room)             # (RAM left for the n-gram table after the experts)
     table = "" if not eg else (f"; its {eg:.0f} GB n-gram table in RAM" if left >= eg else
