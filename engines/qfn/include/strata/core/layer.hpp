@@ -360,6 +360,16 @@ int64_t qsa_window_live_cells(const QsaState& st);   // -1: not a window state
 bool qsa_window_grow(const QsaState& st, int64_t cells, int64_t fresh_cap_chunks = -1);
 bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_cap_chunks = -1);
 bool qsa_window_settle(const QsaState& st, int64_t conv_cells);
+/// SAGUARO_KV_RESIDENT_ELASTIC (design 3.5): the resident window's SHRINK.  `qsa_window_trim` trims to `cells`
+/// (floored at the window's floor) - the fit's trim and an idle park's path; `qsa_window_give` gives back up to
+/// `ask_bytes` (capped by `step_bytes` and by what is mapped) - the giveway / cache-pressure triggers.  Both
+/// evict from the TAIL (the window is a mapped prefix - the captured clock sweep claims any slot below ctl[10],
+/// so a hole would fault the copy kernel), hand the budget's chunks back to the budget and the rest to the
+/// driver, and write ctl[10] down.  They return the bytes freed and are SOFT (a shrink never fails its caller).
+/// `qsa_window_device` is the window's card (-1: none).
+int64_t qsa_window_device(const QsaState& st);
+int64_t qsa_window_trim(const QsaState& st, int64_t cells);
+int64_t qsa_window_give(const QsaState& st, uint64_t ask_bytes, uint64_t step_bytes);
 /// Pinned host bytes the streamed states hold (their host copies).
 uint64_t qsa_kv_host_bytes();
 /// The K/V bytes of ONE position in one QSA layer at the K/V dtype in use (the pool arrays: codes and scales;

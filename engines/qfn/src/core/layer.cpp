@@ -1620,6 +1620,7 @@ struct KvWindow {
     int64_t max_slots = 0;    // the ceiling: the reserved addresses
     int64_t live_slots = 0;   // mapped now (the ctl[10] value)
     int64_t page_size = 0;
+    int64_t budget_held = 0;  // chunks held from the card's slot budget (a shrink gives those back to it first)
     KvWindowLimits lim;       // the window's shape (start/floor/max/step cells), for the grow/settle targets
 };
 std::vector<std::unique_ptr<KvWindow>> g_windows;
@@ -2336,6 +2337,7 @@ bool qsa_window_grow_at(const QsaState& st, int64_t target_cells, int64_t fresh_
                              strata::kernels::kKvCtlLiveSlots);
             }
             w.live_slots = target_slots;
+            w.budget_held += from_pool;   // the budget's chunks are the window's to give back first (design 3.5 step 4)
         }
     }
     for (size_t i = gi; i < got.size(); ++i) {   // (what the map never took)
@@ -2383,6 +2385,117 @@ bool qsa_window_settle(const QsaState& st, int64_t conv_cells) {
     const int64_t target = kvw_settle_target(live, conv_cells, lim);   // at most one step a round (the band is the hysteresis)
     if (target <= live) return true;
     return qsa_window_grow_at(st, target, -1);
+}
+
+// ---- SAGUARO_KV_RESIDENT_ELASTIC: the resident window's SHRINK (docs/design/kv-vram-elastic.md 3.5).  The
+// window gives chunks back under pressure - the giveway trigger (free VRAM under the trigger: the window gives
+// BEFORE the cache gives to the driver, design 3.5 trigger 1), the expert cache's short hold (trigger 2), a
+// budget shortfall for the correctness arrays (design 3.6: the window's chunks go first), an idle park (a
+// parked slot's window trims to the floor first, trigger 4).  The window is a MAPPED PREFIX - the captured
+// clock sweep claims any slot below ctl[10], so a hole (an unmapped chunk under the live count) would fault the
+// copy kernel - so a shrink gives back from the TAIL: evict the slots past the target (their blocks go back to
+// "not resident", the host copy authoritative, the next resolve re-stages them as a miss), sync, unmap the tail
+// chunks and hand them back (the budget's chunks to the budget's free list, the rest to the driver), then
+// ctl[10] down.  The coldness ranking (kvw_cold_order) is the bookkeeping for the follow-up that teaches the
+// sweep to skip unmapped chunks, so a shrink can evict the coldest wherever they sit; until then the tail goes.
+// SOFT: a shrink never fails its caller.  The caller has quiesced the card (the quiet-card rule).
+namespace {
+int64_t kv_window_shrink_slots(const QsaState& st, int64_t target_slots) {
+    if (st.win_elastic < 0) return 0;
+    int64_t live_slots, floor_slots, page_size;
+    uint64_t G;
+    int dev;
+    std::vector<uint64_t> per;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        G = w.range.granularity();
+        if (G == 0) return 0;
+        dev = w.dev;
+        per = w.per_slot;
+        page_size = w.page_size;
+        live_slots = w.live_slots;
+        floor_slots = kvw_slots(w.lim.floor_cells, page_size);
+        target_slots = std::max<int64_t>(target_slots, floor_slots);
+        target_slots = std::min<int64_t>(target_slots, live_slots);
+    }
+    if (target_slots >= live_slots) return 0;   // nothing to give
+    const strata::core::OnDevice on(dev);
+    if (strata::core::device_sync() != cudaSuccess) (void) cudaGetLastError();   // step 1: quiesce + sync
+    // step 3: evict before unmap - the evicted slots' blocks go back to "not resident" (one small kernel).
+    strata::kernels::kv_stream_release(st.map, target_slots, live_slots, nullptr);
+    if (strata::core::device_sync() != cudaSuccess) (void) cudaGetLastError();   // step 4: sync, THEN unmap
+    // step 4: unmap the tail chunks (reverse order) and hand them back.  The hand-back is OUTSIDE the window
+    // lock (qsa_slot_budget_give takes the budget's lock - no layer lock is carried into it).
+    std::vector<strata::core::VmmChunk> unmapped;
+    int64_t budget_return = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        for (size_t a = 0; a < w.off.size(); ++a) {
+            const int64_t base = (int64_t) (w.off[a] / G);
+            const int64_t c0 = base + kvw_chunks(target_slots, per[a], G);
+            const int64_t c1 = base + kvw_chunks(live_slots, per[a], G);
+            for (int64_t c = c1 - 1; c >= c0; --c)
+                if (const strata::core::VmmChunk h = w.range.unmap(c)) unmapped.push_back(h);
+        }
+        w.live_slots = target_slots;
+        budget_return = std::min<int64_t>((int64_t) unmapped.size(), w.budget_held);
+        w.budget_held -= budget_return;
+    }
+    for (size_t i = 0; i < unmapped.size(); ++i) {
+        if ((int64_t) i < budget_return) strata::core::qsa_slot_budget_give(dev, unmapped[i]);
+        else strata::core::vmm_chunk_free(unmapped[i]);
+    }
+    // step 5: ctl[10] down.
+    const int32_t live = (int32_t) target_slots;
+    if (cudaMemcpy(st.map.ctl + strata::kernels::kKvCtlLiveSlots, &live, 4, cudaMemcpyHostToDevice) != cudaSuccess)
+        (void) cudaGetLastError();
+    return (int64_t) unmapped.size() * (int64_t) G;
+}
+}  // namespace
+
+int64_t qsa_window_device(const QsaState& st) {
+    if (st.win_elastic < 0) return -1;
+    std::lock_guard<std::mutex> lk(g_win_mu);
+    return g_windows[(size_t) st.win_elastic]->dev;
+}
+
+int64_t qsa_window_trim(const QsaState& st, int64_t cells) {
+    if (st.win_elastic < 0) return 0;
+    int64_t floor_slots, page_size, live = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        page_size = w.page_size;
+        floor_slots = kvw_slots(w.lim.floor_cells, page_size);
+        live = w.live_slots;
+    }
+    const int64_t target = std::max<int64_t>(kvw_slots(cells, page_size), floor_slots);
+    if (target >= live) return 0;
+    return kv_window_shrink_slots(st, target);
+}
+
+int64_t qsa_window_give(const QsaState& st, uint64_t ask_bytes, uint64_t step_bytes) {
+    if (st.win_elastic < 0 || ask_bytes == 0) return 0;
+    int64_t live_slots, floor_slots;
+    uint64_t G;
+    std::vector<uint64_t> per;
+    {
+        std::lock_guard<std::mutex> lk(g_win_mu);
+        const KvWindow& w = *g_windows[(size_t) st.win_elastic];
+        G = w.range.granularity();
+        if (G == 0) return 0;
+        per = w.per_slot;
+        live_slots = w.live_slots;
+        floor_slots = kvw_slots(w.lim.floor_cells, w.page_size);
+    }
+    if (live_slots <= floor_slots) return 0;
+    const uint64_t cap = step_bytes > 0 ? std::min(ask_bytes, step_bytes) : ask_bytes;
+    uint64_t freed = 0;
+    const int64_t target = kvw_shrink_target(live_slots, floor_slots, cap, per, G, &freed);
+    if (target >= live_slots) return 0;
+    return kv_window_shrink_slots(st, target);
 }
 
 // The scratch's addresses, before qsa_buffers_init carves the arena around it (which skips what lives here).

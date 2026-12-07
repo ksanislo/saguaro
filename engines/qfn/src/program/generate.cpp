@@ -15952,21 +15952,47 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::core::OnDevice on_k(eslot_dev(k));
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
-            if (fb <= strata::core::vram_giveway::band_top(gw_lim)) return;   // the band is the hysteresis
-            auto win_round = [&](strata::core::SessionState& u) {
-                int64_t conv = u.slot_cells >= 0 ? u.slot_cells : -1;
+            // The card's sessions: its stage's solo session and its slot sessions.
+            std::vector<strata::core::SessionState*> us;
+            if (k == 0) us.push_back(&ss);
+            else if (k - 1 < stages.size()) us.push_back(&stages[k - 1]->ss);
+            for (size_t b = 0; b < bslot_ss[k].size(); ++b) us.push_back(bslot_ss[k][b].get());
+            // The SHRINK triggers (design 3.5): the giveway trigger (free VRAM under the trigger means another
+            // process took the card - the window gives back BEFORE the cache gives to the driver, it is
+            // performance-only while the cache's chunks are experts the decode is waiting for) and the cache's
+            // short hold (it holds under 90% of its slots).  Bounded by the step a round; the window is the FIRST
+            // to give (design 3.6's priority rule).  A round that gives does not also grow.
+            bool shrink = fb < gw_lim.below_bytes;
+            if (!shrink && give_on && k < gv.size()) {
+                const Give& v = gv[k];
+                const int64_t held = v.lo + (v.cache->slots() - v.top);
+                shrink = strata::program::cache_short(held, v.cache->slots());
+            }
+            if (shrink) {
+                uint64_t give_budget = gw_lim.step_bytes;
+                for (auto* u : us)
+                    for (int64_t j = 0; u->qsa_states != nullptr && j < u->qsa_alloc && give_budget > 0; ++j) {
+                        strata::core::QsaState& st = u->qsa_states[u->qsa_ord0 + j];
+                        if (st.win_elastic < 0) continue;
+                        const uint64_t gave = strata::core::qsa_window_give(st, give_budget, give_budget);
+                        give_budget = give_budget > gave ? give_budget - gave : 0;
+                    }
+                return;
+            }
+            // The GROW trigger (design 3.4 trigger 1): only above the band top (the band IS the hysteresis - a
+            // grow at the band top is never chased by a sample at the band top), one step a round.
+            if (fb <= strata::core::vram_giveway::band_top(gw_lim)) return;
+            for (auto* u : us) {
+                int64_t conv = u->slot_cells >= 0 ? u->slot_cells : -1;
                 if (conv < 0) {
-                    const int64_t hc = strata::core::session_host_backed_cells(u);
+                    const int64_t hc = strata::core::session_host_backed_cells(*u);
                     if (hc >= 0 && hc != std::numeric_limits<int64_t>::max()) conv = hc;
                 }
-                if (conv < 0) return;
-                conv = std::min(conv, u.max_cells);
-                for (int64_t j = 0; u.qsa_states != nullptr && j < u.qsa_alloc; ++j)
-                    (void) strata::core::qsa_window_settle(u.qsa_states[u.qsa_ord0 + j], conv);
-            };
-            if (k == 0) win_round(ss);
-            else if (k - 1 < stages.size()) win_round(stages[k - 1]->ss);
-            for (size_t b = 0; b < bslot_ss[k].size(); ++b) win_round(*bslot_ss[k][b]);
+                if (conv < 0) continue;
+                conv = std::min(conv, u->max_cells);
+                for (int64_t j = 0; u->qsa_states != nullptr && j < u->qsa_alloc; ++j)
+                    (void) strata::core::qsa_window_settle(u->qsa_states[u->qsa_ord0 + j], conv);
+            }
         };
         auto elastic_idle = [&](size_t k, bool may_give, int skip) {
             // (1.3.0 fix: with no elastic slots but the give path on - the context's VRAM-follow state, e.g. one 16 GB
