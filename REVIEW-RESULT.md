@@ -1,228 +1,295 @@
-# REVIEW-RESULT.md - kv-vram-elastic-design (local review agent, CPU-only, in-worktree)
+# REVIEW-RESULT.md - kv-vram-elastic implementation (local review agent, CPU-only, in-worktree)
 
-VERDICT: MERGE-WITH-NITS
+VERDICT: FIX-FIRST
 
-Reviewed `git diff ec20e9978..HEAD` in this worktree against PLAN-kv-vram-elastic-design.md and
-REPORT-kv-vram-elastic-design.md. The diff is DESIGN ONLY: exactly two new files, +514 lines,
-no code. I re-derived the design's arithmetic independently, spot-checked ~60 of its file:line
-citations against the worktree source, and checked every brief item (scope, feature-OFF identity,
-locks/threads/stdout, generated files, tests, paths/secrets, commit hygiene). The design answers
-every item the plan names, the math holds, and the citations are accurate except for the nits
-below. No HIGH or MEDIUM findings. Nothing was edited, built, run or committed but this file; no
-GPU anything (no build, no engine, no test binary, no `nvidia-smi`); nothing outside the worktree
-read, listed or written.
+One MEDIUM: the window's settle round never runs in solo serve mode (no `--batch`), so the design's
+grow backstop and both pressure-shrink triggers (giveway, cache_short) are silently dead in a
+configuration the switch explicitly supports - a one-line fix (MEDIUM-1 below). Everything else is
+LOW: no correctness or fault risk found, feature-OFF is byte-identical, locks/threads are clean, the
+two plan-named CPU tests pass (53 + 59 checks, matching the report). Reviewed
+`git diff ec20e9978..HEAD` against PLAN-kv-vram-elastic.md, REPORT-kv-vram-elastic.md and
+docs/design/kv-vram-elastic.md. Nothing was edited, built or run but this file and the two test
+binaries (below); no GPU anything; nothing outside the worktree touched.
 
 ## What the diff under review is
 
-`ec20e9978..HEAD` is two commits on `saguaro/q1-kv-vram-elastic-design` (merge-base with
-ec20e9978 = ec20e9978 itself, the plan's base):
+`ec20e9978..HEAD` on `saguaro/q1-kv-vram-elastic` is ten commits: the design (`1cb1dec9e`), the
+design report (`3ce116295`), the design review (`5f0460487`, the previous REVIEW-RESULT.md - merged
+first per the plan), then the seven implementation steps the report's table names
+(`acd577784` step 1 sizing helper + test, `e367a9b07` step 2 switch, `30137755c` step 3 `ctl[10]`,
+`d3f59e381` step 4 load-time reserve, `8c8e8239e` step 5 grow, `1b8118e08` step 6 shrink,
+`2590b4665` step 7 accounting). The code diff: 13 files, +1885/-28 - two new headers/sources
+(`kv_resident_elastic.hpp` 208 lines, `kv_resident_elastic_test.cpp` 184), `layer.cpp` +490,
+`generate.cpp` +99, `session.cpp` +52, `kv_stream.cu` +35, `kv_stream.hpp` +18, `layer.hpp` +45,
+`vmm_grow_test.cpp` +34, `CMakeLists.txt` +6. The design and the prior review were reviewed
+separately (the prior review's six LOWs stand; its LOW-1 - reset and `ctl[10]` - is addressed by
+this diff: `kv_stream.cu:197` preserves int 10 and `layer.cpp:3486` zeroes the ctl array at init).
 
-- `1cb1dec9e` - `docs/design/kv-vram-elastic.md`, new, 395 lines. The design.
-- `3ce116295` - `REPORT-kv-vram-elastic-design.md`, new, 119 lines. The coder's report.
+## Plan compliance (PLAN-kv-vram-elastic.md + the design it names)
 
-`git diff --stat ec20e9978..HEAD` = 2 files, +514, both additions, nothing else. No engine
-source, no header, no `serve/qfn_engine.py`, no test module touched - so the generated-file rule
-is engaged nowhere and there is no code to compile, run or test.
-
-## Plan compliance (PLAN-kv-vram-elastic-design.md)
-
-Every item the plan names is in the doc, at the cited sections:
-
-- **Where the window is fixed today** - doc §1 (`docs/design/kv-vram-elastic.md:8-45`): the four
-  `g_kv_resident` fix-points (parse/validate/set, `kv_plan`'s mode-1 slot count, the `qsa_state_init`
-  carve, `m.n_slots` baked into the captured graphs) plus why the elastic-slot budget cannot already
-  grow it. All four sites re-verified: `generate.cpp:3231` (`--kv-resident` parse),
-  `generate.cpp:4001-4005` (validate + `qsa_set_kv_resident`), `layer.cpp:622` (`g_kv_resident`),
-  `layer.cpp:2237-2239` (set + `qsa_kv_resident_min()` = 20480), `layer.cpp:1509-1527` (`kv_plan`;
-  mode-1 slots = `ceil(max(g_kv_resident, 20480)/page_size)` at :1523-1524), `layer.cpp:2769`
-  (`add(b, p.slots, true)` - the range reserves `p.slots` units), `slot_sizing.hpp:37-44`
-  (`slot_units` caps at `a.units`, :43), `layer.cpp:2727-2821`/`:2860-2868` (the carve; the five map
-  arrays at exactly `p.slots`, :2862-2866), `kv_stream.cu:91` (`resolve_kernel` takes the map by
-  value) and `:120` (`n = (int) m.n_slots`), `kv_stream.hpp:65` (fixed addresses), called from
-  `qsa_layer` at `layer.cpp:3393` via `qsa_kv_resolve` (`layer.cpp:3127-3135`).
-- **Grow/shrink protocol** - doc §3.3-3.5: granules (2 MiB chunk = 496 int8 slots = 1,984 cells;
-  logical step `SAGUARO_KV_RESIDENT_ELASTIC_STEP` 8192 per the `kvg.step` precedent at
-  `generate.cpp:9482`/`:9493`), eviction order (chunk-granular coldness, page table re-pointed
-  before unmap, host copy authoritative per `kv_stream.hpp:16-17`), and the re-check points
-  (the ~1 Hz settle where `giveway_step`/`eidle_tick` run - `generate.cpp:15748`, `:21169`; the
-  admit/read fit - `session.cpp:215-272`, `generate.cpp:15510`, `:6717`; a resume - the `kvg_trim`
-  hold rule inverted, `generate.cpp:9632-9639`, #1128). The captured-graph fix (`ctl[10]`, live slot
-  count in the map's free control int) is sound: `kKvCtlInts` is 16 with ints 10-15 free
-  (`kv_stream.hpp:78` - u64 counters take 4-9, confirmed at `kv_stream.cu:162-165` and
-  `:334-337`), the kernels that read `m.n_slots` are exactly the three the doc names
-  (`kv_stream.cu:120` resolve sweep, `:186` reset loop, `:234` enqueue guard; RT = 1024 at `:24`),
-  and the `m.n_slots` fallback keeps every existing graph byte-identical.
-- **Batch slots + prompt reserve interaction** - doc §3.6: correctness arrays first
-  (`session_slot_fit`/`session_host_fit` chain, `session.cpp:215-293`), the moving conversation never
-  gives way (`idle_reclaim.hpp:8`), the window frozen while a prompt chunk is read
-  (`generate.cpp:15073-15074`), never mapped into the loan `[first_now, slots)`
-  (`generate.cpp:9540-9543`, `:10431-10433`, `:15131-15134`), `split_pf_mib`/`stage_room` arithmetic
-  untouched (`generate.cpp:5382-5396`, `:5420-5421`, `:5481-5493` - the formula
-  `160 + chunk*680/1024 + 96-blob ring` re-read at `:5420-5421`, the 96/1000 MiB window/drafter
-  constants at `:5429-5430`), the startability gate sees the same numbers
-  (`generate.cpp:5664-5676`).
-- **The switch** - doc §4: `SAGUARO_KV_RESIDENT_ELASTIC`, default off, requires `--kv-resident` > 0,
-  `vmm_available()` and serve, falls back with one `vmm_reason` line (`vmm.hpp:35-38`); distinct
-  from `SAGUARO_KV_VRAM_ELASTIC` (`generate.cpp:247-248`, `docs/SETTINGS.md:2288`) and `--kv-grow`
-  (gate re-read at `generate.cpp:6144-6152`: one GPU, `--kv-resident <= 0`, no `--batch`, profile,
-  every expert in RAM).
-- **Expected gain from the PCIe numbers** - doc §5: see the arithmetic re-derivation below.
-- **Test plan for a card check** - doc §6: CPU-only items 1-3, on-card items 4-10 for the manager.
-- **"No code changes beyond the doc"** - honored (diff = doc + report).
-
-## Arithmetic re-derived independently (all confirmed)
-
-- Selection width `idx_top_k + idx_block - 1` = 2048 + 4 - 1 = 2,051 cells = 513 blocks
-  (`qsa.hpp:127-136`, `geometry.hpp:46-47`). Window 32,768 cells = 8,192 blocks; coverage
-  50.0% / 12.5% / 3.125% at 64K / 256K / 1M. Uniform-selection misses/layer/step <= 256 / 449 / 497
-  (513 x (1 - coverage); the doc floors at 64K and ceils at 256K/1M - all valid integer bounds).
-- Bytes/step (10 QSA layers x 4,224 B): 10.31 / 18.09 / 20.02 MiB (doc: 10.3 / 18.1 / 20.0);
-  at 12 GB/s: 0.90 / 1.58 / 1.75 ms; cells no longer staged (misses x 4 x 10): 10,240 / 17,960 /
-  19,880. Token wall 92 tok/s = 10.87 ms (`docs/MODELS.md:427`); shares 8.3 / 14.5 / 16.1%
-  (doc: ~8 / ~15 / ~16%). 97.9 tok/s on 2x T4 confirmed at `docs/BENCHMARKS.md:38`.
-- Page sizes re-derived from `kv_block_bytes` (`kv_stream.cu:208-216`) with `n_head_kv` 2,
-  `page_size` 4, `head_dim` 256: int8 4,224 B, q4_0 2,304 B (`kv_q4.hpp:33-37`), K8V4 3,264 B
-  (`kv_q8.hpp:22-26` + `kv_q4.hpp:33`). 2 MiB chunk = 496 int8 slots (496 x 4,224 = 2,095,104 <=
-  2,097,152; 497 would exceed) = 1,984 cells. Over-carve at 1M: 5 x 262,144 x 4 B = 5 MiB.
-  Coldness D2H: 8,192 slots x 8 B = 64 KiB. Full-window VRAM: 660 MiB / 2.58 GiB / 10.3 GiB
-  (10 layers); per-card at 2-3 of 10 layers: 165-198 MiB / 0.64-0.77 GiB / 2.6-3.1 GiB.
-- MTP verify floor argument: 8 x 514 = 4,112 distinct blocks < the 5,120-slot floor
-  (20480/4); DMTP's verify window of 8 confirmed at `docs/MODELS.md:383`, the verify resolve at
-  `verify.cpp:2086`. PCIe 3.0 x16 = 15.75 GB/s theoretical; the 12 GB/s unmeasured-link price at
-  `generate.cpp:9397`; `probe_pcie_h2d_gbps` spans `generate.cpp:2640-2697`.
-- Anchors: +5.4% decode at 128K, 5/5, R9700 (`tune_knobs.py:81-83`, arm `kv_resident_64k`,
-  `--kv-resident 65536`); 22-34% lost below the context, never-pick list (`tune_knobs.py:151-164`);
-  tuner offers 32768/49152/65536 (`tune_knobs.py:147`); setup writes 32768
-  (`docs/SETTINGS.md:2422`). 4x T4 = PCIe 3.0 x16 (`docs/BENCHMARKS.md:27`).
-
-## Citation spot-checks (~60 sites, all verified against the worktree)
-
-Beyond the plan-compliance list above, confirmed: `kv_stream.hpp:1-21` (the header comment),
-`:116-124` (`kv_pool_block_hash`/`kv_host_block_match`); `kv_stream.cu:162-165` (counters),
-`:169-180` (copy kernel = zero-copy host reads), `:223-243` (resolve enqueue; guard `:231-238`),
-`:330-342` (counters reader; overflow = `ctl[3]`); `layer.cpp:746` (`SAGUARO_KV_HOST_ELASTIC`
-read), `:1398`/`:1473`/`:1478` (ElasticPool, grow/shrink), `:1561`/`:1598`/`:1619`/`:1627`/`:1639`
-(SlotBudget + add/give/take/release), `:1659-1670` (`vram_relief`), `:1707-1738`
-(`follow_fill_locked`; `kSlotFillPending` fills 0xFF = -1, zero fill = 0 - the doc's "-1 / -1 / 0"
-rule), `:1761`/`:1773` (`qsa_slots_grow`; all-or-nothing), `:1810` (`qsa_slot_trim`), `:1988`
-(the `SAGUARO_KV_VRAM_ELASTIC` gate `g_kv_resident > 0 && host_elastic_on() && vmm_available()`),
-`:2673` (`qsa_state_bytes`), `:2783-2805` (the mode-0 ElasticPool treatment the design extends);
-`generate.cpp:9466-9472` (the give path's own words), `:9503-9504` (quiesce contract),
-`:9540-9543` (loan guard), `:9558-9563` (`slot_give_guard`), `:9588-9590` (device_sync before
-unmap), `:9619-9624` (the grow line's shape), `:9640-9665` (give-back loop), `:7445+` (cache
-sizes itself), `:6160-6165` (the `qsa_set_vram_elastic` serve scoping); `vmm.hpp:1-7`/`:33-43`/
-`:69-70`; `vram_giveway.hpp:32-44` (band = hysteresis, :38-40); `vram_policy.hpp:22-28`
-(`safe_floor_mib` 512/1024); `idle_reclaim.hpp:1-27` (`cache_short`, 90%); `vram_live.hpp:1-12`;
-`session.cpp:215-293`; `geometry.hpp:80-81` (`n_qsa_layers()` = 40/4 = 10), `:86-106`
-(`qwen4_35b_a3b`, n_layers 40); `expert_cache.cpp:31-72`; `docs/MONITOR.md` exists; commit
-`ee8e3dc89` (the unit-tested-sizing-helper pattern) exists; `vmm_grow_test` is a fake-allocator,
-no-GPU test (`vmm_grow_test.cpp:5`, `CMakeLists.txt:218-220`); `kv_stream_parity` is the counters'
-existing seam (`kv_stream_parity.cpp:208`, GPU test, `CMakeLists.txt:1527-1530`).
+- **The window grows into free VRAM and gives it back behind the switch** - implemented: the grow
+  (`qsa_window_grow_at`, `layer.cpp:2237-2358`: room taken and held before the map in the design's
+  source order - budget spare, fresh VRAM capped at the paging floor + the one giveway band, then the
+  cache's give via `vram_relief`; `ctl[10]` up after the map, `layer.cpp:2330-2340`), the shrink
+  (`kv_window_shrink_slots`, `layer.cpp:2403-2455`: evict before unmap via `kv_stream_release`,
+  `kv_stream.cu:204-213/244-248`, sync, unmap the tail, hand back, `ctl[10]` down), the four
+  give-back triggers (giveway + cache_short in `kv_window_step`, `generate.cpp:15975-15991`; budget
+  shortfall in `session_window_give_for_budget`, `session.cpp:229-248/299-306`; idle park via
+  `qsa_window_trim` in the fits' trim paths, `session.cpp:263/285`), the fits' soft grow after the
+  correctness arrays (`session.cpp:315/337/373`).
+- **Default OFF, off = byte-identical** - the switch gate (`generate.cpp:6166-6191`, the
+  `SAGUARO_KV_GROW` reading pattern, `:6143-6144`), `g_kv_win_elastic` default false
+  (`layer.cpp:701`), every win path gated (`layer.cpp:3055/3141` `win = g_kv_win_elastic &&
+  p.mode == 1 && vmm_available()`), the kernels' `m.n_slots` fallback (`kv_stream.cu:122/188`).
+  Verified per path below.
+- **The captured-graph problem** - `ctl[10]` (`kKvCtlLiveSlots`, `kv_stream.hpp:79-86`), read by the
+  resolve sweep (`kv_stream.cu:122`) and the reset slot loop (`:188`) with the fallback; reset
+  preserves it (`:197`); the host writes it on a quiet card after the map (grow, `layer.cpp:2330-2340`)
+  / after the unmap (shrink, `:2450-2453` - see the observation on design 3.2 vs 3.5 below).
+- **The load-time reserve** - the window's VmmRange sized for the ceiling, the start step mapped and
+  zeroed, the residency map's five arrays over-carved and filled -1/-1/0 (`layer.cpp:3141-3196`,
+  `:3299-3312`, `:3483-3487`); `qsa_state_bytes` prices the over-carve and excludes the window's
+  arrays (`layer.cpp:3053-3075`); the `DeviceNote` carries the reservation + the start step's charge
+  (`layer.cpp:3157-3166`); the load's one line (`layer.cpp:3174-3186`).
+- **Unit tests for the grow/shrink bookkeeping, no GPU** - `kv_resident_elastic_test` (53 checks,
+  run green) + the `vmm_grow_test` third-customer extension (59 checks, run green).
+- **`scratch/kv-vram-elastic/measure.sh`** - present (gitignored, left for the manager; compares
+  decode tok/s at 64K/256K off vs on, documents the deep-context bench caveat).
+- **The switch's requires and knobs** - `--kv-resident > 0`, serve, `vmm_available()`, one fallback
+  line (`generate.cpp:6173-6191`); `SAGUARO_KV_RESIDENT_ELASTIC_STEP`/`_MAX` read in
+  `qsa_set_kv_resident_elastic` (`layer.cpp:2599-2606`); the giveway band reused and handed to the
+  window's fresh cap (`generate.cpp:15655-15657`, `layer.cpp:2255-2258`).
+- **The accounting** - `qsa_window_mapped_bytes` (`layer.cpp:2470-2476`), the vram_line terms
+  (`generate.cpp:14296/14306`), the VramLive fingerprint (`generate.cpp:14520/14532-14533`).
+- Deviations the report documents, accepted: the test lives in `src/core/` not `tests/core/` (the
+  four sibling pure-sizing tests are all there; the design's pointer is contradicted by its own cited
+  pattern - the prior review's LOW-5); the shrink evicts from the TAIL, not by coldness (the window is
+  a mapped prefix - a hole under `ctl[10]` would fault the copy kernel; the coldness order is
+  implemented + unit-tested, `kv_resident_elastic.hpp:176-199`, but not wired - see LOW-6).
 
 ## Findings
 
-No HIGH, no MEDIUM. Six LOWs - all non-blocking; the design is sound and mergeable as-is.
+No HIGH. One MEDIUM, six LOWs.
 
-**LOW-1 - the design does not say what `kv_stream_reset` does to `ctl[10]`.** The fallback
-(`docs/design/kv-vram-elastic.md:111-113`: kernels read `ctl[10]`, fall back to `m.n_slots` when it
-is 0) meets `reset_kernel`, which zeroes the WHOLE ctl array including int 10
-(`kv_stream.cu:191`, `if (i0 < kKvCtlInts) m.ctl[i0] = 0;`). Reset runs at state init
-(`layer.cpp:3037` - harmless there, the window is at its start size) and at runtime in
-`qsa_rope_move` (`layer.cpp:2659` - a mid-conversation RoPE/table rebuild). After any such reset the
-grown window silently falls back to `m.n_slots` until the next grow trigger rewrites `ctl[10]`.
-Correctness is preserved either way (the fallback is legal; reset also clears the page table, so
-nothing stale is read; the window only shrinks, and the next settle regrows it), but the implementer
-needs one line in §3.2: either reset preserves `ctl[10]` or the host rewrites it after every reset.
+**MEDIUM-1 - the settle round never runs in solo serve mode: the window's grow backstop and both
+pressure-shrink triggers are dead there.** `kvw_seen` is sized from `bslot_ss.size()`
+(`generate.cpp:15951`), and `bslot_ss` is only resized under `if (o.batch > 0)`
+(`generate.cpp:6427-6428`) - so with `--serve` and no `--batch` it is empty, and `kv_window_step`'s
+guard `k >= kvw_seen.size()` (`generate.cpp:15953`) returns for every card. The lambda's own
+`if (k == 0) us.push_back(&ss);` (`generate.cpp:15962`) shows the intent to cover the solo session,
+which the guard defeats. Consequences in solo serve - a configuration the switch explicitly supports
+(design §4, `docs/design/kv-vram-elastic.md:257-258`: "the solo session and the `--batch` slot
+sessions"; the report's `measure.sh` drives the solo `--bench`): (a) design 3.4 trigger 1's settle
+(the one-step-a-round grow backstop, doc `:139-143`) never runs; (b) design 3.5 trigger 1 (the
+giveway trigger - "the window gives back BEFORE the cache gives to the driver", doc `:174-177`) and
+trigger 2 (`cache_short`, doc `:178-181`) never fire - the cache's own giveway path still runs
+(`generate.cpp:16029` `giveway_step` under the same `elastic_idle`), so the window keeps its VRAM
+while the cache gives, inverting design 3.6's priority rule; (c) the report's "the four give-back
+triggers" and the design's card-check item 7a (`docs/design/kv-vram-elastic.md:349-356`) cannot be
+observed in solo mode. The window still GROWS in solo mode through the fits
+(`session_host_fit` -> `session_window_fit`, `session.cpp:337`, per request via `solo_host_fit_r`,
+`generate.cpp:6805-6808`), so the headline function works - what is missing is the settle and the
+pressure-shrinks. Not a correctness/fault risk, hence MEDIUM not HIGH; but it silently disables
+design triggers in a supported mode and the report does not flag it, so fix before merge. The fix is
+one line: size `kvw_seen` as `std::max(bslot_ss.size(), (size_t) 1)` (or `1 + stages.size()`) so
+card 0's round covers `&ss` without slot sessions.
 
-**LOW-2 - the PCIe-fetch share range is cherry-picked.** `docs/design/kv-vram-elastic.md:279-281`:
-"on the 4-GPU 128K rig the PCIe expert fetches were 20-38% of a stream's time". The cited
-`bench/results/2026-11-02-4gpu-4x128k/README.md:34-37` shows per-GPU shares of 1% (RTX 3060), 38%,
-20%, 10% (the three V100s) - "20-38%" describes only 2 of the 4 cards. "Up to 38%" would be
-accurate. (The rig is 3x V100 + 1x 3060 running GLM-5.3-Flash Maya, not the 4x T4 Qwen4 rig the
-paragraph motivates; the doc does not claim otherwise, but the range overstates it for half the
-cards.)
+**LOW-1 - no shrink log line.** Design 3.5 step 5 ("`ctl[10]` down, one line per shrink (cells, MiB,
+to whom, the milliseconds)", doc `:204`) and design 4's logging ("one line per grow and per shrink",
+doc `:269-271`) require it; the design's card-check item 6 checks "the grow/shrink lines appear with
+their cells / MiB / source mix / milliseconds" (doc `:345-348`). `kv_window_shrink_slots`
+(`layer.cpp:2403-2455`) logs nothing - only the grow line exists (`layer.cpp:2352`) and the load's
+line (`:3174`). The report does not mention the omission. Observability only; adding the line is
+trivial.
 
-**LOW-3 - one citation points at the wrong switch.** `docs/design/kv-vram-elastic.md:248-249` cites
-"the `SAGUARO_KV_GROW`/`SAGUARO_KV_VRAM_ELASTIC` reading pattern, `generate.cpp:6144`,
-`layer.cpp:746`". `generate.cpp:6144` reads `SAGUARO_KV_GROW` (correct); `layer.cpp:746` reads
-`SAGUARO_KV_HOST_ELASTIC` (`host_elastic_on`, `layer.cpp:744-746`) - `SAGUARO_KV_VRAM_ELASTIC`
-itself is read at `generate.cpp:247-248` (`host_vram_main_env`). The cited lines are the right
-pattern, the wrong name for the second citation.
+**LOW-2 - the budget-shortfall window give runs without the design's quiet-card/freeze gate.**
+Design 3.6: "the window is FROZEN while a prompt chunk is being read on its card ... a shrink waits
+for it too (the eviction's re-point kernel must not cross a read that stages through the same page
+table)" (doc `:236-239`), and design 3.5's eviction order is "on a quiet card" (doc `:188`).
+`session_window_give_for_budget` (`session.cpp:229-248`) runs inside `session_slot_fit`'s
+`qsa_slots_grow`-failure retry (`session.cpp:299-306`), reachable from `slot_fit`'s ungated first
+`session_slot_fit` (`generate.cpp:15542` - the `quiet(k)` check gates only the cache give,
+`generate.cpp:15548`) and from `slot_grow_or_end` (`generate.cpp:16128` -> `:15542`) - i.e. it can
+evict + unmap while a prompt chunk is being read or a window is in flight on that card. It is safe
+today: `kv_window_shrink_slots`'s internal `device_sync` (`layer.cpp:2410/2413`) waits for every
+in-flight kernel before the evict and before the unmap, the serve thread is the only kernel launcher
+and is inside the call while the unmap runs (verified: every window call site - `slot_admit_fit`
+`generate.cpp:16045` (device-synced first, `:16050`), `slot_grow_or_end` `:16118` (serve loop
+`:16429`/`:17505`), `elastic_idle` `:16002`, the idle park `:21321` (after `pipe_drain`)) - and the
+host copy is authoritative, so a re-staged miss is always correct. But the design's explicit freeze
+rule is not enforced at this call site (the design's own test 7c targets exactly this,
+doc `:353-354`), the design is internally tensioned here (3.6's freeze vs 3.5 trigger 3's emergency
+give - the implementation sides with the emergency give, which 3.6's priority rule arguably wants),
+and the report does not flag it. Worth one line of comment or a `!in_prompt_read` gate; not
+merge-blocking on its own.
 
-**LOW-4 - one citation is off by a few lines.** `docs/design/kv-vram-elastic.md:177` cites
-"`SAGUARO_VRAM_GIVEWAY_STEP_MIB`'s 256 MiB-a-round precedent, `vram_giveway.hpp:36-40`" - the step
-env name and its 256 MiB value are at `vram_giveway.hpp:42-44`; :36-40 is the trigger/band comment.
-(§3.4's `:33-40` citation for the band hysteresis is fine - the hysteresis sentence is at :38-40.)
+**LOW-3 - the grow's failure paths free slot-budget chunks to the driver instead of giving them
+back, and `budget_held` over-counts.** In `qsa_window_grow_at`, when a pool array's `map_range`
+fails, the array's freshly mapped chunks are unmapped and `vmm_chunk_free`d
+(`layer.cpp:2314-2317`), and likewise on the memset failure (`:2321-2326`) - but some of those
+chunks may be the budget's (taken via `qsa_slot_budget_take`, which decremented `b.total`,
+`layer.cpp:1698-1709`). The budget then permanently loses them: the leftover loop right after
+handles this correctly (`if (i < from_pool) qsa_slot_budget_give else vmm_chunk_free`,
+`layer.cpp:2343-2346`), and the sibling `qsa_slots_grow` returns its failed-map chunks to `b.free`
+(`layer.cpp:1866-1867`). No double-free and the VRAM returns to the driver - the budget's capacity
+just leaks on a driver-refused map (rare). Related: `w.budget_held += from_pool`
+(`layer.cpp:2340`) counts leftovers that were already given back, so the shrink's
+`budget_return = min(unmapped.size(), budget_held)` (`:2443`) can hand fresh chunks to the budget
+instead of the window's own - fungibly harmless (handles are interchangeable 2 MiB allocations) but
+the accounting drifts.
 
-**LOW-5 - one CPU-only test-plan item is not CPU-only.** `docs/design/kv-vram-elastic.md:330-332`
-(§6 item 2) puts "a map with `ctl[10] = 0` resolves exactly as `m.n_slots` (the `kv_stream`
-counters' existing test seam)" under "CPU-only first (the implementer, no card)". The seam it names
-is `kv_stream_parity` - a GPU test (`kv_stream_parity.cpp:208`, `CMakeLists.txt:1527-1530`) - and
-`resolve_kernel` is a CUDA kernel, so the resolve-parity half needs a card; only the fill-rules half
-of item 2 is host-side. The on-card item 5 covers the parity case anyway. (Items 1 and 3 are
-correctly CPU-only: `vmm_grow_test` is a fake-allocator test, `vmm_grow_test.cpp:5`.)
+**LOW-4 - `kvw_grow_target` can grow past what was asked when the live window is not step-aligned.**
+`kv_resident_elastic.hpp:73-78`: with `need <= live`, `want = max(need, live)` is then rounded UP to
+a whole step - so if `live` is not step-aligned (after a tail shrink to an arbitrary slot target, or
+a `--kv-resident` that is not a multiple of 8192, e.g. 25000), any fit call with `need <= live`
+rounds `live` up to the next step boundary and grows there (e.g. live = 20480 cells, need = 1 ->
+target 24576). Deviates from design 3.3's "the window never exceeds the conversation's own cells"
+(doc `:131-132`) by up to one step. Harmless: the extra slots are mapped, zeroed and legal sweep
+victims; correctness is unaffected. Reachable e.g. via `solo_host_fit(1)` at load
+(`generate.cpp:6749`) with a non-step-aligned `--kv-resident`, or after a shrink plus a smaller-cell
+fit.
 
-**LOW-6 - the report's wording overstates two things.** `REPORT-kv-vram-elastic-design.md:53`:
-"then ten numbered GPU checks for the manager" - the doc's plan has ten numbered items IN TOTAL, of
-which 1-3 are CPU-only and 4-10 are the SEVEN on-card checks; the report's own manager list
-(`REPORT-kv-vram-elastic-design.md:85-96`) has seven. And `REPORT-kv-vram-elastic-design.md:75-76`:
-"every file:line citation in the design doc was checked against the worktree's source before
-committing" - the citations all exist and nearly all are exact, but LOW-2/3/4 above are off, so the
-claim is a shade strong. Neither affects the design's substance.
+**LOW-5 - `qsa_state_zero`'s K/V zeroing does not cover the window's grown slots (switch on).**
+`layer.cpp:3522-3530`: `live_slots` comes from `slot_units_mapped(p, true, st.n_slots)` - with the
+window on, the K/V arrays are no longer in the slot pool, so it returns `st.n_slots` (the start) and
+the K/V memsets cover only `[0, n_slots)`; the grown slots `[n_slots, ctl[10])` keep the previous
+conversation's K/V data across `session_zero`. Harmless: the reset kernel clears the slot metadata
+over the full live range (`kv_stream.cu:188-196` - `ctl[10]` is preserved, so `live` is the grown
+count), the page table is fully reset so every named block is a miss and re-stages from the
+authoritative host copy, and the copy kernel overwrites a victim slot's data before any read - stale
+data is never read. But the "an elastic state zeroes what is mapped" comment (`layer.cpp:3522`) no
+longer fully holds, and the design's greedy A/B (doc `:339-344`) is what would catch a violation -
+worth a comment or extending the zeroing to `qsa_window_live_cells`.
+
+**LOW-6 - the coldness eviction order (design 3.5 step 2) is implemented and unit-tested but not
+wired into the driver** (the tail goes; `kvw_cold_order`, `kv_resident_elastic.hpp:176-199`, is dead
+in the driver). Documented in the report with sound reasoning - the window is a mapped prefix, the
+captured sweep claims any slot below `ctl[10]`, so a hole would fault the copy kernel, and the host
+copy is authoritative either way, so only which blocks re-stage as misses differs. Accepted as a
+deviation; the follow-up (teach the sweep to skip unmapped chunks) is left to the card check as the
+report says. Noting it so the record is complete: design 3.5 step 2's coldness ranking is not
+what runs today.
+
+## Observations (not findings)
+
+- **The shrink writes `ctl[10]` down AFTER the unmap** (`layer.cpp:2450-2453`), following design 3.5
+  step 5; design 3.2 says "BEFORE the chunks it drops are unmapped (shrink)" (doc `:113-116`). The
+  design contradicts itself; under the quiesce contract + the internal `device_sync` both orderings
+  are safe (no kernel runs between the unmap and the write - the serve thread is inside the call).
+  The 3.2 ordering would be defense-in-depth if a future change adds a concurrent launcher.
+- **`kv_window_step`'s comment is stale** (`generate.cpp:15945-15950`: "this is the grow half") -
+  the code implements both the shrink triggers (`:15975-15991`) and the grow (`:15993-16000`).
+- **The settle's grow estimates the conversation from the backed cells** (`u->slot_cells` /
+  `session_host_backed_cells`, `generate.cpp:15991-15994`) rather than the conversation's position -
+  a harmless over-estimate (the window grows toward what the session is backed for, capped at
+  `max_cells` and one step a round by `kvw_settle_target`).
+- **The fresh-VRAM cap lifts after the first relief ask** (`layer.cpp:2262-2268`: the cap applies
+  only while `!relief_asked`) - design 3.4's "fresh while free stays above the floor + band" becomes
+  uncapped once the cache has given; self-limiting (the relief hook is itself quiet-gated,
+  `generate.cpp:21441-21443`) and the mix is logged.
+- **The gate's `vmm_available()` checks the current device** (`generate.cpp:6180`, under
+  `OnDevice on0(primary_device)`, `:6136`); the per-state `qsa_state_init` re-checks on the state's
+  own card (verified: solo `:6136`, stage `:6251`, slot `:6435` all carry the right `OnDevice`). A
+  mixed rig where the primary has VMM but a stage card does not would print ENGAGED while that
+  card's states carve as today, with no per-card fallback line. Cosmetic.
+- **The ctl zeroing at init runs even with the switch off** (`layer.cpp:3486`) - required for
+  correctness now that reset preserves `ctl[10]` (the carved arena is not guaranteed zeroed), and
+  behaviorally identical when off (`ctl[10]` reads 0 either way; the kernels fall back to
+  `m.n_slots`). The only unconditional additions when off are this memset and the `g_win_band_b`
+  store (`generate.cpp:15657`, unused when off).
+- **`measure.sh` sets `SAGUARO_KV_RESIDENT_ELASTIC_LOG`**, which the engine does not read (the log
+  is captured by `tee` anyway) - harmless; the script is the manager's driver and documents its own
+  caveats.
 
 ## Brief checklist
 
-- **Correctness bugs**: none in the diff (no code). The design's own reasoning holds: the `ctl[10]`
-  fallback keeps every existing graph and call site byte-identical; the grow/shrink ordering under
-  the existing quiesce contract (`generate.cpp:9503-9504`, `:15073-15074`) is race-free by the same
-  argument the Give path already relies on; the shrink's evict-before-unmap keeps the host copy
-  authoritative (`kv_stream.hpp:16-17`); the floor (20480 cells = 5120 slots) covers the resolve
-  guard (RT = 1024, `kv_stream.cu:24`, `:231-238`) and the MTP verify window (4,112 < 5,120).
-  LOW-1 is the one interaction the design leaves to the implementer.
-- **Feature OFF unchanged**: trivially - no code changed. The design itself commits to
-  byte-identical behaviour when off (the `ctl[10]` = 0 fallback; carve-as-today when off or no VMM),
-  consistent with the house pattern (`generate.cpp:6160`).
-- **Locks / threads / stdout**: no code. The design adds no new lock (it reuses `g_slot_mu`,
-  `layer.cpp:1628` et al., and the existing quiesce contract); grows/shrinks run host-side on a
-  quiet card, never in the token path, and log one line per event via a single fprintf - the `kvg`
-  line's shape (`generate.cpp:9619-9624`), so no new interleaving surface.
-- **Generated file**: `serve/qfn_engine.py` not in the diff (nor any generated file) - rule engaged
-  nowhere.
-- **Tests that exercise the change**: nothing to exercise (design only). The doc's §6 test plan is
-  the forward plan; its CPU-only scoping is right except LOW-5. The report's "Tests run: none, and
-  none were due" is accurate - the plan names no test modules, so I ran none.
-- **No paths outside the repo, no secrets**: both committed files scanned for absolute paths
-  (/data, /home, /tmp, /opt) and secret patterns (password/secret/api-key/private-key) - clean; all
-  references are repo-relative.
-- **Commit hygiene**: two named-path commits (`git show --stat` each = exactly one file), author and
-  committer Ken Sanislo only, zero attribution lines (no Co-Authored-By / Assisted-by /
-  Claude-Session / Generated-with trailers in either body). The REPORT was force-added past the
-  shared `info/exclude` that names it (line 637, and the generic `REPORT-*.md` at line 28) - the
-  house way, matching the history's precedents (33d880d5b, c68c38f83, c32fd3950, 4cf7f539c,
-  a3aed541a, 3a32c32cb, 0a00fc657, 4582bb764, 217dc3ae4; dev later drops task reports, 6138a04be,
-  cdbbb08c7). The PLAN is left uncommitted per the plan's own rule (`info/exclude`:636 names it;
-  worktree clean). Base = ec20e9978 confirmed via merge-base.
+- **Correctness bugs**: none found at HIGH. The mapped-prefix invariant holds on every path I traced:
+  grow maps + zeroes the chunks before `ctl[10]` goes up (`layer.cpp:2307-2340`, the memset is
+  ordered before the sync `cudaMemcpy` on the default stream); shrink evicts (`kv_stream_release`,
+  `kv_stream.cu:204-213`), syncs, unmaps the tail, then `ctl[10]` down (`layer.cpp:2403-2455`) -
+  always under `device_sync`, so the re-point cannot cross an in-flight staging. The over-carved
+  residency arrays are filled -1/-1/0 (`layer.cpp:3303-3311`) and every fresh chunk refills them
+  legally (grow zeroes the pool chunks; the reset/fill rules match `follow_fill_locked`'s
+  `kSlotFillPending`). The floor (20480 cells = 5120 slots, `layer.cpp:2595`) covers the resolve
+  guard (RT = 1024, `kv_stream.cu:24/261-265` - checked on the carved `m.n_slots`, which the live
+  count never goes below) and the MTP verify window (4,112 < 5,120, design doc `:118-121`). Mode 0
+  and the drafter's ring (mode 2) are excluded from `win` (`layer.cpp:3055/3141`). No double-free on
+  any path (each handle is freed or given exactly once; the failure paths leak budget capacity,
+  LOW-3). The `kv_stream_release` kernel's grid-stride covers the tail; the page-table re-point is
+  safe because a block is resident in at most one slot (resolve's re-point, `kv_stream.cu:148-158`).
+- **Feature OFF unchanged (byte-identical)**: verified per path. `g_kv_win_elastic` defaults false
+  (`layer.cpp:701`) and the gate sets it false when the env is unset/`0`/non-serve
+  (`generate.cpp:6173-6191`); with it false, `win` is false everywhere (`layer.cpp:3055/3141`), the
+  carve/pool chains are exactly today's (`if (!win)` guards at `layer.cpp:3064-3067/3070-3071`,
+  `:3198-3200/3205-3212/3239-3254`), `win_slots == p.slots` so the map carve is unchanged
+  (`:3299-3302`); `ctl[10]` reads 0 (the init memset) so the resolve sweep and the reset fall back
+  to `m.n_slots` exactly as today (`kv_stream.cu:122/188`), and reset's ctl preservation is a no-op
+  when `ctl[10]` is 0; `session_window_fit`/`qsa_window_grow` are no-ops (`win_elastic < 0`,
+  `layer.cpp:2238/2266/2276`), the budget-shortfall retry returns false first when the switch is off
+  (`session.cpp:303`), `qsa_window_trim`/`give` return 0 (`layer.cpp:2478/2488`), `kv_window_step`
+  returns on its first check (`generate.cpp:15953`), and the vram_line/VramLive terms add 0/false
+  (`generate.cpp:14296/14306/14532`). The only off-path additions are the ctl memset (behaviorally
+  identical) and the band store (unused).
+- **Locks / threads / stdout**: `g_win_mu` is a leaf - never held while taking `g_slot_mu`,
+  `g_relief_mu` or the relief hook (the room phase runs outside it, `layer.cpp:2252-2293`; the
+  hand-backs run outside it, `:2343-2346/2447-2449`; the state updates take it alone,
+  `:2243-2249/2304-2342/2436-2446`) - no lock-order inversion with the budget/relief locks in
+  either direction. All window operations run on the serve thread, the engine's only kernel launcher
+  (call sites verified: `slot_admit_fit` `generate.cpp:16045`, `slot_grow_or_end` `:16118` from the
+  serve loop `:16429`/`:17505`, `elastic_idle` `:16002`, the idle park `:21321` after `pipe_drain`,
+  the load-time fits `:6495`/`:6749`); the shrink's internal `device_sync` covers any in-flight work
+  (the residual concurrent-launcher exposure is the existing `qsa_slot_trim`'s class or less - it
+  unmaps with no sync at all from the same fits). One `fprintf(stderr)` per event (the grow line
+  `layer.cpp:2352`, the load line `:3174`, the fallback line `generate.cpp:6188`) - a single call
+  each, the house pattern, no new interleaving surface; the missing shrink line is LOW-1.
+- **Generated file**: `serve/qfn_engine.py` and `serve/server.py` are not in the diff (0 files
+  under `serve/`). Note for the record: in this worktree `serve/qfn_engine.py`'s own header
+  declares "This file is the source: edit it directly" and `tools/saguaro/extract_qfn_engine.py`
+  does not exist - the generated-file rule is engaged nowhere either way.
+- **Tests that exercise the change**: the two plan-named modules (design §6 items 1 and 3) run green
+  with `CUDA_VISIBLE_DEVICES=` empty: `kv_resident_elastic_test` - 53 checks OK (the report's count
+  matches) - covering the limits, the `ctl[10]` fallback, slots/steps, the 496-int8-slot chunk, the
+  over-carve, the giveway asks, the tail-shrink target's binary search, the coldness order and the
+  fill constants; `vmm_grow_test` - 59 checks OK (was 56, +3 as the report says) - the window as the
+  third customer in the pooled order (budget -> fresh under the cap -> relief -> map). They exercise
+  the pure bookkeeping and the source order; the driver code (`qsa_window_grow_at`,
+  `kv_window_shrink_slots`, `kv_window_step`) is device-bound and is the card check's scope. The
+  report's compile claim is corroborated: `session.cpp.o` rebuilt clean on demand (ninja), and
+  `layer.cpp.o`/`generate.cpp.o`/`kv_stream.cu.o` in `scratch/build-kv` are newer than their
+  sources.
+- **No paths outside the repo, no secrets**: the code diff scanned for absolute paths (`/data`,
+  `/home`, `/tmp`, `/opt`) and secret patterns (password/secret/api-key/private-key) - clean; the
+  only matches in the whole diff are the previous review's own checklist text. `measure.sh` (scratch,
+  gitignored) uses repo-relative paths.
+- **Commit hygiene**: seven named-path implementation commits (`acd577784`..`2590b4665`), each
+  touching only its step's files; author and committer Ken Sanislo only; zero attribution trailers
+  (scanned all ten commit bodies); the report's step table matches `git log` exactly; `measure.sh`
+  left in the gitignored `scratch/` per the plan; the PLAN left uncommitted per its own rule; the
+  worktree is clean.
 
 ## GPU tests left to the manager
 
-None are due for THIS diff (design only - there is nothing to run). The design's §6 on-card items
-(`docs/design/kv-vram-elastic.md:336-369`) are the test batch for the future implementation, in
-short: (4) build `saguaro-qfn` with `SAGUARO_BUILD_TESTS=ON`, CPU suite green; (5) greedy
-correctness A/B, switch off vs on, at 64K/256K held past the window - same tokens - plus a grow
-mid-decode, a giveway-trigger shrink mid-decode, and a park/resume (`SAGUARO_ELASTIC_IDLE=1`,
-short `_IDLE_S`) with identical answers; (6) `kv_stream_counters` at 64K/256K/1M off vs on - misses
-fall toward zero, `ctl[3]` (overflow) never set, grow/shrink lines carrying cells/MiB/source/mS;
-(7) the four give-backs one at a time (giveway trigger, `cache_short` pressure, prompt-loan freeze,
-idle park), all past `SAGUARO_DEBUG_SLOT_GUARD=1` with zero guard events; (8) `--bench` decode off
-vs on at 64K/256K/1M, solo and `--parallel 4`; (9) the fallbacks (no VMM card, `--kv-resident 0`,
-mode 0, Windows/HIP/Metal) - one line each, byte-identical to the switch off; (10) the load's
-`DeviceNote` table, `VramLive` and Monitor accounting. The report's open questions (the zero-copy
-read rate vs the 12 GB/s DMA assumption, one band with three customers, slot fairness across growing
-windows, the window-vs-cache trade at 1M on a split rig) are the right ones for that batch.
+None run here (no GPU anything). The design §6 on-card batch (doc `:336-369`), with one addition
+from this review: **(0) fix MEDIUM-1 first or run 7a in `--batch` mode** - in solo mode the giveway
+and cache_short shrinks cannot fire until the settle round covers card 0 without slot sessions.
+Then: (4) the `SAGUARO_BUILD_TESTS=ON` build + CPU suite green; (5) the greedy correctness A/B at
+64K/256K held past the window - same tokens - plus a grow mid-decode, a giveway-trigger shrink
+mid-decode and a park/resume (`SAGUARO_ELASTIC_IDLE=1`, short `_IDLE_S`); (6) `kv_stream_counters`
+at 64K/256K/1M off vs on - misses fall toward zero, `ctl[3]` never set, and the grow/shrink lines
+present (the shrink line is missing until LOW-1 is fixed); (7) the four give-backs one at a time
+past `SAGUARO_DEBUG_SLOT_GUARD=1` - the giveway trigger (7a) and the prompt-loan freeze (7c) are the
+two that exercise MEDIUM-1/LOW-2; (8) `--bench` decode off vs on at 64K/256K/1M via
+`scratch/kv-vram-elastic/measure.sh` (solo - so the window's shrinks will not show there until
+MEDIUM-1 is fixed); (9) the fallbacks (no VMM card, `--kv-resident 0`, mode 0, Windows/HIP/Metal) -
+one line each, byte-identical to the switch off; (10) the load's `DeviceNote` table, `VramLive` and
+Monitor accounting. The report's open questions (the zero-copy read rate vs the 12 GB/s DMA
+assumption, one band with three customers, slot fairness, the coldness-eviction follow-up) stand.
 
 ## What I ran
 
-Only git reads and source reads in this worktree (`git log`/`diff`/`show`/`merge-base`,
-`git check-ignore`, reads of the cited files and the two committed files). No build, no test module
-(the plan names none), no engine, no GPU command of any kind, nothing outside the worktree touched,
-no scratch files needed. No code edited; this REVIEW-RESULT.md is the only file written or committed.
+Only git reads and source reads in this worktree; `ninja kv_resident_elastic_test vmm_grow_test` in
+`scratch/build-kv` (no work to do - the build was current with HEAD) and one on-demand rebuild of
+`session.cpp.o` (clean, corroborating the compile claim); and the two test binaries with
+`CUDA_VISIBLE_DEVICES=` empty, one at a time: `kv_resident_elastic_test` (53 checks OK) and
+`vmm_grow_test` (59 checks OK). No engine, no GPU command of any kind, nothing outside the worktree
+read, listed or written, no code edited; this REVIEW-RESULT.md is the only file written.
