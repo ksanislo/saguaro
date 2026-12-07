@@ -1472,8 +1472,8 @@ class Migration(unittest.TestCase):
 
     def test_left_on_the_old_engine_where_qfn_has_no_engine(self):
         """A Mac (Metal) CYBER-FROST config is not rewritten to saguaro-qfn: --setup would refuse to build the
-        engine there, so migrating strands it - it keeps its old-engine files and runs on saguaro-glm.  The same on
-        Windows, whatever the backend (saguaro-qfn is not built there).  NVIDIA is offered on Linux since T2
+        engine there, so migrating strands it - it keeps its old-engine files and runs on saguaro-glm.  Windows migrates
+        since 1.3.5 (saguaro-qfn builds there).  NVIDIA is offered on Linux since T2
         (qfn_fit lays its cards out), so an NVIDIA config - its backend missing or set - migrates like AMD's."""
         def old(backend):
             cfg = json.loads(json.dumps(self.OLD))
@@ -1488,11 +1488,9 @@ class Migration(unittest.TestCase):
             self.assertEqual(cfg["installer"]["family"], "qwen")            # (untouched)
             self.assertEqual(cfg["exe"], self.OLD["exe"])                   # (still the GLM engine)
             self.assertIn("--ple-gguf", cfg["args"])                        # (its Qwen-path arguments stand)
-        with patch.object(maya, "WIN", True):
+        with patch.object(maya, "WIN", True):   # (1.3.5: saguaro-qfn builds on Windows - its gate lets them migrate)
             for backend in ("cuda", "hip", None):
-                cfg = old(backend)
-                self.assertFalse(maya.migrate_cyber_frost(cfg), str(backend))
-                self.assertEqual(cfg["installer"]["family"], "qwen")        # (untouched on Windows too)
+                self.assertIsNone(maya.family_unavailable("qfn", backend), str(backend))
         for backend in ("cuda", None):                                      # (Linux CUDA: offered, so it migrates;
             cfg = old(backend)                                              #  a missing backend is the CUDA default)
             self.assertTrue(maya.migrate_cyber_frost(cfg), str(backend))
@@ -2315,14 +2313,24 @@ class Memlock(unittest.TestCase):
 
 
 class Windows(unittest.TestCase):
-    def test_qfn_is_refused_there_in_one_plain_line(self):
+    def test_qfn_and_qwen4_offered_there_with_the_being_tested_note(self):
         with patch.object(maya, "WIN", True):
-            # (engines/qfn builds for CUDA and HIP on Linux only - refused on Windows whichever backend)
-            self.assertIn("not built on Windows", maya.family_unavailable("qfn", "cuda"))
-            self.assertIn("not built on Windows", maya.family_unavailable("qfn", "hip"))
-            out = refusal(lambda: maya.check_pc(args(backend="cuda"), "qfn"))
-        self.assertIn("Linux for now", out)
-        self.assertIsNone(maya.family_unavailable("qfn", "cuda"))      # (Linux: offered)
+            # (engines/qfn and saguaro-hy4 build for Windows - CUDA and the HIP SDK - since 1.3.5: offered, one warning;
+            #  Inkling 2 Mini is not built there yet)
+            for fam in ("qfn", "qwen4", "hy4"):
+                self.assertIsNone(maya.family_unavailable(fam, "cuda"))
+                self.assertIsNone(maya.family_unavailable(fam, "hip"))
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(maya.S, "UI", None):
+                maya.windows_being_tested(maya.QWEN4_SHOWN, maya.Q.QFN_ENGINE)
+            self.assertIn("Linux only", maya.family_unavailable("ik2", "cuda"))
+        self.assertIn("built for Windows and being tested", out.getvalue())
+        with patch.object(maya, "WIN", False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), patch.object(maya.S, "UI", None):
+                maya.windows_being_tested(maya.QWEN4_SHOWN, maya.Q.QFN_ENGINE)
+            self.assertEqual(out.getvalue(), "")
+            self.assertIsNone(maya.family_unavailable("qfn", "cuda"))      # (Linux: offered)
 
 
 class QfnGpus(unittest.TestCase):

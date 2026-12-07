@@ -90,11 +90,11 @@ class Gate(unittest.TestCase):
         with patch.object(maya, "ok", lambda *a: None):
             self.assertEqual(maya.mm3_companions_step(args(backend="hip"), d, True), exl3)
 
-    def test_windows_waits_for_the_switch(self):
-        with self.assertRaisesRegex(Failed, "Linux only for now"):
-            self.check(win=True)
-        with self.assertRaisesRegex(Failed, "no NVIDIA GPU"):       # (past the gate: the GPU check)
-            self.check(win=True, everyone=True)
+    def test_windows_goes_on_to_the_gpu_check(self):
+        # (maya-mm3 builds and runs on Windows: no Windows gate - the switch only moves the CC floor now)
+        for everyone in (False, True):
+            with self.assertRaisesRegex(Failed, "no NVIDIA GPU"):
+                self.check(win=True, everyone=everyone)
 
     def test_min_cc(self):
         with patch.object(maya, "warn", lambda *a: None):

@@ -246,13 +246,16 @@ class Picker(unittest.TestCase):
                      "LICENSE.hy4-flash", "one conversation"):
             self.assertIn(part, about)
 
-    def test_check_pc_refuses_first(self):
+    def test_windows_offered_being_tested(self):
         # (G11: on AMD there is no early refusal - saguaro-hy4 builds for HIP and check_pc("hy4") runs on to the
-        #  HIP PC check (tools/test_setup_amd.py covers that path); Windows still stops before any GPU is read)
-        with patch.object(maya.S, "gpus", side_effect=AssertionError("no GPU read before the refusal")), \
-                patch.object(maya, "WIN", True):
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "hy4")))
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(), "hy4")))
+        #  HIP PC check (tools/test_setup_amd.py covers that path); 1.3.5: on Windows too, with the being-tested note)
+        with patch.object(maya, "WIN", True):
+            self.assertIsNone(maya.family_unavailable("hy4", "cuda"))
+            self.assertIsNone(maya.family_unavailable("hy4", "hip"))
+            said = []
+            with patch.object(maya, "warn", said.append):
+                maya.windows_being_tested(maya.HY4_SHOWN, "saguaro-hy4")
+        self.assertIn("saguaro-hy4, is built for Windows and being tested", said[0])
 
 
 class Steps(unittest.TestCase):

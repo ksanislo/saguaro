@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Saguaro - set up and start GLM-5.3-Flash, DeepSeek-V4.1-Flash-1017, MiniMax-M3.1-Flash, Qwen3.8-Flash-Next
 (CYBER-FROST is a quant of it), Hy4-Flash or Inkling 2 Mini on your own GPU(s).  Qwen3.8-Flash-Next runs on its own
-engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux; pictures too.
-Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux.  Inkling 2 Mini (--model inkling-2-mini; one or two
+engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal ones, Linux (Windows: built, being
+tested); pictures too.
+Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: built, being tested).  Inkling 2 Mini (--model inkling-2-mini; one or two
 16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
@@ -702,7 +703,7 @@ MM3_MANIFEST = ROOT / "tools" / "mm3" / "download.json"
 MM3_PACK_TOOLS = ("tools/mm3/pack.py", "tools/mm3/st.py", "tools/strata_tokenizer.py", "tools/mm3/chat_template.jinja")
 MM3_DIR = "MiniMax-M3.1-Flash-EXL3-3.5bpw"
 # Where its EXL3 quant is offered: NVIDIA from V100 (cc 7.0 = MM3_MIN_CC) and AMD, Linux and Windows once maya-mm3
-# builds and runs there - MM3_ALL_PLATFORMS, the one switch.  Until then: Linux, RTX 30 / A100 or
+# builds and runs there - MM3_ALL_PLATFORMS, the one switch (on; Windows has no gate of its own since 1.3.5).  Off: RTX 30 / A100 or
 # newer (validated on sm_86 and sm_120); SAGUARO_MM3_MIN_CC=70 takes a V100 for testing.  AMD (HIP): too, as GLM's EXL3
 # quants there - maya-mm3's EXL3 kernels take the shared exl3.cu's HIP paths.  (Its reach used to be said as "everywhere
 # DeepSeek's EXL3 runs"; DeepSeek moved onto Pascal 6.1 in 1.2.8 (P3) - MiniMax's kernels are not audited
@@ -2326,9 +2327,6 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     step(1, "checking this PC")
     ds4 = family == "deepseek"
     mm3 = family == "minimax"
-    if mm3 and WIN and not MM3_ALL_PLATFORMS:
-        fail(f"{MM3}'s engine (maya-mm3) runs on Linux only for now (its Windows build is on the way)",
-             f"set it up on a Linux PC with an NVIDIA GPU ({mm3_gpus()})")
     if family == "qfn" and family_unavailable("qfn", a.backend):   # (said before anything is built or downloaded)
         fail(family_unavailable("qfn", a.backend), "it runs on a Linux PC: on AMD one RDNA 3 / 4 GPU, on NVIDIA "
              "one card or up to four equal ones splitting the layers - the layout it was measured on has 16 GB "
@@ -3488,8 +3486,9 @@ def compile_engine_hip(pc: dict, llama: Path, src: str, soft=False, target: str 
                  (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
         fail("the HIP engine build failed", "see the compiler output above" +
              (" - " + VS2026_HIP_HINT if vs_2026(vcvars) else ""))
-    if WIN:
-        copy_hip_dlls(bindir, EXE.parent)              # (lib_dirs keeps the libraries)
+    if WIN:                                            # (lib_dirs keeps the libraries; saguaro-qfn sits in its own
+        for d in dict.fromkeys((EXE.parent, exe_for_target(target).parent)):   #  build-hip\qfn folder)
+            copy_hip_dlls(bindir, d)
     old = read_json(STAMP)   # (the targets compiled from this source: a GLM-5.3-Flash and a DeepSeek setup share it)
     same = old.get("backend") == "hip" and old.get("src") == src and old.get("archs") == pc["archs"]
     meta = {"backend": "hip", "src": src, "archs": pc["archs"], "rocm": str(root),
@@ -10780,6 +10779,7 @@ def set_up_qfn(a, prev: dict) -> Path | None:
         a.gpus = ",".join(str(i) for i in prev["gpu"])   # (a setup again: the cards the config ran on, unless told)
     a.qfn_prev_files_dir = inst.get("files_dir")      # (qfn_files_step: a setup again finds the files there)
     pc = check_pc(a, "qfn")                            # 1
+    windows_being_tested(QFN_SHOWN, Q.QFN_ENGINE)
     if pc.get("backend") == "metal":
         return set_up_qfn_metal(a, prev, pc)
     hip = pc.get("backend") == "hip"
@@ -11406,6 +11406,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     pc = check_pc(a, "qwen4")                          # 1
     if pc.get("backend") == "metal":
         return set_up_qwen4_mac(a, prev, pc)
+    windows_being_tested(QWEN4_SHOWN, Q.QFN_ENGINE)
     hip = pc.get("backend") == "hip"
     if hip and len(pc["gpus"]) != 1:
         fail(f"{QWEN4} runs on one GPU on AMD in this setup ({len(pc['gpus'])} chosen)", "pick one with --gpu N")
@@ -12091,19 +12092,24 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
     return None
 
 
+def windows_being_tested(shown: str, engine: str) -> None:
+    """Windows: an engine built for Windows (CUDA, the AMD HIP SDK) but not yet run on a Windows PC - saguaro-qfn
+    (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until the real-hardware test
+    passes (docs/WINDOWS.md)."""
+    if WIN:
+        warn(f"{shown} on Windows: its engine, {engine}, is built for Windows and being tested - it compiles for "
+             "Windows from this source, but the first runs on a Windows PC are still under way; report what you see "
+             "(docs/WINDOWS.md)")
+
+
 def family_unavailable(family: str, backend: str | None) -> str | None:
     """Why this PC's backend (cuda / hip / metal) has no engine for a model, in one plain line, or None (a missing
     backend is the CUDA default, as every caller's own default treats it).  The model list marks such a model and the
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
-    if WIN and family == "qwen4":
-        return f"the setup offers {QWEN4} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on Windows here yet)"
-    if WIN and family == "qfn":   # (engines/qfn is not built on Windows: a CUDA/HIP build only)
-        return (f"the setup offers {QFN_SHOWN} on Linux for now (its engine, {Q.QFN_ENGINE}, is not built on "
-                "Windows here yet)")
-    if WIN and family in ("hy4", "ik2"):
-        return f"{HY4_SHOWN if family == 'hy4' else IK2_SHOWN} runs on Linux only for now (not on Windows yet)"
+    if WIN and family == "ik2":   # (saguaro-ik2 is not built on Windows: CMakeLists.txt's ik2 block - 1.3.6)
+        return f"{IK2_SHOWN} runs on Linux only for now (not on Windows yet)"
     return None
 
 
@@ -12111,7 +12117,7 @@ def hy4_about(here: str = "") -> str:
     """The setup's model row for Hy4-Flash."""
     return ("Tencent's Hy4-Flash (a 512-expert MoE with an n-gram table, 16 experts a token) on its own engine, in "
             "Project Maya's GGUF quants (Hy4-Flash-Maya-XS to -Maya-L; Maya-S: 117 GB of files, about 68 GB of VRAM "
-            f"and RAM together{here}); Linux, on NVIDIA and on AMD (HIP) - on an RX 9070 XT one card runs Maya-S "
+            f"and RAM together{here}); on NVIDIA and on AMD (HIP), Linux (Windows: built, being tested) - on an RX 9070 XT one card runs Maya-S "
             "with most experts in RAM at 17.3 tok/s writing, 445 reading. Made for four cards: on 4x Tesla T4 Maya-S "
             "writes about 32 tok/s and reads prompts at about 590 tok/s (GPU clocks locked); fewer NVIDIA cards run "
             "it with most experts on the CPU, not measured there; tool calls, thinking on or off, one conversation "
@@ -12402,7 +12408,7 @@ def write_config_hy4(a, pc: dict, meta: dict, pack: Path, ctx: int, models: Path
 
 
 def set_up_hy4(a, prev: dict) -> Path | None:
-    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD, Linux), the layout for its cards and the context, the engine
+    """Hy4-Flash's steps 1-8: the size, the PC (NVIDIA or AMD; Linux, Windows being tested), the layout for its cards and the context, the engine
     (build/saguaro-hy4), the files (pinned, resumable, sha256-checked), the pack, the config."""
     inst = prev.get("installer") or {}
     prev_args = prev.get("args") or []
@@ -12411,6 +12417,7 @@ def set_up_hy4(a, prev: dict) -> Path | None:
     m = hy4_entry(quant, vision=not a.no_vision)
     name = Q.shown("hy4", quant)
     pc = check_pc(a, "hy4")                            # 1
+    windows_being_tested(HY4_SHOWN, "saguaro-hy4")
     total, _ = mem_gb()
     vram = sum(g["vram_gb"] for g in pc["gpus"])
     step(2, "your choices")                            # 2
