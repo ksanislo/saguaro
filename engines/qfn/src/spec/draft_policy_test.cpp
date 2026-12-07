@@ -6,11 +6,15 @@
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
 //   5. the policy never proposes a window beyond its cap.
+// burst-a adds the streak trigger's checks and the on/off greedy-identity simulation (SAGUARO_BURST_EDIT).
 #include "strata/spec/draft_policy.hpp"
+#include "strata/spec/suffix_drafter.hpp"
 
 #include <cstdio>
+#include <vector>
 
 using strata::spec::DraftPolicy;
+using strata::spec::SuffixDrafter;
 
 namespace {
 int g_fail = 0;
@@ -19,6 +23,42 @@ void check(bool ok, const char* what) {
     if (!ok) ++g_fail;
 }
 double cost(int t) { return 19.0 + 10.5 * (t - 1); }   // ms per round, measured shape
+
+// burst-a: the engine's no-MTP solo loop under simulate()'s round semantics - propose, the policy picks the
+// window, verify accepts the longest matching draft prefix, commit a + 1.  Both arms commit exactly the
+// target (verify is exact), so the committed streams must be identical with the switch on vs off; only the
+// round counts may move.
+struct BurstSim { std::vector<int32_t> toks; long rounds = 0; long armed = 0; };
+
+BurstSim simulate_burst(const std::vector<int32_t>& history, const std::vector<int32_t>& target, bool burst) {
+    SuffixDrafter d(3, 32, history.size() + target.size() + 16);
+    DraftPolicy p(8);
+    if (burst) { d.set_burst_edit(true); p.set_burst_edit(true); }
+    d.append(history.data(), history.size());
+    BurstSim s;
+    std::vector<int32_t> draft(8);
+    size_t i = 0;
+    while (i < target.size()) {
+        d.set_burst_active(p.burst_active());
+        if (d.burst_active()) ++s.armed;   // the re-lock was consulted this round
+        int T = 1;   // no --mtp: one token a round unless a lookup draft fires
+        const int k = d.propose(7, draft.data());
+        const int match = d.last_match();
+        if (k > 0) {
+            const DraftPolicy::Pick pk = p.choose(1, k, match);
+            if (pk.lookup) T = pk.t;
+        }
+        int a = 0;
+        while (a < T - 1 && i + a < target.size() && draft[(size_t) a] == target[i + (size_t) a]) ++a;
+        const size_t commit = std::min(target.size() - i, (size_t) a + 1);
+        d.append(&target[i], commit);
+        i += commit;
+        s.toks.insert(s.toks.end(), &target[i - commit], &target[i]);
+        ++s.rounds;
+        p.observe(T > 1, T, a, match, cost(T));
+    }
+    return s;
+}
 }  // namespace
 
 int main() {
@@ -113,6 +153,75 @@ int main() {
         check(probes > 0 && probes <= 3 && spaced,
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
+    }
+    {
+        // burst-a: the streak trigger - back-to-back full lookup windows (t at the cap) with no MTP in between
+        DraftPolicy p(8);
+        check(!p.burst_active() && p.burst_streak() == 0, "burst: off by default");
+        p.observe(true, 8, 7, 20, cost(8));
+        p.observe(true, 8, 7, 20, cost(8));
+        check(p.burst_streak() == 0 && !p.burst_active(), "burst: no streak counted without the switch");
+        p.set_burst_edit(true);
+        p.observe(true, 8, 7, 20, cost(8));
+        check(p.burst_streak() == 1 && !p.burst_active(), "burst: one full lookup window is not a streak");
+        p.observe(true, 8, 7, 20, cost(8));
+        check(p.burst_streak() == 2 && p.burst_active(), "burst: back-to-back full windows arm the re-lock");
+        p.observe(false, 4, 2, 0, cost(4));
+        check(p.burst_streak() == 0 && !p.burst_active(), "burst: an MTP window ends the streak");
+        p.observe(true, 8, 7, 20, cost(8));
+        p.observe(true, 8, 7, 20, cost(8));
+        p.observe_chain(4, 2, 5, 20, cost(6));
+        check(p.burst_streak() == 0, "burst: a chained window (MTP drafts in between) ends the streak");
+        p.observe(true, 8, 7, 20, cost(8));
+        p.observe(true, 8, 7, 20, cost(8));
+        p.observe(true, 5, 4, 20, cost(5));
+        check(p.burst_streak() == 0, "burst: a partial lookup window ends the streak");
+        DraftPolicy q(6);   // "full" is the policy's own cap: a 6-row run streaks at 6
+        q.set_burst_edit(true);
+        q.observe(true, 6, 5, 20, cost(6));
+        q.observe(true, 6, 5, 20, cost(6));
+        check(q.burst_active(), "burst: full = the policy's own cap");
+        q.observe(true, 5, 4, 20, cost(5));
+        check(!q.burst_active(), "burst: below the cap the streak ends");
+    }
+    {
+        // burst-a: greedy identity on vs off over an edit-shaped corpus, a verbatim copy and novel text -
+        // the committed stream is the target in both arms (verify is exact); the switch may move rounds only
+        std::vector<int32_t> history, target;
+        for (int blk = 0; blk < 3; ++blk)
+            for (int i = 0; i < 60; ++i) history.push_back(1000 * (blk + 1) + i);
+        for (int i = 0; i < 30; ++i) target.push_back(2000 + i);
+        target.push_back(777777);   // the edit's hunk: novel
+        for (int i = 30; i < 60; ++i) target.push_back(2000 + i);
+        for (int i = 0; i < 60; ++i) target.push_back(3000 + i);
+        const BurstSim on = simulate_burst(history, target, true);
+        const BurstSim off = simulate_burst(history, target, false);
+        check(on.toks == target && off.toks == target && on.toks == off.toks,
+              "burst: the edit-shaped corpus commits the same tokens on vs off");
+        std::printf("    edit corpus: %ld rounds off, %ld rounds on\n", off.rounds, on.rounds);
+
+        history.assign(400, 0);   // the copy regime: the target is the history's middle third again
+        for (size_t i = 0; i < history.size(); ++i) history[i] = (int32_t) (i * 37 + 11);
+        target.assign(history.begin() + 100, history.begin() + 250);
+        const BurstSim con = simulate_burst(history, target, true);
+        const BurstSim coff = simulate_burst(history, target, false);
+        check(con.toks == target && coff.toks == target && con.toks == coff.toks,
+              "burst: the copy corpus commits the same tokens on vs off");
+        check(con.armed > 0, "burst: the copy corpus arms the re-lock (the identity test is not vacuous)");
+        std::printf("    copy corpus: %ld rounds off, %ld rounds on (%ld armed)\n", coff.rounds, con.rounds,
+                    con.armed);
+
+        uint64_t rng = 0xD1B54A32D192ED03ull;
+        auto next = [&rng] { rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17; return rng; };
+        history.clear();
+        target.clear();
+        for (int i = 0; i < 500; ++i) history.push_back((int32_t) (next() % 40));
+        for (int i = 0; i < 300; ++i) target.push_back((int32_t) (next() % 40));
+        const BurstSim non = simulate_burst(history, target, true);
+        const BurstSim n_off = simulate_burst(history, target, false);
+        check(non.toks == target && n_off.toks == target && non.toks == n_off.toks,
+              "burst: novel text commits the same tokens on vs off");
+        std::printf("    novel corpus: %ld rounds off, %ld rounds on\n", n_off.rounds, non.rounds);
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;

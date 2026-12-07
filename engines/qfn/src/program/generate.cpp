@@ -14637,6 +14637,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        // burst-a (SAGUARO_BURST_EDIT=1, default off; A/B arm): burst-edit lookup - while the policy's streak
+        // (back-to-back full lookup windows, no MTP in between) is live, the suffix drafter's forward cursor
+        // re-locks onto the unchanged text after an edit (design A, the plan's).  Solo path only; the verify
+        // pass is exact, so the greedy tokens are identical on vs off.
+        const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -25296,6 +25302,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    sfx.set_burst_active(policy.burst_active());   // burst-a: as the serial loop's site - no stale gate from an earlier request
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
@@ -25766,6 +25773,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (o.suffix_draft > 0 && !first_window) {
+                    sfx.set_burst_active(policy.burst_active());   // burst-a: the re-lock while the streak is live
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
                     if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
@@ -27797,6 +27805,10 @@ vs.d_skip_usage = gs.d_skip_usage;
 #endif
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
+        // burst-a (SAGUARO_BURST_EDIT=1, default off; A/B arm): as in the serve loop above - the streak raises
+        // the suffix drafter's re-lock below; solo path, greedy tokens identical on vs off
+        const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // SAGUARO_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
         if (const char* tab = std::getenv("SAGUARO_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
@@ -27959,6 +27971,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
+                sfx.set_burst_active(policy.burst_active());   // burst-a: the re-lock while the streak is live
                 const int k = sfx.propose(o.spec - 1, sbuf.data());
                 sfx_match = sfx.last_match();
                 if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
