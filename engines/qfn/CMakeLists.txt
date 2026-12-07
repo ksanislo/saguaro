@@ -397,6 +397,10 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(batch_gate_test tests/program/batch_gate_test.cpp)
   target_include_directories(batch_gate_test PRIVATE include)
   add_test(NAME batch_gate_test COMMAND batch_gate_test)
+  # SAGUARO_SOLO_IN_PLACE: a lone slot's chain window's two rules (solo_in_place.hpp): header-only, no GPU
+  add_executable(solo_in_place_test tests/program/solo_in_place_test.cpp)
+  target_include_directories(solo_in_place_test PRIVATE include)
+  add_test(NAME solo_in_place_test COMMAND solo_in_place_test)
   # B1: the batched read's queue gate - signalled release, live holds, and the urgent piece that goes on at once
   add_executable(br_gate_test tests/program/br_gate_test.cpp)
   target_include_directories(br_gate_test PRIVATE include)
