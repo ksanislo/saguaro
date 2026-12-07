@@ -11286,7 +11286,7 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
         #  falls back to the MTP's own window (--spec 3) where a stage cannot reach the drafter's card.)
         ok("drafting: the DMTP block drafter on this layer split gathers its taps to the last card "
            "(the engine falls back to the MTP where the cards lack peer access)")
-    args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.7"]
+    args += ["--spec", "8" if dmtp is not None and drafter is not None else "3", "--spec-min-p", "0.5"]
     if drafter is not None:                        # (Qwen4's own MTP block, QFN's drafter: exact, the window decides)
         args += ["--mtp", str(drafter)]
         if dmtp is not None:                       # (DMTP: the block after the MTP's first draft; exact, the window decides)
