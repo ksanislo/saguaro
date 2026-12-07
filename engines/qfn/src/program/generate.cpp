@@ -11917,6 +11917,15 @@ vs.d_skip_usage = gs.d_skip_usage;
         std::vector<TurnHold> turn_slot((size_t) std::max(o.batch, 0));
         static const bool turn_save_on = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE"); return v == nullptr || std::atoi(v) != 0; }();
         static const bool turn_save_verify = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE_VERIFY"); return v != nullptr && std::atoi(v) != 0; }();
+        // PLAN-no-hard-stalls step 4: SAGUARO_TURN_SAVE_QUIET (default off) - a turn save's capture (the running state's
+        // and the K/V delta's device->host copies, turn_capture) runs on the serve thread, so beside a decoding batch it
+        // holds the loop and every slot stalls (mangonel 12-07 11:42:32: a 6.2 s all-card-idle gap the turn save of a
+        // finished turn is the prime suspect).  With the switch on, turn_tick captures a finished turn only at a quiet
+        // batch - no slot decoding, no group in flight - so the capture never sits between two decode windows.  The
+        // tokens are the same (the capture is only deferred); the trade is crash safety under sustained load: a turn
+        // whose batch never quiets stays unsaved until it does (the conversation is still in its slot's RAM).  Default
+        // off until the manager's card run weighs that against the stall it removes.
+        static const bool turn_save_quiet = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE_QUIET"); return v != nullptr && std::atoi(v) != 0; }();
         auto turn_capture = [&](const ParkFrom& f, TurnHold& h, const std::string& label) -> bool {
             BatchStallPhase _stp(stall_watch, "turn save capture");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || f.ids.empty()) return false;
@@ -21151,6 +21160,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             BatchStallPhase _stp(stall_watch, "turn save tick");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || bs.empty()) return;
             if (conc_serving || in_prompt_read || share_live || cy_held_n > 0 || adm_active) return;
+            // PLAN-no-hard-stalls step 4: SAGUARO_TURN_SAVE_QUIET - the capture never sits between two decode windows;
+            // a finished turn waits for a quiet batch (the tokens are the same, the save is only deferred)
+            if (turn_save_quiet) {
+                bool busy = pipe_inflight();
+                if (!busy) for (const BSlot& s : bs) if (s.active) { busy = true; break; }
+                if (busy) return;
+            }
             const bool flying = pipe_inflight();
             if (flying && !(piped_mtp && stage_serving)) return;
             const auto now = Clock::now();
