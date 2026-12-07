@@ -57,6 +57,7 @@ bool native_qsa_indexer_enabled() { return g_qsa_indexer.load(std::memory_order_
 void native_rope_set_enabled(bool v) { g_rope.store(v, std::memory_order_relaxed); }
 bool native_rope_enabled() { return g_rope.load(std::memory_order_relaxed); }
 void fused_gr_check() {}   // the CUDA read variants' self-test: no variants on Metal
+void q8_coal_init() {}   // SAGUARO_HC_Q8_COALESCED pushes a CUDA device symbol: the Q8 read's coalesced loader is CUDA/HIP-only, nothing to do on Metal
 
 // ---- scratch sizes
 uint64_t ple_block_scratch_bytes() {

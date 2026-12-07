@@ -62,6 +62,9 @@ int main(int argc, char** argv) {
     const bool qwen4 = argc > 1 && std::string(argv[1]) == "--qwen4";
     if (qwen4) { --argc; ++argv; }
     ::strata::geo::select(qwen4);
+    // SAGUARO_HC_Q8_COALESCED into g_q8_coal: the engine now inits it at startup (Verifier::init), not lazily in
+    // launch_q8_t; this bench drives the real kernels, so it pushes the switch itself (the =1 arm of bl38's parity test)
+    K::q8_coal_init();
     const int iters = argc > 1 ? std::atoi(argv[1]) : 500;
     const int t_lo = argc > 2 ? std::atoi(argv[2]) : 1, t_hi = argc > 3 ? std::atoi(argv[3]) : 6;
     const int cold_sets = argc > 4 ? std::atoi(argv[4]) : 0;
