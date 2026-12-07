@@ -2342,7 +2342,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         why = IK2F.unsupported(a.backend, ik2_gpus_asked(a), []) if family == "ik2" else \
             family_unavailable(family, a.backend)
         if why:
-            fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
+            fail(why, ("it runs on a PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
                        # (review finding 2: on Windows this refusal is where the engine is not there at all, and
                        #  plain "--backend hip" there only meets the same Linux-only refusal - so Linux is said)
