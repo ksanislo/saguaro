@@ -25088,6 +25088,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    sfx.set_burst_active(policy.burst_active());   // burst-a: as the serial loop's site - no stale gate from an earlier request
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
