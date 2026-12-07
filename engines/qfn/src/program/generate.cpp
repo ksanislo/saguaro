@@ -122,6 +122,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/program/conv_cache.hpp"
 #include "strata/program/slot_idle.hpp"
 #include "strata/program/idle_reclaim.hpp"
+#include "strata/program/eidle_park.hpp"
 #include "strata/program/split_rules.hpp"
 #include "strata/program/vram_live.hpp"
 #include "strata/prefill/share_rules.hpp"
@@ -11983,7 +11984,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!sdir || !live_ok || live.empty() || spill_skip_rewind || read_pause.pos >= 0) return;
             spill_from(ParkFrom{live, live_imgs, checks, cvec_cached, -1});
         };
-        auto park_body = [&](const ParkFrom& f, size_t held) -> bool {
+        // `eidle` (1.3.5, eidle-nonblocking): the elastic-idle save (SAGUARO_ELASTIC_IDLE) - never a synchronous
+        // direct disk write on the calling (batch) thread and never a dropped conversation: a refusal KEEPS the
+        // slot (false; eidle_tick retries after another idle stretch) and the RAM floor's refusal AFTER the capture
+        // hands the host image to the session folder's background writer instead of spilling it
+        auto park_body = [&](const ParkFrom& f, size_t held, bool eidle = false) -> bool {
             if (f.ids.empty()) return true;
             auto spill = [&]() { if (f.slot < 0) spill_current(); else spill_from(f); };
             // " (batch slot N)" after a slot's lines; the main sessions' lines as they were
@@ -11996,7 +12001,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 ParkStage() { strata::core::progress_at("request: parking the previous conversation"); }
                 ~ParkStage() { strata::core::progress_at("request"); strata::core::progress_beat(); }
             } park_stage;
-            if (!conversations.enabled()) { spill(); return true; }   // parking off: disk only
+            if (!conversations.enabled()) {
+                // 1.3.5 (eidle-nonblocking): the elastic-idle save is never a direct-to-disk write on the batch
+                // thread (write_now): with the conversation cache off there is nowhere to capture the image to,
+                // so the slot is KEPT rather than evicted with a synchronous disk write
+                if (eidle) {
+                    std::fprintf(stderr, "saguaro batch: elastic idle: slot %d kept (the conversation cache is off: "
+                                         "nowhere to capture its %zu tokens to; it is not evicted rather than stall "
+                                         "the batch)\n", f.slot, f.ids.size());
+                    return false;
+                }
+                spill(); return true;   // parking off: disk only
+            }
             // the shared pool: what the live K/V does not hold right now
             if (park_lim.pool_bytes > 0)
                 conversations.set_budget((size_t) strata::core::park::budget(park_lim, strata::core::qsa_kv_host_bytes()));
@@ -12076,6 +12092,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (stage CUDA%d: %s)\n",
                                  st->dev, err.c_str());
                     err.clear();
+                    if (eidle) return false;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
                     return true;
                 }
                 if (!stage_reuse[k].kv.empty()) {
@@ -12095,6 +12112,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!strata::core::conversation_snapshot_bytes(view, park_ss(f, 0), g, draft0, estimate, err)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%s)\n", err.c_str());
                 err.clear(); // A recoverable miss must not poison the batched draft prefill's error channel.
+                if (eidle) return false;   // 1.3.5: KEEP the slot (the capture cannot even be priced)
                 return true;
             }
             const size_t fresh_estimate = estimate;
@@ -12117,6 +12135,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!conversations.make_room(estimate, held)) {
                 std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (snapshot %zu MiB exceeds available budget)\n",
                              estimate >> 20);
+                if (eidle) {   // 1.3.5: no room in the cache's budget -> KEEP the slot, never a direct write
+                    std::fprintf(stderr, "saguaro batch: elastic idle: slot %d kept (its %zu MiB capture does not fit "
+                                         "the conversation cache's budget; it is not evicted rather than stall the batch)\n",
+                                 f.slot, estimate >> 20);
+                    return false;
+                }
                 spill();
                 return true;
             }
@@ -12143,13 +12167,21 @@ vs.d_skip_usage = gs.d_skip_usage;
                 std::optional<strata::core::HostMemoryReading> mem;
                 auto admit = [&] {
                     mem = strata::core::sample_host_memory();
-                    return strata::core::conversation_memory_admit(
-                        mem ? std::optional<uint64_t>(mem->available) : std::nullopt, additional, floor);
+                    const std::optional<uint64_t> avail = mem ? std::optional<uint64_t>(mem->available) : std::nullopt;
+                    // 1.3.5 (eidle-nonblocking): the elastic-idle save's room decision is eidle_park.hpp's pure
+                    // one (the same arithmetic): no room -> the caller KEEPS the slot, never spills to disk
+                    if (eidle) return strata::program::eidle_room(avail, additional, floor);
+                    return strata::core::conversation_memory_admit(avail, additional, floor);
                 };
                 auto refuse_ram = [&] {   // the refusal line, for both admission passes
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (physical RAM admission; need %zu MiB plus %lld MiB floor, %s; evicted %zu, %zu still parked)\n",
                                  additional >> 20, (long long) o.conversation_cache_min_free_mib, ram_note(mem).c_str(),
                                  evicted, conversations.size());
+                    if (eidle) {   // 1.3.5: no pinned room -> KEEP the slot rather than stall the batch on a direct write
+                        std::fprintf(stderr, "saguaro batch: elastic idle: slot %d KEPT - no host room for its %zu MiB "
+                                             "capture (%s)\n", f.slot, additional >> 20, ram_note(mem).c_str());
+                        return false;
+                    }
                     spill();
                     return true;
                 };
@@ -12172,6 +12204,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (%zu MiB is over a 16th of this "
                                              "Mac's %llu MiB of RAM: saved to disk instead)\n", estimate >> 20,
                                      (unsigned long long) (m->limit >> 20));
+                        if (eidle) return false;   // 1.3.5: KEEP the slot, never a direct write on the batch thread
                         spill();
                         return true;
                     }
@@ -12229,7 +12262,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                         mem_after ? std::optional<uint64_t>(mem_after->available) : std::nullopt, 0, floor)) {
                     std::fprintf(stderr, "saguaro serve: conversation cache: skip parking (RAM floor after capture: %lld MiB needed, %s)\n",
                                  (long long) o.conversation_cache_min_free_mib, ram_note(mem_after).c_str());
+                    if (eidle && sdir) {
+                        // 1.3.5 (eidle-nonblocking): the capture is done and the host is under its floor - the host
+                        // image goes to the session folder's BACKGROUND writer (its queue, written after its delay;
+                        // never a direct write on this thread) and the slot's VRAM may go back
+                        sdir->write(std::make_shared<strata::core::SavedConversation>(std::move(image)));
+                        std::fprintf(stderr, "saguaro batch: elastic idle: slot %d's %zu-token capture is handed to the "
+                                             "session folder's writer (the host is under its floor: %s)\n",
+                                     f.slot, f.ids.size(), ram_note(mem_after).c_str());
+                        return true;
+                    }
                     image = {};   // the copy goes before the direct write
+                    if (eidle) {
+                        std::fprintf(stderr, "saguaro batch: elastic idle: slot %d kept (the host is under its floor "
+                                             "after the capture and there is no session folder to hand it to; the "
+                                             "capture is dropped, the slot is not evicted)\n", f.slot);
+                        return false;
+                    }
                     spill();
                     return true;
                 }
@@ -12279,16 +12328,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // longer sees it - its file would pose the half-written cells above the pause as complete, the
                 // exact corruption the never-write rule exists to prevent (write_now has no pause guard). The
                 // read falls back to a re-read: the honest unsaved the policy promises.
-                if (!stored && !parked_paused) spill();
+                if (!stored && !parked_paused && !eidle) spill();   // 1.3.5: the elastic-idle save never spills
                 const std::string split = strata::core::conversation_snapshot_take_split(park_ms);   // (read-stall instrumentation; wait = outside the split, PLAN-p124a)
                 std::fprintf(stderr, "saguaro serve: conversation cache: %s %zu tokens in %.1f ms; parked=%zu bytes=%zu evictions=%zu snapshot_bytes=%zu reused_kv_bytes=%zu%s; %s\n",
                              stored ? "parked" : "skipped", f.ids.size(), park_ms,
                              conversations.size(), conversations.bytes(), conversations.evictions(), snapshot_bytes, reused_bytes,
                              who.c_str(), split.c_str());
+                if (eidle && !stored) return false;   // 1.3.5: the cache refused the capture - KEEP the slot
             } catch (const std::bad_alloc&) {
                 // The active state has not been touched. Continue with normal
                 // prompt processing rather than killing a serving process.
                 std::fprintf(stderr, "saguaro serve: conversation cache: allocation failed; skip parking\n");
+                if (eidle) return false;   // 1.3.5: KEEP the slot (the capture would not allocate)
             }
             return true;
         };
@@ -17617,8 +17668,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
             return true;
         };
+        // `eidle` (1.3.5, eidle-nonblocking): the elastic-idle save - park_body's refusals KEEP the slot (false)
+        // instead of spilling the conversation straight from the GPU to disk on this thread, and the RAM floor's
+        // refusal after the capture hands the host image to the session folder's background writer
         auto persist_slot = [&](int b, bool from_this_slot, const std::vector<int32_t>& next, bool exiting,
-                                const char* why, bool ram = false, bool light = false, bool turn = false) -> bool {
+                                const char* why, bool ram = false, bool light = false, bool turn = false,
+                                bool eidle = false) -> bool {
             if (!(sdir || (ram && conversations.enabled())) || b < 0 || b >= (int) bs.size()) return true;
             BSlot& sl = bs[(size_t) b];
             std::vector<const std::vector<int32_t>*> others;   // the slots saved in their turn (at exit: the kept ones)
@@ -17655,7 +17710,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             try {
                 ok = turn ? turn_capture(ParkFrom{sl.ids, no_imgs, sl.checks, sl.cvec, b}, turn_slot[(size_t) b],
                                          "slot" + std::to_string(b))
-                          : park_body(ParkFrom{sl.ids, no_imgs, sl.checks, sl.cvec, b}, 0);
+                          : park_body(ParkFrom{sl.ids, no_imgs, sl.checks, sl.cvec, b}, 0, eidle);
             } catch (const std::bad_alloc&) {
                 err = "allocation failed";
                 ok = false;
@@ -20717,6 +20772,9 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_ELASTIC_IDLE: a slot that has kept the same conversation for SAGUARO_ELASTIC_IDLE_S parks it (RAM, then
         // --session-dir) and gives its VRAM back to the expert caches.  Never a slot a read, an admission or a window holds;
         // the groups in flight drain first (the park's device syncs).  false: the engine cannot go on.
+        // 1.3.5 (eidle-nonblocking): the save never blocks the batch - no direct-to-disk write on this thread (a refusal
+        // keeps the slot: eidle_park.hpp), the host image goes to the session folder's background writer, and the VRAM
+        // goes back only after the capture (the device copy) is done.
         // qe1: under pressure - another conversation decoding and the expert cache short of slots - the wait is
         // SAGUARO_ELASTIC_IDLE_FAST_S instead of the timer (strata::program::idle_reclaim)
         std::vector<strata::program::SlotIdleSeen<Clock::time_point>> eidle_seen(bs.size());
@@ -21227,7 +21285,11 @@ vs.d_skip_usage = gs.d_skip_usage;
             for (const int b : due) {
                 BSlot& sl = bs[(size_t) b];
                 const auto t_p = Clock::now();
-                if (!persist_slot(b, false, {}, false, "it gives its VRAM back (SAGUARO_ELASTIC_IDLE)", true)) {
+                // 1.3.5 (eidle-nonblocking): eidle=true - a refusal keeps the slot (no direct-to-disk write on
+                // this thread), the capture's host image goes to the session folder's background writer, and the
+                // VRAM below goes back only once the capture (the device copy) is done
+                if (!persist_slot(b, false, {}, false, "it gives its VRAM back (SAGUARO_ELASTIC_IDLE)",
+                                  /*ram=*/true, /*light=*/false, /*turn=*/false, /*eidle=*/true)) {
                     eidle_seen[(size_t) b].since = now;   // kept; tried again after another idle stretch
                     continue;
                 }
