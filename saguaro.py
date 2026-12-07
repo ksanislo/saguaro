@@ -3912,7 +3912,8 @@ def do_update(a) -> int:
         # never compiles)
         reader, one = migrate_qwen4_mac_vision(cfg), migrate_qwen4_engine(cfg)
         bare = migrate_engine_env_names(cfg)
-        if reader or one or bare:
+        floor = migrate_qwen4_spec_min_p(cfg, p)       # (Qwen4's draft floor 0.7 -> 0.5: the old setup default's config)
+        if reader or one or bare or floor:
             p.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
             if bare:
                 ok(f"{p.name}: its engine settings are named SAGUARO_DS4_* / SAGUARO_HY4_* now")
@@ -3920,6 +3921,9 @@ def do_update(a) -> int:
                 ok(f"{p.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
             if reader:
                 ok(f"{p.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
+            if floor:
+                ok(f"{p.name}: Qwen4's draft floor (--spec-min-p) moved 0.7 -> 0.5, measured +3.7% with a third fewer "
+                   "wasted drafts (the config's old copy is kept beside it)")
         select_build_backend(cfg.get("backend", "cuda"))              # (H1: on a HIP / Metal / Intel install the
                                                                         #  stamp and the engines live in that
                                                                         #  backend's build folder: every snapshot,
@@ -6406,7 +6410,8 @@ def server_command(cfg_path: Path, a) -> tuple:
     moved = follow_moved_state(cfg)                    # (a sibling quant's setup took <model>/var over)
     reader = migrate_qwen4_mac_vision(cfg)             # (the Mac's vision-qfn moved to build-vision-qfn)
     one = migrate_qwen4_engine(cfg)                    # (Qwen4: saguaro-qfn-qwen4 became saguaro-qfn)
-    if renamed or old_env or cyber or moved or reader or one:
+    floor = migrate_qwen4_spec_min_p(cfg, cfg_path)    # (Qwen4's draft floor 0.7 -> 0.5: the old setup default's config)
+    if renamed or old_env or cyber or moved or reader or one or floor:
         cfg_path.write_text(json.dumps(cfg, indent=1), encoding="utf-8")
     if moved:
         ok(f"{cfg_path.name}: its saved state is this install's own now ({moved})")
@@ -6414,6 +6419,9 @@ def server_command(cfg_path: Path, a) -> tuple:
         ok(f"{cfg_path.name}: the picture reader is QFN's vision-qfn in {QFN_VBUILD.name} now")
     if one:
         ok(f"{cfg_path.name}: Qwen4 runs on saguaro-qfn now, the engine Qwen3.8-Flash-Next runs on")
+    if floor:
+        ok(f"{cfg_path.name}: Qwen4's draft floor (--spec-min-p) moved 0.7 -> 0.5, measured +3.7% with a third fewer "
+           "wasted drafts (the config's old copy is kept beside it)")
     if qwen4_mac_retired(cfg):                          # (1.3.0: Qwen4 on a Mac runs on saguaro-qfn only)
         say(f"  {cfg_path.name}: {RETIRED_QWEN4_MAC} is gone in this version - setting the model up again on "
             f"saguaro-qfn, its context, port and model files kept (once, several minutes) ...")
@@ -13948,6 +13956,25 @@ def migrate_qwen4_engine(cfg: dict) -> bool:
         return False
     cfg["exe"] = str(exe.parent.parent / "qfn" / ("saguaro-qfn" + exe.suffix))
     (cfg.get("installer") or {}).pop("qwen4_engine", None)
+    return True
+
+
+def migrate_qwen4_spec_min_p(cfg: dict, cfg_path: Path | None = None) -> bool:
+    """Qwen4's draft floor moved 0.7 -> 0.5 (measured on a 9070 XT, Dec 7 MTP layer, sampled coding prompts, thinking
+    on, 10x700 tok per arm, interleaved twice: 0.7 mean 112.9 tok/s with 78% of the drafts kept, 0.5 117.1 (+3.7%,
+    66-68%), 0.3 117.6 (+4.2%, 56-59%, 50% more drafts offered) - 0.5 takes nearly all the gain with a third fewer
+    wasted drafts).  A Qwen4 config whose --spec-min-p is exactly the old setup default (0.7) moves to 0.5, its old
+    copy kept as <config>.bak-<date>-pre-spec-min-p when cfg_path names it; any other value (hand-set) is kept.
+    Idempotent: 0.5 and every other value are never touched again."""
+    if not Q.qwen4_key(cfg):
+        return False
+    args = cfg.get("args") or []
+    if flag_value(args, "--spec-min-p") != "0.7":
+        return False
+    set_arg(args, "--spec-min-p", "0.5")
+    if cfg_path is not None:
+        bak = cfg_path.with_name(cfg_path.name + f".bak-{time.strftime('%Y-%m-%d')}-pre-spec-min-p")
+        shutil.copy2(cfg_path, bak)
     return True
 
 
