@@ -15945,10 +15945,15 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_KV_RESIDENT_ELASTIC: one round of the resident window on card k, on the same quiet settles as the
         // give path (design 3.4 trigger 1).  Per streamed state whose conversation has outgrown its window, ask for
         // ONE step more while free VRAM stays above the giveway band top - the band IS the hysteresis (a grow at the
-        // band top is never chased by a sample at the band top).  The window's give-back under the trigger and the
-        // other shrink triggers are the shrink driver's; this is the grow half.  Soft: a refused round leaves the
-        // window as it is, exactly as today.
-        std::vector<Clock::time_point> kvw_seen(bslot_ss.size());
+        // band top is never chased by a sample at the band top).  The shrink half runs first - the window's give-back
+        // under the giveway trigger and the cache's short hold (design 3.5 triggers 1-2, below) - then the grow
+        // half.  Soft: a refused round leaves the window as it is, exactly as today.
+        // One round per CARD, not per slot-session column: the card count is 1 + stages.size() whether --batch
+        // carved the slot sessions (bslot_ss, the same count) or not - solo serve, or --batch that could not fit
+        // two slots (bslot_ss cleared): design 4 covers "the solo session AND the --batch slot sessions", and the
+        // solo session is card 0's (the k == 0 -> &ss below).  Sized from bslot_ss alone the guard would skip
+        // every card in solo mode, silently killing the settle and both pressure-shrink triggers there.
+        std::vector<Clock::time_point> kvw_seen(1 + stages.size());
         auto kv_window_step = [&](size_t k) {
             if (!strata::core::qsa_kv_resident_elastic() || k >= kvw_seen.size()) return;
             const auto now = Clock::now();
@@ -15957,11 +15962,13 @@ vs.d_skip_usage = gs.d_skip_usage;
             const strata::core::OnDevice on_k(eslot_dev(k));
             size_t fb = 0, tb = 0;
             if (cudaMemGetInfo(&fb, &tb) != cudaSuccess) { (void) cudaGetLastError(); return; }
-            // The card's sessions: its stage's solo session and its slot sessions.
+            // The card's sessions: its stage's solo session and its slot sessions.  (bslot_ss is empty without
+            // --batch's slot sessions - or when they could not fit and were cleared - so the column is guarded.)
             std::vector<strata::core::SessionState*> us;
             if (k == 0) us.push_back(&ss);
             else if (k - 1 < stages.size()) us.push_back(&stages[k - 1]->ss);
-            for (size_t b = 0; b < bslot_ss[k].size(); ++b) us.push_back(bslot_ss[k][b].get());
+            if (k < bslot_ss.size())
+                for (size_t b = 0; b < bslot_ss[k].size(); ++b) us.push_back(bslot_ss[k][b].get());
             // The SHRINK triggers (design 3.5): the giveway trigger (free VRAM under the trigger means another
             // process took the card - the window gives back BEFORE the cache gives to the driver, it is
             // performance-only while the cache's chunks are experts the decode is waiting for) and the cache's
