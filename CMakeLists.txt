@@ -1589,9 +1589,11 @@ int main() {
   # windows take attn2_kernel's F32 sums and the prompt path its two GEMMs) and its TP wait spinning without
   # __nanosleep; an sm_61 build needs a CUDA older than 13, which dropped Pascal), AMD
   # (HIP, through include/maya/hip_compat as saguaro-hy4 / saguaro-ds4; the tensor-core MLA decode
-  # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux.  Windows + NVIDIA: built by default with MSVC + CUDA, as saguaro-hy4 -
+  # kernel is CUDA's, AMD's decode attention is glmd::mla_dec) on Linux and Windows.  Windows: built by default,
+  # NVIDIA with MSVC + CUDA and AMD with the HIP SDK (ROCm's clang for the host code too, and its ROCm root and
+  # device-library flags, as the setup hands them to the whole build - saguaro.py's compile_engine_hip), as saguaro-hy4 -
   # SAGUARO_LING_WINDOWS=OFF leaves it out; its Windows OS layer: src/ling/ling_sys.hpp
-  option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows with NVIDIA" ON)
+  option(SAGUARO_LING_WINDOWS "Build saguaro-ling on Windows (NVIDIA and AMD)" ON)
   # All seven ling targets are in the default build (as upstream v1.1.84's maya-ling block had them) since L0 - the
   # engine, U84b's four tests, and the two mv_heads tests the review round added (ling_mv_heads_test, which holds the
   # head offsets to their units with no card, and ling_mv_heads_parity_test, which compares the calls on one):
@@ -1603,7 +1605,8 @@ int main() {
   # Nothing here is EXCLUDE_FROM_ALL; if a target breaks again, exclude it and say why here, the way U84b step 3 had
   # to.  The HIP path of src/ling has been compiled and run since L6 (1.2.8): tools/hip_syntax_check.py covers the
   # whole build's configs (gfx1100 / gfx1201), an RX 9070 XT built it in build-hip and ran the setup end to end, and
-  # saguaro.py offers a Ling setup on one AMD GPU under Linux (AMD Windows still refused).
+  # saguaro.py offers a Ling setup on one AMD GPU under Linux - and on Windows too since 1.3.6, written for Windows,
+  # not yet built or run on a Windows PC.
   set(_ling_os OFF)
   if(NOT WIN32 OR SAGUARO_LING_WINDOWS)
     set(_ling_os ON)
@@ -1636,10 +1639,10 @@ int main() {
   elseif(MAYA_ENABLE_CUDA AND NOT _ling_os)
     message(STATUS "Saguaro: saguaro-ling not built on Windows (SAGUARO_LING_WINDOWS=OFF)")
   endif()
-  if(MAYA_ENABLE_HIP AND WIN32)
-    message(STATUS "Saguaro: saguaro-ling not built for AMD on Windows for now")
-  endif()
-  if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR (MAYA_ENABLE_HIP AND NOT WIN32)))
+  # (AMD on Windows since 1.3.6: the HIP build's ROCm clang and its HIP flags reach every target from the one
+  #  configure - saguaro.py's compile_engine_hip passes them for the whole build - so saguaro-ling needs no
+  #  forwarding of its own, the way engines/qfn's ExternalProject does)
+  if(_ling_os AND ((MAYA_ENABLE_CUDA AND (_ling_archs OR NOT _ling_filter)) OR MAYA_ENABLE_HIP))
     add_executable(saguaro-ling src/ling/ling_main.cu src/ling/ling_model.cu src/ling/ling_kernels.cu src/ling/ling_vision.cu
                                 src/ling/ling_parity.cpp src/ling/ling_ds4_compat.cu
                                 src/hy4/hy4_kernels.cu src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
@@ -1670,7 +1673,12 @@ int main() {
                           #  growing caches do; where a piece is missing the engine keeps the static per-layer
                           #  caches it has always kept on AMD and the startup line says why)
       set(_ling_hip_vmm OFF)
-      if(TARGET hip::host)
+      if(WIN32)
+        # (1.3.6: HIP on Windows ships no hipMemCreate / hipMemMap - the GPU-VMM K/V growth has no API there - so
+        #  the check is not run and the engine keeps the whole-carve static caches it has always kept on AMD; the
+        #  configure line below and the engine's own startup line say why)
+        message(STATUS "Saguaro: HIP on Windows has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
+      elseif(TARGET hip::host)
         include(CheckCXXSourceCompiles)
         get_target_property(_ling_hip_inc hip::host INTERFACE_INCLUDE_DIRECTORIES)
         if(NOT _ling_hip_inc OR _ling_hip_inc MATCHES "NOTFOUND")
@@ -1700,7 +1708,7 @@ int main() {
       if(_ling_hip_vmm)
         target_compile_definitions(saguaro-ling PRIVATE SAGUARO_LING_HIP_VMM=1)
         message(STATUS "Saguaro: saguaro-ling grows its K / V on HIP virtual memory")
-      else()
+      elseif(NOT WIN32)   # (Windows said so above; here a ROCm that ships no VMM)
         message(STATUS "Saguaro: this ROCm has no hipMemCreate / hipMemMap - saguaro-ling keeps its K / V one carve")
       endif()
     endif()

@@ -270,8 +270,9 @@ class TestLingFit(unittest.TestCase):
         word_no, _ = LINGF.verdict(4.0, 64.0, 32768, "f16", gguf_gib=55.6)
         self.assertEqual(word_no, "does not fit")
 
-    def test_windows_nvidia_supported_amd_refused(self):
-        # (v1.1.83: Windows + NVIDIA as Linux, the same card rules; AMD on Windows refused in one line)
+    def test_windows_nvidia_and_amd_supported(self):
+        # (v1.1.83: Windows + NVIDIA as Linux, the same card rules; 1.3.6: AMD on Windows too - written for Windows,
+        #  not yet built or run on a Windows PC - on the same card rules as under Linux)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 8, "cc": 86}], 64))
         # (1.2.8 l5: Pascal 6.1 accepted again - saguaro-ling builds for sm_61 (the sm_70+ kernels of
         #  src/hy4/hy4_kernels.cu trap in a pre-Volta device pass); 6.0 - no DP4A - is refused, and so is older)
@@ -281,9 +282,10 @@ class TestLingFit(unittest.TestCase):
         self.assertIn("VRAM", LINGF.unsupported("cuda", True, [{"vram_gb": 6, "cc": 86}], 128))
         # (L3: a CPU without AVX2 runs the lane's AVX1 rows - not a refusal)
         self.assertIsNone(LINGF.unsupported("cuda", True, [{"vram_gb": 24, "cc": 86}], 128))
-        amd = LINGF.unsupported("hip", True, [{"vram_gb": 24}], 128)
-        self.assertIn("Windows", amd)
-        self.assertIn("AMD", amd)
+        # (1.3.6: AMD on Windows is offered on the same card rules as under Linux - a valid RDNA 3 / 3.5 / 4 card,
+        #  and the card rules still refuse what they refuse under Linux)
+        self.assertIsNone(LINGF.unsupported("hip", True, [{"arch": "gfx1100", "vram_gb": 24}], 128))
+        self.assertIn("AMD", LINGF.unsupported("hip", True, [{"vram_gb": 24}], 128))
 
     def test_unsupported_refusals(self):
         self.assertIsNotNone(LINGF.unsupported("hip", True, [{"vram_gb": 24, "cc": 86}], 128))
@@ -303,7 +305,8 @@ class TestLingFit(unittest.TestCase):
         for gpus in ([dict(card, arch="gfx1030")], [dict(card, arch="gfx942")], [dict(card, vram_gb=6.0)],
                      [card, card]):
             self.assertIsNotNone(LINGF.unsupported("hip", False, gpus, 187), gpus)
-        self.assertIn("Linux only", LINGF.unsupported("hip", True, [card], 64))
+        # (1.3.6: AMD on Windows is offered on the same card rules - a valid card is no longer refused "Linux only")
+        self.assertIsNone(LINGF.unsupported("hip", True, [card], 64))
         # (L3: the AVX1 CPU rows on an APU's Zen CPU too - not a refusal)
         self.assertIsNone(LINGF.unsupported("hip", False, [apu], 187))
         # (no NVIDIA rule reaches an AMD card: it has no compute capability)

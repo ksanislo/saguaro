@@ -13624,9 +13624,10 @@ def reset_ling_calibration(cfg: dict) -> bool:
 
 
 def set_up_ling(a, prev: dict) -> Path | None:
-    """Ling-3.2-air's steps 1-8: the PC (refused in one line where saguaro-ling does not run: a Mac, AMD on Windows
-    or an AMD GPU it has no kernels for, a card older than the Tesla P40 / GTX 10 (below Pascal 6.1) or under
-    8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says so), the size
+    """Ling-3.2-air's steps 1-8: the PC (NVIDIA or AMD, Windows written for but not yet built or run there; refused
+    in one line where saguaro-ling does not run: a Mac, an AMD GPU it has no kernels for, a card older than the Tesla
+    P40 / GTX 10 (below Pascal 6.1) or under 8 GB; a CPU without AVX2 takes the lane's AVX1 rows, the check line says
+    so), the size
     (--model's, the one before, else the largest that fits this PC), the context (up to 1M: past the trained
     262,144 the conversation rides the engine's elastic YaRN - extrapolation, said plainly, like ERNIE's menu)
     and the fit (tools/ling_fit.py, the planner the Models page reads too), the engine
@@ -13645,6 +13646,7 @@ def set_up_ling(a, prev: dict) -> Path | None:
     a.gpus_before = prev.get("gpu")
 
     pc = check_pc(a, "ling")                           # 1
+    windows_being_tested(LING_SHOWN, LING_TARGET)
     ram_gb = mem_gb()[0]
     amd = pc.get("backend") == "hip"
     cards = [dict(g, unified_memory=hip_unified_memory(g)) for g in pc.get("gpus") or []] if amd else \
