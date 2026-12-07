@@ -783,7 +783,7 @@ QFN_SHOWN = f"{Q.QFN_SHOWN} ({Q.QFN_ENGINE})"
 QFN_TARGET = "saguaro-qfn"   # (Qwen3.8-Flash-Next and Qwen4-35B-A3B on every backend: it reads the sizes from the GGUF)
 QFN_MANIFEST = ROOT / "tools" / "qfn" / "download.json"
 QFN_PACK_TOOLS = ("engines/qfn/tools/iq_pack.py", "engines/qfn/tools/strata_tokenizer.py",
-                  "engines/qfn/tools/gguf_reader.py")
+                  "engines/qfn/tools/qfn_gguf_reader.py")
 QFN_DRAFTER_TOOLS = ("tools/mtp_from_gguf.py", "tools/mtp_rt.py")   # (CYBER-FROST's drafter: from its own NextN block)
 QFN_PROFILE = ROOT / "data" / "expert-profile-qfn.bin"   # (the experts QFN routes most: which start in VRAM and RAM)
 QWEN4_PROFILE = ROOT / "data" / "expert-profile-qwen4.bin"   # (path B: Qwen4-35B-A3B's ranking, as QFN_PROFILE)

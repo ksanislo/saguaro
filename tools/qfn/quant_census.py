@@ -21,7 +21,7 @@ import urllib.request
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "engines" / "qfn" / "tools"))
-import gguf_reader as G  # noqa: E402
+import qfn_gguf_reader as G  # noqa: E402
 
 
 def token():
