@@ -139,6 +139,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/spec/suffix_drafter.hpp"
 #include "strata/spec/spec_start.hpp"
 #include "strata/program/batch_groups.hpp"
+#include "strata/program/solo_in_place.hpp"
 #include "strata/program/vlen_pause.hpp"
 #include "strata/program/vlen_preempt.hpp"
 #include "strata/program/fast_lane.hpp"
@@ -6295,6 +6296,14 @@ int main(int argc, char** argv) {
     bool batch_mtp = o.batch_mtp || (batch_mtp_env != nullptr && batch_mtp_env[0] != '\0' && batch_mtp_env[0] != '0');
     // SAGUARO_PIPED_MTP=1: the pipelined slot groups run --batch-mtp's drafts (it implies --batch-mtp on a layer split)
     if (piped_mtp_env && !stages.empty()) batch_mtp = true;
+    // SAGUARO_SOLO_IN_PLACE=1 (opt-in; PLAN-slot-alone-speed): a slot left alone in the batch decodes at solo speed
+    // IN PLACE - its window becomes the solo loop's chain (its token + its own drafter's min_p-gated proposals,
+    // committed by accepted prefix) on the slot's own sessions, and drops back to the ordinary batch windows in
+    // place when another conversation arrives (no copy either way).  It implies --batch-mtp's slot drafters,
+    // chained as wide as the solo windows: the gate below decides for both, said and turned off together.
+    const char* solo_ip_env = std::getenv("SAGUARO_SOLO_IN_PLACE");
+    bool solo_in_place = solo_ip_env != nullptr && solo_ip_env[0] != '\0' && solo_ip_env[0] != '0';
+    if (solo_in_place && o.batch >= 2) batch_mtp = true;
     if (batch_mtp) {
         // (--pipeline-windows is already off with --batch slots)
 #if defined(SAGUARO_GPU_METAL)
@@ -6322,6 +6331,10 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro generate: WARNING: --batch-mtp is off: %s\n", why);
             batch_mtp = false;
         }
+    }
+    if (solo_in_place && !batch_mtp) {
+        std::fprintf(stderr, "saguaro generate: SAGUARO_SOLO_IN_PLACE is off: the slot drafters it needs did not load\n");
+        solo_in_place = false;
     }
     // The most slots, up to n, whose windows hold at most kVerifyMaxT rows each: n itself up to that, more only as
     // pipelined groups on a layer split - the groups as resolved below (a number given, auto, or the default's one
@@ -6522,6 +6535,14 @@ int main(int argc, char** argv) {
     }
 
     const bool piped_mtp = piped_mtp_env && batch_mtp && o.batch > 0 && o.batch_groups > 1 && !stages.empty();
+    if (piped_mtp && solo_in_place) {   // (the pipelined groups run their own drafts: pm_drafts per slot and window)
+        std::fprintf(stderr, "saguaro generate: SAGUARO_SOLO_IN_PLACE is off: the pipelined groups run their own drafts\n");
+        solo_in_place = false;
+    }
+    // SAGUARO_SOLO_IN_PLACE: the slot drafters chain as wide as the solo windows do (S_mtp - 1 drafts, the solo
+    // loop's own cap), never past a window's worth of proposals - a slot's draft buffer holds kVerifyMaxT
+    const int solo_s_mtp = std::min(o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec,
+                                    strata::kernels::kVerifyMaxT);
     // drafts per slot and window (SAGUARO_PIPED_MTP_DRAFTS, default --spec - 1 as the solo windows), and the rows a
     // group's window can then hold
     const int pm_drafts = [&] {
@@ -6683,7 +6704,9 @@ int main(int argc, char** argv) {
                                  vram_free_note().c_str());
                     return 1;
                 }
-                d->set_max_drafts(piped_mtp ? pm_drafts : 1);   // the serial windows verify one proposal per slot
+                // the serial windows verify one proposal per slot - SAGUARO_SOLO_IN_PLACE: a chain as wide as the
+                // solo windows', for the slot left alone to verify in place
+                d->set_max_drafts(piped_mtp ? pm_drafts : solo_in_place ? std::max(0, solo_s_mtp - 1) : 1);
                 d->set_ple_session(bslot_ss[0][(size_t) b].get());
                 // SAGUARO_KV_HOST_ELASTIC: its host copy follows the slot's (backed now for what the slot already is)
                 strata::core::SessionState& owner = *bslot_ss.back()[(size_t) b];
@@ -14181,6 +14204,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                                        // SAGUARO_PIPED_MTP: a window holds live slots only, so an idle slot keeps its
                                        // conversation for its next turn (the server picks slots by what they hold)
                                        (piped_mtp ? " slot_keep=1" : "") +
+                                       // SAGUARO_SOLO_IN_PLACE: a slot left alone decodes at solo speed in place -
+                                       // a chain window on its own sessions (the word says the slot drafters run)
+                                       (solo_in_place ? " solo_in_place=1" : "") +
                                        // P125m: a prompt read on the main loop's leg (solo, or an old-school batch
                                        // admission) steps aside between LAYERS of a chunk (P125j, SAGUARO_LAYER_PAUSE,
                                        // off with =0): the server may cut such a read by a priority STOP - the pause
@@ -16313,6 +16339,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             int32_t tok[strata::kernels::kVerifyMaxT] = {}, outb[strata::kernels::kVerifyMaxT] = {};
             int64_t pos[strata::kernels::kVerifyMaxT] = {};
             int first[strata::kernels::kVerifyMaxT] = {}, active[strata::kernels::kVerifyMaxT] = {};
+            int nrow[strata::kernels::kVerifyMaxT] = {};   ///< each slot's rows in this window: 1, --batch-mtp's 2; SAGUARO_SOLO_IN_PLACE: a lone slot's chain
             static size_t next_slot = 0;
             // Each MTP slot uses two rows; rotate slots when more than four are active.
             // (every card is quiet between these windows; between a prompt's chunks its caches give nothing: a slot that
@@ -16325,36 +16352,60 @@ vs.d_skip_usage = gs.d_skip_usage;
             const std::function<bool(size_t)> none = [](size_t) { return false; };
             if (eslots_on)
                 for (size_t k = 0; k < bslot_ss.size(); ++k) elastic_idle(k, !in_prompt_read, -1);
+            // SAGUARO_SOLO_IN_PLACE: a slot's window may be the solo-wide chain (its token + its drafter's
+            // proposals), so its cells are backed for the widest it can be (the flag off: today's figures -
+            // --batch-mtp's two rows and the next window's token row)
+            const int win_need = solo_in_place && batch_mtp ? solo_s_mtp + 1 : batch_mtp ? 3 : 2;
             for (int b = 0; b < (int) bs.size(); ++b)
                 if (bs[(size_t) b].active)
-                    e_hold[(size_t) b] = slot_yarn(b, bs[(size_t) b].p + (batch_mtp ? 3 : 2), in_prompt_read ? none : all_quiet) == 2;
+                    e_hold[(size_t) b] = slot_yarn(b, bs[(size_t) b].p + win_need, in_prompt_read ? none : all_quiet) == 2;
             if (efit_on) {
                 for (int b = 0; b < (int) bs.size(); ++b)
                     if (bs[(size_t) b].active && !e_hold[(size_t) b])
-                        e_hold[(size_t) b] = slot_grow_or_end(b, bs[(size_t) b].p + (batch_mtp ? 3 : 2),
+                        e_hold[(size_t) b] = slot_grow_or_end(b, bs[(size_t) b].p + win_need,
                                                               in_prompt_read ? none : all_quiet) == 2;
             }
             int A = 0;
-            for (size_t offset = 0; offset < bs.size() && S + (batch_mtp ? 2 : 1) <= strata::kernels::kVerifyMaxT; ++offset) {
+            // SAGUARO_SOLO_IN_PLACE: a slot alone in the batch decodes at solo speed in place - its window is the
+            // solo loop's chain, its token and the proposals its own drafter kept (--spec-min-p gated at draft
+            // time, n_draft), capped by what it could keep or verify in the context and the window's free rows.
+            // More slots decoding (or the flag off): the ordinary shape - one row, --batch-mtp's two - as today.
+            int nlive = 0;
+            for (int b = 0; b < (int) bs.size(); ++b)
+                if (bs[(size_t) b].active && !e_hold[(size_t) b]) ++nlive;
+            const bool solo_chain = solo_in_place && batch_mtp && nlive == 1;
+            for (size_t offset = 0; offset < bs.size(); ++offset) {
                 const int b = (int) ((next_slot + offset) % bs.size());
-                if (bs[(size_t) b].active && !e_hold[(size_t) b]) {
-                    first[A] = S;
-                    active[A++] = b;
-                    rows[S] = b;
-                    tok[S] = bs[(size_t) b].x;
-                    pos[S] = bs[(size_t) b].p;
-                    ++S;
-                    if (batch_mtp) {
-                        rows[S] = b;
-                        if (!bs[(size_t) b].draft_ready) {
-                            err = "batch MTP: a live slot has no draft";
-                            return false;
-                        }
-                        tok[S] = bs[(size_t) b].draft[0];
-                        pos[S] = bs[(size_t) b].p + 1;
-                        ++S;
-                    }
+                if (!bs[(size_t) b].active || e_hold[(size_t) b]) continue;
+                if (!solo_chain && S + (batch_mtp ? 2 : 1) > strata::kernels::kVerifyMaxT) break;
+                int w = 0;   // the slot's draft rows
+                if (batch_mtp) {
+                    if (solo_chain && bs[(size_t) b].draft_ready)
+                        w = strata::program::solo_in_place::chain_drafts(
+                                bs[(size_t) b].n_draft, solo_s_mtp - 1,
+                                bs[(size_t) b].max_new - bs[(size_t) b].produced,
+                                bs[(size_t) b].p, o.max_context, strata::kernels::kVerifyMaxT - S - 1);
+                    else if (!bs[(size_t) b].draft_ready) {
+                        err = "batch MTP: a live slot has no draft";
+                        return false;
+                    } else if (!solo_in_place || bs[(size_t) b].n_draft >= 1)
+                        w = 1;   // (SAGUARO_SOLO_IN_PLACE: --spec-min-p gated the first proposal out - a one-row window this round)
                 }
+                if (S + 1 + w > strata::kernels::kVerifyMaxT) continue;
+                first[A] = S;
+                active[A] = b;
+                ++A;
+                rows[S] = b;
+                tok[S] = bs[(size_t) b].x;
+                pos[S] = bs[(size_t) b].p;
+                ++S;
+                for (int j = 0; j < w; ++j) {
+                    rows[S] = b;
+                    tok[S] = bs[(size_t) b].draft[(size_t) j];
+                    pos[S] = bs[(size_t) b].p + 1 + j;
+                    ++S;
+                }
+                nrow[A - 1] = 1 + w;
             }
             if (batch_mtp && A > 0) next_slot = ((size_t) active[A - 1] + 1) % bs.size();
             if (S == 0) return true;
@@ -16441,12 +16492,24 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (!drive.d.usage.empty() && !ajob && !in_prompt_read && (++ba_window % o.adapt_every) == 0 && pending.empty())
                 adapt_run.th = std::thread([&] { adapt_run.ok = adapt(); });
             // Accept the proposal only when the target picked it and there is room to emit both tokens.
+            // SAGUARO_SOLO_IN_PLACE: a chain window's accepted prefix is the same rule generalised (the flag off:
+            // the two-row rule, as today).
             std::vector<int> keep(bs.size(), 0);
+            bool eosr[strata::kernels::kVerifyMaxT] = {};
+            for (int r = 0; r < S; ++r)
+                eosr[r] = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[r]) != o.eos_ids.end();
             for (int a = 0; a < A; ++a) {
                 const int b = active[a], i = first[a];
                 const BSlot& sl = bs[(size_t) b];
-                const bool eos = std::find(o.eos_ids.begin(), o.eos_ids.end(), (int64_t) outb[i]) != o.eos_ids.end();
-                keep[b] = batch_mtp && outb[i] == tok[i + 1] && !eos && !sl.stop &&
+                // (SAGUARO_SOLO_IN_PLACE: a one-row window - the flag gated its proposals out - commits its own
+                // token alone; the two-row expression below would read a row that is not there)
+                keep[b] = solo_in_place && batch_mtp
+                        ? (nrow[a] > 1
+                                   ? strata::program::solo_in_place::keep_prefix(outb + i, tok + i, eosr + i, nrow[a],
+                                                                                 sl.produced, sl.max_new, sl.p,
+                                                                                 o.max_context, sl.stop)
+                                   : 1)
+                        : batch_mtp && outb[i] == tok[i + 1] && !eosr[i] && !sl.stop &&
                           sl.produced + 2 <= sl.max_new && sl.p + 3 <= o.max_context ? 2 : 1;
             }
             if (!(batch_mtp ? ver.commit_slot_prefixes(keep.data(), err) : ver.commit_slots(err))) {
@@ -16463,19 +16526,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bt_rows += keep[active[a]];
                 bt_accepted += keep[active[a]] - 1;
                 // the slot's own MTP figures (its BDONE carries them) and the STAT line's engine-wide totals:
-                // one proposal a slot-window, accepted when the target picked it (keep 2)
+                // the window's proposals (SAGUARO_SOLO_IN_PLACE: the lone slot's chain; --batch-mtp: its one),
+                // accepted when the target picked them (keep - 1)
                 BSlot& sl = bs[(size_t) active[a]];
                 sl.draft_acc += keep[active[a]] - 1;
-                sl.draft_off += batch_mtp ? 1 : 0;
+                sl.draft_off += nrow[a] > 1 ? nrow[a] - 1 : 0;
                 bstat_acc += keep[active[a]] - 1;
-                bstat_off += batch_mtp ? 1 : 0;
+                bstat_off += nrow[a] > 1 ? nrow[a] - 1 : 0;
                 bstat_toks += keep[active[a]];
             }
             for (int t = 0; t < A; ++t) {
                 const int b = active[t];
                 BSlot& sl = bs[(size_t) b];
                 bool nf = false;   // #879: a row of this slot held non-finite logits: the slot ends, nothing emitted
-                for (int r = first[t]; r < first[t] + (batch_mtp ? 2 : 1); ++r) nf = nf || ver.nonfinite_in(r);
+                for (int r = first[t]; r < first[t] + nrow[t]; ++r) nf = nf || ver.nonfinite_in(r);
                 if (nf) {
                     std::fprintf(stderr, "saguaro batch: non-finite logits (#879) in slot %d at position %lld: it ends "
                                          "(BDONE nonfinite) and the next request reads its prompt from token 0\n", b,
@@ -16510,17 +16574,23 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.p += 1;
                 }
                 if (batch_mtp && sl.active) {
-                    // The slot's two residual rows (the final residuals of the last stage: ver.final_R_all() follows the
-                    // chain, so with a layer split they are on the last stage's GPU, where the drafters are).  The copy is
-                    // queued on the drafter's own stream after the window's host sync, so the draft graph reads it.
+                    // The slot's residual rows - this window's own count (SAGUARO_SOLO_IN_PLACE: the chain window's
+                    // rows; --batch-mtp: its two), the final residuals of the last stage (ver.final_R_all() follows
+                    // the chain, so with a layer split they are on the last stage's GPU, where the drafters are).
+                    // The copy is queued on the drafter's own stream after the window's host sync, so the draft
+                    // graph reads it.  Under the flag the round carries --spec-min-p and reports the proposals it
+                    // kept (n_draft): the next window is as wide as those drafts are, as the solo loop's is.
+                    const int nr = nrow[t];
                     const strata::core::OnDevice on_slot_mtp(slot_mtp[(size_t) b]->device());
                     const size_t stride = (size_t) g.hc * (size_t) g.n_embd;
                     if (cudaMemcpyAsync(slot_mtp_rows[(size_t) b].get(),
                                         ver.final_R_all() + (size_t) first[t] * stride,
-                                        2 * stride * sizeof(float), cudaMemcpyDeviceToDevice,
+                                        (size_t) nr * stride * sizeof(float), cudaMemcpyDeviceToDevice,
                                         slot_mtp[(size_t) b]->stream()) != cudaSuccess ||
-                        !slot_mtp[(size_t) b]->draft(2, outb + first[t], pos[first[t]], keep[b] - 1,
-                                                    sl.draft.data(), err)) {
+                        !slot_mtp[(size_t) b]->draft(nr, outb + first[t], pos[first[t]], keep[b] - 1,
+                                                     sl.draft.data(), err, nullptr,
+                                                     solo_in_place ? (float) o.spec_min_p : 0.0f,
+                                                     solo_in_place ? &sl.n_draft : nullptr)) {
                         std::printf("ERR batch MTP slot %d: %s\n", b, err.c_str());
                         return false;
                     }
@@ -26297,9 +26367,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     sl.t0 = Clock::now();
                     sl.ids = live;
                     if (batch_mtp) {
+                        // SAGUARO_SOLO_IN_PLACE: the first chain is gated by --spec-min-p as the solo loop's
+                        // draft_first is (n_draft says how many proposals it kept)
                         if (!slot_mtp[(size_t) admit_slot]->draft_first(1, ver.final_R_all(), sl.x,
                                                                         sl.p - 1, sl.draft.data(), err, nullptr,
-                                                                        0.0f, &sl.n_draft)) {
+                                                                        solo_in_place ? (float) o.spec_min_p : 0.0f,
+                                                                        &sl.n_draft)) {
                             std::fprintf(stderr, "saguaro batch: MTP admission for slot %d failed: %s\n",
                                          admit_slot, err.c_str());
                             return 1;
