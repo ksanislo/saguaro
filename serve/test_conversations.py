@@ -9,7 +9,10 @@ gets a row of its own; an idle conversation leaves the list.  Against the mock e
 """
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -21,8 +24,8 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from serve.frontend import ChatTemplate  # noqa: E402
-from serve.server import (ByteTokenizer, MockEngine, RequestStat, Service, conv_hist_hash,  # noqa: E402
-                          serve)
+from serve.server import (ByteTokenizer, MockEngine, RequestStat, Service, client_identity,  # noqa: E402
+                          conv_hist_hash, serve)
 
 ROOT = Path(__file__).resolve().parents[1]
 KBT = 12672   # (the QFN Q8's own report: 12 QSA layers x 1056 B a position)
@@ -294,6 +297,101 @@ class Rows(unittest.TestCase):
             self.assertIs(again, c1)
             self.assertEqual(again.turns, 2)
             self.assertEqual(again.cont_len, 2)                          # (it has not answered yet: still turn 2)
+
+
+class ClientMeta(unittest.TestCase):
+    """PLAN-conv-titles step 1: what the client sends beside the prompt.  opencode's binary carries its sessionID
+    in x-session-affinity / X-Session-Id / x-parent-session-id / prompt_cache_key and the app's name - not a
+    session's title - in X-Title.  With SAGUARO_LOG_CLIENT_META=1 those identity fields are logged once per NEW
+    conversation (a continuation turn says nothing again); without the switch, nothing is logged at all."""
+
+    # a fake opencode request: the headers and body fields opencode's binary sends (urllib capitalizes the header
+    # names on the wire; the server reads them case-insensitively, as the test asserts below)
+    HEADERS = {"X-Session-Id": "ses_0198abc", "x-session-affinity": "ses_0198abc",
+               "x-parent-session-id": "ses_0197old", "X-Title": "opencode",
+               "User-Agent": "opencode/0.8.2", "Content-Type": "application/json"}
+
+    def setUp(self):
+        tok = ByteTokenizer()
+        self.engine = MockEngine(tok, "x", max_context=32768)
+        self.svc = Service(self.engine, tok, ChatTemplate(ROOT / "serve/chat_template.jinja"))
+        self.httpd = serve(self.svc, port=0)
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.addCleanup(self.httpd.shutdown)
+        self.addCleanup(self.httpd.server_close)
+
+    def logged(self, path, body, headers=None, switch=True):
+        """One request; the client-meta lines it logged (empty with the switch off)."""
+        old = os.environ.get("SAGUARO_LOG_CLIENT_META")
+        if switch:
+            os.environ["SAGUARO_LOG_CLIENT_META"] = "1"
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf):
+                r = urllib.request.Request(self.base + path, data=json.dumps(body).encode(),
+                                           headers=dict(self.HEADERS, **(headers or {})))
+                with urllib.request.urlopen(r, timeout=30) as resp:
+                    resp.read()
+        finally:
+            if old is None:
+                os.environ.pop("SAGUARO_LOG_CLIENT_META", None)
+            else:
+                os.environ["SAGUARO_LOG_CLIENT_META"] = old
+        return [ln for ln in buf.getvalue().splitlines() if "new conversation from" in ln]
+
+    def test_an_opencode_request_is_logged_once_per_new_conversation(self):
+        msgs = [{"role": "system", "content": "You are opencode."}, {"role": "user", "content": "fix the build"}]
+        body = {"messages": msgs, "prompt_cache_key": "ses_0198abc", "metadata": {"user_id": "ken"}}
+        lines = self.logged("/v1/chat/completions", body)
+        self.assertEqual(len(lines), 1, f"one new conversation, one line: {lines}")
+        ln = lines[0]
+        for field in ("x-session-id=ses_0198abc", "x-session-affinity=ses_0198abc",
+                      "x-parent-session-id=ses_0197old", "x-title=opencode", "user-agent=opencode/0.8.2",
+                      "prompt_cache_key=ses_0198abc", "metadata.user_id=ken"):
+            self.assertIn(field, ln)
+        self.assertNotIn("fix the build", ln)                     # (the prompt's text is never in the line)
+        # a turn that continues the conversation says nothing again
+        again = msgs + [{"role": "assistant", "content": "Fixed."}, {"role": "user", "content": "and the tests"}]
+        self.assertEqual(self.logged("/v1/chat/completions", {"messages": again, "prompt_cache_key": "ses_0198abc"}),
+                         [])
+        # a different conversation is new: its own line
+        other = [{"role": "user", "content": "quite another question entirely"}]
+        self.assertEqual(len(self.logged("/v1/chat/completions", {"messages": other})), 1)
+
+    def test_the_switch_off_logs_nothing(self):
+        body = {"messages": [{"role": "user", "content": "hello there"}], "prompt_cache_key": "ses_x"}
+        self.assertEqual(self.logged("/v1/chat/completions", body, switch=False), [])
+        other = {"messages": [{"role": "user", "content": "a different question"}], "prompt_cache_key": "ses_x"}
+        self.assertEqual(len(self.logged("/v1/chat/completions", other)), 1)   # (and on again: it logs)
+
+    def test_anthropic_metadata_user_id_is_logged(self):
+        body = {"model": "m", "max_tokens": 16, "messages": [{"role": "user", "content": "hello"}],
+                "metadata": {"user_id": "ken"}}
+        lines = self.logged("/v1/messages", body)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("metadata.user_id=ken", lines[0])
+
+    def test_identity_extraction(self):
+        """client_identity's shape without a server: the headers as they arrive (case-insensitive), the body's
+        prompt_cache_key / user / metadata.*, and None when the request carries none of them."""
+        from email.message import Message
+        h = Message()
+        h["X-Session-Id"] = "ses_1"
+        h["x-session-affinity"] = "ses_1"
+        h["X-Title"] = "opencode"
+        meta = client_identity(h, {"prompt_cache_key": "ses_1", "user": "ken",
+                                   "metadata": {"title": "Fix the build", "n": 3, "bad": None}})
+        self.assertEqual(meta["x-session-id"], "ses_1")
+        self.assertEqual(meta["x-session-affinity"], "ses_1")
+        self.assertEqual(meta["x-title"], "opencode")
+        self.assertEqual(meta["prompt_cache_key"], "ses_1")
+        self.assertEqual(meta["user"], "ken")
+        self.assertEqual(meta["metadata.title"], "Fix the build")
+        self.assertEqual(meta["metadata.n"], "3")
+        self.assertNotIn("metadata.bad", meta)
+        self.assertNotIn("x-parent-session-id", meta)             # (not sent: not there)
+        self.assertIsNone(client_identity(Message(), {}))          # (nothing: None, never an empty dict)
+        self.assertIsNone(client_identity(None, None))
 
 
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")

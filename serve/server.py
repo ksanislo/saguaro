@@ -3751,6 +3751,47 @@ def conv_first_words(messages, n: int = 10) -> str:
     return ""
 
 
+# PLAN-conv-titles: what the CLIENT says about itself beside the prompt.  opencode's binary carries its sessionID
+# in x-session-affinity / X-Session-Id / x-parent-session-id / prompt_cache_key, and an X-Title header - but its
+# X-Title is the app's name ("opencode"), never a session's title.  These fields name the conversation and group
+# its rows; they never change what the engine reads or answers.
+CLIENT_META_HEADERS = (("X-Session-Id", "x-session-id"), ("x-session-affinity", "x-session-affinity"),
+                       ("x-parent-session-id", "x-parent-session-id"), ("X-Title", "x-title"),
+                       ("User-Agent", "user-agent"))
+
+
+def client_identity(headers, req) -> dict | None:
+    """The identity fields a request carries beside its prompt (PLAN-conv-titles step 1): the session headers
+    (x-session-affinity, X-Session-Id, x-parent-session-id, X-Title), the User-Agent, and the body's
+    prompt_cache_key / user / metadata.* (metadata.title a few UIs send; Anthropic's metadata.user_id).  None
+    when the request carries none of them.  Nothing here is logged unless SAGUARO_LOG_CLIENT_META=1, and then
+    one line per NEW conversation - never per request, and never the prompt's text."""
+    meta = {}
+    for hdr, name in CLIENT_META_HEADERS:
+        try:
+            v = headers.get(hdr) if headers is not None else None
+        except (AttributeError, TypeError):
+            v = None
+        if v:
+            meta[name] = str(v)
+    for field in ("prompt_cache_key", "user"):
+        v = (req or {}).get(field)
+        if isinstance(v, str) and v.strip():
+            meta[field] = v.strip()
+    md = (req or {}).get("metadata")
+    if isinstance(md, dict):
+        for k, v in md.items():
+            if isinstance(k, str) and (isinstance(v, str) or isinstance(v, int)) and not isinstance(v, bool) \
+                    and str(v).strip():
+                meta["metadata." + k] = str(v)
+    return meta or None
+
+
+def conv_meta_text(meta) -> str:
+    """The identity fields as one log line's text - each value shortened, the prompt's text never in them."""
+    return " ".join(f"{k}={str(v)[:64]}" for k, v in (meta or {}).items())
+
+
 class Conversation:
     """One row of the Monitor's Conversations card: one conversation's turns - found by CONTINUATION, never by an
     opening: cont_len + cont_hash are its last turn's prompt minus the generation tail, and a request continues it
@@ -5806,13 +5847,15 @@ class Service:
                 break
             del self.convs[gone]
 
-    def _conv_open(self, ids, api, words, stat, gen_tail=0) -> Conversation:
+    def _conv_open(self, ids, api, words, stat, gen_tail=0, meta=None) -> Conversation:
         """(status_lock held) the row this request continues: the LONGEST conversation whose last prompt - without
         the open reply's generation tail - this prompt starts with (the engine's prefix reuse works the same way:
         it never reaches past where two prompts diverge); none -> a row of its own (the table is an LRU, idle rows
         expire).  A fork: the branch that ran first advanced that row's last prompt, so the second no longer starts
         with it and takes its own row.  The turn count goes up the moment the request joins a row, so the row says
-        "turn 14" while the fourteenth turn is still being written."""
+        "turn 14" while the fourteenth turn is still being written.  `meta` (PLAN-conv-titles step 1) is the
+        request's client identity (client_identity): a NEW conversation says once what the client sent beside its
+        prompt - with SAGUARO_LOG_CLIENT_META=1 - so what clients carry can be read off the log."""
         now = time.time()
         n = max(0, len(ids) - gen_tail)
         best = None
@@ -5831,6 +5874,8 @@ class Service:
         c = Conversation(next(self._conv_ids), api, words or "")
         self.convs[c.key] = c
         c.stat, c.last_active, c.turns = stat, now, 1
+        if meta and os.environ.get("SAGUARO_LOG_CLIENT_META"):   # (step 1: once per NEW conversation, never per
+            print(f"[saguaro] conv {c.id}: new conversation from {api or '?'}: {conv_meta_text(meta)}", flush=True)  #  request)
         self._conv_prune(now)
         return c
 
@@ -7408,7 +7453,8 @@ class Service:
         conv_tail = (sampling or {}).get("_gen_tail")   # the reply's opening tokens (prepare's gt=): not the opening
         conv_tail = conv_tail if isinstance(conv_tail, int) and not isinstance(conv_tail, bool) and conv_tail > 0 else 0
         with self.status_lock:
-            stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
+            stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail,
+                                        meta=(sampling or {}).get("_client_meta"))
             if isinstance(sampling, dict):
                 # (W3) back out to the caller's request: the id the Monitor's Conversations row shows for this
                 #  turn.  openai_chunks carries it to the web app once (as `strata_conv`), whose header control
@@ -9236,6 +9282,7 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             self._priority_header(oreq)
+            self._client_meta(oreq)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
@@ -9989,6 +10036,14 @@ def make_handler(svc: Service):
                 # what the cap log calls the key: its name, or a short hash of it when it has none - never the key
                 req["_key_label"] = self._key_prio_cap()[1]
 
+        def _client_meta(self, req: dict):
+            """PLAN-conv-titles step 1: the client's identity fields - the session headers and the body's
+            prompt_cache_key / user / metadata.* (client_identity) - onto the request as `_client_meta`, the
+            server's own field like `_api` and `_cid`.  Service.run reads it when the conversation opens: it
+            names the row and, with SAGUARO_LOG_CLIENT_META=1, is logged once per NEW conversation.  Never the
+            prompt's text, and nothing here changes what the engine reads or answers."""
+            req["_client_meta"] = client_identity(self.headers, req)
+
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
             body = self._body()
@@ -10167,6 +10222,9 @@ def make_handler(svc: Service):
             sampling["_responses"] = True
             sampling["_cid"] = "resp-" + uuid.uuid4().hex[:24]   # (R122: the live state can name this request)
             self._priority_header(sampling)
+            # (PLAN-conv-titles: the client's identity fields - read off the request as sent: normalize_request
+            #  drops prompt_cache_key / metadata, and the headers are the handler's)
+            sampling["_client_meta"] = client_identity(self.headers, req)
             svc.check_request(sampling)
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
@@ -10241,6 +10299,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             self._priority_header(req)
+            self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -10354,6 +10413,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             self._priority_header(req)
+            self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
