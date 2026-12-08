@@ -17872,6 +17872,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                     others.push_back(&bs[c].ids);
             if (!turn && !strata::program::slot_persist_wanted(sl.cached && !sl.active, from_this_slot, sl.ids, next, others))
                 return true;
+            // evict-skip-saved: before writing for an eviction / slot overwrite / park-to-disk, skip the write when
+            // the conversation's newest saved copy (its turn save's file) already holds exactly these ids - the
+            // 17.8 s all-slot stall of 2026-12-07 was a 1.48 GB rewrite of a conversation already on disk at the
+            // same length (419 of 423 elastic-idle saves were of conversations already turn-saved at the same length).
+            if (!turn && sdir) {
+                const TurnHold& hold = turn_slot[(size_t) b];
+                if (hold.track && !hold.track->broken.load()) {
+                    if (sdir->already_saved(hold.track, sl.ids, {}, sl.cvec)) {
+                        std::fprintf(stderr, "saguaro batch: slot %d's conversation already saved at %zu tokens: no write (%s)\n",
+                                     b, sl.ids.size(), why);
+                        return true;
+                    }
+                    if (sdir->turn_in_flight(hold.track)) {
+                        std::fprintf(stderr, "saguaro batch: slot %d's conversation turn save in flight: no write (%s)\n",
+                                     b, why);
+                        return true;
+                    }
+                }
+            }
             std::string e = !light && pipe_inflight() ? "pipelined groups in flight" : "";
             if (light && (sl.active || sl.reading || !piped_mtp || !stage_serving)) e = "not an idle slot beside served groups";
             ConvStreams ls;
