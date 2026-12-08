@@ -3751,6 +3751,87 @@ def conv_first_words(messages, n: int = 10) -> str:
     return ""
 
 
+# PLAN-conv-titles: what the CLIENT says about itself beside the prompt.  opencode's binary carries its sessionID
+# in x-session-affinity / X-Session-Id / x-parent-session-id / prompt_cache_key, and an X-Title header - but its
+# X-Title is the app's name ("opencode"), never a session's title.  These fields name the conversation and group
+# its rows; they never change what the engine reads or answers.
+CLIENT_META_HEADERS = (("X-Session-Id", "x-session-id"), ("x-session-affinity", "x-session-affinity"),
+                       ("x-parent-session-id", "x-parent-session-id"), ("X-Title", "x-title"),
+                       ("User-Agent", "user-agent"))
+
+
+def client_identity(headers, req) -> dict | None:
+    """The identity fields a request carries beside its prompt (PLAN-conv-titles step 1): the session headers
+    (x-session-affinity, X-Session-Id, x-parent-session-id, X-Title), the User-Agent, and the body's
+    prompt_cache_key / user / metadata.* (metadata.title a few UIs send; Anthropic's metadata.user_id).  None
+    when the request carries none of them.  Nothing here is logged unless SAGUARO_LOG_CLIENT_META=1, and then
+    one line per NEW conversation - never per request, and never the prompt's text."""
+    meta = {}
+    for hdr, name in CLIENT_META_HEADERS:
+        try:
+            v = headers.get(hdr) if headers is not None else None
+        except (AttributeError, TypeError):
+            v = None
+        if v:
+            meta[name] = str(v)
+    for field in ("prompt_cache_key", "user"):
+        v = (req or {}).get(field)
+        if isinstance(v, str) and v.strip():
+            meta[field] = v.strip()
+    md = (req or {}).get("metadata")
+    if isinstance(md, dict):
+        for k, v in md.items():
+            if isinstance(k, str) and (isinstance(v, str) or isinstance(v, int)) and not isinstance(v, bool) \
+                    and str(v).strip():
+                meta["metadata." + k] = str(v)
+    return meta or None
+
+
+def conv_meta_text(meta) -> str:
+    """The identity fields as one log line's text - each value shortened, the prompt's text never in them."""
+    return " ".join(f"{k}={str(v)[:64]}" for k, v in (meta or {}).items())
+
+
+# PLAN-conv-titles step 2: the label rule.  A client-given conversation title wins (metadata.title or similar,
+# never the app name in X-Title); else the label the client's session id was seen under - opencode's compactions
+# continue a session under a new engine conversation, and the summary request ("Here is the conversation so
+# far: ...") carries the parent's label marked "(compaction)"; else today's first-user-message label.
+CONV_LABEL_MAX = 96                                   # a label's length, as the first words' are
+CONV_SESSIONS_MAX = 512                               # session records kept (an LRU, as the rows' is)
+COMPACTION_OPEN = "here is the conversation so far"   # opencode's compaction summary request opens with it
+COMPACTION_MARK = " (compaction)"
+
+
+def client_session(meta):
+    """(session id, parent session id) of a request's identity (PLAN-conv-titles step 2): the X-Session-Id
+    header, else x-session-affinity, else the body's prompt_cache_key - opencode sends its sessionID in all
+    three; the parent is x-parent-session-id, which a compaction's new session names (the one it continues).
+    (None, None) when the client says nothing."""
+    if not meta:
+        return None, None
+    sid = meta.get("x-session-id") or meta.get("x-session-affinity") or meta.get("prompt_cache_key")
+    parent = meta.get("x-parent-session-id")
+    return (sid or None), (parent or None)
+
+
+def client_title(meta):
+    """A conversation title the client itself gave (PLAN-conv-titles step 2): metadata.title, or
+    metadata.chat_title where a UI names it so - never the X-Title header, which opencode fills with the app's
+    name ("opencode"), not a session's title.  "" when there is none."""
+    for k in ("metadata.title", "metadata.chat_title"):
+        v = (meta or {}).get(k)
+        if isinstance(v, str) and v.strip():
+            return " ".join(v.split())[:CONV_LABEL_MAX]
+    return ""
+
+
+def conv_is_compaction(words):
+    """Is this conversation's first user message opencode's compaction summary request - "Here is the
+    conversation so far: ..."?  `words` is the row's label source (the first user message's first words), so
+    the opening is all it takes to tell."""
+    return bool(words) and words.strip().lower().startswith(COMPACTION_OPEN)
+
+
 class Conversation:
     """One row of the Monitor's Conversations card: one conversation's turns - found by CONTINUATION, never by an
     opening: cont_len + cont_hash are its last turn's prompt minus the generation tail, and a request continues it
@@ -3760,6 +3841,11 @@ class Conversation:
 
     def __init__(self, cid: int, api, words: str):
         self.id, self.key, self.api, self.words = cid, str(cid), api, words
+        # PLAN-conv-titles: the row's label and the client session it belongs to.  `title` is what the row is
+        # named by (a client-given title, or the label its session was seen under - the compaction summary
+        # request's carries "(compaction)"); "" leaves the Monitor on `words`, the first user message's first
+        # words, as today.  `session` is the client's session id grouping the row (None: the client names none)
+        self.title, self.session = "", None
         self.cont_len, self.cont_hash = 0, None         # (0/None: no finished turn yet, nothing this could continue)
         self.turns, self.tokens_read, self.tokens_written = 0, 0, 0
         self.last_read_tok_s, self.last_decode_tok_s = None, None      # the last finished turn's rates
@@ -4000,6 +4086,13 @@ class Service:
         self.convs: collections.OrderedDict = collections.OrderedDict()
         self._conv_ids = itertools.count(1)
         self.conv_max, self.conv_idle_s = CONV_MAX, CONV_IDLE_S
+        # PLAN-conv-titles: the client sessions beside the rows (steps 2-4).  session id -> {"label": the name
+        # this session's conversations carry, "at": when one was last seen}.  A conversation whose session id
+        # was seen before keeps that session's label across opencode's compactions; the registry is an LRU like
+        # the rows' (CONV_SESSIONS_MAX), and step 3 keeps the labels in a sidecar (conv_sessions_path) so they
+        # survive a restart
+        self.conv_sessions: collections.OrderedDict = collections.OrderedDict()
+        self.conv_sessions_path = None                  # the sidecar's file (None: not kept between starts)
         self.history = collections.deque(maxlen=500)    # the last finished requests, newest last (GET /metrics)
         self.turns = turn_record.TurnLog()              # the per-turn records, schema 1 (GET /metrics/turns; the
         #  config's "turn_log" adds the JSONL file) - the interface for a turn's figures, never the log's prose
@@ -5806,13 +5899,16 @@ class Service:
                 break
             del self.convs[gone]
 
-    def _conv_open(self, ids, api, words, stat, gen_tail=0) -> Conversation:
+    def _conv_open(self, ids, api, words, stat, gen_tail=0, meta=None) -> Conversation:
         """(status_lock held) the row this request continues: the LONGEST conversation whose last prompt - without
         the open reply's generation tail - this prompt starts with (the engine's prefix reuse works the same way:
         it never reaches past where two prompts diverge); none -> a row of its own (the table is an LRU, idle rows
         expire).  A fork: the branch that ran first advanced that row's last prompt, so the second no longer starts
         with it and takes its own row.  The turn count goes up the moment the request joins a row, so the row says
-        "turn 14" while the fourteenth turn is still being written."""
+        "turn 14" while the fourteenth turn is still being written.  `meta` is the request's client identity
+        (client_identity, PLAN-conv-titles): a NEW row takes its label by step 2's rule (_conv_session_label) and
+        joins the client's session; a continued row keeps its label and its session (_conv_session_touch).  With
+        SAGUARO_LOG_CLIENT_META=1 a new conversation says once what the client sent beside its prompt (step 1)."""
         now = time.time()
         n = max(0, len(ids) - gen_tail)
         best = None
@@ -5824,6 +5920,7 @@ class Service:
             self.convs.move_to_end(best.key)
             if words and not best.words:
                 best.words = words
+            self._conv_session_touch(best, meta, now)
             best.api, best.stat, best.last_active = api or best.api, stat, now
             best.turns += 1
             self._conv_prune(now)
@@ -5831,8 +5928,172 @@ class Service:
         c = Conversation(next(self._conv_ids), api, words or "")
         self.convs[c.key] = c
         c.stat, c.last_active, c.turns = stat, now, 1
+        self._conv_session_label(c, words, meta, now, n)
+        if meta and os.environ.get("SAGUARO_LOG_CLIENT_META"):   # (step 1: once per NEW conversation, never per
+            print(f"[saguaro] conv {c.id}: new conversation from {api or '?'}: {conv_meta_text(meta)}", flush=True)  #  request)
         self._conv_prune(now)
         return c
+
+    def _conv_session_put(self, sid, rec, now, changed=False):
+        """(status_lock held) the session registry's door (PLAN-conv-titles): a record in with its last-seen
+        time now, the least recently seen dropped while the table is over CONV_SESSIONS_MAX.  `changed`: the
+        record is new or its label was rewritten - then the sidecar keeps the change (step 3); a mere last-seen
+        refresh does not write the file on every turn."""
+        self.conv_sessions[sid] = rec
+        rec["at"] = now
+        self.conv_sessions.move_to_end(sid)
+        while len(self.conv_sessions) > CONV_SESSIONS_MAX:
+            self.conv_sessions.popitem(last=False)
+        if changed:
+            self._conv_sessions_save()
+
+    @staticmethod
+    def _conv_session_rec(label, now):
+        """A session record's whole shape (PLAN-conv-titles step 4): the label, when it was last seen, the
+        session's engine conversations in order (each a summary, below), and the compaction story - how many
+        times the session was compacted, when the last one was and the context size it compacted at, so the
+        Monitor can mark over-compaction.  `convs` and the counts are this start's knowledge: the sidecar keeps
+        the label alone (step 3), a restart begins the story again."""
+        return {"label": label, "at": now, "convs": collections.OrderedDict(),
+                "compacted": 0, "last_at": None, "last_ctx": None}
+
+    @staticmethod
+    def _conv_summary(rec, c, now, turns=None, ctx=None, vram=None, ram=None):
+        """(status_lock held) the session record's summary of one of its conversations (PLAN-conv-titles step
+        4): made on the conversation's first turn, refreshed as the row's figures move, kept when the row leaves
+        the cache - the Monitor's expanded session row lists them, each with its context and where its cache
+        still sits.  The label follows the row's (a client title or the session's).  They stay in the order the
+        session's conversations happened (oldest first), so the expanded row reads as the session's history."""
+        key = str(c.id)
+        s = rec["convs"].get(key)
+        if s is None:
+            s = {"id": c.id, "label": c.title or c.words or "", "turns": 0, "ctx": 0,
+                 "vram": None, "ram": None, "compaction": conv_is_compaction(c.words), "at": now}
+            rec["convs"][key] = s
+        s["label"] = c.title or c.words or s["label"]
+        if turns is not None:
+            s["turns"] = turns
+        if ctx is not None:
+            s["ctx"] = ctx
+        if vram is not None:
+            s["vram"] = vram
+        if ram is not None:
+            s["ram"] = ram
+        s["at"] = now
+        return s
+
+    def _conv_session_label(self, c, words, meta, now, prompt_n=0):
+        """(status_lock held) PLAN-conv-titles step 2: the label a NEW conversation row takes, and its place in
+        the client's session.  A client-given title wins (client_title: metadata.title or similar - never the
+        X-Title header, which opencode fills with the app's name); else the label the request's session id - or
+        its parent's, which a compaction's new session names - was seen under, so a session keeps its name
+        across opencode's compactions; the compaction summary request ("Here is the conversation so far: ...")
+        carries "(compaction)" when the session it belongs to is known.  Else today's rule: the first user
+        message's first words, and the row says nothing of its own (title stays "").  The session's record takes
+        the label - a client title refines it - so the session's next conversation keeps it, and a session seen
+        for the first time is recorded under the label this conversation gave it.  Step 4: the record also keeps
+        this conversation's summary, and a compaction summary request counts as the session's compaction - with
+        the context size it compacted at (the request's prompt), so the Monitor can mark over-compaction."""
+        sid, parent = client_session(meta)
+        title = client_title(meta)
+        seen = self.conv_sessions.get(sid) if sid else None
+        if seen is None and parent:
+            seen = self.conv_sessions.get(parent)
+        label = title or (seen["label"] if seen else "") or (words or "")
+        compacting = bool(seen) and conv_is_compaction(words)
+        if title or seen is not None:
+            c.title = label + (COMPACTION_MARK if compacting else "")
+        c.session = sid
+        if not sid:
+            return
+        rec = self.conv_sessions.get(sid)
+        if rec is None:
+            rec = self._conv_session_rec(label, now)     # (the session's own record: the label it inherited or
+            self._conv_session_put(sid, rec, now, changed=True)   #  took here, kept under its own id from now on)
+        else:
+            if title:
+                rec["label"] = title                     # (a client title refines the session's name)
+            self._conv_session_put(sid, rec, now, changed=bool(title))   # (in use: its last-seen moves)
+        if compacting:                                   # (the session's compaction: how many, when the last
+            rec["compacted"] += 1                        #  was, and the context it compacted at - the prompt)
+            rec["last_at"] = now
+            rec["last_ctx"] = prompt_n
+        self._conv_summary(rec, c, now, turns=1, ctx=prompt_n)
+
+    def _conv_session_touch(self, c, meta, now):
+        """(status_lock held) a turn continues its row (PLAN-conv-titles step 2): the row keeps its label - a
+        client title fills an empty one - and the registry learns the session is still in use, so its LRU keeps
+        the sessions whose conversations are still turning over.  A row that had no session takes the request's
+        (recorded under the label it already carries, or its parent's when the request names one); a row of
+        another session is left be."""
+        sid, parent = client_session(meta)
+        title = client_title(meta)
+        if title and not c.title:
+            c.title = title
+        if not sid or (c.session is not None and c.session != sid):
+            return
+        rec = self.conv_sessions.get(sid)
+        if rec is None:
+            if c.session is None:
+                c.session = sid
+            pr = self.conv_sessions.get(parent) if parent else None
+            rec = self._conv_session_rec((pr or {}).get("label") or c.title or c.words or "", now)
+            self._conv_session_put(sid, rec, now, changed=True)
+        else:
+            self._conv_session_put(sid, rec, now)
+        self._conv_summary(rec, c, now)      # (the row's place in the session: made if it joined late, kept current)
+
+    def _conv_sessions_save(self):
+        """(status_lock held) PLAN-conv-titles step 3: the sidecar write - the session ids and their labels,
+        nothing else (never the prompt's text), beside the run config like the server's other sidecars.  The
+        engine's own --session-dir folder stays the engine's: its cap counts the folder's bytes and its scanner
+        reads session files only.  A write that fails is said once and dropped: the labels are a convenience
+        for the next start, never a state a request depends on."""
+        if not self.conv_sessions_path:
+            return
+        try:
+            path = Path(self.conv_sessions_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"sessions": {sid: {"label": r["label"], "at": r["at"]}
+                                 for sid, r in self.conv_sessions.items()}}
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            if not getattr(self, "_conv_meta_save_said", False):
+                self._conv_meta_save_said = True
+                print(f"[saguaro] the conversation labels are not kept between starts: {e}", flush=True)
+
+    def conv_sessions_load(self):
+        """PLAN-conv-titles step 3: the sidecar read at the start - the labels a previous start kept come back,
+        so the first turn after a restart still labels a returning session's conversations (its compactions
+        included).  Oldest first, so the registry's LRU drops what it must; a missing or unreadable file keeps
+        nothing and the server starts as it always did."""
+        if not self.conv_sessions_path:
+            return
+        try:
+            data = json.loads(Path(self.conv_sessions_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        kept = []
+        for sid, rec in (data.get("sessions") or {}).items():
+            if not isinstance(sid, str) or not sid or not isinstance(rec, dict):
+                continue
+            label = rec.get("label")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            try:
+                at = float(rec.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            # (the whole record shape: the sidecar keeps the label and its time alone - the conversations and
+            #  the compaction counts are this start's knowledge, so a restart begins the story again)
+            kept.append((sid, self._conv_session_rec(label[:CONV_LABEL_MAX], at)))
+        kept.sort(key=lambda kv: kv[1]["at"])
+        for sid, rec in kept[:CONV_SESSIONS_MAX]:
+            self.conv_sessions[sid] = rec
 
     def _conv_idle(self, c: Conversation, stat=None, ids=None, gen_tail=0, prompt_n=0, out_n=0, reused=None,
                    read_tok_s=None, decode_tok_s=None):
@@ -5873,6 +6134,9 @@ class Service:
         live_rows, idle_rows = [], []
         for c in reversed(list(self.convs.values())):         # (most recently used first)
             e = {"id": c.id, "api": c.api, "words": c.words, "turns": c.turns,
+                 # PLAN-conv-titles: the row's label (a client title or its session's, "" -> the Monitor shows
+                 # `words`) and the client session id grouping it (None: the client names none)
+                 "title": c.title or None, "session": c.session,
                  "read_tok_s": c.last_read_tok_s, "decode_tok_s": c.last_decode_tok_s,
                  "tokens_read": c.tokens_read, "tokens_written": c.tokens_written}
             st = c.stat
@@ -5910,6 +6174,15 @@ class Service:
             if kbt:
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
                 e["cache_ram_bytes"] = int(max(0, used - win) * kbt) if stream else 0
+            # PLAN-conv-titles step 4: keep the session's summary of this conversation current while its row is
+            # in the cache - its turns, its context and where its cache sits (VRAM / RAM).  When the row leaves
+            # the cache the summary keeps these last figures: the expanded session row lists them
+            if e["session"]:
+                rec = self.conv_sessions.get(e["session"])
+                c = self.convs.get(str(e["id"]))
+                if rec is not None and c is not None:
+                    self._conv_summary(rec, c, c.last_active, turns=c.turns, ctx=used,
+                                       vram=e.get("cache_vram_bytes"), ram=e.get("cache_ram_bytes"))
             rows.append(e)
         return rows
 
@@ -6043,6 +6316,23 @@ class Service:
             paused = any(r.paused_for_priority for r in self.running)
             now = time.time()
             convs = self._convs_list(now)               # (one entry per conversation: the Monitor's Conversations)
+            # PLAN-conv-titles step 4: the grouping - one entry per client session with a conversation in the
+            # table, carrying its label, its compaction story and the summaries of its engine conversations
+            # (the Monitor groups its rows by it; /metrics carries it so other tools can group too)
+            in_table = {e["session"] for e in convs if e.get("session")}
+            sessions = []
+            for sid, rec in self.conv_sessions.items():
+                if sid not in in_table:
+                    continue
+                sc = [dict(s) for s in rec["convs"].values()]
+                sessions.append({"session": sid, "label": rec["label"],
+                                 # the turn count continuing across compactions: every conversation of the
+                                 # session's turns, not just the current one's
+                                 "turns": sum(s["turns"] for s in sc),
+                                 "compacted": rec.get("compacted", 0),
+                                 "last_compaction_at": rec.get("last_at"),
+                                 "last_compaction_ctx": rec.get("last_ctx"),
+                                 "convs": sc})
             ended = list(self.ended)
             chats = self._chats_list(now)               # (every chat queued or with the engine, its own figures)
         progress = getattr(self.engine, "progress", None)
@@ -6086,6 +6376,7 @@ class Service:
                                for c in chats if c["state"] == "reading" and c.get("read_stage")]
         # several conversations at once: each running one's own figures (Conversations), and the counts summed over them
         live["conversations"], live["ended"] = convs, ended
+        live["conversation_sessions"] = sessions        # (PLAN-conv-titles step 4: the rows grouped by client session)
         running_turns = [c["turn"] for c in convs if c.get("turn")]
         if len(running_turns) > 1:
             live["generated"] = sum(t["generated"] for t in running_turns)
@@ -7408,7 +7699,8 @@ class Service:
         conv_tail = (sampling or {}).get("_gen_tail")   # the reply's opening tokens (prepare's gt=): not the opening
         conv_tail = conv_tail if isinstance(conv_tail, int) and not isinstance(conv_tail, bool) and conv_tail > 0 else 0
         with self.status_lock:
-            stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail)
+            stat.conv = self._conv_open(ids, stat.api, (sampling or {}).get("_conv_label"), stat, conv_tail,
+                                        meta=(sampling or {}).get("_client_meta"))
             if isinstance(sampling, dict):
                 # (W3) back out to the caller's request: the id the Monitor's Conversations row shows for this
                 #  turn.  openai_chunks carries it to the web app once (as `strata_conv`), whose header control
@@ -9236,6 +9528,7 @@ def make_handler(svc: Service):
             oreq = svc.with_shared(oreq, "openai")
             oreq["_api"] = "openai"
             self._priority_header(oreq)
+            self._client_meta(oreq)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(oreq)
             messages, tools, kw = openai_to_messages(oreq, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(oreq.get("max_tokens") or 0)
@@ -9989,6 +10282,14 @@ def make_handler(svc: Service):
                 # what the cap log calls the key: its name, or a short hash of it when it has none - never the key
                 req["_key_label"] = self._key_prio_cap()[1]
 
+        def _client_meta(self, req: dict):
+            """PLAN-conv-titles step 1: the client's identity fields - the session headers and the body's
+            prompt_cache_key / user / metadata.* (client_identity) - onto the request as `_client_meta`, the
+            server's own field like `_api` and `_cid`.  Service.run reads it when the conversation opens: it
+            names the row and, with SAGUARO_LOG_CLIENT_META=1, is logged once per NEW conversation.  Never the
+            prompt's text, and nothing here changes what the engine reads or answers."""
+            req["_client_meta"] = client_identity(self.headers, req)
+
         def _context(self):
             # It reloads the model for every client, so only the app's own page may ask for it
             body = self._body()
@@ -10167,6 +10468,9 @@ def make_handler(svc: Service):
             sampling["_responses"] = True
             sampling["_cid"] = "resp-" + uuid.uuid4().hex[:24]   # (R122: the live state can name this request)
             self._priority_header(sampling)
+            # (PLAN-conv-titles: the client's identity fields - read off the request as sent: normalize_request
+            #  drops prompt_cache_key / metadata, and the headers are the handler's)
+            sampling["_client_meta"] = client_identity(self.headers, req)
             svc.check_request(sampling)
             if req.get("background"):
                 initial = new_response(svc.model, req, status="queued")
@@ -10241,6 +10545,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "openai")
             req["_api"] = "web" if req.get("strata_resume") is True else "openai"   # the Monitor's request table
             self._priority_header(req)
+            self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field or logit_bias: a 400, now
             messages, tools, kw = openai_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_req = max_new = int(req.get("max_completion_tokens") or req.get("max_tokens") or 0)   # 0/-1: the rest
@@ -10354,6 +10659,7 @@ def make_handler(svc: Service):
             req = svc.with_shared(req, "anthropic")
             req["_api"] = "anthropic"
             self._priority_header(req)
+            self._client_meta(req)                              # (PLAN-conv-titles: the client's identity fields)
             svc.check_request(req)                             # a bad sampling field: a 400, now
             messages, tools, kw = anthropic_to_messages(req, deepseek=getattr(svc.template, "deepseek", False), inkling=getattr(svc.template, "inkling", False))
             max_new = int(req.get("max_tokens") or 0)                  # 0/-1: the rest of the context
@@ -12185,6 +12491,10 @@ def main() -> int:
             svc.shared = {}
         # the model's live Turbo (PLAN-turbo-live): its sidecar file, beside the config but never in it
         svc.turbo_path = str(Path(a.config).with_suffix("")) + ".turbo.json"
+        # PLAN-conv-titles step 3: the client sessions' labels, kept between starts beside the config like the
+        # server's other sidecars (the engine's --session-dir folder stays the engine's)
+        svc.conv_sessions_path = str(Path(a.config).with_suffix("")) + ".conv-sessions.json"
+        svc.conv_sessions_load()
         svc.fifo.set_one(models.turbo_one_at_a_time(cfg))   # (Turbo left on, holding one answer at a time)
         try:
             svc.turbo_default = turbo_live.turbo_on(turbo_live.normalize_turbo(
