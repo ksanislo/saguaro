@@ -2454,6 +2454,13 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
+                        # the main context holds this conversation now - the fallback's own premise - so book
+                        # it: the clear above leaves main_held empty, which tells the next request's
+                        # SAGUARO_SLOT_SOLO routing the main context is free when it is not, and would hand
+                        # this request back to the slot just freed should that routing ever read it before
+                        # the solo leg overwrites it.  (The [:-1] is the driver's own held-stream convention,
+                        # as a solo DONE leaves it: every token fed but the last.)
+                        self.main_held = prompt[:-1] if out else list(prompt)
                         solo_again += 1
                         to_solo = True
                         break

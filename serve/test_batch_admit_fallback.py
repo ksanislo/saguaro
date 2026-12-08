@@ -1,0 +1,255 @@
+"""batch-admit-fallback (1.3.4, Paul's P40 at --parallel 2): a batch admission the slot's memory refuses must
+never end the answer.  The engine's BADM <slot> 0 carries the refusal - 'ram' (no RAM to pin the slot's
+context) or the new 'solo' (no VRAM / no slot budget: the card's expert cache gave all it can) - and the driver
+continues the request in the solo session, which still holds the conversation (it read the prompt and made the
+first token; its K/V streams from the host with the resident window), saying which refusal it was.  Before,
+only 'ram' fell back and a budget refusal ended the request with its one token and finish length - the client
+read that as max tokens (every conversation over ~130K on one 24 GB card).
+
+The properties the plan names, CPU-only against a fake engine speaking the compiled engine's lines (PP per
+chunk, RDONE, DONE, BADM with the refusal marker, T):
+  * admission failure -> fallback: the request goes on and the answer completes;
+  * finish reason never 'length' with tokens < max_tokens: the request that ended after 1 token with finish
+    length is the bug; the fallback's end is the solo leg's own (stop), with every token counted.
+Plus the scope pins: an unmarked BADM 0 (a device refusal - the engine's own word, not a memory one) ends the
+request as before; the engine source speaks the marker; and the setup's one-card check (saguaro.py's
+qfn_parallel_slot_check) refuses --parallel N where a slot cannot hold the context it allows.
+
+    python -m unittest serve.test_batch_admit_fallback -v
+"""
+import contextlib
+import io
+import os
+import sys
+import tempfile
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path[:0] = [str(ROOT)]
+
+from serve import qfn_engine as QE
+from serve.qfn_engine import EngineOutOfVram
+
+FAKE = r'''import sys, time
+args = sys.argv[1:]
+slots = int(args[args.index("--batch") + 1])
+why = ""
+if "--fail-why" in args:
+    why = args[args.index("--fail-why") + 1]
+log = open(args[args.index("--log") + 1], "a")
+def note(s):
+    log.write(s + "\n"); log.flush()
+print(f"INFO batch_slots={slots} slot_cache=1 layer_pause=1 slot_admit=1", flush=True)
+print("INFO context=262144 kv=int8 kv_resident=0 kv_bytes_token=15360 mtp=0 turbo=0 engine=0.1.49.2", flush=True)
+print("READY 262144 stop pause keepread", flush=True)
+held = []            # what the main session holds: the prompt it read, and every token it fed
+made = 0             # the REPLY tokens this conversation has made
+REPLY = [11, 12, 257]
+CH = 128
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        break
+    line = line.strip()
+    if not line or line == "STOP" or line.startswith(("BSTOP", "BYIELD")):
+        continue
+    if line == "QUIT":
+        break
+    f = line.split()
+    ids = [int(x) for x in f[-1].split(",")]
+    reuse = 0
+    while reuse < min(len(held), len(ids)) and held[reuse] == ids[reuse]:
+        reuse += 1
+    fresh, got, t0 = len(ids) - reuse, 0, time.time()
+    while got < fresh:                       # the read, in chunks (the fallback's re-send reads nothing)
+        got = min(fresh, got + CH)
+        time.sleep(0.01)
+        ms = (time.time() - t0) * 1000
+        print(f"PP {reuse + got} {len(ids)} {ms:.0f} {got / max(ms, 1e-3) * 1000:.1f} new_read={got} "
+              f"read_ms={ms:.1f} rid=0", flush=True)
+    held[:] = ids
+    print(f"RDONE rid=0 new={got} ms={(time.time() - t0) * 1000:.1f}", flush=True)
+    if f[0] in ("BGEN", "BGENI"):
+        slot = int(f[1])
+        note(f"BGEN {slot} {len(ids)}")
+        print(f"T {REPLY[made]}", flush=True)          # the first token, made in the main session
+        made += 1
+        held[:] = ids + REPLY[:made]
+        print(f"DONE {made} {len(ids)} 5.0 1.0 length 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
+        print(f"BADM {slot} 0" + (f" {why}" if why else ""), flush=True)   # the slot could not hold it
+        continue
+    note(f"GEN {len(ids)}")
+    gen0 = made
+    while made < len(REPLY):                  # the rest of the answer, on the solo path
+        print(f"T {REPLY[made]}", flush=True)
+        made += 1
+        time.sleep(0.01)
+    held[:] = ids + REPLY[:made]
+    print(f"DONE {made - gen0} {len(ids)} 5.0 1.0 stop 0 0 {reuse} 0 0 0 0 0.0 {got} 0", flush=True)
+'''
+
+PROMPT = [1000 + i % 90 for i in range(100)]          # the request's own conversation
+OTHER = [5000 + i % 90 for i in range(100)]           # the main context's other conversation (routes to a slot)
+MAX_NEW = 8
+REPLY = [11, 12, 257]
+
+
+class BatchAdmitFallback(unittest.TestCase):
+    """The driver against the fake engine: what the BADM marker makes of a refused admission."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.log = Path(self.tmp.name) / "requests.log"
+        self.script = Path(self.tmp.name) / "fake_qfn.py"
+        self.script.write_text(FAKE, encoding="utf-8")
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_request(self, why, ids=None, max_new=MAX_NEW, other_held=True, busy_other=False):
+        """One request against the fake engine whose admission refuses as `why` ("" : no marker).
+        `other_held`: the main context holds another conversation, so SAGUARO_SLOT_SOLO routes this one to a
+        slot (BGEN) - the path the fallback is on.  `busy_other`: another slot decodes, so the fallback cannot
+        go solo (the request ends on the 503 that says why).  Returns (tokens, the engine's last figures
+        snapshotted before unload, printed, exception, the slot_busy map)."""
+        real = QE.subprocess.Popen
+        said = io.StringIO()
+
+        def popen(cmd, **kw):
+            return real([sys.executable, str(self.script), "--fail-why", why, *cmd[1:]], **kw)
+
+        with mock.patch.object(QE.subprocess, "Popen", popen), \
+                mock.patch.dict(os.environ, {"SAGUARO_SLOT_SOLO": "1", "SAGUARO_SLOT_KEEP": "1"}), \
+                contextlib.redirect_stdout(said):
+            eng = QE.StrataEngine("saguaro-qfn", ["--batch", "2", "--log", str(self.log)])
+            out, raised, last, busy = [], None, {}, []
+            try:
+                eng.SLOT_KEEP_MIN_TOKENS = 64          # (the rule's own threshold is 16384 tokens)
+                if other_held:
+                    eng.main_held = list(OTHER)
+                if busy_other:
+                    eng.slot_busy[1] = True
+                try:
+                    for t in eng.generate_batched(list(ids if ids is not None else PROMPT), max_new,
+                                                  {}, threading.Event()):
+                        if t is not None:
+                            out.append(t)
+                except EngineOutOfVram as e:
+                    raised = e
+            finally:
+                last = dict(eng.last or {})            # (unload() resets it: the figures are taken first)
+                busy = list(eng.slot_busy)
+                eng.unload()
+        return out, last, said.getvalue(), raised, busy
+
+    def test_a_budget_refusal_goes_on_in_the_solo_session(self):
+        """The bug's own shape - the slot budget has no room - now falls back: the request reads once, makes
+        its first token in the main session, the slot refuses (BADM 0 solo), and the rest of the answer is
+        decoded on the solo path.  The request does not end with its one token, and its end is never finish
+        length below max_tokens (the plan's two properties, on this one run)."""
+        out, last, said, raised, _ = self.run_request("solo")
+        self.assertIsNone(raised)
+        self.assertEqual(out, REPLY)                            # the whole answer, not its first token
+        self.assertLess(len(out), MAX_NEW)                      # (shorter than the budget: the bug's shape
+        self.assertNotEqual(last["finish"], "length")           #  would be length with 1 token here)
+        self.assertEqual(last["finish"], "stop")                # the solo leg's own end
+        self.assertEqual(last["generated"], len(REPLY))         # every token counted, the first leg's included
+        log = self.log.read_text().splitlines()
+        self.assertTrue([ln for ln in log if ln.startswith("BGEN")], log)
+        self.assertTrue([ln for ln in log if ln.startswith("GEN")], log)   # the fallback re-sent it solo
+        self.assertIn("batch-admit fallback", said)
+        self.assertIn("no VRAM / no slot budget", said)
+
+    def test_a_ram_refusal_still_goes_on_in_the_solo_session(self):
+        """The marker that already fell back (no RAM to pin the slot's context) keeps working - same route,
+        same completion, and the line says which refusal it was."""
+        out, last, said, raised, _ = self.run_request("ram")
+        self.assertIsNone(raised)
+        self.assertEqual(out, REPLY)
+        self.assertEqual(last["finish"], "stop")
+        self.assertIn("batch-admit fallback", said)
+        self.assertIn("no RAM", said)
+
+    def test_a_refusal_with_another_slot_decoding_is_the_503_that_says_why(self):
+        """The solo path needs the engine to itself: with another slot decoding the request ends on the
+        engine's refusal (503, retryable) - never silently on its one token and finish length - and the slot
+        it held is given back (the finally's own branch: no slot left busy by a refusal)."""
+        out, _, _, raised, busy = self.run_request("solo", busy_other=True)
+        self.assertIsInstance(raised, EngineOutOfVram)
+        self.assertEqual(out, [REPLY[0]])                       # the first token, then the 503
+        self.assertFalse(busy[0])                               # (the slot the request held: freed)
+
+    def test_an_unmarked_refusal_ends_the_request_as_before(self):
+        """The scope pin: a BADM 0 without a marker is the engine's own word for a failure that is not a
+        memory refusal (a device sync, ...) - the request ends as it always did.  Only the memory refusals
+        ('ram', 'solo') fall back."""
+        out, last, said, raised, _ = self.run_request("")
+        self.assertIsNone(raised)
+        self.assertEqual(out, [REPLY[0]])                       # its one token, as 1.3.4 ended it
+        self.assertEqual(last["finish"], "length")
+        self.assertNotIn("batch-admit fallback", said)
+
+
+class EngineSpeaksIt(unittest.TestCase):
+    """The engine half, pinned at its source (the tests above drive the driver; this says the engine sends
+    what they expect)."""
+
+    def test_the_engine_speaks_it(self):
+        src = (ROOT / "engines/qfn/src/program/generate.cpp").read_text(encoding="utf-8")
+        self.assertIn('err.find("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room") != std::string::npos', src)
+        self.assertIn('err.rfind("no VRAM is left", 0) == 0', src)
+        self.assertIn('adm_ram ? " ram" : adm_solo ? " solo" : ""', src)
+
+
+class SetupOneCardCheck(unittest.TestCase):
+    """The setup half (saguaro.py's qfn_parallel_slot_check): one card does not get --parallel N past its
+    slot budget - a slot holds its conversation's whole K/V there (SAGUARO_ELASTIC_SLOTS_MIB a card), and a
+    context whose K/V outgrows it is refused with the numbers and the way out."""
+
+    def check(self, **kw):
+        import saguaro as maya
+        said = []
+        with mock.patch.object(maya, "fail", side_effect=lambda msg, hint="": said.append((msg, hint))):
+            maya.qfn_parallel_slot_check(**kw)
+        return said[0] if said else None
+
+    def base(self, **kw):
+        kw.setdefault("shown", "Qwen4-35B-A3B-UD-Q4_K_XL")
+        kw.setdefault("par", 2)
+        kw.setdefault("ctx", 262144)
+        kw.setdefault("kv_bytes", 12672)          # (the engine's measured kv_bytes_token, --kv int8)
+        kw.setdefault("n_cards", 1)
+        kw.setdefault("env", {})
+        return kw
+
+    def test_one_card_past_its_budget_is_refused(self):
+        got = self.check(**self.base())
+        self.assertIsNotNone(got)
+        msg, hint = got
+        self.assertIn("--parallel 2", msg)
+        self.assertIn("SAGUARO_ELASTIC_SLOTS_MIB", msg)
+        self.assertIn("--parallel 1", hint)       # (the way out: the solo path holds any context)
+
+    def test_a_context_within_the_budget_passes(self):
+        self.assertIsNone(self.check(**self.base(ctx=65536)))     # (64K x 12.7 KB ~ 0.8 GB < the 1 GiB default)
+
+    def test_a_raised_budget_passes(self):
+        env = {"SAGUARO_ELASTIC_SLOTS_MIB": "4096"}
+        self.assertIsNone(self.check(**self.base(ctx=262144, env=env)))
+
+    def test_several_cards_and_parallel_one_pass(self):
+        self.assertIsNone(self.check(**self.base(n_cards=2)))     # (each card its own budget)
+        self.assertIsNone(self.check(**self.base(par=1)))
+
+    def test_lean_or_off_slots_pass(self):
+        """A lean slot holds no VRAM arrays backed from a budget (its K/V is the host's): nothing to refuse."""
+        self.assertIsNone(self.check(**self.base(env={"SAGUARO_ELASTIC_SLOTS": "lean"})))
+        self.assertIsNone(self.check(**self.base(env={"SAGUARO_ELASTIC_SLOTS": "0"})))
+
+
+if __name__ == "__main__":
+    unittest.main()
