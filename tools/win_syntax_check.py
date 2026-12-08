@@ -18,9 +18,9 @@ against that); --hip: the AMD build's host side, every file as HIP with the shim
 (engines/qfn: cmake/hip_backend.cmake's three -includes; the top project: include/maya/hip_compat/cuda_runtime.h,
 tools/hip_syntax_check.py's defines - MAYA_NATIVE_EXPERTS among them - and its third_party/ggml include).  Files: the
 sources of --targets (ninja -t inputs; the default is the database's project's engine targets - saguaro-qfn + its kq
-libraries for engines/qfn's build, the top project's maya / maya-ds4 / maya-mm3 / maya-hy4 / saguaro-ling; a database
-with neither falls back to its whole content), --all (the whole database, tests too), or the FILEs named (a FILE that
-is a directory: every database source under it).  Exit 1 and the errors when a file fails.
+libraries for engines/qfn's build, the top project's maya / maya-ds4 / maya-mm3 / maya-hy4 / saguaro-ling /
+saguaro-ik2; a database with neither falls back to its whole content), --all (the whole database, tests too), or the
+FILEs named (a FILE that is a directory: every database source under it).  Exit 1 and the errors when a file fails.
 
 xwin: its release binary, `xwin --accept-license --arch x86_64 --sdk-version 10.0.22621 splat --output <dir>` (the
 default SDK 10.0.26100 has no x86_64 headers in xwin 0.6.5).  clang: any clang 18+, e.g. ROCm's llvm/bin/clang.
@@ -42,9 +42,9 @@ QFN = REPO / "engines" / "qfn"
 COMPAT = REPO / "include" / "maya" / "hip_compat"
 QFN_TARGETS = ("saguaro-qfn", "strata_kq", "strata_kq_tab")
 # the top project's engine targets (CMakeLists.txt: maya's program is named saguaro-glm, the target keeps its old
-# one - ninja -t inputs takes both a target's name and its output).  saguaro-ik2 is not among them: the NVIDIA Windows
-# path does not build it (CMakeLists.txt's NOT WIN32), so there is no Windows side to check - --targets names it anyway
-TOP_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "saguaro-ling")
+# one - ninja -t inputs takes both a target's name and its output).  saguaro-ik2 is among them since win2-ik2: its
+# build no longer refuses Windows (the NOT WIN32 gate is gone), so there is a Windows side to check
+TOP_TARGETS = ("maya", "maya-ds4", "maya-mm3", "maya-hy4", "saguaro-ling", "saguaro-ik2")
 QFN_MARK = "/engines/qfn/"   # (a database whose sources sit under engines/qfn is that project's configure)
 # engines/qfn's HIP prompt-MMQ library (its CMakeLists.txt, SAGUARO_PREFILL_MMQ on HIP: ggml's HIP vendor header, no shims;
 # moe_fused*/moe_f16_kq* also see the compat dir) and the files only its CUDA targets compile
