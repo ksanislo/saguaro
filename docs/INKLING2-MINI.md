@@ -15,7 +15,7 @@ Back to [the models](MODELS.md) and the [README](../README.md). How the engine w
 
 | | |
 | --- | --- |
-| **GPU** | One or two NVIDIA cards of 8 GB or more, Pascal (Tesla P40 / GTX 10, compute capability 6.x: the scalar kernels, drafting on its exact verify window) and newer, V100 / Tesla T4 / RTX 20 and newer on the tensor-core kernels; or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Linux; a Mac with 32 GB or more runs it on its own Metal engine ([METAL.md](METAL.md#inkling)). No Windows engine here. |
+| **GPU** | One or two NVIDIA cards of 8 GB or more, Pascal (Tesla P40 / GTX 10, compute capability 6.x: the scalar kernels, drafting on its exact verify window) and newer, V100 / Tesla T4 / RTX 20 and newer on the tensor-core kernels; or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (checked on an RX 9070 XT). Linux (Windows: written for it, not yet built or run on a Windows PC); a Mac with 32 GB or more runs it on its own Metal engine ([METAL.md](METAL.md#inkling)). |
 | **RAM** | The experts the card does not hold, pinned, beside the system: about 6 GiB with one 16 GB card, about 13 GiB with an 8 GB one; RAM and VRAM together about 24 GB (no SSD tier: the setup refuses less). |
 | **Disk** | 18.3 GB: the GGUF (17.6 GB) and the vision tower (0.6 GB); 0.4 GB more for the drafter (its GGUF, from Maya's repo) where drafting runs (one NVIDIA card from V100 / Tesla T4 on, the offload path too where the experts' tier leaves it room; an AMD GPU holding every expert). An NVMe SSD loads it in about ten seconds. |
 
@@ -133,7 +133,7 @@ reading) - what the setup quotes for these layouts.
 
 ## Tuning on your hardware
 
-`saguaro-ik2` runs on NVIDIA cards from Volta on (compute capability 7.0: V100, Tesla T4, RTX 20 and newer), Linux;
+`saguaro-ik2` runs on NVIDIA cards from Volta on (compute capability 7.0: V100, Tesla T4, RTX 20 and newer), Linux (Windows: written for it, not yet built or run on a Windows PC);
 Pascal (Tesla P40 / P100, GTX 10: compute capability 6.x) takes FP32 kernels of its own - no tensor cores
 (`src/ik2/ik2_pascal.cu`; the prompt's dense projections go cuBLAS Sgemm on F32 upcasts of the FP16 tiles from 512
 tokens up - `SAGUARO_IK2_PASCAL_PROMPT=0` keeps cuBLAS FP16 - and its experts and router go cuBLAS FP16; checked on

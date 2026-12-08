@@ -1463,13 +1463,14 @@ int main() {
       message(STATUS "Saguaro: saguaro-ik2 not built - it needs sm_60 or newer, arch ${_maya_archs}")
     endif()
   endif()
-  # (AMD: HIP on Linux through include/maya/hip_compat as the other engines - RDNA's prompt attention and experts on
-  #  its matrix cores, the prompt's GEMMs on hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
+  # (AMD: HIP through include/maya/hip_compat as the other engines - Linux and Windows (Windows: written for it, not
+  #  yet built or run on a Windows PC); RDNA's prompt attention and experts on its matrix cores, the prompt's GEMMs on
+  #  hipBLASLt; no offload path there: ik2_off_test is NVIDIA's)
   set(_ik2_hip OFF)
-  if(MAYA_ENABLE_HIP AND NOT WIN32)
+  if(MAYA_ENABLE_HIP)
     set(_ik2_hip ON)
   endif()
-  if((MAYA_ENABLE_CUDA AND NOT WIN32 AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
+  if((MAYA_ENABLE_CUDA AND (_ik2_archs OR NOT _ik2_filter)) OR _ik2_hip)
     # (ik2_off.cu: the offload token path's GPU fetch - a tier of the experts in VRAM, the rest copied in by the GPU)
     add_library(ik2_kernels STATIC src/ik2/ik2_kernels.cu src/ik2/ik2_off.cu)
     target_include_directories(ik2_kernels PUBLIC ${_maya_gpu_include_directories} include src/ik2 src/strata_fmt third_party/ggml)
@@ -1481,7 +1482,11 @@ int main() {
     # (the offload path's exact CPU lane, ik2_lane.cpp, on saguaro-hy4's lane threads and src/hy4/ds4's CPU rows, as
     #  saguaro-hy4 builds them; built without contraction)
     set(_ik2_lane_sources src/ik2/ik2_lane.cpp src/hy4/hy4_lane.cpp src/hy4/ds4/ds4_iq_cpu.cpp src/hy4/ds4/ds4_gguf_cpu.cpp)
-    set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    if(MSVC)   # (no contraction either way: the CPU lane's rows must match the GPU's bit for bit, as saguaro-ling's)
+      set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "/fp:strict")
+    else()
+      set_source_files_properties(src/ik2/ik2_lane.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+    endif()
     add_executable(saguaro-ik2 src/ik2/ik2_main.cu src/ik2/ik2_draft.cu src/ik2/ik2_cpu.cpp ${_ik2_lane_sources})
     target_include_directories(saguaro-ik2 PRIVATE include src/hy4 src/hy4/ds4 src/ds4 src/mm3 third_party/ggml)
     target_link_libraries(saguaro-ik2 PRIVATE ik2_kernels maya_kernels_cpu ${_maya_gpu_blas_target}

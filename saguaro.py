@@ -5,7 +5,7 @@ engine saguaro-qfn: one AMD RDNA 3 / 4 GPU, or one NVIDIA card up to four equal 
 not yet built or run on a Windows PC); pictures too.
 Hy4-Flash (--model hy4-flash-maya-s; four cards): NVIDIA and AMD (HIP) on Linux (Windows: written for it, not yet
 built or run on a Windows PC).  Inkling 2 Mini (--model inkling-2-mini; one or two
-16 GB cards): Linux, NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
+16 GB cards): Linux (Windows: written for it, not yet built or run on a Windows PC), NVIDIA from V100 / Tesla T4 on, or one AMD RDNA 3 / 4 GPU of 12 GB or more (the experts the card
 does not hold in RAM: the offload path).  Each on its own engine (build/saguaro-hy4, build/saguaro-ik2) -
 docs/HY4-FLASH.md, docs/INKLING2-MINI.md.
 GLM-5.3-Flash: CUDA on Linux and Windows; HIP: gfx1100/gfx1201/gfx1151 (gfx1030: run on a Radeon PRO V620, on no other
@@ -833,7 +833,7 @@ HY4_MODEL_NAME = "hy4-flash"
 # RAM: the offload path), or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more (the same: ik2_fit.py)
 IK2 = Q.MODEL["ik2"]                               # "Inkling-2-Mini"
 IK2_SHOWN = Q.SHOWN["ik2"]
-IK2_EXE = BUILD / "saguaro-ik2"
+IK2_EXE = BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")   # (.exe on Windows, as EXE / DS4_EXE / MM3_EXE / qfn_exe(): the build lands build/saguaro-ik2.exe there)
 IK2_TARGET = "saguaro-ik2"
 IK2_MANIFEST = ROOT / "tools" / "ik2" / "download.json"
 IK2_TEMPLATE = ROOT / "tools" / "ik2" / "chat_template.jinja"
@@ -1411,8 +1411,8 @@ def select_build_backend(backend: str) -> None:
     EXE = BUILD / ("maya-metal" if backend == "metal" else "saguaro-glm.exe" if WIN else "saguaro-glm")
     DS4_EXE = BUILD / ("saguaro-ds4.exe" if WIN else "saguaro-ds4")
     MM3_EXE = BUILD / ("saguaro-mm3.exe" if WIN else "saguaro-mm3")
-    HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows: saguaro-hy4 is built and offered there - 1.3.5; IK2 is refused on Windows, Ling is another family's)
-    IK2_EXE = BUILD / "saguaro-ik2"
+    HY4_EXE = BUILD / ("saguaro-hy4.exe" if WIN else "saguaro-hy4")   # (.exe on Windows: saguaro-hy4 is built and offered there - 1.3.5; Ling is another family's)
+    IK2_EXE = BUILD / ("saguaro-ik2.exe" if WIN else "saguaro-ik2")   # (.exe on Windows since win2-ik2: the build lands build/saguaro-ik2.exe there, as every other engine path does)
     LING_EXE = BUILD / "saguaro-ling"
     STAMP = BUILD / "MAYA-BUILD.json"
 
@@ -2266,7 +2266,7 @@ def ik2_gpus_asked(a) -> int:
 def choose_ik2_gpus(a, usable: list) -> list:
     """Inkling 2 Mini's cards: one where the largest holds every expert, else two where the PC has them (the split:
     the larger first), else one with the offload path - asked when both are possible (ik2_fit.layout)."""
-    why = IK2F.unsupported("cuda", WIN, 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
+    why = IK2F.unsupported("cuda", 0, usable or [{"arch": 0, "vram_gb": 0}], mem_gb()[0])
     if why:
         fail(why, f"a card with 8 GB or more of VRAM runs it; {ME} --check lists this PC's")
     best = IK2F.layout(usable)
@@ -2340,10 +2340,10 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
     if family == "qwen4" and family_unavailable("qwen4", a.backend):   # (said before anything is built)
         fail(family_unavailable("qwen4", a.backend), "it runs on a Linux PC with NVIDIA or AMD GPUs", end=NOT_HERE)
     if family in ("hy4", "ik2"):   # (said before anything is built or downloaded)
-        why = IK2F.unsupported(a.backend, WIN, ik2_gpus_asked(a), []) if family == "ik2" else \
+        why = IK2F.unsupported(a.backend, ik2_gpus_asked(a), []) if family == "ik2" else \
             family_unavailable(family, a.backend)
         if why:
-            fail(why, ("it runs on a Linux PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
+            fail(why, ("it runs on a PC with NVIDIA GPUs (V100 / Tesla T4 and newer, 8 GB or more) or one AMD "
                        "RDNA 3 / 4 GPU of 12 GB or more" if family == "ik2" else
                        # (review finding 2: on Windows this refusal is where the engine is not there at all, and
                        #  plain "--backend hip" there only meets the same Linux-only refusal - so Linux is said)
@@ -2398,7 +2398,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
              ("install the NVIDIA driver (https://www.nvidia.com/drivers)" if WIN else
               "install the NVIDIA driver (Ubuntu: sudo ubuntu-drivers install)") + f", restart, and run {ME} again")
     if family == "ik2":                                # (no card new or large enough, or too little RAM: one line first)
-        why = IK2F.unsupported("cuda", WIN, 0, found, mem_gb()[0])
+        why = IK2F.unsupported("cuda", 0, found, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                        # (v1.2.1-B: cards under the measured 16 GB run,
@@ -2429,7 +2429,7 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
         say(f"    {gpu_label(g)} - " + line)
     chosen = choose_gpus(a, found, min_cc, family)
     if family == "ik2":                                # (the cards picked: 8 GB or more each)
-        why = IK2F.unsupported("cuda", WIN, len(chosen), chosen, mem_gb()[0])
+        why = IK2F.unsupported("cuda", len(chosen), chosen, mem_gb()[0])
         if why:
             fail(why)
     if family == "qfn":                                # (the cards picked: above the true minimum - --gpus can
@@ -12244,8 +12244,8 @@ def family_fit(cards: list, ram_gb: float, backend: str = "cuda") -> str | None:
 
 def windows_being_tested(shown: str, engine: str) -> None:
     """Windows: an engine written for Windows (CUDA, the AMD HIP SDK) but not yet built or run on a Windows PC -
-    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5 - one warning at its setup until a Windows
-    PC has built and run it (docs/WINDOWS.md)."""
+    saguaro-qfn (Qwen3.8-Flash-Next, Qwen4) and saguaro-hy4 since 1.3.5, saguaro-ik2 since 1.3.6 - one warning at its
+    setup until a Windows PC has built and run it (docs/WINDOWS.md)."""
     if WIN:
         warn(f"{shown} on Windows: its engine, {engine}, is written for Windows, not yet built or run on a Windows "
              "PC - the sources are syntax-checked for Windows from Linux, but no Windows build or Windows run has "
@@ -12258,8 +12258,6 @@ def family_unavailable(family: str, backend: str | None) -> str | None:
     setup stops on it before anything is built or downloaded."""
     if family in NO_ENGINE.get(backend or "cuda", {}):
         return NO_ENGINE[backend or "cuda"][family]    # (missing backend = CUDA: T7's None fix, as the line above)
-    if WIN and family == "ik2":   # (saguaro-ik2 is not built on Windows: CMakeLists.txt's ik2 block - 1.3.6)
-        return f"{IK2_SHOWN} runs on Linux only for now (not on Windows yet)"
     return None
 
 
@@ -12281,7 +12279,8 @@ def ik2_about() -> str:
     gb = f"{sum(v[0] for v in files.values()) / 1e9:.0f} GB" if files else "about 18 GB"
     # (TODO: the T4 speeds are the previous engine's - our v1.1.72 port - until the v1.1.74-based one is measured)
     return (f"thinkingmachines' Inkling-2-Mini (26B, a looped MoE: 8 of 128 experts a token) on its own engine, in "
-            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux, NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
+            f"unsloth's UD-Q4_K_XL GGUF ({gb}); Linux (Windows: written for it, not yet built or run on a Windows PC), "
+            "NVIDIA V100 / Tesla T4 / RTX 20 and newer with 8 GB or more "
             "(Pascal - a Tesla P40, GTX 10 - second-class; the experts a card does not hold stay in RAM), or an AMD RDNA 3 / 4 GPU with 12 GB or more. The "
             "model for one or two 16 GB cards where Qwen3.8-Flash-Next does not run: one Tesla T4 writes about "
             "40 tok/s (a 32K context, part of the experts "
@@ -13187,7 +13186,7 @@ def ik2_amd_room(g: dict) -> float:
 
 
 def set_up_ik2(a, prev: dict) -> Path | None:
-    """Inkling 2 Mini's steps 1-8: the PC (Linux; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
+    """Inkling 2 Mini's steps 1-8: the PC (Linux, Windows written for but not yet built or run there; NVIDIA from V100 / Tesla T4 on with 8 GB or more, one card or two;
     or one AMD RDNA 3 / 3.5 / 4 GPU of 12 GB or more - the offload path where the file does not fit), the layout for them and the context, the
     engine (build/saguaro-ik2), the file (pinned, resumable, sha256-checked - or a GGUF of your own in --model-dir),
     the drafter where drafting runs, the tokenizer with the model's own template, the pictures, the config."""
@@ -13196,6 +13195,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     prev_args = prev.get("args") or []
     prev_ctx = int(prev_args[prev_args.index("--max-context") + 1]) if "--max-context" in prev_args[:-1] else None
     pc = check_pc(a, "ik2")                            # 1
+    windows_being_tested(IK2_SHOWN, IK2_TARGET)
     if pc.get("backend") == "metal":
         return set_up_ik2_metal(a, prev, pc)
     intel = pc.get("backend") == "intel"               # (a discrete Arc card: check_intel_pc's)
@@ -13208,7 +13208,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
     if amd:   # (every expert in the GPU's memory where the file fits, else the offload path)
         g = pc["gpus"][0]
         room = ik2_amd_room(g)
-        why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
+        why = IK2F.unsupported("hip", len(pc["gpus"]), [dict(g, vram_gb=room)], mem_gb()[0], experts_gib=ex)
         if why:
             fail(why, "a smaller quant of your own: --model-dir FOLDER with its GGUF" if local is None else
                  "a GPU with more memory")
@@ -13217,7 +13217,7 @@ def set_up_ik2(a, prev: dict) -> Path | None:
         gpus = [dict(g, arch=75) for g in pc["gpus"]] if intel else pc["gpus"]   # (Arc card: the fit plans by its
         lay = IK2F.layout(gpus, len(gpus), experts_gib=ex)                       #  VRAM, as on a Turing-class card)
         if lay is None or len(lay["gpus"]) != len(pc["gpus"]):
-            fail(IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
+            fail(IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0], ex) or
                  f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used (one card is "
                  "faster there)", "pick the cards with --gpu N or --gpus A,B")
     step(2, "your choices")                            # 2
@@ -14605,13 +14605,13 @@ def main() -> int:
         if fam == "ik2":                               # (what the setup would write for these cards)
             if pc.get("backend") == "hip":
                 g = dict(pc["gpus"][0], vram_gb=ik2_amd_room(pc["gpus"][0]))
-                why = IK2F.unsupported("hip", WIN, len(pc["gpus"]), [g], mem_gb()[0])
+                why = IK2F.unsupported("hip", len(pc["gpus"]), [g], mem_gb()[0])
                 lay = None if why else IK2F.amd_layout(g)
             elif pc.get("backend") == "intel":
                 lay = IK2F.layout([dict(g, arch=75) for g in pc["gpus"]], len(pc["gpus"]))   # (Arc card: the fit
                 why = None                            #  plans by its VRAM, as on a Turing-class card)
             else:
-                why = IK2F.unsupported("cuda", WIN, len(pc["gpus"]), pc["gpus"], mem_gb()[0])
+                why = IK2F.unsupported("cuda", len(pc["gpus"]), pc["gpus"], mem_gb()[0])
                 lay = IK2F.layout(pc["gpus"], len(pc["gpus"]))
             if why or lay is None or len(lay["gpus"]) != len(pc["gpus"]):
                 fail(why or f"{IK2_SHOWN}: the first card chosen holds every expert alone - the second is not used",

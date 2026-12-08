@@ -183,11 +183,11 @@ def fit_notes(cards: list, ram_gb: float) -> dict:
     small = all(float(g.get("vram_gb") or 0) < 24 for g in cards)
     ik2 = out[("ik2", None)]
     if amd:
-        why = IK2F.unsupported("hip", sys.platform == "win32", 0, cards, ram_gb)
+        why = IK2F.unsupported("hip", 0, cards, ram_gb)
         lay = None if why else IK2F.amd_layout(cards[0])
     else:
         lay = IK2F.layout(cards)
-        why = IK2F.unsupported("cuda", sys.platform == "win32", 0, cards, ram_gb)
+        why = IK2F.unsupported("cuda", 0, cards, ram_gb)
     if lay is None or why:
         ik2["fit"] = "This PC: " + (why or "no card runs it")
     else:

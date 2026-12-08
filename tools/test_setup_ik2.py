@@ -64,7 +64,26 @@ class Names(unittest.TestCase):
         self.assertEqual((maya.IK2, maya.IK2_SHOWN, maya.IK2_MODEL_NAME),
                          ("Inkling-2-Mini", "Inkling 2 Mini", "inkling-2-mini"))
         self.assertIn("ik2", maya.FAMILIES)
-        self.assertEqual(maya.IK2_EXE.name, "saguaro-ik2")
+        self.assertEqual(maya.IK2_EXE.name, "saguaro-ik2.exe" if maya.WIN else "saguaro-ik2")
+
+    def test_the_engine_path_derives_exe_on_windows(self):
+        """saguaro-ik2 builds as build/saguaro-ik2.exe on Windows (MSVC and the HIP SDK's clang-cl both append it, as
+        windows.yml's saguaro-hy4.exe does for the sibling), and set_up_ik2's "the engine was not built" gate checks
+        IK2_EXE.exists() - so IK2_EXE, like EXE / DS4_EXE / MM3_EXE / qfn_exe(), has to carry the .exe there, or the
+        offered Windows setup stops on an engine it has just compiled, writes a config naming a file that does not
+        exist and misses build_step's already-compiled shortcut."""
+        saved = {n: getattr(maya, n) for n in ("BUILD", "EXE", "STAMP", "DS4_EXE", "MM3_EXE", "HY4_EXE",
+                                               "IK2_EXE", "LING_EXE")}
+
+        def restore():
+            for n, v in saved.items():
+                setattr(maya, n, v)
+        self.addCleanup(restore)              # (select_build_backend writes module globals: nothing leaks onward)
+        with tempfile.TemporaryDirectory() as root:
+            for win, name in ((True, "saguaro-ik2.exe"), (False, "saguaro-ik2")):
+                with patch.object(maya, "ROOT", Path(root)), patch.object(maya, "WIN", win):
+                    maya.select_build_backend("cuda")
+                    self.assertEqual(maya.IK2_EXE, Path(root) / "build" / name)
 
     def test_model_option(self):
         a = args(model="inkling-2-mini")
@@ -287,15 +306,15 @@ class Fit(unittest.TestCase):
         """AMD as NVIDIA (checked on an RX 9070 XT): every expert in VRAM where the file fits, else the offload path -
         UD-Q4_K_XL on 16 GB offloads, our one-T4 quant (11.45 GiB) stays resident with 1 GiB kept beside it; RDNA 3 / 4
         with 12 GB or more (upstream v1.1.75), Linux, one GPU; under it the RAM must hold the experts the card does not."""
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1100", 24)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1201", 15.9)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1101", 12)]))
-        self.assertIsNone(F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 32.0))
-        self.assertIn("12 GB", F.unsupported("hip", False, 1, [amd("gfx1102", 8)]))
-        self.assertIn("RAM and VRAM together", F.unsupported("hip", False, 1, [amd("gfx1101", 12)], 8.0))
-        self.assertIn("RDNA 3, 3.5 or 4", F.unsupported("hip", False, 0, [amd("gfx1030", 16)]))
-        self.assertIn("one GPU", F.unsupported("hip", False, 2, []))
-        self.assertIn("Linux only", F.unsupported("hip", True, 0, []))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1100", 24)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1201", 15.9)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1101", 12)]))
+        self.assertIsNone(F.unsupported("hip", 1, [amd("gfx1101", 12)], 32.0))
+        self.assertIn("12 GB", F.unsupported("hip", 1, [amd("gfx1102", 8)]))
+        self.assertIn("RAM and VRAM together", F.unsupported("hip", 1, [amd("gfx1101", 12)], 8.0))
+        self.assertIn("RDNA 3, 3.5 or 4", F.unsupported("hip", 0, [amd("gfx1030", 16)]))
+        self.assertIn("one GPU", F.unsupported("hip", 2, []))
+        self.assertIsNone(F.unsupported("hip", 0, []))   # (1.3.6: offered on Windows too - unsupported() branches on no platform)
         ud = F.amd_layout(amd("gfx1201", 15.9))
         self.assertEqual((ud["path"], ud["context"], ud["env"]), ("offload", 32768, {"SAGUARO_IK2_RESERVE_MB": "1024"}))
         q = F.amd_layout(amd("gfx1201", 15.9), 11.45)
@@ -333,19 +352,18 @@ class Fit(unittest.TestCase):
                 self.assertIn(f'"{key}"', src, key)
 
     def test_refusals(self):
-        cases = [("cuda", True, 0, [t4()], "Linux only"),
-                 ("cuda", False, 3, [t4()], "one or two NVIDIA GPUs"),
-                 ("cuda", False, 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
-                 ("cuda", False, 0, [card(6)], "8 GB of VRAM or more"),
-                 ("cuda", False, 2, [card(24), card(6, 1)], "8 GB of VRAM or more on each")]
-        for backend, win, asked, cards, part in cases:
-            why = F.unsupported(backend, win, asked, cards)
-            self.assertIn(part, why or "", (backend, win))
+        cases = [("cuda", 3, [t4()], "one or two NVIDIA GPUs"),
+                 ("cuda", 0, [t4(0, 12, "52", "Tesla M40")], "compute capability 6.0"),
+                 ("cuda", 0, [card(6)], "8 GB of VRAM or more"),
+                 ("cuda", 2, [card(24), card(6, 1)], "8 GB of VRAM or more on each")]
+        for backend, asked, cards, part in cases:
+            why = F.unsupported(backend, asked, cards)
+            self.assertIn(part, why or "", backend)
             self.assertNotIn("\n", why)
         for cards in ([t4()], [card(8)], [t4(0, 32, "70", "Tesla V100")], [t4(0, 24, "61", "Tesla P40")], [card(12), t4(1)], []):
-            self.assertIsNone(F.unsupported("cuda", False, 1, cards))
-        self.assertIn("RAM and VRAM together", F.unsupported("cuda", False, 1, [card(8)], ram_gb=12.0))
-        self.assertIsNone(F.unsupported("cuda", False, 1, [card(8)], ram_gb=15.4))
+            self.assertIsNone(F.unsupported("cuda", 1, cards))
+        self.assertIn("RAM and VRAM together", F.unsupported("cuda", 1, [card(8)], ram_gb=12.0))
+        self.assertIsNone(F.unsupported("cuda", 1, [card(8)], ram_gb=15.4))
         self.assertIsNone(F.layout([card(6)]))
 
 
@@ -417,9 +435,30 @@ class Picker(unittest.TestCase):
                 patch.object(maya, "WIN", False):
             self.assertIn("one or two NVIDIA GPUs", refusal(lambda: maya.check_pc(args(gpus="0,1,2"), "ik2")))
             self.assertIn("on AMD runs on one GPU", refusal(lambda: maya.check_pc(args(backend="hip", gpus="0,1"), "ik2")))
+        # (1.3.6: saguaro-ik2 is offered on Windows now - check_pc runs on to the PC check instead of an early
+        #  "Linux only" refusal; test_setup_amd's test_unavailable covers family_unavailable returning None there)
+
+    def test_windows_offered_not_yet_built(self):
+        # (1.3.6: offered on Windows, with the one-time warning - the shared text, as qfn's and hy4's tests pin;
+        #  family_unavailable returning None there is test_setup_amd's test_unavailable)
         with patch.object(maya, "WIN", True):
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(), "ik2")))
-            self.assertIn("Linux only", refusal(lambda: maya.check_pc(args(backend="hip"), "ik2")))
+            self.assertIsNone(maya.family_unavailable("ik2", "cuda"))
+            self.assertIsNone(maya.family_unavailable("ik2", "hip"))
+            said = []
+            with patch.object(maya, "warn", said.append):
+                maya.windows_being_tested(maya.IK2_SHOWN, maya.IK2_TARGET)
+        self.assertIn("saguaro-ik2, is written for Windows, not yet built or run on a Windows PC", said[0])
+
+    def test_set_up_ik2_says_the_being_tested_warning(self):
+        """set_up_ik2 makes the call right after check_pc, as set_up_qfn and set_up_hy4 do - pinned by stopping the
+        flow there (the metal branch's stub returns at once)."""
+        said = []
+        with patch.object(maya, "check_pc", lambda a, fam: {"backend": "metal"}), \
+                patch.object(maya, "set_up_ik2_metal", lambda *a, **k: None), \
+                patch.object(maya, "windows_being_tested", lambda *x: said.append(x)), \
+                patch.object(maya, "WIN", True):
+            self.assertIsNone(maya.set_up_ik2(args(), {}))
+        self.assertEqual(said, [(maya.IK2_SHOWN, maya.IK2_TARGET)])
 
 
 class Steps(unittest.TestCase):
@@ -1080,9 +1119,9 @@ class Metal(unittest.TestCase):
 
     def test_gate(self):
         with patch.object(F, "METAL_READY", False):
-            self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", False, 0, []))
+            self.assertIn("NVIDIA and AMD GPUs only", F.unsupported("metal", 0, []))
         with patch.object(F, "METAL_READY", True):
-            self.assertIsNone(F.unsupported("metal", False, 0, []))
+            self.assertIsNone(F.unsupported("metal", 0, []))
 
     DRAFTER = {"files": ["dspark-Inkling-2-Mini-Q8_0.gguf"], "sha256": {"dspark-Inkling-2-Mini-Q8_0.gguf": "0" * 64},
                "download_gb": 0.5}
