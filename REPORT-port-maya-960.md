@@ -119,11 +119,10 @@ Run one at a time, in a fresh scratch dir, under nice -n 19 where compiled:
    commands and writes nothing; the error paths fail with their messages (no MODE, unknown MODE, the
    production port 5812, missing BIN/CFG, a missing config file, REPEATS=abc, OUT=. ); and the ab verdict's
    branches exercised end to end against a fake serve.server + engine (scratch/port-maya-960/test/
-   fake_server.py via a PYTHON wrapper: /health, /v1/models, /v1/chat/completions, the serve DONE lines
-   and the tier-diag lines the engine writes):
-   - identical arms: exit 0, "EXACTNESS: bit-identical", the per-arm decode tok/s from the DONE parser
-     (125.00 = produced/(decode_ms/1000) on the synthetic lines), the arms' differing tier-diag lines, no
-     WARN;
+   fake_server.py via a PYTHON wrapper: /health, /v1/models, /v1/chat/completions, the log lines the fake
+   wrote - see the correction below):
+   - identical arms: exit 0, "EXACTNESS: bit-identical", the per-arm decode tok/s (125.00 on the synthetic
+     lines), the arms' differing tier-diag lines, no WARN;
    - differing arms: exit 0, "DIFFERS - first difference at character 38/37 of 45/44" + snippets + the
      CPU-lane caveat + the no-GLM-KL-tool note (a cross-arm difference is the measurement, not a failure);
    - an arm's own reps disagreeing: exit 2, the four files named, "FAIL determinism";
@@ -136,6 +135,28 @@ Run one at a time, in a fresh scratch dir, under nice -n 19 where compiled:
    Two script bugs found and fixed during this testing: the determinism check first compared the OFF arm
    against the ON arm's hash (conflating determinism with exactness - now per-arm), and run_arm's progress
    echo polluted the captured stdout (now stderr).
+
+   CORRECTION (REVIEW-RESULT.md findings 1-3, fixed on this branch at 674e59d06): the item above
+   overstated what the off-card test proved about the SPEED parser.  The fake replaced serve.server AND
+   the engine in one process and appended the engine's serve DONE lines to the test config's log itself -
+   a wire the real engine does not have: the real engine prints its request lines (PP/T/DONE) to stdout
+   (generate.cpp:2843 single-conversation, :3424 multi) and serve.server runs it with stdout=PIPE
+   (consumed in-process) and stderr=log (serve/server.py:1771-1772), so the engine log only ever holds
+   the engine's stderr lines.  The review proved this empirically against the real serve/server.py wiring
+   (scratch/review-port-maya-960/test_done_location.py + fake_glm_engine.py: after a full StrataEngine
+   request the log holds the "glm stat:"/"glm tier diag" stderr lines and no DONE).  The test therefore
+   verified the verdict branches but not the wire, and could not catch the parser reading DONE lines out
+   of the log - on a real card every arm would have printed "decode tok/s: q1 ?  q2 ?" and the verdict's
+   SPEED row, the plan's 12-07 rule's grading input, would have pointed at numbers never produced.
+   Fixed: the parser now reads the engine's real per-request stderr lines - "glm stat: decode X ms/tok
+   (Y tok/s)" (single conversation, the default, generate.cpp:2854) or "glm multi: request N done (...):
+   ... (Z tok/s)" (SAGUARO_GLM_SEQS>1, generate.cpp:3447), one per request in arrival order, the same
+   warm-up skip - and the rid-first DONE regex (which only ever matched the multi shape) is gone.
+   fake_server.py now writes the real stderr wire to the log (no DONE anywhere), and the off-card ab was
+   re-run end to end on the fixed script: identical arms REPEATS=2 exit 0 with "decode tok/s: q1 125.00
+   q2 125.00" on every arm/rep and every engine log holding three stat + three tier-diag lines and no
+   DONE; differing arms exit 0 with DIFFERS at character 38/37.  The harness fix stays untracked under
+   scratch/ (the house pattern: the scratch evidence is untracked, run.sh alone committed).
 
 Not run: no engine build (no toolkit), no ctest (the PR ships no test target and the tree has no
 host-only test for this tier logic - the only host test beside glm_fast_state.hpp is glm_slot_writer_test,
@@ -152,9 +173,10 @@ The card script is scratch/port-maya-960/run.sh (committed; mode 644). Per class
   IQ3_S) and the survey's fit for #960 names 4x T4. `MODE=ab BIN=<this branch's saguaro-glm>
   CFG=<the card's spilled GLM config>` - the config must actually spill (a pack larger than VRAM + the
   RAM tier; the script's tier-diag lines show whether the switches fired - identical lines = not
-  spilling, WARN). Prints per the rule: EXACTNESS (bit-identical, or the differing positions - grade the
-  CPU-lane caveat), SPEED on vs off (the DONE lines' tok/s; upstream 16.1 -> 18.7 -> 19.2 with
-  RAM_EVICT=lru, the triple 9.7 -> 11.7), and the tier evidence (drops -> demotions). `ENVS="SAGUARO_GLM_RAM_EVICT=lru"`
+   spilling, WARN). Prints per the rule: EXACTNESS (bit-identical, or the differing positions - grade the
+   CPU-lane caveat), SPEED on vs off (the engine log's per-request stat lines' tok/s - the engine's
+   stderr, the DONE lines go to its stdout; upstream 16.1 -> 18.7 -> 19.2 with
+   RAM_EVICT=lru, the triple 9.7 -> 11.7), and the tier evidence (drops -> demotions). `ENVS="SAGUARO_GLM_RAM_EVICT=lru"`
   reproduces upstream's measured triple. build: `MODE=build BUILD_KIND=cuda BUILD_ARCH=75` (a NEW dir
   under nice -n 19; the real sm_75 compile is owed - no toolkit here).
 - **RX 9070 XT gfx1201 - build only**: GLM is not served there (SPEEDS.md's GLM column empty), so no
