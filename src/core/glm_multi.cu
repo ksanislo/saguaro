@@ -533,7 +533,11 @@ bool Glm5Model::pool_give(size_t bytes, std::string& err) {
             }
         }
         if (best < 0) {
-            err = "glm elastic: CUDA" + std::to_string(dev_) + " no expert slots left to give a context";
+            // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the refusal says what it held -
+            // the bytes asked, the bytes the pool gave, and the floor it kept (a route's experts and the spares)
+            err = "glm elastic: CUDA" + std::to_string(dev_) + " no expert slots left to give a context (" +
+                  std::to_string(bytes >> 20) + " MiB asked, " + std::to_string(got >> 20) + " MiB given, floor: " +
+                  std::to_string(floor_slots) + " slots a layer: a route's experts and the spares)";
             return false;
         }
         const int lo = elp_->L[(size_t) best].live - bj, hi = elp_->L[(size_t) best].live;
