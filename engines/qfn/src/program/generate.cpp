@@ -4966,7 +4966,10 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
                         return 1;
                     }
-                } else {
+                } else if (o.ple_io != "auto") {
+                    // (review N3: under --ple-io auto this WARNING's "kept direct" / "not chosen for you" is
+                    //  provisional - the resolution at the expert tier's budget cap may well pick ram - so it
+                    //  stays silent and the resolution's one line says the choice and why)
                     std::fprintf(stderr, "saguaro generate: WARNING: --ple-io direct measures slow here (%.0f rows/s, about %.0f "
                                          "MB/s of random 4 KiB reads): a prompt can spend minutes reading layer 1 and trip the "
                                          "stall watchdog (#1425, #1629). --ple-io mmap was 40-100x faster on some DRAM-less NVMe drives but 7x slower on a SATA SSD (#2040), so it is not chosen for you; "
@@ -4976,7 +4979,9 @@ int main(int argc, char** argv) {
             }
         }
 #if !defined(_WIN32)
-        if (pio.mode == strata::kernels::PleIo::Direct) {
+        // (review N3: same as the slow-probe WARNING above - under --ple-io auto the provisional direct may not
+        //  be the mode that runs, so the resolution's one line speaks)
+        if (pio.mode == strata::kernels::PleIo::Direct && o.ple_io != "auto") {
             // #605: --ple-io direct's random reads (up to --ple-inflight at once) are for SSDs; a rotational disk
             // can take longer than the stall watchdog's 60 s for one prompt chunk's rows.  Recommended, not forced.
             std::string dev;
