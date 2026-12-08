@@ -1221,7 +1221,18 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
         return log ? session_log_read(path, id, image, bytes, error, limits, &st, o_.log_format)
                    : session_file_map(path, id, image, bytes, error, limits, &st);
     };
-    if (read(o_.id)) return true;
+    // ckpt-usage (Ken 12-07): the file's mtime is what the restore log's age_s reports - when the conversation was
+    // last written.  The filesystem time is moved onto the system clock's epoch with a now-against-now difference
+    // (the portable conversion; clock_cast would need <chrono>'s C++20 extra).  Unreadable mtime: saved_at stays 0.
+    auto stamp = [&] {
+        std::error_code ec;
+        const auto mt = fs::last_write_time(path, ec);
+        if (ec) return;
+        const auto delta = std::chrono::duration_cast<std::chrono::milliseconds>(mt - fs::file_time_type::clock::now());
+        image.saved_at = (double) std::chrono::duration_cast<std::chrono::milliseconds>(
+                             delta + std::chrono::system_clock::now().time_since_epoch()).count() / 1000.0;
+    };
+    if (read(o_.id)) { stamp(); return true; }
     if (st.error == SessionError::memory) {   // the RAM admission refused it: the file is fine, try again later
         if (transient) *transient = true;
         return false;
@@ -1245,6 +1256,7 @@ bool SessionDir::read_file(const std::string& path, SavedConversation& image, st
         si.live.rope_level = 1;
         for (auto& c : si.checkpoints) c.rope_level = 1;
     }
+    stamp();
     return true;
 }
 
