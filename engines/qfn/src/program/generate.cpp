@@ -14578,9 +14578,16 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        // SAGUARO_SPEC_CAL=1 (bench arm): the acceptance prior is the calibrated bin table basalt measured (a6052564);
+        // SAGUARO_SPEC_DRAFT_RULE=1: the chain's chance is basalt's DraftRule controller's survival blend (a NInfer
+        // port, Apache-2.0).  Both off: the policy as it always was
+        const bool spec_cal = [] { const char* v = std::getenv("SAGUARO_SPEC_CAL"); return v != nullptr && v[0] == '1'; }();
+        const bool spec_rule = [] { const char* v = std::getenv("SAGUARO_SPEC_DRAFT_RULE"); return v != nullptr && v[0] == '1'; }();
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
+        policy.set_cal_prior(spec_cal);
+        policy.set_draft_rule(spec_rule);
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
@@ -27547,6 +27554,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
+        // SAGUARO_SPEC_CAL=1 (bench arm): the acceptance prior is the calibrated bin table basalt measured (a6052564);
+        // SAGUARO_SPEC_DRAFT_RULE=1: the chain's chance is basalt's DraftRule controller's survival blend (a NInfer
+        // port, Apache-2.0).  Both off: the policy as it always was
+        const bool spec_cal = [] { const char* v = std::getenv("SAGUARO_SPEC_CAL"); return v != nullptr && v[0] == '1'; }();
+        const bool spec_rule = [] { const char* v = std::getenv("SAGUARO_SPEC_DRAFT_RULE"); return v != nullptr && v[0] == '1'; }();
         std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
         std::FILE* spec_trace = nullptr;
         if (const char* tf = std::getenv("SAGUARO_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
@@ -27598,6 +27610,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
         }
         policy.set_robust(spec_cost);
+        policy.set_cal_prior(spec_cal);
+        policy.set_draft_rule(spec_rule);
         if (spec_cost && use_mtp)
             mtp.set_chain_rule([&](int idx, float pj) {
                 const bool k = policy.keep_draft(chain_st, idx, pj, S_mtp);
