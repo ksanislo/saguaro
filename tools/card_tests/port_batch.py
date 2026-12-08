@@ -704,6 +704,17 @@ def main(argv=None) -> int:
         st = merges["status"].get(p["task"], "?")
         if st != "MERGED":
             print(f"  merge {st}: {p['task']}")
+    # A conflict-BLOCKED port's changes are NOT in the merged tree: measuring it would read its switch
+    # toggling nothing (a false NEU row) and its no-switch row would cite an A/B against a build that
+    # never carried its code.  Drop them from every group and give them MERGE-BLOCKED rows - merge_all's
+    # docstring's promise ("listed, skipped, its row says MERGE-BLOCKED").
+    merge_blocked = [p for p in graded if merges["status"].get(p["task"], "?").startswith("BLOCKED")]
+    if merge_blocked:
+        blocked_tasks = {p["task"] for p in merge_blocked}
+        switch_ports = [p for p in switch_ports if p["task"] not in blocked_tasks]
+        noswitch = [p for p in noswitch if p["task"] not in blocked_tasks]
+        cmake_ports = [p for p in cmake_ports if p["task"] not in blocked_tasks]
+        other_engine = [p for p in other_engine if p["task"] not in blocked_tasks]
 
     owed = owed_assets(args) if not args.dry_run else []
     if owed:
@@ -718,6 +729,10 @@ def main(argv=None) -> int:
     for p in blocked_v:
         rows.append(render_row(p["task"], host, family, None, "MERGE-BLOCKED", "-", "-", "-", "-",
                                p["runsh"], "review BLOCKED"))
+    for p in merge_blocked:
+        status = merges["status"][p["task"]]
+        rows.append(render_row(p["task"], host, family, None, "MERGE-BLOCKED", "-", "-", "-", "-",
+                               p["runsh"], status.split("BLOCKED: ", 1)[-1] or status))
     for p in other_engine:
         rows.append(render_row(p["task"], host, family, None, "-", "-", "-", "-", "-", p["runsh"],
                                f"other engine ({','.join(sorted(p['families']))})"))

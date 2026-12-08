@@ -26,6 +26,7 @@ from __future__ import annotations
 
 import contextlib
 import io
+import json
 import shutil
 import subprocess
 import sys
@@ -217,6 +218,52 @@ class TestMerge(SyntheticRepo):
         self.assertTrue((dest / "new1.txt").is_file())
         self.assertTrue((dest / "new2.txt").is_file())
         self.assertTrue((dest / "a.txt").is_file())
+
+
+class TestMergeBlockedRows(SyntheticRepo):
+    """M2: a conflict-BLOCKED port's changes are NOT in the merged tree, so it must not be measured on
+    it (its switch would toggle nothing - a false NEU row) and must not cite the shared A/B; main()'s
+    dry-run gives it a MERGE-BLOCKED row instead (merge_all's docstring's promise)."""
+
+    def _main_dry(self, tasks):
+        cfg = self.dir / "cfg.json"
+        cfg.write_text(json.dumps({"exe": "maya-qfn", "port": 5800}), encoding="utf-8")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pb.main(["--repo", str(self.dir), "--base", "main", "--host", "t4",
+                          "--config", str(cfg), "--dry-run", "--out", str(self.dir / "out")]
+                         + ["--only", ",".join(tasks)])
+        return rc, buf.getvalue()
+
+    def test_blocked_port_gets_a_merge_blocked_row_and_is_not_measured(self):
+        # alphabetical merge order: clash1 first (a.txt -> "first"), clash2 conflicts with it (BLOCKED),
+        # clean1 touches another file and merges on top
+        mkport(self.dir, "clean1", {"new1.txt": "n\n"})
+        mkport(self.dir, "clash1", {"a.txt": "first\n"})
+        mkport(self.dir, "clash2", {"a.txt": "second\n"})
+        rc, text = self._main_dry(["clean1", "clash1", "clash2"])
+        self.assertEqual(rc, 0)
+        rows = {r.split("|")[1].strip(): r for r in text.splitlines() if r.startswith("| ")}
+        self.assertEqual(rows["clean1"].split("|")[5].strip(), "-")     # measured-later placeholder
+        self.assertIn("MERGE-BLOCKED", rows["clash2"])                  # the blocked port's row says so
+        self.assertIn("a.txt", rows["clash2"])                          # and names the conflicting file
+        self.assertNotIn("MERGE-BLOCKED", rows["clash1"])               # the one that merged does not
+        self.assertIn("shared A/B", rows["clash1"])                     # ... and keeps the no-switch row
+        self.assertNotIn("shared A/B", rows["clash2"])                  # the blocked one cites no A/B
+
+    def test_no_switch_row_covers_only_the_merged_ports(self):
+        # the shared-A/B note lists exactly the no-switch ports that merged, not the blocked one
+        mkport(self.dir, "solo", {"new2.txt": "s\n"})
+        mkport(self.dir, "clash1", {"a.txt": "first\n"})
+        mkport(self.dir, "clash2", {"a.txt": "second\n"})
+        rc, text = self._main_dry(["solo", "clash1", "clash2"])
+        self.assertEqual(rc, 0)
+        shared = [r for r in text.splitlines() if "shared A/B" in r]
+        self.assertTrue(shared)
+        for r in shared:
+            self.assertNotIn("clash2", r)
+        self.assertIn("solo", shared[0])
+        self.assertIn("clash1", shared[0])
 
 
 class TestHostClassesAndFamilies(unittest.TestCase):
