@@ -33,11 +33,59 @@ constexpr int kProbes = 3;       // a lookup window size is tried this often bef
 // A size not measured for this many rounds is tried again when a confident lookup could use it: its cost was set in
 // one stretch (a prompt's cache refill, say) and, priced high, it would never be measured again (#1252)
 constexpr double kStaleRounds = 300.0;
+// burst-b2 (SAGUARO_BURST_BET): the AIMD bet's shape (docs/design/burst-b.md 3.6).  Increases are slow (a hit is
+// cheap against the burst's payoff, over-reaching costs a whole wide round), decreases are fast (a missed wide round
+// burns kShape[T]x a base round and must not be repeated), and a round may run this far over its priced cost and
+// still count as profitable.
+constexpr int kBetStep = 8;                       // the additive increase
+constexpr double kBetSlack = 0.25;                // round_ms <= priced * (1 + slack)
+constexpr int kBetHold = 4;                       // a decrease holds the width this many rounds
+constexpr int kBetFloor = strata::kernels::kVerifyMaxT;   // where the bet starts and a decrease bottoms out
 
 }  // namespace
 
 DraftPolicy::DraftPolicy(int max_t, double margin)
     : max_t_(std::clamp(max_t, 1, kMaxT)), margin_(margin) {}
+
+void DraftPolicy::set_bet(bool on) {
+    bet_on_ = on;
+    bet_reset();
+}
+
+void DraftPolicy::bet_reset() {
+    t_bet_ = std::min(kBetFloor, max_t_);
+    bet_hold_ = 0;
+}
+
+// The bet's move after one round (observe's streak is already updated).  Only a full-width lookup round -
+// t at the bet's width - moves it: a profitable one (the committed tokens at or above the round's expectation
+// from the match bucket's rate, and the round within its priced cost plus the slack) adds a step toward the
+// cap; a miss halves the width and holds it.  No burst (the streak ended, or SAGUARO_BURST_EDIT is off): the
+// width resets to the floor - ordinary text keeps the small window.
+void DraftPolicy::bet_update(bool lookup, int t, int accepted, int match, double round_ms, double priced) {
+    if (!burst_active()) {
+        bet_reset();
+        return;
+    }
+    if (!lookup || t != t_bet_) return;
+    if (bet_hold_ > 0) {
+        --bet_hold_;
+        return;
+    }
+    double q = lookup_rate(match), e = 1.0, qi = 1.0;
+    for (int i = 1; i < t; ++i) {
+        qi *= q;
+        e += qi;
+    }
+    const bool tok_ok = (double) (accepted + 1) >= e - 1e-9;
+    const bool ms_ok = round_ms <= 0.0 || round_ms <= priced * (1.0 + kBetSlack);
+    if (tok_ok && ms_ok) {
+        if (t_bet_ < max_t_) t_bet_ = std::min(max_t_, t_bet_ + kBetStep);
+    } else {
+        t_bet_ = std::max(std::min(kBetFloor, max_t_), t_bet_ / 2);
+        bet_hold_ = kBetHold;
+    }
+}
 
 int DraftPolicy::bucket(int match) {
     return match < 6 ? 0 : match < 12 ? 1 : match < 24 ? 2 : 3;
@@ -134,17 +182,20 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
     Pick p;
     p.t = std::clamp(t_mtp, 1, max_t_);
     if (lookup_k <= 0) return p;
+    // burst-b2: under the bet, the lookup width works within the bet's ceiling (the MTP's window is its own -
+    // the engine keeps it at kVerifyMaxT, at or below the bet's floor)
+    const int cap = bet_on_ ? std::min(max_t_, t_bet_) : max_t_;
     const double base = mtp_tokens(p.t) / cost_ms(p.t);
     const double q = lookup_rate(match);
     double e = 1.0, qi = 1.0, best = 0.0;
     int best_t = 0;
-    for (int k = 1; k <= std::min(lookup_k, max_t_ - 1); ++k) {
+    for (int k = 1; k <= std::min(lookup_k, cap - 1); ++k) {
         qi *= q;
         e += qi;
         const double r = e / cost_ms(k + 1);
         if (r > best) { best = r; best_t = k + 1; }
     }
-    const int t_full = std::min(lookup_k, max_t_ - 1) + 1;
+    const int t_full = std::min(lookup_k, cap - 1) + 1;
     if (best_t > 0 && best > base * (1.0 + margin_)) {
         p.lookup = true;
         p.t = best_t;
@@ -163,6 +214,7 @@ DraftPolicy::Pick DraftPolicy::choose(int t_mtp, int lookup_k, int match) const 
 
 void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double round_ms) {
     t = std::clamp(t, 1, kMaxT);
+    const double priced = cost_ms(t);   // burst-b2: the round's priced cost, before this round updates it (the bet's slack)
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples
@@ -172,8 +224,12 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
     }
     rounds_ += 1.0;
     // burst-a: the streak trigger - a full lookup window (the policy's cap: 8 rows in the engine's
-    // construction, 16 with SAGUARO_BURST_WIDE on) with no MTP draft in between keeps the streak, anything else ends it
-    if (burst_edit_) burst_streak_ = (lookup && t >= max_t_) ? burst_streak_ + 1 : 0;
+    // construction, the wide cap with SAGUARO_BURST_WIDE on) with no MTP draft in between keeps the streak,
+    // anything else ends it.
+    // burst-b2: under the bet, "full" is the bet's width - the bet only rises on rounds that fill it.
+    const int full_t = bet_on_ ? t_bet_ : max_t_;
+    if (burst_edit_) burst_streak_ = (lookup && t >= full_t) ? burst_streak_ + 1 : 0;
+    if (bet_on_) bet_update(lookup, t, accepted, match, round_ms, priced);
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
@@ -245,7 +301,9 @@ double DraftPolicy::chain_rate(int match) const {
 
 int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
     t_mtp = std::clamp(t_mtp, 1, max_t_);
-    const int kmax = std::min(k_avail, max_t_ - t_mtp);
+    // burst-b2: under the bet, the chained window's total width works within the bet's ceiling
+    const int cap = bet_on_ ? std::min(max_t_, t_bet_) : max_t_;
+    const int kmax = std::min(k_avail, cap - t_mtp);
     if (kmax <= 0) return 0;
     const double e0 = mtp_tokens(t_mtp), base = e0 / cost_ms(t_mtp), c = chain_rate(match);
     p_mtp = std::clamp(p_mtp, 0.0, 1.0);
@@ -271,6 +329,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
     if (burst_edit_) burst_streak_ = 0;   // burst-a: a chained window carries the MTP's drafts - the streak ends
+    if (bet_on_) bet_reset();             // burst-b2: the streak ended with it - the bet resets to its floor
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples

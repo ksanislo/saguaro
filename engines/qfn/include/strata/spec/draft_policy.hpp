@@ -83,7 +83,8 @@ public:
     double draft_rate(double p) const;     // acceptance of an MTP draft that came with probability p
 
     /// BURST-A (SAGUARO_BURST_EDIT): the streak trigger.  Back-to-back FULL lookup windows (t at the policy's
-    /// cap - 8 rows, kVerifyMaxT, in the engine's construction; 16 with SAGUARO_BURST_WIDE on) with no MTP
+    /// cap - kVerifyMaxT in the engine's construction, kVerifyWideMaxT with SAGUARO_BURST_WIDE on, and the bet's
+    /// width under SAGUARO_BURST_BET) with no MTP
     /// draft in between mark a copy
     /// burst: `kBurstStreak` of them in a row make `burst_active()` true, and the engine raises the suffix
     /// drafter's burst-edit re-lock (strata/spec/suffix_drafter.hpp) while it is.  An MTP window, a partial
@@ -95,10 +96,28 @@ public:
     int burst_streak() const { return burst_streak_; }
     bool burst_active() const { return burst_edit_ && burst_streak_ >= kBurstStreak; }
 
+    /// BURST-B2 (SAGUARO_BURST_BET, default 0): the AIMD bet over the lookup window's width during a copy
+    /// burst (docs/design/burst-b.md 3.6, the DankAttn arm's bet shape; the engine arms it with
+    /// SAGUARO_BURST_EDIT's streak - no streak, no bet).  A 64-row window is only worth it while the drafts
+    /// hold, so the width the policy may pick starts at the ordinary cap (kVerifyMaxT) and only a burst
+    /// raises it: a profitable full-width round adds a step toward the cap (additive increase), a full-width
+    /// round that misses its expectation or runs over its priced cost halves the width and holds it for a
+    /// few rounds (multiplicative decrease), and a round that ends the streak resets it.  The bet caps what
+    /// choose()/chain() may pick - the policy's own expectation still makes the final call within the
+    /// ceiling - and the streak's "full" window is the bet's width.  Off, or no burst, the policy runs
+    /// exactly as burst-b1's.  The bet changes no output: verification is exact for any window size
+    /// (docs/design/burst-b.md 5), so it moves speed only.
+    void set_bet(bool on);
+    bool bet() const { return bet_on_; }
+    /// The width choose()/chain() work under now: the bet's width while it is on, the policy's cap otherwise.
+    int bet_width() const { return bet_on_ ? t_bet_ : max_t_; }
+
 private:
     static int bucket(int match);
     double mtp_tokens(int t) const;
     bool stale(int t) const;               // a size not measured for a long stretch of rounds
+    void bet_update(bool lookup, int t, int accepted, int match, double round_ms, double priced);
+    void bet_reset();
 
     int max_t_;
     double margin_;
@@ -115,6 +134,9 @@ private:
     std::array<std::array<double, kMaxT + 1>, kCtxBuckets> last_{};   // the round at which each size was last measured
     bool burst_edit_ = false;           // SAGUARO_BURST_EDIT: the streak trigger counts and reports
     int burst_streak_ = 0;              // back-to-back full lookup windows, no MTP in between
+    bool bet_on_ = false;               // SAGUARO_BURST_BET: the AIMD bet over the lookup window's width
+    int t_bet_ = 0;                     // the bet's current width (set_bet; 0 until armed)
+    int bet_hold_ = 0;                  // a decrease holds the width this many rounds (no increase)
 };
 
 }  // namespace strata::spec

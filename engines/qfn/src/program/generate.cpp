@@ -14623,6 +14623,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         // pass is exact, so the greedy tokens are identical on vs off.
         const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
         if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
+        // burst-b2 (SAGUARO_BURST_BET=1, default off): the AIMD bet over the lookup window's width during a copy
+        // burst (docs/design/burst-b.md 3.6, the DankAttn arm's bet shape).  It pairs with SAGUARO_BURST_EDIT's
+        // streak - no streak, no bet - so it is armed with it.  The bet only chooses which window is verified;
+        // verification is exact for any width, so the greedy tokens are identical on vs off.
+        const bool burst_bet = [] { const char* v = std::getenv("SAGUARO_BURST_BET"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit && burst_bet) policy.set_bet(true);
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -27664,6 +27670,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         // the suffix drafter's re-lock below; solo path, greedy tokens identical on vs off
         const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
         if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
+        // burst-b2 (SAGUARO_BURST_BET=1, default off): as in the serve loop above - the AIMD bet over the lookup
+        // window's width during a burst, armed with SAGUARO_BURST_EDIT's streak; the greedy tokens are identical
+        // on vs off (verification is exact for any width)
+        const bool burst_bet = [] { const char* v = std::getenv("SAGUARO_BURST_BET"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit && burst_bet) policy.set_bet(true);
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // SAGUARO_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
         if (const char* tab = std::getenv("SAGUARO_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
