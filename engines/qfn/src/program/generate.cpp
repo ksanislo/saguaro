@@ -301,7 +301,7 @@ double elastic_idle_fast_seconds() {
     const char* v = std::getenv("SAGUARO_ELASTIC_IDLE_FAST_S");
     if (v == nullptr) return 2.0;
     const double s = std::atof(v);
-    return s > 0.0 ? s : 2.0;
+    return s > 0.0 ? s : 0.0;
 }
 
 // port-strata-mtp-vram (Strata a97fe55c7, mtp_reserve.hpp): SAGUARO_MTP_VRAM_RESERVE=1 - the VRAM reserve of a start
