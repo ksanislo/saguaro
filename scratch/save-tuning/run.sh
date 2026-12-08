@@ -5,7 +5,7 @@
 #           session-dir test modules built and run one at a time (turn_save_test 126, session_dir_test 174,
 #           session_log_test 85, park_release_test 25 checks), the serve's note test (serve.test_park_budget,
 #           18), and the step-1 replay harness on its calibrated stand-in (--selftest, --synth --validate,
-#           --synth --policies - the Pareto table).
+#           then --synth writes synth.log and the Pareto sweep runs over it).
 #   replay  the measured columns on the real logs (the production logs live outside the worktree; this runs
 #           where they are):  ./scratch/save-tuning/run.sh replay /path/to/log [log ...]
 #           runs replay.py --fit --policies over them - the byte model fitted to each log's own turn-save
@@ -51,8 +51,9 @@ run_host() {
     $PY scratch/save-tuning/replay.py --selftest || return 1
     echo "== replay.py --synth --validate"
     $PY scratch/save-tuning/replay.py --synth --validate || return 1
-    echo "== replay.py --synth --policies (the Pareto table on the calibrated stand-in)"
-    $PY scratch/save-tuning/replay.py --synth --policies || return 1
+    echo "== replay.py --synth (the calibrated stand-in), then the Pareto sweep over it"
+    $PY scratch/save-tuning/replay.py --synth || return 1
+    $PY scratch/save-tuning/replay.py scratch/save-tuning/synth.log --policies || return 1
 }
 
 run_replay() {
