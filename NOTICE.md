@@ -17,4 +17,10 @@ Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hug
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
+engines/qfn's draft policy carries two ports from jesdga95/basalt (MIT License, Copyright (c) 2026 Jesús Gulfo -
+https://github.com/jesdga95/basalt): the calibrated draft-acceptance bins (draft_cum.hpp's a6052564, as the optional
+SAGUARO_SPEC_CAL prior) and the cost-aware draft rule's survival estimate and log-odds blend (the DraftRule controller,
+behind SAGUARO_SPEC_DRAFT_RULE), itself a port of NInfer's speculative controller (https://github.com/Neroued/ninfer,
+Neroued and contributors, Apache-2.0).
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
