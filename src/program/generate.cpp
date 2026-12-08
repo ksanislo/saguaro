@@ -2124,11 +2124,12 @@ static int glm_pack_generate(const Options& o) {
             if (!re.empty()) std::fprintf(stderr, "glm kv: the RAM tier's give ended on: %s\n", re.c_str());
         }
         if (got >= bytes || std::this_thread::get_id() != serve_thread) return got;
-        {   // 2. the parked conversations: the LRU RAM slot (never the snapshot's own slot)
+        {   // 2. the parked conversations: the LRU RAM slot (never the snapshot's own slot, never an exit save's)
             for (; got < bytes;) {
                 size_t lru = SIZE_MAX;
                 for (size_t i = 0; i < slots.size(); ++i) {
                     if (!slots[i].data) continue;   // (a disk park: its bytes are on disk, none of RAM's)
+                    if (slots[i].used > slot_exit_clock) continue;   // (A2: an exit save, never an LRU victim)
                     if (snap_in_slot && slots[i].tokens.size() == snap_tokens.size() &&
                         std::equal(slots[i].tokens.begin(), slots[i].tokens.end(), snap_tokens.begin()))
                         continue;   // (the snapshot's own slot: the conversation's state, not a spare copy)
