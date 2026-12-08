@@ -10,6 +10,9 @@ release gate reads off a card run:
   TestReadLabels     - PLAN-gate-read-stall: the detector's read phase markers ("a prompt read", "a prompt read's
                       piece", "a prompt read beside the slots") parse, and the gate names the read that held the
                       batch - not the next wrapped operation to exit after it (the 1.3.5 'turn save capture' mislabel);
+  TestIdleGap        - PLAN-gate-read-stall (a), CORRECTION 12-08 13:10: the workload's pause between one answer's
+                      end and the next request's admission is idle time, not a stall - it produces no detector line
+                      and the gate PASSes the run; a real gap after the pause still fails;
   worst / verdict   - PASS when no gap is over the gate, FAIL naming the worst over-gap and the step that held it;
                       a run with no stalls PASSes; the gate bar is exclusive (a gap exactly at it passes);
   report            - carries every detector line whatever the verdict, so a PASS still says what happened between
@@ -115,6 +118,43 @@ class TestReadLabels(unittest.TestCase):
         ok, why = SG.verdict(stalls, 2000.0)
         self.assertFalse(ok)
         self.assertIn("a prompt read beside the slots", why)
+
+
+class TestIdleGap(unittest.TestCase):
+    """PLAN gate-read-stall (a), CORRECTION 12-08 13:10: the three gaps that failed the 1.3.5 gate were the
+    workload's pause between one answer's end and the next request's admission - idle time the old detector
+    counted as a stall (Paul's 55,871 ms and 113,306 ms, mortar's 10,051 ms, each between one answer's end and
+    the next request's admission, nothing decoded in between).  The detector now counts a gap only while a slot
+    has an answer in progress (it restarts the gap at the admission that ends the pause), so the pause produces
+    no line and the gate PASSes the run - while a real gap after the pause still fails."""
+
+    def test_the_workload_pause_says_nothing_and_passes(self):
+        # the pause-era log: an answer ends, the engine sits idle for the agents' pause, the next request is
+        # admitted - no window ran and no slot answered in between, so the detector says nothing
+        log = (
+            "BDONE 3 966 stop 12345.0\n"
+            "INFO sess_event=parked\n"
+            "BT 2 1234\n"
+            "BDONE 2 966 stop 23456.0\n"
+        )
+        stalls = SG.parse_stall_lines(log)
+        self.assertEqual(stalls, [])
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertTrue(ok)
+        self.assertIn("never stalled", why)
+
+    def test_a_real_gap_after_the_pause_still_fails(self):
+        # the pause ends at the next admission; a gap over the gate after it is the operation's own, and named
+        log = (
+            "BDONE 3 966 stop 12345.0\n"
+            "BT 2 1234\n"
+            "saguaro batch: stall 3176 ms: a prompt read's piece\n"
+        )
+        stalls = SG.parse_stall_lines(log)
+        self.assertEqual([s.ms for s in stalls], [3176.0])
+        ok, why = SG.verdict(stalls, 2000.0)
+        self.assertFalse(ok)
+        self.assertIn("3176", why)
 
 
 class TestVerdict(unittest.TestCase):

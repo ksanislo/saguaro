@@ -5,6 +5,12 @@ The gate (docs/RELEASE-CHECKS.md) runs an agent-like workload on the cards - 8-1
 turns, one ~90K-token prompt read, one engine restart mid-run - and FAILS if any ALL-SLOT GAP exceeds 2 s: a stretch
 where no batch window ran while agents were waiting (every slot decoding nothing), which is what a hard stall is.
 
+A gap counts only while a slot has an answer in progress: the workload's pause between one answer's end and the next
+request's admission is idle time, not a stall, and the detector says nothing about it (PLAN gate-read-stall (a),
+CORRECTION 12-08 13:10 - the 1.3.5 run's three gate gaps, Paul's 55,871 ms and 113,306 ms and mortar's 10,051 ms,
+were exactly this pause, counted against the first operation after the next admission; the detector now restarts its
+gap at that admission).  This module counts the detector's lines, so it counts busy stretches only.
+
 The engine's stall detector (engines/qfn/src/program/generate.cpp, SAGUARO_STALL_WARN_MS) names every such gap as it
 happens, one line per stall::
 

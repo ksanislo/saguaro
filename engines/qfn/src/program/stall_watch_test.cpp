@@ -1,9 +1,10 @@
-// stall_watch.hpp: PLAN-no-hard-stalls step 2 - the batch stall detector's policy (the bar's parsing and the
-// one-line-per-stall decision).  Header-only, CPU.
+// stall_watch.hpp: PLAN-no-hard-stalls step 2 - the batch stall detector's policy (the bar's parsing, the
+// one-line-per-stall decision, and the idle-gap anchor rule of PLAN gate-read-stall (a)).  Header-only, CPU.
 #include "strata/program/stall_watch.hpp"
 
 #include <cstdio>
 
+using strata::program::gap_anchor_after_admit;
 using strata::program::kStallWarnMsDefault;
 using strata::program::stall_due;
 using strata::program::stall_warn_ms;
@@ -47,6 +48,23 @@ int main() {
     CHECK(stall_due(1600.0, true, false, stall_warn_ms("1500")));
     CHECK(!stall_due(1400.0, true, false, stall_warn_ms("1500")));
     CHECK(stall_due(1400.0, true, false, stall_warn_ms("1000")));
+
+    // (a) idle gaps are not stalls (PLAN gate-read-stall, CORRECTION 12-08 13:10): the three gaps that failed the
+    // 1.3.5 gate were the workload's pause between one answer's end and the next request's admission - idle time
+    // the old detector counted against the first wrapped operation to exit after it (its slot already active).
+    // An answer admitted while the engine was idle restarts the gap from the admission; the pause is not counted.
+    CHECK(gap_anchor_after_admit(0.0, 113306.0, true) == 113306.0);   // Paul :681: the 113,306 ms pause ends
+    CHECK(gap_anchor_after_admit(0.0, 55871.0, true) == 55871.0);     // Paul :646: the 55,871 ms pause ends
+    CHECK(gap_anchor_after_admit(0.0, 10051.0, true) == 10051.0);     // mortar :291: the 10,051 ms pause ends
+    CHECK(gap_anchor_after_admit(113000.0, 113306.0, true) == 113306.0);  // a window 306 ms before: the later wins
+    // a slot was answering at the admission (or a group was in flight): the engine was not idle, the gap keeps
+    // the last window's anchor - a real gap beside live slots is still counted in full
+    CHECK(gap_anchor_after_admit(500.0, 600.0, false) == 500.0);
+    CHECK(gap_anchor_after_admit(600.0, 500.0, true) == 600.0);       // (defensive: never before the last window)
+    // and the restarted gap still catches a real stall: the first operation 200 ms after the admission sees a
+    // 200 ms gap, not the pause; a 60 s hold after it is over the bar and due
+    CHECK(!stall_due(200.0, true, false, bar));
+    CHECK(stall_due(60000.0, true, false, bar));
 
     if (fails == 0) { std::printf("stall_watch_test: all passed\n"); return 0; }
     std::printf("stall_watch_test: %d check(s) FAILED\n", fails);

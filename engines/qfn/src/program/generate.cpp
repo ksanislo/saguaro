@@ -524,6 +524,16 @@ struct BatchStallWatch {
     std::function<bool()> decoding;   ///< whether slots were decoding; null until the slots exist (nothing to stall)
     /// A batch window completed: the gap and the one-line latch reset.
     void window_done(Clock::time_point t) { last_window = t; armed = true; said = false; }
+    /// A new answer is admitted (PLAN gate-read-stall (a)): `was_idle` - no slot decoding and nothing in flight
+    /// until it - restarts the gap from the admission: the stretch since the last window was the workload's
+    /// pause, which is not a stall (CORRECTION 12-08 13:10: the gate's 55,871 / 113,306 / 10,051 ms gaps were
+    /// exactly this, counted against the first wrapped operation to exit after the next admission).  The one-line
+    /// latch restarts with it: the pause ended the stall period, so the next one is a new one and gets its line.
+    void answer_admitted(Clock::time_point t, bool was_idle) {
+        if (warn_ms <= 0) return;   // (the detector is off: nothing to keep)
+        last_window = strata::program::gap_anchor_after_admit(last_window, t, was_idle);
+        if (was_idle) said = false;
+    }
     /// A wrapped operation is on its way out: say the line if a stall is due now.
     void check(const char* phase) {
         if (warn_ms <= 0 || !armed) return;   // (off, or no window has run yet: the gap means nothing)
@@ -18525,6 +18535,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 sl.draft_ready = true;
             }
             sl.reading = false;
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             std::fprintf(stderr, "saguaro batch: slot %d takes %lld tokens (copied in %.1f ms, the restore on its "
                                  "own thread)%s\n", b, (long long) j.ids.size(), ms, j.note.c_str());
@@ -20349,6 +20361,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
             sl = BSlot{};
             strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -20536,6 +20550,8 @@ vs.d_skip_usage = gs.d_skip_usage;
             sl = BSlot{};
             sl.checks = std::move(lane_kept);
             strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+            // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+            stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
             sl.active = true;
             sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
             sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;
@@ -21163,6 +21179,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (ConvCheckpoint& c : sl.checks) ckpt_pool.give(std::move(c));
                 sl = BSlot{};
                 strata::kernels::slot_rope_set(b, nullptr);   // text: the identity
+                // PLAN gate-read-stall (a): an answer admitted while the engine was idle restarts the detector's gap (CORRECTION 12-08 13:10).
+                stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
                 sl.active = true;
                 sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
                 sl.look0 = drive.d.cache_hits + drive.d.cache_admitted + drive.d.cache_refused;

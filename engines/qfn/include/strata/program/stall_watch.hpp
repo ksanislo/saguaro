@@ -46,4 +46,19 @@ inline bool stall_due(double gap_ms, bool decoding, bool said, int64_t warn_ms) 
     return gap_ms > static_cast<double>(warn_ms);
 }
 
+/// The gap anchor after a new answer is admitted (PLAN gate-read-stall (a), CORRECTION 12-08 13:10): a hard stall
+/// is a stretch where no batch window ran WHILE a slot had an answer in progress.  A stretch of the gap the engine
+/// spent idle - no slot answering, nothing in flight - is the workload's pause between one answer's end and the
+/// next request's admission, and is not a stall: the CORRECTION's three gate gaps (Paul's 55,871 ms and 113,306 ms,
+/// mortar's 10,051 ms) were exactly this - the pause counted against the first wrapped operation to exit after the
+/// next admission, whose slot was already active.  When the admitted answer is the first since the engine went idle
+/// (`was_idle`), the gap restarts from the admission (`admitted_at`); otherwise (a slot was answering, or a group
+/// was in flight) it keeps the last window's anchor.  Templated on the time point: generate.cpp passes its
+/// Clock::time_point, the unit test passes doubles.
+template <class T>
+inline T gap_anchor_after_admit(T last_window, T admitted_at, bool was_idle) {
+    if (!was_idle) return last_window;
+    return admitted_at > last_window ? admitted_at : last_window;
+}
+
 }  // namespace strata::program
