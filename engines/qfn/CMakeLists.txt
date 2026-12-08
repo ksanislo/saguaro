@@ -2730,3 +2730,25 @@ if(SAGUARO_HIP_GFX906)
   endif()
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
 endif()
+
+# clang-cl (CMake: MSVC + Clang) takes cl's /arch: spelling but, unlike cl, checks intrinsics against the enabled
+# features - /arch:AVX512 leaves VNNI/VBMI off, /arch:AVX2 leaves FMA/F16C off. Give every CPU kernel file the
+# same feature set the GCC/Clang branch names, read from the /arch: level its MSVC options already carry.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  file(GLOB _saguaro_cpu_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/*.cpp")
+  foreach(_f IN LISTS _saguaro_cpu_kernels)
+    get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
+    if(NOT _o)
+      continue()
+    endif()
+    if(_o MATCHES "/arch:AVX512")
+      list(APPEND _o "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
+                     "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mf16c" "/clang:-mfma")
+    elseif(_o MATCHES "/arch:AVX2")
+      list(APPEND _o "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
+    elseif(_o MATCHES "/arch:AVX")
+      list(APPEND _o "/clang:-mavx")
+    endif()
+    set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
+  endforeach()
+endif()
