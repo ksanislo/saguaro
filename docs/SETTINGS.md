@@ -2646,3 +2646,12 @@ line still says "built-in prices" - nothing waits for the network - and from the
 against it), and `SAGUARO_SIM_VRAM_GB=<n>` caps every detected GPU at n GB. They change only what the setup believes;
 to make the engine live by it too, run it in a memory cgroup (`systemd-run --user --scope -p MemoryMax=<n>G`) and
 hold the rest of the VRAM from another process (`tools/card_tests/lowmem_sim.sh`). A line on stderr says when one is on.
+
+## Metal conversation slots
+
+The Metal backend can optionally keep conversation snapshots on disk. Set
+`SAGUARO_METAL_SLOTS` to a positive maximum slot count and `SAGUARO_METAL_SLOT_DIR`
+to a private writable directory to enable it (disabled by default). Snapshot
+files can contain conversation data. `SAGUARO_METAL_SLOT_MIN` sets the minimum
+prompt length (default 1024 tokens); `SAGUARO_METAL_SLOT_GB` sets the total disk
+budget (default 16 GB). DFlash does not support these snapshots.
