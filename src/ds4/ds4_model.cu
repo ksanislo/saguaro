@@ -1703,12 +1703,21 @@ struct Model::Impl {
             }
         }
         if (bad || worst > 1e-5f) ++ixc_bad;
+        // (a bit_cast as storage: MSVC has no __builtin_bit_cast, and this index check's bookkeeping is host code)
+        uint32_t wb;
+        std::memcpy(&wb, &worst, sizeof wb);
         uint32_t cur = ixc_worst.load();
-        while (worst > __builtin_bit_cast(float, cur) && !ixc_worst.compare_exchange_weak(cur, __builtin_bit_cast(uint32_t, worst))) {}
+        float curf;
+        std::memcpy(&curf, &cur, sizeof cur);
+        while (worst > curf && !ixc_worst.compare_exchange_weak(cur, wb)) std::memcpy(&curf, &cur, sizeof cur);
         const long long nc = ++ixc_calls;
-        if (nc % 256 == 0 || bad)
+        if (nc % 256 == 0 || bad) {
+            uint32_t w = ixc_worst.load();
+            float wf;
+            std::memcpy(&wf, &w, sizeof wf);
             std::fprintf(stderr, "index check: %lld calls, %lld off (layer %d, n %d), worst %.2e of a row's largest\n", nc,
-                         ixc_bad.load(), il, n, __builtin_bit_cast(float, ixc_worst.load()));
+                         ixc_bad.load(), il, n, wf);
+        }
     }
 
     uint16_t* embed_pinned = nullptr;
