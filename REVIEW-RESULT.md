@@ -1,155 +1,170 @@
-# REVIEW-RESULT.md - port-poly-draft-head (review of git diff ec20e9978..1b1f50a99)
+# REVIEW-RESULT.md - port-poly-draft-head (cycle 2: the fixes for cycle 1's FIX-FIRST)
 
-Verdict: **FIX-FIRST** - the engine port itself is sound (kernels verified term-for-term against the extracted
-upstream block and against the pinned ggml, the switch is default OFF with the OFF path unchanged bar one
-disclosed loader fix, no locks/threads/stdout/generated-file concerns), but the card script's speed half - the
-plan's required per-class grading deliverable - reads BDONE lines that can never appear in the engine log, so it
-fails deterministically (exit 1, zero measurements) on every class as written. The fix is confined to
-scratch/port-poly-draft-head/ab_head2.py's fact parsing. Same bug class as port-maya-960's cycle-1 FIX-FIRST
-(25c812538: "the SPEED parser read the DONE lines the engine log never holds"), fixed there by parsing the
-engine's real per-request stderr lines.
+MERGE
 
-## H1 (FIX-FIRST) - ab_head2.py's BDONE facts are read from a log that never holds them
+Review of `git diff ec20e9978..ac8840a26` (HEAD at review time): the seven SAGUARO_MTP_HEAD2 port commits
+(`2710e8020`..`1b1f50a99`), cycle 1's REVIEW-RESULT (`aa1e3b7d5`), the card-script fix (`1662c22b7`) and
+FIX-REPORT (`ac8840a26`). Cycle 1's verdict was FIX-FIRST on one finding (H1, the card script's speed half);
+the fix is committed and re-verified below and holds. The engine port itself is unchanged since cycle 1 and was
+re-verified independently here, not taken on report. No blocking finding remains; the observations are the
+disclosed ones cycle 1 classified non-blocking, with their dispositions now applied.
 
-scratch/port-poly-draft-head/ab_head2.py:56 (BDONE_RE), :61-69 (bdone_facts), :119-122 (the per-run
-`len(facts) != len(PROMPTS)` check that raises). Two independent reasons, either fatal:
+## H1 (cycle 1, FIX-FIRST) - FIXED, verified (1662c22b7)
 
-1. **BDONE is a stdout protocol line; engine.log is the engine's stderr.** The engine prints BDONE with
-   std::printf + fflush(stdout) (engines/qfn/src/program/generate.cpp:16055, :16298, :16418, :16484, :16503,
-   :16896, :16970, :16992, :17174); serve spawns the engine with stdout=PIPE and stderr -> the config's log
-   (serve/qfn_engine.py:985-986, :988), and the pump consumes stdout in-process: the only stdout lines mirrored
-   to the log are ERR lines (serve/qfn_engine.py:1174-1177); BT/BDONE/BRA/BRE are routed to the in-memory slot
-   queues (serve/qfn_engine.py:703, :1264-1269). The engine's own comment: "The protocol is on stdout and never
-   touches the queue" (generate.cpp:3059-3061). So engine.log - the engine's stderr plus the ERR mirror and the
-   start line (tools/card_tests/cardrun.py:306, :332-334; cardrun.py:98 sets cfg["log"]) - never carries BDONE.
-2. **The tool's own request pattern never produces BDONE at all.** It asks five prompts one at a time
-   (ab_head2.py:110-118); a request that runs alone goes on the solo GEN path - "Alone (no slot busy, nobody
-   waiting): the solo path" (serve/qfn_engine.py:2145-2146; :2199-2200 `if alone and left > 1 and keep_slot is
-   None: head = ... GEN`) - which ends in DONE, not BDONE (BDONE is the batch-slot end line). Sequential asks
-   over five separate prompts are alone every time.
+The tool's fact parsing read BDONE lines out of `engine.log`; BDONE is a stdout protocol line the pump consumes
+in-process (`engines/qfn/src/program/generate.cpp:16055` std::printf; `serve/qfn_engine.py:985-986` spawns the
+engine stdout=PIPE / stderr->log, `:1174-1177` mirrors only ERR, the slot lines route in-memory), and the tool's
+sequential asks go on the solo GEN path anyway (`serve/qfn_engine.py:2145-2146/:2199-2200`), which ends in DONE,
+never BDONE. Every real run would have exited 1 with zero measurements.
 
-What the engine log DOES carry per request is the stderr summary "saguaro serve: prompt P tokens = C reused + N
-read in R ms (PP tok/s), G generated in MS ms (TG tok/s), drafts accepted X of Y, ..." (generate.cpp:26495-26498)
-- it has every fact the tool uses (generated, decode ms, drafts accepted/offered; finish comes from the API
-reply via cardrun.answer_of, ab_head2.py:117), and the established QFN card tool reads exactly this line
-(tools/qwen4/served_smoke.py:148, r"drafts accepted (\d+) of (\d+)", over server.out + server.log at :228).
+The fix (scratch/port-poly-draft-head/ab_head2.py) now parses the engine's real per-request stderr summary, and
+I verified every premise at the source, not from the fix commit's message:
 
-Consequence: on any real run bdone_facts() returns [] -> run_variant raises "the engine logged 0 BDONE lines for
-5 requests" -> both arms of every pair fail -> exit 1 before any tok/s or draft figure prints. The plan's rule
-("the card script must run on every class ... and print per class: exactness ... and speed on vs off",
-PLAN-port-poly-draft-head.md:3) cannot be met with this script.
+- The line exists and carries every fact the tool uses: `generate.cpp:26495-26498` prints
+  "saguaro serve: prompt %lld tokens = %lld reused + %s read in %.0f ms (%.1f tok/s), %lld generated in %.0f ms
+  (%.1f tok/s)%s, drafts accepted %lld of %lld, %zu checkpoints%s" on stderr. SERVE_RE (ab_head2.py:68-72)
+  matches it term for term: the `%s` read shape ("N" or the cancelled "N of M") via `\d+(?: of \d+)?`, the moved
+  tail via the optional group, the drafts tail as groups 5/6; `serve_facts` (ab_head2.py:83-90) reads groups
+  3/4/5/6 - generated, decode ms, accepted, offered - exactly what `tok_s` (ab_head2.py:103-106) and the grading
+  prints use. The finish was never a log fact; it comes from the API reply via `cardrun.answer_of`
+  (tools/card_tests/cardrun.py:232), unchanged.
+- The shape follows the repo's own reader: `serve/qfn_engine.py:415` ENGINE_REQUEST is the same regex less the
+  drafts tail; the golden line in `serve/test_server.py:4376-4381` (EngineRequestLine, moved tail included) is
+  fed to SERVE_RE by the smoke and parses.
+- Search-not-anchor is right: `serve/logctx.py:24` SAGUARO_LOG_TIME defaults on, so StampedLog stamps every
+  line; an anchored `^` would have missed.
+- The look-alikes cannot match: the "saguaro serve: prompt chunk ..." planning lines (generate.cpp:10387-10399)
+  fail "prompt \d+ tokens"; a BDONE-only log yields zero facts - the smoke asserts both (smoke_parsers.py:69-77).
+- The wait is real: the summary prints AFTER the reply's DONE (`generate.cpp:26241` printf DONE vs `:26495`
+  summary), and run_variant polls until five lines are there or FACTS_WAIT_S 60 s (ab_head2.py:140-153), naming
+  the run's engine.log on a miss. The only two `return 1` between DONE and the summary are failure-only
+  (`generate.cpp:26305` batch-admission MTP failure, `:26461` lazy_land ERR) - both fail the run loudly rather
+  than miscount.
+- N3 (the INFO mtp= read, same false premise - INFO is stdout, parsed in-process at
+  `serve/qfn_engine.py:1011`, never mirrored) is dropped with it; the load-bearing activation fact stays the
+  bind line, which IS stderr (`engines/qfn/src/core/mtp.cpp:963` success, `:921-966` refusals) and parses
+  (ab_head2.py:73-74/:93-100); head2_state's three states are asserted by the smoke (smoke_parsers.py:79-86).
+- Re-run state: `bash -n` clean, `py_compile` clean on both scripts, `--help` wires through
+  cardrun.parse_common, and the rewritten smoke is green when I ran it here
+  (`scratch/port-poly-draft-head/smoke_parsers.py` - it feeds the parsers a faithful stamped engine log with the
+  C-printf-shaped summary and the must-NOT-match decoys). The cardrun API the tool calls all exists with the
+  signatures used (tools/card_tests/cardrun.py:64/:78/:91/:166/:219/:232/:263/:268/:296/:332/:410), and
+  CardServer's mark-based log reads (cardrun.py:322-334) keep a re-run over the same --out from passing on the
+  previous run's bind lines.
+- Residual (disclosed, FIX-REPORT "Tests"): the fix is verified against the source's format strings and the
+  repo's golden line, not a live log - no engine may run here. The manager's first real run must confirm the
+  premise against a real engine.log (five summary lines per arm) before trusting numbers; a missing line FAILs
+  loudly, so the failure mode is visible, not silent.
 
-Why the smoke test missed it: scratch/port-poly-draft-head/smoke_parsers.py feeds the parsers a synthetic
-"engine log" that mixes INFO and BDONE lines in - stdout lines, the exact premise that is false on a real log
-(re-run here: green, confirming the parser logic only). The INFO mtp= expectation has the same flaw
-(ab_head2.py:52, :124 - INFO is stdout, serve/qfn_engine.py:1011 parses it from the pump; the print is guarded
-so it would just never show - cosmetic). What IS fine: the bind-state parsing - the success/refusal lines are
-stderr (engines/qfn/src/core/mtp.cpp:963, :921-966) and do land in engine.log (ab_head2.py:57-58, :72-79).
+## The engine port - re-verified independently (unchanged since cycle 1)
 
-Fix direction (coder's): parse the per-request "saguaro serve: prompt ..." stderr summary - one per solo request,
-in arrival order, the same arrival-order assumption the BDONE parse leaned on - and re-verify against a real or
-faithful engine log rather than synthetic lines carrying stdout lines. Note the summary's decode ms is %.0f
-(generate.cpp:26496), not %.1f - the parser's float() handles it.
+- Kernels: `engines/qfn/src/kernels/cuda/mtp_head2.cu` (340 lines) diffed here against the extracted upstream
+  block (`scratch/port-poly-draft-head/upstream_q4_head2.cu.txt`) modulo the documented renames and comments:
+  the pack/score/final bodies match (similarity 0.907 on the normalized token stream; the only delta is OURS -
+  the host wrappers `mtp_head2_bytes`/`_scratch_bytes` and the disclosed new `mtp_head2_write`,
+  mtp_head2.cu:292-299/:334-338, which the upstream extraction does not contain). Layout arithmetic re-checked
+  by hand: 640 bytes a row (512 codes + 64 fp16 scales, mtp_head2.cu:54-56/:303), the lane-j codes cover
+  values 64j..64j+63 pairing with lane-j's x slice (:139-141/:155-163), the length-stretched scale keeps the
+  dot (:104-118 vs :160-164: s*(sum(level*x) - 1.5*sum(x)) ~ sum(w*x)), scratch layout/size consistent
+  (:305-308 vs :325-327), past-the-end rows clamped and not kept (:154/:166), candidate truncation at 64 after
+  the delta halving (:243-264) - the screening approximations are upstream's, disclosed. 248,320 rows x 640 B =
+  151.6 MiB, the "152 MiB" figure.
+- Wiring: guards at `engines/qfn/src/core/mtp.cpp:918-974` (one-token window :921, not Q6_K :923, rows not
+  2,048 :926, head on another card :928, --mtp-q4 :930, vocab subset :932, coupled sampler :935, no fit :944,
+  pack failure :966), each refusal on stderr leaving the head as it was; the success line :963 is what
+  ab_head2.py reads. The record_rest head2 branch (mtp.cpp:1496-1511) replaces the head product and the logits'
+  samplers with per-row `mtp_head2_pick` on the mixer's fp32 `sample_` plus `mtp_head2_write` into
+  out_ids_/probs_ - no subset remap (the copy's row IS the id), stamps 14/15 kept, and the branch sits inside
+  the existing try. The subset build is skipped when the copy packs (mtp.cpp:989 `&& head2_ == nullptr`).
+  --batch-mtp slots share the copy read-only and take their own scratch + guess (mtp.cpp:906-908/:976-986);
+  the destructor frees what the drafter owns (mtp.cpp:210-214, `owns_head2_` false for slots). Members are
+  in-class initialized (engines/qfn/include/strata/core/mtp.hpp:337-345), so no uninitialized-pointer path.
+- Feature OFF unchanged: every new block is behind `head2_env()` (mtp.cpp:712) or `head2_ != nullptr`; with the
+  switch unset not one line runs differently. The one exception is disclosed and kept (N1 below): the
+  draft_vocab_raw file validation (mtp.cpp:302-333) runs with the switch OFF.
+- N1 (loader validation rides with the merge, switch OFF): mtp.cpp:302-333 checks alignment, bounds and
+  duplicates of a `--mtp-draft-vocab`/`draft_vocab.bin` file regardless of the switch - a faithful port of
+  upstream's load_draft_vocab_file and a fix for a real UB (an out-of-range id was an out-of-range gather). For
+  well-formed files the path is byte-identical; the shipped file verifies: I re-ran the check -
+  data/draft_vocab_qwen4.bin is 106,299 int32 ids, max 248,319, no repeats, none negative, 320 at >=248000, and
+  `cmp` against the extracted upstream file (scratch/port-poly-draft-head/draft_vocab_upstream.bin) is
+  byte-identical. The synthesized 65536 prefix path is untouched. FIX-REPORT's merge note carries it; keep.
+- N2 (over-reservation, unchanged, disclosed): bind_bytes (mtp.cpp:757-764) reserves the full copy + scratch +
+  guess per drafter when the switch is on, while the copy is shared and allocated once (mtp.cpp:906-908/:941-943,
+  slots take only scratch + guess :976-986) - N --batch-mtp slots reserve N x ~152 MiB more than the device
+  uses, and the subset bytes go unused when the copy packs (mtp.cpp:989). Opt-in, safe direction (over-reserve
+  shrinks the expert cache, never a bind overrun), disclosed in REPORT section 7 item 5 and now with the
+  per-slot multiplication called out in FIX-REPORT; not a review-fix-pass change. Keep as disclosed.
+- The test exercises the change for real: `engines/qfn/tests/cuda/mtp_head2_test.cpp` checks the ported pick
+  against the pinned ggml's OWN Q6_K decode in double (ggml_get_type_traits, :70/:78/:90 - not a transcription
+  of the kernel) over 5,000 random Q6_K rows (worst case: random codes/scales, d at 0.0005), 20 trials half
+  lean (planted row exact, host-best within 1e-3, prob to 0.05) half random (prob to 0.25, exact best in all but
+  2 of 20, :98-113); exit 77 without a device, SKIP_RETURN_CODE 77 + TIMEOUT 300 in CMake
+  (engines/qfn/CMakeLists.txt:2004-2014). It covers pack + pick; `mtp_head2_write` is trivial and uncovered;
+  the bind/record_rest wiring has no CPU test - the manager's live runs own that (listed below).
+- CMake: mtp_head2.cu is in strata_kernels' source list under the CUDA/HIP gate
+  (engines/qfn/CMakeLists.txt:613); the test target links strata_kernels + ggml-base + the backend runtime
+  target (`_strata_gpu_runtime_target`, set at :265/:320/:324). One observation: the test sits inside the
+  `SAGUARO_BUILD_TESTS AND SAGUARO_NATIVE_EXPERTS` section beside df2_head_q4_test
+  (engines/qfn/CMakeLists.txt:2004), though head2 does not need native experts - harmless (NATIVE_EXPERTS is
+  ON by default, :140, and the coder's build built the test), noted for tidiness only.
+- HIP portability spot-check: the shuffles carry explicit width 32 (mtp_head2.cu:37/:43/:180-181), the fp16 bits
+  go through __ushort_as_half()/__half_as_ushort() as upstream's do; the declarations and wiring are behind
+  !SAGUARO_GPU_METAL (mtp_head2.hpp:31, mtp.cpp guards), and metal's build never sees them.
 
-## Nits
+## Locks, threads, stdout
 
-- **N1 - the loader validation runs with the switch OFF.** mtp.cpp:303-333: draft_vocab_raw now checks alignment,
-  bounds and duplicates regardless of SAGUARO_MTP_HEAD2. For well-formed files - including the shipped
-  data/draft_vocab_qwen4.bin, verified here byte-identical to the extracted upstream file (cmp) with 106,299 ids,
-  min 0 / max 248,319, no repeats, none negative, 320 at >=248000 - the path is byte-identical; for a file with
-  repeated ids (previously accepted, subset with repeated rows) or out-of-range ids (previously an out-of-range
-  gather - undefined) the subset is now skipped and the head becomes the whole head, so guesses can differ from
-  what the old code produced. Disclosed (REPORT sections 2 and 3 step 4), a faithful port of upstream's
-  load_draft_vocab_file and a fix for a real UB - but strictly the plan's "behind a switch default OFF if
-  numerics change" (PLAN:3) does not cover this slice. Keep, and note it in the merge.
-- **N2 - per-slot over-reservation of the shared copy.** bind_bytes adds the full copy + scratch + guess per
-  drafter (mtp.cpp:758-764) and generate.cpp:7177/:7585 calls bind_bytes once per --batch-mtp slot - but the copy
-  is shared (mtp.cpp:906-908) and allocated once (mtp.cpp:941-943), so N slots shrink the expert cache by
-  N x 152 MiB. Also, when the copy packs, the subset bytes bind_bytes reserved (mtp.cpp:746-755) go unused (the
-  subset build is skipped at mtp.cpp:989) - the pre-existing over-reserve pattern, slightly amplified. Opt-in
-  only, safe direction, disclosed in REPORT section 7 item 5 - the per-slot multiplication is not called out.
-- **N3 - cosmetic, part of H1's premise:** the INFO mtp= print (ab_head2.py:52, :124) never fires on a real log;
-  fix together with H1 or drop.
+No locks added (head2_env is a function-local static, mtp.cpp:712-715 - thread-safe initialization, same pattern
+as full_head_env at :704); no threads added; every new engine print is stderr (mtp.cpp:921-971, mtp_head2.cu:30),
+so no stdout protocol interleaving; the tool's log polling reads the file, no race with the pump.
 
-## Observations (non-blocking, verified)
+## Generated file, paths, secrets
 
-- **Port fidelity re-verified independently:** the kernel bodies are identical to the extracted upstream block
-  (scratch/port-poly-draft-head/upstream_q4_head2.cu.txt) modulo the documented renames (q4_head2_* ->
-  mtp_head2_*, Likeliest -> MtpHead2Guess, launched() -> check(), cs(stream) -> the (cudaStream_t) cast) and two
-  whitespace-only alignment diffs (mtp_head2.cu:81-82 and :315-316 vs upstream); mtp_head2_bytes /
-  mtp_head2_scratch_bytes identical; mtp_head2_write is the disclosed new piece (mtp_head2.cu:293-299, :334-338).
-  The vocab file is byte-identical to the extracted upstream file.
-- **The test's reference is independent and correct:** h2_q6k (mtp_head2.cu:63-75) matches the pinned ggml's
-  block_q6_K layout (third_party/llama.cpp/ggml/src/ggml-common.h:362-368: ql@0, qh@128, scales@192, d@208, 210
-  bytes) and dequantize_row_q6_K (third_party/llama.cpp/ggml/src/ggml-quants.c:1939-1968) term for term (quad <->
-  q1..q4, sc[(l>>4)+2*quad] <-> sc[is+0/2/4/6], (q-32) <-> the int8 q - 32). The test's d bits are written raw
-  and both sides decode the same 16 bits, so no converter mismatch is possible.
-- **The screening approximations are upstream's design and disclosed:** each warp contributes only its top-2 rows
-  to the block's top-4 (mtp_head2.cu:174-186, :196-203), and candidates beyond 64 within the final delta are
-  truncated in atomicAdd order (mtp_head2.cu:256-264) - the guess is not always the exact argmax; the test's
-  tolerances mirror that (mtp_head2_test.cpp:98-113: lean exact + 1e-3, random within 0.25, <=2 misses of 20).
-  The test does not exercise mtp_head2_write or the bind/record_rest wiring (trivial copy + the A/B's job - which
-  H1 breaks).
-- **Feature-OFF invariance otherwise holds:** every new branch sits behind head2_env() / head2_ != nullptr (bind
-  mtp.cpp:918, :976, :989; record_rest mtp.cpp:1497-1510; bind_bytes mtp.cpp:758; destructor mtp.cpp:211-213);
-  with the switch unset record_rest's else branch is the original code verbatim and the #if !SAGUARO_GPU_METAL
-  wrapper drops the whole if/else on Metal (bind() returns early there, mtp.cpp:877-880); head2_env()'s
-  function-local static is thread-safe (mtp.cpp:712-715); no new locks, no new threads, no new stdout output (the
-  bind lines are stderr - no interleaving with the protocol); the batch-slot scratch branch hard-fails bind on
-  allocation failure (mtp.cpp:976-987) - its allocations are ~39 KiB + max_t x 8 B, so that failure means the card
-  is out of memory anyway; acceptable asymmetry with the main path's graceful refusal.
-- **record_top2** (mtp.cpp:726-742) reads head_logits_, which the head2 branch leaves unwritten; no caller exists
-  today (dead path - REPORT section 7 item 6); wiring SAGUARO_MTP_TOP2 will need the coupled sampler's refusal
-  (mtp.cpp:934-935). DMTP reads the whole Q6_K head under the switch (REPORT section 7 item 1: mechanically
-  sound, untested - the manager's gate).
-- **A missing --mtp-draft-vocab FILE** skips the subset silently (read_file returns false with no message,
-  mtp.cpp:151-156) yet still refuses head2 with "the draft vocabulary subset ... names what the head covers"
-  (mtp.cpp:919, :932) - conservative, but the stated reason misleads in that rare user-error case.
-- **Generated-file rule not engaged:** serve/qfn_engine.py and engines/qfn/serve/server.py untouched (the diff
-  touches neither); the engine's protocol is unchanged - the new engine output is stderr-only - so no
-  regeneration is owed.
-- **No paths outside the repo, no secrets:** the only external path is run.sh:38's sanctioned house python
-  (/opt/llm/saguaro/.venv/bin/python, with a python3 fallback); the api_key mention in ab_head2.py's docstring
-  describes cardrun.test_config dropping it (tools/card_tests/cardrun.py:95).
-- **Commit hygiene:** seven named-path commits, each touching only the paths its message names (checked per
-  commit), no attribution trailers, the two scratch scripts mode 644 as claimed, worktree clean.
-- **Build evidence corroborates the report:** scratch/port-poly-draft-head/build-cuda/qfn holds mtp.cpp.o,
-  mtp_head2.cu.o, mtp_head2_test.cpp.o, saguaro-qfn (108 MB) and mtp_head2_test; the freshest build log is clean;
-  the one warning in scratch/port-poly-draft-head/build-cuda.log is the pre-existing unused variable at
-  generate.cpp:17535 (a file this diff does not touch).
-- **HIP portability spot-check:** the compat layer forwards cuda_fp16.h to hip/hip_fp16.h
-  (include/maya/hip_compat/cuda_fp16.h) and provides __shfl_xor_sync with the explicit width
-  (include/maya/hip_compat/intrinsics.hpp:137, :178); existing kernels already use the same
-  __half2float(__ushort_as_half(...)) pattern in HIP builds (engines/qfn/src/kernels/cuda/dequant_bf16.cu:21,
-  dflash2.cu:305, fused_gr.cu:1650); the wave32 HIP build picks the .cu up through the LANGUAGE-HIP glob
-  (engines/qfn/cmake/hip_backend.cmake:136-143) and the test links the backend runtime target
-  (engines/qfn/CMakeLists.txt:2011). The real gfx1201 / gfx906 / sm_61 builds remain the manager's gate (no
-  hipcc or CUDA-12 toolkit here; sm_61 is gone from the host's CUDA 13.1, as the report says).
+`serve/qfn_engine.py` and `engines/qfn/serve/` are untouched by the whole diff (verified: `git diff
+ec20e9978..HEAD -- serve/ engines/qfn/serve/` is empty) - the generated-file rule is not engaged. No secrets;
+the only external paths are the sanctioned house python (/opt/llm/saguaro/.venv/bin/python, run.sh:38) and
+PolyStrata's repo URL in the notices (NOTICE.md, mtp_head2.hpp:7, mtp_head2.cu:5). The full changed-file list
+matches REPORT section 9 plus the three review/fix files; eleven named-path commits, no attribution trailers
+(scanned: none).
 
-## Tests
+## Tests run here
 
-The plan names no test module to run (REPORT section 5 agrees), so none were run; the change's only test,
-mtp_head2_test, is a GPU test binary and was not run per the no-GPU rule. CPU-only verifications run here: the
-data-file checks (counts/bounds/duplicates + cmp byte-identity), the kernel-vs-upstream fidelity diff, the
-ggml-layout cross-check, and a re-run of the coder's smoke_parsers.py (green - but see H1: it pins the parser,
-not the log-content premise).
+The plan names no test module (REPORT section 5 agrees), so none was run. CPU-only, this pass: the rewritten
+smoke (green), `bash -n` on run.sh, `py_compile` on both scripts, the vocab file's counts/bounds/duplicates and
+its `cmp` against the extracted upstream file, the kernel-vs-upstream normalized diff, and the source
+re-verification of every line cited above. `mtp_head2_test` is a GPU binary - not run, per the no-GPU rule.
 
 ## GPU tests left to the manager (per host class)
 
-1. The builds not compiled here (REPORT sections 7.2-7.3): P40 sm_61 on a CUDA 12.x toolkit
-   (tools/build.py ... --arch 61), RX 9070 XT gfx1201 (--backend hip), and the gfx906 compat build.
-2. mtp_head2_test on T4 sm_75, P40 sm_61 and gfx1201 (exit 77 = no device, read as SKIP; 1 = FAIL;
-   engines/qfn/CMakeLists.txt:2013 TIMEOUT 300) - via run.sh's exactness half or ctest.
-3. After H1 is fixed: the full A/B card run via scratch/port-poly-draft-head/run.sh on each applying class
-   (T4, P40, gfx1201; Mac Metal NOT APPLICABLE - run.sh:57-61 says so and exits 0), grading POS/NEU/NEG into
-   plans/q1/PORT-RESULTS.md - and re-check the tool's own premise against a real engine log before trusting any
-   numbers (H1's class of bug produces confident-looking zero/empty output otherwise).
+1. Builds not compiled here: P40 sm_61 on a CUDA 12.x toolkit (sm_61 is gone from CUDA 13), RX 9070 XT gfx1201
+   (--backend hip), and the gfx906 compat build (REPORT sections 7.2-7.3).
+2. `mtp_head2_test` on T4 sm_75, P40 sm_61 and gfx1201 (exit 77 = no device = SKIP; 1 = FAIL; TIMEOUT 300) -
+   via run.sh's exactness half or ctest.
+3. The full A/B via `scratch/port-poly-draft-head/run.sh` on each applying class (T4 sm_75, P40 sm_61, gfx1201;
+   Mac Metal NOT APPLICABLE - run.sh:57-61 says so and exits 0), grading POS/NEU/NEG into
+   plans/q1/PORT-RESULTS.md - and on the FIRST real run confirm the tool's premise against the real engine log
+   (five "saguaro serve: prompt ... tokens = ..." summary lines per arm's engine.log under pair*/) before
+   trusting any numbers; a missing line FAILs loudly naming the log.
 4. A live engine run with SAGUARO_MTP_HEAD2=1 on a real Qwen4 config: the bind line (mtp.cpp:963), guesses from
-   the copy, and the --batch-mtp slot path (REPORT section 7 item 7: wired, not run).
-5. Optional: the DMTP + switch combination (REPORT section 7 item 1) and the SAGUARO_MTP_TOP2 dead-path note
-   (section 7 item 6) if TOP2 is ever wired.
+   the copy, and the --batch-mtp slot path (REPORT section 7 item 7: wired, not run); expect the expert cache to
+   come up smaller than the 152 MiB line suggests on a --batch-mtp config (N2's disclosed direction).
+5. Optional: the DMTP + switch combination (REPORT section 7 item 1, mechanically sound, untested) and the
+   SAGUARO_MTP_TOP2 dead-path note (section 7 item 6; record_top2, mtp.cpp:726-742, reads head_logits_ which the
+   copy leaves unwritten - it needs the coupled sampler's refusal if it is ever wired).
 
-Reviewer run: read-only in-worktree, relative paths only, no cd / git stash / pkill -f / pgrep -f, no sub-agents,
-no GPU run, no engine, no nvidia-smi, no network; temp output under scratch/ only; this file is the only thing
-written or committed (force-added past .git/info/exclude, the house way per f83e409e3 / 25c812538 / 4cbae8c3e);
-named-path commit, no attribution lines.
+## Observations carried (non-blocking, dispositions applied)
+
+- The missing-`--mtp-draft-vocab`-file refusal reason is misleading in that rare user-error case (the file's
+  absence skips the subset silently, yet head2 still refuses with "the subset names what the head covers",
+  mtp.cpp:919/:932) - left per cycle 1's classification; an engine-message change needs a rebuild and
+  re-verification outside a review pass.
+- N1 keep + merge note and N2 disclosure: above; FIX-REPORT's merge notes carry both.
+- The test's NATIVE_EXPERTS gating: above, tidiness only.
+
+## Boundary disclosures
+
+No GPU run, no engine, no nvidia-smi; nothing outside the worktree read, listed or written (relative paths
+only; the sanctioned house python for the CPU-only checks); temp work under scratch/ only; REVIEW-RESULT.md is
+the only file written, committed named-path with -f past the shared info/exclude (the house way cycle 1 set);
+PLAN/REPORT/FIX-REPORT untouched and uncommitted per the plan; no sub-agents, no git stash, no pkill -f /
+pgrep -f; serve/qfn_engine.py and engines/qfn/serve/server.py untouched.
