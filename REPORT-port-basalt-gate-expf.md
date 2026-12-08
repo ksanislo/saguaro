@@ -29,8 +29,11 @@ commit is present in the repo and the intake survey read it on main. All their b
 
 - Precise expf: gr.cu:66-67 (silu_f/sigmoid_f - "silu and sigmoid exactly as `ref/gr.py` writes them", the
   transcription of the model's reference, pinned by gr_parity against the host reference at a summation-order
-  tolerance), gdn.cu:35-36, native_gr_postops.cu:36/46, native_gdn_preprocess.cu:51/65/95, ple.cu:68/126,
-  native_qsa.cu:100.
+  tolerance), gdn.cu:35-36, ple.cu:68/126 - none of these three is on the --use_fast_math adapter list (cited in
+  the build paragraph below), so their expf is the precise one on the machine; these are the load-bearing precise
+  counterparts.  Three more spell `expf` precisely in source but sit ON that fast-math list, so on the machine
+  their expf folds to __expf like the sites below - listed for completeness, not as machine-precise counterparts:
+  native_gr_postops.cu:36/46, native_gdn_preprocess.cu:51/65/95, native_qsa.cu:100.
 - __expf: fused_gr.cu's sigmoidf_ (the fused hyper-connection read - the DEFAULT read under --native:
   generate.cpp:4081 sets gr_native_mmvf, layer.cpp:3608's fused flag takes it, layer.cpp:3673/3675 pick
   fused_gr_read over gr_read), cvec.cu's sigmoidf_ (the pending control-vector write, bitwise-pinned to the
