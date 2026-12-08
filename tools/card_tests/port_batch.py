@@ -477,12 +477,16 @@ def render_row(task, host, engine, switch, verdict, decode, chats, read, exact, 
 
 def update_results(path, rows):
     """The matrix update: a row keyed "| <task> | <host> |" in the file is replaced, a missing one
-    appended; the file is created with the header when absent.  The rows also print to stdout."""
+    appended; the file is created with the header when absent, and an existing file that carries no
+    header row (an empty --results, or one written without one) gets the header seeded on top - a bare
+    row with no ROW_HEAD above it is not a readable matrix.  The rows also print to stdout."""
     path = Path(path)
     if path.is_file():
         lines = path.read_text(encoding="utf-8").splitlines()
     else:
-        lines = [ROW_HEAD, ROW_SEP]
+        lines = []
+    if not any(ln.lstrip().startswith("| port | host |") for ln in lines):
+        lines = [ROW_HEAD, ROW_SEP] + lines
     for row in rows:
         cells = [c.strip() for c in row.split("|")]
         task, host = cells[1], cells[2]

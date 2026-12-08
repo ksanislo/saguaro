@@ -450,6 +450,19 @@ class TestArmsAndGrading(unittest.TestCase):
         self.assertIn("| t3 | mac | metal | - | NEU |", text)          # appended
         self.assertEqual(len([l for l in text.splitlines() if l.startswith("| t1 |")]), 1)
 
+    def test_update_results_seeds_a_header_into_an_existing_headerless_file(self):
+        # N2: an existing but empty --results file (or one with bare rows and no header) gets ROW_HEAD
+        path = Path(_scratch_root()) / "pb-results-n2-test.md"
+        if path.exists():
+            path.unlink()
+        path.write_text("", encoding="utf-8")                      # an empty file exists already
+        pb.update_results(path, [pb.render_row("t1", "t4", "qfn", "SAGUARO_X", "NEU", "-", "-", "-",
+                                               "-", None, "")])
+        text = path.read_text(encoding="utf-8")
+        self.assertTrue(text.startswith(pb.ROW_HEAD))              # the header was seeded on top
+        self.assertIn("| t1 | t4 | qfn |", text)
+        path.unlink()
+
     def test_build_cmds_per_host(self):
         self.assertIn("--backend cuda", " ".join(pb.build_cmds("t4", "s", "b")))
         self.assertIn("75", pb.build_cmds("t4", "s", "b"))
