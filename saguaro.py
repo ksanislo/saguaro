@@ -7248,7 +7248,7 @@ def bench(cfg_path: Path, version: str, compare: str | None = None, rounds: int 
     quiet_notes = []                             # (issue #4: the small holders the check notes instead of refusing)
     if anyway:                                   # (no waiting for a quiet machine: the findings are said and reported)
         say("  --bench-anyway: the run goes on whatever the machine holds - no waiting for a quiet one")
-        why = MB.machine_quiet(backend, gpus, notes=quiet_notes)
+        why = MB.machine_quiet(backend, gpus, lock_ok=lock_ok, notes=quiet_notes)
         for x in why:
             warn(f"not quiet, going on anyway: {x}")
     else:
