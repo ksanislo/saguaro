@@ -14,6 +14,7 @@ using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
 using strata::program::piped_read_piece;
 using strata::program::admit_turn_cut;
+using strata::program::beside_chunk;
 using strata::program::group_pads_reading;
 using strata::program::slot_admit_direct;
 using strata::program::slot_admit_off;
@@ -41,6 +42,17 @@ int main() {
     // a piece is always a multiple of the chunk
     for (int64_t c : {256, 1000, 2048, 4096})
         for (int64_t k : {1, 3, 8, 16}) CHECK(batch_read_piece(true, false, true, false, c, k) % c == 0);
+    // beside_chunk (PLAN gate-read-stall (b), MANAGER FINDING 12-08 13:20): the chunk a read beside live slots
+    // takes - ~1 s at the host's measured read rate, floored, never above the chunk (the GLM precedent's rule)
+    CHECK(beside_chunk(16384, 5120.0) == 5120);         // mortar's rate: a 16K chunk at ~5120 tok/s -> ~1 s
+    CHECK(beside_chunk(8192, 767.0) == 767);            // Paul's P40 rate: the 8192 chunk at ~767 tok/s -> ~1 s
+    CHECK(beside_chunk(16384, 0.0) == 512);             // unmeasured: the conservative default (the floor)
+    CHECK(beside_chunk(16384, -1.0) == 512);            // (a negative rate is unmeasured too)
+    CHECK(beside_chunk(800, 100000.0) == 800);          // the cap above the chunk: the chunk stands
+    CHECK(beside_chunk(100, 100000.0) == 100);          // (never above the chunk, floor or no floor)
+    CHECK(beside_chunk(16384, 10.0) == 512);            // the floor: a chunk under it trades cost for gaps
+    CHECK(beside_chunk(16384, 5120.0, 500.0) == 2560);  // a ~0.5 s budget halves the cap
+    CHECK(beside_chunk(0, 5120.0) == 1);                // (a degenerate chunk guarded as 1)
     // concurrent_read_off (SAGUARO_PIPED_CONCURRENT): runs with nothing set; each setting alone keeps it off, named
     CHECK(concurrent_read_off({}) == nullptr);
     bool ConcurrentReadSetup::*const each[] = {

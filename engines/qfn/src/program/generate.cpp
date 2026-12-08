@@ -25284,12 +25284,30 @@ vs.d_skip_usage = gs.d_skip_usage;
                     BatchStallPhase _stp(stall_watch, "a prompt read");   // PLAN-no-hard-stalls: phase marker
                     return run1(a0, b0);
                 }
+                // PLAN gate-read-stall (b), MANAGER FINDING 12-08 13:20: the real 3.2 s gap of the 1.3.5 gate was
+                // one 16K prompt chunk read beside live slots - the slots get a window only between chunks.  While
+                // >= 1 slot has an answer in progress, the read's chunk is capped to ~1 s at the read's own
+                // measured rate (beside_chunk, batch_read.hpp - the GLM precedent SAGUARO_GLM_PREFILL_BESIDE's
+                // rule); a solo read (nothing answering) keeps the big chunk.  The planned grid stands (a
+                // --prefill-pipe plan's chunks are the plan's) and the pipelined groups' pieces are sized by
+                // SAGUARO_PIPED_READ_PIECE - neither is capped here.  A capped piece is labelled 'prompt chunk
+                // beside' (the manager's label for the gap: the 3.2 s one's old label 'slot grow or end' named
+                // the wrong step).
+                const auto t_beside = Clock::now();
                 for (int64_t q = a0; q < b0;) {
-                    const int64_t r = std::min(b0, q + piece);
+                    int64_t piece_i = piece;
+                    bool capped = false;
+                    if (!piped && !planned && batch_on()) {
+                        const double ms = std::chrono::duration<double, std::milli>(Clock::now() - t_beside).count();
+                        const double rate = q > a0 ? (double) (q - a0) * 1000.0 / ms : 0.0;
+                        piece_i = strata::program::beside_chunk(piece, rate);
+                        capped = piece_i < piece;
+                    }
+                    const int64_t r = std::min(b0, q + piece_i);
                     const auto tq = Clock::now();
                     {   // (the guard ends with the piece: the decode budget below runs windows that would reset the
                          // gap and hide a piece that held the batch)
-                        BatchStallPhase _stp(stall_watch, "a prompt read's piece");   // PLAN-no-hard-stalls: phase marker
+                        BatchStallPhase _stp(stall_watch, capped ? "prompt chunk beside" : "a prompt read's piece");
                         if (!run1(q, r)) return false;
                     }
                     const double piece_ms = std::chrono::duration<double, std::milli>(Clock::now() - tq).count();

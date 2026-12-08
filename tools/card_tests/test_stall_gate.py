@@ -8,8 +8,9 @@ release gate reads off a card run:
   parse_stall_lines - every 'saguaro batch: stall N ms: <step>' line, in order, with its step verbatim; ordinary
                       lines (BT / BDONE / INFO / the detector's start-up line) skipped; a fractional ms still parses;
   TestReadLabels     - PLAN-gate-read-stall: the detector's read phase markers ("a prompt read", "a prompt read's
-                      piece", "a prompt read beside the slots") parse, and the gate names the read that held the
-                      batch - not the next wrapped operation to exit after it (the 1.3.5 'turn save capture' mislabel);
+                      piece", "a prompt read beside the slots", "prompt chunk beside") parse, and the gate names
+                      the read that held the batch - not the next wrapped operation to exit after it (the 1.3.5
+                      'turn save capture' mislabel);
   TestIdleGap        - PLAN-gate-read-stall (a), CORRECTION 12-08 13:10: the workload's pause between one answer's
                       end and the next request's admission is idle time, not a stall - it produces no detector line
                       and the gate PASSes the run; a real gap after the pause still fails;
@@ -78,12 +79,14 @@ class TestParse(unittest.TestCase):
 
 
 class TestReadLabels(unittest.TestCase):
-    """PLAN-gate-read-stall TODO (3)+(4): the detector names the prompt read that held the batch, not the next wrapped
-    operation to exit after it (the 1.3.5 mislabel: a 90K read held mortar 10 s and Paul 56 s and the gap was named
-    'turn save capture').  The engine now wraps the read itself - a whole read, each piece, and the concurrent read's
-    main loop - with these phase markers; pinned here off-card (mock engine lines) so the gate reports the read."""
+    """PLAN-gate-read-stall TODO (3)+(4) + fix round (b): the detector names the prompt read that held the batch,
+    not the next wrapped operation to exit after it (the 1.3.5 mislabel: a 90K read held mortar 10 s and Paul 56 s
+    and the gap was named 'turn save capture').  The engine wraps the read itself - a whole read, each piece, and
+    the concurrent read's main loop - with these phase markers; a capped beside chunk (fix round (b): the chunk
+    stays under ~1 s while a slot answers) is named 'prompt chunk beside', the manager's label for the real 3.2 s
+    gap.  Pinned here off-card (mock engine lines) so the gate reports the read."""
 
-    READ_LABELS = ("a prompt read", "a prompt read's piece", "a prompt read beside the slots")
+    READ_LABELS = ("a prompt read", "a prompt read's piece", "a prompt read beside the slots", "prompt chunk beside")
 
     def test_every_read_label_parses(self):
         for label in self.READ_LABELS:

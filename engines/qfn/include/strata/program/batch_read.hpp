@@ -28,6 +28,25 @@ inline int64_t batch_read_piece(bool batch, bool piped, bool layer_split, bool b
     return chunks_per_piece > 0 ? chunk * chunks_per_piece : 0;
 }
 
+/// The chunk a read beside live slots takes (PLAN gate-read-stall (b), MANAGER FINDING 12-08 13:20): the real
+/// 3.2 s gap of the 1.3.5 gate was one 16K prompt chunk read beside live slots - the slots get a window only
+/// between chunks, so one chunk must stay under ~1 s at the host's measured read rate (the GLM precedent:
+/// SAGUARO_GLM_PREFILL_BESIDE's 1024-token chunks beside running conversations).  `tokens_per_s` the host's
+/// measured prompt-read rate (<= 0: unmeasured - the conservative default stands in, under the slowest rate the
+/// gate's hosts measured); `budget_ms` what one chunk may take (~1 s); `floor` the smallest chunk (a chunk under
+/// it trades its fixed cost for decode gaps - SAGUARO_GLM_PREFILL_MIN_CHUNKS' 512).  Returns the chunk the read
+/// takes: never above `chunk` (a solo read's big chunk stands), never under `floor`.
+inline constexpr double kBesideChunkBudgetMs = 1000.0;
+inline constexpr int64_t kBesideChunkFloor = 512;
+inline constexpr double kBesideUnmeasuredTokensPerS = 512.0;
+inline int64_t beside_chunk(int64_t chunk, double tokens_per_s, double budget_ms = kBesideChunkBudgetMs,
+                            int64_t floor = kBesideChunkFloor) {
+    chunk = std::max<int64_t>(chunk, 1);
+    const double rate = tokens_per_s > 0.0 ? tokens_per_s : kBesideUnmeasuredTokensPerS;
+    const int64_t by_time = static_cast<int64_t>(rate * budget_ms / 1000.0);
+    return std::min(chunk, std::max(floor, by_time));
+}
+
 /// What a configuration has that keeps the concurrent read (SAGUARO_PIPED_CONCURRENT=1) off.
 struct ConcurrentReadSetup {
     bool prefill_help = false;      ///< SAGUARO_PREFILL_HELP: the idle stage's help allocates on the read's thread
