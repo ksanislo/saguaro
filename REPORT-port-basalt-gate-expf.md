@@ -50,8 +50,8 @@ commit is present in the repo and the intake survey read it on main. All their b
   them __expf, the lo gate stays internally consistent (every bitwise gate holds - the lo sites move with nobody),
   and no parity gate pins it to the precise reference (gr_parity pins gr_read, not fused_gr_read).  Whether to move
   them behind SAGUARO_GR_EXPF_GATES - beyond upstream's commit - is the manager's call (section 6, question 7).
-- The build: strata_kernels (fused_gr.cu, cvec.cu, gr.cu) compiles WITHOUT --use_fast_math - the only fast-math
-  in engines/qfn is the native_* adapter list (CMakeLists.txt:749-763, "match the pinned llama.cpp CUDA
+ - The build: strata_kernels (fused_gr.cu, cvec.cu, gr.cu) compiles WITHOUT --use_fast_math - the only fast-math
+   in engines/qfn is the native_* adapter list (CMakeLists.txt:755-768, "match the pinned llama.cpp CUDA
   arithmetic contract for this adapter only", and it excludes gfx906) plus the separate mmq targets. So unlike
   a fast-math build (where expf would compile to __expf and the split would be moot), here the two spellings
   are two machine codes - exactly upstream's situation.
@@ -97,7 +97,7 @@ any move (section 5).
   the two forms and the switch.
 - engines/qfn/src/kernels/cuda/cvec.cu:42-48 - the same wrap, with the fold-comment extended ("true under
   either exp form, the family moves together").
-- engines/qfn/CMakeLists.txt:103-114 - `option(SAGUARO_GR_EXPF_GATES ... OFF)` + `add_compile_definitions`
+- engines/qfn/CMakeLists.txt:103-119 - `option(SAGUARO_GR_EXPF_GATES ... OFF)` + `add_compile_definitions`
   when on, the SAGUARO_Q6K_EXPERTS pattern, after the Q6K block; the comment records the audit, the KL-gate
   debt and the fast-math situation.
 - NOTICE.md:20-23 - the basalt source named (jesdga95/basalt 2bf7cb03, PR #1580; MIT License, Copyright (c)
