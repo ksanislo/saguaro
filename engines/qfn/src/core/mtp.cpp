@@ -300,7 +300,39 @@ bool MtpDrafter::make_q4_head(std::string& err) {
 }
 
 bool MtpDrafter::draft_vocab_raw(std::vector<uint8_t>& raw, int64_t n_vocab) const {
-    if (!gguf_src_ || !dvocab_path_.empty()) return read_file(vocab_file(), raw);
+    if (!gguf_src_ || !dvocab_path_.empty()) {
+        if (!read_file(vocab_file(), raw)) return false;
+        // PolyStrata's loader's validation (9fb8d0ce0's load_draft_vocab_file: strict alignment, bounds and
+        // duplicates), on the file's own ids: a whole number of int32s, every id inside the vocabulary, none
+        // twice.  A file that fails any of it is skipped, as an unreadable one is - the draft head is the whole
+        // head.  The synthesized prefix below is ours (ids 0..nv-1) and needs no check.
+        if (raw.size() < 4 || raw.size() % 4 != 0) {
+            std::fprintf(stderr, "saguaro mtp: %s is not a whole number of int32 token ids; the subset is skipped\n",
+                         vocab_file().c_str());
+            raw.clear();
+            return false;
+        }
+        const int64_t n = (int64_t) (raw.size() / 4);
+        std::vector<bool> seen((size_t) n_vocab, false);
+        for (int64_t i = 0; i < n; ++i) {
+            int32_t id;
+            std::memcpy(&id, raw.data() + (size_t) i * 4, 4);
+            if (id < 0 || id >= n_vocab) {
+                std::fprintf(stderr, "saguaro mtp: %s has token id %d outside 0..%lld; the subset is skipped\n",
+                             vocab_file().c_str(), id, (long long) n_vocab);
+                raw.clear();
+                return false;
+            }
+            if (seen[(size_t) id]) {
+                std::fprintf(stderr, "saguaro mtp: %s repeats token id %d; the subset is skipped\n",
+                             vocab_file().c_str(), id);
+                raw.clear();
+                return false;
+            }
+            seen[(size_t) id] = true;
+        }
+        return true;
+    }
     const int64_t nv = std::min<int64_t>(kGgufDraftVocab, n_vocab);
     raw.resize((size_t) nv * 4);
     for (int32_t i = 0; i < (int32_t) nv; ++i) std::memcpy(raw.data() + (size_t) i * 4, &i, 4);
