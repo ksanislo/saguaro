@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.5 (unreleased)
 
+- **`--bench` no longer refuses a run because another process idles on the card (issue #4).** On a shared box an image server holding 148 MiB on GPU 0 stopped the speed test; a holder under 1 GiB on a card under 5% busy is now noted in `saguaro-bench.txt` and gone past. `--bench-anyway` (or `SAGUARO_BENCH_ANYWAY=1`) runs on whatever the machine holds - the check's findings are said and reported instead of refusing, with no waiting.
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
 
 ### Saguaro 1.3.4 (2026-12-06)
