@@ -761,6 +761,17 @@ context shares the memory beside the model among the N conversations.
   turns, 4-12K-token first prompts, tool results of 150-2,000 tokens with one in ten of 5-20K: a turn's first token
   5.23 s on the mean and 13.5 s at p95, against 6.14 and 29.1 s whole; a turn done and the wall the same (20.0 s,
   190.5 s). Pieces of one chunk were slower (7.13 s, the wall 212 s): each piece fills the pipeline again.
+- **Between a chunk's layers** (`SAGUARO_DS4_LAYER_YIELD=N`, opt-in, one GPU): a piece is a whole chunk, so on one GPU
+  a prompt of up to a chunk still holds the running answers for its whole read (one RX 7900 XTX, a 4K prompt beside an
+  answer: 6.9 s without a token). With `SAGUARO_DS4_LAYER_YIELD=1` the read waits after every layer (`N`: every N-th) once
+  an answer is due, and the answers write their token there; `SAGUARO_DS4_LAYER_YIELD_MS=<ms>` lets the read run at least
+  that long between two such rounds (without it the read gets only the layers a round takes: four times slower). At
+  `_MS=100` the longest gap of an answer beside a 4K read was 0.5 s, the read 7-17% longer. The read's logits are the
+  same bit for bit. Where the prompt path borrows the experts' slots (`SAGUARO_DS4_BORROW`, on by default on one GPU) the
+  experts under the chunk's buffers are on the CPU lane for a round, as between a prompt's pieces, so the answer beside
+  the read follows where its experts sit; without borrowing it is the same bit for bit too. With one request running it
+  never pauses. Not with several GPUs, off the flow, with `SAGUARO_DS4_ENGRAM_PREFETCH`, or on borrowed slots the CPU
+  lane cannot take (an EXL3 pack's): the engine says once that it is not used.
 - **Several GPUs:** the layer split and the tensor-parallel groups take the batched step as they take one token; each
   step's new compressed rows go to the other groups' GPUs in one hand-off.
 - **What it gains:** real questions through the server, against the same questions one after another (each alone,
@@ -808,6 +819,8 @@ within the run-to-run spread.
 | Setting | Default | |
 | --- | --- | --- |
 | `SAGUARO_DS4_MULTI_ATTN` | on (1) | with `--parallel` above 1, a step's attention for all its requests' rows in one launch a step instead of one a request (the same bits); `0`: one a request, as before |
+| `SAGUARO_DS4_LAYER_YIELD` | off (0) | one GPU: `N`, a prompt's read waits after every N-th layer of a chunk while the running answers write a token, as [above](#several-requests-at-once) (the read's logits the same bits; with borrowed slots the answers' last bits follow the CPU lane) |
+| `SAGUARO_DS4_LAYER_YIELD_MS` | 0 | with `SAGUARO_DS4_LAYER_YIELD`: the read runs at least this many ms between two rounds (100: an answer's longest gap beside a 4K read 0.5 s, the read 7-17% longer) |
 | `SAGUARO_DS4_MV_ROWS` | 2 | (environment) the dense low-bit GEMVs (a GGUF's Q5_K / Q6_K / i-quant matrices) at 2 to 16 activations - a multi step's rows, a verify window's: rows a warp (1, 2 or 4), each activation sub-block loaded and summed once for them; the same bits at any value. One activation keeps one row a warp. 4 x T4, `--parallel 4`, 4 x 48 tokens: 22.6 -> 28.8 tok/s in all (the step's dense GEMVs 69 -> 26 ms) |
 | `SAGUARO_DS4_MC_COUNTS` | unset | (environment, tests) `--multi-check` then times the first c conversations together for each c listed (`2,3`), fresh from their prompts: one load gives the step's speed at every count |
 | `SAGUARO_DS4_MV_PACK` | on | (environment) the same GEMVs at 2 to 16 activations: 2 / 4 / 8 / 16 columns as the activations need (was 4 or 16), and a warp's R x columns sums reduced together - half the shuffles a level while pairs remain, each sum still `warp_sum`'s order, so the same bits. `0`: as before. T4, Q5_K, one layer's GEMVs (ds4_gguf_test --bench-mvq): 2 activations 467 -> 447 us, 4: 572 -> 532, 8: 1197 -> 858. 4 x T4, `--parallel 4`, 4 x 48 tokens, A B B A: 27.1 / 28.1 -> 28.3 / 28.3 tok/s together |
