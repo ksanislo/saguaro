@@ -2743,7 +2743,8 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     endif()
     if(_o MATCHES "/arch:AVX512")
       list(APPEND _o "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
-                     "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mf16c" "/clang:-mfma")
+                     "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512vpopcntdq" "/clang:-mbmi2"
+                     "/clang:-mf16c" "/clang:-mfma")
     elseif(_o MATCHES "/arch:AVX2")
       list(APPEND _o "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
     elseif(_o MATCHES "/arch:AVX")
