@@ -5,9 +5,12 @@
 //   2. lookup drafts that are mostly rejected stop being taken (their bucket's rate falls);
 //   3. lookup drafts that are always accepted are taken, and the window grows with them;
 //   4. match-length buckets learn separately (short matches failing does not stop long ones);
-//   5. the policy never proposes a window beyond its cap.
+//   5. the policy never proposes a window beyond its cap;
+//   6. the two ports from basalt's draft policy: the calibrated acceptance prior (a6052564) and the DraftRule
+//      controller's survival blend (a NInfer port, Apache-2.0) - and that the default path is untouched.
 #include "strata/spec/draft_policy.hpp"
 
+#include <cmath>
 #include <cstdio>
 
 using strata::spec::DraftPolicy;
@@ -113,6 +116,56 @@ int main() {
         check(probes > 0 && probes <= 3 && spaced,
               "chain: stale full size is re-probed despite a profitable shorter chain");
         check(probes > 0 && confident, "chain: stale re-probes retain the MTP confidence gate");
+    }
+    {
+        // basalt a6052564's calibrated bins as the prior (SAGUARO_SPEC_CAL): a draft is worth the acceptance 76,100
+        // verified windows measured for its probability, not its own; the default prior is unchanged
+        DraftPolicy p(8);
+        check(p.draft_rate(0.6) == 0.6 && p.draft_rate(0.2) == 0.2, "default prior: the draft's own probability");
+        p.set_cal_prior(true);
+        check(p.draft_rate(0.1) == 0.12 && p.draft_rate(0.4) == 0.32 && p.draft_rate(0.6) == 0.50 &&
+                  p.draft_rate(0.75) == 0.64 && p.draft_rate(0.85) == 0.75 && p.draft_rate(0.92) == 0.85 &&
+                  p.draft_rate(0.97) == 0.93 && p.draft_rate(0.995) == 0.99,
+              "calibrated prior: basalt's measured bins, exactly");
+        const float pr[2] = {0.6f, 0.6f};
+        p.observe_probs(pr, 2, 2);   // both held: the measured acceptance pulls the rate up off the prior
+        check(p.draft_rate(0.6) > 0.50, "calibrated prior: a measured window overrides it");
+    }
+    {
+        // basalt's DraftRule controller (NInfer's speculative controller, Apache-2.0): the chain's chance blends the
+        // measured survival at that depth with the draft's own probability in log-odds (0.35 / 0.65)
+        const auto near = [](double a, double b) { return std::fabs(a - b) < 2e-3; };
+        DraftPolicy p(8);
+        p.set_draft_rule(true);
+        // no window seen: the Beta(2.4, 1) prior's survival, 2.4/3.4 at every depth, blended with the draft's own p
+        check(near(p.chain_chance(0, 0.2f), 0.35556) && near(p.chain_chance(0, 0.6f), 0.63876) &&
+                  near(p.chain_chance(0, 0.9f), 0.85000),
+              "draft rule: no window seen, the prior survival blended with the draft's probability");
+        const float pr[2] = {0.6f, 0.6f};
+        for (int i = 0; i < 30; ++i) p.observe_probs(pr, 2, 2);   // both drafts hold, every round
+        check(near(p.chain_chance(0, 0.6f), 0.76568) && near(p.chain_chance(2, 0.6f), 0.63876),
+              "draft rule: held drafts raise the shallow depths' survival; an unseen depth keeps the prior");
+        check(!near(p.chain_chance(0, 0.6f), p.draft_rate(0.6)),
+              "draft rule: the blend keeps the draft's own probability, draft_rate's measured rate does not");
+        p.set_cal_prior(true);
+        check(near(p.chain_chance(0, 0.6f), 0.76568), "draft rule: takes precedence over the calibrated prior");
+        // the blend prices a middling chain more conservatively than the measured rate alone
+        DraftPolicy q(8), r(8);
+        r.set_draft_rule(true);
+        const float pm[4] = {0.55f, 0.55f, 0.55f, 0.55f};
+        for (int i = 0; i < 60; ++i) {
+            q.observe_probs(pm, 4, 4);
+            r.observe_probs(pm, 4, 4);
+            for (int t = 2; t <= 8; ++t) {
+                q.observe(false, t, t - 1, 0, cost(t));
+                r.observe(false, t, t - 1, 0, cost(t));
+            }
+        }
+        DraftPolicy::ChainState sq, sr;
+        int kq = 0, kr = 0;
+        while (kq < 4 && q.keep_draft(sq, kq, pm[kq], 8)) ++kq;
+        while (kr < 4 && r.keep_draft(sr, kr, pm[kr], 8)) ++kr;
+        check(sr.best_rows < sq.best_rows, "draft rule: the same rounds, the blend keeps a narrower window");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");
     return g_fail ? 1 : 0;
