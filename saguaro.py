@@ -3137,8 +3137,12 @@ LLVM_GET = ("winget install -e --id LLVM.LLVM (or LLVM's own installer: "
 def find_clang_cl():
     """The clang-cl a Windows build's C++ is compiled by (LLVM's MSVC-compatible driver - cl alone fails on
     generate.cpp's nested generic lambdas, so the .cpp files go to clang-cl while nvcc's host code stays cl in
-    Visual Studio's vcvars64 environment), or None: LLVM's folder under Program Files first, then PATH."""
-    p = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM" / "bin" / "clang-cl.exe"
+    Visual Studio's vcvars64 environment), or None: LLVM's folder under the 64-bit Program Files first, then
+    PATH.  The key is ProgramW6432, not ProgramFiles (review N1): under a 32-bit (WoW64) Python ProgramFiles
+    names 'Program Files (x86)' and a 64-bit LLVM under 'C:\\Program Files' would be missed; ProgramW6432 is
+    the 64-bit one on any Windows bitness, and on a 32-bit Windows it is unset, so ProgramFiles takes over."""
+    pf = os.environ.get("ProgramW6432") or os.environ.get("ProgramFiles", r"C:\Program Files")
+    p = Path(pf) / "LLVM" / "bin" / "clang-cl.exe"
     if p.is_file():
         return str(p)
     return shutil.which("clang-cl")

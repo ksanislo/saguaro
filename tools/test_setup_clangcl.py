@@ -44,7 +44,8 @@ class ClangClFound(unittest.TestCase):
             llvm = self.program_files / "LLVM" / "bin"
             llvm.mkdir(parents=True)
             (llvm / "clang-cl.exe").touch()
-        with patch.dict(os.environ, {"ProgramFiles": str(self.program_files)}), \
+        with patch.dict(os.environ, {"ProgramW6432": str(self.program_files),
+                                     "ProgramFiles": str(self.program_files)}), \
                 patch.object(maya.shutil, "which", return_value=str(self.on_path) if on_path else None) as which:
             result = maya.find_clang_cl()
         return result, which
@@ -63,6 +64,33 @@ class ClangClFound(unittest.TestCase):
         result, which = self.find(installed=False, on_path=False)
         self.assertIsNone(result)
         which.assert_called_once_with("clang-cl")
+
+    def test_wow64_python_still_finds_the_64_bit_llvm(self):
+        """Review N1: under a 32-bit (WoW64) Python, ProgramFiles names 'Program Files (x86)' - the pick reads
+        ProgramW6432 (the 64-bit one) first, so a 64-bit LLVM beside an (x86) ProgramFiles is still found."""
+        x86 = self.root / "Program Files (x86)"
+        x86.mkdir()
+        llvm = self.program_files / "LLVM" / "bin"
+        llvm.mkdir(parents=True)
+        (llvm / "clang-cl.exe").touch()
+        with patch.dict(os.environ, {"ProgramW6432": str(self.program_files), "ProgramFiles": str(x86)}), \
+                patch.object(maya.shutil, "which", return_value=None) as which:
+            result = maya.find_clang_cl()
+        self.assertEqual(result, str(self.program_files / "LLVM" / "bin" / "clang-cl.exe"))
+        which.assert_not_called()
+
+    def test_program_w6432_wins_over_program_files(self):
+        """Both keys name a folder with an LLVM: the 64-bit one (ProgramW6432) is the pick, whatever the
+        ProgramFiles of the moment says - a 32-bit Python's 'Program Files (x86)' copy is not the one built
+        for."""
+        for pf in (self.program_files, self.root / "Program Files (x86)"):
+            llvm = pf / "LLVM" / "bin"
+            llvm.mkdir(parents=True)
+            (llvm / "clang-cl.exe").touch()
+        with patch.dict(os.environ, {"ProgramW6432": str(self.program_files),
+                                     "ProgramFiles": str(self.root / "Program Files (x86)")}), \
+                patch.object(maya.shutil, "which", return_value=None):
+            self.assertEqual(maya.find_clang_cl(), str(self.program_files / "LLVM" / "bin" / "clang-cl.exe"))
 
 
 class WindowsQfnLine(unittest.TestCase):
