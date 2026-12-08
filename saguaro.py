@@ -11100,6 +11100,24 @@ def qwen4_download(a, d: Path, ent: dict, what: str, need: bool = True) -> list 
     return fs
 
 
+def qwen4_part_files(a, d: Path, ent: dict, what: str) -> list | None:
+    """A Qwen4 download's part - the picture tower, the MTP drafter, the DMTP drafter - in d / <its folder>: the files
+    already on disk where the existing configs' model paths point are used in place and said (issue #4: before offering
+    any download, look where the configs point and the earlier default folders), else qwen4_download offers the
+    download.  `d` is the model folder; a part is optional like its download (None when declined), and a found copy is
+    used only while whole - a truncated one is left for the download."""
+    sub = ent.get("folder") or ""
+    dl = (d / sub) if sub else d
+    if any(file_incomplete(ent, dl / n) for n in ent["files"]):
+        rel = Path(d.name) / sub if sub else Path(d.name)
+        found = find_model_on_disk(config_model_dirs(d.parent), rel, list(ent["files"]),
+                                   whole=lambda p: file_incomplete(ent, p) is None)
+        if found is not None:
+            ok(f"{what}: already on disk - used from {found} (no download)")
+            return [found / n for n in ent["files"]]
+    return qwen4_download(a, dl, ent, what, need=False)
+
+
 def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
     """The quant's files - a published one's two (the model, then its n-gram table), downloaded into
     <model folder>/<quant folder> or used in place from --gguf-dir; else one GGUF in --gguf-dir or the model folder,
@@ -11538,7 +11556,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         return None
     mmproj = None
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
-        got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower")
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
     qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
@@ -11549,13 +11567,12 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
         #  MTP GGUF of a quant without the block; every backend drafts)
         drafter = files[0]
         if qwen4_mtp_separate(m, q):
-            got = qwen4_download(a, d / e["mtp"]["folder"], qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter",
-                                 need=False)
+            got = qwen4_part_files(a, d, qwen4_entry(m, "mtp"), f"{e['name']}'s MTP drafter")
             drafter = got[0] if got else None
     dmtp = None
     if drafter is not None and getattr(a, "draft", None) == "dmtp" and e.get("dmtp"):
         # (opt-in: Piggy12/Qwen4-35B-A3B-dmtp continues the MTP's first draft; pinned, sha256-checked, 0.7 GB)
-        got = qwen4_download(a, d / e["dmtp"]["folder"], qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter", need=False)
+        got = qwen4_part_files(a, d, qwen4_entry(m, "dmtp"), f"{e['name']}'s DMTP drafter")
         dmtp = got[0].parent if got else None
     return write_config_qwen4(a, pc, meta, m, q, files, pack, ctx, models, d, prev, mmproj=mmproj, vexe=vexe,
                               exe=exe, drafter=drafter, dmtp=dmtp)   # 9
