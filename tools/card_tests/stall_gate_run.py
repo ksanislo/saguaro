@@ -66,7 +66,7 @@ def build_prompt(port: int, target_tokens: int) -> list:
     # scale once by the measured ratio, then accept within ~10% (a second sizing pass)
     if n > 0 and abs(n - target_tokens) > target_tokens * 0.10:
         scale = target_tokens / n
-        msgs[0]["content"] = (_FILLER * (need_chars * scale // len(_FILLER) + 1))[: int(need_chars * scale)]
+        msgs[0]["content"] = (_FILLER * (int(need_chars * scale) // len(_FILLER) + 1))[: int(need_chars * scale)]
         n2, _ = CR.tokenize_count(port, msgs)
         if n2 > 0:
             n = n2
