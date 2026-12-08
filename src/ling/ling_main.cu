@@ -1239,10 +1239,9 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             if (bgw != nullptr && bgw->state(key) != maya::program::BgWriter::State::no &&
                 bgw->state(key) != maya::program::BgWriter::State::yes)
                 continue;   // (bl14: queued or being written by the writer - counted in its held bytes above)
-            char fname[64];
-            std::snprintf(fname, sizeof fname, "%016llx.lingrp", (unsigned long long) key);
             std::error_code ec;
-            if (std::filesystem::exists(std::filesystem::path(rdir) / fname, ec)) continue;   // (on disk already)
+            if (std::filesystem::exists(ling::sys::restore_point_path(rdir, key), ec))
+                continue;   // (on disk already)
             todo.push_back(sp);
             est += ling::sys::restore_snapshot_ram_bytes(*sp);
         }
@@ -1287,32 +1286,53 @@ static int serve_loop(ling::Model& model, int default_spec_k, float default_floo
             // is written then not kept, as today: the job then holds the only reference until written).  The
             // failure message rides the drained Result's key back to the serve thread (bg_drain below); a
             // refused submit (the held cap) writes synchronously, as before.
-            bool queued = false;
+            const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
+            // evict-skip-saved: the folder already holds exactly this point - its file (the name is the
+            // point's identity: the model key mixed with the tokens and the pictures' hashes, so the same
+            // name is the same conversation's same state at the same length) or a write of it queued or
+            // running in the writer: no second write, on this thread or the writer's - the exit save's own
+            // check, on the main path.  The RAM cache takes the point below as today: the read path joins
+            // RAM points only, so a point evicted from the cache and pushed again is worth keeping here
+            // even though its file stands.
+            bool stands = false;
             if (bgw != nullptr) {
-                const uint64_t key = ling::sys::restore_snapshot_hash(*sp, model.restore_expect().key);
-                auto serr = std::make_shared<std::string>();
-                ling::Model* const mp = &model;
-                maya::program::BgWriter::Job job;
-                job.key = key;
-                job.bytes = nb;
-                job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
-                    if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
-                    std::string err;
-                    const maya::exit_save::Timed timed;   // (this run's write rate: the exit save's estimate)
-                    if (!mp->save_restore_disk(*sp, dir, err)) {
-                        *serr = err;
-                        return false;
-                    }
-                    timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
-                    return true;
-                };
-                queued = bgw->submit(std::move(job));
-                if (queued) bg_errs[key] = std::move(serr);
+                const auto st = bgw->state(key);
+                stands = st != maya::program::BgWriter::State::no && st != maya::program::BgWriter::State::yes;
             }
-            if (!queued) {
-                std::string serr;
-                if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
-                    std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+            if (!stands) {
+                std::error_code ec;
+                stands = std::filesystem::exists(ling::sys::restore_point_path(rdir, key), ec);
+            }
+            if (stands) {
+                std::fprintf(stderr, "ling restore: a point of %zu tokens is already saved at its length: no write\n",
+                             toks.size());
+            } else {
+                bool queued = false;
+                if (bgw != nullptr) {
+                    auto serr = std::make_shared<std::string>();
+                    ling::Model* const mp = &model;
+                    maya::program::BgWriter::Job job;
+                    job.key = key;
+                    job.bytes = nb;
+                    job.write = [sp, serr, mp, dir = rdir](const std::atomic<bool>& cancel) -> bool {
+                        if (cancel.load(std::memory_order_relaxed)) return false;   // (claim / drop_queued asked it)
+                        std::string err;
+                        const maya::exit_save::Timed timed;   // (this run's write rate: the exit save's estimate)
+                        if (!mp->save_restore_disk(*sp, dir, err)) {
+                            *serr = err;
+                            return false;
+                        }
+                        timed.done(ling::sys::restore_snapshot_ram_bytes(*sp));
+                        return true;
+                    };
+                    queued = bgw->submit(std::move(job));
+                    if (queued) bg_errs[key] = std::move(serr);
+                }
+                if (!queued) {
+                    std::string serr;
+                    if (!model.save_restore_disk(*sp, rdir, serr) && !serr.empty()) {
+                        std::fprintf(stderr, "ling restore: skipping save: %s\n", serr.c_str());
+                    }
                 }
             }
         }
