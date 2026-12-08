@@ -3,9 +3,11 @@
 // The k5 QEngine survey's idea 1 (SURVEY.md): QEngine does not wait a fixed timer for an idle conversation to give
 // its VRAM back to the expert cache - the wait follows the PRESSURE.  While another conversation is decoding and
 // the expert cache holds under 90% of its slots, an idle conversation gives way after a short wait
-// (SAGUARO_ELASTIC_IDLE_FAST_S, 2 s): its slot's VRAM returns to the budget, the cache takes it back and refills,
-// and the decoder whose experts were streaming from the RAM tier gets them in VRAM again.  Else the fixed timer
-// (SAGUARO_ELASTIC_IDLE_S).  The moving conversation is never the one that gives way.
+// (SAGUARO_ELASTIC_IDLE_FAST_S; 1.3.5: off by default - 1.3.4's 2 s default evicted agent slots in their
+// tool-call gaps and every park stopped the batch loop, so the timer alone is the default now): its slot's VRAM
+// returns to the budget, the cache takes it back and refills, and the decoder whose experts were streaming from
+// the RAM tier gets them in VRAM again.  Else the fixed timer (SAGUARO_ELASTIC_IDLE_S).  The moving conversation
+// is never the one that gives way.
 //
 // QFN's give-back machinery (the elastic slots, the give / take-back of the expert cache) already exists; this is
 // the policy on top of it - the same decision the idle tick (generate.cpp's eidle_tick) makes for every slot.
@@ -14,8 +16,18 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::program {
+
+/// The fast wait from SAGUARO_ELASTIC_IDLE_FAST_S's value: unset is 0 (OFF - the timer alone; 1.3.4's 2 s default
+/// evicted agent slots in their tool-call gaps and every park stopped the batch loop, eidle-nonblocking), a value
+/// over 0 is that many seconds, anything else 0.  The engine's getenv result goes in (nullptr: unset).
+inline double idle_fast_seconds(const char* v) {
+    if (v == nullptr) return 0.0;
+    const double s = std::atof(v);
+    return s > 0.0 ? s : 0.0;
+}
 
 /// The percent of its slots an expert cache must hold to count as NOT short of experts (QEngine's 90).
 constexpr int64_t kCacheHoldPct = 90;

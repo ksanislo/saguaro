@@ -838,7 +838,7 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
     if what == "wrote":
         if why == "appended":                           # an appending session file: only what changed was written
             return f"saved {conv} to disk: {human_bytes(size)} appended to its file ({ms / 1000:.1f} s)"
-        where = {"exit": "on shutdown", "direct": "straight from the GPU (no RAM to park it)",
+        where = {"exit": "on shutdown", "direct": "straight from the GPU (its RAM copy was not kept)",
                  "background": "in the background"}.get(why, "")
         return f"saved {conv} to disk {where} ({took})".replace("  ", " ")
     if what == "turn_saved":                            # SAGUARO_TURN_SAVE: where it sits (main / slotN), no park
