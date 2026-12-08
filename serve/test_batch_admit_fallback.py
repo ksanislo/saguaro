@@ -221,7 +221,7 @@ class SetupOneCardCheck(unittest.TestCase):
         kw.setdefault("shown", "Qwen4-35B-A3B-UD-Q4_K_XL")
         kw.setdefault("par", 2)
         kw.setdefault("ctx", 262144)
-        kw.setdefault("kv_bytes", 12672)          # (the engine's measured kv_bytes_token, --kv int8)
+        kw.setdefault("kv_bytes", 10560)           # (Qwen4-35B-A3B: 10 QSA layers x 1,056 B, qwen4_fit)
         kw.setdefault("n_cards", 1)
         kw.setdefault("env", {})
         return kw
@@ -235,7 +235,7 @@ class SetupOneCardCheck(unittest.TestCase):
         self.assertIn("--parallel 1", hint)       # (the way out: the solo path holds any context)
 
     def test_a_context_within_the_budget_passes(self):
-        self.assertIsNone(self.check(**self.base(ctx=65536)))     # (64K x 12.7 KB ~ 0.8 GB < the 1 GiB default)
+        self.assertIsNone(self.check(**self.base(ctx=65536)))     # (64K x 10.6 KB ~ 0.7 GB < the 1 GiB default)
 
     def test_a_raised_budget_passes(self):
         env = {"SAGUARO_ELASTIC_SLOTS_MIB": "4096"}
