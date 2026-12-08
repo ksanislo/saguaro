@@ -20822,7 +20822,18 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (cy_on && cy_held_n > 0)
                     std::fprintf(stderr, "saguaro batch: SAGUARO_READ_YIELD: the loan was lent again under held reads\n");
             }
-            const int64_t P = std::max<int64_t>(1, std::min(sp.chunk(), cy_on && cy_chunk > 0 ? std::min(piece, cy_chunk) : piece));
+            int64_t P = std::max<int64_t>(1, std::min(sp.chunk(), cy_on && cy_chunk > 0 ? std::min(piece, cy_chunk) : piece));
+            // PLAN gate-read-stall (b), REVIEW-RESULT F2: the real 3.2 s gap's chunk went through THIS admission
+            // path - the "KV staged" line the manager's finding dates it by is printed by this run's finish, not by
+            // read_part's PP line - and (b)'s cap in read_part's piece loop does not reach the pieces enqueued here
+            // (queue_pieces / br_feed / cy_feed all cut by P).  While >= 1 slot has an answer in progress, the same
+            // beside_chunk rule caps them; at sizing time nothing of this run has been measured (the pieces are cut
+            // before any is read), so the conservative unmeasured default stands in - 512 tok/s, under the slowest
+            // rate the gate's hosts measured, so one piece stays well under ~1 s on both.  A run that starts while
+            // nothing answers keeps the big chunk (the plan: a solo read keeps the big chunk).  The cap is the pure
+            // rule with constants (batch_read.hpp), not a knob; SAGUARO_SLOT_ADMIT_CHUNK stays the static loan bound
+            // it is.
+            if (batch_on()) P = strata::program::beside_chunk(P, 0.0);
             auto take = [&](const std::string& l) -> bool {
                 auto j = std::make_unique<AdmJob>();
                 if (!adm_parse(l, j->r) || j->r.slot < 0 || j->r.slot >= (int) bs.size()) {
