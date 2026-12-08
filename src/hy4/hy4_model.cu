@@ -769,13 +769,18 @@ struct Model::Impl {
     // holding the most first, and only where the CPU lane can take the layer over (a partial() one), so no expert is
     // left without a place to run.  HY4_HOT's swaps, HY4_PSTREAM's prompt copies and the GPU fetch's per-step
     // copies ride those blocks: all three are off once anything has been given back.  Asked from Gpu::alloc while
-    // Impl::load allocates (the gives_way hook) and from the iq light sets' scratch through the warm-up (ds4_iq's
-    // own retry, iq::set_give_way); nowhere else.
+    // Impl::load allocates (the gives_way hook), from the iq light sets' scratch through the warm-up (ds4_iq's
+    // own retry, iq::set_give_way), and from the elastic K/V rows' grow's refusal (kv_grow_vmm's relief, Ken
+    // 12-07's RULE memory context-wins-over-caches: the experts give way to a growing conversation's K/V);
+    // nowhere else.
     std::mutex give_mu;
     size_t gave_mb = 0;   // (MB of resident experts given back this start: the load's NOTE line)
     static bool give_way_cb(void* ctx, Gpu* gp, size_t bytes) { return ((Impl*) ctx)->give_way(*gp, bytes); }
-    bool give_way(Gpu& gp, size_t bytes) {
+    // freed_out (the kv-priority relief's accounting): the bytes actually given back, 0 when none - the caller
+    // retries the grow with them and the refusal's line names them
+    bool give_way(Gpu& gp, size_t bytes, size_t* freed_out = nullptr) {
         std::lock_guard<std::mutex> lk(give_mu);
+        if (freed_out != nullptr) *freed_out = 0;
         if (ps.on) return false;   // (pstream's copies would still copy into a block it gave back)
         cudaSetDevice(gp.dev);
         cudaDeviceSynchronize();
@@ -810,6 +815,7 @@ struct Model::Impl {
                           n0, blk >> 20);
         }
         (void) std::fflush(stderr);
+        if (freed_out != nullptr) *freed_out = freed;
         if (freed == 0) return false;
         hot.on = hot.want = hot.loaded = hot.learn = false;   // (the swaps ride the blocks given back)
         ps_want = false;   // (and pstream's copies: a prompt reads its experts as without it)
@@ -827,6 +833,25 @@ struct Model::Impl {
         for (Gpu& g : G)
             if (g.dev == dev) return give_way(g, bytes);
         return false;
+    }
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the expert VRAM cache's give for a growing
+    // conversation's K/V - the coldest layer's resident experts move to the CPU lane (a route miss reads the pack
+    // file - a speed penalty, never a refusal), down to the floor (a partial() layer: the lane can take it over;
+    // pstream on: no give, its copies would copy into a freed block).  ask() is the grow's own bytes - what the
+    // map needs; the bytes given back (0 when none could - the caller then refuses with the numbers).  The K/V
+    // rows' grow asks it at a refused map (kv_grow_vmm, both branches): the load's own mechanism, now also at a
+    // request's refusal - the experts give way to the context, the rule's first consumer.
+    size_t kv_give_experts(int dev, size_t ask) {
+        size_t freed = 0;
+        for (Gpu& q : G)
+            if (q.dev == dev) { (void) give_way(q, ask, &freed); break; }
+        if (freed > 0) {
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the expert cache gave %.2f MiB back to a growing "
+                         "conversation's K/V (%.2f MiB wanted; the map retried)\n",
+                         dev, (double) freed / 1048576.0, (double) ask / 1048576.0);
+            std::fflush(stderr);
+        }
+        return freed;
     }
     // The DFly2 drafter (Options::dfly2; the pack's dfly_* lines and model.dfly_layers.* tensors), on the head's GPU:
     // n dense layers, layer i reading trunk layer tgt[i]'s latent cache and the picks that layer's indexer made for the
@@ -4475,6 +4500,22 @@ struct Model::Impl {
         const uint64_t off = r.backed.load(), len = el::vram_map_bytes(off, to);
         if (len == 0) return true;
         if (!kv_vmm_back(r, off, len)) {
+            // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a map the driver refuses does NOT
+            // end the request while the expert VRAM cache could still give way - the experts give way to the
+            // growing conversation's K/V (kv_give_experts), and the map is asked once more with what they handed
+            // back (QFN's reactive relief, engines/qfn/src/core/layer.cpp:1309: round 0 asks, the step retries -
+            // a retry only when something was given).  The refusal that remains carries the numbers (the rule:
+            // only when MUST + K/V alone does not fit may a request be refused, and then with the numbers).
+            const size_t freed = kv_give_experts(r.dev, len);
+            if (freed > 0 && kv_vmm_back(r, off, len)) {
+                r.backed.store(to, std::memory_order_relaxed);
+                return true;
+            }
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the elastic rows' grow refused after the relief: %.2f MiB "
+                         "wanted, %.2f MiB the expert cache gave, %.2f MiB backed of %.2f MiB\n",
+                         r.dev, (double) len / 1048576.0, (double) freed / 1048576.0,
+                         (double) r.backed.load(std::memory_order_relaxed) / 1048576.0, (double) r.cap / 1048576.0);
+            std::fflush(stderr);
             char eb[256];
             std::snprintf(eb, sizeof eb, "elastic KV rows: GPU %d cannot back %llu MiB more of layer %d's cache at "
                           "position %lld (the VRAM is full: HY4_KV_VRAM_ELASTIC=0 pins it whole at the load instead)",
@@ -4729,6 +4770,22 @@ struct Model::Impl {
         if (len == 0) return true;
         std::string why;
         if (!kv_vmm_back(r, off, len, why)) {
+            // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a map the driver refuses does NOT
+            // end the request while the expert VRAM cache could still give way - the experts give way to the
+            // growing conversation's K/V (kv_give_experts), and the map is asked once more with what they handed
+            // back (QFN's reactive relief, engines/qfn/src/core/layer.cpp:1309: round 0 asks, the step retries -
+            // a retry only when something was given).  The refusal that remains carries the numbers (the rule:
+            // only when MUST + K/V alone does not fit may a request be refused, and then with the numbers).
+            const size_t freed = kv_give_experts(r.dev, len);
+            if (freed > 0 && kv_vmm_back(r, off, len, why)) {
+                r.backed.store(to, std::memory_order_relaxed);
+                return true;
+            }
+            std::fprintf(stderr, "saguaro hy4: GPU %d: the elastic rows' grow refused after the relief: %.2f MiB "
+                         "wanted, %.2f MiB the expert cache gave, %.2f MiB backed of %.2f MiB\n",
+                         r.dev, (double) len / 1048576.0, (double) freed / 1048576.0,
+                         (double) r.backed.load(std::memory_order_relaxed) / 1048576.0, (double) r.cap / 1048576.0);
+            std::fflush(stderr);
             // (G15) the driver's answer and the card's free figure ride the line: "the VRAM is full" was a guess -
             // the 12-01 sweep's refusal was a grow under 1 MiB (its len >> 20 said 0), and whether the next one is
             // the driver refusing a shape or the memory really gone is exactly what the code and this reading say
