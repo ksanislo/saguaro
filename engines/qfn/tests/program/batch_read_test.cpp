@@ -8,6 +8,7 @@
 
 using strata::program::batch_read_piece;
 using strata::program::concurrent_read_off;
+using strata::program::control_read_beside;
 using strata::program::ConcurrentReadSetup;
 using strata::program::piped_decode_budget_ms;
 using strata::program::piped_read_lead_in;
@@ -105,6 +106,14 @@ int main() {
     CHECK(slot_admit_direct(true, false, 1000, 17000, 16384));
     CHECK(!slot_admit_direct(true, false, 0, 16384, 16384));   // a promoted solo request: its main session holds it
     CHECK(slot_admit_direct(true, false, 0, 1 << 20, 0));      // gain 0: always beside
+    // control_read_beside: a single card's control-line read goes beside the decoding slots unless a blocker, a
+    // picture, the pipelined groups, or nothing decoding keeps it on the piecewise read (SAGUARO_READ_BESIDE)
+    CHECK(control_read_beside(true, false, false, true, nullptr));    // the case: read beside, slots decode
+    CHECK(!control_read_beside(false, false, false, true, nullptr));  // SAGUARO_READ_BESIDE=0
+    CHECK(!control_read_beside(true, true, false, true, nullptr));    // piped: the groups' own read-beside
+    CHECK(!control_read_beside(true, false, true, true, nullptr));    // pictures: the old way
+    CHECK(!control_read_beside(true, false, false, false, nullptr));  // nothing decodes: the piecewise read stops nobody
+    CHECK(!control_read_beside(true, false, false, true, "a free"));  // a concurrent read's blocker keeps it off
     // admit_turn_cut: the last turn token after resume; a short trailing turn of the tail role moves it back
     {
         const std::vector<int32_t> ids = {1, 9, 2, 3, 9, 4, 5, 9, 7, 6};

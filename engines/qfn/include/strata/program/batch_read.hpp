@@ -111,6 +111,21 @@ inline bool slot_admit_direct(bool busy, bool images, int64_t slot_prefix, int64
     return gain <= 0 || other_prefix - slot_prefix < gain;
 }
 
+/// SAGUARO_READ_BESIDE (default on; the 1.3.5 stall gate's read stall): the control-line prompt read - a solo GEN,
+/// or a --batch admission's old-way read (BGEN -> GEN 1) - on a single card (no layer split, so the pipelined
+/// groups' own read-beside does not apply) reads BESIDE the decoding slots when a slot decodes now: the read runs
+/// on a thread of its own while the serve loop runs the batch windows, so the slots keep decoding and the read
+/// slows to share - instead of the piecewise read that owns the serve thread piece by piece (a piece is a whole
+/// prompt chunk, up to 32768 tokens: the 1.3.5 stall gate's 90K read held mortar's batch 10 s and Paul's 56 s).
+/// The concurrent read's blockers (`conc_off`, the first reason) keep it off, as they keep SAGUARO_PIPED_CONCURRENT
+/// off; a picture's read keeps the old way (its rows' pinned slots are grown at a size known only then); with
+/// nothing decoding the piecewise read stands (it stops nobody).  `asked`: SAGUARO_READ_BESIDE is not =0.
+inline bool control_read_beside(bool asked, bool piped, bool images, bool decoding, const char* conc_off) {
+    if (!asked || piped || images) return false;
+    if (!decoding) return false;
+    return conc_off == nullptr;
+}
+
 /// Where an admission's read stops for the slot's turn checkpoint (as the main path's turn_at): the prompt's last
 /// `turn` token after `resume`, moved back over a short trailing turn of `tail_role` (#458); -1: none.
 template<class Tok>
