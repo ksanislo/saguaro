@@ -108,6 +108,40 @@ jobs:
       - name: Installer and tools tests
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
 
+  # The C++ test suite that needs no GPU: the top-level ctest's CPU registrations (CMakeLists.txt's host-code
+  # blocks - 76 on a Linux runner), configured with no CUDA/HIP and run with the GPU hidden.  The GPU parity
+  # tests, the engine gates and the device selftests stay on the maintainers' cards (CONTRIBUTING.md); this job
+  # never configures a toolkit, so it cannot reach them.  engines/qfn's own CPU suite is a follow-up: it builds
+  # and runs GPU-free, but its two NUMA-split pool tests (pool_tasks_test, pool_cores_test) assume a single-node
+  # topology and fail on a multi-node host - see docs/design/arch14/gpuless-ci.md.
+  cpu-ctest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      # ggml-cpu for the native-expert lane (CMakeLists.txt's MAYA_GGML_DIR), at the commit the installer pins;
+      # only its ggml/ subdir is read (the CPU blocks add_subdirectory it and link ggml-cpu - nothing else)
+      - uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 3cf03257f219afbe7334045ff7c6a06ac68c627d
+          path: third_party/llama.cpp
+          sparse-checkout: |
+            ggml
+      - name: Configure (no CUDA/HIP - the CPU blocks only)
+        # MAYA_BUILD_TESTS defaults OFF (tests/CMakeLists.txt was never committed), so the job says it; the
+        # expert_parity test registers only where pack/full/experts.bin exists, so it is absent here, not skipped
+        run: cmake -B "$RUNNER_TEMP/build" -G Ninja -DCMAKE_BUILD_TYPE=Release -DMAYA_BUILD_TESTS=ON -DMAYA_GGML_DIR="$GITHUB_WORKSPACE/third_party/llama.cpp"
+      - name: Build the CPU test programs
+        run: |
+          cmake --build "$RUNNER_TEMP/build"
+          # the ten EXCLUDE_FROM_ALL test programs are not in `all`; built by name (the block's own comment:
+          # "a build without the suite builds it by name")
+          cmake --build "$RUNNER_TEMP/build" --target ds4_engram_reader_test ds4_multi_attn_plan_test ds4_prompt_mem_test ds4_cpu_prepare_rows_test ds4_cpu_prepare_stub_test hipblaslt_table_list_test env_report_test env_switch_test idle_gate_test granule_arena_test
+      - name: ctest, the GPU hidden
+        # CUDA_VISIBLE_DEVICES= hides any card the runner happens to have: these are the CPU registrations
+        run: CUDA_VISIBLE_DEVICES= ctest --test-dir "$RUNNER_TEMP/build" --output-on-failure
+
   # The QFN engine (engines/qfn) compiled for AMD (gfx1201) in AMD's ROCm 7.1 image: a HIP compile break fails here.
   # No GPU on the runner - the HIP parity tests (ctest) run on an AMD card (tools/qfn/build_hip.sh).
   qfn-hip-compile:
