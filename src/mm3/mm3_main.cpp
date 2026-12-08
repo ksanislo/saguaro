@@ -60,6 +60,7 @@
 #include "mm3_cpu.hpp"
 #include "mm3_env.hpp"
 #include "mm3_kernels.cuh"
+#include "mm3_kv_relief.hpp"
 #include "mm3_lane_plan.hpp"
 #include "mm3_meta.hpp"
 #include "mm3_model.hpp"
@@ -1991,6 +1992,42 @@ int serve_multi(mm3::Model& m, const std::vector<int>& eos, int chunk, const std
             std::fflush(stdout);
         }
     };
+    // kv-priority (Ken 12-07 RULE context-wins-over-caches): the relief a growing conversation's K/V takes from
+    // before its elastic host K/V's pin refuses - the idle conversations' pinned host K/V, least recently used
+    // first, never the growing one (it is the request being admitted).  Each victim gives its whole elastic host
+    // K/V back to the OS (m.kvh_release_conv, which syncs the cards quiet first) and its serve-side cache is
+    // cleared, so it reads from token 0 - or its saved file, slots.load's own - when it comes back: "parked
+    // first under pressure".  The expert RAM tier and the index cache's host tier are NOT walked (the inventory,
+    // scratch/kvp-mm3/inventory.md): each is ONE pinned region with no granular give-back, and the setup sizes
+    // them (saguaro.py's mm3_context_limit / mm3_recommended_context).  serve()'s single sequence has no idle
+    // conversation to take from, so only this multi-conversation loop registers the walk.  It runs on the serve
+    // thread only - every ctx_ensure caller (admit, the decode steps, state_load's copy, :495) is this thread -
+    // so the seqs it walks need no lock.
+    mm3::set_kv_relief([&](uint64_t bytes, int growing) -> uint64_t {
+        std::vector<int> order(seqs.size());
+        for (size_t i = 0; i < seqs.size(); ++i) order[i] = (int) i;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return seqs[(size_t) a].used < seqs[(size_t) b].used; });
+        uint64_t got = 0;
+        for (int s : order) {
+            if (got >= bytes) break;
+            if (s == growing || seqs[(size_t) s].busy) continue;   // (never the growing conversation, nor a running one)
+            const size_t freed = m.kvh_release_conv(s);
+            if (freed == 0) continue;                              // (nothing pinned here)
+            seqs[(size_t) s].state.clear();                        // (its cache is gone: it reads from token 0, or its file, on)
+            seqs[(size_t) s].held.clear();
+            got += freed;
+            std::fprintf(stderr,
+                         "saguaro mm3: KV streaming: conversation %d gave %.2f MB of pinned host K / V back to "
+                         "conversation %d's grow (%.2f of %.2f MB asked)\n",
+                         s, (double) freed / 1048576.0, growing, (double) got / 1048576.0,
+                         (double) bytes / 1048576.0);
+        }
+        return got;
+    });
+    struct KvReliefScope {
+        ~KvReliefScope() { mm3::set_kv_relief(nullptr); }
+    } kv_relief_scope;
     std::string line;
     while (!quit) {
         if (run.empty() && waiting.empty() && deferred.empty() && !m.ctx_give(0.25)) {
