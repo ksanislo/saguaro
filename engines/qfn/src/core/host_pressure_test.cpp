@@ -120,6 +120,27 @@ int main() {
             s.available = 1 * G;
             check(hp::pressure_now(s), "low MemAvailable alone enters, with PSI and swap calm");
         }
+        // PLAN-slot-takeover-stall's question, pinned: the 12-07 "RAM pressure stage 1/2" lines on a box
+        // with 146 GiB free - which signal can fire there?  MemAvailable cannot (the floor is 2 GiB); it
+        // is PSI over the bar or a pswpin that rises AT ALL (one page between two 1 Hz samples).  Session
+        // saves' page-cache churn reaches the rule only through PSI (writeback and reclaim stalls count
+        // as memory stalls), never through the box's free RAM.
+        {
+            hp::PressureSample big = calm_sample();
+            big.available = 146 * G;
+            check(!hp::pressure_now(big), "146 GiB available, PSI calm, swap flat: no pressure");
+            check(hp::pressure_stage(big, 0, 0.0) == 0, "the calm big-RAM sample holds stage 0");
+            hp::PressureSample big_psi = big;
+            big_psi.psi_some10 = 10.5;
+            check(hp::pressure_now(big_psi), "146 GiB available but memory stalls over the bar: pressure - the "
+                                             "churn's route into the rule");
+            check(hp::pressure_stage(big_psi, 0, 0.0) == 1, "and it enters stage 1 like any pressure sample");
+            hp::PressureSample big_swap = big;
+            big_swap.pswpin = 12345;
+            big_swap.pswpin_prev = 12344;
+            check(hp::pressure_now(big_swap), "146 GiB available and ONE swapped-in page since the last sample: "
+                                             "pressure - the rise is the signal, not the level");
+        }
     }
 
     // ---- enter: a pressure sample enters ONE stage (the monitor runs at 1 Hz) -------------------
