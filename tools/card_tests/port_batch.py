@@ -797,9 +797,11 @@ def main(argv=None) -> int:
     if args.dry_run:
         print()
         print("dry-run: nothing built, nothing run.  A real run would:")
-        if merges["tree"]:
+        if merges["acc"]:
             print(f"  export {merges['tree'][:10]} -> {out}/src-merged ; build -> {out}/build-{host}")
             print("  " + " ".join(build_cmds(host, out / "src-merged", out / f"build-{host}", args.python)))
+        else:
+            print("  (no port merged - nothing to build; every graded port is conflict-BLOCKED)")
         print(f"  per switch port: off/on arms interleaved x{args.reps} on the merged engine, probes "
               f"decode/chat1/chat2/read8k, greedy, via cardrun's test copy on port {args.port}")
         if noswitch:
@@ -815,7 +817,7 @@ def main(argv=None) -> int:
     if held:
         raise SystemExit(f"port {args.port} is held by {held} - stop it or pick another (--port)")
     out.mkdir(parents=True, exist_ok=True)
-    if not merges["tree"]:
+    if not merges["acc"]:
         raise SystemExit("no merged tree (every port blocked?) - nothing to build")
     src, bdir = out / "src-merged", out / f"build-{host}"
     print(f"exporting the merged tree to {src} ...", flush=True)

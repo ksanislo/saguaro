@@ -219,6 +219,15 @@ class TestMerge(SyntheticRepo):
         self.assertTrue((dest / "new2.txt").is_file())
         self.assertTrue((dest / "a.txt").is_file())
 
+    def test_nothing_merged_leaves_acc_none_but_a_nonempty_base_tree(self):
+        # L2: with no port merged, merge_all returns acc=None (nothing to build) yet tree = the BASE tree
+        # (never empty), so the "no merged tree" guard must key on acc, not tree - the tree guard can't fire
+        base = git(self.dir, "rev-parse", "main").strip()
+        r = pb.merge_all(self.dir, base, [])
+        self.assertIsNone(r["acc"])
+        self.assertIsNotNone(r["tree"])                       # the base tree: the old guard never fired
+        self.assertEqual(r["tree"], git(self.dir, "rev-parse", f"{base}^{{tree}}").strip())
+
 
 class TestMergeBlockedRows(SyntheticRepo):
     """M2: a conflict-BLOCKED port's changes are NOT in the merged tree, so it must not be measured on
