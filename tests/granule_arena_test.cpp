@@ -101,6 +101,40 @@ int main() {
     check(p.pins.size() == pins_before + 1, "the granule is pinned again, once");
     check(a.base()[40 * M] == 0, "and what the last conversation wrote is gone (zero again)");
 
+    // release_above (the kv-priority relief's give, src/hy4/hy4_model.cu's kv_host_grow): the granules that
+    // start at or after a range go back to the kernel, the range's own stay pinned - a displaced conversation's
+    // stale rows give way to the conversation growing, and the next writer re-pins what it writes, zero-filled
+    {
+        GranuleArena e;
+        FakePinner q;
+        check(e.open(512 * M, 128 * M, err), "open for the release_above test");
+        q.base = e.base();
+        check(e.ensure(0, 512 * M, q, err) && q.pins.size() == 4, "the whole arena pinned, granule by granule");
+        e.base()[300 * M] = 0xAB;   // (the displaced conversation's row, in a granule above the range)
+        const uint64_t given = e.release_above(256 * M, q);
+        check(given == 256 * M, "the two granules above the range give their bytes back");
+        check(e.pinned_bytes() == 256 * M && e.pinned_at(0) && e.pinned_at(255 * M), "the range's own granules stay");
+        check(!e.pinned_at(256 * M) && !e.pinned_at(384 * M), "the granules above are unpinned");
+        check(q.unpins.size() == 2 && q.unpins[0].first == 256 * M && q.unpins[1].first == 384 * M,
+              "each given granule at its own registration base");
+        check(e.release_above(512 * M, q) == 0, "nothing starts at or after the arena's end");
+        check(e.ensure(0, 512 * M, q, err) && e.pinned_bytes() == 512 * M, "the next writer re-pins what it writes");
+        check(q.pins.size() == 6, "the two given granules pinned again, once each");
+        check(e.base()[300 * M] == 0, "the displaced conversation's row is gone (zero again)");
+        e.close();
+    }
+    {
+        GranuleArena f;
+        FakePinner q;
+        check(f.open(256 * M, 64 * M, err), "open for the unaligned release_above");
+        q.base = f.base();
+        check(f.ensure(0, 256 * M, q, err) && q.pins.size() == 4, "pinned whole");
+        const uint64_t given = f.release_above(100 * M, q);   // (100M falls inside granule 1: the granule containing it stays)
+        check(given == 128 * M, "only the granules starting at or after the offset go");
+        check(f.pinned_at(64 * M) && !f.pinned_at(128 * M), "the granule the offset falls inside stays pinned");
+        f.close();
+    }
+
     // granule sizes: page-rounded at the small end, and the last short granule is only its own bytes
     {
         GranuleArena c;
