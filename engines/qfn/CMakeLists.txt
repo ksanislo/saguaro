@@ -13,6 +13,12 @@ cmake_minimum_required(VERSION 3.24)
 # still holds one) is refused here, one line per name naming its SAGUARO_* replacement
 include(cmake/saguaro_old_names.cmake)
 project(strata VERSION 0.1.49.2 LANGUAGES CXX)
+
+# windows.h defines min/max macros that break std::min/std::max wherever it is included before <algorithm>;
+# some headers set NOMINMAX themselves, but the include order cannot be relied on - set it for every target.
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
@@ -1868,7 +1874,13 @@ add_library(strata_kernels_cpu STATIC src/kernels/cpu/expert.cpp src/kernels/cpu
 target_include_directories(strata_kernels_cpu PUBLIC include)
 # Plan v0.3 P6: only the kernel files get the AVX-512 / AVX2 flags; the pool and the probe run on any x86-64,
 # and the engine picks the kernels at run time (cpu_avx512_ok).
-if(MSVC)
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  # clang-cl takes MSVC's spelling but, unlike cl, checks intrinsics against the enabled features: /arch:AVX512
+  # leaves VNNI / VBMI (and F16C / FMA) off, so name them through /clang: as the GCC branch does.
+  set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS
+                              "/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;/clang:-mfma")
+  set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2;/clang:-mfma;/clang:-mf16c")
+elseif(MSVC)
   set_source_files_properties(src/kernels/cpu/expert.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   set_source_files_properties(src/kernels/cpu/q2_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
 else()
@@ -2759,4 +2771,27 @@ if(SAGUARO_HIP_GFX906)
                                       ${CMAKE_CURRENT_SOURCE_DIR}/src/prefill/moe_f16_kq_qwen4.cu)
   endif()
   set_source_files_properties(${_strata_cu} PROPERTIES LANGUAGE HIP)
+endif()
+
+# clang-cl (CMake: MSVC + Clang) takes cl's /arch: spelling but, unlike cl, checks intrinsics against the enabled
+# features - /arch:AVX512 leaves VNNI/VBMI off, /arch:AVX2 leaves FMA/F16C off. Give every CPU kernel file the
+# same feature set the GCC/Clang branch names, read from the /arch: level its MSVC options already carry.
+if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
+  file(GLOB _saguaro_cpu_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/*.cpp")
+  foreach(_f IN LISTS _saguaro_cpu_kernels)
+    get_source_file_property(_o "${_f}" COMPILE_OPTIONS)
+    if(NOT _o)
+      continue()
+    endif()
+    if(_o MATCHES "/arch:AVX512")
+      list(APPEND _o "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
+                     "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512vpopcntdq" "/clang:-mbmi2"
+                     "/clang:-mf16c" "/clang:-mfma")
+    elseif(_o MATCHES "/arch:AVX2")
+      list(APPEND _o "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
+    elseif(_o MATCHES "/arch:AVX")
+      list(APPEND _o "/clang:-mavx")
+    endif()
+    set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
+  endforeach()
 endif()

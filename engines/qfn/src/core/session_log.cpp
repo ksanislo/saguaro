@@ -56,6 +56,19 @@ bool session_log_peek(const std::string&, const SessionFileIdentity&, SessionPee
     error = "session log: not built on this platform";
     return false;
 }
+bool session_log_capture(SessionLogTurn&, SavedConversation&&, const std::vector<SessionKvSource>&,
+                         const std::vector<std::vector<SessionKvSource>>&,
+                         const std::vector<std::vector<std::array<uint64_t, 5>>>*, bool, std::string& error) {
+    error = "session log: not built on this platform";
+    return false;
+}
+bool session_log_save_turn(const std::string&, const SessionLogTurn&, uint64_t, const SessionFileIdentity&,
+                           SessionLogStats&, std::string& error, const SessionWriteOptions&, SessionStatus* st,
+                           const SessionLogOptions&) {
+    if (st) st->error = SessionError::invalid;
+    error = "session log: not built on this platform";
+    return false;
+}
 #else
 
 namespace {

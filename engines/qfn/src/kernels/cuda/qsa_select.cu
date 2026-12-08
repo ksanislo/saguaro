@@ -19,6 +19,9 @@
 #include <cstdlib>
 #include <cstring>
 
+// portable count-trailing-zeros (MSVC has no __builtin_ctzll); host-side logging only
+static inline int qsa_ctz64(unsigned long long v) { int n = 0; while (v && !(v & 1ull)) { v >>= 1; ++n; } return n; }
+
 namespace strata::kernels {
 namespace {
 
@@ -2124,7 +2127,7 @@ static bool block_scores_sm75(const float* pooled, const float* dead, const floa
                                  queries[d].load(), c, d);
         });
     const long long nc = calls[dev].fetch_add(1) + 1, nqs = queries[dev].fetch_add(nq) + nq;
-    if ((nc & (nc - 1)) == 0 && (__builtin_ctzll((unsigned long long) nc) % 4) == 0)
+    if ((nc & (nc - 1)) == 0 && (qsa_ctz64((unsigned long long) nc) % 4) == 0)
         std::fprintf(stderr, "qsa select: sm75 scorer used for %lld queries (%lld calls) on CUDA%d (SAGUARO_SELECT_SM75=1, "
                              "FP16 hi/lo tensor cores; this call nq=%lld reach=%lld blocks, %lld key tiles per CTA)\n",
                      nqs, nc, dev, (long long) nq, (long long) reach, (long long) tpc);
