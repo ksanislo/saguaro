@@ -628,9 +628,11 @@ def port_figures(results, task):
             "exact": exact, "off_read": mean(off_reads) or None, "on_read": mean(on_reads) or None}
 
 
-def port_row(p, host, family, fig, band, exact_mode, runsh=None):
-    """One port's finished row: the figures in, POS/NEU/NEG (or KL-OWED / DIFFERS) out."""
-    sw = port_switch(p)
+def port_row(p, host, family, fig, band, exact_mode, runsh=None, switch_over=None):
+    """One port's finished row: the figures in, POS/NEU/NEG (or KL-OWED / DIFFERS) out.  switch_over is
+    threaded so the row's switch column names the --switch override that was actually toggled, not the
+    first detected env."""
+    sw = port_switch(p, switch_over)
     runsh = p["runsh"] if runsh is None else runsh
     if fig is None:
         return render_row(p["task"], host, family, sw, "-", "-", "-", "-", exact_mode, runsh, "not measured")
@@ -875,7 +877,8 @@ def main(argv=None) -> int:
     for p in switch_ports:
         fig = port_figures(results, p["task"])
         final.append(port_row(p, host, family, fig, args.speed_band,
-                              exactness_mode(p["task"], exact_over.get(p["task"]))))
+                              exactness_mode(p["task"], exact_over.get(p["task"])),
+                              switch_over=switch_over))
     shared_figs = [a for a in results["arms"] if a.get("port") == "<shared>"]
     if shared_figs:
         base_fig = summarize_arm(next(a for a in shared_figs if a["arm"] == "base"))

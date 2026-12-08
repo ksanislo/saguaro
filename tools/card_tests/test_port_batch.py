@@ -397,6 +397,10 @@ class TestArmsAndGrading(unittest.TestCase):
         self.assertFalse(fig2["exact"])
         self.assertIn("DIFFERS", pb.port_row(port, "t4", "qfn", fig2, 2.0, "identity"))
         self.assertIn("KL-OWED", pb.port_row(port, "t4", "qfn", fig2, 2.0, "kl"))
+        # L1: the finished row names the --switch override that was actually toggled, not the first env
+        row_ovr = pb.port_row(port, "t4", "qfn", fig, 2.0, "identity", switch_over={"demo": "SAGUARO_Z"})
+        self.assertIn("SAGUARO_Z", row_ovr)
+        self.assertNotIn("SAGUARO_X", row_ovr)
 
     def test_render_and_update_results(self):
         rows = [pb.render_row("t1", "t4", "qfn", "SAGUARO_X", "POS", "10->12 (+20.0%)", "same",
