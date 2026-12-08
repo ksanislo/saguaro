@@ -8,9 +8,9 @@
 #include "maya/kernels/glm_fast.hpp"
 #include "maya/kernels/glm_batch.hpp"   // mla_decode_v70 (Volta)
 #include "maya/kernels/exl3.hpp"
+#include <cstring>   // (the graphs' launch hook below: std::memcpy of a kernel pointer, CUDA and HIP alike)
 #if defined(MAYA_USE_HIP)
 #include "maya/kernels/glm_expert_bench.hpp"
-#include <cstring>
 #endif
 
 #if !defined(MAYA_USE_HIP)
