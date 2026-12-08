@@ -2189,7 +2189,7 @@ class StrataEngine:
         phase = "none"            # solo -> (admit -> slot) ; "done" once the engine has finished with this request
         stop_sent = False
         yields, solo_again, refused = 0, 0, 0
-        to_solo = False     # an admission the slot had no RAM for goes on in the solo session
+        to_solo = False     # a memory-refused admission (BADM 0 ram / solo) goes on in the solo session
         admit_wait, admit_since, admit_said = False, 0.0, False   # #1603: waiting for a slot, since when, said
         try:
             while True:   # a request in a slot that is left alone goes back to the solo path
@@ -2447,15 +2447,22 @@ class StrataEngine:
                         yield t
                     if not cont:
                         raise_bad_finish(self._done_finish())   # #879 / no VRAM
-                    if not cont and self._ctl_result and self._ctl_result[2:3] == ("ram",):
-                        # no RAM for the slot to hold it, but the solo session does: on there when nothing else
-                        # decodes (it reads nothing again), else the request ends with the 503 that says why
+                    # batch-admit-fallback: the slot could not hold the conversation, but the solo session
+                    # does - it read the prompt and made the first token, and its K/V streams from the host
+                    # with the resident window.  The engine's marker says which refusal: 'ram' (no RAM to
+                    # pin the slot's context) or 'solo' (no VRAM / no slot budget - the card's expert cache
+                    # gave all it can).  On with the solo path when nothing else decodes (it reads nothing
+                    # again), else the request ends with the 503 that says why - never with its one token
+                    # and finish length (1.3.4 on Paul's P40: every conversation over ~130K ended there).
+                    adm_why = self._ctl_result[2] if self._ctl_result and len(self._ctl_result) >= 3 else None
+                    if not cont and adm_why in ("ram", "solo"):
                         with self.slot_cv:
                             alone = not any(v for b, v in enumerate(self.slot_busy) if b != slot) and self.waiting == 0
                         if not alone or cancel.is_set() or int(max_new) - len(out) <= 1:
-                            raise_bad_finish("ram")
-                        print(f"[saguaro] slot {slot} has no RAM for this conversation: it goes on in the solo session",
-                              flush=True)
+                            raise_bad_finish("ram" if adm_why == "ram" else "vram")
+                        print(f"[saguaro] slot {slot} could not hold this conversation"
+                              f" ({'no RAM' if adm_why == 'ram' else 'no VRAM / no slot budget'}): it goes on "
+                              "in the solo session (batch-admit fallback)", flush=True)
                         carry_leg(carry, self.last)
                         self.slot_live[slot] = None
                         with self.slot_cv:
@@ -2464,6 +2471,13 @@ class StrataEngine:
                             self.slot_cv.notify_all()
                         slot, gen0 = None, None
                         prompt, left = list(ids) + out, int(max_new) - len(out)
+                        # the main context holds this conversation now - the fallback's own premise - so book
+                        # it: the clear above leaves main_held empty, which tells the next request's
+                        # SAGUARO_SLOT_SOLO routing the main context is free when it is not, and would hand
+                        # this request back to the slot just freed should that routing ever read it before
+                        # the solo leg overwrites it.  (The [:-1] is the driver's own held-stream convention,
+                        # as a solo DONE leaves it: every token fed but the last.)
+                        self.main_held = prompt[:-1] if out else list(prompt)
                         solo_again += 1
                         to_solo = True
                         break

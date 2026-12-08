@@ -10796,6 +10796,9 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     # T4 configs run it; --parallel N says, and a config written before keeps its value on a several-cards layout
     par = (getattr(a, "parallel", None) or (old.get("parallel") if len(pc["gpus"]) > 1 else None)
            or (2 if len(pc["gpus"]) > 1 else 1))
+    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
+        qfn_parallel_slot_check(Q.shown("qfn", quant), int(par), ctx, QF.KV_BYTES, len(pc["gpus"]),
+                                {**lay["env"], **(old.get("env") or {}), **parse_env(a.env)})
     # pictures on every layout: the elastic encoder only starts once the engine lends it the card's room, and
     # there are exactly two lend paths - the give path (the batch slots' room: answers-at-once 2 or more makes
     # --batch N, and with the GENERIC ELASTIC_* keys the engine then says "INFO vision_lend=1" and takes VLEND -
@@ -10916,6 +10919,39 @@ def qfn_context_cost(par: int, ctx: int, lay: dict) -> None:
         soft = memlock_soft_gib()
         if soft is None or soft >= tier:    # (the tier's own warning was given before the questions; this
             memlock_tier_warn(tier + kv_gib)   #  one covers the K/V on top of it - never the same line twice)
+
+
+QFN_SLOT_BUDGET_MIB = 1024   # (the engine's SAGUARO_ELASTIC_SLOTS_MIB default a card - generate.cpp)
+
+
+def qfn_parallel_slot_check(shown: str, par: int, ctx: int, kv_bytes: int, n_cards: int, env: dict) -> None:
+    """batch-admit-fallback, the setup half (1.3.4, Paul's P40): on ONE card a batch slot holds its
+    conversation's whole K/V in the card's slot budget - SAGUARO_ELASTIC_SLOTS_MIB a card, the engine's default
+    1024 MiB (the expert cache's give path may add room at runtime, but the setup does not promise what the
+    budget alone cannot back).  A context whose K/V outgrows the budget is a context a slot cannot hold: a
+    conversation that grows into it fails its admission - the engine then goes on solo (the fallback above),
+    the answer completes, but "answers at once" was not what the card backs.  Refused with the numbers, where
+    the check applies: one card, and the elastic slots on (a lean or off slot holds no VRAM arrays backed from
+    a budget - its K/V is the host's).  AMD forces lean slots whatever the env says, so the callers skip it."""
+    par = int(par or 1)
+    if par <= 1 or n_cards != 1:
+        return
+    if str(env.get("SAGUARO_ELASTIC_SLOTS") or "1") in ("", "0", "lean"):
+        return
+    try:
+        budget_mib = int(str(env.get("SAGUARO_ELASTIC_SLOTS_MIB") or QFN_SLOT_BUDGET_MIB))
+    except ValueError:
+        budget_mib = QFN_SLOT_BUDGET_MIB
+    need = max(0, ctx) * max(0, kv_bytes)
+    budget = max(0, budget_mib) << 20
+    if need <= budget:
+        return
+    fail(f"--parallel {par} on one {shown} card does not fit at {context_label(ctx)}: a batch slot holds its "
+         f"conversation's whole K/V in the card's slot budget, and {context_label(ctx)} of K/V is about "
+         f"{need / 1e9:.0f} GB against the budget's {budget / 1e9:.0f} GB (SAGUARO_ELASTIC_SLOTS_MIB, "
+         f"{max(0, budget_mib)} MiB a card)",
+         f"--parallel 1 (the solo path streams a conversation's K/V from the host and holds any context), a "
+         f"shorter --context, or SAGUARO_ELASTIC_SLOTS_MIB raised past {need >> 20} MiB")
 
 
 def qfn_check_line(quant: str, lay: dict) -> str:
@@ -11499,6 +11535,9 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     par = getattr(a, "parallel", None) or old.get("parallel")
     if not par:   # (every expert in VRAM batches well: Q4F.default_parallel)
         par = Q4F.default_parallel(fitted.get("where"), mem_gb()[0], dense) if len(cards) > 1 else 1
+    if not hip:   # (AMD forces lean slots: no VRAM budget for a slot's K/V to fail against)
+        qfn_parallel_slot_check(Q.shown("qwen4", f"{m}-{q}"), int(par), ctx,
+                                Q4F.kv_layers(m) * Q4F.KV_BYTES_LAYER, len(cards), env)
     # pictures as Qwen3.8-Flash-Next's (write_config_qfn): the elastic reader, lent room by the batch slots or,
     # on one NVIDIA card at parallel 1, by a --vram-elastic expert cache; neither path: text only
     if vexe is not None and mmproj is not None:

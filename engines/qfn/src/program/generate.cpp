@@ -27199,6 +27199,16 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // could not say which of them the log's gap was)
                 const auto tc_p = Clock::now();
                 bool adm_ram = false;   // (BADM <slot> 0 ram: the solo session still holds it)
+                // batch-admit-fallback (1.3.4, Paul's P40): a failed admission must never end the answer - a
+                // request that ends here with its one token and finish `length` reads as "max tokens" to the
+                // client.  The solo session still holds the conversation either way (it read the prompt and
+                // made the first token; its K/V streams from the host with the resident window), so a memory
+                // refusal says "solo" and the server continues the request there: BADM <slot> 0 solo.  The
+                // elastic give path (the expert cache's room) already ran inside the fit - this is what
+                // is left when the card has given all it can.  (The marker is the serial copy's: the takeover
+                // path's own fit/save refusals keep the takeover branch's markers - its switch is off by
+                // default until the card run; the interaction rides REPORT-int-135d's open questions.)
+                bool adm_solo = false;
                 // PLAN-slot-takeover-stall: with SAGUARO_SLOT_TAKEOVER the handoff runs off this thread - the
                 // fit here (the slot's host copies pre-grown during the read, the cards giving in parallel),
                 // the save (the solo sessions -> the job's host images) here with the device drained, and the
@@ -27233,6 +27243,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 } else if (cont && !copy_to_slot(admit_slot, live, err)) {
                     std::fprintf(stderr, "saguaro serve: batch admission failed: %s\n", err.c_str());
                     adm_ram = err.rfind("no RAM is left", 0) == 0;
+                    adm_solo = adm_ram || err.rfind("no VRAM is left", 0) == 0 ||
+                               err.find("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room") != std::string::npos;
+                    if (adm_solo && !adm_ram)
+                        std::fprintf(stderr, "saguaro serve: slot %d could not hold the conversation (%s): the "
+                                             "solo session still holds it (BADM %d 0 solo)\n",
+                                     admit_slot, err.rfind("no VRAM is left", 0) == 0 ? "no VRAM" : "the slot budget",
+                                     admit_slot);
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
                 }
@@ -27431,8 +27448,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 // (PLAN-slot-takeover-stall: the takeover's BADM rides the landing - takeover_land prints it,
                 // 1 when the slot took the conversation, 0 when its restore failed)
+                // BADM <slot> 0 ram: the solo session still holds it (no RAM for the slot).
+                // BADM <slot> 0 solo: a VRAM / slot-budget refusal - same, the server continues it solo
+                // (batch-admit-fallback).  No marker: the request ends here as the engine said (a device
+                // refusal, nonfinite, ...) - never a memory refusal (that one says solo or ram).
                 if (!takeover)
-                    std::printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0, adm_ram ? " ram" : "");
+                    std::printf("BADM %d %d%s\n", admit_slot, cont ? 1 : 0,
+                                adm_ram ? " ram" : adm_solo ? " solo" : "");
                 if (cont) moved_to = admit_slot;
                 if (trace && piped && cont) {
                     rows_wait = "the admission";
