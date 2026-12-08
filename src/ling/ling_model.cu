@@ -379,6 +379,7 @@ void Model::kv_reserve_gpu(Gpu& gp, size_t lat_row_b, size_t kpe_row_b, bool wit
                                  ": could not reserve the context's address space for the elastic K/V");
     gp.kv_va = sp.va;
     gp.kv_backed.assign((size_t) n_conv, 0);
+    gp.kv_evicted.assign((size_t) n_conv, 0);
 }
 
 // Back tokens [cur, tok_end) in every KV region of the BOUND conversation on this GPU (--parallel, L9: the other
@@ -459,12 +460,14 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
             return true;
         }
         for (size_t j = 0; j < got.size(); ++j) vmm::release(got[j]);   // (a granule the driver will not give:
-        // kv-priority (Ken 12-07 RULE context-wins-over-caches): the grow takes from the EVICTABLE consumers in
-        // order of cheapest to refetch, down to their floors, before it is refused.  A parked conversation's rows
-        // are on disk - its restore point re-backs them when it is bound again - so its span gives way first; the
-        // expert VRAM pool's coldest slots give the remainder.  (The expert RAM tier and the OS page cache are
-        // host memory: they do not answer a device granule, so they are not asked here - the RAM tier's own
-        // give-back is SAGUARO_LING_GIVE_BACK's, and the setup sizes both.)
+        // kv-priority (Ken 12-07 RULE context-wins-over-caches): the grow takes from the EVICTABLE consumers, down
+        // to their floors, before it is refused.  A parked conversation's trunk span gives way first (in slot
+        // order - every parked span costs the same to re-back, so there is no cheaper one to prefer); the expert
+        // VRAM pool's coldest slots give the remainder.  The drop is recorded in gp.kv_evicted so the admission
+        // path refuses the reuse path for that conversation (its rows are NOT on disk - they live in VRAM and
+        // reach disk only through the snapshot mechanism - so the reuse path must not trust them).  (The expert
+        // RAM tier and the OS page cache are host memory: they do not answer a device granule, so they are not
+        // asked here - the RAM tier's own give-back is SAGUARO_LING_GIVE_BACK's, and the setup sizes both.)
         size_t gave = 0;
         for (int s = 0; s < (int) gp.kv_backed.size() && gave < bytes; ++s) {
             if (s == bound_conv_) continue;   // (the bound conversation is the one growing - never its own rows)
@@ -472,8 +475,8 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
             if (freed > 0) {
                 gave += freed;
                 std::fprintf(stderr, "ling elastic: CUDA%d a parked conversation's context cache gives %.2f MiB "
-                                     "back to a growing conversation's K/V (conversation %d; its rows are on disk "
-                                     "and re-back when it is bound again)\n",
+                                     "back to a growing conversation's K/V (conversation %d; its trunk rows are "
+                                     "unmapped and the admission path will re-restore it before reuse)\n",
                              gp.dev, (double) freed / 1048576.0, s);
             }
         }
@@ -511,34 +514,67 @@ void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
     kv_backed = tok_end;
 }
 
-// kv-priority (Ken 12-07 RULE context-wins-over-caches): a PARKED conversation's K/V rows are on disk - its
-// restore point re-backs them when it is bound again (restore_kda_snapshot's kv_back_gpu, or the conversation's
-// own next advance) - so under pressure its whole span gives way to a growing conversation's K/V before the
-// expert pool does.  Drops conversation `conv`'s entire backing on this GPU (every granule of every region it
-// owns, its drafter pair included) and returns the bytes freed.  The bound conversation is never dropped (the
-// caller skips it); a conversation with no backing here frees nothing.
+// kv-priority (Ken 12-07 RULE context-wins-over-caches): under pressure a PARKED conversation's trunk K/V gives
+// way to a growing conversation's K/V before the expert pool does.  The rows are NOT on disk - they live in VRAM
+// and reach disk only through the snapshot mechanism - so dropping them is only safe because the admission path
+// is told: this records the eviction in gp.kv_evicted[conv] and the serve loop refuses the reuse path (which
+// trusts the host-side token state as standing in the device rows) for any conversation whose backing was
+// dropped, falling to the snapshot restore / reset instead (ling_main.cu's admit).  The MTP drafter pair is NOT
+// dropped: save_kda_snapshot / restore_kda_snapshot iterate c.n_layers only, so the drafter's rows have no
+// restore point - dropping them would leave a restored conversation drafting from unmapped VRAM (mla_decode reads
+// the whole lat/k_pe history, and mtp_draft re-derives only the last kRing positions).  The pair is small (one
+// layer) beside the trunk's many MLA layers, so keeping it costs the relief walk almost nothing.  Drops
+// conversation `conv`'s trunk backing on this GPU and returns the bytes freed.  The bound conversation is never
+// dropped (the caller skips it); a conversation with no trunk backing here frees nothing.
 size_t Model::kv_drop_conv(Gpu& gp, int conv) {
     if (!elastic_kv_ || gp.kv_reg.empty()) return 0;
     if (conv < 0 || conv >= (int) gp.kv_backed.size()) return 0;
     if (gp.kv_backed[(size_t) conv] <= 0) return 0;
     set_dev(gp.dev);
     const size_t gran = gp.gran;
+    // the drafter pair's region indices on this GPU, when it hosts one: conversation conv's pair sits at the end
+    // of its span, [kv_drafter_reg + conv * kv_rpc, +2) (reserve_span_multi lays each conversation's pair last)
+    const long drafter0 = gp.kv_drafter_reg >= 0 ? (long) gp.kv_drafter_reg + (long) conv * (long) gp.kv_rpc : -1;
     size_t freed = 0;
-    for (auto& rg : gp.kv_reg) {
+    for (size_t r = 0; r < gp.kv_reg.size(); ++r) {
+        const Gpu::ElasticRegion& rg = gp.kv_reg[r];
         if (rg.conv != conv) continue;
-        while (rg.mapped > 0) {
-            const uint64_t i = rg.mapped / gran - 1;
-            if (rg.h[i] != 0) {
-                vmm::unback(gp.kv_base, rg.off + (size_t) i * gran, gran);
-                vmm::release(rg.h[i]);
-                rg.h[i] = 0;
+        if (drafter0 >= 0 && (long) r >= drafter0 && (long) r < drafter0 + 2) continue;   // (keep the drafter pair)
+        Gpu::ElasticRegion& mrg = gp.kv_reg[r];
+        while (mrg.mapped > 0) {
+            const uint64_t i = mrg.mapped / gran - 1;
+            if (mrg.h[i] != 0) {
+                vmm::unback(gp.kv_base, mrg.off + (size_t) i * gran, gran);
+                vmm::release(mrg.h[i]);
+                mrg.h[i] = 0;
             }
-            rg.mapped -= gran;
+            mrg.mapped -= gran;
             freed += gran;
         }
     }
     gp.kv_backed[(size_t) conv] = 0;
+    gp.kv_evicted[(size_t) conv] = 1;   // (the admission path must not trust the host state until the span is re-backed)
     return freed;
+}
+
+// kv-priority: true once any GPU has dropped this conversation's trunk rows (kv_drop_conv).  A conversation's
+// span can sit on several GPUs, so the admission path asks the Model, not one Gpu: one card's eviction means the
+// host-side token state no longer stands in the device rows anywhere the trunk was dropped.
+bool Model::kv_conv_evicted(int conv) const {
+    if (conv < 0) return false;
+    for (const auto& gp : gpus_) {
+        if ((size_t) conv < gp.kv_evicted.size() && gp.kv_evicted[(size_t) conv]) return true;
+    }
+    return false;
+}
+
+// kv-priority: the conversation's span has been re-backed and re-written (the serve loop's restore / reset
+// fallback), so the host-side token state stands in the device rows again - clear the eviction on every GPU.
+void Model::kv_conv_clear_evicted(int conv) {
+    if (conv < 0) return;
+    for (auto& gp : gpus_) {
+        if ((size_t) conv < gp.kv_evicted.size()) gp.kv_evicted[(size_t) conv] = 0;
+    }
 }
 
 // Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
