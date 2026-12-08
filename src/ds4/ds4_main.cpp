@@ -48,6 +48,7 @@ using maya::platform::saguaro_env;
 #include "maya/program/restore.hpp"
 #include "maya/program/session_cap.hpp"
 #include "maya/program/bg_writer.hpp"
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 #include "maya/program/vram_live.hpp"
 #include "maya/program/read_beat.hpp"
 #include "maya/program/read_layers.hpp"
@@ -901,6 +902,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     //  word is said and reads are not cut at all, exactly as before.  serve/server.py takes can_pause from the word
     //  (its `"pause" in f[2:]`), solo as multi - no name list.)
     const char* const pause_word = keep_read ? " pause" : "";
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule - nothing in normal serving may
+    // freeze every conversation for seconds - ported from QFN's stall_watch.hpp).  This engine has no
+    // batch-window loop: the gap is measured from the last token emitted for a running request (window_done at
+    // the two T emits), and `decoding` is the watchdog's own g_busy - a request being served - so a held loop
+    // is said only while there is something to stall.  The phase markers wrap the operations the audit names
+    // as able to hold this loop: a conversation's save capture, a slot taken back, a shared start kept, the
+    // elastic backing's per-card gives, an idle conversation's give-back, a prompt read's piece.
+    maya::program::BatchStallWatch stall_watch;
+    stall_watch.decoding = [] { return g_busy.load(); };
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     if (m.seq_count() > 1)   // (--parallel: n conversations at once, GEN rid=<id>)
         std::printf("READY %lld stop%s multi=%d%s\n", (long long) m.max_context(), pause_word, m.seq_count(), keep_word);
     else
@@ -1326,6 +1337,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         if (slot_max <= 0) return;
         const std::vector<int32_t>& t = m.tokens();
         if (t.size() < slot_min) return;   // (a fresh engine's 0-token state is no conversation: nothing to set aside)
+        // PLAN-nhs-other-engines: the capture is the part that can hold the loop (the folder write goes to the
+        // BgWriter, SAGUARO_DS4_SLOT_BG; a refused submit's synchronous write rides inside this scope)
+        maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
         std::vector<maya::ds4::PicMark> marks;   // (the state's pictures: what the slot keeps of them - no pixels,
                                                    //  no rows)
         for (const Pic& x : held)
@@ -1417,6 +1431,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         size_t len = 0;
         const size_t best = slot_best(prompt, want, floor, len);
         if (best == SIZE_MAX) return 0;
+        // PLAN-nhs-other-engines: the take-back's copy into the model (and a writing slot's claim, which waits
+        // its running write out) is what can hold the loop here
+        maya::program::BatchStallPhase _stp(stall_watch, "a conversation taken back from a slot");
         const size_t whole_len = slot_table.slots()[best].tokens.size();
         const auto t0 = std::chrono::steady_clock::now();
         // (bl11: a writing slot is taken back from its RAM copy.  Its key is claimed at the END of this take -
@@ -1534,6 +1551,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 p.used = ++prefix_clock;
                 return;
             }
+        // PLAN-nhs-other-engines: the shared start's capture (a whole read's state copied out of the cards)
+        maya::program::BatchStallPhase _stp(stall_watch, "a shared start kept (the state copied out of the cards)");
         const auto t0 = std::chrono::steady_clock::now();
         Prefix p;
         std::string e;
@@ -2418,6 +2437,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 break;
             }
             std::printf("T %d\n", tok);
+            stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
             if (r.logprobs >= 0) lp_out(-1, tok, tok_lp);
             beat();
             ++produced;
@@ -2754,6 +2774,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         const auto el_room = [&](int s, int64_t tokens) -> bool {
             if (!m.elastic() || m.seq_backed(s) >= tokens) return true;
+            // PLAN-nhs-other-engines: the elastic backing's room - the cards' expert-cache gives, one card at a
+            // time, and the idle victims' release - is the per-card serial step the audit names here
+            maya::program::BatchStallPhase _stp(stall_watch, "elastic backing's room reserved (the cards' gives)");
             std::string e;
             bool took = false;
             for (;;) {
@@ -2787,6 +2810,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // set aside first), and the cards take back all the pool holds past its budget (GLM's idle_trim)
         const auto el_idle_trim = [&] {
             if (!m.elastic()) return;
+            // PLAN-nhs-other-engines: the idle give-back's set-asides (each el_release's slot_put) run here; the
+            // detector names them when they hold the loop while requests decode
+            maya::program::BatchStallPhase _stp(stall_watch, "an idle conversation's memory given back");
             static const int keep = [] {
                 const char* v = std::getenv("SAGUARO_DS4_ELASTIC_KEEP");
                 return v != nullptr ? std::max(0, std::atoi(v)) : 2;
@@ -2880,6 +2906,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the next `piece` tokens of its prompt into its conversation (a STOP ends it here, its DONE written); `yield`:
         // the piece ends early at a chunk the model reaches once a line is waiting
         const auto read_turn = [&](Act& a, size_t piece, bool yield) {
+            // PLAN-nhs-other-engines: the read's piece runs here, between the yields to the answers (the reader
+            // gate); a piece that holds the loop past the bar while others decode is named
+            maya::program::BatchStallPhase _stp(stall_watch, "a prompt read's piece (the chunks between the yields)");
             bind(a.seq);
             const long long rid = a.r.rid;
             if (yield) m.set_yield([&] { return lines_posted.load(std::memory_order_acquire) != lines_taken; });
@@ -3326,6 +3355,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                         break;
                     }
                     std::printf("T %lld %d\n", a.r.rid, a.tok);
+                    stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
                     if (a.r.logprobs >= 0) lp_out(a.r.rid, a.tok, a.tok_lp);
                     beat();
                     ++a.produced;
