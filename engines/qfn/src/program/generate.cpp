@@ -18582,14 +18582,19 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (!ok) return false;
             }
             // the burst's budget (the pure policy, slot_takeover.hpp): as many queued take-ins as the
-            // budget's room start now, the rest wait for a worker to land
-            for (int s = strata::program::slot_takeover::take_ins_to_start((int) takeover_queue.size(),
-                                                                           (int) takeover_busy.size(),
-                                                                           takeover_budget);
-                 s > 0; --s) {
-                takeover_busy.push_back(std::move(takeover_queue.front()));
-                takeover_queue.erase(takeover_queue.begin());
-                launch(takeover_busy.back());
+            // budget's room start now, the rest wait for a worker to land.  Never at the loop's end
+            // (ending): the block below runs every queued job on this thread and lands it, so no worker
+            // outlives the tick - a launched job would ride past the exit save and teardown, its BADM
+            // never answered (the guard would join it only after VramLive::stop and the exit save ran).
+            if (!ending) {
+                for (int s = strata::program::slot_takeover::take_ins_to_start((int) takeover_queue.size(),
+                                                                               (int) takeover_busy.size(),
+                                                                               takeover_budget);
+                     s > 0; --s) {
+                    takeover_busy.push_back(std::move(takeover_queue.front()));
+                    takeover_queue.erase(takeover_queue.begin());
+                    launch(takeover_busy.back());
+                }
             }
             if (ending) {   // the loop's end: the queued ones' restores run here (the device is idle, no worker)
                 while (!takeover_queue.empty()) {
