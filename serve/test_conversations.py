@@ -566,6 +566,85 @@ class ConvSidecar(unittest.TestCase):
         svc.conv_sessions_load()                                    # (... and nothing is read or written)
 
 
+class ConvGroups(unittest.TestCase):
+    """PLAN-conv-titles step 4: the Monitor's Conversations rows group by the client's session id.  /metrics
+    carries the grouping (live.conversation_sessions): one entry per session with a conversation in the table -
+    its label, its turn count continuing across compactions, its compaction story (how many, when the last was,
+    the context it compacted at) and a summary of each of its engine conversations (the expanded row lists
+    them, with their context and where the cache sits).  Rows without a session id stay out of it."""
+
+    def meta(self, sid=None, parent=None, **body):
+        from email.message import Message
+        h = Message()
+        if sid:
+            h["X-Session-Id"] = sid
+        if parent:
+            h["x-parent-session-id"] = parent
+        return client_identity(h, body)
+
+    def turn(self, svc, words, meta, ids, out=2):
+        """One request's conversation: its row opens, the turn ends (the row's context settles)."""
+        st = RequestStat()
+        c = svc._conv_open(list(ids), "openai", words, st, 0, meta=meta)
+        svc._conv_idle(c, st, list(ids), 0, len(ids), out, reused=0)
+        return c
+
+    def groups(self, svc):
+        return {g["session"]: g for g in svc.metrics()["live"]["conversation_sessions"]}
+
+    def test_a_sessions_group_carries_its_label_turns_and_compactions(self):
+        svc = make_svc()
+        a = self.meta(sid="ses_A")
+        self.turn(svc, "fix the build", a, [1, 2, 3, 4, 5])
+        # opencode compacts: a new engine conversation in the same session asks for the summary
+        self.turn(svc, "Here is the conversation so far: the user asked to fix the build ...", a,
+                  list(range(100, 150)))
+        g = self.groups(svc)["ses_A"]
+        self.assertEqual(g["label"], "fix the build")
+        self.assertEqual(g["turns"], 2)                       # (the count continues across the compaction)
+        self.assertEqual(g["compacted"], 1)
+        self.assertEqual(g["last_compaction_ctx"], 50)        # (the context size it compacted at: the prompt)
+        self.assertIsNotNone(g["last_compaction_at"])
+        self.assertEqual(len(g["convs"]), 2)
+        self.assertEqual([s["turns"] for s in g["convs"]], [1, 1])
+        self.assertEqual(g["convs"][1]["ctx"], 52)            # (the summary conversation's own context: 50 + 2 out)
+        self.assertTrue(g["convs"][1]["compaction"])          # (the summary request is marked ...)
+        self.assertEqual(g["convs"][1]["label"], "fix the build (compaction)")
+        self.assertFalse(g["convs"][0]["compaction"])
+
+    def test_a_compaction_child_session_groups_under_its_own_id(self):
+        svc = make_svc()
+        self.turn(svc, "fix the build", self.meta(sid="ses_A"), [1, 2, 3, 4, 5])
+        # the compaction names a NEW session and its parent: it inherits the parent's label, marked
+        self.turn(svc, "Here is the conversation so far: the build ...", self.meta(sid="ses_B", parent="ses_A"),
+                  list(range(100, 150)))
+        gs = self.groups(svc)
+        self.assertIn("ses_B", gs)
+        self.assertEqual(gs["ses_B"]["label"], "fix the build")     # (inherited from the parent)
+        self.assertEqual(gs["ses_B"]["compacted"], 1)
+        self.assertEqual(gs["ses_B"]["convs"][0]["label"], "fix the build (compaction)")
+        self.assertEqual(gs["ses_A"]["compacted"], 0)               # (the parent was not the one compacted)
+
+    def test_rows_without_a_session_stay_out_of_the_grouping(self):
+        svc = make_svc()
+        self.turn(svc, "fix the build", self.meta(sid="ses_A"), [1, 2, 3, 4, 5])
+        plain = self.turn(svc, "a question with no session", None, [200, 201, 202])
+        live = svc.metrics()["live"]
+        self.assertEqual({g["session"] for g in live["conversation_sessions"]}, {"ses_A"})
+        by_id = {c["id"]: c for c in live["conversations"]}
+        self.assertIsNone(by_id[plain.id]["session"])               # (the plain row carries no session ...)
+        self.assertEqual(by_id[plain.id]["title"], None)            # (... and no label of its own)
+
+    def test_the_cache_split_rides_the_summaries_when_the_engine_reports_it(self):
+        svc = make_svc({"kv_bytes_token": KBT, "kv_resident": 1000}, max_context=4096)
+        self.turn(svc, "fix the build", self.meta(sid="ses_A"), list(range(100, 1020)))   # 920 in, 2 out
+        g = self.groups(svc)["ses_A"]
+        s = g["convs"][0]
+        self.assertEqual(s["ctx"], 922)
+        self.assertEqual(s["vram"], 922 * KBT)                      # (920 + 2 all inside the 1000 window: VRAM)
+        self.assertEqual(s["ram"], 0)
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
 class PageLoads(unittest.TestCase):
     """monitor.js (the rewritten Conversations card) parses and imports in Node."""
