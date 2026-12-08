@@ -156,31 +156,6 @@ public:
         pinned_ = 0;
     }
 
-    // Give back every pinned granule that STARTS at or after `off`, and return the bytes given back: the range
-    // [0, off) stays pinned (the live prefix), and the granules past it - a displaced conversation's rows, or
-    // never written - are unregistered and their pages handed to the kernel (MADV_DONTNEED / MEM_DECOMMIT),
-    // ready to be pinned again, zero-filled, when the next writer reaches them.  The caller's guarantee is
-    // release()'s narrowed to the range above off: no work in flight names a granule at or after `off` (the
-    // engines ensure before a kernel names a row, and a sequence's positions are monotone, so in-flight work
-    // stays below the grow's own range).  The mutex serialises this against ensure()/release() as theirs are.
-    uint64_t release_above(uint64_t off, Pinner& p) {
-        std::lock_guard<std::mutex> lk(mu_);
-        if (base_ == nullptr) return 0;
-        uint64_t got = 0;
-        const uint64_t i0 = (off + granule_ - 1) / granule_;   // the first granule whose start is at or after off
-        for (uint64_t i = i0; i < state_.size(); ++i) {
-            if (state_[(size_t) i] == 0) continue;
-            const uint64_t at = i * granule_;
-            const uint64_t bytes = at + granule_ <= total_ ? granule_ : total_ - at;
-            p.unpin(base_ + at, bytes);
-            unback_(base_ + at, bytes);
-            state_[(size_t) i] = 0;
-            pinned_ -= bytes;
-            got += bytes;
-        }
-        return got;
-    }
-
     // The whole arena, mapping and all.  This does NOT release first - unregistering is the Pinner's business
     // and close() takes none: a caller that still holds pins must call release(p) before close() (or before this
     // object dies), or those granules stay registered on a range that is about to be unmapped.  The engine's
