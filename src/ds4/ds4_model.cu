@@ -15,6 +15,8 @@
 #include "ds4_ep.hpp"
 #include "ds4_cpu_exl3.hpp"
 #include "ds4_ablate.hpp"
+
+#include "ds4_pdl.cuh"   // (SAGUARO_DS4_GRAPHS: the launch hooks the window's graphs journal through)
 #include "ds4_engram_io.hpp"
 #include "ds4_draft_placement.hpp"
 #include "ds4_win_shared.hpp"
@@ -8483,8 +8485,13 @@ struct Model::Impl {
     }
     // the drafter's seeding read h_taps on every block device: a stream about to write the taps waits for each
     bool wait_seed(cudaStream_t s, std::string& err) {
+        // (the seeding is synced on the host before the next window when the graphs are on - below, at forward()'s
+        //  tail - so no window, captured or eager, needs the wait; and a captured window cannot wait an uncaptured
+        //  record at all: this stack's driver takes no cudaEventRecordExternal - measured, it refuses the flag.  A
+        //  device's own seeding ran on this very stream anyway, its order the stream's own)
+        if (graphs_armed && graphs_on) return true;
         for (Dev& e : devs)
-            if (e.ev_seed != nullptr) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
+            if (e.ev_seed != nullptr && e.st != s) CK(cudaStreamWaitEvent(s, e.ev_seed, 0));
         return true;
     }
     // SAGUARO_DS4_DRAFT_DEV=m, or m0,m1,.. a block (read as SAGUARO_DS4_DRAFT_DEV, or DS4_DRAFT_DEV): the member of the
@@ -20417,8 +20424,10 @@ struct Model::Impl {
         tk[0] = y;
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
+        graphs_step = true;   // (SAGUARO_DS4_GRAPHS: a verify window's shape, its own buckets)
         const double tv = now_ms();
         const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        graphs_step = false;
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
@@ -20557,7 +20566,9 @@ struct Model::Impl {
     bool step(int token, bool want_logits, std::string& err) {
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
+        graphs_step = true;   // (SAGUARO_DS4_GRAPHS: a decode step's window, not a prompt's, may replay a graph)
         const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        graphs_step = false;
         tok_ab_end(1, ok);
         return ok;
     }
@@ -24600,7 +24611,12 @@ struct Model::Impl {
         prof_T = T;   // (DS4_PROF: the rows of the step being profiled - per GPU and per row in the request's line)
         n_logits = std::min(logits_rows, T);
         const double tl = now_ms();
-        if (!(par ? forward_par(p0, T, err) : forward_serial(p0, T, err))) {
+        if (graphs_want(p0, T)) {   // (SAGUARO_DS4_GRAPHS: a decode step's window as one replayed graph - one GPU or,
+            if (!graphs_run(p0, T, err)) {   // the threads form, every member's own graph)
+                if (wplan.async) ep_release(wplan);   // (DS4_EP: the unreached layers' takes)
+                return false;
+            }
+        } else if (!(par ? forward_par(p0, T, err) : forward_serial(p0, T, err))) {
             if (wplan.async) ep_release(wplan);   // (DS4_EP: the unreached layers' takes)
             return false;
         }
@@ -24619,6 +24635,17 @@ struct Model::Impl {
         st.tokens += T;
         cache_tick(T);
         if (seed_rows != 0 && !seed_drafter(p0, seed_rows < 0 ? T : seed_rows, 0, err)) return false;
+        if (graphs_armed && graphs_on) {
+            // (the graphs' windows cannot wait the seeding's events - a captured window waits no uncaptured record,
+            //  and this stack's driver refuses the external record flag - so the host waits the seeding's streams
+            //  itself before the next window: the taps' h_taps ordering it guaranteed, once a window.  Every member
+            //  too, seeding or not, blocks or none: the next window refills the members' execs on the host, and no
+            //  exec is re-fed while its device may still run it)
+            for (size_t di = 0; di < devs.size(); ++di) {
+                cudaSetDevice(devs[di].id);
+                CK(cudaStreamSynchronize(devs[di].st));
+            }
+        }
         return true;
     }
 
@@ -24680,6 +24707,933 @@ struct Model::Impl {
         }
         return head_rows_dev(head_dev, T, err);
     }
+
+    // ---- SAGUARO_DS4_GRAPHS=1 (opt-in, off by default): a decode window's whole submission sequence - every kernel,
+    // copy and event of forward_serial's span above - as one CUDA graph, replayed by a single cudaGraphLaunch.  The
+    // launch hooks (ds4_pdl.cuh) journal every launch, the journal telling the story; this is the model's half.
+    // A bucket holds one window shape - a conversation, a T, a verify window or not, and the compressor phases that
+    // alternate with the position (graphs_phase) - captured once on its first window.  Every window - the first
+    // included - runs the host path once with the launches suppressed (the fill), which recomputes all its values -
+    // no parameter is ever derived anywhere else - and a bucket hit's replay re-feeds the dynamic sites' nodes from
+    // the fill's journal; a static site that journals a shape the capture's does not hold means the window's shape
+    // left the bucket's (or the bucket was wrong), and the bucket is captured again from the window's own start
+    // (the fill's advance rolled back by a snapshot, its capture's journals audited against the fill's), the old
+    // graph dropped: the conversation only grows, an old phase does not return.  Anything that refuses - a capture
+    // error, a journal that cannot hold, a node that does not match, an audit that finds the capture apart from its
+    // fill - disarms graphs for the run with one line on stderr, and the window runs as it always did.  The same
+    // kernels in the same order with the same values: the outputs are the eager path's, bit for bit.
+    bool graphs_step = false;   // (SAGUARO_DS4_GRAPHS: this window is a decode step's - step() / verify() - not a prompt's)
+#if !defined(MAYA_USE_HIP)
+    // (the tensor-parallel form: every member's thread captures its own device's stream - the members' graphs
+    //  independent, their hand-offs and all-reduces flag spins the kernels resolve at execution, host-mapped
+    //  sequences the fill re-feeds - so a bucket holds one memory a device that ran the window)
+    struct GraphMem {
+        cudaGraph_t g = nullptr;
+        cudaGraphExec_t x = nullptr;
+        int dev = -1;                          // the device whose stream this memory captured
+        graphs::Journal jr;                    // its thread's journal: the capture's and every fill's
+        std::vector<graphs::Entry> cap;        // the capture's journal: the static sites' reference values
+        std::vector<unsigned char> capa;       // their parameter bytes (moved out of the journal)
+        std::vector<cudaGraphNode_t> node;     // cap[i]'s node in g, matched by its parameters at capture
+    };
+    struct GraphWin {
+        unsigned seq = 0, T = 0;
+        bool spec = false;
+        uint64_t phase = 0;
+        std::vector<GraphMem> mem;             // one a member that ran the window (a device its own graph)
+    };
+    // (the recap's snapshot: the window's host bookkeeping as its fill finds it.  The fill - a window's one cheap
+    //  traversal - advances it once, as any window's does, and a recap's capture must run from this same start to
+    //  advance it once again; the fields are the counters a traversal advances: the all-reduces', the head's
+    //  hand-offs'.  The drafter's own counters never move inside a window's traversal - its windows run eager - but
+    //  they are kept anyway: the audit below would name the first entry they ever moved, were that to change.
+    //  Everything else the traversal touches is read-only, idempotent (an Engram batch finishes once, its later
+    //  finishes return at once) or convergent (the h / h2 pointer swap pairs up within a layer); the statistics are
+    //  left to double - a recap window's experts and Engram waits count twice, the rare path's small cost, noted here)
+    struct GraphSnap {
+        struct D {
+            unsigned ar_seq = 0, head_seq = 0;
+        };
+        std::vector<D> dev;
+        unsigned d_xseq = 0, mk_seq = 0;
+    };
+    static constexpr int kGraphWins = 24;        // the buckets: a conversation's shapes, a shape a phase
+    static constexpr int kGraphReCap = 24;       // a shape's re-captures past which graphs disarm (a bug, not a phase)
+    static constexpr int64_t kGraphFirstPos = 64;   // the first windows: their shapes churn, graphs wait them out
+    bool graphs_on = false, graphs_ready = false, graphs_armed = true;
+    int graphs_recaps = 0, graphs_capfails = 0;
+    unsigned graphs_fuse_n = 0;   // (SAGUARO_DS4_GRAPHS_FUSE, the disarm test hook's counter)
+    std::vector<GraphWin> gwins;
+    GraphWin gscratch;   // (a recap's capture: the window's second traversal, recorded into graphs - a shape that
+                         //  left its bucket promotes this, its window the bucket's first run)
+    GraphWin gfill;      // (every window's fill: its one cheap traversal's journals - a bucket hit's re-feed source
+                         //  and the recap's audit reference; no graph of it anywhere)
+
+    static bool graphs_env() {
+#if defined(MAYA_USE_HIP)
+        return false;   // (hipGraph untested here; the hooks journal on HIP as on CUDA, the model half stays off)
+#else
+        static const bool on = [] {
+            const char* v = saguaro_env("DS4_GRAPHS");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+#endif
+    }
+    // (SAGUARO_DS4_GRAPHS_DEBUG=1: the match's and the fill's findings on stderr - a bring-up tool, off otherwise)
+    static bool graphs_debug() {
+        static const bool on = [] {
+            const char* v = saguaro_env("DS4_GRAPHS_DEBUG");
+            return v != nullptr && std::atoi(v) != 0;
+        }();
+        return on;
+    }
+    // the shapes this first cut covers; everything else runs as before (checked once, when decode first asks - and
+    // says so: a set SAGUARO_DS4_GRAPHS that stays off is a configuration to fix, not silence)
+    bool graphs_gate() {
+        if (graphs_ready) return graphs_on;
+        graphs_ready = true;   // (latched: once looked at, the shape is the run's)
+        graphs_on = false;
+        const char* why = nullptr;
+        if (!graphs_env()) return false;   // (not even asked: silence)
+        if (devs.size() != 1 && !par)
+            why = "the serial split's hand-offs (events this stack's driver will not let a capture wait)";
+        else if (devs.size() != 1) {   // (the threads form: every member's stream its own capture - allowed, its
+            //  hand-offs flag spins; the copy-idle events would become records inside the graphs, their outside
+            //  waiters not always between executions - DS4_COPY_IDLE=0 keeps them out)
+            if (!saguaro_env("DS4_COPY_IDLE") || std::atoi(saguaro_env("DS4_COPY_IDLE")) != 0)
+                why = "the copy-idle events (DS4_COPY_IDLE=0 turns them off)";
+        }
+        else if (helper_n > 0) why = "a helper engine";
+        else if (prof_on) why = "DS4_PROF";
+        else if (dump_h != nullptr || dump_l != nullptr) why = "a dump";
+        else if (!pk.gguf) why = "an EXL3 pack";
+        else if (ln_win) why = "the PCIe lane's window streaming (DS4_STREAM_WIN=0 turns it off)";
+        else if (ln_zc_nowait) why = "DS4_STREAM_ZC_NOWAIT";
+        else if (topk_check || index_check) why = "the top-k / indexer checks";
+        else if (devs[(size_t) head_dev].abl_r != nullptr) why = "ablation";
+        else if (sync_decode) why = "DS4_SYNC";
+        if (why != nullptr) {
+            std::fprintf(stderr, "saguaro ds4: SAGUARO_DS4_GRAPHS=1 stays off: %s\n", why);
+            return false;
+        }
+        graphs_on = true;
+        std::fprintf(stderr, "saguaro ds4: decode windows as CUDA graphs (SAGUARO_DS4_GRAPHS=1): %s, one conversation a "
+                             "window, the async path\n",
+                     devs.size() == 1 ? "one GPU" : "every member's stream its own graph");
+        return true;
+    }
+    // the topology phases that alternate with the position (a compressor's group completing every other position at
+    // ratio 2 - its ng 0 / 1).  The phases a conversation crosses once (the candidate pool, the top-k segments, a
+    // layer turning host-free) the fill pass catches: the bucket re-captures on its first window past one
+    uint64_t graphs_phase(int64_t p0, int T) const {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t v) {
+            h ^= v;
+            h *= 1099511628211ull;
+        };
+        mix((uint64_t) sq_bound);
+        mix((uint64_t) T);
+        mix(spec_win ? 1u : 0u);
+        for (int il = 0; il < g.nl; ++il) {
+            const Layer& l = L[(size_t) il];
+            if (l.ratio <= 1) continue;   // (a ratio-1 layer's group completes every window)
+            const int64_t n0 = p0 / l.ratio, n1 = (p0 + T) / l.ratio;
+            // the groups the window completes, 0..7 told apart: a T=3 window at an even position completes one
+            // group of a ratio-2 layer, at an odd two - both "a group completed", not the same shape
+            mix((uint64_t) il * 8 + (uint64_t) std::min<int64_t>(n1 - n0, 7));
+        }
+        return h;
+    }
+    bool graphs_want(int64_t p0, int T) {
+        if (graphs_max_win() > 0 && graphs_win_n >= (unsigned) graphs_max_win()) return false;   // (the same-state
+        return graphs_armed && graphs_step && wplan.nrow == 0 && wplan.vl == 0 && wplan.async &&               //  gate's toggle:
+               p0 >= kGraphFirstPos && T <= kWin && graphs_gate();   //  graphs for the first N decode windows)
+    }
+    // (SAGUARO_DS4_GRAPHS_MAX_WIN=N, a test toggle: graphs for the process's first N decode-step windows, then eager -
+    // with the serve's prefix cache, one request replays N graph windows and the next, the same prompt's state,
+    // decodes them all eager: every step's logits comparable byte for byte, one process, no cross-start noise)
+    int graphs_max_win() const {
+        static const int v = [] {
+            const char* e = saguaro_env("DS4_GRAPHS_MAX_WIN");
+            return e != nullptr ? std::max(0, std::atoi(e)) : 0;
+        }();
+        return v;
+    }
+    unsigned graphs_win_n = 0;   // (the decode-step windows graphs have run)
+    // the same-state check's runtime arm (Model::graphs_arm): graphs off for the reference stretch, on - the
+    // counter reset so a set MAX_WIN counts the checked stretch alone - for the replayed one
+    void graphs_arm(bool on) {
+        graphs_armed = on;
+        graphs_win_n = 0;
+    }
+    // the fill's entries against the bucket's: the shape must hold - the same kernels in the same order, each
+    // static site's own grid and parameter list unchanged (a shape that moves is a site misjudged static, and the
+    // bucket re-captures until the budget disarms) - and every dynamic site's node is re-fed the values this
+    // window's own traversal staged.  The staged bytes carry inert padding and unset tails (the kernels read only
+    // what their counts say), so they are re-fed as they are, not compared: the capture's node and its journal
+    // entry agree by construction (the hooks stage once, launch and journal the same bytes), and the dynamic
+    // families cannot collide - every one of them carries a layer-unique pointer (a norm's weights, an attention
+    // sink, a mailbox ring slot) except the provably-identical pairs (two ratio-1 indexers' picks at the same
+    // position take the same new values), and the first-window shapes the bucket waits out cover the rest
+    static const char* kernel_name(const void* stub) {   // (the debug's findings, named)
+        using NameFn = int (*)(const char**, const void*);
+        static NameFn kname = [] {
+#if !defined(_WIN32)
+            void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
+            return h != nullptr ? (NameFn) dlsym(h, "cuKernelGetName") : nullptr;
+#else
+            return (NameFn) nullptr;   // (no driver-name lookup on Windows: the findings stay "?")
+#endif
+        }();
+        static const char* unknown = "?";
+        if (kname == nullptr) return unknown;
+        const char* nm = unknown;
+        cudaKernel_t kf = nullptr;
+        if (cudaGetKernel(&kf, stub) != cudaSuccess || kf == nullptr) return unknown;
+        kname(&nm, kf);
+        return nm;
+    }
+    bool graphs_refill(GraphMem& m, const graphs::Journal& src) {
+        if (src.bad || src.e.size() != m.cap.size()) {
+            if (graphs_debug()) {
+                std::fprintf(stderr, "saguaro ds4: graphs refill: %s: the fill took %zu launches, the capture %zu\n",
+                             src.bad ? "the journal cannot hold the window" : "the shape left the bucket's",
+                             src.e.size(), m.cap.size());
+                const size_t n = std::min(src.e.size(), m.cap.size());
+                for (size_t i = 0; i < n; ++i) {
+                    void* fk = nullptr;
+                    std::memcpy(&fk, &src.e[i].k, sizeof fk);
+                    void* ck = nullptr;
+                    std::memcpy(&ck, &m.cap[i].k, sizeof ck);
+                    if (fk != ck || src.e[i].n != m.cap[i].n) {
+                        std::fprintf(stderr, "saguaro ds4: graphs refill: the first apart is entry %zu: the fill %s (%d "
+                                     "args), the capture %s (%d args)\n", i, kernel_name(fk), src.e[i].n,
+                                     kernel_name(ck), m.cap[i].n);
+                        for (size_t b = i > 3 ? i - 4 : 0; b < i + 4 && b < n; ++b) {   // (the run-up and the run-
+                            void* bf = nullptr;   //  down, both sides: the call site in context)
+                            void* bc = nullptr;
+                            std::memcpy(&bf, &src.e[b].k, sizeof bf);
+                            std::memcpy(&bc, &m.cap[b].k, sizeof bc);
+                            std::fprintf(stderr, "  %zu: %s%s%s | %s\n", b, b == i ? ">> " : "   ",
+                                         kernel_name(bf), src.e[b].dyn ? " [dyn]" : "", kernel_name(bc));
+                        }
+                        break;
+                    }
+                }
+            }
+            return false;
+        }
+        void* vp[graphs::kMaxArgs];
+        for (size_t i = 0; i < src.e.size(); ++i) {
+            const graphs::Entry& c = m.cap[i];
+            const graphs::Entry& f = src.e[i];
+            // the same code path: the same kernels in the same order with the same parameter lists.  A dynamic
+            // site's grid is its own to set every window (the indexer's scores grow with the context: their grid
+            // crosses a 256-row boundary now and then - its node is re-fed, grid and all); a static site's shape
+            // must hold, a shape that moves being a site misjudged static (the bucket re-captures until the budget
+            // disarms)
+            if (f.k != c.k || f.n != c.n) {
+                if (graphs_debug()) {
+                    void* fk = nullptr;
+                    void* ck = nullptr;
+                    std::memcpy(&fk, &f.k, sizeof fk);
+                    std::memcpy(&ck, &c.k, sizeof ck);
+                    std::fprintf(stderr, "saguaro ds4: graphs refill: entry %zu of %zu apart: the fill %s (%d args), the "
+                                 "capture %s (%d args)\n", i, m.cap.size(), kernel_name(fk), f.n, kernel_name(ck),
+                                 c.n);
+                    for (size_t b = i > 4 ? i - 4 : 0; b < i + 4 && b < m.cap.size(); ++b) {   // (the run-up and
+                        void* bf = nullptr;   //  the run-down, both sides: the call site in context - the grid's
+                        void* bc = nullptr;   //  y is the batch's job count, the first bytes its first job's W)
+                        std::memcpy(&bf, &src.e[b].k, sizeof bf);
+                        std::memcpy(&bc, &m.cap[b].k, sizeof bc);
+                        unsigned long long wf = 0, wc = 0;
+                        if (b < src.e.size() && src.e[b].n > 0 && src.e[b].sz[0] >= 8)
+                            std::memcpy(&wf, src.a.data() + src.e[b].at, 8);
+                        if (m.cap[b].n > 0 && m.cap[b].sz[0] >= 8) std::memcpy(&wc, m.capa.data() + m.cap[b].at, 8);
+                        std::fprintf(stderr, "  %zu: %s%s g%ux%u w%llx%s | g%ux%u w%llx\n", b, b == i ? ">> " : "   ",
+                                     kernel_name(bf), src.e[b].grid.x, src.e[b].grid.y, wf,
+                                     src.e[b].dyn ? " [dyn]" : "", m.cap[b].grid.x, m.cap[b].grid.y, wc);
+                    }
+                }
+                return false;
+            }
+            for (int a = 0; a < c.n; ++a)
+                if (f.sz[a] != c.sz[a]) return false;
+            if (c.dyn) {
+                cudaKernelNodeParams p = {};
+                p.func = reinterpret_cast<void*>(f.k);
+                p.gridDim = f.grid;
+                p.blockDim = f.block;
+                p.sharedMemBytes = f.smem;
+                size_t off = f.at;
+                for (int a = 0; a < f.n; ++a) {
+                    vp[a] = const_cast<unsigned char*>(src.a.data()) + off;
+                    off += f.sz[a];
+                }
+                p.kernelParams = vp;
+                const cudaError_t se = cudaGraphExecKernelNodeSetParams(m.x, m.node[i], &p);
+                if (se != cudaSuccess) {
+                    if (graphs_debug()) {
+                        void* fk = nullptr;
+                        std::memcpy(&fk, &f.k, sizeof fk);
+                        std::fprintf(stderr, "saguaro ds4: graphs refill: member %d: the re-feed of entry %zu (%s) refused: "
+                                     "%s\n", m.dev, i, kernel_name(fk), cudaGetErrorString(se));
+                    }
+                    return false;
+                }
+                continue;
+            }
+            if (memcmp(&f.grid, &c.grid, sizeof(dim3)) != 0 || memcmp(&f.block, &c.block, sizeof(dim3)) != 0 ||
+                f.smem != c.smem) {
+                if (graphs_debug()) {
+                    void* ck = nullptr;
+                    std::memcpy(&ck, &c.k, sizeof ck);
+                    std::fprintf(stderr, "saguaro ds4: graphs refill: static entry %zu of %zu moved: %s, grid %ux%u -> "
+                                 "%ux%u\n", i, m.cap.size(), kernel_name(ck), c.grid.x, c.grid.y, f.grid.x, f.grid.y);
+                }
+                return false;
+            }
+            // (a bring-up probe, debug only: a static site whose staged BYTES moved - a value the bucket baked and
+            //  the replay would run stale.  The shape held, so this is only reported, never refused - the inert
+            //  padding and unset tails of by-value structs differ legitimately; a real find is a site that moves
+            //  with the window, named here the moment it does)
+            if (graphs_debug() && f.n > 0) {
+                size_t off = f.at, a = 0;
+                while (a < f.n &&
+                       memcmp(src.a.data() + off, m.capa.data() + c.at + (off - f.at), f.sz[a]) == 0) {
+                    off += f.sz[a];
+                    ++a;
+                }
+                if (a < f.n) {
+                    // the first byte that moved inside the argument (a fixed-size jobs array carries its count
+                    // only in the grid - the bytes past it are inert, and the find says which side this is)
+                    size_t b = 0, tot = 0;
+                    const unsigned char* fb = src.a.data() + off;
+                    const unsigned char* cb = m.capa.data() + c.at + (off - f.at);
+                    while (b < f.sz[a] && fb[b] == cb[b]) ++b;
+                    for (int q = 0; q < f.n; ++q) tot += f.sz[q];
+                    void* fk = nullptr;
+                    std::memcpy(&fk, &f.k, sizeof fk);
+                    std::fprintf(stderr, "saguaro ds4: graphs refill: static entry %zu of %zu (%s): argument %d of %d "
+                                 "moved (grid held, first byte %zu of %zu in arg %d of %zu total, grid %ux%ux%u)\n",
+                                 i, m.cap.size(), kernel_name(fk), a, f.n, b, f.sz[a], a, tot, f.grid.x, f.grid.y,
+                                 f.grid.z);
+                }
+            }
+        }
+        return true;
+    }
+    // the capture's entries to the graph's kernel nodes, by the parameters each baked at capture.  Every entry a
+    // node and every kernel node an entry - a launch the hooks did not cover leaves an orphan, and graphs disarm
+    // (loudly, never a silently half-captured window)
+    bool graphs_match(GraphMem& m) {
+        size_t nn = 0;
+        if (cudaGraphGetNodes(m.g, nullptr, &nn) != cudaSuccess || nn == 0) return false;
+        std::vector<cudaGraphNode_t> ns(nn);
+        if (cudaGraphGetNodes(m.g, ns.data(), &nn) != cudaSuccess) return false;
+        ns.resize(nn);
+        struct Kn {
+            cudaGraphNode_t n;
+            cudaKernelNodeParams p;
+        };
+        std::vector<Kn> kns;
+        kns.reserve(m.cap.size());
+        for (cudaGraphNode_t n : ns) {
+            cudaGraphNodeType ty;
+            if (cudaGraphNodeGetType(n, &ty) != cudaSuccess) return false;
+            if (ty != cudaGraphNodeTypeKernel) continue;   // (the copies, the events: content-addressed at replay)
+            Kn k{n, {}};
+            if (cudaGraphKernelNodeGetParams(n, &k.p) != cudaSuccess) return false;
+            kns.push_back(k);
+        }
+        if (kns.size() != m.cap.size()) {
+            if (graphs_debug()) {   // (the whole graph to a dot file - its kernel names say what the orphans are)
+                cudaGraphDebugDotPrint(m.g, "graph_dbg.dot",
+                                       1 /* cudaGraphDebugDotFlagsVerbose: the nodes' kernels by name */);
+                std::fprintf(stderr, "saguaro ds4: graphs match: %zu journal entries, %zu kernel nodes; the nodes the "
+                             "journal does not carry:\n", m.cap.size(), kns.size());
+                std::vector<char> seen(m.cap.size(), 0);
+                for (size_t i = 0; i < m.cap.size(); ++i) {   // (the entries' kernels, to tell the orphans below)
+                    uint64_t kb = 0;
+                    std::memcpy(&kb, &m.cap[i].k, sizeof(kb));
+                    for (size_t u = 0; u < kns.size(); ++u) {
+                        uint64_t fb = 0;
+                        std::memcpy(&fb, &kns[u].p.func, sizeof(fb));
+                        if (fb == kb) seen[i] = 1;
+                    }
+                }
+                for (size_t i = 0; i < m.cap.size() && !seen[i]; ++i) {   // (an entry no node carries, if any)
+                    uint64_t kb = 0;
+                    std::memcpy(&kb, &m.cap[i].k, sizeof(kb));
+                    std::fprintf(stderr, "saguaro ds4: graphs match: an entry unmatched: kernel %llx, grid %ux%u\n",
+                                 (unsigned long long) kb, m.cap[i].grid.x, m.cap[i].grid.y);
+                }
+                size_t shown = 0;
+                for (size_t u = 0; u < kns.size() && shown < 6; ++u) {
+                    uint64_t fb = 0;
+                    std::memcpy(&fb, &kns[u].p.func, sizeof(fb));
+                    size_t j = 0;
+                    while (j < m.cap.size()) {
+                        uint64_t kb = 0;
+                        std::memcpy(&kb, &m.cap[j].k, sizeof(kb));
+                        if (kb == fb) break;
+                        ++j;
+                    }
+                    if (j < m.cap.size()) continue;   // (a kernel the journal knows: not an orphan)
+                    ++shown;
+                    const char* nm = "?";
+                    // (the kernel's own name, asked of the runtime's kernel handle through the driver's
+                    //  cuKernelByName - dlopened, the engine's own pattern for driver functions)
+                    using NameFn = int (*)(const char**, const void*);
+                    static NameFn kname = [] {
+#if !defined(_WIN32)
+                        void* h = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_GLOBAL);
+                        return h != nullptr ? (NameFn) dlsym(h, "cuKernelGetName") : nullptr;
+#else
+                        return (NameFn) nullptr;   // (no driver-name lookup on Windows: the orphans stay anonymous)
+#endif
+                    }();
+                    cudaKernel_t kf = nullptr;
+                    if (kname != nullptr && cudaGetKernel(&kf, kns[u].p.func) == cudaSuccess && kf != nullptr)
+                        kname(&nm, kf);
+                    std::fprintf(stderr, "saguaro ds4: graphs match: an orphan node: kernel %llx (%s), grid %ux%u, block %u, "
+                                 "smem %zu\n", (unsigned long long) fb, nm, kns[u].p.gridDim.x, kns[u].p.gridDim.y,
+                                 kns[u].p.blockDim.x, kns[u].p.sharedMemBytes);
+                }
+            }
+            return false;
+        }
+        m.node.assign(m.cap.size(), nullptr);
+        std::vector<char> used(kns.size(), 0);
+        for (size_t i = 0; i < m.cap.size(); ++i) {
+            const graphs::Entry& e = m.cap[i];
+            for (size_t u = 0; u < kns.size(); ++u) {
+                if (used[u] || kns[u].p.func != reinterpret_cast<void*>(e.k)) continue;
+                if (memcmp(&kns[u].p.gridDim, &e.grid, sizeof(dim3)) != 0 ||
+                    memcmp(&kns[u].p.blockDim, &e.block, sizeof(dim3)) != 0 || kns[u].p.sharedMemBytes != e.smem)
+                    continue;
+                size_t off = e.at;
+                bool eq = true;
+                for (int a = 0; eq && a < e.n; ++a) {
+                    eq = kns[u].p.kernelParams[a] != nullptr &&
+                         memcmp(kns[u].p.kernelParams[a], m.capa.data() + off, e.sz[a]) == 0;
+                    off += e.sz[a];
+                }
+                if (!eq) continue;
+                used[u] = 1;
+                m.node[i] = kns[u].n;
+                break;
+            }
+            if (m.node[i] == nullptr) {
+                if (graphs_debug()) {   // (SAGUARO_DS4_GRAPHS_DEBUG=1: which launch would not match, and what the
+                    const graphs::Entry& q = m.cap[i];   //  nodes with its kernel carry instead)
+                    uint64_t kb = 0;
+                    std::memcpy(&kb, &q.k, sizeof(kb));
+                    std::fprintf(stderr,
+                                 "saguaro ds4: graphs match: entry %zu of %zu (kernel %llx, %d args, grid %ux%u, block %u) "
+                                 "matches no node; its parameter bytes:",
+                                 i, m.cap.size(), (unsigned long long) kb, q.n, q.grid.x, q.grid.y, q.block.x);
+                    size_t off = q.at;
+                    for (int a = 0; a < q.n && off < q.at + 48; ++a) {
+                        std::fprintf(stderr, " [");
+                        for (unsigned x = 0; x < q.sz[a] && off < q.at + 48; ++x, ++off)
+                            std::fprintf(stderr, "%s%02x", x ? "" : " ", m.capa[off]);
+                        std::fprintf(stderr, "]");
+                    }
+                    std::fprintf(stderr, "\n");
+                    size_t shown = 0;
+                    for (size_t u = 0; u < kns.size() && shown < 3; ++u)
+                        if (!used[u]) {
+                            uint64_t fb = 0;
+                            std::memcpy(&fb, &kns[u].p.func, sizeof(fb));
+                            std::fprintf(stderr, "saguaro ds4: graphs match: an unmatched node: kernel %llx, grid %ux%u, "
+                                         "block %u, smem %zu\n",
+                                         (unsigned long long) fb, kns[u].p.gridDim.x, kns[u].p.gridDim.y,
+                                         kns[u].p.blockDim.x, kns[u].p.sharedMemBytes);
+                            ++shown;
+                        }
+                }
+                return false;
+            }
+        }
+        return true;
+    }
+    // the recap's safety net: the capture traversal and the fill traversal ran the same window from the same start
+    // (the snapshot's restore saw to the start), so their journals agree entry for entry - the same launches in the
+    // same order, every dynamic site's parameters byte for byte (the values the re-feed replays and the values the
+    // capture baked must both be the window's own).  Anything apart is a field the snapshot missed: the capture
+    // would have baked a window the host never ran, and the bucket it promotes would replay it - so the difference
+    // is named (the entry, its kernel, the argument and byte that moved) and the caller disarms: fail-closed, never
+    // silently wrong.  A static site's bytes are not compared: their lazy tails (a fixed-length jobs array's rows
+    // past its count) drift between traversals by design, their shape the contract everywhere else too.  The dynamic
+    // families stage whole by-value structs, so the arrays they carry only partly fill are zero-initialized where
+    // they are declared (AttnRows, Rows): the bytes the kernels do not read are zero in both traversals, and the
+    // bytes they do read are the window's own
+    bool graphs_audit(int di, const graphs::Journal& f, const graphs::Journal& c) {
+        if (f.bad || c.bad) return true;   // (a journal past its limits: the promotion's own check disarms on it, and
+                                           //  the comparison of truncated journals says nothing)
+        if (f.e.size() != c.e.size()) {
+            size_t i = 0;
+            while (i < f.e.size() && i < c.e.size()) {   // (where the two paths split, named: the counts alone say
+                if (f.e[i].k != c.e[i].k) break;          //  nothing of the window)
+                ++i;
+            }
+            void* fk = nullptr;
+            if (i < f.e.size()) std::memcpy(&fk, &f.e[i].k, sizeof fk);
+            else std::memcpy(&fk, &c.e[i].k, sizeof fk);
+            std::fprintf(stderr, "saguaro ds4: graphs audit: member %d: the recap's capture took %zu launches, the fill %zu - "
+                         "apart at entry %zu (%s)\n", di, c.e.size(), f.e.size(), i, kernel_name(fk));
+            return false;
+        }
+        for (size_t i = 0; i < f.e.size(); ++i) {
+            const graphs::Entry& a = f.e[i];
+            const graphs::Entry& b = c.e[i];
+            if (a.k != b.k || a.n != b.n || a.dyn != b.dyn || a.smem != b.smem ||
+                std::memcmp(&a.grid, &b.grid, sizeof(dim3)) != 0 ||
+                std::memcmp(&a.block, &b.block, sizeof(dim3)) != 0 ||
+                std::memcmp(a.sz, b.sz, sizeof(a.sz)) != 0) {
+                void* fk = nullptr;
+                void* ck = nullptr;
+                std::memcpy(&fk, &a.k, sizeof fk);
+                std::memcpy(&ck, &b.k, sizeof ck);
+                std::fprintf(stderr, "saguaro ds4: graphs audit: member %d: entry %zu of %zu apart: the fill %s (%d args, grid "
+                             "%ux%u, block %u, smem %zu%s), the capture %s (%d args, grid %ux%u, block %u, smem %zu"
+                             "%s)\n", di, i, f.e.size(), kernel_name(fk), a.n, a.grid.x, a.grid.y, a.block.x, a.smem,
+                             a.dyn ? " [dyn]" : "", kernel_name(ck), b.n, b.grid.x, b.grid.y, b.block.x, b.smem,
+                             b.dyn ? " [dyn]" : "");
+                return false;
+            }
+            if (!a.dyn) continue;
+            size_t of = a.at, oc = b.at;
+            for (int q = 0; q < a.n; ++q) {   // (the walk body-side: a comma in the header would add sz[q] after ++q,
+                if (a.sz[q] > 0 &&             //  one argument late - the first smoke's wild find)
+                    std::memcmp(f.a.data() + of, c.a.data() + oc, a.sz[q]) != 0) {
+                    size_t byte = 0;
+                    const unsigned char* fb = f.a.data() + of;
+                    const unsigned char* cb = c.a.data() + oc;
+                    while (byte + 1 < a.sz[q] && fb[byte] == cb[byte]) ++byte;
+                    void* fk = nullptr;
+                    std::memcpy(&fk, &a.k, sizeof fk);
+                    std::fprintf(stderr, "saguaro ds4: graphs audit: member %d: dynamic entry %zu of %zu (%s): argument %d of %d "
+                                 "moved (first byte %zu of %zu: the fill %02x, the capture %02x)\n", di, i, f.e.size(),
+                                 kernel_name(fk), q, a.n, byte, (size_t) a.sz[q], fb[byte], cb[byte]);
+                    for (size_t x = byte > 23 ? byte - 24 : 0;   // (a bring-up dump: 24 bytes each side of the move,
+                         x < a.sz[q] && x < byte + 40; ++x)      //  the argument's own view of what left)
+                        std::fprintf(stderr, "%s%02x", x == byte ? ">>" : "", fb[x]);
+                    std::fprintf(stderr, " |");
+                    for (size_t x = byte > 23 ? byte - 24 : 0; x < a.sz[q] && x < byte + 40; ++x)
+                        std::fprintf(stderr, "%s%02x", x == byte ? ">>" : "", cb[x]);
+                    std::fprintf(stderr, "\n");
+                    return false;
+                }
+                of += a.sz[q];
+                oc += b.sz[q];
+            }
+        }
+        return true;
+    }
+    // this window through the graphs: a fill first - the window's one traversal, cheap, its journal the re-feed
+    // source - then either a bucket hit's re-feed and replay (the fill advanced the window once, the replay is the
+    // one execution that answers it) or the recap: the fill's advance rolled back by a snapshot, the window
+    // captured from its own start, the capture's journals audited against the fill's, the capture promoted and run.
+    // When nothing of that can be trusted, the eager path (from the restored start - the window advances once
+    // whichever way it runs).  One GPU: the head's stream alone.  The threads form: every member's thread fills or
+    // captures its own device's stream, its own journal, into its own graph of the bucket - the members' hand-offs
+    // and all-reduces are flag spins the kernels resolve at execution, the host-mapped sequences the fill re-feeds
+    // - and a replay launches every member's graph, the lead's first.  false only on a real error
+    bool graphs_run(int64_t p0, int T, std::string& err) {
+        ++graphs_win_n;   // (the toggle's count: this window asked for graphs, whichever way it ran)
+        if (par) {   // (the threads form: every window - the capture's and every replay's - its own seq, the
+            wplan.win = ++win_seq;   // flag spins of the members' hand-offs told apart by it; the fill re-feeds
+            win_now.store(wplan.win, std::memory_order_release);   // the current one into the dyn slots)
+        }
+        Dev& d = devs[(size_t) head_dev];
+        cudaSetDevice(d.id);
+        const uint64_t ph = graphs_phase(p0, T);
+        auto drop = [&](GraphWin& w) {
+            for (GraphMem& m : w.mem) {   // (a member's exec and graph die in their own member's context - a
+                if (m.x == nullptr && m.g == nullptr) continue;   //  destroy from another's refused or worse,
+                cudaSetDevice(devs[(size_t) m.dev].id);   //  as the exec's re-feeds are (the smoke found that);
+                if (m.x != nullptr) cudaGraphExecDestroy(m.x);
+                if (m.g != nullptr) cudaGraphDestroy(m.g);
+            }
+            w = GraphWin();
+        };
+        auto disarm = [&](const char* why) {
+            if (graphs_armed)
+                std::fprintf(stderr, "saguaro ds4: SAGUARO_DS4_GRAPHS disarmed (%s); decode runs as before\n", why);
+            graphs_armed = false;
+            for (GraphWin& w : gwins) drop(w);
+            gwins.clear();
+        };
+        // the eager window this run falls to (a capture that would not take, a bucket that would not hold)
+        auto eager = [&]() -> bool {
+            if (par) return forward_par(p0, T, err);
+            return forward_serial(p0, T, err);
+        };
+        // the window's devices: the head alone, or (the threads form) every member that holds layers
+        std::vector<int> members;
+        if (par) {
+            for (size_t di = 0; di < devs.size(); ++di) members.push_back((int) di);
+        } else
+            members.push_back(head_dev);
+        // one member's traversal in the given mode, its stream captured or its journal filled.  Serial: this
+        // thread.  Threads: the member's worker (its own thread the capture must begin and end on)
+        auto traverse = [&](graphs::Mode mode, GraphWin& w, std::vector<std::string>& errs) {
+            if (!par) {
+                Dev& hd = devs[(size_t) head_dev];
+                if (mode == graphs::Mode::kCapture) {
+                    if (cudaStreamSynchronize(hd.st) != cudaSuccess ||
+                        (hd.st2 != nullptr && cudaStreamSynchronize(hd.st2) != cudaSuccess)) {
+                        errs[0] = "the streams would not drain before a capture";
+                        return;
+                    }
+                }
+                GraphMem& m = w.mem[0];
+                m.jr.clear();
+                graphs::t_journal = &m.jr;
+                graphs::t_mode = mode;
+                bool ok = true;
+                cudaGraph_t g = nullptr;
+                if (mode == graphs::Mode::kCapture) {
+                    ok = cudaStreamBeginCapture(hd.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess;
+                    if (ok) ok = forward_serial(p0, T, errs[0]);
+                    cudaStreamEndCapture(hd.st, &g);   // (unwinds a failed traversal too)
+                } else
+                    ok = forward_serial(p0, T, errs[0]);
+                (void) ok;   // (a failed traversal says so in errs[0]; the callers decide on that)
+                graphs::t_mode = graphs::Mode::kEager;
+                graphs::t_journal = nullptr;
+                if (mode == graphs::Mode::kCapture) m.g = g;   // (a fill leaves the bucket's graph be)
+                return;
+            }
+            // the threads form: every member's worker traverses its own device
+            for (int di : members) {
+                GraphMem& m = w.mem[(size_t) di];
+                workers[(size_t) di]->submit([this, di, p0, T, mode, &m, &errs] {
+                    Dev& md = devs[(size_t) di];
+                    cudaSetDevice(md.id);
+                    std::string e;
+                    if (mode == graphs::Mode::kCapture) {
+                        if (cudaStreamSynchronize(md.st) != cudaSuccess ||
+                            (md.st2 != nullptr && cudaStreamSynchronize(md.st2) != cudaSuccess)) {
+                            errs[(size_t) di] = "the streams would not drain before a capture";
+                            return;
+                        }
+                    }
+                    m.jr.clear();
+                    graphs::t_journal = &m.jr;
+                    graphs::t_mode = mode;
+                    bool ok = true;
+                    if (mode == graphs::Mode::kCapture) {
+                        if (cudaStreamBeginCapture(md.st, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
+                            ok = run_dev(di, p0, T, wplan, e);
+                            cudaStreamEndCapture(md.st, &m.g);
+                        } else
+                            ok = false;
+                    } else
+                        ok = run_dev(di, p0, T, wplan, e);
+                    graphs::t_mode = graphs::Mode::kEager;
+                    graphs::t_journal = nullptr;
+                    if (!ok) errs[(size_t) di] = e.empty() ? "a device's thread failed" : e;
+                });
+            }
+            for (auto& wk : workers) wk->wait();
+        };
+        GraphWin* w = nullptr;
+        bool w_was_recap = false;   // (this window's promotion replaced a bucket - the recap budget reads it)
+        int bent_ix = -1;   // (the fuse hook's bent entry, for its un-bend's trace)
+        for (GraphWin& b : gwins)
+            if (!b.mem.empty() && b.seq == (unsigned) sq_bound && b.T == (unsigned) T && b.spec == spec_win &&
+                b.phase == ph)
+                w = &b;
+        // the window's host bookkeeping as it starts: the fill below advances it once, as any window's one traversal
+        // does, and a recap's capture - the only other traversal a window ever runs - restores it first and advances
+        // it once again from this same start, the eager path's own count (the fields are GraphSnap's; the story of
+        // what else a traversal touches and why it needs no snapshot is at the struct)
+        GraphSnap sn;
+        sn.dev.resize(devs.size());
+        for (size_t di = 0; di < devs.size(); ++di) {
+            Dev& e = devs[di];
+            sn.dev[di].ar_seq = e.ar_seq;
+            sn.dev[di].head_seq = e.head_seq;
+        }
+        sn.d_xseq = d_xseq;
+        sn.mk_seq = mk_seq;
+        auto restore = [&]() {
+            for (size_t di = 0; di < devs.size() && di < sn.dev.size(); ++di) {
+                Dev& e = devs[di];
+                e.ar_seq = sn.dev[di].ar_seq;
+                e.head_seq = sn.dev[di].head_seq;
+            }
+            d_xseq = sn.d_xseq;
+            mk_seq = sn.mk_seq;
+        };
+        // the window's ONE traversal, and it a fill: the same host path with the launches suppressed - every
+        // parameter recomputed by the code that owns it, journaled for the re-feed, no graph built or destroyed.  A
+        // bucket hit re-feeds its old exec from this journal and replays it: the fill advanced the window's
+        // bookkeeping exactly once, and the replay is the one execution that answers it (the fill's copies and
+        // events run - the launches alone are suppressed - writing the very bytes the replay's own nodes write
+        // again).  A shape the bucket will not hold, or no bucket at all, takes the recap below: restore, capture,
+        // audit, promote.  The double traversal the recap hangs were (the fill's advance and the re-capture's, ar
+        // +160 for a window's worth of 80) is held to one advance by the restore; the capture-first shape this
+        // replaces held it by capturing every replay window whole - ~1600 nodes built and thrown away a window,
+        // the quiet-host band's -5..-27%
+        gfill = GraphWin();
+        gfill.mem.assign(devs.size(), GraphMem());
+        for (int di : members) gfill.mem[(size_t) di].dev = di;
+        std::vector<std::string> ferrs(devs.size());
+        traverse(graphs::Mode::kFill, gfill, ferrs);
+        bool fok = true;
+        for (const std::string& e : ferrs)
+            if (!e.empty()) fok = false;
+        if (!fok) {
+            // the host path itself would not run: a real error, the eager path fails the same way (nothing is
+            // capture-shaped about a fill).  The fill may have advanced part of the window on its way there:
+            // restore, and the eager retry runs it once, whole.  A quirk that only a fill trips - the eager retry
+            // then succeeds - is budgeted like a capture refusal, three and graphs disarm
+            if (graphs_debug())
+                for (size_t di = 0; di < ferrs.size(); ++di)
+                    if (!ferrs[di].empty())
+                        std::fprintf(stderr, "saguaro ds4: graphs: member %zu's fill did not run: %s\n", di,
+                                     ferrs[di].c_str());
+            restore();
+            if (!eager()) return false;
+            if (++graphs_capfails >= 3) disarm("a window's fill would not run (the debug names the refusal)");
+            return true;
+        }
+        // (SAGUARO_DS4_GRAPHS_FUSE=N, a test hook, unset: off: from the Nth refill on a static site's shape is bent -
+        // the shape must refuse, the window recap, and with the bend every window the disarm must come within
+        // kGraphReCap windows and decode continue eager and correct - every one of those recap windows audited
+        // whole, the hook a full-coverage run of the safety net.  Shapes are compared only: nothing bent is ever
+        // fed to the device, and the bend is un-bent before the recap's audit reads the journal)
+        static const int fuse = [] {
+            const char* v = saguaro_env("DS4_GRAPHS_FUSE");
+            return v != nullptr ? std::max(1, std::atoi(v)) : 0;
+        }();
+        graphs::Entry* bent = nullptr;
+        if (fuse > 0 && ++graphs_fuse_n >= (unsigned) fuse)
+            for (size_t be = 0; be < gfill.mem[0].jr.e.size(); ++be)
+                if (!gfill.mem[0].jr.e[be].dyn) {
+                    gfill.mem[0].jr.e[be].grid.x ^= 1u;   // (a static site's grid, a shape the bucket
+                    bent = &gfill.mem[0].jr.e[be];   //  cannot hold - bent for the comparison alone: un-bent
+                    bent_ix = (int) be;   //  before the recap's audit reads this journal)
+                    if (graphs_debug())
+                        std::fprintf(stderr, "saguaro ds4: graphs fuse: bent entry %zu of %zu (grid now %u)\n", be,
+                                     gfill.mem[0].jr.e.size(), gfill.mem[0].jr.e[be].grid.x);
+                    break;
+                }
+        if (w != nullptr) {
+            // the bucket holds the window's shape: its execs replay, re-fed every dynamic site's node with the
+            // values this window's own fill staged (the shape - the same kernels in the same order, each static
+            // site's own grid and parameter list - must hold; a shape that moves is a site misjudged static)
+            bool held = true;
+            if (par) {
+                // the threads form: every member's worker re-feeds its own exec, in parallel - the fill each
+                // member's thread just journaled, its own exec its own thread re-feeds (the same worker the
+                // capture must begin and end on: an exec's re-feeds belong to the device that took it).  The
+                // lead did all the members' re-feeds serially once - ~600 SetParams a window on one thread,
+                // and under a busy host that thread alone was the window (the TP2 form behind eager at the
+                // extremes); the members' workers already hold the fills, and the re-feeds join them there.
+                // The barrier is the workers' own submit / wait - the fills' and the captures' handshake, no
+                // new mechanism - and the verdicts come back a member a flag
+                std::vector<char> okd(devs.size(), 1);
+                for (int di : members)
+                    workers[(size_t) di]->submit([this, di, &w, &okd] {
+                        GraphMem& m = w->mem[(size_t) di];
+                        if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must
+                            if (!gfill.mem[(size_t) di].jr.e.empty()) okd[(size_t) di] = 0;   //  ask nothing of it
+                            return;   //  either, or the shape moved and the window recaps)
+                        }
+                        cudaSetDevice(devs[(size_t) di].id);
+                        if (gfill.mem[(size_t) di].jr.bad || !graphs_refill(m, gfill.mem[(size_t) di].jr))
+                            okd[(size_t) di] = 0;
+                    });
+                for (auto& wk : workers) wk->wait();
+                for (char o : okd)
+                    if (!o) held = false;
+            } else
+                for (GraphMem& m : w->mem) {
+                    if (m.x == nullptr) {   // (a member whose bucket has no graph of it: this window must ask nothing
+                        if (!gfill.mem[(size_t) m.dev].jr.e.empty()) held = false;   //  of it either, or the shape
+                        continue;   //  moved and the window recaps below)
+                    }
+                    cudaSetDevice(devs[(size_t) m.dev].id);   // (its member's context first: an exec's re-feeds belong
+                    if (!(held = !gfill.mem[(size_t) m.dev].jr.bad &&
+                          graphs_refill(m, gfill.mem[(size_t) m.dev].jr))) break;   //  to the device that took it)
+                }
+            if (held) {
+                for (int di : members) {   // (the fill's journals spent - the window re-fed, the old bucket's execs
+                    gfill.mem[(size_t) di].jr.e.clear();   //  answer it; there was never a graph of it to drop)
+                    gfill.mem[(size_t) di].jr.a.clear();
+                }
+                if (graphs_debug())   // (a bring-up trace: every member's launch of this window's replay - a hang
+                    for (GraphMem& m : w->mem)   //  localizes to its last printed line; the all-reduce counter with
+                        if (m.x != nullptr)   //  it: the ar2 handshake needs the members' counters one and the same)
+                            std::fprintf(stderr, "saguaro ds4: graphs replay: win %u member %d p0 %lld T %d ar %u (%zu "
+                                         "entries)\n", wplan.win, m.dev, (long long) p0, T,
+                                         devs[(size_t) m.dev].ar_seq, m.cap.size());
+                for (GraphMem& m : w->mem) {
+                    if (m.x == nullptr) continue;
+                    cudaSetDevice(devs[(size_t) m.dev].id);
+                    CK(cudaGraphLaunch(m.x, devs[(size_t) m.dev].st));
+                }
+                return true;
+            }
+            err.clear();
+            if (graphs_debug())   // (the window and the bucket that would not hold it, before anything drops)
+                std::fprintf(stderr, "saguaro ds4: graphs refill: the window p0 %lld T %d phase %llx against the bucket "
+                             "T %u phase %llx (seq %u, %d recap%s)\n", (long long) p0, T,
+                             (unsigned long long) ph, w->T, (unsigned long long) w->phase, w->seq,
+                             graphs_recaps, graphs_recaps == 1 ? "" : "s");
+            // the shape left the bucket's: the window recaps - restore, capture, audit, promote
+            ++graphs_recaps;
+            w_was_recap = true;
+            if (graphs_debug())
+                std::fprintf(stderr, "saguaro ds4: graphs recap %d: dropping the bucket (seq %u T %u phase %llx), capturing "
+                             "win %u anew\n", graphs_recaps, w->seq, w->T, (unsigned long long) w->phase, wplan.win);
+            drop(*w);
+            // (a shape that keeps leaving its buckets disarms graphs - but only after this window's promotion
+            //  ran: the capture below is the window's one advancing traversal on this path, and an eager retry
+            //  would advance it again.  The budget is checked after the launch below)
+        } else if (gwins.size() >= (size_t) kGraphWins) {   // (no room: the oldest bucket is evicted - the window
+            w = &gwins.front();   //  recaps for its own bucket, a rare shape worth an evicted common one)
+            drop(*w);
+        } else {
+            gwins.emplace_back();
+            w = &gwins.back();
+        }
+        // the recap: the window's shape left its bucket, or never had one.  The fill already advanced the window's
+        // bookkeeping once; the capture that becomes the new bucket's must run from the state the fill started
+        // from - restore, and the capture's traversal advances it once again: one window, one advance, whichever
+        // way it ran.  The capture's journals are then audited against the fill's (graphs_audit): the same start,
+        // the same window, the same host path - anything apart is a field the snapshot missed, named and disarmed,
+        // never silently baked into the bucket every later window of this shape would replay
+        if (bent != nullptr) {   // (the fuse hook's bend forced this path alone: the journal the audit reads is the
+            bent->grid.x ^= 1u;   //  one the traversal staged)
+            if (graphs_debug())
+                std::fprintf(stderr, "saguaro ds4: graphs fuse: un-bent entry %d (grid back %u)\n", bent_ix,
+                             bent->grid.x);
+        }
+        restore();
+        gscratch = GraphWin();
+        gscratch.mem.assign(devs.size(), GraphMem());
+        for (int di : members) gscratch.mem[(size_t) di].dev = di;
+        std::vector<std::string> cerrs(devs.size());
+        traverse(graphs::Mode::kCapture, gscratch, cerrs);
+        bool cok = true;
+        for (const std::string& e : cerrs)
+            if (!e.empty()) cok = false;
+        auto scrap = [&]() {   // (the capture's graphs die in their member's own context, their journals released)
+            for (GraphMem& sm : gscratch.mem) {
+                if (sm.g == nullptr && sm.x == nullptr) continue;
+                cudaSetDevice(devs[(size_t) sm.dev].id);
+                if (sm.x != nullptr) cudaGraphExecDestroy(sm.x);
+                if (sm.g != nullptr) cudaGraphDestroy(sm.g);
+            }
+            gscratch = GraphWin();
+        };
+        if (!cok) {
+            // the capture would not take: restore again (a capture that failed midway advanced part of the window
+            // on its way to the refusal), and the eager retry runs it once, whole.  A real error fails the same way
+            // there; a capture-hostile call runs fine, and the capfails budget disarms after a few
+            if (graphs_debug())
+                for (size_t di = 0; di < cerrs.size(); ++di)
+                    if (!cerrs[di].empty())
+                        std::fprintf(stderr, "saguaro ds4: graphs: member %zu's capture did not take: %s\n", di,
+                                     cerrs[di].c_str());
+            scrap();
+            restore();
+            if (!eager()) return false;
+            if (++graphs_capfails >= 3) disarm("a captured window would not run (the debug names the refusal)");
+            return true;
+        }
+        for (int di : members)   // (the audit, every promotion path through here: the fill's journals against the
+            if (!graphs_audit(di, gfill.mem[(size_t) di].jr,   //  capture's - a recap, a first window, an eviction
+                             gscratch.mem[(size_t) di].jr)) {   //  alike, the promoted bucket audited whole)
+                scrap();
+                restore();
+                disarm("the recap's capture journals differ from its fill (the audit names the entry)");
+                return eager();
+            }
+        // the promotion: the capture's graph a member's becomes the bucket's, its journal the reference (the shape
+        // each entry must hold, the bytes the match tells the nodes by), its window the bucket's first run
+        w->mem.assign(devs.size(), GraphMem());
+        for (int di : members) {
+            GraphMem& sm = gscratch.mem[(size_t) di];
+            w->mem[(size_t) di].dev = di;
+            w->mem[(size_t) di].g = sm.g;
+            w->mem[(size_t) di].jr = std::move(sm.jr);
+            sm.g = nullptr;
+            sm.jr.e.clear();
+            sm.jr.a.clear();
+        }
+        gscratch = GraphWin();
+        gfill = GraphWin();   // (the fill's journals released - the audit read, the bucket promoted)
+        bool any = false;
+        for (int di : members) any = any || !w->mem[(size_t) di].jr.e.empty();
+        for (int di : members) {
+            GraphMem& m = w->mem[(size_t) di];
+            if (m.jr.e.empty()) continue;   // (a device with no work of this window: no graph of it)
+            cudaSetDevice(devs[(size_t) di].id);   // (its member's context for the instantiate and the match)
+            const cudaError_t ie = cudaGetLastError();
+            if (m.g == nullptr || m.jr.bad || cudaGraphInstantiateWithFlags(&m.x, m.g, 0) != cudaSuccess) {
+                if (graphs_debug())
+                    std::fprintf(stderr, "saguaro ds4: graphs: member %d's graph would not instantiate: %s\n", di,
+                                 m.g == nullptr ? "the capture returned no graph"
+                                                : m.jr.bad ? "the journal cannot hold the window"
+                                                           : cudaGetErrorString(ie));
+                drop(*w);
+                disarm("a member's graph would not instantiate");
+                restore();   // (the capture advanced the window once; the eager retry must run it from its start -
+                return eager();   //  twice-advanced is the recap hangs' very shape)
+            }
+            // the capture's journal becomes the bucket's reference; the journal itself goes back to scratch
+            m.cap = std::move(m.jr.e);
+            m.capa = std::move(m.jr.a);
+            m.jr.e.clear();
+            m.jr.a.clear();
+            if (!graphs_match(m)) {
+                // the window still runs - its own capture's graph, the values its own traversal staged.  The
+                // bucket cannot be re-fed without the match, so graphs disarm and decode continues eager; the
+                // window's bookkeeping already advanced in its one traversal, and an eager retry would advance
+                // it a second time (the recap hangs' very shape)
+                for (int dj : members) {
+                    GraphMem& mm = w->mem[(size_t) dj];
+                    if (mm.x == nullptr) continue;
+                    cudaSetDevice(devs[(size_t) dj].id);
+                    CK(cudaGraphLaunch(mm.x, devs[(size_t) dj].st));
+                }
+                disarm("a captured launch would not match its journal entry");
+                return true;
+            }
+        }
+        (void) any;
+        w->seq = (unsigned) sq_bound;
+        w->T = (unsigned) T;
+        w->spec = spec_win;
+        w->phase = ph;
+        // the capture's own window: the graphs run what the traversals recorded, the values they journaled
+        if (graphs_debug())
+            for (int di : members)
+                if (w->mem[(size_t) di].x != nullptr)
+                    std::fprintf(stderr, "saguaro ds4: graphs first run: win %u member %d p0 %lld T %d ar %u (%zu entries)\n",
+                                 wplan.win, di, (long long) p0, T, devs[(size_t) di].ar_seq,
+                                 w->mem[(size_t) di].cap.size());
+        for (int di : members) {
+            GraphMem& m = w->mem[(size_t) di];
+            if (m.x == nullptr) continue;
+            cudaSetDevice(devs[(size_t) di].id);
+            CK(cudaGraphLaunch(m.x, devs[(size_t) di].st));
+        }
+        if (w_was_recap && graphs_recaps > kGraphReCap)
+            disarm("a shape that keeps leaving its buckets");
+        return true;
+    }
+#else
+    bool graphs_want(int64_t, int) { return false; }   // (HIP: no graphs this cut, the hooks stay inert)
+#endif  // !MAYA_USE_HIP
 
     // threads: each device's thread enqueues its layers (a group's members each their share) at once, the
     // devices waiting on each other through host-mapped flags (the window's seq)
@@ -24905,7 +25859,10 @@ struct Model::Impl {
                     compress_win(ckr, cgr, A.c_kv, A.c_score, R, (int) p0, T, HD, l.c_norm, g.eps, d.latent, s, l.c_ape);
                 }
             }
-            Rows lim;
+            // (SAGUARO_DS4_GRAPHS: the rows arrays here are zero-initialized - only the first T entries are ever set,
+            //  and the graphs' audit compares a dynamic site's staged bytes whole; the rows past the count are inert
+            //  either way, zero now and deterministic)
+            Rows lim{};
             int clen_max = 0;
             for (int t = 0; t < T; ++t) {
                 lim.n[t] = (int) ((p0 + t + 1) / R);
@@ -24951,7 +25908,7 @@ struct Model::Impl {
                     for (int t = 0; t < T; ++t)
                         restrict_ = restrict_ || (lim.n[t] + g.cand_blk - 1) / g.cand_blk > g.cand_topk;
                     if (l.uses_cand && restrict_) {
-                        Rows cl;   // the candidate positions of each query: its blocks x blk
+                        Rows cl{};   // the candidate positions of each query: its blocks x blk
                         int nmax = 0;
                         for (int t = 0; t < T; ++t) {
                             cl.n[t] = lim.n[t];
@@ -24962,7 +25919,7 @@ struct Model::Impl {
                                     (int) cand_stride(), g.cand_blk, cl, d.scores, ss, s);
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, nmax, cand_r, g.cand_blk, cl, ss, s);
-                        Rows tr;
+                        Rows tr{};
                         for (int t = 0; t < T; ++t) {
                             tr.n[t] = wp.cand[l.il][r0 + t] * g.cand_blk;
                             tr.k[t] = lim.k[t];
@@ -24975,7 +25932,7 @@ struct Model::Impl {
                         if (index_check)
                             index_check_rows(d, l.il, d.iq, d.iw, (*A.ik)[(size_t) l.dev], T, clen_max, nullptr, 1, lim, ss, s);
                         if (l.cand_src) {
-                            Rows cr;
+                            Rows cr{};
                             for (int t = 0; t < T; ++t) {
                                 cr.n[t] = lim.n[t];
                                 cr.k[t] = g.cand_topk;
@@ -25067,7 +26024,7 @@ struct Model::Impl {
         fk.dst_stride = HD;
         finish(kvr, T, HD, HD, fk, s);
         if (!l.mtp) ext_to_ring(d.ext, A.win, p0, g.win, T, HD, s, spec_win ? l.ring_bak + (size_t) r0 * win_rb() : nullptr);
-        AttnRows ar;
+        AttnRows ar{};   // (SAGUARO_DS4_GRAPHS: zero-initialized - the rows past T inert, the staged bytes deterministic)
         for (int t = 0; t < T; ++t) {
             if (l.mtp) {
                 ar.win0[t] = 0;
@@ -26309,14 +27266,17 @@ struct Model::Impl {
                                            d.plan_ptr, T, LD.blocks, s);
                 }
                 gf::MoeWin mw;
-                mw.plan_ptr = d.plan_ptr;
-                mw.T = T;
-                mw.k = l.k_exp;
-                mw.grp_ptr = d.grp_ptr;
-                mw.grp_start = d.grp_start;
-                mw.grp_ent = d.grp_ent;
-                mw.n_groups = d.n_groups;
-                gf::moe_win_group(mw, s);
+                {
+                    graphs::Dyn dyn;   // (SAGUARO_DS4_GRAPHS: mw carries the answer's ring slot - glmf's hook journals)
+                    mw.plan_ptr = d.plan_ptr;
+                    mw.T = T;
+                    mw.k = l.k_exp;
+                    mw.grp_ptr = d.grp_ptr;
+                    mw.grp_start = d.grp_start;
+                    mw.grp_ent = d.grp_ent;
+                    mw.n_groups = d.n_groups;
+                    gf::moe_win_group(mw, s);
+                }
                 x3::WinArgs wa;
                 wa.grp_ptr = d.grp_ptr;
                 wa.grp_start = d.grp_start;
@@ -27665,6 +28625,7 @@ bool Model::slot_load(const uint8_t* data, size_t bytes, int64_t n_pos, std::str
     return p_->slot_load(data, bytes, n_pos, err, pics);
 }
 std::string Model::slot_identity() const { return p_->slot_identity(); }
+void Model::graphs_arm(bool on) { p_->graphs_arm(on); }
 void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
