@@ -421,6 +421,13 @@ if(MAYA_BUILD_TESTS)
   find_package(Threads REQUIRED)
   target_link_libraries(bg_writer_test PRIVATE Threads::Threads)
   add_test(NAME bg_writer_test COMMAND bg_writer_test)
+  # the batch stall detector's policy and state (include/maya/program/stall_watch.hpp, PLAN-nhs-other-engines):
+  # the no-hard-stalls rule's port from QFN (saguaro/q1-no-hard-stalls) - the bar's parsing, the one-line-per-stall
+  # decision, the watch's arm/latch/reset (host code only, no GPU, no CUDA - as the tests above)
+  add_executable(stall_watch_test tests/stall_watch_test.cpp)
+  target_include_directories(stall_watch_test PRIVATE include)
+  target_link_libraries(stall_watch_test PRIVATE maya_warnings Threads::Threads)
+  add_test(NAME stall_watch_test COMMAND stall_watch_test)
   # maya-ds4's conversation slot table and its state rules (src/ds4/ds4_slots.hpp, bl11): ram -> writing -> disk,
   # take and drop while writing (claim), the cap loop's pick skipping a writing slot - against a real BgWriter
   # (host code only, no GPU, no CUDA - as the tests above)
