@@ -934,6 +934,68 @@ static GlmGiveBack& glm_gb() {
     return g;
 }
 
+namespace {
+// The boundary give's table-update batch, standalone (fast_boundary's upd/flush lambdas below, the same F->upd_*
+// buffers under the same generation guard) for the kv-priority relief (kv_relieve_ram): the relief runs it under
+// F->mu - the boundary holds that mutex for its whole body, so the two never batch together - and its flush is
+// what makes the give safe: the device's table must stop naming a piece's experts before the piece is unpinned
+// underneath them.
+struct ReliefUpd {
+    Glm5Model::FastState* F;
+    std::string* err;
+    int nu = 0;
+    bool ok = true;
+    explicit ReliefUpd(Glm5Model::FastState* f, std::string* e) : F(f), err(e) { ++F->upd_g; }
+    void upd(size_t k, unsigned long long v) {
+        if (!ok) return;
+        if (F->upd_gen[k] == F->upd_g) {   // edited earlier in this batch: the last value is the one that counts
+            F->upd_val_h[F->upd_at[k]] = v;
+            return;
+        }
+        if (nu == Glm5Model::FastState::kMaxUpd) {   // a full batch goes out first (the host buffers are reused after it ran)
+            flush();
+            if (!ok) return;
+        }
+        F->upd_gen[k] = F->upd_g;
+        F->upd_at[k] = nu;
+        F->upd_key_h[nu] = (int) k;
+        F->upd_val_h[nu] = v;
+        ++nu;
+    }
+    void flush() {
+        // SAGUARO_GLM_TAB_ZC=1: the update kernel reads the pinned buffers in place (no copy queued behind the expert moves)
+        static const bool tab_zc = env_dbl("SAGUARO_GLM_TAB_ZC", 0.0) != 0.0;
+        if (nu > 0 && ok) {
+            int* kd = nullptr;
+            unsigned long long* vd = nullptr;
+            if (tab_zc && (cudaHostGetDevicePointer((void**) &kd, F->upd_key_h, 0) != cudaSuccess ||
+                           cudaHostGetDevicePointer((void**) &vd, F->upd_val_h, 0) != cudaSuccess)) {
+                cudaGetLastError();
+                kd = nullptr;
+            }
+            if (kd == nullptr || vd == nullptr) {
+                kd = F->upd_key_d;
+                vd = F->upd_val_d;
+                ok = glmfast::cuda_ok(cudaMemcpyAsync(F->upd_key_d, F->upd_key_h, (size_t) nu * sizeof(int),
+                                                      cudaMemcpyHostToDevice, F->cs), "glm table keys", *err) &&
+                     glmfast::cuda_ok(cudaMemcpyAsync(F->upd_val_d, F->upd_val_h,
+                                                      (size_t) nu * sizeof(unsigned long long), cudaMemcpyHostToDevice,
+                                                      F->cs), "glm table values", *err);
+            }
+            if (ok) {
+                gf::tab_update(F->tab, kd, vd, nu, F->cs);
+                ok = glmfast::cuda_ok(cudaGetLastError(), "glm table update", *err);
+            }
+            // Pinned sources belong to the DMA until THIS stream completes, including the final batch.
+            const cudaError_t e = cudaStreamSynchronize(F->cs);
+            if (ok) ok = glmfast::cuda_ok(e, "glm table update sync", *err);
+        }
+        nu = 0;
+        ++F->upd_g;
+    }
+};
+}  // namespace
+
 // How much more pins now, up to `limit` bytes: probes of 1 GB, then of 256 MB, until one is refused (freed again).
 // Measured at a pinning cap's first refusal, it sizes the tier's classes from there on: the steps down (3%, then 12%)
 // landed up to a step under the cap, and the slots left under it held experts the disk then served (a Windows PC with
@@ -956,6 +1018,110 @@ static int64_t pin_room(int64_t limit, int device) {
             got += (int64_t) probe;
         }
     for (const auto& [q, bytes] : probes) pin_free(q, bytes);
+    return got;
+}
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the expert RAM tier's on-demand give for a
+// growing conversation's K/V.  The hook (maya/core/kv_relief.hpp, QFN's set_host_relief ported -
+// engines/qfn/src/core/layer.cpp:1673) is registered by the serve loop (src/program/generate.cpp) and asked at
+// the latent cache's granule pin (glm_model.cu's kv_pin - the seam QFN's host_make_room sits at,
+// engines/qfn/src/core/layer.cpp:1135): a pin the driver refuses takes from the evictable consumers before the
+// request is refused.  This is the tier's step: the boundary give's own steps (the SAGUARO_GLM_GIVE_BACK block
+// in fast_boundary), on demand instead of at a boundary - a class pinned in pieces frees its last IDLE piece
+// (the held experts' device table entries zeroed first, ReliefUpd; the streams synced; the piece unpinned),
+// never below 16 slots a class (the boundary give's floor, and the class sizing's own: a miss always has
+// somewhere to land), the widest-stride class first (the most bytes a piece holds).  A tier pinned as one
+// mapping (the default Linux shape without SAGUARO_GLM_GIVE_BACK) gives nothing - 0, and the walk goes on to
+// the parked conversations and the checkpoints.  Safe from the thread that asks (the Reader thread's pin
+// refusals included): F->mu serialises it against the boundary and the routes, the table update lands before
+// the piece is unpinned, and the device sync waits for every copy still reading the piece.
+uint64_t Glm5Model::kv_relieve_ram(uint64_t bytes, std::string& err) {
+    if (bytes == 0) return 0;
+    uint64_t got = 0;
+    for (Glm5Model* m = this; m != nullptr && got < bytes; m = m->split_next_.get())
+        got += m->kv_relieve_ram_part(bytes - got, err);
+    return got;
+}
+
+uint64_t Glm5Model::kv_relieve_ram_part(uint64_t bytes, std::string& err) {
+    FastState* F = fast_;
+    if (F == nullptr || bytes == 0) return 0;
+    cudaSetDevice(dev_);
+    uint64_t got = 0;
+    std::lock_guard<std::mutex> lk(F->mu);
+    while (got < bytes) {
+        int bc = -1;
+        for (size_t c = 0; c < F->rc.size(); ++c) {
+            const auto& R = F->rc[c];
+            if (R.per_part <= 0 || R.parts.size() < 2) continue;
+            const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part;
+            bool idle = s0 >= 16;   // (the boundary give's floor: never below 16 slots a class)
+            for (size_t s = s0; s < (size_t) R.n && idle; ++s)
+                idle = R.st[s] == FastState::kRFree || R.st[s] == FastState::kRHold;
+            if (idle && (bc < 0 || R.stride > F->rc[(size_t) bc].stride)) bc = (int) c;
+        }
+        if (bc < 0) break;   // every class at its floor, or none pinned in pieces: the tier gave what it could
+        auto& R = F->rc[(size_t) bc];
+        const size_t s0 = (R.parts.size() - 1) * (size_t) R.per_part;
+        const size_t freed = ((size_t) R.n - s0) * R.stride;
+        // the host-side marking first (the boundary give's order): the held experts leave the table, the slots free.
+        // The piece's slots as they were - and which of their keys' ram_of this marking cleared - to put every one
+        // back if the table update fails before it reaches the device (a kRHold slot whose key ram_of does not name
+        // - a duplicate copy - goes back without one).
+        struct Was { int key; char st; bool cleared; };
+        std::vector<Was> was;
+        was.reserve(R.n - s0);
+        ReliefUpd up(F, &err);
+        int out = 0;
+        for (size_t s = s0; s < (size_t) R.n; ++s) {
+            Was w{R.key[s], R.st[s], false};
+            const int key = R.key[s];
+            if (R.st[s] == FastState::kRHold && key >= 0) {
+                up.upd(F->rtab_key(key), 0ull);
+                if (F->ram_of[(size_t) key] == (int) s) {
+                    F->ram_of[(size_t) key] = -1;
+                    w.cleared = true;
+                }
+                ++out;
+            }
+            R.key[s] = -1;
+            R.st[s] = FastState::kRFree;
+            was.push_back(w);
+        }
+        up.flush();
+        if (!up.ok) {
+            // nothing reached the device: the tier is as it was (the piece stays pinned, the slots hold again)
+            for (size_t s = s0; s < (size_t) R.n; ++s) {
+                const Was& w = was[s - s0];
+                R.key[s] = w.key;
+                R.st[s] = w.st;
+                if (w.cleared) F->ram_of[(size_t) w.key] = (int) s;
+            }
+            break;
+        }
+        if (!glmfast::cuda_ok(cudaDeviceSynchronize(), "glm kv relief sync", err)) break;
+        // (a failed sync keeps the piece pinned - the device may still be reading it - and the table as updated:
+        //  the slots are free for the next landing, the experts the disk serves again; the engine's own trouble,
+        //  not the K/V grow's)
+        pin_free(R.parts.back(), freed);
+        R.parts.pop_back();
+        R.n = (int) s0;
+        R.key.resize(s0);
+        R.st.resize(s0);
+        R.tick.resize(s0);
+        F->ram_bytes -= freed;
+        if (glm_gb_on()) {   // the watcher's accounting (SAGUARO_GLM_GIVE_BACK): what it holds, what it still owes
+            auto& GB = glm_gb();
+            GB.held -= (int64_t) freed;
+            GB.give.store(std::max<int64_t>(0, GB.give.load() - (int64_t) freed));
+        }
+        got += freed;
+        std::fprintf(stderr, "glm fast: CUDA%d RAM tier gives %.2f GB back to a growing conversation's K/V "
+                     "(class %d, %d experts to the SSD) - %.2f GB pinned now\n",
+                     dev_, (double) freed / 1073741824.0, bc, out, (double) F->ram_bytes / 1073741824.0);
+        // (the loop re-picks: another class, or this class's next-to-last piece, until the bytes are given or
+        //  every class is at its floor)
+    }
     return got;
 }
 
@@ -9903,6 +10069,27 @@ bool Glm5Model::ckpt_restore(int slot, std::string& err) {
     if (cap_d_ != nullptr) cap_d_->reset(pos_);
     cudaSetDevice(dev_);
     return true;
+}
+
+// kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): the checkpoint's host buffers back to the OS -
+// the relief's checkpoint give (the serve loop's walk, src/program/generate.cpp; a growing conversation's K/V takes
+// from the evictable consumers before a request is refused).  Every part's buffer cleared and shrunk, the position
+// -1: ckpt_restore then says the slot holds none, and a prompt that needed the checkpoint reads from its position
+// on again (prefill speed - the bytes, not the conversation, are what the K/V grow needed).  The caller owns the
+// driver's list entry (the serve loop's ckpts): this takes the bytes back, and says how many (the relief's
+// accounting - the buffers' own bytes, every part).
+size_t Glm5Model::ckpt_release(int slot) {
+    if (slot < 0) return 0;
+    ckpt_join();
+    size_t freed = 0;
+    for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
+        if ((int) m->ckpt_buf_.size() <= slot) continue;
+        freed += m->ckpt_buf_[(size_t) slot].size() * sizeof(float);
+        m->ckpt_buf_[(size_t) slot].clear();
+        m->ckpt_buf_[(size_t) slot].shrink_to_fit();
+        if ((int) m->ckpt_pos_.size() > slot) m->ckpt_pos_[(size_t) slot] = -1;
+    }
+    return freed;
 }
 
 // ---------------------------------------------------------------- conversation slots
