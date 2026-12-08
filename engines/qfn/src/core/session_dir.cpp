@@ -236,8 +236,11 @@ void SessionDir::open() {
     state_locked();   // first: the server's "opened" line names the count from it
     note_locked("opened", 0, total, 0, "start");
     // (PLAN-ple-disk-stalls item 2: the folder's own threads give way to decode's I/O - one line says so, the
-    //  "normal" arm of the card script's A/B is silent)
-    if (session_io_prio() != strata::platform::IoPrio::Normal)
+    //  "normal" arm of the card script's A/B is silent, and where the platform has no per-thread block-I/O knob
+    //  (Windows, macOS: set_thread_io_prio is a no-op there) the line is silent too - the class was never set,
+    //  and docs/SETTINGS.md's row says the knob is Linux's)
+    if (session_io_prio() != strata::platform::IoPrio::Normal &&
+        strata::platform::thread_io_prio_available())
         say(std::string("the folder's writer, preloader and reader pool run at ") +
             (session_io_prio() == strata::platform::IoPrio::Idle ? "idle" : "lowest best-effort") +
             " I/O priority: decode's PLE reads go first (SAGUARO_SESSION_IO_PRIO=normal keeps the old behaviour)");

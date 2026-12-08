@@ -56,4 +56,16 @@ inline bool set_thread_io_prio(IoPrio p) {
 #endif
 }
 
+/// True where the platform has the per-thread block-I/O knob at all (Linux: ioprio_set(2)).  Elsewhere the call
+/// above is a no-op for any class but Normal, so a start line claiming the class would not be true - callers
+/// that log the class ask this first (docs/SETTINGS.md's SAGUARO_SESSION_IO_PRIO row: "No knob on
+/// Windows/macOS").
+inline constexpr bool thread_io_prio_available() {
+#if defined(__linux__)
+    return true;
+#else
+    return false;
+#endif
+}
+
 }  // namespace strata::platform
