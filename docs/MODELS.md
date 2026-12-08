@@ -391,7 +391,10 @@ answers of this quant: 3.99 tokens per verify step on code, 2.74 on prose, where
 The setup's quant menu is a ladder, one row per card size (`--qwen4-quant <name>`, or `q4` / `q8`). The default is
 UD-Q4_K_XL wherever RAM holds the experts the card does not, its n-gram table and 8 GB to spare - the CPU keeps this
 3B-active model fast with most of its experts in RAM (one Tesla T4 with 70 % of them in pinned RAM writes 43.6
-tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold:
+tokens/s); with less RAM the setup recommends the largest row RAM and VRAM hold, but never under UD-IQ3_XXS where
+that runs - the sizes below it answer noticeably worse, so they are picked only where UD-IQ3_XXS cannot run
+(UD-IQ1_M last) - and above the floor the page cache decides: a larger row is recommended even if some of its
+experts are read from the SSD, as long as that share fits the page cache the PC can spare:
 
 | Files | Download | Picked for | Quality |
 | --- | ---: | --- | --- |
