@@ -24866,8 +24866,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // the expert source recycles the buffers it hands out (the GGUF in place, an unbuffered source, the
                 // I/O read-ahead: one thread at a time).  Pictures are read the usual way (their rows go up through
                 // pinned slots of a size known only then).
-                // The concurrent read's blockers (SAGUARO_PIPED_CONCURRENT and SAGUARO_READ_BESIDE share them): the
-                // first reason the read cannot run on a thread of its own, or nullptr when it can.
+                // The concurrent read's blockers: the first reason the read cannot run on a thread of its own, or
+                // nullptr when it can.
                 static const char* const conc_off = [&] {
                     auto env_on = [](const char* k) {
                         const char* x = std::getenv(k);
@@ -24894,24 +24894,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                     return true;
                 }();
-                // SAGUARO_READ_BESIDE (default on; the 1.3.5 stall gate's read stall): on a single card (no layer
-                // split) a control-line prompt read with a slot decoding goes beside it - the read on a thread of
-                // its own while this thread runs the batch windows, so the slots keep decoding and the read slows
-                // to share - instead of the piecewise read that owns this thread piece by piece (a piece is a whole
-                // prompt chunk: the gate's 90K read held mortar's batch 10 s and Paul's 56 s while their slots
-                // decoded).  =0 keeps the piecewise read on every card.  The blockers above keep it off where the
-                // read's thread cannot run (a free, a doorbell call, a recycling source), as they keep
-                // SAGUARO_PIPED_CONCURRENT off.
-                static const bool read_beside = [] {
-                    const char* v = std::getenv("SAGUARO_READ_BESIDE");
-                    return v == nullptr || std::atoi(v) != 0;
-                }();
                 // (SAGUARO_SLOT_ADMIT: every read on the control lines too, so a lone long read gives way to a shorter
                 // request at its next chunk and goes on beside the slots after it)
                 // (SAGUARO_SLOT_ADMIT: a picture request's read too - its rows' pinned slots are grown first, below)
-                const bool conc_beside =
-                        strata::program::control_read_beside(read_beside, piped, !req_imgs.empty(), batch_on(), conc_off);
-                if ((piped && (pr_conc || slot_admit) && (req_imgs.empty() || slot_admit)) || conc_beside) {   // (with no slot decoding it only watches for a BYIELD)
+                if (piped && (pr_conc || slot_admit) && (req_imgs.empty() || slot_admit)) {   // (with no slot decoding it only watches for a BYIELD)
                     // the drafter's prompt pass captures its graphs and grows its records at first use, and the
                     // prompt path's pinned upload slots grow at their first larger upload: done here, with nothing in
                     // flight (on the reader's thread a capture, an allocation or a free takes the driver's lock and
@@ -24987,10 +24973,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             if (off) off();
                         }
                     } bells;
-                    // (only the pipelined groups have doorbells to serve: on a single card the batch windows are
-                    // this thread's batch_step's, launched and committed synchronously - no external serving, and
-                    // conc_serving stays down so the read's own settles answer for CUDA0)
-                    if (piped && !stage_serving) {   // (SAGUARO_STAGE_SERVE: the stages' own threads serve them already)
+                    if (!stage_serving) {   // (SAGUARO_STAGE_SERVE: the stages' own threads serve them already)
                         for (int k = 0; k < n_pipe; ++k) stage_verifier(k).set_external_serve(true);
                         conc_serving = true;
                         bells.off = [&] {
@@ -25040,12 +25023,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                             }
                         });
                     }
-                    // (the slots' decoded rows for the read's log line: pipe_rows counts the pipelined groups'; on
-                    // a single card the windows are this thread's batch_step's and the slots' produced is the count)
-                    auto slot_rows = [&] { int64_t r = 0; for (const BSlot& s : bs) r += s.produced; return r; };
                     for (int64_t q0 = a0; q0 < b0;) {
                         const auto tc = Clock::now();
-                        const int64_t rows0 = piped ? pipe_rows : slot_rows();
+                        const int64_t rows0 = pipe_rows;
                         // per stage, for the read's log line: its windows and the host time that set them up (the
                         // PLE gather included, which waits while the prompt holds the table) - both this thread's
                         std::vector<std::pair<int64_t, double>> st0((size_t) n_pipe);
@@ -25107,7 +25087,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             // held the batch for 10 s)
                             stall_watch.check("a prompt read beside the slots");
                             const bool decoding = pump_ok && (batch_on() || pipe_inflight());
-                            if (decoding) pump_ok = piped ? pump(true) : batch_step();   // (one card: the batch windows are this thread's batch_step's)
+                            if (decoding) pump_ok = pump(true);
                             // review 4 point 2: a step the read on CUDA0 keeps from its settle is said once after 0.5 s
                             // (the read answers it at its next chunk; review 4b lets a lone read stop there for it)
                             if (vlen_pending || vlen_reclaim_pending) {
@@ -25168,15 +25148,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                                           k + 1, (long long) w, host);
                             per += b;
                         }
-                        const int64_t rows_now = piped ? pipe_rows : slot_rows();
                         std::fprintf(stderr, "saguaro batch: read %lld tokens on a thread of its own in %.0f ms "
-                                             "(%s, to %lld of %lld); the slots decoded %lld rows meanwhile "
+                                             "(concurrent, to %lld of %lld); the slots decoded %lld rows meanwhile "
                                              "(%.1f rows/s; %s)\n",
-                                     (long long) (q - q0), read_ms,
-                                     piped ? "concurrent" : "read beside",
-                                     (long long) q, (long long) n,
-                                     (long long) (rows_now - rows0),
-                                     read_ms > 0.0 ? 1000.0 * (double) (rows_now - rows0) / read_ms : 0.0,
+                                     (long long) (q - q0), read_ms, (long long) q, (long long) n,
+                                     (long long) (pipe_rows - rows0),
+                                     read_ms > 0.0 ? 1000.0 * (double) (pipe_rows - rows0) / read_ms : 0.0,
                                      per.c_str());
                          if (!read_ok) {
                              if (lp_stop) {   // P125m: the reader thread's run stopped between two layers

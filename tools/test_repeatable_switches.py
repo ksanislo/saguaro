@@ -61,8 +61,6 @@ REVIEW: dict[str, str] = {
     "SAGUARO_GEMM_AUTOTUNE": 'forced off: the sweep changes which kernel answers a shape and its candidates are not bit-identical (autotune_switch, gemm.cu)',
     "SAGUARO_PCIE_FRAC_DEFAULT": 'inert: pcie_frac is pinned 0, so the default/auto block never runs',
     "SAGUARO_PIPELINE_ADAPT_ASYNC": 'inert: the tier and --adapt-async are pinned off',
-    "SAGUARO_READ_BESIDE": 'inert: --repeatable pins batch 0, so no slot decodes and a control-line read never goes '
-                           'beside (control_read_beside needs a slot decoding)',
     "SAGUARO_REPEATABLE": '=1 is --repeatable (the config\'s "repeatable": true arrives as the flag)',
     "SAGUARO_ROUTE_PRIOR": "forced off: the router's top-10 stands, never re-picked (turbo_repick_on)",
     "SAGUARO_ROUTE_RESIDENT": 'forced off: the same re-pick (turbo_repick_on)',
