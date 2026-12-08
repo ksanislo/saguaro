@@ -4996,11 +4996,16 @@ int main(int argc, char** argv) {
             std::fprintf(stderr, "saguaro generate: PLE table %s (--ple-io ram) in %.1f s\n",
                          ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
                          std::chrono::duration<double>(Clock::now() - tpl).count());
-        if (pio.keepalive_ms > 0)
-            std::fprintf(stderr, "saguaro generate: the SSD is kept awake while rows are read: one page of the table after "
-                                 "%.0f ms without a read, until %.0f s after the last request "
-                                 "(SAGUARO_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
-        else if (pio.mode == strata::kernels::PleIo::Direct)
+        if (pio.keepalive_ms > 0) {
+            // (review N4: under --ple-io auto this line is provisional - the resolution may reopen the table as
+            //  ram, where keep-alive is zeroed because no SSD read sits on the path at all; the resolution's
+            //  ram line says what runs.  An explicit mode's provisional open is its final one, and the line
+            //  stands)
+            if (o.ple_io != "auto")
+                std::fprintf(stderr, "saguaro generate: the SSD is kept awake while rows are read: one page of the table after "
+                                     "%.0f ms without a read, until %.0f s after the last request "
+                                     "(SAGUARO_SSD_KEEPALIVE=0 turns it off)\n", pio.keepalive_ms, pio.keepalive_window_s);
+        } else if (pio.mode == strata::kernels::PleIo::Direct)
             std::fprintf(stderr, "saguaro generate: SSD keep-alive off: the SSD may fall asleep between reads\n");
         const strata::core::WeightRef* wk = wt.find("blk.1.ple_key.weight");
         const strata::core::WeightRef* wv = wt.find("blk.1.ple_value.weight");
@@ -10087,10 +10092,15 @@ int main(int argc, char** argv) {
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
         // the unbuffered reads of that one file one at a time (--ple-io direct keeps no mapping).  The resolved mode
         // is what counts: --ple-io auto's choice (ple_auto.hpp) may have landed on a mapped read.
-        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && ple_table.mode() == strata::kernels::PleIo::Mmap)
+        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && ple_table.mode() == strata::kernels::PleIo::Mmap) {
+            // (review N4: the resolved mode is what counts - under --ple-io auto the flag's value is "auto" while
+            //  the table reads mapped because the rule resolved ram; the provisional open under auto is Direct,
+            //  so the condition above can only hold there for a resolved ram)
+            const char* io_what = o.ple_io != "auto" ? o.ple_io.c_str() : "auto (resolved to ram)";
             std::fprintf(stderr, "saguaro generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
                                  "reads stay serialized (--ple-io direct keeps no mapping)\n",
-                         o.ple_io.c_str(), o.ple_gguf.c_str());
+                         io_what, o.ple_gguf.c_str());
+        }
     }
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
     // an explicit SAGUARO_PREFILL_CPU_SHARE (other than 0) is armed anyway, with a warning when memory is short.
