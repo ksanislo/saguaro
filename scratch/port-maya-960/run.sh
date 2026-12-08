@@ -33,9 +33,11 @@
 # character + a snippet per question (upstream's caveat: the answers are the same except for which experts the
 # CPU lane computes, and with SAGUARO_GLM_CPU_LANE=0 they are bit for bit the same; this tree has no GLM KL
 # tool - tools/qfn/kl.py is QFN's - so the diff positions + the tier-diag lines are the evidence), and SPEED
-# on vs off - the DONE lines' decode tok/s per arm - plus the TIER EVIDENCE (each arm's last "glm tier diag"
-# line: VRAM drops / RAM evictions / demotions - DEMOTE=all moves drops into demotions, ADMIT=all keeps the
-# reads that staging would drop).  Verdicts: PASS exit 0; an arm's own reps disagreeing (non-determinism)
+# on vs off - the engine log's per-request stat lines' decode tok/s per arm (the engine's stderr: "glm stat:"
+# single-conversation, "glm multi: request N done" multi; the serve DONE lines go to the engine's stdout,
+# which serve.server consumes in-process and never mirrors to the log) - plus the TIER EVIDENCE (each arm's
+# last "glm tier diag" line: VRAM drops / RAM evictions / demotions - DEMOTE=all moves drops into demotions,
+# ADMIT=all keeps the reads that staging would drop).  Verdicts: PASS exit 0; an arm's own reps disagreeing (non-determinism)
 # exit 2; anything else exit 1.  A cross-arm answer difference is NOT a failure here - it is the measurement
 # the manager grades POS/NEU/NEG into plans/q1/PORT-RESULTS.md (upstream documents the CPU-lane exception).
 #
@@ -202,8 +204,10 @@ stop_server() {
 }
 
 # one engine run of one arm over the two questions; prints the two questions' decode tok/s (the engine's own
-# serve DONE lines: rid produced prompt_tokens prompt_ms decode_ms finish accepted offered ...) and writes
-# the answers to $OUT/ans_<arm>_<rep>_q<1|2>.txt
+# per-request decode lines on its stderr - "glm stat: decode X ms/tok (Y tok/s)" single-conversation, the
+# default, or "glm multi: request N done (...): ... (Z tok/s)" with SAGUARO_GLM_SEQS>1 - which serve.server
+# redirects to the engine log; the serve DONE lines go to the engine's stdout, consumed in-process, and never
+# reach the log) and writes the answers to $OUT/ans_<arm>_<rep>_q<1|2>.txt
 run_arm() {   # run_arm <arm: on|off> <rep>
     local ARM=$1 REP=$2
     local CFG_T=$OUT/config_${ARM}_${REP}.json ELOG=$OUT/engine_${ARM}_${REP}.log SESS=$OUT/sessions_${ARM}_${REP}
@@ -220,6 +224,8 @@ run_arm() {   # run_arm <arm: on|off> <rep>
     write_test_config "$CFG" "$CFG_T" "$BIN" "$ELOG" "$SESS" ${ARM_ENV[@]+"${ARM_ENV[@]}"} ${EXTRA[@]+"${EXTRA[@]}"} \
         || fail "could not write the test config for $ARM rep $REP"
     [ -z "$(port_pids)" ] || fail "port $PORT is held by $(port_pids | tr '\n' ' ') - stop whatever is on it first"
+    : > "$ELOG"   # serve.server APPENDS to the engine log: a re-run with the same OUT would otherwise stack
+                  # the previous run's stat lines on top and the warm-up skip below would grab stale ones
     nohup "$PYTHON" -m serve.server --config "$CFG_T" --port "$PORT" >>"$OUT/serve.log" 2>&1 &
     SRV_PID=$!
     echo "  [$ARM rep $REP] server pid $SRV_PID on :$PORT (loading the model ...)" >&2
@@ -237,14 +243,26 @@ run_arm() {   # run_arm <arm: on|off> <rep>
     stop_server
     "$PYTHON" - "$ELOG" <<'PY'
 import re, sys
-# the serve path's DONE line (generate.cpp): rid produced prompt_tokens prompt_ms decode_ms finish accepted offered ...
-DONE_RE = re.compile(r"^DONE\s+(\d+)\s+(\d+)\s+(\d+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(\d+)")
-done = [DONE_RE.match(l) for l in open(sys.argv[1], encoding="utf-8", errors="replace")]
-done = [m for m in done if m]
-# the warm-up's DONE line first, then the two questions': tok/s = produced / (decode_ms / 1000)
-for m in done[1:3]:
-    gen, dec = int(m.group(2)), float(m.group(5))
-    print(f"{gen / (dec / 1000.0):.2f}" if dec else "n/a")
+# the engine's own per-request decode lines - on the engine's STDERR, which serve.server redirects to the
+# config's log (serve/server.py runs the engine with stdout=PIPE, consumed in-process, and stderr=log), so
+# these are what the log holds.  The serve DONE lines do NOT land here: they go to the engine's stdout
+# (generate.cpp:2843 single-conversation, :3424 multi), which serve.server never mirrors to the log.
+# One line per request in arrival order (warm-up, q1, q2), so the warm-up skip carries over:
+#   single conversation (the default, seq_count()=1; generate.cpp:2854):
+#     glm stat: decode X ms/tok (Y tok/s) | vram hit ...
+#   multi conversation (SAGUARO_GLM_SEQS>1; generate.cpp:3447):
+#     glm multi: request N done (finish): X tokens in Y s (Z tok/s), ... running
+# (the "glm multi: request N's prompt ... tok/s there" gap line at generate.cpp:4206 does not match: no "done (")
+STAT_RE = re.compile(r"^glm stat: decode \d+(?:\.\d+)? ms/tok \((\d+(?:\.\d+)?) tok/s\)")
+MULTI_RE = re.compile(r"^glm multi: request \d+ done \([^)]*\): \d+ tokens in \d+(?:\.\d+)? s \((\d+(?:\.\d+)?) tok/s\)")
+toks = []
+for l in open(sys.argv[1], encoding="utf-8", errors="replace"):
+    m = STAT_RE.match(l) or MULTI_RE.match(l)
+    if m:
+        toks.append(m.group(1))
+# the warm-up's line first, then the two questions' (a missing line prints nothing; mode_ab shows "?")
+for t in toks[1:3]:
+    print(f"{float(t):.2f}")
 PY
 }
 
@@ -373,7 +391,8 @@ mode_dry() {
     echo "         the card's own args kept)"
     echo "         warm-up 8 tokens, then the two fixed greedy questions at MAXNEW=$MAXNEW;"
     echo "         determinism across each arm's reps (exit 2 on any difference), the arms' answers compared"
-    echo "         (a difference is reported, not failed - upstream's CPU-lane caveat), DONE-line tok/s per arm,"
+    echo "         (a difference is reported, not failed - upstream's CPU-lane caveat), the engine log's"
+    echo "         per-request stat-line tok/s per arm (the engine's stderr; DONE goes to its stdout),"
     echo "         the last 'glm tier diag' line per arm"
     echo "build:   cmake -G Ninja -S . -B \$OUT/build-<kind>-<arch> -DCMAKE_BUILD_TYPE=Release"
     echo "         -DMAYA_ENABLE_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=$BUILD_ARCH   (cuda: --target maya)"
