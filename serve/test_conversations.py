@@ -394,6 +394,107 @@ class ClientMeta(unittest.TestCase):
         self.assertIsNone(client_identity(None, None))
 
 
+class ConvTitles(unittest.TestCase):
+    """PLAN-conv-titles step 2: the label rule.  A client-given title wins (metadata.title - never the X-Title
+    header, which opencode fills with the app's name); else the label the client's session id - or its parent's,
+    which a compaction's new session names - was seen under, so a session keeps its name across opencode's
+    compactions and the summary request ("Here is the conversation so far: ...") carries "(compaction)"; else
+    today's first-user-message label."""
+
+    def setUp(self):
+        self.svc = make_svc()
+
+    def meta(self, headers=None, **body):
+        """The identity fields client_identity would read off a request like this one."""
+        from email.message import Message
+        h = Message()
+        for k, v in (headers or {}).items():
+            h[k] = v
+        return client_identity(h, body)
+
+    def open_conv(self, words, meta=None, ids=(1, 2, 3)):
+        return self.svc._conv_open(list(ids), "openai", words, RequestStat(), 0, meta=meta)
+
+    def test_a_client_title_names_the_row(self):
+        m = self.meta({"X-Title": "opencode"}, metadata={"title": "Fix the build"}, prompt_cache_key="ses_A")
+        c = self.open_conv("fix the build please", m)
+        self.assertEqual(c.title, "Fix the build")            # (the client's title, not the X-Title app name)
+        self.assertEqual(c.words, "fix the build please")     # (the first words stay for the readers that want them)
+        self.assertEqual(c.session, "ses_A")
+        self.assertEqual(self.svc.conv_sessions["ses_A"]["label"], "Fix the build")
+
+    def test_the_x_title_app_name_is_never_a_title(self):
+        m = self.meta({"X-Title": "opencode", "X-Session-Id": "ses_A"})
+        c = self.open_conv("fix the build", m)
+        self.assertEqual(c.title, "")                         # (nothing client-given: the row shows its words)
+        self.assertEqual(self.svc.conv_sessions["ses_A"]["label"], "fix the build")
+
+    def test_a_session_keeps_its_label_across_its_conversations(self):
+        m = self.meta({"X-Session-Id": "ses_A", "X-Title": "opencode"})
+        c1 = self.open_conv("fix the build", m)
+        self.assertEqual(c1.title, "")                        # (the session's first conversation: its words)
+        c2 = self.open_conv("and now the tests", m, ids=(4, 5, 6))
+        self.assertEqual(c2.title, "fix the build")           # (the session was seen: it keeps the label)
+        self.assertIsNot(c2, c1)
+
+    def test_a_compaction_child_session_inherits_its_parents_label(self):
+        # opencode's compaction: a new session naming its parent asks for the summary ("Here is the conversation
+        # so far: ..."); it carries the parent's label marked "(compaction)", and the child session keeps it
+        self.open_conv("fix the build", self.meta({"X-Session-Id": "ses_A"}))
+        child = self.meta({"X-Session-Id": "ses_B", "x-parent-session-id": "ses_A"})
+        c = self.open_conv("Here is the conversation so far: the user asked to fix the build ...", child,
+                           ids=(4, 5, 6))
+        self.assertEqual(c.title, "fix the build (compaction)")
+        self.assertEqual(self.svc.conv_sessions["ses_B"]["label"], "fix the build")   # (unmarked: what follows)
+        again = self.meta({"X-Session-Id": "ses_B"})
+        c2 = self.open_conv("what did we do so far", again, ids=(7, 8, 9))
+        self.assertEqual(c2.title, "fix the build")           # (the continuation: the label, no mark)
+
+    def test_a_title_on_a_later_conversation_refines_the_session(self):
+        self.open_conv("fix the build", self.meta({"X-Session-Id": "ses_A"}))
+        t = self.meta({"X-Session-Id": "ses_A"}, metadata={"title": "Build fix"})
+        c = self.open_conv("more work", t, ids=(4, 5, 6))
+        self.assertEqual(c.title, "Build fix")
+        self.assertEqual(self.svc.conv_sessions["ses_A"]["label"], "Build fix")
+
+    def test_without_a_session_the_row_is_as_today(self):
+        c = self.open_conv("fix the build", None)
+        self.assertEqual((c.title, c.session), ("", None))
+        self.assertEqual(len(self.svc.conv_sessions), 0)
+
+    def test_a_continued_turn_keeps_its_rows_label_and_session(self):
+        m = self.meta({"X-Session-Id": "ses_A"}, metadata={"title": "Fix the build"})
+        st = RequestStat()
+        c = self.svc._conv_open([1, 2, 3], "openai", "fix the build", st, 0, meta=m)
+        self.svc._conv_idle(c, st, [1, 2, 3], 0, 3, 1, reused=0)
+        again = self.svc._conv_open([1, 2, 3, 4, 5], "openai", "fix the build", RequestStat(), 0, meta=m)
+        self.assertIs(again, c)                               # (the prompt continues the row: no new label)
+        self.assertEqual((again.title, again.session, again.turns), ("Fix the build", "ses_A", 2))
+
+    def test_a_row_takes_the_session_of_a_later_turn(self):
+        # the first turn came without identity fields; a later one names the session: the row joins it, recorded
+        # under the label it already carries
+        st = RequestStat()
+        c = self.svc._conv_open([1, 2, 3], "openai", "fix the build", st, 0)
+        self.svc._conv_idle(c, st, [1, 2, 3], 0, 3, 1, reused=0)
+        again = self.svc._conv_open([1, 2, 3, 4], "openai", "fix the build", RequestStat(), 0,
+                                    meta=self.meta({"X-Session-Id": "ses_A"}))
+        self.assertIs(again, c)
+        self.assertEqual(again.session, "ses_A")
+        self.assertEqual(self.svc.conv_sessions["ses_A"]["label"], "fix the build")
+
+    def test_metrics_carry_the_label_and_the_session(self):
+        m = self.meta({"X-Session-Id": "ses_A"}, metadata={"title": "Fix the build"})
+        self.open_conv("fix the build", m)
+        (row,) = self.svc.metrics()["live"]["conversations"]
+        self.assertEqual((row["title"], row["session"], row["words"]), ("Fix the build", "ses_A", "fix the build"))
+        plain = make_svc()
+        plain._conv_open([1, 2, 3], "openai", "hello there", RequestStat(), 0)
+        (row2,) = plain.metrics()["live"]["conversations"]
+        self.assertIsNone(row2["title"])                      # (no client label: the page shows the words)
+        self.assertIsNone(row2["session"])
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
 class PageLoads(unittest.TestCase):
     """monitor.js (the rewritten Conversations card) parses and imports in Node."""
