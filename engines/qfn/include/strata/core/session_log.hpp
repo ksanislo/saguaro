@@ -28,6 +28,13 @@ struct SessionLogOptions {
     // (a turn rewrites the running state, ~240 MB: a tighter limit rewrote a 40K-token file every second turn)
     uint64_t garbage_min = 512u << 20;
     int threads = 0;                      // hashing / reading threads (0: up to 8)
+    // OFF (SAGUARO_CKPT_LIVE_REUSE=1): a checkpoint state array whose bytes are identical to the chunks the file's
+    // previous commit holds as its live state reuses them instead of writing them again.  The newest message-start
+    // checkpoint IS the running state at the end of the previous turn - the tokens before it are that turn's whole
+    // conversation - so without this every turn writes ~118 MB of state the file already holds under the live key
+    // (the chunk hashes never match: they are seeded by the array's key).  The bytes are compared chunk by chunk, so
+    // anything less than a full match writes exactly what it writes today.
+    bool checkpoint_live_reuse = false;
 };
 
 struct SessionLogStats {
