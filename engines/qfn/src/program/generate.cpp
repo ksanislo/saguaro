@@ -4003,6 +4003,11 @@ int main(int argc, char** argv) {
         return 2;
     }
     strata::core::qsa_set_kv_resident(o.kv_resident);
+    // SAGUARO_IDX_FP16=1 (opt-in): the QSA indexer's pooled keys as fp16, half their VRAM (qsa.hpp; HIP builds only)
+    if (const char* e = std::getenv("SAGUARO_IDX_FP16");
+        e != nullptr && e[0] == '1' && !strata::kernels::qsa_set_idx_fp16(true))
+        std::fprintf(stderr, "saguaro generate: SAGUARO_IDX_FP16=1 is ignored: only HIP builds have the FP16-key scorers; "
+                             "the indexer keys stay FP32\n");
     // --draft dmtp where it cannot run (several conversations, pipelined windows): the MTP drafts with its own
     // window (--spec 3, the setup's), not DMTP's 8 - an MTP chain of 7 accepts little past its third draft.
     // A layer split runs DMTP since bl36 (the taps are gathered to the drafter's card, the last stage's - it
@@ -4100,6 +4105,19 @@ int main(int argc, char** argv) {
         }
         // Plan v0.3 (24 Sep): the CPU experts stay on the VNNI kernel.  The llama.cpp-CPU-exact q8_0 contract
         // cost 27.0 vs 17.2 ms/token of pool time and G-C does not need it; `--cpu-oracle-q8-0` still selects it.
+    }
+    // Set before the first session sizing (the layer split's estimates below): qsa_state_bytes reads them to leave the
+    // RoPE table out (SAGUARO_ROPE_TABLE_LAZY)
+    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
+    strata::kernels::native_rope_set_enabled(o.native_rope);
+    // SAGUARO_ROPE_TABLE_LAZY=1 (opt-in): the session's RoPE table is left out when nothing reads it (layer.hpp); a loaded
+    // MTP keeps it, as its drafter's non-native rope path would read it.  (This tree's --draft dflash2 needs --mtp, so a
+    // drafter run always loads the MTP layer: no separate dflash2-alone case.)
+    if (const char* e = std::getenv("SAGUARO_ROPE_TABLE_LAZY"); e != nullptr && e[0] == '1') {
+        const bool mtp_loads = !o.mtp.empty();
+        strata::core::qsa_set_rope_table_lazy(!mtp_loads);
+        if (mtp_loads)
+            std::fprintf(stderr, "saguaro generate: SAGUARO_ROPE_TABLE_LAZY=1 is ignored with --mtp: the RoPE table is built\n");
     }
     if (o.logits_stride > 1 && (o.max_new != 1 || o.dump_logits.empty())) {
         std::fprintf(stderr, "saguaro generate: --logits-stride > 1 requires --max-new 1 and --dump-logits\n");
@@ -4802,8 +4820,6 @@ int main(int argc, char** argv) {
     strata::kernels::native_gdn_set_enabled(o.native_gdn);
     strata::kernels::native_router_set_enabled(o.native_router);
     strata::kernels::native_qsa_set_enabled(o.native_qsa);
-    strata::kernels::native_qsa_indexer_set_enabled(o.native_qsa_indexer);
-    strata::kernels::native_rope_set_enabled(o.native_rope);
     // The vision path: every rope kernel reads a cell's (t, h, w) from this table (strata/kernels/mrope.hpp).  It is
     // the identity until an image request, and it is set here, before any CUDA graph captures a rope kernel.
     int32_t* d_mrope = nullptr;
@@ -6199,6 +6215,21 @@ int main(int argc, char** argv) {
                                  "%.2f GiB of pinned RAM%s\n",
                          (long long) (ss.qsa_states[ss.qsa_primary()].n_slots * 4),
                          (long long) o.max_context, (double) pin / 1073741824.0, grow_note);
+        }
+        if (g.n_qsa_layers() > 0) {
+            const strata::core::QsaState& q0 = ss.qsa_states[ss.qsa_primary()];
+            if (q0.idx_fp16) {
+                uint64_t rows = 0;
+                for (int64_t j = 0; j < ss.qsa_alloc; ++j) rows += (uint64_t) ss.qsa_states[ss.qsa_ord0 + j].idx_pooled_rows;
+                const double mib = (double) (rows * (uint64_t) g.idx_key_dim * 2) / 1048576.0;
+                std::fprintf(stderr, "saguaro generate: SAGUARO_IDX_FP16=1: the QSA indexer keys are stored as FP16: %.1f MiB "
+                                     "for %lld layers instead of %.1f MiB (%.1f MiB saved)\n",
+                             mib, (long long) ss.qsa_alloc, 2.0 * mib, mib);
+            }
+            if (q0.cos_tab == nullptr)
+                std::fprintf(stderr, "saguaro generate: SAGUARO_ROPE_TABLE_LAZY=1: the RoPE cos/sin table is not allocated "
+                                     "(%.1f MiB saved): the native rope and QSA indexer kernels compute their angles\n",
+                             (double) ((uint64_t) q0.max_cells * (uint64_t) (g.n_rot / 2) * 4 * 2) / 1048576.0);
         }
         // the PLE block above built everything but the history, which session_init has just carved
         ss.ple.hist = ss.ple_hist;
@@ -11699,6 +11730,8 @@ vs.d_skip_usage = gs.d_skip_usage;
                     {"keep_canonical", o.keep_canonical}, {"no_fused_gr", o.no_fused_gr},
                     {"no_fast_attn", o.no_fast_attn}, {"no_fused_gdn", o.no_fused_gdn},
                     {"no_fast_select", o.no_fast_select}, {"vision", o.vision}};
+                // only when on, so the default's fingerprint (and its persisted files) stay as they were
+                if (strata::kernels::qsa_idx_fp16()) c.switches.push_back({"idx_fp16", 1});
                 config_fp = strata::core::session_config_fingerprint(c);
             }
             id.model = *model_fp;
@@ -11935,7 +11968,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                         if ((draft_last && l + 1 == src.size()) || k.cells <= 0 || k.page_size <= 0 || k.cells < same) continue;
                         const uint64_t whole = (uint64_t) (same / k.page_size * k.page_size);
                         for (size_t part = 0; part < 4; ++part) out[l][part] = k.sizes[part] / (uint64_t) k.cells * whole;
-                        out[l][4] = idx_block > 0 ? (uint64_t) (same / idx_block) * (uint64_t) k.idx_dim * 4 : 0;
+                        out[l][4] = idx_block > 0
+                                        ? (uint64_t) (same / idx_block) * (uint64_t) k.idx_dim *
+                                              strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16())
+                                        : 0;
                     }
                     return out;
                 };
@@ -21113,7 +21149,11 @@ vs.d_skip_usage = gs.d_skip_usage;
                     if (!strata::core::conversation_kv_source(src, u.qsa_states[u.qsa_ord0 + j], g, upto, true, e)) { out.push_back(0); continue; }
                     for (size_t part = 0; part < 5; ++part) {
                         size_t n = src.sizes[part];
-                        if (part == 4) n = std::min<size_t>(n, idx_block > 0 ? (size_t) (upto / idx_block) * (size_t) src.idx_dim * 4 : 0);
+                        if (part == 4)
+                            n = std::min<size_t>(n, idx_block > 0
+                                                        ? (size_t) (upto / idx_block) * (size_t) src.idx_dim *
+                                                              strata::kernels::qsa_idx_key_bytes(strata::kernels::qsa_idx_fp16())
+                                                        : 0);
                         strata::core::SessionHasher h(part);
                         for (size_t at = 0; at < n; at += buf.size()) {
                             const size_t c = std::min(buf.size(), n - at);
@@ -26169,8 +26209,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                     const strata::core::QsaState& st = ss.qsa_states[ss.qsa_ord0 + j];
                     h_tail = hash_dev(st.idx_tail, z.tail, h_tail);
                     h_dead = hash_dev(st.idx_dead, z.dead, h_dead);
-                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * 4, h_pool);
-                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * 4,
+                    const size_t key_bytes = (size_t) strata::kernels::qsa_idx_key_bytes(st.idx_fp16);
+                    h_pool = hash_dev(st.idx_pooled, (size_t) (L / qs.idx_block) * qs.idx_dim * key_bytes, h_pool);
+                    h_pool_full = hash_dev(st.idx_pooled, (size_t) (L > 0 ? L / qs.idx_block + 1 : 0) * qs.idx_dim * key_bytes,
                                            h_pool_full);
                     // KV streaming: the host copy is the identity layout and holds every cell
                     for (const auto& [pool, w] : kv_arrays(st)) {
