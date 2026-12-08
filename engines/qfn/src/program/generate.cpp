@@ -7503,19 +7503,44 @@ int main(int argc, char** argv) {
     if (srcp == &arena_src && strata::kernels::cpu::active_numa_split().on && !strata::kernels::cpu::active_numa_split().test)
         std::fprintf(stderr, "saguaro generate: NUMA split on, but this model's experts come from the arena path: memory is "
                              "not placed per node (known limitation)\n");
-    // P124e: a K/V host copy that cannot pin for lack of RAM asks HERE first - the resident expert tier gives way from
-    // its coldest end (as DS4's take-from-experts does in VRAM), and a conversation is only parked when that is not
-    // enough.  The card must be quiet: a trimmed expert must not be mid-DMA out of the complement.
-    strata::core::set_host_relief([srcp](uint64_t bytes) -> uint64_t {
-        if (srcp == nullptr || bytes == 0) return 0;
-        int ndev = 0;
-        if (cudaGetDeviceCount(&ndev) == cudaSuccess)
-            for (int d = 0; d < ndev; ++d) {
-                const strata::core::OnDevice on(d);
-                (void) strata::core::device_sync();
-                (void) cudaGetLastError();
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a K/V host copy that cannot pin for lack of
+    // RAM asks HERE first, and it takes from the EVICTABLE consumers in order of cheapest to refetch - never by
+    // refusing while a cache could still give way.  The PLE row cache is a pure cache (its rows re-read from the
+    // table on demand, no state to keep), so it hands its bytes back first; the resident expert tier then covers the
+    // rest from its coldest end (as DS4's take-from-experts does in VRAM), down to its floor.  A conversation is only
+    // parked when neither is enough.  The card must be quiet before the tier trims: a trimmed expert must not be
+    // mid-DMA out of the complement (the PLE shrink is host-side and needs no quiet).
+    strata::core::set_host_relief([srcp, pt = &ple_table](uint64_t bytes) -> uint64_t {
+        if (bytes == 0) return 0;
+        uint64_t got = 0;
+        {   // cheapest to refetch first: the PLE row cache (a cache, not the table - the rows it drops are re-read)
+            constexpr uint64_t kPLEFloorRows = 65536;   // the cache keeps serving, small (RAM pressure stage 3's floor)
+            const uint64_t cap = pt->row_cache_rows();
+            const uint64_t rb = pt->row_bytes();
+            if (cap > kPLEFloorRows && rb > 0) {
+                const uint64_t want_rows = (bytes + rb - 1) / rb;   // the rows that would free `bytes`
+                const uint64_t next = std::max<uint64_t>(kPLEFloorRows, cap > want_rows ? cap - want_rows : 0);
+                if (next < cap && pt->shrink_row_cache(next)) {
+                    got = (cap - next) * rb;
+                    std::fprintf(stderr, "saguaro: KV streaming: the PLE row cache gives %.2f MiB back to a growing "
+                                         "conversation's K/V (%llu -> %llu rows; its rows re-read from the table)\n",
+                                 (double) got / 1048576.0, (unsigned long long) cap, (unsigned long long) next);
+                }
             }
-        return srcp->relieve_ram(bytes);
+        }
+        if (got >= bytes) return got;
+        const uint64_t rest = bytes - got;
+        if (srcp != nullptr) {
+            int ndev = 0;
+            if (cudaGetDeviceCount(&ndev) == cudaSuccess)
+                for (int d = 0; d < ndev; ++d) {
+                    const strata::core::OnDevice on(d);
+                    (void) strata::core::device_sync();
+                    (void) cudaGetLastError();
+                }
+            got += srcp->relieve_ram(rest);
+        }
+        return got;
     });
     struct HostReliefScope {
         ~HostReliefScope() { strata::core::set_host_relief(nullptr); }
