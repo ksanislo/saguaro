@@ -361,7 +361,8 @@ def merge_all(repo, base_ref, ports, strict=False):
             status[p["task"]] = "MERGED"
             merged_any = True
         else:
-            files = sorted(set(re.findall(r"[Mm]erge conflict in (.+)", r.stdout)))
+            files = sorted(set(re.findall(r"[Mm]erge conflict in (.+)", r.stdout))
+                           | set(re.findall(r"CONFLICT \(modify/delete\):\s*(\S+)", r.stdout)))
             if files and all(REPORT_PATH.match(f) for f in files):
                 tree = r.stdout.strip().splitlines()[0].strip()
                 acc = git(repo, "commit-tree", tree, "-p", acc, "-p", p["branch"],

@@ -210,6 +210,24 @@ class TestMerge(SyntheticRepo):
         self.assertTrue(r["status"]["clash"].startswith("BLOCKED"))
         self.assertEqual(r["status"].get("clean2"), "MERGED")
 
+    def test_modify_delete_conflict_blocks_with_the_file_named(self):
+        # N1: a modify/delete conflict's wording carries no "Merge conflict in" line (and merge-tree's
+        # conflict info is on stdout, stderr empty), so the block must still name the file instead of
+        # reading "BLOCKED: " with nothing after it
+        git(self.dir, "branch", "saguaro/q1-port-del1", "main")
+        git(self.dir, "checkout", "-q", "saguaro/q1-port-del1")
+        (self.dir / "a.txt").unlink()
+        git(self.dir, "add", "-A")
+        git(self.dir, "commit", "-qm", "del")
+        git(self.dir, "checkout", "-q", "main")
+        mkport(self.dir, "mod1", {"a.txt": "modified\n"})
+        base = git(self.dir, "rev-parse", "main").strip()
+        r = pb.merge_all(self.dir, base, [{"task": t, "branch": f"saguaro/q1-port-{t}"}
+                                          for t in ("del1", "mod1")])
+        self.assertEqual(r["status"]["del1"], "MERGED")
+        self.assertTrue(r["status"]["mod1"].startswith("BLOCKED"))
+        self.assertIn("a.txt", r["status"]["mod1"])
+
     def test_export_tree_lands_the_merged_files(self):
         base, ports = self._ports()
         r = pb.merge_all(self.dir, base, ports)
