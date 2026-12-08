@@ -37,10 +37,17 @@ class FindModelsBase(unittest.TestCase):
     def write_config(self, name, installer):
         (self.root / name).write_text(json.dumps({"installer": installer}), encoding="utf-8")
 
-    def make_model_files(self, folder, names):
+    def make_model_files(self, folder, names, sizes=None):
+        """`sizes` (name -> published bytes) writes each file at its published size (sparse), i.e. whole; without it
+        the files are 1 byte - a truncated copy, which the search must not take."""
         folder.mkdir(parents=True, exist_ok=True)
         for n in names:
-            (folder / n).write_bytes(b"x")
+            p = folder / n
+            if sizes is not None:
+                with open(p, "wb") as f:
+                    f.truncate(sizes[n])
+            else:
+                p.write_bytes(b"x")
         return folder
 
 
@@ -138,6 +145,19 @@ class FindModelOnDisk(FindModelsBase):
         self.assertEqual(maya.find_model_on_disk([r1, r2], Path("Model") / "QUANT", ["a.gguf", "b.gguf"]),
                          r2 / "Model" / "QUANT")
 
+    def test_a_truncated_folder_is_skipped_when_whole_is_asked(self):
+        """(review M2) with `whole`, a folder whose files are present but truncated is not taken: the search moves on
+        to the next root, so a partial copy neither is used nor shadows a whole one."""
+        r1, r2 = self.base / "one", self.base / "two"
+        self.make_model_files(r1 / "Model" / "QUANT", ["a.gguf", "b.gguf"])               # (1 byte: truncated)
+        self.make_model_files(r2 / "Model" / "QUANT", ["a.gguf", "b.gguf"],
+                              sizes={"a.gguf": 9, "b.gguf": 9})                           # (whole)
+        self.assertEqual(maya.find_model_on_disk([r1, r2], Path("Model") / "QUANT", ["a.gguf", "b.gguf"],
+                                                 whole=lambda p: p.stat().st_size >= 9),
+                         r2 / "Model" / "QUANT")
+        self.assertIsNone(maya.find_model_on_disk([r1], Path("Model") / "QUANT", ["a.gguf", "b.gguf"],
+                                                  whole=lambda p: p.stat().st_size >= 9))
+
 
 class Qwen4UsesModelsOutsideDefault(FindModelsBase):
     """issue #4's own case: the quant's files are in a folder an existing config names, outside this setup's models
@@ -148,10 +168,16 @@ class Qwen4UsesModelsOutsideDefault(FindModelsBase):
     def names(self):
         return list(F.model(self.M)["quants"][self.Q]["files"])
 
+    def sizes(self):
+        return {n: v[0] for n, v in F.model(self.M)["quants"][self.Q]["files"].items()}
+
+    def sub_folder(self, models_root):
+        return models_root / F.model(self.M)["name"] / F.model(self.M)["quants"][self.Q]["folder"]
+
     def test_found_in_a_config_models_dir_no_download(self):
         other = self.base / "opt-models" / "saguaro"
-        sub = other / F.model(self.M)["name"] / F.model(self.M)["quants"][self.Q]["folder"]
-        self.make_model_files(sub, self.names())
+        sub = self.sub_folder(other)
+        self.make_model_files(sub, self.names(), sizes=self.sizes())     # (whole: the published size)
         self.write_config("saguaro-qwen4-35b-a3b-ud-iq2_xxs.json", {"models_dir": str(other)})
         d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
         said = []
@@ -168,6 +194,86 @@ class Qwen4UsesModelsOutsideDefault(FindModelsBase):
         with mock.patch.object(maya, "ok"), mock.patch.object(maya, "say"), \
                 mock.patch.object(maya, "qwen4_download", return_value=None) as dl:
             got = maya.qwen4_files_step(SimpleNamespace(gguf_dir=None), d, self.M, self.Q)
+        dl.assert_called_once()
+        self.assertIsNone(got)
+
+    def test_a_truncated_copy_in_a_config_folder_is_not_used(self):
+        """(review M2) an interrupted download left in a config-named folder is not whole: the search skips it and
+        the download is offered, as before the search - not a copy that would only fail at engine load."""
+        other = self.base / "opt-models" / "saguaro"
+        sub = self.sub_folder(other)
+        self.make_model_files(sub, self.names())                        # (1 byte: truncated, not the published size)
+        self.write_config("saguaro-qwen4-35b-a3b-ud-iq2_xxs.json", {"models_dir": str(other)})
+        d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
+        with mock.patch.object(maya, "ok"), mock.patch.object(maya, "say"), \
+                mock.patch.object(maya, "qwen4_download", return_value=None) as dl:
+            got = maya.qwen4_files_step(SimpleNamespace(gguf_dir=None), d, self.M, self.Q)
+        dl.assert_called_once()                                         # (the truncated copy is skipped, download offered)
+        self.assertIsNone(got)
+
+    def test_a_whole_copy_in_a_config_folder_does_not_shadow_a_whole_default_one(self):
+        """(review M2) the scan runs only when this setup's own copy is not whole: a whole copy in the default folder
+        is used (qwen4_download, sha256-checked) and a copy a config names elsewhere is never preferred over it."""
+        d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
+        src = d / F.model(self.M)["quants"][self.Q]["folder"]
+        self.make_model_files(src, self.names(), sizes=self.sizes())    # (whole in the default folder)
+        other = self.base / "opt-models" / "saguaro"
+        self.make_model_files(self.sub_folder(other), self.names())     # (a copy a config names elsewhere)
+        self.write_config("saguaro-qwen4-35b-a3b-ud-iq2_xxs.json", {"models_dir": str(other)})
+        with mock.patch.object(maya, "ok"), mock.patch.object(maya, "say"), \
+                mock.patch.object(maya, "qwen4_download", return_value=[src / n for n in self.names()]) as dl:
+            got = maya.qwen4_files_step(SimpleNamespace(gguf_dir=None), d, self.M, self.Q)
+        dl.assert_called_once()
+        self.assertEqual(dl.call_args[0][1], src)                       # (the default folder, not the config-named copy)
+        self.assertEqual(got[0].parent, src)
+
+
+class Qwen4PartFiles(FindModelsBase):
+    """(review M1) the download's parts - the MTP drafter (the issue's own 51 GB counts its 2 GB), the picture tower,
+    the DMTP drafter - go through the same search: qwen4_part_files uses the part's files where the configs point and
+    says where, with no download offered; not found, qwen4_download offers it into the part's folder as before."""
+
+    M = "35b-a3b"
+
+    def ent(self, part):
+        return maya.qwen4_entry(self.M, part)
+
+    def test_mtp_found_in_a_config_folder_no_download(self):
+        ent = self.ent("mtp")
+        other = self.base / "opt-models" / "saguaro"
+        sub = other / F.model(self.M)["name"] / ent["folder"]
+        self.make_model_files(sub, list(ent["files"]), sizes={n: v for n, v in ent["files"].items()})
+        self.write_config("saguaro-qwen4-35b-a3b-q8_0.json", {"models_dir": str(other)})
+        d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
+        said = []
+        with mock.patch.object(maya, "ok", side_effect=lambda *a: said.append(" ".join(map(str, a)))), \
+                mock.patch.object(maya, "say", side_effect=lambda *a: said.append(" ".join(map(str, a)))), \
+                mock.patch.object(maya, "qwen4_download", side_effect=AssertionError("must not offer a download")):
+            got = maya.qwen4_part_files(SimpleNamespace(gguf_dir=None), d, ent, "MTP drafter")
+        self.assertEqual([f.name for f in got], list(ent["files"]))
+        self.assertEqual(got[0].parent, sub)
+        self.assertTrue(any(str(sub) in s for s in said), said)        # (it says where it found them)
+
+    def test_mtp_not_found_offers_the_download_into_its_folder(self):
+        ent = self.ent("mtp")
+        d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
+        with mock.patch.object(maya, "ok"), mock.patch.object(maya, "say"), \
+                mock.patch.object(maya, "qwen4_download", return_value=None) as dl:
+            got = maya.qwen4_part_files(SimpleNamespace(gguf_dir=None), d, ent, "MTP drafter")
+        dl.assert_called_once()
+        self.assertEqual(dl.call_args[0][1], d / ent["folder"])        # (the MTP folder under the model folder)
+        self.assertIsNone(got)
+
+    def test_a_truncated_mtp_copy_is_not_used(self):
+        ent = self.ent("mtp")
+        other = self.base / "opt-models" / "saguaro"
+        sub = other / F.model(self.M)["name"] / ent["folder"]
+        self.make_model_files(sub, list(ent["files"]))                 # (1 byte: truncated)
+        self.write_config("saguaro-qwen4-35b-a3b-q8_0.json", {"models_dir": str(other)})
+        d = (self.base / "saguaro-data" / "models") / F.model(self.M)["name"]
+        with mock.patch.object(maya, "ok"), mock.patch.object(maya, "say"), \
+                mock.patch.object(maya, "qwen4_download", return_value=None) as dl:
+            got = maya.qwen4_part_files(SimpleNamespace(gguf_dir=None), d, ent, "MTP drafter")
         dl.assert_called_once()
         self.assertIsNone(got)
 
