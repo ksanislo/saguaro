@@ -22,6 +22,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 ### Saguaro 1.3.5 (unreleased)
 
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
+- **GLM: a growing conversation's K/V takes from the evictable caches before a request is refused** (Ken's 12-07 context-wins-over-caches rule; QFN's kv-priority design ported to the GLM engine). The latent cache's granule pin, when RAM refuses it, asks the expert RAM tier's pinned pieces (`SAGUARO_GLM_GIVE_BACK=1`'s, or Windows' own 1 GB pieces), the parked conversations' RAM (`SAGUARO_GLM_SLOT_RAM_GB`'s) and the conversation checkpoints, down to their floors, and retries the pin once; the refusals that remain carry the numbers. No new switch - the relief does nothing until a pin is refused, so every other path is exactly as it was.
 
 ### Saguaro 1.3.4 (2026-12-06)
 
