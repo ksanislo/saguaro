@@ -37,7 +37,9 @@
 #             hc_persist_parity + hc_persist_default_off (the persist path, and fused_gr_check's on-card
 #             variant comparison).  EVERY ONE must pass on BOTH arms: the family moves together, so the
 #             bitwise gates hold under either exp form - a red on either arm is the port breaking its own
-#             invariant, not the move working.
+#             invariant, not the move working.  The script accumulates the reds and exits non-zero if ANY gate
+#             is red on ANY arm, so the exit status IS the verdict (not merely the last ctest's) - an automation
+#             checking the exit code never grades a red port green.
 #   ab      per repetition (REPEATS, default 2), arms alternating (off, on, ...): one engine run on
 #           PROMPT_TOK (a pretokenized prompt file, commas or whitespace) with MAXNEW tokens generated.
 #           Prints the decode/prefill tok/s per run, then the verdict.  Unlike an exactness port, the
@@ -86,8 +88,9 @@ usage: run.sh parity BUILD_OFF BUILD_ON
        run.sh ab     BIN_OFF BIN_ON MODEL CONFIG PORT
        run.sh kl     BIN_OFF BIN_ON CONFIG
        run.sh dry    BIN_OFF BIN_ON MODEL CONFIG PORT
-  parity  the gate family's card gates (cvec_parity, gr_parity, hc_persist_parity, hc_persist_default_off)
-          on both arms' build dirs, one at a time - every one must pass on BOTH arms
+   parity  the gate family's card gates (cvec_parity, gr_parity, hc_persist_parity, hc_persist_default_off)
+           on both arms' build dirs, one at a time - every one must pass on BOTH arms; the script exits
+           non-zero if any gate is red on any arm
   ab      off/on A/B on PROMPT_TOK: decode tok/s per arm + the expected cross-arm token divergence;
           determinism WITHIN an arm is the verdict (exit 2 when an arm's own reps differ)
   kl      BIN_OFF BIN_ON CONFIG: the derived per-arm configs (the production config's "exe" at each
@@ -423,6 +426,7 @@ plan_parity() {
       done
     done
   fi
+  local failed=0
   for t in cvec_parity gr_parity hc_persist_parity hc_persist_default_off; do
     for arm in off on; do
       if [ "$arm" = off ]; then d=$BUILD_OFF; else d=$BUILD_ON; fi
@@ -434,12 +438,19 @@ plan_parity() {
         ctest --test-dir "$d" -R "^$t\$" --output-on-failure
         rc=$?
         if [ "$rc" != 0 ]; then
+          failed=$((failed + 1))
           warn "ctest $t (arm $arm) exited $rc"
           warn "a red on EITHER arm is the port breaking its own invariant (the family must move together) - not the move working; the logs are above"
         fi
       fi
     done
   done
+  # the mode's contract (header): EVERY gate on BOTH arms - accumulate the reds and fail the script, so the exit
+  # status IS the verdict and not merely the last ctest's (an automation checking the exit code would otherwise
+  # grade a red port green).  dry only prints commands and runs nothing, so it never accumulates.
+  if [ "$failed" != 0 ]; then
+    die "parity: $failed gate/arm run(s) FAILED - a red on either arm is the port breaking its own invariant, not the move working"
+  fi
 }
 
 plan_kl() {
