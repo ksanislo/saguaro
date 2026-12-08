@@ -27633,6 +27633,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // PLAN-slot-takeover-stall: with the handoff off this thread the slot joins when its restore
                     // lands (takeover_land): until then it is reading - no window pads it, no settle, park or
                     // reclaim fits it - and not active.
+                    // PLAN gate-read-stall (a), REVIEW-RESULT F1: the serial read's slot joins the batch here - the
+                    // fifth site a slot goes active ((a) covered the four `= true` sites: the takeover's landing and
+                    // the three admissions).  With the handoff on the slot stays reading until it lands
+                    // (takeover_land, covered), so the reset is for !takeover only: without it, a serial-path
+                    // request read during an idle stretch carries the whole pause into the first check after the
+                    // slot goes active (the next no-line iteration's elastic-idle tick names it).
+                    if (!takeover)
+                        stall_watch.answer_admitted(Clock::now(), !(stall_watch.decoding && stall_watch.decoding()));
                     sl.active = !takeover;
                     sl.reading = takeover;
                     sl.cache0 = drive.d.cache_hits;   // the request's own expert-cache figures (the tail of its BDONE)
