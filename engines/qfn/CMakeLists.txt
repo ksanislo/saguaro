@@ -491,6 +491,11 @@ if(SAGUARO_BUILD_TESTS)
   add_executable(vram_policy_test tests/program/vram_policy_test.cpp)
   target_include_directories(vram_policy_test PRIVATE include)
   add_test(NAME vram_policy_test COMMAND vram_policy_test)
+  # port-strata-mtp-vram (Strata a97fe55c7): the VRAM reserve of a start with the MTP drafter follows the chunk, the
+  # context and the slots, with the start ladder (mtp_reserve.hpp): header-only, no GPU
+  add_executable(mtp_reserve_test tests/core/mtp_reserve_test.cpp)
+  target_include_directories(mtp_reserve_test PRIVATE include)
+  add_test(NAME mtp_reserve_test COMMAND mtp_reserve_test)
 
   # X2 (SAGUARO_QFN_PREFETCH): the guess rule (recents, heat, caps, dedup, skip) and the ring's slot-reuse rule
   # (ring_pick_slot) - host bookkeeping only, no GPU and no CUDA.  std::mutex: the thread library on the strict
