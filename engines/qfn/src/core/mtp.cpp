@@ -910,13 +910,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
 #if !defined(SAGUARO_GPU_METAL)
     // SAGUARO_MTP_HEAD2=1 (opt-in; PolyStrata's STRATA_QWEN4_DRAFT_HEAD2): the guesses from a 2-bit copy of the
     // whole output matrix (record_rest's head2 branch scores them).  Upstream's mutual exclusions, in our
-    // spellings: not with a draft vocabulary subset (the subset is the user's choice of what the head covers),
-    // not with --mtp-q4 head (it re-quantizes the subset head this replaces), not with the coupled / spec-prob
-    // samplers (they read the head's logits, which the copy leaves unwritten), and not with the head on another
-    // card (the pack reads the head's rows where they are).  Each refusal prints and leaves the head as it was.
+    // spellings: not with a one-token window (the block does not guess then - upstream's window != 1), not with
+    // a draft vocabulary subset (the subset is the user's choice of what the head covers), not with --mtp-q4
+    // head (it re-quantizes the subset head this replaces), not with the coupled / spec-prob samplers (they read
+    // the head's logits, which the copy leaves unwritten), and not with the head on another card (the pack reads
+    // the head's rows where they are).  Each refusal prints and leaves the head as it was.
     if (head2_env() && head2_ == nullptr && shared == nullptr) {
         const bool subset_file = !dvocab_path_.empty() || (!gguf_src_ && std::filesystem::exists(vocab_file()));
-        if (head->type() != GGML_Q6_K) {
+        if (max_t_ <= 1) {
+            std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: the draft window is one token (--mtp-max-t 1, --no-draft); the block does not guess (the head is left as it is)\n");
+        } else if (head->type() != GGML_Q6_K) {
             std::fprintf(stderr, "saguaro mtp: SAGUARO_MTP_HEAD2=1 refused: output.weight is not Q6_K (type %d); the 2-bit copy packs Q6_K rows (the head is left as it is)\n",
                          head->type());
         } else if (g_->n_embd != 2048) {
