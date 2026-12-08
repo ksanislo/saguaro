@@ -2731,6 +2731,60 @@ def models_folder(a, inst: dict) -> Path:
     return default_models_dir()
 
 
+def config_model_dirs(models: Path) -> list:
+    """Where to look for model files that are already on disk, beside `models` (the folder this setup resolved) -
+    a setup again finding the models outside the default folder (issue #4: 1.3.2's new saguaro-data/models missed
+    the models a 1.3.1 setup had in /opt/models/saguaro, and offered a download until --models-dir was given).  The
+    folders the existing configs' model paths point at - every saguaro-<model>.json's (and the older maya-<model>.json's)
+    installer.models_dir, its data_dir's models/, and the folders its files_dir / model_dir / gguf_dir / gguf name -
+    then every data folder's models/ beside the project (data_folders: the earlier defaults Saguaro-data / Maya-data,
+    whose models/ saguaro-data shadows only while it is absent).  Existing directories only, deduplicated, in that
+    order; `models` itself is left out (the caller has already looked there)."""
+    try:
+        mine = str(Path(models).resolve())
+    except OSError:
+        mine = str(models)
+    out: list = []
+    seen: set = set()
+
+    def add(p) -> None:
+        if not p:
+            return
+        p = Path(p).expanduser()
+        if not p.is_dir():
+            return
+        try:
+            key = str(p.resolve())
+        except OSError:
+            key = str(p)
+        if key != mine and key not in seen:
+            seen.add(key)
+            out.append(p)
+
+    for c in configs():
+        inst = read_json(c).get("installer") or {}
+        add(inst.get("models_dir"))
+        add(Path(inst["data_dir"]) / "models" if inst.get("data_dir") else None)
+        for key in ("files_dir", "model_dir", "gguf_dir"):
+            add(inst.get(key))
+        add(Path(inst["gguf"]).parent if inst.get("gguf") else None)
+    for d in DF.existing(ROOT):
+        add(d / "models")
+    return out
+
+
+def find_model_on_disk(roots: list, rel: Path, names: list) -> Path | None:
+    """The folder among `roots` that already holds this model's files (`names`), so the setup uses them instead of
+    offering a download (issue #4).  `rel` is the model's sub-folder under a models folder (Qwen4's
+    <model name>/<quant folder>); each root is tried both as a models folder (`root / rel`) and as the folder that
+    holds the files directly (`root`).  None when no root has all of `names`."""
+    for r in roots:
+        for c in (r / rel, r):
+            if c.is_dir() and all((c / n).is_file() for n in names):
+                return c
+    return None
+
+
 def download_dir(models: Path, quant: str) -> Path:
     """A download's folder: <models folder>/<quant> (--models-dir).  Files already there are used where they are:
     in that folder, in <models folder>/glm-5.3-flash-<quant> (an earlier version's downloads), or straight in the
@@ -11063,6 +11117,13 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
                      "--gguf-dir takes the folder with both of the quant's .gguf files, or leave it out to download")
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
             return [src / n for n in ent["files"]]
+        # (a setup again of a model outside this setup's models folder - issue #4: before offering the download,
+        #  look where the existing configs' model paths point and the earlier default folders' models/)
+        sub = Path(d.name) / ent["folder"] if ent.get("folder") else Path(d.name)
+        found = find_model_on_disk(config_model_dirs(d.parent), sub, list(ent["files"]))
+        if found is not None:
+            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: already on disk - used from {found} (no download)")
+            return [found / n for n in ent["files"]]
         got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
         if got is not None:
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
