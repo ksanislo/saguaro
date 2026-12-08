@@ -318,6 +318,10 @@ class BenchStandard(unittest.TestCase):
         other = "\n".join([apps, r"0,4242,C:\maya\build\maya-ik2.exe,5120 MiB", r"0,1,C:\Windows\System32\dwm.exe,90 MiB"])
         self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [0], windows=True), ([(0, "pid 4242 maya-ik2.exe")], []))
         self.assertEqual(MB.gpus_busy_nvidia(other, "0,0,5500", [1], windows=True), ([], []))
+        # (issue #4's tolerance reaches the named apps there too: a small holder on an idle card is noted)
+        small = "\n".join([apps, r"0,4242,C:\tools\image-server.exe,500 MiB"])
+        self.assertEqual(MB.gpus_busy_nvidia(small, "0,0,353", [0], windows=True),
+                         ([], [(0, "pid 4242 image-server.exe")]))
         self.assertTrue(MB.desktop_app("C:/Windows/SystemApps/X_cw5n1h2txyewy/SearchHost.exe"))
         self.assertFalse(MB.desktop_app(r"C:\Users\me\python.exe"))
 
