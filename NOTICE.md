@@ -17,4 +17,9 @@ Strata contributors - https://github.com/Niko1221/Strata). Strata's packs on Hug
 Qwen4-35B-A3B prompts are tokenized with Qwen's own chat encoder, serve/qwen4_encoding.py (encoding_qwen4.py from
 Qwen/Qwen4-35B-A3B; Copyright Qwen, Apache License 2.0 - LICENSE.qwen4), kept unchanged but for its header.
 
+Qwen4's fused hyper-connection read and its pending control-vector write follow basalt's decode write-gate exp
+consistency fix (jesdga95/basalt 2bf7cb03, PR #1580 - the gate family built on the precise expf, matching the other
+gate paths; MIT License, Copyright (c) 2026 Jesús Gulfo), behind the SAGUARO_GR_EXPF_GATES build option (default
+off): engines/qfn's src/kernels/cuda/fused_gr.cu and src/kernels/cuda/cvec.cu.
+
 Names kept for compatibility: MAYA_* / STRATA_* settings, the engines' file names, session formats and version strings.
