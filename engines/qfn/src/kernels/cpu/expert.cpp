@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <vector>
 
 namespace strata::kernels::cpu {
 namespace {
@@ -585,15 +586,15 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
     // and hides the discrepancy entirely; feeding it a raw f32 input makes the comparison one between two
     // DIFFERENT computations, and the gap measured here was 1.19e-02 - three times P2.S3's tolerance, and
     // read as a kernel bug when it was a fixture bug.
-    float xq[H];
+    std::vector<float> xq((size_t) H);
     const float* x = x_in;
     if (quant_acts) {
         ActQ a1;
         act_quant_q8_1(x_in, H, a1);
         for (int i = 0; i < H; ++i) xq[i] = a1.scale[i / QKA] * (float) a1.q[i];
-        x = xq;
+        x = xq.data();
     }
-    float ff[FF];
+    std::vector<float> ff((size_t) FF);
     for (int r = 0; r < FF; ++r) {
         const uint8_t* gc = blob + O_GU_CODES + (size_t) (2 * r) * ROW_GU;
         const uint8_t* gs = blob + O_GU_SCALES + (size_t) (2 * r) * SC_GU * 2;
@@ -614,7 +615,7 @@ void s2_expert_scalar(const uint8_t* blob, const float* x_in, float* out, bool q
         // Replace the exact intermediate with the INT8 values the VNNI path actually sees, so the two differ
         // only by FP32 evaluation order.
         ActQ a2;
-        act_quant_q8_1(ff, FF, a2);
+        act_quant_q8_1(ff.data(), FF, a2);
         for (int i = 0; i < FF; ++i) ff[i] = a2.scale[i / QKA] * (float) a2.q[i];
     }
     for (int r = 0; r < H; ++r) {
