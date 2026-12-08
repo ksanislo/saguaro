@@ -351,6 +351,27 @@ class TestArmsAndGrading(unittest.TestCase):
         self.assertEqual(pb.parse_done(log), (7, 10, 1.0, 2.0, "stop"))   # the LAST one
         self.assertIsNone(pb.parse_done("INFO x\nT 5\n"))
 
+    def test_probe_figures_timings_then_done_then_wall(self):
+        # the reply's timings (serve/server.py's request_timings, llama.cpp's names) are the exact source:
+        # predicted_per_second for decode, prompt_per_second for the read8k probe's read
+        reply = {"timings": {"prompt_n": 8192, "prompt_ms": 4096.0, "prompt_per_second": 2000.0,
+                             "predicted_n": 128, "predicted_ms": 3200.0, "predicted_per_second": 40.0}}
+        self.assertEqual(pb.probe_figures("read8k", reply, 8, 12.5), (40.0, "timings", 2000.0))
+        self.assertEqual(pb.probe_figures("decode", reply, 128, 3.4), (40.0, "timings", None))
+        # timings without the per-second fields: recomputed from the ms/n fields
+        tim = {"predicted_n": 64, "predicted_ms": 1600.0, "prompt_n": 100, "prompt_ms": 50.0}
+        self.assertEqual(pb.probe_figures("decode", {"timings": tim}, 64, 1.7), (40.0, "timings", None))
+        self.assertEqual(pb.probe_figures("read8k", {"timings": tim}, 8, 0.1), (40.0, "timings", 2000.0))
+        # no timings on the reply: the engine log's DONE line (the server's fallback source)
+        done = (129, 8192, 4096.0, 3000.0, "stop")
+        self.assertEqual(pb.probe_figures("read8k", {}, 8, 12.5, done), (42.67, "done", 2000.0))
+        self.assertEqual(pb.probe_figures("decode", {}, 128, 3.2, done), (42.67, "done", None))
+        # neither: wall time, and the read stays empty rather than invented
+        self.assertEqual(pb.probe_figures("decode", {}, 128, 3.2), (40.0, "wall", None))
+        self.assertEqual(pb.probe_figures("read8k", {}, 8, 0.5), (16.0, "wall", None))
+        # nothing measured at all
+        self.assertEqual(pb.probe_figures("decode", {}, 0, 1.0), (None, None, None))
+
     def test_figures_and_row(self):
         port = dict(self.PORT, task="demo", runsh="scratch/demo/run.sh")
         def arm(a, run, tps, sha, read=None):

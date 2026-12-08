@@ -41,9 +41,10 @@ What it does, in order:
      manager runs it - it needs a card and the lead).  Ports WITHOUT a switch get ONE before/after A/B:
      the base build against the merged build, run once - every switch-less port's row cites that shared
      pair (with one merged engine a switch-less port cannot be isolated from its neighbours; the plan
-     says "one before/after A/B", and that is the one).  The DONE line in the engine log carries the
-     exact decode_ms / prompt_ms; when it is not in the log the figures fall back to wall time and the
-     row says "wall".
+      says "one before/after A/B", and that is the one).  The chat answer's `timings` - serve/server.py's
+      request_timings(), built from the engine's parsed DONE and carried on the answer in llama.cpp's
+      names (predicted_per_second / prompt_per_second) - gives the exact decode and 8K-read rates; the
+      engine log's DONE line is the fallback and wall time last, and the row's note says which.
   6. ROWS: one PORT-RESULTS row per port, POS/NEU/NEG with the numbers (decode tok/s off->on and the
      delta %, the chats, the 8K read tok/s, the exactness verdict); --results FILE updates the matrix
      (a row keyed "| <task> | <host> |" is replaced, a missing one appended; without --results the rows
@@ -498,7 +499,7 @@ def update_results(path, rows):
 
 def parse_done(log_text):
     """The engine's last DONE line in this run's log text: (made, prompt_tokens, prompt_ms, decode_ms,
-    finish).  None when the log carries none (the figures then fall back to wall time)."""
+    finish).  None when the log carries none (the figures then fall to the next source, probe_figures)."""
     last = None
     for ln in log_text.splitlines():
         m = re.match(r"DONE\s+(\d+)\s+(\d+)\s+([\d.]+)\s+([\d.]+)\s+(\S+)", ln.strip())
@@ -508,6 +509,38 @@ def parse_done(log_text):
         return None
     return (int(last.group(1)), int(last.group(2)), float(last.group(3)), float(last.group(4)),
             last.group(5))
+
+
+def probe_figures(name, reply, made, wall, done=None):
+    """(decode_tps, src, read_tps) for one probe, best source first.  The reply's `timings` - what
+    serve/server.py's request_timings() builds from the engine's parsed DONE (the engine's `last`, set
+    by _parse_done on the engine's stdout DONE line, which the server consumes in-process; the server
+    spawns the engine with stdout=PIPE and logs only its stderr, so the DONE line is NEVER in the engine
+    log) and carries on the chat-completion answer in llama.cpp's names - gives the exact rates:
+    predicted_per_second for decode, prompt_per_second for the read8k probe's read.  The engine log's
+    DONE line (parse_done) is the fallback, and wall time (made over the request's wall seconds) last -
+    `src` says which, and the row's note carries it.  read_tps is the read8k probe's only figure and
+    stays None when neither source carries a prompt clock."""
+    tim = (reply or {}).get("timings") or {}
+    read_tps = None
+    if name == "read8k":
+        rps = tim.get("prompt_per_second") or (
+            tim["prompt_n"] / (tim["prompt_ms"] / 1000.0)
+            if tim.get("prompt_ms") and tim.get("prompt_n") else None)
+        if rps:
+            read_tps = round(rps, 1)
+    tps = tim.get("predicted_per_second") or (
+        tim["predicted_n"] / (tim["predicted_ms"] / 1000.0)
+        if tim.get("predicted_ms") and tim.get("predicted_n") else None)
+    if tps:
+        return round(float(tps), 2), "timings", read_tps
+    if done and done[0] > 1 and done[3] > 0:
+        if read_tps is None and name == "read8k" and done[1] > 0 and done[2] > 0:
+            read_tps = round(done[1] / (done[2] / 1000.0), 1)
+        return round((done[0] - 1) / (done[3] / 1000.0), 2), "done", read_tps
+    if made > 0 and wall > 0:
+        return round(made / wall, 2), "wall", None
+    return None, None, read_tps
 
 
 def owed_assets(args):
@@ -522,8 +555,10 @@ def owed_assets(args):
 
 def measure_arm(cfg_path, out, port, exe, probes, python):
     """One arm's measurement: the test server up (own port, own dirs - the caller has set the arm's env),
-    the probes through it greedy, the engine log's DONE lines parsed for the exact decode/prefill times
-    (wall time as the fallback, said per probe)."""
+    the probes through it greedy, the figures from the reply's `timings` (the server's parsed engine DONE
+    in llama.cpp's names - the engine log never carries a DONE line: the server consumes the engine's
+    stdout in-process), the log's DONE line and wall time as the fallbacks (probe_figures, said per
+    probe)."""
     os.environ["SAGUARO_TEST_EXE"] = str(exe)
     tc_path, _tc, used = cardrun.write_test_config(cfg_path, out, port)
     srv = cardrun.CardServer(tc_path, port, out, python=python)
@@ -542,16 +577,13 @@ def measure_arm(cfg_path, out, port, exe, probes, python):
             usage = reply.get("usage") or {}
             made = int(usage.get("completion_tokens") or 0)
             done = parse_done(cardrun.read_log(srv.engine_log, mark))
+            tps, src, read_tps = probe_figures(name, reply, made, wall, done)
             entry = {"sha": hashlib.sha256(text.encode()).hexdigest()[:16], "tokens": made,
                      "finish": finish, "wall_s": round(wall, 1)}
-            if done and done[0] > 1 and done[3] > 0:
-                entry["tps"] = round((done[0] - 1) / (done[3] / 1000.0), 2)
-                entry["src"] = "done"
-                if name == "read8k" and done[1] > 0 and done[2] > 0:
-                    entry["read_tps"] = round(done[1] / (done[2] / 1000.0), 1)
-            elif made > 0:
-                entry["tps"] = round(made / wall, 2)
-                entry["src"] = "wall"
+            if tps is not None:
+                entry["tps"], entry["src"] = tps, src
+            if read_tps is not None:
+                entry["read_tps"] = read_tps
             res["probes"][name] = entry
     finally:
         srv.stop()
