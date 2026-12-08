@@ -122,6 +122,7 @@
 #include "maya/program/session_cap.hpp"
 #include "maya/program/read_beat.hpp"
 #include "maya/program/bg_writer.hpp"
+#include "maya/program/stall_watch.hpp"   // (PLAN-nhs-other-engines: the batch stall detector's policy and state)
 
 namespace {
 
@@ -1257,6 +1258,15 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
     //  paths clear nothing).  serve/server.py takes can_pause from the word, solo as multi.)
     std::printf("READY %lld stop pause keepread\n", (long long) m.max_ctx());
     std::fflush(stdout);
+    // PLAN-nhs-other-engines: the batch stall detector (the no-hard-stalls rule ported from QFN's stall_watch.hpp).
+    // Solo serve runs one request at a time: the gap is measured from the last emitted token (window_done at the
+    // T emit), and `decoding` is `serving` - set while a request is being served - so a held loop is said only
+    // while there is something to stall.  The markers wrap the operations the audit names: a conversation set
+    // aside, a conversation read back.
+    maya::program::BatchStallWatch stall_watch;
+    bool serving = false;
+    stall_watch.decoding = [&serving] { return serving; };
+    maya::program::stall_watch_startup(stall_watch);   // (PLAN-nhs-other-engines: the detector says it is on, once)
     std::fprintf(stderr, "saguaro hy4 serve: GEN <max_new> [keys] <ids>; GENI <max_new> [keys] <file> <ids>; STOP, PAUSE, "
                          "WRAP, QUIT\n");
 #if defined(SIGPIPE)
@@ -1284,6 +1294,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         std::fflush(stdout);
     };
     while (in.next(line)) {
+        serving = false;   // (PLAN-nhs-other-engines: between requests nothing is served - the detector is quiet)
         slots.poll();   // (bl13: the finished background writes' outcomes, before the next command's saves and reads)
         if (line == "QUIT") {
             const bool save_it = slots.on && held.empty() && slots.would_save(state);   // (the next start reads on)
@@ -1322,6 +1333,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             done_cancel(r.ids.size());
             continue;
         }
+        serving = true;   // (PLAN-nhs-other-engines: this request is being served - the detector watches the loop)
         std::vector<Pic> pics;
         if (!r.file.empty() && !read_pics(r.file, pics, err)) {
             std::printf("ERR %s\n", err.c_str());
@@ -1355,10 +1367,20 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             // end ahead of its token count, and that used to refuse the save of every answer that ended on a
             // step with a rejected draft; the file takes the conversation's rows either way, conv::save_on_displace)
             if (hy4::conv::save_on_displace((int64_t) from, (int64_t) state.size(), m.end(),
-                                            (int64_t) slots.min_tokens, !held.empty()))
+                                            (int64_t) slots.min_tokens, !held.empty())) {
+                // PLAN-nhs-other-engines: the capture is the part that can hold the loop (the file's write goes to
+                // the BgWriter up to SAGUARO_HY4_SLOT_BG_GB; a larger conversation and a refused submit are
+                // written in line, said once)
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation set aside (the state copied out of the cards)");
                 slots.save(m, state);
+            }
             std::vector<int> got;
-            const int lr = slots.load(m, r.ids, from, got);
+            int lr = 0;
+            {
+                // PLAN-nhs-other-engines: the read-back's wait for the slot's write and the H2D state_load
+                maya::program::BatchStallPhase _stp(stall_watch, "a conversation read back into its cache");
+                lr = slots.load(m, r.ids, from, got);
+            }
             if (lr > 0) {
                 state = std::move(got);
                 from = state.size();
@@ -1491,6 +1513,7 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
         // one token out: false when the answer ends with it (an end token, max_new, the context)
         auto emit = [&](int t) -> bool {
             std::printf("T %d\n", t);
+            stall_watch.window_done(std::chrono::steady_clock::now());   // (PLAN-nhs-other-engines: a token went out - the gap resets)
             ++produced;
             if (in_think && t == r.think_end) in_think = false;
             if (produced % 8 == 0) stat_line();
@@ -1625,7 +1648,12 @@ int serve(hy4::Model& m, const std::vector<int>& eos, int n_draft, float floor0,
             m.answered(std::max<int64_t>(0, (int64_t) r.ids.size() + produced - 1));
             std::string perr;
             if (!m.save_profile(perr)) std::fprintf(stderr, "hy4: the expert profile: %s\n", perr.c_str());
-            m.idle();
+            {
+                // PLAN-nhs-other-engines: the engine's idle step - the expert rebalance's per-card swaps and the
+                // cache's grow room; it runs after the request's DONE, before the next request
+                maya::program::BatchStallPhase _stp(stall_watch, "the engine's idle step (the experts' swaps)");
+                m.idle();
+            }
         }
         std::fprintf(stderr,
                      "saguaro hy4 serve: prompt %zu tokens = %zu reused + %zu read in %.0f ms (%.1f tok/s), %lld generated "
