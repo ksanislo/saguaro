@@ -2951,6 +2951,23 @@ static size_t batch_graph_layouts(int batch) {
     return batch > 0 ? 24 : 0;
 }
 
+// burst-b1 (SAGUARO_BURST_WIDE=1, default off; burst editing's B arm): the solo serial path's wide verify
+// window.  On, and the run is neither --batch nor --pipeline-windows (both keep --spec's window; the wide
+// window is the solo path's, docs/design/burst-b.md), and speculation is asked for (--spec 2 or more: the
+// cap is a speculative window's, and --spec 0/1's one-row rounds stay as they are), the window may reach
+// kVerifyWideMaxT rows: the lookup/suffix drafter proposes up to the cap, the policy's tables and the window
+// buffers size with it, and MTP keeps its own <= kVerifyMaxT window (mtp.load refuses more).  Off - or
+// batch/pipeline/-spec < 2 - the cap is --spec's and every path runs exactly as before.  Verification is
+// exact for any window size (docs/design/burst-b.md 5): the greedy tokens are identical on vs off; the
+// switch only changes which window the drafter proposes.  A geometry whose device plan cannot hold the wide
+// window's rows x top-k, or whose expert layout is not native, refuses it at Verifier::init rather than
+// running it.
+static int wide_window_cap(const Options& o) {
+    return strata::kernels::burst_wide_on() && o.batch == 0 && o.pipeline_windows == 0 && o.spec >= 2
+               ? strata::kernels::kVerifyWideMaxT
+               : 0;
+}
+
 static bool vram_short(const std::string& e) {
     const cudaError_t pe = cudaPeekAtLastError();
     const bool oom = pe == cudaErrorMemoryAllocation ||
@@ -6603,7 +6620,10 @@ int main(int argc, char** argv) {
         const strata::core::OnDevice on_mtp(last_st && !mtp_first ? last_st->dev : -1);
         // --pipeline-windows 2: 8 rows (the chain runs on past the window in flight: its drafts, its bonus token and
         // the next window's drafts), and the round/step graphs carry the forcing kernel
-        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT : o.spec;
+        // burst-b1: the MTP's window never passes kVerifyMaxT whatever --spec says (mtp.load refuses more);
+        // the wide window is the lookup's (S below), not the MTP's
+        const int mtp_t = o.pipeline_windows >= 2 ? strata::kernels::kVerifyMaxT
+                                                  : std::min(o.spec, strata::kernels::kVerifyMaxT);
         if (o.pipeline_windows >= 2) mtp.set_force_capture(true);
         if (!o.mtp.empty() && !mtp.load(o.mtp, draft_geometry, last_st && !mtp_first ? last_st->ss : ss, mtp_t, err, o.mtp_window)) { std::fprintf(stderr, "saguaro generate: %s%s\n", err.c_str(), vram_free_note().c_str()); return 1; }
         mtp.set_ple_session(&ss);
@@ -11119,7 +11139,12 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
-                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
+                    // burst-b1: the wide cap when SAGUARO_BURST_WIDE gives it (solo only; the switch off or a
+                    // batch/pipeline run, the expression below is what ran before)
+                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr,
+                                         wide_window_cap(o) ? wide_window_cap(o)
+                                                            : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
+                                         err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
@@ -11137,9 +11162,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     // --batch-mtp: every stage runs the same 2-rows-per-slot windows as the first (up to kVerifyMaxT
                     // rows, the hand-off's size) and bounds its captured batch layouts like the first (below)
                     if (o.batch > 0) gs.ver.set_batch_graph_limit(batch_graph_layouts(o.batch));
+                    // burst-b1: the wide cap when SAGUARO_BURST_WIDE gives it (solo only; batch_mtp implies
+                    // --batch, where the cap stays --spec's)
                     ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr,
                                        batch_mtp ? strata::kernels::kVerifyMaxT
-                                                 : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err);
+                                                 : wide_window_cap(o) ? wide_window_cap(o)
+                                                                      : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
+                                       err);
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -11227,8 +11256,13 @@ vs.d_skip_usage = gs.d_skip_usage;
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (use_dm) ver.set_taps_mix(dm.tap_layers());
 #endif
+        // burst-b1: the wide cap when SAGUARO_BURST_WIDE gives it (solo only; batch_mtp implies --batch,
+        // where the cap stays --spec's)
         if (!ver.init(wt, g, ss, vh, native_head.loaded() || prefill_head_alias_bound ? &native_head : nullptr,
-                      batch_mtp ? strata::kernels::kVerifyMaxT : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)), err) ||
+                      batch_mtp ? strata::kernels::kVerifyMaxT
+                                : wide_window_cap(o) ? wide_window_cap(o)
+                                                     : std::max(o.spec, std::min(o.batch, (int) strata::kernels::kVerifyMaxT)),
+                      err) ||
             (use_mtp && !prefill_head_alias_bound && !mtp.bind(last_st && !mtp_first ? last_st->wt : wt, last_st ? &last_st->head : &native_head,
                                   pipe ? pl_mtp_R : ver.final_R_all(), err))) {
             std::fprintf(stderr, "saguaro serve: %s\n", err.c_str());
@@ -14564,8 +14598,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         }
         std::string line;
         int64_t rounds = 0;
-        const int S = o.spec;
-        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
+        // burst-b1 (SAGUARO_BURST_WIDE): the solo serial path's window cap - the wide window's kVerifyWideMaxT
+        // rows when the switch is on and the run is neither --batch nor --pipeline-windows, --spec's otherwise.
+        // The lookup/suffix drafter proposes up to it and the policy's tables size with it; MTP keeps its own
+        // window (S_mtp below never passes kVerifyMaxT - mtp.load refuses more).
+        const int SW = wide_window_cap(o);
+        const int S = SW ? SW : o.spec;
+        int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : S, std::min(S, strata::kernels::kVerifyMaxT));   // the MTP's windows (never past kVerifyMaxT, burst-b1); suffixes go up to S
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
 #endif
@@ -14578,6 +14617,12 @@ vs.d_skip_usage = gs.d_skip_usage;
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
         strata::spec::DraftPolicy policy(S);   // MTP or lookup window, learned over the whole process
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();   // cost-aware MTP window (A/B arm)
+        // burst-a (SAGUARO_BURST_EDIT=1, default off; A/B arm): burst-edit lookup - while the policy's streak
+        // (back-to-back full lookup windows, no MTP in between) is live, the suffix drafter's forward cursor
+        // re-locks onto the unchanged text after an edit (design A, the plan's).  Solo path only; the verify
+        // pass is exact, so the greedy tokens are identical on vs off.
+        const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // the window the cost-aware rule kept in the MTP chain just drafted
         policy.set_robust(spec_cost);
@@ -24762,6 +24807,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int64_t t : ids) { const int32_t t32 = (int32_t) t; extra_sources_append(&t32, 1); }
             }
             bool first_window = true;
+            // burst-b1: set when the window just verified was wider than the MTP drafter stages (its graphs are
+            // captured per width up to max_t_, draft() refuses more): the next round offers no MTP drafts and
+            // starts at one row, the lookup carrying the window.  Per request; false while the switch is off.
+            bool wide_skip = false;
             int64_t produced_n = 0, sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
             int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
             int64_t t2_rej[8] = {}, t2_hit[8] = {};   // SAGUARO_MTP_TOP2: rejections inside the MTP drafts by depth, runner-up hits
@@ -25082,6 +25131,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }();
                 auto pick_lookup = [&](PW& w, const int32_t* chain0) {
                     if (o.suffix_draft <= 0 || w.seq == 0) return;
+                    sfx.set_burst_active(policy.burst_active());   // burst-a: as the serial loop's site - no stale gate from an earlier request
                     const int k = sfx.propose(2 * S - 1, pl_sbuf.data());
                     const int match = sfx.last_match();
                     if (k <= 0 || pl_sbuf[0] != chain0[0]) return;
@@ -25545,6 +25595,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
 #endif
                 if (first_window) T = merge_T > 0 ? merge_T : 1;
+                // burst-b1: a round after a wide window has no MTP drafts behind it (the drafter stages at
+                // most max_t_ rows - see the draft call below): start at one row and let the lookup carry the
+                // window - the burst's carrier (burst-a's streak is back-to-back lookup windows)
+                if (use_mtp && wide_skip) T = 1;
                 std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) std::min<size_t>(dprob.size(), 8), dwin_s.begin());
                 const bool merged = first_window && merge_T > 0;   // the prompt's last tokens and the first token
                 // a repeat of earlier context (prompt lookup) where the MTP's own first guess agrees: the policy takes it
@@ -25552,9 +25606,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (o.suffix_draft > 0 && !first_window) {
+                    sfx.set_burst_active(policy.burst_active());   // burst-a: the re-lock while the streak is live
                     const int k = sfx.propose(S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                    // burst-b1: the agreement check compares the lookup's first token with the MTP's - a
+                    // wide-skip round has no MTP drafts (drafts[0] is a zeroed placeholder), so the check is
+                    // skipped there and the policy decides on its own numbers
+                    if (k > 0 && (!use_mtp || wide_skip || sbuf[0] == drafts[0])) {
                         const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                         if (pk.lookup) { T = pk.t; from_sfx = true; }
                     }
@@ -25876,8 +25934,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                 if (use_mtp && hist_n > 0 && mtp.coupled() && !eos && produced_n < max_new)
                     mtp.set_draft_history(consumed.data(), (int64_t) consumed.size(), outv[(size_t) a]);
                 bool drafted;
+                // burst-b1: the MTP drafter stages at most max_t_ rows (its round graphs are captured per width
+                // up to that, and draft() refuses more), so a window wider than that leaves nothing to draft
+                // from: the round after a wide window offers no MTP drafts - the zeroed-drafts path a refused
+                // race takes - and wide_skip starts the next round at one row with the lookup carrying it.
+                // Verification is exact for any window size (docs/design/burst-b.md 5), so this changes speed,
+                // never the greedy tokens; the switch off, T <= kVerifyMaxT <= max_t_ and none of it fires.
+                const bool draft_cap = use_mtp && T > mtp.max_t();
 #if defined(SAGUARO_HAVE_DFLASH2)
-                if (use_dm && !eos && produced_n < max_new && a + 1 <= strata::core::DmtpDrafter::kRows) {
+                if (use_dm && !eos && produced_n < max_new && a + 1 <= strata::core::DmtpDrafter::kRows && !draft_cap) {
                     // T1 from the MTP (its head input conditions the block), then DMTP's six after it
                     drafted = mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), 0.0f);
                     int32_t dd[strata::core::DmtpDrafter::kTail];
@@ -25901,8 +25966,13 @@ vs.d_skip_usage = gs.d_skip_usage;
                     }
                 } else
 #endif
-                drafted = !use_mtp || eos || produced_n >= max_new ||
+                drafted = !use_mtp || eos || produced_n >= max_new || draft_cap ||
                           mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
+                if (draft_cap) {   // burst-b1: the zeroed-drafts path (as a refused race's no_drafts): the next
+                    for (size_t j = 0; j < drafts.size(); ++j) drafts[j] = 0;   // round's T starts at one row
+                    for (size_t j = 0; j < dprob.size(); ++j) dprob[j] = 0.0f;
+                }
+                wide_skip = draft_cap;
                 {
                     const Clock::time_point tw3 = Clock::now();
                     auto msd = [](Clock::time_point a0, Clock::time_point b0) { return std::chrono::duration<double, std::milli>(b0 - a0).count(); };
@@ -27259,6 +27329,10 @@ vs.d_skip_usage = gs.d_skip_usage;
             return 2;
         }
         mem_mark("the head and the prompt path");
+        // burst-b1 (SAGUARO_BURST_WIDE): as in the serve loop's serial path above - the wide window's cap for
+        // the solo CLI loop when the switch is on, --spec's otherwise; MTP keeps its own <= kVerifyMaxT window
+        const int SW = wide_window_cap(o);
+        const int S = SW ? SW : o.spec;
         strata::core::Verifier ver;
         strata::core::VerifyHits vh;
         vh.d_res = thits.d_res;
@@ -27272,7 +27346,8 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (use_df2) ver.set_taps(df2.tap_layers());
         if (use_dm) ver.set_taps_mix(dm.tap_layers());
 #endif
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err)) {
+        // burst-b1: the wide cap when SAGUARO_BURST_WIDE gives it (solo only; the switch off, --spec's as before)
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, SW ? SW : o.spec, err)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;
         }
@@ -27527,9 +27602,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         };
         int64_t p = spec_pos;
         int32_t x = (int32_t) tok;
-        std::vector<int32_t> drafts((size_t) o.spec, 0);
-        std::vector<float> dprob((size_t) o.spec, 1.0f);
-        std::vector<int64_t> window_hist((size_t) o.spec + 1, 0);
+        // burst-b1: the window buffers size with the cap S (the wide window's 16 when SAGUARO_BURST_WIDE is
+        // on, --spec's otherwise); the MTP's own windows (S_mtp, draft_first) keep --spec's <= kVerifyMaxT
+        std::vector<int32_t> drafts((size_t) S, 0);
+        std::vector<float> dprob((size_t) S, 1.0f);
+        std::vector<int64_t> window_hist((size_t) S + 1, 0);
         // SAGUARO_SPEC_T_CYCLE=1,2,3,4,5,6,7,8 (bench only, off by default): the window size cycles through the list, so one run
         // measures the cost of each verify width (with --spec-oracle drafts every row is accepted); the first round of a
         // width (its graph capture) is not counted
@@ -27537,7 +27614,7 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (const char* tc = std::getenv("SAGUARO_SPEC_T_CYCLE"); tc != nullptr && tc[0] != '\0') {
             for (const char* q = tc; *q != '\0';) {
                 const int v = std::atoi(q);
-                if (v >= 1 && v <= o.spec) t_cycle.push_back(v);
+                if (v >= 1 && v <= S) t_cycle.push_back(v);   // burst-b1: the cap S, so a wide width can be cycled too
                 while (*q != '\0' && *q != ',') ++q;
                 if (*q == ',') ++q;
             }
@@ -27547,30 +27624,33 @@ vs.d_skip_usage = gs.d_skip_usage;
         // SAGUARO_SPEC_COST=1 (A/B arm, bench): the MTP window by expected tokens per ms at this machine's measured row costs
         // (DraftPolicy::keep_draft, step by step) instead of "draft probability >= --spec-min-p"
         const bool spec_cost = [] { const char* v = std::getenv("SAGUARO_SPEC_COST"); return v != nullptr && v[0] == '1'; }();
-        std::vector<float> dwin((size_t) o.spec, 0.0f);   // the draft probabilities this round's window was chosen from
+        std::vector<float> dwin((size_t) S, 0.0f);   // the draft probabilities this round's window was chosen from
         std::FILE* spec_trace = nullptr;
         if (const char* tf = std::getenv("SAGUARO_SPEC_TRACE"); tf != nullptr && tf[0] != '\0') spec_trace = std::fopen(tf, "w");
-        std::vector<double> t_cycle_ms((size_t) o.spec + 1, 0.0);
-        std::vector<int64_t> t_cycle_n((size_t) o.spec + 1, 0), t_cycle_seen((size_t) o.spec + 1, 0);
+        std::vector<double> t_cycle_ms((size_t) S + 1, 0.0);
+        std::vector<int64_t> t_cycle_n((size_t) S + 1, 0), t_cycle_seen((size_t) S + 1, 0);
         // plan v0.3 P6: with a native pack the first window is the last prompt token alone (it produces the first
         // generated token and the MTP's first cell); otherwise the token loop already did that.
         bool first_window = native_pack;
+        // burst-b1: as in the serve loop's serial path - set when the window just verified was wider than the
+        // MTP drafter stages: the next round offers no MTP drafts and starts at one row, the lookup carrying it
+        bool wide_skip = false;
         if (use_mtp && !first_window &&
             !mtp.draft_first(o.spec, ss.R, x, p - 1, drafts.data(), err, dprob.data(), (float) o.spec_min_p)) {
             std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
             return 1;
         }
-        std::vector<int32_t> window((size_t) o.spec), outv((size_t) o.spec);
-        std::vector<uint8_t> fdiff((size_t) o.spec, 0);
+        std::vector<int32_t> window((size_t) S), outv((size_t) S);
+        std::vector<uint8_t> fdiff((size_t) S, 0);
         std::FILE* hashes = o.window_hashes.empty() ? nullptr : std::fopen(o.window_hashes.c_str(), "w");
         if (!o.window_hashes.empty() && hashes == nullptr) {
             std::fprintf(stderr, "saguaro generate: cannot write %s\n", o.window_hashes.c_str());
             return 1;
         }
         std::vector<float> hash_rows;
-        std::vector<int64_t> accepted_hist((size_t) o.spec, 0);
+        std::vector<int64_t> accepted_hist((size_t) S, 0);
         int64_t rounds = 0, drafts_total = 0, drafts_ok = 0, corrupt_counter = 0;
-        int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, o.spec) : o.spec;
+        int S_mtp = std::min(o.mtp_max_t > 0 ? o.mtp_max_t : o.spec, std::min(o.spec, strata::kernels::kVerifyMaxT));   // burst-b1: never past kVerifyMaxT
 #if defined(SAGUARO_HAVE_DFLASH2)
         if (o.draft == "dmtp" && !use_dm) S_mtp = std::min(S_mtp, 3);   // DMTP fell back at load: the MTP's own window
 #endif
@@ -27579,7 +27659,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (use_dm) mtp.set_max_drafts(1);   // DMTP: the MTP's chain is T1 alone
 #endif
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
-        strata::spec::DraftPolicy policy(o.spec);   // MTP or lookup window (see draft_policy.hpp)
+        strata::spec::DraftPolicy policy(S);   // MTP or lookup window (see draft_policy.hpp); burst-b1: the cap S
+        // burst-a (SAGUARO_BURST_EDIT=1, default off; A/B arm): as in the serve loop above - the streak raises
+        // the suffix drafter's re-lock below; solo path, greedy tokens identical on vs off
+        const bool burst_edit = [] { const char* v = std::getenv("SAGUARO_BURST_EDIT"); return v != nullptr && v[0] == '1'; }();
+        if (burst_edit) { sfx.set_burst_edit(true); policy.set_burst_edit(true); }
         strata::spec::DraftPolicy::ChainState chain_st;
         int chain_rows = 1;   // SAGUARO_SPEC_COST: the window the cost-aware rule kept in the MTP chain just drafted
         if (const char* tab = std::getenv("SAGUARO_SPEC_COST_TABLE"); spec_cost && tab != nullptr && tab[0] != '\0') {
@@ -27604,10 +27688,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 chain_rows = chain_st.best_rows;
                 return k;
             });
-        std::vector<int32_t> sbuf((size_t) o.spec, 0);
+        std::vector<int32_t> sbuf((size_t) S, 0);
         int64_t sfx_windows = 0, sfx_drafts = 0, sfx_ok = 0;
         int64_t chain_windows = 0, chain_drafts = 0, chain_ok = 0;   // --lookup-chain's own counts
-        std::vector<int32_t> cbuf((size_t) o.spec, 0), ctail;
+        std::vector<int32_t> cbuf((size_t) S, 0), ctail;
         strata::spec::PromptLookupSource lookup_src(sfx);
         const bool sfx_on = o.suffix_draft > 0 || o.lookup_chain > 0;
         if (sfx_on) {
@@ -27704,7 +27788,7 @@ vs.d_skip_usage = gs.d_skip_usage;
 #endif
             return mtp.draft(T_, outv.data(), p, a_, drafts.data(), err, dprob.data(), (float) o.spec_min_p);
         };
-        int win_cap = o.spec;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below)
+        int win_cap = S;   // the widest window the VRAM allows (lowered on an out-of-memory capture, see below); burst-b1: the cap S
         while ((int64_t) produced.size() < max_new) {
             const Clock::time_point t0 = Clock::now();
         retry_round:
@@ -27737,14 +27821,20 @@ vs.d_skip_usage = gs.d_skip_usage;
             }
 #endif
             if (first_window) T = 1;
+            // burst-b1: a round after a wide window has no MTP drafts behind it (see draft_next below): start
+            // at one row and let the lookup carry the window - the burst's carrier
+            if (use_mtp && wide_skip) T = 1;
             std::copy(dprob.begin(), dprob.begin() + (std::ptrdiff_t) o.spec, dwin.begin());
             if (!t_cycle.empty() && !first_window) T = t_cycle[(size_t) (rounds % (int64_t) t_cycle.size())];
             bool from_sfx = false;
             int sfx_match = 0;
             if (o.suffix_draft > 0 && !first_window) {
-                const int k = sfx.propose(o.spec - 1, sbuf.data());
+                sfx.set_burst_active(policy.burst_active());   // burst-a: the re-lock while the streak is live
+                const int k = sfx.propose(S - 1, sbuf.data());
                 sfx_match = sfx.last_match();
-                if (k > 0 && (!use_mtp || sbuf[0] == drafts[0])) {
+                // burst-b1: the agreement check compares the lookup's first token with the MTP's - a wide-skip
+                // round has no MTP drafts (drafts[0] is a zeroed placeholder), so the check is skipped there
+                if (k > 0 && (!use_mtp || wide_skip || sbuf[0] == drafts[0])) {
                     const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
                     if (pk.lookup) { T = pk.t; from_sfx = true; }
                 }
@@ -27896,7 +27986,17 @@ vs.d_skip_usage = gs.d_skip_usage;
                 total_ms += std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 break;
             }
-            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new || draft_next(T, a);
+            // burst-b1: the MTP drafter stages at most max_t_ rows (draft() refuses more), so a window wider
+            // than that leaves nothing to draft from: no MTP drafts this round - the zeroed-drafts path a
+            // refused race takes - and wide_skip starts the next at one row with the lookup carrying it.
+            // Verification is exact for any window size (docs/design/burst-b.md 5): speed, never tokens.
+            const bool draft_cap = use_mtp && T > mtp.max_t();
+            const bool drafted = !use_mtp || (int64_t) produced.size() >= max_new || draft_cap || draft_next(T, a);
+            if (draft_cap) {
+                for (size_t j = 0; j < drafts.size(); ++j) drafts[j] = 0;
+                for (size_t j = 0; j < dprob.size(); ++j) dprob[j] = 0.0f;
+            }
+            wide_skip = draft_cap;
             if (adapt_thr.joinable()) adapt_thr.join();
             if (!adapt_ok) return 1;
             if (!drafted) {
@@ -27912,7 +28012,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 for (int i = 0; i < o.spec - 1; ++i) std::fprintf(spec_trace, " %.4f", (double) dwin[(size_t) i]);
                 std::fprintf(spec_trace, "\n");
             }
-            if (!t_cycle.empty() && timed_round && T <= o.spec && t_cycle_seen[(size_t) T]++ > 0) {
+            if (!t_cycle.empty() && timed_round && T <= S && t_cycle_seen[(size_t) T]++ > 0) {
                 t_cycle_ms[(size_t) T] += round_ms;
                 ++t_cycle_n[(size_t) T];
             }

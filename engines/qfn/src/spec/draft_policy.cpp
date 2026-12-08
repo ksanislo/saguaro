@@ -9,8 +9,11 @@ namespace {
 
 // The shape of a round's cost by window size, relative to one token, used only for sizes not measured yet (the
 // measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
-// on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6};
+// on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.  burst-b1: the
+// entries past 8 continue the same per-token slope for the wide window's sizes (SAGUARO_BURST_WIDE) - a prior
+// only, replaced by the first measured round of each width.
+constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
+                                                   4.0,  4.4,  4.8, 5.2,  5.6,  6.0,  6.4,  6.8};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly
@@ -161,6 +164,9 @@ void DraftPolicy::observe(bool lookup, int t, int accepted, int match, double ro
         last_[bk_][t] = rounds_;
     }
     rounds_ += 1.0;
+    // burst-a: the streak trigger - a full lookup window (the policy's cap: 8 rows in the engine's
+    // construction, 16 with SAGUARO_BURST_WIDE on) with no MTP draft in between keeps the streak, anything else ends it
+    if (burst_edit_) burst_streak_ = (lookup && t >= max_t_) ? burst_streak_ + 1 : 0;
     if (lookup) {
         const int b = bucket(match);
         ok_[b] = kDecay * ok_[b] + accepted;
@@ -257,6 +263,7 @@ int DraftPolicy::chain(int t_mtp, double p_mtp, int k_avail, int match) const {
 
 void DraftPolicy::observe_chain(int t_mtp, int k, int accepted, int match, double round_ms) {
     const int t = std::clamp(t_mtp + k, 1, kMaxT);
+    if (burst_edit_) burst_streak_ = 0;   // burst-a: a chained window carries the MTP's drafts - the streak ends
     if (round_ms > 0) {
         round_ms = clamp_sample(t, round_ms);
         const double alpha = robust_ ? std::max(kCostAlpha, 1.0 / (cost_n_[bk_][t] + 1.0)) : kCostAlpha;   // a running mean for the first samples

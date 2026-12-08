@@ -28,6 +28,7 @@ void SuffixDrafter::reset() {
     hist_.clear();
     std::fill(table_.begin(), table_.end(), Slot{});
     last_match_ = 0;
+    cursor_ = -1;
 }
 
 uint64_t SuffixDrafter::key_at(size_t end) const {
@@ -70,14 +71,25 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     if (s == nullptr) return 0;
     size_t best_end = 0;
     int best_len = 0;
+    int best_score = 0;
+    // burst-a: while the switch is on and the streak gate is up, a candidate the forward cursor can re-lock
+    // onto - the unchanged text past an edit, its end just past the last locked position and within
+    // kRelockWindow tokens of it - scores the bonus.  Only real matches (len >= min_match) are lifted, so a
+    // hash collision or a bigram can never win on the bonus alone; ties keep the newer (most-recent-first).
+    const bool relock = burst_edit_ && burst_active_;
     for (int w = 0; w < s->n; ++w) {
         const size_t p = s->pos[w];
         if (p >= cur) continue;                             // the current suffix itself
         int len = 0;
         while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        int score = len;
+        if (relock && len >= min_match_ && cursor_ >= 0 && (long long) p > cursor_
+            && (long long) p - cursor_ <= kRelockWindow)
+            score += kRelockBonus;
+        if (score > best_score) { best_score = score; best_len = len; best_end = p; }
     }
     if (best_len < min_match_) return 0;
+    if (burst_edit_) cursor_ = (long long) best_end;        // the cursor follows the lock while the switch is on
     last_match_ = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.

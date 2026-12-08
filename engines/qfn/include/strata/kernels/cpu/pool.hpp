@@ -260,7 +260,12 @@ public:
     void run_split_multi(ExpertJobMulti* jobs, int n);
     /// Plan v0.3 P6: the same for a native pack's layer (ggml-cpu arithmetic, `nact` activations).
     void run_split_multi_native(const NativeFmt& f, ExpertJobMulti* jobs, int n);
-    static constexpr int kMaxSplitMulti = 96;
+    // burst-b1: 128 - a wide verify window (SAGUARO_BURST_WIDE, MAXT = 16) routes at most 16 x 8 = 128 entries,
+    // so at most 128 distinct experts can appear (Qwen4's k = 8; a 10-expert geometry refuses the wide window at
+    // Verifier::init and stays at 8 tokens).  The 96 was 8 tokens' worst case plus margin.  Past the cap both
+    // run_split_multi and run_split_multi_native keep their existing behaviour (the single-token fallback /
+    // batching), so a larger shape degrades in speed, never in correctness.
+    static constexpr int kMaxSplitMulti = 128;
     /// run_split_multi's phases, accumulated ms: gate/up rows, the intermediate quantization, down rows.
     double ms_multi_gu = 0, ms_multi_q = 0, ms_multi_down = 0;
     int64_t multi_bytes = 0;

@@ -15,10 +15,38 @@
 #pragma once
 
 #include <cstdint>
+#include <cstdlib>
 
 namespace strata::kernels {
 
 inline constexpr int kVerifyMaxT = 8;
+
+// burst-b1 (SAGUARO_BURST_WIDE): the wide verify window's cap.  The solo path's window reaches this many rows
+// when the switch is on; the engine's construction keeps kVerifyMaxT when it is off, so the default is
+// byte-identical.  Every <= kVerifyMaxT-row piece the window runs through has a wide form (groups of 8
+// columns/rows, T-sized storage) - docs/design/burst-b.md.
+inline constexpr int kVerifyWideMaxT = 16;
+
+// The window graphs are captured per window size 0..T (verify.hpp's exec_ arrays): one slot per size up to
+// the wide cap.
+inline constexpr int kVerifyGraphSlots = kVerifyWideMaxT + 1;
+
+// resident_plan_kernel's entries - one thread per window entry (rows x top-k), verify_kernels.cu.  The wide
+// window's device plan fits while max_t * k <= this (Qwen4's 16 x 8 = 128; a 10-expert geometry refuses the
+// wide window at init rather than drop entries).
+inline constexpr int kResidentPlanEntries = 128;
+
+// SAGUARO_BURST_WIDE (default 0 = off): the wide verify window's switch, read once per process (the "=1"
+// idiom of SAGUARO_BURST_EDIT / SAGUARO_SPEC_COST).  Off, every path runs exactly as before; on, the solo
+// verify window reaches kVerifyWideMaxT rows and verification stays exact, so the greedy tokens are identical
+// on vs off (docs/design/burst-b.md section 5).
+inline bool burst_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("SAGUARO_BURST_WIDE");
+        return v != nullptr && v[0] == '1';
+    }();
+    return on;
+}
 
 /// For token t of T: conv over [history(3) | qkv_0 .. qkv_t] -> SiLU -> L2 norm of the q/k heads -> h[t].
 /// `history` is NOT written, but with `commit` (one token): it then keeps the token, as gdn_conv_commit.  Bitwise

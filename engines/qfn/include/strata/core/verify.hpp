@@ -27,6 +27,7 @@
 #include "strata/core/layer.hpp"
 #include "strata/core/session.hpp"
 #include "strata/kernels/sampler.hpp"
+#include "strata/kernels/verify_kernels.hpp"
 
 #include <cuda_runtime.h>
 
@@ -120,7 +121,8 @@ public:
     /// drained but still closed (a split: fatal, one failed request earlier than the stale-verifier shape).
     std::string timed_out_note();
 
-    /// `max_t` <= kVerifyMaxT.  `head` may be null (the canonical head is then run per token).
+    /// `max_t` <= kVerifyMaxT (<= kVerifyWideMaxT with SAGUARO_BURST_WIDE on; the engine passes at most
+    /// kVerifyMaxT while it is off).  `head` may be null (the canonical head is then run per token).
     bool init(const WeightTable& wt, const ModelGeometry& g, SessionState& ss, const VerifyHits& hits,
               const NativeHead* head, int max_t, std::string& err);
 
@@ -579,7 +581,7 @@ private:
     const int32_t* hist_d_ = nullptr;   ///< penalty-history row (set_history); null = no penalties apply
     const int32_t* spec_q_ = nullptr;   ///< set_spec_q: the drafter's q rows for the next window (host)
     int spec_nq_ = 0;
-    int32_t* d_spec_ = nullptr;          ///< device: kVerifyMaxT draft ids, then kVerifyMaxT q rows
+    int32_t* d_spec_ = nullptr;          ///< device: kVerifyWideMaxT draft ids, then kVerifyWideMaxT q rows
     int hist_len_ = 0;
     bool head_sampling_ = true;          ///< set_head_sampling
 #if defined(SAGUARO_GPU_METAL)
@@ -675,9 +677,11 @@ private:
     cudaEvent_t df_fork_ = nullptr;
     cudaEvent_t df_join_[2] = {};
     // [level]: the graphs bake the session's RoPE level (the indexer's position base, SAGUARO_YARN_ELASTIC): a set per level
-    cudaGraphExec_t exec_[2][9] = {};
-    cudaGraphExec_t exec_nr_[2][9] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
-    bool launched_[2][9] = {}, launched_nr_[2][9] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
+    // burst-b1: the second index is the window size 0..kVerifyGraphSlots-1 (kVerifyMaxT with the switch off,
+    // kVerifyWideMaxT with SAGUARO_BURST_WIDE on)
+    cudaGraphExec_t exec_[2][strata::kernels::kVerifyGraphSlots] = {};
+    cudaGraphExec_t exec_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   // #871: the doorbell variant of a stage that is all-resident otherwise
+    bool launched_[2][strata::kernels::kVerifyGraphSlots] = {}, launched_nr_[2][strata::kernels::kVerifyGraphSlots] = {};   ///< this graph has been launched once (early_ple_flag: a cold first launch raises the PLE flag first)
     int lv() const;   ///< the level of the session the solo graphs run on (0 plain, 1 YaRN)
     // fork 34a35db (SAGUARO_SIDE_MIXER=1): the GDN gates and the QSA indexer on a branch of the window's graph beside the
     // mixer's projections, joined before the recurrence / the attention
@@ -777,7 +781,7 @@ private:
     std::vector<int> tap_owned_;                  ///< the taps this stage captures (global slots, owned order)
     std::FILE* tap_file_ = nullptr;
     void tap_write(int T, const int32_t* tokens, int64_t pos0);
-    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyMaxT * kNonfiniteBlocks flags
+    uint32_t* h_nf_ = nullptr;   uint32_t* m_nf_ = nullptr;     // #879: kVerifyWideMaxT * kNonfiniteBlocks flags (burst-b1: the wide window's rows)
     int nf_row_ = -1;                     ///< nonfinite_row()
     int64_t nf_pos_ = -1;                 ///< nonfinite_pos()
     uint32_t nf_mask_ = 0;                ///< nonfinite_in(): bit t = row t
