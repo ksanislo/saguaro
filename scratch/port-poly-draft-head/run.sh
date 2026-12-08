@@ -92,10 +92,11 @@ fi
 
 # ---- 4. speed and answers, on versus off, interleaved on the live model ------------------------------------------
 # ab_head2.py: five greedy prompts (RU / JA / ZH / EN / code - the switch's own languages), SAGUARO_MTP_HEAD2 set
-# explicitly per arm ("1" on, "0" off, never unset), the pair order rotated, the engine's own BDONE lines read for
-# decode tok/s and drafts accepted/offered (the QFN serve protocol is the batch one, serve/qfn_engine.py), and the
-# bind line checked so an on-arm that was REFUSED fails the run instead of measuring off against off.  Near-tie
-# answer flips are expected and printed, not failures.
+# explicitly per arm ("1" on, "0" off, never unset), the pair order rotated, the engine's own per-request stderr
+# summary line read for decode tok/s and drafts accepted/offered (the engine log IS the engine's stderr - the
+# stdout protocol lines never land there, serve/qfn_engine.py - and the tool waits for the last request's line),
+# and the bind line checked so an on-arm that was REFUSED fails the run instead of measuring off against off.
+# Near-tie answer flips are expected and printed, not failures.
 echo
 echo "== ab_head2.py (speed on vs off + answer identity, $PAIRS interleaved pairs) =="
 SAGUARO_TEST_EXE="$ENGINE_DIR/qfn/saguaro-qfn" \

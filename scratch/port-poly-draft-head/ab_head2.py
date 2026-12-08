@@ -16,14 +16,20 @@ api_key, the TEST build's exe when SAGUARO_TEST_EXE names one) - with the switch
 arm "0", never unset: p40_sweep's lesson), the pair's order rotated so a warming card cannot favour an arm.  Each
 run asks five fixed greedy prompts - Russian, Japanese, Chinese, English and a code question, the languages the
 switch is for (tokens past the draft head's first-65536 prefix are about half of Russian text and 40-80% of
-Korean, Arabic or Japanese) - and reads the engine's own facts out of its log.  The QFN engine under serve speaks
-the batch protocol (serve/qfn_engine.py: BGEN / BDONE), so the per-request facts are the BDONE lines - the slot's
-generated count, finish, decode ms and the drafts accepted / offered tail (generate.cpp:14841's bdone_stats) -
-plus the bind line that says whether the 2-bit copy actually took ("the draft's guesses from a 2-bit copy") or
-was refused ("SAGUARO_MTP_HEAD2=1 refused: ...").  An on-arm that was refused is a tool FAIL (it would measure
-off against off), not a result.  The config's own args are kept as they are (the arms differ in the switch and
-nothing else), --batch-mtp included: both arms then run the same draft path and the BDONE tails compare like
-with like.
+Korean, Arabic or Japanese) - and reads the engine's own facts out of its log.  The engine log is the engine's
+stderr: serve spawns the engine with stdout=PIPE and stderr -> the config's log (serve/qfn_engine.py:985-986),
+the stdout protocol lines (BT / BDONE / DONE) the pump consumes in-process and never mirrors to the log - only
+ERR lines are mirrored (:1174-1177) - so the per-request facts are the summary line the engine prints to its
+stderr per request (generate.cpp:26495: "saguaro serve: prompt P tokens = C reused + N read in R ms (PP tok/s),
+G generated in D ms (TG tok/s), drafts accepted X of Y, K checkpoints"), which carries the generated count, the
+decode ms and the drafts accepted / offered; the finish comes from the API reply.  Alongside it the bind line -
+stderr too (mtp.cpp:963 / :921-966) - says whether the 2-bit copy actually took ("the draft's guesses from a
+2-bit copy") or was refused ("SAGUARO_MTP_HEAD2=1 refused: ...").  The summary line follows the reply's DONE
+line, so the tool waits for the last request's line before parsing (the wait tools/qwen4/served_smoke.py's
+drafting check does for its "drafts accepted" line).  An on-arm that was refused is a tool FAIL (it would
+measure off against off), not a result.  The config's own args are kept as they are (the arms differ in the
+switch and nothing else), --batch-mtp included: both arms then run the same draft path and the summary lines
+compare like with like.
 
 Exit: 0 the measurement ran (answers may differ - that is the measurement); 1 a run failed or the on-arm did not
 activate the switch; 2 a bad shape / config.
@@ -33,6 +39,7 @@ from __future__ import annotations
 import json
 import re
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools" / "card_tests"))
@@ -49,23 +56,37 @@ PROMPTS = [
              "strings. Code only, no explanation."),
 ]
 
-INFO_RE = re.compile(r"\bmtp=(\d+)\b")
-# the engine's per-request line under serve (the batch protocol, serve/qfn_engine.py): BDONE <slot> <generated>
-# <finish> <decode_ms> <hits> <lookups> <drafts accepted> <drafts offered> - the tail is bdone_stats
-# (engines/qfn/src/program/generate.cpp:14841), the slot's own figures
-BDONE_RE = re.compile(r"^BDONE\s+(\d+)\s+(\d+)\s+(\S+)\s+([\d.]+)\s+(\d+)\s+(\d+)\s+(\d+)\s+(\d+)")
+# The engine's per-request summary on its stderr - one per request, in arrival order (generate.cpp:26495):
+# "saguaro serve: prompt P tokens = C reused + N read in R ms (PP tok/s), G generated in D ms (TG tok/s),
+# drafts accepted X of Y, K checkpoints".  The engine's stderr IS the engine log (serve spawns it with
+# stderr -> the config's log, serve/qfn_engine.py:985-986); the stdout protocol lines (BT / BDONE / DONE) never
+# land there - the pump consumes them in-process and mirrors only ERR lines (:1174-1177).  The shape follows
+# serve/qfn_engine.py's own ENGINE_REQUEST (:415, the echo_requests reader's); the log may stamp every line
+# with a time (serve/logctx.py's StampedLog, on by default), so the line does not start here - search, never
+# match from the line start.  The moved tail (a turn a batch slot takes after its first token) and a
+# cancelled read ("N of M") are tolerated shapes; the sequential asks here produce neither.
+SERVE_RE = re.compile(
+    r"saguaro serve: prompt (\d+) tokens = (\d+) reused \+ \d+(?: of \d+)? read in [\d.]+ ms "
+    r"\([\d.]+ tok/s\), (\d+) generated in ([\d.]+) ms \([\d.]+ tok/s\)"
+    r"(?: \(the first token only: batch slot \d+ writes the rest\))?, "
+    r"drafts accepted (\d+) of (\d+)")
 HEAD2_ON_RE = re.compile(r"the draft's guesses from a 2-bit copy of the output matrix")
 HEAD2_OFF_RE = re.compile(r"SAGUARO_MTP_HEAD2=1 refused: ([^\n]*)")
 
+# how long to wait for the last request's summary line: the engine prints it right after the reply's DONE
+# line, so it lands in the log milliseconds behind the reply - but the card may be busy, and a missing line
+# is a real failure, said after the wait, not before (served_smoke.py waits 10 s for its line; this waits
+# longer because the A/B cannot grade on a partial log).
+FACTS_WAIT_S = 60.0
 
-def bdone_facts(engine_log: str) -> list:
-    """One dict per BDONE line, in order: the run's per-request drafts and decode time."""
+
+def serve_facts(engine_log: str) -> list:
+    """One dict per per-request summary line, in arrival order: the run's per-request generated count, decode
+    time and the drafts the head was offered / got accepted."""
     out = []
-    for line in engine_log.splitlines():
-        m = BDONE_RE.match(line)
-        if m:
-            out.append({"generated": int(m.group(2)), "decode_ms": float(m.group(4)),
-                        "accepted": int(m.group(7)), "offered": int(m.group(8))})
+    for m in SERVE_RE.finditer(engine_log):
+        out.append({"generated": int(m.group(3)), "decode_ms": float(m.group(4)),
+                    "accepted": int(m.group(5)), "offered": int(m.group(6))})
     return out
 
 
@@ -87,7 +108,7 @@ def tok_s(fact: dict) -> float | None:
 
 def run_variant(tag: str, cfg: dict, out: Path, port: int, exe: str | None, max_tokens: int, head2: str) -> dict:
     """One run of the A/B: a test copy of `cfg` on `port` with SAGUARO_MTP_HEAD2=<head2> in its engine env, asked
-    PROMPTS greedily.  Returns the per-prompt answers, the per-prompt DONE facts and the bind's head2 state."""
+    PROMPTS greedily.  Returns the per-prompt answers, the per-prompt summary-line facts and the bind's head2 state."""
     run_out = out / tag
     run_out.mkdir(parents=True, exist_ok=True)
     tc = cardrun.test_config(cfg, run_out, port, exe=exe)
@@ -106,7 +127,7 @@ def run_variant(tag: str, cfg: dict, out: Path, port: int, exe: str | None, max_
         srv.start()
         srv.wait_ready()
         model = cardrun.model_id(port)
-        answers, facts = [], []
+        answers = []
         for name, text in PROMPTS:
             pc, _ = cardrun.tokenize_count(port, [{"role": "user", "content": text}])
             why = cardrun.context_guard(mc, pc, max_tokens)
@@ -116,12 +137,21 @@ def run_variant(tag: str, cfg: dict, out: Path, port: int, exe: str | None, max_
                                        "messages": [{"role": "user", "content": text}]})
             got, finish, _ = cardrun.answer_of(reply)
             answers.append({"name": name, "text": got, "finish": finish})
-        log = srv.read_engine_log()
-        facts = bdone_facts(log)
+        # the last reply has gone out; its summary line follows it into the log a moment later - wait for it
+        # (and for any earlier one a busy card may still be writing out), as served_smoke.py waits for its line
+        log, facts = "", []
+        deadline = time.monotonic() + FACTS_WAIT_S
+        while True:
+            log = srv.read_engine_log()
+            facts = serve_facts(log)
+            if len(facts) >= len(PROMPTS) or time.monotonic() >= deadline:
+                break
+            time.sleep(0.5)
         if len(facts) != len(PROMPTS):
-            raise RuntimeError(f"{tag}: the engine logged {len(facts)} BDONE lines for {len(PROMPTS)} requests")
-        return {"answers": answers, "facts": facts, "head2": head2_state(log),
-                "mtp": (INFO_RE.search(log).group(1) if INFO_RE.search(log) else None)}
+            raise RuntimeError(f"{tag}: the engine logged {len(facts)} request summary lines for {len(PROMPTS)} "
+                               f"requests (the engine's stderr line, generate.cpp:26495 - see "
+                               f"{run_out / 'engine.log'})")
+        return {"answers": answers, "facts": facts, "head2": head2_state(log)}
     finally:
         srv.stop()
 
@@ -164,8 +194,7 @@ def main(argv: list) -> int:
                 runs[arm] = run_variant(f"pair{pair}-{arm}", cfg, out, a.port, exe, a.max_tokens,
                                         "1" if arm == "on" else "0")
                 st = runs[arm]["head2"]
-                print(f"pair {pair} {arm}: head2 {st}" + (f", INFO mtp={runs[arm]['mtp']}"
-                      if runs[arm]["mtp"] else ""), flush=True)
+                print(f"pair {pair} {arm}: head2 {st}", flush=True)
                 if arm == "on" and st != "on":
                     print(f"FAIL: the on-arm did not activate the switch (head2 {st}) - it would measure off "
                           f"against off; fix the config or the card and re-run", file=sys.stderr)
