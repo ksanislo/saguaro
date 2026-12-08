@@ -100,6 +100,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/native_head.hpp"
 #include "strata/core/verify.hpp"
 #include "strata/core/mtp.hpp"
+#include "strata/core/mtp_reserve.hpp"
 #if defined(SAGUARO_HAVE_DFLASH2)
 #include "strata/core/dflash2.hpp"
 #include "strata/core/dmtp.hpp"
@@ -300,7 +301,22 @@ double elastic_idle_fast_seconds() {
     const char* v = std::getenv("SAGUARO_ELASTIC_IDLE_FAST_S");
     if (v == nullptr) return 2.0;
     const double s = std::atof(v);
-    return s > 0.0 ? s : 0.0;
+    return s > 0.0 ? s : 2.0;
+}
+
+// port-strata-mtp-vram (Strata a97fe55c7, mtp_reserve.hpp): SAGUARO_MTP_VRAM_RESERVE=1 - the VRAM reserve of a start
+// with the MTP drafter is computed from the chunk, the context and the slots, and a card that cannot hold it beside
+// the trunk walks the ladder (fewer slots, then a smaller chunk, then no drafter) instead of failing the start.
+// Off by default: the plan changes what a start keeps (the reserve shrinks the expert cache, the chunk and the slots
+// change the prompt path, the drafter itself may go), so the run is not bit-identical to the default start.
+// --repeatable forces it off: the start stays as given.
+bool mtp_reserve_plan_env() {
+    static const bool on = [] {
+        if (strata::program::repeatable()) return false;   // bl33 --repeatable: the start's reserve/chunk/slots stay as given
+        const char* v = std::getenv("SAGUARO_MTP_VRAM_RESERVE");
+        return v != nullptr && v[0] != '\0' && v[0] != '0';
+    }();
+    return on;
 }
 
 // SAGUARO_PIPE_BYIELD_NODRAIN=1 (read once; off by default): with the pipelined groups, a BYIELD that reaches the main
@@ -780,6 +796,9 @@ struct Options {
     int vram_reserve_later_mib = -1;
     /// Plan v0.3 P5: batched prompt processing in chunks of this many tokens (0 = the token path).
     int64_t prefill_chunk = 0;
+    /// --prefill named a chunk (a number, not auto): the MTP start's plan (SAGUARO_MTP_VRAM_RESERVE) never lowers
+    /// an explicit chunk, as it lowers one the engine chose (upstream's chunk_set, a97fe55c7)
+    bool prefill_chunk_given = false;
     /// `--prefill auto`: the largest chunk (up to 8192) whose buffers the expert cache can lend.  A chunk of
     /// stream_all_min tokens or more (1024 by default) streams every expert the GPU does not hold once, routed or not
     /// (a smaller one only the experts it routes to), so a bigger chunk streams fewer bytes per token (the "ubatch"
@@ -3330,6 +3349,7 @@ int main(int argc, char** argv) {
                                      : (o.prefill_auto && env_max != nullptr ? std::atoll(env_max) : 8192);
             o.prefill_auto_max = want_max >= 32768 ? 32768 : want_max >= 16384 ? 16384 : 8192;
             o.prefill_chunk = o.prefill_auto ? o.prefill_auto_max : std::atoll(v.c_str());
+            o.prefill_chunk_given = !o.prefill_auto;
             {   // #1630: Windows HIP, RX 7900 XTX: a first long prompt at 8192-token chunks charged ~70 GB of commit and
                 // killed the engine; 7500 and below were flat.  A bare auto stops at 6144; a chunk the user names stays.
 #if defined(SAGUARO_USE_HIP) && defined(_WIN32)
@@ -4711,6 +4731,46 @@ int main(int argc, char** argv) {
                              "projections are used\n");
     const bool hc_q8 = hc_req8_env && !multi_gpu;
     if (hc_q8) strata::core::WeightTable::hc_q8_names(g.n_layers, skip);
+    // ---- port-strata-mtp-vram (Strata a97fe55c7's engine/src/q4lite/q4_mtp_reserve.hpp, ported as
+    // include/strata/core/mtp_reserve.hpp): the VRAM reserve a start with the MTP drafter needs is computed from the
+    // chunk, the context and the slots - the drafter's scratch + KV, its weights and experts, the verify-window
+    // graphs and the workspace, 300 MiB per slot beyond the first, a margin - and when the card cannot hold that
+    // beside the trunk the ladder walks down: fewer slots, then a smaller chunk (never an explicit --prefill), then
+    // no drafter; one log line per step, never a failed start.  SAGUARO_MTP_VRAM_RESERVE=1: on (--repeatable forces
+    // it off); default OFF, because the plan changes what a start keeps - the reserve shrinks the expert cache, the
+    // chunk and the slots change the prompt path, the drafter itself may go - so the run is not bit-identical to
+    // the default start.  Applied here, before the weight arena is the first allocation, as upstream applies it
+    // before anything is allocated; three order differences from upstream, disclosed: our slots are --batch (the
+    // gate below may still turn them off or lower them further), our pack is a directory whose size is the sum of
+    // its files (upstream: one model file), and our tiers (Balanced/Ultra) do not exist here, so the tier rule
+    // (slots_small_chunk) stays off.
+    if (!o.mtp.empty() && o.spec >= 2 && mtp_reserve_plan_env()) {
+        const uint64_t free_b = strata::core::device_free_bytes();
+        std::error_code fec;
+        uint64_t file_b = 0;
+        {   // the pack's size the way upstream reads the model file's: a file's own, a directory's the sum of its files
+            const std::filesystem::path p(o.pack);
+            std::error_code e;
+            if (std::filesystem::is_regular_file(p, e)) {
+                file_b = std::filesystem::file_size(p, fec);
+            } else if (std::filesystem::is_directory(p, e)) {
+                for (std::filesystem::recursive_directory_iterator it(p, std::filesystem::directory_options::skip_permission_denied, fec), end;
+                     !fec && it != end; it.increment(fec))
+                    if (it->is_regular_file(fec)) file_b += it->file_size(fec);
+            }
+            if (fec) file_b = 0;
+        }
+        const int chunk0 = o.prefill_chunk > 0 ? (int) std::min<int64_t>(o.prefill_chunk, 1073741824) : 256;
+        const int slots0 = std::max(1, o.batch);
+        const strata::core::MtpPlan plan_m = strata::core::mtp_plan(
+            free_b >> 20, file_b >> 20, chunk0, o.prefill_chunk_given && o.prefill_chunk > 0, o.max_context, slots0,
+            (uint64_t) std::max(0, o.vram_reserve_mib), false);
+        for (const std::string& n : plan_m.notes) std::fprintf(stderr, "saguaro generate: note: %s\n", n.c_str());
+        if (o.prefill_chunk > 0 && (uint64_t) plan_m.chunk < (uint64_t) o.prefill_chunk) o.prefill_chunk = plan_m.chunk;
+        if (o.batch > plan_m.slots) o.batch = plan_m.slots;
+        if (plan_m.drop_mtp) o.mtp.clear();
+        else o.vram_reserve_mib = (int) std::min<uint64_t>(plan_m.reserve_mib, 2147483647u);
+    }
     uint64_t pool_bytes = 0;
     if (!strata::core::WeightTable::pool_bytes(o.pack, pool_bytes, err, skip.empty() ? nullptr : &skip)) {
         std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
