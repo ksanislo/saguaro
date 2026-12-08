@@ -1,6 +1,7 @@
 // --session-dir: a folder of session files, one per conversation (session_dir.hpp).
 #include "strata/core/session_dir.hpp"
 #include "strata/core/progress.hpp"
+#include "strata/platform/io_prio.hpp"
 #include "strata/platform/thread_name.hpp"
 
 #include <algorithm>
@@ -22,6 +23,22 @@ namespace fs = std::filesystem;
 
 namespace strata::core {
 namespace {
+
+// PLAN-ple-disk-stalls item 2: the folder's threads - the writer, the preloader and the reader pool - move
+// conversation files over the drive decode's PLE row reads live on, so they run at idle I/O priority: their
+// requests go only when the drive has nothing else pending, and a 2-3 GB session save or a 5 GB conversation
+// pre-read cannot hold a decoding slot's row reads in D (__iomap_dio_rw) behind it (the 12-07 captures'
+// finding E).  SAGUARO_SESSION_IO_PRIO: "idle" (the default), "be" (the lowest best-effort) or "normal" (the
+// old behaviour - the card script's A/B arm).  The PLE reader's own threads keep their normal priority: the
+// session I/O gives way, decode does not.
+strata::platform::IoPrio session_io_prio() {
+    const char* v = std::getenv("SAGUARO_SESSION_IO_PRIO");
+    if (v != nullptr) {
+        if (std::strcmp(v, "normal") == 0) return strata::platform::IoPrio::Normal;
+        if (std::strcmp(v, "be") == 0) return strata::platform::IoPrio::BeLow;
+    }
+    return strata::platform::IoPrio::Idle;
+}
 
 bool same_head(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
     return a.ids == b.ids && a.imgs == b.imgs;
@@ -218,7 +235,13 @@ void SessionDir::open() {
         say(std::to_string((u.total - total) >> 20) + " MiB of other files in the folder count toward its cap");
     state_locked();   // first: the server's "opened" line names the count from it
     note_locked("opened", 0, total, 0, "start");
-    writer_ = std::thread([this] { writer_loop(); });
+    // (PLAN-ple-disk-stalls item 2: the folder's own threads give way to decode's I/O - one line says so, the
+    //  "normal" arm of the card script's A/B is silent)
+    if (session_io_prio() != strata::platform::IoPrio::Normal)
+        say(std::string("the folder's writer, preloader and reader pool run at ") +
+            (session_io_prio() == strata::platform::IoPrio::Idle ? "idle" : "lowest best-effort") +
+            " I/O priority: decode's PLE reads go first (SAGUARO_SESSION_IO_PRIO=normal keeps the old behaviour)");
+    writer_ = std::thread([this] { strata::platform::set_thread_io_prio(session_io_prio()); writer_loop(); });
     // F10: the reader pool (fetch_threads > 0): threads waiting on submit_fetch's queue, reading returning
     // conversations' files while the serve loop is elsewhere.  Started here, next to the writer.
     for (size_t i = 0; i < o_.fetch_threads; ++i) {
@@ -226,6 +249,7 @@ void SessionDir::open() {
 #if !defined(_WIN32)
             strata::platform::name_this_thread("saguaro-sessrd", (int) i);
 #endif
+            strata::platform::set_thread_io_prio(session_io_prio());
             fetch_loop();
         });
     }
@@ -233,7 +257,7 @@ void SessionDir::open() {
 
 void SessionDir::start_preload() {
     if (o_.preload_bytes == 0 || o_.preload_files == 0) return;
-    preloader_ = std::thread([this] { preload_loop(); });
+    preloader_ = std::thread([this] { strata::platform::set_thread_io_prio(session_io_prio()); preload_loop(); });
 }
 
 void SessionDir::write(std::shared_ptr<const SavedConversation> image) {
