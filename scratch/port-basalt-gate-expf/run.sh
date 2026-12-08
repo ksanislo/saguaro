@@ -258,9 +258,11 @@ PY
   if [ "$MODE" = ab ] || [ "$MODE" = dry ] || [ "$MODE" = kl ]; then
     [ -x "$BIN_OFF" ] || { { [ "$MODE" = dry ] || [ "$MODE" = kl ]; } && warn "no engine at $BIN_OFF" || die "no engine at $BIN_OFF"; }
     [ -x "$BIN_ON" ]  || { { [ "$MODE" = dry ] || [ "$MODE" = kl ]; } && warn "no engine at $BIN_ON"  || die "no engine at $BIN_ON"; }
-    [ -f "$MODEL" ]      || { [ "$MODE" = dry ] && warn "no model at $MODEL"      || die "no model at $MODEL"; }
+    # MODEL and PROMPT_TOK are ab-only knobs: kl builds its own prompt set (tools/qfn/kl.py) and takes no model,
+    # so kl is exempt here exactly as the BIN checks above exempt it (INSTALL stays - kl.py runs the engine from it).
+    [ -f "$MODEL" ]      || { { [ "$MODE" = dry ] || [ "$MODE" = kl ]; } && warn "no model at $MODEL"      || die "no model at $MODEL"; }
     [ -d "$INSTALL" ]    || { [ "$MODE" = dry ] && warn "INSTALL $INSTALL does not exist here" || die "INSTALL $INSTALL does not exist (the engine's cwd and the config's relative paths)"; }
-    [ -f "$PROMPT_TOK" ] || { [ "$MODE" = dry ] && warn "PROMPT_TOK $PROMPT_TOK does not exist here" || die "PROMPT_TOK $PROMPT_TOK does not exist (a pretokenized prompt file: commas or whitespace)"; }
+    [ -f "$PROMPT_TOK" ] || { { [ "$MODE" = dry ] || [ "$MODE" = kl ]; } && warn "PROMPT_TOK $PROMPT_TOK does not exist here" || die "PROMPT_TOK $PROMPT_TOK does not exist (a pretokenized prompt file: commas or whitespace)"; }
   fi
 fi
 
