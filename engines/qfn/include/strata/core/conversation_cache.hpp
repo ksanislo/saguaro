@@ -238,6 +238,11 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+    // ckpt-usage (Ken 12-07): when this image was written, for the restore log's age figure - a session file's
+    // read stamps it from the file's mtime (SessionDir::read_file); a RAM park's age comes from the cache's own
+    // stamp (Match::parked_at).  0: unknown.  Wall-clock (system) seconds; the disk age is measured against
+    // system_clock::now().  A run-time figure only, like `pinned`: never in the session file.
+    double saved_at = 0;
     // P125j: parked while its prompt read was PAUSED between two layers of a chunk: that chunk's first
     // token (absolute), the first layer it did not read, its token count and ids, and its residual rows
     // (pause_tokens rows of hc*n_embd FP32: the hidden states after the last layer it read), which
@@ -309,6 +314,7 @@ public:
         int64_t tokens = 0;
         bool live = false;
         uint64_t serial = 0;   // the entry's identity; its index shifts when entries before it go
+        double parked_at = 0;  // ckpt-usage: the entry's stamp (the caller's park clock), for the restore log's age
     };
 
     ConversationCache(size_t budget, size_t slots, int64_t min_tokens = 0)
@@ -460,7 +466,7 @@ public:
                     return;
                 }
                 const int64_t n = conversation_prefix(c, prompt, images);
-                if (n > best.tokens) best = {i, n, live, serials_[i]};
+                if (n > best.tokens) best = {i, n, live, serials_[i], stamps_[i]};   // (the stamp: the restore log's age)
             };
             consider(e.live, true);
             for (const auto& c : e.checkpoints) consider(c, false);

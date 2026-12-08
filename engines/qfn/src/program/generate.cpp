@@ -11715,6 +11715,64 @@ vs.d_skip_usage = gs.d_skip_usage;
         // (the client re-rendered the last reply) - parking keeps that old tail in RAM cheaply, a synchronous disk
         // write of the whole conversation for it is not worth it; a real switch resumes far earlier (or not at all)
         bool spill_skip_rewind = false;
+        // ckpt-usage (Ken 12-07): WHEN and WHY the conversation checkpoints are used, from real use - cheap
+        // always-on counters, ONE line per checkpoint use (ckpt_use below) and one summary line per hour (park_tick's
+        // ckpt_summary).  NO behaviour change: the counters ride the serve thread's existing decisions, and the lines
+        // say what those decisions already did.  Serve-thread only (the request path, park_tick and the turn captures
+        // all run on it): plain counters, no atomics, no locks.  Use kinds: ram/disk - a parked conversation or a
+        // session file taken over, whole at its saved end (sub=live, the "(live)" case) or at one of its checkpoints
+        // (sub=first its shallowest - a new conversation sharing its start, the shared-first-prompt case; sub=deep a
+        // deeper one - a fork or a re-rendered tail); slot - a batch slot's state or its checkpoint (SAGUARO_SLOT_GRID
+        // / SAGUARO_SLOT_CKPT_MOVE); borrow - a checkpoint borrowed from a parked conversation that stays parked
+        // (two requests sharing its prefix); pin - the request key pin=N's shared-prefix checkpoint; chain - the
+        // session's own retained checkpoint (SAGUARO_CKPT_SPREAD / SLOT_GRID's) resumed in place; live - the running
+        // session continued (counted only: the ctx_source=gpu line already says it per request).  Each use says the
+        // gap from the conversation's end, the checkpoint's age and its source (RAM/VRAM/disk).  Written: park (a RAM
+        // cache park) and save (a session-file turn save or spill) - the checkpoints that land beyond the session;
+        // the spread checkpoints taken inside a read ride their park/save's bytes when they land.
+        struct CkptUsage {
+            uint64_t use_live = 0;                          // the running session continued (counted, not lined)
+            uint64_t use_ram = 0, use_disk = 0, use_slot = 0, use_borrow = 0, use_pin = 0, use_chain = 0;
+            uint64_t use_ram_live = 0, use_ram_first = 0, use_ram_deep = 0;
+            uint64_t use_disk_live = 0, use_disk_first = 0, use_disk_deep = 0;
+            uint64_t rewind = 0;                            // requests that rewound their own reply (own_rewind)
+            uint64_t w_park = 0, w_park_bytes = 0;          // RAM cache parks: count, bytes
+            uint64_t w_save = 0, w_save_bytes = 0;          // session-file writes (turn save / spill): count, bytes
+            Clock::time_point hour_at{};                    // the summary's hour start (park_tick)
+        } ckpt_usage;
+        Clock::time_point live_since{};                     // when `live` was last written (the chain/pin ages; epoch: unknown)
+        enum { CK_RAM, CK_DISK, CK_SLOT, CK_BORROW, CK_PIN, CK_CHAIN };
+        // one line per checkpoint use (stderr, like the conversation cache's own lines): the kind, the sub, the
+        // resume position, the source conversation's end, the gap, the checkpoint's age, the source, the entry's
+        // serial (the RAM parks) and whether this request rewound its own reply.  The counters ride the line.
+        auto ckpt_use = [&](int kind, const char* sub, int64_t tokens, int64_t end, double age_s, const char* src,
+                            uint64_t serial, bool rewind) {
+            std::fprintf(stderr, "saguaro serve: ckpt_use kind=%s sub=%s tokens=%lld end=%lld gap=%lld age_s=%.1f "
+                                 "src=%s serial=%llu rewind=%d\n",
+                         kind == CK_RAM ? "ram" : kind == CK_DISK ? "disk" : kind == CK_SLOT ? "slot"
+                                                                  : kind == CK_BORROW ? "borrow"
+                                                                  : kind == CK_PIN ? "pin" : "chain",
+                         sub, (long long) tokens, (long long) end, (long long) (end - tokens), age_s, src,
+                         (unsigned long long) serial, (int) rewind);
+            switch (kind) {
+                case CK_RAM:
+                    ckpt_usage.use_ram++;
+                    if (!std::strcmp(sub, "live")) ckpt_usage.use_ram_live++;
+                    else if (!std::strcmp(sub, "first")) ckpt_usage.use_ram_first++;
+                    else ckpt_usage.use_ram_deep++;
+                    break;
+                case CK_DISK:
+                    ckpt_usage.use_disk++;
+                    if (!std::strcmp(sub, "live")) ckpt_usage.use_disk_live++;
+                    else if (!std::strcmp(sub, "first")) ckpt_usage.use_disk_first++;
+                    else ckpt_usage.use_disk_deep++;
+                    break;
+                case CK_SLOT: ckpt_usage.use_slot++; break;
+                case CK_BORROW: ckpt_usage.use_borrow++; break;
+                case CK_PIN: ckpt_usage.use_pin++; break;
+                default: ckpt_usage.use_chain++; break;
+            }
+        };
         // what a park or a spill images: the main sessions' conversation (slot -1), or a --batch slot's (its sessions
         // on every stage, bslot_ss; --session-dir saves it before the slot is overwritten)
         struct ParkFrom {
@@ -11832,7 +11890,12 @@ vs.d_skip_usage = gs.d_skip_usage;
                     stage_sources.push_back(std::move(ps));
                 }
                 size_t bytes = 0;
-                sdir->write_now(meta, sources, stage_sources, bytes, e, &f.checks);   // logs its own result
+                // ckpt-usage: a spill is a whole-conversation session-file write (the low-RAM path); its bytes are
+                // what landed on disk
+                if (sdir->write_now(meta, sources, stage_sources, bytes, e, &f.checks)) {
+                    ckpt_usage.w_save++;
+                    ckpt_usage.w_save_bytes += bytes;
+                }   // (write_now logs its own result)
             } catch (const std::bad_alloc&) {
                 std::fprintf(stderr, "saguaro serve: session dir: spill skipped (allocation failed)\n");
             }
@@ -11970,6 +12033,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     h.adopt_imgs = !f.imgs.empty();
                     h.adopt_live = true;
                 }
+                // ckpt-usage: a turn save handed to the folder's writer - the captured image's bytes (the writer's own
+                // turn_saved line carries what the file actually took, the delta or the whole)
+                ckpt_usage.w_save++;
+                ckpt_usage.w_save_bytes += job.turn->bytes();
                 sdir->write_turn(std::move(job));
                 return true;
             } catch (const std::bad_alloc&) {
@@ -12257,6 +12324,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 }
                 const size_t snapshot_bytes = image.bytes();
                 const bool stored = conversations.put(std::move(image), held, park_clock());
+                if (stored) {   // ckpt-usage: a conversation landing in the RAM cache (its bytes are the snapshot's)
+                    ckpt_usage.w_park++;
+                    ckpt_usage.w_park_bytes += snapshot_bytes;
+                }
                 if (stored && sdir && !parked_paused) sdir->write(conversations.newest());   // written behind, after its delay
                 if (stored) (f.slot < 0 ? turn_main : turn_slot[(size_t) f.slot]).reset();   // (its file moves on without the track)
                 const double park_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
@@ -12323,6 +12394,7 @@ vs.d_skip_usage = gs.d_skip_usage;
             live.resize(n);   // (c's tokens: checked above)
             live_imgs = c->imgs;
             live_ok = true;
+            live_since = Clock::now();   // ckpt-usage: the checkpoint's tokens are the live conversation now
         };
         auto park_current = [&](size_t held) -> bool {
             try {
@@ -20856,6 +20928,29 @@ vs.d_skip_usage = gs.d_skip_usage;
             const auto now = Clock::now();
             if (now - park_last < std::chrono::milliseconds(1000)) return;
             park_last = now;
+            // ckpt-usage (Ken 12-07): the hourly summary - what the checkpoints were WRITTEN as (RAM parks, session-file
+            // saves, and their bytes) and what they were USED as (the ckpt_use kinds), then the counters start over.
+            // Runs with or without the conversation cache (the turn saves and spills do not need it).
+            if (ckpt_usage.hour_at.time_since_epoch().count() == 0) {
+                ckpt_usage.hour_at = now;
+            } else if (now - ckpt_usage.hour_at >= std::chrono::hours(1)) {
+                std::fprintf(stderr,
+                             "saguaro serve: ckpt_summary hour: used live=%llu ram=%llu(live=%llu first=%llu deep=%llu) "
+                             "disk=%llu(live=%llu first=%llu deep=%llu) slot=%llu borrow=%llu pin=%llu chain=%llu "
+                             "rewind=%llu; written park=%llu/%llu B save=%llu/%llu B\n",
+                             (unsigned long long) ckpt_usage.use_live, (unsigned long long) ckpt_usage.use_ram,
+                             (unsigned long long) ckpt_usage.use_ram_live, (unsigned long long) ckpt_usage.use_ram_first,
+                             (unsigned long long) ckpt_usage.use_ram_deep, (unsigned long long) ckpt_usage.use_disk,
+                             (unsigned long long) ckpt_usage.use_disk_live, (unsigned long long) ckpt_usage.use_disk_first,
+                             (unsigned long long) ckpt_usage.use_disk_deep, (unsigned long long) ckpt_usage.use_slot,
+                             (unsigned long long) ckpt_usage.use_borrow, (unsigned long long) ckpt_usage.use_pin,
+                             (unsigned long long) ckpt_usage.use_chain, (unsigned long long) ckpt_usage.rewind,
+                             (unsigned long long) ckpt_usage.w_park, (unsigned long long) ckpt_usage.w_park_bytes,
+                             (unsigned long long) ckpt_usage.w_save, (unsigned long long) ckpt_usage.w_save_bytes);
+                const Clock::time_point at = now;
+                ckpt_usage = CkptUsage{};
+                ckpt_usage.hour_at = at;
+            }
             ram_pressure_tick();   // PLAN-bl31: the stage machine runs with or without the conversation cache
             if (!conversations.enabled()) return;
             namespace pk = strata::core::park;
@@ -21934,6 +22029,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (const ConvCheckpoint& c : checks) check_clock = std::max(check_clock, c.used);
                     cvec_cached = image.cvec;
                     live_ok = true;
+                    live_since = Clock::now();   // ckpt-usage: the restored session is the live conversation now
                     if (nan_flush) {   // #879: the file replaced the poisoned session; the parked ones go (no slots here)
                         nan_flush = false;
                         const size_t n_parked = conversations.clear();
@@ -22326,6 +22422,12 @@ vs.d_skip_usage = gs.d_skip_usage;
             if (kv_check_hook) kv_check_hook(-1, "request start");
             int64_t resume = 0;
             bool from_live = false;
+            // ckpt-usage (Ken 12-07): this request's ONE checkpoint-use line - counted at the site that settles its
+            // source (the incoming restore, a borrow, a slot's state, or the chain below), so a request that restores
+            // and then mounts a checkpoint is not counted twice.  ckpt_use_serial: the RAM entry's identity, for the
+            // line's serial= field.
+            bool ckpt_use_counted = false;
+            uint64_t ckpt_use_serial = 0;
             park_busy = true;   // (this request picks and restores parked entries by index until its session is set up)
             // SAGUARO_YARN_ELASTIC: a request that stays plain resumes a YaRN state only where it goes on with that
             // conversation (its live state, its deepest checkpoint), not from a shared start inside it
@@ -22531,6 +22633,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 incoming_src = "ram";
                 incoming_tokens = parked.tokens;
                 incoming_live = parked.live;
+                ckpt_use_serial = parked.serial;   // ckpt-usage: the RAM entry's identity for the line's serial= field
             }
             // (an image taken back from the session dir's writer and not used here has no file: into the cache with it)
             if (fetched && fetched_ram && !conversations.put(std::move(*fetched), 0, park_clock()))
@@ -22666,6 +22769,16 @@ vs.d_skip_usage = gs.d_skip_usage;
             static const bool slot_solo = [] { const char* v = std::getenv("SAGUARO_SLOT_SOLO"); return v == nullptr || std::atoi(v) != 0; }();
             const int64_t prev_prompt_n = std::exchange(live_prompt_n, -1);
             const int64_t turn_tokens_before = turn_main.tokens;
+            // ckpt-usage (Ken 12-07): this request resumes inside its own conversation at or past the last prompt's
+            // end less the slack - it rewrote its own reply (the client re-rendered the last answer).  The park
+            // decision below runs the same rule (SAGUARO_REWIND_PARK); the counter and each ckpt_use line say when
+            // it happens.  The decision's own guards, minus its park-specific ones (the rewind_park switch, the
+            // session-dir condition).
+            const bool own_rewind_hit = live_ok && !live.empty() && !borrow && !pin_sibling && !from_live &&
+                                        !incoming && slot_source < 0 &&
+                                        strata::program::conv_cache::own_rewind(resume, (int64_t) live.size(),
+                                                                                prev_prompt_n, 1024);
+            if (own_rewind_hit) ckpt_usage.rewind++;
             // (turn saves: the same conversation going on in place from `resume`, or another one taking the session)
             if (!incoming && !borrow && slot_source < 0 && resume > 0 && live_ok) turn_main.begin(resume);
             else {
@@ -22725,6 +22838,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                             incoming_src = "ram";
                             incoming_tokens = parked.tokens;
                             incoming_live = parked.live;
+                            ckpt_use_serial = parked.serial;   // ckpt-usage: taken whole from the RAM cache
                         }
                         if (!park_current(incoming ? incoming->bytes() : 0)) {
                             std::printf("ERR %s\n", err.c_str());
@@ -22803,6 +22917,14 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  "%.1f ms\n", slot_source, (long long) slot_tokens,
                                  slot_ck == nullptr ? "all it holds" : gave_msg ? "its message checkpoint" : "its turn checkpoint",
                                  std::chrono::duration<double, std::milli>(Clock::now() - t0).count());
+                    // ckpt-usage (Ken 12-07): a batch slot's state gave this conversation back - its whole
+                    // conversation or its turn/message checkpoint (SAGUARO_SLOT_CKPT_MOVE moves the checkpoint into
+                    // the chain).  The age is the slot's t0 (when it took the conversation over).
+                    ckpt_use(CK_SLOT, "-", resume, (int64_t) bs[(size_t) slot_source].ids.size(),
+                             std::chrono::duration<double>(Clock::now() - bs[(size_t) slot_source].t0).count(),
+                             "vram", 0, own_rewind_hit);
+                    ckpt_use_counted = true;
+                    live_since = Clock::now();   // (the slot's conversation is this session's now)
                 }
             }
             if (incoming && (!solo_host_fit_r((int64_t) incoming->live.ids.size() + 256) ||   // SAGUARO_KV_HOST_ELASTIC
@@ -22870,6 +22992,20 @@ vs.d_skip_usage = gs.d_skip_usage;
                              "conversation, which stays parked, in %.1f ms; parked=%zu bytes=%zu borrowed=%zu\n",
                              (long long) resume, std::chrono::duration<double, std::milli>(Clock::now() - t0).count(),
                              conversations.size(), conversations.bytes(), conversations.borrowed());
+                // ckpt-usage (Ken 12-07): a fork - a checkpoint borrowed from a parked conversation that stays parked
+                // (two requests sharing its prefix: the donor goes on from its own deeper checkpoints).  sub=first the
+                // donor's shallowest checkpoint (a shared start), sub=deep a deeper one; the age is the donor's stamp.
+                {
+                    int64_t shallow = INT64_MAX;
+                    for (const ConvCheckpoint& c : donor->checkpoints)
+                        shallow = std::min<int64_t>(shallow, (int64_t) c.ids.size());
+                    ckpt_use(CK_BORROW, parked.tokens <= shallow ? "first" : "deep", parked.tokens,
+                             (int64_t) donor->live.ids.size(),
+                             parked.parked_at > 0 ? park_clock() - parked.parked_at : -1.0, "ram", parked.serial,
+                             own_rewind_hit);
+                    ckpt_use_counted = true;
+                }
+                live_since = Clock::now();   // (the borrowed prefix is this session's conversation now)
             }
             if (incoming) {
                 // PLAN-p125k: the incoming restore waits on its own bytes - the pre-copy sync for this
@@ -22920,8 +23056,35 @@ vs.d_skip_usage = gs.d_skip_usage;
                                  mtp.kv_state().kv_mode, "ram",
                                  (long long) (mtp.kv_state().n_slots * strata::kernels::qsa_real_shapes().page_size));
                 }
+                // ckpt-usage (Ken 12-07): the conversation taken over - whole at its saved end (sub=live, the
+                // "(live)" case) or at one of its checkpoints (sub=first its shallowest - a new conversation
+                // sharing its start; sub=deep a deeper one - a fork or a re-rendered tail).  The gap is what the
+                // re-render or the branch cost; the age: a RAM park's stamp, a file's mtime.
+                {
+                    const int64_t use_end = (int64_t) incoming->live.ids.size();
+                    const bool use_disk = incoming_src != nullptr && std::strcmp(incoming_src, "disk") == 0;
+                    const char* use_sub = "live";
+                    if (!incoming_live) {
+                        int64_t shallow = INT64_MAX;
+                        for (const ConvCheckpoint& c : incoming->checkpoints)
+                            shallow = std::min<int64_t>(shallow, (int64_t) c.ids.size());
+                        use_sub = incoming_tokens <= shallow ? "first" : "deep";
+                    }
+                    double use_age = -1.0;
+                    if (use_disk) {
+                        if (incoming->saved_at > 0)
+                            use_age = std::chrono::duration<double>(
+                                          std::chrono::system_clock::now().time_since_epoch()).count() -
+                                      incoming->saved_at;
+                    } else if (ckpt_use_serial != 0 && parked.parked_at > 0)
+                        use_age = park_clock() - parked.parked_at;
+                    ckpt_use(use_disk ? CK_DISK : CK_RAM, use_sub, incoming_tokens, use_end, use_age,
+                             use_disk ? "disk" : "ram", ckpt_use_serial, own_rewind_hit);
+                    ckpt_use_counted = true;
+                }
                 live = std::move(incoming->live.ids);
                 live_imgs = std::move(incoming->live.imgs);
+                live_since = Clock::now();   // ckpt-usage: the adopted conversation is the session's now
                 if (stages.empty()) {
                     checks = std::move(incoming->checkpoints);
                 } else {   // give each checkpoint back its stage parts (moved, not copied); none if they do not line up
@@ -23088,6 +23251,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::printf("ERR restoring a conversation checkpoint failed\n");
                     return 1;
                 }
+                if (lent && !ckpt_use_counted) {
+                    // ckpt-usage (Ken 12-07): SAGUARO_SLOT_CKPT_MOVE (opt-in) - a batch slot's turn checkpoint,
+                    // moved into the slot at its admission, restored into the session here.  The age is the slot's
+                    // t0; the end is the conversation the slot held.
+                    ckpt_use(CK_SLOT, "-", resume, (int64_t) bs[(size_t) lent_slot].ids.size(),
+                             std::chrono::duration<double>(Clock::now() - bs[(size_t) lent_slot].t0).count(),
+                             "vram", 0, own_rewind_hit);
+                    ckpt_use_counted = true;
+                }
                 if (lent && lent_slot == admit_slot) {
                     // the slot this request continues in drops its checkpoints at the admission: this one moves back
                     // into the chain (and on into the slot then: moved_in)
@@ -23102,6 +23274,22 @@ vs.d_skip_usage = gs.d_skip_usage;
                     std::fprintf(stderr, "saguaro trace: the checkpoint at %lld restored from slot %d's%s\n",
                                  (long long) resume, lent_slot >= 0 ? lent_slot : admit_slot,
                                  lent_slot >= 0 ? "" : " (moved back into the chain)");
+            }
+            // ckpt-usage (Ken 12-07): the request's checkpoint use, settled.  A pin sibling's shared prefix (two
+            // queries keep one prefix), the running session continued (counted only - the ctx_source=gpu line above
+            // already says it per request), or the session's own retained checkpoint resumed in place (the client
+            // re-rendered its tail: the gap is what the re-render cost).  A request that restored an incoming
+            // conversation, borrowed, or took a slot's state was counted at its site, so it is not counted twice.
+            if (!ckpt_use_counted && resume > 0) {
+                ckpt_use_counted = true;
+                const double use_age = live_since.time_since_epoch().count() > 0
+                                           ? std::chrono::duration<double>(Clock::now() - live_since).count() : -1.0;
+                if (pin_sibling)
+                    ckpt_use(CK_PIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
+                else if (from_live)
+                    ckpt_usage.use_live++;
+                else
+                    ckpt_use(CK_CHAIN, "-", resume, (int64_t) live.size(), use_age, "ram", 0, own_rewind_hit);
             }
             // --prefill-pipe: going on from a periodic checkpoint taken inside a planned segment (whatever restored it:
             // a checkpoint of this session, of a slot or of a parked conversation), the rest of that segment is read
@@ -25988,6 +26176,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live_ok = o.prompt_cache > 0 && (req_ckpt || req_cont);   // ckpt=0: nothing to continue or park (#830)
                 if (nf_hit) live_ok = false;   // #879 (the next request's start drops the rest)
                 live_prompt_n = live_ok ? n : -1;
+                if (live_ok) live_since = Clock::now();   // ckpt-usage: the conversation's state, written this turn
                 drop_read_pause();   // P125j: the read went on to its end; any paused chunk is complete
             } else if (!nf_hit && !read_vram && lp_pos >= 0 && sp.pause_rows_bytes() > 0 && req_imgs.empty() &&
                        o.prompt_cache > 0 && (req_ckpt || req_cont) && lp_pos + lp_tokens <= (int64_t) cur.size()) {
@@ -26001,6 +26190,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live_imgs = imgs_below(req_imgs, lp_pos + lp_tokens);
                 live_ok = true;
                 live_prompt_n = n;
+                live_since = Clock::now();   // ckpt-usage: the paused read's conversation is live now
                 // The paused chunk counts as READ on this leg (its layers below the pause read it):
                 // pp_reached only advances at COMPLETED chunk ends, and this chunk never completes here,
                 // so without this the DONE `read` figure leaves the chunk in NEITHER leg - the cut leg
@@ -26027,6 +26217,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 live.assign(cur.begin(), cur.begin() + pp_reached);
                 live_imgs = imgs_below(req_imgs, pp_reached);
                 live_ok = true;
+                live_since = Clock::now();   // ckpt-usage: the cut read's conversation is live now
                 drop_read_pause();   // P125j: the session sits exactly at a boundary; no paused chunk
                 std::fprintf(stderr, "saguaro serve: cancelled request keeps its conversation: %lld tokens live\n",
                              (long long) pp_reached);
@@ -26069,6 +26260,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                         live.assign(c.ids.begin(), c.ids.end());
                         live_imgs = c.imgs;
                         live_ok = true;
+                        live_since = Clock::now();   // ckpt-usage: back on a checkpoint, the conversation is live now
                         drop_read_pause();   // P125j: back on a checkpoint of every layer; no paused chunk
                         std::fprintf(stderr, "saguaro serve: cancelled request keeps its conversation: %lld tokens "
                                              "live (its checkpoint: the read stopped inside a part)\n",
