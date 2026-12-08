@@ -1759,6 +1759,25 @@ static int glm_pack_generate(const Options& o) {
     const auto slot_put = [&](const char* why, bool detaches = false) {
         slot_reap();
         if (slot_max <= 0 || snap_in_slot || snap_tokens.size() < slot_min) return;
+        // evict-skip-saved: a slot already holds exactly this conversation's state - the same tokens and
+        // the same pictures.  The state is a function of the tokens, so the slot IS it: keep it, refresh
+        // it, no supersede and no write.  snap_in_slot above is the model's own answer (its snapshot is a
+        // slot, unchanged); this is the slot list's answer when that flag is false - reachable because
+        // slot_take takes only strictly SHORTER slots: a prompt exactly equal to a slot is read from
+        // token 0, and nothing generated yet, the conversation's state is the slot's tokens with the flag
+        // false (QFN's already_saved at this engine's seam: identity + length)
+        for (size_t i = slots.size(); i-- > 0;)
+            if (slots[i].img == snap_img_hash && slots[i].tokens == snap_tokens) {
+                slots[i].used = ++slot_clock;
+                snap_in_slot = true;
+                if (detaches)   // P125g: the caller gives the context up - the pins go back with the park
+                    model.kv_pinned_release();
+                char m[192];
+                std::snprintf(m, sizeof m, "a %zu-token conversation%s is already saved at its length: no write",
+                              snap_tokens.size(), why);
+                note(m);
+                return;
+            }
         // an earlier state of this conversation is superseded (the same pictures: the same tokens with other
         // pictures are another conversation)
         for (size_t i = slots.size(); i-- > 0;)
