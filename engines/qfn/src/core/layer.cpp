@@ -2578,8 +2578,8 @@ bool qsa_rope_move(const QsaShapes& s, const std::vector<std::pair<const QsaStat
     // SAGUARO_IDX_FP16 (port of PR #8319): the pooled keys are fp16 bits, and the re-rotation below reads them as
     // f32 (and the spare row after it is rewritten from the f32 `dead` at 4 bytes a key) - refuse rather than
     // corrupt: run without SAGUARO_IDX_FP16 for a conversation that crosses the trained context.
-    for (const auto& [st, cells] : states)
-        if (st->idx_fp16) {
+    for (const auto& p : states)
+        if (p.first->idx_fp16) {
             std::fprintf(stderr, "saguaro: SAGUARO_YARN_ELASTIC: the conversation's K/V cannot move to YaRN: "
                                  "SAGUARO_IDX_FP16=1 stores the indexer keys as FP16 and the re-rotation reads them as "
                                  "FP32 - restart without SAGUARO_IDX_FP16\n");
