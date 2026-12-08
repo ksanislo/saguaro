@@ -32,12 +32,18 @@ namespace {
 // old behaviour - the card script's A/B arm).  The PLE reader's own threads keep their normal priority: the
 // session I/O gives way, decode does not.
 strata::platform::IoPrio session_io_prio() {
-    const char* v = std::getenv("SAGUARO_SESSION_IO_PRIO");
-    if (v != nullptr) {
-        if (std::strcmp(v, "normal") == 0) return strata::platform::IoPrio::Normal;
-        if (std::strcmp(v, "be") == 0) return strata::platform::IoPrio::BeLow;
-    }
-    return strata::platform::IoPrio::Idle;
+    // (review N5: read once per run - the writer, the fetch pool and the preloader all take the run's one arm,
+    //  unambiguous by construction even if the environment were to change underfoot; a function-local static's
+    //  init is thread-safe, and open() reads it before the threads are spawned anyway)
+    static const strata::platform::IoPrio prio = [] {
+        const char* v = std::getenv("SAGUARO_SESSION_IO_PRIO");
+        if (v != nullptr) {
+            if (std::strcmp(v, "normal") == 0) return strata::platform::IoPrio::Normal;
+            if (std::strcmp(v, "be") == 0) return strata::platform::IoPrio::BeLow;
+        }
+        return strata::platform::IoPrio::Idle;
+    }();
+    return prio;
 }
 
 bool same_head(const ConversationCheckpoint& a, const ConversationCheckpoint& b) {
