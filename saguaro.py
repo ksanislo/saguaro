@@ -3210,8 +3210,9 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     if WIN and target == QFN_TARGET:
         # (the first working Windows build of saguaro-qfn, 12-08: the engine's C++ by clang-cl - cl alone fails on
         #  generate.cpp's nested generic lambdas - while nvcc's host code stays cl in the vcvars64 environment, so
-        #  no -DCMAKE_CUDA_HOST_COMPILER here; engines/qfn's ExternalProject takes the two compilers from the top
-        #  project, and its CMakeLists gives clang-cl the /arch: feature flags)
+        #  no -DCMAKE_CUDA_HOST_COMPILER here; the top CMakeLists forwards the two compilers to engines/qfn's
+        #  ExternalProject on Windows - it does not pass them down by itself - and engines/qfn's CMakeLists gives
+        #  clang-cl the /arch: feature flags)
         clang_cl = find_clang_cl()
         if clang_cl is None:
             fail("saguaro-qfn's C++ is compiled by clang-cl (LLVM) on Windows, and clang-cl is not installed",

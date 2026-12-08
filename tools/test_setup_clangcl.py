@@ -3,13 +3,18 @@ found under Program Files or on PATH and named as the C and C++ compiler of the 
 nvcc's host code stays Visual Studio's cl (no -DCMAKE_CUDA_HOST_COMPILER) - a Windows QFN build without clang-cl
 stops saying exactly how to get LLVM (winget install -e --id LLVM.LLVM), the picture reader's line takes clang-cl
 too, and a CUDA toolkit CUDA_PATH points at (one unpacked outside Program Files) is a candidate as given.  No GPU,
-no network, no Windows needed: WIN and the probes are mocked; Linux and Mac lines are asserted unchanged.
+no network, no Windows needed: WIN and the probes are mocked; Linux and Mac lines are asserted unchanged.  The
+engines/qfn sub-build's compiler forwarding (REVIEW-RESULT F1 - ExternalProject does not pass the compilers down
+by itself, so the top CMakeLists names them on every Windows arch list) is checked by running the real forwarding
+block from CMakeLists.txt under `cmake -P`: CPU-only.
 
     python -m unittest tools.test_setup_clangcl -v
 """
 from pathlib import Path
 import io
 import os
+import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -149,6 +154,86 @@ class WindowsQfnLine(unittest.TestCase):
                 for q_ in quiet:
                     q_.stop()
         self.assertIn("winget install -e --id LLVM.LLVM", out.getvalue())
+
+
+class QfnSubbuildForwarding(unittest.TestCase):
+    """The engines/qfn sub-build is configured with the top build's compilers (REVIEW-RESULT F1): ExternalProject
+    does not pass CMAKE_C_COMPILER / CMAKE_CXX_COMPILER down by itself - unnamed, the sub-build configures itself
+    fresh in the vcvars64 environment and picks cl, and saguaro-qfn.exe fails on generate.cpp on any modern GPU.
+    The top CMakeLists therefore names them for the qfn_engine ExternalProject under
+    `if(WIN32 OR (_qfn_old AND NOT _qfn_new))`: Windows takes the setup's clang-cl on every arch list; elsewhere
+    only the all-pre-Turing list, as before.  The checks run the real forwarding block from CMakeLists.txt under
+    `cmake -P` - CPU-only, no CUDA, no GPU."""
+
+    def branch(self):
+        text = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8")
+        return text[text.index("if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)"):
+                    text.index("elseif(SAGUARO_QFN AND MAYA_ENABLE_HIP)")]
+
+    def forwarding_block(self):
+        branch = self.branch()
+        m = re.search(r"if\(WIN32 OR \(_qfn_old AND NOT _qfn_new\)\)\n.*?endif\(\)", branch, re.S)
+        self.assertIsNotNone(m, "CMakeLists.txt no longer forwards the C and C++ compilers to the qfn_engine "
+                                "ExternalProject under `if(WIN32 OR (_qfn_old AND NOT _qfn_new))`: the engines/qfn "
+                                "sub-build would self-detect cl on a modern GPU and saguaro-qfn.exe would fail on "
+                                "generate.cpp again")
+        return m.group(0)
+
+    def flags(self, *, win, old, new):
+        cmake = maya.shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("no cmake on PATH")
+        cc = "C:/LLVM/bin/clang-cl.exe"
+        script = (f"set(CMAKE_C_COMPILER {cc})\n"
+                  f"set(CMAKE_CXX_COMPILER {cc})\n"
+                  f"set(WIN32 {'TRUE' if win else 'FALSE'})\n"
+                  f"set(_qfn_old \"{old}\")\n"
+                  f"set(_qfn_new {'ON' if new else 'OFF'})\n"
+                  "set(_qfn_extra)\n"
+                  f"{self.forwarding_block()}\n"
+                  "foreach(_x IN LISTS _qfn_extra)\n"
+                  '  message(STATUS "FLAG ${_x}")\n'
+                  "endforeach()\n")
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "qfn_extra_forward.cmake"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([cmake, "-P", str(path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [ln.split("FLAG ", 1)[1] for ln in r.stdout.splitlines() if "FLAG " in ln]
+
+    def test_the_block_is_outside_the_pascal_volta_branch_and_appends_once(self):
+        branch = self.branch()
+        block = self.forwarding_block()
+        self.assertIn(block, branch)
+        self.assertLess(branch.index("if(WIN32 OR"), branch.index("if(_qfn_old AND NOT _qfn_new)"),
+                        "the compiler forwarding sits inside the Pascal / Volta branch again: a modern GPU "
+                        "(Turing and newer) would not forward it to the sub-build")
+        self.assertEqual(branch.count("-DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}"), 1)
+        self.assertEqual(branch.count("-DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}"), 1)
+        self.assertIn("${_qfn_extra}", branch)   # (and _qfn_extra still reaches CMAKE_ARGS)
+
+    def test_windows_forwards_the_compilers_on_a_modern_gpu(self):
+        """F1's case: a Turing-or-newer card (_qfn_new ON, no _qfn_old) - the sub-build must be named clang-cl,
+        not self-detect cl."""
+        self.assertEqual(self.flags(win=True, old="", new=True),
+                         ["-DCMAKE_C_COMPILER=C:/LLVM/bin/clang-cl.exe",
+                          "-DCMAKE_CXX_COMPILER=C:/LLVM/bin/clang-cl.exe"])
+
+    def test_windows_all_pre_turing_list_forwards_too(self):
+        """The case that worked before, through the branch's own append: the same flags now from the one block."""
+        self.assertEqual(self.flags(win=True, old="61", new=False),
+                         ["-DCMAKE_C_COMPILER=C:/LLVM/bin/clang-cl.exe",
+                          "-DCMAKE_CXX_COMPILER=C:/LLVM/bin/clang-cl.exe"])
+
+    def test_linux_all_pre_turing_still_forwards(self):
+        self.assertEqual(self.flags(win=False, old="61", new=False),
+                         ["-DCMAKE_C_COMPILER=C:/LLVM/bin/clang-cl.exe",
+                          "-DCMAKE_CXX_COMPILER=C:/LLVM/bin/clang-cl.exe"])
+
+    def test_linux_modern_still_self_detects(self):
+        """Unchanged: off Windows with a modern arch list the sub-build keeps detecting its own compilers, as
+        before this fix."""
+        self.assertEqual(self.flags(win=False, old="", new=True), [])
 
 
 class WindowsVisionLine(unittest.TestCase):

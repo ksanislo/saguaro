@@ -2583,6 +2583,15 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
   if(CMAKE_CUDA_HOST_COMPILER)
     list(APPEND _qfn_extra -DCMAKE_CUDA_HOST_COMPILER=${CMAKE_CUDA_HOST_COMPILER})
   endif()
+  # (the C and C++ compilers go to the sub-build the same way: ExternalProject does not pass them down by itself -
+  #  unnamed here, engines/qfn configures itself fresh in the build environment and self-detects.  Windows: the
+  #  setup's clang-cl pick (the 12-08 hand build's split - the engine's C++ by clang-cl, nvcc's host by cl) must
+  #  reach the sub-build on every arch list, a Turing-or-newer card included; elsewhere only on the all-pre-Turing
+  #  list, as before)
+  if(WIN32 OR (_qfn_old AND NOT _qfn_new))
+    list(APPEND _qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
+                           -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
+  endif()
   set(_qfn_build ${CMAKE_COMMAND} --build <BINARY_DIR> --target strata strata_kq strata_kq_tab)
   if(_qfn_old AND NOT _qfn_new)
     list(JOIN _qfn_old "$<SEMICOLON>" _qfn_archs)
@@ -2594,8 +2603,6 @@ if(SAGUARO_QFN AND MAYA_ENABLE_CUDA)
     if(SAGUARO_QFN_ISA_FLOOR)
       set(_qfn_isa -DSAGUARO_ISA_FLOOR=${SAGUARO_QFN_ISA_FLOOR})
     endif()
-    list(APPEND _qfn_extra -DCMAKE_C_COMPILER=${CMAKE_C_COMPILER}
-                           -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER})
     message(STATUS "Saguaro: saguaro-qfn for sm_${_qfn_old} (engines/qfn's Pascal / Volta tier)")
   endif()
   if(_qfn_gen MATCHES "Makefiles")   # (the outer make's jobserver: `cmake --build` would start a serial make)
