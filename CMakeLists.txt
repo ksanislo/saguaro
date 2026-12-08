@@ -527,6 +527,10 @@ if(MAYA_BUILD_TESTS)
    # saguaro-hy4's --kv auto and its pictures' room: what is tried, in which order (src/hy4/hy4_plan.hpp; no GPU)
    add_executable(hy4_plan_test tests/hy4_plan_test.cpp)
    add_test(NAME hy4_plan_test COMMAND hy4_plan_test)
+   # saguaro-hy4's HY4_LEND: a lent slot's address, why lending is off, the prompt carve's staging slots, which lent
+   # records a prompt carve keeps (src/hy4/hy4_lend.hpp; no GPU)
+   add_executable(hy4_lend_test tests/hy4_lend_test.cpp)
+   add_test(NAME hy4_lend_test COMMAND hy4_lend_test)
    # saguaro-mm3's saved conversations: which loaded engine may save (neither layout is asked - streamed and
    # resident both), what a refusal says, and the .bin's / a park image's one byte rule (mm3_state_gate.hpp; no GPU)
    add_executable(mm3_state_gate_test tests/mm3_state_gate_test.cpp)
