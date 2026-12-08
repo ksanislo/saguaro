@@ -132,7 +132,7 @@ REPEATS=${REPEATS:-2}
 KL_SET=${KL_SET:-}
 ENVS=${ENVS:-}
 PYTHON=${PYTHON:-/opt/llm/saguaro/.venv/bin/python}
-if [ -x "$PYTHON" ]; then :; else PYTHON=python3; fi
+if [ -x "$PYTHON" ]; then :; else warn "default venv interpreter not executable - using python3 (set PYTHON to override)"; PYTHON=python3; fi
 command -v "$PYTHON" >/dev/null 2>&1 || die "no python interpreter (tried $PYTHON and python3)"
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 [ -n "$OUT" ] || OUT=$HERE/out
