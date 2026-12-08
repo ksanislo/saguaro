@@ -221,3 +221,12 @@ plans/q1/PORT-RESULTS.md.
     them would go beyond upstream's commit and change the ON arm's lo-gate bits, so it is the manager's call:
     extend the switch to the lo sites (the ON arm would then unify BOTH gate halves with the reference) or leave
     them (the ON arm unifies the sigmoidf_ half only).  The default stays OFF either way.
+ 8. The ON arm's only external check is the KL gate.  The intake item's bs1p1 treatment - a parity test with a
+    float64 reference separating the old gate from the new - is not implemented here: the switch is default-off,
+    the internal parity gates (cvec_parity's fold, fused_gr_check's variants, gr_parity's multi-vs-single) hold on
+    both arms by construction and do not separate the two exp forms, and the repo's own gate for a
+    rounding-changing switch is the KL-against-base-arm gate (section 5 item 4 records the substitution).  The
+    consequence: the ON arm has no kernel-level test separating __expf from expf, so whether its tokens are
+    acceptable is decided solely by the manager's KL gate (run on a card).  If a kernel-level old-vs-new
+    separator is wanted before the ON build ships, it would be a new test (a float64 reference over the gate's
+    inputs, compared against both exp forms), not something this branch runs.
