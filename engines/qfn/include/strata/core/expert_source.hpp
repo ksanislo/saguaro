@@ -38,6 +38,7 @@
 #include <cstddef>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <memory>
 #include <mutex>
 #include <thread>
@@ -934,8 +935,11 @@ public:
     const uint8_t* blob_stable(int64_t layer, int64_t expert) override;
     int blob_parts(int64_t layer, int64_t expert, BlobPart* out) override;
     void note_async_read(const uint8_t* blob, void* stream) override;
-    /// Windows, opt-in with SAGUARO_FILE_RELEASE=1: trim the file mapping's full pages after their expert reaches
-    /// VRAM. Never touches the resident complement or staging buffers. Disabled by default.
+    /// The file pages of one expert back to the OS.  Windows, opt-in with SAGUARO_FILE_RELEASE=1: trim the file
+    /// mapping's full pages after their expert reaches VRAM.  Linux/POSIX (the basalt PR 1781 release): the blob's
+    /// pages leave the mapping (MADV_DONTNEED over their whole-page range - a page shared with a neighbour stays
+    /// with it) and, with `--drop-expert-pages`, the file cache too (POSIX_FADV_DONTNEED after the madvise); a
+    /// tracked blob's SSD-cache node is forgotten first.  Never touches the resident complement or staging buffers.
     uint64_t release(int64_t layer, int64_t expert) override;
     /// P124e: give the resident complement's coldest experts back to the OS (madvise, and their working-set lock
     /// undone) so a growing conversation's K/V can be pinned; reads of a trimmed expert go back to the files.
@@ -963,6 +967,26 @@ public:
     bool pinned(int64_t layer, int64_t expert) const override;
     const uint8_t* device_alias(int64_t layer, int64_t expert) const override;
     bool pcie_layer(int64_t layer) const override;
+    /// CS-T: a bounded page cache for the experts served from the mapped file (the SSD tier).  `blob()` returns
+    /// pointers into the mapping, and the OS keeps those file pages until pressure, so on a small-RAM machine the
+    /// mapped part of the pack grows the process's `RssFile` through a decode.  With a budget and/or a headroom floor
+    /// set, every touched mapped blob is tracked in LRU order and the least-recent ones are dropped (`madvise`
+    /// DONTNEED on their page-rounded ranges; Windows keeps its working-set trim in `release`) once the tracked bytes
+    /// exceed the budget, or the RAM that is free BESIDES this cache falls below the headroom.  Budget 0 = no cap,
+    /// headroom 0 = no floor; both 0 = off, with `blob()` unchanged on the hot path.  Only experts actually served
+    /// from the file count - the RAM complement, homes/top-up, staged exchange buffers and the GGUF in place's
+    /// staging buffers do not.
+    void set_ssd_expert_cache(uint64_t budget_bytes, uint64_t headroom_bytes);
+    /// `--drop-expert-pages`: the pages of a blob the engine drops (an eviction, or `release`) leave the file cache
+    /// too (`POSIX_FADV_DONTNEED` after the `madvise`), so the OS can only keep what the engine still counts; the
+    /// next use re-reads them from the file.  With it off, a dropped blob's pages stay cached and the OS reclaims
+    /// them under pressure.  Works without `set_ssd_expert_cache`: `release` drops pages whether or not they are tracked.
+    void set_drop_expert_pages(bool on);
+    /// Bytes of mapped-expert pages the cache currently accounts (the LRU's total).
+    uint64_t ssd_expert_cache_bytes() const;
+    /// Whole blobs dropped back to the file since `set_ssd_expert_cache` (or the last `close`).
+    int64_t ssd_expert_cache_evictions() const { return ssd_cache_evictions_.load(std::memory_order_relaxed); }
+
     bool transient(int64_t layer, int64_t expert) const override;
     double cached_share(int64_t samples) const override;
     bool copy_blob(int64_t layer, int64_t expert, uint8_t* dst) override;
@@ -1303,6 +1327,36 @@ private:
     bool unmapped_ = false;   ///< pp-opt: drop_mapping closed the view (base_ stays as the "opened" mark only)
     bool startup_ub_ = false;                 ///< begin_startup_unbuffered: until end_startup_unbuffered
     uint64_t startup_blob_bytes_ = 0, startup_us_ = 0;   ///< the staged reads' counters at its begin (put back at the end)
+
+    // CS-T: the bounded SSD page cache (basalt PR 1781) - see set_ssd_expert_cache above.
+    struct SsdCacheNode {
+        int64_t layer = 0, expert = 0;
+        uint64_t bytes = 0;
+    };
+    void note_file_expert(int64_t layer, int64_t expert);
+    void evict_ssd_cache_headroom_locked();
+    /// Drops the blob's pages and forgets its LRU node; returns the bytes the node accounted.  `forget` only forgets
+    /// (an explicit `release` drops the pages itself).
+    uint64_t drop_ssd_expert_locked(int64_t layer, int64_t expert, bool forget);
+#if !defined(_WIN32)
+    /// MADV_DONTNEED over the blob's whole-page range within the mapping (a page shared with a neighbour the CPU
+    /// may still read stays, as ArenaExpertSource::release keeps it); false when no whole page lies inside or the
+    /// advice failed.  `off` is the blob's offset in the mapping, `bytes` its size.
+    bool drop_mapped_blob_pages(uint64_t off, uint64_t bytes) const;
+#endif
+
+    std::atomic<bool> ssd_cache_on_{false};   ///< the hot-path gate: budget or headroom is set
+    mutable std::mutex ssd_cache_mu_;
+    uint64_t ssd_cache_budget_ = 0;     // 0 = no budget cap
+    uint64_t ssd_cache_headroom_ = 0;   // 0 = no floor; else RAM free besides this cache is kept at/above it
+    uint64_t ssd_cache_bytes_ = 0;
+    uint64_t ssd_cache_tick_ = 0;
+    uint32_t ssd_cache_headroom_tick_ = 0;   // the headroom check runs every kHeadroomEvery touches
+    std::list<SsdCacheNode> ssd_cache_lru_;   // front = least recent
+    std::vector<std::pair<std::list<SsdCacheNode>::iterator, uint32_t>> ssd_cache_map_;
+    std::vector<uint8_t> ssd_cache_in_;
+    std::atomic<int64_t> ssd_cache_evictions_{0};
+    bool drop_expert_pages_ = false;    // set before the first touch; read under ssd_cache_mu_
 };
 
 // ================================ THE RESIDENT ARENA (R2.1) ================================
