@@ -7521,10 +7521,11 @@ int main(int argc, char** argv) {
                 const uint64_t want_rows = (bytes + rb - 1) / rb;   // the rows that would free `bytes`
                 const uint64_t next = std::max<uint64_t>(kPLEFloorRows, cap > want_rows ? cap - want_rows : 0);
                 if (next < cap && pt->shrink_row_cache(next)) {
-                    got = (cap - next) * rb;
+                    const uint64_t now = pt->row_cache_rows();
+                    got = (cap - now) * rb;
                     std::fprintf(stderr, "saguaro: KV streaming: the PLE row cache gives %.2f MiB back to a growing "
                                          "conversation's K/V (%llu -> %llu rows; its rows re-read from the table)\n",
-                                 (double) got / 1048576.0, (unsigned long long) cap, (unsigned long long) next);
+                                 (double) got / 1048576.0, (unsigned long long) cap, (unsigned long long) now);
                 }
             }
         }
