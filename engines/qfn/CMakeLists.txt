@@ -610,6 +610,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/verify_kernels.cu
                           src/kernels/cuda/dflash2.cu
                           src/kernels/cuda/dmtp.cu
+                          src/kernels/cuda/mtp_head2.cu
                           src/kernels/cuda/iq_kernels.cu src/kernels/cuda/iq_kernels_qwen4.cu
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
