@@ -2773,14 +2773,17 @@ def config_model_dirs(models: Path) -> list:
     return out
 
 
-def find_model_on_disk(roots: list, rel: Path, names: list) -> Path | None:
-    """The folder among `roots` that already holds this model's files (`names`), so the setup uses them instead of
-    offering a download (issue #4).  `rel` is the model's sub-folder under a models folder (Qwen4's
+def find_model_on_disk(roots: list, rel: Path, names: list, whole=None) -> Path | None:
+    """The folder among `roots` that already holds this model's files (`names`) whole, so the setup uses them instead
+    of offering a download (issue #4).  `rel` is the model's sub-folder under a models folder (Qwen4's
     <model name>/<quant folder>); each root is tried both as a models folder (`root / rel`) and as the folder that
-    holds the files directly (`root`).  None when no root has all of `names`."""
+    holds the files directly (`root`).  `whole`, when given, is asked of each file and must hold for the folder to be
+    taken - a folder holding a truncated copy is skipped, so a partial download is neither used nor allowed to shadow
+    a whole one.  None when no root has all of `names` whole."""
     for r in roots:
         for c in (r / rel, r):
-            if c.is_dir() and all((c / n).is_file() for n in names):
+            if c.is_dir() and all((c / n).is_file() for n in names) and \
+                    (whole is None or all(whole(c / n) for n in names)):
                 return c
     return None
 
@@ -11118,12 +11121,16 @@ def qwen4_files_step(a, d: Path, m: str, q: str) -> list | None:
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: your files, used in place ({src})")
             return [src / n for n in ent["files"]]
         # (a setup again of a model outside this setup's models folder - issue #4: before offering the download,
-        #  look where the existing configs' model paths point and the earlier default folders' models/)
-        sub = Path(d.name) / ent["folder"] if ent.get("folder") else Path(d.name)
-        found = find_model_on_disk(config_model_dirs(d.parent), sub, list(ent["files"]))
-        if found is not None:
-            ok(f"{Q.shown('qwen4', f'{m}-{q}')}: already on disk - used from {found} (no download)")
-            return [found / n for n in ent["files"]]
+        #  look where the existing configs' model paths point and the earlier default folders' models/.  Only when
+        #  this setup's own copy is not already whole - so a whole copy here is never shadowed by one elsewhere -
+        #  and a found copy is used only while it is whole: a truncated one is left for the download, as before.)
+        if any(file_incomplete(ent, src / n) for n in ent["files"]):
+            sub = Path(d.name) / ent["folder"] if ent.get("folder") else Path(d.name)
+            found = find_model_on_disk(config_model_dirs(d.parent), sub, list(ent["files"]),
+                                       whole=lambda p: file_incomplete(ent, p) is None)
+            if found is not None:
+                ok(f"{Q.shown('qwen4', f'{m}-{q}')}: already on disk - used from {found} (no download)")
+                return [found / n for n in ent["files"]]
         got = qwen4_download(a, src, ent, Q.shown("qwen4", f"{m}-{q}", ent["download_gb"]))
         if got is not None:
             ok(f"{Q.shown('qwen4', f'{m}-{q}')}: {sum(f.stat().st_size for f in got) / 1e9:.1f} GB in {src} (the "
