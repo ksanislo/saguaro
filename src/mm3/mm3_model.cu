@@ -47,6 +47,7 @@
 #include "mm3_gguf_host.hpp"
 #include "mm3_kernels.cuh"
 #include "mm3_kv_host_growth.hpp"
+#include "mm3_kv_relief.hpp"
 #include "mm3_lane_plan.hpp"
 #include "mm3_link.cuh"
 #include "mm3_os.hpp"
@@ -967,10 +968,11 @@ struct Model::Impl {
     // ---- the elastic host K/V's steps (mm3_kv_host_growth.hpp's rule): pin positions [from, to) of one slab's
     // arrays as ONE registration at `from` (fresh pages only - a live registration is never touched, so no
     // device wait and no pointer moves), and give a WHOLE registration back: unregister at the base it was
-    // made at, then release its pages (the device must be quiet: only ctx_trim, which syncs, runs a give-back
-    // between the requests).  p is ALWAYS a run's base - cudaHostUnregister unmaps "the memory range whose base
-    // address is specified by ptr", an interior pointer is InvalidValue, and pages must never be madvised away
-    // under a live registration; bytes is that run's size, what the madvise after a SUCCESSFUL unregister frees
+    // made at, then release its pages (the device must be quiet: every give-back - ctx_trim's and the relief's
+    // kvh_release_conv below - syncs the cards first).  p is ALWAYS a run's base - cudaHostUnregister unmaps
+    // "the memory range whose base address is specified by ptr", an interior pointer is InvalidValue, and pages
+    // must never be madvised away under a live registration; bytes is that run's size, what the madvise after a
+    // SUCCESSFUL unregister frees
     static bool kvh_register(uint8_t* p, size_t bytes, std::string& err) {
         if (bytes == 0) return true;
         if (cudaHostRegister(p, bytes, cudaHostRegisterPortable | cudaHostRegisterMapped) != cudaSuccess) {
@@ -996,24 +998,58 @@ struct Model::Impl {
         const int have = kvh_backed[(size_t) s];
         if (want <= have) return true;
         const int target = kvh_grow_pos(have, want, o.max_ctx, kvh_step);
+        // one attempt: register [have, target) as one run per slab array; a refusal hands back exactly this
+        // step's pages (all or nothing) and answers false, `pinned` the bytes this attempt registered
+        size_t want_bytes = 0;   // (the step's whole pinned bytes - what the relief is asked for)
+        for (const KvSlab& sl : kv_slabs)
+            if (sl.seq == s)
+                for (int i = 0; i < 4; ++i)
+                    if (sl.a[i] != nullptr) want_bytes += (size_t) (target - have) * sl.bpp[i];
+        auto attempt = [&](std::vector<std::pair<uint8_t*, size_t>>& made, size_t& pinned) -> bool {
+            made.clear();
+            pinned = 0;
+            for (KvSlab& sl : kv_slabs) {
+                if (sl.seq != s) continue;
+                for (int i = 0; i < 4; ++i) {
+                    if (sl.a[i] == nullptr) continue;
+                    const size_t bytes = (size_t) (target - have) * sl.bpp[i];
+                    if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], bytes, err)) {
+                        made.push_back({sl.a[i] + (size_t) have * sl.bpp[i], bytes});
+                        pinned += bytes;
+                        continue;
+                    }
+                    while (!made.empty()) {   // all or nothing: hand back exactly this step's pages, nothing more
+                        kvh_unregister(made.back().first, made.back().second);
+                        made.pop_back();
+                    }
+                    pinned = 0;
+                    return false;
+                }
+            }
+            return true;
+        };
         std::vector<std::pair<uint8_t*, size_t>> made;   // what THIS grow registered: the exact rollback,
         size_t pinned = 0;                               // each run at the base it was made at
-        for (KvSlab& sl : kv_slabs) {
-            if (sl.seq != s) continue;
-            for (int i = 0; i < 4; ++i) {
-                if (sl.a[i] == nullptr) continue;
-                const size_t bytes = (size_t) (target - have) * sl.bpp[i];
-                if (kvh_register(sl.a[i] + (size_t) have * sl.bpp[i], bytes, err)) {
-                    made.push_back({sl.a[i] + (size_t) have * sl.bpp[i], bytes});
-                    pinned += bytes;
-                    continue;
-                }
-                while (!made.empty()) {   // all or nothing: hand back exactly this step's pages, nothing more
-                    kvh_unregister(made.back().first, made.back().second);
-                    made.pop_back();
-                }
+        if (!attempt(made, pinned)) {
+            // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a grow that cannot pin asks the
+            // EVICTABLE consumers for the bytes it still wants - never by refusing while a cache could give way -
+            // and retries the whole grow once with what they hand back (QFN's reactive relief:
+            // engines/qfn/src/core/layer.cpp:1309's round-0-asks-then-retries; the walk src/mm3/mm3_main.cpp).
+            const uint64_t got = kv_relief(want_bytes, s);
+            std::vector<std::pair<uint8_t*, size_t>> made2;
+            size_t pinned2 = 0;
+            if (got == 0 || !attempt(made2, pinned2)) {
+                // the last refusal carries the numbers (the rule: only when MUST + K/V alone does not fit may a
+                // request be refused, and then with the numbers): what was wanted, what the caches gave, the span
+                err = "KV streaming: conversation " + std::to_string(s) + " needs " +
+                      std::to_string(want_bytes >> 20) + " MB more pinned host K / V (" +
+                      std::to_string(target - have) + " of " + std::to_string(o.max_ctx) + " positions); the "
+                      "caches gave " + std::to_string(got >> 20) + " MB" +
+                      (got > 0 ? " and the driver still refused (RAM?)" : " (RAM?)");
                 return false;
             }
+            made = std::move(made2);
+            pinned = pinned2;
         }
         kvh_backed[(size_t) s] = target;
         kvh_runs[(size_t) s].push_back(have);   // (the run's base: where its unregister must go)
@@ -1052,6 +1088,40 @@ struct Model::Impl {
         }
         runs.resize(j);
         kvh_backed[(size_t) s] = cut;
+    }
+    // kv-priority (Ken 12-07 RULE context-wins-over-caches): an IDLE conversation's host K/V is the relief a
+    // growing conversation's K/V takes from before a request is refused.  Gives back conversation s's WHOLE
+    // elastic host K/V - every registration at the base it was made at, its pages back to the OS - and answers
+    // the bytes freed (0 when s has nothing pinned, before touching the device).  The device is made quiet first
+    // (a registration given back must not be mid-read - the same quiet kvh_trim waits for); the conversation
+    // reads from token 0, or its saved file, when it comes back, so nothing of it is lost but the pin.
+    size_t kvh_release_conv(int s) {
+        if (!kvh_elastic || s < 0 || s >= (int) kvh_backed.size()) return 0;
+        const int backed = kvh_backed[(size_t) s];
+        if (backed <= 0) return 0;   // (nothing pinned here: no device call, nothing given back)
+        std::vector<int>& runs = kvh_runs[(size_t) s];
+        if (runs.empty()) return 0;
+        for (const Dev& d : D) {   // the device quiet: no queued copy may still read the pages about to go
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        size_t freed = 0;
+        for (size_t j = 0; j < runs.size(); ++j) {
+            const size_t from = (size_t) runs[j];
+            const size_t to = j + 1 < runs.size() ? (size_t) runs[j + 1] : (size_t) backed;
+            for (KvSlab& sl : kv_slabs) {
+                if (sl.seq != s) continue;
+                for (int i = 0; i < 4; ++i)
+                    if (sl.a[i] != nullptr) {
+                        const size_t bytes = (to - from) * sl.bpp[i];
+                        kvh_unregister(sl.a[i] + from * sl.bpp[i], bytes);
+                        freed += bytes;
+                    }
+            }
+        }
+        kvh_backed[(size_t) s] = 0;
+        runs.clear();
+        return freed;
     }
     // (PLAN-vram-live) the Monitor's lines as the books stand now: the elastic index keys and a prompt's gather slots
     // hold what they have mapped (ctx_ensure / kvg_ensure keep `acct`'s KV term live), and ctx_take gives a resident
@@ -5768,6 +5838,7 @@ bool Model::ctx_fit(int s, int n, std::string& err) {
     if (p->pipe_busy() == 0) p->ctx_trim(s, n);
     return p->ctx_ensure(s, n, p->pipe_busy() == 0, err);
 }
+size_t Model::kvh_release_conv(int s) { return tpe ? 0 : p->kvh_release_conv(s); }
 bool Model::ctx_give(double budget_s) { return !tpe && p->ctx_give(budget_s); }
 void Model::read_end() {
     if (!tpe) p->read_end();

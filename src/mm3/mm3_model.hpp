@@ -200,6 +200,11 @@ public:
     int ctx_room(int s) const;
     bool ctx_fit(int s, int n, std::string& err);
     bool ctx_give(double budget_s);
+    /// kv-priority (Ken 12-07 RULE context-wins-over-caches): conversation s's WHOLE elastic host K/V given back
+    /// (every registration unregistered at the base it was made at, its pages back to the OS), the bytes freed -
+    /// 0 when s has nothing pinned.  The relief a growing conversation's K/V takes from before a request is
+    /// refused (src/mm3/mm3_main.cpp's walk); s reads from token 0, or its saved file, when it comes back.
+    size_t kvh_release_conv(int s);
     /// A prompt read done: the VRAM it borrowed (SAGUARO_MM3_KV_GATHER's slots) given back to the experts before the decode.
     void read_end();
     int pipe_stages() const;
