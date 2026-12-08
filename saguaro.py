@@ -2514,6 +2514,16 @@ def check_pc(a, family: str = "glm", gguf: bool = False, ds4_quant: str = "exl3"
                                 if nv and nv < (13, 2) else "2026 works with CUDA 13.2 and newer") + ")"))
         else:
             ok(f"C++ compiler: Visual Studio Build Tools ({vcvars})")
+        if family in ("qfn", "qwen4"):
+            # (saguaro-qfn's C++ is compiled by clang-cl on Windows - cl alone fails on generate.cpp's nested
+            #  generic lambdas; nvcc's host code stays Visual Studio's cl above)
+            clang_cl = find_clang_cl()
+            if clang_cl is None:
+                problems.append(("the C++ compiler for saguaro-qfn's sources (clang-cl, from LLVM) is not installed - "
+                                 "MSVC's cl alone does not compile them", LLVM_GET))
+            else:
+                ok(f"C++ compiler for the engine's C++: clang-cl ({clang_cl}); CUDA's host code stays "
+                   "Visual Studio's cl")
     elif a.host_compiler:
         if shutil.which(a.host_compiler) is None:
             problems.append((f"--host-compiler {a.host_compiler} is not installed",
@@ -3120,12 +3130,27 @@ def toolkit_root_defs(nvcc) -> list:
     return [] if root == Path("/usr") else [f"-DCUDAToolkit_ROOT={root}"]
 
 
+LLVM_GET = ("winget install -e --id LLVM.LLVM (or LLVM's own installer: "
+            "https://github.com/llvm/llvm-project/releases - the LLVM core install), then run this again")
+
+
+def find_clang_cl():
+    """The clang-cl a Windows build's C++ is compiled by (LLVM's MSVC-compatible driver - cl alone fails on
+    generate.cpp's nested generic lambdas, so the .cpp files go to clang-cl while nvcc's host code stays cl in
+    Visual Studio's vcvars64 environment), or None: LLVM's folder under Program Files first, then PATH."""
+    p = Path(os.environ.get("ProgramFiles", r"C:\Program Files")) / "LLVM" / "bin" / "clang-cl.exe"
+    if p.is_file():
+        return str(p)
+    return shutil.which("clang-cl")
+
+
 def host_compiler_defs(host_compiler) -> list:
     """The cmake flags putting a CUDA build on one host compiler: nvcc's (-DCMAKE_CUDA_HOST_COMPILER) and, on a POSIX
     box, the plain C and C++ on the same one - as the known P40 build (build-qfn.sh: gcc-12 / g++-12 for C, C++ and
     CUDA's host code).  engines/qfn's ExternalProject inherits these from the top project, and a plain C++ from a
     newer default g++ linked beside CUDA's older host compiler is what the 'unsupported GNU version' mess hides.
-    Windows: only the CUDA host one, as before (Visual Studio's environment decides the rest)."""
+    Windows: only the CUDA host one, as before (Visual Studio's environment decides the rest; the engine's C++ is
+    clang-cl's - see find_clang_cl and compile_engine)."""
     if not host_compiler:
         return []
     hc = shutil.which(host_compiler) or host_compiler
@@ -3182,6 +3207,16 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
     if S.ARM and S.arm_cpu_arch():
         conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     conf += host_compiler_defs(host_compiler)
+    if WIN and target == QFN_TARGET:
+        # (the first working Windows build of saguaro-qfn, 12-08: the engine's C++ by clang-cl - cl alone fails on
+        #  generate.cpp's nested generic lambdas - while nvcc's host code stays cl in the vcvars64 environment, so
+        #  no -DCMAKE_CUDA_HOST_COMPILER here; engines/qfn's ExternalProject takes the two compilers from the top
+        #  project, and its CMakeLists gives clang-cl the /arch: feature flags)
+        clang_cl = find_clang_cl()
+        if clang_cl is None:
+            fail("saguaro-qfn's C++ is compiled by clang-cl (LLVM) on Windows, and clang-cl is not installed",
+                 LLVM_GET)
+        conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
     # (CMake's compiler checks see only the chosen cards, numbered as nvidia-smi numbers them)
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(str(i) for i in gpu_ids))
     # nvcc takes 2-4 GB per job on the big kernels: half the threads, and no more jobs than RAM / 4 GB
@@ -10138,6 +10173,10 @@ def compile_vision_qfn(pc, meta, llama: Path, src: str) -> bool:
                  f"-DCMAKE_CUDA_COMPILER={meta.get('nvcc') or pc['nvcc']}",
                  *toolkit_root_defs(meta.get("nvcc") or pc["nvcc"]),
                  *host_compiler_defs(meta.get("host_compiler"))]   # (the engine's host g++ too: CUDA 12.0 on a P40
+        if WIN and (clang_cl := find_clang_cl()) is not None:
+            # (the engine's compiler on Windows: the reader's C++ goes to clang-cl too, as saguaro-qfn's does -
+            #  nvcc's host code stays cl; without clang-cl the line is as before and cl takes it)
+            conf += [f"-DCMAKE_C_COMPILER={clang_cl}", f"-DCMAKE_CXX_COMPILER={clang_cl}"]
         if S.ARM and S.arm_cpu_arch():
             conf.append(f"-DGGML_CPU_ARM_ARCH={S.arm_cpu_arch()}")
     jobs = max(2, min((os.cpu_count() or 4) // 2, int(mem_gb()[0] // 4) or 2))
