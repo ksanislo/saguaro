@@ -13,6 +13,12 @@ cmake_minimum_required(VERSION 3.24)
 # still holds one) is refused here, one line per name naming its SAGUARO_* replacement
 include(cmake/saguaro_old_names.cmake)
 project(strata VERSION 0.1.49.2 LANGUAGES CXX)
+
+# windows.h defines min/max macros that break std::min/std::max wherever it is included before <algorithm>;
+# some headers set NOMINMAX themselves, but the include order cannot be relied on - set it for every target.
+if(WIN32)
+  add_compile_definitions(NOMINMAX)
+endif()
 # EXPERIMENTAL: the Intel Arc engine, the SYCL port in sycl/ (PR #423; icpx + oneMKL, docs/INTEL_ARC.md). It is its
 # own project that takes the unported sources from src/; with this on, nothing below is configured.
 option(SAGUARO_ENABLE_SYCL "EXPERIMENTAL: build the Intel Arc (SYCL) engine from sycl/ - docs/INTEL_ARC.md" OFF)
