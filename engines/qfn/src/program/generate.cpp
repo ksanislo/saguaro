@@ -26274,9 +26274,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                     adm_solo = adm_ram || err.rfind("no VRAM is left", 0) == 0 ||
                                err.find("the slot budget (SAGUARO_ELASTIC_SLOTS_MIB) has no room") != std::string::npos;
                     if (adm_solo && !adm_ram)
-                        std::fprintf(stderr, "saguaro serve: the request goes on in the solo session: slot %d could "
-                                             "not hold the conversation (%s), and the solo session still holds it\n",
-                                     admit_slot, err.rfind("no VRAM is left", 0) == 0 ? "no VRAM" : "the slot budget");
+                        std::fprintf(stderr, "saguaro serve: slot %d could not hold the conversation (%s): the "
+                                             "solo session still holds it (BADM %d 0 solo)\n",
+                                     admit_slot, err.rfind("no VRAM is left", 0) == 0 ? "no VRAM" : "the slot budget",
+                                     admit_slot);
                     bs[(size_t) admit_slot].cached = false;   // its sessions may be half written
                     cont = false;
                 }
