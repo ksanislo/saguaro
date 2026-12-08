@@ -21,6 +21,9 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
      https://docs.nvidia.com/cuda/cuda-installation-guide-microsoft-windows/index.html), 13.1 and every 12.x stop
      at VS 2022); with a CUDA 12.x toolkit, 2026 alone does not satisfy the installer's check;
      2022 can be installed alongside it.
+   - [LLVM](https://llvm.org/builds/) - `winget install -e --id LLVM.LLVM`: saguaro-qfn's C++ sources are compiled
+     by LLVM's **clang-cl** on Windows (MSVC's cl alone does not compile `engines/qfn`'s generate.cpp), while the
+     CUDA host code stays Visual Studio's cl. The setup finds clang-cl under `C:\Program Files\LLVM` or on PATH.
    - **64-bit Python 3.10+**, for example `winget install -e --id Python.Python.3.12 --scope user`.
    - [Git for Windows](https://git-scm.com/download/win) to clone and update the repository, or download and extract
      its source zip instead.
@@ -34,7 +37,8 @@ Qwen4, Qwen3.8-Flash-Next and Hy4-Flash: [below](#qwen4-qwen38-flash-next-and-hy
    ```
 
    `--check` reports the GPUs, toolkit, compiler, RAM and page file without downloading the model or building the
-   engine. Saguaro finds Visual Studio's compiler environment itself; a Developer Command Prompt is not needed.
+   engine. Saguaro finds Visual Studio's compiler environment and LLVM's clang-cl itself; a Developer Command
+   Prompt is not needed.
 3. Start the setup, putting the model on an NVMe SSD with enough [free space](SETUP.md#what-you-need) for the chosen model.
    Change the drive and folder to suit your PC:
 
