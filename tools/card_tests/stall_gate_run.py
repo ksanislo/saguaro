@@ -13,7 +13,8 @@ agent-like workload the gate is about and then reads the engine's stall detector
     plan's 197K case scaled to the rig's context);
   * one engine restart mid-run (RESTART_AT, a fraction of the turns): every agent comes back in a burst and each
     re-admission blocks the batch in turn - the reload/restart stall the plan names.  An agent whose turn is in
-    flight (or due) when the engine stops retries the same turn until the engine is back, so the burst happens;
+    flight (or due) when the engine stops - connection errors, and the new server's 503 "the model is loading"
+    wall for the whole load - retries the same turn until the engine is back, so the burst happens;
 
 The engine's stall detector (SAGUARO_STALL_WARN_MS, set below the gate so the 1.5-2 s gaps a PASS tolerates are seen
 too) names every all-slot gap as it happens; this run reads those lines off the engine log and hands them to
@@ -82,7 +83,10 @@ def ask_turn(port: int, slot_msgs: list, max_tokens: int, timeout: int) -> list:
 
 # the restart window: an agent whose turn fails while the engine is down for the mid-run restart retries the same
 # turn every _RESTART_RETRY_S seconds for up to _RESTART_RETRIES tries - long enough to cover the restart's stop
-# plus a model load (CardServer.wait_ready waits up to 1200 s)
+# plus a model load (CardServer.wait_ready waits up to 1200 s).  The window includes the server's OWN transient
+# answers: the new server binds the port before the engine starts and answers every route 503 "the model is
+# loading" (Retry-After: 5) for the whole load (serve/server.py's loading handler, issue #20), so a 5xx retries
+# like a no-answer failure (REVIEW-RESULT finding 1: without this the wall kills every agent still running).
 _RESTART_RETRIES = 240          # 240 * 5 s = 20 min
 _RESTART_RETRY_S = 5.0
 
@@ -94,17 +98,29 @@ def ask_turn_across_restart(port: int, slot_msgs: list, max_tokens: int, timeout
     A turn that fails WITHOUT an HTTP answer (the engine stopped: connection refused / reset, a truncated body)
     retries the same turn until the engine answers again or the budget runs out - that is the re-admission burst
     the plan's item 3 is about (every agent comes back and each re-admission blocks the batch in turn).  Without
-    it the restart ends every agent thread and no agent ever returns (REVIEW-RESULT finding 6).  A turn the server
-    ANSWERED with an HTTP error (a 400: the prompt does not fit) is a real workload failure: said once, not retried
-    - the run's verdict fails on it (stall_gate.run_verdict).  A timeout is not retried either: the engine is up
-    and silent, which is the stall this gate is about, not the restart."""
+    it the restart ends every agent thread and no agent ever returns (REVIEW-RESULT finding 6).  The server's
+    OWN transient answers retry the same way: during the restart the new server binds the port before the engine
+    starts and answers every route 503 "the model is loading" (Retry-After: 5) for the whole model load
+    (serve/server.py's loading handler, issue #20) - a 5xx says ASK AGAIN, so it retries like the no-answer
+    failures (REVIEW-RESULT finding 1: without this the wall kills every agent still running at the
+    restart and the burst never happens).  A turn the server answered with a 4xx (a 400: the prompt does not
+    fit) IS a real workload failure: said once, not retried - the run's verdict fails on it
+    (stall_gate.run_verdict).  A timeout is not retried either: the engine is up and silent, which is the stall
+    this gate is about, not the restart."""
     for attempt in range(_RESTART_RETRIES + 1):
         try:
             return ask_turn(port, slot_msgs, max_tokens, timeout)
-        except RuntimeError:
-            raise                                   # the server answered (an HTTP error): a real failure
+        except CR.AnswerError as e:
+            if e.status < 500:
+                raise                                   # a 4xx: the request's own fault - a real failure
+            if stop.is_set() or attempt == _RESTART_RETRIES:
+                raise                                   # the engine is not coming back / the budget ran out
+            time.sleep(_RESTART_RETRY_S)                # the server's transient answer: ask again
         except TimeoutError:
             raise                                   # the engine is up and silent: a stall, not the restart
+        except RuntimeError:
+            raise                                   # (no HTTP answer raises one any more: a stray one stays a
+            #                                      #  real failure, not a silent retry)
         except Exception:
             if stop.is_set() or attempt == _RESTART_RETRIES:
                 raise

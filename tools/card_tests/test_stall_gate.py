@@ -13,18 +13,29 @@ release gate reads off a card run:
                       windows and a FAIL names the step;
   run_verdict       - the card run's whole verdict: the stall verdict weighed with the workload's own health - a
                       run with workload errors, no completed turn or a failed restart FAILs whatever the detector
-                      said (a degenerate run proves nothing: the detector said nothing because no work ran).
+                      said (a degenerate run proves nothing: the detector said nothing because no work ran);
+  AnswerError /
+  ask_turn_across_
+  restart           - the mid-run restart's retry classification (REVIEW-RESULT finding 1): CR.ask's HTTP error
+                      carries the status; the server's OWN transient answers (the restart's loading wall's 503
+                      "the model is loading", Retry-After: 5) retry like the no-answer failures, a 4xx fails once,
+                      a timeout is not retried.
 
 Run: /opt/llm/saguaro/.venv/bin/python tools/card_tests/test_stall_gate.py
 """
 from __future__ import annotations
 
+import http.server
+import json
 import sys
+import threading
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import cardrun as CR  # noqa: E402
 import stall_gate as SG  # noqa: E402
+import stall_gate_run as SGR  # noqa: E402
 
 
 class TestParse(unittest.TestCase):
@@ -147,6 +158,113 @@ class TestRunVerdict(unittest.TestCase):
         # the shape finding 2 names: every agent fails instantly, zero detector lines - the old verdict PASSed this
         ok, _ = SG.run_verdict([f"agent {i}: connection refused" for i in range(16)], 0, [], 2000.0)
         self.assertFalse(ok)
+
+
+class TestAskCarriesStatus(unittest.TestCase):
+    """CR.ask's HTTP error carries the status (REVIEW-RESULT finding 1): the restart retry must tell the
+    server's own 503 "the model is loading" from a 400, and the message text is not a contract.  Pinned against a
+    real local HTTP answer (CPU-only, an ephemeral 127.0.0.1 port - no card, no engine)."""
+
+    def test_http_error_carries_status_and_body(self):
+        codes = iter([503, 200])
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_POST(self):
+                code = next(codes)
+                body = json.dumps({"error": "the model is loading"} if code == 503 else {"ok": True}).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        httpd = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=httpd.serve_forever, daemon=True).start()
+        try:
+            port = httpd.server_address[1]
+            with self.assertRaises(CR.AnswerError) as cm:
+                CR.ask(port, {"messages": []}, timeout=10)
+            self.assertEqual(cm.exception.status, 503)
+            self.assertIn("HTTP 503 from the server", str(cm.exception))
+            self.assertIn("the model is loading", str(cm.exception))
+            self.assertIsInstance(cm.exception, RuntimeError)   # the shape every caller already catches
+            self.assertEqual(CR.ask(port, {"messages": []}, timeout=10), {"ok": True})
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+
+class TestRestartRetry(unittest.TestCase):
+    """The mid-run restart's retry classification (REVIEW-RESULT finding 1): the server's OWN transient answers -
+    the restart's loading wall answers 503 "the model is loading" (Retry-After: 5) for the whole model load -
+    retry like the no-answer failures; a 4xx is a real workload failure, said once; a timeout is the stall the
+    gate is about, not the restart."""
+
+    def setUp(self):
+        self._ask, self._retry_s = SGR.ask_turn, SGR._RESTART_RETRY_S
+        SGR._RESTART_RETRY_S = 0.0            # the classification is what these pin, not the sleep
+        self.calls = 0
+        self.stop = threading.Event()
+
+    def tearDown(self):
+        SGR.ask_turn, SGR._RESTART_RETRY_S = self._ask, self._retry_s
+
+    def script(self, *outcomes):
+        """A stand-in for ask_turn: raises or returns `outcomes` in order (the last one repeats)."""
+        def fake(port, msgs, max_tokens, timeout):
+            self.calls += 1
+            o = outcomes[min(self.calls - 1, len(outcomes) - 1)]
+            if isinstance(o, BaseException):
+                raise o
+            return o
+        return fake
+
+    def test_loading_wall_503_then_200_survives(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        wall = CR.AnswerError(503, '{"error": "the model is loading"}')
+        SGR.ask_turn = self.script(wall, wall, msgs)
+        self.assertEqual(SGR.ask_turn_across_restart(1, msgs, 64, 10, self.stop), msgs)
+        self.assertEqual(self.calls, 3)
+
+    def test_a_500_is_retried_like_the_503_wall(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        SGR.ask_turn = self.script(CR.AnswerError(500, "boom"), msgs)
+        SGR.ask_turn_across_restart(1, msgs, 64, 10, self.stop)
+        self.assertEqual(self.calls, 2)
+
+    def test_a_400_fails_once_and_is_not_retried(self):
+        SGR.ask_turn = self.script(CR.AnswerError(400, "context too long"))
+        with self.assertRaises(CR.AnswerError):
+            SGR.ask_turn_across_restart(1, [{"role": "user", "content": "hi"}], 64, 10, self.stop)
+        self.assertEqual(self.calls, 1)
+
+    def test_the_wall_until_the_budget_runs_out_fails(self):
+        SGR.ask_turn = self.script(CR.AnswerError(503, '{"error": "the model is loading"}'))
+        with self.assertRaises(CR.AnswerError):
+            SGR.ask_turn_across_restart(1, [], 64, 10, self.stop)
+        self.assertEqual(self.calls, SGR._RESTART_RETRIES + 1)
+
+    def test_a_503_stops_at_once_when_stop_is_set(self):
+        self.stop.set()
+        SGR.ask_turn = self.script(CR.AnswerError(503, "loading"))
+        with self.assertRaises(CR.AnswerError):
+            SGR.ask_turn_across_restart(1, [], 64, 10, self.stop)
+        self.assertEqual(self.calls, 1)
+
+    def test_no_answer_failures_still_retry(self):
+        msgs = [{"role": "user", "content": "hi"}]
+        SGR.ask_turn = self.script(ConnectionRefusedError("down"), msgs)
+        SGR.ask_turn_across_restart(1, msgs, 64, 10, self.stop)
+        self.assertEqual(self.calls, 2)
+
+    def test_a_timeout_is_not_retried(self):
+        SGR.ask_turn = self.script(TimeoutError())
+        with self.assertRaises(TimeoutError):
+            SGR.ask_turn_across_restart(1, [], 64, 10, self.stop)
+        self.assertEqual(self.calls, 1)
 
 
 if __name__ == "__main__":

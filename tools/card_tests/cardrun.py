@@ -216,9 +216,20 @@ def health_status(port: int) -> str:
         return "loading"
 
 
+class AnswerError(RuntimeError):
+    """The server ANSWERED with an HTTP error; `.status` is the code and the message carries the server's body.
+    A 5xx is the server's OWN transient answer - the restart's loading wall answers 503 "the model is loading"
+    with Retry-After: 5 for the whole model load (stall_gate_run retries those) - while a 4xx is the request's
+    own fault: a real failure.  A RuntimeError too, so every caller that already catches it is unchanged."""
+
+    def __init__(self, status: int, reason: str):
+        super().__init__(f"HTTP {status} from the server: {reason}")
+        self.status = int(status)
+
+
 def ask(port: int, body: dict, timeout: int = 1800) -> dict:
-    """POST /v1/chat/completions (no key: the test copy has none) and answer the JSON; an HTTP error carries
-    the server's body (the 400's reason) in the exception."""
+    """POST /v1/chat/completions (no key: the test copy has none) and answer the JSON; an HTTP error raises an
+    `AnswerError` carrying the status and the server's body (the 400's reason, the loading wall's 503)."""
     req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions",
                                  data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
     try:
@@ -226,7 +237,7 @@ def ask(port: int, body: dict, timeout: int = 1800) -> dict:
             return json.loads(r.read())
     except urllib.error.HTTPError as e:
         reason = e.read().decode("utf-8", "replace")[:300]
-        raise RuntimeError(f"HTTP {e.code} from the server: {reason}") from None
+        raise AnswerError(e.code, reason) from None
 
 
 def answer_of(reply: dict) -> tuple:
