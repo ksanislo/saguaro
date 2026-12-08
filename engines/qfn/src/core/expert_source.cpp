@@ -5204,10 +5204,10 @@ void expert_pool_dispatch(void* user, const float* x_f, const int32_t* ids, cons
 namespace {
 // the verify window's per-entry tables in `expert_pool_dispatch_multi` (`kind`, `distinct`, `first_of`)
 // are fixed arrays of this many entries: MAXT tokens of the model's 10 routed experts must fit, and a larger k is
-// refused at run time rather than written past them.  burst-b1: MAXT is the wide window's 16 (SAGUARO_BURST_WIDE),
-// so 16 x 10 = 160 must fit - the tables go to 256 (Qwen4's 16 x 8 = 128 fits either way; a 10-expert geometry's
+// refused at run time rather than written past them.  burst-b2: MAXT is the wide window's 64 (SAGUARO_BURST_WIDE),
+// so 64 x 10 = 640 must fit - the tables go to 640 (Qwen4's 64 x 8 = 512 fits either way; a 10-expert geometry's
 // wide window fits here and is refused at Verifier::init by the device plan's kResidentPlanEntries instead).
-constexpr int64_t kMaxWindowEntries = 256;
+constexpr int64_t kMaxWindowEntries = 640;
 static_assert(strata::kernels::cpu::MAXT * 10 <= kMaxWindowEntries, "a verify window's entries overflow the tables");
 }  // namespace
 

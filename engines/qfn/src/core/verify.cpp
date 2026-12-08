@@ -841,8 +841,8 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     // The device plan's entries (resident_plan_kernel: one thread per row x top-k, kResidentPlanEntries) bound
-    // the wide window per geometry: Qwen4's 16 x 8 fits exactly, a 10-expert geometry's 16 x 10 would not -
-    // refused here, not dropped.
+    // the wide window per geometry: Qwen4's 64 x 8 fits exactly (burst-b2; 16 x 8 before), a 10-expert
+    // geometry's 64 x 10 would not - refused here, not dropped.
     if (max_t > strata::kernels::kVerifyMaxT &&
         (int64_t) max_t * (int64_t) ss.k > strata::kernels::kResidentPlanEntries) {
         err = "verify: a wide window's device plan needs at most " + std::to_string(strata::kernels::kResidentPlanEntries) +

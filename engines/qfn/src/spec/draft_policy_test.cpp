@@ -8,7 +8,8 @@
 //   5. the policy never proposes a window beyond its cap.
 // burst-a adds the streak trigger's checks and the on/off greedy-identity simulation (SAGUARO_BURST_EDIT).
 // burst-b1 adds the wide cap's checks (SAGUARO_BURST_WIDE): the tables reach kVerifyWideMaxT, the unmeasured
-// 16-row window probes and is priced by its measurements, the streak's "full" is the wide cap.
+// wide window probes and is priced by its measurements, the streak's "full" is the wide cap.  burst-b2 raises
+// the cap to 64 and adds the AIMD bet's checks (SAGUARO_BURST_BET).
 #include "strata/spec/draft_policy.hpp"
 #include "strata/spec/suffix_drafter.hpp"
 
@@ -228,25 +229,27 @@ int main() {
     {
         // burst-b1 (SAGUARO_BURST_WIDE): the policy at the wide window's cap - the tables reach kVerifyWideMaxT,
         // the unmeasured wide size is probed for a confident lookup and priced by its measurements, the streak
-        // trigger's "full" is the wide cap, and no pick ever passes it.
+        // trigger's "full" is the wide cap, and no pick ever passes it.  burst-b2: the cap is 64.
         static_assert(DraftPolicy::kMaxT == strata::kernels::kVerifyWideMaxT, "the policy's tables reach the wide cap");
         static_assert(strata::kernels::kVerifyGraphSlots == strata::kernels::kVerifyWideMaxT + 1,
                       "one window-graph slot per width up to the wide cap");
-        static_assert(strata::kernels::kResidentPlanEntries == 128, "the resident device plan's entries (Qwen4: 16 x 8)");
-        DraftPolicy p(16);
-        check(p.choose(4, 20, 40).t <= 16, "wide: never beyond the wide cap");
-        DraftPolicy r(16);
+        static_assert(strata::kernels::kResidentPlanEntries == 512, "the resident device plan's entries (Qwen4: 64 x 8)");
+        static_assert(strata::kernels::kVerifyWideMaxT == 64, "burst-b2: the wide window reaches 64 rows");
+        DraftPolicy p(strata::kernels::kVerifyWideMaxT);
+        check(p.choose(4, 100, 40).t <= strata::kernels::kVerifyWideMaxT, "wide: never beyond the wide cap");
+        DraftPolicy r(strata::kernels::kVerifyWideMaxT);
         for (int i = 0; i < 50; ++i) r.observe(false, 4, 3, 0, cost(4));        // a near-perfect MTP, only size 4 seen
-        const DraftPolicy::Pick pk = r.choose(4, 15, 40);                        // a confident long-match lookup
-        check(pk.lookup && pk.t == 16, "wide: the unmeasured 16-row window is probed for a confident lookup");
-        for (int i = 0; i < 3; ++i) r.observe(true, 16, 15, 40, 8.0 * cost(16));  // it turns out very expensive
-        check(!r.choose(4, 15, 40).lookup, "wide: after the probes, the measured cost decides");
-        DraftPolicy q(16);   // the streak trigger's "full" is the wide cap
+        const int WT = strata::kernels::kVerifyWideMaxT;
+        const DraftPolicy::Pick pk = r.choose(4, WT - 1, 40);                   // a confident long-match lookup
+        check(pk.lookup && pk.t == WT, "wide: the unmeasured wide window is probed for a confident lookup");
+        for (int i = 0; i < 3; ++i) r.observe(true, WT, WT - 1, 40, 8.0 * cost(WT));  // it turns out very expensive
+        check(!r.choose(4, WT - 1, 40).lookup, "wide: after the probes, the measured cost decides");
+        DraftPolicy q(WT);   // the streak trigger's "full" is the wide cap
         q.set_burst_edit(true);
-        q.observe(true, 16, 15, 40, cost(16));
-        q.observe(true, 16, 15, 40, cost(16));
+        q.observe(true, WT, WT - 1, 40, cost(WT));
+        q.observe(true, WT, WT - 1, 40, cost(WT));
         check(q.burst_active(), "wide: the streak's full window is the wide cap");
-        q.observe(true, 15, 14, 40, cost(15));
+        q.observe(true, WT - 1, WT - 2, 40, cost(WT - 1));
         check(!q.burst_active(), "wide: one row below the cap ends the streak");
     }
     std::printf(g_fail ? "FAIL\n" : "PASS\n");

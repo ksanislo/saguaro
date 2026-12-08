@@ -11,9 +11,16 @@ namespace {
 // measured round times replace it). Between the RTX 5070's measured curves: +10 ms per token with every missed expert
 // on the CPU (bench/results/2026-09-27-spec/window-cost), flatter with the default CPU/DMA split.  burst-b1: the
 // entries past 8 continue the same per-token slope for the wide window's sizes (SAGUARO_BURST_WIDE) - a prior
-// only, replaced by the first measured round of each width.
-constexpr double kShape[DraftPolicy::kMaxT + 1] = {0.0, 1.0, 1.35, 1.7, 2.05, 2.45, 2.85, 3.25, 3.6,
-                                                   4.0,  4.4,  4.8, 5.2,  5.6,  6.0,  6.4,  6.8};
+// only, replaced by the first measured round of each width.  burst-b2: the slope continues to the 64-row cap
+// (docs/design/burst-b2.md) - a 64-row window is priced near 26x a one-token round until its first measurement.
+constexpr double kShape[DraftPolicy::kMaxT + 1] = {
+    0.0,  1.0,  1.35, 1.7,  2.05, 2.45, 2.85, 3.25, 3.6,  4.0,
+    4.4,  4.8,  5.2,  5.6,  6.0,  6.4,  6.8,  7.2,  7.6,  8.0,
+    8.4,  8.8,  9.2,  9.6,  10.0, 10.4, 10.8, 11.2, 11.6, 12.0,
+    12.4, 12.8, 13.2, 13.6, 14.0, 14.4, 14.8, 15.2, 15.6, 16.0,
+    16.4, 16.8, 17.2, 17.6, 18.0, 18.4, 18.8, 19.2, 19.6, 20.0,
+    20.4, 20.8, 21.2, 21.6, 22.0, 22.4, 22.8, 23.2, 23.6, 24.0,
+    24.4, 24.8, 25.2, 25.6, 26.0};
 constexpr double kCostAlpha = 0.1;    // EMA weight of a new round time
 constexpr double kTokAlpha = 0.05;    // EMA weight of a new MTP window outcome
 constexpr double kCalDecay = 0.995;   // the MTP probability -> acceptance table fades slowly

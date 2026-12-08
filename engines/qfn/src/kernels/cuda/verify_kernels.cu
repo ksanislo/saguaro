@@ -1373,12 +1373,14 @@ void handoff_publish(float* dst, const float* a, int64_t na, const float* b, int
 
 namespace {
 // one thread per window entry: up to the wide window's tokens x the larger top-k (burst-b1: kVerifyWideMaxT *
-// kResidentPlanEntries' bound is checked at Verifier::init - Qwen4's 16 x 8 = 128 fits exactly; #646 had 64: a
-// window of 7+ tokens lost its last entries)
+// kResidentPlanEntries' bound is checked at Verifier::init - Qwen4's 64 x 8 = 512 fits exactly since burst-b2
+// (16 x 8 before); #646 had 64: a window of 7+ tokens lost its last entries)
 constexpr int kResidentPlanMax = kResidentPlanEntries;
-static_assert(kResidentPlanMax >= kVerifyWideMaxT * 8, "resident_plan: Qwen4's wide window's entries (16 x 8)");
-// the parallel scan keeps one partial sum per warp in s_wsum[4] and packs (entries << 16 | groups) in an int
-static_assert(kResidentPlanMax <= 128 && kResidentPlanMax % 32 == 0, "resident_plan: at most 4 warps");
+static_assert(kResidentPlanMax >= kVerifyWideMaxT * 8, "resident_plan: Qwen4's wide window's entries (64 x 8)");
+// the parallel scan keeps one partial sum per warp in s_wsum[kResidentPlanWarps] and packs (entries << 16 | groups)
+// in an int
+constexpr int kResidentPlanWarps = kResidentPlanMax / 32;
+static_assert(kResidentPlanMax <= 512 && kResidentPlanMax % 32 == 0, "resident_plan: at most 16 warps");
 static_assert(kResidentPlanMax < 32768, "resident_plan: the packed entry count must stay below 2^15");
 __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
@@ -1387,7 +1389,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     __shared__ int32_t s_ids[kResidentPlanMax];
     __shared__ bool s_drp[kResidentPlanMax];
     __shared__ int32_t s_excl[kResidentPlanMax];
-    __shared__ int32_t s_wsum[4];
+    __shared__ int32_t s_wsum[kResidentPlanWarps];
     __shared__ int s_bad;
     const int tid = threadIdx.x;
     if (tid == 0) s_bad = 0;
@@ -1459,7 +1461,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
     if (is_first) {
         int tot = s_excl[tid];
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < kResidentPlanWarps; ++w) {
             if (w < warp) tot += s_wsum[w];
         }
         const int grp_idx = tot & 0xffff;
@@ -1471,7 +1473,7 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         const int fj_warp = first_j >> 5;
         int fj_tot = s_excl[first_j];
 #pragma unroll
-        for (int w = 0; w < 4; ++w) {
+        for (int w = 0; w < kResidentPlanWarps; ++w) {
             if (w < fj_warp) fj_tot += s_wsum[w];
         }
         const int out_idx = (fj_tot >> 16) + rank_in_group;
@@ -1479,7 +1481,9 @@ __global__ void __launch_bounds__(kResidentPlanMax) resident_plan_kernel(const i
         tok[out_idx] = tid / k;
     }
     if (tid == 0) {
-        const int tot = s_wsum[0] + s_wsum[1] + s_wsum[2] + s_wsum[3];
+        int tot = 0;
+#pragma unroll
+        for (int w = 0; w < kResidentPlanWarps; ++w) tot += s_wsum[w];
         const int groups = tot & 0xffff, entries = tot >> 16;   // (n when nothing is dropped)
         start[groups] = entries;
         start2[0] = entries;

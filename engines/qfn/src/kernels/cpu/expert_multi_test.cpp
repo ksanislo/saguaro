@@ -1,7 +1,7 @@
 // src/kernels/cpu/expert_multi_test.cpp - plan v0.3 P6: one expert, several tokens (CPU only, synthetic data).
 //
 //   expert_multi_test              bitwise check: s2_expert_vnni_multi vs s2_expert_vnni_q per token, n = 1..MAXT
-//                                  (burst-b1: MAXT is the wide window's 16 - the 9..16 rounds run the entry
+//                                  (burst-b2: MAXT is the wide window's 64 - the 9..64 rounds run the entry
 //                                  points' groups of 8, so this is also the chunking's bitwise check: every
 //                                  token stays bitwise the single-token kernel's)
 //   expert_multi_test --bench [E]  time per expert for n = 1..5 over E synthetic experts (default 256 = 354 MB,
@@ -21,10 +21,10 @@
 
 namespace c = strata::kernels::cpu;
 
-// burst-b1 sizing: the CPU expert path holds the wide verify window's tokens (kVerifyWideMaxT), and the
-// split multi's expert buffers cover the window's worst case (16 x 8 = 128 distinct experts on Qwen4's k = 8)
+// burst-b2 sizing: the CPU expert path holds the wide verify window's tokens (kVerifyWideMaxT, 64), and the
+// split multi's expert buffers cover the window's worst case (64 x 8 = 512 distinct experts on Qwen4's k = 8)
 static_assert(c::MAXT == strata::kernels::kVerifyWideMaxT, "cpu::MAXT is the wide window's cap");
-static_assert(c::ExpertPool::kMaxSplitMulti == 128, "the split multi's expert buffers cover the wide window");
+static_assert(c::ExpertPool::kMaxSplitMulti == 512, "the split multi's expert buffers cover the wide window");
 
 namespace {
 // the pool's path: the gate/up rows, the second activation quantization, the down rows (what the engine's expert

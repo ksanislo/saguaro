@@ -24,17 +24,18 @@ inline constexpr int kVerifyMaxT = 8;
 // burst-b1 (SAGUARO_BURST_WIDE): the wide verify window's cap.  The solo path's window reaches this many rows
 // when the switch is on; the engine's construction keeps kVerifyMaxT when it is off, so the default is
 // byte-identical.  Every <= kVerifyMaxT-row piece the window runs through has a wide form (groups of 8
-// columns/rows, T-sized storage) - docs/design/burst-b.md.
-inline constexpr int kVerifyWideMaxT = 16;
+// columns/rows, T-sized storage) - docs/design/burst-b.md.  burst-b2: 64 - the design's T=32 and 64 windows
+// (docs/design/burst-b2.md); the same groups-of-8 chunking and T-sized storage carry it.
+inline constexpr int kVerifyWideMaxT = 64;
 
 // The window graphs are captured per window size 0..T (verify.hpp's exec_ arrays): one slot per size up to
 // the wide cap.
 inline constexpr int kVerifyGraphSlots = kVerifyWideMaxT + 1;
 
 // resident_plan_kernel's entries - one thread per window entry (rows x top-k), verify_kernels.cu.  The wide
-// window's device plan fits while max_t * k <= this (Qwen4's 16 x 8 = 128; a 10-expert geometry refuses the
-// wide window at init rather than drop entries).
-inline constexpr int kResidentPlanEntries = 128;
+// window's device plan fits while max_t * k <= this (Qwen4's 64 x 8 = 512; a 10-expert geometry refuses the
+// wide window at init rather than drop entries - 64 x 10 = 640 does not fit).
+inline constexpr int kResidentPlanEntries = 512;
 
 // SAGUARO_BURST_WIDE (default 0 = off): the wide verify window's switch, read once per process (the "=1"
 // idiom of SAGUARO_BURST_EDIT / SAGUARO_SPEC_COST).  Off, every path runs exactly as before; on, the solo
