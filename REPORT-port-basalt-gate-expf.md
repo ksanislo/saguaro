@@ -160,6 +160,14 @@ repo's gates for this change are card tests and are the manager's (section 6).
 
 ## 5. The manager's GPU list
 
+Host classes (the plan's 12-07 PER HOST CLASS rule - say which apply): the change is in engines/qfn's
+strata_kernels, compiled for CUDA and HIP, so T4 sm_75, P40 sm_61 and RX 9070 XT gfx1201 APPLY (MI50 gfx906
+optionally - item 5).  Mac Metal is NOT APPLICABLE: the Metal engine stubs fused_gr_read/gr_read
+(engines/qfn/metal/src/engine/stubs.cpp:202-218) and runs its own MSL gr_read
+(engines/qfn/metal/src/engine/window.cpp:895), which this port does not touch.  Run run.sh per applicable class
+(parity = the exactness figures, ab = the speed on vs off), and the manager grades POS/NEU/NEG per class into
+plans/q1/PORT-RESULTS.md.
+
 1. The real builds, both arms (the first real compile of the two TUs - this box has no toolkit): OFF = the
    branch at default options; ON = -DSAGUARO_GR_EXPF_GATES=ON (tools/qfn/build.sh's recipe carries the option
    through -DSAGUARO_GR_EXPF_GATES=ON on the cmake line, or configure engines/qfn directly). Both must build

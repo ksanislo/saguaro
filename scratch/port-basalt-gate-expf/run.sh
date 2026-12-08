@@ -60,6 +60,20 @@
 #   dry     print every command parity+ab+kl would run and the derived-config plan; run nothing real,
 #           write nothing.
 #
+# host classes (the plan's 12-07 PER HOST CLASS rule - say which apply): the change is in engines/qfn's
+# strata_kernels (fused_gr.cu, cvec.cu), compiled for CUDA and HIP, so it touches these classes:
+#   T4 sm_75            APPLIES
+#   P40 sm_61           APPLIES
+#   RX 9070 XT gfx1201  APPLIES (HIP)
+#   MI50 gfx906         optionally (the #ifdef is compiler-agnostic - both spellings exist under HIP; the
+#                       REPORT's section 5 optional HIP compile covers it)
+#   Mac Metal           NOT APPLICABLE - the Metal engine stubs fused_gr_read/gr_read
+#                       (engines/qfn/metal/src/engine/stubs.cpp:202-218) and runs its own MSL gr_read
+#                       (engines/qfn/metal/src/engine/window.cpp:895), which this port does not touch.
+# Per class, run this script on that class's two build dirs: parity = the exactness figures (the gates on both
+# arms; the KL gate is the exactness verdict for a numerics-changing switch), ab = the speed on vs off (the
+# per-arm decode tok/s).  The manager grades POS/NEU/NEG per class into plans/q1/PORT-RESULTS.md.
+#
 # env:
 #   PROMPT_TOK  the prompt's token ids file (commas or whitespace separated) - required by a real ab run
 #   MAXNEW      tokens to generate (default 256)
