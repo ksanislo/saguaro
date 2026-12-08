@@ -459,8 +459,26 @@ bool Model::kv_back_gpu(Gpu& gp, int64_t tok_end) {
             return true;
         }
         for (size_t j = 0; j < got.size(); ++j) vmm::release(got[j]);   // (a granule the driver will not give:
-        const size_t gave = pool_give_gpu(gp, bytes);                    //  the pool's coldest slots give way first)
-        if (gave == 0) return false;   // (the pool is at its floor and the driver still says no)
+        // kv-priority (Ken 12-07 RULE context-wins-over-caches): the grow takes from the EVICTABLE consumers in
+        // order of cheapest to refetch, down to their floors, before it is refused.  A parked conversation's rows
+        // are on disk - its restore point re-backs them when it is bound again - so its span gives way first; the
+        // expert VRAM pool's coldest slots give the remainder.  (The expert RAM tier and the OS page cache are
+        // host memory: they do not answer a device granule, so they are not asked here - the RAM tier's own
+        // give-back is SAGUARO_LING_GIVE_BACK's, and the setup sizes both.)
+        size_t gave = 0;
+        for (int s = 0; s < (int) gp.kv_backed.size() && gave < bytes; ++s) {
+            if (s == bound_conv_) continue;   // (the bound conversation is the one growing - never its own rows)
+            const size_t freed = kv_drop_conv(gp, s);
+            if (freed > 0) {
+                gave += freed;
+                std::fprintf(stderr, "ling elastic: CUDA%d a parked conversation's context cache gives %.2f MiB "
+                                     "back to a growing conversation's K/V (conversation %d; its rows are on disk "
+                                     "and re-back when it is bound again)\n",
+                             gp.dev, (double) freed / 1048576.0, s);
+            }
+        }
+        if (gave < bytes) gave += pool_give_gpu(gp, bytes - gave);
+        if (gave == 0) return false;   // (every cache is at its floor and the driver still says no)
     }
     return false;
 }
@@ -491,6 +509,36 @@ void Model::kv_unback_gpu(Gpu& gp, int64_t tok_end) {
         }
     }
     kv_backed = tok_end;
+}
+
+// kv-priority (Ken 12-07 RULE context-wins-over-caches): a PARKED conversation's K/V rows are on disk - its
+// restore point re-backs them when it is bound again (restore_kda_snapshot's kv_back_gpu, or the conversation's
+// own next advance) - so under pressure its whole span gives way to a growing conversation's K/V before the
+// expert pool does.  Drops conversation `conv`'s entire backing on this GPU (every granule of every region it
+// owns, its drafter pair included) and returns the bytes freed.  The bound conversation is never dropped (the
+// caller skips it); a conversation with no backing here frees nothing.
+size_t Model::kv_drop_conv(Gpu& gp, int conv) {
+    if (!elastic_kv_ || gp.kv_reg.empty()) return 0;
+    if (conv < 0 || conv >= (int) gp.kv_backed.size()) return 0;
+    if (gp.kv_backed[(size_t) conv] <= 0) return 0;
+    set_dev(gp.dev);
+    const size_t gran = gp.gran;
+    size_t freed = 0;
+    for (auto& rg : gp.kv_reg) {
+        if (rg.conv != conv) continue;
+        while (rg.mapped > 0) {
+            const uint64_t i = rg.mapped / gran - 1;
+            if (rg.h[i] != 0) {
+                vmm::unback(gp.kv_base, rg.off + (size_t) i * gran, gran);
+                vmm::release(rg.h[i]);
+                rg.h[i] = 0;
+            }
+            rg.mapped -= gran;
+            freed += gran;
+        }
+    }
+    gp.kv_backed[(size_t) conv] = 0;
+    return freed;
 }
 
 // Give `need_b` of the expert pool back to the driver: the layer with the most giveable slots loses its top ones
