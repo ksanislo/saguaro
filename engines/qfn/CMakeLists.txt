@@ -2733,7 +2733,8 @@ endif()
 
 # clang-cl (CMake: MSVC + Clang) takes cl's /arch: spelling but, unlike cl, checks intrinsics against the enabled
 # features - /arch:AVX512 leaves VNNI/VBMI off, /arch:AVX2 leaves FMA/F16C off. Give every CPU kernel file the
-# same feature set the GCC/Clang branch names, read from the /arch: level its MSVC options already carry.
+# same feature set the GCC/Clang branch names, read from the /arch: level its MSVC options already carry. Flags
+# the P6 block above already named for the file are not repeated (review N2): the net set is the same, said once.
 if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
   file(GLOB _saguaro_cpu_kernels "${CMAKE_CURRENT_SOURCE_DIR}/src/kernels/cpu/*.cpp")
   foreach(_f IN LISTS _saguaro_cpu_kernels)
@@ -2741,15 +2742,21 @@ if(MSVC AND CMAKE_CXX_COMPILER_ID STREQUAL "Clang")
     if(NOT _o)
       continue()
     endif()
+    set(_add)
     if(_o MATCHES "/arch:AVX512")
-      list(APPEND _o "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
-                     "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512vpopcntdq" "/clang:-mbmi2"
-                     "/clang:-mf16c" "/clang:-mfma")
+      set(_add "/clang:-mavx512f" "/clang:-mavx512bw" "/clang:-mavx512vl" "/clang:-mavx512dq"
+               "/clang:-mavx512vnni" "/clang:-mavx512vbmi" "/clang:-mavx512vpopcntdq" "/clang:-mbmi2"
+               "/clang:-mf16c" "/clang:-mfma")
     elseif(_o MATCHES "/arch:AVX2")
-      list(APPEND _o "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
+      set(_add "/clang:-mavx2" "/clang:-mfma" "/clang:-mf16c")
     elseif(_o MATCHES "/arch:AVX")
-      list(APPEND _o "/clang:-mavx")
+      set(_add "/clang:-mavx")
     endif()
+    foreach(_flag IN LISTS _add)   # (the P6 block may have named some already)
+      if(NOT _flag IN_LIST _o)
+        list(APPEND _o "${_flag}")
+      endif()
+    endforeach()
     set_source_files_properties("${_f}" PROPERTIES COMPILE_OPTIONS "${_o}")
   endforeach()
 endif()

@@ -5,8 +5,8 @@ stops saying exactly how to get LLVM (winget install -e --id LLVM.LLVM), the pic
 too, and a CUDA toolkit CUDA_PATH points at (one unpacked outside Program Files) is a candidate as given.  No GPU,
 no network, no Windows needed: WIN and the probes are mocked; Linux and Mac lines are asserted unchanged.  The
 engines/qfn sub-build's compiler forwarding (REVIEW-RESULT F1 - ExternalProject does not pass the compilers down
-by itself, so the top CMakeLists names them on every Windows arch list) is checked by running the real forwarding
-block from CMakeLists.txt under `cmake -P`: CPU-only.
+by itself, so the top CMakeLists names them on every Windows arch list) and the clang-cl feature-flag dedupe
+(N2) are checked by running the real blocks from the two CMakeLists under `cmake -P`: CPU-only.
 
     python -m unittest tools.test_setup_clangcl -v
 """
@@ -262,6 +262,58 @@ class QfnSubbuildForwarding(unittest.TestCase):
         """Unchanged: off Windows with a modern arch list the sub-build keeps detecting its own compilers, as
         before this fix."""
         self.assertEqual(self.flags(win=False, old="", new=True), [])
+
+
+class ClangFeatureFlagDedupe(unittest.TestCase):
+    """The clang-cl feature-flag pass at the end of engines/qfn/CMakeLists.txt (REVIEW-RESULT N2): the P6 block
+    above already names some /clang: flags for expert.cpp and q2_avx2.cpp, so the pass appends only the flags the
+    file's options do not carry yet - the net set per file is the same, said once.  The check runs the real
+    append loop from engines/qfn/CMakeLists.txt under `cmake -P`: CPU-only."""
+
+    def append_loop(self):
+        text = (ROOT / "engines" / "qfn" / "CMakeLists.txt").read_text(encoding="utf-8")
+        m = re.search(r"set\(_add\).*?endforeach\(\)", text, re.S)
+        self.assertIsNotNone(m, "engines/qfn/CMakeLists.txt no longer has the clang-cl feature-flag append loop "
+                                "(set(_add) ... the foreach over it ... endforeach)")
+        return m.group(0)
+
+    def flags_for(self, options):
+        cmake = maya.shutil.which("cmake")
+        if cmake is None:
+            self.skipTest("no cmake on PATH")
+        # (the project's own minimum, so CMP0057 is NEW and IN_LIST is an operator, as in the real build)
+        script = ("cmake_minimum_required(VERSION 3.24)\n"
+                  f'set(_o "{options}")\n'
+                  f"{self.append_loop()}\n"
+                  "foreach(_x IN LISTS _o)\n"
+                  '  message(STATUS "FLAG ${_x}")\n'
+                  "endforeach()\n")
+        with tempfile.TemporaryDirectory() as t:
+            path = Path(t) / "clang_flags.cmake"
+            path.write_text(script, encoding="utf-8")
+            r = subprocess.run([cmake, "-P", str(path)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return [ln.split("FLAG ", 1)[1] for ln in r.stdout.splitlines() if "FLAG " in ln]
+
+    def test_expert_cpp_is_not_given_the_same_flags_twice(self):
+        """The P6 clang-cl block already names vnni / vbmi / f16c / fma for expert.cpp: the pass adds the rest
+        (f, bw, vl, dq, vpopcntdq, bmi2) and repeats nothing."""
+        self.assertEqual(self.flags_for("/arch:AVX512;/clang:-mavx512vnni;/clang:-mavx512vbmi;/clang:-mf16c;"
+                                        "/clang:-mfma"),
+                         ["/arch:AVX512", "/clang:-mavx512vnni", "/clang:-mavx512vbmi", "/clang:-mf16c",
+                          "/clang:-mfma", "/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl",
+                          "/clang:-mavx512dq", "/clang:-mavx512vpopcntdq", "/clang:-mbmi2"])
+
+    def test_q2_avx2_cpp_is_not_given_the_same_flags_twice(self):
+        self.assertEqual(self.flags_for("/arch:AVX2;/clang:-mfma;/clang:-mf16c"),
+                         ["/arch:AVX2", "/clang:-mfma", "/clang:-mf16c", "/clang:-mavx2"])
+
+    def test_an_avx512_file_of_the_msvc_block_gets_the_whole_set(self):
+        """iq_avx512.cpp and friends: the P6 MSVC block names only /arch:AVX512 - the pass adds every flag."""
+        self.assertEqual(self.flags_for("/arch:AVX512"),
+                         ["/arch:AVX512", "/clang:-mavx512f", "/clang:-mavx512bw", "/clang:-mavx512vl",
+                          "/clang:-mavx512dq", "/clang:-mavx512vnni", "/clang:-mavx512vbmi",
+                          "/clang:-mavx512vpopcntdq", "/clang:-mbmi2", "/clang:-mf16c", "/clang:-mfma"])
 
 
 class WindowsVisionLine(unittest.TestCase):
