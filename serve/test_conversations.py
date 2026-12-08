@@ -495,6 +495,77 @@ class ConvTitles(unittest.TestCase):
         self.assertIsNone(row2["session"])
 
 
+class ConvSidecar(unittest.TestCase):
+    """PLAN-conv-titles step 3: the session labels live in a sidecar beside the config (the server's other
+    sidecars' spot - the engine's --session-dir folder stays the engine's), so a restart's first turn still
+    knows a returning session's name.  The file carries the session ids and labels - never the prompt's text."""
+
+    def meta(self, headers=None, **body):
+        from email.message import Message
+        h = Message()
+        for k, v in (headers or {}).items():
+            h[k] = v
+        return client_identity(h, body)
+
+    def test_the_labels_survive_a_restart(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "run.conv-sessions.json"
+            svc = make_svc()
+            svc.conv_sessions_path = str(path)
+            c = svc._conv_open([1, 2, 3], "openai", "fix the build", RequestStat(), 0,
+                               meta=self.meta({"X-Session-Id": "ses_A"}, metadata={"title": "Fix the build"}))
+            self.assertEqual(c.title, "Fix the build")
+            data = json.loads(path.read_text(encoding="utf-8"))     # (the sidecar: labels only, never the prompt)
+            self.assertEqual(set(data), {"sessions"})
+            self.assertEqual(set(data["sessions"]["ses_A"]), {"label", "at"})
+            self.assertEqual(data["sessions"]["ses_A"]["label"], "Fix the build")
+            # a restart: the labels come back, and a returning session's new conversation keeps its name
+            svc2 = make_svc()
+            svc2.conv_sessions_path = str(path)
+            svc2.conv_sessions_load()
+            self.assertEqual(svc2.conv_sessions["ses_A"]["label"], "Fix the build")
+            c2 = svc2._conv_open([4, 5, 6], "openai", "more work now", RequestStat(), 0,
+                                 meta=self.meta({"X-Session-Id": "ses_A"}))
+            self.assertEqual(c2.title, "Fix the build")
+
+    def test_a_session_without_a_title_is_kept_under_its_words(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "run.conv-sessions.json"
+            svc = make_svc()
+            svc.conv_sessions_path = str(path)
+            svc._conv_open([1, 2, 3], "openai", "fix the build", RequestStat(), 0,
+                           meta=self.meta({"X-Session-Id": "ses_A"}))
+            self.assertEqual(json.loads(path.read_text(encoding="utf-8"))["sessions"]["ses_A"]["label"],
+                             "fix the build")
+            svc2 = make_svc()
+            svc2.conv_sessions_path = str(path)
+            svc2.conv_sessions_load()
+            c = svc2._conv_open([4, 5, 6], "openai", "here is the conversation so far: the build ...",
+                                RequestStat(), 0, meta=self.meta({"X-Session-Id": "ses_A"}))
+            self.assertEqual(c.title, "fix the build (compaction)")   # (the label survives; the mark is new)
+
+    def test_a_bad_sidecar_keeps_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = Path(d) / "run.conv-sessions.json"
+            svc = make_svc()
+            svc.conv_sessions_path = str(path)
+            path.write_text("not json {", encoding="utf-8")
+            svc.conv_sessions_load()                               # (a broken file: nothing kept, no raise)
+            self.assertEqual(len(svc.conv_sessions), 0)
+            path.write_text(json.dumps({"sessions": {"ses_A": {"label": 42}, "": {"label": "x"},
+                                                     "ses_B": {"label": "Build fix", "at": "soon"}}}),
+                            encoding="utf-8")
+            svc.conv_sessions_load()
+            self.assertEqual(list(svc.conv_sessions), ["ses_B"])   # (the odd records out, the good one in)
+            self.assertEqual(svc.conv_sessions["ses_B"]["at"], 0.0)
+
+    def test_without_a_path_nothing_is_written(self):
+        svc = make_svc()
+        svc._conv_open([1, 2, 3], "openai", "hi", RequestStat(), 0, meta={"x-session-id": "ses_A"})
+        self.assertEqual(len(svc.conv_sessions), 1)                # (the registry works without a sidecar ...)
+        svc.conv_sessions_load()                                    # (... and nothing is read or written)
+
+
 @unittest.skipUnless(shutil.which("node"), "Node.js is not installed")
 class PageLoads(unittest.TestCase):
     """monitor.js (the rewritten Conversations card) parses and imports in Node."""
@@ -508,6 +579,31 @@ class PageLoads(unittest.TestCase):
                                capture_output=True, encoding="utf-8", timeout=60)
         self.assertEqual(r.returncode, 0, r.stderr[-2000:])
         self.assertTrue(json.loads(r.stdout.strip().splitlines()[-1])["ok"])
+
+    def test_conv_label_prefers_the_clients_title(self):
+        """PLAN-conv-titles step 3: the page names a conversation by the client's title or its session's label
+        when the server carries one (`title`), and by the first user message's words when it does not."""
+        body = '''const {convLabel} = await import(web + "/monitor.js");
+process.stdout.write(JSON.stringify({
+  titled: convLabel({title: "Fix the build", words: "here is the conversation so far"}),
+  compaction: convLabel({title: "Fix the build (compaction)", words: "here is the"}),
+  plain: convLabel({words: "count the stars"}),
+  quoted: convLabel({words: '"quoted start'}),
+  none: convLabel({}), missing: convLabel(null)
+}));
+'''
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "t.mjs"
+            p.write_text(NODE_STUBS + body, encoding="utf-8")
+            r = subprocess.run(["node", str(p), (ROOT / "serve" / "web").resolve().as_uri()],
+                               capture_output=True, encoding="utf-8", timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        got = json.loads(r.stdout.strip().splitlines()[-1])
+        self.assertEqual(got["titled"], "Fix the build")
+        self.assertEqual(got["compaction"], "Fix the build (compaction)")
+        self.assertEqual(got["plain"], "count the stars")
+        self.assertEqual(got["quoted"], "quoted start")
+        self.assertEqual((got["none"], got["missing"]), ("", ""))
 
 
 if __name__ == "__main__":

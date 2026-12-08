@@ -5934,14 +5934,18 @@ class Service:
         self._conv_prune(now)
         return c
 
-    def _conv_session_put(self, sid, rec, now):
+    def _conv_session_put(self, sid, rec, now, changed=False):
         """(status_lock held) the session registry's door (PLAN-conv-titles): a record in with its last-seen
-        time now, the least recently seen dropped while the table is over CONV_SESSIONS_MAX."""
+        time now, the least recently seen dropped while the table is over CONV_SESSIONS_MAX.  `changed`: the
+        record is new or its label was rewritten - then the sidecar keeps the change (step 3); a mere last-seen
+        refresh does not write the file on every turn."""
         self.conv_sessions[sid] = rec
         rec["at"] = now
         self.conv_sessions.move_to_end(sid)
         while len(self.conv_sessions) > CONV_SESSIONS_MAX:
             self.conv_sessions.popitem(last=False)
+        if changed:
+            self._conv_sessions_save()
 
     def _conv_session_label(self, c, words, meta, now):
         """(status_lock held) PLAN-conv-titles step 2: the label a NEW conversation row takes, and its place in
@@ -5967,9 +5971,11 @@ class Service:
         rec = self.conv_sessions.get(sid)
         if rec is None:
             rec = {"label": label, "at": now}          # (the session's own record: the label it inherited or
-        elif title:                                    #  took here, kept under its own id from now on)
-            rec["label"] = title                       # (a client title refines the session's name)
-        self._conv_session_put(sid, rec, now)          # (in use: its last-seen moves, the LRU keeps it)
+            self._conv_session_put(sid, rec, now, changed=True)   #  took here, kept under its own id from now on)
+        else:
+            if title:
+                rec["label"] = title                   # (a client title refines the session's name)
+            self._conv_session_put(sid, rec, now, changed=bool(title))   # (in use: its last-seen moves)
 
     def _conv_session_touch(self, c, meta, now):
         """(status_lock held) a turn continues its row (PLAN-conv-titles step 2): the row keeps its label - a
@@ -5989,7 +5995,59 @@ class Service:
                 c.session = sid
             pr = self.conv_sessions.get(parent) if parent else None
             rec = {"label": (pr or {}).get("label") or c.title or c.words or "", "at": now}
-        self._conv_session_put(sid, rec, now)
+            self._conv_session_put(sid, rec, now, changed=True)
+        else:
+            self._conv_session_put(sid, rec, now)
+
+    def _conv_sessions_save(self):
+        """(status_lock held) PLAN-conv-titles step 3: the sidecar write - the session ids and their labels,
+        nothing else (never the prompt's text), beside the run config like the server's other sidecars.  The
+        engine's own --session-dir folder stays the engine's: its cap counts the folder's bytes and its scanner
+        reads session files only.  A write that fails is said once and dropped: the labels are a convenience
+        for the next start, never a state a request depends on."""
+        if not self.conv_sessions_path:
+            return
+        try:
+            path = Path(self.conv_sessions_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            data = {"sessions": {sid: {"label": r["label"], "at": r["at"]}
+                                 for sid, r in self.conv_sessions.items()}}
+            tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(data, indent=1), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError as e:
+            if not getattr(self, "_conv_meta_save_said", False):
+                self._conv_meta_save_said = True
+                print(f"[saguaro] the conversation labels are not kept between starts: {e}", flush=True)
+
+    def conv_sessions_load(self):
+        """PLAN-conv-titles step 3: the sidecar read at the start - the labels a previous start kept come back,
+        so the first turn after a restart still labels a returning session's conversations (its compactions
+        included).  Oldest first, so the registry's LRU drops what it must; a missing or unreadable file keeps
+        nothing and the server starts as it always did."""
+        if not self.conv_sessions_path:
+            return
+        try:
+            data = json.loads(Path(self.conv_sessions_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return
+        if not isinstance(data, dict):
+            return
+        kept = []
+        for sid, rec in (data.get("sessions") or {}).items():
+            if not isinstance(sid, str) or not sid or not isinstance(rec, dict):
+                continue
+            label = rec.get("label")
+            if not isinstance(label, str) or not label.strip():
+                continue
+            try:
+                at = float(rec.get("at") or 0)
+            except (TypeError, ValueError):
+                at = 0.0
+            kept.append((sid, {"label": label[:CONV_LABEL_MAX], "at": at}))
+        kept.sort(key=lambda kv: kv[1]["at"])
+        for sid, rec in kept[:CONV_SESSIONS_MAX]:
+            self.conv_sessions[sid] = rec
 
     def _conv_idle(self, c: Conversation, stat=None, ids=None, gen_tail=0, prompt_n=0, out_n=0, reused=None,
                    read_tok_s=None, decode_tok_s=None):
@@ -12360,6 +12418,10 @@ def main() -> int:
             svc.shared = {}
         # the model's live Turbo (PLAN-turbo-live): its sidecar file, beside the config but never in it
         svc.turbo_path = str(Path(a.config).with_suffix("")) + ".turbo.json"
+        # PLAN-conv-titles step 3: the client sessions' labels, kept between starts beside the config like the
+        # server's other sidecars (the engine's --session-dir folder stays the engine's)
+        svc.conv_sessions_path = str(Path(a.config).with_suffix("")) + ".conv-sessions.json"
+        svc.conv_sessions_load()
         svc.fifo.set_one(models.turbo_one_at_a_time(cfg))   # (Turbo left on, holding one answer at a time)
         try:
             svc.turbo_default = turbo_live.turbo_on(turbo_live.normalize_turbo(

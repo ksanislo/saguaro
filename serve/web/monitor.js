@@ -9,6 +9,11 @@ import {newChat} from "./chats.js";
 import {setSide, status} from "./sidebar.js";
 import {Icon} from "./ui.js";
 
+// PLAN-conv-titles: the name a conversation is shown by - the client's title or its session's label (`title`,
+// which opencode's compactions keep across the session and the summary request carries marked "(compaction)"),
+// else the first user message's first words (`words`, as before).  Pure: a page-logic test can run it.
+export const convLabel = (c) => ((c && (c.title || c.words)) || "").replace(/^"/, "");
+
 // ------------------------------------------------------------------ a sparkline (nothing drawn when idle: all zeros)
 function sparkPath(values, max) {
   const v = (values || []).map((x) => (x == null ? 0 : x));
@@ -277,7 +282,7 @@ function Now({m}) {
     // the conversation id when the server gives one: a resumed turn keeps its chat's label across turns
     const who = c.conv != null ? `#${c.conv}` : (API_NAMES[c.label] || c.label || `chat ${c.id != null ? c.id : ""}`).trim();
     const conv = convs[c.conv];
-    const words = conv && conv.words ? conv.words.replace(/^"/, "") : "";
+    const words = convLabel(conv);
     const [tone, text, btitle] = pausedBadge(c) || CHAT_STATES[c.state] || ["muted", c.state];
     const reading = c.state === "reading";
     let pct = null, rate = null, meta, metaDim = "";
@@ -1095,8 +1100,8 @@ function Conversations({m}) {
     return html`<tr class=${t ? "" : "is-idle"} key=${c.id}>
       <td><${PrioCell} c=${c}/></td>
       <td class="l"><${StateBadge} tone=${tone} text=${text} title=${btitle}/></td>
-      <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${c.words ? c.words.replace(/^"/, "")
-        : API_NAMES[c.api] || c.api || ""}</span></td>
+      <td class="l"><span class="ell"><b class="cid">#${c.id}</b>${convLabel(c)
+        || API_NAMES[c.api] || c.api || ""}</span></td>
       <td>${fmt(c.turns)}</td>
       <td>${c.context_used != null ? compact(c.context_used) : "–"}</td>
       <td>${cache ? html`<span class="slot">${gb(cache)}</span><span class="u">GB</span>` : "–"}</td>
