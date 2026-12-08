@@ -4276,7 +4276,17 @@ struct Model::Impl {
     // before any kernel names them: without spill the rows sit at their positions, so a conversation's writes are
     // a growing prefix; with spill they sit in the newest tier's ring slots p % sp_res, so the prefix stops at the
     // tier.  True for a layer whose rows were pinned whole at the load.  False with err: the driver refused the
-    // registration (a host out of RAM, the WSL cap) - what pinned before the refusal stays, the request ends.
+    // registration (a host out of RAM, the WSL cap) - what pinned before the refusal stays.
+    // kv-priority (Ken 12-07, RULE memory: context-wins-over-caches): a refusal does NOT end the request while an
+    // evictable cache could still give way.  The give: the arena's granules ABOVE the range - a displaced
+    // conversation's stale rows (its state is in its file, the slot folder, before the displacement) or never
+    // written - go back to the kernel (GranuleArena::release_above; no work in flight names them: the engine
+    // ensures before a kernel names a row and a sequence's positions are monotone), and the pin is asked once more
+    // (QFN's reactive relief, engines/qfn/src/core/layer.cpp:1309: round 0 asks, the step retries - a retry only
+    // when something was given).  With spill the arena is bounded by design (the ring + the read staging, :4249)
+    // and holds no stale high-water: there the refusal stands as it was.  The refusal that remains carries the
+    // numbers - what was wanted, what the caches gave, what is pinned now, the arena's size (the rule: only when
+    // MUST + K/V alone does not fit may a request be refused, and then with the numbers).
     bool kv_host_grow(Layer& l, int64_t end_pos, std::string& err) {
         if (l.res <= 0 || kv_arena.empty() || !kv_arena[(size_t) std::min(l.il, g.n_layer + 1)]) return true;
         maya::core::GranuleArena& ar = *kv_arena[(size_t) std::min(l.il, g.n_layer + 1)];
@@ -4285,6 +4295,26 @@ struct Model::Impl {
         if (bytes == 0) return true;
         std::string aerr;
         if (ar.ensure(0, bytes, kv_pinner(), aerr)) return true;
+        {
+            uint64_t wanted = 0;   // the bytes the grow still wants: the unpinned granules the range touches
+            const uint64_t gr = ar.granule_bytes(), tot = ar.reserved_bytes();
+            for (uint64_t at = 0; at < bytes; at += gr)
+                if (!ar.pinned_at(at)) wanted += std::min(gr, tot - at);
+            uint64_t given = 0;
+            if (!spill()) given = ar.release_above(bytes, kv_pinner());
+            if (given > 0) {
+                std::fprintf(stderr, "saguaro hy4: layer %d: %.2f MiB of pinned RAM above the conversation's reach "
+                             "went back to the kernel for its growing K/V (%.2f MiB still wanted; the pin retried)\n",
+                             l.il, (double) given / 1048576.0, (double) wanted / 1048576.0);
+                std::fflush(stderr);
+                if (ar.ensure(0, bytes, kv_pinner(), aerr)) return true;
+            }
+            std::fprintf(stderr, "saguaro hy4: layer %d: the streamed rows' grow refused with the caches at their "
+                         "floors: %.2f MiB wanted, %.2f MiB given back, %.2f MiB pinned now (the arena reserves "
+                         "%.2f GB)\n", l.il, (double) wanted / 1048576.0, (double) given / 1048576.0,
+                         (double) ar.pinned_bytes() / 1048576.0, (double) tot / 1e9);
+            std::fflush(stderr);
+        }
         char eb[300];
         std::snprintf(eb, sizeof eb, "KV streaming: no more pinned memory for layer %d's rows at position %lld (%s) - "
                       "a smaller context, or 8-bit rows: --kv q8", l.il, (long long) end_pos, aerr.c_str());
