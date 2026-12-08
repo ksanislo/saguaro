@@ -1,168 +1,146 @@
-# FIX-REPORT - no-hard-stalls: REVIEW-RESULT fixes
+# FIX-REPORT - no-hard-stalls: this round's REVIEW-RESULT fixes
 
-REVIEW-RESULT.md's verdict was FIX-FIRST on one correctness bug (finding 1) plus findings 2-3 as the pre-merge
-fixes and 4-6 as nits.  Every finding is addressed below: fixed, or not fixed with the reason.  Constraints
-observed: no GPU touched (no CUDA/HIP binary run, no engine, no server - only CPU-only Python tests and syntax
-checks), nothing outside the worktree read/listed/written, one test module run at a time, commits named-path
-with no attribution lines.  No C++ changed, so no engine rebuild was needed; serve/qfn_engine.py was not touched
-(at all - the source+generator rule never came into play).
+This round's REVIEW-RESULT verdict was FIX-FIRST on one correctness bug (finding 1: the mid-run restart's 503
+"the model is loading" wall is not retried, so every agent still running at the restart dies and the default run
+FAILs on "workload error"), plus finding 2 (process) and findings 3-4 (nits).  Every finding is addressed below:
+fixed, or not fixed with the reason.  Constraints observed: no GPU touched (no CUDA/HIP binary run, no engine, no
+server - only CPU-only Python tests; the one new test binds an ephemeral 127.0.0.1 port INSIDE the test process,
+no card, no engine), nothing outside the worktree read/listed/written, one test module run at a time, commits
+named-path with no attribution lines.  No C++ changed and serve/qfn_engine.py was not touched (at all - the
+source+generator rule never came into play), so the review's verified-build claim still stands for these commits.
 
-Commits (each fix, on `saguaro/q1-no-hard-stalls` on top of bd2ca4ebf):
+Commits this round (on `saguaro/q1-no-hard-stalls`, on top of 1b3861a56):
 
-- ef753ab90 FIX 1 - the gate runs the candidate engine (SAGUARO_TEST_EXE)
-- 3fa3f6d94 FIX 2 - a degenerate run no longer PASSes the gate
-- 6cfdafaa7 FIX 3 - the detector's bar is clamped at the gate's bar
-- 8e0264788 FIX 4 - REPORT-no-hard-stalls.md leaves git (the plan's rule)
-- 616c95733 FIX 6 - the card run's nits: restart retry, --batch guard, config argument
-- a970281f3 FIX 2 follow-up - the agent's failure comment matches the new verdict (comment only)
+- b1e4732f4 review FIX 1 - the restart's 503 loading wall retries, agents survive the mid-run restart
+- 239527577 review FIX 3 - the stall gate is listed in RELEASE-CHECKS.md; the big prompt is refused before the run
+- (this report) - FIX-REPORT.md rewritten for this round's findings
 
 ---
 
-## Finding 1 (HIGH) - the card run ignores SAGUARO_TEST_EXE: FIXED (ef753ab90)
+## Finding 1 (HIGH) - the 503 "model is loading" wall is not retried: FIXED (b1e4732f4)
 
-`tools/card_tests/stall_gate_run.py` built the test copy with `CR.test_config(cfg, out, a.port)` - no `exe=` -
-so `test_config` kept the config's own exe and every gate run silently measured the INSTALLED engine: the gate
-could never pass or fail this branch's code, contradicting its own docstring, `stall_gate.sh` and the report's
-GPU test 3.
+The server's loading handler binds the port before the engine starts and answers every engine route - including
+`/v1/chat/completions` - with `503 {"error": "the model is loading"}` + `Retry-After: 5` for the whole load window
+(serve/server.py's `_loading`, until `take_over`).  `CR.ask` turned ANY HTTP status into a plain `RuntimeError`,
+and `ask_turn_across_restart` re-raised every `RuntimeError` ("the server answered: a real failure") - so the
+first retry inside the wall (which spans the minutes-long model load) killed every agent thread still running at
+the restart, `run_verdict` FAILed the run on workload errors, and the re-admission burst the restart exists to
+produce never happened.
 
-Changed:
+Changed, per the review's fix shape (a status-carrying error rather than parsing the message text):
 
-- `test = CR.test_config(cfg, out, a.port, exe=CR.test_exe(cfg))` - the shape `p40_repeatability.py` /
-  `dflash_vs_mtp.py` use; `CR.test_exe` is now called in the file.
-- The start-up line prints the exe the run actually started (`test.get('exe')` - the candidate when
-  SAGUARO_TEST_EXE names one, the config's own otherwise), per cardrun's lesson that a PASS must never read as
-  the install's engine passing.
+- `tools/card_tests/cardrun.py`: new `AnswerError(RuntimeError)` carrying `.status` and the server's body in the
+  message (the same `HTTP <code> from the server: <reason>` text as before); `ask` raises it instead of a bare
+  `RuntimeError`.  It IS a `RuntimeError`, so every existing caller is unchanged - `p40_repeatability.py` catches
+  `RuntimeError`, `pause.py`/`end_marker.py` catch `Exception`, and none of them (or their tests) pins the
+  exception's exact type or message beyond the status text, which is preserved.
+- `tools/card_tests/stall_gate_run.py`: `ask_turn_across_restart` now catches `CR.AnswerError` BEFORE the generic
+  `RuntimeError`: a 4xx is still a real workload failure, said once (the run's verdict fails on it); a 5xx is the
+  server's OWN transient answer - the review's classification ("HTTP 5xx ... as retryable like the no-answer
+  failures") - so it retries the same turn every `_RESTART_RETRY_S` (5 s, matching the wall's `Retry-After: 5`)
+  up to the existing `_RESTART_RETRIES` (240 = 20 min, covering the stop plus a load, `wait_ready` allows 1200 s),
+  and stops early when `stop` is set (a failed `srv.restart()`).  No-answer failures retry as before; a
+  `TimeoutError` is still not retried (the engine up and silent is the stall the gate is about, not the restart).
+  The module docstring, the retry-budget comment and the function docstring all say the wall is part of the window.
+- `tools/card_tests/test_stall_gate.py`: +8 checks pinning it, as the review asked - a 503-then-200 sequence
+  survives (and a 500 too), a 400 fails once and is not retried, the wall until the budget runs out fails, a 503
+  stops at once when `stop` is set, no-answer failures still retry, a timeout is not retried; plus one check that
+  `CR.ask` really raises the status-carrying error against a real local HTTP answer (503 then 200, ephemeral port,
+  CPU-only).  The existing `run_verdict` checks are untouched alongside them.
 
-## Finding 2 (MEDIUM) - the gate PASSed on a degenerate run: FIXED (3fa3f6d94, a970281f3)
+Result: `Ran 26 tests ... OK` (the 18 existing + 8 new), CPU-only, run once.  The default run (restart on) now
+survives its own restart: agents mid-request or mid-pause at the restart ride out the 503 wall and come back in
+the burst; a run can only FAIL on workload errors if the engine genuinely never answers (budget out) or answers
+4xx - both real failures the verdict should see.
 
-`stall_gate_run.py` ended with `return 0 if ok and not any(e.startswith("restart") for e in errors) else 1`:
-agent-turn errors (every request 400 because the ~90K prompt does not fit max_context, the engine dying
-mid-run) were printed but never failed the run.  A run where all agents fail instantly produced zero detector
-lines and `stall_gate.verdict` PASSed "never stalled" - green on a run that did no work.
+## Finding 2 (LOW, process) - FIX-REPORT.md committed against the plan's rule: NOT REMOVED (this round's brief)
 
-Changed:
+The review left the decision to the manager: accept it (and say so in the plan's terms) or `git rm --cached` it as
+was done for REPORT-no-hard-stalls.md (8e0264788).  This round's brief explicitly says "write ./FIX-REPORT.md ...
+and commit it", which is the manager's instruction for this run and overrides the plan's "never commit
+REPORT/PLAN files" for this file - the same situation the previous FIX-REPORT recorded for its own run.  So this
+file is committed again (rewritten, below), and the plan's rule otherwise governs the task's REPORT-*/PLAN-*
+files, which stay untracked.  The shared info/exclude gap the review names (it names PLAN-/REPORT-/REVIEW-RESULT
+but not FIX-REPORT.md) is left as-is: adding it while this round's brief says to commit the file would contradict
+the brief; if the manager wants the plan's rule enforced here, `git rm --cached FIX-REPORT.md` follows the REPORT
+precedent and hides it from `git status` without touching history.
 
-- New pure function `stall_gate.run_verdict(errors, turns_done, stalls, gate_ms)`: the stall verdict weighed
-  with the workload's own health.  FAIL when the stall verdict fails, when the restart itself failed, when ANY
-  workload error is recorded (any error that is not the restart's own - agent turns and the big-prompt build
-  both count), or when no turn completed.  A degenerate run is now void, not a PASS.
-- `stall_gate_run.py`: `agent()` takes a `done` list and appends one entry per COMPLETED turn; the run ends on
-  `SG.run_verdict(...)`, printing a final `stall gate: FAIL - <why>` line when the workload is unhealthy (the
-  detector-line report still prints whatever the verdict, as before).  A failed mid-run restart also sets
-  `stop` so the agents leave their retries quickly (see finding 6).
-- `tools/card_tests/test_stall_gate.py`: +7 checks pinning the new verdict - clean run passes; over-gate stall
-  fails; under-gate stalls pass when the workload ran; agent errors fail a run that would otherwise PASS; zero
-  completed turns fail; a restart error fails; the exact shape finding 2 names (16 agents fail instantly, zero
-  detector lines) is void, not a PASS.
+## Finding 3 (NIT) - documentation inaccuracies: all three addressed
 
-## Finding 3 (LOW) - no guard that the detector's bar sits at or below the gate's: FIXED (6cfdafaa7)
+- **The `docs/RELEASE-CHECKS.md` citation (stall_gate.py:4) - FIXED by listing the gate (239527577).** The review
+  offered "drop the citation or list the stall gate in RELEASE-CHECKS.md"; the stall gate IS a release check now
+  (the plan's item 3), so it carries a row in the release-checks tool table (after `release_gate.py`): what it
+  answers (the agent-like run, the 2 s bar, the detector's lines in the report) and "yes (the manager runs it)"
+  for the GPU column.  `stall_gate.py`'s docstring citation is then true and the docstring is unchanged.  The
+  stale test counts the review mentions in the same file (line ~100) are left untouched, per the review's own
+  "cosmetic, no code asserts them".
+- **The `parse_common` misstatement (old FIX-REPORT.md:122-123) - FIXED by this rewrite.** Stated precisely:
+  `cardrun.parse_common` makes `config` and `--port` REQUIRED (cardrun.py:418-419); `stall_gate_run.py` does NOT
+  take that shape - its `config` is optional (default: the newest `saguaro-*.json` in the repo root) and `--port`
+  defaults to 8094/`PORT`.  The deviation is deliberate and fine (the documented invocation is bare
+  `./tools/card_tests/stall_gate.sh`, and the start-up line prints the config and exe used, so a run can never be
+  attributed to a model nobody named); the old report's justification misstated the convention it deviated from.
+- **The `build_prompt` / `context_guard` polish - FIXED (239527577).** `build_prompt` sized the ~90K conversation
+  with `/tokenize` but ignored the `max_model_len` it returns, so an oversized prompt answered a 400 mid-run and
+  failed the verdict on a workload error (the old report's own troubleshooting note described that 400).  `main()`
+  now runs `cardrun.context_guard` - the house rule the review names: refuse an oversized prompt BEFORE the run
+  instead of a 400 mid-run - on the measured count against `/tokenize`'s `max_model_len` (the turn's 64 max_tokens
+  and the default slack), and exits 2 with the reason ("lower --big-tokens to what the model's context fits")
+  before any agent thread starts.  `context_guard` itself is already pinned by `test_card_checks.py`.
 
-`stall_gate` fails a gap only if the DETECTOR said it, and nothing clamped `SAGUARO_STALL_WARN_MS` at/below the
-gate: a run with `STALL_WARN_MS=5000` never sees a 2-5 s gap and PASSes by blindness.
+## Finding 4 (NIT) - sub-millisecond rounding blind spot: NOT FIXED (the review says so itself)
 
-Changed: `stall_gate_run.py` clamps `warn_ms = int(min(a.warn_ms, a.gate_ms))` right after parsing, says so on
-stdout when it clamps, and arms the engine (and the start-up line) with the clamped value.  With bar == gate
-the two thresholds agree (both exclusive: the engine's `stall_due` says `gap > warn_ms`, the gate fails
-`gap > gate_ms`), so every gap the gate fails on is one the detector said.
+The review notes this "so the 'the two thresholds agree' claim is read precisely, not as a fix request", and
+agrees the direction that matters is sound.  Why not changed:
 
-## Finding 4 (LOW, process) - REPORT committed against the plan's rule: FIXED (8e0264788)
-
-The review asked to decide which rule applies and make the state match.  The rule that applies is the PLAN's:
-"never commit REPORT/PLAN files".  Three things agree against the previous commit's "the house way": the plan
-itself; dev's own precedent 6138a04be ("dev: drop the task's report files", which deleted
-REPORT-gguf-reader-clash.md); and the shared info/exclude that names REPORT-*.md (which bd2ca4ebf had to
-force-add past).  REPORT-no-hard-stalls.md:143 - "Not committed (per the plan's rule ...)" - was therefore the
-true statement and the commit was the anomaly.
-
-Changed: `git rm --cached REPORT-no-hard-stalls.md` - the file is untracked (still in the worktree for the
-manager to read; the info/exclude hides it from `git status`), which is what its line 143 always claimed.  The
-PLAN stays uncommitted as before.  History was not rewritten (bd2ca4ebf stays); the fix is a new commit, per
-the no-amend rule.
-
-## Finding 5 (NIT) - the detector samples "decoding" only at an operation's exit: NOT FIXED (deliberate)
-
-Why not:
-
-- It is an engine change: the proposed per-operation "was anyone decoding during this op" latch lives in
-  `BatchStallWatch`/`BatchStallPhase` wiring in `engines/qfn/src/program/generate.cpp`, which the off-card unit
-  test does not cover (`stall_watch_test` pins the pure policy in `stall_watch.hpp`, not the generate.cpp
-  wiring).  There is no CPU-only way to verify a change to that wiring, and this run may not touch the cards.
-- The review's own assessment is "sound in the common case ... adequate for a diagnostic": the serve thread is
-  the only thing that runs windows, so slots cannot START decoding during an operation; the suppressed case is
-  an operation that ENDS the last decoding slot.  The mirror-image limitation is already conceded in the
-  report's open question 5.
-- Semantics need care (which gaps a latch would name, and the report should not guess): a wrong latch could
-  name operations that did not hold the loop, which is worse than the current diagnostic for a gate whose whole
-  point is naming the holder.
-
-Left for the manager's card work: if a card run shows a gap that ended with a slot-retiring operation and no
-line, the latch is the refinement - with a card to verify it on.
-
-## Finding 6 (NIT) - card-run heuristics: three cheap parts FIXED (616c95733), one left to tuning
-
-- **The restart ended every agent thread - FIXED.** An agent mid-request (or waking from a pause) when the
-  engine stopped recorded an error and its thread EXITED, so the "burst of re-admissions" the plan's item 3 is
-  about never happened - and with finding 2 fixed, every default run (restart on) would have FAILed on those
-  errors.  `ask_turn_across_restart()` now retries the same turn every 5 s (up to 240 tries = 20 min, covering
-  the restart's stop plus a model load; `CardServer.wait_ready` waits up to 1200 s) for any failure WITHOUT an
-  HTTP answer - connection refused/reset, a truncated body (verified against Python 3.13's exception classes:
-  URLError / ConnectionRefusedError / ConnectionResetError / RemoteDisconnected / IncompleteRead all retry).
-  Two failures are deliberately NOT retried: an HTTP answer (`RuntimeError` from `CR.ask` - a 400 is a real
-  workload failure, said once and failed by `run_verdict`) and a `TimeoutError` (the engine up and silent -
-  that is the stall the gate is about, not the restart).  A failed `srv.restart()` sets `stop` so agents leave
-  their retries.
-- **`--batch` as the config's last arg IndexErrors - FIXED.** Now guarded the way cardrun.py guards a bare
-  `--session-dir`: a bare `--batch` at the end gets its value appended instead of IndexError.
-- **The config auto-picked as the newest `saguaro-*.json` - FIXED.** The config is now an optional argument
-  (the shape every other card tool takes via `cardrun.parse_common`); the auto-pick stays as the default so the
-  documented invocation keeps working, and the start-up line prints the config used, so a run can never be
-  attributed to a model nobody named.  `stall_gate.sh` passes its arguments through, and its header documents
-  the new form.
-- **The restart TIMING (`restart_at * turns * 30 s`, ~45 s in at the defaults) - NOT CHANGED.** With the retry
-  in, the burst happens whether agents are mid-request or in a pause when the engine stops, so the timing is a
-  workload-shape choice, not a correctness bug - and the module docstring already says the manager tunes the
-  workload on the card (RESTART_AT is an environment knob).  Changing the formula unmeasured on a card would
-  be a guess.
+- The detector prints the gap `%.0f` (generate.cpp:530), so a gap in (gate, gate+0.5) ms reads back as exactly
+  the gate and PASSes - the information is lost at the print, before the gate parses it; no gate-side comparison
+  can recover it.
+- The window is sub-millisecond and exists ONLY when `--warn-ms` is clamped to the gate (the default bar 1000 <
+  the 2000 gate, so the default run cannot hit it); every gate FAIL is still one the detector said (both bars
+  exclusive), which is the claim that matters for the gate's correctness.
+- The only fix is an engine-side print change (a decimal `%.1f`, which `STALL_RE` already parses) - touching the
+  audited C++ and invalidating the review's verified-build state for a sub-ms window.  Not worth it; left as the
+  review frames it: read the claim as "every gap the gate fails on is one the detector said", not exact agreement
+  within 0.5 ms when the bar is clamped.
 
 ---
 
 ## Tests run (all CPU-only, one at a time, `CUDA_VISIBLE_DEVICES=` empty)
 
-- `tools/card_tests/test_stall_gate.py`: **Ran 18 tests ... OK** (11 existing + 7 new for `run_verdict`), run
-  after finding 2 and again after finding 6.
-- `py_compile` on `stall_gate_run.py` and `stall_gate.py`: clean, after every edit.
-- `stall_gate_run.py --help` and a missing-config invocation: the new optional `config` argument parses, old
-  invocations still parse, a bad config path exits 2 with a clear line (no server started - this ran before
-  any CardServer).
-- Exception-class check for the retry helper on this interpreter (3.13.5): the retried / not-retried split is
-  as designed (see finding 6).
-- NOT re-run, because nothing they cover changed: `stall_watch_test` (the detector - no C++ touched) and
-  `tools/test_settings_doc.py` (docs - SETTINGS.md untouched).  The review's green results for both stand.
+- `tools/card_tests/test_stall_gate.py`: **Ran 26 tests ... OK** (the 18 existing + 8 new for finding 1), run
+  once after the fix.
+- `py_compile` on `cardrun.py`, `stall_gate_run.py`, `test_stall_gate.py`: clean, after every edit.
+- `stall_gate_run.py --help` and an import smoke of the three modules: OK (the new `CR.AnswerError` carries its
+  status; no server started).
+- NOT re-run, because nothing they cover changed: `stall_watch_test` (no C++ touched) and
+  `tools/test_settings_doc.py` (SETTINGS.md untouched) - the review's green results for both stand.
+- `tools/card_tests/test_card_checks.py` NOT run (the one-test-module rule); checked by inspection instead: it
+  pins `health_status`, `answer_of`, `context_guard` and the pause verdicts, and its only "RuntimeError: HTTP
+  500 ..." string is fixture text in a verdict test - nothing pins `cardrun.ask`'s exception type, and
+  `AnswerError` is a `RuntimeError` with the same message, so its green result stands.
 
 ## GPU tests left to the manager (none run here - the cards serve other work)
 
-The report's list stands, with these updates from the fixes:
+The review's list, with these updates from this round's fixes:
 
 1. **Detector on the cards** (report GPU test 1) - unchanged.
-2. **CASE 12-07 reproduction, ~200K rejoin** (report GPU test 2) - unchanged (`--big-tokens 200000`).
-3. **The release gate** (report GPU test 3) - **now runnable as documented**: finding 1 fixed, so
-   `SAGUARO_TEST_EXE=scratch/build-no-hard-stalls/qfn/saguaro-qfn ./tools/card_tests/stall_gate.sh` measures
-   THIS branch's build; the review's "treat a PASS with non-empty run errors as void" caveat is now automatic
-   (finding 2: such a run FAILs).  New behaviour to expect: the config can be named as the first argument; the
-   start-up line prints the config and the exe; a `--warn-ms` above the gate is clamped with a notice; a failed
-   turn or a zero-turn run FAILs with a reason; the mid-run restart now produces the re-admission burst instead
-   of killing the agents.
-4. **SAGUARO_TURN_SAVE_QUIET A/B** (report GPU test 4) - unchanged; the mid-run restart caveat noted by the
-   review still applies (a restart with QUIET on loses turns captured only at quiet batches).
+2. **CASE 12-07 reproduction, ~200K rejoin** (report GPU test 2) - unchanged (`--big-tokens 200000`); note the
+   new pre-run guard: if the model's context cannot fit 200K + the turn's 64 + slack, the run now exits 2 with a
+   reason BEFORE the agents start (that is the guard working - pick a model/context that fits, or lower
+   `--big-tokens`).
+3. **The release gate** (report GPU test 3) - the review's "run only after finding 1 is fixed" condition is met:
+   `SAGUARO_TEST_EXE=scratch/build-no-hard-stalls/qfn/saguaro-qfn ./tools/card_tests/stall_gate.sh` now rides out
+   the restart's 503 wall.  Confirm the restart produces the re-admission burst and the run ends on the
+   detector's verdict, not on workload errors; a 4xx turn error or a budget-out 503 still FAIL the run, as they
+   should (a real failure).
+4. **SAGUARO_TURN_SAVE_QUIET A/B** (report GPU test 4) - unchanged; the crash-safety trade still applies (a
+   restart with QUIET on loses turns captured only at quiet batches).
 5. **Greedy identity, switches on vs off** (report GPU test 5) - unchanged.
 6. **Sibling-branch work** (eidle TIMER nonblocking, slot-takeover/incremental grow) - unchanged.
-7. Added by this fix pass: when the manager runs the gate, a FAIL line "the workload did not run clean" or
-   "no turn completed" means the RUN was degenerate, not that the engine stalled - check the printed run
-   errors first (a 400 points at max_context vs the ~90K prompt; connection errors after the restart point at
-   the restart budget, `_RESTART_RETRIES` / `_RESTART_RETRY_S` in stall_gate_run.py).
 
 ## Note on this file
 
-The plan says "never commit REPORT/PLAN files" (finding 4's rule, now enforced for REPORT-no-hard-stalls.md).
-FIX-REPORT.md is committed because the operator's instruction for this run explicitly says to write and commit
-it; the plan's rule otherwise governs the task's REPORT-*/PLAN-* files.
+The plan says "never commit REPORT/PLAN files".  FIX-REPORT.md is committed because this round's brief explicitly
+says to write and commit it (finding 2 above); the plan's rule otherwise governs the task's REPORT-*/PLAN-*
+files, which stay untracked.
