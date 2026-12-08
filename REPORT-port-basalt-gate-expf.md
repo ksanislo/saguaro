@@ -35,6 +35,18 @@ commit is present in the repo and the intake survey read it on main. All their b
   generate.cpp:4081 sets gr_native_mmvf, layer.cpp:3608's fused flag takes it, layer.cpp:3673/3675 pick
   fused_gr_read over gr_read), cvec.cu's sigmoidf_ (the pending control-vector write, bitwise-pinned to the
   fused read's fold by cvec_parity.cpp's check 3), and the bench copy hc_q8_load_bench.cu:48.
+- The SAME file's lo-SILU gate, split the same way and NOT covered by upstream's commit: fused_gr.cu folds its lo
+  projection's silu gate INLINE with __expf at nine sites - 188, 372, 752, 1057, 1621, 1830, 1947, 2187 in the
+  read kernels, plus the persistent-read kernel's (persist_kernel, the opt-in SAGUARO_HC_PERSIST read) at 2916 -
+  each `x / (1 + __expf(-x))`, while the reference path computes the SAME gate precisely: gr.cu:66's silu_f
+  (precise expf) applied at gr.cu:243 (`silu_f(t / hc)`), and the same formula at native_gr_postops.cu:46 (that
+  adapter is on the --use_fast_math list, so on the machine its expf folds to __expf there too).
+  This is exactly the split the audit defines - an __expf site pinned only by internal consistency, diverging from
+  the reference the tree transcribes - in the very file being ported.  Upstream's 2bf7cb03 moves only the three
+  sigmoidf_ lines (its patch is three one-line sigmoidf_ edits), so this port leaves the lo sites: both arms keep
+  them __expf, the lo gate stays internally consistent (every bitwise gate holds - the lo sites move with nobody),
+  and no parity gate pins it to the precise reference (gr_parity pins gr_read, not fused_gr_read).  Whether to move
+  them behind SAGUARO_GR_EXPF_GATES - beyond upstream's commit - is the manager's call (section 6, question 7).
 - The build: strata_kernels (fused_gr.cu, cvec.cu, gr.cu) compiles WITHOUT --use_fast_math - the only fast-math
   in engines/qfn is the native_* adapter list (CMakeLists.txt:749-763, "match the pinned llama.cpp CUDA
   arithmetic contract for this adapter only", and it excludes gfx906) plus the separate mmq targets. So unlike
@@ -61,6 +73,11 @@ commit is present in the repo and the intake survey read it on main. All their b
 **Scope.** Ported EXACTLY the family upstream's commit covers, mapped onto our files: fused_gr.cu (our fused
 read's body IS fused_gr.cu - we have no fused_gr_body.inc split) + cvec.cu (the pending write). Upstream's
 hc_fused.cu has no counterpart (our fused read's gate lives in fused_gr.cu itself). Left alone, deliberately:
+fused_gr.cu's OWN in-file lo-SILU folds - the lo projection's silu gate, inline __expf at nine sites
+(188/372/752/1057/1621/1830/1947/2187 in the read kernels plus the persistent-read kernel's 2916) while gr.cu:66's
+silu_f computes the SAME gate precisely; upstream's 2bf7cb03 moves only the three sigmoidf_ lines, so the lo sites
+stay __expf on both arms (internally consistent - every bitwise gate holds, they move with nobody), and moving
+them behind the switch would go beyond upstream's commit (the manager's call, section 6 question 7);
 hc_q8_load_bench.cu's copy (a timing bench, EXCLUDE_FROM_ALL, --check compares its OWN two loaders - internally
 consistent under either form); the legacy src/kernels/cuda/cvec.cu (the maya engine's DS4/MM3 steering - a
 different engine with no fused-read partner in its tree, its fold-comment inherited from the common ancestor;
@@ -90,6 +107,15 @@ exact expression they compile today - the preprocessed arms differ at exactly on
 section 4). The family moves together, so every bitwise gate (cvec_parity's fold, fused_gr_check's variants,
 gr_parity's multi-vs-single) holds on both arms; what the ON arm changes is the folded gate's last bits, i.e.
 the tokens - upstream measured the same class of change (token 29 on their non-FP8 pack).
+
+Scope of the ON arm (the audit's in-file finding, section 1): the switch moves the sigmoidf_
+(inject/hyper-connection) gate in fused_gr.cu and cvec.cu.  fused_gr.cu ALSO folds its lo-SILU gate inline with
+__expf at nine sites (the eight read kernels plus the persistent-read kernel's), and those stay __expf on both
+arms - upstream's commit moves only the sigmoidf_ lines.  So with the switch ON, fused_gr_read still folds its
+lo gate with __expf while gr_read (the --no-fused-gr path and the reference) folds it precisely: the two
+production paths remain split on the lo gate exactly as today, and the ON arm unifies the sigmoidf_ half of the
+fused read's gates with the reference, not the lo half.  Whether to move the lo sites behind the same switch is
+beyond upstream's commit and is the manager's call (section 6, question 7).
 
 ## 3. Files
 
@@ -162,17 +188,28 @@ repo's gates for this change are card tests and are the manager's (section 6).
 2. The gate's decode cost: the fused read is the latency-critical default; if the ON arm's tok/s figure moves
    materially, the switch may stay OFF permanently - the code still earns its place (the split is now
    documented at both sites and switchable for a future exactness decision).
-3. The other __expf families (fused_gdn vs gdn.cu's precise gates, the qsa_decode_attn/qsa_pattn softmaxes,
-   s2_expert_grouped's expert SiLU, dflash2, dmtp, iq_kernels, native_mmvq/native_moe): each is its own audit
-   (which reference does its parity gate pin?) before any move; native_mmvq/native_moe compile with
-   --use_fast_math per the adapter contract, so their source spelling is not their machine code there. Out of
-   scope for this commit, which mirrors upstream's qwen4exp gate family exactly.
+ 3. The other __expf families (fused_gdn vs gdn.cu's precise gates, the qsa_decode_attn/qsa_pattn softmaxes,
+    s2_expert_grouped's expert SiLU, dflash2, dmtp, iq_kernels, native_mmvq/native_moe), plus fused_gr.cu's OWN
+    in-file lo-SILU folds (the nine __expf sites in the file being ported - question 7): each is its own audit
+    (which reference does its parity gate pin?) before any move; native_mmvq/native_moe compile with
+    --use_fast_math per the adapter contract, so their source spelling is not their machine code there. Out of
+    scope for this commit, which mirrors upstream's qwen4exp gate family exactly.
 4. The legacy src/kernels/cuda/cvec.cu (maya/DS4/MM3 steering) keeps __expf: if that engine ever grows a
    fused-read partner whose fold must match bitwise, the pair should move together - its inherited comment
    already points at fused_gr.cu, which does not exist in its tree.
 5. The ON arm's q8 path: SAGUARO_HC_REQ8's fused read with q8 weights folds the same sigmoidf_ - it moves
    with the family (no separate handling), but the KL set's prompts exercise whichever weight forms the
    production config loads; a q8-weighted config would measure the q8 fold's divergence separately.
-6. Upstream's commit vs its PR: 2bf7cb03 is in the repo but PR #1580 closed unmerged - if the commit was
-   later reverted or superseded upstream, nothing here changes (our switch gates our own default), but a
-   re-survey would want to know where the commit stands on basalt's main today.
+ 6. Upstream's commit vs its PR: 2bf7cb03 is in the repo but PR #1580 closed unmerged - if the commit was
+    later reverted or superseded upstream, nothing here changes (our switch gates our own default), but a
+    re-survey would want to know where the commit stands on basalt's main today.
+ 7. Whether to move fused_gr.cu's in-file lo-SILU folds behind SAGUARO_GR_EXPF_GATES.  The lo projection's silu
+    gate is folded inline with __expf at nine sites (188/372/752/1057/1621/1830/1947/2187 in the read kernels,
+    plus the persistent-read kernel's 2916), while the reference computes the SAME gate precisely (gr.cu:66's
+    silu_f, applied at gr.cu:243) - the audit's own split, in the very file being ported.  Upstream's 2bf7cb03
+    moves only the three sigmoidf_ lines, so this port leaves the lo sites __expf on both arms: internally
+    consistent (every bitwise gate holds - they move with nobody), and no parity gate pins them to the precise
+    reference (gr_parity pins gr_read, not fused_gr_read; cvec_parity and fused_gr_check are internal).  Moving
+    them would go beyond upstream's commit and change the ON arm's lo-gate bits, so it is the manager's call:
+    extend the switch to the lo sites (the ON arm would then unify BOTH gate halves with the reference) or leave
+    them (the ON arm unifies the sigmoidf_ half only).  The default stays OFF either way.
