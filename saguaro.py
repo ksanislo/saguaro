@@ -10674,6 +10674,15 @@ def write_config_qfn(a, pc: dict, meta: dict, quant: str, files: list, pack: Pat
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
+    #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
+    #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older
+    #  setup - keeps it: the user's override survives the setup again.)
+    ple_kept = keep_args(old.get("args") or [], args, ("--ple-io",))
+    if ple_kept:
+        ok("kept from the config before: " + ", ".join(ple_kept) +
+           " (the PLE table's read mode; the engine's default is auto - it locks the table in RAM when it fits "
+           "the RAM the install may use, else reads it from the SSD with a row cache sized from the spare RAM)")
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_YARN_ELASTIC": "1", "SAGUARO_MMQ_KQ": "1"},
                     lay["env"],                        # (by class: GENERIC everywhere, T4 tuning only on all-sm_75
                                                        #  cards, the split's only on a split, NUMA's only on more
@@ -11320,6 +11329,15 @@ def write_config_qwen4(a, pc: dict, meta: dict, m: str, q: str, files: list, pac
     if saves == "off":                                 # (in place of the cap's auto: one value, flag_value reads it back)
         args = drop_flag(args, "--session-dir-gib") + ["--session-dir-gib", "0"]   # (the folder is not opened)
     session_saves_said(saves)
+    # (PLAN-ple-disk-stalls item 1: the setup writes no --ple-io - the engine's own default is auto, which
+    #  chooses at start whether the table fits the RAM the install may use (ram) or not (direct with a row
+    #  cache sized from the spare RAM).  A config before that carries one - set by hand, or by an older
+    #  setup - keeps it: the user's override survives the setup again.)
+    ple_kept = keep_args(old.get("args") or [], args, ("--ple-io",))
+    if ple_kept:
+        ok("kept from the config before: " + ", ".join(ple_kept) +
+           " (the PLE table's read mode; the engine's default is auto - it locks the table in RAM when it fits "
+           "the RAM the install may use, else reads it from the SSD with a row cache sized from the spare RAM)")
     env = merge_env({"SAGUARO_NO_LARGEPAGES": "1", "SAGUARO_MMQ_KQ": "1"},
                     QF.layout_env(bool(split), t4, q, cpu, pascal=QF.pascal_only(cards)),
                     old.get("env"), session_saves_env(saves),

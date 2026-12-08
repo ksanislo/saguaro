@@ -51,6 +51,7 @@ bool window_kv_room(int64_t want, int64_t* room, std::string& why);
 #include "strata/core/park_numa.hpp"   // X3: SAGUARO_PARK_NUMA - parked 16 MiB segments land on the parking thread's node
 #include "strata/core/ram_giveback_policy.hpp"   // P125y: expert RAM tier first, conversations second, grow back calm
 #include "strata/core/host_pressure.hpp"   // PLAN-bl31: the staged host-RAM pressure response's sensing + decision
+#include "strata/core/ple_auto.hpp"   // PLAN-ple-disk-stalls item 1: --ple-io auto's decision (the pure rule)
 #include "strata/core/park_release.hpp"
 #include "../core/conversation_copy.hpp"   // (PLAN-p125k: the narrowed park/restore wait, `narrow_sync`)
 #include "strata/core/resident_policy.hpp"
@@ -637,10 +638,14 @@ struct Options {
     std::string native_preset;
     /// The token embedding from this GGUF instead of --native's (tools/embd_bf16_pack.py: BF16 as shipped)
     std::string embd_gguf;
-    /// Plan v0.3 P2: how the n-gram table is read. Direct (default) = unbuffered SSD reads, table never in RAM.
-    std::string ple_io = "direct";
+    /// Plan v0.3 P2: how the n-gram table is read. Auto (default, PLAN-ple-disk-stalls item 1): the engine
+    /// chooses at start from the machine (strata/core/ple_auto.hpp) - 'ram' when the table fits the RAM the
+    /// install may use, else 'direct' with a row cache sized from the spare RAM. Direct = unbuffered SSD reads,
+    /// table never in RAM (the old default).
+    std::string ple_io = "auto";
     bool ple_io_explicit = false;      ///< --ple-io was given: the engine only warns when direct measures slow
     int64_t ple_row_cache = 1 << 20;   ///< bounded row cache (rows of 90 B); 0 disables
+    bool ple_row_cache_explicit = false;   ///< --ple-row-cache was given: --ple-io auto never resizes it
     int ple_inflight = 256;   // the prompt path reads a chunk's rows at once: 64 left the SSD half idle (32K: 303 -> 189 ms)
     double ple_delay_us = 0;           ///< fault injection: every row read completes no earlier than this
     bool ple_sync_submit = false;      ///< A/B arm: submit reads on the token thread, no I/O worker
@@ -1047,11 +1052,15 @@ void usage() {
                  "  --ple-gguf PATH      required PLE table (original second GGUF shard); with --native, the model's\n"
                  "                       shard that holds per_layer_token_embd.weight when not given\n"
                  "  --no-ple             explicit diagnostic ablation of the PLE layer\n"
-                 "  --ple-io direct|mmap|ram  n-gram table reads (plan v0.3 P2). direct (default): unbuffered SSD\n"
-                 "                       reads, the table never enters RAM or the file cache; mmap: A/B arm;\n"
-                 "                       ram: the whole table locked in RAM at start (VirtualLock on Windows,\n"
-                 "                       mlock elsewhere), so no SSD read sits on the prompt or token path\n"
-                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off)\n"
+                 "  --ple-io direct|mmap|ram|auto  n-gram table reads (plan v0.3 P2). auto (default):\n"
+                 "                       the engine chooses at start - 'ram' when the table fits the RAM the\n"
+                 "                       install may use, else 'direct' with a row cache sized from the spare\n"
+                 "                       RAM (one line says the choice and why); direct: unbuffered SSD reads,\n"
+                 "                       the table never enters RAM or the file cache; mmap: A/B arm; ram: the\n"
+                 "                       whole table locked in RAM at start (VirtualLock on Windows, mlock\n"
+                 "                       elsewhere), so no SSD read sits on the prompt or token path\n"
+                 "  --ple-row-cache N    bounded cache of fetched rows, 90 B each (default 1048576; 0 = off;\n"
+                 "                       a given value is never resized by --ple-io auto)\n"
                  "  --ple-inflight N     outstanding SSD reads (default 256)\n"
                  "  --ple-delay-us U     fault injection: each row read completes no earlier than U us\n"
                  "  --ple-sync-submit    A/B arm: submit table reads on the token thread (default: an I/O thread)\n"
@@ -1997,8 +2006,10 @@ void disk_wait_threads(std::FILE* f) {
     for (const auto& [name, n] : where) list += (list.empty() ? " (" : ", ") + name + " x" + std::to_string(n);
     if (!list.empty()) list += ")";
     std::fprintf(f, "  threads waiting on the disk (state D): %d of %d%s%s\n", waiting, threads, list.c_str(),
-                 waiting > 0 ? " - the engine is waiting for the drive: a rotational or failing disk with --ple-io "
-                               "direct (#605: --ple-io ram), or a drive too slow for the reads asked of it" : "");
+                 waiting > 0 ? " - the engine is waiting for the drive: a rotational or failing disk with the "
+                               "n-gram table read from it (#605: --ple-io ram locks the table in RAM; --ple-io "
+                               "auto keeps it direct when the table does not fit the RAM), or a drive too slow "
+                               "for the reads asked of it" : "");
 }
 #endif
 
@@ -2851,7 +2862,8 @@ struct PcieAuto {
 
 }  // namespace
 
-// #1425 #1549 #1629: --ple-io direct (the default) does unbuffered random reads of the n-gram table; on some drives
+// #1425 #1549 #1629: --ple-io direct (what --ple-io auto keeps when the table does not fit the RAM; the default
+// before 1.3.5) does unbuffered random reads of the n-gram table; on some drives
 // (DRAM-less NVMe, Windows unbuffered I/O) they run at 34 MB/s or 4-8 tok/s and a prompt reads layer 1 for minutes.
 // Rows per second of a short cold probe: a few batches of random rows through the same batched reader a prompt chunk
 // uses, stopped after ~0.6 s. Returns <= 0 when nothing could be measured.
@@ -3223,7 +3235,7 @@ int main(int argc, char** argv) {
         else if (a == "--ple-gguf") o.ple_gguf = next("--ple-gguf");
         else if (a == "--no-ple") o.no_ple = true;
         else if (a == "--ple-io") { o.ple_io = next("--ple-io"); o.ple_io_explicit = true; }
-        else if (a == "--ple-row-cache") o.ple_row_cache = std::atoll(next("--ple-row-cache"));
+        else if (a == "--ple-row-cache") { o.ple_row_cache = std::atoll(next("--ple-row-cache")); o.ple_row_cache_explicit = true; }
         else if (a == "--ple-inflight") o.ple_inflight = std::atoi(next("--ple-inflight"));
         else if (a == "--ple-delay-us") o.ple_delay_us = std::atof(next("--ple-delay-us"));
         else if (a == "--ple-sync-submit") o.ple_sync_submit = true;
@@ -3979,7 +3991,8 @@ int main(int argc, char** argv) {
         return 2;
     }
 
-    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram") || o.ple_row_cache < 0 || o.ple_inflight < 1 ||
+    if ((o.ple_io != "direct" && o.ple_io != "mmap" && o.ple_io != "ram" && o.ple_io != "auto") ||
+        o.ple_row_cache < 0 || o.ple_inflight < 1 ||
         o.ple_inflight > 1024 || !(o.ple_delay_us >= 0)) {
         std::fprintf(stderr, "saguaro generate: invalid --ple-io/--ple-row-cache/--ple-inflight/--ple-delay-us\n");
         return 2;
@@ -4937,7 +4950,9 @@ int main(int argc, char** argv) {
                 // a token from a cold table with no progress mark).  Linux SATA SSD: the 15K rows/s bar is NVMe-calibrated, a SATA SSD
                 // tops out at 10-14K with direct's 16 reads in flight and mapped reads were 7x slower.  The switch is only made when asked for
                 // (SAGUARO_PLE_AUTO_MMAP=1, the 0.1.42 behaviour); otherwise the slow probe warns and direct is kept.
-                bool auto_mmap = !o.ple_io_explicit;
+                // (PLAN-ple-disk-stalls: --ple-io auto resolves itself at start - ple_auto.hpp's rule on the
+                // machine's facts - so the old knob never switches its provisional open)
+                bool auto_mmap = !o.ple_io_explicit && o.ple_io != "auto";
                 if (const char* am = std::getenv("SAGUARO_PLE_AUTO_MMAP"); am == nullptr || std::atoi(am) == 0) auto_mmap = false;
                 if (auto_mmap) {
                     std::fprintf(stderr, "saguaro generate: --ple-io direct measures slow here (%.0f rows/s, about %.0f MB/s of "
@@ -7013,6 +7028,63 @@ int main(int argc, char** argv) {
                              (double) strata::core::resident::host_margin_bytes(host_total) / 1073741824.0);
                 o.resident_budget = cap;
             }
+        }
+    }
+    // PLAN-ple-disk-stalls item 1: --ple-io auto resolves HERE - after the K/V is pinned (its committed bytes
+    // are the reserve) and after the expert tier's budget is capped above (the tier's effective bytes), before
+    // the tier pins itself: the table's bytes are known (the provisional Direct open at the PLE block parsed
+    // them), and the decision is the pure rule (strata/core/ple_auto.hpp).  ram: the table is closed and
+    // reopened mapped and locked (the --ple-io ram path); direct: the row cache is the choice's, unless
+    // --ple-row-cache was given (then the options' stand, and the provisional open already carries it).  The
+    // one line says the choice and why.  An explicit --ple-io never comes here, and neither does a box the
+    // rule cannot read (unknown keeps direct, said).  The same rows come back either way: the mode moves where
+    // the bytes are read from, never what they are.
+    if (o.ple_io == "auto" && ple_table.is_open()) {
+        strata::core::pleauto::Facts pf;
+        pf.row_bytes = ple_table.row_bytes();
+        pf.table_bytes = ple_table.rows() * (uint64_t) pf.row_bytes;
+        {
+            strata::core::detail::HostMemory hm;
+            // (the same reading the pressure monitor's takes: MemAvailable under the cgroup limits, and on
+            // Windows the commit capacity beside it)
+            if (strata::core::detail::host_available_memory(hm)) pf.available = std::min(hm.available, hm.commit);
+        }
+        pf.tier = o.resident_budget;
+        pf.kv = strata::core::resident::committed_kv_bytes(strata::core::qsa_kv_host_bytes(),
+                                                           strata::core::qsa_kv_host_step_bytes());
+        const auto ch = strata::core::pleauto::decide(pf);
+        std::fprintf(stderr, "saguaro generate: --ple-io auto: %s\n", ch.why.c_str());
+        const uint64_t want_cache = o.ple_row_cache_explicit ? (uint64_t) std::max<int64_t>(o.ple_row_cache, 0)
+                                                             : ch.row_cache;
+        const bool reopen_ram = ch.ram && ple_table.mode() != strata::kernels::PleIo::Mmap;
+        const bool reopen_cache = !ch.ram &&
+            (ple_table.mode() != strata::kernels::PleIo::Direct ||
+             want_cache != (uint64_t) std::max<int64_t>(o.ple_row_cache, 0));
+        if (reopen_ram || reopen_cache) {
+            // the provisional open's own options, rebuilt: the mode and the cache are the choice's now
+            strata::kernels::PleIoOptions pio;
+            pio.mode = ch.ram ? strata::kernels::PleIo::Mmap : strata::kernels::PleIo::Direct;
+            pio.lock = ch.ram;
+            pio.max_inflight = (uint32_t) o.ple_inflight;
+            pio.cache_rows = want_cache;
+            pio.io_thread = !o.ple_sync_submit;
+            {
+                const char* ka = std::getenv("SAGUARO_SSD_KEEPALIVE");
+                const char* kw = std::getenv("SAGUARO_SSD_KEEPALIVE_WINDOW");
+                pio.keepalive_ms = ka != nullptr && *ka ? std::clamp(std::atof(ka), 0.0, 10000.0) : 100.0;
+                pio.keepalive_window_s = kw != nullptr && *kw ? std::clamp(std::atof(kw), 1.0, 86400.0) : 60.0;
+                if (pio.mode != strata::kernels::PleIo::Direct || !pio.io_thread) pio.keepalive_ms = 0;
+            }
+            const auto tr0 = Clock::now();
+            ple_table.close();
+            if (!ple_table.open(o.ple_gguf, err, pio)) {
+                std::fprintf(stderr, "saguaro generate: %s\n", err.c_str());
+                return 1;
+            }
+            if (ch.ram)
+                std::fprintf(stderr, "saguaro generate: PLE table %s (--ple-io ram) in %.1f s\n",
+                             ple_table.locked() ? "locked in RAM" : "loaded (not locked)",
+                             std::chrono::duration<double>(Clock::now() - tr0).count());
         }
     }
     if (o.mmap_experts) {
@@ -10008,10 +10080,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "saguaro generate: the mapped view of the experts %s (%s)\n",
                      dropped ? "is closed" : "stays open", why.c_str());
         // --ple-io mmap / ram maps the PLE shard for the whole run; when that shard also holds experts, NTFS still runs
-        // the unbuffered reads of that one file one at a time (the default --ple-io direct keeps no mapping)
-        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && o.ple_io != "direct")
+        // the unbuffered reads of that one file one at a time (--ple-io direct keeps no mapping).  The resolved mode
+        // is what counts: --ple-io auto's choice (ple_auto.hpp) may have landed on a mapped read.
+        if (dropped && src.gguf_mode() && !o.ple_gguf.empty() && ple_table.mode() == strata::kernels::PleIo::Mmap)
             std::fprintf(stderr, "saguaro generate: note: --ple-io %s keeps %s mapped; if that shard holds experts, their "
-                                 "reads stay serialized (--ple-io direct, the default, keeps no mapping)\n",
+                                 "reads stay serialized (--ple-io direct keeps no mapping)\n",
                          o.ple_io.c_str(), o.ple_gguf.c_str());
     }
     // 0.1.42 (H11): the default CPU share is armed only when the host has the memory for it.  One line says why not;
