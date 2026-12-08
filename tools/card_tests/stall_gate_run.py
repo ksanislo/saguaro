@@ -238,12 +238,20 @@ def main(argv: list[str] | None = None) -> int:
         # the ~90K conversation one agent reads on its first turn (sized on the live server)
         big = None
         if a.big_tokens > 0:
+            why = ""
             try:
                 big = build_prompt(a.port, a.big_tokens)
-                n, _ = CR.tokenize_count(a.port, big)
+                n, max_len = CR.tokenize_count(a.port, big)
                 print(f"stall gate: the long conversation is {n} tokens (asked {a.big_tokens})")
+                why = CR.context_guard(max_len, n, 64) if max_len else ""
             except Exception as e:
                 errors.append(f"big prompt: {e}")
+            if why:
+                # refuse BEFORE the agents run (cardrun's rule): the big turn would answer a 400 mid-run and
+                # fail the verdict on a workload error - and the long read is the plan's CASE 12-07 shape, so
+                # the model's context must fit it or --big-tokens must come down to what it fits
+                print(f"stall gate: {why} - lower --big-tokens to what the model's context fits", file=sys.stderr)
+                return 2
         # the agents: one thread each, the first also carrying the big conversation
         n_agents = min(slots, 16)
         ths = []
