@@ -257,6 +257,100 @@ void test_native_variable_layout() {
 }
 #endif
 
+// CS-T: the bounded SSD page cache (basalt PR 1781).  A file-served blob is tracked in LRU on every touch; once the
+// tracked bytes pass the budget the least-recent blobs give their pages back to the file, and a later read of an
+// evicted blob still returns its bytes (the mapping stays valid and the pages fault back in from the file).
+void test_ssd_expert_cache() {
+    using namespace strata::core;
+    using namespace strata::kernels::cpu;
+    constexpr int64_t layers = 3;
+    constexpr int64_t experts = 4;
+    const uint64_t blob = (uint64_t) BLOB;   // the canonical pack: one blob size for every layer
+    const uint64_t layer_bytes = blob * (uint64_t) experts;
+    const uint64_t total = layer_bytes * (uint64_t) layers;
+    TempDirectory dir;
+
+    std::string err;
+    require(expert_layout_load(dir.path.string(), layers, experts, err),
+            "could not load the SSD-cache layout: " + err);
+    std::vector<std::pair<uint64_t, char>> markers;
+    for (int64_t l = 0; l < layers; ++l)
+        for (int64_t e = 0; e < experts; ++e)
+            markers.emplace_back((uint64_t) l * layer_bytes + (uint64_t) e * blob,
+                                 (char) ('a' + l * experts + e));
+    create_pack(dir.path, total, markers);
+
+    FileExpertSource source;
+    require(source.open(dir.path.string(), layers, experts, err),
+            "could not map the SSD-cache experts: " + err);
+
+    auto touch = [&](int64_t l, int64_t e) {
+        const uint8_t* p = source.blob(l, e);
+        require(p != nullptr, "SSD-cache blob lookup failed");
+        require(p[0] == (uint8_t) ('a' + l * experts + e), "SSD-cache blob changed across page drops");
+    };
+
+    // a budget of three blobs: the fourth distinct touch gives back exactly the oldest one
+    source.set_ssd_expert_cache(3 * blob, 0);
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "a fresh SSD cache is not empty");
+    touch(0, 0);
+    touch(0, 1);
+    touch(0, 2);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 0,
+            "the SSD cache evicted below its budget");
+    touch(0, 3);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 1,
+            "the SSD cache did not evict to its budget");
+    touch(0, 0);   // (0,0) was the victim; the read faults it back and makes it most recent
+    require(source.ssd_expert_cache_evictions() == 2, "re-touching a cached blob did not evict the next victim");
+    touch(1, 0);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 3,
+            "the SSD cache lost its LRU order across touches");
+
+    // an already-tracked blob is refreshed, not duplicated, and never evicts
+    touch(0, 3);
+    require(source.ssd_expert_cache_bytes() == 3 * blob && source.ssd_expert_cache_evictions() == 3,
+            "re-touching a tracked blob changed the cache size or evicted");
+
+    // an explicit release forgets its node before `release` drops the pages itself
+    const uint64_t freed = source.release(0, 0);
+    require(freed == blob && source.ssd_expert_cache_bytes() == 2 * blob &&
+                source.ssd_expert_cache_evictions() == 3, "release did not forget the tracked SSD blob");
+
+    // both limits zero: the hot path is off again
+    source.set_ssd_expert_cache(0, 0);
+    touch(2, 0);
+    touch(2, 1);
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "a disabled SSD cache still tracked or evicted");
+
+    // `--drop-expert-pages` works without the cache: `release` drops an untracked blob's pages too, and a later read
+    // of it comes back from the file
+    source.set_drop_expert_pages(true);
+    require(source.release(2, 0) == blob, "release did not drop the pages of an untracked blob");
+    touch(2, 0);
+
+    // headroom alone, with the machine far from its floor: nothing is dropped
+    source.set_ssd_expert_cache(0, 64 * 1024);
+    touch(2, 0);
+    touch(2, 1);
+    touch(2, 2);
+    touch(2, 3);
+    require(source.ssd_expert_cache_bytes() == 4 * blob && source.ssd_expert_cache_evictions() == 0,
+            "a satisfied headroom floor evicted SSD pages");
+
+    // close resets the accounting
+    source.set_ssd_expert_cache(2 * blob, 0);
+    touch(1, 1);
+    touch(1, 2);
+    touch(1, 3);
+    require(source.ssd_expert_cache_evictions() == 1, "the budget did not survive a reset");
+    source.close();
+    require(source.ssd_expert_cache_bytes() == 0 && source.ssd_expert_cache_evictions() == 0,
+            "close kept SSD cache state");
+}
+
 void test_complement_plan() {
     using namespace strata::core::detail;
     std::vector<uint64_t> offsets;
@@ -1101,6 +1195,7 @@ int main(int argc, char** argv) {
 #if defined(SAGUARO_NATIVE_EXPERTS)
         test_native_variable_layout();
 #endif
+        test_ssd_expert_cache();
         if (argc == 2 && std::string(argv[1]) == "--rotation-gpu") {
             test_rotating_source(false, true);
             test_rotating_source(true, true);
