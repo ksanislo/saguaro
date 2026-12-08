@@ -334,6 +334,105 @@ int main() {
         assert(wd.first >= 1);
     }
 
+    // 10. evict-skip-saved: the decision table (QFN's session_dir_test block at this engine's seam) - the
+    //     folder's file for exactly these tokens and picture hashes (its head confirmed: identity, tokens,
+    //     pictures) -> already_saved; longer / shorter / different tokens / different pictures / a foreign
+    //     file / no folder -> not; a write of exactly it queued or running -> saved (it lands, QFN's
+    //     turn_in_flight) and, once landed, saved by the file
+    {
+        const fs::path d10 = dir / "skip";
+        fs::create_directories(d10);
+        Lines lines;
+        ConvOpts o = opts_for(d10.string());
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        std::atomic<bool> none{false};
+        const std::vector<int> hist = {100, 101, 102, 103, 104, 105, 106, 107};
+        const Conv base = make_conv(hist, 1);
+        assert(ik2::convs::write_conv_file(o, base.hist, base.sig, *base.payload, "", none));
+        assert(tbl.already_saved(hist, base.sig));   // (the same identity at the same length: saved)
+        assert(!tbl.already_saved({100, 101, 102, 103, 104, 105, 106, 107, 108}, base.sig));   // (it grew)
+        assert(!tbl.already_saved({100, 101, 102, 103, 104}, base.sig));   // (it was rewound)
+        assert(!tbl.already_saved({200, 201, 202, 203, 204, 205, 206, 207}, base.sig));   // (another one's tokens)
+        std::vector<uint64_t> sig2 = base.sig;
+        sig2[3] = 7;
+        assert(!tbl.already_saved(hist, sig2));   // (the same tokens with another picture at 3)
+        // a file of another identity in the folder never stands for its conversation: the head says so
+        ConvOpts fo = o;
+        fo.ident = "another|model|1|f16|1|8|16|0|v1";
+        const std::vector<int> hist_f = {300, 301, 302, 303, 304, 305, 306, 307};
+        assert(ik2::convs::write_conv_file(fo, hist_f, base.sig, *base.payload, "", none));
+        assert(!tbl.already_saved(hist_f, base.sig));
+        assert(tbl.already_saved(hist, base.sig));   // (its own file still stands for its own)
+        // no folder: nothing is saved
+        ConvOpts nofolder = o;
+        nofolder.dir = "";
+        Table tbl_nf(nofolder, [&lines](const std::string& s) { lines(s); });
+        assert(!tbl_nf.on() && !tbl_nf.already_saved(hist, base.sig));
+        // a write of exactly it queued or running: the skip stands and the write lands
+        Table tbl2(o, [&lines](const std::string& s) { lines(s); });
+        const std::vector<int> hist2 = {400, 401, 402, 403, 404, 405, 406, 407};
+        tbl2.parked.push_back(make_conv(hist2, 1));
+        tbl2.trim_parked();   // (submitted: queued or running now)
+        assert(tbl2.already_saved(hist2, tbl2.parked[0].sig));
+        assert(drained(tbl2));
+        assert(tbl2.already_saved(hist2, tbl2.parked[0].sig));   // (landed: the file is it)
+        (void) lines;
+    }
+
+    // 11. evict-skip-saved, observable: a conversation the folder already holds is not rewritten - the
+    //     trim, save_now and save_all all skip it (the file keeps the bytes it has), and the entry stands
+    //     as saved; a conversation that grew IS written (a new name's file, the older one standing)
+    {
+        const fs::path d11 = dir / "skip-write";
+        fs::create_directories(d11);
+        Lines lines;
+        ConvOpts o = opts_for(d11.string());
+        Table tbl(o, [&lines](const std::string& s) { lines(s); });
+        std::atomic<bool> none{false};
+        const std::vector<int> hist = {500, 501, 502, 503, 504, 505, 506, 507};
+        const Conv first = make_conv(hist, 1);
+        assert(ik2::convs::write_conv_file(o, hist, first.sig, *first.payload, "", none));
+        const std::string path = ik2::convs::conv_path(o.dir, hist);
+        auto marker = [](uint8_t b) { return std::vector<uint8_t>(8, b); };
+        auto file_fk0 = [&] {
+            Conv back;
+            assert(ik2::convs::read_conv(o, path, back, false));
+            return back.payload->fk[0];
+        };
+        assert(file_fk0() == marker(1));
+        // the re-park of the unchanged conversation: a fresh dirty Conv whose payload's bytes this engine
+        // would never write for it - a write would show; the skip must not
+        Conv again = make_conv(hist, 2);
+        again.payload->fk.assign(1, marker(9));
+        tbl.parked.push_back(again);
+        tbl.trim_parked();
+        assert(lines.has("already saved at its length: no write"));
+        assert(!tbl.parked.empty() && !tbl.parked[0].loaded && !tbl.parked[0].dirty);
+        assert(tbl.parked[0].file == path);
+        assert(file_fk0() == marker(1));   // (the file's bytes never changed)
+        // save_now on it: no room made, no rewrite - true, the head joins as any saved one's
+        Conv again2 = make_conv(hist, 3);
+        again2.payload->fk.assign(1, marker(9));
+        assert(tbl.save_now(again2));
+        assert(file_fk0() == marker(1));
+        // save_all on it: nothing written, nothing dropped (it stands as saved)
+        Lines lines2;
+        Table tbl2(o, [&lines2](const std::string& s) { lines2(s); });
+        Conv un = make_conv(hist, 5);
+        un.payload->fk.assign(1, marker(9));
+        tbl2.parked.push_back(un);
+        const auto wd = tbl2.save_all(std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        assert(wd.first == 0 && wd.second == 0);
+        assert(!tbl2.parked[0].dirty);
+        assert(file_fk0() == marker(1));
+        // the conversation grew: a new name's file is written, the older one stands (save_now removes none)
+        Conv grown = make_conv({500, 501, 502, 503, 504, 505, 506, 507, 508}, 4);
+        assert(tbl.save_now(grown));
+        assert(fs::exists(ik2::convs::conv_path(o.dir, grown.hist)));
+        assert(fs::exists(path));
+        (void) lines2;
+    }
+
     fs::remove_all(dir);
     std::printf("ik2_convs_test: ok\n");
     return 0;
