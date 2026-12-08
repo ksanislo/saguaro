@@ -4979,6 +4979,33 @@ int main(int argc, char** argv) {
                                  o.ple_io_explicit ? "" : " (kept direct: pass --ple-io mmap or --ple-io ram to change it; in a config file's \"args\" they are two entries: \"--ple-io\", \"mmap\")");
                 }
             }
+            // #4 (2 x P40, Qwen4): a healthy drive still exposes the first chunk's gather.  The rows are read
+            // beside layer 0 (a later chunk's are read ahead while the GPU runs this one, prefill.cpp), so the
+            // first chunk waits for every row of the chunk on the timing's "ple": chunk x PLE_N_HEADS random
+            // 4 KiB reads, ~159 ms of a 2K chunk at the ~200k rows/s a good NVMe does with direct's queue depth.
+            // The rows/s bar above is about the drive, not about that wait, so a fast drive passes it in silence.
+            // Say the wait here, with the ways out.  Recommend, never force (#1984 #1971 #2040).
+            if (rps >= kSlowRowsPerS) {
+                const int64_t cref = o.prefill_chunk > 0 ? o.prefill_chunk : 2048;
+                const int64_t crows = cref * strata::kernels::PLE_N_HEADS;
+                const double chunk_ms = (double) crows / rps * 1e3;
+                if (chunk_ms >= 50.0) {
+                    const uint64_t tbytes = ple_table.rows() * (uint64_t) ple_table.row_bytes();
+                    const MemSample msmp = mem_sample();
+                    const std::string ram = msmp.avail_mib ? std::to_string(msmp.avail_mib) + " MiB available"
+                                                           : std::string("RAM unknown");
+                    std::fprintf(stderr, "saguaro generate: PLE direct reads are healthy (%.0f rows/s), but the first "
+                                         "chunk's rows are read beside layer 0: a %lld-token chunk gathers %lld random "
+                                         "rows, about %.0f ms of it waits on the SSD (the timing's \"ple\"; a later "
+                                         "chunk's gather hides only when the chunk's GPU work outlasts the read). "
+                                         "--ple-io ram keeps the table in RAM (the table is %.1f GiB, %s), --ple-io "
+                                         "mmap lets the OS cache hold the pages; SAGUARO_READ_GAP_LOG=1 logs the "
+                                         "gather's own wall and layer 1's wait%s\n",
+                                 rps, (long long) cref, (long long) crows, chunk_ms,
+                                 (double) tbytes / (double) (1ull << 30), ram.c_str(),
+                                 o.ple_io_explicit ? "" : " (in a config file's \"args\": \"--ple-io\", \"ram\")");
+                }
+            }
         }
 #if !defined(_WIN32)
         // (review N3: same as the slow-probe WARNING above - under --ple-io auto the provisional direct may not
