@@ -6161,15 +6161,15 @@ class Service:
                 e["turn"] = dict(v, state=state, prefill_tok_s=(round(max(0.0, rate), 1)
                                      if state == "reading" and rate else None))
                 used = (st.prompt_tokens or 0) + (st.generated or 0)
-                live_rows.append((-(v["elapsed_s"] or 0), e, used))
+                live_rows.append((-(v["elapsed_s"] or 0), e, used, c))
             else:
                 e["state"], e["idle_s"] = "idle", round(max(0.0, now - c.last_active), 1)
                 e["prompt_last"], e["out_last"] = c.prompt_last, c.out_last
-                idle_rows.append((e, c.ctx))
+                idle_rows.append((e, c.ctx, c))
         live_rows.sort(key=lambda t: t[0])
-        out = [(e, used) for _, e, used in live_rows] + idle_rows
+        out = [(e, used, c) for _, e, used, c in live_rows] + idle_rows
         rows = []
-        for e, used in out:
+        for e, used, c in out:
             e["context_used"] = used
             if kbt:
                 e["cache_vram_bytes"] = int(min(used, win) * kbt) if stream else int(used * kbt)
@@ -6179,8 +6179,7 @@ class Service:
             # the cache the summary keeps these last figures: the expanded session row lists them
             if e["session"]:
                 rec = self.conv_sessions.get(e["session"])
-                c = self.convs.get(str(e["id"]))
-                if rec is not None and c is not None:
+                if rec is not None:
                     self._conv_summary(rec, c, c.last_active, turns=c.turns, ctx=used,
                                        vram=e.get("cache_vram_bytes"), ram=e.get("cache_ram_bytes"))
             rows.append(e)
