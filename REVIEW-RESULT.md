@@ -1,279 +1,234 @@
-# REVIEW-RESULT gate-read-stall - MERGE-WITH-NITS
+# REVIEW-RESULT gate-read-stall - FIX-FIRST: the diff's own code is clean (the round's MERGE-WITH-NITS verdict stands, the two nit-fix commits verify), but the PLAN's amended fix-round items (a)-(d) + the REPORT update are NOT in the diff, and per the manager's own 13:10/13:20 log findings the release blocker is open at HEAD: the gate would still FAIL (the detector still counts idle gaps as stalls; the real 3.2 s chunk gap is unfixed) and the next gate run would again write into the production install (item 5)
 
-Read-only review per REVIEW-BRIEF.md over `ec20e9978..HEAD` (270 commits); this file the one write (the
-house way - the shared info/exclude names it, force-added at commit; test_repo_tidy reads it with
-REPORT-int-135e.md and REPORT-gate-read-stall.md as tracked-fails until the next merge drops them, the
-93a436141 / de15649af pattern). Scope note first: the first 264 commits (ec20e9978..de15649af) are the
-round reviewed in the REVIEW-RESULT.md that sits at de15649af (MERGE-WITH-NITS) - those commits are
-unchanged ancestors (history verified linear; `git diff --stat de15649af..HEAD` is exactly the ten
-files below), so that verdict stands for them and is not re-litigated here. This review checks the
-round's own work - the six commits de15649af..HEAD (5172c5b1f the base tip's cherry-pick, e4e8e757f
-the engine, 63442cfb3 the gate's label test, 0cf0296e5 the docs + guard lists, c5ee6ab20 the CHANGELOG,
-00801cfe8 the report; 10 files, +442/-17) against PLAN-gate-read-stall.md and REPORT-gate-read-stall.md,
-plus the brief's cross-cutting checks over the whole diff. Verdict: MERGE-WITH-NITS - no correctness
-bug found; two LOW nits (one a report-accuracy slip, one a downstream parser that degrades gracefully)
-and the disclosed default-on risk, all not owed before merge; the on-silicon verification is the
-manager's card list (section 5). No GPU of any kind was touched by this review.
+Reviewed `git diff ec20e9978deed217b5602e1de33542f3ea129880..HEAD` (274 commits) at `ea0cfe7fc` against
+`PLAN-gate-read-stall.md` (as amended 12-08: CORRECTION 13:10, MANAGER FINDING 13:20, MANAGER 13:42) and
+`REPORT-gate-read-stall.md` + `FIX-REPORT.md`, read-only per `REVIEW-BRIEF.md`; this file the one write (the first
+review's content stays in history at `42037f5bc`; the file is tracked - the shared `info/exclude` names it at line 42,
+so a plain named-path add updates it, the `6b22f4d10` precedent; `test_repo_tidy` reads it with the tracked report
+files as a disclosed house-state failure until the next merge drops them).
 
-## 1. The round's work, checked with file:line
+## 0. The range, in three parts
 
-1. **5172c5b1f (the gate's workload fix, cherry-picked from d047c29e0).** The plan names d047c29e0 as
-   the fix that made the ~90K read workload; the cherry-pick is faithful - identical before/after blob
-   hashes (076175bcb..9425c946d) against the original commit, verified via git. The one line
-   (tools/card_tests/stall_gate_run.py:69) is correct: `need_chars * scale` is a float (scale =
-   target/n), `str * float` raises TypeError; `int(x) // len(_FILLER) + 1` repetitions always cover
-   the `[: int(x)]` slice (floor(x/L)+1 times L exceeds x). The plan's TODO (1) evidence line is
-   thereby carried into this tree.
-2. **e4e8e757f (the fix: read-beside + the detector's read labels).** The choice is the pure header
-   function `control_read_beside` (engines/qfn/include/strata/program/batch_read.hpp:123-127): off
-   when the switch is =0, on the pipelined groups (their own read-beside applies), for a picture, with
-   nothing decoding, or beside a concurrent-read blocker (`conc_off`). The wiring in read_part:
-   - the blockers are hoisted into `conc_off` (generate.cpp:24853-24869), shared by
-     SAGUARO_PIPED_CONCURRENT and the new switch. Verified side-effect-free to compute unconditionally
-     (the old code skipped it when SAGUARO_PIPED_CONCURRENT was unset): env reads, `o.pcie_mode`,
-     `prefill_src != srcp`, `o.expert_cache_remote`, `src.stages_blobs()` (a const getter,
-     expert_source.hpp:1015), and `concurrent_read_off` - which returns string literals only
-     (batch_read.hpp:45-55), so the stored pointer cannot dangle. `pr_conc`'s logic is equivalent:
-     same env gate, same "is off beside %s" warning under the same condition (generate.cpp:24870-24878).
-   - `conc_beside` (generate.cpp:24894-24895) gates the concurrent block for the single card too
-     (`:24896`). The block returns on every path - fail `:25135`/`:25173`, yield `:25192`, success
-     `:25195` - so there is no fall-through into the piecewise read (no double-read).
-   - Inside the block the single-card shape: the doorbell-serving section is piped-only
-     (generate.cpp:24975 - one card has no doorbells; with conc_beside false the block is only
-     reachable piped, so `piped && !stage_serving` is the old `!stage_serving` - behaviour identical);
-     the log line counts the slots' produced rows via `slot_rows` (generate.cpp:25027, serve-thread
-     reads of `bs[].produced` - no concurrent writer: admission is gated by `in_prompt_read`,
-     generate.cpp:17058) and tags it `read beside` (generate.cpp:25154-25158); the main loop runs
-     `batch_step()` rather than `pump(true)` when not piped (generate.cpp:25092).
-   - `batch_step`'s semantics fit the call site: it returns true when there is no window to run
-     (generate.cpp:17047, `S == 0`) and false only on a real error, so `pump_ok` never goes false on
-     an idle batch; it resets the detector's gap per window (generate.cpp:17118); and it honours
-     `in_prompt_read` throughout (lazy landing :16983, elastic idle :16990, slot yarn :16997/:17002,
-     the adaptive job :17058, the adapt round :17130) - the same guards the piecewise decode budget
-     already relies on when it runs batch_step between pieces with `in_prompt_read = true`
-     (generate.cpp:25320-25324). The reader thread's `run` is the same elastic piece loop the
-     piped-concurrent reader already runs (P124e, generate.cpp:24695, :25051-25057); `pipe_drain` /
-     `pipe_inflight` are no-ops when not piped (`pg` is sized 0, generate.cpp:17473, :18285-18290,
-     :17483); `apply_pending(false)` is a no-op with `pending` empty (the tier drained before the read,
-     generate.cpp:25336-25344); the PLE table is locked by design (generate.cpp:24838-24840).
-   - The detector (TODO 3): the whole read is wrapped `a prompt read` (generate.cpp:25265-25268), each
-     piece `a prompt read's piece` with the guard ending at the piece so the decode budget below
-     (which runs windows that would reset the gap) cannot hide a held piece (generate.cpp:25272-25276),
-     and the concurrent block's loop checks each iteration `a prompt read beside the slots`
-     (generate.cpp:25085-25090). The detector's contract is unchanged (generate.cpp:509-544): one line
-     per stall, the first wrapped operation whose exit leaves the gap over the bar while slots decode -
-     the read is now one of the wrapped operations, so the 1.3.5 mislabel ('turn save capture' named
-     after the read, generate.cpp:12204) is gone.
-   - The driver-side claims check out: the solo-vs-slot choice refuses solo while a slot is busy
-     (serve/qfn_engine.py:2211, `alone = not any(self.slot_busy) and self.waiting == 0`), the gave-way
-     line (serve/qfn_engine.py:2273), the engine's promotion (`moved_to`, generate.cpp:27792; the serve
-     line "(the first token only: batch slot %d writes the rest)", generate.cpp:27857-27859), the
-     BGEN -> GEN 1 continuation (generate.cpp:22563-22581) and `sa.piped` needing `--batch-groups > 1`
-     (generate.cpp:14490). The report's sufficiency argument holds: a slot cannot START decoding
-     mid-read on one card (admission is gated by `in_prompt_read`, generate.cpp:17058, and the serve
-     thread - the only admit path - is inside the read), so evaluating `batch_on()` at the read's
-     start is sufficient; and a read that starts with nothing decoding stops nobody (the piecewise
-     read's between-piece budgets re-check `batch_on()`, generate.cpp:25317-25323).
-   - The change is in the engine's shared single-card path - no CUDA/HIP/Metal kernel, no backend
-     `#ifdef` - so it applies to CUDA (Paul/P40), HIP (mortar/gfx1201) and every other backend alike,
-     as the plan's TODO (2) requires ("on every backend").
-3. **63442cfb3 (the label test).** tools/card_tests/test_stall_gate.py's `TestReadLabels` (:77-119)
-   feeds the gate's parser mock engine-log lines carrying the engine's three new phase markers and
-   pins: each parses (ms + step verbatim), and on the mortar shape the verdict and report name the
-   READ as the holder, not 'turn save capture' (:88-105), with the concurrent marker named the same
-   way (:107-113). The gate's bar and verdict logic are untouched - STALL_RE captures any free-text
-   step (tools/card_tests/stall_gate.py:46) - so the test pins the label end to end on the gate side.
-   The engine-side literals are identical to the tested strings (generate.cpp:25090, :25266, :25274 -
-   verified by reading; there is no shared constant between the C++ engine and the Python test, so a
-   future rename of the engine's literals would not fail this test - inherent to mock-line tests,
-   noted as INFO below).
-4. **0cf0296e5 (docs + guard lists).** The docs/SETTINGS.md:2339 row is complete (default, what it
-   does, the blockers, the picture and nothing-decoding cases, the detector's labels, `0`); it sits
-   beside SAGUARO_SLOT_KEEP as the report says. tools/test_settings_doc.py:100 adds it to
-   ENGINE_CHECKED (the list ties a user-facing engine setting to its C++ read and its docs row -
-   the module passes, 5 tests). tools/test_repeatable_switches.py:64-65 classifies it REVIEW (inert):
-   verified correct - --repeatable refuses `--batch > 0` and pins batch 0
-   (engines/qfn/include/strata/program/repeatable.hpp:47, :71-72), so no slot exists, `batch_on()` is
-   false and `control_read_beside` returns false; the same shape as the entries beside it. (The new
-   `read_beside` lambda does not read `repeatable()` the way the pre-existing SAGUARO_BATCH_READS
-   forces itself off, generate.cpp:20396 - not needed, the batch-0 pin makes it inert, and the REVIEW
-   entry documents exactly that reasoning.) The scanner sees the getenv in generate.cpp (the module
-   passes, 5 tests, which enforce the classified/unclassified/stale checks).
-5. **c5ee6ab20 (CHANGELOG).** The 1.3.5 line (CHANGELOG.md:51) is accurate against the code and sits
-   beside the stall detector's line and the GLM read-beside precedent as the report says;
-   tools/test_docs_new_engines.py passes (7 tests).
-6. **00801cfe8 (the report).** REPORT-gate-read-stall.md is tracked (force-added past the shared
-   info/exclude that names it - line 869 per the report; the gitdir is shared with /data/llm/maya,
-   queried only through git, never read - the same disclosure the previous rounds make). The PLAN
-   (exclude line 868, verified via git check-ignore) is left uncommitted, as the plan's "never commit
-   REPORT/PLAN files" + the house pattern require (the report is the exception the house commits; the
-   consequence - test_repo_tidy red until the next merge - is disclosed and matches the git state:
-   REPORT-int-135e.md, REVIEW-RESULT.md and REPORT-gate-read-stall.md are all tracked, verified via
-   git ls-files).
+- **The first 264 commits** (`ec20e9978..de15649af`'s reviewed base): unchanged ancestors of the round reviewed at
+  `de15649af` - that MERGE-WITH-NITS verdict stands, nothing re-opened here.
+- **The round's six commits** (`5172c5b1f..00801cfe8`, incl. the report): reviewed at `42037f5bc` (MERGE-WITH-NITS).
+  Byte-unchanged since - `git diff 42037f5bc..HEAD` touches none of their files (only `FIX-REPORT.md`,
+  `serve/test_qfn_engine_stats.py`, `tools/saguaro/check_monitor.py`, `tools/test_check_monitor.py`). Spot-checks
+  below confirm the key claims still hold; that verdict stands for them AS CODE.
+- **This review's own work**: the three commits `481f3bc4a` (the N1 fix), `565d65a60` (the N2 fix), `ea0cfe7fc`
+  (the FIX-REPORT) - the review-fix round over the first review - plus the plan-compliance question the FIX-REPORT
+  raises and defers: the PLAN's 13:42 addendum items (a)-(d). 264 + 6 + 1 (the prior review's own commit) + 3 = 274.
 
-## 2. The brief's checks
+## 1. VERDICT: FIX-FIRST - and what that means here
 
-1. **Correctness bugs: none found.** The points a reviewer would probe, each verified: the hoisted
-   `conc_off`'s pointer is a string literal (batch_read.hpp:45-55, no dangling); the hoist's extra
-   computation when SAGUARO_PIPED_CONCURRENT is unset is side-effect-free (section 1.2 above); the
-   concurrent block cannot fall through into the piecewise read (every path returns, generate.cpp:25135,
-   :25173, :25192, :25195); `batch_step`'s true/false semantics cannot latch `pump_ok` false on an idle
-   batch (generate.cpp:17047) and a real failure still reaches the fatal path (generate.cpp:25132-25136);
-   the piece guard ends before the decode budget so a held piece cannot be hidden (generate.cpp:25272-25276);
-   the `slot_rows` reads race nothing (admission gated by `in_prompt_read`, generate.cpp:17058); the
-   log line's `(%s, to ...)` format emits the byte-identical old line when piped (generate.cpp:25154-25158).
-   The one-line gate fix (5172c5b1f) is correct (section 1.1).
-2. **Feature OFF (SAGUARO_READ_BESIDE=0): the read path is byte-identical.** With conc_beside false the
-   block's entry condition reduces to the original (generate.cpp:24896), and inside it `piped` is true
-   on every reachable path, so: `piped && !stage_serving` is the old `!stage_serving` (:24975),
-   `rows0`/`rows_now` are `pipe_rows` (:25030, :25153), the main loop runs `pump(true)` (:25092), and
-   the log line prints "concurrent" exactly as before (:25158). `pr_conc`'s logic and warning are
-   equivalent (:24870-24878). The one observable difference when the switch is off is the stall
-   detector's labelling - the whole-read/piece wraps (:25265-25276) and the concurrent loop's check
-   (:25090) run on every path - which is the plan's TODO (3), intended unconditionally (the plan asks
-   for it as a separate fix, not gated by the new switch), and only says a line where a stall actually
-   exists, now naming the read. That is the fix working, not a regression.
-3. **Locks, threads, stdout: clean.** No nested acquire of a non-reentrant lock: the reader thread's
-   `in_mu` lock_guard (generate.cpp:25066) is standalone (acquire-then-notify for the loop's `in_cv`
-   wait); the serve loop's BSTOP handling calls `adm_bstop` under `in_mu` (:25109-25118) and
-   `adm_bstop` takes no lock (atomics and `bs[].stop` only - verified); the `bell_mu`/`bells` machinery
-   is piped-only and the single-card path never touches it (the section is now gated `piped &&`,
-   generate.cpp:24975). Threads: the reader thread is the proven piped mechanism (P124e), the blockers
-   keep it off where a free, a doorbell call or a recycling source would take the driver's lock
-   (generate.cpp:24845-24850), and the adaptive tier stands still during the read (generate.cpp:17058,
-   :17130, drained before the read at :25336-25344). The new shape on one card - two host threads
-   launching on one device - is the disclosed risk (section 3, INFO 4); the card A/B is the check.
-   stdout: the reader thread's print path is the same one the piped path already runs from its reader
-   thread; `batch_step`'s stdout prints stay on the serve thread as before; the new "read beside" line
-   is a stderr fprintf on the serve thread after the join (generate.cpp:25154-25162).
-4. **The generated-file rule: moot, satisfied.** The diff touches neither serve/qfn_engine.py nor
-   serve/server.py (the ten-file diffstat, verified). The report's disclosure is accurate: commit
-   3b064de7d deleted the generator (tools/saguaro/extract_qfn_engine.py - its last commit, verified
-   via git log) and engines/qfn/serve, and serve/qfn_engine.py:3 states "This file is the source: edit
-   it directly" - so the task context's "edit engines/qfn/serve/server.py and run the generator"
-   instruction is stale for this tree, and the report says so (section 7 of the report). The fix is
-   engine-side (generate.cpp), which is the right layer per the report's argument (section 1.2 above).
-5. **Tests exercise the change: yes for the choice and the label, with the integration inherently
-   card-side.** The choice: batch_read_test.cpp's six new CHECKs (engines/qfn/tests/program/
-   batch_read_test.cpp:109-116) cover every branch of `control_read_beside` - compiled and run here
-   CPU-only, `batch_read_test: ok`. The label: TestReadLabels pins the gate's reading of the three
-   markers end to end on mock lines (section 1.3). What no off-card test can do is drive the
-   concurrent block itself (it needs the engine and a card) - the report discloses exactly that
-   (sections 6, 9) and the gate re-run + A/B are the integration check. The stall_watch_test guard
-   (the detector header, unchanged) was re-run here from source: `all passed`.
-6. **No paths outside the repo, no secrets: clean.** The diff's path-like strings are the report's
-   prose (the evidence logs at /data/llm/logs/... and the shared gitdir's exclude - both disclosures,
-   neither a code path); no keys, tokens or credentials anywhere in the six commits (grepped). The
-   evidence logs themselves are outside the worktree and were not read by this review either (the run
-   rule); the report's section 0/section 7 disclosures about them are accurate.
+No correctness bug was found in any commit of the range; everything the diff contains is verified good (sections 2-4).
+FIX-FIRST is not about a defect - it is about the PLAN. The plan's MANAGER note of 13:42 defines this task's fix round
+verbatim: "This fix round = do those: (a) idle gaps are not stalls (detector + stall_gate.py, unit test); (b) cap a
+beside read chunk to ~1 s while >= 1 slot answers (label prompt chunk beside, unit test); (c) drop the read-beside
+engine change unless (b) needs it; (d) item 5 (test copy writes nothing into the install). Update REPORT." None of
+(a)-(d) is in the diff, and the REPORT is not updated. The FIX-REPORT (section "The PLAN's 12-08 addenda") discloses
+this plainly and defers the items to the manager as "a round of its own" - the disclosure is accurate, but the
+consequence must be stated before any merge: **per the manager's own log reading (CORRECTION 13:10), the branch as it
+stands does not close the release blocker it was opened for.** Concretely, verified against the tree:
 
-## 3. Findings by severity
+1. **The gate would still FAIL on false stalls.** The CORRECTION found 3 of the 4 gate gaps were idle time the
+   detector counted as stalls (mortar `:291` 10,051 ms, Paul `:646` 55,871 ms, Paul `:681` 113,306 ms - all between
+   one answer's end and the next request's admission). The mechanism is present at HEAD and untouched by this diff:
+   the detector's "slots were decoding" predicate is `any b.active` (`engines/qfn/src/program/generate.cpp:17486-17489`);
+   `sl.active` goes true at ADMIT (`:20352`, `:20539`, `:18528` - before the request's first window) and false when the
+   answer ends (`:17209` et al.); the gap is measured from the last COMPLETED window (`window_done` only at `:17118`,
+   `:17951`, `:18012`) and is never reset while the engine sits idle. So when a request arrives after a pause, its slot
+   is already active, and the first wrapped operation that exits sees a gap spanning the whole idle stretch with
+   `decoding` true - `stall_due` fires (`engines/qfn/include/strata/program/stall_watch.hpp:44-50`: fires on
+   `decoding && gap > bar`), naming that operation. The gate side adds nothing: `stall_gate.py` parses every detector
+   line verbatim (`tools/card_tests/stall_gate.py:61-73`) and `verdict` FAILs on any line over the 2000 ms bar
+   (`:41`, `:84-96`) - no idle filtering anywhere. The plan's unit test for (a) does not exist.
+2. **The real gap is unfixed.** MANAGER FINDING 13:20: the real 3.2 s gap is one 16K prompt chunk read beside live
+   slots (mortar `:253`, 3,176 ms > the 2,000 ms bar); the fix is a beside-read chunk cap ("prompt chunk beside",
+   ~1 s at the host's measured rate, solo reads keep the big chunk). Nothing of the kind exists: no "prompt chunk
+   beside" string anywhere in `engines/`, `tools/`, `serve/`, `docs/` (grep clean), no decode-aware chunk sizing in the
+   concurrent block (the reader thread runs the read's own piece loop unchanged, `generate.cpp:25056`
+   `read_ok = run(q0, b0, ...)`), and the gfx12 16384-token chunk stands (`generate.cpp:3700-3709`,
+   `:10618` "prompt chunk auto: 16384 tokens"). The GLM precedent the plan names (`SAGUARO_GLM_PREFILL_BESIDE`,
+   `docs/SETTINGS.md:144-145`) is in the tree but was not ported. The plan's unit test for the cap choice does not
+   exist.
+3. **The next gate run would pollute the production install (item 5 / (d)).** The plan's ADDED item 5 (mortar's gate
+   run saved the expert profile into `/opt/llm/saguaro/var/models/Qwen4-35B-A3B/expert-profile.bin`, the production
+   var dir) is unimplemented: the test copy is `cardrun.test_config` (`tools/card_tests/cardrun.py:91-116`), which
+   rewrites only `api_key` (dropped), `port`, `log`, `--session-dir` (when present), the `SLOT_ENV` slot-folder vars
+   (when set) and `exe`. It does not touch `expert_profile_save` (read at `serve/qfn_engine.py:4043-4046`, passed as
+   `--expert-profile-save`), any other state path the live config may carry, and there is no refusal to start when a
+   path in the copy still points under the install's `var/` or the live config's folders. `stall_gate.sh` (28 lines)
+   delegates wholly to `stall_gate_run.py`, which calls `test_config` (`tools/card_tests/stall_gate_run.py:211`). No
+   unit test (the plan's: "a config with each such key -> the copy has none left under the install" - absent;
+   `tools/card_tests/test_card_checks.py:74-105` pins only the current rewrite set). This is the one finding with a
+   side effect beyond the gate verdict: running the gate on a card box with this tree writes into the live install.
+4. **(c) is unresolved, and the REPORT is not updated.** The read-beside engine change (`e4e8e757f`) is still in; the
+   plan says drop it unless (b) needs it - a decision on the CORRECTION's evidence that only the manager can make
+   (the FIX-REPORT surfaces it correctly, FIX-REPORT.md:89-92). `REPORT-gate-read-stall.md` is unchanged since
+   `00801cfe8` (12:40): it still presents the read-beside fix as the gate fix, and the CORRECTION supersedes its
+   explanation of mortar `:291` and Paul `:646`/`:681` (idle time, not a read holding the batch). The plan's 13:42
+   note requires the update; it has not happened.
 
-**N1 (LOW, not owed) - the report overstates one test's coverage.** REPORT-gate-read-stall.md section
-6 lists `serve/test_qfn_engine_stats.py` as covering "the log-line change: the `THREAD` regex matches
-both `concurrent` and `read beside`". The module passes (re-run here, 5 tests OK) and the regex does
-match both tags - `serve/engine_stats.py:156-157`'s `\(.*?to ` captures neither tag - but the module's
-mock log (serve/test_qfn_engine_stats.py:125-127) pins only the "(concurrent, ...)" THREAD line and
-the SAGUARO_SLOT_ADMIT_MULTI "admissions read beside" lines (a different regex, engine_stats.py:159);
-there is no mock line carrying the new "(read beside, to ...)" THREAD tag, so nothing pins the new tag
-end to end. The tag is a cosmetic log label (the stats counters do not read it) and I verified the
-match by reading the regex - but the report's table entry claims more than the test proves. Suggested
-follow-up (not owed): one mock line in that module.
+**The fix path is additive, and cheap to state:** land (a)-(d) with their three unit tests, update the REPORT, and
+decide (c) explicitly. Everything verified in sections 2-4 stays as it is - the nit-fix commits and the round's code
+are mergeable; what blocks is the missing work, not a defect in what is present. If the manager instead chooses to
+merge the verified increment first and dispatch (a)-(d) after, that is the manager's call on the evidence - but the
+verdict above is the honest one for the plan as it stands, and item 3's install pollution argues for (d) landing
+before ANY card re-run.
 
-**N2 (LOW, not owed) - check_monitor does not capture the new tag's figures.** The engine's new line
-tags the read `(read beside, to q of n)` (generate.cpp:25154-25158); tools/saguaro/check_monitor.py's
-THREAD_RE (:47-48) has the tag group as the literal `(concurrent, to (\d+) of (\d+))`, optional. On a
-read-beside line the regex still matches (the required part carries tokens and ms) and the monitor
-degrades gracefully - `target` is Optional (check_monitor.py:61) and guarded (:153), no crash - but
-the "to q of n" progress figure is lost for read-beside reads. Neither the plan nor the report claims
-check_monitor coverage (grepped), and the regex is pre-existing, so this is a follow-up, not a defect
-of the round: extend the optional group to `(?:concurrent|read beside)` when convenient.
+## 2. The three new commits - verified
 
-**N3 (INFO) - a pre-existing fatal message now also covers the single-card path.**
-generate.cpp:25132-25136's `e = "a pipelined batch window failed"` is unchanged by the diff, but the
-new path makes it reachable from a single-card `batch_step` failure (pump_ok from :25092), where
-"pipelined" is inaccurate. Cosmetic, on a rare fatal path (the window failure already ends the run);
-no action owed.
+**`481f3bc4a` (the N1 fix, `serve/test_qfn_engine_stats.py`, +5/-1).** The mock log gains the engine's own
+read-beside line (`test_qfn_engine_stats.py:126`), and I checked it against the engine's real format string
+(`generate.cpp:25154-25162`): `read %lld tokens on a thread of its own in %.0f ms (%s, to %lld of %lld); the slots
+decoded %lld rows meanwhile (%.1f rows/s; %s)` with `%s` = "read beside" on the single-card path (`:25158`) - the mock
+(`read 3000 tokens ... in 5000 ms (read beside, to 3000 of 30000); the slots decoded 8 rows meanwhile (1.6 rows/s;
+stage 1: 0 windows, 0.0 ms host each)`) matches field for field, including the per-stage tail's own snprintf shape
+(`:25149-25151`) and the rate (1000 x 8 / 5000 = 1.6). The `THREAD` regex matches both tags
+(`serve/engine_stats.py:156-157`, `\(.*?to ` - the tag is inside the non-capturing middle), the latest-thread_read
+assertion (tokens 3000, to/of 3000/30000, slot_rows 8, slot_rows_s 1.6) and the counts (thread_reads 2,
+thread_read_tokens 9220) are what the parser produces (`engine_stats.py:239-246`), and the BESIDE/SLOT_ADMIT_MULTI
+lines after it match the other regexes, not `THREAD`, so the counts stay 2/9220 - the test run confirms. The tag is
+now pinned end to end, which is what the first review's N1 asked for. Module: **Ran 5 tests, OK** (re-run here,
+`scratch/review-grs2/n1.log`; the FIX-REPORT's log matches).
 
-**INFO 1 - the evidence logs were not read, and could not be.** The plan points at
-/data/llm/logs/stall-watch/gate-20261208/{mortar,paul}/ - outside the worktree, unreadable under the
-run rule (this review did not read them either). The report's section 0 discloses this correctly and
-builds its explanations on the plan's own quoted lines plus the code, marking every inference; the
-code-side claims all verified (section 1 above). Paul's :681 (113,306 ms) is honestly left OPEN with
-the candidates named at file:line - the failed turn save arms a whole recapture
-(session_log.cpp:583, session_dir.cpp:710-711; the serve-thread capture is the known stall source,
-generate.cpp:12189-12197, with SAGUARO_TURN_SAVE_QUIET at :12197), the handoff copies are wrapped
-(generate.cpp:16722, :15468, :16825), and the manager's re-run with the new labels settles which -
-the plan's TODO (1) is met as far as the worktree's evidence allows, and TODO (3) is what makes the
-re-run decisive.
+**`565d65a60` (the N2 fix, `tools/saguaro/check_monitor.py` +4/-2, `tools/test_check_monitor.py` +11).**
+`THREAD_RE`'s optional group is now `(?:\s*\((?:concurrent|read beside), to (\d+) of (\d+)\))?`
+(`check_monitor.py:47-48`): the `concurrent` arm's captures are unchanged (group order identical), so every existing
+parse is byte-identical - the fixture's own `(concurrent, ...)` line still pins `reads[1].target == 512`
+(`tools/test_check_monitor.py:70`, fixture `tools/saguaro/fixtures/engine-reads.txt:5`), backward compatibility
+pinned by the module itself. The new `test_the_read_beside_thread_line` (`:84-94`) drives the real
+`parse_engine_log` with a stamped `(read beside, to 2048 of 90000)` line and pins kind/tokens/ms/target - a genuine
+exercise of the change, not a string pin. The docstring's line sketch names both tags (`check_monitor.py:12`).
+Module: **Ran 16 tests, OK** (re-run here, `scratch/review-grs2/n2.log`; the FIX-REPORT's 15-before-plus-one matches).
 
-**INFO 2 - the label test pins the gate side, not the engine's literals.** TestReadLabels and the
-engine share no constant: the test's three strings (test_stall_gate.py:83) equal the engine's literals
-(generate.cpp:25090, :25266, :25274) today - verified by reading - but a future engine-side rename
-would not fail any test. Inherent to mock-line tests off-card; the gate re-run's log is what would
-show a drift.
+**`ea0cfe7fc` (the FIX-REPORT).** Every checkable claim verified: the N1/N2 descriptions accurate (above); the N3
+disposition ("not changed, as the review itself classifies it" - INFO, cosmetic, rare fatal path) matches the first
+review's framing; INFO 1 (the evidence logs outside the worktree) accurate - they remain unreadable from here and
+were not read; INFO 2 (the label test shares no constant with the engine - `test_stall_gate.py:83` vs
+`generate.cpp:25090/:25266/:25274`) accurate; INFO 3/4 (the default-on risk and the new-on-silicon shape) accurate
+restatements of what the report and first review said; INFO 5 verified directly - `3b064de7d` ("QFN: serve/qfn_engine.py
+is the source; delete Strata's dead server") predates the base `ec20e9978` (`git merge-base --is-ancestor` ok),
+`tools/saguaro/extract_qfn_engine.py` and `engines/qfn/serve` are absent, `serve/qfn_engine.py:3-4` reads "This file
+is the source: edit it directly". The addenda section quotes (a)-(d) correctly and the two points it raises for the
+manager (the (c) revert is the manager's explicit call; (a)/(b)/(d) need their own round with tests and card re-runs)
+are both fair - and section 1 of this review carries them forward. Hygiene claims verified: single author (Ken
+Sanislo) across all three commits, zero attribution trailers (`git log --format=%(trailers)` empty, message grep
+clean), each commit named-path (`--stat`: one file; two files), the scratch evidence logs
+(`scratch/fix-gate-read-stall/n1-test.log`, `n2-test.log`) present and matching my re-runs, `scratch/` gitignored
+(`.gitignore:22`), the exclude lines confirmed via `git check-ignore -v --no-index` (`REVIEW-RESULT.md` :42,
+`FIX-REPORT.md` :43, `REPORT-gate-read-stall.md` :869, `PLAN-gate-read-stall.md` :868), the PLAN uncommitted.
 
-**INFO 3 - default-on risk, disclosed and managed.** SAGUARO_READ_BESIDE defaults on, putting the new
-single-card concurrent-read path into every single-card default (report sections 2, 7). The mechanism
-is the pipelined groups' proven one, the blockers are respected (verified, section 2.3), `=0` restores
-the piecewise read everywhere (verified, section 2.2), and the plan's structure - the gate must pass
-without an env, the manager re-runs - makes default-on the intended shape. The card A/B (report
-section 9.3) is the verification; this review cannot do more off-card.
+## 3. The brief's checks over the whole range, with file:line
 
-**INFO 4 - the single-card shape is new on silicon.** The piped path proves the read-beside mechanism
-with the read and the windows on different cards/groups; on one card the reader thread and the serve
-thread's batch_step both launch on CUDA0 (the "read slows to share" trade). The code is consistent
-(own streams, the PLE table locked, the lent experts computed on the CPU as between pieces, the tier
-still - generate.cpp:24836-24850), and the report says plainly that token-identity is a design claim
-until the card A/B (section 7). Rightly deferred to the manager, not a merge blocker.
+- **Correctness bugs: none.** The round's engine change was verified in depth at `42037f5bc` and its bytes are
+  unchanged; I re-verified the load-bearing pieces at HEAD: `control_read_beside` is the pure 5-arg choice
+  (`engines/qfn/include/strata/program/batch_read.hpp:123-127`) with six CHECKs covering every branch
+  (`engines/qfn/tests/program/batch_read_test.cpp:110-116`), rebuilt from source and run here - `ok`; the hoisted
+  `conc_off` (`generate.cpp:24853-24869`) is side-effect-free to compute unconditionally - `concurrent_read_off`
+  returns string literals only (`batch_read.hpp:45-55`, re-read: every return is a literal, no dangling) - and
+  `pr_conc`'s logic and its "SAGUARO_PIPED_CONCURRENT is off beside %s" warning are preserved (`:24870-24878`); the
+  three new detector wraps are at the claimed sites (`generate.cpp:25090` "a prompt read beside the slots", `:25266`
+  "a prompt read", `:25274` "a prompt read's piece" with the guard ending before the decode budget); `5172c5b1f`'s
+  `stall_gate_run.py` int() fix is byte-identical to `d047c29e0` (`git diff` empty) and I reproduced both sides of it
+  (the old `str * float` raises TypeError; the new `int(need_chars * scale) // len + 1` repeat count's slice covers
+  exactly `int(need_chars * scale)` chars). The new commits contain no C++ and no shared code.
+- **Feature OFF byte-identical.** The engine gate is `(piped && (pr_conc || slot_admit) && (req_imgs.empty() ||
+  slot_admit)) || conc_beside` (`generate.cpp:24894-24895`); with `conc_beside` false (`SAGUARO_READ_BESIDE=0`) it is
+  literally the base `5172c5b1f` condition, and the concurrent block stays piped-only as before - the round's whole
+  engine diff is 3 files +83/-15 (re-measured). The new commits change no engine behaviour: one test mock line and
+  assertions, one monitor regex whose `concurrent` arm is capture-identical. The monitor's degradation on a
+  read-beside line before the N2 fix (target None, guarded) is gone by the fix; no other consumer of `THREAD_RE`
+  exists (it is the tool's own).
+- **Locks / threads / stdout.** Nothing new in the three commits (no C++, no threads, no new prints - the test mock
+  line is a log fixture string). The round's thread shape was verified at `42037f5bc` and is unchanged: no nested
+  acquire of a non-reentrant lock (the doorbell thread is piped-only, `generate.cpp:24975` gate; the reader thread's
+  only stdout is the read's final log line, printed by the serve thread after `reader.join()`, `:25135`/`:25154` -
+  one `fprintf` per line, no interleaving).
+- **Generated file: rule moot, and the disclosure is accurate.** The round and both fix commits touch neither
+  `serve/qfn_engine.py` nor `serve/server.py` (`git diff --name-only de15649af..HEAD` - 16 files, neither present).
+  In the full range the two files were touched only by the int-135x ancestor merges (each carrying the same
+  generator-rule-moot disclosure), and the rule is moot for this tree: `3b064de7d` deleted the generator and
+  `engines/qfn/serve` before the base (verified above), so `serve/qfn_engine.py` is its own source.
+- **Tests that really exercise the change.** The choice: `batch_read_test` (all six `control_read_beside` branches,
+  re-run ok). The label: `test_stall_gate.py` - **Ran 29 tests, OK** (re-run here; the three read markers at
+  `:83` equal the engine's literals today, with the no-shared-constant caveat the FIX-REPORT's INFO 2 states). The
+  log tag: `test_qfn_engine_stats` (5 OK) and the monitor regex: `test_check_monitor` (16 OK) - all four re-run at
+  HEAD, one at a time. What no off-card test exercises: the concurrent-read block's own runtime behaviour on a card
+  (the reader thread, the lend, the window pump) - that is the manager's A/B, correctly deferred; and note that the
+  round's engine change is the very thing (c) may drop, so its card A/B is only owed if it survives.
+- **No paths outside the repo, no secrets.** The code diff of the three commits is clean (scan for `/data`, `/tmp`,
+  `/opt`, password/secret/api-key/token patterns: no hits). The path-like strings in `REPORT-gate-read-stall.md` and
+  `FIX-REPORT.md` are the plan's own prose (the unreadable evidence logs, the production var dir in the item-5
+  evidence), marked as such in both documents - the house treatment for report prose.
+- **Hygiene.** 274 commits, single author across the round and the fix commits; no attribution trailers anywhere in
+  the range's own work (the cherry-pick note on `5172c5b1f` is standard git metadata naming the plan's `d047c29e0`);
+  named-path commits matching the report's and FIX-REPORT's tables; the reports tracked force-added past the shared
+  exclude (lines 42/43/869 verified), the PLAN uncommitted (excluded, line 868); `test_repo_tidy`'s red over the
+  tracked report files is the disclosed house state (not re-run - not plan-named).
 
-**INFO 5 - the plan's server.py/generator reference is stale for this tree.** Verified: 3b064de7d
-deleted the generator and engines/qfn/serve; serve/qfn_engine.py is its own source (:3). The report's
-disclosure (section 7) is accurate, and the diff touches neither file, so the generated-file rule is
-satisfied vacuously.
+## 4. The plan, item by item (the current plan, incl. the addenda)
 
-## 4. Tests run (CPU-only, one at a time, CUDA_VISIBLE_DEVICES empty) and results
+| plan item | state at HEAD | evidence |
+|---|---|---|
+| TODO (1) explain each gap | done in the report, with the honest unreadable-logs disclosure - but the CORRECTION supersedes its mortar `:291` / Paul `:646`/`:681` explanation (idle time, not reads holding), and the report was not updated | REPORT-gate-read-stall.md sections 0-1; PLAN CORRECTION 13:10 |
+| TODO (2) read beside the slots | done (`e4e8e757f`) - but (c) says drop unless (b) needs it; unresolved | generate.cpp:24879-24895, batch_read.hpp:123-127 |
+| TODO (3) the detector names the read | done (`e4e8e757f`) | generate.cpp:25090/:25266/:25274 |
+| TODO (4) unit tests, choice + label | done | batch_read_test.cpp:110-116 (ok here), test_stall_gate.py:83+ (29 OK here) |
+| item 5 / (d) the test copy writes nothing into the install | NOT done | cardrun.py:91-116 (rewrite set), qfn_engine.py:4043-4046 (the leaking key), stall_gate_run.py:211, no unit test |
+| (a) idle gaps are not stalls | NOT done | generate.cpp:17486-17489 (any `b.active`), :20352/:20539 (active at admit), :17209 (active off at answer end), :17118/:17951/:18012 (no idle reset), stall_watch.hpp:44-50, stall_gate.py:61-96; no unit test |
+| (b) beside-chunk cap ~1 s, "prompt chunk beside" | NOT done | grep clean; generate.cpp:25056 (reader's own chunk sizing), :3700-3709/:10618 (the 16384 chunk stands); SETTINGS.md:144 (the unported GLM precedent); no unit test |
+| (c) drop read-beside unless (b) needs it | unresolved - the manager's explicit call | FIX-REPORT.md:89-92 surfaces it correctly |
+| update REPORT | NOT done | REPORT-gate-read-stall.md unchanged since 00801cfe8 |
 
-| check | result |
+## 5. Tests run (CPU-only, one at a time, `CUDA_VISIBLE_DEVICES=` empty, repo venv, `nice -n 19`)
+
+| module | result |
 |---|---|
-| `batch_read_test` (rebuilt from source, g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread) | `batch_read_test: ok` - matches the report |
-| `stall_watch_test` (rebuilt from source, the detector header guard) | `stall_watch_test: all passed` - matches the report |
-| `tools/card_tests/test_stall_gate.py` (the label) | `Ran 29 tests ... OK` - matches the report (26 + the 3 new) |
-| `tools/test_settings_doc.py` (ENGINE_CHECKED) | `Ran 5 tests ... OK` - matches the report |
-| `tools/test_repeatable_switches.py` (the REVIEW classification) | `Ran 5 tests ... OK` - matches the report |
-| `serve/test_qfn_engine_stats.py` (the THREAD regex module) | `Ran 5 tests ... OK` - matches the report (coverage caveat: N1) |
-| `tools/test_docs_new_engines.py` (the CHANGELOG) | `Ran 7 tests ... OK` - matches the report |
-| `generate.cpp -fsyntax-only` (g++ -std=c++20 -Wall -Wextra -DSTRATA_VERSION, the CUDA includes) | rc 0, zero errors; the only two warnings the known pre-existing unused `w` (generate.cpp:18259) and `p2p_ok` (:11179) - both outside the diff's hunks (all >= :24848), matching the report's claim exactly |
+| `serve.test_qfn_engine_stats` (N1's module) | Ran 5 tests ... OK (scratch/review-grs2/n1.log) |
+| `tools.test_check_monitor` (N2's module) | Ran 16 tests ... OK (scratch/review-grs2/n2.log) |
+| `tools/card_tests/test_stall_gate.py` (the plan's label test) | Ran 29 tests ... OK (scratch/review-grs2/gate.log) |
+| `batch_read_test` (the plan's choice test, rebuilt from source, CPU-only: `g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -I engines/qfn/include`) | `batch_read_test: ok` |
 
-Not run, disclosed: the full `tools` (117 files) and `serve` (1795 tests) suites - the report discloses
-the same, and the tools/ changes are two additive list entries (both their modules green above) with no
-shared tools code changed; they ride the manager/CI. `test_repo_tidy` not run (not plan-named); the
-report's red-state claim is consistent with the git state verified here (the three tracked report files,
-section 1.6). No engine binary was built or run, no GPU touched.
+Not run, and why: the full `tools`/`serve` suites (the three commits change no shared code - one test module's mock
+line, one tool regex + its test; the two modules above are the changed files' own); `test_repo_tidy` (not
+plan-named; its red state is the disclosed house state); `stall_watch_test` and `generate.cpp -fsyntax-only` (no
+engine byte changed since the first review ran them clean at these exact bytes - `git log` on both files: `e4e8e757f`
+is the last touch). No engine was built or run; no GPU of any kind was touched.
 
-## 5. GPU tests left to the manager (from the report's section 9, verified sensible)
+## 6. GPU tests left to the manager
 
-1. The stall gate re-runs with this tree's engine: mortar (gfx1201) `SLOTS=4` and Paul (P40) `SLOTS=2`,
-   `tools/card_tests/stall_gate.sh` - confirming the read-beside path is taken (the engine's
-   `read N tokens on a thread of its own ... (read beside, ...)` line), the worst all-slot gap is under
-   the gate, and any remaining gap's detector line names the real holder (settling open questions 1-2,
-   section 3 INFO 1).
-2. The builds - CUDA (Paul/P40), HIP (mortar/gfx1201) and any other backend, since the fix is in the
-   shared single-card path (syntax-checked here, never compiled into a binary or run).
-3. The same-tokens A/B - `SAGUARO_READ_BESIDE=1` vs `=0` on a card: identical tokens, and the
-   throughput trade (the read slows to share; the slots no longer stop).
-4. The C++ unit modules under a tests-on build - `batch_read_test` and `stall_watch_test` compile and
-   pass CPU-only here; a tests-on build runs them in place.
-5. The full `tools` and `serve` suites in CI, and `test_repo_tidy` green once the next merge drops the
-   tracked report files.
+Nothing new is owed by the three commits (no engine code). The standing list (the report's section 9 / the
+FIX-REPORT's, verified sensible) rides the (a)-(d) round: the gate re-runs (mortar `SLOTS=4`, Paul `SLOTS=2`) - which
+per section 1 should wait until (a)/(b)/(d) land, since today's tree would FAIL on idle false positives and would
+write into the install (item 5); the CUDA/HIP/P40 builds of the shared single-card path (syntax-checked only, never
+built or run here); the same-tokens A/B `SAGUARO_READ_BESIDE=1` vs `=0` - only if the engine change survives (c);
+the C++ unit modules under a tests-on build (`batch_read_test`, `stall_watch_test`); the full suites in CI;
+`test_repo_tidy` green once the next merge drops the tracked report files. The (a)-(d) round's own card list rides
+with it (the FIX-REPORT's closing paragraph): the detector's idle-gap unit test, the beside-chunk cap's unit test,
+the test-copy state-path unit test, and a gate re-run proving the test copy writes nothing into the install's `var/`.
 
-## 6. Hygiene
+## 7. Observations (no action owed)
 
-Single author across all six commits (verified); no Co-Authored-By / Claude-Session / Assisted-by
-trailers (the one trailer, 5172c5b1f's "(cherry picked from commit d047c29e0...)", is standard git
-metadata naming the plan's own workload fix); every commit named-path, the file lists matching the
-report's table exactly (verified per commit); the report tracked (force-added, the house way), the PLAN
-untracked and ignored (shared exclude line 868, via git check-ignore); no secrets; no outside-repo
-code paths (section 2.6). This review wrote only this file and scratch/ (the two test binaries, the
-syntax-check log - scratch/ is gitignored); nothing else was edited or committed, and no GPU, engine
-build, engine run or nvidia-smi was touched.
+1. The first review's N1/N2 were classified "LOW, not owed"; the coder fixed both anyway and the FIX-REPORT records
+   why - good hygiene, and the two modules it touched are now the ones that pin the read-beside tag end to end.
+2. The FIX-REPORT's decision to treat the 13:42 addenda as out of its dispatch's scope is defensible and fully
+   disclosed; this review's only addition to it is the consequence statement in section 1 (the gate still fails; the
+   next run pollutes the install) - which the manager's own 13:42 note already implies by calling (a)-(d) "this fix
+   round".
+3. The label test's no-shared-constant caveat (FIX-REPORT INFO 2) remains true and is the right trade for off-card;
+   the gate re-run's log is the drift check.
+4. `cardrun.test_config`'s rewrite set is also what `save_restore.py` and the other card tools build on - when (d)
+   lands, the refusal belongs in the shared helper so every card tool inherits it, and the plan's unit test ("a
+   config with each such key -> the copy has none left under the install") should live beside
+   `test_card_checks.py`'s `test_config` pins (`:74-105`).
+
+---
+
+*Read-only except this file: no code edited, nothing outside the worktree read, listed or written (the evidence logs
+at `/data/llm/logs/...` remain unreadable and were not read), no GPU of any kind (no CUDA/HIP binary, no engine build
+or run, no `nvidia-smi`), relative paths only, no `cd`/`git stash`/`pkill -f`/`pgrep -f`, no sub-agents, the four
+CPU-only checks above one at a time with `CUDA_VISIBLE_DEVICES` empty, temp output under `scratch/review-grs2/`
+(gitignored). This file committed named-path (tracked; a plain add updates it past the shared exclude that names it,
+line 42 - the `6b22f4d10` precedent); nothing else committed; no attribution lines.*
