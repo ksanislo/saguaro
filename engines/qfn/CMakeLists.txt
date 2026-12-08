@@ -210,6 +210,11 @@ if(SAGUARO_BUILD_CONVERSATION_TESTS)
   target_link_libraries(host_pressure_test PRIVATE Threads::Threads)
   add_test(NAME host_pressure_test COMMAND host_pressure_test)
   set_tests_properties(host_pressure_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 120)
+  # PLAN-ple-disk-stalls item 1: --ple-io auto's decision (header-only, CPU) - the ram/direct choice and the
+  # direct arm's row cache from the machine's facts; the engine's own half (generate.cpp) needs the model
+  add_executable(ple_auto_test src/core/ple_auto_test.cpp)
+  target_include_directories(ple_auto_test PRIVATE include)
+  add_test(NAME ple_auto_test COMMAND ple_auto_test)
   # P124e: the streamed host K/V's growth sizing (header-only, CPU)
   add_executable(kv_host_growth_test src/core/kv_host_growth_test.cpp)
   target_include_directories(kv_host_growth_test PRIVATE include)

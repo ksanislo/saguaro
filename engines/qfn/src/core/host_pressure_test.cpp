@@ -100,7 +100,12 @@ int main() {
         check(hp::pressure_now(low_ram_sample(2 * G - 1)), "MemAvailable under 2 GiB is pressure");
         check(!hp::pressure_now(low_ram_sample(2 * G)), "MemAvailable AT the 2 GiB floor is not under it");
         check(!hp::pressure_now(low_ram_sample(3 * G)), "room above the floor is not pressure");
-        check(hp::pressure_now(swapin_sample(1001, 1000)), "pswpin rising is pressure");
+        check(hp::pressure_now(swapin_sample(1000 + hp::kSwapinBarPages, 1000)),
+              "pswpin rising by the bar (256 pages per 1 Hz sample) is pressure");
+        check(!hp::pressure_now(swapin_sample(1000 + hp::kSwapinBarPages - 1, 1000)),
+              "a rise one page under the bar is not pressure");
+        check(!hp::pressure_now(swapin_sample(1001, 1000)),
+              "a lone swapped-in page is noise, not pressure (PLAN-ple-disk-stalls item 3: the 12-07 incident was +1)");
         check(!hp::pressure_now(swapin_sample(1000, 1000)), "pswpin that only sits there is not (P125y c3)");
         check(!hp::pressure_now(swapin_sample(999, 1000)), "pswpin falling is not pressure");
         {
@@ -190,11 +195,11 @@ int main() {
         short_ram.available = 512 * 1024 * 1024;
         check(hp::pressure_now(short_ram), "no PSI: MemAvailable under 2 GiB still enters");
         check(hp::pressure_stage(short_ram, 2, 0.0) == 3, "no PSI: the low-MemAvailable sample climbs the ladder");
-        // PSI missing but /proc/vmstat there: the swap-in signal still decides
+        // PSI missing but /proc/vmstat there: the swap-in signal still decides (over the bar)
         hp::PressureSample no_psi_vmstat = no_psi;
-        no_psi_vmstat.pswpin = 5000;
+        no_psi_vmstat.pswpin = 4999 + hp::kSwapinBarPages;
         no_psi_vmstat.pswpin_prev = 4999;
-        check(hp::pressure_now(no_psi_vmstat), "no PSI: a rising pswpin still enters (the plan's signals are independent)");
+        check(hp::pressure_now(no_psi_vmstat), "no PSI: a pswpin rise over the bar still enters (the plan's signals are independent)");
     }
 
     // ---- read_pswpin: the /proc/vmstat reader ---------------------------------------------------

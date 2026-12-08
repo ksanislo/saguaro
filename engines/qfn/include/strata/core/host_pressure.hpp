@@ -12,8 +12,10 @@
 //     other two decide (the plan's "MemAvailable only" case is the one where /proc/vmstat is unreadable too).
 //   * MemAvailable under the cgroup limits - detail::host_available_memory, the reader the resident tier
 //     itself is sized by (expert_source.cpp's MemAvailable read).
-//   * /proc/vmstat's pswpin - pages swapped in since boot.  RISING is the storm signal; a level that only
-//     sits there is a past storm's residue (P125y c3's lesson, park_policy.hpp's swap_high).
+//   * /proc/vmstat's pswpin - pages swapped in since boot.  RISING BY AT LEAST kSwapinBarPages per 1 Hz sample
+//     is the storm signal; a lone page is the box breathing (PLAN-ple-disk-stalls item 3, the 12-07 11:56:24
+//     incident: one swapped-in page entered the ladder on a 146 GB box and halved the PLE row cache), and a
+//     level that only sits there is a past storm's residue (P125y c3's lesson, park_policy.hpp's swap_high).
 // An unreadable signal is unknown (nullopt), never zero: a box without PSI is not a box without pressure.
 //
 // THE DECISION is pure - the unit test (src/core/host_pressure_test.cpp) drives it with synthetic samples:
@@ -40,9 +42,16 @@ struct PressureSample {
     std::optional<uint64_t> pswpin_prev;  ///< the previous sample's pswpin (nullopt: first sample, or unreadable)
 };
 
-/// The bars (PLAN-bl31): PSI "some avg10" above this, MemAvailable under this, or pswpin rising = pressure.
+/// The bars (PLAN-bl31): PSI "some avg10" above this, MemAvailable under this, or pswpin rising by at least
+/// kSwapinBarPages per sample = pressure.
 inline constexpr double kPsiBar = 10.0;
 inline constexpr uint64_t kAvailableFloorBytes = 2ull << 30;
+/// PLAN-ple-disk-stalls item 3: the swap-in bar.  The monitor samples at 1 Hz (VramLive::beat), so this is
+/// pages per sample: a lone swapped-in page is the box breathing - background reclaim, one process's page read
+/// back - not pressure.  The 12-07 11:56:24 incident: ONE pswpin page entered the ladder on a box with 146 GB
+/// available and stage 3 halved the PLE row cache.  256 pages (1 MiB) of swap-in per second is a storm; below
+/// it is noise.
+inline constexpr uint64_t kSwapinBarPages = 256;
 /// The calm it takes to back off one stage (QEngine's host_pressure.h rule, restated).
 inline constexpr double kCalmStageSeconds = 30.0;
 /// The stages: 0 calm; 1 hold growth; 2 drop the oldest on-disk park; 3 shrink the PLE row cache;
@@ -54,7 +63,10 @@ inline constexpr int kMaxStage = 4;
 inline bool pressure_now(const PressureSample& s) {
     if (s.psi_some10 && *s.psi_some10 > kPsiBar) return true;
     if (s.available && *s.available < kAvailableFloorBytes) return true;
-    if (s.pswpin && s.pswpin_prev && *s.pswpin > *s.pswpin_prev) return true;
+    // (the bar, not the rise: one swapped-in page is noise - PLAN-ple-disk-stalls item 3)
+    if (s.pswpin && s.pswpin_prev && *s.pswpin > *s.pswpin_prev &&
+        *s.pswpin - *s.pswpin_prev >= kSwapinBarPages)
+        return true;
     return false;
 }
 
@@ -71,7 +83,8 @@ inline int pressure_stage(const PressureSample& s, int prev_stage, double calm_s
 
 /// /proc/vmstat's pswpin (pages swapped in since boot); nullopt when the file or the key is not there (a
 /// kernel that does not export the counters, WSL1, macOS, Windows).  The caller keeps the previous sample:
-/// the RISING of this one is the signal (pressure_now), a level that only sits there is not.
+/// the RISING of this one - by at least kSwapinBarPages (pressure_now) - is the signal, a level that only
+/// sits there is not.
 inline std::optional<uint64_t> read_pswpin(const std::string& path = "/proc/vmstat") {
     std::ifstream in(path);
     if (!in) return std::nullopt;
