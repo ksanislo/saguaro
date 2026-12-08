@@ -44,6 +44,12 @@ HEAD_TOKENS = 48         # --bench-tokens: the first tokens of each answer kept 
 # SAGUARO_GPU_LOCKS / SAGUARO_HOT_FLAG add one each
 LOCK_DIRS = ("~/.saguaro/locks",)
 HOT_FLAGS = ("~/.saguaro/hot",)
+# (issue #4: on a shared box --bench's quiet check used to refuse because another process idled on the card - an
+#  image server on 148 MiB.  A compute app holding less than SMALL_MIB on a card under SMALL_UTIL_PCT % busy is a
+#  note for the report, not a refusal; --bench-anyway / SAGUARO_BENCH_ANYWAY goes further and runs on despite any
+#  finding, the report saying what was there.)
+SMALL_MIB = 1024
+SMALL_UTIL_PCT = 5
 
 
 # ------------------------------------------------------------------------------------------------ pure parts
@@ -445,17 +451,36 @@ def proc_said(pid: str, mib: str, container: bool = True, ours: bool = False) ->
     return f"a process outside this container, pid {pid}{tail}"
 
 
-def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) -> list:
+def small_holder(mib, util) -> bool:
+    """A compute app holding `mib` MiB on a card at `util` % busy: under both SMALL_MIB and SMALL_UTIL_PCT, a note
+    for the report instead of a refusal (issue #4: a shared box's image server idling on 148 MiB).  A figure that
+    is missing is no claim of small: strict there, as ever."""
+    return (mib is not None and mib < SMALL_MIB
+            and util is not None and util < SMALL_UTIL_PCT)
+
+
+def quiet_notes(noted) -> list:
+    """The small holders said in place of a refusal (issue #4): one report line each - what holds the card, and
+    why it is only noted - [] when the check noted none."""
+    return [f"GPU {g} also held by {why} - under {SMALL_MIB} MiB and the card under {SMALL_UTIL_PCT}% busy: "
+            f"noted, not refused" for g, why in noted]
+
+
+def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) -> tuple:
     """nvidia-smi's compute apps (gpu index,pid,name[,MiB]) and readings (index,utilization %[,MiB in use]) ->
-    [(index, why)] of our GPUs (ours: index list, or None for all) another program uses.  Linux: any compute app
-    counts; one whose name says nothing inside a container is said as the host pid it is, and as our own Saguaro
-    server when one runs here and the card's in-use memory matches it (issue #3).  Windows: that list holds every
-    program that draws a window, so only one with a memory figure that is not the desktop's counts - and the GPU's
-    own readings decide: 20% busy, or more than DESKTOP_MIB in use."""
-    out, drawing = [], {}
-    mem = {}                                        # (the card's total in-use MiB per GPU index, from the readings)
+    (busy, noted), both [(index, why)] of our GPUs (ours: index list, or None for all) another program uses:
+    `busy` refuses the run, `noted` is said in the report and gone past (small_holder: an app under SMALL_MIB MiB
+    on a card under SMALL_UTIL_PCT % busy).  Linux: any compute app counts; one whose name says nothing inside a
+    container is said as the host pid it is, and as our own Saguaro server when one runs here and the card's
+    in-use memory matches it (issue #3).  Windows: that list holds every program that draws a window, so only one
+    with a memory figure that is not the desktop's counts - and the GPU's own readings decide: 20% busy, or more
+    than DESKTOP_MIB in use."""
+    out, noted, drawing = [], [], {}
+    mem, util_of = {}, {}                         # (the card's total in-use MiB and its busy %, per GPU index)
     for row in util_csv.splitlines():
         f = [x.strip() for x in row.split(",")]
+        if len(f) > 1 and f[0].isdigit() and f[1].isdigit():
+            util_of[int(f[0])] = int(f[1])
         if len(f) > 2 and f[0].isdigit() and re.match(r"\d", f[2]):
             mem[int(f[0])] = int(f[2])
     found_here = None                               # (saguaro_here(), looked up once, only if a row needs it)
@@ -467,14 +492,18 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
                 if not desktop_app(f[2]):
                     drawing.setdefault(int(f[0]), []).append(name)
                 continue
+            mib = re.match(r"(\d+)", f[3]) if len(f) > 3 else None
             if name.lower() in ("[not found]", "[n/a]", "unknown", ""):     # (#1 item 6: name the process anyway)
-                mib = f[3] if len(f) > 3 else ""
                 if found_here is None:
                     found_here = not windows and in_container() and saguaro_here()
-                out.append((int(f[0]), proc_said(f[1], mib, container=not windows,
-                                                 ours=found_here and vram_matches(mib, mem.get(int(f[0]))))))
-                continue
-            out.append((int(f[0]), f"pid {f[1]} {name}"))
+                why = proc_said(f[1], f[3] if len(f) > 3 else "", container=not windows,
+                                ours=found_here and vram_matches(f[3] if len(f) > 3 else "", mem.get(int(f[0]))))
+            else:
+                why = f"pid {f[1]} {name}"
+            if small_holder(int(mib.group(1)) if mib else None, util_of.get(int(f[0]))):
+                noted.append((int(f[0]), why))
+            else:
+                out.append((int(f[0]), why))
     seen = {g for g, _ in out}
     for row in util_csv.splitlines():
         f = [x.strip() for x in row.split(",")]
@@ -486,7 +515,7 @@ def gpus_busy_nvidia(apps_csv: str, util_csv: str, ours, windows: bool = False) 
             out.append((g, f"{f[1]}% busy{who}"))
         elif windows and len(f) > 2 and f[2].isdigit() and int(f[2]) > DESKTOP_MIB:
             out.append((g, f"{f[2]} MiB in use by other programs{who}"))
-    return out
+    return out, noted
 
 
 def lock_names(backend: str, gpus) -> list:
@@ -555,7 +584,18 @@ def lock_ok_asked(flag: bool = False) -> bool:
     return bool(flag) or os.environ.get("SAGUARO_BENCH_LOCK_OK", "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False) -> list:
+def anyway_asked(flag: bool = False) -> bool:
+    """--bench-anyway, or SAGUARO_BENCH_ANYWAY=1 (issue #4): the run goes on whatever the machine holds - the quiet
+    check's findings are said on the console and written to the report instead of refusing it, and it does not wait
+    for a quiet machine.  Default: the quiet check stands."""
+    return bool(flag) or os.environ.get("SAGUARO_BENCH_ANYWAY", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False, notes=None) -> list:
+    """Why this machine is not quiet enough for a speed number ([] = quiet).  `notes` (a list the caller keeps):
+    the small holders the check noted instead of refusing (issue #4), one line each - set to the last check's notes,
+    so a wait_quiet loop leaves the machine as it found it at the end."""
+    noted = []
     if backend == "hip":
         busy = []
         txt = _out(["rocm-smi", "--showuse", "--json"])
@@ -583,20 +623,23 @@ def machine_quiet(backend: str, gpus, lock_note="", lock_ok: bool = False) -> li
             f = [x.strip() for x in row.split(",")]
             if len(f) >= 3 and f[0].lower() in idx:
                 apps.append(",".join([idx[f[0].lower()]] + f[1:4]))
-        busy = gpus_busy_nvidia("\n".join(apps), "\n".join(util), gpus, windows=on_windows())
+        busy, noted = gpus_busy_nvidia("\n".join(apps), "\n".join(util), gpus, windows=on_windows())
     load = cpu_load_now()
     hot = [p for p in list(HOT_FLAGS) + ([os.environ["SAGUARO_HOT_FLAG"]] if os.environ.get("SAGUARO_HOT_FLAG") else [])
            if Path(p).expanduser().exists()]
     locks = [] if lock_ok else held_locks(lock_names(backend, gpus), lock_note)
+    if notes is not None:
+        notes[:] = quiet_notes(noted)
     return quiet_reasons(busy, locks, load, hot)
 
 
-def wait_quiet(backend, gpus, wait_min: float, say, lock_note="", lock_ok: bool = False) -> list:
-    """Wait (up to wait_min minutes) for a quiet machine; [] when quiet, else the reasons it still is not."""
+def wait_quiet(backend, gpus, wait_min: float, say, lock_note="", lock_ok: bool = False, notes=None) -> list:
+    """Wait (up to wait_min minutes) for a quiet machine; [] when quiet, else the reasons it still is not.
+    `notes`: as machine_quiet's - the last check's noted small holders, whatever the wait ended in."""
     t_end = time.time() + wait_min * 60
     told = None
     while True:
-        why = machine_quiet(backend, gpus, lock_note, lock_ok)
+        why = machine_quiet(backend, gpus, lock_note, lock_ok, notes)
         if not why or time.time() >= t_end:
             return why
         kind = [re.sub(r"[\d.]+", "#", x) for x in why]     # (said again when the reasons change, not their numbers)
