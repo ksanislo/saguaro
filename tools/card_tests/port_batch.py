@@ -422,7 +422,10 @@ def port_switch(port, switch_over=None):
 
 def arms_for(port, reps, switch_over=None):
     """The measurement arms for one switch port: its on/off arms INTERLEAVED `reps` times
-    (off, on, off, on ...).  None for a port the switch layer does not arm (no runtime switch)."""
+    (off, on, off, on ...).  None for a port the switch layer does not arm (no code, no runtime
+    switch)."""
+    if port["n_code"] == 0:
+        return None
     sw = port_switch(port, switch_over)
     if sw is None:
         return None
