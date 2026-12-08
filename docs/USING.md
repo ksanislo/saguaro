@@ -331,3 +331,43 @@ with more conversations than the cache holds, an evicted one comes back by re-re
 at 100K+ tokens - instead of a disk restore (`off`; `on`/`evict` restore it from its file). `evict` writes far
 less than `on` and still restores fast. The folder's size cap stays `--session-dir-gib N` (64; `auto`: the disk
 alone decides); every setting: [SETTINGS.md](SETTINGS.md).
+
+### Disk writes
+
+How much the folder writes and how to change it (save-tuning). The baseline is `--session-saves on`: every
+finished turn appends to its conversation's session file - state (~118 MB at the Qwen4-35B geometry), the newest
+checkpoint (~118 MB) and the K/V delta of the turn - which on mangonel-shaped traffic adds up to ~1.3-1.6 TiB/day
+(the save-write-volume REPORT's figures). The switches below (all off by default - today's behaviour; each a row
+of [SETTINGS.md](SETTINGS.md)) trade writes against the re-read time a dropped save costs. The replay harness
+(`scratch/save-tuning/replay.py`, the plan's step 1) measures the policies on calibrated synthetic traffic of the
+box's own shape; the real-log columns are filled by the manager's run of `scratch/save-tuning/run.sh` (step 4)
+and live in the REPORT:
+
+| policy | switch | writes vs today (replay, synthetic) | what it costs |
+|---|---|---|---|
+| write-behind delay | `SAGUARO_TURN_SAVE_DELAY_S=120` | ~30% | a conversation that goes on or away within 120 s pays its next save's re-read once - the chat shape the delay serves; agent bursts minutes apart still land |
+| save on eviction only | `--session-saves evict` | ~13% | an engine that dies instead of exiting loses the turns since the last eviction |
+| minimum length | `SAGUARO_TURN_SAVE_MIN_TOKENS=N` | traffic-shaped | a conversation under N tokens re-reads its prompt until it grows past N |
+| daily write budget | `SAGUARO_WRITE_BUDGET_GIB=G` | caps the day at G GiB | past the budget the oldest queued turn save goes and new ones are refused (turn saves only; parks, compactions and the exit save write as usual) |
+| exit save off | `SAGUARO_EXIT_SAVE=0` | the shutdown's writes back | a conversation whose last turn was not saved re-reads its prompt after a restart |
+
+What to pick, per workload (a recommendation, not a default - the setup's defaults stay until Ken picks):
+
+- **agent workloads like mangonel** (12 slots, bursts of turns with long pauses between): the delay is the lever
+  (their bursts return within seconds-to-minutes; ~30% of today at 120 s on the replay), plus
+  `SAGUARO_CKPT_LIVE_REUSE=1` (off by default: the file already holds the previous turn's end state as its live
+  state - reusing it saves up to ~half of the state-driven writes) and `SAGUARO_WRITE_BUDGET_GIB` as the hard
+  cap. Keep the checkpoints at the code default unless the engine's own `sess_event=ckpt_use` counts (rewind /
+  disk_live / disk_ckpt / slot_grid - which checkpoint kind each restore actually used) show the traffic needs
+  `SAGUARO_CKPT_SPREAD`.
+- **a single chat user** (returns in seconds, regenerates and edits often): `SAGUARO_TURN_SAVE_DELAY_S` plus
+  `SAGUARO_TURN_SAVE_MIN_TOKENS` (short exchanges re-read fast anyway) and - on a fast-restart box -
+  `SAGUARO_EXIT_SAVE=0`; the cost is the crash window: the turns since the last landed save re-read.
+- **a small PC** (16/32 GB): `--session-saves evict` (one save per conversation instead of one per turn) with a
+  modest `SAGUARO_WRITE_BUDGET_GIB`; keep the exit save on - on a small box it is the durable write that survives
+  an unclean end.
+
+These switches are the Qwen engines' (engines/qfn): the session-dir machinery lives in `engines/qfn/src/core`
+(`session_dir.cpp`, `session_log.cpp`). The other engines (GLM/DS4, Hy4, IK2, Ling, MM3) have their own save
+paths (`maya/program/restore.hpp`, `bg_writer.hpp`) and do not use SessionDir - giving them the same switches
+means porting the folder's policy layer onto those paths, which none of them shares today.

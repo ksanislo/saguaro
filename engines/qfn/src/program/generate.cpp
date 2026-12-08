@@ -12080,6 +12080,13 @@ vs.d_skip_usage = gs.d_skip_usage;
         // written since the last capture) and appended to its session file by the folder's writer.
         struct TurnHold {
             std::shared_ptr<strata::core::SessionTurnTrack> track;
+            // save-tuning (SAGUARO_TURN_SAVE_DELAY_S): the folder, to drop a write-behind save the conversation
+            // went past - begin() (a request goes on in place): a delta only, a whole capture still lands (it
+            // births the file, and dropping it would force a whole recapture on the serve thread next turn);
+            // reset() (another conversation takes the place): every queued save goes - a parked conversation's
+            // file is written by its park, a one-shot's is skipped whole, the delay's target.  Null until the
+            // folder exists (the serve loop wires it where sdir is made); a due or running save is never touched.
+            strata::core::SessionDir* dir = nullptr;
             uint64_t seq = 0;
             int64_t tokens = -1;            // the tokens of the last capture
             int64_t dirty = INT64_MAX;      // the first position written since (INT64_MAX: nothing reported = unknown)
@@ -12102,8 +12109,14 @@ vs.d_skip_usage = gs.d_skip_usage;
             bool adopt_imgs = false;
             bool adopt_live = false;
             void adopt_clear() { adopt_cap.reset(); adopt_ids.clear(); adopt_cvec = false; adopt_imgs = false; adopt_live = false; }
-            void begin(int64_t at) { dirty = std::min(dirty, at); adopt_clear(); }   // a request goes on in place from `at`
-            void reset() { track.reset(); tokens = -1; dirty = INT64_MAX; ids.clear(); seq = 0; }   // another conversation
+            void begin(int64_t at) {   // a request goes on in place from `at`
+                if (dir && track) dir->cancel_turn(track.get(), "went on", true);   // (save-tuning: the write-behind save is stolen)
+                dirty = std::min(dirty, at); adopt_clear();
+            }
+            void reset() {   // another conversation
+                if (dir && track) dir->cancel_turn(track.get(), "went away");   // (save-tuning: the place is taken)
+                track.reset(); tokens = -1; dirty = INT64_MAX; ids.clear(); seq = 0;
+            }
         };
         TurnHold turn_main;
         std::vector<TurnHold> turn_slot((size_t) std::max(o.batch, 0));
@@ -12118,6 +12131,11 @@ vs.d_skip_usage = gs.d_skip_usage;
         // whose batch never quiets stays unsaved until it does (the conversation is still in its slot's RAM).  Default
         // off until the manager's card run weighs that against the stall it removes.
         static const bool turn_save_quiet = [] { const char* v = std::getenv("SAGUARO_TURN_SAVE_QUIET"); return v != nullptr && std::atoi(v) != 0; }();
+        // save-tuning (SAGUARO_EXIT_SAVE, PLAN-save-tuning): the exit save - on by default (today).  Off: the
+        // engine ends without writing the current conversation; what is on disk is what the last turn left (a
+        // fast restart on a small box gives the shutdown's writes back).  The folder's destructor still writes
+        // what is queued, a write-behind turn save included.
+        static const bool exit_save_on = [] { const char* v = std::getenv("SAGUARO_EXIT_SAVE"); return v == nullptr || std::atoi(v) != 0; }();
         auto turn_capture = [&](const ParkFrom& f, TurnHold& h, const std::string& label) -> bool {
             BatchStallPhase _stp(stall_watch, "turn save capture");   // PLAN-no-hard-stalls: phase marker (CASE 12-07)
             if (!sdir || !turn_save_on || f.ids.empty()) return false;
@@ -12167,8 +12185,25 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // what is known unchanged: positions under both the last capture and everything written since, and
                 // only while this place still holds the tokens it was captured with
                 int64_t same = 0;
+                bool rebase = false;
                 if (h.track && !h.track->broken.load() && h.tokens >= 0 && h.dirty != INT64_MAX) {
-                    const int64_t lim = std::min<int64_t>({h.tokens, h.dirty, (int64_t) h.ids.size(), (int64_t) f.ids.size()});
+                    int64_t lim = std::min<int64_t>({h.tokens, h.dirty, (int64_t) h.ids.size(), (int64_t) f.ids.size()});
+                    // save-tuning (SAGUARO_TURN_SAVE_DELAY_S and friends): a queued save was dropped (the
+                    // conversation went on or away, the budget ran out, the turn was too short) - the file holds
+                    // only what landed, so the keep mask is capped at the landed save and the cells since are
+                    // recaptured: this save lands as a delta onto the file's current commit instead of being
+                    // skipped and the one after it whole.  (Nothing ever landed: a whole capture to a new file,
+                    // which is where the skip-and-whole path led anyway.)
+                    const int64_t landed = h.track->saved_tokens.load();
+                    if (h.track->gapped.load() && landed < h.tokens) {
+                        if (landed < 0) {
+                            h.reset();
+                            lim = 0;
+                        } else {
+                            lim = std::min(lim, landed);
+                            rebase = true;
+                        }
+                    }
                     while (same < lim && h.ids[(size_t) same] == f.ids[(size_t) same]) ++same;
                 } else {
                     h.reset();
@@ -12204,6 +12239,7 @@ vs.d_skip_usage = gs.d_skip_usage;
                 job.base_seq = job.seq - 1;
                 job.capture_ms = std::chrono::duration<double, std::milli>(Clock::now() - t0).count();
                 job.label = label;
+                job.rebased = rebase;   // save-tuning: the keep mask was capped at the file's last landed save
                 h.ids.assign(f.ids.begin(), f.ids.end());
                 h.tokens = (int64_t) f.ids.size();
                 h.dirty = INT64_MAX;
@@ -18582,6 +18618,10 @@ vs.d_skip_usage = gs.d_skip_usage;
                 // by the slots (a request per slot); with --batch off, queued single requests still read ahead, so 4.
                 so.fetch_threads = o.batch > 0 ? (size_t) std::min(4, o.batch) : (size_t) 4;
                 sdir = std::make_shared<strata::core::SessionDir>(std::move(so));
+                // save-tuning (SAGUARO_TURN_SAVE_DELAY_S): the holds can now drop a write-behind save the
+                // conversation went past (TurnHold::begin / ::reset); the holds outlive the folder's scope here
+                turn_main.dir = sdir.get();
+                for (TurnHold& h : turn_slot) h.dir = sdir.get();
                 sdir->open();
                 sdir->start_preload();
                 // F10: hand the folder to the stdin reader under mu (the reader reads sdir + prefetch under that same
@@ -23575,9 +23615,18 @@ vs.d_skip_usage = gs.d_skip_usage;
             const char* park_skip = nullptr;
             if (live_ok && !live.empty() && !borrow && !pin_sibling && park_worth) {
                 // (with a session folder: only when the last turn's save was captured - else the park is its save)
-                if (!rewind_park && !from_live && !incoming && slot_source < 0 &&
-                    (!sdir || (turn_save_on && turn_tokens_before == (int64_t) live.size())) &&
-                    strata::program::conv_cache::own_rewind(resume, (int64_t) live.size(), prev_prompt_n, 1024))
+                const bool own_rewind = !from_live && !incoming && slot_source < 0 &&
+                    strata::program::conv_cache::own_rewind(resume, (int64_t) live.size(), prev_prompt_n, 1024);
+                if (own_rewind) {
+                    // save-tuning (PLAN-save-tuning): a rewind - the chat-UI regenerate/edit shape the disk
+                    // saves' checkpoint density (SAGUARO_CKPT_SPREAD) serves; counted so the default can be
+                    // set from real use
+                    std::printf("INFO sess_event=ckpt_use sess_tokens=%zu sess_bytes=0 sess_ms=0 sess_why=rewind\n",
+                                live.size());
+                    std::fflush(stdout);
+                }
+                if (!rewind_park && own_rewind &&
+                    (!sdir || (turn_save_on && turn_tokens_before == (int64_t) live.size())))
                     park_skip = "this request rewinds its own reply (SAGUARO_REWIND_PARK)";
                 if (park_skip == nullptr && slot_solo && live_imgs.empty() && (!from_live || incoming || slot_source >= 0))
                     for (size_t b = 0; b < bs.size(); ++b) {
@@ -23894,6 +23943,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                             r_batched > 0 ? " sess_copy_batched=" : "",
                             r_batched > 0 ? std::to_string(r_batched).c_str() : "");
                 std::fflush(stdout);
+                // save-tuning (PLAN-save-tuning): the checkpoint kind this restore actually used - the disk
+                // saves' checkpoint density (SAGUARO_CKPT_SPREAD) is set from these counts: disk_live = the
+                // whole conversation came back from disk (no checkpoint mount needed); disk_ckpt and slot_grid
+                // print at the mount site below, rewind at its detection site above.
+                if (ctx_from && std::strcmp(ctx_from, "disk") == 0 && from_live && resume > 0) {
+                    std::printf("INFO sess_event=ckpt_use sess_tokens=%lld sess_bytes=0 sess_ms=0 sess_why=disk_live\n",
+                                (long long) resume);
+                    std::fflush(stdout);
+                }
                 // (read-stall instrumentation; wait = outside the split, as on the park line - the split of a
                 //  restore can no longer exceed the total printed with it, review F7)
                 const std::string r_split = strata::core::conversation_snapshot_take_split(restore_ms);
@@ -23956,6 +24014,15 @@ vs.d_skip_usage = gs.d_skip_usage;
                     for (ConvCheckpoint& k : bs[(size_t) lent_slot].checks)
                         if ((int64_t) k.ids.size() == resume && starts_with(k.ids, k.imgs)) { c = &k; lent = true; }
                 if (!lent) lent_slot = -1;
+                // save-tuning (PLAN-save-tuning): the checkpoint kind this restore mounted - disk_ckpt (the
+                // conversation's own checkpoint, read back from disk) or slot_grid (the one a slot keeps,
+                // SAGUARO_SLOT_CKPT_MOVE); counted so the disk saves' checkpoint density (SAGUARO_CKPT_SPREAD)
+                // can be set from real use
+                if (c != nullptr && ctx_from && std::strcmp(ctx_from, "disk") == 0) {
+                    std::printf("INFO sess_event=ckpt_use sess_tokens=%lld sess_bytes=0 sess_ms=0 sess_why=%s\n",
+                                (long long) resume, lent ? "slot_grid" : "disk_ckpt");
+                    std::fflush(stdout);
+                }
                 if (c != nullptr) c->used = ++check_clock;   // mounting through it is the use LRU counts
                 static const bool reread = std::getenv("SAGUARO_CKPT_REREAD") != nullptr;
                 if (reread && c != nullptr) {
@@ -27757,7 +27824,19 @@ vs.d_skip_usage = gs.d_skip_usage;
         if (slot_takeover_on && !takeover_tick(true)) return 1;
         // 1.2.4-pre: the VramLive beat reads the caches / arena / slot pools the teardown below frees - stop it first.
         strata::program::VramLive::stop();
-        if (sdir) {   // --session-dir: the active conversation too, then everything queued, before the engine ends
+        if (sdir && !exit_save_on) {   // save-tuning (SAGUARO_EXIT_SAVE=0): no exit save - the engine ends
+            // without writing the current conversation; what is on disk is what the last turn left.  The stdin
+            // reader still lets go of the folder (teardown safety, as below), and the folder's destructor still
+            // writes what is queued - a write-behind turn save included.
+            {
+                std::lock_guard<std::mutex> lk(in_mu);
+                in_shared->prefetch.store(false, std::memory_order_relaxed);
+                in_shared->sdir.reset();
+            }
+            std::fprintf(stderr, "saguaro serve: session dir: exit save off (SAGUARO_EXIT_SAVE=0); %zu file(s), "
+                                 "%llu MiB on disk\n", sdir->files(), (unsigned long long) (sdir->bytes() >> 20));
+        }
+        if (sdir && exit_save_on) {   // --session-dir: the active conversation too, then everything queued, before the engine ends
             // F10: first, the stdin reader stops queueing prefetches and lets go of its copy of the folder - the
             // serve loop is done with requests.  This thread is then the folder's only owner: its reader pool is
             // joined by the destructor below, here on the serve thread, never on the detached reader past main.

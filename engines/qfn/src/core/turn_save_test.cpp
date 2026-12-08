@@ -307,6 +307,171 @@ int main() {
             check(sd.files() == 1, "the resumed conversation's next turn save extends its file (no second file)");
         }
     }
+    {   // save-tuning (PLAN-save-tuning): the write-behind delay (SAGUARO_TURN_SAVE_DELAY_S), the cancels on
+        // go-on / go-away, the re-based delta after a cancel, the minimum length (SAGUARO_TURN_SAVE_MIN_TOKENS)
+        // and the day's write budget (SAGUARO_WRITE_BUDGET_GIB) - every one off by default (today's behaviour,
+        // pinned by the suite above)
+        std::vector<std::string> events;
+        std::mutex ev_mu;
+        SessionDir::Options o2 = so;
+        o2.dir = (dir / "tuning").string();
+        o2.turn_save_delay = std::chrono::seconds(60);   // (nothing is due within the test)
+        o2.event = [&](const std::string& e) { std::lock_guard<std::mutex> g(ev_mu); events.push_back(e); };
+        auto event_has = [&](const std::string& w) {
+            std::lock_guard<std::mutex> g(ev_mu);
+            for (const auto& e : events) if (e.find(w) != std::string::npos) return true;
+            return false;
+        };
+        {
+            Live live2;
+            live2.turn(0, 3000, 1);
+            auto tr = std::make_shared<SessionTurnTrack>();
+            SessionDir sd(o2);
+            sd.open();
+            // a whole capture waits out its delay - and the exit's flush lands it (durability at exit)
+            SessionTurnJob j1;
+            j1.turn = live2.capture(0); j1.track = tr; j1.seq = 1; j1.base_seq = 0; j1.label = "main";
+            sd.write_turn(std::move(j1));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(sd.files() == 0, "delay: a write-behind save is not written at once");
+            sd.flush();
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3000, "delay: the exit's flush lands it");
+            // a delta waits too; the conversation going on in place drops it (a whole capture would not be -
+            // it births the file), the track is gapped, and the next capture re-bases on the file
+            live2.turn(2900, 3400, 2);
+            const SavedConversation turn2 = live2.s;
+            SessionTurnJob j2;
+            j2.turn = live2.capture(2900); j2.track = tr; j2.seq = 2; j2.base_seq = 1; j2.label = "main";
+            sd.write_turn(std::move(j2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3000, "delay: the delta is not written at once");
+            sd.cancel_turn(tr.get(), "went on", true);
+            check(tr->gapped.load(), "delay: the dropped save gaps the track");
+            check(event_has("sess_event=turn_dropped") && event_has("sess_why=went on"), "the drop is noted");
+            sd.flush();
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3000, "delay: the dropped save never lands");
+            // the engine's re-base: the keep mask capped at min(what the capture knows unchanged, what the
+            // file holds) - here the ids diverge at 2900 (the rewrite), so the cap does not bind and the mask
+            // is the 2900 one; what lands is the delta onto the file's current commit, the written_seq check
+            // not applying (base_seq 2 never landed - the dropped j2)
+            SessionTurnJob j3;
+            j3.turn = live2.capture(2900);
+            j3.track = tr; j3.seq = 3; j3.base_seq = 2; j3.rebased = true; j3.label = "main";
+            sd.write_turn(std::move(j3));
+            sd.flush();
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3400 && !tr->gapped.load() &&
+                  file_is(tr->path, turn2), "the re-based delta lands on the same file and closes the gap");
+            // go-on does not drop a whole capture (it would force a whole recapture on the serve thread)
+            SessionTurnJob j4;
+            j4.turn = live2.capture(0); j4.track = tr; j4.seq = 4; j4.base_seq = 3; j4.label = "main";
+            sd.write_turn(std::move(j4));
+            sd.cancel_turn(tr.get(), "went on", true);
+            sd.flush();
+            check(tr->saved_tokens.load() == 3400 && !tr->gapped.load(), "go-on does not drop a whole capture");
+            // go-away drops every queued save of the track, whole included: a parked conversation's file is
+            // written by its park, a one-shot's is skipped whole (the delay's target)
+            Live live3;
+            live3.turn(0, 2000, 3);
+            auto tr3 = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob j5;
+            j5.turn = live3.capture(0); j5.track = tr3; j5.seq = 1; j5.base_seq = 0; j5.label = "slot3";
+            sd.write_turn(std::move(j5));
+            sd.cancel_turn(tr3.get(), "went away");
+            sd.flush();
+            check(sd.files() == 1 && tr3->gapped.load() && tr3->saved_tokens.load() == -1,
+                  "go-away drops the one-shot's whole capture: its file is never written");
+            check(event_has("sess_why=went away"), "the go-away drop is noted");
+        }
+        {   // the minimum length: a shorter conversation is not saved at its turns
+            SessionDir::Options o3 = o2;
+            o3.dir = (dir / "mintok").string();
+            o3.turn_save_delay = std::chrono::seconds(0);
+            o3.turn_save_min_tokens = 3200;
+            {
+                std::lock_guard<std::mutex> g(ev_mu);
+                events.clear();
+            }
+            SessionDir sd(o3);
+            sd.open();
+            Live l;
+            l.turn(0, 3000, 4);
+            auto tr = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob j;
+            j.turn = l.capture(0); j.track = tr; j.seq = 1; j.base_seq = 0; j.label = "main";
+            sd.write_turn(std::move(j));
+            sd.flush();
+            check(sd.files() == 0 && tr->gapped.load() && event_has("sess_why=min tokens"),
+                  "min tokens: the shorter conversation is not saved, the track gapped");
+            l.turn(0, 3400, 4);
+            SessionTurnJob j2;
+            j2.turn = l.capture(0); j2.track = tr; j2.seq = 2; j2.base_seq = 1; j2.label = "main";
+            sd.write_turn(std::move(j2));
+            sd.flush();
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3400, "min tokens: the longer turn is saved");
+        }
+        {   // the day's write budget: the oldest queued save dropped first when it is spent, then refusals
+            SessionDir::Options o4 = o2;
+            o4.dir = (dir / "budget").string();
+            o4.turn_save_delay = std::chrono::seconds(0);
+            o4.write_budget_bytes = 1;   // (any landed write spends it)
+            {
+                std::lock_guard<std::mutex> g(ev_mu);
+                events.clear();
+            }
+            SessionDir sd(o4);
+            sd.open();
+            Live l;
+            l.turn(0, 3000, 5);
+            auto tr = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob j1;
+            j1.turn = l.capture(0); j1.track = tr; j1.seq = 1; j1.base_seq = 0; j1.label = "main";
+            sd.write_turn(std::move(j1));
+            // (the next one is queued before the first lands: the writer drops the oldest when the budget runs out)
+            l.turn(2900, 3400, 6);
+            SessionTurnJob j2;
+            j2.turn = l.capture(2900); j2.track = tr; j2.seq = 2; j2.base_seq = 1; j2.label = "main";
+            sd.write_turn(std::move(j2));
+            std::this_thread::sleep_for(std::chrono::milliseconds(400));
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3000 && tr->gapped.load(),
+                  "budget: the first save lands, the queued one is dropped and the track gapped");
+            check(event_has("sess_why=budget"), "the drop is noted");
+            SessionTurnJob j3;
+            j3.turn = l.capture(0); j3.track = tr; j3.seq = 3; j3.base_seq = 2; j3.label = "main";
+            sd.write_turn(std::move(j3));
+            sd.flush();
+            check(sd.files() == 1 && tr->saved_tokens.load() == 3000, "budget: the next save is refused");
+        }
+        {   // the switches read from the environment (the manager sets them, not the code)
+            setenv("SAGUARO_TURN_SAVE_MIN_TOKENS", "3200", 1);
+            setenv("SAGUARO_TURN_SAVE_DELAY_S", "60", 1);
+            setenv("SAGUARO_WRITE_BUDGET_GIB", "0", 1);
+            SessionDir::Options o5 = so;
+            o5.dir = (dir / "env").string();
+            o5.event = [&](const std::string& e) { std::lock_guard<std::mutex> g(ev_mu); events.push_back(e); };
+            {
+                std::lock_guard<std::mutex> g(ev_mu);
+                events.clear();
+            }
+            SessionDir sd(o5);
+            sd.open();
+            Live l;
+            l.turn(0, 3000, 7);
+            auto tr = std::make_shared<SessionTurnTrack>();
+            SessionTurnJob j;
+            j.turn = l.capture(0); j.track = tr; j.seq = 1; j.base_seq = 0; j.label = "main";
+            sd.write_turn(std::move(j));
+            std::this_thread::sleep_for(std::chrono::milliseconds(150));
+            check(sd.files() == 0, "env: SAGUARO_TURN_SAVE_DELAY_S=60 delays the save");
+            sd.cancel_turn(tr.get(), "went away");
+            l.turn(0, 1000, 8);
+            SessionTurnJob j2;
+            j2.turn = l.capture(0); j2.track = tr; j2.seq = 2; j2.base_seq = 1; j2.label = "main";
+            sd.write_turn(std::move(j2));   // (1000 < 3200: refused at queue time)
+            sd.flush();
+            check(sd.files() == 0 && tr->gapped.load() && event_has("sess_why=min tokens"),
+                  "env: SAGUARO_TURN_SAVE_MIN_TOKENS=3200 refuses the shorter turn");
+        }
+    }
     fs::remove_all(dir);
     std::printf("turn_save_test: %d checks passed\n", checks);
     return 0;

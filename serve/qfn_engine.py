@@ -845,6 +845,15 @@ def session_event_text(f: dict, state: dict | None) -> str | None:
         return f"saved {conv} after its turn ({why}): {human_bytes(size)} appended ({ms / 1000:.1f} s, in the background)"
     if what == "turn_skipped":
         return f"could not append the turn of {conv} ({why}); its next turn is saved whole"
+    if what == "turn_dropped":                          # save-tuning: a turn save the policy dropped - the
+        return (f"dropped the turn save of {conv} ({why}); "
+                f"its next save re-bases on the file")   # write-behind delay (went on / went away), the minimum
+    if what == "ckpt_use":                              # length, or the day's write budget (PLAN-save-tuning)
+        kinds = {"disk_live": "the whole conversation from disk",   # the checkpoint kind a restore actually used
+                 "disk_ckpt": "a checkpoint read back from disk",   # (the disk saves' checkpoint density,
+                 "slot_grid": "the checkpoint a slot keeps",        # SAGUARO_CKPT_SPREAD, is set from these)
+                 "rewind": "its own reply rewritten"}
+        return f"restore used {kinds.get(why, why)}"
     if what == "dropped":                               # the parked cache gave RAM back (park_policy.hpp)
         reasons = {"pressure": "the host is short of RAM", "budget": "the live conversations need its room",
                    "idle": "it was idle past the limit",
