@@ -383,7 +383,7 @@ import pathlib, sys
 out, reps = pathlib.Path(sys.argv[1]), int(sys.argv[2])
 def toks(p):
     for line in p.read_text(errors="replace").splitlines():
-        if line.startswith("output"):
+        if line.startswith("output  :"):
             return line.split(":", 1)[1].split()
     return None
 print("\ncross-arm divergence (expected - the gate's last bits move; this is the measurement):")
