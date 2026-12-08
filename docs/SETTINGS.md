@@ -2616,7 +2616,7 @@ Exact: the verify window decides every token. About 0.7 GB of VRAM before the ex
 | `SAGUARO_DMTP_TRACE`, `SAGUARO_DMTP_TIMING`, `SAGUARO_DMTP_NOGRAPH`, `SAGUARO_DMTP_SCORE_START` | off | checks: every context push and round to that file for `tools/qwen4_dmtp/dmtp_check.py` (the numpy reference replays them: GPU proposals == reference); a round's GPU time in the CLI's summary; the round without its CUDA graph; the block row the six drafts are read from (1, the checkpoint's `scored_query_slots`) |
 
 **What the setup writes.** The config's `"args"`: `--pack` and `--native`, `--expert-cache auto`, `--spec 3
---spec-min-p 0.7`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the pipe: 4 x T4's
+--spec-min-p 0.5`, `--mtp <the drafter>`, a layer split's `--trim-stage-weights --prefill-pipe` (the pipe: 4 x T4's
 measured value, 500 on any other split with every expert in VRAM - a chunk's fixed expert gather over a token's
 cost, measured on 2 x P40, where 300-1000 all read an 8K prompt ~45 % faster than 1 - else 1; `--calibrate` measures
 this PC's own; the split itself is the config's `"layer_split"` key), `--prefill auto`, `--max-context`, `--kv int8`, `--kv-resident`,
