@@ -1327,7 +1327,11 @@ void SessionDir::note_rate_locked(uint64_t bytes, double s) {
     if (o_.write_budget_bytes > 0) {
         const std::time_t tt = std::chrono::system_clock::to_time_t(std::chrono::system_clock::now());
         std::tm tm{};
+#ifndef _WIN32
         localtime_r(&tt, &tm);
+#else
+        localtime_s(&tm, &tt);   // (the MSVC CRT has no localtime_r; localtime_s takes the buffer first)
+#endif
         char day[40];   // (-Wformat-truncation: the %d fields are ints, however wide a year gets)
         std::snprintf(day, sizeof day, "%04d-%02d-%02d", tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
         if (budget_day_ != day) {
