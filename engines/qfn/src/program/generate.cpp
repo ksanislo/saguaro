@@ -14476,7 +14476,9 @@ vs.d_skip_usage = gs.d_skip_usage;
                                   (double) *s.available / 1073741824.0);
                     sig += b;
                 }
-                if (s.pswpin && s.pswpin_prev && *s.pswpin > *s.pswpin_prev) {
+                // (the same bar pressure_now uses: a lone swapped-in page is not the signal - the 12-07 incident)
+                if (s.pswpin && s.pswpin_prev && *s.pswpin > *s.pswpin_prev &&
+                    *s.pswpin - *s.pswpin_prev >= hp::kSwapinBarPages) {
                     char b[64];
                     std::snprintf(b, sizeof b, "%sswap-in +%llu pages", sig.empty() ? "" : ", ",
                                   (unsigned long long) (*s.pswpin - *s.pswpin_prev));
