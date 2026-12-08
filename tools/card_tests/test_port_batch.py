@@ -293,6 +293,36 @@ class TestMergeBlockedRows(SyntheticRepo):
         self.assertIn("clash1", shared[0])
 
 
+class TestExactnessOverride(SyntheticRepo):
+    """N3: a typo'd --exactness mode is refused at parse time, before any arm runs - not a KeyError in
+    the row pass after the whole measurement (results.json saved, but the run dies at the last step)."""
+
+    def _cfg(self):
+        cfg = self.dir / "cfg.json"
+        cfg.write_text(json.dumps({"exe": "maya-qfn"}), encoding="utf-8")
+        return cfg
+
+    def test_typoed_mode_is_refused(self):
+        mkport(self.dir, "x1", {"a.txt": "x\n"})
+        with self.assertRaises(SystemExit):
+            pb.main(["--repo", str(self.dir), "--base", "main", "--host", "t4",
+                     "--config", str(self._cfg()), "--exactness", "x1=typo", "--dry-run",
+                     "--out", str(self.dir / "out")])
+
+    def test_valid_modes_pass_and_an_empty_mode_is_refused(self):
+        mkport(self.dir, "x1", {"a.txt": "x\n"})
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = pb.main(["--repo", str(self.dir), "--base", "main", "--host", "t4",
+                          "--config", str(self._cfg()), "--exactness", "x1=kl", "--dry-run",
+                          "--out", str(self.dir / "out")])          # a valid mode: the run proceeds
+        self.assertEqual(rc, 0)
+        with self.assertRaises(SystemExit):
+            pb.main(["--repo", str(self.dir), "--base", "main", "--host", "t4",
+                     "--config", str(self._cfg()), "--exactness", "x1=", "--dry-run",
+                     "--out", str(self.dir / "out")])
+
+
 class TestHostClassesAndFamilies(unittest.TestCase):
     RUNSH = """#!/usr/bin/env bash
 # host classes (the plan's 12-07 rule - which the change touches):

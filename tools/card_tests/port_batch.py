@@ -713,7 +713,11 @@ def main(argv=None) -> int:
     exact_over = {}
     for spec in args.exactness:
         task, _, mode = spec.partition("=")
-        exact_over[task.strip()] = mode.strip()
+        mode = mode.strip()
+        if mode not in ("identity", "kl"):
+            raise SystemExit(f"--exactness {task.strip()}={mode}: mode must be 'identity' or 'kl' "
+                             f"(a typo'd mode would KeyError in the row pass after every arm ran)")
+        exact_over[task.strip()] = mode
 
     blocked_v = [p for p in ports if p["verdict"] == "BLOCKED"]
     no_code = [p for p in ports if p["n_code"] == 0 and p["verdict"] != "BLOCKED"]
