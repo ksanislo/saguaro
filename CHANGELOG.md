@@ -39,6 +39,16 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
   addresses, shift and scales once a row - they never change for a lane of this type. `ds4_q6k_mmv_bench` times it,
   `tools/ds4/requant_q6k.py` writes the Q6_K dense itself (from a pack's Q8_0 / BF16 weights, optionally with an
   imatrix); T4, P40 and the AMD builds are the manager's.
+- **GLM: the idle link carries the conversation's experts (`SAGUARO_GLM_IDLE_PREFETCH`, off):** the per-conversation
+  shadow/alloc preload (`CONV_PREFETCH`) moves experts at token boundaries, beside a prompt read and at its start - but
+  between turns no boundary fires at all, the link sits idle for seconds, and a resumed conversation pays its misses
+  again on the read's critical path. With the switch on, a card whose route ring has been quiet (its compute saturates
+  it, or nothing runs) streams the target's RAM-resident experts into FREE VRAM slots itself - never a victim, no table
+  edit (the copy goes live at the next boundary's landing step, unchanged), never beside a prompt read, from the card's
+  one link bucket shared with the boundary preload. Answers change nothing by construction - a hand moves bytes
+  earlier, never chooses which expert computes a token; the rules are CPU-tested (`tests/glm_live_pf_test.cpp`); the
+  engine says the switch at start and counts passes, copies and MiB in `glm idle prefetch:` lines and the existing
+  `glm conv: ... preload` report.
 
 ### Saguaro 1.3.5 (release candidate rc1, 2026-12-09)
 

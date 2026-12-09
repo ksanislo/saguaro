@@ -20,6 +20,7 @@
 #include "vram_late.hpp"   // (#1026: the reserve held for the whole run)
 #include "maya/core/expert_cache.hpp"
 #include "maya/core/glm_cal.hpp"
+#include "maya/core/glm_live_pf.hpp"   // (X8: the idle-link prefetch's credit and hand rules, host-only)
 #include "maya/core/glm_model.hpp"
 #include "maya/core/glm_numa_diag.hpp"   // (#1169's sibling: the numa-balancing note; the glm-dsa includes are ours to keep out)
 #include "maya/kernels/glm_fast.hpp"
@@ -182,6 +183,13 @@ static std::atomic<int> g_conv_others{0};   // OPEN conversations besides the ru
 static std::atomic<int> g_conv_reading{0};  // prompts being read now (the serve loop: in-thread reads too)
 static std::atomic<uint64_t> g_conv_pf[4];   // prefetch: issued up, issued down, landed up, landed bytes
 static std::atomic<uint64_t> g_conv_pf_dev[64];   // (moves issued, by card)
+// SAGUARO_GLM_IDLE_PREFETCH (X8): the service thread's idle pass - the target's RAM-resident experts into FREE slots
+// while the link is idle; its own counters (the moves are the boundary preload's g_conv_pf ones too) and its card's
+// ONE link bucket, shared with conv_preload_locked (both run under F->mu; the file scope so both see it).
+static std::atomic<uint64_t> g_idle_pf[4];   // passes run, copies, bytes, passes a dry bucket turned away
+static double pf_credit[64];                 // (experts: the credit both preload arms fill from the same dt)
+static int64_t pf_last[64];                  // (ns, the last fill by either arm)
+static cudaStream_t pf_stream_dev[64];       // ... and the copy stream both arms ride
 // CONV_SHADOW_WARM (logging): experts the warm preload moved in this window, by card, and those evicted again in it
 static std::vector<uint8_t> g_warm_in[64];
 static std::atomic<uint64_t> g_warm_reprom[64];
@@ -232,6 +240,14 @@ static bool conv_pair_on() {
     static const bool on = conv_pf_on() && env_on("SAGUARO_GLM_CONV_PAIR");
     return on;
 }
+// SAGUARO_GLM_IDLE_PREFETCH=1 (X8): the card's service thread streams the published target's RAM-resident experts
+// into FREE VRAM slots while its route ring is quiet (the card computes, or nothing runs) and the link serves nobody
+// - the part of the boundary preload that is safe mid-token, on the card's one link bucket (see glm_live_pf.hpp);
+// it needs a target: CONV_EXPERTS' allocation or CONV_SHADOW's computed one, and no prompt read in flight
+static bool idle_pf_on() {
+    static const bool on = env_on("SAGUARO_GLM_IDLE_PREFETCH");
+    return on;
+}
 // CONV_OPEN_S without the sets: =live's "alone" also means no other OPEN conversation (with them, theirs are held)
 static bool conv_open_only() {
     static const bool on = !conv_sets_on() && getenv("SAGUARO_GLM_CONV_OPEN_S") != nullptr;
@@ -272,7 +288,10 @@ void Glm5Model::conv_publish(const std::vector<uint8_t>& flags) {
 bool Glm5Model::conv_preload_on() { return conv_pf_on(); }
 uint32_t Glm5Model::conv_level_of(int il, int e) { return conv_evict_level(il, e); }
 void Glm5Model::conv_preload_sync() {
-    if (conv_pf_on() && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
+    // (the lending calls this before it retires F->bg: the IDLE pass rides the SAME stream, and its stream is set by
+    //  the idle arm alone when CONV_PREFETCH is off - without this test its move in flight at a read's start would
+    //  outlive the sync, stay in F->bg and abort the read.  Both switches off: the stream stays null, nothing syncs)
+    if ((conv_pf_on() || idle_pf_on()) && dev_ >= 0 && dev_ < 64 && g_conv_pf_stream[dev_] != nullptr)
         cudaStreamSynchronize(g_conv_pf_stream[dev_]);
 }
 void Glm5Model::conv_others_set(int n) { g_conv_others.store(n, std::memory_order_relaxed); }
@@ -1147,6 +1166,11 @@ bool Glm5Model::fast_setup(std::string& err) {
                          rk != nullptr ? (std::string("prediction ranks 1-") + rk).c_str() : "any prediction rank");
         }
     }
+    // SAGUARO_GLM_IDLE_PREFETCH (X8): said at start too - the service thread's idle pass needs no buffers of its own
+    if (idle_pf_on())
+        std::fprintf(stderr, "glm fast: CUDA%d idle-link expert prefetch on: the published target's RAM-resident "
+                             "experts into free slots while the link is idle (SAGUARO_GLM_IDLE_PREFETCH), the "
+                             "boundary preload's rate and burst, the card's one link bucket\n", dev_);
     // RAM-resident mode (--glm-ram-resident / SAGUARO_GLM_RAM_RESIDENT=1): the RAM tier's per-class cap grows by
     // ram_slack slots per MoE layer so it holds EVERY expert VRAM does not; nothing is ever dropped to disk and the
     // start fails when the tier cannot hold them all - the disk is the pack's home, never a read source at runtime
@@ -5947,6 +5971,14 @@ void Glm5Model::fast_service() {
                         std::chrono::steady_clock::now() - last_route > std::chrono::milliseconds(kIdleMs))
                         idle = 1;
                 }
+                // (X8: no route waited 200 ms - the card computes or nothing runs between turns: the link is idle,
+                //  so the target's copies ride it now.  Not idle 3: the deep-idle gate's whole point is ~10
+                //  wakeups/s with NO work (issue #685) - a table scan every _MS there re-adds the CPU its sleeps
+                //  removed, and a server quiet for DEEP_S is not the between-turns window this pass is for)
+                if (idle_pf_on() && idle >= 1 && idle < 3) {
+                    std::lock_guard<std::mutex> lk(F->mu);
+                    idle_preload_locked();
+                }
                 continue;
             }
         }
@@ -6707,9 +6739,11 @@ void Glm5Model::conv_preload_locked(int mode) {
     static const uint32_t churn = (uint32_t) env_dbl("SAGUARO_GLM_CONV_CHURN", 4.0);
     if ((mode == 1 && pf_rrate <= 0.0) || (mode == 2 && pf_kick <= 0.0)) return;   // (none while a prompt is read)
     if (glmfast::conv_target_set() && pf_rrate <= 0.0 && g_conv_reading.load(std::memory_order_relaxed) > 0) return;   // (in-thread reads)
-    static double credit[64];
-    static int64_t last[64];
-    static cudaStream_t pf_s[64];
+    // (X8: the bucket and the stream are file-scope now - the service thread's idle pass fills the SAME one; the
+    // references keep this body's names and behavior exactly as they were)
+    double (&credit)[64] = pf_credit;
+    int64_t (&last)[64] = pf_last;
+    cudaStream_t (&pf_s)[64] = pf_stream_dev;
     const int64_t now = live_now();
     static const double dt_max = env_dbl("SAGUARO_GLM_CONV_PREFETCH_DT_MAX", 1.0);   // (the boundaries' spacing it credits)
     static const int inflight = (int) env_dbl("SAGUARO_GLM_CONV_PREFETCH_INFLIGHT", 128.0);
@@ -6807,6 +6841,113 @@ void Glm5Model::conv_preload_locked(int mode) {
                 credit[dev_] -= 1.0;
             }
         }
+    }
+}
+
+// SAGUARO_GLM_IDLE_PREFETCH=1 (X8, F->mu held - the service thread calls it when its route ring has been quiet): the
+// published target's experts that sit in the RAM tier and are not in VRAM move into the card's FREE slots on the
+// preload stream while the link is idle, instead of waiting for the next boundary's burst: between turns no boundary
+// fires (no tokens) and a resumed conversation pays its misses on the read's critical path; a pipelined window's
+// boundary comes once per its tokens. The conservative half of the boundary arm, the part that is safe while the
+// card is NOT parked: a free slot only, never a victim (any resident may be read mid-token), and no table edit - the
+// copy goes live at the next boundary's landing step, unchanged, so a route that fetches the expert first finds its
+// RAM entry and the landing's duplicate rule frees the later copy: a hand moves bytes earlier, never changes who
+// computes a token. No pass while a prompt is read (its fetches own the link) or the lending holds the moves; the
+// card's ONE link bucket (pf_credit, shared with conv_preload_locked) fills at IDLE_PREFETCH_RATE (default the
+// boundary's CONV_PREFETCH_RATE) up to the burst. The hands: maya::core::live_pf_plan (level down, first free slot,
+// capped per pass and per layer); the moves are the boundary preload's bg moves (its g_conv_pf counters count them).
+void Glm5Model::idle_preload_locked() {
+    FastState* F = fast_;
+    if (F == nullptr || F->bg_hold || dev_ < 0 || dev_ >= 64) return;
+    if (!g_conv_tgt_any.load(std::memory_order_acquire) || F->pf_bg.load(std::memory_order_acquire) ||
+        g_conv_reading.load(std::memory_order_relaxed) > 0) return;
+    static const double pf_rate =
+        env_dbl("SAGUARO_GLM_IDLE_PREFETCH_RATE", env_dbl("SAGUARO_GLM_CONV_PREFETCH_RATE", 275.0));
+    static const double pf_burst =
+        env_dbl("SAGUARO_GLM_IDLE_PREFETCH_BURST", env_dbl("SAGUARO_GLM_CONV_PREFETCH_BURST", 32.0));
+    static const double dt_max = env_dbl("SAGUARO_GLM_CONV_PREFETCH_DT_MAX", 1.0);
+    static const int inflight = (int) env_dbl("SAGUARO_GLM_CONV_PREFETCH_INFLIGHT", 128.0);
+    static const int max_hands = (int) env_dbl("SAGUARO_GLM_IDLE_PREFETCH_MAX", 8.0);
+    static const int max_layer = (int) env_dbl("SAGUARO_GLM_IDLE_PREFETCH_LAYER", 2.0);
+    static const int64_t pass_ns =
+        std::max<int64_t>(1, (int64_t) (env_dbl("SAGUARO_GLM_IDLE_PREFETCH_MS", 10.0) * 1e6));
+    static const uint64_t log_every = (uint64_t) std::max(1.0, env_dbl("SAGUARO_GLM_IDLE_PREFETCH_LOG", 512.0));
+    if (max_hands <= 0 || (int) F->bg.size() >= inflight) return;
+    static int64_t pass_last[64];
+    const int64_t now = live_now();
+    if (pass_last[dev_] != 0 && now - pass_last[dev_] < pass_ns) return;   // (quiet ring: one look every few ms)
+    pass_last[dev_] = now;
+    int cur_dev = -1;   // (its stream and copies are this part's card's, whatever the caller left current)
+    cudaGetDevice(&cur_dev);
+    struct DevBack {
+        int d;
+        ~DevBack() { if (d >= 0) cudaSetDevice(d); }
+    } dev_back{cur_dev != dev_ ? cur_dev : -1};
+    if (cur_dev != dev_) cudaSetDevice(dev_);
+    const double dt = pf_last[dev_] == 0 ? 0.0 : std::min(dt_max, (double) (now - pf_last[dev_]) / 1e9);
+    pf_last[dev_] = now;
+    pf_credit[dev_] = maya::core::live_pf_credit(pf_credit[dev_], dt, pf_rate, pf_burst);
+    ++g_idle_pf[0];
+    if (pf_credit[dev_] < 1.0) {
+        ++g_idle_pf[3];
+        return;   // (the bucket is the boundary arm's too: a full link earns no idle copies either)
+    }
+    if (pf_stream_dev[dev_] == nullptr) cudaStreamCreateWithPriority(&pf_stream_dev[dev_], cudaStreamNonBlocking, 0);
+    g_conv_pf_stream[dev_] = pf_stream_dev[dev_];
+    if (pf_stream_dev[dev_] == nullptr) return;   // (no stream: the boundary arm tries the create again)
+    const int NE = g_.n_expert;
+    std::vector<maya::core::LivePfCand> cs;
+    std::vector<std::vector<int>> free_slots((size_t) glmfast::kRcLayers);
+    for (int il = l0_; il < lt_ && il < glmfast::kRcLayers; ++il) {
+        if (!F->L[(size_t) il].moe || F->layer_rc[(size_t) il] < 0) continue;
+        auto& P = F->lp[(size_t) il];
+        const int top = std::min(P.n_main, el_live(il));   // (elastic: a slot past the mapped ones is no slot)
+        for (int s = 0; s < top; ++s)
+            if (P.st[(size_t) s] == FastState::kFree) free_slots[(size_t) il].push_back(s);
+        if (free_slots[(size_t) il].empty()) continue;
+        const auto& R = F->rc[(size_t) F->layer_rc[(size_t) il]];
+        for (int e = 0; e < NE; ++e) {
+            const uint32_t lv = conv_level(il, e);
+            const size_t key = (size_t) il * NE + e;
+            if (lv == 0 || F->slot_of[key] >= 0 || F->helper.owns((int) key)) continue;
+            const int rs = F->ram_of[key];
+            if (rs >= 0 && R.st[(size_t) rs] == FastState::kRHold) cs.push_back(maya::core::LivePfCand{lv, il, e, rs});
+        }
+    }
+    std::vector<maya::core::LivePfHand> hands;
+    maya::core::live_pf_plan(std::move(cs), free_slots, max_hands, max_layer, hands);
+    for (const auto& hnd : hands) {
+        if (pf_credit[dev_] < 1.0 || (int) F->bg.size() >= inflight)
+            break;   // (as in the boundary arm: the cap holds per move, not per pass - the lending waits for these)
+        auto& P = F->lp[(size_t) hnd.il];
+        const int rc = F->layer_rc[(size_t) hnd.il];
+        auto& R = F->rc[(size_t) rc];
+        const int key = hnd.il * NE + hnd.e, rs = hnd.rs;
+        if (P.st[(size_t) hnd.slot] != FastState::kFree || R.st[(size_t) rs] != FastState::kRHold)
+            continue;   // (a state that moved since the scan: at worst a pass misses a hand, never a wrong copy)
+        if (conv_warm_on()) {   // (the warm window counts what moved in, as the boundary arm does)
+            auto& w = g_warm_in[dev_ & 63];
+            if (w.size() != F->cnt.size()) w.assign(F->cnt.size(), 0);
+            w[(size_t) key] = 1;
+        }
+        P.st[(size_t) hnd.slot] = FastState::kLanding;
+        R.st[(size_t) rs] = FastState::kRPin;
+        cudaMemcpyAsync(P.slot_ptr(hnd.slot), R.slot((size_t) rs), F->L[(size_t) hnd.il].blob, cudaMemcpyHostToDevice,
+                        pf_stream_dev[dev_]);
+        cudaEvent_t ev = F->get_event();
+        cudaEventRecord(ev, pf_stream_dev[dev_]);
+        F->bg.push_back(FastState::BgMove{hnd.il, hnd.slot, key, rc, rs, true, ev, true});
+        g_conv_pf[0].fetch_add(1, std::memory_order_relaxed);
+        g_conv_pf_dev[dev_ & 63].fetch_add(1, std::memory_order_relaxed);
+        g_idle_pf[1].fetch_add(1, std::memory_order_relaxed);
+        g_idle_pf[2].fetch_add(F->L[(size_t) hnd.il].blob, std::memory_order_relaxed);
+        pf_credit[dev_] -= 1.0;
+        const uint64_t nc = g_idle_pf[1].load(std::memory_order_relaxed);
+        if (nc % log_every == 0)
+            std::fprintf(stderr, "glm idle prefetch: CUDA%d: %llu passes, %llu copies, %.1f MiB over the idle link, "
+                         "bucket %.1f t=%.3f\n", dev_, (unsigned long long) g_idle_pf[0].load(),
+                         (unsigned long long) nc, (double) g_idle_pf[2].load() / 1048576.0, pf_credit[dev_],
+                         std::chrono::duration<double>(std::chrono::system_clock::now().time_since_epoch()).count());
     }
 }
 

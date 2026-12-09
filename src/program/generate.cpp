@@ -3056,7 +3056,9 @@ static int glm_pack_generate(const Options& o) {
         if (extra_ctx >= 0 && extra_ctx < 32) mask |= 1u << extra_ctx;
         conv.set_running(ids);
         if (conv.shadow) maya::core::Glm5Model::shadow_running_set(mask);
-        if (conv.shadow || conv.uni) {   // (the prompts being read: admitted, no first token yet; an in-thread one is not in gens)
+        if (conv.on) {   // (the prompts being read: admitted, no first token yet; an in-thread one is not in gens.
+                         //  Allocation target alone: the idle pass is the only engine reader of this counter, and
+                         //  "never beside a prompt read" is its gate - with the computed targets nothing changes)
             int rd = extra >= 0 && extra_ctx >= 0 ? 1 : 0;
             for (const auto& p : gens)
                 if (!p->done && p->rid != skip_rid && p->t1 < p->ta) ++rd;
@@ -3706,7 +3708,7 @@ static int glm_pack_generate(const Options& o) {
             g.rs_tl = g.rs1;
         }
         if (ev_log) ev_line("first", g.rid);
-        if (conv.shadow || conv.uni) {   // (its read is over)
+        if (conv.on) {   // (its read is over; the idle pass' read gate, as at admission)
             int rd = 0;
             for (const auto& p : gens)
                 if (!p->done && p.get() != &g && p->t1 < p->ta) ++rd;

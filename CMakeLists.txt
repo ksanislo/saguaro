@@ -663,6 +663,16 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/idle_gate_test.cpp")
   add_test(NAME idle_gate_test COMMAND idle_gate_test)
 endif()
 
+# ---- glm_live_pf_test ------------------------------------------------------
+# The SAGUARO_GLM_IDLE_PREFETCH pass's rules (include/maya/core/glm_live_pf.hpp): the link's credit bucket and the
+# idle pass's free-slot hands (host code only, like idle_gate_test above; PLAN-x8-glm-prefetch).
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/tests/glm_live_pf_test.cpp")
+  add_executable(glm_live_pf_test EXCLUDE_FROM_ALL tests/glm_live_pf_test.cpp)
+  target_include_directories(glm_live_pf_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+  target_link_libraries(glm_live_pf_test PRIVATE maya_warnings)
+  add_test(NAME glm_live_pf_test COMMAND glm_live_pf_test)
+endif()
+
 # ---- granule_arena_test --------------------------------------------------
 # The lazy pinned host arena (include/maya/core/granule_arena.hpp): a reserved range whose granules
 # cudaHostRegister on first write and give the pages back on release - the bookkeeping, with a recording

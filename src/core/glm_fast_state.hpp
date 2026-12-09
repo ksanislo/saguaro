@@ -861,7 +861,10 @@ struct Glm5Model::FastState {
         bool pf = false;   // SAGUARO_GLM_CONV_PREFETCH's
     };
     std::vector<BgMove> bg;
-    bool bg_hold = false;   // lend_tail: no new moves while the pool's tail is lent
+    // lend_tail/lend_slots: no new moves while the pool's tail is lent; read and written under F->mu (the idle pass is
+    // the cross-thread reader, holding F->mu from its check through its push: a hold set under the same lock cannot
+    // slip between them) - atomic pf_bg's kind, so no read outside the lock could ever be a race either
+    std::atomic<bool> bg_hold{false};
     volatile int* route_error_h = nullptr;   // in the mapped ring allocation, visible after compute completion
     uint64_t bg_up = 0, bg_down = 0;
     std::vector<cudaEvent_t> ev_free;
