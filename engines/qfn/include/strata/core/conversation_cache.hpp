@@ -141,6 +141,8 @@ struct ConversationKvReuse {
     // The conversation the image was captured from (the first stage's only): a park reuses it only for the prefix it
     // shares with the conversation then in the main session (a batch slot may have replaced that session's K/V since).
     std::vector<int32_t> ids;
+    // Loop execution mode compatibility key (0 when --loop-adapter is off; prevents cross-mode K/V reuse)
+    uint64_t loop_key = 0;
     size_t bytes() const {
         size_t n = kv.capacity() * sizeof(ConversationKv) + stages.capacity() * sizeof(ConversationKvReuse) +
                    ids.capacity() * sizeof(int32_t);
@@ -238,6 +240,9 @@ struct SavedConversation {
     std::vector<ConversationCheckpoint> checkpoints;
     std::vector<ConversationKv> kv; // main layers followed by the draft layer
     bool cvec = true;
+    // looped adapter execution mode key (0 = stock, 1 = T=1 bypass, >=2 = looped config hash); a parked
+    // conversation is only ever offered to a request running the same mode (best/drop_superseded/retain)
+    uint64_t loop_key = 0;
     // P125j: parked while its prompt read was PAUSED between two layers of a chunk: that chunk's first
     // token (absolute), the first layer it did not read, its token count and ids, and its residual rows
     // (pause_tokens rows of hc*n_embd FP32: the hidden states after the last layer it read), which
@@ -369,15 +374,17 @@ public:
     // capture) keeps the reused bytes honestly owned end to end.
     // PLAN-bl31 stage 1 (hold growth): while the hold stands nothing new is retained - the K/V already retained
     // stays (it is what it is, and take_reuse_for still validates it against the conversation it is offered to).
+    // `loop_key`: the execution mode the K/V was captured under (0: stock); take_reuse_for refuses it for another.
     void retain(std::vector<ConversationKv>&& kv, int64_t tokens,
-                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {}) {
+                std::vector<std::vector<ConversationKv>>&& stage_kv = {}, std::vector<int32_t> ids = {},
+                uint64_t loop_key = 0) {
         if (hold_growth_) return;
         reuse_ = {};
         if (external_kv(kv)) return;
         for (const auto& k : stage_kv)
             if (external_kv(k)) return;
-        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids)};
-        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}});
+        ConversationKvReuse candidate{std::move(kv), tokens, tokens, {}, std::move(ids), loop_key};
+        for (auto& k : stage_kv) candidate.stages.push_back(ConversationKvReuse{std::move(k), tokens, tokens, {}, {}, loop_key});
         if (enabled() && bytes_ <= budget_ && candidate.bytes() <= budget_ - bytes_) reuse_ = std::move(candidate);
     }
     void limit_reuse(int64_t first_dirty) {
@@ -389,9 +396,11 @@ public:
     // The retained K/V for parking `live`: limited to the prefix `live` shares with the conversation it was captured
     // from, and nothing when they share none.  Without this a park after a batch slot gave its conversation back to the
     // main session wrote the RESTORED conversation's K/V into the new one's image (#1503, a cross-conversation leak).
+    // `loop_key`: the requesting conversation's execution mode; K/V captured under another is never reused.
     template<class Token>
-    ConversationKvReuse take_reuse_for(const std::vector<Token>& live) {
+    ConversationKvReuse take_reuse_for(const std::vector<Token>& live, uint64_t loop_key = 0) {
         ConversationKvReuse r = std::exchange(reuse_, {});
+        if (r.loop_key != loop_key) return {};
         const int64_t n = std::min<int64_t>((int64_t) r.ids.size(), (int64_t) live.size());
         int64_t same = 0;
         while (same < n && (int64_t) r.ids[(size_t) same] == (int64_t) live[(size_t) same]) ++same;
@@ -443,13 +452,13 @@ public:
     // (yarn_plain_keeps); it then runs at YaRN, the level of the K/V it continues
     template<class Token>
     Match best(const std::vector<Token>& prompt, const std::vector<ConversationImageKey>& images, bool cvec,
-               bool plain = false) const {
+               bool plain = false, uint64_t loop_key = 0) const {
         Match best;
         // Ties prefer the most recently parked branch. The caller prefers its
         // already-active state when that offers the same prefix length.
         for (size_t i = entries_.size(); i-- > 0;) {
             const auto& e = *entries_[i];
-            if (e.cvec != cvec) continue;
+            if (e.cvec != cvec || e.loop_key != loop_key) continue;
             size_t deepest = 0;
             for (const auto& c : e.checkpoints) deepest = std::max(deepest, c.ids.size());
             auto consider = [&](const ConversationCheckpoint& c, bool live) {
@@ -601,11 +610,12 @@ public:
     // back, when the chain's spread checkpoints no longer hold one near its end).  An entry without checkpoints, or
     // another conversation that only shares the system prompt's root with it, is kept.  Returns how many were dropped.
     size_t drop_superseded(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                           const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                           uint64_t loop_key = 0) {
         size_t dropped = 0;
         for (size_t i = 0; i < entries_.size();) {
             const auto& e = *entries_[i];
-            if (superseded_at(e, ids, images, checkpoints, cvec) > 0 &&
+            if (superseded_at(e, ids, images, checkpoints, cvec, loop_key) > 0 &&
                 !(guarded_ != 0 && serials_[i] == guarded_)) {
                 bytes_ -= e.bytes();
                 erase(i);
@@ -623,9 +633,10 @@ public:
     /// park now would only rewrite what a turn from now drops: the prefix such an entry holds is this conversation's
     /// prefix, and the conversation only appends, so the copy stays usable for the reuse it was made for.
     size_t parked_prefix_tokens(const std::vector<int32_t>& ids, const std::vector<ConversationImageKey>& images,
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) const {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                uint64_t loop_key = 0) const {
         size_t longest = 0;
-        for (const auto& e : entries_) longest = std::max(longest, superseded_at(*e, ids, images, checkpoints, cvec));
+        for (const auto& e : entries_) longest = std::max(longest, superseded_at(*e, ids, images, checkpoints, cvec, loop_key));
         return longest;
     }
 
@@ -636,7 +647,7 @@ public:
         if (hold_growth_) return false;
         const size_t n = image.bytes();
         if (!enabled() || held > budget_ || n > budget_ - held) return false;   // make_room's refusal, first
-        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec);
+        drop_superseded(image.live.ids, image.live.imgs, image.checkpoints, image.cvec, image.loop_key);
         if (!make_room(n, held)) return false;
         entries_.push_back(std::make_shared<SavedConversation>(std::move(image)));
         serials_.push_back(next_serial_++);
@@ -651,11 +662,12 @@ private:
     // How many of `e`'s tokens the outgoing conversation holds when it supersedes `e` (drop_superseded), else 0.
     static size_t superseded_at(const SavedConversation& e, const std::vector<int32_t>& ids,
                                 const std::vector<ConversationImageKey>& images,
-                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec) {
+                                const std::vector<ConversationCheckpoint>& checkpoints, bool cvec,
+                                uint64_t loop_key = 0) {
         const ConversationCheckpoint* deepest = nullptr;
         for (const auto& c : e.checkpoints)
             if (!deepest || c.ids.size() > deepest->ids.size()) deepest = &c;
-        if (e.cvec != cvec || !deepest || deepest->ids.empty()) return 0;
+        if (e.cvec != cvec || e.loop_key != loop_key || !deepest || deepest->ids.empty()) return 0;
         bool held = deepest->ids == ids && deepest->imgs == images;
         for (const auto& k : checkpoints)
             if (!held && k.ids == deepest->ids && k.imgs == deepest->imgs) held = true;
