@@ -1567,8 +1567,8 @@ class ReserveRule(unittest.TestCase):
         and --vram-reserve-mib still wins above the rule."""
         r3070 = {"name": "NVIDIA GeForce RTX 3070", "vram_gb": 8.0, "arch": "86", "display": True}
         p40 = {"name": "Tesla P40", "vram_gb": 24.0, "arch": "61", "display": False}
-        self.assertEqual(self.written([r3070]), "300")
-        self.assertEqual(self.written([{**r3070}, {**r3070, "index": 1}]), "300")     # (every card small)
+        self.assertEqual(self.written([r3070]), "1536")
+        self.assertEqual(self.written([{**r3070}, {**r3070, "index": 1}]), "1536")     # (every card small)
         self.assertEqual(self.written([r3070], vram_reserve_mib=1234), "1234")        # (asked for: above the rule)
         self.assertEqual(self.written([r3070, {**p40, "display": True}]), "3072")     # (mixed: the 3072)
         self.assertEqual(self.written([p40]), "1024")                                 # (the measured P40 host)

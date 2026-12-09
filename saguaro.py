@@ -1447,8 +1447,8 @@ def gpu_sm6x(gpus) -> bool:
 
 
 SMALL_CARD_VRAM_GB = 12.0     # (a card of this size or less - an RTX 3070's 8: the desktop's room scales down)
-SMALL_CARD_RESERVE_MIB = 300  # (the engine's own small-card floor: kSmallReserveMib in engines/qfn's generate.cpp,
-                              #  "300 is enough on a small card"; 3072 left an 8 GB card's expert pool nothing)
+SMALL_CARD_RESERVE_MIB = 1536 # (RTX 3070 8 GB desktop, 12-09: 3072 left the expert pool nothing, 300 left 3-50 MB free,
+                              #  1350 ran with ~650 MB free, the engine suggested 1728; too large is rescued at start)
 
 
 def gpu_small_card(g) -> bool:
@@ -1469,8 +1469,8 @@ def gpu_reserve_mib(gpus) -> int:
     display (compute only: only the engine's own late allocations come after the pool, and the engine keeps the
     margin it measured for them), 1024 on those when every card is Pascal sm_6x - the 2026-11-23 P40 batch: with
     512 the P40's warm-up graph captures fell to 264-302 MiB free, below the engine's own 512 warning, while runs
-    at 1024 held above 760 MiB.  Where every card is small (12 GB or less) the desktop's room scales to the
-    engine's own small-card floor (SMALL_CARD_RESERVE_MIB): 3072 on an 8 GB card left its expert pool nothing
+    at 1024 held above 760 MiB.  Where every card is small (12 GB or less) the desktop's room scales to
+    SMALL_CARD_RESERVE_MIB: 3072 on an 8 GB card left its expert pool nothing
     and serve's verify - which needs the profile-filled VRAM expert tier - ended the start (reserve-small-card)."""
     if any(hip_unified_memory(g) for g in gpus) and not WIN:
         return 1024
@@ -1491,8 +1491,8 @@ def gpu_reserve_why(gpus) -> str:
         return "no display is connected to the GPU"
     if gpus and all(gpu_small_card(g) for g in gpus):
         return (f"the desktop may run on the GPU and these are small cards ({SMALL_CARD_VRAM_GB:.0f} GB or less): "
-                f"the reserve is the engine's own small-card floor, {SMALL_CARD_RESERVE_MIB} MiB - 3072 would "
-                "leave its expert pool nothing")
+                f"the reserve is {SMALL_CARD_RESERVE_MIB} MiB - 3072 would "
+                "leave its expert pool nothing, and much less leaves the desktop no room")
     return "the desktop may run on the GPU and allocate beside the engine"
 
 

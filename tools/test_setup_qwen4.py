@@ -655,12 +655,12 @@ class Setup(unittest.TestCase):
             return a[a.index("--vram-reserve-mib") + 1]
         r3070 = [{"index": 0, "vram_gb": 8.0, "arch": "86", "display": True,
                   "name": "NVIDIA GeForce RTX 3070"}]
-        self.assertEqual(reserve(r3070), "300")
+        self.assertEqual(reserve(r3070), "1536")
         self.assertEqual(reserve(r3070, vram_reserve_mib=1234), "1234")       # (asked for: above the rule)
         self.assertEqual(reserve([{"index": i, "vram_gb": 15.0, "arch": "75", "name": "Tesla T4"}
                                   for i in range(1)]), "3072")                # (the measured T4 host, unchanged)
         self.assertEqual(reserve(self.T4_P40), "3072")                        # (mixed: the 3072)
-        self.assertEqual(reserve(self.RTX), "300")                            # (11 + 12 GB: every card small)
+        self.assertEqual(reserve(self.RTX), "1536")                            # (11 + 12 GB: every card small)
 
     def test_card_rank_ties(self):
         a = {"index": 0, "vram_gb": 12.0, "arch": "86", "bandwidth_gbs": 900}

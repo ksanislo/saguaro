@@ -328,11 +328,11 @@ class Reserve(unittest.TestCase):
         that reports no VRAM is the unknown case, and a headless small card keeps the measured headless 512."""
         r3070 = {**rx9070(gb=8.0), "display": True}          # (the tester's shape: 8 GB driving the desktop)
         with patch.object(maya, "WIN", False):
-            self.assertEqual(maya.gpu_reserve_mib([r3070]), 300)
+            self.assertEqual(maya.gpu_reserve_mib([r3070]), 1536)
             why = maya.gpu_reserve_why([r3070])
-            self.assertIn("300", why)
+            self.assertIn("1536", why)
             self.assertIn("12 GB", why)
-            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=12.0), "display": True}]), 300)
+            self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=12.0), "display": True}]), 1536)
             self.assertEqual(maya.gpu_reserve_mib([rx9070(gb=16.0)]), 3072)           # (the 9070 XT keeps 3072)
             self.assertEqual(maya.gpu_reserve_mib([{**rx9070(gb=15.0), "display": True}]), 3072)  # (a T4's)
             self.assertEqual(maya.gpu_reserve_mib([r3070, {**rx9070(gb=24.0), "display": True}]), 3072)
