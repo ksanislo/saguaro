@@ -1,185 +1,245 @@
-# FIX-REPORT gate-read-stall - the fix round over REVIEW-RESULT.md (436599124, verdict FIX-FIRST)
+# FIX-REPORT gate-read-stall - the review-fix round over REVIEW-RESULT.md (`9f433f9f1`, verdict FIX-FIRST)
 
-REVIEW-RESULT.md's verdict is FIX-FIRST: the diff's own code is clean (the round's six commits are byte-unchanged
-since the first review's MERGE-WITH-NITS at `42037f5bc`, and the review-fix round's three commits verify in full),
-but the plan's amended fix-round items - the MANAGER's 13:42 note: "(a) idle gaps are not stalls (detector +
-stall_gate.py, unit test); (b) cap a beside read chunk to ~1 s while >= 1 slot answers (label prompt chunk beside,
-unit test); (c) drop the read-beside engine change unless (b) needs it; (d) item 5 (test copy writes nothing into
-the install). Update REPORT" - were not in the diff, and per the manager's own 13:10/13:20 log findings the
-release blocker was open at HEAD.  This run landed (a)-(d), updated the REPORT, and decided (c) explicitly.  Six
-commits, each named-path, no attribution lines:
+REVIEW-RESULT.md's verdict is FIX-FIRST, and the review is explicit that it is **not a defect in what landed** -
+the fix round's (a)-(d) are all in the diff and their own code is clean (the pure rules verify, the four named CPU
+modules pass, the read-beside drop is complete and base-identical, the test-copy isolation is sound).  FIX-FIRST is
+about COVERAGE: the engine has two single-card piecewise read paths, and the two engine fixes each covered one and
+missed the other's - so on the plan's own evidence the release blocker's REAL gap is left uncapped (F2), and a
+certain companion gap remains in (a) (F1).  This round closed both, fixed the two cheap report nits (N1, N2), and
+re-ran the plan-named modules green.  Four commits, each named-path, no attribution lines:
 
 | commit | finding | what changed |
 |---|---|---|
-| `3fbae97cc` | 1 - the gate would still FAIL on false stalls ((a)) | the detector's idle-gap rule + stall_gate.py's contract + the unit test |
-| `945e2e1dd` | 2 - the real 3.2 s gap unfixed ((b)) | the beside-chunk cap + the `prompt chunk beside` label + the unit test |
-| `74c51589f` | 4 - (c) unresolved | the read-beside engine change dropped, with the docs / guard lists / CHANGELOG following the switch |
-| `47dce0a22` | 3 - the next gate run would pollute the install ((d) / item 5) | the test copy's state paths + the refusal + the unit test |
-| `1a7b879f7` | 4 - the REPORT not updated | REPORT-gate-read-stall.md rewritten for the fix round |
+| `fe73e7fb8` | F2 (HIGH) - (b)'s cap sits in `read_part`; the manager's "KV staged" evidence ties the real 3.2 s gap to the SLOT_ADMIT admission read, whose ~16K pieces (b) does not cap | the beside-chunk cap extended to the admission path's P sizing, while `batch_on()` |
+| `602a25d1d` | F1 (MEDIUM) - (a)'s anchor reset covers four of the five sites a slot goes active; the fifth (the serial `read_part` path, `:27625`) is missed | `answer_admitted` added at the fifth site, guarded `!takeover` |
+| `0283cc7d6` | N1 (LOW) - both reports cite the nonexistent `74c51589f` (actual `74c515898`) | REPORT's eight citations corrected; FIX-REPORT's three corrected by its rewrite (below) |
+| `5e018a28a` | N2 (LOW) - the report's §1 drops the `pipe_inflight()` arm of the decoding predicate | the prose now carries `any b.active \|\| pipe_inflight()` |
 | (this file) | - | the finding-by-finding disposition |
 
-Everything the review verified in sections 2-4 stays as it is.  No GPU of any kind was run (no CUDA/HIP test
-binary, no engine build or run, no `nvidia-smi`): the cards serve other work; every test below is CPU-only, run
-one at a time with `CUDA_VISIBLE_DEVICES` empty, repo venv, `nice -n 19`.  Nothing outside the worktree was read,
-listed or written; temp files and the test logs are under `scratch/fix-grs3/` (gitignored).
+No GPU of any kind was run (no CUDA/HIP test binary, no engine build or run, no `nvidia-smi`): the cards serve
+other work.  Every test below is CPU-only, run one at a time with `CUDA_VISIBLE_DEVICES` empty, repo venv,
+`nice -n 19`; logs under `scratch/fix-grs5/` (gitignored).  Nothing outside the worktree was read, listed or
+written; the gate config (`saguaro-qwen4.json`) and the evidence logs remain unreadable from here, and the
+manager's readings of them ride in the plan.
 
-## The findings -> what changed
+---
 
-**Finding 1 (the gate would still FAIL on false stalls) - FIXED (`3fbae97cc`).**  The review: the detector counts
-idle gaps as stalls - the gap is measured from the last completed window and never reset while the engine sits
-idle, `sl.active` goes true at admit before the first window, and `stall_due` fires on `decoding && gap > bar`,
-so the CORRECTION's three false positives (mortar `:291` 10,051 ms, Paul `:646` 55,871 ms, Paul `:681` 113,306 ms -
-all between one answer's end and the next request's admission) still fail the gate; the plan's unit test did not
-exist.  The fix: the gap anchor restarts at the admission that ends the engine's idle stretch -
-`stall_watch.hpp`'s new pure rule `gap_anchor_after_admit(last_window, admitted_at, was_idle)`, applied by
-`BatchStallWatch::answer_admitted` (which restarts the one-line latch with it: the pause ended the stall period,
-so the next one is a new one and gets its line) at the four sites a slot goes active (the takeover's landing,
-`generate.cpp:18539`, and the three admissions, `:20365`, `:20554`, `:21183`), reading `was_idle` from the
-detector's own `decoding` predicate.  A gap now counts only while a slot has an answer in progress - the plan's
-rule verbatim.  `stall_gate.py` counts the detector's lines, so it counts busy stretches only; its docstring
-states the rule (the detector is the measurement; the gate inherits it - there is no second place the idle stretch
-can enter the verdict).  Unit tests: `stall_watch_test.cpp`'s new cases pin the rule on the CORRECTION's own
-numbers (the three pauses restart the anchor; a busy admission keeps the window's anchor; the restarted gap still
-catches a real 60 s hold) - rebuilt and run, all passed; `test_stall_gate.py`'s new `TestIdleGap` pins the
-pause-era log PASSing (no line) and a real gap after the pause still failing.  `Ran 31 tests ... OK`.
+## The findings -> what changed (or why not)
 
-**Finding 2 (the real 3.2 s gap unfixed) - FIXED (`945e2e1dd`).**  The review: no "prompt chunk beside" anywhere,
-the reader thread runs the read's own chunk sizing unchanged, the gfx12 16384-token chunk stands, the GLM
-precedent is unported, the plan's unit test does not exist.  The fix, the GLM precedent's rule
-(`SAGUARO_GLM_PREFILL_BESIDE`, `docs/SETTINGS.md:144`): `batch_read.hpp`'s pure `beside_chunk(chunk,
-tokens_per_s, budget_ms = 1000, floor = 512)` - the chunk a read beside live slots takes is ~1 s at the host's
-measured read rate, floored at 512 (`SAGUARO_GLM_PREFILL_MIN_CHUNKS`' figure), never above the chunk (a solo read
-keeps the big chunk); unmeasured: the conservative 512 tok/s default, under the slowest rate the gate's hosts
-measured (Paul's P40 ~767 tok/s).  `generate.cpp`'s piecewise read caps the piece while `batch_on()` - the cap
-following the read's own measured rate piece by piece (the first piece at the conservative default; the rate
-includes the between-piece decode budgets, so the estimate stays conservative); the planned grid and the piped
-groups' pieces are not capped (the gate's hosts and the evidence are the single-card read).  The capped piece is
-labelled `prompt chunk beside` - the manager's label (the 3.2 s gap's old label `slot grow or end` named the next
-wrapped operation to exit, not the chunk).  Unit test: `batch_read_test.cpp`'s `beside_chunk` cases (mortar's 16K
-at 5120 tok/s -> 5120; Paul's 8192 at 767 -> 767; unmeasured -> the floor; never above the chunk; a 500 ms budget
-halving it) - rebuilt and run, ok; `test_stall_gate.py`'s `READ_LABELS` carries the fourth label.  The cap changes
-the prompt's numerics beside live slots and slows the read - inherent to (b), as the GLM precedent's docs say and
-the plan accepts ("the reader may slow"); disclosed in the REPORT.
+*Line numbers: each finding's "review's finding" paragraph cites positions as the review (`9f433f9f1`) saw them -
+the code before this round's edits - because that is what the finding describes; the "what changed" / "disclosed"
+paragraphs cite current-tree positions.  This round's two engine commits shift `generate.cpp` lines (the F2 cap now
+sits at `:20836`, just below the admission P sizing `:20825`; the F1 reset at `:27642-27644`), so a review-cited
+line and its current position differ by a few lines past those points; the current positions are authoritative for
+navigating the tree.*
 
-**Finding 3 (the next gate run would write into the production install) - FIXED (`47dce0a22`).**  The review:
-`cardrun.test_config` rewrites only api_key/port/log/`--session-dir`/SLOT_ENV/exe, never `expert_profile_save`
-(the leaking key, `serve/qfn_engine.py:4043-4046` -> `--expert-profile-save`) or any other state path, and nothing
-refuses a copy that still points under the install's `var/`; the plan's unit test does not exist.  The fix, in the
-shared helper so every card tool inherits it (the review's observation 4): `test_config`'s rewrite set grows - the
-`expert_profile_save` key and the `--expert-profile-save` argument move under the out folder, and so does every
-learned-state file env (`STATE_ENV`: `SAGUARO_GLM_USAGE`, `SAGUARO_GLM_CPU_CAL`, `SAGUARO_HY4_Q4X_FILE`,
-`SAGUARO_HY4_ROUTE_FILE`, `SAGUARO_HY4_DRAFT_FILE`, `SAGUARO_HY4_HOT_FILE`, `SAGUARO_IK2_DRAFT_FILE`,
-`SAGUARO_IK2_LT_STORE` - the files the engines WRITE, verified against `serve/server.py`'s `child_env` and the
-GLM/Hy4/IK2 sources) - and `install_state_refusal(tc, live, out_dir)` refuses the start (`ValueError` from
-`test_config`) when any state path in the copy still points under the install's `var/` (`ROOT/var`,
-`serve/server.py:99`'s `VAR_DIR`) or under any folder the live config names its own state in; the copy's own out
-folder is exempt.  `stall_gate_run.py` catches the refusal, says the reason and returns 2 BEFORE the server is
-started.  Unit test (the plan's: "a config with each such key -> the copy has none left under the install"),
-beside `test_card_checks.py`'s `test_config` pins as the review's observation 4 asks:
-`test_every_state_key_moves_under_out` (a config carrying every state slot comes back with none under
-`ROOT/var`, each under `scratch/out`), plus the two refusal cases (a state path left under the install's `var/`;
-a path in a folder the live config names its state in).  `Ran 60 tests ... OK` (the 57 before plus three).
-Disclosed residue: `serve/server.py`'s own `VAR_DIR` writes (`ik2_draft_ids`, `ik2_lt_store` - the ik2 family's
-measured-state files, written by the SERVER process, not named by the config) are outside (d)'s scope; the gate's
-family (QFN) does not reach them, and item 5 is about the config copy's state paths.
+### F2 (HIGH) - the beside-chunk cap now reaches the SLOT_ADMIT admission read - FIXED (`fe73e7fb8`)
 
-**Finding 4 ((c) unresolved, and the REPORT not updated) - DECIDED and FIXED (`74c51589f`, `1a7b879f7`).**  The
-review: (c) - "drop the read-beside engine change unless (b) needs it" - is a decision on the CORRECTION's
-evidence that only the manager can make; the REPORT is unchanged since `00801cfe8` and still presents the
-read-beside fix as the gate fix.  This run is unattended, so the decision was made here under the manager's own
-13:42 rule, and is stated in full so the manager can reverse it: **(b) does not need the read-beside change, so
-it is dropped.**  The CORRECTION's evidence shows the read ALREADY went beside on both gate hosts in the 1.3.5
-base (the piecewise read's between-chunk decode: "the read already went beside"; mortar's slots "decoded beside
-the read") - the mechanism was the round's answer to the ORIGINAL reading of the logs (the read held the batch
-solo), and the CORRECTION superseded that reading; (b)'s cap fixes the real gap in the piecewise path with no
-reader thread involved.  The manager's own guidance: "if reads already went beside, drop the engine change (keep
-1.3.5 minimal)".  Dropped: the `read_beside` env switch, `conc_beside`, `control_read_beside` (+ its six unit
-cases), the `|| conc_beside` gate and the block's single-card shapes (all back to the base), the `docs/SETTINGS.md`
-row, the two guard-list entries, and the CHANGELOG line (rewritten to the final state).  Kept: the `conc_off`
-hoist and `pr_conc`'s warning (verified equivalent to the base's inline form at these exact bytes), and the
-detector's read labels (TODO 3 - and (b) labels through them).  Reversing (c) means re-landing `e4e8e757f`'s
-engine half (the first review verified it mergeable) and its card A/B.  The REPORT
-(`REPORT-gate-read-stall.md`, `1a7b879f7`) is rewritten for the fix round: the CORRECTION's cause per gap (the
-round's first-version candidates for Paul `:681` retired - the CORRECTION's timestamps settle it as the pause),
-what landed, the drop and why, the tests, the disclosures and the manager's list.
+**The review's finding.**  The engine reads a prompt beside live slots through two separate piecewise paths on a
+single card: (1) `read_part` (the serial GEN handler's control-line read), where (b)'s cap lives
+(`generate.cpp:25284-25310`: `beside_chunk(piece, rate)` while `!piped && !planned && batch_on()`); and (2) the
+SLOT_ADMIT admission read (`adm_multi_run`), whose pieces are cut at the P sizing (`:20825`,
+`P = max(1, min(sp.chunk(), ...))` - on mortar `sp.chunk()` is the auto 16384, so `P ~ 16K`, exactly the "16K
+prompt chunk" of the real gap) and enqueued to the prompt path (`queue_pieces` / `br_feed` / `cy_feed` all cut by
+`P`).  `adm_multi_run` and `read_part` are separate scopes, so the admission path never reaches (b)'s cap; its
+only limit was the static loan knob `SAGUARO_SLOT_ADMIT_CHUNK` (`adm_chunk_cap`, default 0 = uncapped) - a fixed
+bound, not the plan's dynamic ~1 s rule.  The manager's MANAGER FINDING 13:20 dates the real 3,176 ms gap by the
+chunk's "KV staged this read" line - logged ONLY by the admission path (`adm_multi_run`'s `finish`,
+`:21220-21230`), not by `read_part`'s PP line nor the fast lane.  So (b) capped the wrong path for the release
+blocker's real gap, and the gate re-run would still FAIL on the 3,176 ms chunk.
 
-## The review's section 7 observations (no action owed) - disposition
+**What changed.**  At the admission read's P sizing (`adm_multi_run`, `generate.cpp:20825`), while >= 1 slot has an
+answer in progress (`batch_on()`), the pieces are capped by the same `beside_chunk` rule (b) landed
+(`batch_read.hpp:42-48` - the pure rule, already unit-tested): `if (batch_on()) P = beside_chunk(P, 0.0)`
+(`:20836`).  One change at the sizing covers all three cut sites that consume `P` (`queue_pieces :21061`,
+`br_feed :21296`, `cy_feed :21331`).  A run that starts while nothing answers keeps the big chunk (the plan: a
+solo read keeps the big chunk).  The cap is the pure rule with constants, not a knob; `SAGUARO_SLOT_ADMIT_CHUNK`
+stays the static loan bound it is.
 
-1. **The N1/N2 fixes and their modules** - kept as they are.  After (c) the engine no longer emits the `read
-   beside` tag, but the two pins (`serve/test_qfn_engine_stats.py`'s mock line, `tools/saguaro/check_monitor.py`'s
-   `THREAD_RE` tag arm) are backward-compatible coverage of the parsers' shared tag handling; removing them would
-   undo the review-fix round's verified work for no gain.  Both modules were NOT re-run this round (neither
-   `serve/` nor the monitor was touched); the round ran them green (5 and 16 OK).
-2. **The first FIX-REPORT's deferral of the 13:42 addenda** - superseded: this run is that round.
-3. **The label test's no-shared-constant caveat** - still true (the test's strings equal the engine's literals; a
-   future engine-side rename would fail no test).  The right trade for off-card, as the review says; the gate
-   re-run's log is the drift check.  (b) added the fourth label to both sides (`batch_read.hpp`'s piece wrap and
-   `test_stall_gate.py`'s `READ_LABELS`) - kept in sync by hand, the same caveat.
-4. **The refusal belongs in the shared helper; the unit test beside `test_card_checks.py`'s pins** - done exactly
-   as the review suggests (`install_state_refusal` inside `cardrun.test_config`, so every card tool inherits it;
-   the tests beside the `test_config` pins).
+**Why the conservative unmeasured default (rate 0 -> the 512 tok/s floor), not a measured ratchet.**  The admission
+path cuts all of a read's pieces before any is read (`queue_pieces` cuts the whole `[at, n-1)` in one pass), so at
+sizing time nothing of this run has been measured - unlike `read_part`, which ratchets the cap up from the read's
+own progress piece by piece.  512 tok/s is the value the review verified as conservative for both gate hosts
+(under Paul's P40 ~767 tok/s; mortar is ~5120 tok/s), so one 512-token piece stays well under ~1 s on both (and
+~0.1 s on mortar).  The GLM precedent is likewise a fixed beside-chunk (`SAGUARO_GLM_PREFILL_BESIDE`'s 1024).  The
+plan accepts the cost ("the reader may slow"); the REPORT §7 numerics/throughput caveat carries over unchanged.
 
-## The prior FIX-REPORT's dispositions - carried forward
+**Why this closes F2 without confirming the gate's path (the review's open question).**  The review's disposition
+was: "verify the gate's read path; if SLOT_ADMIT, extend the cap to the admission pieces ... If confirmed
+`read_part`, F2 dissolves."  The gate's config (`saguaro-qwen4.json`) and the engine logs are OUTSIDE this worktree
+and were not read, so whether the gate sets `SAGUARO_SLOT_ADMIT(_MULTI)` cannot be confirmed from here - the review
+agrees ("whether the gate sets SAGUARO_SLOT_ADMIT cannot be confirmed from here").  Rather than spend a mortar +
+Paul card run to learn what a code read already suggests, this round took the review's "or both" branch: capping the
+admission path is correct under EITHER configuration.  If the gate's beside reads go through `read_part`, this cap
+is inert (`read_part`'s own (b) cap already covers that path); if they go through the SLOT_ADMIT admission path (as
+the "KV staged" evidence indicates, and as the plan's TODO(1) `SAGUARO_SLOT_ADMIT_MULTI` naming suggests), this
+closes the real gap.  **The card re-run is therefore no longer blocked on settling the path first** - the review's
+"settle the path and cover the site before spending the card" is satisfied by covering both paths and the missed
+site (F1).  The re-run's log will still show which path ran (the "KV staged" line = the admission path; the PP line
+= `read_part`) and whether the beside chunks stay under the bar - now conclusive either way, where before a
+persistent 3.2 s gap would have named an uncapped path and left the result inconclusive.
 
-- **N3 (the `a pipelined batch window failed` message, INFO)** - unchanged, as the review classifies it (cosmetic,
-  rare fatal path).
-- **INFO 1 (the evidence logs unreadable)** - still true: they remain outside the worktree and were not read.  The
-  cause now rests on the manager's own readings, quoted in the plan's CORRECTION 13:10 / MANAGER FINDING 13:20
-  (in the worktree); the REPORT says so.
-- **INFO 2 (the label test shares no constant with the engine)** - still true (observation 3 above).
-- **INFO 3/4 (the default-on risk, the new-on-silicon shape)** - MOOTED by (c): the single-card concurrent-read
-  path leaves 1.3.5 with the drop; there is no default-on switch and no new shape on silicon to verify.
-- **INFO 5 (the generated-file rule)** - restated: `3b064de7d` deleted the generator and `engines/qfn/serve`
-  before the base; `serve/qfn_engine.py:3` is its own source; this round touched neither it nor `serve/server.py`
-  (the standing "edit engines/qfn/serve/server.py and run extract_qfn_engine.py" instruction has no referent in
-  this tree - both are absent).
+**Disclosed scope (what this commit does NOT change).**
+- The single-admission `adm_read` path (`SAGUARO_SLOT_ADMIT` without `MULTI`, `generate.cpp:19902`) is NOT
+  piecewise - it reads in one `sp.run` (`:20127`), so it has no enqueued pieces to cap here.  The review's evidence
+  ("KV staged", `:21220`) and its fix sites (`:20825` / `:21049`) are the MULTI pump, which is what this commit
+  caps.  Capping the single-admission path would mean restructuring it into a piecewise read - beyond this fix
+  round's scope, and not the path the plan's TODO(1) (`SAGUARO_SLOT_ADMIT_MULTI`) or the manager's evidence name.
+- `batch_on()` is read at the run's P sizing (once per `adm_multi_run`), as the review's proposed fix specifies
+  ("`beside_chunk` at `:20825` ... while `batch_on()`").  A slot that goes active AFTER sizing keeps the run's
+  pieces as sized; the conservative direction is preserved (a run sized while busy stays capped for its life, so a
+  beside read never grows back above the cap mid-run).  A read that starts genuinely solo (nothing answering) keeps
+  the big chunk, per the plan.
+- The cap's numerics caveat (the chunk size is the prompt's arithmetic's, as `--prefill N` does) and the read's slow
+  under the cap are unchanged from (b) and disclosed in the REPORT §7/§8.
+
+### F1 (MEDIUM, certain) - (a)'s anchor reset now reaches the fifth site a slot goes active - FIXED (`602a25d1d`)
+
+**The review's finding.**  (a)'s rule (`gap_anchor_after_admit`, `stall_watch.hpp:58-62`, applied by
+`BatchStallWatch::answer_admitted`, `generate.cpp:532-536`) is sound where applied, but the commit applies it at
+only four of the FIVE sites a slot goes active - the takeover's landing (`:18539`) and the three admissions
+(`:20365`, `:20554`, `:21183`).  The fifth, the serial GEN handler's `sl.active = !takeover` (`:27625`, the
+slot-joins-the-batch step for a BGEN/GEN that went the old way and finished its `read_part` read), carries no
+`answer_admitted`.  The assignment form (`= !takeover`, differing from the four covered `= true` sites) is the
+likely reason it was missed.  The false positive is reachable through it, not merely theoretical: after a pause, a
+serial-path request reads its prompt while the engine sits idle (no slot active, `batch_on()` false, so the piece
+loop runs no decode budget and no window, `:25325`, and `last_window` stays at the pre-pause anchor); the slot then
+goes active at `:27625` with NO reset; the next no-line main-loop iteration runs `eidle_tick()` BEFORE the first
+`batch_step()`, and `eidle_tick` opens with an unconditional `BatchStallPhase "elastic idle tick"` whose destructor
+calls `check()` - at that check `decoding` is true, `said` is false, and the gap spans the whole idle stretch plus
+the read, over the bar for any long read, so `stall_due` fires and names "elastic idle tick".  The pause the fix is
+meant to erase produces a line again on this path.
+
+**What changed.**  The review's one-liner: `stall_watch.answer_admitted(Clock::now(),
+!(stall_watch.decoding && stall_watch.decoding()))` before `sl.active = !takeover`, guarded by `!takeover`
+(`generate.cpp:27642-27644`).  The guard matches the review's reasoning: the takeover arm leaves the slot
+`reading`, not active (it lands at `:18539` via `takeover_land`, already covered by (a)), so the reset is for the
+non-takeover arm only.  Same call and same `was_idle` predicate (the detector's own `decoding` =
+`any b.active || pipe_inflight()`) as the four covered sites; the pure rule is unchanged and stays unit-tested.
+
+**Why the severity is MEDIUM and the fix is still certain.**  Whether the GATE hits this path depends on the same
+open question as F2 - if the gate's requests all go SLOT_ADMIT (`adm_multi_run`), `:27625` is not exercised and the
+false positive stays latent.  But it would still bite a production config with `SAGUARO_SLOT_ADMIT` off, or any BGEN
+`adm_decide` refuses - and it is a certain incompleteness against the fix's own claim ("the four sites a slot goes
+active" - there are five).  One line, covered.
+
+**Disclosed limit.**  This is wiring - which site calls `answer_admitted` - which no off-card unit test exercises
+(the review's own limit on section 3: "F1 and F2 are both wiring gaps that no unit test catches; the card re-run is
+the only verification of the wiring").  The `stall_watch_test` pure-rule cases are re-run green alongside; the card
+re-run is what confirms the wiring (the workload's pauses must produce NO detector line on the serial path too).
+
+### N1 (LOW) - the reports cite `74c515898`, not the nonexistent `74c51589f` - FIXED (`0283cc7d6` + this rewrite)
+
+The review: `REPORT-gate-read-stall.md` cites `74c51589f` eight times (`:15`, `:17`, `:18`, `:23`, the section
+heading `:125`, `:198`, `:203`, `:305`) and `FIX-REPORT.md` three times; `git rev-parse 74c51589f` fails ("unknown
+revision"); the (c) drop is `74c515898` (`git rev-parse 74c515898` -> `74c51589893ee5...`).  An off-by-one in the
+last character, systematic across both files.
+
+Fixed: all eight citations in `REPORT-gate-read-stall.md` now read `74c515898` (`0283cc7d6`).  `FIX-REPORT.md`'s
+three citations (`:16`, `:86`, `:177`) are corrected by this rewrite - the review's disposition is "fix the hash
+where the reports are next touched", and FIX-REPORT is next touched by its rewrite, so fixing it there avoids a
+throwaway edit to a file about to be replaced.  This document carries `74c515898` throughout.  `REVIEW-RESULT.md`
+correctly cites the bad hash to DESCRIBE the nit, so it is left untouched (it is the review, not a report).
+
+### N2 (LOW) - the report's decoding predicate carries the `pipe_inflight()` arm - FIXED (`5e018a28a`)
+
+The review: `REPORT-gate-read-stall.md:62-63` stated the "slots were decoding" predicate is "`any b.active`
+(`generate.cpp:17496-17499`)".  The predicate is `any b.active || pipe_inflight()` (`:17496-17499`: the loop over
+`bs`, then `return pipe_inflight()`).  The `pipe_inflight()` arm matters - it is why (a)'s `was_idle` rule ("no slot
+was answering, OR a group in flight", `stall_watch.hpp:54-56`) reads the detector's own predicate rather than
+`batch_on()` alone - and the (a) commit message states it correctly.  The report's prose dropped the arm; the cited
+line range did include it.
+
+Fixed: the prose now reads `any b.active || pipe_inflight()` with the arm spelled out (a pipelined group in flight
+counts as decoding, which is why (a)'s `was_idle` reads this predicate rather than `batch_on()` alone), so the
+report matches the code it cites.  Verified against `generate.cpp:17496-17499`.
+
+---
+
+## What the review verified clean stays as it is
+
+The review's section 3 (correctness of what landed, feature-OFF byte-identity, locks/threads/stdout, the generated
+file, hygiene) verified the prior rounds' work as code; this round changed none of it.  The two engine commits add
+wiring only (`beside_chunk` at one more site; `answer_admitted` at one more site) - no new pure rule, no new env
+switch, no new stdout/stderr line, no cross-thread write (`stall_watch`'s plain fields and `bs[].active` are read on
+the batch-loop thread, where `batch_on()` and `answer_admitted` already run at the four covered sites).  The prior
+FIX-REPORT's carried-forward dispositions (N3 INFO, INFO 1-5, the (c) reversal path) stand unchanged and remain in
+git history at `ea0cfe7fc` / this file's predecessor.
+
+---
 
 ## Verification (CPU-only, one module at a time, `CUDA_VISIBLE_DEVICES` empty, repo venv, `nice -n 19`)
 
-| module | result |
-|---|---|
-| `stall_watch_test` (rebuilt from source: `g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -I engines/qfn/include`) | `stall_watch_test: all passed` ((a)'s rule) |
-| `batch_read_test` (rebuilt the same way, after (b) then after (c)) | `batch_read_test: ok` ((b)'s cap choice; (c)'s removed cases) |
-| `tools/card_tests/test_stall_gate.py` (after (a), (b), (d)) | `Ran 31 tests ... OK` (scratch/fix-grs3/test_stall_gate_a.log, test_stall_gate_b.log) |
-| `tools/test_settings_doc.py` (after (c)) | `Ran 5 tests ... OK` (scratch/fix-grs3/test_settings_doc_c.log) |
-| `tools/test_repeatable_switches.py` (after (c)) | `Ran 5 tests ... OK` (scratch/fix-grs3/test_repeatable_switches_c.log) |
-| `tools/card_tests/test_card_checks.py` (after (d)) | `Ran 60 tests ... OK` (scratch/fix-grs3/test_card_checks_d.log) |
-| `generate.cpp -fsyntax-only` (after (a), (b), (c); `g++ -std=c++20 -Wall -Wextra` + the CUDA includes + `-DSTRATA_VERSION`) | 0 errors; the only two warnings the known pre-existing unused `w` (`:18269`) and `p2p_ok` (`:11189`), both in untouched code (scratch/fix-grs3/syntax_a.log, syntax_b.log, syntax_c.log) |
+The plan-named modules, rebuilt/run from source where C++, all green - matching the review's section 4 baseline
+exactly (the same two known pre-existing warnings, the same test counts):
 
-Not run: the full `tools` (117 files) and `serve` (1795 tests) suites (the changed files' own modules are green
-above; the suites ride the manager / CI); `serve/test_qfn_engine_stats.py` and `tools/test_check_monitor.py`
-(untouched this round - the N1/N2 pins stay as they were); `test_repo_tidy` (not plan-named; its red state over
-the tracked report files is the disclosed house state until the next merge drops them).  No engine binary was
-built or run; no GPU touched.
+| check | result | log |
+|---|---|---|
+| `stall_watch_test` (rebuilt: `g++ -std=c++20 -O2 -DNDEBUG -Wall -Wextra -Werror -pthread -I engines/qfn/include`) | `stall_watch_test: all passed` | `scratch/fix-grs5/stall_watch_test.log` |
+| `batch_read_test` (rebuilt the same way, from `engines/qfn/tests/program/batch_read_test.cpp`) | `batch_read_test: ok` | `scratch/fix-grs5/batch_read_test.log` |
+| `tools/card_tests/test_stall_gate.py` | `Ran 31 tests ... OK` | `scratch/fix-grs5/test_stall_gate.log` |
+| `tools/card_tests/test_card_checks.py` | `Ran 60 tests ... OK` | `scratch/fix-grs5/test_card_checks.log` |
+| `generate.cpp -fsyntax-only` (`g++ -std=c++20 -Wall -Wextra -DSTRATA_VERSION="0.1.49.2" -I engines/qfn/include -I the CUDA includes`) | rc 0, 0 errors; the only two warnings the known pre-existing unused `w` (`:18269`) and `p2p_ok` (`:11189`), both outside this round's hunks | `scratch/fix-grs5/syntax_f2f1.log`, `syntax_f1.log` |
+
+Note on the syntax check's macro: the review wrote the flag shorthand `-DSTRATA_VERSION`; the CMake build defines it
+as a quoted string (`engines/qfn/CMakeLists.txt:33`: `add_compile_definitions(STRATA_VERSION="${PROJECT_VERSION}")`,
+version `0.1.49.2`), because `generate.cpp` concatenates it into a string literal (`:14565` `engine=" STRATA_VERSION
+"`).  The value-less `-DSTRATA_VERSION` makes the macro `1` and breaks that concatenation (a pre-existing error at
+`:14565`, unrelated to this round); the correct `-DSTRATA_VERSION="0.1.49.2"` reproduces the review's clean baseline
+(rc 0, the same two known warnings).  Disclosed so the manager's build uses the string form.
+
+Not run, and why: the full `tools` (117 files) and `serve` (1795 tests) suites (the changed files' own modules are
+green above; the suites ride the manager / CI with the rest of the card list); `tools/test_settings_doc.py` /
+`tools/test_repeatable_switches.py` (not plan-named for this round; this round adds no env switch and touches
+neither `docs/SETTINGS.md` nor the guard lists, so their base green state carries - the review verified this at
+`9f433f9f1`); `test_repo_tidy` (not plan-named; its red state over the tracked report files is the disclosed house
+state until the next merge drops them).  No engine binary was built or run; no GPU of any kind touched.
+
+---
 
 ## GPU tests left to the manager
 
-1. **The stall gate re-runs** - `tools/card_tests/stall_gate.sh`: mortar (gfx1201) `SLOTS=4` and Paul (P40)
-   `SLOTS=2`, with this tree's engine.  Confirm: the worst all-slot gap under the 2 s gate; the workload's pauses
-   produce NO detector line ((a) - the 55 s / 113 s / 10 s false stalls are gone); the beside read's chunks stay
-   ~1 s (no over-bar gap at `prompt chunk beside`); and the test copy writes NOTHING into the install's `var/`
-   ((d) - the out folder holds the expert profile / state files, the install's `var/` untouched, and a config
-   carrying an unknown state path under `var/` refuses the start with exit 2).  If a gap remains, the detector's
-   line names the real holder.
+The review's section 5 list stands, with F2's addition now resolved by covering both paths:
+
+1. **The stall gate, both cards** - `tools/card_tests/stall_gate.sh` with this tree's engine:
+   - mortar (gfx1201, 4 slots): `SLOTS=4 SAGUARO_TEST_EXE=<the built saguaro-qfn> ./tools/card_tests/stall_gate.sh saguaro-qwen4.json`
+   - Paul (P40, 2 slots): `SLOTS=2 SAGUARO_TEST_EXE=<the built saguaro-qfn> ./tools/card_tests/stall_gate.sh saguaro-qwen4.json`
+
+   Confirm: the worst all-slot gap is under the 2 s gate (`GATE_MS`); **the workload's pauses produce NO detector
+   line** - on the serial path too now (F1: the five-site anchor reset); **the beside read's chunks stay ~1 s on
+   BOTH piecewise paths** (F2: the admission path's P sizing is capped as well as `read_part`'s piece loop), so no
+   over-bar gap at `prompt chunk beside` (or at whatever operation the admission path's pieces exit under); and the
+   test copy writes NOTHING into the install's `var/` ((d)).  If any gap remains, the detector's line names the real
+   holder.
+   - **The path question, settled for the cap but worth recording:** the re-run's engine.log shows which read path the
+     gate's beside reads use - the "KV staged from RAM" line (source `:21231`, printed at the admission's first
+     token) names the SLOT_ADMIT admission path; the `PP ...` line names `read_part`.  Both are now capped, so the
+     re-run is conclusive either way; the manager need NOT settle the path before spending the card (the review's
+     precondition is met by covering both).  Recording which path ran tells the manager whether (b)'s original
+     `read_part` cap or this round's admission cap was the one that closed the real gap.
 2. **The builds** - CUDA (Paul/P40), HIP (mortar/gfx1201) and any other backend: the fix is in the shared engine
-   path (`generate.cpp`, `batch_read.hpp`, `stall_watch.hpp`); syntax-checked here, never built or run.
+   path (`generate.cpp`); syntax-checked here (`-fsyntax-only`, clean), never built or run.  Use the string form of
+   `STRATA_VERSION` (the verification note above).
 3. **The C++ unit modules under a tests-on build** - `batch_read_test` (the piece rules + the cap choice) and
    `stall_watch_test` (the detector's policy): compile and pass CPU-only here; a tests-on build runs them in place.
-4. **The full `tools` and `serve` suites** in CI, and `test_repo_tidy` green once the next merge drops the tracked
-   report files.
-5. **No A/B rides this round**: the read-beside switch is gone ((c)), so there is no `SAGUARO_READ_BESIDE=1` vs
-   `=0` to compare.  If the manager reverses (c), the round's A/B (identical tokens, the throughput trade) comes
-   back with it.  The cap's numerics caveat (long-context greedy answers beside live slots can differ from the
-   uncapped run, as `--prefill N` does) is weighed on card if the manager wants it.
+4. **The full `tools` and `serve` suites** in CI (not run here), and `test_repo_tidy` green once the next merge drops
+   the tracked report files.
+5. **No A/B rides this round**: the read-beside switch is gone ((c), `74c515898`), so there is no
+   `SAGUARO_READ_BESIDE=1` vs `=0` to compare.  If the manager reverses (c), the round's same-tokens A/B comes back
+   with it.  The cap's numerics caveat (long-context greedy answers beside live slots can differ from the uncapped
+   run, as `--prefill N` does) is weighed on card if the manager wants it.
+
+---
 
 ## Hygiene
 
-Six fix-round commits (`3fbae97cc`, `945e2e1dd`, `74c51589f`, `47dce0a22`, `1a7b879f7`, this report), each
-named-path (`git add` of the changed files only, never `-A`), single author, no Co-Authored-By / Claude-Session /
-Assisted-by lines, no attribution trailers.  The reports are tracked (the shared `info/exclude` names
-`REPORT-gate-read-stall.md` / `FIX-REPORT.md` / `REVIEW-RESULT.md`; a plain named-path add updates them, the
-`6b22f4d10` precedent); `PLAN-gate-read-stall.md` stays uncommitted (excluded, line 868).  `scratch/` is
-gitignored (`.gitignore:22`).  No secrets; no outside-repo code paths (the path-like strings above are the plan's
-and the review's own prose).  No sub-agents, no `git stash`, no `pkill -f` / `pgrep -f`; relative paths only
-(plus the sanctioned `/opt/llm/saguaro/.venv/bin/python` for the CPU-only test modules); the GPU discipline of the
-brief held throughout: nothing that touches a GPU was run.
+Five commits this round (`fe73e7fb8` F2, `602a25d1d` F1, `0283cc7d6` N1, `5e018a28a` N2, this report), each
+named-path (`git add` of the changed files only, never `-A`), single author (Ken Sanislo), no Co-Authored-By /
+Claude-Session / Assisted-by lines, no attribution trailers.  The reports are tracked (the shared `info/exclude`
+names `REPORT-gate-read-stall.md` / `FIX-REPORT.md` / `REVIEW-RESULT.md`; a plain named-path add updates them past
+it, the `6b22f4d10` precedent); `PLAN-gate-read-stall.md` stays uncommitted (excluded).  `scratch/` is gitignored.
+No secrets; no outside-repo code paths in the changes (the path-like strings above are the plan's / review's own
+prose).  No sub-agents, no `git stash`, no `pkill -f` / `pgrep -f`; relative paths only (plus the sanctioned
+`/opt/llm/saguaro/.venv/bin/python` for the CPU-only test modules and the system CUDA includes for the
+`-fsyntax-only` build - compiling, not running).  The GPU discipline of the brief held throughout: nothing that
+touches a GPU was run, and the card work above is left to the manager.
