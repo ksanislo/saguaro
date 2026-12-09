@@ -454,8 +454,10 @@ public:
     // and a submitted write's payload stays in RAM until its result is drained), and one that cannot be
     // kept goes as trim_parked drops it.  The floor: no payload stays in RAM.  The pool is never grown -
     // keep_n / keep_gb are trim_parked's to hold; this only empties what they hold, so a pinned park is
-    // never above its pool.  The live conversation is never touched (it is not in `parked`).  The bytes a
-    // drain() above already freed are the RAM's to keep - the returned figure is this call's own.
+    // never above its pool.  The live conversation is never touched (it is not in `parked`), and neither is
+    // the one being restored: ik2_main.cu's unpark lifts its entry out of the table for the read-back's own
+    // grow (the review's H1), so a grow's ask never reaches the very conversation it is making room for.
+    // The bytes a drain() above already freed are the RAM's to keep - the returned figure is this call's own.
     uint64_t evict_for(uint64_t need) {
         if (need == 0 || !on_) return 0;
         drain();

@@ -700,7 +700,9 @@ bool kv_relief(Model& M, size_t bytes, std::string& err, bool note, size_t* gave
     err = terr;
     if (stop == TakeStop::kRam) {
         // 3. the parked conversations - the first RAM to give (they are on disk); the live conversation is
-        //    never touched (it is not in the table), and the pool is never above itself (the step empties it)
+        //    never touched (it is not in the table), and neither is the one being restored: unpark lifts its
+        //    entry out of the table for the read-back's own grow (the review's H1), so the walk cannot reach
+        //    the very conversation it is making room for - and the pool is never above itself (the step empties it)
         if (g_kvp_parks) {
             const uint64_t ram = g_kvp_parks->evict_for(bytes - tier_gave);
             if (ram) {
@@ -15134,7 +15136,16 @@ int main(int argc, char** argv) {
                 cv.used = parked[j].used;
                 parked[j] = std::move(cv);
             }
-            Conv& cv = parked[j];
+            // (kv-priority's H1 (REVIEW-RESULT-kvp-ik2): the entry leaves the table for the read-back.
+            //  Its own restore grow asks the caches - and the parked conversations, kv_relief's step 3 -
+            //  for the room, and an entry standing in `parked` during that grow is taken for an ordinary
+            //  one: emptied by evict_for (its payload gone - full_rows' die), erased (this reference
+            //  dangles), or shifted under the reference by an earlier entry's erase (the wrong
+            //  conversation restored, the wrong entry dropped).  Lifted out, the walk cannot reach it;
+            //  every failure path puts it back - it stays the kept conversation it was - and the whole
+            //  unpark's success leaves it out for good)
+            Conv cv = std::move(parked[j]);
+            parked.erase(parked.begin() + j);
             const bool whole = upto < 0;
             const int ur = restore_into_bound(
                 [&](Conv& c2, int n, bool whole2, int at) -> Snap& {
@@ -15153,14 +15164,19 @@ int main(int argc, char** argv) {
                     return snaps[0];
                 },
                 cv, upto, hist, hist_sig, nullptr);
-            if (ur) return ur;
+            if (ur) {
+                parked.push_back(std::move(cv));   // (the request fails (1) or goes another way (-1): the conversation stays kept, as it stood)
+                return ur;
+            }
             last.clear();
             act_file = whole ? cv.file : std::string();
             say(std::string("a conversation of ") + std::to_string(cv.hist.size()) + " tokens " +
                 (whole ? "back in the cache" : "taken up to token " + std::to_string(upto)) + " (" +
                 std::to_string((int) ((now() - tp) * 1e3)) + " ms)");
-            if (whole) parked.erase(parked.begin() + j);
-            else cv.used = tbl.tick();
+            if (!whole) {
+                cv.used = tbl.tick();
+                parked.push_back(std::move(cv));   // (it stays kept: the request goes another way from its snapshot)
+            }
             return 0;
         };
         auto parse_ints = [](const std::string& t) {
