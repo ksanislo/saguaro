@@ -601,6 +601,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/cuda/kv_q4.cu
                           src/kernels/cuda/fused_gr.cu src/kernels/cuda/fused_gr_qwen4.cu
                           src/kernels/cuda/cvec.cu
+                          src/kernels/cuda/loop_adapter.cu
                           src/kernels/cuda/qsa_decode_attn.cu src/kernels/cuda/qsa_decode_attn_qwen4.cu
                           src/kernels/cuda/qsa_prompt_attn.cu src/kernels/cuda/qsa_prompt_attn_qwen4.cu
                           src/kernels/cuda/fused_gdn.cu
@@ -614,7 +615,7 @@ if(SAGUARO_ENABLE_CUDA OR SAGUARO_ENABLE_HIP)
                           src/kernels/ngram.cpp
                           src/ngram/ple_reader.cpp
                           src/platform/direct_file.cpp)
-  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact)
+  target_link_libraries(strata_kernels PUBLIC strata_core strata_artifact ${_strata_gpu_blas_target})
   # bl38: hc_q8_load_bench - the SAGUARO_HC_Q8 read's two kernels (copies of fused_gr.cu's gr_down_q8_kernel /
   # gr_up_q8_kernel) with the old per-lane 2-byte Q8_0 loads against the SAGUARO_HC_Q8_COALESCED loader, timed at
   # both shapes; --check compares the two loaders' outputs bitwise.  Not built by default: the manager builds it on
