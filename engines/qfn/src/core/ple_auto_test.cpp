@@ -342,6 +342,46 @@ int main() {
         }
     }
 
+    // ---- PLAN-ple-auto-hip-lowram: a 32 GB AMD (HIP) box, the stock config ------------------------------
+    // The audited shape, pinned.  The HIP build is this same tree under the cuda->hip shim
+    // (platform/hip_compat/strata_hip.h: cudaHostAlloc -> hipHostMalloc, cudaHostRegister ->
+    // hipHostRegister), so the decision's accounting is the platform-agnostic one - identical to CUDA's:
+    // the stock config's expert RAM is the ARENA (every expert in one load, mmap + a driver registration,
+    // hipHostRegister on HIP), and expert_tier_want - the ONE function the decision counts
+    // (expert_source.hpp) - sizes it the same on every platform.  The decision counts the arena and picks
+    // direct, so the PLE table is never locked over it: the 1.3.5-rc2 shape, on a 32 GB AMD box.  The
+    // audit's HIP-specific finding is NOT an accounting one: the resident complement's hipHostMalloc pages
+    // count against TTM's page limit (half the RAM by default), past which the kernel swaps them out
+    // (docs/SETTINGS.md's SAGUARO_MM3_POOL_REGISTER row; src/mm3/mm3_model.cu's note, measured on mortar) -
+    // a residency/speed matter (the GLM engine's single-node AMD registered-tier fix, eec44daf5, is the
+    // same shape), not a RAM-accounting gap: swapped pages free RAM, a refused hipHostMalloc falls back to
+    // a pageable allocation the same expert_tier_want already counted, and no OOM follows that the decision
+    // should have prevented.
+    {
+        // The rc2 box's figures on a 32 GB AMD machine: ~20 GiB available at start, the arena's experts
+        // ~18 GiB plus a 0.25 GiB slack blob, Qwen4's 10.73 GiB IQ4_NL table, no K/V committed yet.
+        constexpr uint64_t ARENA = 18 * G + (G / 4);
+        const auto stock_tier = [](uint64_t available) {
+            return strata::core::detail::expert_tier_want(
+                false, 0, false, 18 * G, G / 4, available, ~uint64_t{0}, 4 * G);
+        };
+        check(stock_tier(20 * G) == ARENA,
+              "the 32 GB AMD box's stock shape counts the arena: the experts plus one blob of slack");
+        pa::Facts f;
+        f.table_bytes = 160003584ull * 72;
+        f.row_bytes = 72;
+        f.available = 20 * G;
+        f.tier = stock_tier(f.available);
+        f.kv = 0;
+        auto c = pa::decide(f);
+        check(!c.ram, "the 32 GB AMD box (stock config, the arena counted): no room under the margin - direct");
+        check(c.why.find("18.25 GiB expert tier") != std::string::npos,
+              "the decision is printed with the arena's size in it (18.25 GiB, the real number)");
+        check(f.table_bytes + f.tier + f.kv + (4 * G) > f.available,
+              "the sum (table + arena + margin) is over the available RAM: ram would OOM, direct is right");
+        std::printf("ple_auto_test: 32 GB AMD box, stock config (arena counted): %s\n", c.why.c_str());
+    }
+
     std::printf("ple_auto_test: %d checks passed\n", checks);
     return 0;
 }
