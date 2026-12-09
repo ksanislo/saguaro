@@ -59,8 +59,10 @@ rests on, and they supersede the round's first explanations of mortar `:291` and
 **Three of the four gaps were the detector counting idle time as a stall.**  The mechanism, verified at the code:
 the detector's gap is measured from the last COMPLETED batch window (`window_done`, `generate.cpp:17128` et al)
 and is never reset while the engine sits idle; `sl.active` goes true at ADMIT - before the request's first window
-- and false when the answer ends; the "slots were decoding" predicate is `any b.active`
-(`generate.cpp:17496-17499`).  So when a request arrives after a pause, its slot is already active, and the first
+- and false when the answer ends; the "slots were decoding" predicate is `any b.active || pipe_inflight()`
+(`generate.cpp:17496-17499`: the loop over the slots, then `return pipe_inflight()` - a pipelined group in flight
+counts as decoding too, which is why (a)'s `was_idle` rule reads this predicate rather than `batch_on()` alone).
+So when a request arrives after a pause, its slot is already active, and the first
 wrapped operation that exits sees a gap spanning the whole idle stretch with `decoding` true - `stall_due` fires
 (`stall_watch.hpp:42-47`) and names that operation.  The gate side added nothing: `stall_gate.py` parses every
 detector line verbatim and FAILs on any line over the 2 s bar.  The workload's 3-120 s pauses between turns are
