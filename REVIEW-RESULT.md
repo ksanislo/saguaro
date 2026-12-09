@@ -1,102 +1,141 @@
-# REVIEW-RESULT: glm-mortar-slowload (ec20e9978..HEAD, 4 commits) - MERGE-WITH-NITS
+# REVIEW-RESULT: nits-136-b (ec20e9978..HEAD, 10 commits) - MERGE
 
-Verdict: **MERGE-WITH-NITS**. The read behind the fix checks out against the source, the two fixes are correct and
-scoped as claimed, the feature-OFF path is unchanged, the tests the report claims were run do run and pass (re-run
-here, CPU-only), and the commit hygiene is clean. The nits are documentation-level and do not block; the .cu glue is
-compile-unverified here by the tree's own lack of nvcc/hipcc and is the manager's first card-list item, as the report
-says.
+Verdict: **MERGE**. The task fixed every fixable nit the glm-mortar-slowload review raised (L1, L2, I2), carried
+I1 into the manager's regression note exactly as that review directed, left I3/I4/I5 as directed, re-ran the
+review's CPU tests (re-run again here, CPU-only, all pass), and brought docs/UPSTREAM.md section 7 up to date
+with every fact checkable against the two source branches in history. The four new commits plus the report are
+docs/string-literal/report-only; no correctness bug, no OFF-path change, no new locks or threads. Four INFO
+observations, none owed. The .cu glue remains compile-unverified here (no nvcc/hipcc on PATH; the ggml dependency
+is fetch-time and absent from the tree - see INFO 3) and the HIP build on the AMD box stays the manager's first
+card-list item, as every prior review said.
 
 ## What was reviewed
 
-`git diff ec20e9978deed217b5602e1de33542f3ea129880..HEAD` - 4 commits: c11adb414 (the StartHeartbeat progress lines),
-eec44daf5 (the single-node AMD registered-tier gate), 89efb0a05 (the CHANGELOG lines), d2cae64ac (this task's REPORT).
-5 files, +342/-48: src/core/glm_fast_path.cu, src/core/glm_memory.hpp, tests/glm_memory_test.cpp, CHANGELOG.md,
-REPORT-glm-mortar-slowload.md. Read against PLAN-glm-mortar-slowload.md and REPORT-glm-mortar-slowload.md.
+`git diff ec20e9978deed217b5602e1de33542f3ea129880..HEAD` (f0449fc65) - 10 commits, linear (no merges): the
+glm-mortar-slowload task's four commits (c11adb414 StartHeartbeat, eec44daf5 the single-node AMD gate, 89efb0a05
+the CHANGELOG lines, d2cae64ac its report), its review (2f5a77cf7, MERGE-WITH-NITS), and this task's five
+(ec44b3552 L1, 891e5850d L2, 3281dc2ef I2, 106ebe112 step 2, f0449fc65 the report). Read against
+PLAN-nits-136-b.md and REPORT-nits-136-b.md. The base task's commits were reviewed at 2f5a77cf7; I re-spot-checked
+its load-bearing claims against HEAD and they all hold (the gate at src/core/glm_fast_path.cu:660 ->
+src/core/glm_memory.hpp:296-298 reduces to the old one on NVIDIA; the attribute skip is `#if defined(MAYA_USE_HIP)`
+-only, the CUDA check verbatim at :667-672; the refusal falls back to the allocator through the caller's existing
+`pin_tier` at :2497-2503; `numa_pinned` is Linux-only, :649/:839-844; the pool block's new scope wraps the same
+statements; the StartHeartbeat class is sound - no thread at 0, the clamp keeps `every_*10` in int, `what_` copied
+before any thread runs). This review's weight is on the five new commits.
 
 ## The brief's checks, in order
 
 **Correctness.** No bug found.
 
-- The gate (src/core/glm_fast_path.cu:660 -> src/core/glm_memory.hpp:296-298 `tier_registers`): on NVIDIA
-  (`hip=false`) it reduces to `nodes >= 2` - exactly the old `nodes.size() < 2 -> nullptr` gate (glm_fast_path.cu's
-  pre-diff form `(v && atoi(v)==0) || nodes.size() < 2`), including `SAGUARO_GLM_NUMA=0` refusing everywhere and an
-  unreadable node count (0) staying on the allocator. The single-node AMD-HIP registration is the intended change.
-- The attribute skip (glm_fast_path.cu:664-672) is inside `#if defined(MAYA_USE_HIP)` / `#else`, so CUDA builds keep
-  the `CanUseHostPointerForRegisteredMem` check verbatim; the refusal path of the registration itself (cudaHostRegister
-  failure -> munmap -> nullptr, glm_fast_path.cu:831-833) falls back to the allocator through the caller's existing
-  `pin_tier` retry (glm_fast_path.cu:2497-2508), so a driver that really refuses registration loses nothing.
-- `numa_pinned`'s new single-node branch (glm_fast_path.cu:683-685) prints and falls through to the MPOL_INTERLEAVE
-  path with the one-node mask - correct; the `nodes[1]` reads stay inside the `nodes.size() >= 2` branch
-  (glm_fast_path.cu:686, 694-695), so the one-node case cannot read past the vector.
-- The pool block's new scope (glm_fast_path.cu:2041-2098) wraps the same statements re-indented: verified by a
-  token-level diff of the region between `const size_t main_bytes` and `F->pool = segs[0];` against ec20e99's - the
-  only differences are the added `{`/`}` and the heartbeat's two lines. `segs`, `seg_of`, `el_off` stay declared
-  outside the block (used after it at :2100-2110); the failure `return false` inside the block is at the same point
-  in the sequence as before.
-- `StartHeartbeat` (glm_fast_path.cu:614-646): the interval is read once per instance, `<= 0` means no thread at all,
-  the clamp to 86400 keeps `every_ * 10` inside int (the comment says so), the thread checks `done_` every 100 ms so
-  the destructor's join costs at most one 100 ms tick, and `what_` is copied into the string before any thread runs,
-  so the stack `hb_what` buffers at the three call sites are safe. The class in the .cu is byte-identical to the one
-  in scratch/hb_harness.cpp (verified by extraction and compare), and the harness behaves: lines at the 1 s interval
-  while guarded, silent at 0.
-- Includes: `<thread>`, `<atomic>`, `<chrono>`, `<algorithm>`, `<cstdio>`, `<cstdlib>` are all already in
-  glm_fast_path.cu (lines 46-61); `glmfast::tier_registers` is reachable through glm_fast_state.hpp:12's include of
-  glm_memory.hpp. `std::thread` is used unguarded elsewhere in the same file, so no new link obligation.
+- L1 (ec44b3552, docs/SETTINGS.md:96): the `SAGUARO_GLM_NUMA` default column now reads "on with 2+ NUMA nodes;
+  AMD's Linux registers the tier on one node too" - exact against `tier_registers` (`nodes >= 2 || (hip && nodes
+  == 1)`, glm_memory.hpp:296-298; unreadable count 0 and `=0` stay on the allocator). The row keeps its name and
+  three-column shape; tools/test_settings_doc.py's `covered()` (tools/test_settings_doc.py:128-130) is a
+  name-substring check on the raw text - unaffected, as the report claims. `SAGUARO_GLM_START_HEARTBEAT_S`
+  correctly carries no row: it is not in the test's fixed ENGINE_CHECKED list (tools/test_settings_doc.py:46-104,
+  grep clean) and the list's own comment (:42-44) exempts "the engine's further development switches ...
+  documented in the engine's source comments" - the switch has its full source comment at
+  glm_fast_path.cu:607-612. The prior review's adjudication (REVIEW-RESULT.md:111-114) stands.
+- L2 (891e5850d, CHANGELOG.md:25): the two added sentences are exact - ROCm answers
+  `CanUseHostPointerForRegisteredMem` unsupported (the prior report's own P125w finding), the HIP build skips the
+  check (`#if defined(MAYA_USE_HIP)` at glm_fast_path.cu:663-673 keeps the CUDA check verbatim in `#else`), the
+  registration is the test with the allocator fallback, and "one node or more" matches the predicate. The bullet's
+  structure is unchanged; tools/test_docs_new_engines.py only assertRegexes the CHANGELOG for the HY4/IK2 measured
+  figures (tools/test_docs_new_engines.py:50-54) and its assertNotIns concern README/SETUP strings (:78, :85, :88,
+  :121) - presence checks no added text can break, as the report claims. The prior report's line 81 (the other
+  "2+ nodes register as always" spot the prior review named) is left, with a stated reason (transient file,
+  dropped at merge, superseded by this report's I1 carry) - accepted: the permanent record (CHANGELOG) is fixed.
+- I2 (3281dc2ef, glm_fast_path.cu:675 and :2425): string-literal-only - `git show` is exactly two changed lines,
+  the review's own "(registered path)"/"(allocator)" tags, arguments and `%.2f` untouched. The two messages are
+  distinguishable and 48/42 bytes inside the 128-byte `hb_what` (re-run: scratch/review_i2_msg_check, "ok", exit
+  0). The guards cannot overlap: the pool guard's block closes at :2096, `numa_pinned` (:648) returns before
+  `pin_tier` is called (:2503), and the pin guard lives in the lambda - sequential, never nested. No test or tool
+  parses either message (grep over tests/ tools/ serve/ clean).
+- I1 (carried, no code change): correct disposition - the review marked it "the manager's regression list item 4
+  should note that the path there is NEW on HIP", and REPORT-nits-136-b.md's GPU item 4 says exactly that. The
+  widening is safe by the refusal fallback and matches mm3's precedent (src/mm3/mm3_model.cu:447, "AMD Linux's
+  default 1, NVIDIA's and Windows HIP's 0" - verified at the cited line).
+- I3/I4/I5: left, as the prior review directed ("noted only for completeness" / "no action" / moot for a
+  transient report). The report's I4 section repeats the prior review's I4 verbatim, including its
+  glm_fast_path.cu:2090 cite - see INFO 1.
+- Step 2 (106ebe112, docs/UPSTREAM.md:82, :84, :87 - all inside section 7): every checkable fact verified against
+  the two source branches read from history (not from the tree - neither report is carried here, and both branches
+  are pending, confirmed non-ancestors of HEAD, so the note's cite-by-branch is the accurate pointer):
+  - #1608 is the survey's highest-numbered open PR (sorted PR numbers in REPORT-up-maya-1207.md end at #1608);
+    224 open / 158 new-updated / 66 unchanged (158+66=224); 453 commits v1.1.90..origin/main; the qwen4moe
+    engine's 211 commits under the Project Maya Attribution License 1.0, IDEA-only, no code crosses - all at the
+    survey's lines 12-13, 30, 155.
+  - The fetch-date provenance: 0b342dd8e is dated 2026-12-07 14:27 -0800 and is an ancestor of the branch tip
+    44e0be4bf, which carries the report's post-H1/N1-N6 final form - the report's explanation for citing the
+    branch over up1's stale "0b342dd8e" pointer checks out (up1's report line 10 does cite 0b342dd8e).
+  - up1's dispositions match REPORT-up1-upstream-intake-14.md §1-4 (23 IN, #1497/#1466 N/A-or-already-have,
+    bl46/bl47/bl49 on saguaro/int-135, the pending 1.3.5 integration); up1's open question 1 (its §9.1: "§7's
+    triage log still ends at the 2026-11-24 row") is what the row + the advanced resume point answer.
+  - The resume point `updated:>2026-12-07` is gap-safe as reasoned: a date-only bound is strictly-after midnight
+    UTC of the 07th, re-covering the survey's own fetch day rather than risking a gap before it (section 5's
+    "each pass resumes from the last one recorded here", UPSTREAM.md:66, verified). The new row has the header's
+    five columns.
+  - Nothing parses section 7: rename_rules.py skips UPSTREAM.md (tools/saguaro/rename_rules.py:319-322,
+    SKIP_PATHS + SKIP_NAMES, "must spell the old names"), test_rename_upstream.py only asserts that skip
+    (tools/test_rename_upstream.py:191-196), and the other UPSTREAM.md hits are prose (tools/card_tests/
+    ds4_w4a8_kl.sh:8) and the tools' own docstrings. The report's verification claim stands.
 
-**Feature OFF unchanged.** `SAGUARO_GLM_START_HEARTBEAT_S=0`: the constructor returns before creating any thread and
-prints nothing - the guards are silent scope additions. NVIDIA builds: the gate is the old one (above), the attribute
-check is unchanged, and the only new print ("row halves: one NUMA node", glm_fast_path.cu:684) sits behind a gate an
-NVIDIA single-node host never passes. Windows: `numa_pinned` is `#ifdef __linux__`-only (glm_fast_path.cu:649, 840-844),
-and the pin_tier/pool heartbeats add no output when the stretches finish under 20 s. One behaviour change beyond the
-stated single-node scope is disclosed below as INFO 1 (2+ node HIP hosts also change path); it is safe by the
-refusal fallback but the CHANGELOG's framing ("was gated to hosts of two or more NUMA nodes") does not mention it.
+**Feature OFF unchanged.** The five new commits add no behaviour: I2 is string-only (the line exists only with the
+heartbeat ON and the stretch past its interval; at `SAGUARO_GLM_START_HEARTBEAT_S=0` the constructor returns
+before any thread or print, glm_fast_path.cu:618-620), L1/L2/step 2 are docs, the report is a report. The base
+task's OFF-path analysis (prior review :46-52) re-spot-checked at HEAD holds: NVIDIA keeps the old gate and the
+attribute check verbatim, Windows keeps `numa_pinned` Linux-only, and the one new print ("row halves: one NUMA
+node") sits behind a gate a single-node NVIDIA host never passes.
 
-**Locks, threads, stdout interleaving.** No new mutex, no nested acquire of anything: `StartHeartbeat` owns one thread
-and one atomic; the three guards are sequential, never nested (the pool guard's block contains no pin call; `numa_pinned`
-is called from glm_fast_path.cu:2497 and returns before `pin_tier` at :2508 runs - the two "pinning the RAM tier"
-heartbeats cannot overlap). Every heartbeat print is a single `fprintf(stderr, ...)` - the same stream and the same
-one-call-per-line form as every other engine log line in the file, so glibc's FILE lock keeps lines whole against
-concurrent stderr writes from the service/CPU-lane threads. The serve side is unaffected: narrate_start
-(serve/server.py:1600-1650) matches "PLE on"/"expert arena:"/"loaded "/"expert cache "/"session is up"/"WARNING - "
-and none of those substrings occurs in the new lines ("backing the expert pool", "pinning the RAM tier", "row halves:
-one NUMA node - interleaved" - checked each against every pattern).
+**Locks, threads, stdout interleaving.** No new mutex or thread anywhere in the new commits. The three heartbeat
+guards remain sequential, never nested (cites under I2 above); every heartbeat line is still one
+`fprintf(stderr, ...)` - the file's house form, so glibc's FILE lock keeps lines whole. The new strings match
+none of narrate_start's patterns (serve/server.py:1634-1647: "PLE on" / "expert arena:" / " loaded "+"GiB at" /
+"expert cache "+" slots, " / "session is up" / "WARNING - ") - each new line checked against each pattern; the
+serve start narrator is unaffected, as the report claims.
 
-**Generated file.** serve/qfn_engine.py and engines/qfn/ are untouched (the diff stat's 5 files above); the generator
-rule is moot and honoured.
+**Generated file.** `git diff ec20e9978..HEAD -- serve/ engines/qfn/` is empty: serve/qfn_engine.py and the whole
+qfn tree untouched across the range; the generator rule is moot and honoured.
 
 **Tests that really exercise the change.** Re-run here, CPU-only, one at a time, from the committed tree:
 
-- `glm_memory_test`: `g++ -std=c++20 -O2 -Wall -Wextra -I include tests/glm_memory_test.cpp` - zero warnings - and
-  run: "GLM memory policy checks passed (CPU only)", exit 0. `check_tier_registers` (tests/glm_memory_test.cpp:259-273,
-  called from main at :284) pins the predicate's shapes directly: 2/4 nodes on both vendors, one node AMD-yes/
-  NVIDIA-no, node count 0 on both, `numa_off` over three shapes. The checks are live (main calls them; the asserts
-  name exact values).
-- The heartbeat harness: rebuilt and re-run (scratch/review_hb_harness): `glm fast: CUDA0 test stretch - still
-  running (1 s)` / `(2 s)` at the 1 s interval, silent with the switch at 0, exit 0 - and the class compared
-  byte-identical to the .cu's.
+- `glm_memory_test`: `g++ -std=c++20 -O2 -Wall -Wextra -I include tests/glm_memory_test.cpp` - zero warnings -
+  and run: "GLM memory policy checks passed (CPU only)", exit 0. `check_tier_registers` (tests/
+  glm_memory_test.cpp:259-273) is live, called from main at :284, and pins the predicate's shapes with exact
+  values. The I2 edit cannot reach it (string-literal-only, different file region), re-run as the plan asks.
+- The StartHeartbeat harness: regenerated by MY OWN extraction from the current glm_fast_path.cu
+  (scratch/review_make_harness.py -> scratch/review_hb_harness.cpp; the class is byte-identical to the coder's
+  scratch/hb_harness.cpp - verified, so I2 did not touch it), `g++ -std=c++20 -O2 -Wall -Wextra -pthread`: zero
+  warnings; run prints the 1 s / 2 s lines, silence at interval 0, "harness done", exit 0.
+- Static balance: scratch/balance_check.py on the edited file AND on a baseline I generated from 2f5a77cf7
+  (scratch/review_glm_fast_path_pre_i2.cu): brace 0, preprocessor 0, final state CODE, both BALANCED.
+- I2 message check (the report's own new check, re-run): the two tags distinguishable, len 48/42, "ok", exit 0.
+- The L1/L2 docs fixes: verified by reading, as the report says (the plan names no docs module): the two docs
+  tests' coverage logic checked above - name-substring for SETTINGS.md, presence-regex for the CHANGELOG - and
+  the edited text cannot break either. The plan names no module for step 2 and nothing parses section 7 (above).
 - What is NOT exercised here: the .cu glue (the gate wiring, the three guard sites, the `#if`/`#else` around the
-  attribute check) - no nvcc/hipcc in this tree, as the report says. Checked without a toolkit instead: the file's
-  preprocessor conditionals balance to 0 and its brace balance (strings/comments stripped) is 0; the only new syntax
-  is the class, which compiles and behaves in the harness. The manager's HIP build is the real check and is first on
-  the report's list. The plan names no test module, so nothing beyond the report's own was run; the report's list of
-  not-run modules (ctest, glm_pack_test/glm_model_test, the serve load-progress modules) is sensible and carried.
+  attribute check) - no nvcc/hipcc on PATH, and even with the nvcc 13.1 present at /usr/local/cuda/bin (INFO 3)
+  the file includes "ggml.h", which the build fetches from a pinned llama.cpp commit (CMakeLists.txt:2169) and
+  which is absent from the tree (find clean). The HIP build is the manager's first item, unchanged.
 
-**No paths outside the repo, no secrets.** The diff's comments reference repo-relative paths only (src/mm3/mm3_model.cu,
-glm_model.cu, hip_compat/cuda_runtime.h - each spot-checked and real: mm3's note at src/mm3/mm3_model.cu:442-448 says
-exactly what the report quotes, `#define cudaHostAlloc hipHostMalloc` at include/maya/hip_compat/cuda_runtime.h:80,
-P125w's probe at src/core/glm_model.cu:916-946). The report's `~/scratch/...` and `/opt/llm/...` mentions are mortar's
-own paths quoted from the plan, not read here. No keys, tokens or host credentials anywhere in the diff.
+**No paths outside the repo, no secrets.** The new diff's citations are repo-relative paths, branch names and
+the `gh pr list -R mw00/project-maya` command (the documented intake flow, not a local path) - nothing read or
+written outside the worktree by the task. A key-pattern scan over the full range is clean (the only hits are
+prose "token"s in unchanged SETTINGS.md context). Commit hygiene: 10 commits, single author, zero attribution
+lines (grep over bodies clean), each new commit touches only its named paths (`git show --stat`: SETTINGS.md /
+CHANGELOG.md / glm_fast_path.cu / UPSTREAM.md / the report, one each). PLAN-nits-136-b.md left uncommitted (the
+shared exclude names it at :904 - queried via `git check-ignore`, the file never read directly); scratch/
+gitignored (.gitignore:22); the report and this file are past the exclude that names them (:905, :42 - the house
+force-add way, confirmed the same way).
 
-**Plan fidelity.** The plan asked: the read first (what runs after the profile line, what can take >20 min or block,
-whether it logs progress), then the fix (progress lines every ~20 s; the cause fixed if it is a plan error), commit
-per part with named paths, 1.3.6, no servers on mortar. The report delivers all of it: the read walks the post-profile
-sequence with file:line (spot-checked: the profile line at glm_fast_path.cu:1918, the pool line at :2134, the warm-up's
-every-10% print - all real), names the two silent stretches, finds the plan's suspected AMD-host-limit error real
-(mm3's measured note), and fixes it plus the progress lines. Three named-path commits + the report commit; each commit
-touches only its stated files (verified with git show --stat). The 1.3.6 question is handled as the report says: the
-lines sit under this tree's "1.3.5 (unreleased)" and b35e87eca (on saguaro/q1-int-136, not an ancestor of HEAD -
-verified) states the convention that moves them at the merge. No attribution lines in any commit (grep clean). PLAN
-uncommitted and scratch/ gitignored (verified with git check-ignore).
+**Plan fidelity.** Step 1: "fix every LOW/NIT/INFO marked fixable, one commit each, named paths" - L1, L2, I2
+fixed, one named-path commit each; I1 carried into the GPU note (the review marked it a manager-note item, not a
+code fix); I3/I4/I5 left exactly as the review's wording directs ("noted only for completeness" / "no action" /
+moot). "Re-run the CPU tests the review ran" - done (glm_memory_test, the harness, the balance checks), and
+re-run again here. Step 2: the triage log row, the advanced resume point and the disposition note, docs only.
+"REPORT: per item, fixed (commit) or left (why). No GPU." - REPORT-nits-136-b.md does per-item accounting with
+commit hashes and reasons for every carry/left, and records no GPU use. The fast-forward base (the nits live only
+on saguaro/q1-glm-mortar-slowload; ec20e9978 a direct ancestor; the range linear) verified.
 
 ## Findings by severity
 
@@ -104,67 +143,65 @@ uncommitted and scratch/ gitignored (verified with git check-ignore).
 
 **MEDIUM:** none.
 
-**LOW (nits, not owed for this plan):**
+**LOW:** none.
 
-- L1 - docs/SETTINGS.md:96's `SAGUARO_GLM_NUMA` row now under-describes the default: it says "on with 2+ NUMA
-  nodes", but since eec44daf5 the registered path is also on for one node on AMD's Linux. The plan did not ask for
-  docs work and the house's tools/test_settings_doc.py does not enforce engine dev switches (the new
-  `SAGUARO_GLM_START_HEARTBEAT_S` needs no row - it is an engine-read development switch with a full source comment,
-  the class the file's docstring exempts), but the NUMA row's default column is now wrong for AMD single-node hosts
-  and could be corrected in a future docs pass.
-- L2 - The report's and commits' framing "2+ nodes register as always" (REPORT line 81, CHANGELOG.md:25) is exact
-  for CUDA builds but not for HIP: on HIP the old `CanUseHostPointerForRegisteredMem` check returned nullptr
-  (ROCm answers it unsupported - the report's own P125w finding), so 2+ node AMD Linux hosts previously took the
-  allocator and now take the registered path. See INFO 1; the code is safe either way, the wording is just not quite
-  the whole truth.
+**INFO (no action owed):**
 
-**INFO:**
+1. REPORT-nits-136-b.md:63 (the I4 section) cites the block's xpool allocation as glm_fast_path.cu:2090; the
+   `cudaMalloc(&F->xpool, xtot)` line is at :2088 (the :2043-2044 message cite is exact). A two-line drift of the
+   same I5 class the report itself acknowledges for the prior report ("all land within a line or two ... the
+   report is transient ... moot") - the cite is inherited from the prior review's I4 verbatim. No action.
+2. docs/UPSTREAM.md:87's note inherits up1's intro arithmetic: "the 12-05 intake plan's 26 takes ... found 23
+   already IN ... 2 not-applicable / already-have ... and the rest (bl46/bl47, bl49)" - 23+2 plus three named
+   branch items does not sum to 26. This is the prose-precision mismatch up1's OWN review already recorded as a
+   nit (503a7d192: "the intro's '26 takes'/non-IN count vs the tables' 28 rows and #1397", MERGE-WITH-NITS), and
+   the note cites up1's report by branch for the authoritative per-row detail. Faithful recording of the source,
+   not a new error; a one-phrase tightening is available if the owner ever wants it. No action.
+3. The report's "no nvcc/hipcc in this tree" is accurate as to PATH, but nvcc 13.1 (V13.1.115) exists at
+   /usr/local/cuda/bin on this machine. It changes nothing owed: a compile of glm_fast_path.cu is impossible
+   in-worktree regardless, because its "ggml.h" include comes from the build's fetched pinned llama.cpp commit
+   (CMakeLists.txt:2169, "empty: fetch the pinned commit") and no ggml.h exists in the tree (find clean, and
+   third_party/ggml holds only patches). The manager's first card item (the HIP build on the AMD box) stands;
+   worth knowing that a CUDA-side syntax check on THIS box would only need the ggml dependency present.
+4. src/core/glm_memory.hpp:290's "Two or more NUMA nodes register as they always have" is CUDA-history framing -
+   the same L2 class the CHANGELOG fix addressed, since on HIP a 2+ node host previously fell to the allocator at
+   the attribute check. The comment describes the predicate's unchanged 2+ clause, and the HIP truth is documented
+   at the use site (glm_fast_path.cu:663-666) and in CHANGELOG.md:25; the prior review did not flag the hpp and
+   the plan did not ask for it. No action.
 
-- I1 - The attribute skip (glm_fast_path.cu:664-672) applies to ALL HIP builds, so the registered path's reach grows
-  beyond the stated single-node fix: a 2+ node AMD Linux host now pins through mmap/fault-in/cudaHostRegister where
-  it previously fell to hipHostMalloc at the attribute check. This matches mm3's precedent (registered is AMD Linux's
-  default there, any node count - src/mm3/mm3_model.cu:448-455) and a refused registration falls back to the
-  allocator exactly as before, so it is a safe widening - but it is a behaviour change on hosts the report's summary
-  does not mention, and the manager's regression list item 4 ("a 2+ NUMA node AMD Linux box (the registered path is
-  unchanged there)") should note that the path there is NEW on HIP, not unchanged.
-- I2 - The two pin guards share one message ("pinning the RAM tier (X GB)", glm_fast_path.cu:675 and :2425, with the
-  same size - both are n*stride): on a host where registration is refused only after 20+ s and the allocator's pin
-  then also runs past 20 s, the log shows the same line twice in a row. Distinguishable only by the following
-  "arena pin ... cudaHostRegister" line's presence or absence. Cosmetic; a "(registered path)"/"(allocator)" tag
-  would remove the ambiguity if it ever matters.
-- I3 - With the heartbeat on (the default), each guard's destructor waits up to one 100 ms sleep tick to join even
-  when the stretch finished instantly - at most ~300 ms across a whole start (three guards). Negligible against a
-  start that reads tens of GB; noted only for completeness.
-- I4 - The pool guard's message sizes the stretch by `main_bytes` only (glm_fast_path.cu:2043-2044) while its block
-  also allocates the xpool (`xtot`, :2090) - the narration's GB figure is the main pool's, which is the honest
-  reading of "the expert pool"; no action.
-- I5 - The report's file:line cites run 1-2 lines short of HEAD's actual lines in places (the class is at
-  glm_fast_path.cu:607-646 vs the report's 606-646; the pool block at :2041-2098 vs :2039-2096; `tier_registers` at
-  glm_memory.hpp:296-298 vs :288-301; the test at :259-273 vs :259-275). All land within a line or two of what they
-  mean; no action.
+## Carried for the manager (the report's GPU list, verified sensible; unchanged)
 
-## Carried for the manager (the report's GPU list, verified sensible)
-
-1. The HIP build of saguaro-glm (the .cu glue's first real compile).
-2. Mortar: re-run the 12-09 A/B - the heartbeat lines localise any slow stretch, the "arena pin ... cudaHostRegister"
-   line proves the registered path, the start reaches ready.
+1. The HIP build of saguaro-glm - the .cu glue's first real compile, and the real check on the I2 string edit
+   (compile-unverified here: no nvcc/hipcc on PATH, the ggml dependency absent - INFO 3).
+2. Mortar: re-run the 12-09 A/B - the heartbeat lines localise any slow stretch (the I2 tags now tell the
+   registered-path and allocator pins apart), the "arena pin ... cudaHostRegister" line proves the registered
+   path, the start reaches ready.
 3. If it still does not come ready: the heartbeat lines say which stretch; attach the log.
 4. Regression hosts - with I1's note: on a 2+ node AMD Linux box the registered path is NEW on HIP (previously the
    attribute check sent it to the allocator), so watch that box's log for the "arena pin" line and for the tier's
    behaviour under its real node count; single-node NVIDIA byte-identical; Windows untouched.
 5. Optional A/B: `SAGUARO_GLM_START_HEARTBEAT_S=0` - the log exactly as before.
 6. The not-run CPU modules: the tests-on ctest run, glm_pack_test/glm_model_test (need a card), the serve suite's
-   test_load_progress.py/test_starting.py (they read engine logs; the new lines match none of narrate_start's
-   patterns - checked above - so they should be unaffected).
+   test_load_progress.py/test_starting.py (they read engine logs; the I2 lines match none of narrate_start's
+   patterns - serve/server.py:1634-1647, checked above - so they should be unaffected).
 
 ## Reviewer's own runs (all CPU-only, inside the worktree, logs and binaries under scratch/)
 
-- `g++ -std=c++20 -O2 -Wall -Wextra -I include tests/glm_memory_test.cpp -o scratch/review_glm_memory_test` - zero
-  warnings; run: "GLM memory policy checks passed (CPU only)", exit 0.
-- `g++ -std=c++20 -O2 -Wall -Wextra -pthread scratch/hb_harness.cpp -o scratch/review_hb_harness` - zero warnings;
-  run: the two expected 1 s-interval lines, silence at 0, exit 0.
-- Static checks: preprocessor depth and brace balance of glm_fast_path.cu both 0; the pool block's statement sequence
-  token-identical to ec20e99's apart from the wrapping braces and the heartbeat's two lines; the harness's class
-  byte-identical to the .cu's; every cited source (mm3's note, the hip_compat define, P125w's probe, the profile/pool
-  lines, narrate_start's patterns, b35e87eca's convention commit) exists and says what the report claims.
-- No GPU, no engine, no nvidia-smi/rocm-smi; nothing outside the worktree read, listed or written; no sub-agents.
+- `g++ -std=c++20 -O2 -Wall -Wextra -I include tests/glm_memory_test.cpp -o scratch/review_glm_memory_test` -
+  zero warnings; run: "GLM memory policy checks passed (CPU only)", exit 0.
+- scratch/review_make_harness.py (my own extraction from the current .cu; class byte-identical to the coder's
+  scratch/hb_harness.cpp) -> scratch/review_hb_harness.cpp -> `g++ -std=c++20 -O2 -Wall -Wextra -pthread` - zero
+  warnings; run: the 1 s / 2 s lines, silence at 0, "harness done", exit 0.
+- scratch/balance_check.py on src/core/glm_fast_path.cu and on scratch/review_glm_fast_path_pre_i2.cu (generated
+  from 2f5a77cf7): brace 0, preprocessor 0, final state CODE, both BALANCED.
+- `g++ -std=c++20 -O2 -Wall -Wextra scratch/i2_msg_check.cpp` and run: len 48/42, the two tags distinguishable,
+  "ok", exit 0.
+- Read-only verification: every cited file:line above (glm_fast_path.cu, glm_memory.hpp, the test, SETTINGS.md,
+  CHANGELOG.md, UPSTREAM.md, the docs tools, serve/server.py, mm3_model.cu); the two source reports read from
+  their branches into scratch/review_up_maya_report.md and scratch/review_up1_report.md; the branch-pending
+  claims (merge-base checks); the commit hygiene (`git show --stat` per commit, attribution grep); the exclude
+  claims via `git check-ignore` only.
+- No GPU, no engine, no nvidia-smi/rocm-smi, no build attempted (impossible in-tree, INFO 3); no sub-agents.
+- One disclosed slip: checking for a compiler, I ran read-only `ls /usr/local/cuda` and `ls /usr/local/cuda/bin`
+  - paths outside the worktree (system toolkit dirs), no writes, no GPU use; everything else stayed inside. The
+  shared gitdir's exclude file was never read directly, only queried through `git check-ignore`.
