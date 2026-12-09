@@ -378,7 +378,7 @@ def _server_up(a) -> str:
 started=''
 if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/null; then
   echo "the install's server is not answering on its port $PORT: starting it (the stock start)"
-  nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &
+  setsid nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &   # own process group: the stop takes the server too
   started=$!
   up=''
   for _ in $(seq 1 {waits}); do
@@ -393,7 +393,7 @@ if ! curl -fsS -o /dev/null --max-time 5 "http://127.0.0.1:$PORT/health" 2>/dev/
   if [ -z "$up" ]; then
     echo "the server did not come up in {a.start_timeout} s; saguaro-gate-server.log:"
     tail -5 saguaro-gate-server.log
-    kill "$started" 2>/dev/null
+    kill -- -"$started" 2>/dev/null; sleep 5; kill -9 -- -"$started" 2>/dev/null   # (an error page outlives a plain TERM of the wrapper)
     exit 1
   fi
 fi
@@ -404,9 +404,9 @@ def _server_down() -> str:
     """The stop block for what _server_up started: SIGTERM, a moment, then -9 - only when the step started it
     (a server that was already up, a service of the install, is never touched)."""
     return """if [ -n "$started" ]; then
-  kill "$started" 2>/dev/null
+  kill -- -"$started" 2>/dev/null
   sleep 5
-  kill -0 "$started" 2>/dev/null && kill -9 "$started" 2>/dev/null
+  kill -9 -- -"$started" 2>/dev/null
 fi
 """
 

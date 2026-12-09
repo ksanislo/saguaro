@@ -198,7 +198,7 @@ class MonitorStep(unittest.TestCase):
         s = steps()["monitor"]
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
-        self.assertIn("kill \"$started\"", s)                          # (the stock start's stop: SIGTERM, then -9)
+        self.assertIn("kill -- -\"$started\"", s)                        # (the stock start's stop: SIGTERM, then -9)
         self.assertIn("kill -9", s)
         self.assertIn("seq 1 300", s)                                  # (600 s / 2 s: the default start timeout)
         self.assertIn("seq 1 60", steps(start_timeout=120)["monitor"])
@@ -232,7 +232,7 @@ class PageStep(unittest.TestCase):
         self.assertIn('nohup ./saguaro.sh --config "$CFG" > saguaro-gate-server.log 2>&1 &', s)
         self.assertIn("started=$!", s)
         self.assertIn("/health", s)
-        self.assertIn('kill "$started"', s)
+        self.assertIn('kill -- -"$started"', s)
         self.assertIn("kill -9", s)
         self.assertIn('json.load(open(sys.argv[1])).get("port", 8080)', s)      # (the port from the config)
 
