@@ -99,8 +99,18 @@ bool host_available_memory(HostMemory& m, const std::string& meminfo = "/proc/me
                            const std::string& cgroup_root = "/sys/fs/cgroup");
 
 /// Bound a resident budget by RAM and commit capacity after headroom; leave 256 MiB more when clamping.
-/// Pass UINT64_MAX for commit when the platform does not report it.
-uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom);
+/// Pass UINT64_MAX for commit when the platform does not report it.  Inline in the header so every caller
+/// shares the ONE definition: the expert tier's budget clamp and its what-fits sizing (FileExpertSource::
+/// pin_cache_complement, kResidentWhatFits), and PLAN-ple-auto-oom's --ple-io auto decision, which counts
+/// exactly the bytes an auto-sized tier will take - the same function, so the plan's tier figure and the
+/// tier's own cannot drift apart.
+inline uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom) {
+    const uint64_t available = std::min(physical, commit);
+    const uint64_t room = available > headroom ? available - headroom : 0;
+    if (requested <= room) return requested;
+    const uint64_t margin = 256ull << 20;
+    return room > margin ? room - margin : 0;
+}
 
 /// #1250: one cudaHostAlloc of the whole page-locked complement has no way back when the kernel does not give the
 /// pages as fast as the driver takes them (the process is OOM-killed, even with MemAvailable high: clean file cache

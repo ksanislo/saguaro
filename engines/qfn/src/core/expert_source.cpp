@@ -105,13 +105,9 @@ bool cgroup_available_bytes(uint64_t limit, const CgroupMemoryStat& stat, uint64
     return true;
 }
 
-uint64_t clamp_resident_budget(uint64_t requested, uint64_t physical, uint64_t commit, uint64_t headroom) {
-    const uint64_t available = std::min(physical, commit);
-    const uint64_t room = available > headroom ? available - headroom : 0;
-    if (requested <= room) return requested;
-    const uint64_t margin = 256ull << 20;
-    return room > margin ? room - margin : 0;
-}
+// clamp_resident_budget moved to the header (expert_source.hpp) as an inline: --ple-io auto's decision counts
+// an auto-sized tier's bytes with the tier's own clamp (PLAN-ple-auto-oom), and the CPU-only ple_auto_test
+// drives the same function - one definition, no drift.
 
 bool pin_depends_on_reclaim(uint64_t free_now, uint64_t bytes, uint64_t reserve) {
     return bytes > 0 && free_now < bytes + reserve;
