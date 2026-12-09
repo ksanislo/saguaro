@@ -21,6 +21,7 @@ older multi-GPU hardware (NVIDIA Turing T4 - sm_75 tensor cores, Xeon AVX1 CPUs)
 
 ### Saguaro 1.3.5 (unreleased)
 
+- **A config that still carries old setting names says so at start.** The engines read only `SAGUARO_*` switches since 1.3.2, so a config written before that (a hand config's `DS4_*` keys, say) kept working with every such switch silently OFF. The server now prints ONE loud start line per such config, naming every old key and its new name (`DS4_COPY_DIRECT -> SAGUARO_DS4_COPY_DIRECT`, ...); `tools/migrate_env_names.py <config>` renames them in place (values unchanged, a `.bak` kept, the result verified by parsing). The list of names the engines read is generated from the engine sources (`tools/gen_env_switch_table.py` -> `serve/env_switches.py`).
 - **Windows: Qwen4-35B-A3B, Qwen3.8-Flash-Next and Hy4-Flash can be set up on Windows (source build).** `START-SAGUARO.bat` builds their engines with MSVC (NVIDIA) or AMD's HIP SDK; the setup says they are written for Windows and not yet built or run on a Windows PC until the first runs pass. QFN's conversation memory grows with the conversation on Windows too, and reads Windows' memory pressure.
 
 ### Saguaro 1.3.4 (2026-12-06)
