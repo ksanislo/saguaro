@@ -10228,8 +10228,16 @@ int main(int argc, char** argv) {
         // and the pinned extras' pin reserve (the same figures pin_budget.hpp holds: Windows CUDA 640 soft +
         // its quarter as hard, at least 64; Linux holds none, and the staging / hand-off buffers size
         // themselves at first use).
+        // PLAN-ple-auto-oom2: the PLE table's own bytes when the table is IN RAM (the --ple-io ram mode, or
+        // auto's choice): ram mode carries no row cache - the table itself is the PLE consumer's RAM - so the
+        // plan counts the table, not the cache, and keeps the sum of PLE-in-RAM + the tier + the room under the
+        // machine's available RAM by cutting from the bottom of the order: context first, the caches give way
+        // (the memory rule).  The decision above already counted the tier beside the table; whichever runs
+        // first, the sum stays under available.  Direct keeps the row cache's want, as before.
         strata::core::hostram::Wants ram_others;
-        ram_others.ple = (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
+        ram_others.ple = ple_table.is_open() && ple_table.mode() == strata::kernels::PleIo::Mmap
+                             ? ple_table.rows() * (uint64_t) ple_table.row_bytes()
+                             : (uint64_t) std::max<int64_t>(o.ple_row_cache, 0) * (uint64_t) strata::kernels::PLE_ROW_BYTES;
         ram_others.conversation = o.conversation_cache_mib > 0 ? ((uint64_t) o.conversation_cache_mib << 20) : 0;
         {
             const uint64_t soft_mib = strata::core::pin_detail::soft_reserve_default_mib();
