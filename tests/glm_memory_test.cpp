@@ -256,6 +256,22 @@ static void check_prompt_lend_keep() {
     assert(prompt_lend_keep(14, 11, 12, 256) == 11);
 }
 
+static void check_tier_registers() {
+    using maya::core::glmfast::tier_registers;
+    // two or more nodes register on either vendor, as they always have (the placement is the path's point)
+    assert(tier_registers(false, 2, false) && tier_registers(true, 2, false) && tier_registers(false, 4, false));
+    // one node: AMD's Linux registers too - the allocator's pages count against TTM's page limit (half the RAM by
+    // default), past which the kernel swaps them out (mm3's note, measured on the 96 GB RX 9070 XT box: 69 GB at
+    // 100-400 MB/s; GLM's budget there is MemAvailable less the headroom, ~84 GB) - while NVIDIA's allocator is
+    // sound on one node and stays, its builds byte-identical
+    assert(tier_registers(true, 1, false));
+    assert(!tier_registers(false, 1, false));
+    // the node count unknown (sysfs does not say): the allocator as before - there is no mask to place on
+    assert(!tier_registers(true, 0, false) && !tier_registers(false, 0, false));
+    // the operator's refusal (SAGUARO_GLM_NUMA=0) wins everywhere
+    assert(!tier_registers(true, 1, true) && !tier_registers(true, 4, true) && !tier_registers(false, 2, true));
+}
+
 int main() {
     check_ram_plan();
     check_score_rows();
@@ -265,6 +281,7 @@ int main() {
     check_hip_alloc_step();
     check_lend_keep_floor();
     check_prompt_lend_keep();
+    check_tier_registers();
     using maya::core::glmfast::expert_pool_budget;
     using maya::core::glmfast::minimal_ram_tier;
     using maya::core::glmfast::full_unified_pool;

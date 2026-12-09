@@ -508,7 +508,8 @@ static int numa_node_cpus() {
 // on one node, 72.7 GB on the other, each expert on ONE of them), and the CPU lane reads every expert with all its
 // threads through that node's memory controllers only (2-socket Xeon, Q3_K experts, 44 threads: 216 us an expert
 // node-local, 152 us interleaved).  Mapped, so the device reads its host pointers as it does cudaHostAlloc's.
-// nullptr: one node, SAGUARO_GLM_NUMA=0, no host-pointer access for registered memory, or a failure.
+// nullptr: SAGUARO_GLM_NUMA=0, one node on NVIDIA (AMD's Linux registers there too - glm_memory.hpp's
+// tier_registers), the driver refusing the registered-memory attribute (NVIDIA), or a failure.
 // SAGUARO_GLM_ROW_HALVES=1 (Part 8 Opt 09, ported): ROW halves - each RAM-tier slot keeps its layout ([gate | up | down],
 // contiguous for the device, the warm-up and the prompt path) but its pages alternate nodes: gate rows [0, n_ff/2), up
 // rows [0, n_ff/2) and down rows [0, n_embd/2) on the first node, the other halves on the second.  The CPU lane then
@@ -648,13 +649,28 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
 #ifdef __linux__
     const char* v = getenv("SAGUARO_GLM_NUMA");
     const auto nodes = numa_nodes();
-    if ((v != nullptr && std::atoi(v) == 0) || nodes.size() < 2) return nullptr;
-    int dev = 0, ok = 0;
+#if defined(MAYA_USE_HIP)
+    const bool hip = true;
+#else
+    const bool hip = false;
+#endif
+    // (one node: AMD's Linux registers too - the allocator's pages count against TTM's page limit (half the RAM by
+    // default), past which the kernel swaps them out (glm_memory.hpp's tier_registers; mm3's note, measured on this
+    // very card's box: 69 GB at 100-400 MB/s) - while NVIDIA's allocator is sound on one node and stays)
+    if (!glmfast::tier_registers(hip, (int) nodes.size(), v != nullptr && std::atoi(v) == 0)) return nullptr;
+    int dev = 0;
     cudaGetDevice(&dev);
+#if defined(MAYA_USE_HIP)
+    // (ROCm answers CanUseHostPointerForRegisteredMem as unsupported while its flat VA keeps a registered page's
+    // device address its host address anyway - P125w's probe, glm_model.cu; QFN proved it on this card's box.  The
+    // registration below is the test: refused, it returns nullptr and the tier pins through the allocator as before)
+#else
+    int ok = 0;
     if (cudaDeviceGetAttribute(&ok, cudaDevAttrCanUseHostPointerForRegisteredMem, dev) != cudaSuccess || !ok) {
         cudaGetLastError();
         return nullptr;
     }
+#endif
     char hb_what[128];   // (the fault-in of a tier of many GB and its registration are quiet too: they say so)
     std::snprintf(hb_what, sizeof hb_what, "pinning the RAM tier (%.2f GB)", (double) bytes / 1073741824.0);
     const StartHeartbeat hb_reg(dev, hb_what);
@@ -663,7 +679,10 @@ static void* numa_pinned(size_t bytes, const RowLayout* rl = nullptr, int par_pa
     unsigned long mask[4] = {0, 0, 0, 0};
     for (int n : nodes) mask[n / 64] |= 1ul << (n % 64);
     static const bool halves = getenv("SAGUARO_GLM_ROW_HALVES") != nullptr && std::atoi(getenv("SAGUARO_GLM_ROW_HALVES")) != 0;
-    if (halves && rl != nullptr) {
+    // (one node - AMD's Linux now reaches here too: there is no second node to split rows over)
+    if (halves && rl != nullptr && nodes.size() < 2)
+        std::fprintf(stderr, "glm fast: CUDA%d row halves: one NUMA node - interleaved\n", dev);
+    if (halves && rl != nullptr && nodes.size() >= 2) {
         // 4 KB pages (a 2 MB page would span both halves); each range preferred on its node: a full node spills
         const size_t pg = 4096, gh = rl->gu / 2, dh = (rl->blob - rl->doff) / 2;
         const bool aligned = rl->stride % pg == 0 && rl->gu % (2 * pg) == 0 && rl->doff % pg == 0 && dh % pg == 0 &&
