@@ -3085,6 +3085,26 @@ def fresh_qfn_build(bdir: Path) -> None:
         shutil.rmtree(bdir, ignore_errors=True)
 
 
+# (the kernel libraries' old name until 1.3.5's kq-lib-rename, split so scanning this file finds no complete old
+#  name to rename - the trick tools/saguaro/rename_rules.py's rule table uses)
+_KQ_LIB_OLD = "st" + "rata_kq"
+KQ_LIB_STALE = ("lib" + _KQ_LIB_OLD + ".so", "lib" + _KQ_LIB_OLD + "_tab.so",
+                _KQ_LIB_OLD + ".dll", _KQ_LIB_OLD + "_tab.dll")
+
+
+def drop_stale_kq_libs(folder: Path) -> None:
+    """1.3.5 renamed QFN's kernel libraries: the engine opens libsaguaro_kq.so + libsaguaro_kq_tab.so (saguaro_kq*.dll
+    on Windows) from its own folder.  An older install left the old names in the same folder; the new engine never
+    opens them, but a stale copy beside the engine is a trap (a binary from before the rename run from this folder
+    still finds them, and an LD_LIBRARY_PATH or a hand-made config could too), so every QFN build removes them once,
+    beside the engine it just compiled."""
+    for name in KQ_LIB_STALE:
+        p = folder / name
+        if p.exists():
+            p.unlink()
+            say(f"  removed {name} an older install left beside the engine (the kernel libraries are libsaguaro_kq* now)")
+
+
 def arch_setting(archs) -> str:
     """CMAKE_CUDA_ARCHITECTURES for these GPUs: the compute capabilities of the cards choose_gpus() took, by name -
     never "native", which also builds for every other card in the PC (a Quadro P400 display card beside V100s: sm_61,
@@ -3200,6 +3220,8 @@ def compile_engine(archs, gpu_ids, nvcc, host_compiler, llama: Path, src: str, s
             "targets": sorted({target} | (set(old.get("targets") or ["maya"]) if same else set()))}
     STAMP.write_text(json.dumps(meta, indent=1), encoding="utf-8")
     ok(f"engine compiled: {exe_for_target(target)}")
+    if target == QFN_TARGET:
+        drop_stale_kq_libs(exe_for_target(target).parent)   # (an older install's kernel libraries, never loaded again)
     return meta
 
 
