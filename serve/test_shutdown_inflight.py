@@ -10,9 +10,10 @@ server's own stop cuts now ends deliberately: a clean 503 naming the shutdown, w
 went out yet - and the closed pipe is a death (EngineDied) at its source, never a raw ValueError.
 
 The fake engines: CUT answers one token then hangs (the STOP/QUIT leaves it mid-answer; it ignores STOP and exits
-on QUIT without a DONE); LASTWORD answers its STOP with an ERR (the engine's last word) and exits on QUIT;
-LINGER outlives its stdin's closing (the write tests).  Over HTTP the generated QFN driver (_qfn_engine_class),
-as serve/test_engine_stopped.py does."""
+on QUIT without a DONE); LASTWORD answers its STOP with an ERR (the engine's last word) and exits on QUIT; CLEAN
+answers its STOP with its DONE (the answer ends cleanly with the tokens so far); LINGER outlives its stdin's
+closing (the write tests).  Over HTTP the generated QFN driver (_qfn_engine_class), as serve/test_engine_stopped.py
+does."""
 from __future__ import annotations
 
 import contextlib
@@ -39,7 +40,8 @@ ROOT = Path(__file__).resolve().parents[1]
 
 # GEN: the request's marker (SEEN); the token out (TOKEN).  CUT then answers nothing more - STOP is ignored, QUIT
 # ends it with no DONE (the engine the shutdown leaves mid-answer).  LASTWORD answers its STOP with an ERR (the
-# engine's last word) and exits on QUIT.  LINGER never answers: it lingers after its stdin closes, until killed.
+# engine's last word) and exits on QUIT.  CLEAN answers its STOP with its DONE (the answer ends cleanly with the
+# tokens so far) and exits on QUIT.  LINGER never answers: it lingers after its stdin closes, until killed.
 CUT = r'''
 import os, sys
 from pathlib import Path
@@ -66,6 +68,25 @@ while True:
         sys.exit(0)
     if line.startswith("STOP"):
         print("ERR stopped by the server", flush=True)
+        continue
+    if line.startswith("GEN"):
+        Path(os.environ["SEEN"]).touch()
+        print("T 66", flush=True)
+        Path(os.environ["TOKEN"]).touch()
+'''
+
+CLEAN = r'''
+import os, sys
+from pathlib import Path
+print("READY 4096 stop", flush=True)
+while True:
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit(0)
+    if line.startswith("QUIT"):
+        sys.exit(0)
+    if line.startswith("STOP"):
+        print("DONE 1 3 1.0 1.0 length 0 0 0 0 0", flush=True)
         continue
     if line.startswith("GEN"):
         Path(os.environ["SEEN"]).touch()
@@ -185,6 +206,24 @@ class ShutdownInflight(unittest.TestCase):
         self.assertIn("[saguaro] a request ended: the server is shutting down", log)
         self.assertIn("the engine's last word: stopped by the server", log)
         self.assertNotIn("the engine reported an error", log)
+
+    def test_the_stop_lets_an_answer_finish_cleanly(self):
+        """The engine honours the STOP with its DONE: the stop finishes the answer in flight - the tokens so far with
+        a proper finish ("length"-like), a 200 the client keeps - not a cut, not a 503."""
+        eng = self.start(CLEAN)
+        self.serve_over(eng)
+        th, got = self.ask_and_wait_for_the_token()
+        self.svc.stopping = True
+        self.svc.stop_why = "the server is shutting down"
+        eng.close()
+        th.join(60)
+        code, headers, text = got["r"]
+        self.assertEqual(code, 200, text)
+        body = json.loads(text)
+        self.assertNotIn("error", body)
+        self.assertEqual(body["choices"][0]["finish_reason"], "length", text)
+        self.assertNotIn("I/O operation on closed file", text)
+        self.assertNotIn("the engine reported an error", self.log.getvalue())
 
     def test_a_write_to_a_closed_pipe_is_a_death_not_a_value_error(self):
         """The incident's source: a stop closed the engine's stdin under the request, and its next write raised
