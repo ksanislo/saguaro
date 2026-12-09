@@ -4160,8 +4160,12 @@ def do_update(a) -> int:
                             aside = None                       #  because a process ran it: the rename a running
                             back = True                        #  .exe allows puts it back)
                         else:
-                            shutil.copy2(backup, exe)          # (the copy from the build folder's root goes back
-                            back = True                        #  over whatever the build left at the config's path)
+                            # (the build can take the folder itself with it - a failed compile before the output
+                            #  dir is made: the engine from before goes back AT the config's path, over whatever
+                            #  the build left)
+                            exe.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(backup, exe)
+                            back = True
                     except OSError as e:
                         warn(f"{p.name}: the engine from before could not be put back ({exe}: {e.strerror or e}); "
                              f"run {ME} --setup --rebuild to compile it again")
@@ -4190,6 +4194,9 @@ def do_update(a) -> int:
                         os.replace(vaside, vexe)              # (the reader from before, moved aside because a
                         vaside = None                         #  process ran it: back by the rename a running
                     else:                                     #  .exe allows)
+                        # (its build folder, if the build took it with it, is made back: the reader from before
+                        #  goes back at the config's path)
+                        vexe.parent.mkdir(parents=True, exist_ok=True)
                         shutil.copy2(vbackup, vexe)
                     warn(f"{p.name}: the picture reader from before is back in place ({vexe})")
             shutil.rmtree(stage, ignore_errors=True)          # (the copies from before have done their work)

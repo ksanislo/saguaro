@@ -467,27 +467,31 @@ class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
         self.inst.write_stamp({"src": "old", "archs": ["75"], "nvcc": str(self.inst.nvcc), "gpu_ids": [0],
                                "llama": str(self.inst.root / "llama"), "targets": ["maya"]})
 
-    def run_update_captured(self):
+    def run_update_with_build(self, build_fn):
         import contextlib
         warns, oks = [], []
         with contextlib.ExitStack() as stack:
             for p in self.inst.patches([]):
                 stack.enter_context(p)
-            stack.enter_context(patch.object(SG, "compile_engine", side_effect=self.failing_build))
+            stack.enter_context(patch.object(SG, "compile_engine", side_effect=build_fn))
             stack.enter_context(patch.object(SG, "say"))
             stack.enter_context(patch.object(SG, "ok", side_effect=oks.append))
             stack.enter_context(patch.object(SG, "warn", side_effect=warns.append))
             rc = SG.do_update(self.inst.args())
         return rc, warns, oks
 
-    def failing_build(self, *args, **kwargs):
+    def build_takes_the_folder_and_leaves_a_partial(self, *args, **kwargs):
         shutil.rmtree(self.qdir, ignore_errors=True)      # (the build takes its whole folder with it: the
         self.qdir.mkdir()                                  #  linker's target deletion, fresh_qfn_build's drop)
         self.exe.write_bytes(b"partial")                   # (the partial output the failed link left behind)
         raise SystemExit(1)                                # (fail()'s exit: the build stopped)
 
+    def build_takes_the_folder_and_gone(self, *args, **kwargs):
+        shutil.rmtree(self.qdir, ignore_errors=True)      # (the folder is gone and STAYS gone: the rollback has
+        raise SystemExit(1)                                #  to make it back to put the engine at its path)
+
     def test_a_build_that_deletes_its_folder_keeps_the_engine_and_its_libraries(self):
-        rc, warns, oks = self.run_update_captured()
+        rc, warns, oks = self.run_update_with_build(self.build_takes_the_folder_and_leaves_a_partial)
         self.assertEqual(rc, 1)                                           # (the update did not happen)
         self.assertEqual(self.exe.read_bytes(), b"engine-qfn-before")      # (the engine from before, byte-identical,
         self.assertEqual(self.kq.read_bytes(), b"kq-lib-before")           #  over the partial the build left)
@@ -497,6 +501,17 @@ class UpdateKeepsTheEngineFromBefore(unittest.TestCase):
         self.assertFalse(any("could not be put back" in w for w in warns), warns)
         self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())   # (the staging folder is cleaned up)
         self.assertFalse(list(self.inst.build.glob("*.update-prev")))       # (no copy left beside the engine)
+
+    def test_a_build_that_takes_the_folder_with_it_still_puts_the_engine_back_at_its_path(self):
+        rc, warns, oks = self.run_update_with_build(self.build_takes_the_folder_and_gone)
+        self.assertEqual(rc, 1)
+        self.assertTrue(self.qdir.is_dir())                                   # (the rollback made the folder back)
+        self.assertEqual(self.exe.read_bytes(), b"engine-qfn-before")          # (the engine from before is AT the
+        self.assertEqual(self.kq.read_bytes(), b"kq-lib-before")               #  config's path - not left wherever
+        self.assertEqual(self.kqtab.read_bytes(), b"kq-tab-lib-before")        #  the build dropped it - with its set)
+        self.assertTrue(any("the engine from before is back in place" in w for w in warns), warns)
+        self.assertFalse(any("could not be put back" in w for w in warns), warns)
+        self.assertFalse((self.inst.build / SG.UPDATE_PREV_DIR).exists())
 
 
 @unittest.skipUnless(HAVE_GIT, "git is not installed")
