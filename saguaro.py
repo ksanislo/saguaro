@@ -2182,6 +2182,53 @@ def cuda_lib_dirs(nvcc: str) -> list:
     return [str(p) for p in (base / "lib64", base / "targets" / "x86_64-linux" / "lib") if p.is_dir()]
 
 
+def engine_env(lib_dirs: list | None = None) -> dict:
+    """The environment the setup runs an engine exe in when it starts it itself - the path probe, the report's
+    --version: os.environ with the library folders first on the search path.  The server starts the engine with
+    serve/qfn_engine.py's child_env, which puts the config's lib_dirs the same way (Windows' PATH, Linux's
+    LD_LIBRARY_PATH); this is that rule in one helper, for the starts that happen before a config exists.  It
+    matters on Windows, where the engine imports CUDA's (or ROCm's) DLLs at load, before it prints a line: a
+    console whose PATH lacks the toolkit's bin - CUDA installed in the same session (tester report 12-09) - ends
+    the exe with 0xC0000135 (win_exit_note decodes it) and the setup read the silence as the model file's fault.
+    lib_dirs: the build stamp's / the config's (the toolkit that compiled the engine - nvcc's bin folder on
+    Windows, the HIP SDK's bin beside it); folders that are not there are left out, as child_env leaves them
+    out."""
+    env = dict(os.environ)
+    dirs = [str(d) for d in lib_dirs or [] if d and Path(d).is_dir()]
+    if dirs:
+        var = "PATH" if WIN else "LD_LIBRARY_PATH"
+        env[var] = os.pathsep.join(dirs + ([env[var]] if env.get(var) else []))
+    return env
+
+
+# Windows ends a process that cannot start with an NTSTATUS code as its exit status: 3221225781 is 0xC0000135,
+# STATUS_DLL_NOT_FOUND - the engine's imports (cudart64_12.dll, cublas64_12.dll, ...) are resolved at load, so a
+# missing one ends the exe before it prints anything.  The notes for the codes an engine start meets (the serve
+# side decodes the same ones for its starts, serve/qfn_engine.py's _WIN_CRASH); the DLL notes name the folders
+# the engine's own PATH searched (engine_env's lib_dirs).
+WIN_NTSTATUS_NOTES = {
+    0xC0000135: "a DLL the engine needs was not found (searched: {dirs}); open a new console after installing "
+                "CUDA - its bin folder goes on PATH only at install - or copy the DLLs next to the engine",
+    0xC0000139: "entry point not found in a DLL the engine needs: it was built against a different CUDA than the "
+                "one installed here - install the CUDA it was built with, or rebuild the engine (searched: {dirs})",
+    0xC0000005: "access violation - the engine crashed reading memory it does not own; report it with --report",
+    0xC0000409: "the engine's runtime aborted it (stack buffer overrun / fast-fail); report it with --report",
+}
+
+
+def win_exit_note(rc, lib_dirs: list | None = None) -> str | None:
+    """What a Windows exit code says when the engine died before it could print (the setup's own probe, --version):
+    the note above for the NTSTATUS codes there, naming the folders the DLL search covered (lib_dirs); None off
+    Windows, for a code with no note, or without a status - the caller keeps its own words."""
+    if not WIN or rc is None:
+        return None
+    note = WIN_NTSTATUS_NOTES.get(rc & 0xFFFFFFFF)
+    if note is None:
+        return None
+    dirs = ", ".join(str(d) for d in lib_dirs or []) or "only the folders on PATH"
+    return note.format(dirs=dirs)
+
+
 # ------------------------------------------------------------------------------------------------ 1. the PC
 def choose_gpus(a, found, min_cc: int = MIN_CC, family: str = "") -> list:
     """The GPUs the model runs on: --gpu / --gpus, else asked when several can share it (all of them recommended)."""
@@ -7022,12 +7069,15 @@ def rocm_report(rocm: Path) -> str:
     return f"path {rocm}\nversion {version or 'unknown (ROCm version file / hipcc unavailable)'}"
 
 
-def engine_version(exe: Path) -> str | None:
+def engine_version(exe: Path, lib_dirs: list | None = None) -> str | None:
     """An engine binary's own first --version line: strata answers it (0.1.49.2 for QFN) before any GPU is
     touched, so a report can name a hand-built engine without starting one (issue #1 item 3).  None when the
-    binary is not an engine that answers, cannot be run, or says nothing."""
+    binary is not an engine that answers, cannot be run, or says nothing.  lib_dirs: the config's library
+    folders, first on the engine's search path (engine_env) - on Windows its DLLs are found without the
+    console's PATH having the toolkit's bin, as at the probe."""
     try:
-        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20)
+        r = subprocess.run([str(exe), "--version"], capture_output=True, text=True, timeout=20,
+                           env=engine_env(lib_dirs))
     except (OSError, subprocess.SubprocessError, ValueError):
         return None
     said = (r.stdout or r.stderr or "").strip().splitlines()
@@ -7042,14 +7092,15 @@ def engine_build_said(here: list) -> str:
     names an exe at all."""
     lines = []
     for c in here:
-        exe = Path(str(read_json(c).get("exe") or ""))
+        cfg = read_json(c)
+        exe = Path(str(cfg.get("exe") or ""))
         if not str(exe):
             continue
         if not exe.exists():
             lines.append(f"  {c.name}: {exe} - not there")
             continue
         st = exe.stat()
-        ver = engine_version(exe)
+        ver = engine_version(exe, cfg.get("lib_dirs"))
         lines.append(f"  {c.name}: {exe} ({st.st_size / 1e9:.2f} GB, built or touched "
                      f"{time.strftime('%Y-%m-%d %H:%M', time.localtime(st.st_mtime))})"
                      + (f" - {ver}" if ver else ""))
@@ -11415,15 +11466,19 @@ def pci_numa(g: dict) -> int | None:
     return n if n >= 0 else None
 
 
-def qwen4_engine_path(m: str, files: list, exe: Path | None = None) -> dict:
+def qwen4_engine_path(m: str, files: list, exe: Path | None = None, lib_dirs: list | None = None) -> dict:
     """exe --print-path of the GGUF (default saguaro-qfn): the engine's own word on its path, which must be
-    "compiled"; else the setup stops with its reason."""
+    "compiled"; else the setup stops with its reason.  lib_dirs: the build's library folders (the toolkit that
+    compiled the engine), first on the engine's search path - Windows' PATH: its DLLs are found without the
+    console's PATH having CUDA's bin (tester report 12-09: the probe died 0xC0000135 and the stop blamed the
+    file's dims); a Windows exit code the engine died with is decoded into what to do (win_exit_note)."""
     exe = exe or qfn_exe()
-    info = Q4F.print_path(exe, files[0])
+    info = Q4F.print_path(exe, files[0], env=engine_env(lib_dirs))
     if info.get("path") != "compiled":
+        note = win_exit_note(info.get("exit"), lib_dirs)
         fail(f"{exe.name} does not run {files[0].name} on its compiled path: "
              f"{info.get('reason') or info.get('path') or 'no reason given'}",
-             "tell us the file's dims (--print-path prints them)")
+             note or "tell us the file's dims (--print-path prints them)")
     ok("engine path: compiled" + (f" ({info['row']})" if info.get("row") else ""))
     return info
 
@@ -11727,7 +11782,7 @@ def set_up_qwen4(a, prev: dict) -> Path | None:
     if Q4F.published(m) and e.get("mmproj") and e.get("pictures") and not getattr(a, "no_vision", False):
         got = qwen4_download(a, d, qwen4_entry(m, "mmproj"), f"{e['name']}'s picture tower", need=False)
         mmproj = got[0] if got else None               # 8: the picture tower, only once pictures are on
-    qwen4_engine_path(m, files)                        # (the engine's own word: "compiled", or the setup stops)
+    qwen4_engine_path(m, files, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, e["kind"] != "moe", q)   # 6
     vexe = qwen4_vision_step(a, pc, meta, llama, mmproj) if e.get("pictures") else None   # 8
     drafter = None
@@ -11976,7 +12031,7 @@ def set_up_qwen4_compiled_metal(a, prev: dict, pc: dict, m: str, q: str, ctx: in
     files = qwen4_files_step(a, d, m, q)
     if files is None:
         return None
-    qwen4_engine_path(m, files, exe=exe)               # (the engine's own word: "compiled", or the setup stops)
+    qwen4_engine_path(m, files, exe=exe, lib_dirs=meta.get("lib_dirs"))   # (the engine's own word: "compiled", or the setup stops)
     pack = qwen4_pack_step(a, d, files, llama, False, q)  # 6
     cfg_path = CN.locate(ROOT, f"{Q.config_stem('qwen4', f'{m}-{q}')}-metal")
     old = read_json(cfg_path) or (prev if Q.qwen4_key(prev or {}) else {})
